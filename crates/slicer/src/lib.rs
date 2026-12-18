@@ -1,6 +1,11 @@
 //! Headless FDM plan. PlateObject is the editable instance, Arc<Mesh> its
-//! shared asset. Only assembly needs the instance ID and XY placement.
+//! shared asset. Assembly introduces the instance ID and XY placement.
 mod geometry;
+mod planning;
+pub use planning::{
+    Fill, LIFT_UM, LocalOrder, LocalPath, Move, MoveKind, Planning, Position, PrintPlan, Schedule, Seam,
+    Sequence, Travel, Visit,
+};
 mod skin;
 mod stages;
 pub use geometry::{Point, Ring, Segment};
@@ -92,6 +97,7 @@ impl From<SliceSettings> for Heights {
 pub struct PlacedPaths {
     pub id: ObjectId,
     xy: [u32; 2],
+    pub order: Artifact<LayerStack<LocalOrder>>,
     pub walls: Artifact<LayerStack<WallPaths>>,
     pub top_skin: Artifact<LayerStack<InfillPaths>>,
     pub bottom_skin: Artifact<LayerStack<InfillPaths>>,
@@ -107,10 +113,12 @@ impl PlacedPaths {
 pub struct PlatePaths {
     pub heights: Heights,
     pub objects: Vec<PlacedPaths>,
+    visits: Artifact<Schedule>,
 }
 
 type Lines = Artifact<LayerStack<InfillPaths>>;
-type LocalPaths = (
+type LocalPaths = (Artifact<Features>, Artifact<LayerStack<LocalOrder>>);
+type Features = (
     Artifact<(Artifact<LayerStack<WallPaths>>, Lines)>,
     Artifact<(Lines, Lines)>,
 );
@@ -127,16 +135,17 @@ impl Stage for Assemble {
         format!("{} visible", self.placements.len())
     }
     fn run(&self, local: &Self::Input) -> Result<PlatePaths> {
-        let objects = self
+        let objects: Vec<_> = self
             .placements
             .iter()
             .zip(local)
             .map(|(&(id, xy), p)| {
-                let (walls, infill) = &*p.0;
-                let (top_skin, bottom_skin) = &*p.1;
+                let (walls, infill) = &*p.0.0;
+                let (top_skin, bottom_skin) = &*p.0.1;
                 PlacedPaths {
                     id,
                     xy,
+                    order: p.1.clone(),
                     walls: walls.clone(),
                     infill: infill.clone(),
                     top_skin: top_skin.clone(),
@@ -144,7 +153,22 @@ impl Stage for Assemble {
                 }
             })
             .collect();
+        let mut visits = Vec::new();
+        for (slot, part) in objects.iter().enumerate() {
+            if part.offset().iter().any(|mm| !mm.is_finite() || mm.abs() > 1e8) {
+                return Err("Object placement exceeds the path coordinate range".into());
+            }
+            for (i, paths) in part.order.iter().enumerate() {
+                if !paths.is_empty() {
+                    visits.push(Visit {
+                        slot,
+                        layer: LayerId(i),
+                    });
+                }
+            }
+        }
         Ok(PlatePaths {
+            visits: Artifact::new(visits),
             heights: self.heights,
             objects,
         })
@@ -154,12 +178,19 @@ impl Stage for Assemble {
         // geometry. Count shared allocations once within the plate.
         let mut walls = std::collections::HashSet::new();
         let mut infill = std::collections::HashSet::new();
-        let mut bytes = p.objects.capacity() * size_of::<PlacedPaths>();
+        let mut orders = std::collections::HashSet::new();
+        let mut bytes = Sequence::bytes(&p.visits) + p.objects.capacity() * size_of::<PlacedPaths>();
         for o in &p.objects {
             bytes += o.walls.len()
                 * (size_of::<Artifact<WallPaths>>()
                     + 3 * size_of::<Artifact<InfillPaths>>()
+                    + size_of::<Artifact<LocalOrder>>()
                     + size_of::<u64>());
+            for order in o.order.iter() {
+                if orders.insert(order.fingerprint()) {
+                    bytes += Seam::bytes(order);
+                }
+            }
             for w in o.walls.iter() {
                 if walls.insert(w.fingerprint()) {
                     bytes += stages::path_bytes(w);
@@ -201,10 +232,14 @@ pub struct Branch {
     pub top_skin: LayerPort<InfillPaths>,
     pub bottom_skin: LayerPort<InfillPaths>,
     pub infill: LayerPort<InfillPaths>,
+    pub order: LayerPort<LocalOrder>,
 }
 pub struct Plan {
     pub branches: Vec<Branch>,
     pub plate: Port<PlatePaths>,
+    pub planning: Planning,
+    pub schedule: Port<Schedule>,
+    pub print: Port<PrintPlan>,
 }
 
 /// The executor and mesh digests persist across preview generations.
@@ -251,6 +286,16 @@ impl Slicer {
         settings: SliceSettings,
         defaults: Strength,
         overrides: &HashMap<ObjectId, Overrides>,
+    ) -> Plan {
+        self.plan_with(plate, settings, defaults, overrides, Planning::default())
+    }
+    pub fn plan_with(
+        &self,
+        plate: &Plate,
+        settings: SliceSettings,
+        defaults: Strength,
+        overrides: &HashMap<ObjectId, Overrides>,
+        planning: Planning,
     ) -> Plan {
         let heights = Heights::from(settings);
         let mut branches = vec![];
@@ -306,8 +351,12 @@ impl Slicer {
                 density: strength.density,
                 width_um: LINE_WIDTH_UM,
             });
+            let order = walls
+                .zip(&infill)
+                .zip(&top_skin.zip(&bottom_skin))
+                .map(planning.seam);
             let skins = top_skin.all().zip(&bottom_skin.all());
-            parts.push(walls.all().zip(&infill.all()).zip(&skins));
+            parts.push(walls.all().zip(&infill.all()).zip(&skins).zip(&order.all()));
             placements.push((id, [object.offset[0], object.offset[1]].map(f32::to_bits)));
             branches.push(Branch {
                 id,
@@ -330,21 +379,31 @@ impl Slicer {
                 top_skin,
                 bottom_skin,
                 infill,
+                order,
             });
         }
         let plate = Port::gather(parts).then(Assemble { heights, placements });
-        Plan { branches, plate }
+        let schedule = plate.select("Visits", |p| &p.visits).then(planning.sequence);
+        let print = plate.zip(&schedule).then(planning.travel);
+        Plan {
+            branches,
+            plate,
+            schedule,
+            print,
+            planning,
+        }
     }
     pub fn slice(&self, plan: Plan, superseded: &AtomicBool) -> Result<Report> {
-        let run = self.engine.evaluate(&plan.plate, superseded)?;
+        let run = self.engine.evaluate(&plan.print, superseded)?;
         let mut report = Report {
+            plate: run.output(&plan.plate).unwrap().clone(),
             run,
             plan,
             layers: vec![],
             open_contours: 0,
             truncated: false,
         };
-        for (branch, part) in report.plan.branches.iter().zip(&report.run.value.objects) {
+        for (branch, part) in report.plan.branches.iter().zip(&report.plate.objects) {
             let c = report.run.output(&branch.cut).unwrap();
             report.open_contours += c.open;
             report.truncated |= c.truncated;
@@ -390,7 +449,8 @@ pub struct Summary {
 }
 pub struct Report {
     pub plan: Plan,
-    pub run: Evaluation<PlatePaths>,
+    pub run: Evaluation<PrintPlan>,
+    pub plate: Artifact<PlatePaths>,
     pub layers: Vec<Summary>,
     pub open_contours: usize,
     pub truncated: bool,

@@ -1,9 +1,11 @@
 //! Compact view of the executed FDM graph. Switching outputs or scrolling
 //! through layers only changes the draw selection, never the evaluation.
 use crate::{Slicer, widgets::*};
-use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, div, prelude::*, rgb};
 use slicer::{Action, Branch, Dependency, Direction, Event, Fingerprint, LayerId, Report};
-use viewport::{Feature, Inspection};
+use viewport::Feature;
+mod graph;
+pub(crate) use graph::Selection;
 
 fn outcome(event: &Event) -> (&'static str, u32) {
     match event.action {
@@ -170,20 +172,6 @@ impl Previous {
     }
 }
 
-fn tile_status(r: &Report, b: &Branch, f: Feature) -> (String, u32) {
-    if f == Feature::Contours {
-        let event = r.event(&b.cut).unwrap();
-        return (timing(event), outcome(event).1);
-    }
-    if f == Feature::Interior {
-        return ("Wall output".into(), TEXT_DIM);
-    }
-    if matches!(f, Feature::TopArea | Feature::BottomArea | Feature::SparseArea) {
-        return ("Split output".into(), TEXT_DIM);
-    }
-    stage_status(r.run.stats(node(b, f)))
-}
-
 fn stage_status(stats: slicer::StageStats) -> (String, u32) {
     if stats.logical == 0 {
         return ("No layers".into(), TEXT_DIM);
@@ -311,7 +299,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::TopArea => "Top skin",
         Feature::BottomArea => "Bottom skin",
         Feature::SparseArea => "Infill",
-        Feature::Walls | Feature::Infill | Feature::TopSkin | Feature::BottomSkin => "Plate",
+        Feature::Walls | Feature::Infill | Feature::TopSkin | Feature::BottomSkin => "Order paths",
     };
     info = info
         .child(prop_row("Feeds", feeds))
@@ -374,6 +362,12 @@ impl Slicer {
                 .text_color(rgb(WARN)),
             );
         }
+        if r.plan.planning.sequence == slicer::Sequence::ByObject {
+            panel = panel.child(hint("By object · clearance unchecked").text_color(rgb(WARN)));
+        }
+        if self.playback.count == 0 && !r.run.value.moves.is_empty() {
+            panel = panel.child(hint("Move playback unavailable for this preview").text_color(rgb(WARN)));
+        }
         if r.truncated {
             panel = panel.child(hint("Over the 200,000 layer limit").text_color(rgb(WARN)));
         }
@@ -433,7 +427,12 @@ impl Slicer {
             cached += stats.reused;
             joined += stats.joined;
         }
-        let counts = format!("{ran} ran · {cached} cached");
+        let counts = div()
+            .flex()
+            .gap_2()
+            .child(div().text_color(rgb(0xffbd70)).child(format!("{ran} ran")))
+            .child(div().text_color(rgb(0x65d79c)).child(format!("{cached} cached")))
+            .child(div().text_color(rgb(0x91bcff)).child(format!("{joined} joined")));
         panel = panel
             .child(prop_row(
                 "Slice time",
@@ -455,7 +454,7 @@ impl Slicer {
                                 "▸ Pipeline"
                             }),
                     )
-                    .child(hint(counts))
+                    .child(counts)
                     .on_click(cx.listener(|s, _, _, cx| {
                         s.pipeline_open = !s.pipeline_open;
                         if !s.pipeline_open {
@@ -464,9 +463,6 @@ impl Slicer {
                         s.changed(cx);
                     })),
             );
-        if joined > 0 {
-            panel = panel.child(prop_row("Joined in progress", joined.to_string()));
-        }
         if !self.pipeline_open {
             let contours = r.layers.iter().map(|l| l.contours).sum();
             let walls = r.layers.iter().map(|l| l.walls).sum();
@@ -485,175 +481,151 @@ impl Slicer {
                 ))
                 .child(prop_row("Total infill lines", group_thousands(infill)));
         }
-        if !r.plan.branches.is_empty() {
-            panel = panel.child(hint("Select a node to inspect one layer."));
-        }
-        for b in &r.plan.branches {
-            let id = b.id;
-            let height = r.run.output(&b.cut).unwrap().layers.len();
-            let current = self.inspection.filter(|i| i.id == id);
-            let tile = |feature: Feature| {
-                let inspect = Inspection { id, feature };
-                let active = self.inspection == Some(inspect);
-                let title = match feature {
-                    Feature::Walls if b.strength.walls == 1 => "1 wall".into(),
-                    Feature::Walls => format!("{} walls", b.strength.walls),
-                    Feature::Infill => format!("{}% infill", b.strength.density.percent()),
-                    _ => feature.label().into(),
-                };
-                let (sub, color) = tile_status(r, b, feature);
-                div()
-                    .id(("pipeline-node", id.0 * Feature::ALL.len() as u64 + feature as u64))
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .py_1()
-                    .bg(rgb(if active { 0x204834 } else { FIELD_BG }))
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(if active { ACCENT } else { PANEL_BORDER }))
-                    .cursor_pointer()
-                    .hover(|s| s.border_color(rgb(ACCENT_HOVER)))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                    .child(div().text_color(rgb(color)).text_xs().child(sub))
-                    .on_click(cx.listener(move |s, _, _, cx| {
-                        s.inspection = (!active).then_some(inspect);
-                        if !active && height > 0 && s.top_layer >= height {
-                            s.set_top_layer(height - 1, cx)
-                        }
-                        s.changed(cx);
-                    }))
-            };
-            let arrows = |left: &'static str, middle: &'static str, right: &'static str| {
-                div()
-                    .flex()
-                    .h(px(15.))
-                    .gap_1()
-                    .text_color(rgb(TEXT_DIM))
-                    .children([left, middle, right].map(|text| div().flex_1().text_center().child(text)))
-            };
-            let row = || div().flex().gap_1().items_center();
-            let window = |feature, depth, side: &'static str| {
-                let Dependency::Window(spec) = node(b, feature).inputs[0].dependency else {
-                    unreachable!()
-                };
-                let layers = spec.inputs(LayerId(self.top_layer), height);
-                div()
-                    .flex_1()
-                    .text_center()
-                    .child(hint(format!("{depth} {side}")))
-                    .child(hint(layer_range(layers)))
-            };
-            let (split, split_color) = stage_status(r.run.stats(&b.fill_areas.node));
-            let local = b.overrides != Default::default();
-            let mut group = div()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .child(
-                    div()
-                        .flex()
-                        .mb_1()
-                        .gap_2()
-                        .child(
-                            div()
-                                .flex_1()
-                                .overflow_hidden()
-                                .text_ellipsis()
-                                .whitespace_nowrap()
-                                .child(b.name.clone()),
-                        )
-                        .when(local, |d| d.child(hint("Override").text_color(rgb(ACCENT_HOVER)))),
+        let Some((index, b)) = r
+            .plan
+            .branches
+            .iter()
+            .enumerate()
+            .find(|(_, b)| Some(b.id) == self.graph_object)
+        else {
+            return panel;
+        };
+        let count = r.plan.branches.len();
+        let objects = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when(count > 1, |d| {
+                d.child(
+                    step_button("previous-branch", "‹", true)
+                        .on_click(cx.listener(|s, _, _, cx| s.choose_branch(-1, cx))),
                 )
-                .child(
-                    row()
-                        .child(tile(Feature::Contours))
-                        .child(hint("→"))
-                        .child(tile(Feature::Regions)),
-                )
-                .child(arrows("↙", "↙", "↓"))
-                .child(
-                    row()
-                        .child(tile(Feature::Walls))
-                        .child(tile(Feature::TopMask))
-                        .child(tile(Feature::BottomMask)),
-                )
-                .child(arrows("↓", "", ""))
-                .child(
-                    row()
-                        .child(tile(Feature::Interior))
-                        .child(window(Feature::TopMask, b.strength.top_layers, "above"))
-                        .child(window(Feature::BottomMask, b.strength.bottom_layers, "below")),
-                )
-                .child(arrows("↘", "↓", "↙"))
-                .child(
-                    div()
-                        .flex()
-                        .justify_center()
-                        .gap_2()
-                        .rounded_md()
-                        .bg(rgb(FIELD_BG))
-                        .py_0p5()
-                        .child("Split fill")
-                        .child(div().text_color(rgb(split_color)).child(split)),
-                )
-                .child(arrows("↙", "↓", "↘"))
-                .child(
-                    row()
-                        .child(tile(Feature::SparseArea))
-                        .child(tile(Feature::TopArea))
-                        .child(tile(Feature::BottomArea)),
-                )
-                .child(arrows("↓", "↓", "↓"))
-                .child(
-                    row()
-                        .child(tile(Feature::Infill))
-                        .child(tile(Feature::TopSkin))
-                        .child(tile(Feature::BottomSkin)),
-                )
-                .child(
-                    div()
-                        .text_center()
-                        .text_color(rgb(TEXT_DIM))
-                        .child("↘   Plate + wall paths   ↙"),
-                );
-            if let Some(inspect) = current {
-                group = group.child(detail(
-                    r,
-                    b,
-                    inspect.feature,
-                    self.top_layer,
-                    &self.slices.previous,
-                ));
-            }
-            panel = panel.child(group);
-        }
-        let assembly = r
-            .event(&r.plan.plate)
-            .expect("a completed plate includes assembly");
-        panel
+                .child(hint(format!("{} / {count}", index + 1)))
+            })
             .child(
                 div()
-                    .id("assembly")
-                    .rounded_md()
-                    .bg(rgb(FIELD_BG))
-                    .px_2()
-                    .py_1()
-                    .flex()
-                    .justify_between()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(HEADER_BG)))
-                    .child(format!("Plate · {}", assembly.node.settings))
-                    .child(div().text_color(rgb(outcome(assembly).1)).child(timing(assembly)))
-                    .on_click(cx.listener(|s, _, _, cx| {
-                        s.inspection = None;
-                        s.changed(cx);
-                    })),
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(b.name.clone()),
             )
-            .child(prop_row("Plate output", assembly.output.short()))
+            .when(b.overrides != Default::default(), |d| {
+                d.child(hint("Override").text_color(rgb(ACCENT_HOVER)))
+            })
+            .when(count > 1, |d| {
+                d.child(
+                    step_button("next-branch", "›", true)
+                        .on_click(cx.listener(|s, _, _, cx| s.choose_branch(1, cx))),
+                )
+            });
+        panel = panel.child(objects).child(self.graph(r, b, cx));
+        match self.inspection {
+            Some(Selection::Geometry(f)) => {
+                panel.child(detail(r, b, f, self.top_layer, &self.slices.previous))
+            }
+            Some(key) => panel.child(stage_detail(r, b, key, LayerId(self.top_layer))),
+            None => panel.child(hint("Select a node for settings and layer details.")),
+        }
     }
+}
+
+fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
+    let port = key.port(r, b);
+    let mut info = div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .rounded_md()
+        .bg(rgb(FIELD_BG))
+        .px_2()
+        .py_1();
+    if key == Selection::Direction {
+        return info
+            .child("Scan direction")
+            .child(hint("Even layer indices use X, odd indices use Y."))
+            .child(prop_row("Feeds", "Top skin, bottom skin and infill"));
+    }
+    let local = matches!(key, Selection::Split | Selection::Order);
+    let Some(event) = r.run.event(port, local.then_some(layer)) else {
+        return info.child(hint("No object at this layer").text_color(rgb(WARN)));
+    };
+    info = info
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .child(div().font_weight(FontWeight::MEDIUM).child(port.name))
+                .child(div().text_color(rgb(outcome(event).1)).child(timing(event))),
+        )
+        .child(hint(port.settings.clone()));
+    let visits = r.run.output(&r.plan.schedule).unwrap();
+    match key {
+        Selection::Split => {
+            for f in [Feature::SparseArea, Feature::TopArea, Feature::BottomArea] {
+                let (hash, count) = output(r, b, f, layer).unwrap();
+                info = info.child(prop_row(f.label(), format!("{count} loops · {}", hash.short())));
+            }
+        }
+        Selection::Order => {
+            let paths = r.run.layer_output(&b.order, layer).unwrap();
+            info = info.child(prop_row("Ordered paths", group_thousands(paths.len())));
+            if let Some(slicer::LocalPath::Wall { index, seam }) = paths.first() {
+                let [x, y] = r.run.layer_output(&b.walls, layer).unwrap().loops[*index].points[*seam];
+                info = info.child(prop_row(
+                    "First local seam",
+                    format!("{:.3}, {:.3} mm", x as f64 / 1000., y as f64 / 1000.),
+                ));
+            }
+        }
+        Selection::Plate => {
+            let part = r.plate.objects.iter().find(|o| o.id == b.id).unwrap();
+            let [x, y] = part.offset();
+            info = info.child(prop_row("Object XY", format!("{x:.3}, {y:.3} mm")));
+        }
+        Selection::Schedule => {
+            info = info.child(prop_row("Nonempty visits", group_thousands(visits.len())));
+            let slot = r.plate.objects.iter().position(|o| o.id == b.id).unwrap();
+            let visit = r
+                .plan
+                .planning
+                .sequence
+                .index_of(visits, slicer::Visit { slot, layer });
+            if let Some(i) = visit {
+                for (label, index) in [
+                    ("Previous", i.checked_sub(1)),
+                    ("Current", Some(i)),
+                    ("Next", Some(i + 1)),
+                ] {
+                    let value = match index {
+                        Some(j) if j < visits.len() => {
+                            let v = visits[j];
+                            format!("#{} · Object {} · Layer {}", j + 1, v.slot + 1, v.layer.0 + 1)
+                        }
+                        _ => "—".into(),
+                    };
+                    info = info.child(prop_row(label, value));
+                }
+            } else {
+                info = info.child(hint("No visit for this object and layer"));
+            }
+        }
+        Selection::Travel => {
+            let plan = &r.run.value;
+            info = info
+                .child(prop_row(
+                    "Extrusions",
+                    group_thousands(plan.moves.len() - plan.travels),
+                ))
+                .child(prop_row("Travel moves", group_thousands(plan.travels)));
+        }
+        _ => unreachable!(),
+    }
+    info.child(prop_row("Input", event.input.short()))
+        .child(prop_row("Computation", event.key.short()))
+        .child(prop_row("Output", event.output.short()))
 }
 
 #[cfg(test)]
@@ -690,11 +662,11 @@ mod tests {
         for id in [LayerId(4), LayerId(5)] {
             let (prior, reason) = history.compare(&after, b, Feature::Infill, id).unwrap();
             assert_eq!(reason, "Density");
-            assert_eq!(prior, before.run.value.objects[1].infill[id.0].fingerprint());
-            assert_ne!(prior, after.run.value.objects[0].infill[id.0].fingerprint());
+            assert_eq!(prior, before.plate.objects[1].infill[id.0].fingerprint());
+            assert_ne!(prior, after.plate.objects[0].infill[id.0].fingerprint());
             let (prior, reason) = history.compare(&after, b, Feature::Walls, id).unwrap();
             assert_eq!(reason, "None");
-            assert_eq!(prior, after.run.value.objects[0].walls[id.0].fingerprint());
+            assert_eq!(prior, after.plate.objects[0].walls[id.0].fingerprint());
         }
         assert!(history.compare(&after, b, Feature::Infill, LayerId(10)).is_none());
         let deeper = preview(

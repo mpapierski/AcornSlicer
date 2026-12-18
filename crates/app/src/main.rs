@@ -4,6 +4,7 @@
 mod gpu_view;
 mod inspector;
 mod options;
+mod playback;
 mod widgets;
 
 use gpui::{
@@ -47,7 +48,7 @@ enum ProcessTab {
     Strength,
     Speed,
     Support,
-    Others,
+    Planning,
 }
 
 impl ProcessTab {
@@ -56,7 +57,7 @@ impl ProcessTab {
         ProcessTab::Strength,
         ProcessTab::Speed,
         ProcessTab::Support,
-        ProcessTab::Others,
+        ProcessTab::Planning,
     ];
 
     fn title(self) -> &'static str {
@@ -65,7 +66,7 @@ impl ProcessTab {
             ProcessTab::Strength => "Strength",
             ProcessTab::Speed => "Speed",
             ProcessTab::Support => "Support",
-            ProcessTab::Others => "Others",
+            ProcessTab::Planning => "Planning",
         }
     }
 }
@@ -181,7 +182,10 @@ struct Slicer {
     path_cache: PathCache,
     overrides: HashMap<ObjectId, Overrides>,
     pipeline_open: bool,
-    inspection: Option<Inspection>,
+    summary_scroll: gpui::ScrollHandle,
+    inspection: Option<inspector::Selection>,
+    graph_object: Option<ObjectId>,
+    playback: playback::Playback,
     viewport_bounds: Bounds<Pixels>,
     focus: FocusHandle,
     #[cfg(target_os = "macos")]
@@ -239,7 +243,10 @@ impl Slicer {
             path_cache: PathCache::default(),
             overrides: HashMap::new(),
             pipeline_open: true,
+            summary_scroll: gpui::ScrollHandle::new(),
             inspection: None,
+            graph_object: None,
+            playback: playback::Playback::default(),
             viewport_bounds: Bounds::default(),
             focus,
             #[cfg(target_os = "macos")]
@@ -339,7 +346,7 @@ impl Slicer {
             }
             let job = cx.background_executor().spawn(async move {
                 let started = Instant::now();
-                let plan = slicer.plan(&plate, options.slice, options.strength, &overrides);
+                let plan = slicer.plan_with(&plate, options.slice, options.strength, &overrides, options.planning);
                 let sliced = slicer.slice(plan, &cancel)?;
                 let elapsed = started.elapsed();
                 if cancel.load(Ordering::Relaxed) {
@@ -462,6 +469,7 @@ impl Slicer {
         self.replace_report(None, inspector::Previous::default(), cx);
         self.slices.key = None;
         self.slices.shown_layers = 0;
+        self.playback.reset(0);
         #[cfg(target_os = "macos")]
         if let Some(old) = self.gpu.as_mut().and_then(GpuViewport::clear_preview) {
             self.free_preview(Some(old), cx);
@@ -504,6 +512,7 @@ impl Slicer {
                 .unwrap_or(last),
         };
         self.slices.generation += 1;
+        self.playback.reset(buffers.as_ref().map_or(0, PreviewBuffers::move_count));
         #[cfg(target_os = "macos")]
         if let (Some(gpu), Some(buffers)) = (self.gpu.as_mut(), buffers) {
             let old = gpu.set_preview(buffers, self.slices.generation);
@@ -511,10 +520,8 @@ impl Slicer {
         }
         #[cfg(not(target_os = "macos"))]
         drop(buffers);
-        if self
-            .inspection
-            .is_some_and(|inspect| !sliced.plan.branches.iter().any(|b| b.id == inspect.id))
-        {
+        if !sliced.plan.branches.iter().any(|b| Some(b.id) == self.graph_object) {
+            self.graph_object = sliced.plan.branches.first().map(|b| b.id);
             self.inspection = None;
         }
         self.replace_report(Some(Arc::new(sliced)), previous, cx);
@@ -531,7 +538,13 @@ impl Slicer {
 
     fn set_top_layer(&mut self, layer: usize, cx: &mut Context<Self>) {
         let layer = layer.min(self.layer_count().saturating_sub(1));
-        if layer != self.top_layer {
+        if self.playback.current.take().is_some() || layer != self.top_layer {
+            // Keep the bottom of an open inspector visible as its rows change.
+            if self.inspection.is_some()
+                && self.summary_scroll.offset().y <= -self.summary_scroll.max_offset().y + px(1.)
+            {
+                self.summary_scroll.scroll_to_bottom();
+            }
             self.top_layer = layer;
             self.changed(cx);
         }
@@ -918,6 +931,14 @@ impl Slicer {
             }
             return;
         }
+        if self.playback.dragging {
+            if e.pressed_button == Some(MouseButton::Left) {
+                self.scrub(e.position.x, cx);
+            } else {
+                self.playback.dragging = false;
+            }
+            return;
+        }
         if self.slider_dragging {
             if e.pressed_button == Some(MouseButton::Left) {
                 self.set_layer_from_slider(e.position.y - self.slider_grab, cx);
@@ -951,6 +972,7 @@ impl Slicer {
     fn mouse_up(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         self.sidebar_resizing = false;
         self.slider_dragging = false;
+        self.playback.dragging = false;
         let Some(drag) = self.drag.take() else { return };
         // A left click that barely moved picks the object under the cursor.
         if drag.button == MouseButton::Left && drag.travelled < 4.0 && self.mode == Mode::Prepare {
@@ -994,6 +1016,10 @@ impl Slicer {
         }
         let big = if m.shift { 10 } else { 1 };
         match (self.mode, e.keystroke.key.as_str()) {
+            (Mode::Preview, "left") if self.playback.current.is_some() => self.step_move(-big, cx),
+            (Mode::Preview, "right") if self.playback.current.is_some() => self.step_move(big, cx),
+            (Mode::Preview, "home") if self.playback.current.is_some() => self.show_move(0, cx),
+            (Mode::Preview, "end") if self.playback.current.is_some() => self.show_move(usize::MAX, cx),
             (Mode::Preview, "up" | "right") => self.step_layer(big, cx),
             (Mode::Preview, "down" | "left") => self.step_layer(-big, cx),
             (Mode::Preview, "pageup") => self.step_layer(10, cx),
@@ -1090,7 +1116,7 @@ impl Slicer {
                 .border_color(rgb(PANEL_BORDER)),
             |row, (i, t)| {
                 row.child(
-                    sub_tab(("process-tab", i), t.title(), self.process_tab == t)
+                    sub_tab(("process-tab", i), t.title(), self.process_tab == t).px_1()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.commit_edit(cx);
                             this.process_tab = t;
@@ -1127,6 +1153,7 @@ impl Slicer {
                 .child(div().mt_2().child(process_tabs))
                 .child(match self.process_tab {
                     ProcessTab::Quality => self.render_settings(OptionGroup::Quality, cx).into_any_element(),
+                    ProcessTab::Planning => self.render_planning(cx).into_any_element(),
                     ProcessTab::Strength => self.render_settings(OptionGroup::Strength, cx).into_any_element(),
                     t => div()
                         .p_3()
@@ -1399,7 +1426,7 @@ impl Slicer {
             .absolute()
             .right(px(64.))
             .top(px(70.))
-            .bottom(px(70.))
+            .bottom(px(92.))
             .w(px(64.))
             .flex()
             .flex_col()
@@ -1569,6 +1596,7 @@ impl Slicer {
         };
 
         let preview = self.mode == Mode::Preview;
+        let summary_width = if self.pipeline_open { 370. } else { 308. };
         let running = self.slices.running.is_some();
         let centre_note = if !preview {
             None
@@ -1583,7 +1611,9 @@ impl Slicer {
         };
         // Old slices stay on screen while new ones are computed.
         let reslicing = preview && running && centre_note.is_none();
-        let hint_text = if preview {
+        let hint_text = if preview && self.playback.current.is_some() {
+            "←/→ move · Shift for ×10 · Home / End · ↑/↓ return to layers"
+        } else if preview {
             "↑/↓ or slider: layer · Shift for ×10 · Left-drag orbit · Right-drag pan · Wheel zoom"
         } else {
             "Left-drag orbit · Right/middle-drag pan · Wheel zoom · Click select"
@@ -1635,9 +1665,13 @@ impl Slicer {
                                             generation: s.slices.generation,
                                             top_layer: s.top_layer,
                                         };
-                                        match s.inspection {
-                                            Some(inspect) => ViewMode::Inspect(view, inspect),
-                                            None => ViewMode::Preview(view),
+                                        match (s.playback.current, s.inspection, s.graph_object) {
+                                            (Some(current), _, _) => ViewMode::Playback {
+                                                view, current, show_travel: s.playback.show_travel,
+                                            },
+                                            (_, Some(inspector::Selection::Geometry(feature)), Some(id)) =>
+                                                ViewMode::Inspect(view, Inspection { id, feature }),
+                                            _ => ViewMode::Preview(view),
                                         }
                                     }
                                     // Until slices arrive, keep showing the models.
@@ -1648,8 +1682,16 @@ impl Slicer {
                                     selected: s.selected.filter(|_| s.mode == Mode::Prepare),
                                     mode,
                                 };
+                                // Centre Preview between the graph and the layer controls.
+                                // Preserve the actual camera when returning to Prepare.
                                 #[cfg(target_os = "macos")]
-                                if s.gpu.as_mut().is_some_and(|gpu| gpu.draw(bounds, scale, s.revision, &s.camera, scene)) {
+                                let mut camera = s.camera;
+                                #[cfg(target_os = "macos")]
+                                if preview {
+                                    camera.pan((summary_width - 128.) * 0.5, -16., bounds.size.height.into());
+                                }
+                                #[cfg(target_os = "macos")]
+                                if s.gpu.as_mut().is_some_and(|gpu| gpu.draw(bounds, scale, s.revision, &camera, scene)) {
                                     s.reclaim_gpu(cx);
                                 }
                                 #[cfg(not(target_os = "macos"))]
@@ -1701,9 +1743,10 @@ impl Slicer {
                             .absolute()
                             .top_3()
                             .left_3()
-                            .w(px(308.))
+                            .w(px(summary_width))
                             .id("slice-summary")
-                            .max_h(px((f32::from(self.viewport_bounds.size.height) - 70.).max(260.)))
+                            .track_scroll(&self.summary_scroll)
+                            .max_h(px((f32::from(self.viewport_bounds.size.height) - 118.).max(260.)))
                             .overflow_y_scroll()
                             .rounded_lg()
                             .bg(rgba(PANEL_BG, 0.92))
@@ -1715,6 +1758,7 @@ impl Slicer {
                     )
                 })
                 .when(preview && self.layer_count() > 0, |d| d.child(self.render_layer_slider(cx)))
+                .when(preview && self.playback.count > 0, |d| d.child(self.render_playback(cx)))
                 .child(
                     div()
                         .absolute()

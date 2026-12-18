@@ -1,0 +1,263 @@
+use mesh::{Mesh, Plate, SliceSettings};
+use slicer::{
+    Action, Density, Fill, LIFT_UM, LayerId, MoveKind, Planning, Report, Seam, Sequence, Slicer, Strength,
+    Travel,
+};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::AtomicBool;
+
+fn fixture() -> Plate {
+    let mut plate = Plate::default();
+    let a = plate.add("first", Mesh::cuboid([0.; 3], [12., 12., 2.])).unwrap();
+    let b = plate.duplicate(a).unwrap();
+    plate.get_mut(a).unwrap().offset = [1.25, 2.5, 0.];
+    plate.get_mut(b).unwrap().offset = [30., 0., 0.];
+    plate
+}
+
+fn preview(s: &Slicer, plate: &Plate, options: Planning) -> Report {
+    let plan = s.plan_with(
+        plate,
+        SliceSettings::default(),
+        Strength::default(),
+        &HashMap::new(),
+        options,
+    );
+    s.slice(plan, &AtomicBool::new(false)).unwrap()
+}
+
+fn ran(r: &Report) -> BTreeSet<&'static str> {
+    r.run
+        .events
+        .values()
+        .filter(|e| e.action == Action::Computed)
+        .map(|e| e.node.name)
+        .collect()
+}
+
+#[test]
+fn seams_rotate_closed_walls_and_fill_snakes_in_local_space() {
+    let p = fixture();
+    let s = Slicer::default();
+    let mut options = Planning::default();
+    let r = preview(&s, &p, options);
+    let print = &r.run.value;
+    assert_eq!(print.start, Some([1925, 13825, 200]));
+    assert_eq!(print.moves[0].kind, MoveKind::Wall { depth: 1 });
+    assert_eq!(Some(print.moves[3].to), print.start);
+    assert_eq!(print.moves[4].kind, MoveKind::Travel);
+    assert_eq!(print.moves[5].kind, MoveKind::Wall { depth: 0 });
+    let rows: Vec<_> = print
+        .moves
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.kind == MoveKind::Line(Fill::Bottom))
+        .take(2)
+        .map(|(i, m)| m.to[0] - print.start_of(i).unwrap()[0])
+        .collect();
+    assert!(rows[0] > 0 && rows[1] < 0);
+    for kind in [Fill::Bottom, Fill::Top, Fill::Sparse] {
+        assert!(print.moves.iter().any(|m| m.kind == MoveKind::Line(kind)));
+    }
+    let count: usize = r
+        .layers
+        .iter()
+        .map(|l| l.walls * 4 + l.infill + l.top_skin + l.bottom_skin)
+        .sum();
+    assert_eq!(print.moves.len() - print.travels, count);
+    options.seam = Seam::Front;
+    let front = preview(&s, &p, options);
+    assert_eq!(front.run.value.start, Some([1925, 3175, 200]));
+    assert_eq!(ran(&front), BTreeSet::from(["Order paths", "Plate", "Travel"]));
+    assert_eq!(
+        front.plate.objects[0].order.fingerprint(),
+        front.plate.objects[1].order.fingerprint()
+    );
+    assert_eq!(
+        front.plate.objects[0].walls.fingerprint(),
+        r.plate.objects[0].walls.fingerprint()
+    );
+}
+
+#[test]
+fn schedules_have_real_visits_and_continuous_travel_across_objects() {
+    let mut p = fixture();
+    let b = p.objects()[1].id;
+    p.get_mut(b).unwrap().offset[2] = 0.4;
+    let s = Slicer::default();
+    let mut options = Planning::default();
+    let by_layer = preview(&s, &p, options);
+    let schedule = by_layer.run.output(&by_layer.plan.schedule).unwrap();
+    assert_eq!(schedule.len(), 20);
+    assert!(schedule.windows(2).all(|v| v[0].layer <= v[1].layer));
+    assert_eq!(schedule[3].layer, LayerId(2));
+    assert_eq!(schedule[3].slot, 1);
+    options.sequence = Sequence::ByObject;
+    let sequential = preview(&s, &p, options);
+    assert_eq!(ran(&sequential), BTreeSet::from(["Schedule", "Travel"]));
+    let visits = sequential.run.output(&sequential.plan.schedule).unwrap();
+    assert_eq!(visits[9].layer, LayerId(9));
+    assert_eq!(visits[10].layer, LayerId(2));
+    let print = &sequential.run.value;
+    let i = print.moves.iter().position(|m| m.object == b).unwrap();
+    assert_eq!(print.moves[i].to, [30675, 11325, 2000]);
+    assert_eq!(print.moves[i + 1].to, [30675, 11325, 600]);
+    assert!(print.moves[i..=i + 1].iter().all(|m| m.kind == MoveKind::Travel));
+    assert!(print.moves[i..].iter().all(|m| m.object == b));
+    options.travel = Travel::Lift;
+    let lifted = preview(&s, &p, options);
+    assert_eq!(ran(&lifted), BTreeSet::from(["Travel"]));
+    assert!(lifted.run.value.travels > print.travels);
+    assert_eq!(lifted.run.value.moves[4].to[2], 200 + LIFT_UM);
+    for r in [&by_layer, &sequential, &lifted] {
+        let visits = r.run.output(&r.plan.schedule).unwrap();
+        let sequence = r.plan.planning.sequence;
+        for (i, &v) in visits.iter().enumerate() {
+            assert_eq!(sequence.index_of(visits, v), Some(i));
+        }
+        assert_eq!(
+            sequence.index_of(
+                visits,
+                slicer::Visit {
+                    slot: 1,
+                    layer: LayerId(0)
+                }
+            ),
+            None
+        );
+        for (i, m) in r.run.value.moves.iter().enumerate() {
+            let from = r.run.value.start_of(i).unwrap();
+            assert_ne!(from, m.to);
+            if m.kind == MoveKind::Travel {
+                assert_eq!(m.width_um, 0);
+                assert_eq!(m.height_um, 0);
+                assert!(from[2] == m.to[2] || from[..2] == m.to[..2]);
+            } else {
+                assert_eq!(m.width_um, 450);
+                assert_eq!(m.height_um, 200);
+                assert_eq!(from[2], m.to[2]);
+                assert_eq!(m.to[2], (m.layer.0 as i64 + 1) * 200);
+            }
+        }
+    }
+}
+
+#[test]
+fn translation_and_undo_reuse_local_order_and_visits() {
+    let mut p = fixture();
+    let s = Slicer::default();
+    let a = p.objects()[0].id;
+    let original = preview(&s, &p, Planning::default());
+    p.get_mut(a).unwrap().offset[0] -= 2.;
+    let moved = preview(&s, &p, Planning::default());
+    assert_eq!(ran(&moved), BTreeSet::from(["Plate", "Travel"]));
+    assert_eq!(moved.run.value.start.unwrap()[0], -75);
+    let cold = preview(&Slicer::default(), &p, Planning::default());
+    assert_eq!(cold.run.value.fingerprint(), moved.run.value.fingerprint());
+    p.get_mut(a).unwrap().offset[0] += 2.;
+    let undo = preview(&s, &p, Planning::default());
+    assert_eq!(undo.run.value.fingerprint(), original.run.value.fingerprint());
+    assert!(ran(&undo).is_empty());
+}
+
+#[test]
+fn empty_layers_add_no_visits_or_synthetic_origin_moves() {
+    let p = fixture();
+    let s = Slicer::default();
+    let no_paths = Strength {
+        walls: 0,
+        top_layers: 0,
+        bottom_layers: 0,
+        density: Density::new(0).unwrap(),
+    };
+    let plan = s.plan(&p, SliceSettings::default(), no_paths, &HashMap::new());
+    let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
+    assert!(r.run.output(&r.plan.schedule).unwrap().is_empty());
+    assert_eq!(r.run.value.start, None);
+    assert!(r.run.value.moves.is_empty());
+    assert_eq!(r.run.value.start_of(0), None);
+}
+
+#[test]
+fn unchanged_sequence_reuses_motion_and_unequal_layer_heights_survive() {
+    let mut p = fixture();
+    let b = p.objects()[1].id;
+    p.set_visible(b, false);
+    let s = Slicer::default();
+    let run = |sequence| {
+        let options = Planning {
+            sequence,
+            ..Planning::default()
+        };
+        let settings = SliceSettings {
+            first_layer_height: 0.3,
+            layer_height: 0.16,
+        };
+        let plan = s.plan_with(&p, settings, Strength::default(), &HashMap::new(), options);
+        s.slice(plan, &AtomicBool::new(false)).unwrap()
+    };
+    let by_layer = run(Sequence::ByLayer);
+    let by_object = run(Sequence::ByObject);
+    assert_eq!(ran(&by_object), BTreeSet::from(["Schedule"]));
+    assert_eq!(
+        by_layer.run.value.fingerprint(),
+        by_object.run.value.fingerprint()
+    );
+    let print = &by_object.run.value;
+    assert_eq!(print.segments().count(), print.moves.len());
+    for (i, (from, m)) in print.segments().enumerate() {
+        assert_eq!(Some(from), print.start_of(i));
+        if m.kind != MoveKind::Travel {
+            assert_eq!(m.height_um, if m.layer.0 == 0 { 300 } else { 160 });
+            assert_eq!(m.to[2], 300 + 160 * m.layer.0 as i64);
+        }
+    }
+}
+
+#[test]
+fn split_scanlines_traverse_holes_without_extruding_across_them() {
+    let mut shape = Mesh::cuboid([0.; 3], [20., 20., 2.]);
+    let hole = Mesh::cuboid([6., 6., 0.], [14., 14., 2.]);
+    for t in hole.positions.as_chunks::<3>().0 {
+        shape.push_triangle(t[2], t[1], t[0]);
+    }
+    let mut p = Plate::default();
+    let a = p.add("frame", shape).unwrap();
+    p.get_mut(a).unwrap().offset = [0.; 3];
+    let r = preview(&Slicer::default(), &p, Planning::default());
+    let mut seen = [false; 2];
+    let mut last: Option<slicer::Position> = None;
+    for (from, m) in r.run.value.segments() {
+        if m.layer != LayerId(0)
+            || m.kind != MoveKind::Line(Fill::Bottom)
+            || !(6000..14000).contains(&from[1])
+        {
+            continue;
+        }
+        let positive = from[0] < m.to[0];
+        assert!(from[0].max(m.to[0]) <= 6000 || from[0].min(m.to[0]) >= 14000);
+        if let Some([x, y, _]) = last
+            && y == from[1]
+        {
+            assert_eq!(positive, x < from[0]);
+            seen[positive as usize] = true;
+        }
+        last = Some(m.to);
+    }
+    assert_eq!(seen, [true, true]);
+}
+
+#[test]
+fn rejects_unrepresentable_placements_before_motion() {
+    let mut p = fixture();
+    let a = p.objects()[0].id;
+    p.get_mut(a).unwrap().offset[0] = f32::MAX;
+    let s = Slicer::default();
+    let plan = s.plan(&p, Default::default(), Default::default(), &Default::default());
+    assert!(
+        s.slice(plan, &AtomicBool::new(false))
+            .err()
+            .unwrap()
+            .contains("placement")
+    );
+}

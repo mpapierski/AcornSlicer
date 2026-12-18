@@ -193,6 +193,10 @@ pub struct PreviewBuffers {
 }
 
 impl PreviewBuffers {
+    pub fn move_count(&self) -> usize {
+        self.paths.as_ref().and_then(|p| p.motion.as_ref()).map_or(0, |m| m.count as usize)
+    }
+
     /// Layers included, counted from the bottom.
     pub fn layer_count(&self) -> usize {
         self.paths

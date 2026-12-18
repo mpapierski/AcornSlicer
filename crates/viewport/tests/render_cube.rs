@@ -207,6 +207,7 @@ fn inspect_fdm_paths() {
     let cache = PathCache::default();
     let preview = cache.upload(&r, &gpu.device, 1 << 24, &cancel).unwrap();
     let top = preview.layer_count() - 1;
+    assert_eq!(preview.move_count(), r.run.value.moves.len());
     let mut camera = OrbitCamera::default();
     camera.frame(&plate.get(id).unwrap().world_bounds());
     camera.pitch = 75f32.to_radians();
@@ -295,7 +296,22 @@ fn inspect_fdm_paths() {
     assert!(purple(&bottom_skin) > 200 && green(&bottom_skin) == 0);
     assert!(blue(&fill) > 200 && orange(&fill) == 0);
     assert!(orange(&walls) > 200 && blue(&walls) == 0);
+    let mut play = |current: usize, show_travel| {
+        render(ViewMode::Playback {
+            view: PreviewView { top_layer: r.run.value.moves[current].layer.0, ..view },
+            current,
+            show_travel,
+        })
+    };
+    let mid = r.run.value.moves.len() / 2;
+    let history = play(mid, true);
+    assert!(history != play(mid, false));
+    assert!(history != play(mid - 1, true));
+    assert!(play(0, true) != empty);
+    write_png(&out.join("motion.png"), &history);
+    assert!(full == render(ViewMode::Preview(view)), "returning to Layers must restore the full preview");
     let too_small = cache.upload(&r, &gpu.device, 2, &cancel).unwrap();
     assert_eq!(too_small.layer_count(), 0);
+    assert_eq!(too_small.move_count(), 0);
     assert_eq!(too_small.dropped_layers(), r.layers.len());
 }

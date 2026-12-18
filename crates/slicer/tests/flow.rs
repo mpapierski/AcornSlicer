@@ -49,9 +49,14 @@ fn three_instances_two_slices_and_undo() {
             "Infill",
             "Infill",
             "Infill",
+            "Order paths",
+            "Order paths",
+            "Order paths",
+            "Order paths",
             "Plate",
             "Regions",
             "Regions",
+            "Schedule",
             "Skin mask",
             "Skin mask",
             "Skin mask",
@@ -60,12 +65,13 @@ fn three_instances_two_slices_and_undo() {
             "Solid lines",
             "Split fill",
             "Split fill",
+            "Travel",
             "Walls",
             "Walls"
         ]
     );
     assert_eq!(base.layers.len(), 10);
-    let obj = &base.run.value.objects[0];
+    let obj = &base.plate.objects[0];
     assert_eq!(obj.walls[0].loops[0].points[0], [225, 225]);
     assert_eq!(obj.walls[0].loops[1].points[0], [675, 675]);
     let branch = &base.plan.branches[0];
@@ -91,21 +97,41 @@ fn three_instances_two_slices_and_undo() {
         },
     );
     let changed = run(&s, &p, defaults, &opts);
-    assert_eq!(computed(&changed), ["Infill", "Infill", "Plate"]);
-    assert_eq!(changed.run.value.objects[2].infill[0].segments.len(), 12);
+    assert_eq!(
+        computed(&changed),
+        [
+            "Infill",
+            "Infill",
+            "Order paths",
+            "Order paths",
+            "Plate",
+            "Travel"
+        ]
+    );
+    assert_eq!(changed.plate.objects[2].infill[0].segments.len(), 12);
     assert_eq!(
         changed.run.stats(&changed.plan.branches[2].infill.node).computed,
         2
     );
     p.get_mut(b).unwrap().offset[0] += 2.;
-    assert_eq!(computed(&run(&s, &p, defaults, &opts)), ["Plate"]);
+    assert_eq!(computed(&run(&s, &p, defaults, &opts)), ["Plate", "Travel"]);
     opts.get_mut(&copy).unwrap().walls = Some(3);
     let walls = run(&s, &p, defaults, &opts);
     assert_eq!(
         computed(&walls),
-        ["Infill", "Infill", "Plate", "Split fill", "Walls"]
+        [
+            "Infill",
+            "Infill",
+            "Order paths",
+            "Order paths",
+            "Plate",
+            "Split fill",
+            "Travel",
+            "Walls"
+        ]
     );
     let cold = run(&Slicer::default(), &p, defaults, &opts);
+    assert_eq!(walls.plate.fingerprint(), cold.plate.fingerprint());
     assert_eq!(walls.run.value.fingerprint(), cold.run.value.fingerprint());
     opts.clear();
     p.get_mut(b).unwrap().offset[0] -= 2.;
@@ -122,7 +148,7 @@ fn holes_expand_and_split_infill() {
     let mut p = Plate::default();
     p.add("tube", shape).unwrap();
     let r = run(&Slicer::default(), &p, no_skins(), &HashMap::new());
-    let part = &r.run.value.objects[0];
+    let part = &r.plate.objects[0];
     let walls = &part.walls[0].loops;
     assert_eq!(walls.len(), 4);
     assert!(walls.iter().any(|w| w.points[0] == [5775, 5775]));
@@ -148,8 +174,8 @@ fn zero_and_full_density_and_inheritance() {
     };
     let mut opts = HashMap::new();
     let empty = run(&s, &p, d, &opts);
-    assert!(empty.run.value.objects[0].walls[0].loops.is_empty());
-    assert!(empty.run.value.objects[0].infill[0].segments.is_empty());
+    assert!(empty.plate.objects[0].walls[0].loops.is_empty());
+    assert!(empty.plate.objects[0].infill[0].segments.is_empty());
     opts.insert(
         a,
         Overrides {
@@ -160,9 +186,20 @@ fn zero_and_full_density_and_inheritance() {
     assert!(computed(&run(&s, &p, d, &opts)).is_empty());
     d.density = Density::new(100).unwrap();
     let r = run(&s, &p, d, &opts);
-    assert_eq!(computed(&r), ["Infill", "Infill", "Plate"]);
-    assert!(r.run.value.objects[0].infill[0].segments.is_empty());
-    assert_eq!(r.run.value.objects[1].infill[0].segments.len(), 44);
+    assert_eq!(
+        computed(&r),
+        [
+            "Infill",
+            "Infill",
+            "Order paths",
+            "Order paths",
+            "Plate",
+            "Schedule",
+            "Travel"
+        ]
+    );
+    assert!(r.plate.objects[0].infill[0].segments.is_empty());
+    assert_eq!(r.plate.objects[1].infill[0].segments.len(), 44);
     assert!(Density::new(101).is_none());
 }
 
@@ -199,7 +236,7 @@ fn disconnected_islands_and_concave_boundaries_clip_lines() {
     let mut p = Plate::default();
     p.add("islands", shape).unwrap();
     let r = run(&Slicer::default(), &p, no_skins(), &HashMap::new());
-    let part = &r.run.value.objects[0];
+    let part = &r.plate.objects[0];
     assert_eq!(part.walls[0].loops.len(), 4);
     let lines = &part.infill[0].segments;
     assert!(lines.iter().any(|[_, b]| b[0] == 15100));
@@ -240,13 +277,17 @@ fn independent_imports_share_content_but_z_changes_recut() {
             "Contours",
             "Infill",
             "Infill",
+            "Order paths",
+            "Order paths",
             "Plate",
             "Regions",
+            "Schedule",
             "Skin mask",
             "Skin mask",
             "Solid lines",
             "Solid lines",
             "Split fill",
+            "Travel",
             "Walls"
         ]
     );
@@ -263,13 +304,13 @@ fn independent_imports_share_content_but_z_changes_recut() {
         Action::Computed
     );
     assert!(
-        lifted.run.value.objects[1].walls[..5]
+        lifted.plate.objects[1].walls[..5]
             .iter()
             .all(|w| w.loops.is_empty())
     );
     p.set_visible(b, false);
     let single = run(&s, &p, no_skins(), &HashMap::new());
-    assert_eq!(computed(&single), ["Plate"]);
+    assert_eq!(computed(&single), ["Plate", "Schedule", "Travel"]);
     assert_eq!(single.plan.branches.len(), 1);
     assert_eq!(single.layers.len(), 10);
 }
@@ -285,7 +326,7 @@ fn sloped_faces_cut_at_layer_midpoints_and_clip_diagonal_edges() {
     let mut p = Plate::default();
     p.add("tetrahedron", shape).unwrap();
     let r = run(&Slicer::default(), &p, no_skins(), &HashMap::new());
-    let part = &r.run.value.objects[0];
+    let part = &r.plate.objects[0];
     assert_eq!(r.layers.len(), 10);
     assert_eq!(r.layers[0].walls, 2);
     assert!(r.layers[0].infill > 0);
@@ -313,9 +354,10 @@ fn recutting_at_new_heights_preserves_identical_local_paths() {
     };
     let plan = s.plan(&p, settings, Strength::default(), &HashMap::new());
     let after = s.slice(plan, &AtomicBool::new(false)).unwrap();
-    assert_eq!(computed(&after), ["Contours", "Plate"]);
+    assert_eq!(computed(&after), ["Contours", "Plate", "Travel"]);
     assert_eq!(after.layers[0].span.top, 0.21);
-    assert_eq!(after.run.value.heights.settings(), settings);
+    assert_eq!(after.plate.heights.settings(), settings);
+    assert_ne!(before.plate.fingerprint(), after.plate.fingerprint());
     assert_ne!(before.run.value.fingerprint(), after.run.value.fingerprint());
 }
 
@@ -338,7 +380,7 @@ fn five_hundred_identical_sections_compute_one_wall_set_and_two_infill_direction
         );
         assert_eq!(stats.joined + stats.reused, 500 - unique);
     }
-    let obj = &r.run.value.objects[0];
+    let obj = &r.plate.objects[0];
     assert!(std::ptr::eq(&*obj.walls[0], &*obj.walls[499]));
     assert!(std::ptr::eq(&*obj.infill[0], &*obj.infill[498]));
     assert_ne!(obj.infill[0].fingerprint(), obj.infill[1].fingerprint());
@@ -371,10 +413,11 @@ fn a_new_island_on_one_layer_leaves_other_layers_warm() {
                 node.name
             );
         }
-        let paths = |report: &Report| report.run.value.objects[0].walls[i].fingerprint();
+        let paths = |report: &Report| report.plate.objects[0].walls[i].fingerprint();
         assert_eq!(paths(&initial) == paths(&r), i != 4);
     }
     let cold = run(&Slicer::default(), &p, no_skins(), &HashMap::new());
+    assert_eq!(r.plate.fingerprint(), cold.plate.fingerprint());
     assert_eq!(r.run.value.fingerprint(), cold.run.value.fingerprint());
 }
 
@@ -405,6 +448,6 @@ fn indexed_infill_request_skips_unrelated_layers_objects_and_assembly() {
     assert_eq!(r.layer_event(&b.infill, id).unwrap().action, Action::Reused);
     assert_eq!(
         result.value.fingerprint(),
-        r.run.value.objects[0].infill[7].fingerprint()
+        r.plate.objects[0].infill[7].fingerprint()
     );
 }

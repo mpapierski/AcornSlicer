@@ -1,6 +1,7 @@
 //! Keep each object-local output in its own GPU buffers. Placement changes
-//! only update uniforms. Weak references let the usual preview budget and
-//! background release determine the lifetime of the buffers.
+//! only update uniforms for layer views. Ordered moves use plate coordinates.
+//! Weak references let the usual preview budget and background release
+//! determine the lifetime of the buffers.
 use crate::preview::{PreviewBuffers, VertexChunks};
 use bytemuck::{Pod, Zeroable};
 use mesh::ObjectId;
@@ -121,11 +122,78 @@ pub(crate) struct Paths {
     pub parts: Vec<PathPart>,
     pub layers: usize,
     pub dropped: usize,
+    pub motion: Option<Arc<Motion>>,
+}
+
+pub(crate) struct Motion {
+    pub strokes: VertexChunks,
+    pub count: u32,
+}
+
+impl Motion {
+    /// A single instance per move, in absolute plate space. Scrubbing only
+    /// changes draw ranges, including when a later object returns to layer 1.
+    fn upload(report: &Report, device: &wgpu::Device, cancel: &AtomicBool) -> Option<Self> {
+        use slicer::{Fill, MoveKind};
+        let plan = &report.run.value;
+        let mut strokes = Vec::with_capacity(plan.moves.len());
+        for (from, m) in plan.segments() {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let [x, y, z] = from.map(|v| v as f32 / 1000.);
+            let [u, v, w] = m.to.map(|v| v as f32 / 1000.);
+            let (mut color, profile) = match m.kind {
+                MoveKind::Wall { depth } => (wall_color(depth), 255),
+                MoveKind::Line(Fill::Bottom) => (Feature::BottomSkin.color(), 128),
+                MoveKind::Line(Fill::Top) => (Feature::TopSkin.color(), 128),
+                MoveKind::Line(Fill::Sparse) => (Feature::Infill.color(), 0),
+                MoveKind::Travel => ([255, 93, 161, 255], 0),
+            };
+            color[3] = profile;
+            // A negative width marks travel. The first two values then
+            // describe the actual Z endpoints instead of the bead extent.
+            let layer = m.layer.0 as f32;
+            let info = if m.kind == MoveKind::Travel {
+                [z, w, -0.13, layer]
+            } else {
+                [
+                    (m.to[2] - i64::from(m.height_um)) as f32 / 1000.,
+                    w,
+                    m.width_um as f32 / 1000.,
+                    layer,
+                ]
+            };
+            strokes.push(Stroke {
+                ends: [x, y, u, v],
+                info,
+                color,
+            });
+        }
+        Some(Self {
+            strokes: VertexChunks::upload(device, "print moves", &strokes, cancel)?,
+            count: strokes.len() as u32,
+        })
+    }
+}
+
+fn wall_color(depth: u8) -> [u8; 4] {
+    if depth == 0 {
+        [255, 166, 55, 255]
+    } else {
+        [255, 107, 65, 255]
+    }
 }
 
 type CacheKey = (Feature, Fingerprint, Heights, usize);
 #[derive(Default, Clone)]
-pub struct PathCache(Arc<Mutex<HashMap<CacheKey, Weak<FeatureBuffers>>>>);
+pub struct PathCache(Arc<Mutex<Buffers>>);
+
+#[derive(Default)]
+struct Buffers {
+    features: HashMap<CacheKey, Weak<FeatureBuffers>>,
+    motion: HashMap<Fingerprint, Weak<Motion>>,
+}
 
 enum Geometry<'a> {
     Contours(&'a Cuts),
@@ -224,11 +292,7 @@ impl<'a> Geometry<'a> {
                         &w.points,
                         true,
                         walls[i].width_um as f32 / 1000.,
-                        if w.depth == 0 {
-                            [255, 166, 55, 255]
-                        } else {
-                            [255, 107, 65, 255]
-                        },
+                        wall_color(w.depth),
                     );
                 }
             }
@@ -253,7 +317,7 @@ impl PathCache {
     ) -> Option<PreviewBuffers> {
         let mut counts = vec![0usize; report.layers.len()];
         let mut objects = vec![];
-        for (branch, part) in report.plan.branches.iter().zip(&report.run.value.objects) {
+        for (branch, part) in report.plan.branches.iter().zip(&report.plate.objects) {
             let mut features = Vec::with_capacity(Feature::ALL.len());
             for feature in Feature::ALL {
                 if cancel.load(Ordering::Relaxed) {
@@ -279,7 +343,11 @@ impl PathCache {
             })
             .count();
         let mut parts = vec![];
-        self.0.lock().unwrap().retain(|_, entry| entry.strong_count() > 0);
+        {
+            let mut cache = self.0.lock().unwrap();
+            cache.features.retain(|_, entry| entry.strong_count() > 0);
+            cache.motion.retain(|_, entry| entry.strong_count() > 0);
+        }
         for (part, outputs) in objects {
             let kept = layers.min(part.walls.len());
             let mut features = vec![];
@@ -287,8 +355,8 @@ impl PathCache {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
-                let key = (feature, digest, report.run.value.heights, kept);
-                let cached = self.0.lock().unwrap().get(&key).and_then(Weak::upgrade);
+                let key = (feature, digest, report.plate.heights, kept);
+                let cached = self.0.lock().unwrap().features.get(&key).and_then(Weak::upgrade);
                 let buffers = if let Some(cached) = cached {
                     cached
                 } else {
@@ -303,7 +371,11 @@ impl PathCache {
                     }
                     let segments = VertexChunks::upload(device, feature.label(), &data, cancel)?;
                     let buffers = Arc::new(FeatureBuffers { segments, ends });
-                    self.0.lock().unwrap().insert(key, Arc::downgrade(&buffers));
+                    self.0
+                        .lock()
+                        .unwrap()
+                        .features
+                        .insert(key, Arc::downgrade(&buffers));
                     buffers
                 };
                 features.push((feature, buffers));
@@ -314,7 +386,25 @@ impl PathCache {
                 features,
             });
         }
+        // Preserve the layer preview first. A truncated by-object plan
+        // cannot be replayed as a prefix of visible layers.
+        let moves = report.run.value.moves.len();
+        let motion =
+            if layers == report.layers.len() && moves > 0 && moves <= remaining.min(u32::MAX as usize) {
+                let key = report.run.value.fingerprint();
+                let cached = self.0.lock().unwrap().motion.get(&key).and_then(Weak::upgrade);
+                if let Some(motion) = cached {
+                    Some(motion)
+                } else {
+                    let motion = Arc::new(Motion::upload(report, device, cancel)?);
+                    self.0.lock().unwrap().motion.insert(key, Arc::downgrade(&motion));
+                    Some(motion)
+                }
+            } else {
+                None
+            };
         let paths = Paths {
+            motion,
             parts,
             layers,
             dropped: report.layers.len() - layers,

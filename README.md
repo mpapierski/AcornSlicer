@@ -13,7 +13,7 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 |---|---|---|
 | `crates/mesh` | binary + ASCII STL parser, `Aabb`, `Plate` scene (drop to z=0, grid arrange, ray pick), planar slicer (`slice_plate`) | none (wasm-friendly) |
 | `crates/pipeline` | Typed computation graph, content fingerprints, shared work and execution traces | blake3, rayon |
-| `crates/slicer` | FDM stages, per-object options, integer polygon operations and plate paths | mesh, pipeline, clipper2-rust |
+| `crates/slicer` | FDM stages, per-object options, integer polygon operations and print planning | mesh, pipeline, clipper2-rust |
 | `crates/viewport` | Z-up camera, lit meshes, bed, path preview and stage inspection with 4× MSAA | wgpu, glam, slicer |
 | `crates/app` | GPUI binary `slicer` with Prepare and Preview tabs, settings, Slices inspector and layer slider | gpui, gpui_platform, mesh, slicer, viewport |
 
@@ -26,8 +26,9 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
    (0.04–0.60 mm, both initially 0.20 mm).
 2. In **Process → Objects**, click **Copy**. Change only the copy’s infill to
    30%. On a typical solid with room for infill, **Slices → Pipeline** shows
-   that only the copy’s infill and plate assembly ran. **Reset** returns that
-   field to the global setting and can reuse the original plate.
+   new infill and path ordering for the copy, followed by plate assembly
+   and travel. Switch branches with the buttons beside the object name.
+   **Reset** restores the global field and can reuse the original plan.
 3. Click a node to isolate its geometry on one layer. The inspector shows its
    settings, geometry count, input and output fingerprints, computation key
    and what changed since the previous preview at that layer index. Compare
@@ -41,19 +42,33 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 4. On a stepped object, change only **Top layers**. Watch the top mask
    extend down from each ledge. The bottom mask and walls stay cached.
    Set both skin counts to zero to reproduce the earlier wall and infill paths.
+5. In **Process → Global → Planning**, switch from **By layer** to **By object**.
+   On a two-object plate with multiple layers, only **Schedule** and **Travel**
+   should run. Select **Schedule** to see the previous, current and next visits
+   for the selected object and layer. **By object is preview only. The planner
+   does not check toolhead clearance or collisions.**
+6. Select **Moves** at the bottom of Preview. Drag the horizontal slider or
+   press ←/→ to step through the plan. Shift steps ten moves and Home/End
+   jump to the first or last. The current move is yellow. Toggle **Travel**
+   to show or hide pink connectors. Use **Layers** or ↑/↓ to return to
+   the layer view.
 
-**Ran** means a stage computed a result. **Joined** means it shared a
-calculation in progress. **Cached** means the result was ready. The summary
-counts one mesh cut per object, one request per layer for each processing
-stage, and one plate assembly. Fill area and wall paths are two outputs of
-one wall stage. The three areas show the outputs of **Split fill**. Inspecting
-them or changing layers never runs a stage.
+The Slices graph follows the typed port dependencies. It expands one object
+at a time and groups the other branches at the input to **Plate**. Dashed
+lines carry scan direction. **Ran** (amber) counts computations, **Joined**
+(blue) counts requests sharing work in progress, and **Cached** (green)
+counts ready results. Each card covers the entire request, with amber taking
+priority when some layers ran. Click a node to see the selected layer’s
+action. **Output** cards inherit their producer’s color. They add no stage
+executions. Inspecting the graph and scrubbing both previews reuse the report.
 
 ## How slicing works
 
 `slicer::Slicer::plan` builds an immutable graph of typed Rust ports for the
-visible objects. `Slicer::slice` evaluates its plate output. The report retains
-typed intermediate results and a trace for each stage.
+visible objects. `Slicer::plan_with` also accepts explicit `Planning` options.
+`Slicer::slice` evaluates the final `plan.print` port. The report retains
+the `PrintPlan` in `run.value`, assembled geometry in `plate`, typed
+intermediate results and a trace for each stage.
 
 ```text
 per object    mesh + Z + layer heights → batched contours
@@ -70,7 +85,10 @@ per layer     contours → regions
                                              ↓         ↓          ↓ + density
                                           top skin  bottom skin  infill
 
-plate         four path roles + instance IDs + XY offsets + schedule → plate paths
+per layer     wall loops + three fill roles + seam → local path order
+plate         local paths + order + instance IDs + XY offsets → plate paths
+              nonempty visits + print sequence → schedule
+              plate paths + schedule + travel policy → PrintPlan
 ```
 
 The slicer rounds local XY to integer micrometres, unions closed contours
@@ -98,16 +116,35 @@ and use a pitch of at most 0.45 mm. Each area has its own fingerprint.
 Only a change in its geometry or path settings requires new lines. A
 density edit leaves both masks and both solid path generators reusable.
 
-This milestone produces preview paths. It leaves out thin-wall and gap
-recovery, bridge planning, supports, travel, print ordering and G-code
-emission. A patch narrower than a line may have no path. The plate
-retains local wall loops, separate open segments for each fill role and instance
-transforms for a future motion planner.
+### Print planning
+
+**Order paths** stores references into the four local path sets. It visits
+inner walls first, starting each closed loop at its rear or front vertex
+with the lowest X breaking ties. Bottom skin, top skin and sparse lines
+follow. Adjacent scanlines alternate direction, including the order of
+fragments around holes. This stage can run independently for each layer.
+
+**Plate** combines these references with the geometry, layer heights and XY
+placements. **Schedule** reads just the nonempty object and layer addresses.
+By layer visits objects in plate order at each height. By object exhausts
+each object’s layers before starting the next. If the sequence changes but
+the visits stay identical, travel can still be reused.
+
+**Travel** transforms the paths into integer micrometres on the plate and
+connects consecutive extrusions. Direct travel crosses at the higher of the
+two endpoint heights. Lift adds 0.4 mm for the horizontal leg. There is no
+assumed starting position or final parking move. `PrintPlan::segments()`
+yields each start and its directed move, including destination, role,
+object, layer, extrusion width and height. A future emitter can consume
+this stream in order. This preview omits G-code, machine limits, collision
+checks, retraction, supports, bridges, thin-wall and gap recovery.
+
+### Reuse and preview budgets
 
 Each stage’s cache key hashes its Rust type, algorithm version, effective
 settings and input content. Infill consumes the remaining area’s fingerprint,
 so changing wall count only invalidates infill if that area changes. XY
-translation affects assembly alone. Separate instances with identical inputs
+translation affects assembly and travel. Separate instances with identical inputs
 can share work. The Rayon pool evaluates independent objects and layers in
 parallel. After a burst of edits the app waits 120 ms before starting a new
 request. An in-progress stage finishes for reuse, and only the latest
@@ -119,6 +156,9 @@ own references. GPU buffers are shared by feature and geometry while live,
 with XY placement supplied separately. Preview uploads run on a worker in
 chunks of at most 8 MiB. If the combined preview and inspector geometry
 would exceed 1 GiB, the summary reports how many top layers were omitted.
+Layer inspection has priority. Move playback is available when the complete
+ordered buffer fits the remaining GPU budget. Scrubbing changes the drawn
+prefix without rebuilding buffers.
 
 ### Layer evaluation
 
@@ -246,9 +286,12 @@ checks repeated layers, a single changed cross-section, object edits,
 copies, placement changes, holes, disconnected parts and open surfaces.
 `crates/slicer/tests/skins.rs` checks skin depths, intersections, thin
 parts, gaps, one-layer edits, per-object overrides and cache reuse.
+`crates/slicer/tests/planning.rs` covers seam selection, path order, visits,
+travel continuity and the cache boundaries of planning edits.
 With a GPU, `crates/viewport/tests/render_cube.rs` checks rendered pixels
-for both the whole preview and isolated stages. It writes images including
-`target/test-output/paths.png`. GPU tests skip when no adapter is available.
+for the whole preview, isolated stages and move playback. It writes images
+including `target/test-output/paths.png` and `target/test-output/motion.png`.
+GPU tests skip when no adapter is available.
 
 ## Build notes
 

@@ -144,7 +144,8 @@ fn vs_path(
     let is_top = quad == 0u;
     let side = select(-1.0, 1.0, select(quad == 1u, !upper, is_top));
     let end = select(ends.xy, ends.zw, last);
-    let radius = info.z * 0.5;
+    let radius = abs(info.z) * 0.5;
+    let travel = info.z < 0.0;
     // Stroke profile in alpha: open line, solid fill, or closed loop.
     let solid = color.a > 0.25 && color.a < 0.75;
     let extension = select(0.0, radius, color.a > 0.75);
@@ -152,8 +153,24 @@ fn vs_path(
     let z = select(info.x, info.y, is_top || upper);
     var out: LayerOut;
     out.world = vec3<f32>(xy + object.offset.xy, z);
+    if (travel) {
+        // Lift and descent are vertical. Give them two crossed faces.
+        // Horizontal connectors sit just above the layer to avoid Z fighting.
+        if (info.x != info.y) {
+            let axis = select(vec2<f32>(0., 1.), vec2<f32>(1., 0.), quad == 0u);
+            out.world = vec3<f32>(end + axis * select(-radius, radius, upper), select(info.x, info.y, last));
+        } else {
+            out.world.z += select(-radius, radius, is_top || upper);
+        }
+    }
     out.clip = frame.view_proj * vec4<f32>(out.world, 1.0);
     out.normal = select(vec3<f32>(side * cross_dir, 0.0), vec3<f32>(0.0, 0.0, 1.0), is_top);
+    if (travel) {
+        out.normal = vec3<f32>(0., 0., 1.);
+        if (object.params.w < 0.5) {
+            out.clip = vec4<f32>(2., 2., 2., 1.);
+        }
+    }
     out.color = color.rgb * select(0.55, 1.0, info.w == object.params.z);
     // Reuse the antialiased bead shading across adjacent solid strokes.
     let across = select(0.5, 0.5 + 0.5 * side, solid);

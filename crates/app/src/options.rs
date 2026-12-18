@@ -8,6 +8,7 @@ use slicer::{Density, Strength};
 pub struct PrintOptions {
     pub slice: SliceSettings,
     pub strength: Strength,
+    pub planning: slicer::Planning,
     pub bed_size: [f32; 2],
 }
 
@@ -16,6 +17,7 @@ impl Default for PrintOptions {
         Self {
             slice: SliceSettings::default(),
             strength: Strength::default(),
+            planning: slicer::Planning::default(),
             bed_size: [220.0, 220.0],
         }
     }

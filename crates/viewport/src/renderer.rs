@@ -39,6 +39,8 @@ pub enum ViewMode {
     Preview(PreviewView),
     /// Isolate one intermediate artifact at the layer slider's current height.
     Inspect(PreviewView, crate::Inspection),
+    /// Show print history through the zero-based current move, inclusive.
+    Playback { view: PreviewView, current: usize, show_travel: bool },
 }
 
 /// Which slices to show in the Preview tab.
@@ -511,7 +513,7 @@ impl Renderer {
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame));
 
         let preview = match scene.mode {
-            ViewMode::Preview(view) | ViewMode::Inspect(view, _) => self
+            ViewMode::Preview(view) | ViewMode::Inspect(view, _) | ViewMode::Playback { view, .. } => self
                 .preview
                 .as_ref()
                 .filter(|p| p.generation == view.generation && p.buffers.layer_count() > 0)
@@ -519,13 +521,22 @@ impl Renderer {
             ViewMode::Prepare => None,
         };
         let paths = preview.and_then(|(p, top)| p.paths.as_ref().map(|paths| (paths, top)));
-        if matches!(scene.mode, ViewMode::Preview(_)) && paths.is_none() {
-            let accent = [1.0, 0.62, 0.15, 1.0];
+        let playback = match (scene.mode, paths) {
+            (ViewMode::Playback { current, show_travel, .. }, Some((paths, top))) => {
+                paths.motion.as_ref().map(|m| (m, current.min(m.count as usize - 1) as u32, top, show_travel))
+            }
+            _ => None,
+        };
+        if playback.is_some() || (matches!(scene.mode, ViewMode::Preview(_)) && paths.is_none()) {
+            let (accent, layer, travel) = match playback {
+                Some((_, _, top, show)) => ([1., 0.94, 0.22, 1.], top as f32, u8::from(show) as f32),
+                None => ([1.0, 0.62, 0.15, 1.0], 0., 0.),
+            };
             for (slot, highlight) in [(0u64, 0.0f32), (1, 1.0)] {
                 let uniform = ObjectUniform {
                     offset: [0.0; 4],
                     color: accent,
-                    params: [0.0, highlight, 0.0, 0.0],
+                    params: [0.0, highlight, layer, travel],
                 };
                 queue.write_buffer(
                     &self.preview_uniforms,
@@ -634,7 +645,16 @@ impl Renderer {
                 }
             }
 
-            if let Some((paths, top)) = paths {
+            if let Some((motion, current, _, _)) = playback {
+                pass.set_pipeline(&self.path_pipeline);
+                for (offset, moves) in [(0, 0..current), (self.object_stride as u32, current..current + 1)] {
+                    pass.set_bind_group(1, &self.preview_bind_group, &[offset]);
+                    for (buffer, range) in motion.strokes.parts(moves) {
+                        pass.set_vertex_buffer(0, buffer.slice(..));
+                        pass.draw(0..18, range);
+                    }
+                }
+            } else if let Some((paths, top)) = paths {
                 pass.set_pipeline(&self.path_pipeline);
                 for (slot, part) in paths.parts.iter().enumerate() {
                     pass.set_bind_group(

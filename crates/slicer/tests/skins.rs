@@ -51,7 +51,7 @@ fn slice(s: &Slicer, p: &Plate, strength: Strength) -> Report {
 #[test]
 fn three_skins_each_side_and_only_sparse_in_the_middle() {
     let r = slice(&Slicer::default(), &block(), Strength::default());
-    let part = &r.run.value.objects[0];
+    let part = &r.plate.objects[0];
     assert_eq!(r.layers.len(), 10);
     for (i, l) in r.layers.iter().enumerate() {
         assert_eq!(l.walls, 2);
@@ -100,7 +100,7 @@ fn steps_split_each_layer_into_disjoint_solid_and_sparse_areas() {
         },
     );
     let b = &r.plan.branches[0];
-    let part = &r.run.value.objects[0];
+    let part = &r.plate.objects[0];
     for (i, layer) in r.layers.iter().enumerate().take(8).skip(1) {
         assert_eq!(layer.top_skin > 0, (3..=4).contains(&i));
         assert_eq!(layer.bottom_skin > 0, i == 5);
@@ -157,7 +157,7 @@ fn holes_and_wall_clearance_survive_solid_fill_at_zero_infill() {
         },
     );
     assert!(r.layers.iter().all(|l| l.infill == 0));
-    let part = &r.run.value.objects[0];
+    let part = &r.plate.objects[0];
     for lines in [&part.bottom_skin[0], &part.top_skin[8]] {
         assert!(lines.segments.iter().any(|[_, b]| b[0] == 5100));
         assert!(lines.segments.iter().any(|[a, _]| a[0] == 14900));
@@ -285,6 +285,7 @@ fn one_cross_section_edit_propagates_only_through_the_reverse_windows() {
         );
     }
     let cold = slice(&Slicer::default(), &p, settings);
+    assert_eq!(cold.plate.fingerprint(), after.plate.fingerprint());
     assert_eq!(cold.run.value.fingerprint(), after.run.value.fingerprint());
 }
 
@@ -321,8 +322,8 @@ fn edits_are_scoped_to_their_stage_and_object_and_undo_is_warm() {
     ] {
         assert_eq!(changed.run.stats(node).computed, 0, "{}", node.name);
     }
-    assert!(changed.run.value.objects[0].top_skin[6].segments.is_empty());
-    assert!(!changed.run.value.objects[1].top_skin[6].segments.is_empty());
+    assert!(changed.plate.objects[0].top_skin[6].segments.is_empty());
+    assert!(!changed.plate.objects[1].top_skin[6].segments.is_empty());
     overrides.get_mut(&id).unwrap().density = Density::new(35);
     let density = preview(&overrides);
     assert!(
@@ -331,7 +332,7 @@ fn edits_are_scoped_to_their_stage_and_object_and_undo_is_warm() {
             .events
             .values()
             .filter(|e| e.action == Action::Computed)
-            .all(|e| matches!(e.node.name, "Infill" | "Plate"))
+            .all(|e| matches!(e.node.name, "Infill" | "Order paths" | "Plate" | "Travel"))
     );
     overrides.get_mut(&id).unwrap().walls = Some(3);
     let walls = preview(&overrides);
@@ -341,6 +342,7 @@ fn edits_are_scoped_to_their_stage_and_object_and_undo_is_warm() {
         }
     }
     let undo = slice(&s, &p, defaults);
+    assert_eq!(before.plate.fingerprint(), undo.plate.fingerprint());
     assert_eq!(before.run.value.fingerprint(), undo.run.value.fingerprint());
     assert!(undo.run.events.values().all(|e| e.action == Action::Reused));
 }
