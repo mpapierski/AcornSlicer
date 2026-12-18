@@ -1,5 +1,5 @@
 //! Keep each object-local output in its own GPU buffers. Placement changes
-//! only update uniforms for layer views. Ordered moves use plate coordinates.
+//! only update uniforms for feature views. Ordered moves use plate coordinates.
 //! Weak references let the usual preview budget and background release
 //! determine the lifetime of the buffers.
 use crate::preview::{PreviewBuffers, VertexChunks};
@@ -99,6 +99,25 @@ pub struct Inspection {
     pub feature: Feature,
 }
 
+/// Scalar channels in the ordered move buffer, selected by a draw uniform.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ColorMode {
+    #[default]
+    Feature = 0,
+    Speed = 1,
+    Flow = 2,
+    Extrusion = 3,
+}
+
+fn encode(value: f64, peak: f64) -> u8 {
+    if peak == 0. {
+        0
+    } else {
+        (255. * value / peak).round() as u8
+    }
+}
+
 /// A segment instance expands into faces in vs_path.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -122,20 +141,21 @@ pub(crate) struct Paths {
     pub parts: Vec<PathPart>,
     pub layers: usize,
     pub dropped: usize,
-    pub motion: Option<Arc<Motion>>,
+    pub motion: Option<Motion>,
 }
 
 pub(crate) struct Motion {
-    pub strokes: VertexChunks,
+    pub strokes: Arc<VertexChunks>,
+    pub metrics: Arc<VertexChunks>,
     pub count: u32,
 }
 
 impl Motion {
     /// A single instance per move, in absolute plate space. Scrubbing only
     /// changes draw ranges, including when a later object returns to layer 1.
-    fn upload(report: &Report, device: &wgpu::Device, cancel: &AtomicBool) -> Option<Self> {
+    fn strokes(report: &Report, device: &wgpu::Device, cancel: &AtomicBool) -> Option<VertexChunks> {
         use slicer::{Fill, MoveKind};
-        let plan = &report.run.value;
+        let plan = &report.machine.print;
         let mut strokes = Vec::with_capacity(plan.moves.len());
         for (from, m) in plan.segments() {
             if cancel.load(Ordering::Relaxed) {
@@ -170,10 +190,34 @@ impl Motion {
                 color,
             });
         }
-        Some(Self {
-            strokes: VertexChunks::upload(device, "print moves", &strokes, cancel)?,
-            count: strokes.len() as u32,
-        })
+        VertexChunks::upload(device, "print moves", &strokes, cancel)
+    }
+
+    fn metrics(
+        report: &Report,
+        strokes: &VertexChunks,
+        device: &wgpu::Device,
+        cancel: &AtomicBool,
+    ) -> Option<VertexChunks> {
+        let peaks = &report.run.value;
+        let mut metrics = Vec::with_capacity(report.machine.speed.len());
+        for (rate, deposit) in report
+            .machine
+            .speed
+            .iter()
+            .zip(&report.machine.extrusion.deposits)
+        {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            metrics.push([
+                0, // ColorMode::Feature uses the stroke's own color.
+                encode(rate.actual_mm_s, peaks.peak_speed_mm_s),
+                encode(rate.flow_mm3_s, peaks.peak_flow_mm3_s),
+                encode(deposit.filament_mm, peaks.peak_filament_mm),
+            ]);
+        }
+        strokes.upload_aligned(device, "move metrics", &metrics, cancel)
     }
 }
 
@@ -185,6 +229,12 @@ fn wall_color(depth: u8) -> [u8; 4] {
     }
 }
 
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum OrderedKey {
+    Strokes(Fingerprint),
+    Metrics(Fingerprint, Fingerprint),
+}
+
 type CacheKey = (Feature, Fingerprint, Heights, usize);
 #[derive(Default, Clone)]
 pub struct PathCache(Arc<Mutex<Buffers>>);
@@ -192,7 +242,7 @@ pub struct PathCache(Arc<Mutex<Buffers>>);
 #[derive(Default)]
 struct Buffers {
     features: HashMap<CacheKey, Weak<FeatureBuffers>>,
-    motion: HashMap<Fingerprint, Weak<Motion>>,
+    motion: HashMap<OrderedKey, Weak<VertexChunks>>,
 }
 
 enum Geometry<'a> {
@@ -306,6 +356,19 @@ impl<'a> Geometry<'a> {
 }
 
 impl PathCache {
+    fn ordered_buffer(
+        &self,
+        key: OrderedKey,
+        build: impl FnOnce() -> Option<VertexChunks>,
+    ) -> Option<Arc<VertexChunks>> {
+        if let Some(data) = self.0.lock().unwrap().motion.get(&key).and_then(Weak::upgrade) {
+            return Some(data);
+        }
+        let data = Arc::new(build()?);
+        self.0.lock().unwrap().motion.insert(key, Arc::downgrade(&data));
+        Some(data)
+    }
+
     /// One cache per device. The caller supplies its byte budget for all
     /// features, including the intermediate geometry available to the inspector.
     pub fn upload(
@@ -388,18 +451,24 @@ impl PathCache {
         }
         // Preserve the layer preview first. A truncated by-object plan
         // cannot be replayed as a prefix of visible layers.
-        let moves = report.run.value.moves.len();
+        let moves = report.machine.print.moves.len();
+        let move_budget = remaining * size_of::<Stroke>() / (size_of::<Stroke>() + size_of::<[u8; 4]>());
         let motion =
-            if layers == report.layers.len() && moves > 0 && moves <= remaining.min(u32::MAX as usize) {
-                let key = report.run.value.fingerprint();
-                let cached = self.0.lock().unwrap().motion.get(&key).and_then(Weak::upgrade);
-                if let Some(motion) = cached {
-                    Some(motion)
-                } else {
-                    let motion = Arc::new(Motion::upload(report, device, cancel)?);
-                    self.0.lock().unwrap().motion.insert(key, Arc::downgrade(&motion));
-                    Some(motion)
-                }
+            if layers == report.layers.len() && moves > 0 && moves <= move_budget.min(u32::MAX as usize) {
+                // Machine edits reuse the entire XYZ stream. Retraction changes
+                // neither stream, since it only adds E-only commands.
+                let m = &report.machine;
+                let strokes = self.ordered_buffer(OrderedKey::Strokes(m.print.fingerprint()), || {
+                    Motion::strokes(report, device, cancel)
+                })?;
+                let key = OrderedKey::Metrics(m.extrusion.fingerprint(), m.speed.fingerprint());
+                let metrics =
+                    self.ordered_buffer(key, || Motion::metrics(report, &strokes, device, cancel))?;
+                Some(Motion {
+                    strokes,
+                    metrics,
+                    count: moves as u32,
+                })
             } else {
                 None
             };

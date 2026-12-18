@@ -320,9 +320,18 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     info
 }
 
+fn duration(seconds: f64) -> String {
+    let n = seconds.round() as u64;
+    match n {
+        0..60 => format!("{seconds:.1} s"),
+        60..3600 => format!("{} min {:02} s", n / 60, n % 60),
+        _ => format!("{} h {:02} min {:02} s", n / 3600, n / 60 % 60, n % 60),
+    }
+}
+
 impl Slicer {
     pub(super) fn render_slice_stats(&self, cx: &mut Context<Self>) -> Div {
-        let mut panel = div().p_3().flex().flex_col().gap_2().text_xs();
+        let mut panel = div().p_3().flex().flex_col().gap_1p5().text_xs();
         let running = self.slices.running.is_some();
         let error = self.slices.error.as_ref();
         panel = panel.child(
@@ -365,8 +374,10 @@ impl Slicer {
         if r.plan.planning.sequence == slicer::Sequence::ByObject {
             panel = panel.child(hint("By object · clearance unchecked").text_color(rgb(WARN)));
         }
-        if self.playback.count == 0 && !r.run.value.moves.is_empty() {
-            panel = panel.child(hint("Move playback unavailable for this preview").text_color(rgb(WARN)));
+        if self.playback.count == 0 && !r.machine.print.moves.is_empty() {
+            panel = panel.child(
+                hint("Move playback and metric colors unavailable for this preview").text_color(rgb(WARN)),
+            );
         }
         if r.truncated {
             panel = panel.child(hint("Over the 200,000 layer limit").text_color(rgb(WARN)));
@@ -375,6 +386,21 @@ impl Slicer {
             panel = panel
                 .child(hint(format!("{} open contours excluded", r.open_contours)).text_color(rgb(WARN)));
         }
+        let estimate = &r.run.value;
+        panel = panel
+            .child(prop_row(
+                "Print time (constant speed)",
+                duration(estimate.seconds()),
+            ))
+            .child(prop_row(
+                "Filament",
+                format!(
+                    "{:.1} mm · {:.2} cm³",
+                    estimate.filament_mm,
+                    estimate.volume_mm3 / 1000.
+                ),
+            ))
+            .child(div().h_px().bg(rgb(PANEL_BORDER)));
         let n = self.layer_count();
         if n < r.layers.len() {
             panel = panel.child(
@@ -613,7 +639,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             }
         }
         Selection::Travel => {
-            let plan = &r.run.value;
+            let plan = &r.machine.print;
             info = info
                 .child(prop_row(
                     "Extrusions",
@@ -621,9 +647,65 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 ))
                 .child(prop_row("Travel moves", group_thousands(plan.travels)));
         }
+        Selection::Extrusion => {
+            info = info
+                .child(hint("Nominal rectangular bead · width × height × length"))
+                .child(prop_row("Material", format!("{:.2} mm³", r.run.value.volume_mm3)))
+                .child(prop_row("Filament", format!("{:.2} mm", r.run.value.filament_mm)))
+                .child(prop_row(
+                    "Most filament in one move",
+                    format!("{:.3} mm", r.run.value.peak_filament_mm),
+                ))
+                .child(prop_row(
+                    "Flow demand for Speed",
+                    r.machine.extrusion.demand.fingerprint().short(),
+                ));
+        }
+        Selection::Speed => {
+            info = info
+                .child(hint("Flow demand uses line area and feature type. Filament diameter only affects feed length."))
+                .child(prop_row(
+                    "Peak speed",
+                    format!("{:.1} mm/s", r.run.value.peak_speed_mm_s),
+                ))
+                .child(prop_row(
+                    "Peak flow",
+                    format!("{:.2} mm³/s", r.run.value.peak_flow_mm3_s),
+                ))
+                .child(prop_row(
+                    "Flow-limited moves",
+                    group_thousands(r.run.value.limited_moves),
+                ));
+        }
+        Selection::Retraction => {
+            info = info
+                .child(prop_row(
+                    "Retract and prime pairs",
+                    group_thousands(r.machine.retraction.len() / 2),
+                ))
+                .child(prop_row("Time", duration(r.run.value.retraction_seconds)))
+                .child(hint("One pair per qualifying travel, including any lift."));
+        }
+        Selection::Estimate => {
+            info = info
+                .child(prop_row("Motion", duration(r.run.value.motion_seconds)))
+                .child(prop_row(
+                    "Retract and prime",
+                    duration(r.run.value.retraction_seconds),
+                ))
+                .child(prop_row("Total", duration(r.run.value.seconds())))
+                .child(prop_row("Material", format!("{:.2} mm³", r.run.value.volume_mm3)))
+                .child(prop_row("Filament", format!("{:.2} mm", r.run.value.filament_mm)))
+                .child(hint("Excludes heating, acceleration and machine overhead."));
+        }
         _ => unreachable!(),
     }
-    info.child(prop_row("Input", event.input.short()))
+    let input = if key == Selection::Speed {
+        "Flow demand"
+    } else {
+        "Input"
+    };
+    info.child(prop_row(input, event.input.short()))
         .child(prop_row("Computation", event.key.short()))
         .child(prop_row("Output", event.output.short()))
 }

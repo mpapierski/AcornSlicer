@@ -12,7 +12,7 @@ mod renderer;
 
 pub use camera::OrbitCamera;
 pub use gpu::{Gpu, GpuError, render_offscreen};
-pub use paths::{Feature, Inspection, PathCache};
+pub use paths::{ColorMode, Feature, Inspection, PathCache};
 pub use preview::{PreviewBuffers, PreviewMesh, build_preview, preview_vertex_budget};
 pub use renderer::{CLEAR_COLOR, DEPTH_FORMAT, PreviewView, Renderer, SceneView, ViewMode};
 

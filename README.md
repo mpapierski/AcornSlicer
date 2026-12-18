@@ -27,7 +27,7 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 2. In **Process → Objects**, click **Copy**. Change only the copy’s infill to
    30%. On a typical solid with room for infill, **Slices → Pipeline** shows
    new infill and path ordering for the copy, followed by plate assembly
-   and travel. Switch branches with the buttons beside the object name.
+   and motion planning. Switch branches with the buttons beside the object name.
    **Reset** restores the global field and can reuse the original plan.
 3. Click a node to isolate its geometry on one layer. The inspector shows its
    settings, geometry count, input and output fingerprints, computation key
@@ -43,15 +43,28 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
    extend down from each ledge. The bottom mask and walls stay cached.
    Set both skin counts to zero to reproduce the earlier wall and infill paths.
 5. In **Process → Global → Planning**, switch from **By layer** to **By object**.
-   On a two-object plate with multiple layers, only **Schedule** and **Travel**
-   should run. Select **Schedule** to see the previous, current and next visits
-   for the selected object and layer. **By object is preview only. The planner
+   On a two-object plate with multiple layers, **Schedule**, **Travel** and
+   affected downstream stages run. Select **Schedule** to see the previous,
+   current and next visits for the selected object and layer. **By object is preview only. The planner
    does not check toolhead clearance or collisions.**
 6. Select **Moves** at the bottom of Preview. Drag the horizontal slider or
    press ←/→ to step through the plan. Shift steps ten moves and Home/End
    jump to the first or last. The current move is yellow. Toggle **Travel**
    to show or hide pink connectors. Use **Layers** or ↑/↓ to return to
    the layer view.
+7. In **Process → Global → Speed**, lower **Max volumetric flow** to 3 mm³/s.
+   With default layer heights, the wall and infill moves slow down. Look for
+   **Speed** and **Estimate** to run while the geometry stays cached. Select
+   **Speed** in the graph for the number of limited moves. Switch the preview
+   between **Feature**, **Speed**, **Flow** and **Extrusion**. Each scale runs
+   from zero to the plate maximum. Extrusion shows millimetres of filament
+   fed per move. The scale stays fixed while stepping through layers or moves.
+8. Change the filament diameter or set retraction distance to zero. Watch
+   the estimated time, material totals and graph colors. Compare **Flow demand**
+   in the Extrusion and Speed nodes to see which input Speed uses. **Moves** keeps
+   the same selected move when the geometric plan is unchanged. The readout
+   shows any retract or prime immediately before that move, requested and
+   effective speed when limited, flow, filament length and deposited volume.
 
 The Slices graph follows the typed port dependencies. It expands one object
 at a time and groups the other branches at the input to **Plate**. Dashed
@@ -66,9 +79,10 @@ executions. Inspecting the graph and scrubbing both previews reuse the report.
 
 `slicer::Slicer::plan` builds an immutable graph of typed Rust ports for the
 visible objects. `Slicer::plan_with` also accepts explicit `Planning` options.
-`Slicer::slice` evaluates the final `plan.print` port. The report retains
-the `PrintPlan` in `run.value`, assembled geometry in `plate`, typed
-intermediate results and a trace for each stage.
+`Slicer::slice` evaluates `plan.estimate`. The report retains the estimate in
+`run.value`, the resolved motion in `machine`, assembled geometry in `plate`
+and an execution trace. A headless caller can evaluate `plan.print` directly
+to stop at geometric motion.
 
 ```text
 per object    mesh + Z + layer heights → batched contours
@@ -89,6 +103,11 @@ per layer     wall loops + three fill roles + seam → local path order
 plate         local paths + order + instance IDs + XY offsets → plate paths
               nonempty visits + print sequence → schedule
               plate paths + schedule + travel policy → PrintPlan
+
+machine       PrintPlan + filament settings → extrusion
+              extrusion cross-sections + roles + speed settings → speed
+              PrintPlan + retraction settings → retract and prime commands
+              extrusion + speed + retraction → estimate
 ```
 
 The slicer rounds local XY to integer micrometres, unions closed contours
@@ -135,9 +154,37 @@ connects consecutive extrusions. Direct travel crosses at the higher of the
 two endpoint heights. Lift adds 0.4 mm for the horizontal leg. There is no
 assumed starting position or final parking move. `PrintPlan::segments()`
 yields each start and its directed move, including destination, role,
-object, layer, extrusion width and height. A future emitter can consume
-this stream in order. This preview omits G-code, machine limits, collision
-checks, retraction, supports, bridges, thin-wall and gap recovery.
+object, layer, extrusion width and height.
+
+### Machine planning
+
+`Planning::machine` contains three independent setting groups. Each stage
+uses only its own settings and typed inputs. The preview defaults are
+illustrative and have no association with a specific printer.
+
+- **Extrusion** uses a nominal rectangular bead. Volume in mm³ equals
+  length × width × layer height × extrusion multiplier (default 1.0).
+  Dividing by the cross-sectional area of the filament (default diameter
+  1.75 mm) gives the feed length. Travel deposits zero material.
+- **Speed** requests 45 mm/s for walls, 80 for sparse infill, 35 for skins
+  and 150 for travel. The flow limit (12 mm³/s by default) caps extrusion
+  speed at maximum flow divided by the effective bead area. Speed reads a
+  projection of extrusion containing the feature and area of each move.
+  Changing filament diameter alone leaves this projection unchanged.
+- **Retraction** brackets a continuous travel between extrusions with a
+  single pair of filament moves. The default is 0.8 mm each way at 30 mm/s
+  for at least 2 mm of XY travel. Z motion contributes to time only. Zero
+  retraction distance disables the stage’s commands.
+- **Estimate** sums the time of each move at its planned constant speed,
+  including travel and both sides of each retraction. Only deposited
+  filament counts toward consumption. The estimate excludes acceleration,
+  heating, homing and machine overhead.
+
+`report.machine.print` retains the geometric `PrintPlan`. Its move indices
+also address the extrusion and speed arrays. `report.machine.steps()`
+interleaves motion and signed filament-only commands in execution order
+for a future emitter. The preview omits G-code, axis limits, collision
+checks, supports, bridges, thin-wall and gap recovery.
 
 ### Reuse and preview budgets
 
@@ -156,9 +203,11 @@ own references. GPU buffers are shared by feature and geometry while live,
 with XY placement supplied separately. Preview uploads run on a worker in
 chunks of at most 8 MiB. If the combined preview and inspector geometry
 would exceed 1 GiB, the summary reports how many top layers were omitted.
-Layer inspection has priority. Move playback is available when the complete
-ordered buffer fits the remaining GPU budget. Scrubbing changes the drawn
-prefix without rebuilding buffers.
+Layer inspection has priority. Move playback and metric coloring are available
+when the complete ordered preview fits the remaining GPU budget. Changing
+color modes and scrubbing reuse the uploaded buffers. The GPU stores
+ordered coordinates separately from a four-byte set of color values per
+move. Speed edits only update the color buffer. Retraction edits reuse both.
 
 ### Layer evaluation
 
@@ -288,9 +337,11 @@ copies, placement changes, holes, disconnected parts and open surfaces.
 parts, gaps, one-layer edits, per-object overrides and cache reuse.
 `crates/slicer/tests/planning.rs` covers seam selection, path order, visits,
 travel continuity and the cache boundaries of planning edits.
+`crates/slicer/tests/machine.rs` checks material units, flow caps, the
+resolved command order, retraction thresholds, time and cache reuse.
 With a GPU, `crates/viewport/tests/render_cube.rs` checks rendered pixels
-for the whole preview, isolated stages and move playback. It writes images
-including `target/test-output/paths.png` and `target/test-output/motion.png`.
+for the whole preview, isolated stages, move playback and metric colors.
+It writes images including `target/test-output/paths.png` and `target/test-output/motion.png`.
 GPU tests skip when no adapter is available.
 
 ## Build notes

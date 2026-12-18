@@ -126,6 +126,19 @@ fn fs_flat(in: LineOut) -> @location(0) vec4<f32> {
     return in.color;
 }
 
+// Linear ramp from zero to the plate-wide maximum for each metric.
+// The preview legend uses the same five stops.
+fn metric_color(t: f32) -> vec3<f32> {
+    let stops = array<vec3<f32>, 5>(
+        vec3<f32>(70., 94., 240.), vec3<f32>(29., 197., 238.),
+        vec3<f32>(69., 222., 148.), vec3<f32>(255., 217., 77.),
+        vec3<f32>(255., 89., 66.)
+    );
+    let x = t * 4.0;
+    let i = min(u32(x), 3u);
+    return mix(stops[i], stops[i + 1u], x - f32(i)) / 255.0;
+}
+
 // One instance per path segment. Top and both sides of the bead are enough
 // for the layer preview. Extend the square ends slightly to join wall corners.
 @vertex
@@ -135,6 +148,21 @@ fn vs_path(
     @location(1) info: vec4<f32>,
     @location(2) color: vec4<f32>,
 ) -> LayerOut {
+    return stroke(vertex, ends, info, color, vec4<f32>(0.0));
+}
+
+@vertex
+fn vs_motion(
+    @builtin(vertex_index) vertex: u32,
+    @location(0) ends: vec4<f32>,
+    @location(1) info: vec4<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) metrics: vec4<f32>,
+) -> LayerOut {
+    return stroke(vertex, ends, info, color, metrics);
+}
+
+fn stroke(vertex: u32, ends: vec4<f32>, info: vec4<f32>, color: vec4<f32>, metrics: vec4<f32>) -> LayerOut {
     let dir = (ends.zw - ends.xy) / max(length(ends.zw - ends.xy), 0.000001);
     let cross_dir = vec2<f32>(dir.y, -dir.x);
     let quad = vertex / 6u;
@@ -171,7 +199,15 @@ fn vs_path(
             out.clip = vec4<f32>(2., 2., 2., 1.);
         }
     }
-    out.color = color.rgb * select(0.55, 1.0, info.w == object.params.z);
+    if (object.params.w < 0.0 && info.w > object.params.z) {
+        out.clip = vec4<f32>(2., 2., 2., 1.);
+    }
+    let channel = u32(object.params.x);
+    var base = color.rgb;
+    if (channel != 0u) {
+        base = metric_color(metrics[channel]);
+    }
+    out.color = base * select(0.55, 1.0, info.w == object.params.z);
     // Reuse the antialiased bead shading across adjacent solid strokes.
     let across = select(0.5, 0.5 + 0.5 * side, solid);
     out.v = select(select(0.0, 1.0, upper), across, is_top);

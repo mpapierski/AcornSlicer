@@ -469,7 +469,7 @@ impl Slicer {
         self.replace_report(None, inspector::Previous::default(), cx);
         self.slices.key = None;
         self.slices.shown_layers = 0;
-        self.playback.reset(0);
+        self.playback.publish(0, false);
         #[cfg(target_os = "macos")]
         if let Some(old) = self.gpu.as_mut().and_then(GpuViewport::clear_preview) {
             self.free_preview(Some(old), cx);
@@ -512,7 +512,12 @@ impl Slicer {
                 .unwrap_or(last),
         };
         self.slices.generation += 1;
-        self.playback.reset(buffers.as_ref().map_or(0, PreviewBuffers::move_count));
+        // Preserve the inspected move across changes to machine settings.
+        let same_moves = self.slices.result.as_ref().is_some_and(|old| {
+            old.machine.print.fingerprint() == sliced.machine.print.fingerprint()
+        });
+        let count = buffers.as_ref().map_or(0, PreviewBuffers::move_count);
+        self.playback.publish(count, same_moves);
         #[cfg(target_os = "macos")]
         if let (Some(gpu), Some(buffers)) = (self.gpu.as_mut(), buffers) {
             let old = gpu.set_preview(buffers, self.slices.generation);
@@ -1152,6 +1157,14 @@ impl Slicer {
                 )
                 .child(div().mt_2().child(process_tabs))
                 .child(match self.process_tab {
+                    ProcessTab::Speed => div()
+                        .flex()
+                        .flex_col()
+                        .child(self.render_settings(OptionGroup::Filament, cx))
+                        .child(self.render_settings(OptionGroup::Speed, cx))
+                        .child(self.render_settings(OptionGroup::Retraction, cx))
+                        .child(hint("Set distance to zero to disable retraction.").px_3().pb_2())
+                        .into_any_element(),
                     ProcessTab::Quality => self.render_settings(OptionGroup::Quality, cx).into_any_element(),
                     ProcessTab::Planning => self.render_planning(cx).into_any_element(),
                     ProcessTab::Strength => self.render_settings(OptionGroup::Strength, cx).into_any_element(),
@@ -1668,9 +1681,12 @@ impl Slicer {
                                         match (s.playback.current, s.inspection, s.graph_object) {
                                             (Some(current), _, _) => ViewMode::Playback {
                                                 view, current, show_travel: s.playback.show_travel,
+                                                color: s.playback.color,
                                             },
                                             (_, Some(inspector::Selection::Geometry(feature)), Some(id)) =>
                                                 ViewMode::Inspect(view, Inspection { id, feature }),
+                                            _ if s.playback.count > 0 && s.playback.color != viewport::ColorMode::Feature =>
+                                                ViewMode::Colored(view, s.playback.color),
                                             _ => ViewMode::Preview(view),
                                         }
                                     }
@@ -1758,7 +1774,9 @@ impl Slicer {
                     )
                 })
                 .when(preview && self.layer_count() > 0, |d| d.child(self.render_layer_slider(cx)))
-                .when(preview && self.playback.count > 0, |d| d.child(self.render_playback(cx)))
+                .when(preview && self.playback.count > 0, |d| {
+                    d.child(self.render_colors(cx)).child(self.render_playback(cx))
+                })
                 .child(
                     div()
                         .absolute()
@@ -1766,7 +1784,16 @@ impl Slicer {
                         .left_3()
                         .text_xs()
                         .text_color(rgba(0xffffff, 0.45))
-                        .child(hint_text),
+                        .right_3()
+                        .flex()
+                        .justify_between()
+                        .when(!preview || self.playback.current.is_none() || f32::from(self.viewport_bounds.size.width) > 950., |d| {
+                            d.child(hint_text)
+                        })
+                        .when_some(self.playback.current.filter(|_| preview), |d, index| {
+                            let report = self.slices.result.as_ref().unwrap();
+                            d.child(div().text_color(rgb(TEXT)).child(playback::move_readout(&report.machine, index)))
+                        }),
                 ),
         )
     }

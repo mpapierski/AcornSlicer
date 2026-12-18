@@ -176,7 +176,7 @@ fn render_sliced_preview_to_png() {
 #[test]
 fn inspect_fdm_paths() {
     use std::sync::atomic::AtomicBool;
-    use viewport::{Feature, Inspection, PathCache, PreviewView, ViewMode};
+    use viewport::{ColorMode, Feature, Inspection, PathCache, PreviewView, ViewMode};
     let gpu = match Gpu::headless() {
         Ok(gpu) => gpu,
         Err(e) => {
@@ -207,7 +207,7 @@ fn inspect_fdm_paths() {
     let cache = PathCache::default();
     let preview = cache.upload(&r, &gpu.device, 1 << 24, &cancel).unwrap();
     let top = preview.layer_count() - 1;
-    assert_eq!(preview.move_count(), r.run.value.moves.len());
+    assert_eq!(preview.move_count(), r.machine.print.moves.len());
     let mut camera = OrbitCamera::default();
     camera.frame(&plate.get(id).unwrap().world_bounds());
     camera.pitch = 75f32.to_radians();
@@ -298,20 +298,85 @@ fn inspect_fdm_paths() {
     assert!(orange(&walls) > 200 && blue(&walls) == 0);
     let mut play = |current: usize, show_travel| {
         render(ViewMode::Playback {
-            view: PreviewView { top_layer: r.run.value.moves[current].layer.0, ..view },
+            view: PreviewView { top_layer: r.machine.print.moves[current].layer.0, ..view },
             current,
             show_travel,
+            color: ColorMode::Feature,
         })
     };
-    let mid = r.run.value.moves.len() / 2;
+    let mid = r.machine.print.moves.len() / 2;
     let history = play(mid, true);
     assert!(history != play(mid, false));
     assert!(history != play(mid - 1, true));
     assert!(play(0, true) != empty);
     write_png(&out.join("motion.png"), &history);
+    let mut previous = full.clone();
+    for (mode, file) in [
+        (ColorMode::Speed, "speed.png"),
+        (ColorMode::Flow, "flow.png"),
+        (ColorMode::Extrusion, "extrusion.png"),
+    ] {
+        let all = render(ViewMode::Colored(view, mode));
+        assert!(all != previous && all != full && all != empty);
+        let half = render(ViewMode::Colored(PreviewView { top_layer: top / 2, ..view }, mode));
+        assert!(half != all && half != empty);
+        let moves = render(ViewMode::Playback {
+            view: PreviewView { top_layer: r.machine.print.moves[mid].layer.0, ..view },
+            current: mid,
+            show_travel: true,
+            color: mode,
+        });
+        assert!(moves != history && moves != half && moves != empty);
+        write_png(&out.join(file), &half);
+        previous = all;
+    }
     assert!(full == render(ViewMode::Preview(view)), "returning to Layers must restore the full preview");
     let too_small = cache.upload(&r, &gpu.device, 2, &cancel).unwrap();
     assert_eq!(too_small.layer_count(), 0);
     assert_eq!(too_small.move_count(), 0);
     assert_eq!(too_small.dropped_layers(), r.layers.len());
+}
+
+
+#[test]
+fn metric_layers_follow_machine_edits_and_ignore_object_visit_order() {
+    use std::sync::atomic::AtomicBool;
+    use viewport::{ColorMode, PathCache, PreviewView, ViewMode};
+
+    let Ok(gpu) = Gpu::headless() else {
+        eprintln!("skipping metric layers without an adapter");
+        return;
+    };
+    let mut plate = Plate::default();
+    let first = plate.add("first", Mesh::cuboid([0.; 3], [22., 18., 5.])).unwrap();
+    let second = plate.duplicate(first).unwrap();
+    plate.get_mut(first).unwrap().offset = [84., 101., 0.];
+    plate.get_mut(second).unwrap().offset = [113., 101., 0.];
+    let mut camera = OrbitCamera::default();
+    camera.frame(&mesh::Aabb::new([84., 101., 0.], [135., 119., 5.]));
+    camera.pitch = 70f32.to_radians();
+    let s = slicer::Slicer::default();
+    let cancel = AtomicBool::new(false);
+    let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm, 4);
+    let cache = PathCache::default();
+    let mut render = |generation, options| {
+        let plan = s.plan_with(&plate, Default::default(), Default::default(), &Default::default(), options);
+        let r = s.slice(plan, &cancel).unwrap();
+        let preview = cache.upload(&r, &gpu.device, 1 << 24, &cancel).unwrap();
+        assert_eq!(preview.move_count(), r.machine.print.moves.len());
+        let _ = renderer.set_preview(preview, generation);
+        let view = PreviewView { generation, top_layer: 10 };
+        render_offscreen(&gpu, &mut renderer, &camera, SceneView {
+            plate: &plate, selected: None, mode: ViewMode::Colored(view, ColorMode::Speed)
+        }, W, H).unwrap()
+    };
+    let mut options = slicer::Planning::default();
+    let initial = render(1, options);
+    options.machine.speed.infill_mm_s = 10;
+    let slower = render(2, options);
+    assert!(initial != slower, "cached geometry must receive updated colors");
+    options.machine.retraction.distance_um = 0;
+    assert!(slower == render(3, options));
+    options.sequence = slicer::Sequence::ByObject;
+    assert!(slower == render(4, options), "the same layers must appear on both objects");
 }

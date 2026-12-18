@@ -33,14 +33,27 @@ pub enum OptionKey {
     Infill,
     TopLayers,
     BottomLayers,
+    Diameter,
+    Multiplier,
+    MaxFlow,
+    WallSpeed,
+    InfillSpeed,
+    SkinSpeed,
+    TravelSpeed,
+    RetractDistance,
+    RetractSpeed,
+    MinTravel,
 }
 
-/// Printer settings and the Quality and Strength sections under Process.
+/// Printer and process settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptionGroup {
     Bed,
     Quality,
     Strength,
+    Filament,
+    Speed,
+    Retraction,
 }
 
 impl OptionGroup {
@@ -49,6 +62,9 @@ impl OptionGroup {
             OptionGroup::Bed => "Bed size",
             OptionGroup::Quality => "Layer height",
             OptionGroup::Strength => "Walls, skins and infill",
+            OptionGroup::Filament => "Filament and flow",
+            OptionGroup::Speed => "Move speeds",
+            OptionGroup::Retraction => "Retraction",
         }
     }
 
@@ -68,7 +84,7 @@ pub struct OptionSpec {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 8] = [
+    pub const ALL: [OptionKey; 18] = [
         OptionKey::LayerHeight,
         OptionKey::FirstLayerHeight,
         OptionKey::BedWidth,
@@ -77,10 +93,38 @@ impl OptionKey {
         OptionKey::TopLayers,
         OptionKey::BottomLayers,
         OptionKey::Infill,
+        OptionKey::Diameter,
+        OptionKey::Multiplier,
+        OptionKey::MaxFlow,
+        OptionKey::WallSpeed,
+        OptionKey::InfillSpeed,
+        OptionKey::SkinSpeed,
+        OptionKey::TravelSpeed,
+        OptionKey::RetractDistance,
+        OptionKey::RetractSpeed,
+        OptionKey::MinTravel,
     ];
 
     pub fn spec(self) -> OptionSpec {
+        let field = |label, unit, step, min, max, decimals| OptionSpec {
+            label,
+            unit,
+            step,
+            min,
+            max,
+            decimals,
+        };
         match self {
+            Self::Diameter => field("Filament diameter", "mm", 0.05, 0.1, 5.0, 2),
+            Self::Multiplier => field("Extrusion multiplier", "×", 0.01, 0.01, 3.0, 3),
+            Self::MaxFlow => field("Max volumetric flow", "mm³/s", 0.5, 0.01, 500.0, 2),
+            Self::RetractDistance => field("Distance", "mm", 0.1, 0.0, 20.0, 2),
+            Self::MinTravel => field("Minimum XY travel", "mm", 0.5, 0.0, 500.0, 2),
+            Self::WallSpeed => field("Walls", "mm/s", 5.0, 1.0, 1000.0, 0),
+            Self::InfillSpeed => field("Sparse infill", "mm/s", 5.0, 1.0, 1000.0, 0),
+            Self::SkinSpeed => field("Top and bottom skins", "mm/s", 5.0, 1.0, 1000.0, 0),
+            Self::TravelSpeed => field("Travel", "mm/s", 5.0, 1.0, 1000.0, 0),
+            Self::RetractSpeed => field("Retract and prime", "mm/s", 1.0, 1.0, 200.0, 0),
             OptionKey::Walls | OptionKey::TopLayers | OptionKey::BottomLayers => OptionSpec {
                 label: match self {
                     OptionKey::TopLayers => "Top layers",
@@ -143,6 +187,9 @@ impl OptionKey {
             }
             OptionKey::LayerHeight | OptionKey::FirstLayerHeight => OptionGroup::Quality,
             OptionKey::BedWidth | OptionKey::BedDepth => OptionGroup::Bed,
+            Self::Diameter | Self::Multiplier | Self::MaxFlow => OptionGroup::Filament,
+            Self::WallSpeed | Self::InfillSpeed | Self::SkinSpeed | Self::TravelSpeed => OptionGroup::Speed,
+            Self::RetractDistance | Self::RetractSpeed | Self::MinTravel => OptionGroup::Retraction,
         }
     }
 
@@ -152,7 +199,19 @@ impl OptionKey {
     }
 
     pub fn get(self, o: &PrintOptions) -> f32 {
+        let m = &o.planning.machine;
         match self {
+            Self::Diameter => m.extrusion.filament_diameter_um as f32 / 1000.,
+            Self::Multiplier => m.extrusion.multiplier_permille as f32 / 1000.,
+            Self::MaxFlow => m.speed.max_flow_hundredths as f32 / 100.,
+            Self::WallSpeed => m.speed.wall_mm_s as f32,
+            Self::InfillSpeed => m.speed.infill_mm_s as f32,
+            Self::SkinSpeed => m.speed.skin_mm_s as f32,
+            Self::TravelSpeed => m.speed.travel_mm_s as f32,
+            Self::RetractDistance => m.retraction.distance_um as f32 / 1000.,
+            Self::RetractSpeed => m.retraction.speed_mm_s as f32,
+            Self::MinTravel => m.retraction.min_travel_um as f32 / 1000.,
+
             OptionKey::Walls => f32::from(o.strength.walls),
             OptionKey::TopLayers => f32::from(o.strength.top_layers),
             OptionKey::BottomLayers => f32::from(o.strength.bottom_layers),
@@ -165,7 +224,19 @@ impl OptionKey {
     }
 
     fn set(self, o: &mut PrintOptions, v: f32) {
+        let m = &mut o.planning.machine;
         match self {
+            Self::Diameter => m.extrusion.filament_diameter_um = (v * 1000.).round() as u32,
+            Self::Multiplier => m.extrusion.multiplier_permille = (v * 1000.).round() as u32,
+            Self::MaxFlow => m.speed.max_flow_hundredths = (v * 100.).round() as u32,
+            Self::WallSpeed => m.speed.wall_mm_s = v as u32,
+            Self::InfillSpeed => m.speed.infill_mm_s = v as u32,
+            Self::SkinSpeed => m.speed.skin_mm_s = v as u32,
+            Self::TravelSpeed => m.speed.travel_mm_s = v as u32,
+            Self::RetractDistance => m.retraction.distance_um = (v * 1000.).round() as u32,
+            Self::RetractSpeed => m.retraction.speed_mm_s = v as u32,
+            Self::MinTravel => m.retraction.min_travel_um = (v * 1000.).round() as u32,
+
             OptionKey::Walls => o.strength.walls = v as u8,
             OptionKey::TopLayers => o.strength.top_layers = v as u8,
             OptionKey::BottomLayers => o.strength.bottom_layers = v as u8,
@@ -299,6 +370,34 @@ mod tests {
         assert!(!OptionKey::Infill.step(&mut o, 1));
         assert!(OptionKey::Walls.set_value(&mut o, 0.));
         assert!(!OptionKey::Walls.step(&mut o, -1));
+    }
+
+    #[test]
+    fn machine_controls_round_trip_and_keep_geometry_settings() {
+        let mut o = PrintOptions::default();
+        for key in OptionKey::ALL {
+            if matches!(
+                key.group(),
+                OptionGroup::Filament | OptionGroup::Speed | OptionGroup::Retraction
+            ) {
+                let initial = key.get(&o);
+                assert!(key.step(&mut o, 1));
+                assert!(key.get(&o) > initial);
+                assert!(key.set_value(&mut o, initial));
+                assert_eq!(o, PrintOptions::default());
+            }
+        }
+        OptionKey::Diameter.set_value(&mut o, 2.85);
+        OptionKey::Multiplier.set_value(&mut o, 1.015);
+        OptionKey::MaxFlow.set_value(&mut o, 8.73);
+        OptionKey::RetractDistance.set_value(&mut o, -1.);
+        OptionKey::TravelSpeed.set_value(&mut o, 0.);
+        let m = o.planning.machine;
+        assert_eq!(m.extrusion.filament_diameter_um, 2850);
+        assert_eq!(m.extrusion.multiplier_permille, 1015);
+        assert_eq!(m.speed.max_flow_hundredths, 873);
+        assert_eq!(m.retraction.distance_um, 0);
+        assert_eq!(m.speed.travel_mm_s, 1);
     }
 
     #[test]

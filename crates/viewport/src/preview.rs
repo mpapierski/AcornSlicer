@@ -125,6 +125,28 @@ impl VertexChunks {
     ) -> Option<Self> {
         // A multiple of 6, so no triangle or line is split between buffers.
         let per = (Self::BYTES / size_of::<T>() / 6 * 6).max(6);
+        Self::upload_chunks(device, label, vertices, per, cancel)
+    }
+
+    /// Aligned instance streams must split at exactly the same indices.
+    pub(crate) fn upload_aligned<T: Pod>(
+        &self,
+        device: &wgpu::Device,
+        label: &str,
+        vertices: &[T],
+        cancel: &AtomicBool,
+    ) -> Option<Self> {
+        Self::upload_chunks(device, label, vertices, self.per as usize, cancel)
+    }
+
+    fn upload_chunks<T: Pod>(
+        device: &wgpu::Device,
+        label: &str,
+        vertices: &[T],
+        per: usize,
+        cancel: &AtomicBool,
+    ) -> Option<Self> {
+        debug_assert!(per * size_of::<T>() <= Self::BYTES);
         let mut buffers = Vec::with_capacity(vertices.len().div_ceil(per));
         for chunk in vertices.chunks(per) {
             if cancel.load(Ordering::Relaxed) {

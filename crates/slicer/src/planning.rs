@@ -10,6 +10,7 @@ pub struct Planning {
     pub seam: Seam,
     pub sequence: Sequence,
     pub travel: Travel,
+    pub machine: crate::MachineSettings,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

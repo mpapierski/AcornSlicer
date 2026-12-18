@@ -286,7 +286,10 @@ fn one_cross_section_edit_propagates_only_through_the_reverse_windows() {
     }
     let cold = slice(&Slicer::default(), &p, settings);
     assert_eq!(cold.plate.fingerprint(), after.plate.fingerprint());
-    assert_eq!(cold.run.value.fingerprint(), after.run.value.fingerprint());
+    assert_eq!(
+        cold.machine.print.fingerprint(),
+        after.machine.print.fingerprint()
+    );
 }
 
 #[test]
@@ -332,7 +335,17 @@ fn edits_are_scoped_to_their_stage_and_object_and_undo_is_warm() {
             .events
             .values()
             .filter(|e| e.action == Action::Computed)
-            .all(|e| matches!(e.node.name, "Infill" | "Order paths" | "Plate" | "Travel"))
+            .all(|e| matches!(
+                e.node.name,
+                "Infill"
+                    | "Order paths"
+                    | "Plate"
+                    | "Travel"
+                    | "Extrusion"
+                    | "Speed"
+                    | "Retraction"
+                    | "Estimate"
+            ))
     );
     overrides.get_mut(&id).unwrap().walls = Some(3);
     let walls = preview(&overrides);
@@ -343,6 +356,9 @@ fn edits_are_scoped_to_their_stage_and_object_and_undo_is_warm() {
     }
     let undo = slice(&s, &p, defaults);
     assert_eq!(before.plate.fingerprint(), undo.plate.fingerprint());
-    assert_eq!(before.run.value.fingerprint(), undo.run.value.fingerprint());
+    assert_eq!(
+        before.machine.print.fingerprint(),
+        undo.machine.print.fingerprint()
+    );
     assert!(undo.run.events.values().all(|e| e.action == Action::Reused));
 }

@@ -16,6 +16,10 @@ pub(crate) enum Selection {
     Plate,
     Schedule,
     Travel,
+    Extrusion,
+    Speed,
+    Retraction,
+    Estimate,
     Other,
 }
 use Selection::*;
@@ -30,6 +34,10 @@ impl Selection {
             Plate => &r.plan.plate.node,
             Schedule => &r.plan.schedule.node,
             Travel => &r.plan.print.node,
+            Extrusion => &r.plan.extrusion.node,
+            Speed => &r.plan.speed.node,
+            Retraction => &r.plan.retraction.node,
+            Estimate => &r.plan.estimate.node,
             Other => unreachable!("other branches are grouped"),
         }
     }
@@ -88,8 +96,8 @@ impl Selection {
 
 const WIDTH: f32 = 100.;
 const HEIGHT: f32 = 42.;
-const PITCH: f32 = 62.;
-const GRAPH_HEIGHT: f32 = 16. + 6. * PITCH + HEIGHT;
+const PITCH: f32 = 58.;
+const GRAPH_HEIGHT: f32 = 16. + 8. * PITCH + HEIGHT;
 
 #[derive(Clone, Copy)]
 struct Card {
@@ -127,6 +135,10 @@ fn layout(r: &Report) -> Vec<Card> {
         (Plate, 1, 5),
         (Schedule, 0, 6),
         (Travel, 1, 6),
+        (Extrusion, 1, 7),
+        (Speed, 0, 7),
+        (Retraction, 2, 7),
+        (Estimate, 1, 8),
     ];
     if r.plan.branches.len() > 1 {
         cards.push((Other, 2, 5));
@@ -331,9 +343,17 @@ impl Slicer {
                         s.playback.current = None;
                         s.inspection = (!active).then_some(key);
                         if !active {
+                            match key {
+                                Extrusion => s.playback.color = viewport::ColorMode::Extrusion,
+                                Speed => s.playback.color = viewport::ColorMode::Speed,
+                                _ => {}
+                            }
                             s.summary_scroll.scroll_to_bottom();
                         }
-                        if !active && !matches!(key, Plate | Travel) && height > 0 && s.top_layer >= height
+                        if !active
+                            && matches!(key, Geometry(_) | Direction | Split | Order | Schedule)
+                            && height > 0
+                            && s.top_layer >= height
                         {
                             s.set_top_layer(height - 1, cx);
                         }
@@ -388,11 +408,15 @@ mod tests {
                 assert_eq!(inputs(Plate).contains(&Other), n > 1);
                 assert_eq!(inputs(Schedule), [Plate]);
                 assert_eq!(inputs(Travel), [Plate, Schedule]);
+                assert_eq!(inputs(Extrusion), [Travel]);
+                assert_eq!(inputs(Speed), [Extrusion]);
+                assert_eq!(inputs(Retraction), [Travel]);
+                assert_eq!(inputs(Estimate), [Extrusion, Speed, Retraction]);
                 for c in &cards {
                     if !matches!(c.key, Geometry(Contours) | Other) {
                         assert!(!inputs(c.key).is_empty(), "{:?}", c.key);
                     }
-                    if c.key != Travel {
+                    if c.key != Estimate {
                         assert!(wires.iter().any(|(from, _)| from.key == c.key), "{:?}", c.key);
                     }
                 }
@@ -401,7 +425,7 @@ mod tests {
     }
 
     #[test]
-    fn schedule_edit_colors_only_scheduling_and_travel_as_run() {
+    fn schedule_edit_colors_scheduling_travel_and_affected_machine_stages() {
         let s = slicer::Slicer::default();
         let mut plate = mesh::Plate::default();
         let id = plate
@@ -427,7 +451,7 @@ mod tests {
             let (_, color) = c.key.status(&r, &r.plan.branches[0], LayerId(0));
             let expected = match c.key {
                 Direction => TEXT_DIM,
-                Schedule | Travel => 0xffbd70,
+                Schedule | Travel | Extrusion | Speed | Retraction | Estimate => 0xffbd70,
                 _ => 0x65d79c,
             };
             assert_eq!(color, expected, "{:?}", c.key);

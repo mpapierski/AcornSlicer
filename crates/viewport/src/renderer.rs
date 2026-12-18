@@ -39,8 +39,15 @@ pub enum ViewMode {
     Preview(PreviewView),
     /// Isolate one intermediate artifact at the layer slider's current height.
     Inspect(PreviewView, crate::Inspection),
+    /// Draw plate layers with per-move metrics, across all scheduled objects.
+    Colored(PreviewView, crate::ColorMode),
     /// Show print history through the zero-based current move, inclusive.
-    Playback { view: PreviewView, current: usize, show_travel: bool },
+    Playback {
+        view: PreviewView,
+        current: usize,
+        show_travel: bool,
+        color: crate::ColorMode,
+    },
 }
 
 /// Which slices to show in the Preview tab.
@@ -116,6 +123,7 @@ pub struct Renderer {
     mesh_pipeline: wgpu::RenderPipeline,
     layer_pipeline: wgpu::RenderPipeline,
     path_pipeline: wgpu::RenderPipeline,
+    motion_pipeline: wgpu::RenderPipeline,
     preview_uniforms: wgpu::Buffer,
     preview_bind_group: wgpu::BindGroup,
     preview: Option<GpuPreview>,
@@ -212,9 +220,7 @@ impl Renderer {
                         layout: &wgpu::PipelineLayout,
                         vs: &str,
                         fs: &str,
-                        step_mode: wgpu::VertexStepMode,
-                        stride: usize,
-                        attrs: &[wgpu::VertexAttribute],
+                        buffers: &[Option<wgpu::VertexBufferLayout<'_>>],
                         topology: wgpu::PrimitiveTopology,
                         depth_state: wgpu::DepthStencilState,
                         blend: Option<wgpu::BlendState>| {
@@ -225,11 +231,7 @@ impl Renderer {
                     module: &shader,
                     entry_point: Some(vs),
                     compilation_options: Default::default(),
-                    buffers: &[Some(wgpu::VertexBufferLayout {
-                        array_stride: stride as u64,
-                        step_mode,
-                        attributes: attrs,
-                    })],
+                    buffers,
                 },
                 primitive: wgpu::PrimitiveState {
                     topology,
@@ -253,14 +255,19 @@ impl Renderer {
             })
         };
 
+        fn vertices<T>(attributes: &[wgpu::VertexAttribute]) -> Option<wgpu::VertexBufferLayout<'_>> {
+            Some(wgpu::VertexBufferLayout {
+                array_stride: size_of::<T>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes,
+            })
+        }
         let mesh_pipeline = pipeline(
             "mesh pipeline",
             &mesh_layout,
             "vs_mesh",
             "fs_mesh",
-            wgpu::VertexStepMode::Vertex,
-            size_of::<MeshVertex>(),
-            &mesh_attrs,
+            &[vertices::<MeshVertex>(&mesh_attrs)],
             wgpu::PrimitiveTopology::TriangleList,
             depth(true, Default::default()),
             None,
@@ -270,21 +277,37 @@ impl Renderer {
             &mesh_layout,
             "vs_layer",
             "fs_layer",
-            wgpu::VertexStepMode::Vertex,
-            size_of::<LayerVertex>(),
-            &layer_attrs,
+            &[vertices::<LayerVertex>(&layer_attrs)],
             wgpu::PrimitiveTopology::TriangleList,
             depth(true, Default::default()),
             None,
         );
+        let stroke = wgpu::VertexBufferLayout {
+            array_stride: size_of::<crate::paths::Stroke>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Unorm8x4],
+        };
+        let metrics = wgpu::VertexBufferLayout {
+            array_stride: 4,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![3 => Unorm8x4],
+        };
         let path_pipeline = pipeline(
             "extrusion paths",
             &mesh_layout,
             "vs_path",
             "fs_layer",
-            wgpu::VertexStepMode::Instance,
-            size_of::<crate::paths::Stroke>(),
-            &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Unorm8x4],
+            &[Some(stroke.clone())],
+            wgpu::PrimitiveTopology::TriangleList,
+            depth(true, Default::default()),
+            None,
+        );
+        let motion_pipeline = pipeline(
+            "ordered moves",
+            &mesh_layout,
+            "vs_motion",
+            "fs_layer",
+            &[Some(stroke), Some(metrics)],
             wgpu::PrimitiveTopology::TriangleList,
             depth(true, Default::default()),
             None,
@@ -299,9 +322,7 @@ impl Renderer {
             &flat_layout,
             "vs_flat",
             "fs_flat",
-            wgpu::VertexStepMode::Vertex,
-            size_of::<FlatVertex>(),
-            &flat_attrs,
+            &[vertices::<FlatVertex>(&flat_attrs)],
             wgpu::PrimitiveTopology::TriangleList,
             depth(
                 true,
@@ -318,9 +339,7 @@ impl Renderer {
             &flat_layout,
             "vs_flat",
             "fs_flat",
-            wgpu::VertexStepMode::Vertex,
-            size_of::<FlatVertex>(),
-            &flat_attrs,
+            &[vertices::<FlatVertex>(&flat_attrs)],
             wgpu::PrimitiveTopology::LineList,
             depth(false, Default::default()),
             Some(wgpu::BlendState::ALPHA_BLENDING),
@@ -332,6 +351,7 @@ impl Renderer {
             mesh_pipeline,
             layer_pipeline,
             path_pipeline,
+            motion_pipeline,
             preview_uniforms,
             preview_bind_group,
             preview: None,
@@ -513,7 +533,8 @@ impl Renderer {
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame));
 
         let preview = match scene.mode {
-            ViewMode::Preview(view) | ViewMode::Inspect(view, _) | ViewMode::Playback { view, .. } => self
+            ViewMode::Preview(view) | ViewMode::Colored(view, _) | ViewMode::Inspect(view, _)
+            | ViewMode::Playback { view, .. } => self
                 .preview
                 .as_ref()
                 .filter(|p| p.generation == view.generation && p.buffers.layer_count() > 0)
@@ -521,22 +542,29 @@ impl Renderer {
             ViewMode::Prepare => None,
         };
         let paths = preview.and_then(|(p, top)| p.paths.as_ref().map(|paths| (paths, top)));
-        let playback = match (scene.mode, paths) {
-            (ViewMode::Playback { current, show_travel, .. }, Some((paths, top))) => {
-                paths.motion.as_ref().map(|m| (m, current.min(m.count as usize - 1) as u32, top, show_travel))
+        // A negative travel flag clips by layer in the shader. Object-major
+        // schedules can return to layer zero anywhere in the move stream.
+        let ordered = match (scene.mode, paths) {
+            (ViewMode::Playback { current, show_travel, color, .. }, Some((paths, top))) => {
+                paths.motion.as_ref().map(|m| {
+                    (m, current.min(m.count as usize - 1) as u32, top, u8::from(show_travel) as f32, color)
+                })
+            }
+            (ViewMode::Colored(_, color), Some((paths, top))) => {
+                paths.motion.as_ref().map(|m| (m, m.count, top, -1., color))
             }
             _ => None,
         };
-        if playback.is_some() || (matches!(scene.mode, ViewMode::Preview(_)) && paths.is_none()) {
-            let (accent, layer, travel) = match playback {
-                Some((_, _, top, show)) => ([1., 0.94, 0.22, 1.], top as f32, u8::from(show) as f32),
-                None => ([1.0, 0.62, 0.15, 1.0], 0., 0.),
+        if ordered.is_some() || (matches!(scene.mode, ViewMode::Preview(_)) && paths.is_none()) {
+            let (accent, layer, travel, channel) = match ordered {
+                Some((_, _, top, travel, color)) => ([1., 0.94, 0.22, 1.], top as f32, travel, color as u8 as f32),
+                None => ([1.0, 0.62, 0.15, 1.0], 0., 0., 0.),
             };
             for (slot, highlight) in [(0u64, 0.0f32), (1, 1.0)] {
                 let uniform = ObjectUniform {
                     offset: [0.0; 4],
                     color: accent,
-                    params: [0.0, highlight, layer, travel],
+                    params: [channel, highlight, layer, travel],
                 };
                 queue.write_buffer(
                     &self.preview_uniforms,
@@ -645,12 +673,16 @@ impl Renderer {
                 }
             }
 
-            if let Some((motion, current, _, _)) = playback {
-                pass.set_pipeline(&self.path_pipeline);
-                for (offset, moves) in [(0, 0..current), (self.object_stride as u32, current..current + 1)] {
+            if let Some((motion, current, _, _, _)) = ordered {
+                pass.set_pipeline(&self.motion_pipeline);
+                let end = current.saturating_add(1).min(motion.count);
+                for (offset, moves) in [(0, 0..current), (self.object_stride as u32, current..end)] {
                     pass.set_bind_group(1, &self.preview_bind_group, &[offset]);
-                    for (buffer, range) in motion.strokes.parts(moves) {
+                    let geometry = motion.strokes.parts(moves.clone());
+                    for ((buffer, range), (metrics, aligned)) in geometry.zip(motion.metrics.parts(moves)) {
+                        debug_assert_eq!(range, aligned);
                         pass.set_vertex_buffer(0, buffer.slice(..));
+                        pass.set_vertex_buffer(1, metrics.slice(..));
                         pass.draw(0..18, range);
                     }
                 }
@@ -672,7 +704,7 @@ impl Renderer {
                                     .copied()
                                     .unwrap_or(0)
                             }
-                            ViewMode::Preview(_) if feature.is_path() => 0,
+                            ViewMode::Preview(_) | ViewMode::Colored(..) if feature.is_path() => 0,
                             _ => continue,
                         };
                         let end = data.ends.get(top).or(data.ends.last()).copied().unwrap_or(0);

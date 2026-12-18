@@ -1,6 +1,11 @@
 //! Headless FDM plan. PlateObject is the editable instance, Arc<Mesh> its
 //! shared asset. Assembly introduces the instance ID and XY placement.
 mod geometry;
+mod machine;
+pub use machine::{
+    Deposit, Estimate, ExtrusionPlan, ExtrusionSettings, FilamentMove, FlowDemand, MachinePlan,
+    MachineSettings, MachineStep, Rate, RetractionPlan, RetractionSettings, SpeedPlan, SpeedSettings,
+};
 mod planning;
 pub use planning::{
     Fill, LIFT_UM, LocalOrder, LocalPath, Move, MoveKind, Planning, Position, PrintPlan, Schedule, Seam,
@@ -240,6 +245,10 @@ pub struct Plan {
     pub planning: Planning,
     pub schedule: Port<Schedule>,
     pub print: Port<PrintPlan>,
+    pub extrusion: Port<ExtrusionPlan>,
+    pub speed: Port<SpeedPlan>,
+    pub retraction: Port<RetractionPlan>,
+    pub estimate: Port<Estimate>,
 }
 
 /// The executor and mesh digests persist across preview generations.
@@ -385,17 +394,36 @@ impl Slicer {
         let plate = Port::gather(parts).then(Assemble { heights, placements });
         let schedule = plate.select("Visits", |p| &p.visits).then(planning.sequence);
         let print = plate.zip(&schedule).then(planning.travel);
+        let extrusion = print.then(planning.machine.extrusion);
+        let speed = extrusion
+            .select("Flow demand", |p| &p.demand)
+            .then(planning.machine.speed);
+        let retraction = print.then(planning.machine.retraction);
+        let estimate = extrusion
+            .zip(&speed)
+            .zip(&retraction)
+            .then(machine::EstimatePrint);
         Plan {
             branches,
             plate,
+            planning,
             schedule,
             print,
-            planning,
+            extrusion,
+            speed,
+            retraction,
+            estimate,
         }
     }
     pub fn slice(&self, plan: Plan, superseded: &AtomicBool) -> Result<Report> {
-        let run = self.engine.evaluate(&plan.print, superseded)?;
+        let run = self.engine.evaluate(&plan.estimate, superseded)?;
         let mut report = Report {
+            machine: MachinePlan {
+                print: run.output(&plan.print).unwrap().clone(),
+                extrusion: run.output(&plan.extrusion).unwrap().clone(),
+                speed: run.output(&plan.speed).unwrap().clone(),
+                retraction: run.output(&plan.retraction).unwrap().clone(),
+            },
             plate: run.output(&plan.plate).unwrap().clone(),
             run,
             plan,
@@ -449,7 +477,8 @@ pub struct Summary {
 }
 pub struct Report {
     pub plan: Plan,
-    pub run: Evaluation<PrintPlan>,
+    pub run: Evaluation<Estimate>,
+    pub machine: MachinePlan,
     pub plate: Artifact<PlatePaths>,
     pub layers: Vec<Summary>,
     pub open_contours: usize,

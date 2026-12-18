@@ -45,6 +45,8 @@ fn three_instances_two_slices_and_undo() {
         [
             "Contours",
             "Contours",
+            "Estimate",
+            "Extrusion",
             "Infill",
             "Infill",
             "Infill",
@@ -56,6 +58,7 @@ fn three_instances_two_slices_and_undo() {
             "Plate",
             "Regions",
             "Regions",
+            "Retraction",
             "Schedule",
             "Skin mask",
             "Skin mask",
@@ -63,6 +66,7 @@ fn three_instances_two_slices_and_undo() {
             "Skin mask",
             "Solid lines",
             "Solid lines",
+            "Speed",
             "Split fill",
             "Split fill",
             "Travel",
@@ -100,11 +104,15 @@ fn three_instances_two_slices_and_undo() {
     assert_eq!(
         computed(&changed),
         [
+            "Estimate",
+            "Extrusion",
             "Infill",
             "Infill",
             "Order paths",
             "Order paths",
             "Plate",
+            "Retraction",
+            "Speed",
             "Travel"
         ]
     );
@@ -114,17 +122,24 @@ fn three_instances_two_slices_and_undo() {
         2
     );
     p.get_mut(b).unwrap().offset[0] += 2.;
-    assert_eq!(computed(&run(&s, &p, defaults, &opts)), ["Plate", "Travel"]);
+    assert_eq!(
+        computed(&run(&s, &p, defaults, &opts)),
+        ["Estimate", "Extrusion", "Plate", "Retraction", "Travel"]
+    );
     opts.get_mut(&copy).unwrap().walls = Some(3);
     let walls = run(&s, &p, defaults, &opts);
     assert_eq!(
         computed(&walls),
         [
+            "Estimate",
+            "Extrusion",
             "Infill",
             "Infill",
             "Order paths",
             "Order paths",
             "Plate",
+            "Retraction",
+            "Speed",
             "Split fill",
             "Travel",
             "Walls"
@@ -132,7 +147,10 @@ fn three_instances_two_slices_and_undo() {
     );
     let cold = run(&Slicer::default(), &p, defaults, &opts);
     assert_eq!(walls.plate.fingerprint(), cold.plate.fingerprint());
-    assert_eq!(walls.run.value.fingerprint(), cold.run.value.fingerprint());
+    assert_eq!(
+        walls.machine.print.fingerprint(),
+        cold.machine.print.fingerprint()
+    );
     opts.clear();
     p.get_mut(b).unwrap().offset[0] -= 2.;
     assert!(computed(&run(&s, &p, defaults, &opts)).is_empty());
@@ -189,12 +207,16 @@ fn zero_and_full_density_and_inheritance() {
     assert_eq!(
         computed(&r),
         [
+            "Estimate",
+            "Extrusion",
             "Infill",
             "Infill",
             "Order paths",
             "Order paths",
             "Plate",
+            "Retraction",
             "Schedule",
+            "Speed",
             "Travel"
         ]
     );
@@ -275,17 +297,21 @@ fn independent_imports_share_content_but_z_changes_recut() {
         computed(&initial),
         [
             "Contours",
+            "Estimate",
+            "Extrusion",
             "Infill",
             "Infill",
             "Order paths",
             "Order paths",
             "Plate",
             "Regions",
+            "Retraction",
             "Schedule",
             "Skin mask",
             "Skin mask",
             "Solid lines",
             "Solid lines",
+            "Speed",
             "Split fill",
             "Travel",
             "Walls"
@@ -310,7 +336,18 @@ fn independent_imports_share_content_but_z_changes_recut() {
     );
     p.set_visible(b, false);
     let single = run(&s, &p, no_skins(), &HashMap::new());
-    assert_eq!(computed(&single), ["Plate", "Schedule", "Travel"]);
+    assert_eq!(
+        computed(&single),
+        [
+            "Estimate",
+            "Extrusion",
+            "Plate",
+            "Retraction",
+            "Schedule",
+            "Speed",
+            "Travel"
+        ]
+    );
     assert_eq!(single.plan.branches.len(), 1);
     assert_eq!(single.layers.len(), 10);
 }
@@ -354,11 +391,25 @@ fn recutting_at_new_heights_preserves_identical_local_paths() {
     };
     let plan = s.plan(&p, settings, Strength::default(), &HashMap::new());
     let after = s.slice(plan, &AtomicBool::new(false)).unwrap();
-    assert_eq!(computed(&after), ["Contours", "Plate", "Travel"]);
+    assert_eq!(
+        computed(&after),
+        [
+            "Contours",
+            "Estimate",
+            "Extrusion",
+            "Plate",
+            "Retraction",
+            "Speed",
+            "Travel"
+        ]
+    );
     assert_eq!(after.layers[0].span.top, 0.21);
     assert_eq!(after.plate.heights.settings(), settings);
     assert_ne!(before.plate.fingerprint(), after.plate.fingerprint());
-    assert_ne!(before.run.value.fingerprint(), after.run.value.fingerprint());
+    assert_ne!(
+        before.machine.print.fingerprint(),
+        after.machine.print.fingerprint()
+    );
 }
 
 #[test]
@@ -418,7 +469,7 @@ fn a_new_island_on_one_layer_leaves_other_layers_warm() {
     }
     let cold = run(&Slicer::default(), &p, no_skins(), &HashMap::new());
     assert_eq!(r.plate.fingerprint(), cold.plate.fingerprint());
-    assert_eq!(r.run.value.fingerprint(), cold.run.value.fingerprint());
+    assert_eq!(r.machine.print.fingerprint(), cold.machine.print.fingerprint());
 }
 
 #[test]

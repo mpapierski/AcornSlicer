@@ -2,9 +2,11 @@
 use crate::{Slicer, widgets::*};
 use gpui::{Bounds, Context, Div, MouseButton, Pixels, canvas, div, prelude::*, px, relative, rgb};
 use slicer::{Fill, MoveKind, Planning, Seam, Sequence, Travel};
+use viewport::ColorMode;
 
 pub(super) struct Playback {
     pub current: Option<usize>,
+    pub color: ColorMode,
     pub show_travel: bool,
     pub dragging: bool,
     pub count: usize,
@@ -15,6 +17,7 @@ impl Default for Playback {
     fn default() -> Self {
         Self {
             current: None,
+            color: ColorMode::Feature,
             count: 0,
             show_travel: true,
             dragging: false,
@@ -24,10 +27,12 @@ impl Default for Playback {
 }
 
 impl Playback {
-    pub fn reset(&mut self, count: usize) {
+    /// Machine-only edits keep the selected move. New geometry, or a
+    /// preview that no longer fits, must release the old scrub position.
+    pub fn publish(&mut self, count: usize, same_moves: bool) {
         self.count = count;
-        self.current = None;
-        self.dragging = false;
+        self.current = self.current.filter(|&i| same_moves && i < count);
+        self.dragging &= self.current.is_some();
     }
 }
 
@@ -126,7 +131,7 @@ impl Slicer {
         let Some(report) = self.slices.result.as_ref() else {
             return;
         };
-        let m = &report.run.value.moves[index];
+        let m = &report.machine.print.moves[index];
         self.top_layer = m.layer.0;
         self.graph_object = Some(m.object);
         self.playback.current = Some(index);
@@ -150,6 +155,70 @@ impl Slicer {
             (t * self.playback.count.saturating_sub(1) as f32).round() as usize,
             cx,
         );
+    }
+
+    pub(super) fn render_colors(&self, cx: &mut Context<Self>) -> Div {
+        use ColorMode::*;
+        let report = self.slices.result.as_ref().unwrap();
+        let peaks = &report.run.value;
+        let inspecting = matches!(self.inspection, Some(crate::inspector::Selection::Geometry(_)));
+        let mode = if inspecting { Feature } else { self.playback.color };
+        let maximum = match mode {
+            Feature => None,
+            Speed => Some(format!("{:.1} mm/s", peaks.peak_speed_mm_s)),
+            Flow => Some(format!("{:.2} mm³/s", peaks.peak_flow_mm3_s)),
+            Extrusion => Some(format!("{:.3} mm filament", peaks.peak_filament_mm)),
+        };
+        let mut pills = div().flex().p(px(2.)).rounded_full().bg(rgb(FIELD_BG));
+        for (color, id, label) in [
+            (Feature, "color-feature", "Feature"),
+            (Speed, "color-speed", "Speed"),
+            (Flow, "color-flow", "Flow"),
+            (Extrusion, "color-extrusion", "Extrusion"),
+        ] {
+            pills = pills.child(scope_pill(id, label, mode == color).on_click(cx.listener(
+                move |s, _, _, cx| {
+                    s.playback.color = color;
+                    if inspecting {
+                        s.inspection = None;
+                    }
+                    s.changed(cx);
+                },
+            )));
+        }
+        let compact = f32::from(self.viewport_bounds.size.width) < 910.;
+        div()
+            .absolute()
+            .top_3()
+            .right_3()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(PANEL_BORDER))
+            .bg(rgba(PANEL_BG, 0.96))
+            .flex()
+            .items_center()
+            .gap_2()
+            .p_2()
+            .text_xs()
+            .when(compact, |d| d.flex_col().gap_1().py_1())
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .child(pills)
+            .when_some(maximum, |d, maximum| {
+                let ramp = [0x465ef0, 0x1dc5ee, 0x45de94, 0xffd94d, 0xff5942]
+                    .into_iter()
+                    .fold(div().flex().rounded_sm().overflow_hidden(), |bar, color| {
+                        bar.child(div().bg(rgb(color)).w(px(14.)).h(px(9.)))
+                    });
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child("0")
+                        .child(ramp)
+                        .child(maximum),
+                )
+            })
     }
 
     pub(super) fn render_playback(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -207,7 +276,7 @@ impl Slicer {
                             .border_color(rgb(ACCENT)),
                     ),
             );
-        let m = &report.run.value.moves[index];
+        let m = &report.machine.print.moves[index];
         let kind = match m.kind {
             MoveKind::Travel => "Travel",
             MoveKind::Line(Fill::Bottom) => "Bottom skin",
@@ -261,7 +330,7 @@ impl Slicer {
                 d.child(hint(format!(
                     "{} moves · {} travels",
                     group_thousands(count),
-                    group_thousands(report.run.value.travels)
+                    group_thousands(report.machine.print.travels)
                 )))
             })
             .when(active, |d| {
@@ -292,12 +361,98 @@ impl Slicer {
                 })
                 .child(
                     small_button("show-travel", if travel { "● Travel on" } else { "○ Travel off" })
-                        .text_color(rgb(if travel { 0xff83bc } else { TEXT_DIM }))
+                        .text_color(rgb(if travel && self.playback.color == ColorMode::Feature {
+                            0xff83bc
+                        } else if travel {
+                            TEXT
+                        } else {
+                            TEXT_DIM
+                        }))
                         .on_click(cx.listener(|s, _, _, cx| {
                             s.playback.show_travel = !s.playback.show_travel;
                             s.changed(cx);
                         })),
                 )
             })
+    }
+}
+
+pub(super) fn move_readout(machine: &slicer::MachinePlan, index: usize) -> String {
+    let rate = machine.speed[index];
+    let deposit = machine.extrusion.deposits[index];
+    let speed = if rate.actual_mm_s < rate.requested_mm_s as f64 {
+        format!(
+            "{} → {:.2} mm/s (flow limit)",
+            rate.requested_mm_s, rate.actual_mm_s
+        )
+    } else {
+        format!("{} mm/s", rate.requested_mm_s)
+    };
+    let mut text = format!(
+        "{speed}  ·  {:.2} mm³/s  ·  {:.3} mm filament  ·  {:.3} mm³",
+        rate.flow_mm3_s, deposit.filament_mm, deposit.volume_mm3
+    );
+    if let Ok(i) = machine.retraction.binary_search_by_key(&index, |e| e.before_move) {
+        let e = machine.retraction[i];
+        let action = if e.delta_um < 0 { "Retract" } else { "Prime" };
+        text = format!(
+            "{action} {:.2} mm first  ·  {text}",
+            e.delta_um.unsigned_abs() as f64 / 1000.
+        );
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn cursor_survives_machine_edits_but_never_refers_to_missing_moves() {
+        let mut state = Playback {
+            current: Some(5),
+            color: ColorMode::Flow,
+            dragging: true,
+            ..Default::default()
+        };
+        state.publish(10, true);
+        assert_eq!(state.current, Some(5));
+        assert!(state.dragging);
+        state.publish(0, true);
+        assert_eq!(state.current, None);
+        assert!(!state.dragging);
+        state.current = Some(5);
+        state.publish(10, false);
+        assert_eq!(state.current, None);
+        assert_eq!(state.color, ColorMode::Flow);
+    }
+
+    #[test]
+    fn selected_move_shows_flow_caps_and_the_correct_filament_command() {
+        let s = slicer::Slicer::default();
+        let mut plate = mesh::Plate::default();
+        plate
+            .add("part", mesh::Mesh::cuboid([0.; 3], [15., 15., 2.]))
+            .unwrap();
+        let mut settings = Planning::default();
+        settings.machine.speed.max_flow_hundredths = 300;
+        let plan = s.plan_with(
+            &plate,
+            Default::default(),
+            Default::default(),
+            &Default::default(),
+            settings,
+        );
+        let report = s.slice(plan, &AtomicBool::new(false)).unwrap();
+        let m = &report.machine;
+        let wall = move_readout(m, 0);
+        assert!(wall.contains("45 → 33.33 mm/s (flow limit)"));
+        assert!(wall.contains("3.00 mm³/s"));
+        let travel = move_readout(m, m.retraction[0].before_move);
+        assert!(travel.starts_with("Retract 0.80 mm first"));
+        assert!(travel.contains("0.000 mm filament"));
+        let resume = move_readout(m, m.retraction[1].before_move);
+        assert!(resume.starts_with("Prime 0.80 mm first"));
     }
 }
