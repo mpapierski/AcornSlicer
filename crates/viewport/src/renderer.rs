@@ -37,6 +37,8 @@ pub enum ViewMode {
     Prepare,
     /// Sliced layers instead of meshes.
     Preview(PreviewView),
+    /// Isolate one intermediate artifact at the layer slider's current height.
+    Inspect(PreviewView, crate::Inspection),
 }
 
 /// Which slices to show in the Preview tab.
@@ -111,6 +113,7 @@ pub struct Renderer {
     sample_count: u32,
     mesh_pipeline: wgpu::RenderPipeline,
     layer_pipeline: wgpu::RenderPipeline,
+    path_pipeline: wgpu::RenderPipeline,
     preview_uniforms: wgpu::Buffer,
     preview_bind_group: wgpu::BindGroup,
     preview: Option<GpuPreview>,
@@ -207,6 +210,7 @@ impl Renderer {
                         layout: &wgpu::PipelineLayout,
                         vs: &str,
                         fs: &str,
+                        step_mode: wgpu::VertexStepMode,
                         stride: usize,
                         attrs: &[wgpu::VertexAttribute],
                         topology: wgpu::PrimitiveTopology,
@@ -221,7 +225,7 @@ impl Renderer {
                     compilation_options: Default::default(),
                     buffers: &[Some(wgpu::VertexBufferLayout {
                         array_stride: stride as u64,
-                        step_mode: wgpu::VertexStepMode::Vertex,
+                        step_mode,
                         attributes: attrs,
                     })],
                 },
@@ -252,6 +256,7 @@ impl Renderer {
             &mesh_layout,
             "vs_mesh",
             "fs_mesh",
+            wgpu::VertexStepMode::Vertex,
             size_of::<MeshVertex>(),
             &mesh_attrs,
             wgpu::PrimitiveTopology::TriangleList,
@@ -263,8 +268,21 @@ impl Renderer {
             &mesh_layout,
             "vs_layer",
             "fs_layer",
+            wgpu::VertexStepMode::Vertex,
             size_of::<LayerVertex>(),
             &layer_attrs,
+            wgpu::PrimitiveTopology::TriangleList,
+            depth(true, Default::default()),
+            None,
+        );
+        let path_pipeline = pipeline(
+            "extrusion paths",
+            &mesh_layout,
+            "vs_path",
+            "fs_layer",
+            wgpu::VertexStepMode::Instance,
+            size_of::<crate::paths::Stroke>(),
+            &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Unorm8x4],
             wgpu::PrimitiveTopology::TriangleList,
             depth(true, Default::default()),
             None,
@@ -279,6 +297,7 @@ impl Renderer {
             &flat_layout,
             "vs_flat",
             "fs_flat",
+            wgpu::VertexStepMode::Vertex,
             size_of::<FlatVertex>(),
             &flat_attrs,
             wgpu::PrimitiveTopology::TriangleList,
@@ -297,6 +316,7 @@ impl Renderer {
             &flat_layout,
             "vs_flat",
             "fs_flat",
+            wgpu::VertexStepMode::Vertex,
             size_of::<FlatVertex>(),
             &flat_attrs,
             wgpu::PrimitiveTopology::LineList,
@@ -309,6 +329,7 @@ impl Renderer {
             sample_count,
             mesh_pipeline,
             layer_pipeline,
+            path_pipeline,
             preview_uniforms,
             preview_bind_group,
             preview: None,
@@ -391,7 +412,12 @@ impl Renderer {
             self.bed = Some(build_bed(device, plate.bed_size));
         }
 
-        let needed = plate.objects().len().max(1);
+        let preview_count = self
+            .preview
+            .as_ref()
+            .and_then(|p| p.buffers.paths.as_ref())
+            .map_or(0, |p| p.parts.len());
+        let needed = plate.objects().len().max(preview_count).max(1);
         if needed > self.object_capacity {
             let capacity = needed.next_power_of_two();
             let (buffer, bind_group) =
@@ -484,7 +510,16 @@ impl Renderer {
         };
         queue.write_buffer(&self.frame_buffer, 0, bytemuck::bytes_of(&frame));
 
-        if let ViewMode::Preview(_) = scene.mode {
+        let preview = match scene.mode {
+            ViewMode::Preview(view) | ViewMode::Inspect(view, _) => self
+                .preview
+                .as_ref()
+                .filter(|p| p.generation == view.generation && p.buffers.layer_count() > 0)
+                .map(|p| (&p.buffers, view.top_layer.min(p.buffers.layer_count() - 1))),
+            ViewMode::Prepare => None,
+        };
+        let paths = preview.and_then(|(p, top)| p.paths.as_ref().map(|paths| (paths, top)));
+        if matches!(scene.mode, ViewMode::Preview(_)) && paths.is_none() {
             let accent = [1.0, 0.62, 0.15, 1.0];
             for (slot, highlight) in [(0u64, 0.0f32), (1, 1.0)] {
                 let uniform = ObjectUniform {
@@ -516,6 +551,17 @@ impl Renderer {
             object_bytes[at..at + size_of::<ObjectUniform>()]
                 .copy_from_slice(bytemuck::bytes_of(&uniform));
             draws.push((object.id, (slot as u64 * self.object_stride) as u32));
+        }
+        if let Some((paths, top)) = paths {
+            for (slot, part) in paths.parts.iter().enumerate() {
+                let uniform = ObjectUniform {
+                    offset: [part.xy[0], part.xy[1], 0., 0.],
+                    color: [0.; 4],
+                    params: [0., 0., top as f32, 0.],
+                };
+                let at = slot * self.object_stride as usize;
+                object_bytes[at..at + size_of::<ObjectUniform>()].copy_from_slice(bytemuck::bytes_of(&uniform));
+            }
         }
         queue.write_buffer(&self.object_buffer, 0, &object_bytes);
 
@@ -571,14 +617,6 @@ impl Renderer {
 
             // Preview: layers below the top one in their object's colour,
             // the top layer highlighted.
-            let preview = match scene.mode {
-                ViewMode::Preview(view) => self
-                    .preview
-                    .as_ref()
-                    .filter(|p| p.generation == view.generation && p.buffers.layer_count() > 0)
-                    .map(|p| (&p.buffers, view.top_layer.min(p.buffers.layer_count() - 1))),
-                ViewMode::Prepare => None,
-            };
             if let Some((p, top)) = preview
                 && !p.walls.is_empty()
             {
@@ -596,6 +634,43 @@ impl Renderer {
                 }
             }
 
+            if let Some((paths, top)) = paths {
+                pass.set_pipeline(&self.path_pipeline);
+                for (slot, part) in paths.parts.iter().enumerate() {
+                    pass.set_bind_group(
+                        1,
+                        &self.object_bind_group,
+                        &[(slot as u64 * self.object_stride) as u32],
+                    );
+                    for (feature, data) in &part.features {
+                        let start = match scene.mode {
+                            ViewMode::Inspect(_, inspect)
+                                if inspect.id == part.id && inspect.feature == *feature =>
+                            {
+                                top.checked_sub(1)
+                                    .and_then(|i| data.ends.get(i))
+                                    .copied()
+                                    .unwrap_or(0)
+                            }
+                            ViewMode::Preview(_)
+                                if matches!(feature, crate::Feature::Walls | crate::Feature::Infill) =>
+                            {
+                                0
+                            }
+                            _ => continue,
+                        };
+                        let end = data.ends.get(top).or(data.ends.last()).copied().unwrap_or(0);
+                        if matches!(scene.mode, ViewMode::Inspect(..)) && top >= data.ends.len() {
+                            continue;
+                        }
+                        for (buffer, range) in data.segments.parts(start..end) {
+                            pass.set_vertex_buffer(0, buffer.slice(..));
+                            pass.draw(0..18, range);
+                        }
+                    }
+                }
+            }
+
             let bed = self.bed.as_ref().unwrap();
             pass.set_pipeline(&self.fill_pipeline);
             pass.set_vertex_buffer(0, bed.fill.slice(..));
@@ -603,7 +678,9 @@ impl Renderer {
             pass.set_pipeline(&self.line_pipeline);
             pass.set_vertex_buffer(0, bed.lines.slice(..));
             pass.draw(0..bed.line_count, 0..1);
-            if let Some((p, top)) = preview {
+            if let Some((p, top)) = preview
+                && p.paths.is_none()
+            {
                 for (buffer, range) in p.lines.parts(p.ranges.line_range(top)) {
                     pass.set_vertex_buffer(0, buffer.slice(..));
                     pass.draw(range, 0..1);

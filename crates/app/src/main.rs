@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 mod gpu_view;
+mod inspector;
 mod options;
 mod widgets;
 
@@ -12,15 +13,15 @@ use gpui::{
     WindowOptions, canvas, div, prelude::*, px, relative, rgb, size,
 };
 use gpui_platform::application;
-use mesh::{ObjectId, Plate, SliceSettings, SlicedPlate, slice_plate_with};
+use mesh::{ObjectId, Plate};
 use options::{OptionGroup, OptionKey, PrintOptions};
+use slicer::{Overrides, Report};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use viewport::{
-    OrbitCamera, PreviewBuffers, PreviewMesh, PreviewView, SceneView, ViewMode, build_preview, wgpu,
-};
+use viewport::{Inspection, OrbitCamera, PathCache, PreviewBuffers, PreviewView, SceneView, ViewMode, wgpu};
 use widgets::*;
 
 #[cfg(target_os = "macos")]
@@ -71,6 +72,7 @@ impl ProcessTab {
 
 /// A settings field being typed into.
 struct Editing {
+    object: Option<ObjectId>,
     key: OptionKey,
     text: String,
     /// Not typed into yet: the first character replaces the old value.
@@ -84,14 +86,15 @@ struct Drag {
     travelled: f32,
 }
 
-/// What a slicing result was computed from.
-type SliceKey = (u64, SliceSettings);
+/// Only a publication guard for the UI. Computation keys live in the engine.
+type SliceKey = u64;
 
 #[derive(Default)]
 struct Slices {
+    error: Option<String>,
     /// The slices Preview shows. While re-slicing after an edit in Preview
     /// this is the previous, stale result.
-    result: Option<Arc<SlicedPlate>>,
+    result: Option<Arc<Report>>,
     /// Key of `result`.
     key: Option<SliceKey>,
     /// Bumped with every new `result`; the GPU copy is tagged with it.
@@ -101,7 +104,7 @@ struct Slices {
     /// Key being computed by `task`, if any.
     running: Option<SliceKey>,
     task: Option<Task<()>>,
-    /// Set to make the running job stop slicing early.
+    /// Superseded jobs finish the active stage and skip remaining work.
     cancel: Option<Arc<AtomicBool>>,
     elapsed: Duration,
     /// Height that was on screen when stale slices were freed, to come back
@@ -111,7 +114,7 @@ struct Slices {
 
 /// What a background slicing job hands back.
 struct SliceJob {
-    sliced: SlicedPlate,
+    sliced: Report,
     /// The preview, already in GPU buffers (none without a GPU).
     buffers: Option<PreviewBuffers>,
     /// Layers the preview holds.
@@ -122,11 +125,17 @@ struct SliceJob {
 /// Uploads on the calling (worker) thread, inside an autorelease pool since
 /// worker threads have none of their own.
 /// `None` once `cancel` is set.
-fn upload_preview(mesh: PreviewMesh, device: &wgpu::Device, cancel: &AtomicBool) -> Option<PreviewBuffers> {
+fn upload_preview(
+    cache: &PathCache,
+    report: &Report,
+    device: &wgpu::Device,
+    cancel: &AtomicBool,
+) -> Option<PreviewBuffers> {
+    let upload = || cache.upload(report, device, 1 << 30, cancel);
     #[cfg(target_os = "macos")]
-    return objc2::rc::autoreleasepool(|_| mesh.upload_with(device, cancel));
+    return objc2::rc::autoreleasepool(|_| upload());
     #[cfg(not(target_os = "macos"))]
-    mesh.upload_with(device, cancel)
+    upload()
 }
 
 /// Wait this long after an edit before re-slicing, so a burst of clicks on
@@ -141,7 +150,7 @@ struct Slicer {
     camera: OrbitCamera,
     /// Bumped whenever anything that affects the viewport image changes.
     revision: u64,
-    /// Bumped whenever the plate's contents change; part of the slice key.
+    /// Guards publication when the plate or its effective settings change.
     plate_revision: u64,
     slices: Slices,
     /// Highest layer shown in Preview.
@@ -166,8 +175,11 @@ struct Slicer {
     editing: Option<Editing>,
     /// Scroll over a settings field not yet turned into whole steps.
     field_scroll: f32,
-    /// Most wall vertices one preview may upload.
-    preview_budget: usize,
+    slicer: slicer::Slicer,
+    path_cache: PathCache,
+    overrides: HashMap<ObjectId, Overrides>,
+    pipeline_open: bool,
+    inspection: Option<Inspection>,
     viewport_bounds: Bounds<Pixels>,
     focus: FocusHandle,
     #[cfg(target_os = "macos")]
@@ -196,7 +208,6 @@ impl Slicer {
         };
         #[cfg(not(target_os = "macos"))]
         let status = "The hardware viewport is only wired up on macOS so far".to_string();
-        let preview_budget = viewport::preview_vertex_budget();
 
         Self {
             plate,
@@ -218,11 +229,15 @@ impl Slicer {
             sidebar_resizing: false,
             printer_open: true,
             process_open: true,
-            process_tab: ProcessTab::Quality,
+            process_tab: ProcessTab::Strength,
             process_objects: false,
             editing: None,
             field_scroll: 0.0,
-            preview_budget,
+            slicer: slicer::Slicer::default(),
+            path_cache: PathCache::default(),
+            overrides: HashMap::new(),
+            pipeline_open: true,
+            inspection: None,
             viewport_bounds: Bounds::default(),
             focus,
             #[cfg(target_os = "macos")]
@@ -257,7 +272,7 @@ impl Slicer {
     }
 
     fn slice_key(&self) -> SliceKey {
-        (self.plate_revision, self.options.slice)
+        self.plate_revision
     }
 
     fn slices_current(&self) -> bool {
@@ -271,7 +286,7 @@ impl Slicer {
         let key = self.slice_key();
         let mut replaced = false;
         if self.slices.running.is_some_and(|running| running != key) {
-            // Things changed again, or back to what is already sliced.
+            // A newer revision has replaced this request.
             self.cancel_job();
             replaced = true;
             cx.notify();
@@ -290,8 +305,11 @@ impl Slicer {
     /// `replaced`: this job takes over from one just cancelled.
     fn start_slicing(&mut self, key: SliceKey, replaced: bool, cx: &mut Context<Self>) {
         let plate = self.plate.clone();
-        let settings = self.options.slice;
-        let budget = self.preview_budget;
+        let options = self.options;
+        let overrides = self.overrides.clone();
+        let slicer = self.slicer.clone();
+        let cache = self.path_cache.clone();
+        self.slices.error = None;
         #[cfg(target_os = "macos")]
         let device = self.gpu.as_ref().map(GpuViewport::device);
         #[cfg(not(target_os = "macos"))]
@@ -318,20 +336,23 @@ impl Slicer {
             }
             let job = cx.background_executor().spawn(async move {
                 let started = Instant::now();
-                let sliced = slice_plate_with(&plate, &settings, &cancel)?;
+                let plan = slicer.plan(&plate, options.slice, options.strength, &overrides);
+                let sliced = slicer.slice(plan, &cancel)?;
                 let elapsed = started.elapsed();
-                // Build and upload the preview here too, so the UI thread
-                // only swaps it in.
-                let mesh = build_preview(&sliced, budget);
                 if cancel.load(Ordering::Relaxed) {
-                    return None;
+                    return Err("Request superseded".to_owned());
                 }
-                let shown_layers = mesh.layer_count();
-                let buffers = match device {
-                    Some(device) => Some(upload_preview(mesh, &device, &cancel)?),
-                    None => None,
-                };
-                Some(SliceJob {
+                let buffers = device
+                    .as_ref()
+                    .map(|device| {
+                        upload_preview(&cache, &sliced, device, &cancel)
+                            .ok_or_else(|| "Preview upload cancelled".to_owned())
+                    })
+                    .transpose()?;
+                let shown_layers = buffers
+                    .as_ref()
+                    .map_or(sliced.layers.len(), PreviewBuffers::layer_count);
+                Ok::<_, String>(SliceJob {
                     sliced,
                     buffers,
                     shown_layers,
@@ -340,10 +361,15 @@ impl Slicer {
             });
             let job = job.await;
             let _ = this.update(cx, |this, cx| match job {
-                Some(job) => this.finish_slicing(key, job, cx),
-                // Buffers uploaded before the cancel are gone already; free
-                // their memory.
-                None => this.reclaim_gpu(cx),
+                Ok(job) => this.finish_slicing(key, job, cx),
+                Err(message) => {
+                    if this.slices.running == Some(key) {
+                        this.cancel_job();
+                        this.slices.error = Some(message);
+                        cx.notify();
+                    }
+                    this.reclaim_gpu(cx);
+                }
             });
         }));
         cx.notify();
@@ -432,9 +458,7 @@ impl Slicer {
             self.free_preview(job.buffers, cx);
             return;
         }
-        // A job cancelled just as it finished can still land here, while a
-        // new one for the same plate and settings runs: take this one and
-        // stop the other.
+        // Retire this request. A completed stage stays in the shared cache.
         self.cancel_job();
         if key != self.slice_key() {
             // Only the job for the current plate and settings may land.
@@ -468,6 +492,12 @@ impl Slicer {
         }
         #[cfg(not(target_os = "macos"))]
         drop(buffers);
+        if self
+            .inspection
+            .is_some_and(|inspect| !sliced.plan.branches.iter().any(|b| b.id == inspect.id))
+        {
+            self.inspection = None;
+        }
         self.slices.result = Some(Arc::new(sliced));
         self.slices.key = Some(key);
         self.slices.shown_layers = shown;
@@ -511,8 +541,61 @@ impl Slicer {
     }
 
     fn step_option(&mut self, key: OptionKey, dir: i32, cx: &mut Context<Self>) {
-        if key.step(&mut self.options, dir) {
-            self.option_changed(key, cx);
+        let object = self.option_scope(key);
+        let mut options = self.effective_options(object);
+        if key.step(&mut options, dir) {
+            self.apply_option(key, object, options, cx);
+        }
+    }
+
+    fn option_scope(&self, key: OptionKey) -> Option<ObjectId> {
+        self.selected
+            .filter(|_| self.process_objects && key.group() == OptionGroup::Strength)
+    }
+
+    fn effective_options(&self, object: Option<ObjectId>) -> PrintOptions {
+        let mut options = self.options;
+        if let Some(local) = object.and_then(|id| self.overrides.get(&id)) {
+            options.strength = local.resolve(options.strength);
+        }
+        options
+    }
+
+    fn apply_option(
+        &mut self,
+        key: OptionKey,
+        object: Option<ObjectId>,
+        options: PrintOptions,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = object {
+            if self.plate.get(id).is_none() {
+                return;
+            }
+            let local = self.overrides.entry(id).or_default();
+            match key {
+                OptionKey::Walls => local.walls = Some(options.strength.walls),
+                OptionKey::Infill => local.density = Some(options.strength.density),
+                _ => unreachable!(),
+            }
+        } else {
+            self.options = options;
+        }
+        self.option_changed(key, cx);
+    }
+
+    fn inherit(&mut self, id: ObjectId, key: OptionKey, cx: &mut Context<Self>) {
+        self.editing = None;
+        if let Some(local) = self.overrides.get_mut(&id) {
+            match key {
+                OptionKey::Walls => local.walls = None,
+                OptionKey::Infill => local.density = None,
+                _ => unreachable!(),
+            }
+            if *local == Overrides::default() {
+                self.overrides.remove(&id);
+            }
+            self.plate_changed(cx);
         }
     }
 
@@ -525,20 +608,27 @@ impl Slicer {
             self.camera.target += viewport::glam::Vec3::new((nw - w) * 0.5, (nd - d) * 0.5, 0.0);
             self.plate.bed_size = self.options.bed_size;
             self.plate.arrange();
-            self.plate_changed(cx);
-        } else {
-            self.changed(cx);
-            self.plate_changed(cx);
         }
+        self.plate_changed(cx);
     }
 
     fn start_edit(&mut self, key: OptionKey, window: &mut Window, cx: &mut Context<Self>) {
-        if self.editing.as_ref().is_some_and(|e| e.key == key) {
+        let object = self.option_scope(key);
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|e| e.key == key && e.object == object)
+        {
             return;
         }
         self.commit_edit(cx);
         window.focus(&self.focus, cx);
-        self.editing = Some(Editing { key, text: key.value_text(&self.options), fresh: true });
+        self.editing = Some(Editing {
+            key,
+            object,
+            text: key.value_text(&self.effective_options(object)),
+            fresh: true,
+        });
         cx.notify();
     }
 
@@ -546,10 +636,13 @@ impl Slicer {
     fn commit_edit(&mut self, cx: &mut Context<Self>) {
         let Some(e) = self.editing.take() else { return };
         cx.notify();
-        if let Ok(v) = e.text.trim().replace(',', ".").parse::<f32>()
-            && e.key.set_value(&mut self.options, v)
+        let mut options = self.effective_options(e.object);
+        if !e.fresh
+            && let Ok(v) = e.text.trim().replace(',', ".").parse::<f32>()
+            && v.is_finite()
+            && (e.key.set_value(&mut options, v) || e.object.is_some())
         {
-            self.option_changed(e.key, cx);
+            self.apply_option(e.key, e.object, options, cx);
         }
     }
 
@@ -698,8 +791,20 @@ impl Slicer {
 
     fn select(&mut self, id: Option<ObjectId>, cx: &mut Context<Self>) {
         if self.selected != id {
+            self.commit_edit(cx);
             self.selected = id;
             self.changed(cx);
+        }
+    }
+
+    fn duplicate(&mut self, id: ObjectId, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        if let Some(copy) = self.plate.duplicate(id) {
+            if let Some(settings) = self.overrides.get(&id).copied() {
+                self.overrides.insert(copy, settings);
+            }
+            self.selected = Some(copy);
+            self.plate_changed(cx);
         }
     }
 
@@ -712,6 +817,7 @@ impl Slicer {
 
     fn delete(&mut self, id: ObjectId, cx: &mut Context<Self>) {
         if self.plate.remove(id).is_some() {
+            self.overrides.remove(&id);
             if self.selected == Some(id) {
                 self.selected = None;
             }
@@ -950,11 +1056,20 @@ impl Slicer {
             .child(self.render_settings(OptionGroup::Bed, cx));
 
         let process_tabs = ProcessTab::ALL.into_iter().enumerate().fold(
-            div().flex().gap_1().px_3().pt_2().border_b_1().border_color(rgb(PANEL_BORDER)),
+            div()
+                .flex()
+                .flex_wrap()
+                .text_xs()
+                .gap_1()
+                .px_3()
+                .pt_2()
+                .border_b_1()
+                .border_color(rgb(PANEL_BORDER)),
             |row, (i, t)| {
                 row.child(
                     sub_tab(("process-tab", i), t.title(), self.process_tab == t)
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            this.commit_edit(cx);
                             this.process_tab = t;
                             cx.notify();
                         })),
@@ -966,7 +1081,10 @@ impl Slicer {
                 .flex()
                 .flex_col()
                 .child(self.render_tree(cx))
-                .when(self.selected.is_some(), |d| d.child(self.render_properties()))
+                .when(self.selected.is_some(), |d| {
+                    d.child(self.render_settings(OptionGroup::Strength, cx))
+                        .child(self.render_properties())
+                })
         } else {
             div()
                 .flex()
@@ -986,12 +1104,10 @@ impl Slicer {
                 .child(div().mt_2().child(process_tabs))
                 .child(match self.process_tab {
                     ProcessTab::Quality => self.render_settings(OptionGroup::Quality, cx).into_any_element(),
+                    ProcessTab::Strength => self.render_settings(OptionGroup::Strength, cx).into_any_element(),
                     t => div()
                         .p_3()
-                        .child(hint(format!(
-                            "{} settings are not part of this prototype yet. It slices outlines only.",
-                            t.title()
-                        )))
+                        .child(hint(format!("{} settings are not available yet.", t.title())))
                         .into_any_element(),
                 })
         };
@@ -1002,20 +1118,26 @@ impl Slicer {
             .rounded_full()
             .bg(rgb(FIELD_BG))
             .text_xs()
-            .child(scope_pill("scope-global", "Global", !self.process_objects).on_click(cx.listener(
-                |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.process_objects = false;
-                    cx.notify();
-                },
-            )))
-            .child(scope_pill("scope-objects", "Objects", self.process_objects).on_click(cx.listener(
-                |this, _, _, cx| {
-                    cx.stop_propagation();
-                    this.process_objects = true;
-                    cx.notify();
-                },
-            )));
+            .child(
+                scope_pill("scope-global", "Global", !self.process_objects).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.commit_edit(cx);
+                        this.process_objects = false;
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                scope_pill("scope-objects", "Objects", self.process_objects).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.commit_edit(cx);
+                        this.process_objects = true;
+                        cx.notify();
+                    },
+                )),
+            );
 
         let panel = column()
             .w_full()
@@ -1108,6 +1230,12 @@ impl Slicer {
                             .child(object.name.clone()),
                     )
                     .child(
+                        small_button(("copy", id.0), "Copy").on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.duplicate(id, cx);
+                        })),
+                    )
+                    .child(
                         small_button(("hide", id.0), if visible { "Hide" } else { "Show" }).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -1162,24 +1290,46 @@ impl Slicer {
         for key in group.keys() {
             let spec = key.spec();
             let ix = key as usize;
-            let editing = self.editing.as_ref().filter(|e| e.key == key);
+            let object = self.option_scope(key);
+            let editing = self
+                .editing
+                .as_ref()
+                .filter(|e| e.key == key && e.object == object);
+            let local = object
+                .and_then(|id| self.overrides.get(&id))
+                .is_some_and(|o| match key {
+                    OptionKey::Walls => o.walls.is_some(),
+                    OptionKey::Infill => o.density.is_some(),
+                    _ => false,
+                });
             let value = match editing {
                 Some(e) if e.fresh => div().px_0p5().rounded_sm().bg(rgb(0x2c5c40)).child(e.text.clone()),
                 Some(e) => div().child(format!("{}|", e.text)),
-                None => div().child(key.value_text(&self.options)),
+                None => div().child(key.value_text(&self.effective_options(object))),
             };
             g = g.child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().pl_3().child(spec.label))
+                    .child(div().flex_1().child(spec.label))
+                    .when_some(object, |d, id| {
+                        if local {
+                            d.child(
+                                small_button(("reset-opt", ix), "Reset")
+                                    .text_color(rgb(ACCENT))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.inherit(id, key, cx))),
+                            )
+                        } else {
+                            d.child(hint("Global"))
+                        }
+                    })
                     .child(
                         div()
                             .id(("opt-field", ix))
                             .flex()
                             .items_center()
-                            .w(px(130.))
+                            .w(px(if object.is_some() { 76. } else { 110. }))
                             .h(px(26.))
                             .px_2()
                             .rounded_sm()
@@ -1197,62 +1347,6 @@ impl Slicer {
             );
         }
         g
-    }
-
-    fn render_slice_stats(&self) -> impl IntoElement {
-        let s = section("Slices");
-        let running = self.slices.running.is_some();
-        let Some(r) = self.slices.result.as_ref() else {
-            return s.child(hint(if running { "Slicing…" } else { "Not sliced yet." }));
-        };
-        let current = self.slices_current();
-        let s = s
-            .when(!current, |s| {
-                s.child(hint(if running { "Re-slicing…" } else { "Out of date." }).text_color(rgb(WARN)))
-            })
-            .when(r.truncated, |s| {
-                s.child(hint("Too tall to slice in full: over 200,000 layers.").text_color(rgb(WARN)))
-            });
-        if r.is_empty() {
-            // Why it is empty only means something for the current plate.
-            return s.when(current, |s| {
-                s.child(hint(if self.plate.objects().iter().any(|o| o.visible) {
-                    "The visible objects gave no layers."
-                } else {
-                    "Nothing to slice: add or show an object."
-                }))
-            });
-        }
-        let open = r.open_contours;
-        let shown = self.layer_count();
-        let hidden = r.layers.len() - shown;
-        let s = s
-            .child(prop_row("Layers", group_thousands(r.layers.len())))
-            .child(prop_row("Height", format!("{:.2} mm", r.layers.last().unwrap().span.top)))
-            .child(prop_row("Contours", group_thousands(r.contour_count())))
-            .child(prop_row("Segments", group_thousands(r.segment_count())))
-            .child(prop_row("Slice time", format!("{} ms", self.slices.elapsed.as_millis())))
-            .child(prop_row("Open loops", open.to_string()).when(open > 0, |d| d.text_color(rgb(WARN))))
-            .when(hidden > 0, |s| {
-                s.child(
-                    hint(format!("Top {hidden} layers not drawn: over the GPU buffer limit."))
-                        .text_color(rgb(WARN)),
-                )
-            });
-        let Some(top) = r.layers[..shown].get(self.top_layer.min(shown.saturating_sub(1))) else {
-            return s;
-        };
-        s.child(div().h(px(4.)))
-            .child(prop_row("Layer", format!("{} / {}", top.index + 1, shown)))
-            .child(prop_row(
-                "Z",
-                format!("{:.2} – {:.2} mm", top.span.bottom, top.span.top),
-            ))
-            .child(prop_row("Contours here", top.contours.len().to_string()))
-            .child(prop_row(
-                "Holes here",
-                top.contours.iter().filter(|c| c.is_hole()).count().to_string(),
-            ))
     }
 
     /// The vertical layer slider on the right of the view in Preview: the
@@ -1512,10 +1606,14 @@ impl Slicer {
                                 s.viewport_bounds = bounds;
                                 let mode = match s.mode {
                                     Mode::Preview if s.slices.result.is_some() => {
-                                        ViewMode::Preview(PreviewView {
+                                        let view = PreviewView {
                                             generation: s.slices.generation,
                                             top_layer: s.top_layer,
-                                        })
+                                        };
+                                        match s.inspection {
+                                            Some(inspect) => ViewMode::Inspect(view, inspect),
+                                            None => ViewMode::Preview(view),
+                                        }
                                     }
                                     // Until slices arrive, keep showing the models.
                                     _ => ViewMode::Prepare,
@@ -1578,13 +1676,16 @@ impl Slicer {
                             .absolute()
                             .top_3()
                             .left_3()
-                            .w(px(240.))
+                            .w(px(270.))
+                            .id("slice-summary")
+                            .max_h(px((f32::from(self.viewport_bounds.size.height) - 70.).max(260.)))
+                            .overflow_y_scroll()
                             .rounded_lg()
                             .bg(rgba(PANEL_BG, 0.92))
                             .border_1()
                             .border_color(rgb(PANEL_BORDER))
                             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-                            .child(self.render_slice_stats()),
+                            .child(self.render_slice_stats(cx)),
                     )
                 })
                 .when(preview && self.layer_count() > 0, |d| d.child(self.render_layer_slider(cx)))

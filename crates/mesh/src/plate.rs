@@ -93,6 +93,19 @@ impl Plate {
         Some(id)
     }
 
+    /// Place another instance of the same immutable mesh.
+    pub fn duplicate(&mut self, source: ObjectId) -> Option<ObjectId> {
+        let mut copy = self.get(source)?.clone();
+        let id = ObjectId(self.next_id);
+        self.next_id += 1;
+        copy.id = id;
+        copy.name.push_str(" copy");
+        copy.visible = true;
+        self.objects.push(copy);
+        self.arrange();
+        Some(id)
+    }
+
     pub fn remove(&mut self, id: ObjectId) -> Option<PlateObject> {
         let ix = self.objects.iter().position(|o| o.id == id)?;
         Some(self.objects.remove(ix))

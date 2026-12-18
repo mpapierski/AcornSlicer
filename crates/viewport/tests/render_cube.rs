@@ -172,3 +172,100 @@ fn render_sliced_preview_to_png() {
     assert_eq!(stale, cleared);
     assert_ne!(stale, full);
 }
+
+#[test]
+fn inspect_fdm_paths() {
+    use std::sync::atomic::AtomicBool;
+    use viewport::{Feature, Inspection, PathCache, PreviewView, ViewMode};
+    let gpu = match Gpu::headless() {
+        Ok(gpu) => gpu,
+        Err(e) => {
+            eprintln!("skipping path render: {e}");
+            return;
+        }
+    };
+    let mut plate = Plate::default();
+    let mut block = Mesh::cuboid([0.; 3], [32., 22., 8.]);
+    let hole = Mesh::cuboid([5., 5., 0.], [15., 17., 8.]);
+    for t in hole.positions.as_chunks::<3>().0 {
+        block.push_triangle(t[2], t[1], t[0]);
+    }
+    let id = plate.add("block", block).unwrap();
+    let s = slicer::Slicer::default();
+    let cancel = AtomicBool::new(false);
+    let r = s
+        .slice(
+            s.plan(
+                &plate,
+                Default::default(),
+                Default::default(),
+                &Default::default(),
+            ),
+            &cancel,
+        )
+        .unwrap();
+    let cache = PathCache::default();
+    let preview = cache.upload(&r, &gpu.device, 1 << 24, &cancel).unwrap();
+    let top = preview.layer_count() - 1;
+    let mut camera = OrbitCamera::default();
+    camera.frame(&plate.get(id).unwrap().world_bounds());
+    camera.pitch = 75f32.to_radians();
+    let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm, 4);
+    let _ = renderer.set_preview(preview, 1);
+    let view = PreviewView {
+        generation: 1,
+        top_layer: top,
+    };
+    let mut render = |mode| {
+        render_offscreen(
+            &gpu,
+            &mut renderer,
+            &camera,
+            SceneView {
+                plate: &plate,
+                selected: None,
+                mode,
+            },
+            W,
+            H,
+        )
+        .unwrap()
+    };
+    let full = render(ViewMode::Preview(view));
+    let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-output");
+    write_png(&out.join("paths.png"), &full);
+    let walls = render(ViewMode::Inspect(
+        view,
+        Inspection {
+            id,
+            feature: Feature::Walls,
+        },
+    ));
+    let fill = render(ViewMode::Inspect(
+        view,
+        Inspection {
+            id,
+            feature: Feature::Infill,
+        },
+    ));
+    let blue = |img: &[u8]| {
+        img.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[2].saturating_sub(p[0]) > 50)
+            .count()
+    };
+    let orange = |img: &[u8]| {
+        img.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[0].saturating_sub(p[2]) > 50)
+            .count()
+    };
+    assert!(blue(&full) > 200 && orange(&full) > 200);
+    assert!(blue(&fill) > 200 && orange(&fill) == 0);
+    assert!(orange(&walls) > 200 && blue(&walls) == 0);
+    let too_small = cache.upload(&r, &gpu.device, 2, &cancel).unwrap();
+    assert_eq!(too_small.layer_count(), 0);
+    assert_eq!(too_small.dropped_layers(), r.layers.len());
+}

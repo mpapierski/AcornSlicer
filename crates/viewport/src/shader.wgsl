@@ -125,3 +125,34 @@ fn vs_flat(@location(0) position: vec3<f32>, @location(1) color: vec4<f32>) -> L
 fn fs_flat(in: LineOut) -> @location(0) vec4<f32> {
     return in.color;
 }
+
+// One instance per path segment. Top and both sides of the bead are enough
+// for the layer preview. Extend the square ends slightly to join wall corners.
+@vertex
+fn vs_path(
+    @builtin(vertex_index) vertex: u32,
+    @location(0) ends: vec4<f32>,
+    @location(1) info: vec4<f32>,
+    @location(2) color: vec4<f32>,
+) -> LayerOut {
+    let dir = (ends.zw - ends.xy) / max(length(ends.zw - ends.xy), 0.000001);
+    let cross_dir = vec2<f32>(dir.y, -dir.x);
+    let quad = vertex / 6u;
+    let index = array<u32, 6>(0u, 1u, 2u, 0u, 2u, 3u)[vertex % 6u];
+    let last = (index == 1u || index == 2u) != (quad == 2u);
+    let upper = index >= 2u;
+    let is_top = quad == 0u;
+    let side = select(-1.0, 1.0, select(quad == 1u, !upper, is_top));
+    let end = select(ends.xy, ends.zw, last);
+    let radius = info.z * 0.5;
+    let extension = select(0.0, radius, color.a > 0.5);
+    let xy = end + cross_dir * (side * radius) + dir * select(-extension, extension, last);
+    let z = select(info.x, info.y, is_top || upper);
+    var out: LayerOut;
+    out.world = vec3<f32>(xy + object.offset.xy, z);
+    out.clip = frame.view_proj * vec4<f32>(out.world, 1.0);
+    out.normal = select(vec3<f32>(side * cross_dir, 0.0), vec3<f32>(0.0, 0.0, 1.0), is_top);
+    out.color = color.rgb * select(0.55, 1.0, info.w == object.params.z);
+    out.v = select(select(0.0, 1.0, upper), 0.5, is_top);
+    return out;
+}

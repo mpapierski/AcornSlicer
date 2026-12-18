@@ -96,6 +96,7 @@ impl PreviewMesh {
     pub fn upload_with(self, device: &wgpu::Device, cancel: &AtomicBool) -> Option<PreviewBuffers> {
         let PreviewMesh { walls, lines, ranges } = self;
         Some(PreviewBuffers {
+            paths: None,
             walls: VertexChunks::upload(device, "layer walls", &walls, cancel)?,
             lines: VertexChunks::upload(device, "layer outlines", &lines, cancel)?,
             ranges,
@@ -116,7 +117,12 @@ impl VertexChunks {
     const BYTES: usize = 8 << 20;
 
     /// `None` once `cancel` is set.
-    fn upload<T: Pod>(device: &wgpu::Device, label: &str, vertices: &[T], cancel: &AtomicBool) -> Option<Self> {
+    pub(crate) fn upload<T: Pod>(
+        device: &wgpu::Device,
+        label: &str,
+        vertices: &[T],
+        cancel: &AtomicBool,
+    ) -> Option<Self> {
         // A multiple of 6, so no triangle or line is split between buffers.
         let per = (Self::BYTES / size_of::<T>() / 6 * 6).max(6);
         let mut buffers = Vec::with_capacity(vertices.len().div_ceil(per));
@@ -178,7 +184,9 @@ fn split(per: u32, count: usize, range: Range<u32>) -> impl Iterator<Item = (usi
 }
 
 /// A preview in GPU buffers, for [`crate::Renderer::set_preview`].
+#[derive(Default)]
 pub struct PreviewBuffers {
+    pub(crate) paths: Option<crate::paths::Paths>,
     pub(crate) walls: VertexChunks,
     pub(crate) lines: VertexChunks,
     pub(crate) ranges: LayerRanges,
@@ -187,12 +195,16 @@ pub struct PreviewBuffers {
 impl PreviewBuffers {
     /// Layers included, counted from the bottom.
     pub fn layer_count(&self) -> usize {
-        self.ranges.layer_count()
+        self.paths
+            .as_ref()
+            .map_or_else(|| self.ranges.layer_count(), |paths| paths.layers)
     }
 
     /// Top layers left out because they did not fit in the vertex budget.
     pub fn dropped_layers(&self) -> usize {
-        self.ranges.dropped_layers
+        self.paths
+            .as_ref()
+            .map_or(self.ranges.dropped_layers, |paths| paths.dropped)
     }
 }
 

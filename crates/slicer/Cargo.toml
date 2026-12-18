@@ -1,0 +1,10 @@
+[package]
+name = "slicer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clipper2-rust = "2.0.4"
+mesh = { version = "0.1.0", path = "../mesh" }
+pipeline = { version = "0.1.0", path = "../pipeline" }

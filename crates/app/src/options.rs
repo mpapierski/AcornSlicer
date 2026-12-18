@@ -1,11 +1,13 @@
 //! Editable print options and their stepper rules.
 
 use mesh::SliceSettings;
+use slicer::{Density, Strength};
 
 /// Everything the Options pane edits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PrintOptions {
     pub slice: SliceSettings,
+    pub strength: Strength,
     pub bed_size: [f32; 2],
 }
 
@@ -13,6 +15,7 @@ impl Default for PrintOptions {
     fn default() -> Self {
         Self {
             slice: SliceSettings::default(),
+            strength: Strength::default(),
             bed_size: [220.0, 220.0],
         }
     }
@@ -24,14 +27,16 @@ pub enum OptionKey {
     FirstLayerHeight,
     BedWidth,
     BedDepth,
+    Walls,
+    Infill,
 }
 
-/// Groups of settings in the side panel: the bed under Printer, layer
-/// heights under Process > Quality.
+/// Printer settings and the Quality and Strength sections under Process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptionGroup {
     Bed,
     Quality,
+    Strength,
 }
 
 impl OptionGroup {
@@ -39,6 +44,7 @@ impl OptionGroup {
         match self {
             OptionGroup::Bed => "Bed size",
             OptionGroup::Quality => "Layer height",
+            OptionGroup::Strength => "Walls and infill",
         }
     }
 
@@ -58,15 +64,33 @@ pub struct OptionSpec {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 4] = [
+    pub const ALL: [OptionKey; 6] = [
         OptionKey::LayerHeight,
         OptionKey::FirstLayerHeight,
         OptionKey::BedWidth,
         OptionKey::BedDepth,
+        OptionKey::Walls,
+        OptionKey::Infill,
     ];
 
     pub fn spec(self) -> OptionSpec {
         match self {
+            OptionKey::Walls => OptionSpec {
+                label: "Wall loops",
+                step: 1.0,
+                min: 0.0,
+                max: 100.0,
+                decimals: 0,
+                unit: "",
+            },
+            OptionKey::Infill => OptionSpec {
+                label: "Infill",
+                step: 1.0,
+                min: 0.0,
+                max: 100.0,
+                decimals: 0,
+                unit: "%",
+            },
             OptionKey::LayerHeight => OptionSpec {
                 label: "Layer height",
                 step: 0.02,
@@ -104,6 +128,7 @@ impl OptionKey {
 
     pub fn group(self) -> OptionGroup {
         match self {
+            OptionKey::Walls | OptionKey::Infill => OptionGroup::Strength,
             OptionKey::LayerHeight | OptionKey::FirstLayerHeight => OptionGroup::Quality,
             OptionKey::BedWidth | OptionKey::BedDepth => OptionGroup::Bed,
         }
@@ -116,6 +141,8 @@ impl OptionKey {
 
     pub fn get(self, o: &PrintOptions) -> f32 {
         match self {
+            OptionKey::Walls => f32::from(o.strength.walls),
+            OptionKey::Infill => f32::from(o.strength.density.percent()),
             OptionKey::LayerHeight => o.slice.layer_height,
             OptionKey::FirstLayerHeight => o.slice.first_layer_height,
             OptionKey::BedWidth => o.bed_size[0],
@@ -125,6 +152,8 @@ impl OptionKey {
 
     fn set(self, o: &mut PrintOptions, v: f32) {
         match self {
+            OptionKey::Walls => o.strength.walls = v as u8,
+            OptionKey::Infill => o.strength.density = Density::new(v as u8).unwrap(),
             OptionKey::LayerHeight => o.slice.layer_height = v,
             OptionKey::FirstLayerHeight => o.slice.first_layer_height = v,
             OptionKey::BedWidth => o.bed_size[0] = v,
@@ -233,6 +262,20 @@ mod tests {
             v = stepped(v, &spec, 1);
         }
         assert_eq!(v, 0.3);
+    }
+
+    #[test]
+    fn strength_defaults_and_integer_limits() {
+        let mut o = PrintOptions::default();
+        assert_eq!(OptionKey::Walls.get(&o), 2.);
+        assert_eq!(OptionKey::Infill.get(&o), 15.);
+        assert!(OptionKey::Walls.set_value(&mut o, 3.8));
+        assert_eq!(o.strength.walls, 4);
+        assert!(OptionKey::Infill.set_value(&mut o, 120.));
+        assert_eq!(o.strength.density.percent(), 100);
+        assert!(!OptionKey::Infill.step(&mut o, 1));
+        assert!(OptionKey::Walls.set_value(&mut o, 0.));
+        assert!(!OptionKey::Walls.step(&mut o, -1));
     }
 
     #[test]

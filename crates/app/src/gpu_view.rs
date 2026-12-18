@@ -108,7 +108,7 @@ impl GpuViewport {
         self.gpu.device.clone()
     }
 
-    /// Shows slices uploaded with [`viewport::PreviewMesh::upload`], handing
+    /// Shows paths uploaded with [`viewport::PathCache::upload`], handing
     /// back the ones they replace, to be freed off the main thread.
     #[must_use]
     pub fn set_preview(&mut self, buffers: PreviewBuffers, generation: u64) -> Option<PreviewBuffers> {

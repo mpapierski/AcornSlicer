@@ -12,11 +12,82 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 | crate | what | deps |
 |---|---|---|
 | `crates/mesh` | binary + ASCII STL parser, `Aabb`, `Plate` scene (drop to z=0, grid arrange, ray pick), planar slicer (`slice_plate`) | none (wasm-friendly) |
-| `crates/viewport` | `OrbitCamera` (Z-up), `Renderer`: wgpu pipelines for lit meshes, bed fill + grid, selection highlight, slice preview (layer walls + current-layer outline), 4× MSAA, depth. Renders into any `wgpu::TextureView`. | wgpu, glam |
-| `crates/app` | GPUI binary `slicer`: slicer-style layout (Prepare/Preview tabs, Slice plate, folding Printer/Process sidebar that resizes and hides, tool and view strips over the viewport, vertical layer slider), file dialog, drag and drop | gpui, gpui_platform |
+| `crates/pipeline` | Typed computation graph, content fingerprints, shared work and execution traces | blake3, rayon |
+| `crates/slicer` | FDM stages, per-object options, integer polygon operations and plate paths | mesh, pipeline, clipper2-rust |
+| `crates/viewport` | Z-up camera, lit meshes, bed, path preview and stage inspection with 4× MSAA | wgpu, glam, slicer |
+| `crates/app` | GPUI binary `slicer` with Prepare and Preview tabs, settings, Slices inspector and layer slider | gpui, gpui_platform, mesh, slicer, viewport |
 
-## Slicing
+## Try the slicing pipeline
 
+1. Load a solid STL and choose **Slice plate**. **Process → Global → Strength**
+   starts at **2 wall loops** and **15% infill**. Click a field to type, or
+   scroll over it to step. **Quality** controls first and regular layer heights
+   (0.04–0.60 mm, both initially 0.20 mm).
+2. In **Process → Objects**, click **Copy**. Change only the copy’s infill to
+   30%. On a typical solid with room for infill, **Slices → Pipeline** shows
+   that only the copy’s infill and plate assembly ran. **Reset** returns that
+   field to the global setting and can reuse the original plate.
+3. Click a node to isolate its geometry on one layer. The inspector shows its
+   settings, path or loop count, input fingerprint, computation key and output
+   fingerprint. Compare **Fill area** output with **Infill** input. Click
+   **Show plate** to see all walls (orange) and infill (blue) through the
+   selected layer. Use the slider, ↑/↓, Shift for ten layers, or Home/End.
+   Press `1` for Prepare and `2` for Preview.
+
+**Ran** means this node computed a result. **Joined** means it shared a
+calculation that was in progress. **Cached** means the result was ready.
+The counts cover executed stages. Fill area and wall paths are two outputs
+of one wall stage. Inspecting them or changing layers never runs a stage.
+
+## How slicing works
+
+`slicer::Slicer::plan` builds an immutable graph of typed Rust ports for the
+visible objects. `Slicer::slice` evaluates its plate output. The report retains
+typed intermediate results and a trace for each stage.
+
+```text
+per object
+  mesh + Z + layer heights → contours → regions → classic walls + fill area
+                                                       │            │
+                                                       │            └─ density → rectilinear infill
+                                                       │                               │
+plate                                                  └─────────┬─────────────────────┘
+  instance IDs + XY offsets + layer heights ────────────────→ plate paths
+```
+
+The slicer rounds local XY to integer micrometres, unions closed contours
+using positive winding and offsets each region inward. With a fixed 0.45 mm
+line width, the first two wall centre lines lie 0.225 mm and 0.675 mm from
+the boundary. The remaining area starts at 0.90 mm. Offsets expand holes,
+and walls stop where the feature disappears. Open contours are flagged
+and visible in the Contours node, but excluded from regions. Rectilinear
+infill alternates X and Y each layer. At 15%, the nominal pitch is 3 mm.
+Zero walls gives infill the whole region. Zero infill leaves the walls alone.
+
+This milestone produces preview paths. It leaves out top and bottom skins,
+thin-wall recovery, supports, travel, print ordering and G-code emission.
+The plate retains local wall loops, open infill segments and instance
+transforms for a future motion planner.
+
+Each stage’s cache key hashes its Rust type, algorithm version, effective
+settings and input content. Infill consumes the remaining area’s fingerprint,
+so changing wall count only invalidates infill if that area changes. XY
+translation affects assembly alone. Separate instances with identical inputs
+can share work. The Rayon pool evaluates independent object branches in
+parallel. After a burst of edits the app waits 120 ms before starting a new
+request. An in-progress stage finishes for reuse, and only the latest
+revision can replace the preview.
+
+The process-local cache keeps multiple versions under an estimated 256 MiB
+budget, evicting least recently used results. The active report retains its
+own references. GPU buffers are shared by feature and geometry while live,
+with XY placement supplied separately. Preview uploads run on a worker in
+chunks of at most 8 MiB. If the combined preview and inspector geometry
+would exceed 1 GiB, the summary reports how many top layers were omitted.
+
+## Mesh cutting
+
+The FDM graph uses `mesh::slice_mesh` on each object. The lower-level
 `mesh::slice_plate(&plate, &SliceSettings { layer_height: 0.2, first_layer_height: 0.2 })`
 cuts every visible object at the middle of each layer and returns, per
 layer, closed contours in world XY: outer loops counter-clockwise, holes
@@ -56,33 +127,6 @@ counted. Points within a micron of the outline are
 dropped (Douglas-Peucker). At most 200,000 layers are made;
 `slice_plate_with` takes a cancel flag. The Benchy slices into 240 layers,
 758 contours, 0 open loops in about 140 ms.
-
-In the app, **Prepare** shows the meshes and **Preview** shows the slices:
-each contour edge is drawn as a one-layer-tall wall in the object's colour,
-the top visible layer is highlighted, and the slider (or ↑/↓, Shift for ×10,
-Home/End, `1`/`2` to switch modes) picks how many layers are shown. Slicing,
-building the preview geometry and uploading it into GPU buffers all run on a
-background thread whenever the plate or the options change while Preview is
-open (edits wait 120 ms, so a burst of clicks starts one job; a superseded
-job stops early). On Macs with shared CPU/GPU memory the vertices are
-written straight into the vertex buffers, with no staging copy and nothing
-submitted from the worker; elsewhere wgpu stages them and the UI thread
-sends them on. The buffers hold 8 MiB each, so creating one never holds up
-a frame for long (wgpu clears new buffers under a lock that presenting
-also takes). The UI thread only swaps the finished buffers in (the ones
-replaced are freed on a worker, since freeing a few hundred buffers takes
-long enough to stall a frame), and no CPU copy of the vertices is kept. A
-job cancelled while uploading stops between buffers. Memory the GPU is
-still using when a frame or a preview is let go is reclaimed by polling
-every 50 ms until the GPU has finished with it, so it comes back while the
-app sits idle too; nothing ever waits on the GPU. After a lost GPU (driver
-reset, eGPU unplugged) nothing panics: the viewport just stops drawing. Stale slices stay on screen with a "Re-slicing…" badge
-until the new ones land; slices made stale while in Prepare are freed, and
-Preview comes back to the same height afterwards. If a model needs more
-than 1 GiB of preview walls, the top layers are left out and the Slices
-summary says so. The sidebar's Process › Quality tab edits layer height
-(0.04–0.60 mm, default 0.20) and initial layer height, and Printer edits
-the bed size: click a field to type a value, or scroll over it to step.
 
 ## How the viewport is drawn
 
@@ -125,9 +169,11 @@ edge to resize it; « or Shift+Tab hides it.
 cargo test --workspace
 ```
 
-`crates/viewport/tests/render_cube.rs` renders a cube with the real pipelines
-into an offscreen texture, reads it back and writes
-`target/test-output/cube.png`, then checks the pixels.
+`crates/slicer/tests/flow.rs` checks the stage trace and geometry for edits,
+copies, placement changes, holes, disconnected parts and open surfaces.
+With a GPU, `crates/viewport/tests/render_cube.rs` checks rendered pixels
+for both the whole preview and isolated stages. It writes images including
+`target/test-output/paths.png`. GPU tests skip when no adapter is available.
 
 ## Build notes
 
