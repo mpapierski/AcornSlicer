@@ -126,6 +126,10 @@ impl Slicer {
     }
 
     pub(super) fn show_move(&mut self, requested: usize, cx: &mut Context<Self>) {
+        self.select_step(requested, false, cx);
+    }
+
+    pub(super) fn select_step(&mut self, requested: usize, filament: bool, cx: &mut Context<Self>) {
         let Some(last) = self.playback.count.checked_sub(1) else {
             return;
         };
@@ -137,6 +141,7 @@ impl Slicer {
         self.top_layer = m.layer.0;
         self.graph_object = Some(m.object);
         self.playback.current = Some(index);
+        self.code_inspector.follow(&report.gcode, index, filament);
         self.inspection = None;
         self.changed(cx);
     }

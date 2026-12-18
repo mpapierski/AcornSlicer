@@ -248,6 +248,22 @@ impl RetractionPlan {
         let stops = Artifact::new(events.iter().map(|e| e.before_move).collect());
         Self { events, stops }
     }
+
+    /// There is at most one E-only event immediately before each XYZ move.
+    pub(crate) fn interleave<'a, T: 'a>(
+        &'a self,
+        moves: impl Iterator<Item = T> + 'a,
+        filament: fn(FilamentMove) -> T,
+    ) -> impl Iterator<Item = T> + 'a {
+        let mut events = self.iter().copied().peekable();
+        moves.enumerate().flat_map(move |(i, movement)| {
+            events
+                .next_if(|e| e.before_move == i)
+                .map(filament)
+                .into_iter()
+                .chain(std::iter::once(movement))
+        })
+    }
 }
 impl std::ops::Deref for RetractionPlan {
     type Target = [FilamentMove];
@@ -379,7 +395,7 @@ impl Stage for EstimatePrint {
     }
 }
 
-/// Resolved plate motion for consumers such as preview and a future emitter.
+/// Resolved plate motion for preview and analysis.
 /// The original geometric plan stays independently addressable and cacheable.
 pub struct MachinePlan {
     pub print: Artifact<PrintPlan>,
@@ -406,21 +422,17 @@ impl MachinePlan {
     /// Interleave each optional filament command immediately before its
     /// geometric move without allocating a second copy of the toolpath.
     pub fn steps(&self) -> impl Iterator<Item = MachineStep<'_>> {
-        let mut events = self.retraction.iter().copied().peekable();
-        self.print
+        let moves = self
+            .print
             .segments()
             .enumerate()
-            .flat_map(move |(i, (from, movement))| {
-                let e = events.next_if(|e| e.before_move == i);
-                e.map(MachineStep::Filament)
-                    .into_iter()
-                    .chain(std::iter::once(MachineStep::Motion {
-                        from,
-                        movement,
-                        deposit: self.extrusion.deposits[i],
-                        rate: self.speed[i],
-                        motion: self.kinematics.moves[i],
-                    }))
-            })
+            .map(move |(i, (from, movement))| MachineStep::Motion {
+                from,
+                movement,
+                deposit: self.extrusion.deposits[i],
+                rate: self.speed[i],
+                motion: self.kinematics.moves[i],
+            });
+        self.retraction.interleave(moves, MachineStep::Filament)
     }
 }

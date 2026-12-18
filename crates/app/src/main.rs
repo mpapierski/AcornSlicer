@@ -188,6 +188,7 @@ struct Slicer {
     graph_object: Option<ObjectId>,
     warning_index: usize,
     playback: playback::Playback,
+    code_inspector: inspector::CodeInspector,
     viewport_bounds: Bounds<Pixels>,
     focus: FocusHandle,
     #[cfg(target_os = "macos")]
@@ -251,6 +252,7 @@ impl Slicer {
             graph_object: None,
             warning_index: 0,
             playback: playback::Playback::default(),
+            code_inspector: inspector::CodeInspector::default(),
             viewport_bounds: Bounds::default(),
             focus,
             #[cfg(target_os = "macos")]
@@ -522,6 +524,7 @@ impl Slicer {
         });
         let count = buffers.as_ref().map_or(0, PreviewBuffers::move_count);
         self.playback.publish(count, same_moves);
+        self.code_inspector.publish(&sliced.gcode, self.playback.current);
         if !self.slices.result.as_ref().is_some_and(|old| {
             old.machine.validation.fingerprint() == sliced.machine.validation.fingerprint()
         }) {
@@ -1652,7 +1655,10 @@ impl Slicer {
         };
 
         let preview = self.mode == Mode::Preview;
-        let summary_width = if self.pipeline_open { 370. } else { 308. };
+        let show_code = preview && self.code_inspector.open && self.slices.result.is_some();
+        let summary_width = if show_code {
+            (f32::from(self.viewport_bounds.size.width) - 164.).clamp(320., 468.)
+        } else if self.pipeline_open { 370. } else { 308. };
         let running = self.slices.running.is_some();
         let centre_note = if !preview {
             None
@@ -1795,7 +1801,8 @@ impl Slicer {
                 })
                 .when(!preview, |d| d.child(self.render_tool_strip(cx)))
                 .child(self.render_view_strip(cx))
-                .when(preview, |d| {
+                .when(show_code, |d| d.child(self.render_gcode(summary_width, cx)))
+                .when(preview && !show_code, |d| {
                     // Slice summary in the top-left corner of the view.
                     d.child(
                         div()

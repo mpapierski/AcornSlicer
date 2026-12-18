@@ -43,10 +43,12 @@ fn three_instances_two_slices_and_undo() {
     assert_eq!(
         computed(&base),
         [
+            "Commands",
             "Contours",
             "Contours",
             "Estimate",
             "Extrusion",
+            "G-code",
             "Infill",
             "Infill",
             "Infill",
@@ -107,8 +109,10 @@ fn three_instances_two_slices_and_undo() {
     assert_eq!(
         computed(&changed),
         [
+            "Commands",
             "Estimate",
             "Extrusion",
+            "G-code",
             "Infill",
             "Infill",
             "Kinematics",
@@ -131,8 +135,10 @@ fn three_instances_two_slices_and_undo() {
     assert_eq!(
         computed(&run(&s, &p, defaults, &opts)),
         [
+            "Commands",
             "Estimate",
             "Extrusion",
+            "G-code",
             "Kinematics",
             "Motion limits",
             "Plate",
@@ -146,8 +152,10 @@ fn three_instances_two_slices_and_undo() {
     assert_eq!(
         computed(&walls),
         [
+            "Commands",
             "Estimate",
             "Extrusion",
+            "G-code",
             "Infill",
             "Infill",
             "Kinematics",
@@ -225,8 +233,10 @@ fn zero_and_full_density_and_inheritance() {
     assert_eq!(
         computed(&r),
         [
+            "Commands",
             "Estimate",
             "Extrusion",
+            "G-code",
             "Infill",
             "Infill",
             "Kinematics",
@@ -317,9 +327,11 @@ fn independent_imports_share_content_but_z_changes_recut() {
     assert_eq!(
         computed(&initial),
         [
+            "Commands",
             "Contours",
             "Estimate",
             "Extrusion",
+            "G-code",
             "Infill",
             "Infill",
             "Kinematics",
@@ -363,8 +375,10 @@ fn independent_imports_share_content_but_z_changes_recut() {
     assert_eq!(
         computed(&single),
         [
+            "Commands",
             "Estimate",
             "Extrusion",
+            "G-code",
             "Kinematics",
             "Motion limits",
             "Plate",
@@ -421,9 +435,11 @@ fn recutting_at_new_heights_preserves_identical_local_paths() {
     assert_eq!(
         computed(&after),
         [
+            "Commands",
             "Contours",
             "Estimate",
             "Extrusion",
+            "G-code",
             "Kinematics",
             "Motion limits",
             "Plate",

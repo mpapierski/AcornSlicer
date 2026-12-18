@@ -13,7 +13,7 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 |---|---|---|
 | `crates/mesh` | binary + ASCII STL parser, `Aabb`, `Plate` scene (drop to z=0, grid arrange, ray pick), planar slicer (`slice_plate`) | none (wasm-friendly) |
 | `crates/pipeline` | Typed computation graph, content fingerprints, shared work and execution traces | blake3, rayon |
-| `crates/slicer` | FDM stages, per-object options, integer polygon operations and print planning | mesh, pipeline, clipper2-rust |
+| `crates/slicer` | FDM stages, per-object options, integer polygon operations, print planning and G-code preview | mesh, pipeline, clipper2-rust |
 | `crates/viewport` | Z-up camera, lit meshes, bed, path preview and stage inspection with 4× MSAA | wgpu, glam, slicer |
 | `crates/app` | GPUI binary `slicer` with Prepare and Preview tabs, settings, Slices inspector and layer slider | gpui, gpui_platform, mesh, slicer, viewport |
 
@@ -56,7 +56,8 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
    the layer view.
 7. In **Process → Global → Speed**, lower **Max volumetric flow** to 3 mm³/s.
    With default layer heights, the wall and infill moves slow down. Look for
-   **Speed**, **Kinematics** and **Estimate** to run while geometry stays cached.
+   **Speed**, **Kinematics**, **Estimate**, **Commands** and **G-code** to run
+   while geometry stays cached.
    Compare **Req. speed** with **Avg. speed**. Both use a scale from zero
    to the highest requested speed on the plate. **Avg. flow** shows the
    volume per move divided by its duration, scaled to the peak instantaneous
@@ -74,6 +75,14 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
    and **Kinematics**. On a sequential plate, changing just the toolhead
    radius reruns **Validation** alone. Returning to a previous profile can
    reuse all of its cached results.
+10. Open **Slices → G-code**. Select a motion line to highlight its segment
+    in yellow. Retract and prime lines select the move immediately following
+    them. Drag the move slider or use ←/→ to follow the motion in the listing.
+    Switch from **Plain** to **Annotated**, then return to **Slices**.
+    Only the **G-code** node should run on the first change. Click **Commands**
+    or **G-code** in the graph for counts, cache keys and a link to the listing.
+    This preview assumes the nozzle is already at the first extrusion point.
+    **Do not send it to a printer.**
 
 The Slices graph follows the typed port dependencies. It expands one object
 at a time and groups the other branches at the input to **Plate**. Dashed
@@ -88,11 +97,12 @@ executions. Inspecting the graph and scrubbing both previews reuse the report.
 
 `slicer::Slicer::plan` builds an immutable graph of typed Rust ports for the
 visible objects. `Slicer::plan_with` also accepts explicit `Planning` options.
-`Slicer::slice` evaluates the independent leaves `plan.estimate` and
-`plan.validation` together. The report retains the estimate in `run.value`,
-resolved motion and diagnostics in `machine`, assembled geometry in `plate`
-and an execution trace. Headless callers can evaluate either leaf independently
-or stop at `plan.print` for geometric motion.
+`Slicer::slice` evaluates the independent leaves `plan.estimate`, `plan.validation`
+and `plan.gcode` together. The report retains the estimate in `run.value`,
+resolved motion and diagnostics in `machine`, assembled geometry in `plate`,
+the typed `commands` and formatted `gcode` artifacts, and an execution trace.
+Headless callers can evaluate any leaf independently or stop at `plan.print`
+for geometric motion or `plan.commands` for the firmware-independent body.
 
 ```text
 per object    mesh + Z + layer heights → batched contours
@@ -121,6 +131,9 @@ machine       PrintPlan + filament settings → extrusion
               motion limits + speed + retract stops + corner setting → kinematics
               extrusion + kinematics + retraction → estimate
               PrintPlan + object bounds + build volume + clearance → validation
+
+output        PrintPlan + extrusion + feed ceilings + retraction → Commands
+              Commands + formatting style → G-code
 ```
 
 The slicer rounds local XY to integer micrometres, unions closed contours
@@ -224,9 +237,37 @@ also address extrusion, requested rates, directional limits and kinematics.
 affected move for each path diagnostic. `report.machine.steps()` interleaves
 motion and signed filament-only commands in execution order. On a motion
 step, `rate.actual_mm_s` is the flow-limited request and `motion.feed_mm_s`
-is the machine-limited feed ceiling for a future emitter. The modeled
+is the machine-limited feed ceiling used by the emitter. The modeled
 entry, peak and exit speeds describe the estimated motion under that ceiling.
-G-code, supports, bridges, thin-wall and gap recovery remain outside the preview.
+Supports, bridges, thin-wall and gap recovery remain outside the preview.
+
+### G-code inspection
+
+**Commands** preserves the execution order of either print sequence. The
+single-tool `CommandStream` records the required start position and typed
+travel, extrusion, retract and prime commands. Kinematics exposes the feed
+ceilings as a separate output. Changing only acceleration or junction deviation
+can change the estimate while preserving both output stages. Validation runs
+independently so warnings remain inspectable.
+
+**G-code** emits a deterministic Marlin-style motion body. The header records
+the assumed start in a comment, then selects millimetres (`G21`), absolute
+XYZ (`G90`) and relative filament (`M83`). Each command becomes one `G1` line.
+XYZ retains integer micrometre precision. Feed is converted to mm/min and
+rounded down to 0.001 mm/min. Deposition carries rounding error between
+segments at six decimal places. Retraction and prime use exactly opposite E
+distances. `Planning::gcode` selects `GcodeStyle::Plain` or `Annotated`.
+Empty jobs produce an empty listing.
+
+`report.gcode.as_str()` returns the text. `line`, `move_for_line` and
+`line_for_move` use zero-based indices in Rust. The virtualized inspector
+displays one-based numbers and only lays out visible rows. Header lines
+have no move. A move points to its XYZ line, even when a filament command
+precedes it. Without GPU playback the listing remains readable.
+
+The motion body omits homing, heating, initial positioning, startup priming,
+parking and shutdown. It is for inspection only. There is no print or export
+action.
 
 ### Reuse and preview budgets
 
@@ -385,6 +426,8 @@ resolved command order, retraction thresholds, time and cache reuse.
 `crates/slicer/tests/profile.rs` checks profile edits, validation independence,
 build volume, lifted travel, sequential clearance and motion continuity.
 The kinematics unit tests cover analytical move times and junction speeds.
+`crates/slicer/tests/gcode.rs` parses both output styles and print sequences
+to check coordinates, feeds, net filament, line links and cache reuse.
 With a GPU, `crates/viewport/tests/render_cube.rs` checks rendered pixels
 for the whole preview, isolated stages, move playback and metric colors.
 It writes images including `target/test-output/paths.png` and `target/test-output/motion.png`.

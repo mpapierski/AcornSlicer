@@ -71,8 +71,10 @@ fn seams_rotate_closed_walls_and_fill_snakes_in_local_space() {
     assert_eq!(
         ran(&front),
         BTreeSet::from([
+            "Commands",
             "Estimate",
             "Extrusion",
+            "G-code",
             "Kinematics",
             "Motion limits",
             "Order paths",
@@ -110,8 +112,10 @@ fn schedules_have_real_visits_and_continuous_travel_across_objects() {
     assert_eq!(
         ran(&sequential),
         BTreeSet::from([
+            "Commands",
             "Estimate",
             "Extrusion",
+            "G-code",
             "Kinematics",
             "Motion limits",
             "Retraction",
@@ -135,8 +139,10 @@ fn schedules_have_real_visits_and_continuous_travel_across_objects() {
     assert_eq!(
         ran(&lifted),
         BTreeSet::from([
+            "Commands",
             "Estimate",
             "Extrusion",
+            "G-code",
             "Kinematics",
             "Motion limits",
             "Retraction",
@@ -191,8 +197,10 @@ fn translation_and_undo_reuse_local_order_and_visits() {
     assert_eq!(
         ran(&moved),
         BTreeSet::from([
+            "Commands",
             "Estimate",
             "Extrusion",
+            "G-code",
             "Kinematics",
             "Motion limits",
             "Plate",

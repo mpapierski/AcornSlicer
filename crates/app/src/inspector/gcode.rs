@@ -1,0 +1,284 @@
+//! A virtualized view of the published motion body. Playback owns the move
+//! cursor. A filament line selects its following XYZ move in the viewport.
+use crate::{Slicer, widgets::*};
+use gpui::{
+    Context, FontWeight, ListHorizontalSizingBehavior, ScrollStrategy, UniformListScrollHandle, div,
+    prelude::*, px, rgb, uniform_list,
+};
+use slicer::{Gcode, GcodeStyle};
+
+#[derive(Default)]
+pub(crate) struct CodeInspector {
+    pub open: bool,
+    scroll: UniformListScrollHandle,
+    filament: bool,
+}
+
+impl CodeInspector {
+    fn line(&self, code: &Gcode, current: Option<usize>) -> Option<usize> {
+        let index = current?;
+        let motion = code.line_for_move(index)?;
+        if self.filament
+            && let Some(previous) = motion.checked_sub(1)
+            && code.move_for_line(previous) == Some(index)
+        {
+            return Some(previous);
+        }
+        Some(motion)
+    }
+
+    pub fn follow(&mut self, code: &Gcode, index: usize, filament: bool) {
+        self.filament = filament;
+        if self.open
+            && let Some(line) = self.line(code, Some(index))
+        {
+            self.scroll.scroll_to_item(line, ScrollStrategy::Center);
+        }
+    }
+
+    pub fn publish(&mut self, code: &Gcode, current: Option<usize>) {
+        if let Some(i) = current {
+            // Derive the new line from the move. A retraction edit may
+            // have inserted or removed any number of preceding lines.
+            let keep_filament = self.line(code, current) != code.line_for_move(i);
+            self.follow(code, i, keep_filament);
+        } else {
+            self.filament = false;
+            self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        }
+    }
+}
+
+impl Slicer {
+    pub(super) fn open_gcode(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = &self.slices.result else { return };
+        self.code_inspector.open = true;
+        self.code_inspector.publish(&r.gcode, self.playback.current);
+        self.inspection = None;
+        self.changed(cx);
+    }
+
+    pub(crate) fn render_gcode(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let r = self.slices.result.as_ref().unwrap();
+        let code = &r.gcode;
+        let active = self.code_inspector.line(code, self.playback.current);
+        let style_button = |id, label, style| {
+            scope_pill(id, label, self.options.planning.gcode == style)
+                .px_2()
+                .on_click(cx.listener(move |s, _, _, cx| {
+                    if s.options.planning.gcode != style {
+                        s.options.planning.gcode = style;
+                        s.plate_changed(cx);
+                    }
+                }))
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                small_button("back-to-slices", "‹ Slices")
+                    .text_color(rgb(ACCENT_HOVER))
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.code_inspector.open = false;
+                        s.changed(cx);
+                    })),
+            )
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("G-code"))
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .rounded_full()
+                    .p(px(2.))
+                    .bg(rgb(FIELD_BG))
+                    .child(style_button("plain-gcode", "Plain", GcodeStyle::Plain))
+                    .child(style_button(
+                        "annotated-gcode",
+                        "Annotated",
+                        GcodeStyle::Annotated,
+                    )),
+            );
+        let top = if f32::from(self.viewport_bounds.size.width) < 1090. {
+            78.
+        } else {
+            12.
+        };
+        let mut panel = div()
+            .id("gcode-panel")
+            .absolute()
+            .top(px(top))
+            .left_3()
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .text_xs()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(PANEL_BORDER))
+            .bg(rgba(PANEL_BG, 0.97))
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .child(header)
+            .child(hint("Inspection only · no startup or shutdown").text_color(rgb(WARN)));
+        if r.truncated || r.open_contours > 0 || !r.machine.validation.warnings.is_empty() {
+            panel =
+                panel.child(hint("Check Slices for geometry or machine warnings.").text_color(rgb(WARN)));
+        }
+        if !self.slices_current() {
+            panel = panel.child(
+                hint(if self.slices.running.is_some() {
+                    "Updating · showing previous G-code"
+                } else {
+                    "Out of date · see Slices for details"
+                })
+                .text_color(rgb(WARN)),
+            );
+        }
+        if code.line_count() == 0 {
+            return panel.child(hint("No path commands on this plate."));
+        }
+        let status = match (active, self.playback.current) {
+            (Some(line), Some(i)) => format!(
+                "Line {} · move {} · layer {}",
+                group_thousands(line + 1),
+                group_thousands(i + 1),
+                self.top_layer + 1
+            ),
+            _ if self.playback.count == 0 => "Move playback unavailable".into(),
+            _ => "Select a command to show its move".into(),
+        };
+        let range = format!("{} lines", group_thousands(code.line_count()));
+        let rows = uniform_list(
+            "gcode-lines",
+            code.line_count(),
+            cx.processor(move |s, visible: std::ops::Range<usize>, _, cx| {
+                let report = s.slices.result.as_ref().unwrap();
+                let code = &report.gcode;
+                visible
+                    .map(|line| {
+                        let text = code.line(line).unwrap();
+                        let selected = active == Some(line);
+                        let movement = code.move_for_line(line);
+                        let filament = movement.is_some_and(|i| code.line_for_move(i) != Some(line));
+                        let color = if selected {
+                            0xffed63
+                        } else if text.starts_with(';') {
+                            TEXT_DIM
+                        } else if filament {
+                            0xff98c3
+                        } else if movement.is_none() {
+                            0x8bcaff
+                        } else {
+                            TEXT
+                        };
+                        let row = div()
+                            .id(("gcode-row", line))
+                            .h(px(21.))
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .font_family("Menlo")
+                            .text_size(px(11.))
+                            .whitespace_nowrap()
+                            .text_color(rgb(color))
+                            .when(selected, |d| d.bg(rgba(0xffed63, 0.13)))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(60.))
+                                    .text_right()
+                                    .pr_2()
+                                    .text_color(rgb(TEXT_DIM))
+                                    .child((line + 1).to_string()),
+                            )
+                            .child(div().flex_none().child(text.to_owned()));
+                        row.when_some(movement.filter(|&i| i < s.playback.count), |d, i| {
+                            let travel = report.machine.print.moves[i].kind == slicer::MoveKind::Travel;
+                            d.cursor_pointer()
+                                .when(!selected, |d| d.hover(|d| d.bg(rgb(0x343a42))))
+                                .on_click(cx.listener(move |s, _, _, cx| {
+                                    s.playback.show_travel |= travel;
+                                    s.select_step(i, filament, cx);
+                                }))
+                        })
+                    })
+                    .collect()
+            }),
+        )
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .with_width_from_item(code.widest_line())
+        .track_scroll(&self.code_inspector.scroll)
+        .size_full();
+        let height = (f32::from(self.viewport_bounds.size.height) - top - 238.).clamp(96., 512.);
+        panel
+            .child(
+                div()
+                    .overflow_hidden()
+                    .bg(rgb(FIELD_BG))
+                    .rounded_md()
+                    .h(px(height))
+                    .child(rows),
+            )
+            .child(div().flex().justify_between().child(status).child(hint(range)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn cursor_tracks_filament_lines_and_falls_back_to_the_same_move_after_edits() {
+        let engine = slicer::Slicer::default();
+        let mut plate = mesh::Plate::default();
+        plate
+            .add("sample", mesh::Mesh::cuboid([0.; 3], [12., 12., 2.]))
+            .unwrap();
+        let run = |options| {
+            let plan = engine.plan_with(
+                &plate,
+                Default::default(),
+                Default::default(),
+                &Default::default(),
+                options,
+            );
+            engine.slice(plan, &AtomicBool::new(false)).unwrap()
+        };
+        let mut options = slicer::Planning::default();
+        let initial = run(options);
+        let mut inspector = CodeInspector {
+            open: true,
+            ..Default::default()
+        };
+        for event in initial.machine.retraction.iter().take(2) {
+            let i = event.before_move;
+            let xyz = initial.gcode.line_for_move(i).unwrap();
+            inspector.follow(&initial.gcode, i, true);
+            assert_eq!(inspector.line(&initial.gcode, Some(i)), Some(xyz - 1));
+            inspector.follow(&initial.gcode, i, false);
+            assert_eq!(inspector.line(&initial.gcode, Some(i)), Some(xyz));
+            assert_eq!(inspector.line(&initial.gcode, None), None);
+        }
+        let current = initial.machine.retraction[1].before_move;
+        inspector.follow(&initial.gcode, current, true);
+        options.gcode = GcodeStyle::Annotated;
+        let annotated = run(options);
+        inspector.publish(&annotated.gcode, Some(current));
+        let active = inspector.line(&annotated.gcode, Some(current)).unwrap();
+        assert!(annotated.gcode.line(active).unwrap().ends_with("; prime"));
+        options.machine.retraction.distance_um = 0;
+        let disabled = run(options);
+        inspector.publish(&disabled.gcode, Some(current));
+        assert_eq!(
+            inspector.line(&disabled.gcode, Some(current)),
+            disabled.gcode.line_for_move(current)
+        );
+        assert!(!inspector.filament);
+        inspector.publish(&initial.gcode, None);
+        assert_eq!(inspector.line(&initial.gcode, None), None);
+    }
+}

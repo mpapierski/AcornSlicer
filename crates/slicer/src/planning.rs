@@ -12,6 +12,7 @@ pub struct Planning {
     pub travel: Travel,
     pub machine: crate::MachineSettings,
     pub profile: crate::MachineProfile,
+    pub gcode: crate::GcodeStyle,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

@@ -1,5 +1,9 @@
 //! Headless FDM plan. PlateObject is the editable instance, Arc<Mesh> its
 //! shared asset. Assembly introduces the instance ID and XY placement.
+mod commands;
+pub use commands::{Command, CommandStream};
+mod gcode;
+pub use gcode::{Gcode, GcodeStyle};
 mod geometry;
 mod kinematics;
 pub use kinematics::{
@@ -258,6 +262,8 @@ pub struct Plan {
     pub kinematics: Port<KinematicPlan>,
     pub validation: Port<Validation>,
     pub estimate: Port<Estimate>,
+    pub commands: Port<CommandStream>,
+    pub gcode: Port<Gcode>,
 }
 
 /// The executor and mesh digests persist across preview generations.
@@ -419,6 +425,12 @@ impl Slicer {
             .zip(&kinematics)
             .zip(&retraction)
             .then(machine::EstimatePrint);
+        let feeds = kinematics.select("Feed ceilings", |p| &p.feeds);
+        let commands = print
+            .zip(&extrusion)
+            .zip(&feeds.zip(&retraction))
+            .then(commands::BuildCommands);
+        let gcode = commands.then(planning.gcode);
         Plan {
             branches,
             plate,
@@ -432,12 +444,17 @@ impl Slicer {
             kinematics,
             validation,
             estimate,
+            commands,
+            gcode,
         }
     }
     pub fn slice(&self, plan: Plan, superseded: &AtomicBool) -> Result<Report> {
-        // Both leaves are independently addressable. Join them for a full
-        // preview without making validation a dependency of the estimate.
-        let preview = plan.estimate.zip(&plan.validation).select("Preview", |p| &p.0);
+        // All three leaves remain independently addressable. A full preview
+        // joins their results without coupling their cache keys.
+        let preview = plan
+            .estimate
+            .zip(&plan.validation.zip(&plan.gcode))
+            .select("Preview", |p| &p.0);
         let run = self.engine.evaluate(&preview, superseded)?;
         let mut report = Report {
             machine: MachinePlan {
@@ -450,6 +467,8 @@ impl Slicer {
                 validation: run.output(&plan.validation).unwrap().clone(),
             },
             plate: run.output(&plan.plate).unwrap().clone(),
+            commands: run.output(&plan.commands).unwrap().clone(),
+            gcode: run.output(&plan.gcode).unwrap().clone(),
             run,
             plan,
             layers: vec![],
@@ -504,6 +523,8 @@ pub struct Report {
     pub plan: Plan,
     pub run: Evaluation<Estimate>,
     pub machine: MachinePlan,
+    pub commands: Artifact<CommandStream>,
+    pub gcode: Artifact<Gcode>,
     pub plate: Artifact<PlatePaths>,
     pub layers: Vec<Summary>,
     pub open_contours: usize,

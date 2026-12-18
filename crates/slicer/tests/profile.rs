@@ -70,7 +70,10 @@ fn profile_edits_reuse_material_and_invalidate_only_affected_leaves() {
     assert!(sharp.run.value.seconds() > slow.run.value.seconds());
     options.machine.retraction.speed_mm_s = 15;
     let retract = run(options);
-    assert_eq!(ran(&retract), BTreeSet::from(["Retraction", "Estimate"]));
+    assert_eq!(
+        ran(&retract),
+        BTreeSet::from(["Retraction", "Estimate", "Commands", "G-code"])
+    );
     assert_eq!(
         retract.run.value.retraction_seconds,
         sharp.run.value.retraction_seconds * 2.
@@ -79,7 +82,14 @@ fn profile_edits_reuse_material_and_invalidate_only_affected_leaves() {
     let compact = run(options);
     assert_eq!(
         ran(&compact),
-        BTreeSet::from(["Motion limits", "Kinematics", "Estimate", "Validation"])
+        BTreeSet::from([
+            "Motion limits",
+            "Kinematics",
+            "Estimate",
+            "Validation",
+            "Commands",
+            "G-code"
+        ])
     );
     options.profile = MachineProfile::STANDARD;
     options.machine.retraction.speed_mm_s = 30;

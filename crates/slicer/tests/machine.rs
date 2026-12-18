@@ -46,7 +46,10 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     let initial = run(options);
     options.machine.extrusion.filament_diameter_um = 3500;
     let diameter = run(options);
-    assert_eq!(ran(&diameter), BTreeSet::from(["Extrusion", "Estimate"]));
+    assert_eq!(
+        ran(&diameter),
+        BTreeSet::from(["Extrusion", "Estimate", "Commands", "G-code"])
+    );
     let demand = diameter.machine.extrusion.demand.fingerprint();
     assert_eq!(demand, initial.machine.extrusion.demand.fingerprint());
     assert_eq!(demand, diameter.event(&diameter.plan.speed).unwrap().input);
@@ -55,18 +58,24 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     near(diameter.run.value.seconds(), initial.run.value.seconds());
     options.machine.speed.max_flow_hundredths = 300;
     let limited = run(options);
-    assert_eq!(ran(&limited), BTreeSet::from(["Speed", "Kinematics", "Estimate"]));
+    assert_eq!(
+        ran(&limited),
+        BTreeSet::from(["Speed", "Kinematics", "Estimate", "Commands", "G-code"])
+    );
     assert!(limited.run.value.seconds() > diameter.run.value.seconds());
     assert!(limited.run.value.limited_moves > 0);
     options.machine.speed.travel_mm_s = 50;
     let slower = run(options);
-    assert_eq!(ran(&slower), BTreeSet::from(["Speed", "Kinematics", "Estimate"]));
+    assert_eq!(
+        ran(&slower),
+        BTreeSet::from(["Speed", "Kinematics", "Estimate", "Commands", "G-code"])
+    );
     assert!(slower.run.value.seconds() > limited.run.value.seconds());
     options.machine.retraction.distance_um = 0;
     let disabled = run(options);
     assert_eq!(
         ran(&disabled),
-        BTreeSet::from(["Retraction", "Kinematics", "Estimate"])
+        BTreeSet::from(["Retraction", "Kinematics", "Estimate", "Commands", "G-code"])
     );
     assert!(disabled.machine.retraction.is_empty());
     assert!(disabled.run.value.seconds() < slower.run.value.seconds());
@@ -78,7 +87,14 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     let more = run(options);
     assert_eq!(
         ran(&more),
-        BTreeSet::from(["Extrusion", "Speed", "Kinematics", "Estimate"])
+        BTreeSet::from([
+            "Extrusion",
+            "Speed",
+            "Kinematics",
+            "Estimate",
+            "Commands",
+            "G-code"
+        ])
     );
     near(more.run.value.volume_mm3, initial.run.value.volume_mm3 * 1.1);
     assert_eq!(

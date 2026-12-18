@@ -309,6 +309,13 @@ fn inspect_fdm_paths() {
     assert!(history != play(mid, false));
     assert!(history != play(mid - 1, true));
     assert!(play(0, true) != empty);
+    // The E-only row and the following travel must address the same
+    // highlighted segment, even though only one has XYZ coordinates.
+    let retract = r.gcode.as_str().lines().position(|l| l.starts_with("G1 E-")).unwrap();
+    let target = r.gcode.move_for_line(retract).unwrap();
+    let travel = play(target, true);
+    assert!(travel == play(r.gcode.move_for_line(retract + 1).unwrap(), true));
+    assert!(travel != play(target - 1, true));
     write_png(&out.join("motion.png"), &history);
     let mut previous = full.clone();
     for (mode, file) in [
@@ -384,6 +391,8 @@ fn metric_layers_follow_machine_edits_and_ignore_object_visit_order() {
     assert!(requested == render(5, options, ColorMode::Requested));
     options.machine.retraction.speed_mm_s = 15;
     assert!(low_accel == render(6, options, ColorMode::Speed));
+    options.gcode = slicer::GcodeStyle::Annotated;
+    assert!(low_accel == render(7, options, ColorMode::Speed));
     options.sequence = slicer::Sequence::ByObject;
-    assert!(requested == render(7, options, ColorMode::Requested), "the same layers must appear on both objects");
+    assert!(requested == render(8, options, ColorMode::Requested), "the same layers must appear on both objects");
 }

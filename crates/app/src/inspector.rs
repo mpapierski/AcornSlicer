@@ -4,7 +4,9 @@ use crate::{Slicer, widgets::*};
 use gpui::{Context, Div, FontWeight, div, prelude::*, rgb};
 use slicer::{Action, Branch, Dependency, Direction, Event, Fingerprint, LayerId, Report};
 use viewport::Feature;
+mod gcode;
 mod graph;
+pub(super) use gcode::CodeInspector;
 pub(crate) use graph::Selection;
 
 fn outcome(event: &Event) -> (&'static str, u32) {
@@ -442,6 +444,13 @@ impl Slicer {
                 .justify_between()
                 .items_center()
                 .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("Slices"))
+                .when(self.slices.result.is_some(), |d| {
+                    d.child(
+                        small_button("open-gcode", "G-code ›")
+                            .text_color(rgb(ACCENT_HOVER))
+                            .on_click(cx.listener(|s, _, _, cx| s.open_gcode(cx))),
+                    )
+                })
                 .when(self.inspection.is_some(), |d| {
                     d.child(
                         small_button("all-paths", "Show plate")
@@ -672,6 +681,13 @@ impl Slicer {
             }
             Some(key) => panel
                 .child(stage_detail(r, b, key, LayerId(self.top_layer)))
+                .when(matches!(key, Selection::Commands | Selection::Gcode), |d| {
+                    d.child(
+                        small_button("inspect-gcode", "Inspect G-code ›")
+                            .text_color(rgb(ACCENT_HOVER))
+                            .on_click(cx.listener(|s, _, _, cx| s.open_gcode(cx))),
+                    )
+                })
                 .when(key == Selection::Validation && !warnings.is_empty(), |d| {
                     d.child(self.warning_card(r, cx))
                 }),
@@ -854,6 +870,19 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(hint(
                     "Includes XYZ acceleration. Excludes heating, homing and machine overhead.",
                 ));
+        }
+        Selection::Commands => {
+            info = info
+                .child(prop_row("Commands", group_thousands(r.commands.steps.len())))
+                .child(prop_row("XYZ moves", group_thousands(r.machine.print.moves.len())))
+                .child(prop_row("Filament only", group_thousands(r.machine.retraction.len())))
+                .child(hint("Uses the feed ceiling for each move. Timing changes alone leave these commands cached."));
+        }
+        Selection::Gcode => {
+            info = info
+                .child(prop_row("Lines", group_thousands(r.gcode.line_count())))
+                .child(prop_row("Bytes", group_thousands(r.gcode.as_str().len())))
+                .child(hint("Inspection only · startup and shutdown are missing.").text_color(rgb(WARN)));
         }
         _ => unreachable!(),
     }

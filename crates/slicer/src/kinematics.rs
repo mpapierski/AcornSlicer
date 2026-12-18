@@ -154,9 +154,23 @@ impl Hash for Motion {
     }
 }
 
+/// The emitter consumes the feed ceiling, independently of timing and
+/// junction speeds. Expose that column as a separately keyed output.
+#[derive(Default)]
+pub(crate) struct Feeds(pub Vec<f64>);
+impl Hash for Feeds {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.0.len().hash(h);
+        for feed in &self.0 {
+            feed.to_bits().hash(h);
+        }
+    }
+}
+
 #[derive(Hash, Default)]
 pub struct KinematicPlan {
     pub moves: Vec<Motion>,
+    pub(crate) feeds: Artifact<Feeds>,
     pub axis_limited: usize,
     pub acceleration_limited: usize,
     pub flow_limited: usize,
@@ -174,6 +188,7 @@ impl Stage for Kinematics {
     );
     type Output = KinematicPlan;
     const NAME: &'static str = "Kinematics";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "Trapezoidal · {:.3} mm junction deviation",
@@ -240,10 +255,11 @@ impl Stage for Kinematics {
             plan.acceleration_limited += usize::from(peak2 < ceiling * ceiling);
             plan.max_requested_mm_s = plan.max_requested_mm_s.max(rate.requested_mm_s);
         }
+        plan.feeds = Artifact::new(Feeds(plan.moves.iter().map(|m| m.feed_mm_s).collect()));
         Ok(plan)
     }
     fn bytes(p: &KinematicPlan) -> usize {
-        p.moves.capacity() * size_of::<Motion>()
+        p.moves.capacity() * size_of::<Motion>() + p.feeds.0.capacity() * size_of::<f64>()
     }
 }
 

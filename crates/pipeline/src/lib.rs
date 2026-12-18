@@ -54,6 +54,11 @@ impl<T: Hash> Artifact<T> {
         }
     }
 }
+impl<T: Hash + Default> Default for Artifact<T> {
+    fn default() -> Self {
+        Self::new(T::default())
+    }
+}
 impl<T> Artifact<T> {
     pub fn fingerprint(&self) -> Fingerprint {
         self.fingerprint

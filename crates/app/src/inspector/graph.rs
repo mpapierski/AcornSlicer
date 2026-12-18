@@ -23,6 +23,8 @@ pub(crate) enum Selection {
     Kinematics,
     Validation,
     Estimate,
+    Commands,
+    Gcode,
     Other,
 }
 use Selection::*;
@@ -44,6 +46,8 @@ impl Selection {
             Kinematics => &r.plan.kinematics.node,
             Validation => &r.plan.validation.node,
             Estimate => &r.plan.estimate.node,
+            Commands => &r.plan.commands.node,
+            Gcode => &r.plan.gcode.node,
             Other => unreachable!("other branches are grouped"),
         }
     }
@@ -103,7 +107,7 @@ impl Selection {
 const WIDTH: f32 = 100.;
 const HEIGHT: f32 = 42.;
 const PITCH: f32 = 58.;
-const GRAPH_HEIGHT: f32 = 16. + 9. * PITCH + HEIGHT;
+const GRAPH_HEIGHT: f32 = 16. + 10. * PITCH + HEIGHT;
 
 #[derive(Clone, Copy)]
 struct Card {
@@ -148,6 +152,8 @@ fn layout(r: &Report) -> Vec<Card> {
         (Speed, 0, 8),
         (Kinematics, 1, 8),
         (Estimate, 1, 9),
+        (Commands, 1, 10),
+        (Gcode, 2, 10),
     ];
     if r.plan.branches.len() > 1 {
         cards.push((Other, 2, 5));
@@ -237,13 +243,28 @@ fn paint_wire(
         horizontal = (u - x).signum();
         path.move_to(p(x + horizontal * WIDTH / 2., v + HEIGHT / 2.));
         tip = p(u - horizontal * WIDTH / 2., v + HEIGHT / 2.);
+    } else if b.key == Commands && matches!(a.key, Travel | Kinematics) {
+        // Bypass the estimate on either side. Its timing is not an input.
+        let side = if a.key == Travel { 1. } else { -1. };
+        let lane = x + side * 56.;
+        let dest = u + side * 16.;
+        path.move_to(p(x + side * 35., y));
+        path.line_to(p(lane, y + 6.));
+        path.line_to(p(lane, v - 8.));
+        path.line_to(p(dest, v - 8.));
+        tip = p(dest, v);
+    } else if b.key == Commands && a.key == Retraction {
+        path.move_to(p(x, y));
+        path.line_to(p(x, v - 8.));
+        path.line_to(p(u + 36., v - 8.));
+        tip = p(u + 36., v);
     } else if b.key == Estimate && a.key == Retraction {
         path.move_to(p(x, y));
         path.line_to(p(x, v + HEIGHT / 2.));
         horizontal = -1.;
         tip = p(u + WIDTH / 2., v + HEIGHT / 2.);
     } else if (b.key == Order && a.key == Geometry(Feature::Walls))
-        || (b.key == Estimate && a.key == Extrusion)
+        || (matches!(b.key, Estimate | Commands) && a.key == Extrusion)
     {
         path.move_to(p(x - WIDTH / 2., a.y() + HEIGHT / 2.));
         path.line_to(p(2., a.y() + HEIGHT / 2.));
@@ -356,7 +377,9 @@ impl Slicer {
                             s.choose_branch(1, cx);
                             return;
                         }
-                        s.playback.current = None;
+                        if !matches!(key, Commands | Gcode) {
+                            s.playback.current = None;
+                        }
                         s.inspection = (!active).then_some(key);
                         if !active {
                             match key {
@@ -432,11 +455,13 @@ mod tests {
                 assert_eq!(inputs(Validation), [Travel]);
                 assert_eq!(inputs(Kinematics), [Limits, Speed, Retraction]);
                 assert_eq!(inputs(Estimate), [Extrusion, Kinematics, Retraction]);
+                assert_eq!(inputs(Commands), [Travel, Extrusion, Kinematics, Retraction]);
+                assert_eq!(inputs(Gcode), [Commands]);
                 for c in &cards {
                     if !matches!(c.key, Geometry(Contours) | Other) {
                         assert!(!inputs(c.key).is_empty(), "{:?}", c.key);
                     }
-                    if !matches!(c.key, Estimate | Validation) {
+                    if !matches!(c.key, Estimate | Validation | Gcode) {
                         assert!(wires.iter().any(|(from, _)| from.key == c.key), "{:?}", c.key);
                     }
                 }
@@ -472,7 +497,7 @@ mod tests {
             let expected = match c.key {
                 Direction => TEXT_DIM,
                 Schedule | Travel | Extrusion | Speed | Retraction | Limits | Kinematics | Validation
-                | Estimate => 0xffbd70,
+                | Estimate | Commands | Gcode => 0xffbd70,
                 _ => 0x65d79c,
             };
             assert_eq!(color, expected, "{:?}", c.key);
