@@ -215,7 +215,9 @@ impl Motion {
                 encode(rate.requested_mm_s as f64, scale),
                 encode(deposit.length_mm / motion.seconds, scale),
                 encode(deposit.volume_mm3 / motion.seconds, peaks.peak_flow_mm3_s),
-                encode(deposit.filament_mm, peaks.peak_filament_mm),
+                // A single filament area cancels in the ratio. Changing
+                // diameter updates the mm legend and reuses this buffer.
+                encode(deposit.volume_mm3, machine.extrusion.volumes.peak_mm3),
             ]);
         }
         strokes.upload_aligned(device, "move metrics", &metrics, cancel)

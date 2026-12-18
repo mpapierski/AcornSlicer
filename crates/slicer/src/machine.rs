@@ -86,16 +86,27 @@ impl Hash for FlowDemand {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Deposit {
-    /// XYZ distance, including travel. Travel has zero volume and filament.
+    /// XYZ distance, including travel. Travel has zero deposited volume.
     pub length_mm: f64,
     pub volume_mm3: f64,
-    pub filament_mm: f64,
 }
 impl Hash for Deposit {
     fn hash<H: Hasher>(&self, h: &mut H) {
         self.length_mm.to_bits().hash(h);
         self.volume_mm3.to_bits().hash(h);
-        self.filament_mm.to_bits().hash(h);
+    }
+}
+
+/// Sufficient for single-tool consumption and the extrusion color scale.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VolumeStats {
+    pub total_mm3: f64,
+    pub peak_mm3: f64,
+}
+impl Hash for VolumeStats {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.total_mm3.to_bits().hash(h);
+        self.peak_mm3.to_bits().hash(h);
     }
 }
 
@@ -103,24 +114,26 @@ impl Hash for Deposit {
 pub struct ExtrusionPlan {
     pub deposits: Vec<Deposit>,
     pub demand: Artifact<Vec<FlowDemand>>,
+    pub volumes: Artifact<VolumeStats>,
 }
 
-impl Stage for ExtrusionSettings {
+#[derive(Hash)]
+pub(crate) struct Deposition {
+    pub multiplier_permille: u32,
+}
+impl Stage for Deposition {
     type Input = PrintPlan;
     type Output = ExtrusionPlan;
     const NAME: &'static str = "Extrusion";
     fn settings(&self) -> String {
-        format!(
-            "Ø {} mm · ×{}",
-            self.filament_diameter_um as f64 / 1000.,
-            self.multiplier_permille as f64 / 1000.
-        )
+        format!("Deposited volume · ×{}", self.multiplier_permille as f64 / 1000.)
     }
     fn run(&self, plan: &PrintPlan) -> Result<ExtrusionPlan> {
-        if self.filament_diameter_um == 0 || self.multiplier_permille == 0 {
-            return Err("Filament diameter and extrusion multiplier must be positive".into());
+        if self.multiplier_permille == 0 {
+            return Err("Extrusion multiplier must be positive".into());
         }
-        let filament_area = std::f64::consts::PI * (self.filament_diameter_um as f64 / 2000.).powi(2);
+        let mut volumes = VolumeStats::default();
+        let mut correction = 0.;
         let mut deposits = Vec::with_capacity(plan.moves.len());
         let mut demand = Vec::with_capacity(plan.moves.len());
         for (from, m) in plan.segments() {
@@ -135,23 +148,110 @@ impl Stage for ExtrusionSettings {
                 m.width_um as f64 * m.height_um as f64 * self.multiplier_permille as f64 / 1e9
             };
             let volume_mm3 = area_mm2 * length_mm;
+            // Compensate for lost low bits when summing in execution order.
+            // Reordering the same deposits should preserve the usage key.
+            let total = volumes.total_mm3;
+            let sum = total + volume_mm3;
+            correction += if total >= volume_mm3 {
+                (total - sum) + volume_mm3
+            } else {
+                (volume_mm3 - sum) + total
+            };
+            volumes.total_mm3 = sum;
+            volumes.peak_mm3 = volumes.peak_mm3.max(volume_mm3);
             deposits.push(Deposit {
                 length_mm,
                 volume_mm3,
-                filament_mm: volume_mm3 / filament_area,
             });
             demand.push(FlowDemand {
                 kind: m.kind,
                 area_mm2,
             });
         }
+        volumes.total_mm3 += correction;
         Ok(ExtrusionPlan {
             deposits,
             demand: Artifact::new(demand),
+            volumes: Artifact::new(volumes),
         })
     }
     fn bytes(p: &ExtrusionPlan) -> usize {
-        p.deposits.capacity() * size_of::<Deposit>() + p.demand.capacity() * size_of::<FlowDemand>()
+        p.deposits.capacity() * size_of::<Deposit>()
+            + p.demand.capacity() * size_of::<FlowDemand>()
+            + size_of::<VolumeStats>()
+    }
+}
+
+/// Converts deposited volume into linear E. Retraction and prime distances
+/// are already lengths of filament and never pass through this mapping.
+#[derive(Clone, Copy, Debug)]
+pub struct FilamentMapping {
+    area_mm2: f64,
+}
+impl FilamentMapping {
+    pub fn new(diameter_um: u32) -> Result<Self> {
+        if diameter_um == 0 {
+            return Err("Filament diameter must be positive".into());
+        }
+        Ok(Self {
+            area_mm2: std::f64::consts::PI * (diameter_um as f64 / 2000.).powi(2),
+        })
+    }
+
+    pub fn length_mm(self, volume_mm3: f64) -> f64 {
+        volume_mm3 / self.area_mm2
+    }
+}
+impl Hash for FilamentMapping {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.area_mm2.to_bits().hash(h);
+    }
+}
+
+#[derive(Hash)]
+pub struct FilamentPlan {
+    pub mapping: Artifact<FilamentMapping>,
+    pub usage: Artifact<FilamentUsage>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FilamentUsage {
+    pub volume_mm3: f64,
+    pub filament_mm: f64,
+    pub peak_filament_mm: f64,
+}
+impl Hash for FilamentUsage {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.volume_mm3.to_bits().hash(h);
+        self.filament_mm.to_bits().hash(h);
+        self.peak_filament_mm.to_bits().hash(h);
+    }
+}
+
+#[derive(Hash)]
+pub(crate) struct MapFilament {
+    pub diameter_um: u32,
+}
+impl Stage for MapFilament {
+    type Input = VolumeStats;
+    type Output = FilamentPlan;
+    const NAME: &'static str = "Filament";
+    fn settings(&self) -> String {
+        format!("Ø {} mm · volume to linear E", self.diameter_um as f64 / 1000.)
+    }
+    fn run(&self, volumes: &VolumeStats) -> Result<FilamentPlan> {
+        let mapping = FilamentMapping::new(self.diameter_um)?;
+        Ok(FilamentPlan {
+            mapping: Artifact::new(mapping),
+            usage: Artifact::new(FilamentUsage {
+                volume_mm3: volumes.total_mm3,
+                filament_mm: mapping.length_mm(volumes.total_mm3),
+                peak_filament_mm: mapping.length_mm(volumes.peak_mm3),
+            }),
+        })
+    }
+    fn bytes(_: &FilamentPlan) -> usize {
+        size_of::<FilamentPlan>() + size_of::<FilamentMapping>() + size_of::<FilamentUsage>()
     }
 }
 
@@ -324,71 +424,107 @@ impl Stage for RetractionSettings {
     }
 }
 
-#[derive(Debug, Default)]
-pub struct Estimate {
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timing {
     pub motion_seconds: f64,
     pub retraction_seconds: f64,
-    pub volume_mm3: f64,
-    pub filament_mm: f64,
     pub peak_speed_mm_s: f64,
     pub max_average_mm_s: f64,
     pub peak_flow_mm3_s: f64,
-    pub peak_filament_mm: f64,
     pub limited_moves: usize,
 }
-impl Estimate {
+impl Timing {
     pub fn seconds(&self) -> f64 {
         self.motion_seconds + self.retraction_seconds
     }
 }
-impl Hash for Estimate {
+impl Hash for Timing {
     fn hash<H: Hasher>(&self, h: &mut H) {
         self.motion_seconds.to_bits().hash(h);
         self.retraction_seconds.to_bits().hash(h);
-        self.volume_mm3.to_bits().hash(h);
-        self.filament_mm.to_bits().hash(h);
         self.peak_speed_mm_s.to_bits().hash(h);
         self.max_average_mm_s.to_bits().hash(h);
         self.peak_flow_mm3_s.to_bits().hash(h);
-        self.peak_filament_mm.to_bits().hash(h);
         self.limited_moves.hash(h);
+    }
+}
+
+#[derive(Hash)]
+pub(crate) struct EstimateTime;
+impl Stage for EstimateTime {
+    type Input = (
+        Artifact<(Artifact<ExtrusionPlan>, Artifact<KinematicPlan>)>,
+        Artifact<RetractionPlan>,
+    );
+    type Output = Timing;
+    const NAME: &'static str = "Timing";
+    fn settings(&self) -> String {
+        "Acceleration-aware XYZ · constant-speed retract and prime".into()
+    }
+    fn run(&self, input: &Self::Input) -> Result<Timing> {
+        let (extrusion, kinematics) = &*input.0;
+        let mut result = Timing {
+            limited_moves: kinematics.flow_limited,
+            ..Default::default()
+        };
+        for (i, (d, motion)) in extrusion.deposits.iter().zip(&kinematics.moves).enumerate() {
+            result.motion_seconds += motion.seconds;
+            result.peak_speed_mm_s = result.peak_speed_mm_s.max(motion.peak_mm_s);
+            result.max_average_mm_s = result.max_average_mm_s.max(d.length_mm / motion.seconds);
+            result.peak_flow_mm3_s = result
+                .peak_flow_mm3_s
+                .max(motion.peak_mm_s * extrusion.demand[i].area_mm2);
+        }
+        for e in input.1.iter() {
+            result.retraction_seconds += e.delta_um.unsigned_abs() as f64 / 1000. / e.speed_mm_s as f64;
+        }
+        Ok(result)
+    }
+    fn bytes(_: &Timing) -> usize {
+        size_of::<Timing>()
+    }
+}
+
+/// Constant-size summary of the independent time and consumption branches.
+#[derive(Debug, Default)]
+pub struct Estimate {
+    pub timing: Timing,
+    pub volume_mm3: f64,
+    pub filament_mm: f64,
+    pub peak_filament_mm: f64,
+}
+impl std::ops::Deref for Estimate {
+    type Target = Timing;
+    fn deref(&self) -> &Timing {
+        &self.timing
+    }
+}
+impl Hash for Estimate {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.timing.hash(h);
+        self.volume_mm3.to_bits().hash(h);
+        self.filament_mm.to_bits().hash(h);
+        self.peak_filament_mm.to_bits().hash(h);
     }
 }
 
 #[derive(Hash)]
 pub(crate) struct EstimatePrint;
 impl Stage for EstimatePrint {
-    type Input = (
-        Artifact<(Artifact<ExtrusionPlan>, Artifact<KinematicPlan>)>,
-        Artifact<RetractionPlan>,
-    );
+    type Input = (Artifact<Timing>, Artifact<FilamentUsage>);
     type Output = Estimate;
     const NAME: &'static str = "Estimate";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
-        "Acceleration-aware XYZ · constant-speed retract and prime".into()
+        "Combine time and material totals".into()
     }
-    fn run(&self, input: &Self::Input) -> Result<Estimate> {
-        let (extrusion, kinematics) = &*input.0;
-        let mut result = Estimate {
-            limited_moves: kinematics.flow_limited,
-            ..Default::default()
-        };
-        for (i, (d, motion)) in extrusion.deposits.iter().zip(&kinematics.moves).enumerate() {
-            result.motion_seconds += motion.seconds;
-            result.volume_mm3 += d.volume_mm3;
-            result.filament_mm += d.filament_mm;
-            result.peak_speed_mm_s = result.peak_speed_mm_s.max(motion.peak_mm_s);
-            result.max_average_mm_s = result.max_average_mm_s.max(d.length_mm / motion.seconds);
-            result.peak_flow_mm3_s = result
-                .peak_flow_mm3_s
-                .max(motion.peak_mm_s * extrusion.demand[i].area_mm2);
-            result.peak_filament_mm = result.peak_filament_mm.max(d.filament_mm);
-        }
-        for e in input.1.iter() {
-            result.retraction_seconds += e.delta_um.unsigned_abs() as f64 / 1000. / e.speed_mm_s as f64;
-        }
-        Ok(result)
+    fn run(&self, (timing, usage): &Self::Input) -> Result<Estimate> {
+        Ok(Estimate {
+            timing: **timing,
+            volume_mm3: usage.volume_mm3,
+            filament_mm: usage.filament_mm,
+            peak_filament_mm: usage.peak_filament_mm,
+        })
     }
     fn bytes(_: &Estimate) -> usize {
         size_of::<Estimate>()
@@ -400,6 +536,7 @@ impl Stage for EstimatePrint {
 pub struct MachinePlan {
     pub print: Artifact<PrintPlan>,
     pub extrusion: Artifact<ExtrusionPlan>,
+    pub filament: Artifact<FilamentPlan>,
     pub speed: Artifact<SpeedPlan>,
     pub retraction: Artifact<RetractionPlan>,
     pub limits: Artifact<MotionLimits>,
@@ -412,6 +549,8 @@ pub enum MachineStep<'a> {
         from: Position,
         movement: &'a Move,
         deposit: Deposit,
+        /// Linear feed for inspection, resolved from the volumetric deposit.
+        filament_mm: f64,
         /// Feature request after flow limiting, before axis constraints.
         rate: Rate,
         /// Use motion.feed_mm_s as the commanded feed ceiling.
@@ -419,6 +558,12 @@ pub enum MachineStep<'a> {
     },
 }
 impl MachinePlan {
+    pub fn filament_mm(&self, index: usize) -> f64 {
+        self.filament
+            .mapping
+            .length_mm(self.extrusion.deposits[index].volume_mm3)
+    }
+
     /// Interleave each optional filament command immediately before its
     /// geometric move without allocating a second copy of the toolpath.
     pub fn steps(&self) -> impl Iterator<Item = MachineStep<'_>> {
@@ -430,6 +575,7 @@ impl MachinePlan {
                 from,
                 movement,
                 deposit: self.extrusion.deposits[i],
+                filament_mm: self.filament_mm(i),
                 rate: self.speed[i],
                 motion: self.kinematics.moves[i],
             });

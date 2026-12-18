@@ -345,6 +345,8 @@ fn edits_are_scoped_to_their_stage_and_object_and_undo_is_warm() {
                     | "Speed"
                     | "Retraction"
                     | "Estimate"
+                    | "Timing"
+                    | "Filament"
                     | "Commands"
                     | "G-code"
                     | "Kinematics"

@@ -406,7 +406,7 @@ pub(super) fn move_readout(machine: &slicer::MachinePlan, index: usize) -> Strin
         "{speed}{axis}  ·  avg {:.2} mm/s  ·  {:.2} mm³/s  ·  {:.3} mm filament  ·  {:.3} mm³  ·  {:.1} ms",
         deposit.length_mm / motion.seconds,
         deposit.volume_mm3 / motion.seconds,
-        deposit.filament_mm,
+        machine.filament_mm(index),
         deposit.volume_mm3,
         motion.seconds * 1000.
     );
@@ -476,5 +476,17 @@ mod tests {
         assert!(travel.contains("0.000 mm filament"));
         let resume = move_readout(m, m.retraction[1].before_move);
         assert!(resume.starts_with("Prime 0.80 mm first"));
+        settings.machine.extrusion.filament_diameter_um *= 2;
+        let plan = s.plan_with(
+            &plate,
+            Default::default(),
+            Default::default(),
+            &Default::default(),
+            settings,
+        );
+        let wider = s.slice(plan, &AtomicBool::new(false)).unwrap();
+        let adjusted = move_readout(&wider.machine, 0);
+        assert!(adjusted.contains(&format!("{:.3} mm filament", m.filament_mm(0) / 4.)));
+        assert_eq!(travel, move_readout(&wider.machine, m.retraction[0].before_move));
     }
 }

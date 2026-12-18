@@ -52,7 +52,7 @@ fn profile_edits_reuse_material_and_invalidate_only_affected_leaves() {
     let slow = run(options);
     assert_eq!(
         ran(&slow),
-        BTreeSet::from(["Motion limits", "Kinematics", "Estimate"])
+        BTreeSet::from(["Motion limits", "Kinematics", "Timing", "Estimate"])
     );
     assert!(slow.run.value.seconds() > initial.run.value.seconds());
     assert_eq!(slow.run.value.filament_mm, initial.run.value.filament_mm);
@@ -66,13 +66,13 @@ fn profile_edits_reuse_material_and_invalidate_only_affected_leaves() {
     );
     options.profile.junction_deviation_um = 0;
     let sharp = run(options);
-    assert_eq!(ran(&sharp), BTreeSet::from(["Kinematics", "Estimate"]));
+    assert_eq!(ran(&sharp), BTreeSet::from(["Kinematics", "Timing", "Estimate"]));
     assert!(sharp.run.value.seconds() > slow.run.value.seconds());
     options.machine.retraction.speed_mm_s = 15;
     let retract = run(options);
     assert_eq!(
         ran(&retract),
-        BTreeSet::from(["Retraction", "Estimate", "Commands", "G-code"])
+        BTreeSet::from(["Retraction", "Timing", "Estimate", "Commands", "G-code"])
     );
     assert_eq!(
         retract.run.value.retraction_seconds,
@@ -85,6 +85,7 @@ fn profile_edits_reuse_material_and_invalidate_only_affected_leaves() {
         BTreeSet::from([
             "Motion limits",
             "Kinematics",
+            "Timing",
             "Estimate",
             "Validation",
             "Commands",

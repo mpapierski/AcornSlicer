@@ -395,4 +395,8 @@ fn metric_layers_follow_machine_edits_and_ignore_object_visit_order() {
     assert!(low_accel == render(7, options, ColorMode::Speed));
     options.sequence = slicer::Sequence::ByObject;
     assert!(requested == render(8, options, ColorMode::Requested), "the same layers must appear on both objects");
+    let extrusion = render(9, options, ColorMode::Extrusion);
+    options.machine.extrusion.filament_diameter_um = 2850;
+    assert!(extrusion == render(10, options, ColorMode::Extrusion),
+        "a common filament area cancels in the normalized extrusion colors");
 }

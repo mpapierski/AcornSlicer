@@ -13,8 +13,9 @@ mod validation;
 pub use validation::{Axis, Validation, Warning, WarningKind};
 mod machine;
 pub use machine::{
-    Deposit, Estimate, ExtrusionPlan, ExtrusionSettings, FilamentMove, FlowDemand, MachinePlan,
-    MachineSettings, MachineStep, Rate, RetractionPlan, RetractionSettings, SpeedPlan, SpeedSettings,
+    Deposit, Estimate, ExtrusionPlan, ExtrusionSettings, FilamentMapping, FilamentMove, FilamentPlan,
+    FilamentUsage, FlowDemand, MachinePlan, MachineSettings, MachineStep, Rate, RetractionPlan,
+    RetractionSettings, SpeedPlan, SpeedSettings, Timing, VolumeStats,
 };
 mod planning;
 pub use planning::{
@@ -256,11 +257,13 @@ pub struct Plan {
     pub schedule: Port<Schedule>,
     pub print: Port<PrintPlan>,
     pub extrusion: Port<ExtrusionPlan>,
+    pub filament: Port<FilamentPlan>,
     pub speed: Port<SpeedPlan>,
     pub retraction: Port<RetractionPlan>,
     pub limits: Port<MotionLimits>,
     pub kinematics: Port<KinematicPlan>,
     pub validation: Port<Validation>,
+    pub timing: Port<Timing>,
     pub estimate: Port<Estimate>,
     pub commands: Port<CommandStream>,
     pub gcode: Port<Gcode>,
@@ -410,7 +413,14 @@ impl Slicer {
         let plate = Port::gather(parts).then(Assemble { heights, placements });
         let schedule = plate.select("Visits", |p| &p.visits).then(planning.sequence);
         let print = plate.zip(&schedule).then(planning.travel);
-        let extrusion = print.then(planning.machine.extrusion);
+        let extrusion = print.then(machine::Deposition {
+            multiplier_permille: planning.machine.extrusion.multiplier_permille,
+        });
+        let filament = extrusion
+            .select("Volume totals", |p| &p.volumes)
+            .then(machine::MapFilament {
+                diameter_um: planning.machine.extrusion.filament_diameter_um,
+            });
         let speed = extrusion
             .select("Flow demand", |p| &p.demand)
             .then(planning.machine.speed);
@@ -421,16 +431,21 @@ impl Slicer {
             junction_deviation_um: planning.profile.junction_deviation_um,
         });
         let validation = print.then(validate);
-        let estimate = extrusion
+        let timing = extrusion
             .zip(&kinematics)
             .zip(&retraction)
+            .then(machine::EstimateTime);
+        let estimate = timing
+            .zip(&filament.select("Consumption", |f| &f.usage))
             .then(machine::EstimatePrint);
         let feeds = kinematics.select("Feed ceilings", |p| &p.feeds);
         let commands = print
             .zip(&extrusion)
             .zip(&feeds.zip(&retraction))
             .then(commands::BuildCommands);
-        let gcode = commands.then(planning.gcode);
+        let gcode = commands
+            .zip(&filament.select("Linear E", |f| &f.mapping))
+            .then(planning.gcode);
         Plan {
             branches,
             plate,
@@ -438,11 +453,13 @@ impl Slicer {
             schedule,
             print,
             extrusion,
+            filament,
             speed,
             retraction,
             limits,
             kinematics,
             validation,
+            timing,
             estimate,
             commands,
             gcode,
@@ -460,6 +477,7 @@ impl Slicer {
             machine: MachinePlan {
                 print: run.output(&plan.print).unwrap().clone(),
                 extrusion: run.output(&plan.extrusion).unwrap().clone(),
+                filament: run.output(&plan.filament).unwrap().clone(),
                 speed: run.output(&plan.speed).unwrap().clone(),
                 retraction: run.output(&plan.retraction).unwrap().clone(),
                 limits: run.output(&plan.limits).unwrap().clone(),

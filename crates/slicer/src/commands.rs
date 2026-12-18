@@ -15,7 +15,8 @@ pub enum Command {
     Extrude {
         to: Position,
         feed_mm_s: f64,
-        filament_mm: f64,
+        /// Deposited volume, independent of filament diameter.
+        volume_mm3: f64,
     },
     Retract {
         distance_um: u64,
@@ -53,8 +54,8 @@ impl Hash for Command {
             Self::Extrude {
                 to,
                 feed_mm_s,
-                filament_mm,
-            } => (to, feed_mm_s.to_bits(), filament_mm.to_bits()).hash(h),
+                volume_mm3,
+            } => (to, feed_mm_s.to_bits(), volume_mm3.to_bits()).hash(h),
             Self::Retract {
                 distance_um,
                 speed_mm_s,
@@ -83,8 +84,9 @@ impl Stage for BuildCommands {
     );
     type Output = CommandStream;
     const NAME: &'static str = "Commands";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        "Single tool · absolute XYZ · relative filament · feed ceilings".into()
+        "Single tool · absolute XYZ · deposited mm³ · feed ceilings".into()
     }
     fn run(&self, input: &Self::Input) -> Result<CommandStream> {
         let (print, extrusion) = &*input.0;
@@ -102,7 +104,7 @@ impl Stage for BuildCommands {
                 Command::Extrude {
                     to,
                     feed_mm_s,
-                    filament_mm: extrusion.deposits[i].filament_mm,
+                    volume_mm3: extrusion.deposits[i].volume_mm3,
                 }
             }
         });

@@ -1,7 +1,7 @@
 //! Inspection-only, Marlin-style motion body. Line and move indices are
 //! zero-based. The first move assumes the nozzle is already at stream.start.
-use crate::{Command, CommandStream, Position};
-use pipeline::{Result, Stage};
+use crate::{Command, CommandStream, FilamentMapping, Position};
+use pipeline::{Artifact, Result, Stage};
 use std::fmt::Write;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -68,13 +68,24 @@ fn xyz(out: &mut String, position: Position) {
 }
 
 impl Stage for GcodeStyle {
-    type Input = CommandStream;
+    type Input = (Artifact<CommandStream>, Artifact<FilamentMapping>);
     type Output = Gcode;
     const NAME: &'static str = "G-code";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        format!("Marlin · {self:?} · mm · absolute XYZ · relative E")
+        format!("Marlin · {self:?} · mm · absolute XYZ · relative linear E")
     }
-    fn run(&self, stream: &CommandStream) -> Result<Gcode> {
+    fn run(&self, (stream, mapping): &Self::Input) -> Result<Gcode> {
+        self.emit(stream, mapping)
+    }
+    fn bytes(p: &Gcode) -> usize {
+        p.text.capacity() + (p.line_ends.capacity() + p.motion_lines.capacity()) * size_of::<usize>()
+    }
+}
+
+impl GcodeStyle {
+    /// Convert deposited volumes to relative linear E at the dialect boundary.
+    pub fn emit(&self, stream: &CommandStream, mapping: &FilamentMapping) -> Result<Gcode> {
         let mut code = Gcode::default();
         if stream.steps.is_empty() {
             return Ok(code);
@@ -105,7 +116,8 @@ impl Stage for GcodeStyle {
                     code.motion_lines.push(code.line_count());
                     code.text.push_str("G1");
                     xyz(&mut code.text, to);
-                    if let Command::Extrude { filament_mm, .. } = command {
+                    if let Command::Extrude { volume_mm3, .. } = command {
+                        let filament_mm = mapping.length_mm(volume_mm3);
                         let amount = filament_mm + residual;
                         let rounded = (amount * 1e6).round() / 1e6;
                         if !rounded.is_finite() || filament_mm <= 0. {
@@ -154,8 +166,5 @@ impl Stage for GcodeStyle {
             code.end_line();
         }
         Ok(code)
-    }
-    fn bytes(p: &Gcode) -> usize {
-        p.text.capacity() + (p.line_ends.capacity() + p.motion_lines.capacity()) * size_of::<usize>()
     }
 }

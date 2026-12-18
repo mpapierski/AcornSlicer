@@ -38,6 +38,20 @@ fn near(a: f64, b: f64) {
 }
 
 #[test]
+fn a_nonbinding_material_flow_limit_stops_at_speed() {
+    let s = Slicer::default();
+    let plate = plate();
+    let mut options = Planning::default();
+    let base = preview(&s, &plate, options);
+    // At 0.45 × 0.20 mm and 80 mm/s even infill only needs 7.2 mm³/s.
+    options.machine.speed.max_flow_hundredths = 1000;
+    let changed = preview(&s, &plate, options);
+    assert_eq!(ran(&changed), BTreeSet::from(["Speed"]));
+    assert_eq!(changed.commands.fingerprint(), base.commands.fingerprint());
+    assert_eq!(changed.gcode.fingerprint(), base.gcode.fingerprint());
+}
+
+#[test]
 fn edits_and_undo_follow_only_the_consumed_projections() {
     let s = Slicer::default();
     let p = plate();
@@ -46,10 +60,7 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     let initial = run(options);
     options.machine.extrusion.filament_diameter_um = 3500;
     let diameter = run(options);
-    assert_eq!(
-        ran(&diameter),
-        BTreeSet::from(["Extrusion", "Estimate", "Commands", "G-code"])
-    );
+    assert_eq!(ran(&diameter), BTreeSet::from(["Filament", "Estimate", "G-code"]));
     let demand = diameter.machine.extrusion.demand.fingerprint();
     assert_eq!(demand, initial.machine.extrusion.demand.fingerprint());
     assert_eq!(demand, diameter.event(&diameter.plan.speed).unwrap().input);
@@ -60,7 +71,7 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     let limited = run(options);
     assert_eq!(
         ran(&limited),
-        BTreeSet::from(["Speed", "Kinematics", "Estimate", "Commands", "G-code"])
+        BTreeSet::from(["Speed", "Kinematics", "Timing", "Estimate", "Commands", "G-code"])
     );
     assert!(limited.run.value.seconds() > diameter.run.value.seconds());
     assert!(limited.run.value.limited_moves > 0);
@@ -68,14 +79,21 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     let slower = run(options);
     assert_eq!(
         ran(&slower),
-        BTreeSet::from(["Speed", "Kinematics", "Estimate", "Commands", "G-code"])
+        BTreeSet::from(["Speed", "Kinematics", "Timing", "Estimate", "Commands", "G-code"])
     );
     assert!(slower.run.value.seconds() > limited.run.value.seconds());
     options.machine.retraction.distance_um = 0;
     let disabled = run(options);
     assert_eq!(
         ran(&disabled),
-        BTreeSet::from(["Retraction", "Kinematics", "Estimate", "Commands", "G-code"])
+        BTreeSet::from([
+            "Retraction",
+            "Kinematics",
+            "Timing",
+            "Estimate",
+            "Commands",
+            "G-code"
+        ])
     );
     assert!(disabled.machine.retraction.is_empty());
     assert!(disabled.run.value.seconds() < slower.run.value.seconds());
@@ -89,8 +107,10 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
         ran(&more),
         BTreeSet::from([
             "Extrusion",
+            "Filament",
             "Speed",
             "Kinematics",
+            "Timing",
             "Estimate",
             "Commands",
             "G-code"
@@ -152,6 +172,7 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
                 from,
                 movement: m,
                 deposit,
+                filament_mm,
                 rate,
                 motion,
             } => {
@@ -178,7 +199,7 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
                     0.45 * (if m.layer.0 == 0 { 0.3 } else { 0.16 }) * 1.25
                 };
                 near(deposit.volume_mm3, area * length);
-                near(deposit.filament_mm, area * length / std::f64::consts::PI);
+                near(filament_mm, area * length / std::f64::consts::PI);
                 let speed = (requested as f64).min(5. / area);
                 near(rate.actual_mm_s, speed);
                 near(rate.flow_mm3_s, area * speed);
@@ -262,7 +283,17 @@ fn empty_and_invalid_inputs_and_intermediate_requests() {
     let independent = s.engine.evaluate(&plan.retraction, &stop).unwrap();
     assert!(independent.output(&plan.extrusion).is_none());
     assert!(independent.output(&plan.speed).is_none());
+    assert!(s.engine.evaluate(&plan.commands, &stop).is_ok());
+    assert!(s.engine.evaluate(&plan.timing, &stop).is_ok());
+    assert!(s.engine.evaluate(&plan.filament, &stop).is_err());
+    assert!(s.engine.evaluate(&plan.gcode, &stop).is_err());
+    assert!(s.engine.evaluate(&plan.estimate, &stop).is_err());
     assert!(s.slice(plan, &stop).is_err());
+    options.machine.extrusion = Default::default();
+    options.machine.extrusion.multiplier_permille = 0;
+    let plan = build(options);
+    assert!(s.engine.evaluate(&plan.extrusion, &stop).is_err());
+    assert!(s.engine.evaluate(&plan.commands, &stop).is_err());
     options.machine.extrusion = Default::default();
     options.machine.speed.max_flow_hundredths = 0;
     assert!(s.slice(build(options), &stop).is_err());

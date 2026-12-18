@@ -56,16 +56,19 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
    the layer view.
 7. In **Process → Global → Speed**, lower **Max volumetric flow** to 3 mm³/s.
    With default layer heights, the wall and infill moves slow down. Look for
-   **Speed**, **Kinematics**, **Estimate**, **Commands** and **G-code** to run
-   while geometry stays cached.
+   **Speed**, **Kinematics**, **Timing**, **Estimate**, **Commands** and **G-code**
+   to run while geometry stays cached.
    Compare **Req. speed** with **Avg. speed**. Both use a scale from zero
    to the highest requested speed on the plate. **Avg. flow** shows the
    volume per move divided by its duration, scaled to the peak instantaneous
    flow. **Extrusion** shows millimetres of filament fed per move. The scales
    stay fixed while stepping through layers or moves.
-8. Change the filament diameter or set retraction distance to zero. Watch
-   the estimated time, material totals and graph colors. Compare **Flow demand**
-   in the Extrusion and Speed nodes to see which input Speed uses. **Moves** keeps
+8. Change only the filament diameter from 1.75 mm to 2.85 mm. On a warm
+   plate, **Filament**, **Estimate** and **G-code** run for the new diameter.
+   **Extrusion**, **Commands** and **Timing** stay cached. Check that the
+   filament length drops while deposited volume and print time stay the same.
+   Compare the mapping fingerprint in **Filament** and **G-code**. Changing
+   back to 1.75 mm can reuse all the previous results. **Moves** keeps
    the same selected move when the geometric plan is unchanged. The readout
    shows any retract or prime immediately before that move, requested and
    limited speeds, average speed and flow, filament length, volume and
@@ -124,16 +127,18 @@ plate         local paths + order + instance IDs + XY offsets → plate paths
               nonempty visits + print sequence → schedule
               plate paths + schedule + travel policy → PrintPlan
 
-machine       PrintPlan + filament settings → extrusion
+machine       PrintPlan + extrusion multiplier → extrusion
+              total and peak deposited volume + filament diameter → filament
               extrusion cross-sections + roles + speed settings → speed
               PrintPlan + retraction settings → retract and prime commands
               PrintPlan + XYZ axis limits → motion limits
               motion limits + speed + retract stops + corner setting → kinematics
-              extrusion + kinematics + retraction → estimate
+              extrusion + kinematics + retraction → timing
+              timing + filament consumption → estimate
               PrintPlan + object bounds + build volume + clearance → validation
 
 output        PrintPlan + extrusion + feed ceilings + retraction → Commands
-              Commands + formatting style → G-code
+              Commands + linear E mapping + formatting style → G-code
 ```
 
 The slicer rounds local XY to integer micrometres, unions closed contours
@@ -190,8 +195,14 @@ illustrative and have no association with a specific printer.
 
 - **Extrusion** uses a nominal rectangular bead. Volume in mm³ equals
   length × width × layer height × extrusion multiplier (default 1.0).
-  Dividing by the cross-sectional area of the filament (default diameter
-  1.75 mm) gives the feed length. Travel deposits zero material.
+  Travel deposits zero material. A separate output holds total volume
+  and the largest single deposit. Compensated summation reduces sensitivity
+  to the order in which the same deposits are visited.
+- **Filament** divides these two volumes by the filament cross-sectional
+  area (π × radius², default diameter 1.75 mm). It returns consumption
+  totals for **Estimate** and a separate `FilamentMapping` for **G-code**.
+  A diameter edit needs no pass over the moves to estimate consumption.
+  Retracting and restoring the same filament consumes no additional material.
 - **Speed** requests 45 mm/s for walls, 80 for sparse infill, 35 for skins
   and 150 for travel. The flow limit (12 mm³/s by default) caps extrusion
   speed at maximum flow divided by the effective bead area. Speed reads a
@@ -212,11 +223,14 @@ illustrative and have no association with a specific printer.
   the start, the end and filament-only commands require a stop. A short
   move has a triangular speed profile when its ramps meet before it reaches
   the feed ceiling. Longer moves can cruise at that ceiling.
-- **Estimate** sums modeled XYZ times and the constant-speed duration of
-  both sides of each retraction. Only deposited filament counts toward
-  consumption. The estimate excludes heating, homing, extruder acceleration
+- **Timing** sums modeled XYZ times and the constant-speed duration of both
+  sides of each retraction. It excludes heating, homing, extruder acceleration
   and firmware-specific overhead. Changing retraction speed preserves the
   stop indices used by kinematics.
+- **Estimate** combines the cached timing and filament totals in constant
+  time. Headless callers can request `plan.timing` or `plan.filament`
+  independently. A missing or zero filament diameter prevents linear E
+  conversion but leaves timing and volumetric commands available.
 - **Validation** checks visible mesh bounds, deposited bead extents and
   travel endpoints, including lifts. On a sequential plate, it also sweeps
   a square toolhead footprint against the bounding boxes of finished parts,
@@ -236,7 +250,8 @@ also address extrusion, requested rates, directional limits and kinematics.
 `report.machine.validation.warnings` contains object IDs and the first
 affected move for each path diagnostic. `report.machine.steps()` interleaves
 motion and signed filament-only commands in execution order. On a motion
-step, `rate.actual_mm_s` is the flow-limited request and `motion.feed_mm_s`
+step, `deposit.volume_mm3` is the deposited volume and `filament_mm` is the
+resolved feed length. `rate.actual_mm_s` is the flow-limited request and `motion.feed_mm_s`
 is the machine-limited feed ceiling used by the emitter. The modeled
 entry, peak and exit speeds describe the estimated motion under that ceiling.
 Supports, bridges, thin-wall and gap recovery remain outside the preview.
@@ -245,14 +260,17 @@ Supports, bridges, thin-wall and gap recovery remain outside the preview.
 
 **Commands** preserves the execution order of either print sequence. The
 single-tool `CommandStream` records the required start position and typed
-travel, extrusion, retract and prime commands. Kinematics exposes the feed
+travel, extrusion, retract and prime commands. `Command::Extrude` carries
+`volume_mm3`. Retract and prime distances remain linear filament lengths.
+Kinematics exposes the feed
 ceilings as a separate output. Changing only acceleration or junction deviation
 can change the estimate while preserving both output stages. Validation runs
 independently so warnings remain inspectable.
 
 **G-code** emits a deterministic Marlin-style motion body. The header records
 the assumed start in a comment, then selects millimetres (`G21`), absolute
-XYZ (`G90`) and relative filament (`M83`). Each command becomes one `G1` line.
+XYZ (`G90`) and relative filament (`M83`). The emitter converts each deposit
+to linear E using the active mapping. Each command becomes one `G1` line.
 XYZ retains integer micrometre precision. Feed is converted to mm/min and
 rounded down to 0.001 mm/min. Deposition carries rounding error between
 segments at six decimal places. Retraction and prime use exactly opposite E
@@ -290,8 +308,11 @@ Layer inspection has priority. Move playback and metric coloring are available
 when the complete ordered preview fits the remaining GPU budget. Changing
 color modes and scrubbing reuse the uploaded buffers. The GPU stores
 ordered coordinates separately from a four-byte set of color values per
-move. Speed and acceleration edits only update the color buffer. Clearance
-and retraction speed edits reuse both buffers.
+move. Speed and acceleration edits only update the color buffer. Clearance,
+filament diameter and retraction speed edits reuse both buffers. For one
+filament the area cancels when dividing each feed length by the maximum.
+The GPU uses that same ratio of volumes while the legend and selected move
+display the updated lengths in millimetres.
 
 ### Layer evaluation
 

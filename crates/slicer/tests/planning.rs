@@ -80,6 +80,7 @@ fn seams_rotate_closed_walls_and_fill_snakes_in_local_space() {
             "Order paths",
             "Plate",
             "Retraction",
+            "Timing",
             "Travel",
             "Validation"
         ])
@@ -121,6 +122,7 @@ fn schedules_have_real_visits_and_continuous_travel_across_objects() {
             "Retraction",
             "Schedule",
             "Speed",
+            "Timing",
             "Travel",
             "Validation"
         ])
@@ -147,6 +149,7 @@ fn schedules_have_real_visits_and_continuous_travel_across_objects() {
             "Motion limits",
             "Retraction",
             "Speed",
+            "Timing",
             "Travel",
             "Validation"
         ])
@@ -205,6 +208,7 @@ fn translation_and_undo_reuse_local_order_and_visits() {
             "Motion limits",
             "Plate",
             "Retraction",
+            "Timing",
             "Travel",
             "Validation"
         ])

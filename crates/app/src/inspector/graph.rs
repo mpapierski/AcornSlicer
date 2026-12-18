@@ -17,11 +17,13 @@ pub(crate) enum Selection {
     Schedule,
     Travel,
     Extrusion,
+    Filament,
     Speed,
     Retraction,
     Limits,
     Kinematics,
     Validation,
+    Timing,
     Estimate,
     Commands,
     Gcode,
@@ -40,11 +42,13 @@ impl Selection {
             Schedule => &r.plan.schedule.node,
             Travel => &r.plan.print.node,
             Extrusion => &r.plan.extrusion.node,
+            Filament => &r.plan.filament.node,
             Speed => &r.plan.speed.node,
             Retraction => &r.plan.retraction.node,
             Limits => &r.plan.limits.node,
             Kinematics => &r.plan.kinematics.node,
             Validation => &r.plan.validation.node,
+            Timing => &r.plan.timing.node,
             Estimate => &r.plan.estimate.node,
             Commands => &r.plan.commands.node,
             Gcode => &r.plan.gcode.node,
@@ -151,8 +155,10 @@ fn layout(r: &Report) -> Vec<Card> {
         (Retraction, 2, 7),
         (Speed, 0, 8),
         (Kinematics, 1, 8),
-        (Estimate, 1, 9),
-        (Commands, 1, 10),
+        (Filament, 0, 9),
+        (Timing, 1, 9),
+        (Commands, 2, 9),
+        (Estimate, 0, 10),
         (Gcode, 2, 10),
     ];
     if r.plan.branches.len() > 1 {
@@ -243,28 +249,31 @@ fn paint_wire(
         horizontal = (u - x).signum();
         path.move_to(p(x + horizontal * WIDTH / 2., v + HEIGHT / 2.));
         tip = p(u - horizontal * WIDTH / 2., v + HEIGHT / 2.);
-    } else if b.key == Commands && matches!(a.key, Travel | Kinematics) {
-        // Bypass the estimate on either side. Its timing is not an input.
-        let side = if a.key == Travel { 1. } else { -1. };
-        let lane = x + side * 56.;
-        let dest = u + side * 16.;
-        path.move_to(p(x + side * 35., y));
-        path.line_to(p(lane, y + 6.));
-        path.line_to(p(lane, v - 8.));
-        path.line_to(p(dest, v - 8.));
-        tip = p(dest, v);
-    } else if b.key == Commands && a.key == Retraction {
-        path.move_to(p(x, y));
-        path.line_to(p(x, v - 8.));
-        path.line_to(p(u + 36., v - 8.));
-        tip = p(u + 36., v);
-    } else if b.key == Estimate && a.key == Retraction {
-        path.move_to(p(x, y));
-        path.line_to(p(x, v + HEIGHT / 2.));
-        horizontal = -1.;
-        tip = p(u + WIDTH / 2., v + HEIGHT / 2.);
+    } else if a.key == Extrusion && matches!(b.key, Timing | Commands) {
+        // Carry deposited volumes around Speed, above the bottom fan-out.
+        path.move_to(p(x + 36., y));
+        path.line_to(p(x + 56., y + 7.));
+        path.line_to(p(x + 56., v - 12.));
+        path.line_to(p(u - 36., v - 12.));
+        tip = p(u - 36., v);
+    } else if a.key == Travel && b.key == Commands {
+        path.move_to(p(x + 36., y));
+        path.line_to(p(x + 56., y + 7.));
+        path.line_to(p(x + 56., v + HEIGHT / 2.));
+        horizontal = 1.;
+        tip = p(u - WIDTH / 2., v + HEIGHT / 2.);
+    } else if a.key == Retraction && b.key == Timing {
+        path.move_to(p(x - 34., y));
+        path.line_to(p(x - 34., v - 6.));
+        path.line_to(p(u + 34., v - 6.));
+        tip = p(u + 34., v);
+    } else if a.key == Filament && b.key == Gcode {
+        path.move_to(p(x + 34., y));
+        path.line_to(p(x + 34., v - 10.));
+        path.line_to(p(u - 34., v - 10.));
+        tip = p(u - 34., v);
     } else if (b.key == Order && a.key == Geometry(Feature::Walls))
-        || (matches!(b.key, Estimate | Commands) && a.key == Extrusion)
+        || (b.key == Filament && a.key == Extrusion)
     {
         path.move_to(p(x - WIDTH / 2., a.y() + HEIGHT / 2.));
         path.line_to(p(2., a.y() + HEIGHT / 2.));
@@ -383,9 +392,11 @@ impl Slicer {
                         s.inspection = (!active).then_some(key);
                         if !active {
                             match key {
-                                Extrusion => s.playback.color = viewport::ColorMode::Extrusion,
+                                Extrusion | Filament => s.playback.color = viewport::ColorMode::Extrusion,
                                 Speed => s.playback.color = viewport::ColorMode::Requested,
-                                Limits | Kinematics => s.playback.color = viewport::ColorMode::Speed,
+                                Limits | Kinematics | Timing => {
+                                    s.playback.color = viewport::ColorMode::Speed
+                                }
                                 _ => {}
                             }
                             s.summary_scroll.scroll_to_bottom();
@@ -454,9 +465,11 @@ mod tests {
                 assert_eq!(inputs(Limits), [Travel]);
                 assert_eq!(inputs(Validation), [Travel]);
                 assert_eq!(inputs(Kinematics), [Limits, Speed, Retraction]);
-                assert_eq!(inputs(Estimate), [Extrusion, Kinematics, Retraction]);
+                assert_eq!(inputs(Timing), [Extrusion, Kinematics, Retraction]);
+                assert_eq!(inputs(Filament), [Extrusion]);
+                assert_eq!(inputs(Estimate), [Timing, Filament]);
                 assert_eq!(inputs(Commands), [Travel, Extrusion, Kinematics, Retraction]);
-                assert_eq!(inputs(Gcode), [Commands]);
+                assert_eq!(inputs(Gcode), [Commands, Filament]);
                 for c in &cards {
                     if !matches!(c.key, Geometry(Contours) | Other) {
                         assert!(!inputs(c.key).is_empty(), "{:?}", c.key);
@@ -497,7 +510,7 @@ mod tests {
             let expected = match c.key {
                 Direction => TEXT_DIM,
                 Schedule | Travel | Extrusion | Speed | Retraction | Limits | Kinematics | Validation
-                | Estimate | Commands | Gcode => 0xffbd70,
+                | Timing | Estimate | Commands | Gcode => 0xffbd70,
                 _ => 0x65d79c,
             };
             assert_eq!(color, expected, "{:?}", c.key);

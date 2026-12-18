@@ -786,17 +786,41 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(prop_row("Travel moves", group_thousands(plan.travels)));
         }
         Selection::Extrusion => {
+            let volumes = &r.machine.extrusion.volumes;
             info = info
                 .child(hint("Nominal rectangular bead · width × height × length"))
-                .child(prop_row("Material", format!("{:.2} mm³", r.run.value.volume_mm3)))
-                .child(prop_row("Filament", format!("{:.2} mm", r.run.value.filament_mm)))
+                .child(prop_row("Material", format!("{:.2} mm³", volumes.total_mm3)))
                 .child(prop_row(
-                    "Most filament in one move",
-                    format!("{:.3} mm", r.run.value.peak_filament_mm),
+                    "Largest deposit",
+                    format!("{:.3} mm³", volumes.peak_mm3),
                 ))
+                .child(prop_row("Volumes for Filament", volumes.fingerprint().short()))
                 .child(prop_row(
                     "Flow demand for Speed",
                     r.machine.extrusion.demand.fingerprint().short(),
+                ));
+        }
+        Selection::Filament => {
+            let filament = &r.machine.filament;
+            info = info
+                .child(hint(
+                    "Divide volume by filament area. Retract and prime distances stay fixed.",
+                ))
+                .child(prop_row(
+                    "Filament",
+                    format!("{:.2} mm", filament.usage.filament_mm),
+                ))
+                .child(prop_row(
+                    "Most filament in one move",
+                    format!("{:.3} mm", filament.usage.peak_filament_mm),
+                ))
+                .child(prop_row(
+                    "Mapping for G-code",
+                    filament.mapping.fingerprint().short(),
+                ))
+                .child(prop_row(
+                    "Consumption for Estimate",
+                    filament.usage.fingerprint().short(),
                 ));
         }
         Selection::Speed => {
@@ -857,7 +881,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     "Toolhead and gantry checks apply only to sequential printing."
                 }));
         }
-        Selection::Estimate => {
+        Selection::Timing => {
             info = info
                 .child(prop_row("Motion", duration(r.run.value.motion_seconds)))
                 .child(prop_row(
@@ -865,10 +889,22 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     duration(r.run.value.retraction_seconds),
                 ))
                 .child(prop_row("Total", duration(r.run.value.seconds())))
-                .child(prop_row("Material", format!("{:.2} mm³", r.run.value.volume_mm3)))
-                .child(prop_row("Filament", format!("{:.2} mm", r.run.value.filament_mm)))
                 .child(hint(
                     "Includes XYZ acceleration. Excludes heating, homing and machine overhead.",
+                ));
+        }
+        Selection::Estimate => {
+            info = info
+                .child(prop_row("Print time", duration(r.run.value.seconds())))
+                .child(prop_row("Material", format!("{:.2} mm³", r.run.value.volume_mm3)))
+                .child(prop_row("Filament", format!("{:.2} mm", r.run.value.filament_mm)))
+                .child(prop_row(
+                    "Timing",
+                    r.run.output(&r.plan.timing).unwrap().fingerprint().short(),
+                ))
+                .child(prop_row(
+                    "Consumption",
+                    r.machine.filament.usage.fingerprint().short(),
                 ));
         }
         Selection::Commands => {
@@ -876,20 +912,25 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(prop_row("Commands", group_thousands(r.commands.steps.len())))
                 .child(prop_row("XYZ moves", group_thousands(r.machine.print.moves.len())))
                 .child(prop_row("Filament only", group_thousands(r.machine.retraction.len())))
-                .child(hint("Uses the feed ceiling for each move. Timing changes alone leave these commands cached."));
+                .child(hint("Each extrusion carries volume and a feed ceiling. Diameter and timing edits reuse these commands."));
         }
         Selection::Gcode => {
             info = info
                 .child(prop_row("Lines", group_thousands(r.gcode.line_count())))
                 .child(prop_row("Bytes", group_thousands(r.gcode.as_str().len())))
+                .child(prop_row("Commands", r.commands.fingerprint().short()))
+                .child(prop_row(
+                    "Linear E mapping",
+                    r.machine.filament.mapping.fingerprint().short(),
+                ))
                 .child(hint("Inspection only · startup and shutdown are missing.").text_color(rgb(WARN)));
         }
         _ => unreachable!(),
     }
-    let input = if key == Selection::Speed {
-        "Flow demand"
-    } else {
-        "Input"
+    let input = match key {
+        Selection::Speed => "Flow demand",
+        Selection::Filament => "Volumes",
+        _ => "Input",
     };
     info.child(prop_row(input, event.input.short()))
         .child(prop_row("Computation", event.key.short()))

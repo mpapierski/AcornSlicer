@@ -48,6 +48,7 @@ fn three_instances_two_slices_and_undo() {
             "Contours",
             "Estimate",
             "Extrusion",
+            "Filament",
             "G-code",
             "Infill",
             "Infill",
@@ -73,6 +74,7 @@ fn three_instances_two_slices_and_undo() {
             "Speed",
             "Split fill",
             "Split fill",
+            "Timing",
             "Travel",
             "Validation",
             "Walls",
@@ -112,6 +114,7 @@ fn three_instances_two_slices_and_undo() {
             "Commands",
             "Estimate",
             "Extrusion",
+            "Filament",
             "G-code",
             "Infill",
             "Infill",
@@ -122,6 +125,7 @@ fn three_instances_two_slices_and_undo() {
             "Plate",
             "Retraction",
             "Speed",
+            "Timing",
             "Travel",
             "Validation"
         ]
@@ -143,6 +147,7 @@ fn three_instances_two_slices_and_undo() {
             "Motion limits",
             "Plate",
             "Retraction",
+            "Timing",
             "Travel",
             "Validation"
         ]
@@ -155,6 +160,7 @@ fn three_instances_two_slices_and_undo() {
             "Commands",
             "Estimate",
             "Extrusion",
+            "Filament",
             "G-code",
             "Infill",
             "Infill",
@@ -166,6 +172,7 @@ fn three_instances_two_slices_and_undo() {
             "Retraction",
             "Speed",
             "Split fill",
+            "Timing",
             "Travel",
             "Validation",
             "Walls"
@@ -236,6 +243,7 @@ fn zero_and_full_density_and_inheritance() {
             "Commands",
             "Estimate",
             "Extrusion",
+            "Filament",
             "G-code",
             "Infill",
             "Infill",
@@ -247,6 +255,7 @@ fn zero_and_full_density_and_inheritance() {
             "Retraction",
             "Schedule",
             "Speed",
+            "Timing",
             "Travel",
             "Validation"
         ]
@@ -331,6 +340,7 @@ fn independent_imports_share_content_but_z_changes_recut() {
             "Contours",
             "Estimate",
             "Extrusion",
+            "Filament",
             "G-code",
             "Infill",
             "Infill",
@@ -348,6 +358,7 @@ fn independent_imports_share_content_but_z_changes_recut() {
             "Solid lines",
             "Speed",
             "Split fill",
+            "Timing",
             "Travel",
             "Validation",
             "Walls"
@@ -378,6 +389,7 @@ fn independent_imports_share_content_but_z_changes_recut() {
             "Commands",
             "Estimate",
             "Extrusion",
+            "Filament",
             "G-code",
             "Kinematics",
             "Motion limits",
@@ -385,6 +397,7 @@ fn independent_imports_share_content_but_z_changes_recut() {
             "Retraction",
             "Schedule",
             "Speed",
+            "Timing",
             "Travel",
             "Validation"
         ]
@@ -439,12 +452,14 @@ fn recutting_at_new_heights_preserves_identical_local_paths() {
             "Contours",
             "Estimate",
             "Extrusion",
+            "Filament",
             "G-code",
             "Kinematics",
             "Motion limits",
             "Plate",
             "Retraction",
             "Speed",
+            "Timing",
             "Travel",
             "Validation"
         ]
