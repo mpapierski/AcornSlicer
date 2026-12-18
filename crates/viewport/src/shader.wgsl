@@ -1,0 +1,127 @@
+struct Frame {
+    view_proj: mat4x4<f32>,
+    eye: vec4<f32>,
+    // xyz: direction *towards* the key light, world space.
+    light_dir: vec4<f32>,
+};
+
+struct Object {
+    // xyz: translation applied to the mesh.
+    offset: vec4<f32>,
+    color: vec4<f32>,
+    // x: 1.0 when selected.
+    params: vec4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> frame: Frame;
+@group(1) @binding(0) var<uniform> object: Object;
+
+struct MeshOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+};
+
+@vertex
+fn vs_mesh(@location(0) position: vec3<f32>, @location(1) normal: vec3<f32>) -> MeshOut {
+    var out: MeshOut;
+    let world = position + object.offset.xyz;
+    out.clip = frame.view_proj * vec4<f32>(world, 1.0);
+    out.world = world;
+    out.normal = normal;
+    return out;
+}
+
+@fragment
+fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var n = normalize(in.normal);
+    let v = normalize(frame.eye.xyz - in.world);
+    var base = object.color.rgb;
+    if (!front) {
+        // Inside of an open mesh: flip and darken so holes are visible.
+        n = -n;
+        base = base * 0.45;
+    }
+    let l = normalize(frame.light_dir.xyz);
+    let key = max(dot(n, l), 0.0);
+    // Soft fill from the opposite side and a sky/ground hemisphere term.
+    let fill = max(dot(n, -l), 0.0) * 0.18;
+    let hemi = mix(0.22, 0.38, n.z * 0.5 + 0.5);
+    let h = normalize(l + v);
+    let spec = pow(max(dot(n, h), 0.0), 48.0) * 0.25;
+    var rgb = base * (hemi + key * 0.75 + fill) + vec3<f32>(spec);
+
+    if (object.params.x > 0.5) {
+        let rim = pow(1.0 - max(dot(n, v), 0.0), 2.0);
+        rgb = mix(rgb, vec3<f32>(1.0, 0.62, 0.15), 0.4 + 0.5 * rim);
+    }
+    return vec4<f32>(rgb, 1.0);
+}
+
+struct LayerOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) color: vec3<f32>,
+    // 0 at the layer's bottom edge, 1 at its top.
+    @location(3) v: f32,
+};
+
+@vertex
+fn vs_layer(
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec4<f32>,
+    @location(2) color: vec4<f32>,
+) -> LayerOut {
+    var out: LayerOut;
+    out.clip = frame.view_proj * vec4<f32>(position, 1.0);
+    out.world = position;
+    out.normal = normal.xyz;
+    out.color = color.rgb;
+    out.v = normal.w;
+    return out;
+}
+
+@fragment
+fn fs_layer(in: LayerOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var n = normalize(in.normal);
+    if (!front) {
+        n = -n;
+    }
+    let v = normalize(frame.eye.xyz - in.world);
+    var base = in.color;
+    if (object.params.y > 0.5) {
+        base = object.color.rgb;
+    }
+    let l = normalize(frame.light_dir.xyz);
+    let key = max(dot(n, l), 0.0);
+    let fill = max(dot(n, -l), 0.0) * 0.18;
+    let h = normalize(l + v);
+    let spec = pow(max(dot(n, h), 0.0), 32.0) * 0.18;
+    // Rounded-bead look: darker towards each layer's top and bottom edge.
+    // Fade the bead out when a layer is only a few pixels tall, or the
+    // stripes alias into moire.
+    let ridge = 0.7 + 0.3 * sin(3.14159265 * clamp(in.v, 0.0, 1.0));
+    let detail = clamp(1.0 - (fwidth(in.v) - 0.15) * 3.0, 0.0, 1.0);
+    let bead = mix(0.89, ridge, detail);
+    let rgb = base * (0.3 + key * 0.7 + fill) * bead + vec3<f32>(spec * bead);
+    return vec4<f32>(rgb, 1.0);
+}
+
+struct LineOut {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) color: vec4<f32>,
+};
+
+@vertex
+fn vs_flat(@location(0) position: vec3<f32>, @location(1) color: vec4<f32>) -> LineOut {
+    var out: LineOut;
+    out.clip = frame.view_proj * vec4<f32>(position, 1.0);
+    out.color = color;
+    return out;
+}
+
+@fragment
+fn fs_flat(in: LineOut) -> @location(0) vec4<f32> {
+    return in.color;
+}
