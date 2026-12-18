@@ -28,16 +28,19 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
    that only the copy’s infill and plate assembly ran. **Reset** returns that
    field to the global setting and can reuse the original plate.
 3. Click a node to isolate its geometry on one layer. The inspector shows its
-   settings, path or loop count, input fingerprint, computation key and output
-   fingerprint. Compare **Fill area** output with **Infill** input. Click
+   settings, geometry count, input and output fingerprints, computation key
+   and what changed since the previous preview at that layer index. Compare
+   **Fill area** output with **Infill** input. Step through adjacent layers
+   of a solid block to see the same fill area with alternating directions. Click
    **Show plate** to see all walls (orange) and infill (blue) through the
    selected layer. Use the slider, ↑/↓, Shift for ten layers, or Home/End.
    Press `1` for Prepare and `2` for Preview.
 
-**Ran** means this node computed a result. **Joined** means it shared a
-calculation that was in progress. **Cached** means the result was ready.
-The counts cover executed stages. Fill area and wall paths are two outputs
-of one wall stage. Inspecting them or changing layers never runs a stage.
+**Ran** means a stage computed a result. **Joined** means it shared a
+calculation in progress. **Cached** means the result was ready. The summary
+counts one mesh cut per object, one request per layer for each processing
+stage, and one plate assembly. Fill area and wall paths are two outputs of
+one wall stage. Inspecting them or changing layers never runs a stage.
 
 ## How slicing works
 
@@ -46,13 +49,17 @@ visible objects. `Slicer::slice` evaluates its plate output. The report retains
 typed intermediate results and a trace for each stage.
 
 ```text
-per object
-  mesh + Z + layer heights → contours → regions → classic walls + fill area
-                                                       │            │
-                                                       │            └─ density → rectilinear infill
-                                                       │                               │
-plate                                                  └─────────┬─────────────────────┘
-  instance IDs + XY offsets + layer heights ────────────────→ plate paths
+per object    mesh + Z + layer heights → batched contours
+                                               ↓
+per layer                       contours → regions
+                                               ↓
+                                wall count → classic walls
+                                             ├─ wall paths ─────────────┐
+                                             └─ fill area               │
+                                                     ↓                  │
+                                     density + axis → infill paths ─────┤
+                                                                        ↓
+plate                      instance IDs + XY offsets + schedule → plate paths
 ```
 
 The slicer rounds local XY to integer micrometres, unions closed contours
@@ -73,7 +80,7 @@ Each stage’s cache key hashes its Rust type, algorithm version, effective
 settings and input content. Infill consumes the remaining area’s fingerprint,
 so changing wall count only invalidates infill if that area changes. XY
 translation affects assembly alone. Separate instances with identical inputs
-can share work. The Rayon pool evaluates independent object branches in
+can share work. The Rayon pool evaluates independent objects and layers in
 parallel. After a burst of edits the app waits 120 ms before starting a new
 request. An in-progress stage finishes for reuse, and only the latest
 revision can replace the preview.
@@ -84,6 +91,39 @@ own references. GPU buffers are shared by feature and geometry while live,
 with XY placement supplied separately. Preview uploads run on a worker in
 chunks of at most 8 MiB. If the combined preview and inspector geometry
 would exceed 1 GiB, the summary reports how many top layers were omitted.
+
+### Layer evaluation
+
+Mesh cutting is one batch per object. It returns independently fingerprinted
+contours on a `LayerSchedule` of layer tops in integer micrometres. A
+`LayerPort<T>` represents a single node in the graph. Each requested
+`(node, LayerId)` has one result in the evaluation, even when several
+downstream stages need it. `LayerId` is zero-based in Rust and displayed
+as a one-based layer number in the inspector.
+
+```rust
+let branch = &plan.branches[0];
+let one = branch.infill.at(slicer::LayerId(42));
+let run = slicer.engine.evaluate(&one, &superseded)?;
+let stats = run.stats(&branch.infill.node);
+```
+
+This request cuts the object if needed, then evaluates only layer 43 through
+infill. It skips other objects and plate assembly. Use `.range(40..46)` for a
+half-open range or `.all()` for an ordered `LayerStack<T>`. The app requests
+the whole plate for interactive scrubbing.
+
+- `map` runs a typed stage. `select` exposes one of its outputs. `zip` pairs
+  inputs with matching physical schedules.
+- The cache key includes only the content and settings a stage consumes.
+  `context` makes inputs derived from the schedule explicit. For example,
+  infill takes the X or Y direction. A uniform 500-layer block can reuse one
+  region calculation, one wall calculation and two infill calculations.
+- `window(-2..=3, Boundary::Empty)` reads two layers below through three
+  above, representing missing neighbours with `None`. `RequireFull` rejects
+  incomplete windows. `WindowSpec::inputs` and `affected` describe the
+  forward and reverse ranges. Changes propagate through output fingerprints,
+  so unchanged geometry can stop recomputation within that range.
 
 ## Mesh cutting
 
@@ -169,7 +209,9 @@ edge to resize it; « or Shift+Tab hides it.
 cargo test --workspace
 ```
 
-`crates/slicer/tests/flow.rs` checks the stage trace and geometry for edits,
+`crates/pipeline/tests/layers.rs` checks indexed requests, overlapping ranges,
+window dependencies and schedule validation. `crates/slicer/tests/flow.rs`
+checks repeated layers, a single changed cross-section, object edits,
 copies, placement changes, holes, disconnected parts and open surfaces.
 With a GPU, `crates/viewport/tests/render_cube.rs` checks rendered pixels
 for both the whole preview and isolated stages. It writes images including

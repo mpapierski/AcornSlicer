@@ -4,7 +4,7 @@
 use crate::preview::{PreviewBuffers, VertexChunks};
 use bytemuck::{Pod, Zeroable};
 use mesh::ObjectId;
-use slicer::{Fingerprint, Heights, Point, Report};
+use slicer::{Fingerprint, Heights, LayerId, LayerPort, Point, Regions, Report};
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, Weak,
@@ -75,9 +75,9 @@ type CacheKey = (Feature, Fingerprint, Heights, usize);
 pub struct PathCache(Arc<Mutex<HashMap<CacheKey, Weak<FeatureBuffers>>>>);
 
 struct Geometry<'a> {
-    contours: &'a slicer::Contours,
-    regions: &'a slicer::Regions,
-    interior: &'a slicer::Regions,
+    contours: &'a slicer::Cuts,
+    regions: Vec<&'a Regions>,
+    interior: Vec<&'a Regions>,
     part: &'a slicer::PlacedPaths,
 }
 impl Geometry<'_> {
@@ -86,14 +86,15 @@ impl Geometry<'_> {
             .iter()
             .map(|c| c.points.len() - usize::from(!c.closed))
             .sum::<usize>();
-        for r in [&self.regions.0[i], &self.interior.0[i]] {
+        for r in [self.regions[i], self.interior[i]] {
             n += r.iter().map(Vec::len).sum::<usize>();
         }
-        n + self.part.walls.layers[i]
+        n + self.part.walls[i]
+            .loops
             .iter()
             .map(|w| w.points.len())
             .sum::<usize>()
-            + self.part.infill.layers[i].len()
+            + self.part.infill[i].segments.len()
     }
     fn append(&self, feature: Feature, i: usize, span: mesh::LayerSpan, out: &mut Vec<Stroke>) {
         let mut path = |points: &[Point], closed: bool, width: f32, mut color: [u8; 4]| {
@@ -113,7 +114,7 @@ impl Geometry<'_> {
         };
         match feature {
             Feature::Contours => {
-                for c in &self.contours.layers[i] {
+                for c in self.contours.layers[i].iter() {
                     path(
                         &c.points,
                         c.closed,
@@ -128,20 +129,20 @@ impl Geometry<'_> {
             }
             Feature::Regions | Feature::Interior => {
                 let rings = if feature == Feature::Regions {
-                    self.regions
+                    self.regions[i]
                 } else {
-                    self.interior
+                    self.interior[i]
                 };
-                for r in &rings.0[i] {
+                for r in rings {
                     path(r, true, 0.16, [100, 232, 186, 255]);
                 }
             }
             Feature::Walls => {
-                for w in &self.part.walls.layers[i] {
+                for w in &self.part.walls[i].loops {
                     path(
                         &w.points,
                         true,
-                        self.part.walls.width_um as f32 / 1000.,
+                        self.part.walls[i].width_um as f32 / 1000.,
                         if w.depth == 0 {
                             [255, 166, 55, 255]
                         } else {
@@ -151,11 +152,11 @@ impl Geometry<'_> {
                 }
             }
             Feature::Infill => {
-                for line in &self.part.infill.layers[i] {
+                for line in &self.part.infill[i].segments {
                     path(
                         line,
                         false,
-                        self.part.infill.width_um as f32 / 1000.,
+                        self.part.infill[i].width_um as f32 / 1000.,
                         [55, 190, 255, 255],
                     );
                 }
@@ -177,9 +178,20 @@ impl PathCache {
         let mut counts = vec![0usize; report.layers.len()];
         let mut objects = vec![];
         for (branch, part) in report.plan.branches.iter().zip(&report.run.value.objects) {
-            let contours = report.run.output(&branch.contours).unwrap();
-            let regions = report.run.output(&branch.regions).unwrap();
-            let interior = report.run.output(&branch.interior).unwrap();
+            let contours = report.run.output(&branch.cut).unwrap();
+            // The GPU still batches layers by feature. Combine only the ordered
+            // layer digests and borrow geometry directly from the evaluation.
+            let collect = |port: &LayerPort<Regions>| {
+                let (layers, hashes): (Vec<_>, Vec<_>) = (0..contours.layers.len())
+                    .map(|i| {
+                        let layer = report.run.layer_output(port, LayerId(i)).unwrap();
+                        (&**layer, layer.fingerprint())
+                    })
+                    .unzip();
+                (layers, Fingerprint::of(&hashes))
+            };
+            let (regions, region_key) = collect(&branch.regions);
+            let (interior, interior_key) = collect(&branch.interior);
             let geometry = Geometry {
                 contours,
                 regions,
@@ -193,9 +205,9 @@ impl PathCache {
                 geometry,
                 [
                     contours.fingerprint(),
-                    regions.fingerprint(),
+                    region_key,
                     part.walls.fingerprint(),
-                    interior.fingerprint(),
+                    interior_key,
                     part.infill.fingerprint(),
                 ],
             ));

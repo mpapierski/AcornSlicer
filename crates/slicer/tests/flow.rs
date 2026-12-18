@@ -1,5 +1,5 @@
 use mesh::{Mesh, ObjectId, Plate, SliceSettings};
-use slicer::{Action, Density, Overrides, Report, Slicer, Strength};
+use slicer::{Action, Density, Direction, LayerId, Overrides, Report, Slicer, Strength};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
@@ -35,23 +35,29 @@ fn three_instances_two_slices_and_undo() {
     assert_eq!(
         computed(&base),
         [
-            "Contours", "Contours", "Infill", "Infill", "Plate", "Regions", "Regions", "Walls", "Walls"
+            "Contours", "Contours", "Infill", "Infill", "Infill", "Infill", "Plate", "Regions", "Regions",
+            "Walls", "Walls"
         ]
     );
     assert_eq!(base.layers.len(), 10);
     let obj = &base.run.value.objects[0];
-    assert_eq!(obj.walls.layers[0][0].points[0], [225, 225]);
-    assert_eq!(obj.walls.layers[0][1].points[0], [675, 675]);
+    assert_eq!(obj.walls[0].loops[0].points[0], [225, 225]);
+    assert_eq!(obj.walls[0].loops[1].points[0], [675, 675]);
     let branch = &base.plan.branches[0];
-    let interior = base.run.output(&branch.interior).unwrap().fingerprint();
-    assert_eq!(base.event(&branch.infill).unwrap().input, interior);
-    assert_eq!(branch.infill.node.inputs[0].id, branch.interior.node.id);
+    let interior = base.run.layer_output(&branch.interior, LayerId(0)).unwrap();
+    let axis = base.run.layer_output(&branch.direction, LayerId(0)).unwrap();
+    assert_eq!(**axis, Direction::Horizontal);
+    let input = slicer::Fingerprint::of(&(interior, axis));
+    assert_eq!(base.layer_event(&branch.infill, LayerId(0)).unwrap().input, input);
+    let pair = &branch.infill.node.inputs[0];
+    assert_eq!(pair.inputs[0].id, branch.interior.node.id);
+    assert_eq!(pair.inputs[1].id, branch.direction.node.id);
     assert_eq!(branch.interior.node.inputs[0].id, branch.perimeters.node.id);
     assert_eq!(branch.walls.node.inputs[0].id, branch.perimeters.node.id);
-    let lines = &obj.infill.layers;
-    assert_eq!(lines[0].len(), 6);
-    assert_eq!(lines[0][0], [[900, 2500], [19100, 2500]]);
-    assert_eq!(lines[1][0], [[2500, 900], [2500, 19100]]);
+    let lines = &obj.infill;
+    assert_eq!(lines[0].segments.len(), 6);
+    assert_eq!(lines[0].segments[0], [[900, 2500], [19100, 2500]]);
+    assert_eq!(lines[1].segments[0], [[2500, 900], [2500, 19100]]);
     opts.insert(
         copy,
         Overrides {
@@ -60,17 +66,17 @@ fn three_instances_two_slices_and_undo() {
         },
     );
     let changed = run(&s, &p, defaults, &opts);
-    assert_eq!(computed(&changed), ["Infill", "Plate"]);
-    assert_eq!(changed.run.value.objects[2].infill.layers[0].len(), 12);
+    assert_eq!(computed(&changed), ["Infill", "Infill", "Plate"]);
+    assert_eq!(changed.run.value.objects[2].infill[0].segments.len(), 12);
     assert_eq!(
-        changed.event(&changed.plan.branches[2].infill).unwrap().action,
-        Action::Computed
+        changed.run.stats(&changed.plan.branches[2].infill.node).computed,
+        2
     );
     p.get_mut(b).unwrap().offset[0] += 2.;
     assert_eq!(computed(&run(&s, &p, defaults, &opts)), ["Plate"]);
     opts.get_mut(&copy).unwrap().walls = Some(3);
     let walls = run(&s, &p, defaults, &opts);
-    assert_eq!(computed(&walls), ["Infill", "Plate", "Walls"]);
+    assert_eq!(computed(&walls), ["Infill", "Infill", "Plate", "Walls"]);
     let cold = run(&Slicer::default(), &p, defaults, &opts);
     assert_eq!(walls.run.value.fingerprint(), cold.run.value.fingerprint());
     opts.clear();
@@ -89,10 +95,10 @@ fn holes_expand_and_split_infill() {
     p.add("tube", shape).unwrap();
     let r = run(&Slicer::default(), &p, Strength::default(), &HashMap::new());
     let part = &r.run.value.objects[0];
-    let walls = &part.walls.layers[0];
+    let walls = &part.walls[0].loops;
     assert_eq!(walls.len(), 4);
     assert!(walls.iter().any(|w| w.points[0] == [5775, 5775]));
-    let lines = &part.infill.layers[0];
+    let lines = &part.infill[0].segments;
     assert!(lines.iter().any(|[_, b]| b[0] == 5100));
     for [a, b] in lines {
         if (5101..14900).contains(&a[1]) {
@@ -113,8 +119,8 @@ fn zero_and_full_density_and_inheritance() {
     };
     let mut opts = HashMap::new();
     let empty = run(&s, &p, d, &opts);
-    assert!(empty.run.value.objects[0].walls.layers[0].is_empty());
-    assert!(empty.run.value.objects[0].infill.layers[0].is_empty());
+    assert!(empty.run.value.objects[0].walls[0].loops.is_empty());
+    assert!(empty.run.value.objects[0].infill[0].segments.is_empty());
     opts.insert(
         a,
         Overrides {
@@ -125,9 +131,9 @@ fn zero_and_full_density_and_inheritance() {
     assert!(computed(&run(&s, &p, d, &opts)).is_empty());
     d.density = Density::new(100).unwrap();
     let r = run(&s, &p, d, &opts);
-    assert_eq!(computed(&r), ["Infill", "Plate"]);
-    assert!(r.run.value.objects[0].infill.layers[0].is_empty());
-    assert_eq!(r.run.value.objects[1].infill.layers[0].len(), 44);
+    assert_eq!(computed(&r), ["Infill", "Infill", "Plate"]);
+    assert!(r.run.value.objects[0].infill[0].segments.is_empty());
+    assert_eq!(r.run.value.objects[1].infill[0].segments.len(), 44);
     assert!(Density::new(101).is_none());
 }
 
@@ -140,7 +146,7 @@ fn thin_features_stop_and_inspection_is_lazy() {
     let plan = s.plan(&p, SliceSettings::default(), d, &HashMap::new());
     let r = s
         .engine
-        .evaluate(&plan.branches[0].contours, &AtomicBool::new(false))
+        .evaluate(&plan.branches[0].cut, &AtomicBool::new(false))
         .unwrap();
     assert_eq!(r.events.len(), 1);
     let first = run(&s, &p, d, &HashMap::new());
@@ -164,8 +170,8 @@ fn disconnected_islands_and_concave_boundaries_clip_lines() {
     p.add("islands", shape).unwrap();
     let r = run(&Slicer::default(), &p, Strength::default(), &HashMap::new());
     let part = &r.run.value.objects[0];
-    assert_eq!(part.walls.layers[0].len(), 4);
-    let lines = &part.infill.layers[0];
+    assert_eq!(part.walls[0].loops.len(), 4);
+    let lines = &part.infill[0].segments;
     assert!(lines.iter().any(|[_, b]| b[0] == 15100));
     assert!(lines.iter().any(|[_, b]| b[0] == 7100));
     for [a, b] in lines {
@@ -200,24 +206,24 @@ fn independent_imports_share_content_but_z_changes_recut() {
     let initial = run(&s, &p, Strength::default(), &HashMap::new());
     assert_eq!(
         computed(&initial),
-        ["Contours", "Infill", "Plate", "Regions", "Walls"]
+        ["Contours", "Infill", "Infill", "Plate", "Regions", "Walls"]
     );
     p.get_mut(b).unwrap().offset[2] += 1.;
     let lifted = run(&s, &p, Strength::default(), &HashMap::new());
     assert_eq!(lifted.layers.len(), 15);
     assert_eq!(lifted.plan.branches[0].id, a);
     assert_eq!(
-        lifted.event(&lifted.plan.branches[0].contours).unwrap().action,
+        lifted.event(&lifted.plan.branches[0].cut).unwrap().action,
         Action::Reused
     );
     assert_eq!(
-        lifted.event(&lifted.plan.branches[1].contours).unwrap().action,
+        lifted.event(&lifted.plan.branches[1].cut).unwrap().action,
         Action::Computed
     );
     assert!(
-        lifted.run.value.objects[1].walls.layers[..5]
+        lifted.run.value.objects[1].walls[..5]
             .iter()
-            .all(Vec::is_empty)
+            .all(|w| w.loops.is_empty())
     );
     p.set_visible(b, false);
     let single = run(&s, &p, Strength::default(), &HashMap::new());
@@ -242,9 +248,9 @@ fn sloped_faces_cut_at_layer_midpoints_and_clip_diagonal_edges() {
     assert_eq!(r.layers[0].walls, 2);
     assert!(r.layers[0].infill > 0);
     assert_eq!(r.layers[9].infill, 0);
-    for (layer, lines) in part.infill.layers.iter().enumerate() {
+    for (layer, paths) in part.infill.iter().enumerate() {
         let diagonal = 19000 - 2000 * layer as i64;
-        for [start, end] in lines {
+        for [start, end] in &paths.segments {
             // Inset a 45° line by 900 µm along its normal.
             assert!(start.iter().all(|&x| x >= 900));
             assert!((end[0] + end[1] - (diagonal - 1273)).abs() <= 2);
@@ -269,4 +275,94 @@ fn recutting_at_new_heights_preserves_identical_local_paths() {
     assert_eq!(after.layers[0].span.top, 0.21);
     assert_eq!(after.run.value.heights.settings(), settings);
     assert_ne!(before.run.value.fingerprint(), after.run.value.fingerprint());
+}
+
+#[test]
+fn five_hundred_identical_sections_compute_one_wall_set_and_two_infill_directions() {
+    let mut p = Plate::default();
+    p.add("tower", Mesh::cuboid([0.; 3], [20., 20., 100.])).unwrap();
+    let s = Slicer::default();
+    let r = run(&s, &p, Strength::default(), &HashMap::new());
+    let b = &r.plan.branches[0];
+    assert_eq!(r.layers.len(), 500);
+    assert_eq!(r.run.stats(&b.cut.node).computed, 1);
+    for (node, unique) in [(&b.regions.node, 1), (&b.perimeters.node, 1), (&b.infill.node, 2)] {
+        let stats = r.run.stats(node);
+        assert_eq!(
+            (stats.logical, stats.unique_keys, stats.computed),
+            (500, unique, unique),
+            "{}",
+            node.name
+        );
+        assert_eq!(stats.joined + stats.reused, 500 - unique);
+    }
+    let obj = &r.run.value.objects[0];
+    assert!(std::ptr::eq(&*obj.walls[0], &*obj.walls[499]));
+    assert!(std::ptr::eq(&*obj.infill[0], &*obj.infill[498]));
+    assert_ne!(obj.infill[0].fingerprint(), obj.infill[1].fingerprint());
+    let warm = run(&s, &p, Strength::default(), &HashMap::new());
+    assert!(computed(&warm).is_empty());
+}
+
+#[test]
+fn a_new_island_on_one_layer_leaves_other_layers_warm() {
+    let mut p = Plate::default();
+    p.add("original", block(20.)).unwrap();
+    let s = Slicer::default();
+    let initial = run(&s, &p, Strength::default(), &HashMap::new());
+    let mut changed = block(20.);
+    changed
+        .positions
+        .extend(Mesh::cuboid([25., 0., 0.82], [35., 10., 0.98]).positions);
+    let mut p = Plate::default();
+    p.add("edited", changed).unwrap();
+    let r = run(&s, &p, Strength::default(), &HashMap::new());
+    let b = &r.plan.branches[0];
+    assert_eq!(r.event(&b.cut).unwrap().action, Action::Computed);
+    for i in 0..10 {
+        let expected = if i == 4 { Action::Computed } else { Action::Reused };
+        for node in [&b.regions.node, &b.perimeters.node, &b.infill.node] {
+            assert_eq!(
+                r.run.event(node, Some(LayerId(i))).unwrap().action,
+                expected,
+                "{} on {i}",
+                node.name
+            );
+        }
+        let paths = |report: &Report| report.run.value.objects[0].walls[i].fingerprint();
+        assert_eq!(paths(&initial) == paths(&r), i != 4);
+    }
+    let cold = run(&Slicer::default(), &p, Strength::default(), &HashMap::new());
+    assert_eq!(r.run.value.fingerprint(), cold.run.value.fingerprint());
+}
+
+#[test]
+fn indexed_infill_request_skips_unrelated_layers_objects_and_assembly() {
+    let mut p = Plate::default();
+    p.add("first", block(20.)).unwrap();
+    p.add("second", block(10.)).unwrap();
+    let s = Slicer::default();
+    let plan = s.plan(&p, SliceSettings::default(), Strength::default(), &HashMap::new());
+    let b = &plan.branches[0];
+    let id = LayerId(7);
+    let result = s
+        .engine
+        .evaluate(&b.infill.at(id), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(result.events.len(), 4);
+    assert_eq!(result.output(&b.cut).unwrap().layers.len(), 10);
+    assert!(result.output(&plan.branches[1].cut).is_none());
+    assert!(result.output(&plan.plate).is_none());
+    assert!(result.layer_output(&b.regions, LayerId(6)).is_none());
+    assert!(result.layer_output(&b.walls, id).is_none());
+    assert!(result.layer_output(&b.interior, id).is_some());
+    assert_eq!(result.value.segments[0], [[2500, 900], [2500, 19100]]);
+    let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
+    let b = &r.plan.branches[0];
+    assert_eq!(r.run.stats(&b.infill.node).computed, 1);
+    assert_eq!(r.layer_event(&b.infill, id).unwrap().action, Action::Reused);
+    assert_eq!(
+        result.value.fingerprint(),
+        r.run.value.objects[0].infill[7].fingerprint()
+    );
 }

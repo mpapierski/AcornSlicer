@@ -2,12 +2,15 @@
 //! identifies a calculation across plans, and an artifact identifies its value.
 use rayon::prelude::*;
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+mod layers;
+pub use layers::{Boundary, LayerId, LayerPort, LayerSchedule, LayerStack, Window, WindowSpec};
 
 pub type Result<T> = std::result::Result<T, String>;
 pub trait Data: Send + Sync + 'static {}
@@ -96,6 +99,81 @@ pub struct Node {
     pub name: &'static str,
     pub settings: String,
     pub inputs: Vec<Arc<Node>>,
+    pub dependency: Dependency,
+}
+
+/// How an output addresses its immediate inputs. Only the logical graph
+/// stores these edges. A layer request expands them on demand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dependency {
+    Whole,
+    Batch,
+    SameLayer,
+    Window(WindowSpec),
+    Schedule,
+    At(LayerId),
+    /// Half-open selection from a layer port.
+    Range {
+        start: usize,
+        end: usize,
+    },
+    AllLayers,
+}
+
+impl Node {
+    fn new(
+        name: &'static str,
+        settings: String,
+        inputs: Vec<Arc<Node>>,
+        dependency: Dependency,
+    ) -> Arc<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Arc::new(Self {
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            name,
+            settings,
+            inputs,
+            dependency,
+        })
+    }
+
+    pub fn address(&self, layer: Option<LayerId>) -> Address {
+        Address { node: self.id, layer }
+    }
+}
+
+/// A logical address is local to a plan. It never enters the content cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Address {
+    pub node: u64,
+    pub layer: Option<LayerId>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StageStats {
+    pub logical: usize,
+    pub unique_keys: usize,
+    pub computed: usize,
+    pub reused: usize,
+    pub joined: usize,
+}
+
+impl StageStats {
+    fn summarize(events: &HashMap<Address, Event>) -> HashMap<u64, Self> {
+        let mut stats = HashMap::<u64, Self>::new();
+        let mut keys = HashSet::new();
+        for (addr, event) in events {
+            let item = stats.entry(addr.node).or_default();
+            item.logical += 1;
+            item.unique_keys += usize::from(keys.insert((addr.node, event.key)));
+            match event.action {
+                Action::Computed => item.computed += 1,
+                Action::Reused => item.reused += 1,
+                Action::Joined => item.joined += 1,
+            }
+        }
+        stats
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,6 +205,9 @@ struct Entry {
 #[derive(Default)]
 struct Cache {
     entries: HashMap<Key, Entry>,
+    // Only finished entries are eligible for eviction. A full table scan per
+    // evicted layer would make memory pressure quadratic.
+    lru: BTreeMap<u64, Key>,
     clock: u64,
     bytes: usize,
 }
@@ -138,6 +219,10 @@ impl Cache {
             used: 0,
             bytes: 0,
         });
+        if entry.bytes > 0 {
+            self.lru.remove(&entry.used);
+            self.lru.insert(self.clock, key);
+        }
         entry.used = self.clock;
         entry.slot.clone()
     }
@@ -152,17 +237,9 @@ impl Cache {
         };
         entry.bytes = size;
         self.bytes += entry.bytes;
-        // An unfinished entry has zero weight. Never evict an in-flight job.
+        self.lru.insert(entry.used, key);
         while self.bytes > budget {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .filter(|(_, e)| e.bytes > 0)
-                .min_by_key(|(_, e)| e.used)
-                .map(|(k, _)| *k)
-            else {
-                break;
-            };
+            let (_, oldest) = self.lru.pop_first().expect("nonempty weighted cache");
             self.bytes -= self.entries.remove(&oldest).unwrap().bytes;
         }
     }
@@ -188,11 +265,15 @@ impl Engine {
             superseded,
             events: Mutex::default(),
             outputs: Mutex::default(),
+            layers: Mutex::default(),
         };
         let value = port.get(&run)?;
+        let events = run.events.into_inner().unwrap();
         Ok(Evaluation {
             value,
-            events: run.events.into_inner().unwrap(),
+            stats: StageStats::summarize(&events),
+            events,
+            layers: run.layers.into_inner().unwrap(),
             outputs: run.outputs.into_inner().unwrap(),
         })
     }
@@ -200,16 +281,97 @@ impl Engine {
 struct Run<'a> {
     engine: &'a Engine,
     superseded: &'a AtomicBool,
-    events: Mutex<HashMap<u64, Event>>,
+    events: Mutex<HashMap<Address, Event>>,
+    layers: Mutex<HashMap<Address, Slot>>,
     outputs: Mutex<HashMap<u64, Erased>>,
+}
+
+impl Run<'_> {
+    // Resolve dependencies before acquiring a slot. Identical keys join a
+    // computation even when the requests have different logical addresses.
+    fn compute<S: Stage>(
+        &self,
+        node: &Arc<Node>,
+        layer: Option<LayerId>,
+        stage: &S,
+        value: &Artifact<S::Input>,
+    ) -> Result<Artifact<S::Output>> {
+        let address = node.address(layer);
+        if self.superseded.load(Ordering::Relaxed) {
+            return Err("Request superseded".into());
+        }
+        let key = Fingerprint::of(&(std::any::type_name::<S>(), S::VERSION, stage, value));
+        let id = (TypeId::of::<S>(), key);
+        let slot = self.engine.cache.lock().unwrap().slot(id);
+        let mut action = if slot.get().is_some() {
+            Action::Reused
+        } else {
+            Action::Joined
+        };
+        let start = Instant::now();
+        let result = slot.get_or_init(|| {
+            action = Action::Computed;
+            stage.run(value).map(|v| Arc::new(Artifact::new(v)) as Erased)
+        });
+        let output = result
+            .as_ref()
+            .map(|v| v.downcast_ref::<Artifact<S::Output>>().unwrap());
+        if action == Action::Computed {
+            let bytes = output.as_ref().ok().map(|o| S::bytes(o));
+            self.engine
+                .cache
+                .lock()
+                .unwrap()
+                .finish(id, bytes, self.engine.budget);
+        }
+        let output = output.map_err(Clone::clone)?;
+        let event = Event {
+            node: node.clone(),
+            key,
+            input: value.fingerprint(),
+            output: output.fingerprint(),
+            action,
+            elapsed: start.elapsed(),
+        };
+        // Multiple concurrent consumers can request one logical port.
+        // A late reader must not hide that the stage ran in this evaluation.
+        let mut events = self.events.lock().unwrap();
+        let replace = events.get(&address).is_none_or(|old| match old.action {
+            Action::Computed => false,
+            Action::Joined => action == Action::Computed,
+            Action::Reused => true,
+        });
+        if replace {
+            events.insert(address, event);
+        }
+        Ok(output.clone())
+    }
 }
 
 pub struct Evaluation<T> {
     pub value: Artifact<T>,
-    pub events: HashMap<u64, Event>,
+    pub events: HashMap<Address, Event>,
+    stats: HashMap<u64, StageStats>,
+    layers: HashMap<Address, Slot>,
     outputs: HashMap<u64, Erased>,
 }
 impl<T> Evaluation<T> {
+    pub fn stage_stats(&self) -> impl Iterator<Item = &StageStats> {
+        self.stats.values()
+    }
+    pub fn stats(&self, node: &Node) -> StageStats {
+        self.stats.get(&node.id).copied().unwrap_or_default()
+    }
+
+    pub fn event(&self, node: &Node, layer: Option<LayerId>) -> Option<&Event> {
+        self.events.get(&node.address(layer))
+    }
+
+    pub fn layer_output<U: Data>(&self, port: &LayerPort<U>, id: LayerId) -> Option<&Artifact<U>> {
+        let slot = self.layers.get(&port.node.address(Some(id)))?;
+        slot.get()?.as_ref().ok()?.downcast_ref()
+    }
+
     /// Read an intermediate artifact without submitting a second evaluation.
     pub fn output<U: Data>(&self, port: &Port<U>) -> Option<&Artifact<U>> {
         self.outputs.get(&port.node.id)?.downcast_ref()
@@ -228,13 +390,16 @@ impl<T: Data> Port<T> {
         inputs: Vec<Arc<Node>>,
         eval: impl Fn(&Run, &Arc<Node>) -> Result<Artifact<T>> + Send + Sync + 'static,
     ) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let node = Arc::new(Node {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            name,
-            settings,
-            inputs,
-        });
+        Self::with_dependency(name, settings, inputs, Dependency::Whole, eval)
+    }
+    fn with_dependency(
+        name: &'static str,
+        settings: String,
+        inputs: Vec<Arc<Node>>,
+        dependency: Dependency,
+        eval: impl Fn(&Run, &Arc<Node>) -> Result<Artifact<T>> + Send + Sync + 'static,
+    ) -> Self {
+        let node = Node::new(name, settings, inputs, dependency);
         Self {
             node,
             eval: Arc::new(eval),
@@ -265,54 +430,7 @@ impl<T: Data> Port<T> {
             vec![input.node.clone()],
             move |run, node| {
                 let value = input.get(run)?;
-                if run.superseded.load(Ordering::Relaxed) {
-                    return Err("Request superseded".into());
-                }
-                let key = Fingerprint::of(&(std::any::type_name::<S>(), S::VERSION, &stage, &value));
-                let id = (TypeId::of::<S>(), key);
-                let slot = run.engine.cache.lock().unwrap().slot(id);
-                let mut action = if slot.get().is_some() {
-                    Action::Reused
-                } else {
-                    Action::Joined
-                };
-                let start = Instant::now();
-                let result = slot.get_or_init(|| {
-                    action = Action::Computed;
-                    stage.run(&value).map(|v| Arc::new(Artifact::new(v)) as Erased)
-                });
-                let output = result
-                    .as_ref()
-                    .map(|v| v.downcast_ref::<Artifact<S::Output>>().unwrap());
-                if action == Action::Computed {
-                    let bytes = output.as_ref().ok().map(|o| S::bytes(o));
-                    run.engine
-                        .cache
-                        .lock()
-                        .unwrap()
-                        .finish(id, bytes, run.engine.budget);
-                }
-                let output = output.map_err(Clone::clone)?;
-                let event = Event {
-                    node: node.clone(),
-                    key,
-                    input: value.fingerprint(),
-                    output: output.fingerprint(),
-                    action,
-                    elapsed: start.elapsed(),
-                };
-                // Multiple concurrent consumers can request one logical port.
-                // A late reader must not hide that the stage ran in this evaluation.
-                let mut events = run.events.lock().unwrap();
-                let replace = events.get(&node.id).is_none_or(|old| match old.action {
-                    Action::Computed => false,
-                    Action::Joined => action == Action::Computed,
-                    Action::Reused => true,
-                });
-                if replace {
-                    events.insert(node.id, event);
-                }
-                Ok(output.clone())
+                run.compute(node, None, &stage, &value)
             },
         )
     }
@@ -386,7 +504,7 @@ mod tests {
             let port = source.then(Add(n));
             let out = engine.evaluate(&port, &AtomicBool::new(false)).unwrap();
             assert_eq!(*out.value, 3 + n);
-            out.events[&port.node.id].action
+            out.events[&port.node.address(None)].action
         };
         assert_eq!(action(1), Action::Computed);
         assert_eq!(action(2), Action::Computed);
@@ -443,11 +561,11 @@ mod tests {
             assert_eq!(old.join().unwrap().err().as_deref(), Some("Request superseded"));
             let out = current.join().unwrap().unwrap();
             assert_eq!(*out.value, 9);
-            assert_ne!(out.events[&shared.node.id].action, Action::Computed);
+            assert_ne!(out.events[&shared.node.address(None)].action, Action::Computed);
             // The abandoned branch never reached its second stage.
             let retry = engine.evaluate(&stale, &AtomicBool::new(false)).unwrap();
-            assert_eq!(retry.events[&stale.node.id].action, Action::Computed);
-            assert_eq!(retry.events[&shared.node.id].action, Action::Reused);
+            assert_eq!(retry.events[&stale.node.address(None)].action, Action::Computed);
+            assert_eq!(retry.events[&shared.node.address(None)].action, Action::Reused);
         });
     }
 

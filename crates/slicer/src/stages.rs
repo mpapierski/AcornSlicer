@@ -3,7 +3,7 @@ use crate::{
     geometry::{self, Point, Ring, Segment},
 };
 use mesh::Mesh;
-use pipeline::{Artifact, Result, Stage};
+use pipeline::{Artifact, LayerSchedule, LayerStack, Result, Stage};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -22,14 +22,14 @@ pub struct Contour {
     pub points: Vec<Point>,
     pub closed: bool,
 }
+pub type Contours = Vec<Contour>;
 #[derive(Hash)]
-pub struct Contours {
-    pub layers: Vec<Vec<Contour>>,
+pub struct Cuts {
+    pub layers: LayerStack<Contours>,
     pub open: usize,
     pub truncated: bool,
 }
-#[derive(Hash)]
-pub struct Regions(pub Vec<Vec<Ring>>);
+pub type Regions = Vec<Ring>;
 #[derive(Hash)]
 pub struct Wall {
     pub depth: u8,
@@ -38,12 +38,12 @@ pub struct Wall {
 #[derive(Hash)]
 pub struct WallPaths {
     pub width_um: i64,
-    pub layers: Vec<Vec<Wall>>,
+    pub loops: Vec<Wall>,
 }
 #[derive(Hash)]
 pub struct InfillPaths {
     pub width_um: i64,
-    pub layers: Vec<Vec<Segment>>,
+    pub segments: Vec<Segment>,
 }
 #[derive(Hash)]
 pub struct Perimeters {
@@ -51,13 +51,6 @@ pub struct Perimeters {
     pub interior: Artifact<Regions>,
 }
 
-fn bytes<T>(layers: &[Vec<T>], nested: impl Fn(&T) -> usize) -> usize {
-    size_of_val(layers)
-        + layers
-            .iter()
-            .map(|v| v.capacity() * size_of::<T>() + v.iter().map(&nested).sum::<usize>())
-            .sum::<usize>()
-}
 fn ring_bytes(r: &Ring) -> usize {
     r.capacity() * size_of::<Point>()
 }
@@ -69,7 +62,7 @@ pub struct Cut {
 }
 impl Stage for Cut {
     type Input = Source;
-    type Output = Contours;
+    type Output = Cuts;
     const NAME: &'static str = "Contours";
     fn settings(&self) -> String {
         format!(
@@ -78,7 +71,7 @@ impl Stage for Cut {
             self.heights.first_um as f32 / 1000.
         )
     }
-    fn run(&self, source: &Source) -> Result<Contours> {
+    fn run(&self, source: &Source) -> Result<Cuts> {
         let z = f32::from_bits(self.z_bits);
         let mesh = &source.0;
         let height = mesh.bounds().ok_or("Empty mesh")?.max[2] + z;
@@ -114,14 +107,27 @@ impl Stage for Cut {
         while layers.last().is_some_and(Vec::is_empty) {
             layers.pop();
         }
-        Ok(Contours {
-            layers,
+        let tops = (0..layers.len())
+            .map(|i| u64::from(self.heights.first_um) + i as u64 * u64::from(self.heights.normal_um))
+            .collect();
+        let schedule = LayerSchedule::new(tops)?;
+        Ok(Cuts {
+            layers: LayerStack::new(schedule, layers.into_iter().map(Artifact::new).collect())?,
             open,
             truncated,
         })
     }
-    fn bytes(o: &Contours) -> usize {
-        bytes(&o.layers, |c| ring_bytes(&c.points))
+    fn bytes(o: &Cuts) -> usize {
+        o.layers
+            .iter()
+            .map(|layer| {
+                size_of::<u64>()
+                    + size_of::<Artifact<Contours>>()
+                    + size_of::<Contours>()
+                    + layer.capacity() * size_of::<Contour>()
+                    + layer.iter().map(|c| ring_bytes(&c.points)).sum::<usize>()
+            })
+            .sum()
     }
 }
 
@@ -135,21 +141,11 @@ impl Stage for Normalize {
         "Closed loops · positive winding".into()
     }
     fn run(&self, c: &Contours) -> Result<Regions> {
-        c.layers
-            .iter()
-            .map(|layer| {
-                let rings: Vec<_> = layer
-                    .iter()
-                    .filter(|c| c.closed)
-                    .map(|c| c.points.clone())
-                    .collect();
-                geometry::normalize(&rings)
-            })
-            .collect::<Result<_>>()
-            .map(Regions)
+        let rings: Vec<_> = c.iter().filter(|c| c.closed).map(|c| c.points.clone()).collect();
+        geometry::normalize(&rings)
     }
     fn bytes(r: &Regions) -> usize {
-        bytes(&r.0, ring_bytes)
+        r.capacity() * size_of::<Ring>() + r.iter().map(ring_bytes).sum::<usize>()
     }
 }
 
@@ -165,39 +161,39 @@ impl Stage for Classic {
     fn settings(&self) -> String {
         format!("{} × {:.2} mm", self.count, self.width_um as f32 / 1000.)
     }
-    fn run(&self, regions: &Regions) -> Result<Perimeters> {
-        let mut layers = Vec::with_capacity(regions.0.len());
-        let mut inside = Vec::with_capacity(layers.capacity());
-        for layer in &regions.0 {
-            let mut walls = vec![];
-            let interior = if self.count == 0 || layer.is_empty() {
-                layer.clone()
-            } else {
-                let mut offsets = geometry::Insets::new(layer);
-                for depth in 0..self.count {
-                    let distance = self.width_um * i64::from(depth) + self.width_um / 2;
-                    let loops = offsets.at(distance)?;
-                    if loops.is_empty() {
-                        break;
-                    }
-                    walls.extend(loops.into_iter().map(|points| Wall { depth, points }));
+    fn run(&self, layer: &Regions) -> Result<Perimeters> {
+        let mut walls = vec![];
+        let interior = if self.count == 0 || layer.is_empty() {
+            layer.clone()
+        } else {
+            let mut offsets = geometry::Insets::new(layer);
+            for depth in 0..self.count {
+                let distance = self.width_um * i64::from(depth) + self.width_um / 2;
+                let loops = offsets.at(distance)?;
+                if loops.is_empty() {
+                    break;
                 }
-                offsets.at(self.width_um * i64::from(self.count))?
-            };
-            layers.push(walls);
-            inside.push(interior);
-        }
+                walls.extend(loops.into_iter().map(|points| Wall { depth, points }));
+            }
+            offsets.at(self.width_um * i64::from(self.count))?
+        };
         Ok(Perimeters {
             walls: Artifact::new(WallPaths {
                 width_um: self.width_um,
-                layers,
+                loops: walls,
             }),
-            interior: Artifact::new(Regions(inside)),
+            interior: Artifact::new(interior),
         })
     }
     fn bytes(p: &Perimeters) -> usize {
-        path_bytes(&p.walls) + Normalize::bytes(&p.interior)
+        size_of::<Perimeters>() + path_bytes(&p.walls) + Normalize::bytes(&p.interior)
     }
+}
+
+#[derive(Hash, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Direction {
+    Horizontal,
+    Vertical,
 }
 
 #[derive(Hash)]
@@ -206,7 +202,7 @@ pub struct Rectilinear {
     pub width_um: i64,
 }
 impl Stage for Rectilinear {
-    type Input = Regions;
+    type Input = (Artifact<Regions>, Artifact<Direction>);
     type Output = InfillPaths;
     const NAME: &'static str = "Infill";
     fn settings(&self) -> String {
@@ -216,22 +212,25 @@ impl Stage for Rectilinear {
             self.width_um as f32 / 1000.
         )
     }
-    fn run(&self, areas: &Regions) -> Result<InfillPaths> {
-        let layers = areas
-            .0
-            .iter()
-            .enumerate()
-            .map(|(i, r)| geometry::lines(r, i % 2 == 1, self.width_um, self.density.percent()))
-            .collect::<Result<_>>()?;
+    fn run(&self, (area, direction): &Self::Input) -> Result<InfillPaths> {
+        let segments = geometry::lines(
+            area,
+            **direction == Direction::Vertical,
+            self.width_um,
+            self.density.percent(),
+        )?;
         Ok(InfillPaths {
             width_um: self.width_um,
-            layers,
+            segments,
         })
     }
     fn bytes(p: &InfillPaths) -> usize {
-        bytes(&p.layers, |_| 0)
+        size_of::<InfillPaths>() + p.segments.capacity() * size_of::<Segment>()
     }
 }
+
 pub fn path_bytes(p: &WallPaths) -> usize {
-    bytes(&p.layers, |w| ring_bytes(&w.points))
+    size_of::<WallPaths>()
+        + p.loops.capacity() * size_of::<Wall>()
+        + p.loops.iter().map(|w| ring_bytes(&w.points)).sum::<usize>()
 }

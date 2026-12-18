@@ -1,0 +1,204 @@
+use pipeline::{
+    Action, Artifact, Boundary, Dependency, Engine, LayerId, LayerPort, LayerSchedule, LayerStack, Port,
+    Result, Stage, Window, WindowSpec,
+};
+use std::sync::atomic::AtomicBool;
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+fn data(values: impl IntoIterator<Item = i32>, step: u64) -> LayerPort<i32> {
+    let layers: Vec<_> = values.into_iter().map(Artifact::new).collect();
+    let schedule = LayerSchedule::new((1..=layers.len() as u64).map(|i| i * step).collect()).unwrap();
+    Port::source(
+        "Numbers",
+        Artifact::new(LayerStack::new(schedule, layers).unwrap()),
+    )
+    .layers()
+}
+
+#[derive(Hash)]
+struct Double;
+impl Stage for Double {
+    type Input = i32;
+    type Output = i32;
+    const NAME: &'static str = "Double";
+    fn settings(&self) -> String {
+        String::new()
+    }
+    fn run(&self, n: &i32) -> Result<i32> {
+        Ok(n * 2)
+    }
+    fn bytes(_: &i32) -> usize {
+        4
+    }
+}
+
+#[derive(Hash)]
+struct Sum;
+impl Stage for Sum {
+    type Input = Window<i32>;
+    type Output = i32;
+    const NAME: &'static str = "Sum";
+    fn settings(&self) -> String {
+        String::new()
+    }
+    fn run(&self, w: &Window<i32>) -> Result<i32> {
+        Ok(w.present().iter().map(|n| **n).sum())
+    }
+    fn bytes(_: &i32) -> usize {
+        4
+    }
+}
+
+#[test]
+fn one_requested_output_only_pulls_its_window() {
+    let engine = Engine::new(1 << 20);
+    let doubles = data(0..100, 200).map(Double);
+    let inputs = doubles.window(-2..=3, Boundary::Empty).unwrap();
+    let sums = inputs.map(Sum);
+    let one = sums.at(LayerId(42));
+    assert_eq!(one.node.dependency, Dependency::At(LayerId(42)));
+    let result = engine.evaluate(&one, &ACTIVE).unwrap();
+    assert_eq!(*result.value, (40..=45).sum::<i32>() * 2);
+    assert_eq!(result.stats(&doubles.node).logical, 6);
+    assert_eq!(result.stats(&sums.node).logical, 1);
+    for i in 0..100 {
+        assert_eq!(
+            result.layer_output(&doubles, LayerId(i)).is_some(),
+            (40..=45).contains(&i)
+        );
+    }
+    let Dependency::Window(spec) = inputs.node.dependency else {
+        panic!()
+    };
+    assert_eq!(spec.inputs(LayerId(42), 100), 40..46);
+    assert_eq!(spec.affected(LayerId(45), 100), 42..48);
+    let selection = sums.range(42..45);
+    assert_eq!(
+        selection.node.dependency,
+        Dependency::Range { start: 42, end: 45 }
+    );
+    let range = engine.evaluate(&selection, &ACTIVE).unwrap();
+    assert_eq!(range.stats(&doubles.node).logical, 8);
+    assert_eq!(range.stats(&doubles.node).computed, 2);
+    assert_eq!(range.stats(&sums.node).computed, 2);
+    assert_eq!(
+        range.value.iter().map(|n| **n).collect::<Vec<_>>(),
+        [510, 522, 534]
+    );
+}
+
+#[test]
+fn large_windows_store_only_real_inputs_and_hash_their_relative_positions() {
+    let engine = Engine::new(4096);
+    let port = data([3, 5], 200);
+    let wide = port.window(i32::MIN..=i32::MAX, Boundary::Empty).unwrap().all();
+    assert_eq!(wide.node.dependency, Dependency::AllLayers);
+    let out = engine.evaluate(&wide, &ACTIVE).unwrap();
+    let a = &out.value[0];
+    let b = &out.value[1];
+    assert_eq!(a.present().len(), 2);
+    assert_eq!(a.offsets(), i32::MIN..=i32::MAX);
+    assert!(a.at(i32::MIN).is_none());
+    assert!(b.at(i32::MAX).is_none());
+    assert_eq!(**a.at(1).unwrap(), 5);
+    assert_eq!(**b.at(-1).unwrap(), 3);
+    assert_ne!(a.fingerprint(), b.fingerprint());
+    let small = port.window(0..=1, Boundary::Empty).unwrap();
+    let exact = engine.evaluate(&small.at(LayerId(0)), &ACTIVE).unwrap();
+    assert_ne!(a.fingerprint(), exact.value.fingerprint());
+}
+
+#[test]
+fn padding_preserves_order_and_missing_is_distinct_from_zero() {
+    let engine = Engine::new(4096);
+    let input = data([0, 0, 0], 200);
+    let windows = input.window(-1..=1, Boundary::Empty).unwrap();
+    let out = engine.evaluate(&windows.all(), &ACTIVE).unwrap();
+    let stack = &out.value;
+    assert_eq!(stack.schedule().span_um(LayerId(1)), Some(200..400));
+    assert!(stack[0].at(-1).is_none());
+    assert_eq!(**stack[0].at(0).unwrap(), 0);
+    assert!(stack[2].at(1).is_none());
+    assert_ne!(stack[0].fingerprint(), stack[1].fingerprint());
+    assert_ne!(stack[0].fingerprint(), stack[2].fingerprint());
+    let strict = input.window(-1..=1, Boundary::RequireFull).unwrap();
+    assert!(engine.evaluate(&strict.at(LayerId(0)), &ACTIVE).is_err());
+    assert!(engine.evaluate(&strict.at(LayerId(1)), &ACTIVE).is_ok());
+    let reverse = std::ops::RangeInclusive::new(1, -1);
+    assert!(input.window(reverse, Boundary::Empty).is_err());
+}
+
+#[test]
+fn warm_edit_affects_exactly_the_reverse_window() {
+    let engine = Engine::new(1 << 20);
+    let port = |delta| {
+        data((0..100).map(|i| if i == 45 { i + delta } else { i }), 200)
+            .map(Double)
+            .window(0..=3, Boundary::Empty)
+            .unwrap()
+            .map(Sum)
+    };
+    let _ = engine.evaluate(&port(0).all(), &ACTIVE).unwrap();
+    let edited = port(1000);
+    let run = engine.evaluate(&edited.all(), &ACTIVE).unwrap();
+    let spec = WindowSpec::new(0..=3, Boundary::Empty).unwrap();
+    let affected = spec.affected(LayerId(45), 100);
+    assert_eq!(affected, 42..46);
+    for i in 0..100 {
+        assert_eq!(
+            run.event(&edited.node, Some(LayerId(i))).unwrap().action == Action::Computed,
+            affected.contains(&i)
+        );
+    }
+    let restored = engine.evaluate(&port(0).all(), &ACTIVE).unwrap();
+    assert!(restored.events.values().all(|e| e.action == Action::Reused));
+}
+
+#[test]
+fn invalid_requests_and_incompatible_z_schedules_are_rejected() {
+    let engine = Engine::new(4096);
+    let a = data([1, 2], 200);
+    let b = data([1, 2], 250);
+    assert!(engine.evaluate(&a.zip(&b).all(), &ACTIVE).is_err());
+    assert!(engine.evaluate(&a.at(LayerId(2)), &ACTIVE).is_err());
+    assert!(engine.evaluate(&a.range(1..3), &ACTIVE).is_err());
+    assert!(engine.evaluate(&a.range(1..1), &ACTIVE).unwrap().value.is_empty());
+    assert!(
+        engine
+            .evaluate(&data([], 200).all(), &ACTIVE)
+            .unwrap()
+            .value
+            .is_empty()
+    );
+    assert!(LayerSchedule::new(vec![100, 100]).is_err());
+    let schedule = LayerSchedule::new(vec![200, 400]).unwrap();
+    assert!(LayerStack::new(schedule, vec![Artifact::new(1)]).is_err());
+}
+
+#[test]
+fn reverse_and_forward_dependencies_agree_at_edges() {
+    for (a, b) in [(-5, -1), (0, 0), (1, 4), (-2, 3), (i32::MIN, i32::MAX)] {
+        let w = WindowSpec::new(a..=b, Boundary::Empty).unwrap();
+        for i in 0..9 {
+            for j in 0..9 {
+                assert_eq!(
+                    w.inputs(LayerId(i), 9).contains(&j),
+                    w.affected(LayerId(j), 9).contains(&i)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn overlapping_requests_preserve_one_event_for_each_logical_address() {
+    let stage = data([3; 500], 200).map(Double);
+    let both = stage.range(0..300).zip(&stage.range(200..500));
+    let out = Engine::new(4096).evaluate(&both, &ACTIVE).unwrap();
+    let stats = out.stats(&stage.node);
+    assert_eq!((stats.logical, stats.unique_keys, stats.computed), (500, 1, 1));
+    assert_eq!(stats.joined + stats.reused, 499);
+    assert_eq!(out.events.len(), 500);
+    assert_eq!(out.value.0[200].fingerprint(), out.value.1[0].fingerprint());
+}

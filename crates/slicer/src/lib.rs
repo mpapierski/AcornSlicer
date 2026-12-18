@@ -4,10 +4,14 @@ mod geometry;
 mod stages;
 pub use geometry::{Point, Ring, Segment};
 use mesh::{LayerSpan, ObjectId, Plate, SliceSettings};
-pub use pipeline::{Action, Event, Fingerprint};
+pub use pipeline::{
+    Action, Event, Fingerprint, LayerId, LayerPort, LayerSchedule, LayerStack, Node, StageStats,
+};
 use pipeline::{Artifact, Evaluation, Port, Result, Stage};
 use stages::{Classic, Cut, Normalize, Rectilinear, Source};
-pub use stages::{Contour, Contours, InfillPaths, LINE_WIDTH_UM, Perimeters, Regions, Wall, WallPaths};
+pub use stages::{
+    Contour, Contours, Cuts, Direction, InfillPaths, LINE_WIDTH_UM, Perimeters, Regions, Wall, WallPaths,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
@@ -77,8 +81,8 @@ impl From<SliceSettings> for Heights {
 pub struct PlacedPaths {
     pub id: ObjectId,
     xy: [u32; 2],
-    pub walls: Artifact<WallPaths>,
-    pub infill: Artifact<InfillPaths>,
+    pub walls: Artifact<LayerStack<WallPaths>>,
+    pub infill: Artifact<LayerStack<InfillPaths>>,
 }
 impl PlacedPaths {
     pub fn offset(&self) -> [f32; 2] {
@@ -92,7 +96,7 @@ pub struct PlatePaths {
     pub objects: Vec<PlacedPaths>,
 }
 
-type LocalPaths = (Artifact<WallPaths>, Artifact<InfillPaths>);
+type LocalPaths = (Artifact<LayerStack<WallPaths>>, Artifact<LayerStack<InfillPaths>>);
 #[derive(Hash)]
 struct Assemble {
     heights: Heights,
@@ -123,13 +127,28 @@ impl Stage for Assemble {
         })
     }
     fn bytes(p: &PlatePaths) -> usize {
-        // Charge shared allocations conservatively, including metadata retained by assembly.
-        p.objects
-            .iter()
-            .map(|o| {
-                size_of::<PlacedPaths>() + stages::path_bytes(&o.walls) + Rectilinear::bytes(&o.infill)
-            })
-            .sum()
+        // A flat stack can have thousands of references to just one wall
+        // geometry. Count shared allocations once within the plate.
+        let mut walls = std::collections::HashSet::new();
+        let mut infill = std::collections::HashSet::new();
+        let mut bytes = p.objects.capacity() * size_of::<PlacedPaths>();
+        for o in &p.objects {
+            bytes += o.walls.len()
+                * (size_of::<Artifact<WallPaths>>()
+                    + size_of::<Artifact<InfillPaths>>()
+                    + size_of::<u64>());
+            for w in o.walls.iter() {
+                if walls.insert(w.fingerprint()) {
+                    bytes += stages::path_bytes(w);
+                }
+            }
+            for f in o.infill.iter() {
+                if infill.insert(f.fingerprint()) {
+                    bytes += Rectilinear::bytes(f);
+                }
+            }
+        }
+        bytes
     }
 }
 
@@ -138,12 +157,14 @@ pub struct Branch {
     pub name: String,
     pub strength: Strength,
     pub overrides: Overrides,
-    pub contours: Port<Contours>,
-    pub regions: Port<Regions>,
-    pub perimeters: Port<Perimeters>,
-    pub walls: Port<WallPaths>,
-    pub interior: Port<Regions>,
-    pub infill: Port<InfillPaths>,
+    pub cut: Port<Cuts>,
+    pub contours: LayerPort<Contours>,
+    pub regions: LayerPort<Regions>,
+    pub perimeters: LayerPort<Perimeters>,
+    pub walls: LayerPort<WallPaths>,
+    pub interior: LayerPort<Regions>,
+    pub direction: LayerPort<Direction>,
+    pub infill: LayerPort<InfillPaths>,
 }
 pub struct Plan {
     pub branches: Vec<Branch>,
@@ -154,7 +175,7 @@ pub struct Plan {
 ///
 /// ```
 /// use mesh::{Mesh, Plate, SliceSettings};
-/// use slicer::{Action, Density, Overrides, Slicer, Strength};
+/// use slicer::{Density, Overrides, Slicer, Strength};
 /// use std::{collections::HashMap, sync::atomic::AtomicBool};
 ///
 /// let engine = Slicer::default();
@@ -169,8 +190,8 @@ pub struct Plan {
 /// overrides.insert(id, Overrides { density: Density::new(30), walls: None });
 /// let second = preview(&overrides);
 /// let branch = &second.plan.branches[0];
-/// assert_eq!(second.event(&branch.perimeters).unwrap().action, Action::Reused);
-/// assert_eq!(second.event(&branch.infill).unwrap().action, Action::Computed);
+/// assert_eq!(second.run.stats(&branch.perimeters.node).computed, 0);
+/// assert_eq!(second.run.stats(&branch.infill.node).computed, 2);
 /// assert_eq!(first.layers[0].infill * 2, second.layers[0].infill);
 /// ```
 #[derive(Clone)]
@@ -212,33 +233,43 @@ impl Slicer {
                 );
             }
             let mesh = Port::source("Mesh", assets[&id].clone());
-            let contours = mesh.then(Cut {
+            let cut = mesh.then(Cut {
                 heights,
                 z_bits: object.offset[2].to_bits(),
             });
-            let regions = contours.then(Normalize);
-            let perimeters = regions.then(Classic {
+            let contours = cut.project_layers(|batch| &batch.layers);
+            let regions = contours.map(Normalize);
+            let perimeters = regions.map(Classic {
                 count: strength.walls,
                 width_um: LINE_WIDTH_UM,
             });
             let walls = perimeters.select("Wall paths", |p| &p.walls);
             let interior = perimeters.select("Fill area", |p| &p.interior);
-            let infill = interior.then(Rectilinear {
+            let direction = contours.context("Direction", |_, id| {
+                if id.0.is_multiple_of(2) {
+                    Direction::Horizontal
+                } else {
+                    Direction::Vertical
+                }
+            });
+            let infill = interior.zip(&direction).map(Rectilinear {
                 density: strength.density,
                 width_um: LINE_WIDTH_UM,
             });
-            parts.push(walls.zip(&infill));
+            parts.push(walls.all().zip(&infill.all()));
             placements.push((id, [object.offset[0], object.offset[1]].map(f32::to_bits)));
             branches.push(Branch {
                 id,
                 name: object.name.clone(),
                 strength,
                 overrides,
+                cut,
                 contours,
                 regions,
                 perimeters,
                 walls,
                 interior,
+                direction,
                 infill,
             });
         }
@@ -254,19 +285,16 @@ impl Slicer {
             open_contours: 0,
             truncated: false,
         };
-        for branch in &report.plan.branches {
-            let c = report.run.output(&branch.contours).unwrap();
-            let paths = report.run.output(&branch.walls).unwrap();
-            let fill = report.run.output(&branch.infill).unwrap();
+        for (branch, part) in report.plan.branches.iter().zip(&report.run.value.objects) {
+            let c = report.run.output(&branch.cut).unwrap();
             report.open_contours += c.open;
             report.truncated |= c.truncated;
             if report.layers.len() < c.layers.len() {
-                let h = report.run.value.heights;
                 for index in report.layers.len()..c.layers.len() {
-                    let top = |i: usize| (h.first_um as f64 + i as f64 * h.normal_um as f64) as f32 / 1000.;
+                    let z = c.layers.schedule().span_um(LayerId(index)).unwrap();
                     let span = LayerSpan {
-                        bottom: if index == 0 { 0. } else { top(index - 1) },
-                        top: top(index),
+                        bottom: z.start as f32 / 1000.,
+                        top: z.end as f32 / 1000.,
                     };
                     report.layers.push(Summary {
                         span,
@@ -280,8 +308,8 @@ impl Slicer {
             for (i, l) in c.layers.iter().enumerate() {
                 let summary = &mut report.layers[i];
                 summary.contours += l.len();
-                summary.walls += paths.layers[i].len();
-                summary.infill += fill.layers[i].len();
+                summary.walls += part.walls[i].loops.len();
+                summary.infill += part.infill[i].segments.len();
             }
         }
         Ok(report)
@@ -306,9 +334,14 @@ impl Report {
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
     }
-    /// Only executable stages have events. Use `run.output` for the
-    /// individual wall paths and fill area projected from `perimeters`.
+    /// Batched and plate stages execute once per logical node.
     pub fn event<T>(&self, port: &Port<T>) -> Option<&Event> {
-        self.run.events.get(&port.node.id)
+        self.run.event(&port.node, None)
+    }
+
+    /// Projections have no independent execution. Use `run.layer_output`
+    /// for the individual wall paths and fill area from `perimeters`.
+    pub fn layer_event<T>(&self, port: &LayerPort<T>, id: LayerId) -> Option<&Event> {
+        self.run.event(&port.node, Some(id))
     }
 }
