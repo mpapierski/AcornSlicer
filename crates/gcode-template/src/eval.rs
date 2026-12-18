@@ -26,7 +26,7 @@ impl Default for EvalOptions {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub struct Read {
     pub span: Span,
     pub name: Arc<str>,
@@ -34,7 +34,7 @@ pub struct Read {
     pub actual_index: Option<usize>,
     pub value: Value,
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Hash)]
 pub struct Decision {
     pub span: Span,
     /// None denotes an else. For a ternary this records which arm was chosen.
@@ -42,12 +42,12 @@ pub struct Decision {
     /// True for a selected template block, or for a ternary in an active block.
     pub selected: bool,
 }
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Hash)]
 pub struct Mapping {
     pub source: Span,
     pub output: Span,
 }
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Hash)]
 pub struct Trace {
     pub reads: Vec<Read>,
     pub decisions: Vec<Decision>,
@@ -64,7 +64,7 @@ impl Trace {
             .filter(|m| m.output.range().contains(&byte))
     }
 }
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Hash)]
 pub struct Evaluation {
     pub output: String,
     pub steps: usize,
@@ -355,9 +355,9 @@ impl Projected {
             Slot::Array(values) => {
                 let n = requested_index
                     .and_then(|n| usize::try_from(n).ok())
-                    .filter(|&n| n < values.len())
+                    .filter(|&n| n < values.values().len())
                     .unwrap_or(0);
-                (Some(n), &values[n])
+                (Some(n), values.read(&req.name, n, span)?)
             }
         };
         Ok(Read {

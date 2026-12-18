@@ -8,6 +8,7 @@ pub struct JobOverrides {
     fields: BTreeMap<OptionKey, f32>,
     pub seam: Option<Seam>,
     pub dialect: Option<slicer::Dialect>,
+    pub bed_surface: Option<BedSurface>,
 }
 impl JobOverrides {
     pub fn capture(&mut self, field: OptionKey, options: &PrintOptions) {
@@ -20,7 +21,10 @@ impl JobOverrides {
         self.fields.remove(&field);
     }
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty() && self.seam.is_none() && self.dialect.is_none()
+        self.fields.is_empty()
+            && self.seam.is_none()
+            && self.dialect.is_none()
+            && self.bed_surface.is_none()
     }
 }
 
@@ -35,12 +39,32 @@ pub struct Job {
 
 #[derive(Clone, Debug)]
 pub struct Resolved {
+    pub procedures: slicer::procedures::Procedures,
+    pub bed_surface: Option<BedSurface>,
     pub inherited: PrintOptions,
     pub options: PrintOptions,
     pub area: PrintArea,
     pub origins: BTreeMap<OptionKey, Arc<str>>,
     pub warnings: Vec<String>,
     pub seam_origin: Arc<str>,
+}
+
+impl MaterialProfile {
+    pub(crate) fn bed_temperature(&self, surface: Option<BedSurface>, first: bool) -> Option<u32> {
+        if let Some(surface) = surface {
+            let targets = self.surfaces.get(&surface)?;
+            return Some(if first {
+                targets.first.value
+            } else {
+                targets.regular.value
+            });
+        }
+        if first {
+            self.first_bed_c.or(self.bed_c)
+        } else {
+            self.bed_c.or(self.first_bed_c)
+        }
+    }
 }
 
 fn compatible(id: &Id, meta: &Metadata, printer: &Id) -> bool {
@@ -191,6 +215,29 @@ impl Registry {
         }
         let p = &process.data;
         let v = p.tool_speeds.get(&job.active_tool).unwrap_or(&p.speeds);
+        let declared = [&mat.meta, &process.meta, &printer.meta]
+            .into_iter()
+            .find_map(|meta| meta.template_fields.get("curr_bed_type"));
+        let bed_surface = if m.surfaces.is_empty() {
+            None
+        } else if let Some(surface) = job.overrides.bed_surface {
+            Some(surface)
+        } else if let Some((gcode_template::Value::String(label), _)) = declared {
+            BedSurface::ALL.into_iter().find(|s| s.label() == label.as_ref())
+        } else {
+            [BedSurface::TexturedPei, BedSurface::HighTemp]
+                .into_iter()
+                .find(|surface| m.surfaces.contains_key(surface))
+        };
+        if let Some(surface) = bed_surface
+            && !m.surfaces.contains_key(&surface)
+        {
+            warnings.push(format!(
+                "No {} temperatures for {}. Select another plate.",
+                surface.label(),
+                material.family()
+            ));
+        }
         let mut retraction = tool.retraction;
         if let Some(d) = m.retract_distance_um {
             retraction.distance_um = d;
@@ -204,8 +251,8 @@ impl Registry {
         let mut settings = slicer::JobSettings::default();
         settings.thermal.nozzle_c = m.nozzle_c.or(m.first_nozzle_c).unwrap_or(0);
         settings.thermal.first_nozzle_c = m.first_nozzle_c.unwrap_or(settings.thermal.nozzle_c);
-        settings.thermal.bed_c = m.bed_c.or(m.first_bed_c).unwrap_or(0);
-        settings.thermal.first_bed_c = m.first_bed_c.unwrap_or(settings.thermal.bed_c);
+        settings.thermal.bed_c = m.bed_temperature(bed_surface, false).unwrap_or(0);
+        settings.thermal.first_bed_c = m.bed_temperature(bed_surface, true).unwrap_or(0);
         settings.fan = slicer::FanSettings {
             first_layers: m.first_fan_layers.unwrap_or(1),
             first_percent: m.first_fan_percent.unwrap_or(0),
@@ -244,7 +291,9 @@ impl Registry {
                         infill_mm_s: v.infill_mm_s,
                         skin_mm_s: v.skin_mm_s,
                         travel_mm_s: v.travel_mm_s,
-                        max_flow_hundredths: m.max_flow_hundredths,
+                        max_flow_hundredths: m
+                            .max_flow_hundredths
+                            .unwrap_or(SpeedSettings::default().max_flow_hundredths),
                     },
                     retraction,
                     extrusion: m.extrusion,
@@ -274,6 +323,14 @@ impl Registry {
                 Arc::from("Job override")
             } else if matches!(key, StartupPrime | ParkLift) {
                 Arc::from("Generic lifecycle")
+            } else if matches!(key, FirstBed | Bed)
+                && let Some(s) = bed_surface
+            {
+                match m.surfaces.get(&s) {
+                    Some(targets) if key == FirstBed => targets.first.origin.clone(),
+                    Some(targets) => targets.regular.origin.clone(),
+                    None => "Missing plate target".into(),
+                }
             } else {
                 meta.origins.get(&key).unwrap_or(&id.name).clone()
             };
@@ -344,6 +401,8 @@ impl Registry {
                 .clone()
         };
         Ok(Resolved {
+            procedures: self.procedures(job, &options, &origins, bed_surface)?,
+            bed_surface,
             inherited,
             options,
             area,

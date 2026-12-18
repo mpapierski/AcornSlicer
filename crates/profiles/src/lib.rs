@@ -1,7 +1,8 @@
-//! Profile identities, inheritance and UI metadata end here. Only resolved
-//! numeric values, physical regions and process choices enter the slice DAG.
+//! Profile identity and provenance stay outside slice computation keys.
+//! Vendor procedures enter independent, inspection-only branches.
 mod import;
 mod native;
+mod procedures;
 mod resolve;
 mod settings;
 
@@ -38,8 +39,10 @@ pub struct Metadata {
     pub seam_origin: Option<Arc<str>>,
     pub unsupported: Vec<Arc<str>>,
     pub diagnostics: Vec<String>,
-    /// Vendor procedure bodies are opaque data. Never expanded or executed.
+    /// Opaque at import time. Only expanded for procedure inspection.
     pub procedures: BTreeMap<String, Arc<str>>,
+    pub procedure_origins: BTreeMap<String, Arc<str>>,
+    pub template_fields: BTreeMap<&'static str, (gcode_template::Value, Arc<str>)>,
     pub compatible_printers: Vec<Id>,
 }
 
@@ -66,20 +69,108 @@ pub struct ToolProfile {
     pub offset_um: [i64; 2],
     pub layer_range_um: [u32; 2],
     pub retraction: RetractionSettings,
+    pub change: FilamentChangeSettings,
     pub reach: Ring,
     pub reach_height_um: Option<u32>,
     pub excluded_materials: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
+pub struct Sourced<T> {
+    pub value: T,
+    pub origin: Arc<str>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FilamentChangeSettings {
+    pub retract_mm: Option<Sourced<f64>>,
+    pub long_cut: Option<Sourced<bool>>,
+    pub cut_distance_mm: Option<Sourced<f64>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutMode {
+    Disabled,
+    Machine,
+    Filament,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BedSurface {
+    HighTemp,
+    TexturedPei,
+    Cool,
+    Engineering,
+    Supertack,
+    Effect,
+}
+
+impl BedSurface {
+    pub const ALL: [Self; 6] = [
+        Self::HighTemp,
+        Self::TexturedPei,
+        Self::Cool,
+        Self::Engineering,
+        Self::Supertack,
+        Self::Effect,
+    ];
+
+    /// Exact names consumed by vendor template conditionals.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::HighTemp => "High Temp Plate",
+            Self::TexturedPei => "Textured PEI Plate",
+            Self::Cool => "Cool Plate",
+            Self::Engineering => "Engineering Plate",
+            Self::Supertack => "Supertack Plate",
+            Self::Effect => "3D Effect Plate",
+        }
+    }
+
+    fn temperature_keys(self) -> (&'static str, &'static str) {
+        match self {
+            Self::HighTemp => ("hot_plate_temp", "hot_plate_temp_initial_layer"),
+            Self::TexturedPei => ("textured_plate_temp", "textured_plate_temp_initial_layer"),
+            Self::Cool => ("cool_plate_temp", "cool_plate_temp_initial_layer"),
+            Self::Engineering => ("eng_plate_temp", "eng_plate_temp_initial_layer"),
+            Self::Supertack => ("supertack_plate_temp", "supertack_plate_temp_initial_layer"),
+            Self::Effect => ("effect_plate_temp", "effect_plate_temp_initial_layer"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct BedTargets {
+    pub first: Sourced<u32>,
+    pub regular: Sourced<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct FlushSettings {
+    /// Zero requests the filament flow limit or upper nozzle temperature.
+    /// Absent values have no known policy.
+    pub speed_mm3_s: Option<Sourced<f64>>,
+    pub temperature_c: Option<Sourced<u32>>,
+    pub fast_temperature_c: Option<Sourced<u32>>,
+    pub nozzle_max_c: Option<Sourced<u32>>,
+}
+
+#[derive(Clone, Debug)]
 pub struct MaterialProfile {
     pub kind: String,
     pub extrusion: ExtrusionSettings,
-    pub max_flow_hundredths: u32,
+    /// Only a declared positive limit can supply a purge speed. The motion
+    /// preview has a separate default for missing or unlimited flow.
+    pub max_flow_hundredths: Option<u32>,
     pub nozzle_c: Option<u32>,
     pub first_nozzle_c: Option<u32>,
     pub bed_c: Option<u32>,
     pub first_bed_c: Option<u32>,
+    pub surfaces: BTreeMap<BedSurface, BedTargets>,
+    pub flush: FlushSettings,
+    pub change: FilamentChangeSettings,
+    pub air_filtration: Option<Sourced<bool>>,
+    pub exhaust_percent: Option<Sourced<u8>>,
     pub first_fan_layers: Option<u32>,
     pub first_fan_percent: Option<u32>,
     pub fan_threshold_ms: Option<u32>,
@@ -93,12 +184,15 @@ pub struct MaterialProfile {
     pub compatible_processes: Vec<Id>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ProcessSpeeds {
     pub wall_mm_s: u32,
     pub infill_mm_s: u32,
     pub skin_mm_s: u32,
     pub travel_mm_s: u32,
+    pub default_acceleration: Option<Sourced<f64>>,
+    pub initial_layer_acceleration: Option<Sourced<f64>>,
+    pub outer_wall_acceleration: Option<Sourced<f64>>,
 }
 impl Default for ProcessSpeeds {
     fn default() -> Self {
@@ -108,6 +202,9 @@ impl Default for ProcessSpeeds {
             infill_mm_s: v.infill_mm_s,
             skin_mm_s: v.skin_mm_s,
             travel_mm_s: v.travel_mm_s,
+            default_acceleration: None,
+            initial_layer_acceleration: None,
+            outer_wall_acceleration: None,
         }
     }
 }
@@ -131,6 +228,8 @@ pub struct FirmwareProfile {
     pub relative_e: Option<bool>,
     pub supports_arcs: Option<bool>,
     pub firmware_retraction: Option<bool>,
+    /// Example XY waypoints for template inspection only. No path planning.
+    pub reload_preview_mm: Option<Sourced<[[f64; 2]; 3]>>,
     /// Keys into the printer's opaque procedure table.
     pub procedures: Vec<String>,
 }
@@ -140,6 +239,7 @@ pub struct FirmwareProfile {
 pub struct Printer {
     pub machine: MachineProfile,
     pub tools: Vec<ToolProfile>,
+    pub cut_mode: CutMode,
     pub firmware: FirmwareProfile,
     pub default_tool: usize,
     pub default_materials: Vec<Id>,

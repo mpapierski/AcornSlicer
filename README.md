@@ -13,8 +13,8 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 |---|---|---|
 | `crates/mesh` | binary + ASCII STL parser, `Aabb`, `Plate` scene (drop to z=0, grid arrange, ray pick), planar slicer (`slice_plate`) | none (wasm-friendly) |
 | `crates/pipeline` | Typed computation graph, content fingerprints, shared work and execution traces | blake3, rayon |
-| `crates/slicer` | FDM stages, per-object options, integer polygon operations, print planning and G-code preview | mesh, pipeline, clipper2-rust |
-| `crates/profiles` | Local printer, tool, process, material and firmware presets, inheritance, provenance and compatibility | mesh, slicer, serde_json |
+| `crates/slicer` | FDM stages, per-object options, integer polygon operations, print planning, G-code and procedure previews | mesh, pipeline, clipper2-rust, gcode-template |
+| `crates/profiles` | Local printer, tool, process, material and firmware presets, inheritance, provenance, compatibility and template inputs | mesh, slicer, serde_json, gcode-template |
 | `crates/gcode-template` | Standalone Bambu-style template compiler, dependency projection, text expansion and tracing | memchr, rand, regex, regex-syntax |
 | `crates/viewport` | Z-up camera, lit meshes, bed, path preview and stage inspection with 4× MSAA | wgpu, glam, slicer |
 | `crates/app` | GPUI binary `slicer` with Prepare and Preview tabs, settings, Slices inspector and layer slider | gpui, gpui_platform, mesh, profiles, slicer, viewport |
@@ -132,7 +132,7 @@ The importer follows each manifest's machine, filament and process lists.
 Hidden bases and includes participate in resolution. A local field wins over
 an included field, which wins over the inherited base. Cycles, missing
 references and malformed values are reported per preset. **Profile details**
-shows the bundle version, inactive procedure names, unsupported keys and
+shows the bundle version, procedure names, unsupported keys and
 diagnostics. The registry lives in memory. The app never writes to the
 vendor installation or fetches updates. Binary Orca archives and Prusa INI
 bundles are outside this importer.
@@ -158,17 +158,26 @@ Standard process on a small plate. When effective geometry and ordering
 match, both use the same print paths. Different motion limits, retraction,
 flow and reach affect their own downstream stages. Selecting another material
 can change the multiplier, flow limit, retraction, thermal targets or cooling
-policy. The adapter reads initial and regular nozzle and hot plate temperatures,
+policy. The adapter reads initial and regular nozzle and build plate temperatures,
 initial fan layers, fan limits, fan threshold, minimum layer time and minimum
 print speed. Disabling layer slowdown in a preset gives a minimum time of
 zero. Returning to an earlier selection can reuse its cached evaluation.
+
+**Printer → Build plate** lists surfaces with positive temperature targets
+for the active filament. The two temperatures in the picker apply to the
+first layer and subsequent layers. **Profile default** honors an imported
+plate selection. Otherwise the preview prefers **Textured PEI Plate** and
+falls back to **High Temp Plate** when only the latter has targets.
+Select the surface fitted to your printer. Explicit Job temperature edits
+still take precedence. Switching surfaces updates the corresponding thermal
+targets and template inputs while retaining the geometric toolpaths.
 
 ### Rust API
 
 `profiles::Registry` stores typed presets. A `profiles::Job` selects a
 printer configuration, a process, one material per physical tool, the active
-tool and explicit edits. The slicer consumes only the resolved settings,
-without profile IDs, versions, template text or provenance in computation keys.
+tool and explicit edits. Profile IDs, bundle versions and provenance stay
+outside computation keys. Procedure text affects only the template branch.
 
 ```rust
 let registry = profiles::Registry::local();
@@ -179,7 +188,7 @@ let options = resolved.options;
 let plan = engine.plan_in_area(
     &plate, options.slice, options.strength, &object_overrides,
     options.planning, resolved.area,
-);
+).with_procedures(resolved.procedures);
 ```
 
 The adapter uses standard-flow entries, one active tool, classic walls and
@@ -189,14 +198,15 @@ role widths use the base process width. Vendor compatibility expressions
 are listed as unevaluated. The viewport uses plate coordinates. The emitter
 adds the original bed origin once and assumes that the active tool is
 already selected and firmware handles tool offsets. **Vendor procedures
-stay inert.** The inspection listing uses generic machine actions.
+are preview-only.** The G-code listing uses generic machine actions.
 
 ## How slicing works
 
 `slicer::Slicer::plan` builds an immutable graph of typed Rust ports for the
 visible objects. `Slicer::plan_with` also accepts explicit `Planning` options.
-`Slicer::slice` evaluates the independent leaves `plan.estimate`, `plan.validation`
-and `plan.gcode` together. The report retains the estimate in `run.value`,
+`Slicer::slice` evaluates the independent leaves `plan.estimate`, `plan.validation`,
+`plan.gcode` and any attached procedure previews together. The report retains
+the estimate in `run.value`,
 resolved motion and diagnostics in `machine`, assembled geometry in `plate`,
 the `layer_times`, `thermal` and `cooling` plans, the typed `commands` and
 `job` artifacts, formatted `gcode` and an execution trace. Headless callers
@@ -418,13 +428,74 @@ events have their own mapping, including events that span multiple lines.
 The inspector displays one-based numbers and only lays out visible rows.
 
 **Inspection only.** Generic homing, positioning, priming, cooling waits and
-parking have no printer-specific safety certification. There are no vendor
-scripts, tool changes, file export or printer controls in this preview.
+parking have no printer-specific safety certification. The generic listing
+includes no vendor scripts or tool changes. File export and printer
+controls remain out of scope.
+
+### Inspecting vendor procedures
+
+Select a printer with local procedures, such as a Bambu X1 Carbon or H2C,
+then slice a model and scroll to the bottom of **Slices → Pipeline**.
+The arrows beside the procedure name switch between printer, process and
+active filament templates. The graph shows the selected procedure's real
+**Compile**, **Bind**, **Project** and **Expand** stages with their cache
+outcomes. Select a stage or procedure name to inspect it. Built-in profiles
+with no templates keep the original graph.
+
+**Source** shows the original procedure. **Inputs** lists its dependencies,
+types, values, access patterns and origins, including job overrides.
+**Output** and **Trace** show successful expansions, branch choices, reads
+and array index fallbacks. **Issues** lists errors for blocked procedures.
+Select an output line, input, trace or diagnostic row to jump to its
+source line. Long lines wrap within the panel.
+The inspector compares inputs against the previous published preview.
+Changing the selection or browsing the text uses existing results.
+
+**Print facts** measures deposited paths, excluding travel and lifts.
+First-layer bounds include bead width and machine origin. Layer changes and
+time-lapse procedures use the nonempty print runs in execution order.
+`layer_num` is the zero-based run index, `total_layer_count` counts those
+runs and `layer_z` is the physical deposition height. When printing by
+object, select the object and physical layer to inspect its occurrence.
+Other procedures get one independent preview. For a single-filament job,
+**change_filament_gcode** shows a labeled sample reload of the active slot
+at the end of the first printed layer. The sample uses the final deposited
+position in machine coordinates, the nozzle target for that layer and the
+effective retraction settings. Both slots are the same, so the four
+colour-change purge lengths are zero. Only this procedure sees the reload
+inputs. No filament change is scheduled.
+
+On Bambu printers without a custom path, the sample supplies
+[Bambu Studio's fallback waypoints](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L159-L169)
+for the X1 Carbon template's second-change branch. The preview does no
+collision checking or AMS planning. The time-lapse preview defaults to
+[traditional mode](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/PrintConfig.cpp#L5831-L5846).
+Filament startup reads printer and material filtration flags and converts
+the exhaust fan percentage to the [0–255 control value](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L2903-L2908).
+
+The adapter exposes effective temperatures, speeds, layer settings, material
+properties and tool assignments. It follows the [Bambu filament map convention](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L3536-L3539)
+with one-based tool numbers and zero-based filament slots. Missing per-tool
+values keep their indices. A reference to a known entry can succeed even
+when another entry is missing. Unsupported variables, missing bed surface,
+purge policy, nozzle groups or wipe tower data produce diagnostics when
+referenced. Unresolved templates cannot contribute partial commands.
+
+For X1 Carbon startup, the adapter selects the standard-flow acceleration
+entries for the active tool. It derives [outer-wall flow](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L484-L504)
+from nominal bead width, layer height and wall speed, capped at the material
+flow limit. The [purge inputs](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L7873-L7888)
+use the selected filament variant. A zero purge speed selects the effective
+filament flow limit. A zero purge temperature selects the upper nozzle
+temperature. Missing inputs remain visible as diagnostics.
+
+The procedure outputs are independent leaves of the preview DAG. They
+never enter **Print job**, **Commands** or the firmware listing. A failed
+procedure leaves other previews available.
 
 ### Standalone G-code templates
 
-`gcode-template` expands text in memory. The app still treats imported procedures
-as inactive. Only the profile tests connect the importer to the compiler.
+`gcode-template` expands text in memory using explicit caller inputs.
 Firmware commands, including firmware-side conditionals, are opaque text.
 Successful expansion says nothing about whether a command is safe for a printer.
 
@@ -452,8 +523,8 @@ assert_eq!(&template.source()[mapping.source.range()], "{temp[1]}");
    array access. An exact `[temp_1]` key takes precedence over entry 1 of
    `temp`. Rebind after a name or type change. Operators check operand
    types during evaluation.
-3. **Project** an immutable snapshot before cache lookup. A future graph
-   stage can fingerprint the projection and evaluation options as above.
+3. **Project** an immutable snapshot before the expansion cache lookup.
+   The graph fingerprints the projection and evaluation options as above.
    Constant indices select one value. Implicit array reads select the active
    filament unless the procedure can change it. Computed indices such as
    `temp[tool]` include the entire array and dependencies of the index.
@@ -469,7 +540,8 @@ It includes square-bracket placeholders, expressions, ternaries, nested
 `if` / `elsif` / `else` / `endif`, numeric and formatting functions,
 and whole-string matches using Rust regex syntax. The evaluator visits both
 arms in source order. Unselected arms can still read inputs, change state or
-raise diagnostics. An unavailable array index falls back to entry zero.
+raise diagnostics. An out-of-range array index falls back to entry zero.
+A missing value at a valid index produces a diagnostic.
 Negative legacy indices are errors. Numeric values use checked `i64` and
 finite `f64` with six significant digits by default.
 
@@ -632,10 +704,14 @@ cargo test --workspace
 
 `cargo test -p gcode-template` covers synthetic expansions, dependency keys,
 diagnostics, resource limits and generated inputs. Run
-`cargo test -p profiles --test templates -- --nocapture` to compile the
-installed Bambu corpus and expand available H2C and X1 Carbon layer hooks.
+`cargo test -p profiles --test templates --test procedures -- --nocapture`
+to compile the installed Bambu corpus, inspect available H2C and X1 Carbon
+jobs and check cache reuse, machine-space bounds and per-object print order.
 Set `SLICER_BBL_MANIFEST` to a local `BBL.json` outside the default macOS
 installation. The corpus test skips when the default bundle is absent.
+Set `SLICER_TEST_STL` to a local STL to exercise the installed printer
+procedure previews with that model. The X1 Carbon check requires all eight
+templates to expand, including every layer change and time-lapse occurrence.
 
 Run `cargo bench -p gcode-template --bench parse` to measure templates/s,
 MiB/s and µs/template for four synthetic workloads. The timer includes

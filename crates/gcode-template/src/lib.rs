@@ -22,8 +22,8 @@ mod parser;
 mod value;
 
 pub use binding::{
-    Access, BoundTemplate, Context, Dependency, Effects, Projected, Requirement, Schema, State,
-    Type,
+    Access, Array, BoundTemplate, Context, Dependency, Effects, Projected, Requirement, Schema,
+    State, Type,
 };
 pub use diagnostic::{Diagnostic, ErrorCode, Span};
 pub use eval::{Decision, EvalOptions, EvalScratch, Evaluation, Mapping, Read, Trace};

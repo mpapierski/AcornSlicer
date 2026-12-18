@@ -191,6 +191,7 @@ struct Slicer {
     pipeline_open: bool,
     summary_scroll: gpui::ScrollHandle,
     inspection: Option<inspector::Selection>,
+    procedure_view: inspector::ProcedureView,
     graph_object: Option<ObjectId>,
     warning_index: usize,
     playback: playback::Playback,
@@ -258,6 +259,7 @@ impl Slicer {
             pipeline_open: true,
             summary_scroll: gpui::ScrollHandle::new(),
             inspection: None,
+            procedure_view: Default::default(),
             graph_object: None,
             warning_index: 0,
             playback: playback::Playback::default(),
@@ -332,6 +334,7 @@ impl Slicer {
         let plate = self.plate.clone();
         let options = self.options;
         let area = self.profiles.resolved.area.clone();
+        let procedures = self.profiles.resolved.procedures.clone();
         let overrides = self.overrides.clone();
         let slicer = self.slicer.clone();
         let cache = self.path_cache.clone();
@@ -363,7 +366,9 @@ impl Slicer {
             }
             let job = cx.background_executor().spawn(async move {
                 let started = Instant::now();
-                let plan = slicer.plan_in_area(&plate, options.slice, options.strength, &overrides, options.planning, area);
+                let plan = slicer
+                    .plan_in_area(&plate, options.slice, options.strength, &overrides, options.planning, area)
+                    .with_procedures(procedures);
                 let sliced = slicer.slice(plan, &cancel)?;
                 let elapsed = started.elapsed();
                 if cancel.load(Ordering::Relaxed) {
@@ -562,6 +567,7 @@ impl Slicer {
         {
             self.inspection = Some(inspector::Selection::Kinematics);
         }
+        self.refresh_procedure_selection(&sliced);
         self.replace_report(Some(Arc::new(sliced)), previous, cx);
         self.slices.profiles = Some((self.profiles.job.clone(), self.profiles.resolved.clone()));
         self.slices.key = Some(key);

@@ -6,5 +6,6 @@ license.workspace = true
 
 [dependencies]
 clipper2-rust = "2.0.4"
+gcode-template = { version = "0.1.0", path = "../gcode-template" }
 mesh = { version = "0.1.0", path = "../mesh" }
 pipeline = { version = "0.1.0", path = "../pipeline" }

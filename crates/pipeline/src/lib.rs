@@ -113,6 +113,8 @@ pub struct Node {
 pub enum Dependency {
     Whole,
     Batch,
+    /// Ordered occurrences in execution order, which can revisit a physical layer.
+    Each,
     SameLayer,
     Window(WindowSpec),
     Schedule,
@@ -439,6 +441,18 @@ impl<T: Data> Port<T> {
             },
         )
     }
+    /// Select a small content-addressed input before the next stage's cache
+    /// lookup. Like select, this adapter runs without its own cache entry.
+    pub fn derive<U: Data + Hash>(
+        &self,
+        label: &'static str,
+        select: impl Fn(&T) -> U + Send + Sync + 'static,
+    ) -> Port<U> {
+        let input = self.clone();
+        Port::new(label, String::new(), vec![self.node.clone()], move |r, _| {
+            Ok(Artifact::new(select(&*input.get(r)?)))
+        })
+    }
     pub fn select<U: Data>(&self, label: &'static str, field: fn(&T) -> &Artifact<U>) -> Port<U> {
         let input = self.clone();
         Port::new(label, String::new(), vec![self.node.clone()], move |run, _| {
@@ -469,6 +483,29 @@ impl<T: Data> Port<T> {
         )
     }
 }
+impl<T: Data> Port<Vec<Artifact<T>>> {
+    /// One independent address per item. The event index is the ordinal in
+    /// this batch, while only the item's content contributes to the cache key.
+    pub fn map_items<S: Stage<Input = T>>(&self, stage: S) -> Port<Vec<Artifact<S::Output>>> {
+        let input = self.clone();
+        Port::with_dependency(
+            S::NAME,
+            stage.settings(),
+            vec![self.node.clone()],
+            Dependency::Each,
+            move |run, node| {
+                input
+                    .get(run)?
+                    .par_iter()
+                    .enumerate()
+                    .map(|(i, item)| run.compute(node, Some(LayerId(i)), &stage, item))
+                    .collect::<Result<Vec<_>>>()
+                    .map(Artifact::new)
+            },
+        )
+    }
+}
+
 impl<T> Clone for Port<T> {
     fn clone(&self) -> Self {
         Self {

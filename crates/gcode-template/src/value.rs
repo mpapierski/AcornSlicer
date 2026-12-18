@@ -126,6 +126,13 @@ fn to_integer(x: f64, span: Span) -> Result<i64> {
 }
 
 impl Value {
+    /// String payload retained by a value, excluding the Arc header.
+    pub fn string_bytes(&self) -> usize {
+        match self {
+            Self::String(s) => s.len(),
+            _ => 0,
+        }
+    }
     pub fn ty(&self) -> ScalarType {
         match self {
             Self::Int(_) => ScalarType::Int,

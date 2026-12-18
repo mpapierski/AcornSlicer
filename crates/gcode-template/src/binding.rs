@@ -39,7 +39,7 @@ pub enum Type {
     Array(ScalarType),
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Hash)]
 pub struct Schema(BTreeMap<Arc<str>, Type>);
 impl Schema {
     pub fn define(&mut self, name: impl Into<Arc<str>>, ty: Type) {
@@ -58,16 +58,81 @@ pub struct State {
     pub seed: Option<u64>,
 }
 
+/// A homogeneous vector with stable indices. A missing tool value must not
+/// shift the remaining entries or make another tool's temperature unavailable.
+#[derive(Clone, Debug, Hash)]
+pub struct Array {
+    ty: ScalarType,
+    values: Arc<[Option<Value>]>,
+}
+impl Array {
+    pub fn new<V: Into<Value>>(values: impl IntoIterator<Item = V>) -> Result<Self> {
+        let values = values
+            .into_iter()
+            .map(|v| Some(v.into()))
+            .collect::<Vec<_>>();
+        let ty = values
+            .first()
+            .and_then(Option::as_ref)
+            .ok_or_else(Self::empty)?
+            .ty();
+        Self::checked(ty, values)
+    }
+    pub fn partial<V: Into<Value>>(
+        ty: ScalarType,
+        values: impl IntoIterator<Item = Option<V>>,
+    ) -> Result<Self> {
+        Self::checked(ty, values.into_iter().map(|v| v.map(Into::into)).collect())
+    }
+    fn empty() -> Diagnostic {
+        Diagnostic::new(
+            ErrorCode::InvalidIndex,
+            Span::default(),
+            "An array cannot be empty",
+        )
+    }
+    fn checked(ty: ScalarType, values: Vec<Option<Value>>) -> Result<Self> {
+        if values.is_empty() {
+            return Err(Self::empty());
+        }
+        if values.iter().flatten().any(|v| v.ty() != ty) {
+            return Err(Diagnostic::ty(
+                Span::default(),
+                "An array must contain one scalar type",
+            ));
+        }
+        Ok(Self {
+            ty,
+            values: values.into(),
+        })
+    }
+    pub fn ty(&self) -> ScalarType {
+        self.ty
+    }
+    pub fn values(&self) -> &[Option<Value>] {
+        &self.values
+    }
+    pub(crate) fn read(&self, name: &str, index: usize, span: Span) -> Result<&Value> {
+        self.values[index].as_ref().ok_or_else(|| {
+            Diagnostic::new(
+                ErrorCode::MissingVariable,
+                span,
+                format!("No value for {name}[{index}]"),
+            )
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Input {
     Scalar(Value),
-    Array(ScalarType, Arc<[Value]>),
+    Array(Array),
 }
 impl Input {
     fn ty(&self) -> Type {
         match self {
             Self::Scalar(v) => Type::Scalar(v.ty()),
-            Self::Array(ty, _) => Type::Array(*ty),
+            Self::Array(v) => Type::Array(v.ty()),
         }
     }
 }
@@ -88,26 +153,11 @@ impl Context {
         name: impl Into<Arc<str>>,
         values: impl IntoIterator<Item = V>,
     ) -> Result<()> {
-        let values: Vec<_> = values.into_iter().map(Into::into).collect();
-        let ty = values
-            .first()
-            .ok_or_else(|| {
-                Diagnostic::new(
-                    ErrorCode::InvalidIndex,
-                    Span::default(),
-                    "An array cannot be empty",
-                )
-            })?
-            .ty();
-        if values.iter().any(|v| v.ty() != ty) {
-            return Err(Diagnostic::ty(
-                Span::default(),
-                "An array must contain one scalar type",
-            ));
-        }
-        self.values
-            .insert(name.into(), Input::Array(ty, values.into()));
+        self.set_vector(name, Array::new(values)?);
         Ok(())
+    }
+    pub fn set_vector(&mut self, name: impl Into<Arc<str>>, array: Array) {
+        self.values.insert(name.into(), Input::Array(array));
     }
     pub fn schema(&self) -> Schema {
         Schema(
@@ -143,12 +193,43 @@ impl Template {
             .map(|s| &self.source()[s.range()])
     }
 
+    /// Narrow a provider's schema for a binding cache key. Legacy names
+    /// depend on the base array only when no exact setting shadows it.
+    pub fn referenced_schema(&self, lookup: impl Fn(&str) -> Option<Type>) -> Schema {
+        let mut schema = Schema::default();
+        for dep in self.dependencies() {
+            let name = self.symbol(dep.symbol).unwrap();
+            if let Some(ty) = lookup(name) {
+                schema.define(name, ty);
+            } else if dep.access == Access::LegacySuffix
+                && let Some((base, _)) = name.rsplit_once('_')
+                && let Some(ty) = lookup(base)
+            {
+                schema.define(base, ty);
+            }
+        }
+        schema
+    }
+
     /// Check every referenced name, even in a branch that emits no text.
     /// No concrete values or profile identifiers are retained here.
     pub fn bind(&self, schema: &Schema) -> Result<BoundTemplate> {
+        let requirements = self.check(schema).collect::<Result<Vec<_>>>()?;
         let mut effects = self.effects();
-        let mut requirements = Vec::with_capacity(self.dependencies().len());
-        for dep in self.dependencies() {
+        effects.reads_state = requirements.iter().any(|r| r.access == Access::Current);
+        Ok(BoundTemplate {
+            template: self.clone(),
+            requirements: requirements.into(),
+            effects,
+        })
+    }
+
+    /// Keep all independent binding errors available to an inspector.
+    pub fn check<'a>(
+        &'a self,
+        schema: &'a Schema,
+    ) -> impl Iterator<Item = Result<Requirement>> + 'a {
+        self.dependencies().iter().map(move |dep| {
             let mut name = self.symbol(dep.symbol).unwrap();
             let mut access = dep.access;
             if access == Access::LegacySuffix {
@@ -174,7 +255,6 @@ impl Template {
             match (ty, access) {
                 (Type::Array(_), Access::Direct) => {
                     access = Access::Current;
-                    effects.reads_state = true;
                 }
                 (Type::Scalar(_), Access::Constant(_) | Access::Dynamic) => {
                     return Err(Diagnostic::ty(
@@ -184,17 +264,12 @@ impl Template {
                 }
                 _ => {}
             }
-            requirements.push(Requirement {
+            Ok(Requirement {
                 name: key.clone(),
                 access,
                 ty,
                 span: dep.span,
-            });
-        }
-        Ok(BoundTemplate {
-            template: self.clone(),
-            requirements: requirements.into(),
-            effects,
+            })
         })
     }
 }
@@ -211,7 +286,7 @@ fn missing(span: Span, name: &str) -> Diagnostic {
 pub(crate) enum Slot {
     Scalar(Value),
     Selected { actual: usize, value: Value },
-    Array(Arc<[Value]>),
+    Array(Array),
 }
 
 /// Hash this value as a stage input before rendering. It owns exactly the
@@ -224,6 +299,31 @@ pub struct Projected {
     pub(crate) state: State,
 }
 
+impl Projected {
+    /// Conservative cache cost, counting shared inputs and program storage.
+    pub fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.bound.template().retained_bytes()
+            + size_of_val(self.bound.requirements())
+            + size_of_val(&*self.slots)
+            + self
+                .slots
+                .iter()
+                .map(|slot| match slot {
+                    Slot::Scalar(v) | Slot::Selected { value: v, .. } => v.string_bytes(),
+                    Slot::Array(v) => {
+                        size_of_val(v.values())
+                            + v.values()
+                                .iter()
+                                .flatten()
+                                .map(Value::string_bytes)
+                                .sum::<usize>()
+                    }
+                })
+                .sum::<usize>()
+    }
+}
+
 impl BoundTemplate {
     pub fn requirements(&self) -> &[Requirement] {
         &self.requirements
@@ -234,6 +334,22 @@ impl BoundTemplate {
     pub fn template(&self) -> &Template {
         &self.template
     }
+    /// Keep the same state dependencies before and after projection.
+    pub fn project_state(&self, state: State) -> State {
+        State {
+            active_filament: if self.effects.reads_state {
+                state.active_filament
+            } else {
+                0
+            },
+            seed: if self.effects.uses_randomness {
+                state.seed
+            } else {
+                None
+            },
+        }
+    }
+
     pub fn project(&self, ctx: &Context) -> Result<Projected> {
         let mut slots = Vec::with_capacity(self.requirements.len());
         for (dep, req) in self
@@ -270,7 +386,7 @@ impl BoundTemplate {
             }
             let slot = match input {
                 Input::Scalar(v) => Slot::Scalar(v.clone()),
-                Input::Array(_, v) => {
+                Input::Array(v) => {
                     let requested = match req.access {
                         Access::Constant(i) => Some(usize::try_from(i).unwrap_or(0)),
                         Access::Current if !self.effects.writes_state => {
@@ -280,10 +396,10 @@ impl BoundTemplate {
                     };
                     if let Some(i) = requested {
                         // Bambu falls back to the first element for an unavailable index.
-                        let actual = if i < v.len() { i } else { 0 };
+                        let actual = if i < v.values().len() { i } else { 0 };
                         Slot::Selected {
                             actual,
-                            value: v[actual].clone(),
+                            value: v.read(&req.name, actual, req.span)?.clone(),
                         }
                     } else {
                         Slot::Array(v.clone())
@@ -292,22 +408,10 @@ impl BoundTemplate {
             };
             slots.push(slot);
         }
-        let state = State {
-            active_filament: if self.effects.reads_state {
-                ctx.state.active_filament
-            } else {
-                0
-            },
-            seed: if self.effects.uses_randomness {
-                ctx.state.seed
-            } else {
-                None
-            },
-        };
         Ok(Projected {
             bound: self.clone(),
             slots: slots.into(),
-            state,
+            state: self.project_state(ctx.state),
         })
     }
 }

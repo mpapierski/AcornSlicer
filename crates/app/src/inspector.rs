@@ -6,8 +6,10 @@ use slicer::{Action, Branch, Dependency, Direction, Event, Fingerprint, LayerId,
 use viewport::Feature;
 mod gcode;
 mod graph;
+mod procedures;
 pub(super) use gcode::CodeInspector;
 pub(crate) use graph::Selection;
+pub(super) use procedures::ProcedureView;
 
 fn outcome(event: &Event) -> (&'static str, u32) {
     match event.action {
@@ -73,7 +75,10 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
 /// Keep only digests for comparison with the previous published preview.
 /// Instance ID and layer index survive rebuilding a plan. Runtime node IDs do not.
 #[derive(Default)]
-pub(super) struct Previous(std::collections::HashMap<mesh::ObjectId, PriorBranch>);
+pub(super) struct Previous(
+    std::collections::HashMap<mesh::ObjectId, PriorBranch>,
+    procedures::History,
+);
 struct PriorBranch {
     widths: slicer::LineWidths,
     strength: slicer::Strength,
@@ -103,6 +108,7 @@ impl Previous {
                     )
                 })
                 .collect(),
+            procedures::History::capture(r),
         )
     }
 
@@ -744,7 +750,11 @@ impl Slicer {
                 )
             });
         panel = panel.child(objects).child(self.graph(r, b, cx));
+        if r.plan.procedures.is_some() {
+            panel = panel.child(self.procedure_picker(r, b, cx));
+        }
         let panel = match self.inspection {
+            Some(Selection::Hook(i, step)) => panel.child(self.procedure_detail(r, b, i, step, cx)),
             Some(Selection::Geometry(f)) => {
                 panel.child(detail(r, b, f, self.top_layer, &self.slices.previous))
             }
@@ -1187,6 +1197,24 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(prop_row("XYZ moves", group_thousands(r.machine.print.moves.len())))
                 .child(prop_row("Filament only", group_thousands(r.machine.retraction.len())))
                 .child(hint("Each extrusion carries volume and a feed ceiling. Diameter edits reuse these commands."));
+        }
+        Selection::Facts => {
+            let facts = r.run.output(&r.plan.procedures.as_ref().unwrap().facts).unwrap();
+            info = info.child(prop_row("Printed layers", facts.runs.len().to_string()));
+            if let Some(z) = facts.max_z_um {
+                info = info.child(prop_row(
+                    "Highest deposition",
+                    format!("{:.3} mm", z as f64 / 1000.),
+                ));
+            }
+            if let Some([min, max]) = facts.first_bounds_um {
+                for (label, xy) in [("First layer min", min), ("First layer max", max)] {
+                    info = info.child(prop_row(
+                        label,
+                        format!("{:.3} × {:.3} mm", xy[0] as f64 / 1000., xy[1] as f64 / 1000.),
+                    ));
+                }
+            }
         }
         Selection::Gcode => {
             info = info

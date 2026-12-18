@@ -1,5 +1,6 @@
 //! A semantic projection of the typed pipeline. Coordinates are presentation
 //! data only. Trace the actual ports through zip, window and stack adapters.
+use super::procedures::Step;
 use super::{node, stage_status};
 use crate::{Slicer, widgets::*};
 use gpui::{Context, Div, FontWeight, PathBuilder, Window, canvas, div, point, prelude::*, px, rgb};
@@ -33,6 +34,8 @@ pub(crate) enum Selection {
     Estimate,
     Commands,
     Gcode,
+    Facts,
+    Hook(usize, Step),
     Other,
 }
 use Selection::*;
@@ -64,6 +67,8 @@ impl Selection {
             Estimate => &r.plan.estimate.node,
             Commands => &r.plan.commands.node,
             Gcode => &r.plan.gcode.node,
+            Facts => &r.plan.procedures.as_ref().unwrap().facts.node,
+            Hook(i, step) => step.node(&r.plan.procedures.as_ref().unwrap().hooks[i]),
             Other => unreachable!("other branches are grouped"),
         }
     }
@@ -139,7 +144,12 @@ impl Card {
     }
 }
 
+#[cfg(test)]
 fn layout(r: &Report) -> Vec<Card> {
+    layout_for(r, 0)
+}
+
+fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
     use Feature::*;
     let shift = usize::from(r.plan.kinematics.node.id != r.plan.nominal.node.id);
     let mut cards = vec![
@@ -180,6 +190,15 @@ fn layout(r: &Report) -> Vec<Card> {
     ];
     if shift > 0 {
         cards.push((Slowdown, 1, 9));
+    }
+    if r.plan.procedures.is_some() {
+        cards.extend([
+            (Hook(hook, Step::Compile), 0, 13 + shift),
+            (Hook(hook, Step::Bind), 1, 13 + shift),
+            (Facts, 2, 13 + shift),
+            (Hook(hook, Step::Project), 1, 14 + shift),
+            (Hook(hook, Step::Expand), 2, 14 + shift),
+        ]);
     }
     if r.plan.branches.len() > 1 {
         cards.push((Other, 2, 5));
@@ -339,7 +358,7 @@ impl Slicer {
     }
 
     pub(super) fn graph(&self, r: &Report, b: &Branch, cx: &mut Context<Self>) -> Div {
-        let cards = layout(r);
+        let cards = layout_for(r, self.procedure_view.hook);
         let wires = edges(r, b, &cards);
         let selection = self.inspection;
         let height = r.run.output(&b.cut).unwrap().layers.len();
@@ -402,6 +421,9 @@ impl Slicer {
                             s.playback.current = None;
                         }
                         s.inspection = (!active).then_some(key);
+                        if let Hook(i, step) = key {
+                            s.procedure_view.select(i, step);
+                        }
                         if !active {
                             match key {
                                 Extrusion | Filament => s.playback.color = viewport::ColorMode::Extrusion,
@@ -432,6 +454,51 @@ impl Slicer {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn procedure_cards_follow_the_selected_branch_without_feeding_the_emitter() {
+        use slicer::procedures::{Procedure, Procedures};
+        let s = slicer::Slicer::default();
+        let mut plate = mesh::Plate::default();
+        plate
+            .add("test", mesh::Mesh::cuboid([0.; 3], [8., 8., 1.]))
+            .unwrap();
+        let mut spec = Procedures::default();
+        spec.hooks
+            .push(Procedure::new("machine_start_gcode", "printer", "G28"));
+        spec.hooks
+            .push(Procedure::new("layer_change_gcode", "printer", "L{layer_num+1}"));
+        let plan = s
+            .plan(
+                &plate,
+                Default::default(),
+                Default::default(),
+                &Default::default(),
+            )
+            .with_procedures(spec);
+        let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
+        let b = &r.plan.branches[0];
+        for i in 0..2 {
+            let cards = layout_for(&r, i);
+            let wires = edges(&r, b, &cards);
+            let inputs = |key| {
+                wires
+                    .iter()
+                    .filter(|(_, end)| end.key == key)
+                    .map(|(start, _)| start.key)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(inputs(Facts), [Travel]);
+            assert_eq!(inputs(Hook(i, Step::Bind)), [Hook(i, Step::Compile)]);
+            assert_eq!(inputs(Hook(i, Step::Project)), [Hook(i, Step::Bind), Facts]);
+            assert_eq!(inputs(Hook(i, Step::Expand)), [Hook(i, Step::Project)]);
+            assert_eq!(inputs(Gcode), [Job, Filament]);
+            assert_eq!(
+                r.run.stats(Hook(i, Step::Expand).port(&r, b)).logical,
+                if i == 0 { 1 } else { 5 }
+            );
+        }
+    }
 
     #[test]
     fn graph_connects_every_visible_port_and_both_print_inputs() {

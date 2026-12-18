@@ -47,7 +47,53 @@ fn standard_slot(ids: &[String], variants: &[String], tool: usize) -> usize {
 }
 
 impl Reader<'_> {
+    fn sourced_flag(&mut self, key: &'static str, index: usize) -> Option<Sourced<bool>> {
+        let value = match self.text(key, index)?.as_str() {
+            "1" | "true" => true,
+            "0" | "false" => false,
+            _ => return None,
+        };
+        Some(Sourced {
+            value,
+            origin: self.fields[key].0.into(),
+        })
+    }
+
+    fn nonnegative(&mut self, key: &'static str, index: usize) -> Option<Sourced<f64>> {
+        self.optional_setting(key, index, |v: &f64| v.is_finite() && *v >= 0.)
+    }
+
+    fn bed_surfaces(&mut self) -> BTreeMap<BedSurface, BedTargets> {
+        let mut surfaces = BTreeMap::new();
+        for surface in BedSurface::ALL {
+            let (regular_key, first_key) = surface.temperature_keys();
+            let regular = self.optional_setting(regular_key, 0, |_| true);
+            let first = self.optional_setting(first_key, 0, |_| true);
+            // Zero marks an unsupported material/surface combination. A single
+            // supplied temperature can cover both phases, as in the job model.
+            let (regular, first) = match (regular, first) {
+                (Some(a), Some(b)) => (a, b),
+                (Some(t), None) | (None, Some(t)) => (t.clone(), t),
+                (None, None) => continue,
+            };
+            if regular.value > 0 && first.value > 0 {
+                surfaces.insert(surface, BedTargets { regular, first });
+            }
+        }
+        surfaces
+    }
+
     pub(super) fn printer(&mut self, name: &str) -> Result<Printer, String> {
+        let bambu = self.vendor == "Bambulab";
+        if bambu && !self.fields.contains_key("timelapse_type") {
+            self.meta.template_fields.insert(
+                "timelapse_type",
+                (
+                    gcode_template::Value::Int(0),
+                    "Bambu default · traditional time-lapse".into(),
+                ),
+            );
+        }
         let mut motion = slicer::MachineProfile::default();
         for (i, (v, a, k, l)) in [
             (MaxX, AccelX, "machine_max_speed_x", "machine_max_acceleration_x"),
@@ -175,6 +221,11 @@ impl Reader<'_> {
                 offset_um,
                 layer_range_um: [min, max],
                 retraction: r,
+                change: FilamentChangeSettings {
+                    retract_mm: self.nonnegative("retract_length_toolchange", slot),
+                    long_cut: self.sourced_flag("long_retractions_when_cut", slot),
+                    cut_distance_mm: self.nonnegative("retraction_distances_when_cut", slot),
+                },
                 reach,
                 reach_height_um: self
                     .number("extruder_printable_height", i, 1000.)?
@@ -196,11 +247,22 @@ impl Reader<'_> {
             relative_e: self.flag("supports_relative_e"),
             supports_arcs: self.flag("enable_arc_fitting"),
             firmware_retraction: self.flag("use_firmware_retraction"),
+            // Bambu's fallback for the second-change branch. Never substitute
+            // these waypoints for an explicit start/end path.
+            reload_preview_mm: (bambu && !self.fields.contains_key("start_end_points")).then(|| Sourced {
+                value: [[54., 0.], [54., 0.], [54., 245.]],
+                origin: "Bambu fallback · unscheduled sample route, mm".into(),
+            }),
             procedures: self.meta.procedures.keys().cloned().collect(),
         };
         Ok(Printer {
             machine,
             tools,
+            cut_mode: match self.text("enable_long_retraction_when_cut", 0).as_deref() {
+                Some("1") => CutMode::Machine,
+                Some("2") => CutMode::Filament,
+                _ => CutMode::Disabled,
+            },
             firmware,
             default_tool,
             default_materials: self.ids("default_filament_profile"),
@@ -232,10 +294,8 @@ impl Reader<'_> {
         }
         let variants = self.values("filament_extruder_variant");
         let i = variants.iter().position(|v| v.contains("Standard")).unwrap_or(0);
-        let flow = self
-            .number("filament_max_volumetric_speed", i, 100.)?
-            .unwrap_or(1200);
-        if flow == 0 {
+        let flow = self.number("filament_max_volumetric_speed", i, 100.)?;
+        if flow == Some(0) {
             self.meta
                 .diagnostics
                 .push("Unlimited flow replaced with preview default 12 mm³/s".into());
@@ -277,11 +337,25 @@ impl Reader<'_> {
                 filament_diameter_um: self.positive("filament_diameter", 0, 1000., 1750)?,
                 multiplier_permille: self.positive("filament_flow_ratio", i, 1000., 1000)?,
             },
-            max_flow_hundredths: if flow == 0 { 1200 } else { flow },
+            max_flow_hundredths: flow.filter(|&v| v != 0),
             nozzle_c,
             first_nozzle_c,
             bed_c,
             first_bed_c,
+            surfaces: self.bed_surfaces(),
+            change: FilamentChangeSettings {
+                retract_mm: self.nonnegative("filament_retract_length_toolchange", i),
+                long_cut: self.sourced_flag("filament_long_retractions_when_cut", i),
+                cut_distance_mm: self.nonnegative("filament_retraction_distances_when_cut", i),
+            },
+            air_filtration: self.sourced_flag("activate_air_filtration", 0),
+            exhaust_percent: self.optional_setting("during_print_exhaust_fan_speed", 0, |v| *v <= 100),
+            flush: FlushSettings {
+                speed_mm3_s: self.nonnegative("filament_flush_volumetric_speed", i),
+                temperature_c: self.optional_setting("filament_flush_temp", i, |_| true),
+                fast_temperature_c: self.optional_setting("filament_flush_temp_fast", i, |_| true),
+                nozzle_max_c: self.optional_setting("nozzle_temperature_range_high", 0, |v| *v > 0),
+            },
             first_fan_layers: self.number("close_fan_the_first_x_layers", 0, 1.)?,
             first_fan_percent,
             fan_threshold_ms: self.number("fan_cooling_layer_time", 0, 1000.)?,
@@ -320,6 +394,9 @@ impl Reader<'_> {
             skin_mm_s: self.positive("internal_solid_infill_speed", i, 1., d.skin_mm_s)?,
             infill_mm_s: self.positive("sparse_infill_speed", i, 1., d.infill_mm_s)?,
             travel_mm_s: self.positive("travel_speed", i, 1., d.travel_mm_s)?,
+            default_acceleration: self.nonnegative("default_acceleration", i),
+            initial_layer_acceleration: self.nonnegative("initial_layer_acceleration", i),
+            outer_wall_acceleration: self.nonnegative("outer_wall_acceleration", i),
         })
     }
     pub(super) fn process(&mut self) -> Result<ProcessProfile, String> {

@@ -1,4 +1,4 @@
-//! Optional local corpus checks. Only the test target depends on the compiler.
+//! Optional local corpus checks for Bambu-style procedures.
 //! Vendor source texts are never copied into the repository.
 use gcode_template::{Context, Dialect, EvalOptions, Template};
 use profiles::Registry;

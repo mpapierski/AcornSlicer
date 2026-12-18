@@ -223,12 +223,50 @@ impl<'a> Reader<'a> {
                 r.meta.diagnostics.push(format!("Unevaluated condition · {key}"));
             }
         }
-        for (&key, &(_, v)) in &r.fields {
+        for (&key, &(origin, v)) in &r.fields {
             if key.ends_with("gcode") || key.ends_with("_g_code") {
                 let body = strings(v).join("\n");
                 if !body.trim().is_empty() {
                     r.meta.procedures.insert(key.into(), body.into());
+                    r.meta.procedure_origins.insert(key.into(), origin.into());
                 }
+            }
+        }
+        // Explicit allowlist. Do not turn arbitrary vendor JSON into variables.
+        for key in [
+            "curr_bed_type",
+            "prime_volume_mode",
+            "support_air_filtration",
+            "timelapse_type",
+            "scan_first_layer",
+            "cooling_filter_enabled",
+        ] {
+            let Some(&(origin, raw)) = r.fields.get(key) else {
+                continue;
+            };
+            let values = strings(raw);
+            let [value] = values.as_slice() else { continue };
+            let typed = match key {
+                "curr_bed_type" | "prime_volume_mode" if !value.is_empty() => {
+                    Some(gcode_template::Value::from(value.as_str()))
+                }
+                "timelapse_type" => match value.as_str() {
+                    "0" | "Traditional" => Some(gcode_template::Value::Int(0)),
+                    "1" | "Smooth" => Some(gcode_template::Value::Int(1)),
+                    _ => None,
+                },
+                "scan_first_layer" | "cooling_filter_enabled" | "support_air_filtration" => {
+                    match value.as_str() {
+                        "1" | "true" => Some(gcode_template::Value::Bool(true)),
+                        "0" | "false" => Some(gcode_template::Value::Bool(false)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(value) = typed {
+                r.meta.template_fields.insert(key, (value, origin.into()));
+                r.used.insert(key);
             }
         }
         r
@@ -274,6 +312,27 @@ impl<'a> Reader<'a> {
     fn origin(&mut self, field: OptionKey, key: &str) {
         let name = self.fields.get(key).map_or("Slicer default", |(name, _)| name);
         self.meta.origins.insert(field, Arc::from(name));
+    }
+    /// Malformed optional template inputs must not invalidate an otherwise
+    /// usable preset. Keep absent values distinct from an explicit zero.
+    fn optional_setting<T: std::str::FromStr>(
+        &mut self,
+        key: &'static str,
+        index: usize,
+        valid: impl FnOnce(&T) -> bool,
+    ) -> Option<Sourced<T>> {
+        let raw = self.text(key, index)?;
+        if raw == "nil" || raw.is_empty() {
+            return None;
+        }
+        let Some(value) = raw.parse::<T>().ok().filter(valid) else {
+            self.meta.diagnostics.push(format!("Invalid {key} · {raw}"));
+            return None;
+        };
+        Some(Sourced {
+            value,
+            origin: self.fields[key].0.into(),
+        })
     }
     fn number(&mut self, key: &'static str, index: usize, scale: f64) -> Result<Option<u32>, String> {
         let Some(s) = self.text(key, index) else {

@@ -1,4 +1,4 @@
-//! Headless FDM plan. PlateObject is the editable instance, Arc<Mesh> its
+//! Headless FDM plan. `PlateObject` is the editable instance, `Arc<Mesh>` its
 //! shared asset. Assembly introduces the instance ID and XY placement.
 mod commands;
 pub use commands::{Command, CommandStream};
@@ -26,6 +26,7 @@ pub use machine::{
     RetractionSettings, SpeedPlan, SpeedSettings, Timing, VolumeStats,
 };
 mod planning;
+pub mod procedures;
 pub use planning::{
     Fill, LIFT_UM, LineWidths, LocalOrder, LocalPath, Move, MoveKind, Planning, Position, PrintPlan,
     RunIndex, Schedule, Seam, Sequence, Travel, Visit,
@@ -259,6 +260,7 @@ pub struct Branch {
     pub order: LayerPort<LocalOrder>,
 }
 pub struct Plan {
+    pub procedures: Option<procedures::ProcedurePlan>,
     pub branches: Vec<Branch>,
     pub plate: Port<PlatePaths>,
     pub planning: Planning,
@@ -538,6 +540,7 @@ impl Slicer {
                 firmware: settings.firmware,
             });
         Plan {
+            procedures: None,
             branches,
             plate,
             planning,
@@ -563,12 +566,16 @@ impl Slicer {
         }
     }
     pub fn slice(&self, plan: Plan, superseded: &AtomicBool) -> Result<Report> {
-        // All three leaves remain independently addressable. A full preview
+        // All leaves remain independently addressable. A full preview
         // joins their results without coupling their cache keys.
         let preview = plan
             .estimate
             .zip(&plan.validation.zip(&plan.gcode))
             .select("Preview", |p| &p.0);
+        let preview = match &plan.procedures {
+            Some(p) => preview.zip(&p.all).select("Preview with procedures", |v| &v.0),
+            None => preview,
+        };
         let run = self.engine.evaluate(&preview, superseded)?;
         let mut report = Report {
             machine: MachinePlan {

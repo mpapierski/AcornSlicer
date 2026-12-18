@@ -2,7 +2,7 @@
 //! resolution leaves both the previous job and the editable plate untouched.
 use crate::{Slicer, widgets::*};
 use gpui::{Context, Div, KeyDownEvent, div, prelude::*, px, rgb};
-use profiles::{Id, Job, OptionKey, PrintOptions, Registry, Resolved};
+use profiles::{BedSurface, Id, Job, OptionKey, PrintOptions, Registry, Resolved};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ pub(super) enum Picker {
     Nozzle,
     Tool,
     Filament,
+    Surface,
     Process,
 }
 use Picker::*;
@@ -21,6 +22,7 @@ enum Choice {
     Config(Id),
     Tool(usize),
     Material(Id),
+    Surface(Option<BedSurface>),
     Process(Id),
 }
 
@@ -66,6 +68,7 @@ impl Profiles {
             Choice::Config(id) => return self.registry.job_for(&id, Some(&job)),
             Choice::Tool(tool) => job.active_tool = tool,
             Choice::Material(id) => job.materials[job.active_tool] = id,
+            Choice::Surface(surface) => job.overrides.bed_surface = surface,
             Choice::Process(id) => job.process = id,
         }
         Ok(job)
@@ -154,6 +157,27 @@ impl Profiles {
                     )
                 })
                 .collect(),
+            Surface => {
+                let material = &r.materials[&j.materials[j.active_tool]].data;
+                let mut entries = vec![(
+                    "Profile default".to_owned(),
+                    Choice::Surface(None),
+                    j.overrides.bed_surface.is_none(),
+                )];
+                entries.extend(material.surfaces.iter().map(|(&surface, targets)| {
+                    (
+                        format!(
+                            "{} · {} / {} °C",
+                            surface.label(),
+                            targets.first.value,
+                            targets.regular.value
+                        ),
+                        Choice::Surface(Some(surface)),
+                        j.overrides.bed_surface == Some(surface),
+                    )
+                }));
+                entries
+            }
             Process => r
                 .processes_for(&j.printer)
                 .map(|id| (id.name.to_string(), Choice::Process(id.clone()), id == &j.process))
@@ -361,7 +385,7 @@ impl Slicer {
         settings_group("Firmware")
             .child(row)
             .child(hint(format!("Profile · {inherited:?}  /  Inspection only")))
-            .child(hint("Generic procedures · imported scripts stay inactive."))
+            .child(hint("Generic G-code · inspect vendor templates in Slices."))
     }
 
     pub(super) fn render_profiles(&self, cx: &mut Context<Self>) -> Div {
@@ -405,6 +429,13 @@ impl Slicer {
         block = block
             .child(self.selector(Filament, "Filament", material.family().to_owned(), cx))
             .child(self.selector(Process, "Process", job.process.family().to_owned(), cx));
+        if !mat.data.surfaces.is_empty() {
+            let surface = state
+                .resolved
+                .bed_surface
+                .map_or("Select a plate", BedSurface::label);
+            block = block.child(self.selector(Surface, "Build plate", surface.into(), cx));
+        }
         if !job.overrides.is_empty() {
             block = block.child(
                 div()
@@ -491,7 +522,7 @@ impl Slicer {
                 .gap_1()
                 .child(format!("{} · {}", job.printer.vendor, printer.meta.version))
                 .child(hint(format!(
-                    "{} · {count} inactive procedures · inspection only",
+                    "{} · {count} procedures · inspection only",
                     config.firmware.dialect
                 )))
                 .when(&*job.printer.vendor != "Built-in", |d| {
@@ -500,10 +531,10 @@ impl Slicer {
                     ))
                 })
                 .child(hint(format!(
-                    "{} · nozzle {} · hot plate {}",
+                    "{} · nozzle {} · bed {}",
                     mat.data.kind,
                     degrees(mat.data.nozzle_c),
-                    degrees(mat.data.bed_c)
+                    degrees(Some(state.resolved.options.planning.job.thermal.bed_c).filter(|v| *v > 0))
                 )))
                 .child(hint(format!(
                     "Tool {} · layer range {}–{} mm",
@@ -518,7 +549,7 @@ impl Slicer {
                 }
                 if !meta.procedures.is_empty() {
                     detail = detail.child(hint(format!(
-                        "Inactive · {}",
+                        "Templates · {}",
                         meta.procedures.keys().cloned().collect::<Vec<_>>().join(", ")
                     )));
                 }
@@ -581,6 +612,41 @@ mod tests {
         assert_eq!(o.strength.walls, 2);
         plate.arrange();
         assert_eq!(state.resolved.placement_warnings(&plate), 0);
+    }
+
+    #[test]
+    fn surface_picker_and_profile_default_update_the_same_job() {
+        use profiles::{BedTargets, Sourced};
+        let mut state = Profiles::default();
+        let mut options = state.resolved.options;
+        let mat = state.registry.materials.get_mut(&state.job.materials[0]).unwrap();
+        for (surface, temperature) in [(BedSurface::HighTemp, 55), (BedSurface::TexturedPei, 61)] {
+            let target = Sourced {
+                value: temperature,
+                origin: "Test filament".into(),
+            };
+            mat.data.surfaces.insert(
+                surface,
+                BedTargets {
+                    first: target.clone(),
+                    regular: target,
+                },
+            );
+        }
+        state.filter = "high temp".into();
+        let entries = state.entries(Surface);
+        assert_eq!(entries.len(), 1);
+        let job = state.select(entries[0].1.clone()).unwrap();
+        state.apply(job, &mut options).unwrap();
+        assert_eq!(state.resolved.bed_surface, Some(BedSurface::HighTemp));
+        assert_eq!(options.planning.job.thermal.first_bed_c, 55);
+        assert!(!state.job.overrides.is_empty());
+        state.close();
+        let reset = state.select(state.entries(Surface)[0].1.clone()).unwrap();
+        state.apply(reset, &mut options).unwrap();
+        assert_eq!(state.resolved.bed_surface, Some(BedSurface::TexturedPei));
+        assert_eq!(options.planning.job.thermal.bed_c, 61);
+        assert!(state.job.overrides.is_empty());
     }
 
     #[test]
