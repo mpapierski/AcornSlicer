@@ -75,6 +75,9 @@ fn invalid_operations_do_not_produce_an_expansion() {
         ("{inf}", NumericRange),
         ("{int(1e40)}", NumericRange),
         ("{random(2,1)}", NumericRange),
+        ("{random(2.0,1)}", NumericRange),
+        ("{random(-1e308,1e308)}", NumericRange),
+        ("{random(true,1)}", TypeMismatch),
         ("{filament_change(-1)}", InvalidIndex),
     ] {
         let err = compile(s).unwrap().evaluate(&ctx).unwrap_err();

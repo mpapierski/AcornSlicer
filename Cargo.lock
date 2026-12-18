@@ -1438,6 +1438,7 @@ version = "0.1.0"
 dependencies = [
  "memchr",
  "proptest",
+ "rand 0.10.4",
  "regex",
  "regex-syntax",
 ]

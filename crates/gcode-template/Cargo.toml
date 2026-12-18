@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 memchr = "2.8.4"
+rand = { version = "0.10.4", default-features = false }
 regex = "1.13.2"
 regex-syntax = "0.8.12"
 

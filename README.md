@@ -15,7 +15,7 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 | `crates/pipeline` | Typed computation graph, content fingerprints, shared work and execution traces | blake3, rayon |
 | `crates/slicer` | FDM stages, per-object options, integer polygon operations, print planning and G-code preview | mesh, pipeline, clipper2-rust |
 | `crates/profiles` | Local printer, tool, process, material and firmware presets, inheritance, provenance and compatibility | mesh, slicer, serde_json |
-| `crates/gcode-template` | Standalone Bambu-style template compiler, dependency projection, text expansion and tracing | memchr, regex, regex-syntax |
+| `crates/gcode-template` | Standalone Bambu-style template compiler, dependency projection, text expansion and tracing | memchr, rand, regex, regex-syntax |
 | `crates/viewport` | Z-up camera, lit meshes, bed, path preview and stage inspection with 4× MSAA | wgpu, glam, slicer |
 | `crates/app` | GPUI binary `slicer` with Prepare and Preview tabs, settings, Slices inspector and layer slider | gpui, gpui_platform, mesh, profiles, slicer, viewport |
 
@@ -473,9 +473,11 @@ raise diagnostics. An unavailable array index falls back to entry zero.
 Negative legacy indices are errors. Numeric values use checked `i64` and
 finite `f64` with six significant digits by default.
 
-Clock fields are caller inputs. `filament_change` updates local state, and
-`random` requires a seed. Its deterministic preview sequence can differ from
-the vendor runtime. Callers explicitly carry returned state between hooks.
+Clock fields are caller inputs. `filament_change` updates local state.
+Templates using `random` require an explicit seed. Each evaluation creates
+one `rand::rngs::SmallRng` and returns a fresh `next_seed` for the next hook.
+Replaying the same inputs is deterministic within a build. Sequences can
+differ across platforms, library versions and vendor runtimes.
 Compilation limits include 1 MiB of source, 100,000 nodes, 64 levels of
 nesting and 64 patterns. Default evaluation limits are 200,000 steps,
 4 MiB of output and 8 MiB of cumulative string values.

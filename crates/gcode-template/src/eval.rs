@@ -1,9 +1,10 @@
 use crate::{
-    Access, Diagnostic, ErrorCode, Projected, Result, Span, State, Value,
+    Access, Diagnostic, ErrorCode, Projected, Result, Span, Value,
     ast::{Expr, ExprId, ExprKind, NodeKind, SlotId},
     binding::Slot,
     value,
 };
+use rand::{Rng, SeedableRng, rngs::SmallRng};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, Hash)]
@@ -70,7 +71,13 @@ pub struct Evaluation {
     pub trace: Option<Trace>,
     /// Only effects used by this template are returned.
     pub final_filament: Option<usize>,
+    /// Seed for the next hook, drawn after this template's random calls.
     pub next_seed: Option<u64>,
+}
+
+pub(crate) struct EvalState {
+    pub active_filament: usize,
+    pub rng: Option<SmallRng>,
 }
 
 struct Frame {
@@ -146,7 +153,10 @@ impl Projected {
     ) -> Result<&'a Evaluation> {
         use NodeKind::*;
         let template = &self.bound.template;
-        let mut state = self.state;
+        let mut state = EvalState {
+            active_filament: self.state.active_filament,
+            rng: self.state.seed.map(SmallRng::seed_from_u64),
+        };
         let mut active = true;
         let mut remaining = options.max_string_bytes;
         scratch.reset(options.trace);
@@ -254,7 +264,7 @@ impl Projected {
         let result = &mut scratch.result;
         result.final_filament =
             (effects.reads_state || effects.writes_state).then_some(state.active_filament);
-        result.next_seed = state.seed;
+        result.next_seed = state.rng.map(|mut rng| rng.next_u64());
         Ok(result)
     }
 
@@ -262,7 +272,7 @@ impl Projected {
         &self,
         expr: &Expr,
         scratch: &mut EvalScratch,
-        state: &mut State,
+        state: &mut EvalState,
         active: bool,
         legacy: bool,
     ) -> Result<Value> {
@@ -327,7 +337,7 @@ impl Projected {
         &self,
         slot: SlotId,
         requested: Option<i64>,
-        state: &State,
+        state: &EvalState,
         span: Span,
     ) -> Result<Read> {
         let i = slot.0 as usize;

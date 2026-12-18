@@ -1,7 +1,9 @@
 use crate::{
-    Diagnostic, ErrorCode, Result, Span, State,
+    Diagnostic, ErrorCode, Result, Span,
     ast::{Binary, Builtin, Unary},
+    eval::EvalState,
 };
+use rand::distr::uniform::SampleRange;
 use std::{
     fmt,
     hash::{Hash, Hasher},
@@ -244,7 +246,7 @@ impl Value {
 pub(crate) fn call(
     function: Builtin,
     args: &[&Value],
-    state: &mut State,
+    state: &mut EvalState,
     span: Span,
 ) -> Result<Value> {
     use Builtin::*;
@@ -307,38 +309,32 @@ pub(crate) fn call(
             })?;
             "".into()
         }
-        Random => random(a, args[1], state, span)?,
-    })
-}
-
-// A reproducible preview stream (SplitMix64). No system RNG, and no
-// promise of the same sequence as a particular vendor's C++ runtime.
-fn random(a: &Value, b: &Value, state: &mut State, span: Span) -> Result<Value> {
-    let seed = state.seed.as_mut().ok_or_else(|| {
-        Diagnostic::new(
-            ErrorCode::MissingSeed,
-            span,
-            "random() requires an explicit seed",
-        )
-    })?;
-    *seed = seed.wrapping_add(0x9e3779b97f4a7c15);
-    let mut bits = *seed;
-    bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d049bb133111eb);
-    bits ^= bits >> 31;
-    let invalid = || Diagnostic::new(ErrorCode::NumericRange, span, "Reversed random range");
-    if let (Value::Int(lo), Value::Int(hi)) = (a, b) {
-        if lo > hi {
-            return Err(invalid());
+        Random => {
+            let rng = state.rng.as_mut().ok_or_else(|| {
+                Diagnostic::new(
+                    ErrorCode::MissingSeed,
+                    span,
+                    "random() requires an explicit seed",
+                )
+            })?;
+            // Fallible sampling lets invalid template ranges produce diagnostics.
+            match (a, args[1]) {
+                (Value::Int(lo), Value::Int(hi)) => (*lo..=*hi).sample_single(rng).map(Value::Int),
+                (a, b) => {
+                    let (lo, hi) = (a.number(span)?, b.number(span)?);
+                    if lo == hi {
+                        return Ok(Value::Float(lo));
+                    }
+                    (lo..hi).sample_single(rng).map(Value::Float)
+                }
+            }
+            .map_err(|e| {
+                Diagnostic::new(
+                    ErrorCode::NumericRange,
+                    span,
+                    format!("Invalid random range: {e}"),
+                )
+            })?
         }
-        let width = (i128::from(*hi) - i128::from(*lo) + 1) as u128;
-        let delta = (u128::from(bits) * width) >> 64;
-        return Ok(Value::Int((i128::from(*lo) + delta as i128) as i64));
-    }
-    let (lo, hi) = (a.number(span)?, b.number(span)?);
-    if lo > hi {
-        return Err(invalid());
-    }
-    let unit = (bits >> 11) as f64 / (1u64 << 53) as f64;
-    Ok(Value::Float(lo + (hi - lo) * unit))
+    })
 }

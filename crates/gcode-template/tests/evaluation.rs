@@ -312,6 +312,44 @@ fn state_is_explicit_local_and_replayable() {
 }
 
 #[test]
+fn random_calls_share_one_seeded_generator_per_hook() {
+    use rand::{Rng, RngExt, SeedableRng, rngs::SmallRng};
+
+    let mut ctx = Context::default();
+    ctx.state.seed = Some(42);
+    let hook = compile("{random(-10,10)} {random(-10,10)}");
+    for _ in 0..2 {
+        let mut expected = SmallRng::seed_from_u64(ctx.state.seed.unwrap());
+        let a = expected.random_range(-10_i64..=10);
+        let b = expected.random_range(-10_i64..=10);
+        let result = hook.evaluate(&ctx).unwrap();
+        assert_eq!(result.output, format!("{a} {b}"));
+        assert_eq!(result.next_seed, Some(expected.next_u64()));
+        ctx.state.seed = result.next_seed;
+    }
+    assert_eq!(compile("G28").evaluate(&ctx).unwrap().next_seed, None);
+}
+
+#[test]
+fn random_accepts_single_values_and_the_full_integer_range() {
+    let mut ctx = Context::default();
+    ctx.state.seed = Some(0);
+    ctx.set("lo", i64::MIN);
+    ctx.set("hi", i64::MAX);
+    let result = compile("{random(3,3)} {random(2,2.0)} {random(lo,hi)}")
+        .evaluate(&ctx)
+        .unwrap();
+    assert!(
+        result
+            .output
+            .strip_prefix("3 2 ")
+            .unwrap()
+            .parse::<i64>()
+            .is_ok()
+    );
+}
+
+#[test]
 fn scratch_resets_on_reuse_even_after_failure() {
     let mut scratch = EvalScratch::default();
     let ctx = Context::default();
