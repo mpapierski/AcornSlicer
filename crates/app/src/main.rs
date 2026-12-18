@@ -5,6 +5,7 @@ mod gpu_view;
 mod inspector;
 mod options;
 mod playback;
+mod presets;
 mod widgets;
 
 use gpui::{
@@ -15,7 +16,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use mesh::{ObjectId, Plate};
-use options::{OptionGroup, OptionKey, PrintOptions};
+use options::{OptionEditor, OptionGroup, OptionKey, PrintOptions};
 use slicer::{Overrides, Report};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -96,6 +97,7 @@ struct Slices {
     /// The slices Preview shows. While re-slicing after an edit in Preview
     /// this is the previous, stale result.
     result: Option<Arc<Report>>,
+    profiles: Option<(profiles::Job, Arc<profiles::Resolved>)>,
     previous: inspector::Previous,
     /// Key of `result`.
     key: Option<SliceKey>,
@@ -148,6 +150,7 @@ const RESLICE_DELAY: Duration = Duration::from_millis(120);
 struct Slicer {
     plate: Plate,
     options: PrintOptions,
+    profiles: presets::Profiles,
     selected: Option<ObjectId>,
     mode: Mode,
     camera: OrbitCamera,
@@ -201,7 +204,9 @@ struct Slicer {
 
 impl Slicer {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let options = PrintOptions::default();
+        let profiles = presets::Profiles::default();
+        let options = profiles.resolved.options;
+        Self::load_profiles(cx);
         let plate = Plate::new(options.bed_size);
         let camera = OrbitCamera::for_bed(plate.bed_size);
         let focus = cx.focus_handle();
@@ -221,6 +226,7 @@ impl Slicer {
         Self {
             plate,
             options,
+            profiles,
             selected: None,
             mode: Mode::Prepare,
             camera,
@@ -279,6 +285,7 @@ impl Slicer {
 
     fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         self.commit_edit(cx);
+        self.profiles.close();
         if self.mode != mode {
             self.mode = mode;
             self.changed(cx);
@@ -321,6 +328,7 @@ impl Slicer {
     fn start_slicing(&mut self, key: SliceKey, replaced: bool, cx: &mut Context<Self>) {
         let plate = self.plate.clone();
         let options = self.options;
+        let area = self.profiles.resolved.area.clone();
         let overrides = self.overrides.clone();
         let slicer = self.slicer.clone();
         let cache = self.path_cache.clone();
@@ -352,7 +360,7 @@ impl Slicer {
             }
             let job = cx.background_executor().spawn(async move {
                 let started = Instant::now();
-                let plan = slicer.plan_with(&plate, options.slice, options.strength, &overrides, options.planning);
+                let plan = slicer.plan_in_area(&plate, options.slice, options.strength, &overrides, options.planning, area);
                 let sliced = slicer.slice(plan, &cancel)?;
                 let elapsed = started.elapsed();
                 if cancel.load(Ordering::Relaxed) {
@@ -473,6 +481,7 @@ impl Slicer {
     fn drop_slices(&mut self, cx: &mut Context<Self>) {
         self.slices.anchor_z = self.viewed_z();
         self.replace_report(None, inspector::Previous::default(), cx);
+        self.slices.profiles = None;
         self.slices.key = None;
         self.slices.shown_layers = 0;
         self.playback.publish(0, false);
@@ -542,6 +551,7 @@ impl Slicer {
             self.inspection = None;
         }
         self.replace_report(Some(Arc::new(sliced)), previous, cx);
+        self.slices.profiles = Some((self.profiles.job.clone(), self.profiles.resolved.clone()));
         self.slices.key = Some(key);
         self.slices.shown_layers = shown;
         self.slices.elapsed = elapsed;
@@ -629,10 +639,10 @@ impl Slicer {
                 OptionKey::Infill => local.density = Some(options.strength.density),
                 _ => unreachable!(),
             }
+            self.plate_changed(cx);
         } else {
-            self.options = options;
+            self.update_global(key, options, cx);
         }
-        self.option_changed(key, cx);
     }
 
     fn inherit(&mut self, id: ObjectId, key: OptionKey, cx: &mut Context<Self>) {
@@ -652,17 +662,13 @@ impl Slicer {
         }
     }
 
-    fn option_changed(&mut self, key: OptionKey, cx: &mut Context<Self>) {
-        if key.changes_bed() {
-            // Objects are re-centred on the new bed; move the camera with
-            // them and keep its angle and zoom.
-            let [w, d] = self.plate.bed_size;
-            let [nw, nd] = self.options.bed_size;
-            self.camera.target += viewport::glam::Vec3::new((nw - w) * 0.5, (nd - d) * 0.5, 0.0);
-            self.plate.bed_size = self.options.bed_size;
-            self.plate.arrange();
-        }
-        self.plate_changed(cx);
+    fn sync_bed(&mut self) {
+        // Keep the camera aimed at the bed. Placement changes only through
+        // explicit object operations such as Arrange.
+        let [w, d] = self.plate.bed_size;
+        let [nw, nd] = self.options.bed_size;
+        self.camera.target += viewport::glam::Vec3::new((nw - w) * 0.5, (nd - d) * 0.5, 0.0);
+        self.profiles.resolved.update_plate(&mut self.plate);
     }
 
     fn start_edit(&mut self, key: OptionKey, window: &mut Window, cx: &mut Context<Self>) {
@@ -675,6 +681,7 @@ impl Slicer {
             return;
         }
         self.commit_edit(cx);
+        self.profiles.close();
         window.focus(&self.focus, cx);
         self.editing = Some(Editing {
             key,
@@ -892,6 +899,7 @@ impl Slicer {
     fn viewport_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
         self.commit_edit(cx);
+        self.profiles.close();
         self.drag = Some(Drag {
             button: e.button,
             last: e.position,
@@ -1023,7 +1031,7 @@ impl Slicer {
     }
 
     fn key_down(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.edit_key(e, cx) {
+        if self.edit_key(e, cx) || self.profile_key(e, cx) {
             cx.stop_propagation();
             return;
         }
@@ -1099,44 +1107,11 @@ impl Slicer {
     /// The left side panel: Printer and Process sections, as other slicers
     /// lay it out.
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let [w, d] = self.options.bed_size;
-        let profile = self.options.planning.profile;
-        let preset = |id, label, value| {
-            scope_pill(id, label, profile == value).on_click(cx.listener(move |s, _, _, cx| {
-                s.commit_edit(cx);
-                if s.options.planning.profile != value {
-                    s.options.planning.profile = value;
-                    s.plate_changed(cx);
-                }
-            }))
-        };
         let printer = div()
             .flex()
             .flex_col()
             .pb_2()
-            .child(
-                div()
-                    .mx_3()
-                    .mt_3()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(rgb(PANEL_BORDER))
-                    .bg(rgb(FIELD_BG))
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Generic FFF printer"))
-                    .child(hint(format!("{w:.0} × {d:.0} mm bed · 0.4 mm nozzle")))
-                    .child(
-                        div().mt_1().flex().items_center().text_xs().gap_1()
-                            .child(preset("printer-standard", "Standard", slicer::MachineProfile::STANDARD))
-                            .child(preset("printer-compact", "Compact", slicer::MachineProfile::COMPACT))
-                            .when(profile != slicer::MachineProfile::STANDARD && profile != slicer::MachineProfile::COMPACT, |d| {
-                                d.child(hint("Custom").text_color(rgb(ACCENT_HOVER)))
-                            }),
-                    ),
-            )
+            .child(self.render_profiles(cx))
             .child(self.render_settings(OptionGroup::Bed, cx))
             .child(
                 div().id("toggle-profile").mx_3().mt_2().py_1()
@@ -1189,18 +1164,6 @@ impl Slicer {
             div()
                 .flex()
                 .flex_col()
-                .child(
-                    div()
-                        .mx_3()
-                        .mt_3()
-                        .px_3()
-                        .py_1p5()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(PANEL_BORDER))
-                        .bg(rgb(FIELD_BG))
-                        .child(format!("{:.2}mm Standard", self.options.slice.layer_height)),
-                )
                 .child(div().mt_2().child(process_tabs))
                 .child(match self.process_tab {
                     ProcessTab::Speed => div()
@@ -1256,6 +1219,7 @@ impl Slicer {
             .child(
                 panel_header("printer-header", "Printer", self.printer_open, None).on_click(cx.listener(
                     |this, _, _, cx| {
+                        this.profiles.close();
                         this.printer_open = !this.printer_open;
                         cx.notify();
                     },
@@ -1424,6 +1388,11 @@ impl Slicer {
                     .items_center()
                     .gap_2()
                     .child(div().flex_1().child(spec.label))
+                    .when(object.is_none() && self.profiles.job.overrides.contains(key), |d| {
+                        d.child(small_button(("reset-global", ix), "Reset")
+                            .text_color(rgb(ACCENT_HOVER))
+                            .on_click(cx.listener(move |s, _, _, cx| s.reset_global(key, cx))))
+                    })
                     .when_some(object, |d, id| {
                         if local {
                             d.child(
@@ -1744,6 +1713,7 @@ impl Slicer {
                                 };
                                 let scene = SceneView {
                                     plate: &s.plate,
+                                    area: Some(&s.profiles.resolved.area),
                                     selected: s.selected.filter(|_| s.mode == Mode::Prepare),
                                     mode,
                                 };

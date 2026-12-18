@@ -7,12 +7,36 @@ use std::cmp::Reverse;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Planning {
+    pub widths: LineWidths,
     pub seam: Seam,
     pub sequence: Sequence,
     pub travel: Travel,
     pub machine: crate::MachineSettings,
     pub profile: crate::MachineProfile,
     pub gcode: crate::GcodeStyle,
+}
+
+/// Resolved physical widths in micrometres. A first-layer override
+/// applies to all roles. The normal widths are keyed independently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineWidths {
+    pub first_um: Option<u32>,
+    pub outer_um: u32,
+    pub inner_um: u32,
+    pub solid_um: u32,
+    pub sparse_um: u32,
+}
+impl Default for LineWidths {
+    fn default() -> Self {
+        let width = crate::LINE_WIDTH_UM as u32;
+        Self {
+            first_um: None,
+            outer_um: width,
+            inner_um: width,
+            solid_um: width,
+            sparse_um: width,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -276,7 +300,7 @@ impl Stage for Travel {
                                 ring[i % n],
                                 ring[(i + 1) % n],
                                 MoveKind::Wall { depth: wall.depth },
-                                walls.width_um,
+                                wall.width_um,
                             );
                         }
                     }

@@ -42,8 +42,15 @@ impl Slicer {
         let option = |id, title, value: Planning| {
             scope_pill(id, title, value == options).on_click(cx.listener(move |s, _, _, cx| {
                 if s.options.planning != value {
-                    s.options.planning = value;
-                    s.plate_changed(cx);
+                    if value.seam != s.options.planning.seam {
+                        let mut job = s.profiles.job.clone();
+                        job.overrides.seam = (value.seam != s.profiles.resolved.inherited.planning.seam)
+                            .then_some(value.seam);
+                        s.set_job(Ok(job), cx);
+                    } else {
+                        s.options.planning = value;
+                        s.plate_changed(cx);
+                    }
                 }
             }))
         };

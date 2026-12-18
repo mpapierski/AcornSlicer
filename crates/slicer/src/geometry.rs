@@ -96,6 +96,9 @@ pub enum Pattern {
 /// Generate a centered set of lines and intersect all at once, including holes.
 /// Swap the two axes on odd layers. Return independent, open segments.
 pub fn lines(rings: &[Ring], vertical: bool, width: i64, pattern: Pattern) -> Result<Vec<Segment>> {
+    if width <= 0 {
+        return Err("Line width must be positive".into());
+    }
     if matches!(pattern, Pattern::Sparse(0)) || rings.is_empty() {
         return Ok(vec![]);
     }

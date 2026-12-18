@@ -227,6 +227,23 @@ impl<T: Data> LayerPort<T> {
             read: Arc::new(move |r, node, s, id| r.compute(node, Some(id), &stage, &input.get(r, s, id)?)),
         }
     }
+    /// Select a typed stage by layer. Only the selected stage's effective
+    /// settings enter the key, so editing layer zero leaves other layers hot.
+    pub fn map_first<S: Stage<Input = T>>(&self, first: S, rest: S) -> LayerPort<S::Output> {
+        let input = self.clone();
+        let mut settings = rest.settings();
+        if first.settings() != settings {
+            settings.push_str(&format!(" · first layer {}", first.settings()));
+        }
+        LayerPort {
+            node: Node::new(S::NAME, settings, vec![self.node.clone()], Dependency::SameLayer),
+            schedule: self.schedule.clone(),
+            read: Arc::new(move |r, node, s, id| {
+                let stage = if id.0 == 0 { &first } else { &rest };
+                r.compute(node, Some(id), stage, &input.get(r, s, id)?)
+            }),
+        }
+    }
     pub fn select<U: Data>(&self, label: &'static str, field: fn(&T) -> &Artifact<U>) -> LayerPort<U> {
         let input = self.clone();
         LayerPort {

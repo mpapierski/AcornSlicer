@@ -1,6 +1,8 @@
 //! Conservative diagnostics in plate coordinates. Invalid paths remain
 //! inspectable. No repairs or changes to the execution order are made here.
+mod area;
 use crate::{MoveKind, Planning, Position, PrintPlan, Sequence, ToolheadClearance};
+pub use area::PrintArea;
 use mesh::{ObjectId, Plate};
 use pipeline::{Result, Stage};
 use std::collections::HashMap;
@@ -17,6 +19,9 @@ pub enum WarningKind {
     ObjectOutside(Axis),
     ExtrusionOutside(Axis),
     TravelOutside(Axis),
+    OutsidePrintableArea,
+    ExcludedArea,
+    OutsideToolReach,
     Toolhead { obstacle: ObjectId },
     Gantry { obstacle: ObjectId },
 }
@@ -85,12 +90,13 @@ impl Bounds {
 #[derive(Hash)]
 pub(crate) struct Validate {
     size: Position,
+    area: PrintArea,
     objects: Vec<(ObjectId, Bounds)>,
     clearance: Option<ToolheadClearance>,
 }
 
 impl Validate {
-    pub fn new(plate: &Plate, planning: Planning) -> Self {
+    pub fn new(plate: &Plate, planning: Planning, area: PrintArea) -> Self {
         let um = |mm: f32| (mm as f64 * 1000.).round() as i64;
         let objects: Vec<_> = plate
             .objects()
@@ -109,6 +115,7 @@ impl Validate {
             .collect();
         let [x, y] = plate.bed_size.map(|mm| if mm.is_finite() { um(mm) } else { 0 });
         Self {
+            area,
             size: [x, y, planning.profile.build_height_um as i64],
             clearance: (planning.sequence == Sequence::ByObject && objects.len() > 1)
                 .then_some(planning.profile.clearance),
@@ -124,6 +131,15 @@ impl Stage for Validate {
     fn settings(&self) -> String {
         let [x, y, z] = self.size.map(|v| v as f64 / 1000.);
         let mut text = format!("{x} × {y} × {z} mm · part, bead and travel bounds");
+        if !self.area.printable.is_empty() {
+            text.push_str(" · bed polygon");
+        }
+        if !self.area.excluded.is_empty() {
+            text.push_str(&format!(" · {} keep-out(s)", self.area.excluded.len()));
+        }
+        if !self.area.reach.is_empty() || self.area.reach_height_um.is_some() {
+            text.push_str(" · tool reach");
+        }
         if let Some(c) = self.clearance {
             text.push_str(&format!(
                 " · head ±{} mm · gantry {} mm",
@@ -169,6 +185,22 @@ impl Stage for Validate {
                     };
                     warn(m.object, kind, Some(i));
                 }
+            }
+            let violates =
+                |ring: &crate::Ring, excluded| area::violates(ring, from, m.to, m.width_um, excluded);
+            if violates(&self.area.printable, false) {
+                warn(m.object, WarningKind::OutsidePrintableArea, Some(i));
+            }
+            if self.area.excluded.iter().any(|r| violates(r, true)) {
+                warn(m.object, WarningKind::ExcludedArea, Some(i));
+            }
+            if violates(&self.area.reach, false)
+                || self
+                    .area
+                    .reach_height_um
+                    .is_some_and(|h| b.high[2] > i64::from(h))
+            {
+                warn(m.object, WarningKind::OutsideToolReach, Some(i));
             }
             if let Some(c) = self.clearance {
                 // Travel belongs to its destination. The previous part is

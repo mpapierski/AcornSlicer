@@ -75,6 +75,7 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
 #[derive(Default)]
 pub(super) struct Previous(std::collections::HashMap<mesh::ObjectId, PriorBranch>);
 struct PriorBranch {
+    widths: slicer::LineWidths,
     strength: slicer::Strength,
     cut_key: Fingerprint,
     layers: Vec<[Fingerprint; Feature::ALL.len()]>,
@@ -94,6 +95,7 @@ impl Previous {
                     (
                         b.id,
                         PriorBranch {
+                            widths: r.plan.planning.widths,
                             strength: b.strength,
                             cut_key: r.event(&b.cut).unwrap().key,
                             layers,
@@ -114,6 +116,15 @@ impl Previous {
         let old = self.0.get(&b.id)?;
         let hashes = old.layers.get(id.0)?;
         let changed = |input| output(r, b, input, id).unwrap().0 != hashes[input as usize];
+        let width = |w: slicer::LineWidths, value| {
+            if id.0 == 0 {
+                w.first_um.unwrap_or(value)
+            } else {
+                value
+            }
+        };
+        let current = r.plan.planning.widths;
+        let prior = old.widths;
         let reason = match f {
             Feature::Contours if old.cut_key != r.event(&b.cut)?.key => "Mesh or cut settings",
             Feature::Regions if changed(Feature::Contours) => "Contours",
@@ -124,6 +135,14 @@ impl Previous {
             }
             Feature::Walls | Feature::Interior if old.strength.walls != b.strength.walls => "Wall count",
             Feature::Walls | Feature::Interior if changed(Feature::Regions) => "Regions",
+            Feature::Walls | Feature::Interior
+                if (b.strength.walls > 0
+                    && width(prior, prior.outer_um) != width(current, current.outer_um))
+                    || (b.strength.walls > 1
+                        && width(prior, prior.inner_um) != width(current, current.inner_um)) =>
+            {
+                "Wall width"
+            }
             Feature::TopMask if old.strength.top_layers != b.strength.top_layers => "Top layers",
             Feature::BottomMask if old.strength.bottom_layers != b.strength.bottom_layers => {
                 "Bottom layers"
@@ -168,6 +187,14 @@ impl Previous {
             }
             Feature::Infill if old.strength.density != b.strength.density => "Density",
             Feature::Infill if changed(Feature::SparseArea) => "Sparse area",
+            Feature::Infill if width(prior, prior.sparse_um) != width(current, current.sparse_um) => {
+                "Sparse width"
+            }
+            Feature::TopSkin | Feature::BottomSkin
+                if width(prior, prior.solid_um) != width(current, current.solid_um) =>
+            {
+                "Solid width"
+            }
             _ => "None",
         };
         Some((hashes[f as usize], reason))
@@ -345,6 +372,9 @@ fn warning_text(r: &Report, warning: &slicer::Warning) -> String {
         ObjectOutside(axis) => format!("{part} exceeds the {axis:?} build bounds"),
         ExtrusionOutside(axis) => format!("{part} · bead outside the {axis:?} bounds"),
         TravelOutside(axis) => format!("{part} · travel outside the {axis:?} bounds"),
+        OutsidePrintableArea => format!("{part} · path outside printable region"),
+        ExcludedArea => format!("{part} · path enters a bed exclusion zone"),
+        OutsideToolReach => format!("{part} · path beyond active tool reach"),
         Toolhead { obstacle } => format!("{part} · toolhead may hit {}", name(obstacle)),
         Gantry { obstacle } => format!("{part} · gantry may hit {}", name(obstacle)),
     }
@@ -675,7 +705,7 @@ impl Slicer {
                 )
             });
         panel = panel.child(objects).child(self.graph(r, b, cx));
-        match self.inspection {
+        let panel = match self.inspection {
             Some(Selection::Geometry(f)) => {
                 panel.child(detail(r, b, f, self.top_layer, &self.slices.previous))
             }
@@ -692,8 +722,97 @@ impl Slicer {
                     d.child(self.warning_card(r, cx))
                 }),
             None => panel.child(hint("Select a node for settings and layer details.")),
+        };
+        match (&self.slices.profiles, self.inspection) {
+            (Some((job, profile)), Some(key)) => panel.children(
+                setting_sources(key, b, self.top_layer, job, profile, r.plan.planning.sequence)
+                    .into_iter()
+                    .map(hint),
+            ),
+            _ => panel,
         }
     }
+}
+
+/// Read the settings bound to the displayed report. A newly selected
+/// profile may still be evaluating while that report remains on screen.
+fn setting_sources(
+    key: Selection,
+    b: &Branch,
+    layer: usize,
+    job: &profiles::Job,
+    profile: &profiles::Resolved,
+    sequence: slicer::Sequence,
+) -> Vec<String> {
+    use crate::options::OptionEditor;
+    use Feature::*;
+    use Selection::*;
+    use profiles::OptionKey::*;
+    let first = layer == 0 && profile.options.planning.widths.first_um.is_some();
+    let mut keys = match key {
+        Geometry(Contours) => vec![FirstLayerHeight, LayerHeight],
+        Geometry(Feature::Walls | Interior) => {
+            let mut keys = vec![profiles::OptionKey::Walls];
+            if b.strength.walls > 0 {
+                keys.push(if first { FirstWidth } else { OuterWidth });
+                if !first && b.strength.walls > 1 {
+                    keys.push(InnerWidth);
+                }
+            }
+            keys
+        }
+        Geometry(TopMask) => vec![TopLayers],
+        Geometry(BottomMask) => vec![BottomLayers],
+        Geometry(TopSkin | BottomSkin) => vec![if first { FirstWidth } else { SolidWidth }],
+        Geometry(Feature::Infill) => vec![
+            profiles::OptionKey::Infill,
+            if first { FirstWidth } else { SparseWidth },
+        ],
+        Extrusion => vec![Multiplier],
+        Filament => vec![Diameter],
+        Retraction => vec![RetractDistance, RetractSpeed, MinTravel],
+        Speed => vec![WallSpeed, InfillSpeed, SkinSpeed, TravelSpeed, MaxFlow],
+        Limits => vec![MaxX, MaxY, MaxZ, AccelX, AccelY, AccelZ],
+        Kinematics => vec![Junction],
+        Validation => vec![BedWidth, BedDepth, BuildHeight],
+        Order => {
+            let source = &profile.seam_origin;
+            return vec![format!("Seam · {source}")];
+        }
+        _ => return vec![],
+    };
+    let mut lines = vec![];
+    if key == Validation {
+        if sequence == slicer::Sequence::ByObject {
+            keys.extend([HeadRadius, GantryHeight]);
+        }
+        lines.push(format!("{} · Tool {}", job.printer.name, job.active_tool + 1));
+        lines.extend(profile.warnings.iter().cloned());
+    }
+    let mut options = profile.options;
+    options.strength = b.strength;
+    for field in keys {
+        let local = match field {
+            profiles::OptionKey::Walls => b.overrides.walls.is_some(),
+            profiles::OptionKey::Infill => b.overrides.density.is_some(),
+            TopLayers => b.overrides.top_layers.is_some(),
+            BottomLayers => b.overrides.bottom_layers.is_some(),
+            _ => false,
+        };
+        let source = if local {
+            "Object override"
+        } else {
+            &profile.origins[&field]
+        };
+        let spec = field.spec();
+        lines.push(format!(
+            "{} {} {} · {source}",
+            spec.label,
+            field.value_text(&options),
+            spec.unit
+        ));
+    }
+    lines
 }
 
 fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
@@ -967,6 +1086,50 @@ mod tests {
         let target = &r.machine.print.moves[warning.first_move.unwrap()];
         assert_eq!(target.object, b);
         assert_eq!(target.layer, LayerId(0));
+    }
+
+    #[test]
+    fn inspector_tracks_width_changes_and_object_precedence_with_the_published_job() {
+        let engine = slicer::Slicer::default();
+        let mut plate = Plate::default();
+        let id = plate.add("first", Mesh::cuboid([0.; 3], [10., 10., 2.])).unwrap();
+        let registry = profiles::Registry::native();
+        let mut job = registry.initial_job();
+        let overrides = HashMap::from([(
+            id,
+            slicer::Overrides {
+                walls: Some(3),
+                ..Default::default()
+            },
+        )]);
+        let build = |resolved: &profiles::Resolved| {
+            let o = resolved.options;
+            let plan = engine.plan_with(&plate, o.slice, o.strength, &overrides, o.planning);
+            engine.slice(plan, &AtomicBool::new(false)).unwrap()
+        };
+        let before = registry.resolve(&job).unwrap();
+        let history = Previous::capture(Some(&build(&before)));
+        let mut edit = before.options;
+        edit.planning.widths.outer_um = 420;
+        job.overrides.capture(profiles::OptionKey::OuterWidth, &edit);
+        let after = registry.resolve(&job).unwrap();
+        let report = build(&after);
+        let b = &report.plan.branches[0];
+        assert_eq!(
+            history.compare(&report, b, Feature::Walls, LayerId(2)).unwrap().1,
+            "Wall width"
+        );
+        let labels = setting_sources(
+            Selection::Geometry(Feature::Walls),
+            b,
+            2,
+            &job,
+            &after,
+            slicer::Sequence::ByLayer,
+        );
+        assert!(labels[0].contains("Object override"));
+        assert!(labels[1].contains("Job override"));
+        assert!(labels[2].contains("Standard"));
     }
 
     #[test]

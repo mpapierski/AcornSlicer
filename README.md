@@ -14,8 +14,9 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 | `crates/mesh` | binary + ASCII STL parser, `Aabb`, `Plate` scene (drop to z=0, grid arrange, ray pick), planar slicer (`slice_plate`) | none (wasm-friendly) |
 | `crates/pipeline` | Typed computation graph, content fingerprints, shared work and execution traces | blake3, rayon |
 | `crates/slicer` | FDM stages, per-object options, integer polygon operations, print planning and G-code preview | mesh, pipeline, clipper2-rust |
+| `crates/profiles` | Local printer, tool, process, material and firmware presets, inheritance, provenance and compatibility | mesh, slicer, serde_json |
 | `crates/viewport` | Z-up camera, lit meshes, bed, path preview and stage inspection with 4× MSAA | wgpu, glam, slicer |
-| `crates/app` | GPUI binary `slicer` with Prepare and Preview tabs, settings, Slices inspector and layer slider | gpui, gpui_platform, mesh, slicer, viewport |
+| `crates/app` | GPUI binary `slicer` with Prepare and Preview tabs, settings, Slices inspector and layer slider | gpui, gpui_platform, mesh, profiles, slicer, viewport |
 
 ## Try the slicing pipeline
 
@@ -23,7 +24,8 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
    starts at **2 wall loops**, **3 top layers**, **3 bottom layers** and
    **15% sparse infill**. Click a field to type, or
    scroll over it to step. **Quality** controls first and regular layer heights
-   (0.04–0.60 mm, both initially 0.20 mm).
+   (0.04–0.60 mm, both initially 0.20 mm) and extrusion widths. Setting the
+   first width to zero uses the individual role widths on every layer.
 2. In **Process → Objects**, click **Copy**. Change only the copy’s infill to
    30%. On a typical solid with room for infill, **Slices → Pipeline** shows
    new infill and path ordering for the copy, followed by plate assembly
@@ -96,6 +98,87 @@ priority when some layers ran. Click a node to see the selected layer’s
 action. **Output** cards inherit their producer’s color. They add no stage
 executions. Inspecting the graph and scrubbing both previews reuse the report.
 
+## Printer and process profiles
+
+**Printer** has selectors for model, nozzle configuration, active tool on
+multi-tool models, filament and process. Click a selector and type to filter.
+Enter selects the first match and Escape closes the list. The built-in
+Standard and Compact machines each have 0.4 mm and 0.6 mm configurations,
+with PLA and PETG available offline. The initial job uses Standard, 0.4 mm,
+PLA and a 0.20 mm process.
+
+The app reads local, unpacked JSON bundles on a background worker at startup.
+On macOS it looks in `Contents/Resources/profiles` under BambuStudio.app
+and OrcaSlicer.app in /Applications. Set `SLICER_PROFILE_PATH` to replace
+the search paths with a manifest or directories of manifests, separated
+by the platform path separator. For example, a `Vendor.json` manifest
+references files below its sibling `Vendor/` directory.
+
+```sh
+SLICER_PROFILE_PATH=/path/to/profiles/BBL.json cargo run -p app
+```
+
+The importer follows each manifest's machine, filament and process lists.
+Hidden bases and includes participate in resolution. A local field wins over
+an included field, which wins over the inherited base. Cycles, missing
+references and malformed values are reported per preset. **Profile details**
+shows the bundle version, inactive procedure names, unsupported keys and
+diagnostics. The registry lives in memory. The app never writes to the
+vendor installation or fetches updates. Binary Orca archives and Prusa INI
+bundles are outside this importer.
+
+A printer change keeps compatible choices, tries the same preset family, then
+uses the printer defaults or another listed compatible preset. Configurations
+without a compatible process or material leave the active job intact. An
+explicit job edit survives switches. **Reset** returns one field to the
+current preset. **Reset profile edits** clears global edits and leaves
+per-object overrides and job sequencing intact. Inspect a graph node to see
+the defining preset, job edit or object override for its inputs.
+
+Changing printers or bed dimensions preserves all object transforms. The
+sidebar checks object bounds and offers **Arrange on bed** when an object
+may no longer fit. The grid arrangement centres objects without solving
+polygon constraints. Green outlines show nonrectangular printable boundaries,
+red marks exclusions and amber marks active tool reach. **Validation**
+checks the full path segment and deposited width against the polygons and
+checks the active tool's height. These are preview diagnostics.
+
+Try the 0.4 mm X1 Carbon and H2C configurations with the equivalent 0.20 mm
+Standard process on a small plate. When effective geometry and ordering
+match, both use the same print paths. Different motion limits, retraction,
+flow and reach affect their own downstream stages. Selecting another material
+can change the multiplier, flow limit or retraction. Temperature and fan
+settings alone have no execution stage yet. Returning to the original
+selection can reuse the entire cached evaluation while it remains resident.
+
+### Rust API
+
+`profiles::Registry` stores typed presets. A `profiles::Job` selects a
+printer configuration, a process, one material per physical tool, the active
+tool and explicit edits. The slicer consumes only the resolved settings,
+without profile IDs, versions, template text or provenance in computation keys.
+
+```rust
+let registry = profiles::Registry::local();
+let job = registry.initial_job();
+let resolved = registry.resolve(&job)?;
+resolved.update_plate(&mut plate);
+let options = resolved.options;
+let plan = engine.plan_in_area(
+    &plate, options.slice, options.strength, &object_overrides,
+    options.planning, resolved.area,
+);
+```
+
+The adapter uses standard-flow entries, one active tool, classic walls and
+rectilinear fill. All walls use the outer wall speed and both skins use the
+internal solid speed. Unsupported seam modes fall back to rear. Relative
+role widths use the base process width. Vendor compatibility expressions
+are listed as unevaluated. Tool offsets and the original bed origin are
+metadata for future firmware lowering. The preview uses plate coordinates.
+**Vendor procedures are inert. G-code is still the inspection-only motion
+body, without machine startup, shutdown, heating, cooling or tool changes.**
+
 ## How slicing works
 
 `slicer::Slicer::plan` builds an immutable graph of typed Rust ports for the
@@ -111,7 +194,7 @@ for geometric motion or `plan.commands` for the firmware-independent body.
 per object    mesh + Z + layer heights → batched contours
 
 per layer     contours → regions
-                           ├─ wall count → walls ──→ wall paths
+                           ├─ count + widths → walls → wall paths
                            │                 └─ fill area ─┐
                            ├─ look above → top mask ───────┤
                            └─ look below → bottom mask ────┤
@@ -135,19 +218,21 @@ machine       PrintPlan + extrusion multiplier → extrusion
               motion limits + speed + retract stops + corner setting → kinematics
               extrusion + kinematics + retraction → timing
               timing + filament consumption → estimate
-              PrintPlan + object bounds + build volume + clearance → validation
+              PrintPlan + bounds + build volume + reach + exclusions + clearance → validation
 
 output        PrintPlan + extrusion + feed ceilings + retraction → Commands
               Commands + linear E mapping + formatting style → G-code
 ```
 
 The slicer rounds local XY to integer micrometres, unions closed contours
-using positive winding and offsets each region inward. With a fixed 0.45 mm
+using positive winding and offsets each region inward. Each wall centre
+uses the sum of the preceding widths plus half its own width. With the default 0.45 mm
 line width, the first two wall centre lines lie 0.225 mm and 0.675 mm from
 the boundary. The remaining area starts at 0.90 mm. Offsets expand holes,
 and walls stop where the feature disappears. Open contours are flagged
 and visible in the Contours node, but excluded from regions. Rectilinear
-infill alternates X and Y each layer. At 15%, the nominal pitch is 3 mm.
+infill alternates X and Y each layer. At 15% with a 0.45 mm sparse width,
+the nominal pitch is 3 mm.
 Zero walls makes the whole region available for fill. Zero sparse density
 keeps walls and skins.
 
@@ -162,7 +247,8 @@ normalized regions from its own object, independently of wall settings.
 **Split fill** clips the masks to the area inside the walls, assigning top
 skin first, then bottom skin, then sparse infill. Overlapping skins in thin
 parts get one set of lines. Solid lines alternate X and Y with the layer
-and use a pitch of at most 0.45 mm. Each area has its own fingerprint.
+and use a pitch no greater than the active solid width (0.45 mm by default).
+Each area has its own fingerprint.
 Only a change in its geometry or path settings requires new lines. A
 density edit leaves both masks and both solid path generators reusable.
 
@@ -232,7 +318,7 @@ illustrative and have no association with a specific printer.
   independently. A missing or zero filament diameter prevents linear E
   conversion but leaves timing and volumetric commands available.
 - **Validation** checks visible mesh bounds, deposited bead extents and
-  travel endpoints, including lifts. On a sequential plate, it also sweeps
+  travel segments, including lifts. On a sequential plate, it also sweeps
   a square toolhead footprint against the bounding boxes of finished parts,
   including the descent to the next part. It uses a conservative gantry
   spanning the full bed. Warnings are grouped by object, cause and obstacle.
@@ -240,10 +326,10 @@ illustrative and have no association with a specific printer.
   the actual toolhead mesh, fixtures, or collisions during layer-by-layer
   printing. Warnings leave the preview available for inspection.
 
-`Planning::profile` selects a typed `MachineProfile`. Standard and Compact
-are illustrative presets for Cartesian motion, Z height and clearance. The
-plate owns the XY bed dimensions. Switching presets keeps XY placement and
-process settings intact. Editing bed width or depth still rearranges the plate.
+`Planning::profile` contains the resolved Cartesian motion limits, Z height
+and clearance. The plate owns the XY dimensions and `plan_in_area` takes
+the remaining `PrintArea` constraints. Only Validation keys the plate limits,
+exclusion polygons and tool reach.
 
 `report.machine.print` retains the geometric `PrintPlan`. Its move indices
 also address extrusion, requested rates, directional limits and kinematics.
@@ -337,8 +423,9 @@ Use `.range(40..46)` for a
 half-open range or `.all()` for an ordered `LayerStack<T>`. The app requests
 the whole plate for interactive scrubbing.
 
-- `map` runs a typed stage. `select` exposes one of its outputs. `zip` pairs
-  inputs with matching physical schedules.
+- `map` runs a typed stage. `map_first` selects a separate stage configuration
+  for layer zero. Only the chosen configuration enters the key for each layer.
+  `select` exposes one output. `zip` pairs inputs with matching physical schedules.
 - The cache key includes only the content and settings a stage consumes.
   `context` makes inputs derived from the schedule explicit. For example,
   infill takes the X or Y direction. A uniform 500-layer block can reuse one
@@ -447,6 +534,9 @@ resolved command order, retraction thresholds, time and cache reuse.
 `crates/slicer/tests/profile.rs` checks profile edits, validation independence,
 build volume, lifted travel, sequential clearance and motion continuity.
 The kinematics unit tests cover analytical move times and junction speeds.
+`crates/profiles/tests` exercises synthetic bundles, compatibility, overrides,
+selective recomputation, tool reach and warm returns. With both machine
+profiles installed, it also checks X1 Carbon and H2C using the local Bambu bundle.
 `crates/slicer/tests/gcode.rs` parses both output styles and print sequences
 to check coordinates, feeds, net filament, line links and cache reuse.
 With a GPU, `crates/viewport/tests/render_cube.rs` checks rendered pixels

@@ -1,59 +1,6 @@
 //! Editable print options and their stepper rules.
 
-use mesh::SliceSettings;
-use slicer::{Density, Strength};
-
-/// Everything the Options pane edits.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PrintOptions {
-    pub slice: SliceSettings,
-    pub strength: Strength,
-    pub planning: slicer::Planning,
-    pub bed_size: [f32; 2],
-}
-
-impl Default for PrintOptions {
-    fn default() -> Self {
-        Self {
-            slice: SliceSettings::default(),
-            strength: Strength::default(),
-            planning: slicer::Planning::default(),
-            bed_size: [220.0, 220.0],
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OptionKey {
-    LayerHeight,
-    FirstLayerHeight,
-    BedWidth,
-    BedDepth,
-    Walls,
-    Infill,
-    TopLayers,
-    BottomLayers,
-    Diameter,
-    Multiplier,
-    MaxFlow,
-    WallSpeed,
-    InfillSpeed,
-    SkinSpeed,
-    TravelSpeed,
-    RetractDistance,
-    RetractSpeed,
-    MinTravel,
-    BuildHeight,
-    MaxX,
-    MaxY,
-    MaxZ,
-    AccelX,
-    AccelY,
-    AccelZ,
-    Junction,
-    HeadRadius,
-    GantryHeight,
-}
+pub use profiles::{OptionKey, PrintOptions};
 
 /// Printer and process settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +23,7 @@ impl OptionGroup {
             OptionGroup::Velocity => "Maximum axis speeds",
             OptionGroup::Acceleration => "Acceleration and corners",
             OptionGroup::Clearance => "Sequential clearance",
-            OptionGroup::Quality => "Layer height",
+            OptionGroup::Quality => "Layer heights and widths",
             OptionGroup::Strength => "Walls, skins and infill",
             OptionGroup::Filament => "Filament and flow",
             OptionGroup::Speed => "Move speeds",
@@ -99,39 +46,22 @@ pub struct OptionSpec {
     pub unit: &'static str,
 }
 
-impl OptionKey {
-    pub const ALL: [OptionKey; 28] = [
-        OptionKey::LayerHeight,
-        OptionKey::FirstLayerHeight,
-        OptionKey::BedWidth,
-        OptionKey::BedDepth,
-        OptionKey::Walls,
-        OptionKey::TopLayers,
-        OptionKey::BottomLayers,
-        OptionKey::Infill,
-        OptionKey::Diameter,
-        OptionKey::Multiplier,
-        OptionKey::MaxFlow,
-        OptionKey::WallSpeed,
-        OptionKey::InfillSpeed,
-        OptionKey::SkinSpeed,
-        OptionKey::TravelSpeed,
-        OptionKey::RetractDistance,
-        OptionKey::RetractSpeed,
-        OptionKey::MinTravel,
-        OptionKey::BuildHeight,
-        OptionKey::MaxX,
-        OptionKey::MaxY,
-        OptionKey::MaxZ,
-        OptionKey::AccelX,
-        OptionKey::AccelY,
-        OptionKey::AccelZ,
-        OptionKey::Junction,
-        OptionKey::HeadRadius,
-        OptionKey::GantryHeight,
-    ];
+pub trait OptionEditor: Copy {
+    fn spec(self) -> OptionSpec;
+    fn group(self) -> OptionGroup;
+    #[cfg(test)]
+    fn changes_bed(self) -> bool;
+    #[cfg(test)]
+    fn format(self, o: &PrintOptions) -> String;
+    fn value_text(self, o: &PrintOptions) -> String;
+    fn set_value(self, o: &mut PrintOptions, v: f32) -> bool;
+    #[cfg(test)]
+    fn can_step(self, o: &PrintOptions, dir: i32) -> bool;
+    fn step(self, o: &mut PrintOptions, dir: i32) -> bool;
+}
 
-    pub fn spec(self) -> OptionSpec {
+impl OptionEditor for OptionKey {
+    fn spec(self) -> OptionSpec {
         let field = |label, unit, step, min, max, decimals| OptionSpec {
             label,
             unit,
@@ -141,6 +71,11 @@ impl OptionKey {
             decimals,
         };
         match self {
+            Self::FirstWidth => field("First width (0 = auto)", "mm", 0.01, 0., 3., 3),
+            Self::OuterWidth => field("Outer wall width", "mm", 0.01, 0.05, 3., 3),
+            Self::InnerWidth => field("Inner wall width", "mm", 0.01, 0.05, 3., 3),
+            Self::SolidWidth => field("Solid width", "mm", 0.01, 0.05, 3., 3),
+            Self::SparseWidth => field("Sparse width", "mm", 0.01, 0.05, 3., 3),
             Self::BuildHeight => field("Height (Z)", "mm", 10.0, 1.0, 2000.0, 1),
             Self::MaxX => field("X speed", "mm/s", 10.0, 1.0, 2000.0, 0),
             Self::MaxY => field("Y speed", "mm/s", 10.0, 1.0, 2000.0, 0),
@@ -216,12 +151,18 @@ impl OptionKey {
         }
     }
 
-    pub fn group(self) -> OptionGroup {
+    fn group(self) -> OptionGroup {
         match self {
             OptionKey::Walls | OptionKey::Infill | OptionKey::TopLayers | OptionKey::BottomLayers => {
                 OptionGroup::Strength
             }
-            OptionKey::LayerHeight | OptionKey::FirstLayerHeight => OptionGroup::Quality,
+            Self::OuterWidth
+            | Self::InnerWidth
+            | Self::SolidWidth
+            | Self::SparseWidth
+            | Self::FirstWidth
+            | OptionKey::LayerHeight
+            | OptionKey::FirstLayerHeight => OptionGroup::Quality,
             OptionKey::BedWidth | OptionKey::BedDepth | Self::BuildHeight => OptionGroup::Bed,
             Self::MaxX | Self::MaxY | Self::MaxZ => OptionGroup::Velocity,
             Self::AccelX | Self::AccelY | Self::AccelZ | Self::Junction => OptionGroup::Acceleration,
@@ -233,99 +174,26 @@ impl OptionKey {
         }
     }
 
-    /// Whether changing this option moves objects (bed) or only re-slices.
-    pub fn changes_bed(self) -> bool {
+    /// Whether the displayed bed dimensions changed.
+    #[cfg(test)]
+    fn changes_bed(self) -> bool {
         matches!(self, OptionKey::BedWidth | OptionKey::BedDepth)
     }
 
-    pub fn get(self, o: &PrintOptions) -> f32 {
-        let m = &o.planning.machine;
-        let p = &o.planning.profile;
-        match self {
-            Self::BuildHeight => p.build_height_um as f32 / 1000.,
-            Self::MaxX => p.axes.velocity_mm_s[0] as f32,
-            Self::MaxY => p.axes.velocity_mm_s[1] as f32,
-            Self::MaxZ => p.axes.velocity_mm_s[2] as f32,
-            Self::AccelX => p.axes.acceleration_mm_s2[0] as f32,
-            Self::AccelY => p.axes.acceleration_mm_s2[1] as f32,
-            Self::AccelZ => p.axes.acceleration_mm_s2[2] as f32,
-            Self::Junction => p.junction_deviation_um as f32 / 1000.,
-            Self::HeadRadius => p.clearance.radius_um as f32 / 1000.,
-            Self::GantryHeight => p.clearance.gantry_height_um as f32 / 1000.,
-
-            Self::Diameter => m.extrusion.filament_diameter_um as f32 / 1000.,
-            Self::Multiplier => m.extrusion.multiplier_permille as f32 / 1000.,
-            Self::MaxFlow => m.speed.max_flow_hundredths as f32 / 100.,
-            Self::WallSpeed => m.speed.wall_mm_s as f32,
-            Self::InfillSpeed => m.speed.infill_mm_s as f32,
-            Self::SkinSpeed => m.speed.skin_mm_s as f32,
-            Self::TravelSpeed => m.speed.travel_mm_s as f32,
-            Self::RetractDistance => m.retraction.distance_um as f32 / 1000.,
-            Self::RetractSpeed => m.retraction.speed_mm_s as f32,
-            Self::MinTravel => m.retraction.min_travel_um as f32 / 1000.,
-
-            OptionKey::Walls => f32::from(o.strength.walls),
-            OptionKey::TopLayers => f32::from(o.strength.top_layers),
-            OptionKey::BottomLayers => f32::from(o.strength.bottom_layers),
-            OptionKey::Infill => f32::from(o.strength.density.percent()),
-            OptionKey::LayerHeight => o.slice.layer_height,
-            OptionKey::FirstLayerHeight => o.slice.first_layer_height,
-            OptionKey::BedWidth => o.bed_size[0],
-            OptionKey::BedDepth => o.bed_size[1],
-        }
-    }
-
-    fn set(self, o: &mut PrintOptions, v: f32) {
-        let m = &mut o.planning.machine;
-        let p = &mut o.planning.profile;
-        match self {
-            Self::BuildHeight => p.build_height_um = (v * 1000.).round() as u32,
-            Self::MaxX => p.axes.velocity_mm_s[0] = v as u32,
-            Self::MaxY => p.axes.velocity_mm_s[1] = v as u32,
-            Self::MaxZ => p.axes.velocity_mm_s[2] = v as u32,
-            Self::AccelX => p.axes.acceleration_mm_s2[0] = v as u32,
-            Self::AccelY => p.axes.acceleration_mm_s2[1] = v as u32,
-            Self::AccelZ => p.axes.acceleration_mm_s2[2] = v as u32,
-            Self::Junction => p.junction_deviation_um = (v * 1000.).round() as u32,
-            Self::HeadRadius => p.clearance.radius_um = (v * 1000.).round() as u32,
-            Self::GantryHeight => p.clearance.gantry_height_um = (v * 1000.).round() as u32,
-
-            Self::Diameter => m.extrusion.filament_diameter_um = (v * 1000.).round() as u32,
-            Self::Multiplier => m.extrusion.multiplier_permille = (v * 1000.).round() as u32,
-            Self::MaxFlow => m.speed.max_flow_hundredths = (v * 100.).round() as u32,
-            Self::WallSpeed => m.speed.wall_mm_s = v as u32,
-            Self::InfillSpeed => m.speed.infill_mm_s = v as u32,
-            Self::SkinSpeed => m.speed.skin_mm_s = v as u32,
-            Self::TravelSpeed => m.speed.travel_mm_s = v as u32,
-            Self::RetractDistance => m.retraction.distance_um = (v * 1000.).round() as u32,
-            Self::RetractSpeed => m.retraction.speed_mm_s = v as u32,
-            Self::MinTravel => m.retraction.min_travel_um = (v * 1000.).round() as u32,
-
-            OptionKey::Walls => o.strength.walls = v as u8,
-            OptionKey::TopLayers => o.strength.top_layers = v as u8,
-            OptionKey::BottomLayers => o.strength.bottom_layers = v as u8,
-            OptionKey::Infill => o.strength.density = Density::new(v as u8).unwrap(),
-            OptionKey::LayerHeight => o.slice.layer_height = v,
-            OptionKey::FirstLayerHeight => o.slice.first_layer_height = v,
-            OptionKey::BedWidth => o.bed_size[0] = v,
-            OptionKey::BedDepth => o.bed_size[1] = v,
-        }
-    }
-
     #[cfg(test)]
-    pub fn format(self, o: &PrintOptions) -> String {
+    fn format(self, o: &PrintOptions) -> String {
         let spec = self.spec();
         format!("{:.*} {}", spec.decimals, self.get(o), spec.unit)
     }
 
     /// The value as typed into its field, without the unit.
-    pub fn value_text(self, o: &PrintOptions) -> String {
+    fn value_text(self, o: &PrintOptions) -> String {
         format!("{:.*}", self.spec().decimals, self.get(o))
     }
 
     /// Sets a typed value, rounded to the option's decimals and kept in its
     /// range. Returns whether it changed.
-    pub fn set_value(self, o: &mut PrintOptions, v: f32) -> bool {
+    fn set_value(self, o: &mut PrintOptions, v: f32) -> bool {
         let spec = self.spec();
         if !v.is_finite() {
             return false;
@@ -339,12 +207,12 @@ impl OptionKey {
 
     /// Whether a step in `dir` (+1 or -1) would change the value.
     #[cfg(test)]
-    pub fn can_step(self, o: &PrintOptions, dir: i32) -> bool {
+    fn can_step(self, o: &PrintOptions, dir: i32) -> bool {
         stepped(self.get(o), &self.spec(), dir) != self.get(o)
     }
 
     /// Moves the option one step up (`dir > 0`) or down. Returns whether it changed.
-    pub fn step(self, o: &mut PrintOptions, dir: i32) -> bool {
+    fn step(self, o: &mut PrintOptions, dir: i32) -> bool {
         let old = self.get(o);
         let new = stepped(old, &self.spec(), dir);
         self.set(o, new);

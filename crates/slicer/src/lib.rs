@@ -10,7 +10,7 @@ pub use kinematics::{
     AxisLimits, KinematicPlan, MachineProfile, Motion, MotionLimits, SegmentLimits, ToolheadClearance,
 };
 mod validation;
-pub use validation::{Axis, Validation, Warning, WarningKind};
+pub use validation::{Axis, PrintArea, Validation, Warning, WarningKind};
 mod machine;
 pub use machine::{
     Deposit, Estimate, ExtrusionPlan, ExtrusionSettings, FilamentMapping, FilamentMove, FilamentPlan,
@@ -19,8 +19,8 @@ pub use machine::{
 };
 mod planning;
 pub use planning::{
-    Fill, LIFT_UM, LocalOrder, LocalPath, Move, MoveKind, Planning, Position, PrintPlan, Schedule, Seam,
-    Sequence, Travel, Visit,
+    Fill, LIFT_UM, LineWidths, LocalOrder, LocalPath, Move, MoveKind, Planning, Position, PrintPlan,
+    Schedule, Seam, Sequence, Travel, Visit,
 };
 mod skin;
 mod stages;
@@ -324,6 +324,27 @@ impl Slicer {
         overrides: &HashMap<ObjectId, Overrides>,
         planning: Planning,
     ) -> Plan {
+        self.plan_in_area(
+            plate,
+            settings,
+            defaults,
+            overrides,
+            planning,
+            PrintArea::default(),
+        )
+    }
+
+    /// The plate stays in world coordinates. Only validation consumes the
+    /// non-rectangular bed and active tool constraints.
+    pub fn plan_in_area(
+        &self,
+        plate: &Plate,
+        settings: SliceSettings,
+        defaults: Strength,
+        overrides: &HashMap<ObjectId, Overrides>,
+        planning: Planning,
+        area: PrintArea,
+    ) -> Plan {
         let heights = Heights::from(settings);
         let mut branches = vec![];
         let mut placements = vec![];
@@ -348,10 +369,21 @@ impl Slicer {
             });
             let contours = cut.project_layers(|batch| &batch.layers);
             let regions = contours.map(Normalize);
-            let perimeters = regions.map(Classic {
+            let widths = planning.widths;
+            let classic = |first: Option<u32>| Classic {
                 count: strength.walls,
-                width_um: LINE_WIDTH_UM,
-            });
+                outer_um: if strength.walls > 0 {
+                    first.unwrap_or(widths.outer_um).into()
+                } else {
+                    0
+                },
+                inner_um: if strength.walls > 1 {
+                    first.unwrap_or(widths.inner_um).into()
+                } else {
+                    0
+                },
+            };
+            let perimeters = regions.map_first(classic(widths.first_um), classic(None));
             let walls = perimeters.select("Wall paths", |p| &p.walls);
             let interior = perimeters.select("Fill area", |p| &p.interior);
             let top_mask = Side::Top.mask(&regions, strength.top_layers);
@@ -368,16 +400,24 @@ impl Slicer {
                 }
             });
             let solid = |area: &LayerPort<Regions>| {
-                area.zip(&direction).map(SolidLines {
-                    width_um: LINE_WIDTH_UM,
-                })
+                let lines = |width: u32| SolidLines {
+                    width_um: width.into(),
+                };
+                area.zip(&direction).map_first(
+                    lines(widths.first_um.unwrap_or(widths.solid_um)),
+                    lines(widths.solid_um),
+                )
             };
             let top_skin = solid(&top_area);
             let bottom_skin = solid(&bottom_area);
-            let infill = sparse_area.zip(&direction).map(Rectilinear {
+            let sparse = |width: u32| Rectilinear {
                 density: strength.density,
-                width_um: LINE_WIDTH_UM,
-            });
+                width_um: width.into(),
+            };
+            let infill = sparse_area.zip(&direction).map_first(
+                sparse(widths.first_um.unwrap_or(widths.sparse_um)),
+                sparse(widths.sparse_um),
+            );
             let order = walls
                 .zip(&infill)
                 .zip(&top_skin.zip(&bottom_skin))
@@ -409,7 +449,7 @@ impl Slicer {
                 order,
             });
         }
-        let validate = validation::Validate::new(plate, planning);
+        let validate = validation::Validate::new(plate, planning, area);
         let plate = Port::gather(parts).then(Assemble { heights, placements });
         let schedule = plate.select("Visits", |p| &p.visits).then(planning.sequence);
         let print = plate.zip(&schedule).then(planning.travel);

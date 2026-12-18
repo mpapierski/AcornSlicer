@@ -117,6 +117,7 @@ fn render_sliced_preview_to_png() {
     let render = |renderer: &mut Renderer, top_layer: usize, generation: u64| {
         let scene = SceneView {
             plate: &plate,
+            area: None,
             selected: None,
             mode: ViewMode::Preview(PreviewView {
                 generation,
@@ -224,6 +225,7 @@ fn inspect_fdm_paths() {
             &camera,
             SceneView {
                 plate: &plate,
+                area: None,
                 selected: None,
                 mode,
             },
@@ -375,7 +377,7 @@ fn metric_layers_follow_machine_edits_and_ignore_object_visit_order() {
         let _ = renderer.set_preview(preview, generation);
         let view = PreviewView { generation, top_layer: 10 };
         render_offscreen(&gpu, &mut renderer, &camera, SceneView {
-            plate: &plate, selected: None, mode: ViewMode::Colored(view, mode)
+            plate: &plate, area: None, selected: None, mode: ViewMode::Colored(view, mode)
         }, W, H).unwrap()
     };
     let mut options = slicer::Planning::default();
@@ -399,4 +401,30 @@ fn metric_layers_follow_machine_edits_and_ignore_object_visit_order() {
     options.machine.extrusion.filament_diameter_um = 2850;
     assert!(extrusion == render(10, options, ColorMode::Extrusion),
         "a common filament area cancels in the normalized extrusion colors");
+}
+
+#[test]
+fn same_bed_shows_active_constraints_and_clears_them_on_switch() {
+    let Ok(gpu) = Gpu::headless() else { return };
+    let plate = Plate::new([200.0, 200.0]);
+    let camera = OrbitCamera::for_bed(plate.bed_size);
+    let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm, 4);
+    let mut render = |area| {
+        let scene = SceneView { area, ..SceneView::prepare(&plate, None) };
+        render_offscreen(&gpu, &mut renderer, &camera, scene, W, H).unwrap()
+    };
+    let plain = render(None);
+    let area = slicer::PrintArea {
+        excluded: vec![vec![[0,0],[35_000,0],[35_000,40_000],[0,40_000]]],
+        ..Default::default()
+    };
+    let excluded = render(Some(&area));
+    assert!(plain != excluded);
+    let restricted = slicer::PrintArea {
+        reach: vec![[25_000,0],[200_000,0],[200_000,200_000],[25_000,200_000]],
+        ..area.clone()
+    };
+    let reach = render(Some(&restricted));
+    assert!(reach != excluded);
+    assert!(plain == render(None));
 }

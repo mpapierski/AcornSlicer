@@ -32,12 +32,12 @@ pub struct Cuts {
 pub type Regions = Vec<Ring>;
 #[derive(Hash)]
 pub struct Wall {
+    pub width_um: i64,
     pub depth: u8,
     pub points: Ring,
 }
 #[derive(Hash)]
 pub struct WallPaths {
-    pub width_um: i64,
     pub loops: Vec<Wall>,
 }
 #[derive(Hash)]
@@ -152,14 +152,26 @@ impl Stage for Normalize {
 #[derive(Hash)]
 pub struct Classic {
     pub count: u8,
-    pub width_um: i64,
+    pub outer_um: i64,
+    pub inner_um: i64,
 }
 impl Stage for Classic {
     type Input = Regions;
     type Output = Perimeters;
     const NAME: &'static str = "Walls";
     fn settings(&self) -> String {
-        format!("{} × {:.2} mm", self.count, self.width_um as f32 / 1000.)
+        if self.count == 0 {
+            return "No walls".into();
+        }
+        if self.count == 1 {
+            return format!("1 wall · {:.3} mm", self.outer_um as f32 / 1000.);
+        }
+        format!(
+            "{} walls · outer {:.3} / inner {:.3} mm",
+            self.count,
+            self.outer_um as f32 / 1000.,
+            self.inner_um as f32 / 1000.
+        )
     }
     fn run(&self, layer: &Regions) -> Result<Perimeters> {
         let mut walls = vec![];
@@ -167,21 +179,28 @@ impl Stage for Classic {
             layer.clone()
         } else {
             let mut offsets = geometry::Insets::new(layer);
+            let mut inset = 0;
             for depth in 0..self.count {
-                let distance = self.width_um * i64::from(depth) + self.width_um / 2;
+                let width_um = if depth == 0 { self.outer_um } else { self.inner_um };
+                if width_um <= 0 {
+                    return Err("Wall width must be positive".into());
+                }
+                let distance = inset + width_um / 2;
+                inset += width_um;
                 let loops = offsets.at(distance)?;
                 if loops.is_empty() {
                     break;
                 }
-                walls.extend(loops.into_iter().map(|points| Wall { depth, points }));
+                walls.extend(loops.into_iter().map(|points| Wall {
+                    depth,
+                    points,
+                    width_um,
+                }));
             }
-            offsets.at(self.width_um * i64::from(self.count))?
+            offsets.at(inset)?
         };
         Ok(Perimeters {
-            walls: Artifact::new(WallPaths {
-                width_um: self.width_um,
-                loops: walls,
-            }),
+            walls: Artifact::new(WallPaths { loops: walls }),
             interior: Artifact::new(interior),
         })
     }

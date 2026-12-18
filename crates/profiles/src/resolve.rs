@@ -1,0 +1,307 @@
+use super::*;
+use slicer::{MachineSettings, Planning, PrintArea, SpeedSettings};
+
+/// Store explicit edits separately so they survive a profile switch even if
+/// an intermediate preset happens to have the same value.
+#[derive(Clone, Debug, Default)]
+pub struct JobOverrides {
+    fields: BTreeMap<OptionKey, f32>,
+    pub seam: Option<Seam>,
+}
+impl JobOverrides {
+    pub fn capture(&mut self, field: OptionKey, options: &PrintOptions) {
+        self.fields.insert(field, field.get(options));
+    }
+    pub fn contains(&self, field: OptionKey) -> bool {
+        self.fields.contains_key(&field)
+    }
+    pub fn reset(&mut self, field: OptionKey) {
+        self.fields.remove(&field);
+    }
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty() && self.seam.is_none()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub printer: Id,
+    pub active_tool: usize,
+    pub materials: Vec<Id>,
+    pub process: Id,
+    pub overrides: JobOverrides,
+}
+
+#[derive(Clone, Debug)]
+pub struct Resolved {
+    pub inherited: PrintOptions,
+    pub options: PrintOptions,
+    pub area: PrintArea,
+    pub origins: BTreeMap<OptionKey, Arc<str>>,
+    pub warnings: Vec<String>,
+    pub seam_origin: Arc<str>,
+}
+
+fn compatible(id: &Id, meta: &Metadata, printer: &Id) -> bool {
+    id.vendor == printer.vendor
+        && (meta.compatible_printers.is_empty() || meta.compatible_printers.contains(printer))
+}
+
+fn choose<T>(
+    presets: &BTreeMap<Id, Preset<T>>,
+    printer: &Id,
+    previous: Option<&Id>,
+    default: Option<&Id>,
+) -> Result<Id, String> {
+    let fits = |id: &Id| presets.get(id).is_some_and(|p| compatible(id, &p.meta, printer));
+    if let Some(old) = previous {
+        if fits(old) {
+            return Ok(old.clone());
+        }
+        if let Some(id) = presets
+            .keys()
+            .find(|id| id.vendor == printer.vendor && id.family() == old.family() && fits(id))
+        {
+            return Ok(id.clone());
+        }
+    }
+    default
+        .filter(|id| fits(id))
+        .or_else(|| presets.keys().find(|id| fits(id)))
+        .cloned()
+        .ok_or_else(|| format!("No compatible preset for {}", printer.name))
+}
+
+impl Resolved {
+    /// Apply XY dimensions without changing any object transform.
+    pub fn update_plate(&self, plate: &mut mesh::Plate) {
+        plate.bed_size = self.options.bed_size;
+    }
+    pub fn placement_warnings(&self, plate: &mesh::Plate) -> usize {
+        let um = |mm: f32| (mm as f64 * 1000.).round() as i64;
+        let [w, d] = self.options.bed_size.map(um);
+        let limits = [w, d, i64::from(self.options.planning.profile.build_height_um)];
+        plate
+            .objects()
+            .iter()
+            .filter(|o| o.visible)
+            .filter(|o| {
+                let bounds = o.world_bounds();
+                let low = bounds.min.map(um);
+                let high = bounds.max.map(um);
+                (0..3).any(|i| low[i] < 0 || high[i] > limits[i]) || !self.area.footprint_fits(low, high)
+            })
+            .count()
+    }
+}
+
+impl Registry {
+    pub fn processes_for<'a>(&'a self, printer: &'a Id) -> impl Iterator<Item = &'a Id> {
+        self.processes
+            .iter()
+            .filter(move |(id, p)| compatible(id, &p.meta, printer))
+            .map(|(id, _)| id)
+    }
+    pub fn materials_for<'a>(&'a self, printer: &'a Id) -> impl Iterator<Item = &'a Id> {
+        self.materials
+            .iter()
+            .filter(move |(id, p)| compatible(id, &p.meta, printer))
+            .map(|(id, _)| id)
+    }
+
+    /// Keep a compatible choice, then try the same family for the new
+    /// printer, then the vendor default. Never move or mutate a plate.
+    pub fn job_for(&self, printer: &Id, previous: Option<&Job>) -> Result<Job, String> {
+        let config = &self.printers.get(printer).ok_or("Unknown printer")?.data;
+        let same_model = previous.is_some_and(|j| {
+            j.printer.vendor == printer.vendor
+                && self
+                    .printers
+                    .get(&j.printer)
+                    .is_some_and(|p| p.data.machine.model == config.machine.model)
+        });
+        let active_tool = previous
+            .filter(|j| same_model && j.active_tool < config.tools.len())
+            .map_or(config.default_tool, |j| j.active_tool);
+        let process = choose(
+            &self.processes,
+            printer,
+            previous.map(|j| &j.process),
+            config.default_process.as_ref(),
+        )?;
+        let materials = (0..config.tools.len())
+            .map(|i| {
+                choose(
+                    &self.materials,
+                    printer,
+                    previous.and_then(|j| {
+                        // The selected filament follows the active tool across
+                        // models even when the new machine has fewer heads.
+                        let index = if !same_model && i == active_tool {
+                            j.active_tool
+                        } else {
+                            i
+                        };
+                        j.materials.get(index).or(j.materials.get(j.active_tool))
+                    }),
+                    config
+                        .default_materials
+                        .get(i)
+                        .or(config.default_materials.first()),
+                )
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Job {
+            printer: printer.clone(),
+            active_tool,
+            materials,
+            process,
+            overrides: previous.map(|j| j.overrides.clone()).unwrap_or_default(),
+        })
+    }
+
+    pub fn resolve(&self, job: &Job) -> Result<Resolved, String> {
+        let printer = self.printers.get(&job.printer).ok_or("Unknown printer")?;
+        let config = &printer.data;
+        let machine = &config.machine;
+        let tool = config.tools.get(job.active_tool).ok_or("Unknown active tool")?;
+        if job.materials.len() != config.tools.len() {
+            return Err("Assign one material to each tool".into());
+        }
+        let material = &job.materials[job.active_tool];
+        let mat = self.materials.get(material).ok_or("Unknown filament")?;
+        let process = self.processes.get(&job.process).ok_or("Unknown process")?;
+        let mut warnings = Vec::new();
+        for (id, meta) in [(material, &mat.meta), (&job.process, &process.meta)] {
+            if !compatible(id, meta, &job.printer) {
+                warnings.push(format!("{} is incompatible with {}", id.name, job.printer.name));
+            }
+        }
+        let m = &mat.data;
+        if !m.compatible_processes.is_empty() && !m.compatible_processes.contains(&job.process) {
+            warnings.push(format!("{} does not support this process", material.name));
+        }
+        if tool
+            .excluded_materials
+            .iter()
+            .any(|kind| kind.eq_ignore_ascii_case(&m.kind))
+        {
+            warnings.push(format!("Tool {} excludes {}", job.active_tool + 1, m.kind));
+        }
+        let p = &process.data;
+        let v = p.tool_speeds.get(&job.active_tool).unwrap_or(&p.speeds);
+        let mut retraction = tool.retraction;
+        if let Some(d) = m.retract_distance_um {
+            retraction.distance_um = d;
+        }
+        if let Some(s) = m.retract_speed_mm_s {
+            retraction.speed_mm_s = s;
+        }
+        if let Some(t) = m.retract_min_travel_um {
+            retraction.min_travel_um = t;
+        }
+        let inherited = PrintOptions {
+            slice: p.slice,
+            strength: p.strength,
+            bed_size: machine.bed_um.map(|v| v as f32 / 1000.),
+            planning: Planning {
+                profile: machine.motion,
+                widths: p.widths,
+                seam: p.seam,
+                machine: MachineSettings {
+                    speed: SpeedSettings {
+                        wall_mm_s: v.wall_mm_s,
+                        infill_mm_s: v.infill_mm_s,
+                        skin_mm_s: v.skin_mm_s,
+                        travel_mm_s: v.travel_mm_s,
+                        max_flow_hundredths: m.max_flow_hundredths,
+                    },
+                    retraction,
+                    extrusion: m.extrusion,
+                },
+                ..Default::default()
+            },
+        };
+        let mut origins = BTreeMap::new();
+        let mut options = inherited;
+        for key in OptionKey::ALL {
+            use OptionKey::*;
+            let (id, meta) = match key {
+                Diameter | Multiplier | MaxFlow => (material, &mat.meta),
+                RetractDistance if m.retract_distance_um.is_some() => (material, &mat.meta),
+                RetractSpeed if m.retract_speed_mm_s.is_some() => (material, &mat.meta),
+                MinTravel if m.retract_min_travel_um.is_some() => (material, &mat.meta),
+                FirstWidth | InnerWidth | OuterWidth | SparseWidth | SolidWidth | LayerHeight
+                | FirstLayerHeight | Walls | TopLayers | BottomLayers | Infill | WallSpeed | SkinSpeed
+                | InfillSpeed | TravelSpeed => (&job.process, &process.meta),
+                _ => (&job.printer, &printer.meta),
+            };
+            let origin = if let Some(value) = job.overrides.fields.get(&key) {
+                key.set(&mut options, *value);
+                Arc::from("Job override")
+            } else {
+                meta.origins.get(&key).unwrap_or(&id.name).clone()
+            };
+            origins.insert(key, origin);
+        }
+        if let Some(seam) = job.overrides.seam {
+            options.planning.seam = seam;
+        }
+        let [min, max] = tool.layer_range_um;
+        for (label, h) in [
+            ("Initial layer", options.slice.first_layer_height),
+            ("Layer", options.slice.layer_height),
+        ] {
+            let um = (h * 1000.).round() as u32;
+            if um < min || um > max || um > tool.nozzle_um {
+                warnings.push(format!(
+                    "{label} height {h} mm outside tool range {:.2}–{:.2} mm",
+                    min as f32 / 1000.,
+                    max.min(tool.nozzle_um) as f32 / 1000.
+                ));
+            }
+        }
+        let w = options.planning.widths;
+        if [w.outer_um, w.inner_um, w.solid_um, w.sparse_um]
+            .into_iter()
+            .chain(w.first_um)
+            .any(|v| v < tool.nozzle_um / 2 || v > tool.nozzle_um.saturating_mul(2))
+        {
+            warnings.push("Line width outside 0.5–2× nozzle diameter".into());
+        }
+        // The build box already covers a rectangular bed. Suppress that
+        // redundant polygon so resizing the bed edits exactly one bound.
+        let [x, y] = machine.bed_um.map(i64::from);
+        let corners = [[0, 0], [x, 0], [x, y], [0, y]];
+        let rectangular =
+            machine.printable.len() == 4 && corners.iter().all(|p| machine.printable.contains(p));
+        let area = PrintArea {
+            printable: if rectangular {
+                vec![]
+            } else {
+                machine.printable.clone()
+            },
+            excluded: machine.excluded.clone(),
+            reach: tool.reach.clone(),
+            reach_height_um: tool.reach_height_um,
+        };
+        let seam_origin = if job.overrides.seam.is_some() {
+            Arc::from("Job override")
+        } else {
+            process
+                .meta
+                .seam_origin
+                .as_ref()
+                .unwrap_or(&job.process.name)
+                .clone()
+        };
+        Ok(Resolved {
+            inherited,
+            options,
+            area,
+            origins,
+            warnings,
+            seam_origin,
+        })
+    }
+}

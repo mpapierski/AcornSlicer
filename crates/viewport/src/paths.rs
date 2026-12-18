@@ -344,7 +344,7 @@ impl<'a> Geometry<'a> {
                     path(
                         &w.points,
                         true,
-                        walls[i].width_um as f32 / 1000.,
+                        w.width_um as f32 / 1000.,
                         wall_color(w.depth),
                     );
                 }

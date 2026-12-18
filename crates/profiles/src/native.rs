@@ -1,0 +1,99 @@
+use super::*;
+
+fn native<T>(data: T) -> Preset<T> {
+    Preset {
+        data,
+        meta: Metadata {
+            version: "1".into(),
+            ..Default::default()
+        },
+    }
+}
+impl Registry {
+    pub fn native() -> Self {
+        let mut r = Self::default();
+        let id = |name: &str| Id::new("Built-in", name);
+        for (kind, max_flow_hundredths, nozzle, bed) in [("PLA", 1200, 210, 55), ("PETG", 850, 240, 75)] {
+            r.materials.insert(
+                id(kind),
+                native(MaterialProfile {
+                    kind: kind.into(),
+                    max_flow_hundredths,
+                    extrusion: Default::default(),
+                    nozzle_c: Some(nozzle),
+                    first_nozzle_c: Some(nozzle),
+                    bed_c: Some(bed),
+                    first_bed_c: Some(bed),
+                    fan_min_percent: Some(0),
+                    fan_max_percent: Some(if kind == "PLA" { 100 } else { 40 }),
+                    retract_distance_um: None,
+                    retract_speed_mm_s: None,
+                    retract_min_travel_um: None,
+                    compatible_processes: vec![],
+                }),
+            );
+        }
+        for (nozzle, process) in [(400, "0.20 mm Standard"), (600, "0.30 mm Draft")] {
+            let mut profile = ProcessProfile::default();
+            if nozzle == 600 {
+                profile.slice = SliceSettings {
+                    layer_height: 0.3,
+                    first_layer_height: 0.3,
+                };
+                profile.widths = LineWidths {
+                    first_um: None,
+                    outer_um: 650,
+                    inner_um: 650,
+                    solid_um: 650,
+                    sparse_um: 650,
+                };
+            }
+            let mut preset = native(profile);
+            for (model, motion, bed) in [
+                ("Standard", slicer::MachineProfile::STANDARD, 220_000),
+                ("Compact", slicer::MachineProfile::COMPACT, 180_000),
+            ] {
+                let key = id(&format!("{model} {:.1} mm", nozzle as f32 / 1000.));
+                preset.meta.compatible_printers.push(key.clone());
+                r.printers.insert(
+                    key,
+                    native(Printer {
+                        machine: MachineProfile {
+                            model: model.into(),
+                            motion,
+                            bed_um: [bed; 2],
+                            origin_um: [0; 2],
+                            printable: vec![],
+                            excluded: vec![],
+                        },
+                        tools: vec![ToolProfile {
+                            nozzle_um: nozzle,
+                            offset_um: [0; 2],
+                            layer_range_um: [50, nozzle * 4 / 5],
+                            retraction: Default::default(),
+                            reach: vec![],
+                            reach_height_um: None,
+                            excluded_materials: vec![],
+                        }],
+                        firmware: FirmwareProfile {
+                            dialect: "Marlin".into(),
+                            supports_arcs: None,
+                            firmware_retraction: Some(false),
+                            procedures: vec![],
+                        },
+                        default_tool: 0,
+                        default_materials: vec![id("PLA")],
+                        default_process: Some(id(process)),
+                    }),
+                );
+            }
+            r.processes.insert(id(process), preset);
+        }
+        r
+    }
+
+    pub fn initial_job(&self) -> Job {
+        self.job_for(&Id::new("Built-in", "Standard 0.4 mm"), None)
+            .expect("native Standard profile")
+    }
+}

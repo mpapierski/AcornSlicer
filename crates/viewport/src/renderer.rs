@@ -16,6 +16,7 @@ pub const CLEAR_COLOR: [f32; 3] = [0.25, 0.25, 0.265];
 #[derive(Clone, Copy)]
 pub struct SceneView<'a> {
     pub plate: &'a Plate,
+    pub area: Option<&'a slicer::PrintArea>,
     pub selected: Option<ObjectId>,
     pub mode: ViewMode,
 }
@@ -25,6 +26,7 @@ impl<'a> SceneView<'a> {
     pub fn prepare(plate: &'a Plate, selected: Option<ObjectId>) -> Self {
         Self {
             plate,
+            area: None,
             selected,
             mode: ViewMode::Prepare,
         }
@@ -103,6 +105,7 @@ struct GpuMesh {
 }
 
 struct BedGeometry {
+    area: Option<slicer::PrintArea>,
     bed_size: [f32; 2],
     fill: wgpu::Buffer,
     fill_count: u32,
@@ -402,7 +405,7 @@ impl Renderer {
     }
 
     /// Uploads new meshes and frees ones no longer on the plate.
-    fn sync_scene(&mut self, device: &wgpu::Device, plate: &Plate) {
+    fn sync_scene(&mut self, device: &wgpu::Device, plate: &Plate, area: Option<&slicer::PrintArea>) {
         self.meshes
             .retain(|id, gpu| plate.get(*id).is_some_and(|o| Arc::ptr_eq(&o.mesh, &gpu.source)));
         for object in plate.objects() {
@@ -430,8 +433,8 @@ impl Renderer {
             );
         }
 
-        if self.bed.as_ref().is_none_or(|b| b.bed_size != plate.bed_size) {
-            self.bed = Some(build_bed(device, plate.bed_size));
+        if self.bed.as_ref().is_none_or(|b| b.bed_size != plate.bed_size || b.area.as_ref() != area) {
+            self.bed = Some(build_bed(device, plate.bed_size, area));
         }
 
         let preview_count = self
@@ -516,7 +519,7 @@ impl Renderer {
         camera: &OrbitCamera,
         scene: SceneView<'_>,
     ) -> wgpu::SubmissionIndex {
-        self.sync_scene(device, scene.plate);
+        self.sync_scene(device, scene.plate, scene.area);
         self.ensure_targets(device, size);
 
         let aspect = size.0.max(1) as f32 / size.1.max(1) as f32;
@@ -753,7 +756,7 @@ pub(crate) fn palette(id: ObjectId) -> [f32; 4] {
     [r, g, b, 1.0]
 }
 
-fn build_bed(device: &wgpu::Device, bed_size: [f32; 2]) -> BedGeometry {
+fn build_bed(device: &wgpu::Device, bed_size: [f32; 2], area: Option<&slicer::PrintArea>) -> BedGeometry {
     let [w, d] = bed_size;
     let fill_color = [0.15, 0.15, 0.16, 1.0];
     let v = |x: f32, y: f32, color: [f32; 4]| FlatVertex {
@@ -798,8 +801,23 @@ fn build_bed(device: &wgpu::Device, bed_size: [f32; 2]) -> BedGeometry {
     push([0.0, 0.0], [20.0, 0.0], [0.9, 0.3, 0.3, 1.0]);
     push([0.0, 0.0], [0.0, 20.0], [0.35, 0.85, 0.4, 1.0]);
 
+    if let Some(area) = area {
+        let mut outline = |ring: &slicer::Ring, color| {
+            let mm = |p: &slicer::Point| p.map(|x| x as f32 / 1000.);
+            for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+                push(mm(a), mm(b), color);
+            }
+        };
+        outline(&area.printable, [0.35, 0.85, 0.65, 1.0]);
+        outline(&area.reach, [1.0, 0.69, 0.18, 1.0]);
+        for zone in &area.excluded {
+            outline(zone, [1.0, 0.25, 0.21, 1.0]);
+        }
+    }
+
     let make = |label, data: &[FlatVertex]| vertex_buffer(device, label, bytemuck::cast_slice(data));
     BedGeometry {
+        area: area.cloned(),
         bed_size,
         fill: make("bed fill", &fill),
         fill_count: fill.len() as u32,
