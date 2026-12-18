@@ -1,6 +1,6 @@
 //! FDM planning in execution order. All dense arrays share PrintPlan's move
 //! indices. Retraction adds sparse E-only commands without renumbering moves.
-use crate::{Fill, Move, MoveKind, Position, PrintPlan};
+use crate::{Fill, KinematicPlan, Motion, MotionLimits, Move, MoveKind, Position, PrintPlan, Validation};
 use pipeline::{Artifact, Result, Stage};
 use std::hash::{Hash, Hasher};
 
@@ -162,6 +162,7 @@ fn xy_um(from: Position, to: Position) -> f64 {
 #[derive(Clone, Copy, Debug)]
 pub struct Rate {
     pub requested_mm_s: u32,
+    /// After volumetric flow limiting. Motion::feed_mm_s also applies axis limits.
     pub actual_mm_s: f64,
     pub flow_mm3_s: f64,
 }
@@ -236,12 +237,30 @@ pub struct FilamentMove {
     pub delta_um: i64,
     pub speed_mm_s: u32,
 }
-pub type RetractionPlan = Vec<FilamentMove>;
+#[derive(Hash)]
+pub struct RetractionPlan {
+    events: Vec<FilamentMove>,
+    // Kinematics only needs the indices where XYZ motion must stop.
+    pub(crate) stops: Artifact<Vec<usize>>,
+}
+impl RetractionPlan {
+    fn new(events: Vec<FilamentMove>) -> Self {
+        let stops = Artifact::new(events.iter().map(|e| e.before_move).collect());
+        Self { events, stops }
+    }
+}
+impl std::ops::Deref for RetractionPlan {
+    type Target = [FilamentMove];
+    fn deref(&self) -> &Self::Target {
+        &self.events
+    }
+}
 
 impl Stage for RetractionSettings {
     type Input = PrintPlan;
     type Output = RetractionPlan;
     const NAME: &'static str = "Retraction";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "{} mm at {} mm/s · min XY {} mm",
@@ -253,7 +272,7 @@ impl Stage for RetractionSettings {
     fn run(&self, plan: &PrintPlan) -> Result<RetractionPlan> {
         let mut events = Vec::new();
         if self.distance_um == 0 {
-            return Ok(events);
+            return Ok(RetractionPlan::new(events));
         }
         if self.speed_mm_s == 0 {
             return Err("Retraction speed must be positive".into());
@@ -282,10 +301,10 @@ impl Stage for RetractionSettings {
             first = i + 1;
             distance = 0.;
         }
-        Ok(events)
+        Ok(RetractionPlan::new(events))
     }
     fn bytes(p: &RetractionPlan) -> usize {
-        p.capacity() * size_of::<FilamentMove>()
+        p.events.capacity() * size_of::<FilamentMove>() + p.stops.capacity() * size_of::<usize>()
     }
 }
 
@@ -296,6 +315,7 @@ pub struct Estimate {
     pub volume_mm3: f64,
     pub filament_mm: f64,
     pub peak_speed_mm_s: f64,
+    pub max_average_mm_s: f64,
     pub peak_flow_mm3_s: f64,
     pub peak_filament_mm: f64,
     pub limited_moves: usize,
@@ -312,6 +332,7 @@ impl Hash for Estimate {
         self.volume_mm3.to_bits().hash(h);
         self.filament_mm.to_bits().hash(h);
         self.peak_speed_mm_s.to_bits().hash(h);
+        self.max_average_mm_s.to_bits().hash(h);
         self.peak_flow_mm3_s.to_bits().hash(h);
         self.peak_filament_mm.to_bits().hash(h);
         self.limited_moves.hash(h);
@@ -322,25 +343,31 @@ impl Hash for Estimate {
 pub(crate) struct EstimatePrint;
 impl Stage for EstimatePrint {
     type Input = (
-        Artifact<(Artifact<ExtrusionPlan>, Artifact<SpeedPlan>)>,
+        Artifact<(Artifact<ExtrusionPlan>, Artifact<KinematicPlan>)>,
         Artifact<RetractionPlan>,
     );
     type Output = Estimate;
     const NAME: &'static str = "Estimate";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        "Constant speeds · includes travel and retraction".into()
+        "Acceleration-aware XYZ · constant-speed retract and prime".into()
     }
     fn run(&self, input: &Self::Input) -> Result<Estimate> {
-        let (extrusion, speed) = &*input.0;
-        let mut result = Estimate::default();
-        for (d, rate) in extrusion.deposits.iter().zip(speed.iter()) {
-            result.motion_seconds += d.length_mm / rate.actual_mm_s;
+        let (extrusion, kinematics) = &*input.0;
+        let mut result = Estimate {
+            limited_moves: kinematics.flow_limited,
+            ..Default::default()
+        };
+        for (i, (d, motion)) in extrusion.deposits.iter().zip(&kinematics.moves).enumerate() {
+            result.motion_seconds += motion.seconds;
             result.volume_mm3 += d.volume_mm3;
             result.filament_mm += d.filament_mm;
-            result.peak_speed_mm_s = result.peak_speed_mm_s.max(rate.actual_mm_s);
-            result.peak_flow_mm3_s = result.peak_flow_mm3_s.max(rate.flow_mm3_s);
+            result.peak_speed_mm_s = result.peak_speed_mm_s.max(motion.peak_mm_s);
+            result.max_average_mm_s = result.max_average_mm_s.max(d.length_mm / motion.seconds);
+            result.peak_flow_mm3_s = result
+                .peak_flow_mm3_s
+                .max(motion.peak_mm_s * extrusion.demand[i].area_mm2);
             result.peak_filament_mm = result.peak_filament_mm.max(d.filament_mm);
-            result.limited_moves += usize::from(rate.actual_mm_s < rate.requested_mm_s as f64);
         }
         for e in input.1.iter() {
             result.retraction_seconds += e.delta_um.unsigned_abs() as f64 / 1000. / e.speed_mm_s as f64;
@@ -359,6 +386,9 @@ pub struct MachinePlan {
     pub extrusion: Artifact<ExtrusionPlan>,
     pub speed: Artifact<SpeedPlan>,
     pub retraction: Artifact<RetractionPlan>,
+    pub limits: Artifact<MotionLimits>,
+    pub kinematics: Artifact<KinematicPlan>,
+    pub validation: Artifact<Validation>,
 }
 pub enum MachineStep<'a> {
     Filament(FilamentMove),
@@ -366,7 +396,10 @@ pub enum MachineStep<'a> {
         from: Position,
         movement: &'a Move,
         deposit: Deposit,
+        /// Feature request after flow limiting, before axis constraints.
         rate: Rate,
+        /// Use motion.feed_mm_s as the commanded feed ceiling.
+        motion: Motion,
     },
 }
 impl MachinePlan {
@@ -386,6 +419,7 @@ impl MachinePlan {
                         movement,
                         deposit: self.extrusion.deposits[i],
                         rate: self.speed[i],
+                        motion: self.kinematics.moves[i],
                     }))
             })
     }

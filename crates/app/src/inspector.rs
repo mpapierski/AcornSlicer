@@ -329,7 +329,109 @@ fn duration(seconds: f64) -> String {
     }
 }
 
+fn warning_text(r: &Report, warning: &slicer::Warning) -> String {
+    use slicer::WarningKind::*;
+    let name = |id| {
+        r.plan
+            .branches
+            .iter()
+            .find(|b| b.id == id)
+            .map_or("Object", |b| b.name.as_str())
+    };
+    let part = name(warning.object);
+    match warning.kind {
+        ObjectOutside(axis) => format!("{part} exceeds the {axis:?} build bounds"),
+        ExtrusionOutside(axis) => format!("{part} · bead outside the {axis:?} bounds"),
+        TravelOutside(axis) => format!("{part} · travel outside the {axis:?} bounds"),
+        Toolhead { obstacle } => format!("{part} · toolhead may hit {}", name(obstacle)),
+        Gantry { obstacle } => format!("{part} · gantry may hit {}", name(obstacle)),
+    }
+}
+
 impl Slicer {
+    fn warning_card(&self, r: &Report, cx: &mut Context<Self>) -> Div {
+        let warnings = &r.machine.validation.warnings;
+        let count = warnings.len();
+        let index = self.warning_index.min(count - 1);
+        let w = &warnings[index];
+        let object = w.object;
+        let movement = w.first_move.filter(|&i| i < self.playback.count);
+        let layer = w.first_move.map(|i| r.machine.print.moves[i].layer.0);
+        let target = match (movement, layer) {
+            (Some(i), Some(l)) => format!("Layer {} · move {}", l + 1, group_thousands(i + 1)),
+            (_, Some(l)) => format!("Layer {}", l + 1),
+            _ => "Object bounds".into(),
+        };
+        let row = div()
+            .flex()
+            .gap_1()
+            .items_center()
+            .child(
+                div()
+                    .flex_1()
+                    .text_color(rgb(WARN))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(format!("Warning {} / {count}", index + 1)),
+            )
+            .when(count > 1, |d| {
+                d.child(step_button("previous-warning", "‹", true).on_click(cx.listener(
+                    move |s, _, _, cx| {
+                        s.warning_index = (index + count - 1) % count;
+                        cx.notify();
+                    },
+                )))
+                .child(
+                    step_button("next-warning", "›", true).on_click(cx.listener(move |s, _, _, cx| {
+                        s.warning_index = (index + 1) % count;
+                        cx.notify();
+                    })),
+                )
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .rounded_md()
+            .bg(rgba(WARN, 0.1))
+            .child(row)
+            .child(warning_text(r, w))
+            .when(w.occurrences > 1, |d| {
+                d.child(hint(format!("{} affected moves", group_thousands(w.occurrences))))
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(hint(target))
+                    .child(
+                        small_button(
+                            "show-warning",
+                            if movement.is_some() {
+                                "Show move"
+                            } else {
+                                "Show object"
+                            },
+                        )
+                        .text_color(rgb(TEXT))
+                        .on_click(cx.listener(move |s, _, _, cx| {
+                            if let Some(i) = movement {
+                                s.playback.show_travel = true;
+                                s.show_move(i, cx);
+                            } else {
+                                s.graph_object = Some(object);
+                                s.pipeline_open = true;
+                                s.inspection = Some(Selection::Geometry(Feature::Contours));
+                                s.set_top_layer(layer.unwrap_or_default(), cx);
+                                s.changed(cx);
+                            }
+                            s.summary_scroll.set_offset(Default::default());
+                        })),
+                    ),
+            )
+    }
+
     pub(super) fn render_slice_stats(&self, cx: &mut Context<Self>) -> Div {
         let mut panel = div().p_3().flex().flex_col().gap_1p5().text_xs();
         let running = self.slices.running.is_some();
@@ -371,8 +473,11 @@ impl Slicer {
                 .text_color(rgb(WARN)),
             );
         }
-        if r.plan.planning.sequence == slicer::Sequence::ByObject {
-            panel = panel.child(hint("By object · clearance unchecked").text_color(rgb(WARN)));
+        let warnings = &r.machine.validation.warnings;
+        if !warnings.is_empty() && self.inspection != Some(Selection::Validation) {
+            panel = panel.child(self.warning_card(r, cx));
+        } else if warnings.is_empty() && r.plan.planning.sequence == slicer::Sequence::ByObject {
+            panel = panel.child(hint("By object · no warnings from approximate checks"));
         }
         if self.playback.count == 0 && !r.machine.print.moves.is_empty() {
             panel = panel.child(
@@ -388,10 +493,7 @@ impl Slicer {
         }
         let estimate = &r.run.value;
         panel = panel
-            .child(prop_row(
-                "Print time (constant speed)",
-                duration(estimate.seconds()),
-            ))
+            .child(prop_row("Estimated print time", duration(estimate.seconds())))
             .child(prop_row(
                 "Filament",
                 format!(
@@ -401,6 +503,22 @@ impl Slicer {
                 ),
             ))
             .child(div().h_px().bg(rgb(PANEL_BORDER)));
+        if let Some(i) = self.playback.current {
+            let m = r.machine.kinematics.moves[i];
+            panel = panel
+                .child(prop_row(
+                    "Entry → peak → exit",
+                    format!(
+                        "{:.1} → {:.1} → {:.1} mm/s",
+                        m.entry_mm_s, m.peak_mm_s, m.exit_mm_s
+                    ),
+                ))
+                .child(prop_row(
+                    "Acceleration limit",
+                    format!("{:.1} mm/s²", r.machine.limits[i].acceleration_mm_s2),
+                ))
+                .child(div().h_px().bg(rgb(PANEL_BORDER)));
+        }
         let n = self.layer_count();
         if n < r.layers.len() {
             panel = panel.child(
@@ -552,7 +670,11 @@ impl Slicer {
             Some(Selection::Geometry(f)) => {
                 panel.child(detail(r, b, f, self.top_layer, &self.slices.previous))
             }
-            Some(key) => panel.child(stage_detail(r, b, key, LayerId(self.top_layer))),
+            Some(key) => panel
+                .child(stage_detail(r, b, key, LayerId(self.top_layer)))
+                .when(key == Selection::Validation && !warnings.is_empty(), |d| {
+                    d.child(self.warning_card(r, cx))
+                }),
             None => panel.child(hint("Select a node for settings and layer details.")),
         }
     }
@@ -664,14 +786,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         Selection::Speed => {
             info = info
                 .child(hint("Flow demand uses line area and feature type. Filament diameter only affects feed length."))
-                .child(prop_row(
-                    "Peak speed",
-                    format!("{:.1} mm/s", r.run.value.peak_speed_mm_s),
-                ))
-                .child(prop_row(
-                    "Peak flow",
-                    format!("{:.2} mm³/s", r.run.value.peak_flow_mm3_s),
-                ))
+                .child(prop_row("Highest request", format!("{} mm/s", r.machine.kinematics.max_requested_mm_s)))
                 .child(prop_row(
                     "Flow-limited moves",
                     group_thousands(r.run.value.limited_moves),
@@ -686,6 +801,46 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(prop_row("Time", duration(r.run.value.retraction_seconds)))
                 .child(hint("One pair per qualifying travel, including any lift."));
         }
+        Selection::Limits => {
+            info = info
+                .child(hint(
+                    "Axis speed and acceleration limits are projected onto each move direction.",
+                ))
+                .child(prop_row("Moves", group_thousands(r.machine.limits.len())));
+        }
+        Selection::Kinematics => {
+            info = info
+                .child(prop_row(
+                    "Peak speed",
+                    format!("{:.2} mm/s", r.run.value.peak_speed_mm_s),
+                ))
+                .child(prop_row(
+                    "Highest move average",
+                    format!("{:.2} mm/s", r.run.value.max_average_mm_s),
+                ))
+                .child(prop_row(
+                    "Peak flow",
+                    format!("{:.2} mm³/s", r.run.value.peak_flow_mm3_s),
+                ))
+                .child(prop_row(
+                    "Axis-limited feeds",
+                    group_thousands(r.machine.kinematics.axis_limited),
+                ))
+                .child(prop_row(
+                    "Moves below feed ceiling",
+                    group_thousands(r.machine.kinematics.acceleration_limited),
+                ))
+                .child(hint("Compare Req. speed and Avg. speed on the same scale."));
+        }
+        Selection::Validation => {
+            info = info
+                .child(prop_row("Warnings", group_thousands(r.machine.validation.warnings.len())))
+                .child(hint(if r.plan.planning.sequence == slicer::Sequence::ByObject {
+                    "Approximate clearance against finished parts using their bounding boxes and a full-width gantry."
+                } else {
+                    "Toolhead and gantry checks apply only to sequential printing."
+                }));
+        }
         Selection::Estimate => {
             info = info
                 .child(prop_row("Motion", duration(r.run.value.motion_seconds)))
@@ -696,7 +851,9 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(prop_row("Total", duration(r.run.value.seconds())))
                 .child(prop_row("Material", format!("{:.2} mm³", r.run.value.volume_mm3)))
                 .child(prop_row("Filament", format!("{:.2} mm", r.run.value.filament_mm)))
-                .child(hint("Excludes heating, acceleration and machine overhead."));
+                .child(hint(
+                    "Includes XYZ acceleration. Excludes heating, homing and machine overhead.",
+                ));
         }
         _ => unreachable!(),
     }
@@ -716,6 +873,31 @@ mod tests {
     use mesh::{Mesh, Plate, SliceSettings};
     use slicer::{Density, Strength};
     use std::{collections::HashMap, sync::atomic::AtomicBool};
+
+    #[test]
+    fn warnings_identify_both_objects_and_the_destination_move() {
+        let engine = slicer::Slicer::default();
+        let mut plate = Plate::default();
+        let a = plate.add("first", Mesh::cuboid([0.; 3], [10., 10., 2.])).unwrap();
+        let b = plate.duplicate(a).unwrap();
+        let options = slicer::Planning {
+            sequence: slicer::Sequence::ByObject,
+            ..Default::default()
+        };
+        let plan = engine.plan_with(
+            &plate,
+            Default::default(),
+            Default::default(),
+            &Default::default(),
+            options,
+        );
+        let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
+        let warning = &r.machine.validation.warnings[0];
+        assert_eq!(warning_text(&r, warning), "first copy · toolhead may hit first");
+        let target = &r.machine.print.moves[warning.first_move.unwrap()];
+        assert_eq!(target.object, b);
+        assert_eq!(target.layer, LayerId(0));
+    }
 
     #[test]
     fn inspector_compares_the_same_object_and_layer_across_plans() {

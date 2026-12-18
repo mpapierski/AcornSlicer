@@ -43,6 +43,16 @@ pub enum OptionKey {
     RetractDistance,
     RetractSpeed,
     MinTravel,
+    BuildHeight,
+    MaxX,
+    MaxY,
+    MaxZ,
+    AccelX,
+    AccelY,
+    AccelZ,
+    Junction,
+    HeadRadius,
+    GantryHeight,
 }
 
 /// Printer and process settings.
@@ -54,12 +64,18 @@ pub enum OptionGroup {
     Filament,
     Speed,
     Retraction,
+    Velocity,
+    Acceleration,
+    Clearance,
 }
 
 impl OptionGroup {
     pub fn title(self) -> &'static str {
         match self {
-            OptionGroup::Bed => "Bed size",
+            OptionGroup::Bed => "Build volume",
+            OptionGroup::Velocity => "Maximum axis speeds",
+            OptionGroup::Acceleration => "Acceleration and corners",
+            OptionGroup::Clearance => "Sequential clearance",
             OptionGroup::Quality => "Layer height",
             OptionGroup::Strength => "Walls, skins and infill",
             OptionGroup::Filament => "Filament and flow",
@@ -84,7 +100,7 @@ pub struct OptionSpec {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 18] = [
+    pub const ALL: [OptionKey; 28] = [
         OptionKey::LayerHeight,
         OptionKey::FirstLayerHeight,
         OptionKey::BedWidth,
@@ -103,6 +119,16 @@ impl OptionKey {
         OptionKey::RetractDistance,
         OptionKey::RetractSpeed,
         OptionKey::MinTravel,
+        OptionKey::BuildHeight,
+        OptionKey::MaxX,
+        OptionKey::MaxY,
+        OptionKey::MaxZ,
+        OptionKey::AccelX,
+        OptionKey::AccelY,
+        OptionKey::AccelZ,
+        OptionKey::Junction,
+        OptionKey::HeadRadius,
+        OptionKey::GantryHeight,
     ];
 
     pub fn spec(self) -> OptionSpec {
@@ -115,6 +141,16 @@ impl OptionKey {
             decimals,
         };
         match self {
+            Self::BuildHeight => field("Height (Z)", "mm", 10.0, 1.0, 2000.0, 1),
+            Self::MaxX => field("X speed", "mm/s", 10.0, 1.0, 2000.0, 0),
+            Self::MaxY => field("Y speed", "mm/s", 10.0, 1.0, 2000.0, 0),
+            Self::MaxZ => field("Z speed", "mm/s", 1.0, 1.0, 2000.0, 0),
+            Self::AccelX => field("X acceleration", "mm/s²", 100.0, 1.0, 100000.0, 0),
+            Self::AccelY => field("Y acceleration", "mm/s²", 100.0, 1.0, 100000.0, 0),
+            Self::AccelZ => field("Z acceleration", "mm/s²", 10.0, 1.0, 100000.0, 0),
+            Self::Junction => field("Junction deviation", "mm", 0.005, 0.0, 1.0, 3),
+            Self::HeadRadius => field("Toolhead radius", "mm", 1.0, 0.0, 500.0, 2),
+            Self::GantryHeight => field("Gantry height", "mm", 1.0, 0.0, 2000.0, 2),
             Self::Diameter => field("Filament diameter", "mm", 0.05, 0.1, 5.0, 2),
             Self::Multiplier => field("Extrusion multiplier", "×", 0.01, 0.01, 3.0, 3),
             Self::MaxFlow => field("Max volumetric flow", "mm³/s", 0.5, 0.01, 500.0, 2),
@@ -186,7 +222,11 @@ impl OptionKey {
                 OptionGroup::Strength
             }
             OptionKey::LayerHeight | OptionKey::FirstLayerHeight => OptionGroup::Quality,
-            OptionKey::BedWidth | OptionKey::BedDepth => OptionGroup::Bed,
+            OptionKey::BedWidth | OptionKey::BedDepth | Self::BuildHeight => OptionGroup::Bed,
+            Self::MaxX | Self::MaxY | Self::MaxZ => OptionGroup::Velocity,
+            Self::AccelX | Self::AccelY | Self::AccelZ | Self::Junction => OptionGroup::Acceleration,
+            Self::HeadRadius | Self::GantryHeight => OptionGroup::Clearance,
+
             Self::Diameter | Self::Multiplier | Self::MaxFlow => OptionGroup::Filament,
             Self::WallSpeed | Self::InfillSpeed | Self::SkinSpeed | Self::TravelSpeed => OptionGroup::Speed,
             Self::RetractDistance | Self::RetractSpeed | Self::MinTravel => OptionGroup::Retraction,
@@ -200,7 +240,19 @@ impl OptionKey {
 
     pub fn get(self, o: &PrintOptions) -> f32 {
         let m = &o.planning.machine;
+        let p = &o.planning.profile;
         match self {
+            Self::BuildHeight => p.build_height_um as f32 / 1000.,
+            Self::MaxX => p.axes.velocity_mm_s[0] as f32,
+            Self::MaxY => p.axes.velocity_mm_s[1] as f32,
+            Self::MaxZ => p.axes.velocity_mm_s[2] as f32,
+            Self::AccelX => p.axes.acceleration_mm_s2[0] as f32,
+            Self::AccelY => p.axes.acceleration_mm_s2[1] as f32,
+            Self::AccelZ => p.axes.acceleration_mm_s2[2] as f32,
+            Self::Junction => p.junction_deviation_um as f32 / 1000.,
+            Self::HeadRadius => p.clearance.radius_um as f32 / 1000.,
+            Self::GantryHeight => p.clearance.gantry_height_um as f32 / 1000.,
+
             Self::Diameter => m.extrusion.filament_diameter_um as f32 / 1000.,
             Self::Multiplier => m.extrusion.multiplier_permille as f32 / 1000.,
             Self::MaxFlow => m.speed.max_flow_hundredths as f32 / 100.,
@@ -225,7 +277,19 @@ impl OptionKey {
 
     fn set(self, o: &mut PrintOptions, v: f32) {
         let m = &mut o.planning.machine;
+        let p = &mut o.planning.profile;
         match self {
+            Self::BuildHeight => p.build_height_um = (v * 1000.).round() as u32,
+            Self::MaxX => p.axes.velocity_mm_s[0] = v as u32,
+            Self::MaxY => p.axes.velocity_mm_s[1] = v as u32,
+            Self::MaxZ => p.axes.velocity_mm_s[2] = v as u32,
+            Self::AccelX => p.axes.acceleration_mm_s2[0] = v as u32,
+            Self::AccelY => p.axes.acceleration_mm_s2[1] = v as u32,
+            Self::AccelZ => p.axes.acceleration_mm_s2[2] = v as u32,
+            Self::Junction => p.junction_deviation_um = (v * 1000.).round() as u32,
+            Self::HeadRadius => p.clearance.radius_um = (v * 1000.).round() as u32,
+            Self::GantryHeight => p.clearance.gantry_height_um = (v * 1000.).round() as u32,
+
             Self::Diameter => m.extrusion.filament_diameter_um = (v * 1000.).round() as u32,
             Self::Multiplier => m.extrusion.multiplier_permille = (v * 1000.).round() as u32,
             Self::MaxFlow => m.speed.max_flow_hundredths = (v * 100.).round() as u32,
@@ -378,8 +442,14 @@ mod tests {
         for key in OptionKey::ALL {
             if matches!(
                 key.group(),
-                OptionGroup::Filament | OptionGroup::Speed | OptionGroup::Retraction
-            ) {
+                OptionGroup::Filament
+                    | OptionGroup::Speed
+                    | OptionGroup::Retraction
+                    | OptionGroup::Velocity
+                    | OptionGroup::Acceleration
+                    | OptionGroup::Clearance
+            ) || key == OptionKey::BuildHeight
+            {
                 let initial = key.get(&o);
                 assert!(key.step(&mut o, 1));
                 assert!(key.get(&o) > initial);
@@ -387,6 +457,9 @@ mod tests {
                 assert_eq!(o, PrintOptions::default());
             }
         }
+        assert!(!OptionKey::BuildHeight.changes_bed());
+        OptionKey::Junction.set_value(&mut o, 0.015);
+        assert_eq!(o.planning.profile.junction_deviation_um, 15);
         OptionKey::Diameter.set_value(&mut o, 2.85);
         OptionKey::Multiplier.set_value(&mut o, 1.015);
         OptionKey::MaxFlow.set_value(&mut o, 8.73);

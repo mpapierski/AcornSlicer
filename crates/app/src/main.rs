@@ -171,6 +171,7 @@ struct Slicer {
     /// The sidebar's edge is being dragged.
     sidebar_resizing: bool,
     printer_open: bool,
+    profile_open: bool,
     process_open: bool,
     process_tab: ProcessTab,
     /// Process shows the plate's objects instead of the global settings.
@@ -185,6 +186,7 @@ struct Slicer {
     summary_scroll: gpui::ScrollHandle,
     inspection: Option<inspector::Selection>,
     graph_object: Option<ObjectId>,
+    warning_index: usize,
     playback: playback::Playback,
     viewport_bounds: Bounds<Pixels>,
     focus: FocusHandle,
@@ -234,6 +236,7 @@ impl Slicer {
             sidebar_width: SIDEBAR_DEFAULT,
             sidebar_resizing: false,
             printer_open: true,
+            profile_open: false,
             process_open: true,
             process_tab: ProcessTab::Strength,
             process_objects: false,
@@ -246,6 +249,7 @@ impl Slicer {
             summary_scroll: gpui::ScrollHandle::new(),
             inspection: None,
             graph_object: None,
+            warning_index: 0,
             playback: playback::Playback::default(),
             viewport_bounds: Bounds::default(),
             focus,
@@ -518,6 +522,11 @@ impl Slicer {
         });
         let count = buffers.as_ref().map_or(0, PreviewBuffers::move_count);
         self.playback.publish(count, same_moves);
+        if !self.slices.result.as_ref().is_some_and(|old| {
+            old.machine.validation.fingerprint() == sliced.machine.validation.fingerprint()
+        }) {
+            self.warning_index = 0;
+        }
         #[cfg(target_os = "macos")]
         if let (Some(gpu), Some(buffers)) = (self.gpu.as_mut(), buffers) {
             let old = gpu.set_preview(buffers, self.slices.generation);
@@ -1088,6 +1097,16 @@ impl Slicer {
     /// lay it out.
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let [w, d] = self.options.bed_size;
+        let profile = self.options.planning.profile;
+        let preset = |id, label, value| {
+            scope_pill(id, label, profile == value).on_click(cx.listener(move |s, _, _, cx| {
+                s.commit_edit(cx);
+                if s.options.planning.profile != value {
+                    s.options.planning.profile = value;
+                    s.plate_changed(cx);
+                }
+            }))
+        };
         let printer = div()
             .flex()
             .flex_col()
@@ -1105,9 +1124,33 @@ impl Slicer {
                     .flex_col()
                     .gap_0p5()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Generic FFF printer"))
-                    .child(hint(format!("{w:.0} × {d:.0} mm bed · 0.4 mm nozzle"))),
+                    .child(hint(format!("{w:.0} × {d:.0} mm bed · 0.4 mm nozzle")))
+                    .child(
+                        div().mt_1().flex().items_center().text_xs().gap_1()
+                            .child(preset("printer-standard", "Standard", slicer::MachineProfile::STANDARD))
+                            .child(preset("printer-compact", "Compact", slicer::MachineProfile::COMPACT))
+                            .when(profile != slicer::MachineProfile::STANDARD && profile != slicer::MachineProfile::COMPACT, |d| {
+                                d.child(hint("Custom").text_color(rgb(ACCENT_HOVER)))
+                            }),
+                    ),
             )
-            .child(self.render_settings(OptionGroup::Bed, cx));
+            .child(self.render_settings(OptionGroup::Bed, cx))
+            .child(
+                div().id("toggle-profile").mx_3().mt_2().py_1()
+                    .cursor_pointer().text_color(rgb(ACCENT_HOVER))
+                    .child(if self.profile_open { "▾ Motion and clearance" } else { "▸ Motion and clearance" })
+                    .on_click(cx.listener(|s, _, _, cx| {
+                        s.commit_edit(cx);
+                        s.profile_open = !s.profile_open;
+                        cx.notify();
+                    })),
+            )
+            .when(self.profile_open, |d| {
+                d.child(self.render_settings(OptionGroup::Velocity, cx))
+                    .child(self.render_settings(OptionGroup::Acceleration, cx))
+                    .child(self.render_settings(OptionGroup::Clearance, cx))
+                    .child(hint("Square head footprint. Gantry height is measured above the nozzle.").px_3())
+            });
 
         let process_tabs = ProcessTab::ALL.into_iter().enumerate().fold(
             div()
@@ -1787,7 +1830,7 @@ impl Slicer {
                         .right_3()
                         .flex()
                         .justify_between()
-                        .when(!preview || self.playback.current.is_none() || f32::from(self.viewport_bounds.size.width) > 950., |d| {
+                        .when(!preview || self.playback.current.is_none() || f32::from(self.viewport_bounds.size.width) > 1150., |d| {
                             d.child(hint_text)
                         })
                         .when_some(self.playback.current.filter(|_| preview), |d, index| {

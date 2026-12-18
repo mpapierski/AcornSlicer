@@ -312,6 +312,7 @@ fn inspect_fdm_paths() {
     write_png(&out.join("motion.png"), &history);
     let mut previous = full.clone();
     for (mode, file) in [
+        (ColorMode::Requested, "requested.png"),
         (ColorMode::Speed, "speed.png"),
         (ColorMode::Flow, "flow.png"),
         (ColorMode::Extrusion, "extrusion.png"),
@@ -359,7 +360,7 @@ fn metric_layers_follow_machine_edits_and_ignore_object_visit_order() {
     let cancel = AtomicBool::new(false);
     let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm, 4);
     let cache = PathCache::default();
-    let mut render = |generation, options| {
+    let mut render = |generation, options, mode| {
         let plan = s.plan_with(&plate, Default::default(), Default::default(), &Default::default(), options);
         let r = s.slice(plan, &cancel).unwrap();
         let preview = cache.upload(&r, &gpu.device, 1 << 24, &cancel).unwrap();
@@ -367,16 +368,22 @@ fn metric_layers_follow_machine_edits_and_ignore_object_visit_order() {
         let _ = renderer.set_preview(preview, generation);
         let view = PreviewView { generation, top_layer: 10 };
         render_offscreen(&gpu, &mut renderer, &camera, SceneView {
-            plate: &plate, selected: None, mode: ViewMode::Colored(view, ColorMode::Speed)
+            plate: &plate, selected: None, mode: ViewMode::Colored(view, mode)
         }, W, H).unwrap()
     };
     let mut options = slicer::Planning::default();
-    let initial = render(1, options);
+    let initial = render(1, options, ColorMode::Speed);
     options.machine.speed.infill_mm_s = 10;
-    let slower = render(2, options);
+    let slower = render(2, options, ColorMode::Speed);
     assert!(initial != slower, "cached geometry must receive updated colors");
-    options.machine.retraction.distance_um = 0;
-    assert!(slower == render(3, options));
+    let requested = render(3, options, ColorMode::Requested);
+    assert!(requested != slower);
+    options.profile.axes.acceleration_mm_s2 = [70, 70, 20];
+    let low_accel = render(4, options, ColorMode::Speed);
+    assert!(slower != low_accel);
+    assert!(requested == render(5, options, ColorMode::Requested));
+    options.machine.retraction.speed_mm_s = 15;
+    assert!(low_accel == render(6, options, ColorMode::Speed));
     options.sequence = slicer::Sequence::ByObject;
-    assert!(slower == render(4, options), "the same layers must appear on both objects");
+    assert!(requested == render(7, options, ColorMode::Requested), "the same layers must appear on both objects");
 }

@@ -78,7 +78,9 @@ impl Slicer {
                     )),
             )
             .when(options.sequence == Sequence::ByObject, |d| {
-                d.child(hint("Preview only. Toolhead clearance is unchecked.").text_color(rgb(WARN)))
+                d.child(
+                    hint("Preview checks approximate toolhead and gantry clearance.").text_color(rgb(WARN)),
+                )
             })
             .child(div().mt_2().child("Wall seam"))
             .child(
@@ -165,18 +167,19 @@ impl Slicer {
         let mode = if inspecting { Feature } else { self.playback.color };
         let maximum = match mode {
             Feature => None,
-            Speed => Some(format!("{:.1} mm/s", peaks.peak_speed_mm_s)),
+            Speed | Requested => Some(format!("{} mm/s", report.machine.kinematics.max_requested_mm_s)),
             Flow => Some(format!("{:.2} mm³/s", peaks.peak_flow_mm3_s)),
             Extrusion => Some(format!("{:.3} mm filament", peaks.peak_filament_mm)),
         };
         let mut pills = div().flex().p(px(2.)).rounded_full().bg(rgb(FIELD_BG));
         for (color, id, label) in [
             (Feature, "color-feature", "Feature"),
-            (Speed, "color-speed", "Speed"),
-            (Flow, "color-flow", "Flow"),
+            (Requested, "color-requested", "Req. speed"),
+            (Speed, "color-speed", "Avg. speed"),
+            (Flow, "color-flow", "Avg. flow"),
             (Extrusion, "color-extrusion", "Extrusion"),
         ] {
-            pills = pills.child(scope_pill(id, label, mode == color).on_click(cx.listener(
+            pills = pills.child(scope_pill(id, label, mode == color).px_2().on_click(cx.listener(
                 move |s, _, _, cx| {
                     s.playback.color = color;
                     if inspecting {
@@ -186,7 +189,7 @@ impl Slicer {
                 },
             )));
         }
-        let compact = f32::from(self.viewport_bounds.size.width) < 910.;
+        let compact = f32::from(self.viewport_bounds.size.width) < 990.;
         div()
             .absolute()
             .top_3()
@@ -380,6 +383,7 @@ impl Slicer {
 pub(super) fn move_readout(machine: &slicer::MachinePlan, index: usize) -> String {
     let rate = machine.speed[index];
     let deposit = machine.extrusion.deposits[index];
+    let motion = machine.kinematics.moves[index];
     let speed = if rate.actual_mm_s < rate.requested_mm_s as f64 {
         format!(
             "{} → {:.2} mm/s (flow limit)",
@@ -388,9 +392,18 @@ pub(super) fn move_readout(machine: &slicer::MachinePlan, index: usize) -> Strin
     } else {
         format!("{} mm/s", rate.requested_mm_s)
     };
+    let axis = if motion.feed_mm_s < rate.actual_mm_s {
+        format!(" → {:.2} mm/s (axis limit)", motion.feed_mm_s)
+    } else {
+        String::new()
+    };
     let mut text = format!(
-        "{speed}  ·  {:.2} mm³/s  ·  {:.3} mm filament  ·  {:.3} mm³",
-        rate.flow_mm3_s, deposit.filament_mm, deposit.volume_mm3
+        "{speed}{axis}  ·  avg {:.2} mm/s  ·  {:.2} mm³/s  ·  {:.3} mm filament  ·  {:.3} mm³  ·  {:.1} ms",
+        deposit.length_mm / motion.seconds,
+        deposit.volume_mm3 / motion.seconds,
+        deposit.filament_mm,
+        deposit.volume_mm3,
+        motion.seconds * 1000.
     );
     if let Ok(i) = machine.retraction.binary_search_by_key(&index, |e| e.before_move) {
         let e = machine.retraction[i];
@@ -448,7 +461,11 @@ mod tests {
         let m = &report.machine;
         let wall = move_readout(m, 0);
         assert!(wall.contains("45 → 33.33 mm/s (flow limit)"));
-        assert!(wall.contains("3.00 mm³/s"));
+        assert!(wall.contains("avg "));
+        assert!(wall.contains(&format!(
+            "{:.2} mm³/s",
+            m.extrusion.deposits[0].volume_mm3 / m.kinematics.moves[0].seconds
+        )));
         let travel = move_readout(m, m.retraction[0].before_move);
         assert!(travel.starts_with("Retract 0.80 mm first"));
         assert!(travel.contains("0.000 mm filament"));

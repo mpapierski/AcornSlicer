@@ -1,6 +1,12 @@
 //! Headless FDM plan. PlateObject is the editable instance, Arc<Mesh> its
 //! shared asset. Assembly introduces the instance ID and XY placement.
 mod geometry;
+mod kinematics;
+pub use kinematics::{
+    AxisLimits, KinematicPlan, MachineProfile, Motion, MotionLimits, SegmentLimits, ToolheadClearance,
+};
+mod validation;
+pub use validation::{Axis, Validation, Warning, WarningKind};
 mod machine;
 pub use machine::{
     Deposit, Estimate, ExtrusionPlan, ExtrusionSettings, FilamentMove, FlowDemand, MachinePlan,
@@ -248,6 +254,9 @@ pub struct Plan {
     pub extrusion: Port<ExtrusionPlan>,
     pub speed: Port<SpeedPlan>,
     pub retraction: Port<RetractionPlan>,
+    pub limits: Port<MotionLimits>,
+    pub kinematics: Port<KinematicPlan>,
+    pub validation: Port<Validation>,
     pub estimate: Port<Estimate>,
 }
 
@@ -391,6 +400,7 @@ impl Slicer {
                 order,
             });
         }
+        let validate = validation::Validate::new(plate, planning);
         let plate = Port::gather(parts).then(Assemble { heights, placements });
         let schedule = plate.select("Visits", |p| &p.visits).then(planning.sequence);
         let print = plate.zip(&schedule).then(planning.travel);
@@ -399,8 +409,14 @@ impl Slicer {
             .select("Flow demand", |p| &p.demand)
             .then(planning.machine.speed);
         let retraction = print.then(planning.machine.retraction);
+        let limits = print.then(planning.profile.axes);
+        let stops = retraction.select("XYZ stops", |r| &r.stops);
+        let kinematics = limits.zip(&speed).zip(&stops).then(kinematics::Kinematics {
+            junction_deviation_um: planning.profile.junction_deviation_um,
+        });
+        let validation = print.then(validate);
         let estimate = extrusion
-            .zip(&speed)
+            .zip(&kinematics)
             .zip(&retraction)
             .then(machine::EstimatePrint);
         Plan {
@@ -412,17 +428,26 @@ impl Slicer {
             extrusion,
             speed,
             retraction,
+            limits,
+            kinematics,
+            validation,
             estimate,
         }
     }
     pub fn slice(&self, plan: Plan, superseded: &AtomicBool) -> Result<Report> {
-        let run = self.engine.evaluate(&plan.estimate, superseded)?;
+        // Both leaves are independently addressable. Join them for a full
+        // preview without making validation a dependency of the estimate.
+        let preview = plan.estimate.zip(&plan.validation).select("Preview", |p| &p.0);
+        let run = self.engine.evaluate(&preview, superseded)?;
         let mut report = Report {
             machine: MachinePlan {
                 print: run.output(&plan.print).unwrap().clone(),
                 extrusion: run.output(&plan.extrusion).unwrap().clone(),
                 speed: run.output(&plan.speed).unwrap().clone(),
                 retraction: run.output(&plan.retraction).unwrap().clone(),
+                limits: run.output(&plan.limits).unwrap().clone(),
+                kinematics: run.output(&plan.kinematics).unwrap().clone(),
+                validation: run.output(&plan.validation).unwrap().clone(),
             },
             plate: run.output(&plan.plate).unwrap().clone(),
             run,

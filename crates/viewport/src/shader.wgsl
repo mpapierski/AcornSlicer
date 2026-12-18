@@ -205,7 +205,8 @@ fn stroke(vertex: u32, ends: vec4<f32>, info: vec4<f32>, color: vec4<f32>, metri
     let channel = u32(object.params.x);
     var base = color.rgb;
     if (channel != 0u) {
-        base = metric_color(metrics[channel]);
+        // Channel 4 (requested speed) uses the first of four packed bytes.
+        base = metric_color(metrics[channel % 4u]);
     }
     out.color = base * select(0.55, 1.0, info.w == object.params.z);
     // Reuse the antialiased bead shading across adjacent solid strokes.

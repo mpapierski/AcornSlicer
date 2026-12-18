@@ -45,8 +45,10 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 5. In **Process → Global → Planning**, switch from **By layer** to **By object**.
    On a two-object plate with multiple layers, **Schedule**, **Travel** and
    affected downstream stages run. Select **Schedule** to see the previous,
-   current and next visits for the selected object and layer. **By object is preview only. The planner
-   does not check toolhead clearance or collisions.**
+   current and next visits for the selected object and layer. Watch for
+   clearance warnings in **Slices**. Use **Show move** to inspect the first
+   affected segment. Mesh-only warnings link to **Show object** instead.
+   Sequential clearance checks are approximate and cannot certify a safe print.
 6. Select **Moves** at the bottom of Preview. Drag the horizontal slider or
    press ←/→ to step through the plan. Shift steps ten moves and Home/End
    jump to the first or last. The current move is yellow. Toggle **Travel**
@@ -54,17 +56,24 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
    the layer view.
 7. In **Process → Global → Speed**, lower **Max volumetric flow** to 3 mm³/s.
    With default layer heights, the wall and infill moves slow down. Look for
-   **Speed** and **Estimate** to run while the geometry stays cached. Select
-   **Speed** in the graph for the number of limited moves. Switch the preview
-   between **Feature**, **Speed**, **Flow** and **Extrusion**. Each scale runs
-   from zero to the plate maximum. Extrusion shows millimetres of filament
-   fed per move. The scale stays fixed while stepping through layers or moves.
+   **Speed**, **Kinematics** and **Estimate** to run while geometry stays cached.
+   Compare **Req. speed** with **Avg. speed**. Both use a scale from zero
+   to the highest requested speed on the plate. **Avg. flow** shows the
+   volume per move divided by its duration, scaled to the peak instantaneous
+   flow. **Extrusion** shows millimetres of filament fed per move. The scales
+   stay fixed while stepping through layers or moves.
 8. Change the filament diameter or set retraction distance to zero. Watch
    the estimated time, material totals and graph colors. Compare **Flow demand**
    in the Extrusion and Speed nodes to see which input Speed uses. **Moves** keeps
    the same selected move when the geometric plan is unchanged. The readout
    shows any retract or prime immediately before that move, requested and
-   effective speed when limited, flow, filament length and deposited volume.
+   limited speeds, average speed and flow, filament length, volume and
+   duration. The Slices panel shows entry, peak and exit speeds.
+9. In **Printer**, try the **Standard** and **Compact** presets or expand
+   **Motion and clearance**. Lower X acceleration and inspect **Motion limits**
+   and **Kinematics**. On a sequential plate, changing just the toolhead
+   radius reruns **Validation** alone. Returning to a previous profile can
+   reuse all of its cached results.
 
 The Slices graph follows the typed port dependencies. It expands one object
 at a time and groups the other branches at the input to **Plate**. Dashed
@@ -79,10 +88,11 @@ executions. Inspecting the graph and scrubbing both previews reuse the report.
 
 `slicer::Slicer::plan` builds an immutable graph of typed Rust ports for the
 visible objects. `Slicer::plan_with` also accepts explicit `Planning` options.
-`Slicer::slice` evaluates `plan.estimate`. The report retains the estimate in
-`run.value`, the resolved motion in `machine`, assembled geometry in `plate`
-and an execution trace. A headless caller can evaluate `plan.print` directly
-to stop at geometric motion.
+`Slicer::slice` evaluates the independent leaves `plan.estimate` and
+`plan.validation` together. The report retains the estimate in `run.value`,
+resolved motion and diagnostics in `machine`, assembled geometry in `plate`
+and an execution trace. Headless callers can evaluate either leaf independently
+or stop at `plan.print` for geometric motion.
 
 ```text
 per object    mesh + Z + layer heights → batched contours
@@ -107,7 +117,10 @@ plate         local paths + order + instance IDs + XY offsets → plate paths
 machine       PrintPlan + filament settings → extrusion
               extrusion cross-sections + roles + speed settings → speed
               PrintPlan + retraction settings → retract and prime commands
-              extrusion + speed + retraction → estimate
+              PrintPlan + XYZ axis limits → motion limits
+              motion limits + speed + retract stops + corner setting → kinematics
+              extrusion + kinematics + retraction → estimate
+              PrintPlan + object bounds + build volume + clearance → validation
 ```
 
 The slicer rounds local XY to integer micrometres, unions closed contours
@@ -175,16 +188,45 @@ illustrative and have no association with a specific printer.
   single pair of filament moves. The default is 0.8 mm each way at 30 mm/s
   for at least 2 mm of XY travel. Z motion contributes to time only. Zero
   retraction distance disables the stage’s commands.
-- **Estimate** sums the time of each move at its planned constant speed,
-  including travel and both sides of each retraction. Only deposited
-  filament counts toward consumption. The estimate excludes acceleration,
-  heating, homing and machine overhead.
+- **Motion limits** projects the machine’s XYZ velocity and acceleration
+  limits onto the unit direction of each segment. For example, on a diagonal
+  that travels 3 mm in X and 4 mm in Y, an X limit of 60 mm/s permits a
+  path speed of 100 mm/s, subject to the Y limit and material flow.
+- **Kinematics** combines those limits with flow-limited feed rates. A
+  junction-deviation model estimates corner speeds. A backward pass limits
+  speeds for upcoming stops, then a forward pass limits acceleration.
+  Straight segments can carry speed through their shared endpoint. Reversals,
+  the start, the end and filament-only commands require a stop. A short
+  move has a triangular speed profile when its ramps meet before it reaches
+  the feed ceiling. Longer moves can cruise at that ceiling.
+- **Estimate** sums modeled XYZ times and the constant-speed duration of
+  both sides of each retraction. Only deposited filament counts toward
+  consumption. The estimate excludes heating, homing, extruder acceleration
+  and firmware-specific overhead. Changing retraction speed preserves the
+  stop indices used by kinematics.
+- **Validation** checks visible mesh bounds, deposited bead extents and
+  travel endpoints, including lifts. On a sequential plate, it also sweeps
+  a square toolhead footprint against the bounding boxes of finished parts,
+  including the descent to the next part. It uses a conservative gantry
+  spanning the full bed. Warnings are grouped by object, cause and obstacle.
+  This model can flag empty space in concave parts and does not model
+  the actual toolhead mesh, fixtures, or collisions during layer-by-layer
+  printing. Warnings leave the preview available for inspection.
+
+`Planning::profile` selects a typed `MachineProfile`. Standard and Compact
+are illustrative presets for Cartesian motion, Z height and clearance. The
+plate owns the XY bed dimensions. Switching presets keeps XY placement and
+process settings intact. Editing bed width or depth still rearranges the plate.
 
 `report.machine.print` retains the geometric `PrintPlan`. Its move indices
-also address the extrusion and speed arrays. `report.machine.steps()`
-interleaves motion and signed filament-only commands in execution order
-for a future emitter. The preview omits G-code, axis limits, collision
-checks, supports, bridges, thin-wall and gap recovery.
+also address extrusion, requested rates, directional limits and kinematics.
+`report.machine.validation.warnings` contains object IDs and the first
+affected move for each path diagnostic. `report.machine.steps()` interleaves
+motion and signed filament-only commands in execution order. On a motion
+step, `rate.actual_mm_s` is the flow-limited request and `motion.feed_mm_s`
+is the machine-limited feed ceiling for a future emitter. The modeled
+entry, peak and exit speeds describe the estimated motion under that ceiling.
+G-code, supports, bridges, thin-wall and gap recovery remain outside the preview.
 
 ### Reuse and preview budgets
 
@@ -207,7 +249,8 @@ Layer inspection has priority. Move playback and metric coloring are available
 when the complete ordered preview fits the remaining GPU budget. Changing
 color modes and scrubbing reuse the uploaded buffers. The GPU stores
 ordered coordinates separately from a four-byte set of color values per
-move. Speed edits only update the color buffer. Retraction edits reuse both.
+move. Speed and acceleration edits only update the color buffer. Clearance
+and retraction speed edits reuse both buffers.
 
 ### Layer evaluation
 
@@ -339,6 +382,9 @@ parts, gaps, one-layer edits, per-object overrides and cache reuse.
 travel continuity and the cache boundaries of planning edits.
 `crates/slicer/tests/machine.rs` checks material units, flow caps, the
 resolved command order, retraction thresholds, time and cache reuse.
+`crates/slicer/tests/profile.rs` checks profile edits, validation independence,
+build volume, lifted travel, sequential clearance and motion continuity.
+The kinematics unit tests cover analytical move times and junction speeds.
 With a GPU, `crates/viewport/tests/render_cube.rs` checks rendered pixels
 for the whole preview, isolated stages, move playback and metric colors.
 It writes images including `target/test-output/paths.png` and `target/test-output/motion.png`.

@@ -71,12 +71,15 @@ fn seams_rotate_closed_walls_and_fill_snakes_in_local_space() {
     assert_eq!(
         ran(&front),
         BTreeSet::from([
-            "Order paths",
-            "Plate",
-            "Travel",
             "Estimate",
             "Extrusion",
-            "Retraction"
+            "Kinematics",
+            "Motion limits",
+            "Order paths",
+            "Plate",
+            "Retraction",
+            "Travel",
+            "Validation"
         ])
     );
     assert_eq!(
@@ -107,12 +110,15 @@ fn schedules_have_real_visits_and_continuous_travel_across_objects() {
     assert_eq!(
         ran(&sequential),
         BTreeSet::from([
-            "Schedule",
-            "Travel",
             "Estimate",
             "Extrusion",
+            "Kinematics",
+            "Motion limits",
             "Retraction",
-            "Speed"
+            "Schedule",
+            "Speed",
+            "Travel",
+            "Validation"
         ])
     );
     let visits = sequential.run.output(&sequential.plan.schedule).unwrap();
@@ -128,7 +134,16 @@ fn schedules_have_real_visits_and_continuous_travel_across_objects() {
     let lifted = preview(&s, &p, options);
     assert_eq!(
         ran(&lifted),
-        BTreeSet::from(["Travel", "Estimate", "Extrusion", "Retraction", "Speed"])
+        BTreeSet::from([
+            "Estimate",
+            "Extrusion",
+            "Kinematics",
+            "Motion limits",
+            "Retraction",
+            "Speed",
+            "Travel",
+            "Validation"
+        ])
     );
     assert!(lifted.machine.print.travels > print.travels);
     assert_eq!(lifted.machine.print.moves[4].to[2], 200 + LIFT_UM);
@@ -175,7 +190,16 @@ fn translation_and_undo_reuse_local_order_and_visits() {
     let moved = preview(&s, &p, Planning::default());
     assert_eq!(
         ran(&moved),
-        BTreeSet::from(["Plate", "Travel", "Estimate", "Extrusion", "Retraction"])
+        BTreeSet::from([
+            "Estimate",
+            "Extrusion",
+            "Kinematics",
+            "Motion limits",
+            "Plate",
+            "Retraction",
+            "Travel",
+            "Validation"
+        ])
     );
     assert_eq!(moved.machine.print.start.unwrap()[0], -75);
     let cold = preview(&Slicer::default(), &p, Planning::default());

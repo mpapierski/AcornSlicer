@@ -55,16 +55,19 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     near(diameter.run.value.seconds(), initial.run.value.seconds());
     options.machine.speed.max_flow_hundredths = 300;
     let limited = run(options);
-    assert_eq!(ran(&limited), BTreeSet::from(["Speed", "Estimate"]));
+    assert_eq!(ran(&limited), BTreeSet::from(["Speed", "Kinematics", "Estimate"]));
     assert!(limited.run.value.seconds() > diameter.run.value.seconds());
     assert!(limited.run.value.limited_moves > 0);
     options.machine.speed.travel_mm_s = 50;
     let slower = run(options);
-    assert_eq!(ran(&slower), BTreeSet::from(["Speed", "Estimate"]));
+    assert_eq!(ran(&slower), BTreeSet::from(["Speed", "Kinematics", "Estimate"]));
     assert!(slower.run.value.seconds() > limited.run.value.seconds());
     options.machine.retraction.distance_um = 0;
     let disabled = run(options);
-    assert_eq!(ran(&disabled), BTreeSet::from(["Retraction", "Estimate"]));
+    assert_eq!(
+        ran(&disabled),
+        BTreeSet::from(["Retraction", "Kinematics", "Estimate"])
+    );
     assert!(disabled.machine.retraction.is_empty());
     assert!(disabled.run.value.seconds() < slower.run.value.seconds());
     near(disabled.run.value.filament_mm, slower.run.value.filament_mm);
@@ -73,7 +76,10 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     assert_eq!(ran(&still_disabled), BTreeSet::from(["Retraction"]));
     options.machine.extrusion.multiplier_permille = 1100;
     let more = run(options);
-    assert_eq!(ran(&more), BTreeSet::from(["Extrusion", "Speed", "Estimate"]));
+    assert_eq!(
+        ran(&more),
+        BTreeSet::from(["Extrusion", "Speed", "Kinematics", "Estimate"])
+    );
     near(more.run.value.volume_mm3, initial.run.value.volume_mm3 * 1.1);
     assert_eq!(
         more.machine.print.fingerprint(),
@@ -131,6 +137,7 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
                 movement: m,
                 deposit,
                 rate,
+                motion,
             } => {
                 assert_eq!(r.machine.print.start_of(count), Some(from));
                 let (role, requested) = match m.kind {
@@ -161,7 +168,11 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
                 near(rate.flow_mm3_s, area * speed);
                 limited += usize::from(speed < requested as f64);
                 volume += area * length;
-                time += length / speed;
+                assert!(motion.feed_mm_s <= speed + 1e-9);
+                assert!(motion.peak_mm_s <= motion.feed_mm_s + 1e-9);
+                assert!(motion.seconds + 1e-9 >= length / motion.feed_mm_s);
+                near(motion.seconds, r.machine.kinematics.moves[count].seconds);
+                time += motion.seconds;
                 count += 1;
             }
         }
@@ -215,7 +226,7 @@ fn retraction_brackets_a_whole_travel_and_ignores_vertical_distance() {
     config.min_travel_um = 2001;
     assert!(config.run(&print).unwrap().is_empty());
     config.min_travel_um = 0;
-    assert_eq!(config.run(&print).unwrap(), events);
+    assert_eq!(&*config.run(&print).unwrap(), &*events);
 }
 
 #[test]

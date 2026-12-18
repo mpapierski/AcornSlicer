@@ -105,9 +105,11 @@ pub struct Inspection {
 pub enum ColorMode {
     #[default]
     Feature = 0,
+    /// Achievable average speed over each move, on the same scale as Requested.
     Speed = 1,
     Flow = 2,
     Extrusion = 3,
+    Requested = 4,
 }
 
 fn encode(value: f64, peak: f64) -> u8 {
@@ -200,20 +202,19 @@ impl Motion {
         cancel: &AtomicBool,
     ) -> Option<VertexChunks> {
         let peaks = &report.run.value;
-        let mut metrics = Vec::with_capacity(report.machine.speed.len());
-        for (rate, deposit) in report
-            .machine
-            .speed
-            .iter()
-            .zip(&report.machine.extrusion.deposits)
-        {
+        let machine = &report.machine;
+        let scale = machine.kinematics.max_requested_mm_s as f64;
+        let mut metrics = Vec::with_capacity(machine.speed.len());
+        for (i, motion) in machine.kinematics.moves.iter().enumerate() {
+            let rate = machine.speed[i];
+            let deposit = machine.extrusion.deposits[i];
             if cancel.load(Ordering::Relaxed) {
                 return None;
             }
             metrics.push([
-                0, // ColorMode::Feature uses the stroke's own color.
-                encode(rate.actual_mm_s, peaks.peak_speed_mm_s),
-                encode(rate.flow_mm3_s, peaks.peak_flow_mm3_s),
+                encode(rate.requested_mm_s as f64, scale),
+                encode(deposit.length_mm / motion.seconds, scale),
+                encode(deposit.volume_mm3 / motion.seconds, peaks.peak_flow_mm3_s),
                 encode(deposit.filament_mm, peaks.peak_filament_mm),
             ]);
         }
@@ -232,7 +233,7 @@ fn wall_color(depth: u8) -> [u8; 4] {
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 enum OrderedKey {
     Strokes(Fingerprint),
-    Metrics(Fingerprint, Fingerprint),
+    Metrics(Fingerprint, Fingerprint, Fingerprint),
 }
 
 type CacheKey = (Feature, Fingerprint, Heights, usize);
@@ -455,13 +456,17 @@ impl PathCache {
         let move_budget = remaining * size_of::<Stroke>() / (size_of::<Stroke>() + size_of::<[u8; 4]>());
         let motion =
             if layers == report.layers.len() && moves > 0 && moves <= move_budget.min(u32::MAX as usize) {
-                // Machine edits reuse the entire XYZ stream. Retraction changes
-                // neither stream, since it only adds E-only commands.
+                // Timing and feed edits reuse the entire XYZ stream. Only
+                // changed retraction stop positions affect the speed profile.
                 let m = &report.machine;
                 let strokes = self.ordered_buffer(OrderedKey::Strokes(m.print.fingerprint()), || {
                     Motion::strokes(report, device, cancel)
                 })?;
-                let key = OrderedKey::Metrics(m.extrusion.fingerprint(), m.speed.fingerprint());
+                let key = OrderedKey::Metrics(
+                    m.extrusion.fingerprint(),
+                    m.speed.fingerprint(),
+                    m.kinematics.fingerprint(),
+                );
                 let metrics =
                     self.ordered_buffer(key, || Motion::metrics(report, &strokes, device, cancel))?;
                 Some(Motion {

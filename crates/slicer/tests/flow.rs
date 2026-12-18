@@ -51,6 +51,8 @@ fn three_instances_two_slices_and_undo() {
             "Infill",
             "Infill",
             "Infill",
+            "Kinematics",
+            "Motion limits",
             "Order paths",
             "Order paths",
             "Order paths",
@@ -70,6 +72,7 @@ fn three_instances_two_slices_and_undo() {
             "Split fill",
             "Split fill",
             "Travel",
+            "Validation",
             "Walls",
             "Walls"
         ]
@@ -108,12 +111,15 @@ fn three_instances_two_slices_and_undo() {
             "Extrusion",
             "Infill",
             "Infill",
+            "Kinematics",
+            "Motion limits",
             "Order paths",
             "Order paths",
             "Plate",
             "Retraction",
             "Speed",
-            "Travel"
+            "Travel",
+            "Validation"
         ]
     );
     assert_eq!(changed.plate.objects[2].infill[0].segments.len(), 12);
@@ -124,7 +130,16 @@ fn three_instances_two_slices_and_undo() {
     p.get_mut(b).unwrap().offset[0] += 2.;
     assert_eq!(
         computed(&run(&s, &p, defaults, &opts)),
-        ["Estimate", "Extrusion", "Plate", "Retraction", "Travel"]
+        [
+            "Estimate",
+            "Extrusion",
+            "Kinematics",
+            "Motion limits",
+            "Plate",
+            "Retraction",
+            "Travel",
+            "Validation"
+        ]
     );
     opts.get_mut(&copy).unwrap().walls = Some(3);
     let walls = run(&s, &p, defaults, &opts);
@@ -135,6 +150,8 @@ fn three_instances_two_slices_and_undo() {
             "Extrusion",
             "Infill",
             "Infill",
+            "Kinematics",
+            "Motion limits",
             "Order paths",
             "Order paths",
             "Plate",
@@ -142,6 +159,7 @@ fn three_instances_two_slices_and_undo() {
             "Speed",
             "Split fill",
             "Travel",
+            "Validation",
             "Walls"
         ]
     );
@@ -211,13 +229,16 @@ fn zero_and_full_density_and_inheritance() {
             "Extrusion",
             "Infill",
             "Infill",
+            "Kinematics",
+            "Motion limits",
             "Order paths",
             "Order paths",
             "Plate",
             "Retraction",
             "Schedule",
             "Speed",
-            "Travel"
+            "Travel",
+            "Validation"
         ]
     );
     assert!(r.plate.objects[0].infill[0].segments.is_empty());
@@ -301,6 +322,8 @@ fn independent_imports_share_content_but_z_changes_recut() {
             "Extrusion",
             "Infill",
             "Infill",
+            "Kinematics",
+            "Motion limits",
             "Order paths",
             "Order paths",
             "Plate",
@@ -314,6 +337,7 @@ fn independent_imports_share_content_but_z_changes_recut() {
             "Speed",
             "Split fill",
             "Travel",
+            "Validation",
             "Walls"
         ]
     );
@@ -341,11 +365,14 @@ fn independent_imports_share_content_but_z_changes_recut() {
         [
             "Estimate",
             "Extrusion",
+            "Kinematics",
+            "Motion limits",
             "Plate",
             "Retraction",
             "Schedule",
             "Speed",
-            "Travel"
+            "Travel",
+            "Validation"
         ]
     );
     assert_eq!(single.plan.branches.len(), 1);
@@ -397,10 +424,13 @@ fn recutting_at_new_heights_preserves_identical_local_paths() {
             "Contours",
             "Estimate",
             "Extrusion",
+            "Kinematics",
+            "Motion limits",
             "Plate",
             "Retraction",
             "Speed",
-            "Travel"
+            "Travel",
+            "Validation"
         ]
     );
     assert_eq!(after.layers[0].span.top, 0.21);

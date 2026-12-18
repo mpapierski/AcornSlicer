@@ -19,6 +19,9 @@ pub(crate) enum Selection {
     Extrusion,
     Speed,
     Retraction,
+    Limits,
+    Kinematics,
+    Validation,
     Estimate,
     Other,
 }
@@ -37,6 +40,9 @@ impl Selection {
             Extrusion => &r.plan.extrusion.node,
             Speed => &r.plan.speed.node,
             Retraction => &r.plan.retraction.node,
+            Limits => &r.plan.limits.node,
+            Kinematics => &r.plan.kinematics.node,
+            Validation => &r.plan.validation.node,
             Estimate => &r.plan.estimate.node,
             Other => unreachable!("other branches are grouped"),
         }
@@ -97,7 +103,7 @@ impl Selection {
 const WIDTH: f32 = 100.;
 const HEIGHT: f32 = 42.;
 const PITCH: f32 = 58.;
-const GRAPH_HEIGHT: f32 = 16. + 8. * PITCH + HEIGHT;
+const GRAPH_HEIGHT: f32 = 16. + 9. * PITCH + HEIGHT;
 
 #[derive(Clone, Copy)]
 struct Card {
@@ -135,10 +141,13 @@ fn layout(r: &Report) -> Vec<Card> {
         (Plate, 1, 5),
         (Schedule, 0, 6),
         (Travel, 1, 6),
-        (Extrusion, 1, 7),
-        (Speed, 0, 7),
+        (Validation, 2, 6),
+        (Extrusion, 0, 7),
+        (Limits, 1, 7),
         (Retraction, 2, 7),
-        (Estimate, 1, 8),
+        (Speed, 0, 8),
+        (Kinematics, 1, 8),
+        (Estimate, 1, 9),
     ];
     if r.plan.branches.len() > 1 {
         cards.push((Other, 2, 5));
@@ -228,7 +237,14 @@ fn paint_wire(
         horizontal = (u - x).signum();
         path.move_to(p(x + horizontal * WIDTH / 2., v + HEIGHT / 2.));
         tip = p(u - horizontal * WIDTH / 2., v + HEIGHT / 2.);
-    } else if b.key == Order && a.key == Geometry(Feature::Walls) {
+    } else if b.key == Estimate && a.key == Retraction {
+        path.move_to(p(x, y));
+        path.line_to(p(x, v + HEIGHT / 2.));
+        horizontal = -1.;
+        tip = p(u + WIDTH / 2., v + HEIGHT / 2.);
+    } else if (b.key == Order && a.key == Geometry(Feature::Walls))
+        || (b.key == Estimate && a.key == Extrusion)
+    {
         path.move_to(p(x - WIDTH / 2., a.y() + HEIGHT / 2.));
         path.line_to(p(2., a.y() + HEIGHT / 2.));
         path.line_to(p(2., v + HEIGHT / 2.));
@@ -345,7 +361,8 @@ impl Slicer {
                         if !active {
                             match key {
                                 Extrusion => s.playback.color = viewport::ColorMode::Extrusion,
-                                Speed => s.playback.color = viewport::ColorMode::Speed,
+                                Speed => s.playback.color = viewport::ColorMode::Requested,
+                                Limits | Kinematics => s.playback.color = viewport::ColorMode::Speed,
                                 _ => {}
                             }
                             s.summary_scroll.scroll_to_bottom();
@@ -411,12 +428,15 @@ mod tests {
                 assert_eq!(inputs(Extrusion), [Travel]);
                 assert_eq!(inputs(Speed), [Extrusion]);
                 assert_eq!(inputs(Retraction), [Travel]);
-                assert_eq!(inputs(Estimate), [Extrusion, Speed, Retraction]);
+                assert_eq!(inputs(Limits), [Travel]);
+                assert_eq!(inputs(Validation), [Travel]);
+                assert_eq!(inputs(Kinematics), [Limits, Speed, Retraction]);
+                assert_eq!(inputs(Estimate), [Extrusion, Kinematics, Retraction]);
                 for c in &cards {
                     if !matches!(c.key, Geometry(Contours) | Other) {
                         assert!(!inputs(c.key).is_empty(), "{:?}", c.key);
                     }
-                    if c.key != Estimate {
+                    if !matches!(c.key, Estimate | Validation) {
                         assert!(wires.iter().any(|(from, _)| from.key == c.key), "{:?}", c.key);
                     }
                 }
@@ -451,7 +471,8 @@ mod tests {
             let (_, color) = c.key.status(&r, &r.plan.branches[0], LayerId(0));
             let expected = match c.key {
                 Direction => TEXT_DIM,
-                Schedule | Travel | Extrusion | Speed | Retraction | Estimate => 0xffbd70,
+                Schedule | Travel | Extrusion | Speed | Retraction | Limits | Kinematics | Validation
+                | Estimate => 0xffbd70,
                 _ => 0x65d79c,
             };
             assert_eq!(color, expected, "{:?}", c.key);
