@@ -8,3 +8,6 @@ license.workspace = true
 mesh = { version = "0.1.0", path = "../mesh" }
 serde_json = "1.0.157"
 slicer = { version = "0.1.0", path = "../slicer" }
+
+[dev-dependencies]
+gcode-template = { path = "../gcode-template" }

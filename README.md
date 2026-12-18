@@ -15,6 +15,7 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 | `crates/pipeline` | Typed computation graph, content fingerprints, shared work and execution traces | blake3, rayon |
 | `crates/slicer` | FDM stages, per-object options, integer polygon operations, print planning and G-code preview | mesh, pipeline, clipper2-rust |
 | `crates/profiles` | Local printer, tool, process, material and firmware presets, inheritance, provenance and compatibility | mesh, slicer, serde_json |
+| `crates/gcode-template` | Standalone Bambu-style template compiler, dependency projection, text expansion and tracing | memchr, regex, regex-syntax |
 | `crates/viewport` | Z-up camera, lit meshes, bed, path preview and stage inspection with 4× MSAA | wgpu, glam, slicer |
 | `crates/app` | GPUI binary `slicer` with Prepare and Preview tabs, settings, Slices inspector and layer slider | gpui, gpui_platform, mesh, profiles, slicer, viewport |
 
@@ -420,6 +421,65 @@ The inspector displays one-based numbers and only lays out visible rows.
 parking have no printer-specific safety certification. There are no vendor
 scripts, tool changes, file export or printer controls in this preview.
 
+### Standalone G-code templates
+
+`gcode-template` expands text in memory. The app still treats imported procedures
+as inactive. Only the profile tests connect the importer to the compiler.
+Firmware commands, including firmware-side conditionals, are opaque text.
+Successful expansion says nothing about whether a command is safe for a printer.
+
+```rust
+use gcode_template::{Context, Dialect, EvalOptions, Template};
+
+let template = Template::compile("M104 S{temp[1]}", Dialect::BambuStudio)?;
+let mut ctx = Context::default();
+ctx.set_array("temp", [210, 230])?;
+let bound = template.bind(&ctx.schema())?;
+let inputs = bound.project(&ctx)?;
+let options = EvalOptions { trace: true, ..Default::default() };
+let key = slicer::Fingerprint::of(&(&inputs, options));
+let result = inputs.evaluate_with(options)?;
+assert_eq!(result.output, "M104 S230");
+let mapping = result.trace.as_ref().unwrap().mapping_at(6).unwrap();
+assert_eq!(&template.source()[mapping.source.range()], "{temp[1]}");
+```
+
+1. **Compile** once per source, dialect and language version. A scanner skips
+   literal runs, and a Pratt parser builds an indexed AST with UTF-8 byte
+   spans. A cheap clone shares the source, nodes and compiled regexes.
+   `dependencies()` lists distinct names and access forms in every branch.
+2. **Bind** once per relevant schema. This checks names and scalar versus
+   array access. An exact `[temp_1]` key takes precedence over entry 1 of
+   `temp`. Rebind after a name or type change. Operators check operand
+   types during evaluation.
+3. **Project** an immutable snapshot before cache lookup. A future graph
+   stage can fingerprint the projection and evaluation options as above.
+   Constant indices select one value. Implicit array reads select the active
+   filament unless the procedure can change it. Computed indices such as
+   `temp[tool]` include the entire array and dependencies of the index.
+   The key omits unrelated settings and profile identity. Hashes are local
+   to the running process.
+4. **Evaluate** on a cache miss. Each worker can reuse an `EvalScratch`.
+   Optional tracing records reads, requested and effective indices, branch
+   decisions and mappings from output bytes to source ranges. A diagnostic
+   carries a code and source span. Failed evaluations return no partial text.
+
+The supported subset follows [Bambu Studio's placeholder grammar](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/PlaceholderParser.cpp#L1146-L1316).
+It includes square-bracket placeholders, expressions, ternaries, nested
+`if` / `elsif` / `else` / `endif`, numeric and formatting functions,
+and whole-string matches using Rust regex syntax. The evaluator visits both
+arms in source order. Unselected arms can still read inputs, change state or
+raise diagnostics. An unavailable array index falls back to entry zero.
+Negative legacy indices are errors. Numeric values use checked `i64` and
+finite `f64` with six significant digits by default.
+
+Clock fields are caller inputs. `filament_change` updates local state, and
+`random` requires a seed. Its deterministic preview sequence can differ from
+the vendor runtime. Callers explicitly carry returned state between hooks.
+Compilation limits include 1 MiB of source, 100,000 nodes, 64 levels of
+nesting and 64 patterns. Default evaluation limits are 200,000 steps,
+4 MiB of output and 8 MiB of cumulative string values.
+
 ### Reuse and preview budgets
 
 Each stage’s cache key hashes its Rust type, algorithm version, effective
@@ -567,6 +627,19 @@ edge to resize it; « or Shift+Tab hides it.
 ```sh
 cargo test --workspace
 ```
+
+`cargo test -p gcode-template` covers synthetic expansions, dependency keys,
+diagnostics, resource limits and generated inputs. Run
+`cargo test -p profiles --test templates -- --nocapture` to compile the
+installed Bambu corpus and expand available H2C and X1 Carbon layer hooks.
+Set `SLICER_BBL_MANIFEST` to a local `BBL.json` outside the default macOS
+installation. The corpus test skips when the default bundle is absent.
+
+Run `cargo bench -p gcode-template --bench parse` to measure templates/s,
+MiB/s and µs/template for four synthetic workloads. The timer includes
+scanning, AST creation, dependency discovery, regex compilation and drop.
+It excludes source construction, binding, projection and rendering. Repeat
+on the same machine and toolchain when comparing parser changes.
 
 `crates/pipeline/tests/layers.rs` checks indexed requests, overlapping ranges,
 window dependencies and schedule validation. `crates/slicer/tests/flow.rs`

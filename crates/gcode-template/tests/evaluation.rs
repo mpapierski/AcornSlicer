@@ -1,0 +1,347 @@
+use gcode_template::{
+    Context, Dialect, ErrorCode, EvalOptions, EvalScratch, Evaluation, Template, Value,
+};
+
+fn compile(source: &str) -> Template {
+    Template::compile(source, Dialect::BambuStudio).unwrap()
+}
+fn render(source: &str) -> String {
+    compile(source)
+        .evaluate(&Context::default())
+        .unwrap()
+        .output
+}
+fn trace(source: &str, ctx: &Context) -> Evaluation {
+    compile(source)
+        .bind(&ctx.schema())
+        .unwrap()
+        .project(ctx)
+        .unwrap()
+        .evaluate_with(EvalOptions {
+            trace: true,
+            ..Default::default()
+        })
+        .unwrap()
+}
+
+#[test]
+fn layer_template() {
+    let mut ctx = Context::default();
+    ctx.set("layer_num", 6);
+    ctx.set("total_layer_count", 42);
+    ctx.set("layer_z", 1.4);
+    let result = compile(include_str!("fixtures/layer.gcode"))
+        .evaluate(&ctx)
+        .unwrap();
+    assert_eq!(
+        result.output,
+        "; layer 7 of 42\nM73 L7\n; path starts at Z1.4\n"
+    );
+    assert!(result.trace.is_none());
+}
+
+#[test]
+fn single_nozzle_template() {
+    let mut ctx = Context::default();
+    ctx.set("bed_temperature_initial_layer_single", 65);
+    ctx.set_array("filament_type", ["PETG HF"]).unwrap();
+    ctx.set("spiral_mode", false);
+    ctx.set("layer_num", 2);
+    ctx.set("max_layer_z", 243.0);
+    ctx.set_array("nozzle_temperature", [220, 245]).unwrap();
+    ctx.set("current_extruder", 1);
+    let result = compile(include_str!("fixtures/single.gcode"))
+        .evaluate(&ctx)
+        .unwrap();
+    assert_eq!(
+        result.output,
+        "\
+; Synthetic single-nozzle macro. Text expansion test only.
+M140 S65
+; reduced cooling
+; next layer 3
+; limit 245
+; indexed 245
+; label 0002
+"
+    );
+}
+
+#[test]
+fn dual_nozzle_template() {
+    let mut ctx = Context::default();
+    ctx.set("initial_nozzle_id", 0);
+    ctx.set("initial_filament_id", 1);
+    ctx.set("curr_bed_type", "Textured PEI Plate");
+    ctx.set_array("nozzle_diameter_at_nozzle_id", [0.2, 0.6])
+        .unwrap();
+    ctx.set_array("filament_map", [0, 3]).unwrap();
+    ctx.set_array("nozzle_temperature_initial_layer", [220, 240])
+        .unwrap();
+    ctx.set_array("flush_speed", [2.4053, 12.0265]).unwrap();
+    ctx.set("wipe_tower_center_pos_valid", false);
+    ctx.set("tower_x", 80);
+    ctx.set("tower_y", 90);
+    ctx.set("max_layer_z", 15.8);
+    let result = compile(include_str!("fixtures/dual.gcode"))
+        .evaluate(&ctx)
+        .unwrap();
+    assert_eq!(
+        result.output,
+        "\
+; Synthetic dual-nozzle macro. Text expansion test only.
+; active nozzle 0, bed Textured PEI Plate
+; textured
+; small
+M104 T1 S240
+; tower disabled
+; feed 300
+; end Z16.2
+"
+    );
+}
+
+#[test]
+fn literal_text_and_comments_are_preserved_byte_for_byte() {
+    assert_eq!(render(""), "");
+    let text = "; zażółć 🚀\r\nM622 J1\r\nM623\r\n";
+    assert_eq!(render(text), text);
+    assert_eq!(render(r#"; {("]\"[{ż}") + 2}"#), r#"; ]\"[{ż}2"#);
+    let mut ctx = Context::default();
+    ctx.set("name", "{1+2}[another]");
+    assert_eq!(
+        compile("; [name]").evaluate(&ctx).unwrap().output,
+        "; {1+2}[another]"
+    );
+}
+
+#[test]
+fn operators_follow_precedence_and_preserve_number_types() {
+    assert_eq!(
+        render("{-5 / 2} {5.0 / 2} {2 + 3 * 4} {8-2-1} {+7%4} {3.5%2}"),
+        "-2 2.5 14 5 3 1.5"
+    );
+    assert_eq!(
+        render("{.5 + 2e-2} {1000000.} {1e-5} {1.0 / 3}"),
+        "0.52 1e+06 1e-05 0.333333"
+    );
+    assert_eq!(
+        render("{false or true and not false ? 1 : 2} {false ? 0 : false ? 1 : 2}"),
+        "1 2"
+    );
+    assert_eq!(
+        render("{1<>2 && 2 != 3 && 1<=2 && 4>=3 && 1<2 && 4>0 || false}"),
+        "true"
+    );
+    assert_eq!(
+        render(r#"{0.1+0.2==0.3} {"a" < "b"} {"T"+3}"#),
+        "true true T3"
+    );
+}
+
+#[test]
+fn numeric_builtins_and_fixed_width_formatting() {
+    assert_eq!(
+        render("{int(-1.9)} {round(-2.5)} {floor(-1.1)} {ceil(-1.1)} {min(3,max(1,2.1))}"),
+        "-1 -3 -2 -1 2.1"
+    );
+    assert_eq!(
+        render("{digits(3.6,3)}|{digits(2.125,7,3)}|{zdigits(-2,4)}|{zdigits(2.5,6,2)}"),
+        "  4|  2.125|-002|002.50"
+    );
+}
+
+#[test]
+fn patterns_match_the_whole_string() {
+    let t = compile(r#"{"ab" =~ /a|ab/}"#);
+    assert_eq!(t.pattern(0), Some("/a|ab/"));
+    assert_eq!(t.pattern(1), None);
+    assert_eq!(t.evaluate(&Context::default()).unwrap().output, "true");
+    let bad = Template::compile(r#"{"ax" =~ /a)|b(?:/}"#, Dialect::BambuStudio).unwrap_err();
+    assert_eq!(bad.code, ErrorCode::InvalidPattern);
+    assert_eq!(
+        render(r#"{"PETG HF" =~ /PETG/} {"PLA" !~ /ABS|PETG/} {"a/b" =~ /a\/b/}"#),
+        "false true true"
+    );
+    assert_eq!(render(r#"{"PETG HF" =~ /PLA|PETG.*/} {12/3}"#), "true 4");
+}
+
+#[test]
+fn legacy_and_modern_references_use_the_bound_schema() {
+    let mut ctx = Context::default();
+    ctx.set_array("temp", [210, 230]).unwrap();
+    ctx.state.active_filament = 1;
+    ctx.set("flag", true);
+    let template = compile("[temp_0] [temp] {temp} [temp[0]] {temp[0]} [flag] {flag}");
+    assert_eq!(
+        template.evaluate(&ctx).unwrap().output,
+        "210 230 230 210 210 1 true"
+    );
+    let old = template.bind(&ctx.schema()).unwrap();
+    ctx.set("temp_0", 40);
+    assert_eq!(old.project(&ctx).unwrap_err().code, ErrorCode::TypeMismatch);
+    assert_eq!(
+        template.evaluate(&ctx).unwrap().output,
+        "40 230 230 210 210 1 true"
+    );
+}
+
+#[test]
+fn out_of_range_indices_report_the_effective_element() {
+    let mut ctx = Context::default();
+    ctx.set_array("t", [205, 225]).unwrap();
+    ctx.set("i", -1);
+    let result = trace("{t[2]} {t[i]} [t_30]", &ctx);
+    assert_eq!(result.output, "205 205 205");
+    let trace = result.trace.unwrap();
+    let reads: Vec<_> = trace
+        .reads
+        .iter()
+        .map(|r| (&*r.name, r.requested_index, r.actual_index))
+        .collect();
+    assert_eq!(
+        reads,
+        [
+            ("t", Some(2), Some(0)),
+            ("i", None, None),
+            ("t", Some(-1), Some(0)),
+            ("t", Some(30), Some(0))
+        ]
+    );
+    assert_eq!(
+        compile("[t[i]]").evaluate(&ctx).unwrap_err().code,
+        ErrorCode::InvalidIndex
+    );
+}
+
+#[test]
+fn trace_records_reads_decisions_and_only_emitted_ranges() {
+    let source = "π\n{if use_b}A{a}{elsif true}B{use_b ? a : b}{else}C{endif}\n";
+    let mut ctx = Context::default();
+    ctx.set("use_b", false);
+    ctx.set("a", 222);
+    ctx.set("b", 77);
+    let result = trace(source, &ctx);
+    assert_eq!(result.output, "π\nB77\n");
+    let t = result.trace.unwrap();
+    assert_eq!(
+        t.reads.iter().map(|r| &*r.name).collect::<Vec<_>>(),
+        ["use_b", "a", "use_b", "a", "b"]
+    );
+    assert!(matches!(t.reads.last().unwrap().value, Value::Int(77)));
+    assert_eq!(
+        t.decisions
+            .iter()
+            .map(|d| (d.condition, d.selected))
+            .collect::<Vec<_>>(),
+        [
+            (Some(false), false),
+            (Some(true), true),
+            (Some(false), true),
+            (None, false)
+        ]
+    );
+    assert_eq!(
+        t.mappings
+            .iter()
+            .map(|m| &source[m.source.range()])
+            .collect::<Vec<_>>(),
+        ["π\n", "B", "{use_b ? a : b}", "\n"]
+    );
+    for byte in 0..result.output.len() {
+        let mapping = t.mapping_at(byte).unwrap();
+        assert!(mapping.output.range().contains(&byte));
+    }
+    assert!(t.mapping_at(result.output.len()).is_none());
+    assert_eq!(t.decisions[0].span.line_column(source), Some((2, 1)));
+}
+
+#[test]
+fn ternaries_in_elsif_conditions_follow_the_enclosing_block() {
+    for (first, selected) in [("false", true), ("true", false)] {
+        let source = format!("{{if {first}}}A{{elsif true ? true : false}}B{{endif}}");
+        let result = trace(&source, &Context::default());
+        let decisions = result.trace.unwrap().decisions;
+        assert_eq!(decisions[1].selected, selected);
+        assert_eq!(decisions[2].selected, selected);
+    }
+}
+
+#[test]
+fn inactive_expressions_are_evaluated_in_source_order() {
+    for s in [
+        "{if false}{1/0}{endif}",
+        "{true ? 1 : 1/0}",
+        "{false and 1/0 == 0}",
+    ] {
+        assert_eq!(
+            compile(s).evaluate(&Context::default()).unwrap_err().code,
+            ErrorCode::DivisionByZero
+        );
+    }
+    assert_eq!(
+        render("{if true}1{elsif true}2{else}3{endif}{if false}{if true}4{endif}{else}5{endif}"),
+        "15"
+    );
+}
+
+#[test]
+fn state_is_explicit_local_and_replayable() {
+    let mut ctx = Context::default();
+    ctx.set_array("material", ["PLA", "ABS"]).unwrap();
+    let t = compile("[material]{filament_change(1)}{material}");
+    let result = t.evaluate(&ctx).unwrap();
+    assert_eq!(result.output, "PLAABS");
+    assert_eq!(result.final_filament, Some(1));
+    assert_eq!(ctx.state.active_filament, 0);
+    let random = compile("{random(10,99)} {random(0.0,1.0)}");
+    assert_eq!(
+        random.evaluate(&ctx).unwrap_err().code,
+        ErrorCode::MissingSeed
+    );
+    ctx.state.seed = Some(42);
+    let first = random.evaluate(&ctx).unwrap();
+    let second = random.evaluate(&ctx).unwrap();
+    assert_eq!(first.output, second.output);
+    assert_eq!(first.next_seed, second.next_seed);
+    assert_ne!(first.next_seed, ctx.state.seed);
+    assert!(first.next_seed.is_some());
+    let (a, b) = first.output.split_once(' ').unwrap();
+    assert!((10..=99).contains(&a.parse::<i32>().unwrap()));
+    assert!((0.0..=1.0).contains(&b.parse::<f64>().unwrap()));
+}
+
+#[test]
+fn scratch_resets_on_reuse_even_after_failure() {
+    let mut scratch = EvalScratch::default();
+    let ctx = Context::default();
+    let inputs = compile("prefix {if true}ok{endif}")
+        .bind(&ctx.schema())
+        .unwrap()
+        .project(&ctx)
+        .unwrap();
+    let tracing = EvalOptions {
+        trace: true,
+        ..Default::default()
+    };
+    let result = inputs.evaluate_into(&mut scratch, tracing).unwrap();
+    assert_eq!(result.trace.as_ref().unwrap().decisions.len(), 1);
+    let steps = result.steps;
+    assert!(
+        inputs
+            .evaluate_into(
+                &mut scratch,
+                EvalOptions {
+                    max_output_bytes: 7,
+                    ..tracing
+                }
+            )
+            .is_err()
+    );
+    let result = inputs
+        .evaluate_into(&mut scratch, EvalOptions::default())
+        .unwrap();
+    assert_eq!(result.output, "prefix ok");
+    assert!(result.trace.is_none());
+    assert_eq!(result.steps, steps);
+}
