@@ -1,4 +1,4 @@
-//! A virtualized view of the published motion body. Playback owns the move
+//! A virtualized view of the published print job. Playback owns the move
 //! cursor. A filament line selects its following XYZ move in the viewport.
 use crate::{Slicer, widgets::*};
 use gpui::{
@@ -12,10 +12,15 @@ pub(crate) struct CodeInspector {
     pub open: bool,
     scroll: UniformListScrollHandle,
     filament: bool,
+    // Preserve the exact clicked line when one event emits several commands.
+    event: Option<(usize, Option<usize>)>,
 }
 
 impl CodeInspector {
     fn line(&self, code: &Gcode, current: Option<usize>) -> Option<usize> {
+        if let Some((_, line)) = self.event {
+            return line;
+        }
         let index = current?;
         let motion = code.line_for_move(index)?;
         if self.filament
@@ -28,6 +33,7 @@ impl CodeInspector {
     }
 
     pub fn follow(&mut self, code: &Gcode, index: usize, filament: bool) {
+        self.event = None;
         self.filament = filament;
         if self.open
             && let Some(line) = self.line(code, Some(index))
@@ -36,7 +42,51 @@ impl CodeInspector {
         }
     }
 
-    pub fn publish(&mut self, code: &Gcode, current: Option<usize>) {
+    fn select_event(&mut self, index: usize, line: Option<usize>) {
+        self.filament = false;
+        self.event = Some((index, line));
+        if let Some(line) = line {
+            self.scroll.scroll_to_item(line, ScrollStrategy::Center);
+        }
+    }
+
+    pub fn clear_event(&mut self) {
+        self.event = None;
+    }
+
+    pub fn refresh(
+        &mut self,
+        previous: Option<&slicer::Report>,
+        report: &slicer::Report,
+        current: Option<usize>,
+    ) {
+        // A dialect switch may change both the header length and the number
+        // of lines emitted for one event. Carry the event, never a raw index.
+        if self.open
+            && current.is_none()
+            && let Some((index, line)) = self.event
+            && let Some(old) = previous
+            && old.job.fingerprint() == report.job.fingerprint()
+        {
+            let offset = line
+                .zip(old.gcode.line_for_event(index))
+                .map_or(0, |(at, start)| at.saturating_sub(start));
+            let code = &report.gcode;
+            let selected = code.line_for_event(index).map(|start| {
+                if code.event_for_line(start + offset) == Some(index) {
+                    start + offset
+                } else {
+                    start
+                }
+            });
+            self.select_event(index, selected);
+            return;
+        }
+        self.publish(&report.gcode, current);
+    }
+
+    fn publish(&mut self, code: &Gcode, current: Option<usize>) {
+        self.event = None;
         if let Some(i) = current {
             // Derive the new line from the move. A retraction edit may
             // have inserted or removed any number of preceding lines.
@@ -55,6 +105,38 @@ impl Slicer {
         self.code_inspector.open = true;
         self.code_inspector.publish(&r.gcode, self.playback.current);
         self.inspection = None;
+        self.changed(cx);
+    }
+
+    fn inspect_event(&mut self, index: usize, line: Option<usize>, cx: &mut Context<Self>) {
+        let Some(r) = &self.slices.result else {
+            return;
+        };
+        let Some(event) = r.job.events.get(index) else {
+            return;
+        };
+        self.code_inspector
+            .select_event(index, line.or_else(|| r.gcode.line_for_event(index)));
+        self.playback.current = None;
+        // A dwell belongs to the layer that just ended, even if a different
+        // object starts at the same move boundary.
+        let at = if matches!(event.action, slicer::JobAction::Dwell { .. })
+            || event.phase == slicer::JobPhase::Shutdown
+        {
+            event.before_move.saturating_sub(1)
+        } else {
+            event.before_move
+        };
+        if let Some(m) = r
+            .machine
+            .print
+            .moves
+            .get(at)
+            .filter(|m| m.layer.0 < self.layer_count())
+        {
+            self.top_layer = m.layer.0;
+            self.graph_object = Some(m.object);
+        }
         self.changed(cx);
     }
 
@@ -122,7 +204,13 @@ impl Slicer {
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .child(header)
-            .child(hint("Inspection only · no startup or shutdown").text_color(rgb(WARN)));
+            .child(
+                hint(format!(
+                    "Inspection only · {:?} · generic startup and shutdown",
+                    r.plan.planning.job.firmware.dialect
+                ))
+                .text_color(rgb(WARN)),
+            );
         if r.truncated || r.open_contours > 0 || !r.machine.validation.warnings.is_empty() {
             panel =
                 panel.child(hint("Check Slices for geometry or machine warnings.").text_color(rgb(WARN)));
@@ -137,6 +225,59 @@ impl Slicer {
                 .text_color(rgb(WARN)),
             );
         }
+        let events = &r.job.events;
+        let selected = self.code_inspector.event.map(|(i, _)| i);
+        if !events.is_empty() {
+            let count = events.len();
+            let boundary = self
+                .playback
+                .current
+                .map_or(0, |m| events.partition_point(|e| e.before_move <= m));
+            let previous = (selected.unwrap_or(boundary) + count - 1) % count;
+            let next = selected.map_or(boundary, |i| i + 1) % count;
+            let label = selected.map_or_else(
+                || format!("{count} machine events"),
+                |i| {
+                    let event = events[i];
+                    format!("{} / {count} · {:?}", i + 1, event.phase)
+                },
+            );
+            panel = panel.child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        small_button("prior-event", "‹ Event")
+                            .on_click(cx.listener(move |s, _, _, cx| s.inspect_event(previous, None, cx))),
+                    )
+                    .child(label)
+                    .child(
+                        small_button("next-event", "Event ›")
+                            .on_click(cx.listener(move |s, _, _, cx| s.inspect_event(next, None, cx))),
+                    ),
+            );
+            if let Some(i) = selected {
+                panel = panel.child(
+                    div()
+                        .text_color(rgb(0x8bcaff))
+                        .child(events[i].action.description()),
+                );
+            } else if let Some(i) = self.playback.current.and_then(|m| r.cooling.index_at(m)) {
+                let t = r.thermal[i];
+                panel = panel.child(hint(format!(
+                    "Nozzle {} °C · bed {} °C · fan {}%",
+                    t.nozzle_c, t.bed_c, r.cooling.controls[i].fan_percent
+                )));
+            }
+        }
+        if !code.diagnostics.is_empty() {
+            return panel.children(
+                code.diagnostics
+                    .iter()
+                    .map(|message| hint(format!("G-code blocked · {message}")).text_color(rgb(WARN))),
+            );
+        }
         if code.line_count() == 0 {
             return panel.child(hint("No path commands on this plate."));
         }
@@ -147,6 +288,7 @@ impl Slicer {
                 group_thousands(i + 1),
                 self.top_layer + 1
             ),
+            (Some(line), None) => format!("Line {} · machine event", group_thousands(line + 1)),
             _ if self.playback.count == 0 => "Move playback unavailable".into(),
             _ => "Select a command to show its move".into(),
         };
@@ -195,15 +337,25 @@ impl Slicer {
                                     .child((line + 1).to_string()),
                             )
                             .child(div().flex_none().child(text.to_owned()));
-                        row.when_some(movement.filter(|&i| i < s.playback.count), |d, i| {
-                            let travel = report.machine.print.moves[i].kind == slicer::MoveKind::Travel;
+                        row.when_some(code.event_for_line(line), |d, i| {
                             d.cursor_pointer()
                                 .when(!selected, |d| d.hover(|d| d.bg(rgb(0x343a42))))
-                                .on_click(cx.listener(move |s, _, _, cx| {
-                                    s.playback.show_travel |= travel;
-                                    s.select_step(i, filament, cx);
-                                }))
+                                .on_click(
+                                    cx.listener(move |s, _, _, cx| s.inspect_event(i, Some(line), cx)),
+                                )
                         })
+                        .when_some(
+                            movement.filter(|&i| i < s.playback.count),
+                            |d, i| {
+                                let travel = report.machine.print.moves[i].kind == slicer::MoveKind::Travel;
+                                d.cursor_pointer()
+                                    .when(!selected, |d| d.hover(|d| d.bg(rgb(0x343a42))))
+                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                        s.playback.show_travel |= travel;
+                                        s.select_step(i, filament, cx);
+                                    }))
+                            },
+                        )
                     })
                     .collect()
             }),
@@ -212,7 +364,7 @@ impl Slicer {
         .with_width_from_item(code.widest_line())
         .track_scroll(&self.code_inspector.scroll)
         .size_full();
-        let height = (f32::from(self.viewport_bounds.size.height) - top - 238.).clamp(96., 512.);
+        let height = (f32::from(self.viewport_bounds.size.height) - top - 294.).clamp(96., 512.);
         panel
             .child(
                 div()
@@ -254,6 +406,32 @@ mod tests {
             open: true,
             ..Default::default()
         };
+        let off = initial
+            .job
+            .events
+            .iter()
+            .position(|event| event.action == slicer::JobAction::HeatersOff)
+            .unwrap();
+        let second = initial.gcode.line_for_event(off).unwrap() + 1;
+        inspector.select_event(off, Some(second));
+        assert_eq!(inspector.line(&initial.gcode, None), Some(second));
+        assert_eq!(initial.gcode.event_for_line(second), Some(off));
+        assert_eq!(initial.gcode.move_for_line(second), None);
+        let mut dialect = options;
+        dialect.job.firmware.dialect = slicer::Dialect::Klipper;
+        let klipper = run(dialect);
+        inspector.refresh(Some(&initial), &klipper, None);
+        let selected = inspector.line(&klipper.gcode, None).unwrap();
+        assert_eq!(klipper.gcode.line(selected), Some("TURN_OFF_HEATERS"));
+        dialect.job.firmware.dialect = slicer::Dialect::Unsupported;
+        let blocked = run(dialect);
+        inspector.refresh(Some(&klipper), &blocked, None);
+        assert_eq!(inspector.event, Some((off, None)));
+        inspector.refresh(Some(&blocked), &initial, None);
+        assert_eq!(inspector.line(&initial.gcode, None), Some(second - 1));
+        dialect.job.lifecycle.park_lift_um = 0;
+        inspector.refresh(Some(&initial), &run(dialect), None);
+        assert!(inspector.event.is_none());
         for event in initial.machine.retraction.iter().take(2) {
             let i = event.before_move;
             let xyz = initial.gcode.line_for_move(i).unwrap();

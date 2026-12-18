@@ -7,6 +7,7 @@ use slicer::{MachineSettings, Planning, PrintArea, SpeedSettings};
 pub struct JobOverrides {
     fields: BTreeMap<OptionKey, f32>,
     pub seam: Option<Seam>,
+    pub dialect: Option<slicer::Dialect>,
 }
 impl JobOverrides {
     pub fn capture(&mut self, field: OptionKey, options: &PrintOptions) {
@@ -19,7 +20,7 @@ impl JobOverrides {
         self.fields.remove(&field);
     }
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty() && self.seam.is_none()
+        self.fields.is_empty() && self.seam.is_none() && self.dialect.is_none()
     }
 }
 
@@ -200,11 +201,40 @@ impl Registry {
         if let Some(t) = m.retract_min_travel_um {
             retraction.min_travel_um = t;
         }
+        let mut settings = slicer::JobSettings::default();
+        settings.thermal.nozzle_c = m.nozzle_c.or(m.first_nozzle_c).unwrap_or(0);
+        settings.thermal.first_nozzle_c = m.first_nozzle_c.unwrap_or(settings.thermal.nozzle_c);
+        settings.thermal.bed_c = m.bed_c.or(m.first_bed_c).unwrap_or(0);
+        settings.thermal.first_bed_c = m.first_bed_c.unwrap_or(settings.thermal.bed_c);
+        settings.fan = slicer::FanSettings {
+            first_layers: m.first_fan_layers.unwrap_or(1),
+            first_percent: m.first_fan_percent.unwrap_or(0),
+            min_percent: m.fan_min_percent.unwrap_or(0),
+            max_percent: m.fan_max_percent.unwrap_or(100),
+            threshold_ms: m.fan_threshold_ms.unwrap_or(0),
+        };
+        settings.slowdown = slicer::SlowdownSettings {
+            min_layer_ms: m.min_layer_ms.unwrap_or(0),
+            min_print_mm_s: m.min_print_mm_s.unwrap_or(10),
+        };
+        let fw = &config.firmware;
+        settings.firmware = slicer::Firmware {
+            dialect: match fw.dialect.to_ascii_lowercase().as_str() {
+                "marlin" | "marlin2" | "marlin_legacy" => slicer::Dialect::Marlin,
+                "klipper" => slicer::Dialect::Klipper,
+                _ => slicer::Dialect::Unsupported,
+            },
+            heated_bed: fw.heated_bed.unwrap_or(true),
+            part_fan: fw.part_fan.unwrap_or(true),
+            origin_um: machine.origin_um,
+            relative_e: fw.relative_e.unwrap_or(true),
+        };
         let inherited = PrintOptions {
             slice: p.slice,
             strength: p.strength,
             bed_size: machine.bed_um.map(|v| v as f32 / 1000.),
             planning: Planning {
+                job: settings,
                 profile: machine.motion,
                 widths: p.widths,
                 seam: p.seam,
@@ -227,7 +257,10 @@ impl Registry {
         for key in OptionKey::ALL {
             use OptionKey::*;
             let (id, meta) = match key {
-                Diameter | Multiplier | MaxFlow => (material, &mat.meta),
+                FirstNozzle | Nozzle | FirstBed | Bed | FirstFanLayers | FirstFan | FanMin | FanMax
+                | FanThreshold | MinLayerTime | MinPrintSpeed | Diameter | Multiplier | MaxFlow => {
+                    (material, &mat.meta)
+                }
                 RetractDistance if m.retract_distance_um.is_some() => (material, &mat.meta),
                 RetractSpeed if m.retract_speed_mm_s.is_some() => (material, &mat.meta),
                 MinTravel if m.retract_min_travel_um.is_some() => (material, &mat.meta),
@@ -239,6 +272,8 @@ impl Registry {
             let origin = if let Some(value) = job.overrides.fields.get(&key) {
                 key.set(&mut options, *value);
                 Arc::from("Job override")
+            } else if matches!(key, StartupPrime | ParkLift) {
+                Arc::from("Generic lifecycle")
             } else {
                 meta.origins.get(&key).unwrap_or(&id.name).clone()
             };
@@ -246,6 +281,19 @@ impl Registry {
         }
         if let Some(seam) = job.overrides.seam {
             options.planning.seam = seam;
+        }
+        if let Some(dialect) = job.overrides.dialect {
+            options.planning.job.firmware.dialect = dialect;
+        }
+        let selected = options.planning.job;
+        if selected.firmware.dialect == slicer::Dialect::Unsupported {
+            warnings.push(format!("Unsupported dialect · {}", fw.dialect));
+        }
+        if selected.thermal.first_nozzle_c == 0 || selected.thermal.nozzle_c == 0 {
+            warnings.push("Missing nozzle temperature · set the target in Job.".into());
+        }
+        if selected.fan.min_percent > selected.fan.max_percent {
+            warnings.push("Fan minimum exceeds maximum. Using the maximum as the limit.".into());
         }
         let [min, max] = tool.layer_range_um;
         for (label, h) in [

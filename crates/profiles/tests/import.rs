@@ -136,3 +136,74 @@ fn malformed_presets_are_isolated_and_fallbacks_are_visible() {
     assert!(!r.processes[&id("Draft")].meta.diagnostics.is_empty());
     assert!(!r.materials[&id("Valid")].meta.diagnostics.is_empty());
 }
+
+#[test]
+fn imported_thermal_cooling_and_firmware_reach_the_job_without_templates() {
+    let r=Bundle::new().load(vec![
+        ("machine",json!({"name":"Printer","printable_area":["-50x-50","50x-50","50x50","-50x50"],
+            "nozzle_diameter":"0.4","printable_height":"100","gcode_flavor":"klipper","machine_start_gcode":"START_SECRET","machine_end_gcode":"END_SECRET"})),
+        ("process",json!({"name":"Standard","layer_height":"0.2"})),
+        ("filament",json!({"name":"Parent","instantiation":"false","nozzle_temperature":"205","hot_plate_temp":55,"fan_min_speed":"25%","fan_max_speed":"88%","fan_cooling_layer_time":"13.5","close_fan_the_first_x_layers":"2","first_x_layer_fan_speed":"5%","slow_down_layer_time":"7.25","slow_down_min_speed":"12"})),
+        ("filament",json!({"name":"PLA","inherits":"Parent","nozzle_temperature_initial_layer":215,"filament_start_gcode":"VENDOR_PURGE"})),
+        ("filament",json!({"name":"Other","inherits":"Parent","slow_down_for_layer_cooling":"0"})),
+        ("filament",json!({"name":"Bad fan","inherits":"Parent","fan_max_speed":"101%"})),
+    ]);
+    assert_eq!(r.diagnostics.len(), 1);
+    let mut job = r.job_for(&id("Printer"), None).unwrap();
+    job.materials[0] = id("PLA");
+    let resolved = r.resolve(&job).unwrap();
+    let o = resolved.options;
+    let settings = o.planning.job;
+    assert_eq!(settings.firmware.dialect, slicer::Dialect::Klipper);
+    assert_eq!(settings.firmware.origin_um, [-50000, -50000]);
+    assert_eq!(
+        settings.thermal,
+        slicer::ThermalSettings {
+            first_nozzle_c: 215,
+            nozzle_c: 205,
+            first_bed_c: 55,
+            bed_c: 55
+        }
+    );
+    assert_eq!(
+        settings.fan,
+        slicer::FanSettings {
+            first_layers: 2,
+            first_percent: 5,
+            min_percent: 25,
+            max_percent: 88,
+            threshold_ms: 13500
+        }
+    );
+    assert_eq!(settings.slowdown.min_layer_ms, 7250);
+    assert_eq!(settings.slowdown.min_print_mm_s, 12);
+    assert_eq!(&*resolved.origins[&OptionKey::FirstBed], "Parent");
+    assert_eq!(&*resolved.origins[&OptionKey::FirstNozzle], "PLA");
+    let engine = slicer::Slicer::default();
+    let mut p = mesh::Plate::default();
+    resolved.update_plate(&mut p);
+    p.add("sample", mesh::Mesh::cuboid([0.; 3], [7., 7., 1.]))
+        .unwrap();
+    let plan = engine.plan_in_area(
+        &p,
+        o.slice,
+        o.strength,
+        &Default::default(),
+        o.planning,
+        resolved.area,
+    );
+    let report = engine
+        .slice(plan, &std::sync::atomic::AtomicBool::new(false))
+        .unwrap();
+    let code = report.gcode.as_str();
+    assert!(code.contains("M109 S215"));
+    assert!(code.contains("SET_HEATER_TEMPERATURE HEATER=extruder TARGET=205"));
+    assert!(code.contains("TURN_OFF_HEATERS"));
+    for token in ["START_SECRET", "END_SECRET", "VENDOR_PURGE"] {
+        assert!(!code.contains(token));
+    }
+    job.materials[0] = id("Other");
+    let disabled = r.resolve(&job).unwrap();
+    assert_eq!(disabled.options.planning.job.slowdown.min_layer_ms, 0);
+    assert_eq!(&*disabled.origins[&OptionKey::MinLayerTime], "Other");
+}

@@ -58,8 +58,8 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
    the layer view.
 7. In **Process → Global → Speed**, lower **Max volumetric flow** to 3 mm³/s.
    With default layer heights, the wall and infill moves slow down. Look for
-   **Speed**, **Kinematics**, **Timing**, **Estimate**, **Commands** and **G-code**
-   to run while geometry stays cached.
+   **Speed**, **Kinematics**, **Layer times**, **Cooling**, **Timing**, **Estimate**,
+   **Commands**, **Print job** and **G-code** to run while geometry stays cached.
    Compare **Req. speed** with **Avg. speed**. Both use a scale from zero
    to the highest requested speed on the plate. **Avg. flow** shows the
    volume per move divided by its duration, scaled to the peak instantaneous
@@ -84,10 +84,19 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
     in yellow. Retract and prime lines select the move immediately following
     them. Drag the move slider or use ←/→ to follow the motion in the listing.
     Switch from **Plain** to **Annotated**, then return to **Slices**.
-    Only the **G-code** node should run on the first change. Click **Commands**
-    or **G-code** in the graph for counts, cache keys and a link to the listing.
-    This preview assumes the nozzle is already at the first extrusion point.
-    **Do not send it to a printer.**
+    Only the **G-code** node should run on the first change. Click a blue
+    machine command or use **‹ Event** and **Event ›** to step through
+    startup, target changes, cooling waits and shutdown.
+11. In **Process → Global → Job**, change the initial nozzle temperature.
+    With a warm cache, **Thermal**, **Print job** and **G-code** run. Change
+    the initial fan speed to see **Cooling** run in place of **Thermal**.
+    Switching between **Marlin** and **Klipper** reuses the same print job.
+    **Profile** restores the selected printer’s dialect.
+12. On a small cube, set **Minimum layer time** to 30 s. Inspect **Slowdown**
+    and **Layer times**. Compare the nominal and final duration, then check
+    the fan, temperature and cooling wait in **Slices**. Switch between
+    **By layer** and **By object** on a plate with two cubes to see which
+    paths share a cooling interval. **Do not send the preview to a printer.**
 
 The Slices graph follows the typed port dependencies. It expands one object
 at a time and groups the other branches at the input to **Plate**. Dashed
@@ -147,9 +156,11 @@ Try the 0.4 mm X1 Carbon and H2C configurations with the equivalent 0.20 mm
 Standard process on a small plate. When effective geometry and ordering
 match, both use the same print paths. Different motion limits, retraction,
 flow and reach affect their own downstream stages. Selecting another material
-can change the multiplier, flow limit or retraction. Temperature and fan
-settings alone have no execution stage yet. Returning to the original
-selection can reuse the entire cached evaluation while it remains resident.
+can change the multiplier, flow limit, retraction, thermal targets or cooling
+policy. The adapter reads initial and regular nozzle and hot plate temperatures,
+initial fan layers, fan limits, fan threshold, minimum layer time and minimum
+print speed. Disabling layer slowdown in a preset gives a minimum time of
+zero. Returning to an earlier selection can reuse its cached evaluation.
 
 ### Rust API
 
@@ -174,10 +185,10 @@ The adapter uses standard-flow entries, one active tool, classic walls and
 rectilinear fill. All walls use the outer wall speed and both skins use the
 internal solid speed. Unsupported seam modes fall back to rear. Relative
 role widths use the base process width. Vendor compatibility expressions
-are listed as unevaluated. Tool offsets and the original bed origin are
-metadata for future firmware lowering. The preview uses plate coordinates.
-**Vendor procedures are inert. G-code is still the inspection-only motion
-body, without machine startup, shutdown, heating, cooling or tool changes.**
+are listed as unevaluated. The viewport uses plate coordinates. The emitter
+adds the original bed origin once and assumes that the active tool is
+already selected and firmware handles tool offsets. **Vendor procedures
+stay inert.** The inspection listing uses generic machine actions.
 
 ## How slicing works
 
@@ -186,9 +197,10 @@ visible objects. `Slicer::plan_with` also accepts explicit `Planning` options.
 `Slicer::slice` evaluates the independent leaves `plan.estimate`, `plan.validation`
 and `plan.gcode` together. The report retains the estimate in `run.value`,
 resolved motion and diagnostics in `machine`, assembled geometry in `plate`,
-the typed `commands` and formatted `gcode` artifacts, and an execution trace.
-Headless callers can evaluate any leaf independently or stop at `plan.print`
-for geometric motion or `plan.commands` for the firmware-independent body.
+the `layer_times`, `thermal` and `cooling` plans, the typed `commands` and
+`job` artifacts, formatted `gcode` and an execution trace. Headless callers
+can stop at `plan.print` for geometric motion, `plan.commands` for the
+motion body or `plan.job` for the complete firmware-independent job.
 
 ```text
 per object    mesh + Z + layer heights → batched contours
@@ -216,12 +228,18 @@ machine       PrintPlan + extrusion multiplier → extrusion
               PrintPlan + retraction settings → retract and prime commands
               PrintPlan + XYZ axis limits → motion limits
               motion limits + speed + retract stops + corner setting → kinematics
-              extrusion + kinematics + retraction → timing
+              nominal kinematics + runs + limits + speed + retraction → optional slowdown
+              extrusion + final kinematics + retraction → timing
               timing + filament consumption → estimate
-              PrintPlan + bounds + build volume + reach + exclusions + clearance → validation
+              PrintPlan + bounds + build volume + reach + exclusions + clearance + park lift → validation
 
-output        PrintPlan + extrusion + feed ceilings + retraction → Commands
-              Commands + linear E mapping + formatting style → G-code
+job           initial layer flags + temperature targets → thermal
+              endpoints + prime volume + park lift → lifecycle
+              runs + nominal and final kinematics + retraction → layer times
+              layer times + fan policy + minimum time → cooling
+              PrintPlan + extrusion + final feed ceilings + retraction → commands
+              commands + lifecycle + thermal + cooling → PrintJob
+              PrintJob + linear E mapping + firmware + style → G-code
 ```
 
 The slicer rounds local XY to integer micrometres, unions closed contours
@@ -309,16 +327,23 @@ illustrative and have no association with a specific printer.
   the start, the end and filament-only commands require a stop. A short
   move has a triangular speed profile when its ramps meet before it reaches
   the feed ceiling. Longer moves can cruise at that ceiling.
-- **Timing** sums modeled XYZ times and the constant-speed duration of both
-  sides of each retraction. It excludes heating, homing, extruder acceleration
-  and firmware-specific overhead. Changing retraction speed preserves the
-  stop indices used by kinematics.
+- **Slowdown** appears when the minimum layer time is positive. Each short
+  layer gets a common extrusion speed scale. The solver leaves travel feeds
+  alone and respects both the minimum print speed and any lower existing
+  feed limit. A binary search uses a conservative duration bound, then
+  the planner solves junctions and acceleration again. A layer still short
+  at the floor gets a stop and a millisecond wait. The final time can
+  exceed the target. An unchanged feed projection reuses **Commands**.
+- **Timing** sums modeled XYZ times, retraction and recovery, and cooling
+  waits. Heating, homing, initial positioning, startup purge, parking,
+  extruder acceleration and firmware overhead are excluded. Material totals
+  cover deposited paths and exclude the startup purge.
 - **Estimate** combines the cached timing and filament totals in constant
   time. Headless callers can request `plan.timing` or `plan.filament`
   independently. A missing or zero filament diameter prevents linear E
   conversion but leaves timing and volumetric commands available.
 - **Validation** checks visible mesh bounds, deposited bead extents and
-  travel segments, including lifts. On a sequential plate, it also sweeps
+  travel segments, including lifts, and the final park height. On a sequential plate, it also sweeps
   a square toolhead footprint against the bounding boxes of finished parts,
   including the descent to the next part. It uses a conservative gantry
   spanning the full bed. Warnings are grouped by object, cause and obstacle.
@@ -342,36 +367,58 @@ is the machine-limited feed ceiling used by the emitter. The modeled
 entry, peak and exit speeds describe the estimated motion under that ceiling.
 Supports, bridges, thin-wall and gap recovery remain outside the preview.
 
-### G-code inspection
+### Print jobs and G-code inspection
 
-**Commands** preserves the execution order of either print sequence. The
-single-tool `CommandStream` records the required start position and typed
-travel, extrusion, retract and prime commands. `Command::Extrude` carries
-`volume_mm3`. Retract and prime distances remain linear filament lengths.
-Kinematics exposes the feed
-ceilings as a separate output. Changing only acceleration or junction deviation
-can change the estimate while preserving both output stages. Validation runs
-independently so warnings remain inspectable.
+`Planning::job` separates thermal, fan, slowdown, lifecycle and firmware
+settings. **Travel** indexes contiguous XYZ move ranges in execution order.
+Each range includes the travel into that layer. By layer, objects at the
+same height share an interval. By object, each object gets its own intervals
+and first-layer settings. Empty visits produce no machine events.
 
-**G-code** emits a deterministic Marlin-style motion body. The header records
-the assumed start in a comment, then selects millimetres (`G21`), absolute
-XYZ (`G90`) and relative filament (`M83`). The emitter converts each deposit
-to linear E using the active mapping. Each command becomes one `G1` line.
-XYZ retains integer micrometre precision. Feed is converted to mm/min and
-rounded down to 0.001 mm/min. Deposition carries rounding error between
-segments at six decimal places. Retraction and prime use exactly opposite E
-distances. `Planning::gcode` selects `GcodeStyle::Plain` or `Annotated`.
-Empty jobs produce an empty listing.
+**Thermal** consumes only the first-layer flags and temperature targets.
+**Layer times** reduces the move stream once, including filament-only moves.
+**Cooling** uses the nominal time to interpolate between maximum fan at the
+minimum layer time and minimum fan at the fan threshold. A zero threshold
+selects a constant maximum. The initial layer count and fan percentage take
+precedence. Fan edits reuse the timing reduction. A cooling wait cannot
+reduce the planned fan speed.
 
-`report.gcode.as_str()` returns the text. `line`, `move_for_line` and
-`line_for_move` use zero-based indices in Rust. The virtualized inspector
-displays one-based numbers and only lays out visible rows. Header lines
-have no move. A move points to its XYZ line, even when a filament command
-precedes it. Without GPU playback the listing remains readable.
+**Commands** preserves the execution order of either sequence. Deposits
+carry volume in mm³. Retract and recovery distances are linear filament
+lengths. **Lifecycle** uses only the first and last coordinates and its
+own settings. **Print job** wraps the shared command body with ordered
+`JobEvent` records at XYZ move boundaries. At startup it waits for positive
+bed and nozzle targets, sets the fan, homes, positions at the first path
+and primes in place. Subsequent target changes are non-blocking. A cooling
+wait precedes the next layer or shutdown. The generic ending lifts vertically,
+finishes moves and disables the part fan, heaters and motors. A zero
+prime volume or park lift skips that step. Empty plates have no events.
 
-The motion body omits homing, heating, initial positioning, startup priming,
-parking and shutdown. It is for inspection only. There is no print or export
-action.
+**G-code** consumes the job and linear E mapping. `Firmware::emit` can
+also lower an existing job directly. Marlin and Klipper use absolute XYZ
+and relative E. The Marlin listing includes `G21`, uses `M104` and `M140`
+for target changes and shuts down each heater separately. Klipper uses
+`SET_HEATER_TEMPERATURE` and `TURN_OFF_HEATERS`. The emitters assume one
+active tool. Unsupported dialects, unavailable requested bed or fan features,
+missing nozzle targets and lack of relative E support produce diagnostics
+and an empty listing. The typed job and geometry remain inspectable.
+Changing dialect or annotation style affects only this final stage.
+
+The emitter converts deposition and startup prime volume to linear E with
+the selected filament diameter. XYZ retains integer micrometre precision.
+Feed is rounded down to 0.001 mm/min. Deposition carries rounding error
+between segments at six decimal places. Retraction and recovery use exactly
+opposite E distances. `Planning::gcode` selects plain or annotated output.
+
+`report.gcode.as_str()` returns the text. `line`, `move_for_line`,
+`line_for_move`, `event_for_line` and `line_for_event` use zero-based indices.
+A filament-only recovery or retract maps to its following XYZ move. Machine
+events have their own mapping, including events that span multiple lines.
+The inspector displays one-based numbers and only lays out visible rows.
+
+**Inspection only.** Generic homing, positioning, priming, cooling waits and
+parking have no printer-specific safety certification. There are no vendor
+scripts, tool changes, file export or printer controls in this preview.
 
 ### Reuse and preview budgets
 
@@ -539,6 +586,8 @@ selective recomputation, tool reach and warm returns. With both machine
 profiles installed, it also checks X1 Carbon and H2C using the local Bambu bundle.
 `crates/slicer/tests/gcode.rs` parses both output styles and print sequences
 to check coordinates, feeds, net filament, line links and cache reuse.
+`crates/slicer/tests/job.rs` checks the job timeline, event links, heater
+and fan transitions, cooling math, firmware capabilities and cache reuse.
 With a GPU, `crates/viewport/tests/render_cube.rs` checks rendered pixels
 for the whole preview, isolated stages, move playback and metric colors.
 It writes images including `target/test-output/paths.png` and `target/test-output/motion.png`.

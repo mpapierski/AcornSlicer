@@ -182,8 +182,8 @@ impl Stage for Deposition {
     }
 }
 
-/// Converts deposited volume into linear E. Retraction and prime distances
-/// are already lengths of filament and never pass through this mapping.
+/// Converts deposits and the startup purge volume into linear E.
+/// A retraction and its recovery are already lengths of filament.
 #[derive(Clone, Copy, Debug)]
 pub struct FilamentMapping {
     area_mm2: f64,
@@ -262,7 +262,7 @@ fn xy_um(from: Position, to: Position) -> f64 {
 #[derive(Clone, Copy, Debug)]
 pub struct Rate {
     pub requested_mm_s: u32,
-    /// After volumetric flow limiting. Motion::feed_mm_s also applies axis limits.
+    /// After volumetric flow limiting. Motion::feed_mm_s also applies axis and cooling limits.
     pub actual_mm_s: f64,
     pub flow_mm3_s: f64,
 }
@@ -428,6 +428,7 @@ impl Stage for RetractionSettings {
 pub struct Timing {
     pub motion_seconds: f64,
     pub retraction_seconds: f64,
+    pub cooling_seconds: f64,
     pub peak_speed_mm_s: f64,
     pub max_average_mm_s: f64,
     pub peak_flow_mm3_s: f64,
@@ -435,13 +436,14 @@ pub struct Timing {
 }
 impl Timing {
     pub fn seconds(&self) -> f64 {
-        self.motion_seconds + self.retraction_seconds
+        self.motion_seconds + self.retraction_seconds + self.cooling_seconds
     }
 }
 impl Hash for Timing {
     fn hash<H: Hasher>(&self, h: &mut H) {
         self.motion_seconds.to_bits().hash(h);
         self.retraction_seconds.to_bits().hash(h);
+        self.cooling_seconds.to_bits().hash(h);
         self.peak_speed_mm_s.to_bits().hash(h);
         self.max_average_mm_s.to_bits().hash(h);
         self.peak_flow_mm3_s.to_bits().hash(h);
@@ -459,17 +461,18 @@ impl Stage for EstimateTime {
     type Output = Timing;
     const NAME: &'static str = "Timing";
     fn settings(&self) -> String {
-        "Acceleration-aware XYZ · constant-speed retract and prime".into()
+        "XYZ · retract and prime · cooling waits".into()
     }
     fn run(&self, input: &Self::Input) -> Result<Timing> {
         let (extrusion, kinematics) = &*input.0;
         let mut result = Timing {
+            motion_seconds: kinematics.totals.seconds,
+            peak_speed_mm_s: kinematics.totals.peak_mm_s,
             limited_moves: kinematics.flow_limited,
+            cooling_seconds: kinematics.waits.iter().map(|(_, ms)| *ms as f64 / 1000.).sum(),
             ..Default::default()
         };
         for (i, (d, motion)) in extrusion.deposits.iter().zip(&kinematics.moves).enumerate() {
-            result.motion_seconds += motion.seconds;
-            result.peak_speed_mm_s = result.peak_speed_mm_s.max(motion.peak_mm_s);
             result.max_average_mm_s = result.max_average_mm_s.max(d.length_mm / motion.seconds);
             result.peak_flow_mm3_s = result
                 .peak_flow_mm3_s

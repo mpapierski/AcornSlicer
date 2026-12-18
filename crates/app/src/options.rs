@@ -5,6 +5,9 @@ pub use profiles::{OptionKey, PrintOptions};
 /// Printer and process settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptionGroup {
+    Thermal,
+    Cooling,
+    Lifecycle,
     Bed,
     Quality,
     Strength,
@@ -19,6 +22,9 @@ pub enum OptionGroup {
 impl OptionGroup {
     pub fn title(self) -> &'static str {
         match self {
+            OptionGroup::Thermal => "Temperatures",
+            OptionGroup::Cooling => "Part cooling",
+            OptionGroup::Lifecycle => "Startup and shutdown",
             OptionGroup::Bed => "Build volume",
             OptionGroup::Velocity => "Maximum axis speeds",
             OptionGroup::Acceleration => "Acceleration and corners",
@@ -71,6 +77,19 @@ impl OptionEditor for OptionKey {
             decimals,
         };
         match self {
+            Self::FirstNozzle => field("Initial nozzle", "°C", 5.0, 1.0, 600.0, 0),
+            Self::Nozzle => field("Nozzle", "°C", 5.0, 1.0, 600.0, 0),
+            Self::FirstBed => field("Initial bed", "°C", 5.0, 0.0, 250.0, 0),
+            Self::Bed => field("Bed", "°C", 5.0, 0.0, 250.0, 0),
+            Self::FirstFanLayers => field("Initial layers", "", 1.0, 0.0, 100.0, 0),
+            Self::FirstFan => field("Initial fan", "%", 5.0, 0.0, 100.0, 0),
+            Self::FanMin => field("Minimum fan", "%", 5.0, 0.0, 100.0, 0),
+            Self::FanMax => field("Maximum fan", "%", 5.0, 0.0, 100.0, 0),
+            Self::FanThreshold => field("Fan threshold", "s", 1.0, 0.0, 600.0, 2),
+            Self::MinLayerTime => field("Minimum layer time", "s", 0.5, 0.0, 600.0, 2),
+            Self::MinPrintSpeed => field("Minimum print speed", "mm/s", 1.0, 1.0, 500.0, 0),
+            Self::StartupPrime => field("Startup prime", "mm³", 0.1, 0.0, 100.0, 2),
+            Self::ParkLift => field("Park lift", "mm", 0.5, 0.0, 100.0, 2),
             Self::FirstWidth => field("First width (0 = auto)", "mm", 0.01, 0., 3., 3),
             Self::OuterWidth => field("Outer wall width", "mm", 0.01, 0.05, 3., 3),
             Self::InnerWidth => field("Inner wall width", "mm", 0.01, 0.05, 3., 3),
@@ -153,6 +172,15 @@ impl OptionEditor for OptionKey {
 
     fn group(self) -> OptionGroup {
         match self {
+            Self::FirstNozzle | Self::Nozzle | Self::FirstBed | Self::Bed => OptionGroup::Thermal,
+            Self::FirstFanLayers
+            | Self::FirstFan
+            | Self::FanMin
+            | Self::FanMax
+            | Self::FanThreshold
+            | Self::MinLayerTime
+            | Self::MinPrintSpeed => OptionGroup::Cooling,
+            Self::StartupPrime | Self::ParkLift => OptionGroup::Lifecycle,
             OptionKey::Walls | OptionKey::Infill | OptionKey::TopLayers | OptionKey::BottomLayers => {
                 OptionGroup::Strength
             }

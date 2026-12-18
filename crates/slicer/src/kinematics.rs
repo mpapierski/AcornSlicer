@@ -167,14 +167,31 @@ impl Hash for Feeds {
     }
 }
 
+/// Cached for constant-time comparison of nominal and cooled motion in Preview.
+#[derive(Default)]
+pub struct MotionTotals {
+    pub seconds: f64,
+    pub peak_mm_s: f64,
+}
+impl Hash for MotionTotals {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.seconds.to_bits().hash(h);
+        self.peak_mm_s.to_bits().hash(h);
+    }
+}
+
 #[derive(Hash, Default)]
 pub struct KinematicPlan {
+    pub totals: MotionTotals,
     pub moves: Vec<Motion>,
     pub(crate) feeds: Artifact<Feeds>,
     pub axis_limited: usize,
     pub acceleration_limited: usize,
     pub flow_limited: usize,
     pub max_requested_mm_s: u32,
+    pub slowed_moves: usize,
+    /// Sorted (move boundary, milliseconds) cooling waits.
+    pub waits: Vec<(usize, u32)>,
 }
 
 #[derive(Hash)]
@@ -197,11 +214,28 @@ impl Stage for Kinematics {
     }
     fn run(&self, input: &Self::Input) -> Result<KinematicPlan> {
         let (limits, speeds) = &*input.0;
+        self.solve(limits, speeds, &input.1, None)
+    }
+    fn bytes(p: &KinematicPlan) -> usize {
+        p.moves.capacity() * size_of::<Motion>()
+            + p.feeds.0.capacity() * size_of::<f64>()
+            + p.waits.capacity() * size_of::<(usize, u32)>()
+    }
+}
+impl Kinematics {
+    pub(crate) fn solve(
+        &self,
+        limits: &MotionLimits,
+        speeds: &SpeedPlan,
+        stops: &[usize],
+        caps: Option<&[f64]>,
+    ) -> Result<KinematicPlan> {
         let n = limits.len();
         if speeds.len() != n {
             return Err("Speed and limit counts disagree".into());
         }
-        let feed = |i: usize| limits[i].velocity_mm_s.min(speeds[i].actual_mm_s);
+        let feed =
+            |i: usize| caps.map_or_else(|| limits[i].velocity_mm_s.min(speeds[i].actual_mm_s), |v| v[i]);
         // Work in squared velocity. The two outer junctions are at rest.
         let mut junction = vec![0.; n + 1];
         let deviation = self.junction_deviation_um as f64 / 1000.;
@@ -215,7 +249,7 @@ impl Stage for Kinematics {
             }
             junction[i] = cap;
         }
-        for &stop in input.1.iter() {
+        for &stop in stops {
             junction[stop] = 0.;
         }
         // Brake early enough for every later junction, then enforce what
@@ -243,6 +277,8 @@ impl Stage for Kinematics {
             let peak = peak2.sqrt();
             let ramp_mm = ((peak2 - start) + (peak2 - end)) / (2. * a);
             let seconds = ((peak - entry) + (peak - exit)) / a + (limit.length_mm - ramp_mm).max(0.) / peak;
+            plan.totals.seconds += seconds;
+            plan.totals.peak_mm_s = plan.totals.peak_mm_s.max(peak);
             plan.moves.push(Motion {
                 feed_mm_s: ceiling,
                 entry_mm_s: entry,
@@ -251,15 +287,12 @@ impl Stage for Kinematics {
                 seconds,
             });
             plan.flow_limited += usize::from(rate.actual_mm_s < rate.requested_mm_s as f64);
-            plan.axis_limited += usize::from(ceiling < rate.actual_mm_s);
+            plan.axis_limited += usize::from(limit.velocity_mm_s < rate.actual_mm_s);
             plan.acceleration_limited += usize::from(peak2 < ceiling * ceiling);
             plan.max_requested_mm_s = plan.max_requested_mm_s.max(rate.requested_mm_s);
         }
         plan.feeds = Artifact::new(Feeds(plan.moves.iter().map(|m| m.feed_mm_s).collect()));
         Ok(plan)
-    }
-    fn bytes(p: &KinematicPlan) -> usize {
-        p.moves.capacity() * size_of::<Motion>() + p.feeds.0.capacity() * size_of::<f64>()
     }
 }
 
@@ -283,6 +316,7 @@ mod tests {
                 })
                 .collect(),
             travels: points.len(),
+            ..Default::default()
         };
         let axes = AxisLimits {
             velocity_mm_s: [10, 20, 2],

@@ -338,6 +338,32 @@ impl Slicer {
         group
     }
 
+    pub(super) fn render_firmware(&self, cx: &mut Context<Self>) -> Div {
+        use slicer::Dialect;
+        let current = self.profiles.job.overrides.dialect;
+        let inherited = self.profiles.resolved.inherited.planning.job.firmware.dialect;
+        let mut row = div().flex().gap_1().items_center();
+        for (id, label, dialect) in [
+            ("profile-dialect", "Profile", None),
+            ("marlin-dialect", "Marlin", Some(Dialect::Marlin)),
+            ("klipper-dialect", "Klipper", Some(Dialect::Klipper)),
+        ] {
+            row = row.child(
+                scope_pill(id, label, dialect == current)
+                    .px_2()
+                    .on_click(cx.listener(move |s, _, _, cx| {
+                        let mut job = s.profiles.job.clone();
+                        job.overrides.dialect = dialect;
+                        s.set_job(Ok(job), cx);
+                    })),
+            );
+        }
+        settings_group("Firmware")
+            .child(row)
+            .child(hint(format!("Profile · {inherited:?}  /  Inspection only")))
+            .child(hint("Generic procedures · imported scripts stay inactive."))
+    }
+
     pub(super) fn render_profiles(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.profiles;
         let job = &state.job;

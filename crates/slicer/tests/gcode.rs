@@ -50,14 +50,27 @@ fn check_body(report: &Report) {
     );
     assert!(lines[0].contains("Inspection only"));
     let [x, y, z] = machine.print.start.unwrap().map(|um| um as f64 / 1000.);
-    assert_eq!(lines[1], format!("; Assumed start X{x:.3} Y{y:.3} Z{z:.3}"));
-    assert_eq!(lines[2..5], ["G21", "G90", "M83"]);
-    for i in 0..5 {
+    let positioning = report
+        .job
+        .events
+        .iter()
+        .position(|e| matches!(e.action, slicer::JobAction::Position { .. }))
+        .unwrap();
+    let line = lines[code.line_for_event(positioning).unwrap()];
+    assert_eq!(
+        line.split(" ; ").next().unwrap(),
+        format!("G1 X{x:.3} Y{y:.3} Z{z:.3} F300")
+    );
+    assert_eq!(lines[1..4], ["G21", "G90", "M83"]);
+    let body_lines: Vec<_> = (0..lines.len())
+        .filter(|&line| code.move_for_line(line).is_some())
+        .collect();
+    for i in 0..4 {
         assert_eq!(code.move_for_line(i), None);
     }
     assert_eq!(machine.print.start, report.commands.start);
-    assert_eq!(lines.len() - 5, report.commands.steps.len());
-    assert_eq!(lines.len() - 5, machine.steps().count());
+    assert_eq!(body_lines.len(), report.commands.steps.len());
+    assert_eq!(body_lines.len(), machine.steps().count());
     assert_eq!(code.line(lines.len()), None);
     assert_eq!(code.move_for_line(lines.len()), None);
     assert_eq!(code.line_for_move(machine.print.moves.len()), None);
@@ -70,7 +83,7 @@ fn check_body(report: &Report) {
     let diameter_um = report.plan.planning.machine.extrusion.filament_diameter_um;
     let area = std::f64::consts::PI * (diameter_um as f64 / 2000.).powi(2);
     for (offset, step) in machine.steps().enumerate() {
-        let line = offset + 5;
+        let line = body_lines[offset];
         let text = lines[line];
         assert_eq!(code.line(line), Some(text));
         assert_eq!(code.move_for_line(line), Some(index));
@@ -188,7 +201,12 @@ fn diameter_edits_only_change_deposited_e_and_material_totals() {
             initial.gcode.move_for_line(line),
             changed.gcode.move_for_line(line)
         );
-        if before.ends_with("; extrude") {
+        if before.ends_with("; extrude")
+            || initial
+                .gcode
+                .event_for_line(line)
+                .is_some_and(|e| matches!(initial.job.events[e].action, slicer::JobAction::Prime { .. }))
+        {
             fn without_e(s: &str) -> impl Iterator<Item = &str> {
                 s.split_whitespace().filter(|w| !w.starts_with('E'))
             }
@@ -244,13 +262,20 @@ fn formatting_timing_and_validation_do_not_invalidate_the_motion_body() {
     assert_ne!(annotated.gcode.fingerprint(), base.gcode.fingerprint());
     assert_eq!(
         annotated.event(&annotated.plan.gcode).unwrap().input,
-        slicer::Fingerprint::of(&(&base.commands, &base.machine.filament.mapping))
+        slicer::Fingerprint::of(&(&base.job, &base.machine.filament.mapping))
     );
     options.profile.axes.acceleration_mm_s2 = [120, 120, 20];
     let timing = preview(&s, &plate, options);
     assert_eq!(
         ran(&timing),
-        ["Estimate", "Kinematics", "Motion limits", "Timing"]
+        [
+            "Cooling",
+            "Estimate",
+            "Kinematics",
+            "Layer times",
+            "Motion limits",
+            "Timing"
+        ]
     );
     assert_ne!(timing.run.value.seconds(), annotated.run.value.seconds());
     assert_eq!(timing.gcode.fingerprint(), annotated.gcode.fingerprint());
@@ -264,10 +289,13 @@ fn formatting_timing_and_validation_do_not_invalidate_the_motion_body() {
         ran(&capped),
         [
             "Commands",
+            "Cooling",
             "Estimate",
             "G-code",
             "Kinematics",
+            "Layer times",
             "Motion limits",
+            "Print job",
             "Timing"
         ]
     );
@@ -293,11 +321,23 @@ fn geometry_commands_gcode_and_checks_can_be_requested_independently() {
     assert!(print.output(&plan.commands).is_none());
     let commands = s.engine.evaluate(&plan.commands, &stop).unwrap();
     assert!(commands.output(&plan.gcode).is_none());
+    assert!(commands.output(&plan.job).is_none());
+    assert!(commands.output(&plan.thermal).is_none());
+    assert!(commands.output(&plan.lifecycle).is_none());
     assert!(commands.output(&plan.filament).is_none());
     assert!(commands.output(&plan.timing).is_none());
     assert!(commands.output(&plan.estimate).is_none());
     assert!(commands.output(&plan.validation).is_none());
+    let job = s.engine.evaluate(&plan.job, &stop).unwrap();
+    assert!(job.output(&plan.gcode).is_none());
+    assert!(job.output(&plan.filament).is_none());
+    assert!(job.output(&plan.cooling).is_some());
     let body = s.engine.evaluate(&plan.gcode, &stop).unwrap();
+    let mapping = &body.output(&plan.filament).unwrap().mapping;
+    let manual = slicer::Firmware::default()
+        .emit(&job.value, mapping, GcodeStyle::Plain)
+        .unwrap();
+    assert_eq!(manual.as_str(), body.value.as_str());
     assert_eq!(body.stats(&plan.commands.node).reused, 1);
     assert!(body.output(&plan.filament).is_some());
     assert!(body.output(&plan.timing).is_none());

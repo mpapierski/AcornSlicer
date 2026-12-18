@@ -404,11 +404,14 @@ pub(super) fn move_readout(machine: &slicer::MachinePlan, index: usize) -> Strin
     } else {
         format!("{} mm/s", rate.requested_mm_s)
     };
-    let axis = if motion.feed_mm_s < rate.actual_mm_s {
-        format!(" → {:.2} mm/s (axis limit)", motion.feed_mm_s)
-    } else {
-        String::new()
-    };
+    let nominal = rate.actual_mm_s.min(machine.limits[index].velocity_mm_s);
+    let mut axis = String::new();
+    if nominal < rate.actual_mm_s {
+        axis = format!(" → {nominal:.2} mm/s (axis limit)");
+    }
+    if motion.feed_mm_s < nominal {
+        axis.push_str(&format!(" → {:.2} mm/s (cooling)", motion.feed_mm_s));
+    }
     let mut text = format!(
         "{speed}{axis}  ·  avg {:.2} mm/s  ·  {:.2} mm³/s  ·  {:.3} mm filament  ·  {:.3} mm³  ·  {:.1} ms",
         deposit.length_mm / motion.seconds,

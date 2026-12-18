@@ -7,6 +7,7 @@ use std::cmp::Reverse;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Planning {
+    pub job: crate::JobSettings,
     pub widths: LineWidths,
     pub seam: Seam,
     pub sequence: Sequence,
@@ -199,12 +200,31 @@ pub struct Move {
     pub layer: LayerId,
 }
 
+/// Independent projections keep changing move counts out of thermal keys.
+#[derive(Default, Hash)]
+pub struct RunIndex {
+    pub runs: Artifact<Vec<crate::LayerRun>>,
+    pub initial: Artifact<Vec<bool>>,
+}
+impl RunIndex {
+    fn new(runs: Vec<crate::LayerRun>) -> Artifact<Self> {
+        let initial = Artifact::new(runs.iter().map(|run| run.layer.0 == 0).collect());
+        Artifact::new(Self {
+            runs: Artifact::new(runs),
+            initial,
+        })
+    }
+}
+
 /// No homing, priming, temperature, clearance or machine assumptions.
 #[derive(Default, Hash)]
 pub struct PrintPlan {
     pub start: Option<Position>,
     pub moves: Vec<Move>,
     pub travels: usize,
+    pub by_layer: Artifact<RunIndex>,
+    pub by_object: Artifact<RunIndex>,
+    pub endpoints: Artifact<Option<(Position, Position)>>,
 }
 impl PrintPlan {
     /// Iterate over continuous directed segments in execution order.
@@ -271,7 +291,10 @@ impl Stage for Travel {
     }
     fn run(&self, (plate, schedule): &Self::Input) -> Result<PrintPlan> {
         let mut plan = PrintPlan::default();
+        let mut by_layer: Vec<crate::LayerRun> = vec![];
+        let mut by_object = vec![];
         for &Visit { slot, layer } in schedule.iter() {
+            let first_move = plan.moves.len();
             let part = &plate.objects[slot];
             let span = part.order.schedule().span_um(layer).unwrap();
             let z = span.end as i64;
@@ -319,10 +342,28 @@ impl Stage for Travel {
                     }
                 }
             }
+            let end = plan.moves.len();
+            if end > first_move {
+                let run = crate::LayerRun {
+                    layer,
+                    moves: first_move..end,
+                };
+                if let Some(last) = by_layer.last_mut().filter(|l| l.layer == layer) {
+                    last.moves.end = end;
+                } else {
+                    by_layer.push(run.clone());
+                }
+                by_object.push(run);
+            }
         }
+        plan.endpoints = Artifact::new(plan.start.zip(plan.moves.last().map(|m| m.to)));
+        plan.by_layer = RunIndex::new(by_layer);
+        plan.by_object = RunIndex::new(by_object);
         Ok(plan)
     }
     fn bytes(plan: &PrintPlan) -> usize {
         plan.moves.capacity() * size_of::<Move>()
+            + (plan.by_layer.runs.capacity() + plan.by_object.runs.capacity())
+                * (size_of::<crate::LayerRun>() + size_of::<bool>())
     }
 }

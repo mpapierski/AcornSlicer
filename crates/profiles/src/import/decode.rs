@@ -191,6 +191,9 @@ impl Reader<'_> {
         }
         let firmware = FirmwareProfile {
             dialect: self.text("gcode_flavor", 0).unwrap_or_else(|| "Unknown".into()),
+            heated_bed: self.flag("has_heated_bed"),
+            part_fan: self.flag("has_part_cooling_fan"),
+            relative_e: self.flag("supports_relative_e"),
             supports_arcs: self.flag("enable_arc_fitting"),
             firmware_retraction: self.flag("use_firmware_retraction"),
             procedures: self.meta.procedures.keys().cloned().collect(),
@@ -207,6 +210,17 @@ impl Reader<'_> {
 
     pub(super) fn material(&mut self) -> Result<MaterialProfile, String> {
         for (field, key) in [
+            (FirstNozzle, "nozzle_temperature_initial_layer"),
+            (Nozzle, "nozzle_temperature"),
+            (FirstBed, "hot_plate_temp_initial_layer"),
+            (Bed, "hot_plate_temp"),
+            (FirstFanLayers, "close_fan_the_first_x_layers"),
+            (FirstFan, "first_x_layer_fan_speed"),
+            (FanMin, "fan_min_speed"),
+            (FanMax, "fan_max_speed"),
+            (FanThreshold, "fan_cooling_layer_time"),
+            (MinLayerTime, "slow_down_layer_time"),
+            (MinPrintSpeed, "slow_down_min_speed"),
             (Diameter, "filament_diameter"),
             (Multiplier, "filament_flow_ratio"),
             (MaxFlow, "filament_max_volumetric_speed"),
@@ -226,6 +240,37 @@ impl Reader<'_> {
                 .diagnostics
                 .push("Unlimited flow replaced with preview default 12 mm³/s".into());
         }
+        let min_layer_ms = self.number("slow_down_layer_time", 0, 1000.)?;
+        let enabled = self.flag("slow_down_for_layer_cooling") != Some(false);
+        if !enabled {
+            self.origin(MinLayerTime, "slow_down_for_layer_cooling");
+        }
+        let first_nozzle_c = self.number("nozzle_temperature_initial_layer", i, 1.)?;
+        let nozzle_c = self.number("nozzle_temperature", i, 1.)?;
+        let first_bed_c = self.number("hot_plate_temp_initial_layer", 0, 1.)?;
+        let bed_c = self.number("hot_plate_temp", 0, 1.)?;
+        if first_nozzle_c.is_none() {
+            self.origin(FirstNozzle, "nozzle_temperature");
+        }
+        if nozzle_c.is_none() {
+            self.origin(Nozzle, "nozzle_temperature_initial_layer");
+        }
+        if first_bed_c.is_none() {
+            self.origin(FirstBed, "hot_plate_temp");
+        }
+        if bed_c.is_none() {
+            self.origin(Bed, "hot_plate_temp_initial_layer");
+        }
+        let mut fan_percent = |key| -> Result<Option<u32>, String> {
+            let percent = self.number(key, 0, 1.)?;
+            if percent.is_some_and(|p| p > 100) {
+                return Err(format!("Invalid {key} · fan percentage above 100"));
+            }
+            Ok(percent)
+        };
+        let fan_min_percent = fan_percent("fan_min_speed")?;
+        let fan_max_percent = fan_percent("fan_max_speed")?;
+        let first_fan_percent = fan_percent("first_x_layer_fan_speed")?;
         Ok(MaterialProfile {
             kind: self.text("filament_type", 0).unwrap_or_else(|| "Unknown".into()),
             extrusion: ExtrusionSettings {
@@ -233,12 +278,17 @@ impl Reader<'_> {
                 multiplier_permille: self.positive("filament_flow_ratio", i, 1000., 1000)?,
             },
             max_flow_hundredths: if flow == 0 { 1200 } else { flow },
-            nozzle_c: self.number("nozzle_temperature", i, 1.)?,
-            first_nozzle_c: self.number("nozzle_temperature_initial_layer", i, 1.)?,
-            bed_c: self.number("hot_plate_temp", 0, 1.)?,
-            first_bed_c: self.number("hot_plate_temp_initial_layer", 0, 1.)?,
-            fan_min_percent: self.number("fan_min_speed", 0, 1.)?,
-            fan_max_percent: self.number("fan_max_speed", 0, 1.)?,
+            nozzle_c,
+            first_nozzle_c,
+            bed_c,
+            first_bed_c,
+            first_fan_layers: self.number("close_fan_the_first_x_layers", 0, 1.)?,
+            first_fan_percent,
+            fan_threshold_ms: self.number("fan_cooling_layer_time", 0, 1000.)?,
+            min_layer_ms: if enabled { min_layer_ms } else { Some(0) },
+            min_print_mm_s: self.number("slow_down_min_speed", i, 1.)?.filter(|v| *v > 0),
+            fan_min_percent,
+            fan_max_percent,
             retract_distance_um: self.number("filament_retraction_length", i, 1000.)?,
             retract_speed_mm_s: self
                 .number("filament_retraction_speed", i, 1.)?

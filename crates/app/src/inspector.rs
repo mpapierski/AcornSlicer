@@ -374,6 +374,7 @@ fn warning_text(r: &Report, warning: &slicer::Warning) -> String {
         TravelOutside(axis) => format!("{part} · travel outside the {axis:?} bounds"),
         OutsidePrintableArea => format!("{part} · path outside printable region"),
         ExcludedArea => format!("{part} · path enters a bed exclusion zone"),
+        ParkOutside => format!("{part} · park lift exceeds available height"),
         OutsideToolReach => format!("{part} · path beyond active tool reach"),
         Toolhead { obstacle } => format!("{part} · toolhead may hit {}", name(obstacle)),
         Gantry { obstacle } => format!("{part} · gantry may hit {}", name(obstacle)),
@@ -512,6 +513,9 @@ impl Slicer {
                 .text_color(rgb(WARN)),
             );
         }
+        for issue in &r.gcode.diagnostics {
+            panel = panel.child(hint(format!("G-code blocked · {issue}")).text_color(rgb(WARN)));
+        }
         let warnings = &r.machine.validation.warnings;
         if !warnings.is_empty() && self.inspection != Some(Selection::Validation) {
             panel = panel.child(self.warning_card(r, cx));
@@ -542,6 +546,41 @@ impl Slicer {
                 ),
             ))
             .child(div().h_px().bg(rgb(PANEL_BORDER)));
+        let run = self
+            .playback
+            .current
+            .and_then(|m| r.cooling.index_at(m))
+            .or_else(|| {
+                r.cooling.controls.iter().position(|c| {
+                    c.run.layer.0 == self.top_layer
+                        && (r.plan.planning.sequence == slicer::Sequence::ByLayer
+                            || Some(r.machine.print.moves[c.run.moves.start].object) == self.graph_object)
+                })
+            });
+        if let Some(i) = run {
+            let target = r.thermal[i];
+            let layer = &r.cooling.controls[i];
+            panel = panel
+                .child(prop_row(
+                    "Nozzle / bed",
+                    format!("{} / {} °C", target.nozzle_c, target.bed_c),
+                ))
+                .child(prop_row(
+                    "Fan / layer time",
+                    format!(
+                        "{}% · {:.2} s",
+                        layer.fan_percent,
+                        r.layer_times[i].duration_ms as f64 / 1000.
+                    ),
+                ))
+                .when(layer.dwell_ms > 0, |d| {
+                    d.child(prop_row(
+                        "Cooling wait",
+                        format!("{:.3} s", layer.dwell_ms as f64 / 1000.),
+                    ))
+                })
+                .child(div().h_px().bg(rgb(PANEL_BORDER)));
+        }
         if let Some(i) = self.playback.current {
             let m = r.machine.kinematics.moves[i];
             panel = panel
@@ -711,13 +750,24 @@ impl Slicer {
             }
             Some(key) => panel
                 .child(stage_detail(r, b, key, LayerId(self.top_layer)))
-                .when(matches!(key, Selection::Commands | Selection::Gcode), |d| {
-                    d.child(
-                        small_button("inspect-gcode", "Inspect G-code ›")
-                            .text_color(rgb(ACCENT_HOVER))
-                            .on_click(cx.listener(|s, _, _, cx| s.open_gcode(cx))),
-                    )
-                })
+                .when(
+                    matches!(
+                        key,
+                        Selection::Commands
+                            | Selection::Job
+                            | Selection::Lifecycle
+                            | Selection::Thermal
+                            | Selection::Cooling
+                            | Selection::Gcode
+                    ),
+                    |d| {
+                        d.child(
+                            small_button("inspect-gcode", "Inspect G-code ›")
+                                .text_color(rgb(ACCENT_HOVER))
+                                .on_click(cx.listener(|s, _, _, cx| s.open_gcode(cx))),
+                        )
+                    },
+                )
                 .when(key == Selection::Validation && !warnings.is_empty(), |d| {
                     d.child(self.warning_card(r, cx))
                 }),
@@ -773,8 +823,35 @@ fn setting_sources(
         Retraction => vec![RetractDistance, RetractSpeed, MinTravel],
         Speed => vec![WallSpeed, InfillSpeed, SkinSpeed, TravelSpeed, MaxFlow],
         Limits => vec![MaxX, MaxY, MaxZ, AccelX, AccelY, AccelZ],
+        Gcode => {
+            let fw = profile.options.planning.job.firmware;
+            let source = if job.overrides.dialect.is_some() {
+                "Job override"
+            } else {
+                &job.printer.name
+            };
+            return vec![
+                format!("Dialect · {:?} · {source}", fw.dialect),
+                format!(
+                    "Machine origin · {:.2}, {:.2} mm",
+                    fw.origin_um[0] as f64 / 1000.,
+                    fw.origin_um[1] as f64 / 1000.
+                ),
+            ];
+        }
         Kinematics => vec![Junction],
-        Validation => vec![BedWidth, BedDepth, BuildHeight],
+        Thermal => vec![FirstNozzle, Nozzle, FirstBed, Bed],
+        Slowdown => vec![MinLayerTime, MinPrintSpeed, Junction],
+        Cooling => vec![
+            FirstFanLayers,
+            FirstFan,
+            FanMin,
+            FanMax,
+            FanThreshold,
+            MinLayerTime,
+        ],
+        Lifecycle => vec![StartupPrime, ParkLift],
+        Validation => vec![BedWidth, BedDepth, BuildHeight, ParkLift],
         Order => {
             let source = &profile.seam_origin;
             return vec![format!("Seam · {source}")];
@@ -967,29 +1044,103 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 ))
                 .child(prop_row("Moves", group_thousands(r.machine.limits.len())));
         }
-        Selection::Kinematics => {
+        Selection::Kinematics | Selection::Slowdown => {
+            let nominal = r.run.output(&r.plan.nominal).unwrap();
+            let motion = if key == Selection::Kinematics {
+                nominal
+            } else {
+                &r.machine.kinematics
+            };
             info = info
+                .child(prop_row("XYZ time", duration(motion.totals.seconds)))
                 .child(prop_row(
                     "Peak speed",
-                    format!("{:.2} mm/s", r.run.value.peak_speed_mm_s),
-                ))
-                .child(prop_row(
-                    "Highest move average",
-                    format!("{:.2} mm/s", r.run.value.max_average_mm_s),
-                ))
-                .child(prop_row(
-                    "Peak flow",
-                    format!("{:.2} mm³/s", r.run.value.peak_flow_mm3_s),
+                    format!("{:.2} mm/s", motion.totals.peak_mm_s),
                 ))
                 .child(prop_row(
                     "Axis-limited feeds",
-                    group_thousands(r.machine.kinematics.axis_limited),
+                    group_thousands(motion.axis_limited),
                 ))
                 .child(prop_row(
                     "Moves below feed ceiling",
-                    group_thousands(r.machine.kinematics.acceleration_limited),
+                    group_thousands(motion.acceleration_limited),
+                ));
+            if key == Selection::Slowdown {
+                info = info
+                    .child(prop_row("Nominal XYZ time", duration(nominal.totals.seconds)))
+                    .child(prop_row(
+                        "Slowed extrusions",
+                        group_thousands(motion.slowed_moves),
+                    ))
+                    .child(prop_row("Layer waits", group_thousands(motion.waits.len())));
+            }
+            if motion.fingerprint() == r.machine.kinematics.fingerprint() {
+                info = info
+                    .child(prop_row(
+                        "Highest move average",
+                        format!("{:.2} mm/s", r.run.value.max_average_mm_s),
+                    ))
+                    .child(prop_row(
+                        "Peak flow",
+                        format!("{:.2} mm³/s", r.run.value.peak_flow_mm3_s),
+                    ))
+                    .child(hint("Compare Req. speed and Avg. speed on the same scale."));
+            } else {
+                info = info.child(hint("Before cooling · viewport shows final motion."));
+            }
+        }
+        Selection::Thermal => {
+            info = info
+                .child(prop_row("Layer visits", group_thousands(r.thermal.len())))
+                .child(hint(
+                    "Initial targets wait at startup. Later target changes are non-blocking.",
+                ));
+        }
+        Selection::LayerTimes => {
+            info = info.child(prop_row("Layer visits", group_thousands(r.layer_times.len())));
+            if let Some(t) = r.layer_times.iter().find(|t| {
+                t.run.layer == layer
+                    && (r.plan.planning.sequence == slicer::Sequence::ByLayer
+                        || r.machine.print.moves[t.run.moves.start].object == b.id)
+            }) {
+                info = info.child(prop_row(
+                    "Nominal → final",
+                    format!(
+                        "{:.3} → {:.3} s",
+                        t.nominal_ms as f64 / 1000.,
+                        t.duration_ms as f64 / 1000.
+                    ),
+                ));
+            }
+        }
+        Selection::Cooling => {
+            info = info
+                .child(prop_row(
+                    "Layer visits",
+                    group_thousands(r.cooling.controls.len()),
                 ))
-                .child(hint("Compare Req. speed and Avg. speed on the same scale."));
+                .child(prop_row(
+                    "Cooling waits",
+                    format!("{:.3} s", r.run.value.cooling_seconds),
+                ))
+                .child(hint("Fan speed follows layer time before slowdown and waits."));
+        }
+        Selection::Lifecycle => {
+            let life = r.run.output(&r.plan.lifecycle).unwrap();
+            for action in life.startup.iter().chain(&life.shutdown) {
+                info = info.child(hint(action.description()));
+            }
+        }
+        Selection::Job => {
+            info = info
+                .child(prop_row(
+                    "Motion commands",
+                    group_thousands(r.job.body.steps.len()),
+                ))
+                .child(prop_row("Machine events", group_thousands(r.job.events.len())))
+                .child(hint(
+                    "Browse startup, layer changes and shutdown in the G-code inspector.",
+                ));
         }
         Selection::Validation => {
             info = info
@@ -1006,6 +1157,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(prop_row(
                     "Retract and prime",
                     duration(r.run.value.retraction_seconds),
+                ))
+                .child(prop_row(
+                    "Cooling waits",
+                    format!("{:.3} s", r.run.value.cooling_seconds),
                 ))
                 .child(prop_row("Total", duration(r.run.value.seconds())))
                 .child(hint(
@@ -1031,18 +1186,18 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(prop_row("Commands", group_thousands(r.commands.steps.len())))
                 .child(prop_row("XYZ moves", group_thousands(r.machine.print.moves.len())))
                 .child(prop_row("Filament only", group_thousands(r.machine.retraction.len())))
-                .child(hint("Each extrusion carries volume and a feed ceiling. Diameter and timing edits reuse these commands."));
+                .child(hint("Each extrusion carries volume and a feed ceiling. Diameter edits reuse these commands."));
         }
         Selection::Gcode => {
             info = info
                 .child(prop_row("Lines", group_thousands(r.gcode.line_count())))
                 .child(prop_row("Bytes", group_thousands(r.gcode.as_str().len())))
-                .child(prop_row("Commands", r.commands.fingerprint().short()))
+                .child(prop_row("Print job", r.job.fingerprint().short()))
                 .child(prop_row(
                     "Linear E mapping",
                     r.machine.filament.mapping.fingerprint().short(),
                 ))
-                .child(hint("Inspection only · startup and shutdown are missing.").text_color(rgb(WARN)));
+                .child(hint("Inspection only · generic machine procedures.").text_color(rgb(WARN)));
         }
         _ => unreachable!(),
     }

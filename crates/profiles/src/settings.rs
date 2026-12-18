@@ -24,6 +24,20 @@ impl Default for PrintOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OptionKey {
+    FirstNozzle,
+    Nozzle,
+    FirstBed,
+    Bed,
+    FirstFanLayers,
+    FirstFan,
+    FanMin,
+    FanMax,
+    FanThreshold,
+    MinLayerTime,
+    MinPrintSpeed,
+    StartupPrime,
+    ParkLift,
+
     OuterWidth,
     InnerWidth,
     SolidWidth,
@@ -60,7 +74,20 @@ pub enum OptionKey {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 33] = [
+    pub const ALL: [OptionKey; 46] = [
+        Self::FirstNozzle,
+        Self::Nozzle,
+        Self::FirstBed,
+        Self::Bed,
+        Self::FirstFanLayers,
+        Self::FirstFan,
+        Self::FanMin,
+        Self::FanMax,
+        Self::FanThreshold,
+        Self::MinLayerTime,
+        Self::MinPrintSpeed,
+        Self::StartupPrime,
+        Self::ParkLift,
         OptionKey::LayerHeight,
         OptionKey::FirstLayerHeight,
         Self::FirstWidth,
@@ -101,6 +128,19 @@ impl OptionKey {
         let m = &o.planning.machine;
         let p = &o.planning.profile;
         match self {
+            Self::FirstNozzle => o.planning.job.thermal.first_nozzle_c as f32,
+            Self::Nozzle => o.planning.job.thermal.nozzle_c as f32,
+            Self::FirstBed => o.planning.job.thermal.first_bed_c as f32,
+            Self::Bed => o.planning.job.thermal.bed_c as f32,
+            Self::FirstFanLayers => o.planning.job.fan.first_layers as f32,
+            Self::FirstFan => o.planning.job.fan.first_percent as f32,
+            Self::FanMin => o.planning.job.fan.min_percent as f32,
+            Self::FanMax => o.planning.job.fan.max_percent as f32,
+            Self::FanThreshold => o.planning.job.fan.threshold_ms as f32 / 1000.,
+            Self::MinLayerTime => o.planning.job.slowdown.min_layer_ms as f32 / 1000.,
+            Self::MinPrintSpeed => o.planning.job.slowdown.min_print_mm_s as f32,
+            Self::StartupPrime => o.planning.job.lifecycle.prime_hundredths as f32 / 100.,
+            Self::ParkLift => o.planning.job.lifecycle.park_lift_um as f32 / 1000.,
             Self::OuterWidth => w.outer_um as f32 / 1000.,
             Self::InnerWidth => w.inner_um as f32 / 1000.,
             Self::SolidWidth => w.solid_um as f32 / 1000.,
@@ -144,6 +184,19 @@ impl OptionKey {
         let m = &mut o.planning.machine;
         let p = &mut o.planning.profile;
         match self {
+            Self::FirstNozzle => o.planning.job.thermal.first_nozzle_c = v as u32,
+            Self::Nozzle => o.planning.job.thermal.nozzle_c = v as u32,
+            Self::FirstBed => o.planning.job.thermal.first_bed_c = v as u32,
+            Self::Bed => o.planning.job.thermal.bed_c = v as u32,
+            Self::FirstFanLayers => o.planning.job.fan.first_layers = v as u32,
+            Self::FirstFan => o.planning.job.fan.first_percent = v as u32,
+            Self::FanMin => o.planning.job.fan.min_percent = v as u32,
+            Self::FanMax => o.planning.job.fan.max_percent = v as u32,
+            Self::FanThreshold => o.planning.job.fan.threshold_ms = (v * 1000.).round() as u32,
+            Self::MinLayerTime => o.planning.job.slowdown.min_layer_ms = (v * 1000.).round() as u32,
+            Self::MinPrintSpeed => o.planning.job.slowdown.min_print_mm_s = v as u32,
+            Self::StartupPrime => o.planning.job.lifecycle.prime_hundredths = (v * 100.).round() as u32,
+            Self::ParkLift => o.planning.job.lifecycle.park_lift_um = (v * 1000.).round() as u32,
             Self::OuterWidth => w.outer_um = (v * 1000.).round() as u32,
             Self::InnerWidth => w.inner_um = (v * 1000.).round() as u32,
             Self::SolidWidth => w.solid_um = (v * 1000.).round() as u32,

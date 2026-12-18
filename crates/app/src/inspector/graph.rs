@@ -22,6 +22,12 @@ pub(crate) enum Selection {
     Retraction,
     Limits,
     Kinematics,
+    Slowdown,
+    LayerTimes,
+    Thermal,
+    Cooling,
+    Lifecycle,
+    Job,
     Validation,
     Timing,
     Estimate,
@@ -46,7 +52,13 @@ impl Selection {
             Speed => &r.plan.speed.node,
             Retraction => &r.plan.retraction.node,
             Limits => &r.plan.limits.node,
-            Kinematics => &r.plan.kinematics.node,
+            Kinematics => &r.plan.nominal.node,
+            Slowdown => &r.plan.kinematics.node,
+            LayerTimes => &r.plan.layer_times.node,
+            Thermal => &r.plan.thermal.node,
+            Cooling => &r.plan.cooling.node,
+            Lifecycle => &r.plan.lifecycle.node,
+            Job => &r.plan.job.node,
             Validation => &r.plan.validation.node,
             Timing => &r.plan.timing.node,
             Estimate => &r.plan.estimate.node,
@@ -111,7 +123,6 @@ impl Selection {
 const WIDTH: f32 = 100.;
 const HEIGHT: f32 = 42.;
 const PITCH: f32 = 58.;
-const GRAPH_HEIGHT: f32 = 16. + 10. * PITCH + HEIGHT;
 
 #[derive(Clone, Copy)]
 struct Card {
@@ -130,6 +141,7 @@ impl Card {
 
 fn layout(r: &Report) -> Vec<Card> {
     use Feature::*;
+    let shift = usize::from(r.plan.kinematics.node.id != r.plan.nominal.node.id);
     let mut cards = vec![
         (Geometry(Contours), 0, 0),
         (Geometry(Regions), 1, 0),
@@ -155,12 +167,20 @@ fn layout(r: &Report) -> Vec<Card> {
         (Retraction, 2, 7),
         (Speed, 0, 8),
         (Kinematics, 1, 8),
-        (Filament, 0, 9),
-        (Timing, 1, 9),
-        (Commands, 2, 9),
-        (Estimate, 0, 10),
-        (Gcode, 2, 10),
+        (Filament, 0, 9 + shift),
+        (Timing, 1, 9 + shift),
+        (Commands, 2, 9 + shift),
+        (Estimate, 0, 10 + shift),
+        (LayerTimes, 1, 10 + shift),
+        (Lifecycle, 2, 10 + shift),
+        (Thermal, 0, 11 + shift),
+        (Cooling, 1, 11 + shift),
+        (Job, 1, 12 + shift),
+        (Gcode, 2, 12 + shift),
     ];
+    if shift > 0 {
+        cards.push((Slowdown, 1, 9));
+    }
     if r.plan.branches.len() > 1 {
         cards.push((Other, 2, 5));
     }
@@ -249,29 +269,6 @@ fn paint_wire(
         horizontal = (u - x).signum();
         path.move_to(p(x + horizontal * WIDTH / 2., v + HEIGHT / 2.));
         tip = p(u - horizontal * WIDTH / 2., v + HEIGHT / 2.);
-    } else if a.key == Extrusion && matches!(b.key, Timing | Commands) {
-        // Carry deposited volumes around Speed, above the bottom fan-out.
-        path.move_to(p(x + 36., y));
-        path.line_to(p(x + 56., y + 7.));
-        path.line_to(p(x + 56., v - 12.));
-        path.line_to(p(u - 36., v - 12.));
-        tip = p(u - 36., v);
-    } else if a.key == Travel && b.key == Commands {
-        path.move_to(p(x + 36., y));
-        path.line_to(p(x + 56., y + 7.));
-        path.line_to(p(x + 56., v + HEIGHT / 2.));
-        horizontal = 1.;
-        tip = p(u - WIDTH / 2., v + HEIGHT / 2.);
-    } else if a.key == Retraction && b.key == Timing {
-        path.move_to(p(x - 34., y));
-        path.line_to(p(x - 34., v - 6.));
-        path.line_to(p(u + 34., v - 6.));
-        tip = p(u + 34., v);
-    } else if a.key == Filament && b.key == Gcode {
-        path.move_to(p(x + 34., y));
-        path.line_to(p(x + 34., v - 10.));
-        path.line_to(p(u - 34., v - 10.));
-        tip = p(u - 34., v);
     } else if (b.key == Order && a.key == Geometry(Feature::Walls))
         || (b.key == Filament && a.key == Extrusion)
     {
@@ -280,6 +277,21 @@ fn paint_wire(
         path.line_to(p(2., v + HEIGHT / 2.));
         horizontal = 1.;
         tip = p(u - WIDTH / 2., v + HEIGHT / 2.);
+    } else if b.row > a.row + 1 {
+        // Route longer dependencies between the columns, clear of the cards.
+        let side = if b.col > a.col || (a.col == b.col && a.col == 0) {
+            1.
+        } else {
+            -1.
+        };
+        let lane = x + side * 56.;
+        let entry = u + (lane - u).signum() * 32.;
+        let bus = v - 5. - (a.row % 3) as f32 * 3.;
+        path.move_to(p(x + side * 35., y));
+        path.line_to(p(lane, y + 7.));
+        path.line_to(p(lane, bus));
+        path.line_to(p(entry, bus));
+        tip = p(entry, v);
     } else {
         let offset = ((a.col as f32 - b.col as f32) * 17.).clamp(-34., 34.);
         let dest = u + offset;
@@ -335,7 +347,7 @@ impl Slicer {
             .relative()
             .flex_none()
             .w(px(344.))
-            .h(px(GRAPH_HEIGHT))
+            .h(px(cards.iter().map(|c| c.y()).fold(0., f32::max) + HEIGHT))
             .child(
                 canvas(
                     |_, _, _| (),
@@ -386,7 +398,7 @@ impl Slicer {
                             s.choose_branch(1, cx);
                             return;
                         }
-                        if !matches!(key, Commands | Gcode) {
+                        if !matches!(key, Commands | Job | Thermal | Cooling | Gcode) {
                             s.playback.current = None;
                         }
                         s.inspection = (!active).then_some(key);
@@ -394,7 +406,7 @@ impl Slicer {
                             match key {
                                 Extrusion | Filament => s.playback.color = viewport::ColorMode::Extrusion,
                                 Speed => s.playback.color = viewport::ColorMode::Requested,
-                                Limits | Kinematics | Timing => {
+                                Limits | Kinematics | Slowdown | Cooling | Timing => {
                                     s.playback.color = viewport::ColorMode::Speed
                                 }
                                 _ => {}
@@ -469,7 +481,12 @@ mod tests {
                 assert_eq!(inputs(Filament), [Extrusion]);
                 assert_eq!(inputs(Estimate), [Timing, Filament]);
                 assert_eq!(inputs(Commands), [Travel, Extrusion, Kinematics, Retraction]);
-                assert_eq!(inputs(Gcode), [Commands, Filament]);
+                assert_eq!(inputs(Thermal), [Travel]);
+                assert_eq!(inputs(Lifecycle), [Travel]);
+                assert_eq!(inputs(LayerTimes), [Travel, Kinematics, Retraction]);
+                assert_eq!(inputs(Cooling), [LayerTimes]);
+                assert_eq!(inputs(Job), [Commands, Lifecycle, Thermal, Cooling]);
+                assert_eq!(inputs(Gcode), [Job, Filament]);
                 for c in &cards {
                     if !matches!(c.key, Geometry(Contours) | Other) {
                         assert!(!inputs(c.key).is_empty(), "{:?}", c.key);
@@ -480,6 +497,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn slowdown_adds_one_node_and_routes_final_feeds_to_commands() {
+        let s = slicer::Slicer::default();
+        let mut plate = mesh::Plate::default();
+        plate.add("a", mesh::Mesh::cuboid([0.; 3], [7., 7., 1.])).unwrap();
+        let mut o = slicer::Planning::default();
+        o.job.slowdown.min_layer_ms = 30_000;
+        let r = s
+            .slice(
+                s.plan_with(
+                    &plate,
+                    Default::default(),
+                    Default::default(),
+                    &Default::default(),
+                    o,
+                ),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        let cards = layout(&r);
+        let wires = edges(&r, &r.plan.branches[0], &cards);
+        let inputs = |key| {
+            wires
+                .iter()
+                .filter(|(_, to)| to.key == key)
+                .map(|(from, _)| from.key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(inputs(Slowdown), [Travel, Kinematics, Limits, Speed, Retraction]);
+        assert_eq!(inputs(LayerTimes), [Travel, Kinematics, Slowdown, Retraction]);
+        assert_eq!(inputs(Timing), [Extrusion, Slowdown, Retraction]);
+        assert_eq!(inputs(Commands), [Travel, Extrusion, Slowdown, Retraction]);
+        assert!(
+            cards
+                .iter()
+                .all(|a| cards.iter().filter(|b| a.row == b.row && a.col == b.col).count() == 1)
+        );
+        let readout = crate::playback::move_readout(&r.machine, 0);
+        assert!(readout.contains("(cooling)"));
+        assert!(!readout.contains("axis limit"));
     }
 
     #[test]
@@ -510,7 +569,7 @@ mod tests {
             let expected = match c.key {
                 Direction => TEXT_DIM,
                 Schedule | Travel | Extrusion | Speed | Retraction | Limits | Kinematics | Validation
-                | Timing | Estimate | Commands | Gcode => 0xffbd70,
+                | Timing | Estimate | Commands | Job | LayerTimes | Cooling | Thermal | Gcode => 0xffbd70,
                 _ => 0x65d79c,
             };
             assert_eq!(color, expected, "{:?}", c.key);

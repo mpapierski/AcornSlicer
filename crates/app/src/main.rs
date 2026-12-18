@@ -50,15 +50,17 @@ enum ProcessTab {
     Speed,
     Support,
     Planning,
+    Job,
 }
 
 impl ProcessTab {
-    const ALL: [ProcessTab; 5] = [
+    const ALL: [ProcessTab; 6] = [
         ProcessTab::Quality,
         ProcessTab::Strength,
         ProcessTab::Speed,
         ProcessTab::Support,
         ProcessTab::Planning,
+        ProcessTab::Job,
     ];
 
     fn title(self) -> &'static str {
@@ -68,6 +70,7 @@ impl ProcessTab {
             ProcessTab::Speed => "Speed",
             ProcessTab::Support => "Support",
             ProcessTab::Planning => "Planning",
+            ProcessTab::Job => "Job",
         }
     }
 }
@@ -533,7 +536,11 @@ impl Slicer {
         });
         let count = buffers.as_ref().map_or(0, PreviewBuffers::move_count);
         self.playback.publish(count, same_moves);
-        self.code_inspector.publish(&sliced.gcode, self.playback.current);
+        self.code_inspector.refresh(
+            self.slices.result.as_deref(),
+            &sliced,
+            self.playback.current,
+        );
         if !self.slices.result.as_ref().is_some_and(|old| {
             old.machine.validation.fingerprint() == sliced.machine.validation.fingerprint()
         }) {
@@ -549,6 +556,11 @@ impl Slicer {
         if !sliced.plan.branches.iter().any(|b| Some(b.id) == self.graph_object) {
             self.graph_object = sliced.plan.branches.first().map(|b| b.id);
             self.inspection = None;
+        }
+        if self.inspection == Some(inspector::Selection::Slowdown)
+            && sliced.plan.kinematics.node.id == sliced.plan.nominal.node.id
+        {
+            self.inspection = Some(inspector::Selection::Kinematics);
         }
         self.replace_report(Some(Arc::new(sliced)), previous, cx);
         self.slices.profiles = Some((self.profiles.job.clone(), self.profiles.resolved.clone()));
@@ -566,6 +578,7 @@ impl Slicer {
     fn set_top_layer(&mut self, layer: usize, cx: &mut Context<Self>) {
         let layer = layer.min(self.layer_count().saturating_sub(1));
         if self.playback.current.take().is_some() || layer != self.top_layer {
+            self.code_inspector.clear_event();
             // Keep the bottom of an open inspector visible as its rows change.
             if self.inspection.is_some()
                 && self.summary_scroll.offset().y <= -self.summary_scroll.max_offset().y + px(1.)
@@ -1173,6 +1186,16 @@ impl Slicer {
                         .child(self.render_settings(OptionGroup::Speed, cx))
                         .child(self.render_settings(OptionGroup::Retraction, cx))
                         .child(hint("Set distance to zero to disable retraction.").px_3().pb_2())
+                        .into_any_element(),
+                    ProcessTab::Job => div()
+                        .flex()
+                        .flex_col()
+                        .child(self.render_firmware(cx))
+                        .child(self.render_settings(OptionGroup::Thermal, cx))
+                        .child(self.render_settings(OptionGroup::Cooling, cx))
+                        .child(hint("A zero fan threshold uses the maximum after the initial layers. A zero minimum layer time disables slowdown.").px_3())
+                        .child(self.render_settings(OptionGroup::Lifecycle, cx))
+                        .child(hint("Set prime volume or park lift to zero to skip that action.").px_3().pb_2())
                         .into_any_element(),
                     ProcessTab::Quality => self.render_settings(OptionGroup::Quality, cx).into_any_element(),
                     ProcessTab::Planning => self.render_planning(cx).into_any_element(),

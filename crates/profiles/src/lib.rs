@@ -80,6 +80,11 @@ pub struct MaterialProfile {
     pub first_nozzle_c: Option<u32>,
     pub bed_c: Option<u32>,
     pub first_bed_c: Option<u32>,
+    pub first_fan_layers: Option<u32>,
+    pub first_fan_percent: Option<u32>,
+    pub fan_threshold_ms: Option<u32>,
+    pub min_layer_ms: Option<u32>,
+    pub min_print_mm_s: Option<u32>,
     pub fan_min_percent: Option<u32>,
     pub fan_max_percent: Option<u32>,
     pub retract_distance_um: Option<u32>,
@@ -121,6 +126,9 @@ pub struct ProcessProfile {
 #[derive(Clone, Debug)]
 pub struct FirmwareProfile {
     pub dialect: String,
+    pub heated_bed: Option<bool>,
+    pub part_fan: Option<bool>,
+    pub relative_e: Option<bool>,
     pub supports_arcs: Option<bool>,
     pub firmware_retraction: Option<bool>,
     /// Keys into the printer's opaque procedure table.

@@ -52,7 +52,14 @@ fn profile_edits_reuse_material_and_invalidate_only_affected_leaves() {
     let slow = run(options);
     assert_eq!(
         ran(&slow),
-        BTreeSet::from(["Motion limits", "Kinematics", "Timing", "Estimate"])
+        BTreeSet::from([
+            "Cooling",
+            "Estimate",
+            "Kinematics",
+            "Layer times",
+            "Motion limits",
+            "Timing"
+        ])
     );
     assert!(slow.run.value.seconds() > initial.run.value.seconds());
     assert_eq!(slow.run.value.filament_mm, initial.run.value.filament_mm);
@@ -66,13 +73,25 @@ fn profile_edits_reuse_material_and_invalidate_only_affected_leaves() {
     );
     options.profile.junction_deviation_um = 0;
     let sharp = run(options);
-    assert_eq!(ran(&sharp), BTreeSet::from(["Kinematics", "Timing", "Estimate"]));
+    assert_eq!(
+        ran(&sharp),
+        BTreeSet::from(["Cooling", "Estimate", "Kinematics", "Layer times", "Timing"])
+    );
     assert!(sharp.run.value.seconds() > slow.run.value.seconds());
     options.machine.retraction.speed_mm_s = 15;
     let retract = run(options);
     assert_eq!(
         ran(&retract),
-        BTreeSet::from(["Retraction", "Timing", "Estimate", "Commands", "G-code"])
+        BTreeSet::from([
+            "Commands",
+            "Cooling",
+            "Estimate",
+            "G-code",
+            "Layer times",
+            "Print job",
+            "Retraction",
+            "Timing"
+        ])
     );
     assert_eq!(
         retract.run.value.retraction_seconds,
@@ -83,13 +102,16 @@ fn profile_edits_reuse_material_and_invalidate_only_affected_leaves() {
     assert_eq!(
         ran(&compact),
         BTreeSet::from([
-            "Motion limits",
-            "Kinematics",
-            "Timing",
-            "Estimate",
-            "Validation",
             "Commands",
-            "G-code"
+            "Cooling",
+            "Estimate",
+            "G-code",
+            "Kinematics",
+            "Layer times",
+            "Motion limits",
+            "Print job",
+            "Timing",
+            "Validation"
         ])
     );
     options.profile = MachineProfile::STANDARD;
@@ -198,6 +220,11 @@ fn validation_checks_bead_edges_mesh_bounds_and_lift_above_machine_z() {
     let id = p.add("exact fit", Mesh::cuboid([0.; 3], [10., 10., 2.])).unwrap();
     let mut options = Planning::default();
     options.profile.build_height_um = 2000;
+    assert_eq!(
+        preview(&s, &p, options).machine.validation.warnings[0].kind,
+        WarningKind::ParkOutside
+    );
+    options.job.lifecycle.park_lift_um = 0;
     assert!(preview(&s, &p, options).machine.validation.warnings.is_empty());
     options.travel = Travel::Lift;
     let r = preview(&s, &p, options);

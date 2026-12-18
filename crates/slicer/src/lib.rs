@@ -2,12 +2,20 @@
 //! shared asset. Assembly introduces the instance ID and XY placement.
 mod commands;
 pub use commands::{Command, CommandStream};
+mod job;
+pub use job::{
+    FanSettings, Heater, JobAction, JobEvent, JobPhase, JobSettings, LayerRun, Lifecycle,
+    LifecycleSettings, PrintJob, Targets, ThermalPlan, ThermalSettings,
+};
+mod cooling;
+pub use cooling::{CoolingPlan, LayerControl, LayerTime, SlowdownSettings};
 mod gcode;
-pub use gcode::{Gcode, GcodeStyle};
+pub use gcode::{Dialect, Firmware, Gcode, GcodeStyle};
 mod geometry;
 mod kinematics;
 pub use kinematics::{
-    AxisLimits, KinematicPlan, MachineProfile, Motion, MotionLimits, SegmentLimits, ToolheadClearance,
+    AxisLimits, KinematicPlan, MachineProfile, Motion, MotionLimits, MotionTotals, SegmentLimits,
+    ToolheadClearance,
 };
 mod validation;
 pub use validation::{Axis, PrintArea, Validation, Warning, WarningKind};
@@ -20,7 +28,7 @@ pub use machine::{
 mod planning;
 pub use planning::{
     Fill, LIFT_UM, LineWidths, LocalOrder, LocalPath, Move, MoveKind, Planning, Position, PrintPlan,
-    Schedule, Seam, Sequence, Travel, Visit,
+    RunIndex, Schedule, Seam, Sequence, Travel, Visit,
 };
 mod skin;
 mod stages;
@@ -261,7 +269,13 @@ pub struct Plan {
     pub speed: Port<SpeedPlan>,
     pub retraction: Port<RetractionPlan>,
     pub limits: Port<MotionLimits>,
+    pub nominal: Port<KinematicPlan>,
     pub kinematics: Port<KinematicPlan>,
+    pub thermal: Port<ThermalPlan>,
+    pub layer_times: Port<Vec<LayerTime>>,
+    pub cooling: Port<CoolingPlan>,
+    pub lifecycle: Port<Lifecycle>,
+    pub job: Port<PrintJob>,
     pub validation: Port<Validation>,
     pub timing: Port<Timing>,
     pub estimate: Port<Estimate>,
@@ -467,8 +481,38 @@ impl Slicer {
         let retraction = print.then(planning.machine.retraction);
         let limits = print.then(planning.profile.axes);
         let stops = retraction.select("XYZ stops", |r| &r.stops);
-        let kinematics = limits.zip(&speed).zip(&stops).then(kinematics::Kinematics {
+        let runs = match planning.sequence {
+            Sequence::ByLayer => print.select("Plate layers", |p| &p.by_layer),
+            Sequence::ByObject => print.select("Object layers", |p| &p.by_object),
+        };
+        let settings = planning.job;
+        let thermal = runs
+            .select("Initial layers", |r| &r.initial)
+            .then(settings.thermal);
+        let runs = runs.select("Move ranges", |r| &r.runs);
+        let lifecycle = print
+            .select("Job endpoints", |p| &p.endpoints)
+            .then(settings.lifecycle);
+        let nominal = limits.zip(&speed).zip(&stops).then(kinematics::Kinematics {
             junction_deviation_um: planning.profile.junction_deviation_um,
+        });
+        let kinematics = if settings.slowdown.min_layer_ms == 0 {
+            nominal.clone()
+        } else {
+            runs.zip(&nominal)
+                .zip(&limits.zip(&speed).zip(&retraction))
+                .then(cooling::Slowdown {
+                    settings: settings.slowdown,
+                    junction_deviation_um: planning.profile.junction_deviation_um,
+                })
+        };
+        let layer_times = runs
+            .zip(&nominal)
+            .zip(&kinematics.zip(&retraction))
+            .then(cooling::LayerTimes);
+        let cooling = layer_times.then(cooling::Cooling {
+            fan: settings.fan,
+            full_fan_ms: settings.slowdown.min_layer_ms,
         });
         let validation = print.then(validate);
         let timing = extrusion
@@ -483,9 +527,16 @@ impl Slicer {
             .zip(&extrusion)
             .zip(&feeds.zip(&retraction))
             .then(commands::BuildCommands);
-        let gcode = commands
+        let job = commands
+            .zip(&lifecycle)
+            .zip(&thermal.zip(&cooling))
+            .then(job::AssembleJob);
+        let gcode = job
             .zip(&filament.select("Linear E", |f| &f.mapping))
-            .then(planning.gcode);
+            .then(gcode::Emit {
+                style: planning.gcode,
+                firmware: settings.firmware,
+            });
         Plan {
             branches,
             plate,
@@ -497,7 +548,13 @@ impl Slicer {
             speed,
             retraction,
             limits,
+            nominal,
             kinematics,
+            thermal,
+            layer_times,
+            cooling,
+            lifecycle,
+            job,
             validation,
             timing,
             estimate,
@@ -526,6 +583,10 @@ impl Slicer {
             },
             plate: run.output(&plan.plate).unwrap().clone(),
             commands: run.output(&plan.commands).unwrap().clone(),
+            job: run.output(&plan.job).unwrap().clone(),
+            layer_times: run.output(&plan.layer_times).unwrap().clone(),
+            cooling: run.output(&plan.cooling).unwrap().clone(),
+            thermal: run.output(&plan.thermal).unwrap().clone(),
             gcode: run.output(&plan.gcode).unwrap().clone(),
             run,
             plan,
@@ -582,6 +643,10 @@ pub struct Report {
     pub run: Evaluation<Estimate>,
     pub machine: MachinePlan,
     pub commands: Artifact<CommandStream>,
+    pub job: Artifact<PrintJob>,
+    pub layer_times: Artifact<Vec<LayerTime>>,
+    pub cooling: Artifact<CoolingPlan>,
+    pub thermal: Artifact<ThermalPlan>,
     pub gcode: Artifact<Gcode>,
     pub plate: Artifact<PlatePaths>,
     pub layers: Vec<Summary>,

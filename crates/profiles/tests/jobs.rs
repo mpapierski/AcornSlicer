@@ -41,12 +41,19 @@ fn native_overrides_round_trip_and_cache_by_value() {
     let offset = p.objects()[0].offset;
     assert_eq!(r.resolve(&job).unwrap().options, PrintOptions::default());
     let first = preview(&s, &r, &job, &mut p);
-    let mut alias = r.materials[&job.materials[0]].clone();
-    alias.data.nozzle_c = Some(240);
+    let alias = r.materials[&job.materials[0]].clone();
+
     let id = Id::new("Built-in", "Same flow");
     r.materials.insert(id.clone(), alias);
     job.materials[0] = id;
     assert!(computed(&preview(&s, &r, &job, &mut p)).is_empty());
+    r.materials.get_mut(&job.materials[0]).unwrap().data.nozzle_c = Some(240);
+    let warmer = preview(&s, &r, &job, &mut p);
+    assert_eq!(
+        computed(&warmer),
+        BTreeSet::from(["Thermal", "Print job", "G-code"])
+    );
+    assert_eq!(warmer.commands.fingerprint(), first.commands.fingerprint());
     job.materials[0] = Id::new("Built-in", "PETG");
     let petg = preview(&s, &r, &job, &mut p);
     assert_eq!(
@@ -237,4 +244,49 @@ fn local_registry_keeps_native_defaults_and_resolves_imported_jobs() {
         r.diagnostics.iter().take(6).collect::<Vec<_>>(),
         errors.iter().take(5).collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn job_controls_round_trip_and_dialect_changes_only_the_listing() {
+    let r = Registry::native();
+    let mut job = r.initial_job();
+    let s = Slicer::default();
+    let mut p = plate();
+    let base = preview(&s, &r, &job, &mut p);
+    job.overrides.dialect = Some(slicer::Dialect::Klipper);
+    let klipper = preview(&s, &r, &job, &mut p);
+    assert_eq!(computed(&klipper), BTreeSet::from(["G-code"]));
+    assert_eq!(base.job.fingerprint(), klipper.job.fingerprint());
+    assert!(klipper.gcode.as_str().contains("TURN_OFF_HEATERS"));
+    use OptionKey::*;
+    let edits = [
+        (FirstNozzle, 237.),
+        (Nozzle, 225.),
+        (FirstBed, 67.),
+        (Bed, 60.),
+        (FirstFanLayers, 3.),
+        (FirstFan, 12.),
+        (FanMin, 24.),
+        (FanMax, 80.),
+        (FanThreshold, 15.25),
+        (MinLayerTime, 7.25),
+        (MinPrintSpeed, 16.),
+        (StartupPrime, 0.75),
+        (ParkLift, 1.25),
+    ];
+    let mut options = r.resolve(&job).unwrap().options;
+    for (key, value) in edits {
+        key.set(&mut options, value);
+        job.overrides.capture(key, &options);
+    }
+    let edited = r.resolve(&job).unwrap();
+    for (key, value) in edits {
+        assert_eq!(key.get(&edited.options), value);
+        assert_eq!(&*edited.origins[&key], "Job override");
+        job.overrides.reset(key);
+    }
+    assert!(!job.overrides.is_empty());
+    job.overrides.dialect = None;
+    assert!(job.overrides.is_empty());
+    assert!(computed(&preview(&s, &r, &job, &mut p)).is_empty());
 }

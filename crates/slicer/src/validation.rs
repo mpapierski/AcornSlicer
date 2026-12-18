@@ -22,6 +22,7 @@ pub enum WarningKind {
     OutsidePrintableArea,
     ExcludedArea,
     OutsideToolReach,
+    ParkOutside,
     Toolhead { obstacle: ObjectId },
     Gantry { obstacle: ObjectId },
 }
@@ -91,6 +92,7 @@ impl Bounds {
 pub(crate) struct Validate {
     size: Position,
     area: PrintArea,
+    park_lift_um: u32,
     objects: Vec<(ObjectId, Bounds)>,
     clearance: Option<ToolheadClearance>,
 }
@@ -116,6 +118,7 @@ impl Validate {
         let [x, y] = plate.bed_size.map(|mm| if mm.is_finite() { um(mm) } else { 0 });
         Self {
             area,
+            park_lift_um: planning.job.lifecycle.park_lift_um,
             size: [x, y, planning.profile.build_height_um as i64],
             clearance: (planning.sequence == Sequence::ByObject && objects.len() > 1)
                 .then_some(planning.profile.clearance),
@@ -231,6 +234,14 @@ impl Stage for Validate {
                         .ok_or("Unknown object in print plan")?
                         .extend(b);
                 }
+            }
+        }
+        if let Some(last) = print.moves.last()
+            && self.park_lift_um > 0
+        {
+            let z = last.to[2] + i64::from(self.park_lift_um);
+            if z > self.size[2] || self.area.reach_height_um.is_some_and(|h| z > i64::from(h)) {
+                warn(last.object, WarningKind::ParkOutside, None);
             }
         }
         for &(id, b) in &self.objects {

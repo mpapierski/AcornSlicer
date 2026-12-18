@@ -1,0 +1,321 @@
+//! Sparse, firmware-independent job events around an immutable motion body.
+//! All indices refer to XYZ moves, including travel into the next layer.
+use crate::{CommandStream, LayerId, Position};
+use pipeline::{Artifact, Result, Stage};
+use std::ops::Range;
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct LayerRun {
+    pub layer: LayerId,
+    pub moves: Range<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JobSettings {
+    pub thermal: ThermalSettings,
+    pub fan: FanSettings,
+    pub slowdown: crate::SlowdownSettings,
+    pub lifecycle: LifecycleSettings,
+    pub firmware: crate::Firmware,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ThermalSettings {
+    pub first_nozzle_c: u32,
+    pub nozzle_c: u32,
+    pub first_bed_c: u32,
+    pub bed_c: u32,
+}
+impl Default for ThermalSettings {
+    fn default() -> Self {
+        Self {
+            first_nozzle_c: 210,
+            nozzle_c: 210,
+            first_bed_c: 55,
+            bed_c: 55,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct Targets {
+    pub nozzle_c: u32,
+    pub bed_c: u32,
+}
+pub type ThermalPlan = Vec<Targets>;
+
+impl Stage for ThermalSettings {
+    type Input = Vec<bool>;
+    type Output = ThermalPlan;
+    const NAME: &'static str = "Thermal";
+    fn settings(&self) -> String {
+        format!(
+            "First → regular · nozzle {} → {} °C · bed {} → {} °C",
+            self.first_nozzle_c, self.nozzle_c, self.first_bed_c, self.bed_c
+        )
+    }
+    fn run(&self, layers: &Self::Input) -> Result<ThermalPlan> {
+        Ok(layers
+            .iter()
+            .map(|&first| {
+                if first {
+                    Targets {
+                        nozzle_c: self.first_nozzle_c,
+                        bed_c: self.first_bed_c,
+                    }
+                } else {
+                    Targets {
+                        nozzle_c: self.nozzle_c,
+                        bed_c: self.bed_c,
+                    }
+                }
+            })
+            .collect())
+    }
+    fn bytes(p: &ThermalPlan) -> usize {
+        p.capacity() * size_of::<Targets>()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct FanSettings {
+    pub first_layers: u32,
+    pub first_percent: u32,
+    pub min_percent: u32,
+    pub max_percent: u32,
+    /// Below this duration, interpolate toward the maximum fan speed.
+    /// Zero selects a constant maximum after the initial layers.
+    pub threshold_ms: u32,
+}
+impl Default for FanSettings {
+    fn default() -> Self {
+        Self {
+            first_layers: 1,
+            first_percent: 0,
+            min_percent: 0,
+            max_percent: 100,
+            threshold_ms: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct LifecycleSettings {
+    /// Startup purge volume in hundredths of a cubic millimetre.
+    pub prime_hundredths: u32,
+    /// Vertical park above the last position, no unplanned XY traverse.
+    pub park_lift_um: u32,
+}
+impl Default for LifecycleSettings {
+    fn default() -> Self {
+        Self {
+            prime_hundredths: 100,
+            park_lift_um: 2000,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Heater {
+    Bed,
+    Nozzle,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum JobAction {
+    Home,
+    Temperature {
+        heater: Heater,
+        celsius: u32,
+        wait: bool,
+    },
+    Fan {
+        percent: u32,
+    },
+    Position {
+        to: Position,
+    },
+    Prime {
+        hundredths_mm3: u32,
+    },
+    Dwell {
+        ms: u32,
+    },
+    Park {
+        to: Position,
+    },
+    FinishMoves,
+    HeatersOff,
+    MotorsOff,
+}
+impl JobAction {
+    pub fn description(self) -> String {
+        match self {
+            Self::Home => "Home axes".into(),
+            Self::Temperature {
+                heater,
+                celsius,
+                wait,
+            } => format!("{heater:?} · {celsius} °C{}", if wait { " · wait" } else { "" }),
+            Self::Fan { percent } => format!("Part fan · {percent}%"),
+            Self::Position { .. } => "Position at first path".into(),
+            Self::Prime { hundredths_mm3 } => format!("Prime · {:.2} mm³", hundredths_mm3 as f64 / 100.),
+            Self::Dwell { ms } => format!("Cooling wait · {:.3} s", ms as f64 / 1000.),
+            Self::Park { to } => format!("Park · Z {:.3} mm", to[2] as f64 / 1000.),
+            Self::FinishMoves => "Finish moves".into(),
+            Self::HeatersOff => "Heaters off".into(),
+            Self::MotorsOff => "Motors off".into(),
+        }
+    }
+}
+
+#[derive(Default, Hash)]
+pub struct Lifecycle {
+    pub startup: Vec<JobAction>,
+    pub shutdown: Vec<JobAction>,
+}
+impl Stage for LifecycleSettings {
+    type Input = Option<(Position, Position)>;
+    type Output = Lifecycle;
+    const NAME: &'static str = "Lifecycle";
+    fn settings(&self) -> String {
+        format!(
+            "Home · prime {:.2} mm³ · park +{:.2} mm · power down",
+            self.prime_hundredths as f64 / 100.,
+            self.park_lift_um as f64 / 1000.
+        )
+    }
+    fn run(&self, ends: &Self::Input) -> Result<Lifecycle> {
+        let Some((start, mut last)) = *ends else {
+            return Ok(Lifecycle::default());
+        };
+        use JobAction::*;
+        let mut startup = vec![Home, Position { to: start }];
+        if self.prime_hundredths > 0 {
+            startup.push(Prime {
+                hundredths_mm3: self.prime_hundredths,
+            });
+        }
+        let mut shutdown = vec![];
+        if self.park_lift_um > 0 {
+            last[2] = last[2]
+                .checked_add(self.park_lift_um.into())
+                .ok_or("Park coordinate overflow")?;
+            shutdown.push(Park { to: last });
+        }
+        shutdown.extend([FinishMoves, Fan { percent: 0 }, HeatersOff, MotorsOff]);
+        Ok(Lifecycle { startup, shutdown })
+    }
+    fn bytes(p: &Lifecycle) -> usize {
+        (p.startup.capacity() + p.shutdown.capacity()) * size_of::<JobAction>()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum JobPhase {
+    Startup,
+    Layer,
+    Shutdown,
+}
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct JobEvent {
+    pub phase: JobPhase,
+    /// Insert before any filament-only command belonging to this move.
+    /// The one-past-last boundary is used for final waits and shutdown.
+    pub before_move: usize,
+    pub action: JobAction,
+}
+
+#[derive(Hash)]
+pub struct PrintJob {
+    pub body: Artifact<CommandStream>,
+    pub events: Vec<JobEvent>,
+}
+
+#[derive(Hash)]
+pub(crate) struct AssembleJob;
+impl Stage for AssembleJob {
+    type Input = (
+        Artifact<(Artifact<CommandStream>, Artifact<Lifecycle>)>,
+        Artifact<(Artifact<ThermalPlan>, Artifact<crate::CoolingPlan>)>,
+    );
+    type Output = PrintJob;
+    const NAME: &'static str = "Print job";
+    fn settings(&self) -> String {
+        "Single active tool · indexed machine events + motion body".into()
+    }
+    fn run(&self, input: &Self::Input) -> Result<PrintJob> {
+        let (body, life) = &*input.0;
+        let (targets, cooling) = &*input.1;
+        let controls = &cooling.controls;
+        if targets.len() != controls.len() {
+            return Err("Job layer plans disagree".into());
+        }
+        let mut events = vec![];
+        let mut add = |phase, before_move, action| {
+            events.push(JobEvent {
+                phase,
+                before_move,
+                action,
+            })
+        };
+        let mut previous = None;
+        use JobPhase::*;
+        for (&target, control) in targets.iter().zip(controls.iter()) {
+            let at = control.run.moves.start;
+            let phase = if at == 0 { Startup } else { Layer };
+            let (prior, fan): (Option<Targets>, Option<u32>) = previous.unzip();
+            for (heater, celsius, old) in [
+                (Heater::Bed, target.bed_c, prior.map(|t| t.bed_c)),
+                (Heater::Nozzle, target.nozzle_c, prior.map(|t| t.nozzle_c)),
+            ] {
+                // Preserve missing nozzle targets for capability diagnostics.
+                if old != Some(celsius) && (heater == Heater::Nozzle || old.is_some() || celsius > 0) {
+                    // Wait at startup. Later setpoint changes are non-blocking.
+                    add(
+                        phase,
+                        at,
+                        JobAction::Temperature {
+                            heater,
+                            celsius,
+                            wait: at == 0 && celsius > 0,
+                        },
+                    );
+                }
+            }
+            if fan != Some(control.fan_percent) {
+                add(
+                    phase,
+                    at,
+                    JobAction::Fan {
+                        percent: control.fan_percent,
+                    },
+                );
+            }
+            if at == 0 {
+                for &action in &life.startup {
+                    add(Startup, 0, action);
+                }
+            }
+            if control.dwell_ms > 0 {
+                add(
+                    Layer,
+                    control.run.moves.end,
+                    JobAction::Dwell { ms: control.dwell_ms },
+                );
+            }
+            previous = Some((target, control.fan_percent));
+        }
+        if let Some(last) = controls.last() {
+            for &action in &life.shutdown {
+                add(Shutdown, last.run.moves.end, action);
+            }
+        }
+        Ok(PrintJob {
+            body: body.clone(),
+            events,
+        })
+    }
+    fn bytes(p: &PrintJob) -> usize {
+        // Keep the referenced body within the cache's memory budget.
+        p.events.capacity() * size_of::<JobEvent>() + p.body.steps.capacity() * size_of::<crate::Command>()
+    }
+}

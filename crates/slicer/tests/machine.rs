@@ -71,7 +71,17 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     let limited = run(options);
     assert_eq!(
         ran(&limited),
-        BTreeSet::from(["Speed", "Kinematics", "Timing", "Estimate", "Commands", "G-code"])
+        BTreeSet::from([
+            "Commands",
+            "Cooling",
+            "Estimate",
+            "G-code",
+            "Kinematics",
+            "Layer times",
+            "Print job",
+            "Speed",
+            "Timing"
+        ])
     );
     assert!(limited.run.value.seconds() > diameter.run.value.seconds());
     assert!(limited.run.value.limited_moves > 0);
@@ -79,7 +89,17 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     let slower = run(options);
     assert_eq!(
         ran(&slower),
-        BTreeSet::from(["Speed", "Kinematics", "Timing", "Estimate", "Commands", "G-code"])
+        BTreeSet::from([
+            "Commands",
+            "Cooling",
+            "Estimate",
+            "G-code",
+            "Kinematics",
+            "Layer times",
+            "Print job",
+            "Speed",
+            "Timing"
+        ])
     );
     assert!(slower.run.value.seconds() > limited.run.value.seconds());
     options.machine.retraction.distance_um = 0;
@@ -87,12 +107,15 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     assert_eq!(
         ran(&disabled),
         BTreeSet::from([
-            "Retraction",
-            "Kinematics",
-            "Timing",
-            "Estimate",
             "Commands",
-            "G-code"
+            "Cooling",
+            "Estimate",
+            "G-code",
+            "Kinematics",
+            "Layer times",
+            "Print job",
+            "Retraction",
+            "Timing"
         ])
     );
     assert!(disabled.machine.retraction.is_empty());
@@ -106,14 +129,17 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     assert_eq!(
         ran(&more),
         BTreeSet::from([
+            "Commands",
+            "Cooling",
+            "Estimate",
             "Extrusion",
             "Filament",
-            "Speed",
+            "G-code",
             "Kinematics",
-            "Timing",
-            "Estimate",
-            "Commands",
-            "G-code"
+            "Layer times",
+            "Print job",
+            "Speed",
+            "Timing"
         ])
     );
     near(more.run.value.volume_mm3, initial.run.value.volume_mm3 * 1.1);
