@@ -217,7 +217,7 @@ impl Stage for Rectilinear {
             area,
             **direction == Direction::Vertical,
             self.width_um,
-            self.density.percent(),
+            geometry::Pattern::Sparse(self.density.percent()),
         )?;
         Ok(InfillPaths {
             width_um: self.width_um,

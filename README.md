@@ -20,7 +20,8 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 ## Try the slicing pipeline
 
 1. Load a solid STL and choose **Slice plate**. **Process → Global → Strength**
-   starts at **2 wall loops** and **15% infill**. Click a field to type, or
+   starts at **2 wall loops**, **3 top layers**, **3 bottom layers** and
+   **15% sparse infill**. Click a field to type, or
    scroll over it to step. **Quality** controls first and regular layer heights
    (0.04–0.60 mm, both initially 0.20 mm).
 2. In **Process → Objects**, click **Copy**. Change only the copy’s infill to
@@ -30,17 +31,23 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 3. Click a node to isolate its geometry on one layer. The inspector shows its
    settings, geometry count, input and output fingerprints, computation key
    and what changed since the previous preview at that layer index. Compare
-   **Fill area** output with **Infill** input. Step through adjacent layers
-   of a solid block to see the same fill area with alternating directions. Click
-   **Show plate** to see all walls (orange) and infill (blue) through the
+   **Sparse area** output with **Infill** input. Select a skin mask to see
+   which neighbouring layers it reads. Step through a block to see the top
+   and bottom areas give way to sparse infill in the middle. Click
+   **Show plate** to see walls (orange), top skin (green), bottom skin
+   (purple) and sparse infill (blue) through the
    selected layer. Use the slider, ↑/↓, Shift for ten layers, or Home/End.
    Press `1` for Prepare and `2` for Preview.
+4. On a stepped object, change only **Top layers**. Watch the top mask
+   extend down from each ledge. The bottom mask and walls stay cached.
+   Set both skin counts to zero to reproduce the earlier wall and infill paths.
 
 **Ran** means a stage computed a result. **Joined** means it shared a
 calculation in progress. **Cached** means the result was ready. The summary
 counts one mesh cut per object, one request per layer for each processing
 stage, and one plate assembly. Fill area and wall paths are two outputs of
-one wall stage. Inspecting them or changing layers never runs a stage.
+one wall stage. The three areas show the outputs of **Split fill**. Inspecting
+them or changing layers never runs a stage.
 
 ## How slicing works
 
@@ -50,16 +57,20 @@ typed intermediate results and a trace for each stage.
 
 ```text
 per object    mesh + Z + layer heights → batched contours
-                                               ↓
-per layer                       contours → regions
-                                               ↓
-                                wall count → classic walls
-                                             ├─ wall paths ─────────────┐
-                                             └─ fill area               │
-                                                     ↓                  │
-                                     density + axis → infill paths ─────┤
-                                                                        ↓
-plate                      instance IDs + XY offsets + schedule → plate paths
+
+per layer     contours → regions
+                           ├─ wall count → walls ──→ wall paths
+                           │                 └─ fill area ─┐
+                           ├─ look above → top mask ───────┤
+                           └─ look below → bottom mask ────┤
+                                                           ↓
+                                                      split fill
+                                             ┌─────────┬─────────┐
+                                          top area  bottom area  sparse area
+                                             ↓         ↓          ↓ + density
+                                          top skin  bottom skin  infill
+
+plate         four path roles + instance IDs + XY offsets + schedule → plate paths
 ```
 
 The slicer rounds local XY to integer micrometres, unions closed contours
@@ -69,11 +80,28 @@ the boundary. The remaining area starts at 0.90 mm. Offsets expand holes,
 and walls stop where the feature disappears. Open contours are flagged
 and visible in the Contours node, but excluded from regions. Rectilinear
 infill alternates X and Y each layer. At 15%, the nominal pitch is 3 mm.
-Zero walls gives infill the whole region. Zero infill leaves the walls alone.
+Zero walls makes the whole region available for fill. Zero sparse density
+keeps walls and skins.
 
-This milestone produces preview paths. It leaves out top and bottom skins,
-thin-wall recovery, supports, travel, print ordering and G-code emission.
-The plate retains local wall loops, open infill segments and instance
+### Top and bottom skins
+
+For a top depth of three, the top mask on layer 5 contains material on
+layer 5 missing from **any** of layers 6–8. The bottom mask looks down
+instead. The slicer treats missing layers beyond the object as air. This
+also catches internal cavities, ledges and overhangs. Each mask reads only
+normalized regions from its own object, independently of wall settings.
+
+**Split fill** clips the masks to the area inside the walls, assigning top
+skin first, then bottom skin, then sparse infill. Overlapping skins in thin
+parts get one set of lines. Solid lines alternate X and Y with the layer
+and use a pitch of at most 0.45 mm. Each area has its own fingerprint.
+Only a change in its geometry or path settings requires new lines. A
+density edit leaves both masks and both solid path generators reusable.
+
+This milestone produces preview paths. It leaves out thin-wall and gap
+recovery, bridge planning, supports, travel, print ordering and G-code
+emission. A patch narrower than a line may have no path. The plate
+retains local wall loops, separate open segments for each fill role and instance
 transforms for a future motion planner.
 
 Each stage’s cache key hashes its Rust type, algorithm version, effective
@@ -108,8 +136,10 @@ let run = slicer.engine.evaluate(&one, &superseded)?;
 let stats = run.stats(&branch.infill.node);
 ```
 
-This request cuts the object if needed, then evaluates only layer 43 through
-infill. It skips other objects and plate assembly. Use `.range(40..46)` for a
+With the defaults this request cuts the object if needed, normalizes layers
+40–46, then computes walls, masks, areas and sparse infill for layer 43.
+It skips the solid line generators, other objects and plate assembly.
+Use `.range(40..46)` for a
 half-open range or `.all()` for an ordered `LayerStack<T>`. The app requests
 the whole plate for interactive scrubbing.
 
@@ -118,7 +148,8 @@ the whole plate for interactive scrubbing.
 - The cache key includes only the content and settings a stage consumes.
   `context` makes inputs derived from the schedule explicit. For example,
   infill takes the X or Y direction. A uniform 500-layer block can reuse one
-  region calculation, one wall calculation and two infill calculations.
+  region calculation and one wall calculation. On its interior layers only
+  two directions of sparse infill need to be calculated.
 - `window(-2..=3, Boundary::Empty)` reads two layers below through three
   above, representing missing neighbours with `None`. `RequireFull` rejects
   incomplete windows. `WindowSpec::inputs` and `affected` describe the
@@ -213,6 +244,8 @@ cargo test --workspace
 window dependencies and schedule validation. `crates/slicer/tests/flow.rs`
 checks repeated layers, a single changed cross-section, object edits,
 copies, placement changes, holes, disconnected parts and open surfaces.
+`crates/slicer/tests/skins.rs` checks skin depths, intersections, thin
+parts, gaps, one-layer edits, per-object overrides and cache reuse.
 With a GPU, `crates/viewport/tests/render_cube.rs` checks rendered pixels
 for both the whole preview and isolated stages. It writes images including
 `target/test-output/paths.png`. GPU tests skip when no adapter is available.

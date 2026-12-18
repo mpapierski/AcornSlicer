@@ -45,6 +45,32 @@ pub fn normalize(input: &[Ring]) -> Result<Vec<Ring>> {
     Ok(canonical(result))
 }
 
+/// Both inputs are normalized material with oppositely wound holes.
+fn boolean(a: &[Ring], b: &[Ring], op: ClipType) -> Result<Vec<Ring>> {
+    let mut clip = Clipper64::new();
+    clip.add_subject(&paths(a));
+    clip.add_clip(&paths(b));
+    let mut result = vec![];
+    if !clip.execute(op, FillRule::Positive, &mut result, None) {
+        return Err("Polygon clipping failed".into());
+    }
+    Ok(canonical(result))
+}
+
+pub fn intersection(a: &[Ring], b: &[Ring]) -> Result<Vec<Ring>> {
+    if a.is_empty() || b.is_empty() {
+        return Ok(vec![]);
+    }
+    boolean(a, b, ClipType::Intersection)
+}
+
+pub fn difference(a: &[Ring], b: &[Ring]) -> Result<Vec<Ring>> {
+    if a.is_empty() || b.is_empty() {
+        return Ok(a.to_vec());
+    }
+    boolean(a, b, ClipType::Difference)
+}
+
 pub struct Insets(ClipperOffset);
 impl Insets {
     pub fn new(rings: &[Ring]) -> Self {
@@ -62,10 +88,15 @@ impl Insets {
     }
 }
 
+pub enum Pattern {
+    Sparse(u8),
+    Solid,
+}
+
 /// Generate a centered set of lines and intersect all at once, including holes.
 /// Swap the two axes on odd layers. Return independent, open segments.
-pub fn lines(rings: &[Ring], vertical: bool, width: i64, density: u8) -> Result<Vec<Segment>> {
-    if density == 0 || rings.is_empty() {
+pub fn lines(rings: &[Ring], vertical: bool, width: i64, pattern: Pattern) -> Result<Vec<Segment>> {
+    if matches!(pattern, Pattern::Sparse(0)) || rings.is_empty() {
         return Ok(vec![]);
     }
     let (a, b) = (vertical as usize, (!vertical) as usize);
@@ -78,18 +109,30 @@ pub fn lines(rings: &[Ring], vertical: bool, width: i64, density: u8) -> Result<
         }
     }
     let pitch = width * 100;
-    let pct = i64::from(density);
     let span = max[b] - min[b];
     if span < width {
         return Ok(vec![]);
     }
-    let count = 1 + (span - width) * pct / pitch;
+    let count = match pattern {
+        Pattern::Sparse(pct) => 1 + (span - width) * i64::from(pct) / pitch,
+        Pattern::Solid => (span + width - 1) / width,
+    };
     if count > 100_000 {
         return Err("Too many infill lines on one layer".into());
     }
     let mut lines = Vec::with_capacity(count as usize);
     for i in 0..count {
-        let t = min[b] + (span * pct + (2 * i + 1 - count) * pitch) / (2 * pct);
+        let t = min[b]
+            + match pattern {
+                Pattern::Sparse(pct) => {
+                    let pct = i64::from(pct);
+                    (span * pct + (2 * i + 1 - count) * pitch) / (2 * pct)
+                }
+                // Fit both outside strokes against the boundary and distribute
+                // the remainder so no interior pitch exceeds the line width.
+                Pattern::Solid if count == 1 => span / 2,
+                Pattern::Solid => width / 2 + i * (span - width) / (count - 1),
+            };
         let point = |u| {
             if vertical {
                 Point64::new(t, u)

@@ -652,11 +652,7 @@ impl Renderer {
                                     .copied()
                                     .unwrap_or(0)
                             }
-                            ViewMode::Preview(_)
-                                if matches!(feature, crate::Feature::Walls | crate::Feature::Infill) =>
-                            {
-                                0
-                            }
+                            ViewMode::Preview(_) if feature.is_path() => 0,
                             _ => continue,
                         };
                         let end = data.ends.get(top).or(data.ends.last()).copied().unwrap_or(0);

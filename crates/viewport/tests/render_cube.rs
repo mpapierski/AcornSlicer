@@ -241,13 +241,27 @@ fn inspect_fdm_paths() {
             feature: Feature::Walls,
         },
     ));
-    let fill = render(ViewMode::Inspect(
-        view,
-        Inspection {
-            id,
-            feature: Feature::Infill,
-        },
-    ));
+    let mut inspect = |feature, top_layer| {
+        render(ViewMode::Inspect(
+            PreviewView { top_layer, ..view },
+            Inspection { id, feature },
+        ))
+    };
+    let fill = inspect(Feature::Infill, top / 2);
+    let top_skin = inspect(Feature::TopSkin, top);
+    let bottom_skin = inspect(Feature::BottomSkin, 0);
+    let empty = inspect(Feature::Infill, top);
+    assert_eq!(empty, inspect(Feature::TopSkin, top / 2));
+    assert_eq!(empty, inspect(Feature::BottomSkin, top));
+    for (feature, layer) in [
+        (Feature::TopMask, top),
+        (Feature::BottomMask, 0),
+        (Feature::TopArea, top),
+        (Feature::BottomArea, 0),
+        (Feature::SparseArea, top / 2),
+    ] {
+        assert!(inspect(feature, layer) != empty, "{feature:?}");
+    }
     let blue = |img: &[u8]| {
         img.as_chunks::<4>()
             .0
@@ -262,7 +276,23 @@ fn inspect_fdm_paths() {
             .filter(|p| p[0].saturating_sub(p[2]) > 50)
             .count()
     };
-    assert!(blue(&full) > 200 && orange(&full) > 200);
+    let green = |img: &[u8]| {
+        img.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[1].saturating_sub(p[0]) > 50 && p[1] > p[2])
+            .count()
+    };
+    let purple = |img: &[u8]| {
+        img.as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[2].saturating_sub(p[1]) > 40 && p[0] > p[1])
+            .count()
+    };
+    assert!(green(&full) > 200 && orange(&full) > 200);
+    assert!(green(&top_skin) > 200 && purple(&top_skin) == 0);
+    assert!(purple(&bottom_skin) > 200 && green(&bottom_skin) == 0);
     assert!(blue(&fill) > 200 && orange(&fill) == 0);
     assert!(orange(&walls) > 200 && blue(&walls) == 0);
     let too_small = cache.upload(&r, &gpu.device, 2, &cancel).unwrap();

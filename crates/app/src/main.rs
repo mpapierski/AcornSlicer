@@ -594,6 +594,8 @@ impl Slicer {
             let local = self.overrides.entry(id).or_default();
             match key {
                 OptionKey::Walls => local.walls = Some(options.strength.walls),
+                OptionKey::TopLayers => local.top_layers = Some(options.strength.top_layers),
+                OptionKey::BottomLayers => local.bottom_layers = Some(options.strength.bottom_layers),
                 OptionKey::Infill => local.density = Some(options.strength.density),
                 _ => unreachable!(),
             }
@@ -608,6 +610,8 @@ impl Slicer {
         if let Some(local) = self.overrides.get_mut(&id) {
             match key {
                 OptionKey::Walls => local.walls = None,
+                OptionKey::TopLayers => local.top_layers = None,
+                OptionKey::BottomLayers => local.bottom_layers = None,
                 OptionKey::Infill => local.density = None,
                 _ => unreachable!(),
             }
@@ -1318,6 +1322,8 @@ impl Slicer {
                 .and_then(|id| self.overrides.get(&id))
                 .is_some_and(|o| match key {
                     OptionKey::Walls => o.walls.is_some(),
+                    OptionKey::TopLayers => o.top_layers.is_some(),
+                    OptionKey::BottomLayers => o.bottom_layers.is_some(),
                     OptionKey::Infill => o.density.is_some(),
                     _ => false,
                 });
@@ -1695,7 +1701,7 @@ impl Slicer {
                             .absolute()
                             .top_3()
                             .left_3()
-                            .w(px(270.))
+                            .w(px(308.))
                             .id("slice-summary")
                             .max_h(px((f32::from(self.viewport_bounds.size.height) - 70.).max(260.)))
                             .overflow_y_scroll()
@@ -1703,6 +1709,7 @@ impl Slicer {
                             .bg(rgba(PANEL_BG, 0.92))
                             .border_1()
                             .border_color(rgb(PANEL_BORDER))
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                             .child(self.render_slice_stats(cx)),
                     )

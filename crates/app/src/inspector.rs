@@ -2,7 +2,7 @@
 //! through layers only changes the draw selection, never the evaluation.
 use crate::{Slicer, widgets::*};
 use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
-use slicer::{Action, Branch, Direction, Event, Fingerprint, LayerId, Report};
+use slicer::{Action, Branch, Dependency, Direction, Event, Fingerprint, LayerId, Report};
 use viewport::{Feature, Inspection};
 
 fn outcome(event: &Event) -> (&'static str, u32) {
@@ -30,6 +30,11 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
         Feature::Contours => &b.cut.node,
         Feature::Regions => &b.regions.node,
         Feature::Walls | Feature::Interior => &b.perimeters.node,
+        Feature::TopMask => &b.top_mask.node,
+        Feature::BottomMask => &b.bottom_mask.node,
+        Feature::TopArea | Feature::BottomArea | Feature::SparseArea => &b.fill_areas.node,
+        Feature::TopSkin => &b.top_skin.node,
+        Feature::BottomSkin => &b.bottom_skin.node,
         Feature::Infill => &b.infill.node,
     }
 }
@@ -41,22 +46,22 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
             let value = run.layer_output(&b.contours, id)?;
             (value.fingerprint(), value.len())
         }
-        Feature::Regions | Feature::Interior => {
-            let port = if f == Feature::Regions {
-                &b.regions
-            } else {
-                &b.interior
-            };
-            let value = run.layer_output(port, id)?;
-            (value.fingerprint(), value.len())
-        }
         Feature::Walls => {
             let value = run.layer_output(&b.walls, id)?;
             (value.fingerprint(), value.loops.len())
         }
-        Feature::Infill => {
-            let value = run.layer_output(&b.infill, id)?;
+        Feature::TopSkin | Feature::BottomSkin | Feature::Infill => {
+            let lines = match f {
+                Feature::TopSkin => &b.top_skin,
+                Feature::BottomSkin => &b.bottom_skin,
+                _ => &b.infill,
+            };
+            let value = run.layer_output(lines, id)?;
             (value.fingerprint(), value.segments.len())
+        }
+        _ => {
+            let value = run.layer_output(f.regions(b)?, id)?;
+            (value.fingerprint(), value.len())
         }
     })
 }
@@ -68,7 +73,7 @@ pub(super) struct Previous(std::collections::HashMap<mesh::ObjectId, PriorBranch
 struct PriorBranch {
     strength: slicer::Strength,
     cut_key: Fingerprint,
-    layers: Vec<[Fingerprint; 5]>,
+    layers: Vec<[Fingerprint; Feature::ALL.len()]>,
 }
 impl Previous {
     pub(super) fn capture(previous: Option<&Report>) -> Self {
@@ -115,11 +120,50 @@ impl Previous {
             }
             Feature::Walls | Feature::Interior if old.strength.walls != b.strength.walls => "Wall count",
             Feature::Walls | Feature::Interior if changed(Feature::Regions) => "Regions",
-            Feature::Infill if old.strength.density != b.strength.density && changed(Feature::Interior) => {
+            Feature::TopMask if old.strength.top_layers != b.strength.top_layers => "Top layers",
+            Feature::BottomMask if old.strength.bottom_layers != b.strength.bottom_layers => {
+                "Bottom layers"
+            }
+            Feature::TopMask | Feature::BottomMask => {
+                let Dependency::Window(spec) = node(b, f).inputs[0].dependency else {
+                    unreachable!()
+                };
+                let now = spec.inputs(id, r.run.output(&b.cut)?.layers.len());
+                let prior = spec.inputs(id, old.layers.len());
+                if now != prior
+                    || now.into_iter().any(|i| {
+                        let current = r.run.layer_output(&b.regions, LayerId(i)).unwrap();
+                        current.fingerprint() != old.layers[i][Feature::Regions as usize]
+                    })
+                {
+                    "Region window"
+                } else {
+                    "None"
+                }
+            }
+            Feature::SparseArea | Feature::TopArea | Feature::BottomArea => {
+                match (
+                    changed(Feature::Interior),
+                    changed(Feature::TopMask),
+                    changed(Feature::BottomMask),
+                ) {
+                    (true, false, false) => "Fill area",
+                    (true, _, _) => "Area and masks",
+                    (false, true, true) => "Both masks",
+                    (false, true, false) => "Top mask",
+                    (false, false, true) => "Bottom mask",
+                    _ => "None",
+                }
+            }
+            Feature::TopSkin if changed(Feature::TopArea) => "Top area",
+            Feature::BottomSkin if changed(Feature::BottomArea) => "Bottom area",
+            Feature::Infill
+                if old.strength.density != b.strength.density && changed(Feature::SparseArea) =>
+            {
                 "Area and density"
             }
             Feature::Infill if old.strength.density != b.strength.density => "Density",
-            Feature::Infill if changed(Feature::Interior) => "Fill area",
+            Feature::Infill if changed(Feature::SparseArea) => "Sparse area",
             _ => "None",
         };
         Some((hashes[f as usize], reason))
@@ -127,7 +171,6 @@ impl Previous {
 }
 
 fn tile_status(r: &Report, b: &Branch, f: Feature) -> (String, u32) {
-    let stats = r.run.stats(node(b, f));
     if f == Feature::Contours {
         let event = r.event(&b.cut).unwrap();
         return (timing(event), outcome(event).1);
@@ -135,15 +178,30 @@ fn tile_status(r: &Report, b: &Branch, f: Feature) -> (String, u32) {
     if f == Feature::Interior {
         return ("Wall output".into(), TEXT_DIM);
     }
+    if matches!(f, Feature::TopArea | Feature::BottomArea | Feature::SparseArea) {
+        return ("Split output".into(), TEXT_DIM);
+    }
+    stage_status(r.run.stats(node(b, f)))
+}
+
+fn stage_status(stats: slicer::StageStats) -> (String, u32) {
     if stats.logical == 0 {
         return ("No layers".into(), TEXT_DIM);
     }
     if stats.computed > 0 {
-        (format!("{} / {} ran", stats.computed, stats.logical), 0xffbd70)
+        (format!("{}/{} ran", stats.computed, stats.logical), 0xffbd70)
     } else if stats.joined > 0 {
         (format!("{} joined", stats.joined), 0x91bcff)
     } else {
         (format!("{} cached", stats.reused), 0x65d79c)
+    }
+}
+
+fn layer_range(inputs: std::ops::Range<usize>) -> String {
+    match inputs.len() {
+        0 => "Outside object".into(),
+        1 => format!("Layer {}", inputs.end),
+        _ => format!("Layers {}–{}", inputs.start + 1, inputs.end),
     }
 }
 
@@ -168,15 +226,16 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         .event(stage, (!batch).then_some(id))
         .expect("an evaluated layer has a producer");
     let units = match f {
-        Feature::Infill => "segments",
-        Feature::Contours => "contours",
-        _ => "loops",
+        Feature::Infill | Feature::TopSkin | Feature::BottomSkin => "segment",
+        Feature::Contours => "contour",
+        _ => "loop",
     };
+    let plural = if count == 1 { "" } else { "s" };
     let layer_count = r.run.output(&b.cut).unwrap().layers.len();
     let heading = if batch {
         format!("Batch · {layer_count} layers")
     } else {
-        format!("Layer {}", layer + 1)
+        format!("{} · Layer {}", f.label(), layer + 1)
     };
     info = info
         .child(
@@ -187,7 +246,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 .child(div().text_color(rgb(outcome(e).1)).child(timing(e))),
         )
         .child(hint(e.node.settings.clone()))
-        .child(prop_row("Geometry", format!("{count} {units}")));
+        .child(prop_row("Geometry", format!("{count} {units}{plural}")));
     if !batch {
         info = info
             .child(prop_row(
@@ -200,27 +259,59 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
             )));
     }
     info = info.child(div().h_px().bg(rgb(PANEL_BORDER)));
-    if f == Feature::Infill {
-        let area = r.run.layer_output(&b.interior, id).unwrap();
-        let direction = r.run.layer_output(&b.direction, id).unwrap();
-        let angle = match **direction {
-            Direction::Horizontal => "0° · X",
-            Direction::Vertical => "90° · Y",
-        };
-        info = info
-            .child(prop_row("Fill area", area.fingerprint().short()))
-            .child(prop_row("Direction", angle));
-    } else {
-        info = info.child(prop_row(
-            "Input",
-            format!("{} · {}", e.node.inputs[0].name, e.input.short()),
-        ));
+    match f {
+        Feature::TopSkin | Feature::BottomSkin | Feature::Infill => {
+            let source = match f {
+                Feature::TopSkin => Feature::TopArea,
+                Feature::BottomSkin => Feature::BottomArea,
+                _ => Feature::SparseArea,
+            };
+            let area = output(r, b, source, id).unwrap().0;
+            let direction = r.run.layer_output(&b.direction, id).unwrap();
+            let angle = match **direction {
+                Direction::Horizontal => "0° · X",
+                Direction::Vertical => "90° · Y",
+            };
+            info = info
+                .child(prop_row(source.label(), area.short()))
+                .child(prop_row("Direction", angle));
+        }
+        Feature::TopMask | Feature::BottomMask => {
+            let Dependency::Window(spec) = stage.inputs[0].dependency else {
+                unreachable!()
+            };
+            let inputs = spec.inputs(id, layer_count);
+            let missing = spec.offsets().count() - inputs.len();
+            info = info
+                .child(prop_row("Regions", layer_range(inputs)))
+                .child(prop_row("Window input", e.input.short()));
+            if missing > 0 {
+                info = info.child(prop_row("Beyond object", format!("{missing} empty")));
+            }
+        }
+        Feature::TopArea | Feature::BottomArea | Feature::SparseArea => {
+            for source in [Feature::Interior, Feature::TopMask, Feature::BottomMask] {
+                info = info.child(prop_row(
+                    source.label(),
+                    output(r, b, source, id).unwrap().0.short(),
+                ));
+            }
+        }
+        _ => {
+            info = info.child(prop_row(
+                "Input",
+                format!("{} · {}", e.node.inputs[0].name, e.input.short()),
+            ));
+        }
     }
     let feeds = match f {
         Feature::Contours => "Regions",
-        Feature::Regions => "Walls",
-        Feature::Interior => "Infill",
-        Feature::Walls | Feature::Infill => "Plate",
+        Feature::Regions => "Walls and skin masks",
+        Feature::Interior | Feature::TopMask | Feature::BottomMask => "Split fill",
+        Feature::TopArea => "Top skin",
+        Feature::BottomArea => "Bottom skin",
+        Feature::SparseArea => "Infill",
+        Feature::Walls | Feature::Infill | Feature::TopSkin | Feature::BottomSkin => "Plate",
     };
     info = info
         .child(prop_row("Feeds", feeds))
@@ -317,7 +408,22 @@ impl Slicer {
                                 .child(format!("● {} infill lines", group_thousands(l.infill))),
                         ),
                 );
-            if l.walls == 0 && l.infill == 0 {
+            panel = panel.child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_color(rgb(0x50dea4))
+                            .child(format!("● {} top lines", group_thousands(l.top_skin))),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(0xc392ff))
+                            .child(format!("● {} bottom lines", group_thousands(l.bottom_skin))),
+                    ),
+            );
+            if l.walls == 0 && l.infill == 0 && l.top_skin == 0 && l.bottom_skin == 0 {
                 panel = panel.child(hint("No paths on this layer").text_color(rgb(WARN)));
             }
         }
@@ -369,6 +475,14 @@ impl Slicer {
                 .child(prop_row("Total layers", group_thousands(r.layers.len())))
                 .child(prop_row("Total contours", group_thousands(contours)))
                 .child(prop_row("Total wall loops", group_thousands(walls)))
+                .child(prop_row(
+                    "Total top lines",
+                    group_thousands(r.layers.iter().map(|l| l.top_skin).sum()),
+                ))
+                .child(prop_row(
+                    "Total bottom lines",
+                    group_thousands(r.layers.iter().map(|l| l.bottom_skin).sum()),
+                ))
                 .child(prop_row("Total infill lines", group_thousands(infill)));
         }
         if !r.plan.branches.is_empty() {
@@ -385,12 +499,11 @@ impl Slicer {
                     Feature::Walls if b.strength.walls == 1 => "1 wall".into(),
                     Feature::Walls => format!("{} walls", b.strength.walls),
                     Feature::Infill => format!("{}% infill", b.strength.density.percent()),
-                    Feature::Interior => b.interior.node.name.into(),
-                    _ => node(b, feature).name.into(),
+                    _ => feature.label().into(),
                 };
                 let (sub, color) = tile_status(r, b, feature);
                 div()
-                    .id(("pipeline-node", id.0 * 8 + feature as u64))
+                    .id(("pipeline-node", id.0 * Feature::ALL.len() as u64 + feature as u64))
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -404,7 +517,7 @@ impl Slicer {
                     .cursor_pointer()
                     .hover(|s| s.border_color(rgb(ACCENT_HOVER)))
                     .child(div().font_weight(FontWeight::MEDIUM).child(title))
-                    .child(div().text_color(rgb(color)).child(sub))
+                    .child(div().text_color(rgb(color)).text_xs().child(sub))
                     .on_click(cx.listener(move |s, _, _, cx| {
                         s.inspection = (!active).then_some(inspect);
                         if !active && height > 0 && s.top_layer >= height {
@@ -413,29 +526,27 @@ impl Slicer {
                         s.changed(cx);
                     }))
             };
-            let pair = |left: Feature, arrow: &'static str, right: Feature| {
+            let arrows = |left: &'static str, middle: &'static str, right: &'static str| {
                 div()
                     .flex()
-                    .items_center()
-                    .child(tile(left))
-                    .child(
-                        div()
-                            .w(px(23.))
-                            .text_center()
-                            .text_color(rgb(TEXT_DIM))
-                            .child(arrow),
-                    )
-                    .child(tile(right))
-            };
-            let connector = |left: &'static str, right: &'static str| {
-                div()
-                    .flex()
-                    .h(px(17.))
+                    .h(px(15.))
+                    .gap_1()
                     .text_color(rgb(TEXT_DIM))
-                    .child(div().flex_1().text_center().child(left))
-                    .child(div().w(px(23.)))
-                    .child(div().flex_1().text_center().child(right))
+                    .children([left, middle, right].map(|text| div().flex_1().text_center().child(text)))
             };
+            let row = || div().flex().gap_1().items_center();
+            let window = |feature, depth, side: &'static str| {
+                let Dependency::Window(spec) = node(b, feature).inputs[0].dependency else {
+                    unreachable!()
+                };
+                let layers = spec.inputs(LayerId(self.top_layer), height);
+                div()
+                    .flex_1()
+                    .text_center()
+                    .child(hint(format!("{depth} {side}")))
+                    .child(hint(layer_range(layers)))
+            };
+            let (split, split_color) = stage_status(r.run.stats(&b.fill_areas.node));
             let local = b.overrides != Default::default();
             let mut group = div()
                 .flex()
@@ -456,30 +567,57 @@ impl Slicer {
                         )
                         .when(local, |d| d.child(hint("Override").text_color(rgb(ACCENT_HOVER)))),
                 )
-                .child(pair(Feature::Contours, "→", Feature::Regions))
-                .child(connector("", "↓"))
-                .child(pair(Feature::Interior, "←", Feature::Walls))
-                .child(connector("↓", "│"))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .child(tile(Feature::Infill))
-                        .child(div().w(px(23.)))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_center()
-                                .text_color(rgb(TEXT_DIM))
-                                .child("Wall paths"),
-                        ),
+                    row()
+                        .child(tile(Feature::Contours))
+                        .child(hint("→"))
+                        .child(tile(Feature::Regions)),
                 )
+                .child(arrows("↙", "↙", "↓"))
+                .child(
+                    row()
+                        .child(tile(Feature::Walls))
+                        .child(tile(Feature::TopMask))
+                        .child(tile(Feature::BottomMask)),
+                )
+                .child(arrows("↓", "", ""))
+                .child(
+                    row()
+                        .child(tile(Feature::Interior))
+                        .child(window(Feature::TopMask, b.strength.top_layers, "above"))
+                        .child(window(Feature::BottomMask, b.strength.bottom_layers, "below")),
+                )
+                .child(arrows("↘", "↓", "↙"))
                 .child(
                     div()
                         .flex()
                         .justify_center()
+                        .gap_2()
+                        .rounded_md()
+                        .bg(rgb(FIELD_BG))
+                        .py_0p5()
+                        .child("Split fill")
+                        .child(div().text_color(rgb(split_color)).child(split)),
+                )
+                .child(arrows("↙", "↓", "↘"))
+                .child(
+                    row()
+                        .child(tile(Feature::SparseArea))
+                        .child(tile(Feature::TopArea))
+                        .child(tile(Feature::BottomArea)),
+                )
+                .child(arrows("↓", "↓", "↓"))
+                .child(
+                    row()
+                        .child(tile(Feature::Infill))
+                        .child(tile(Feature::TopSkin))
+                        .child(tile(Feature::BottomSkin)),
+                )
+                .child(
+                    div()
+                        .text_center()
                         .text_color(rgb(TEXT_DIM))
-                        .child("↘   Plate   ↙"),
+                        .child("↘   Plate + wall paths   ↙"),
                 );
             if let Some(inspect) = current {
                 group = group.child(detail(
@@ -549,7 +687,7 @@ mod tests {
         );
         let b = &after.plan.branches[0];
         assert_eq!(b.id, before.plan.branches[1].id);
-        for id in [LayerId(0), LayerId(1)] {
+        for id in [LayerId(4), LayerId(5)] {
             let (prior, reason) = history.compare(&after, b, Feature::Infill, id).unwrap();
             assert_eq!(reason, "Density");
             assert_eq!(prior, before.run.value.objects[1].infill[id.0].fingerprint());
@@ -559,5 +697,22 @@ mod tests {
             assert_eq!(prior, after.run.value.objects[0].walls[id.0].fingerprint());
         }
         assert!(history.compare(&after, b, Feature::Infill, LayerId(10)).is_none());
+        let deeper = preview(
+            &plate,
+            Strength {
+                top_layers: 4,
+                ..Strength::default()
+            },
+        );
+        let b = &deeper.plan.branches[0];
+        for (f, expected) in [
+            (Feature::TopMask, "Top layers"),
+            (Feature::BottomMask, "None"),
+            (Feature::TopArea, "Top mask"),
+            (Feature::TopSkin, "Top area"),
+            (Feature::Infill, "Sparse area"),
+        ] {
+            assert_eq!(history.compare(&deeper, b, f, LayerId(6)).unwrap().1, expected);
+        }
     }
 }

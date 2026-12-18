@@ -18,6 +18,14 @@ fn computed(r: &Report) -> Vec<&'static str> {
     names.sort();
     names
 }
+// Keep the 2A path fixtures for the zero-skin configuration.
+fn no_skins() -> Strength {
+    Strength {
+        top_layers: 0,
+        bottom_layers: 0,
+        ..Strength::default()
+    }
+}
 fn block(x: f32) -> Mesh {
     Mesh::cuboid([0.; 3], [x, 20., 2.])
 }
@@ -29,14 +37,31 @@ fn three_instances_two_slices_and_undo() {
     let b = p.add("b", block(12.)).unwrap();
     let copy = p.duplicate(a).unwrap();
     let s = Slicer::default();
-    let defaults = Strength::default();
+    let defaults = no_skins();
     let mut opts = HashMap::new();
     let base = run(&s, &p, defaults, &opts);
     assert_eq!(
         computed(&base),
         [
-            "Contours", "Contours", "Infill", "Infill", "Infill", "Infill", "Plate", "Regions", "Regions",
-            "Walls", "Walls"
+            "Contours",
+            "Contours",
+            "Infill",
+            "Infill",
+            "Infill",
+            "Infill",
+            "Plate",
+            "Regions",
+            "Regions",
+            "Skin mask",
+            "Skin mask",
+            "Skin mask",
+            "Skin mask",
+            "Solid lines",
+            "Solid lines",
+            "Split fill",
+            "Split fill",
+            "Walls",
+            "Walls"
         ]
     );
     assert_eq!(base.layers.len(), 10);
@@ -50,7 +75,7 @@ fn three_instances_two_slices_and_undo() {
     let input = slicer::Fingerprint::of(&(interior, axis));
     assert_eq!(base.layer_event(&branch.infill, LayerId(0)).unwrap().input, input);
     let pair = &branch.infill.node.inputs[0];
-    assert_eq!(pair.inputs[0].id, branch.interior.node.id);
+    assert_eq!(pair.inputs[0].id, branch.sparse_area.node.id);
     assert_eq!(pair.inputs[1].id, branch.direction.node.id);
     assert_eq!(branch.interior.node.inputs[0].id, branch.perimeters.node.id);
     assert_eq!(branch.walls.node.inputs[0].id, branch.perimeters.node.id);
@@ -62,7 +87,7 @@ fn three_instances_two_slices_and_undo() {
         copy,
         Overrides {
             density: Density::new(30),
-            walls: None,
+            ..Overrides::default()
         },
     );
     let changed = run(&s, &p, defaults, &opts);
@@ -76,7 +101,10 @@ fn three_instances_two_slices_and_undo() {
     assert_eq!(computed(&run(&s, &p, defaults, &opts)), ["Plate"]);
     opts.get_mut(&copy).unwrap().walls = Some(3);
     let walls = run(&s, &p, defaults, &opts);
-    assert_eq!(computed(&walls), ["Infill", "Infill", "Plate", "Walls"]);
+    assert_eq!(
+        computed(&walls),
+        ["Infill", "Infill", "Plate", "Split fill", "Walls"]
+    );
     let cold = run(&Slicer::default(), &p, defaults, &opts);
     assert_eq!(walls.run.value.fingerprint(), cold.run.value.fingerprint());
     opts.clear();
@@ -93,7 +121,7 @@ fn holes_expand_and_split_infill() {
     }
     let mut p = Plate::default();
     p.add("tube", shape).unwrap();
-    let r = run(&Slicer::default(), &p, Strength::default(), &HashMap::new());
+    let r = run(&Slicer::default(), &p, no_skins(), &HashMap::new());
     let part = &r.run.value.objects[0];
     let walls = &part.walls[0].loops;
     assert_eq!(walls.len(), 4);
@@ -116,6 +144,7 @@ fn zero_and_full_density_and_inheritance() {
     let mut d = Strength {
         walls: 0,
         density: Density::new(0).unwrap(),
+        ..no_skins()
     };
     let mut opts = HashMap::new();
     let empty = run(&s, &p, d, &opts);
@@ -124,8 +153,8 @@ fn zero_and_full_density_and_inheritance() {
     opts.insert(
         a,
         Overrides {
-            walls: None,
             density: Some(d.density),
+            ..Overrides::default()
         },
     );
     assert!(computed(&run(&s, &p, d, &opts)).is_empty());
@@ -152,6 +181,7 @@ fn thin_features_stop_and_inspection_is_lazy() {
     let first = run(&s, &p, d, &HashMap::new());
     assert_eq!(first.layers[0].walls, 2);
     assert_eq!(first.layers[0].infill, 0);
+    assert!(first.layers.iter().all(|l| l.top_skin == 0 && l.bottom_skin == 0));
     d.walls = 3;
     assert_eq!(computed(&run(&s, &p, d, &HashMap::new())), ["Walls"]);
 }
@@ -168,7 +198,7 @@ fn disconnected_islands_and_concave_boundaries_clip_lines() {
     }
     let mut p = Plate::default();
     p.add("islands", shape).unwrap();
-    let r = run(&Slicer::default(), &p, Strength::default(), &HashMap::new());
+    let r = run(&Slicer::default(), &p, no_skins(), &HashMap::new());
     let part = &r.run.value.objects[0];
     assert_eq!(part.walls[0].loops.len(), 4);
     let lines = &part.infill[0].segments;
@@ -190,11 +220,11 @@ fn an_open_surface_is_inspectable_but_has_no_print_paths() {
     p.add("sheet", sheet).unwrap();
     let r = run(&Slicer::default(), &p, Strength::default(), &HashMap::new());
     assert_eq!(r.open_contours, 10);
-    assert!(
-        r.layers
-            .iter()
-            .all(|l| l.contours == 1 && l.walls == 0 && l.infill == 0)
-    );
+    assert!(r.layers.iter().all(|l| l.contours == 1
+        && l.walls == 0
+        && l.infill == 0
+        && l.top_skin == 0
+        && l.bottom_skin == 0));
 }
 
 #[test]
@@ -203,13 +233,25 @@ fn independent_imports_share_content_but_z_changes_recut() {
     let a = p.add("a", block(15.)).unwrap();
     let b = p.add("b", block(15.)).unwrap();
     let s = Slicer::default();
-    let initial = run(&s, &p, Strength::default(), &HashMap::new());
+    let initial = run(&s, &p, no_skins(), &HashMap::new());
     assert_eq!(
         computed(&initial),
-        ["Contours", "Infill", "Infill", "Plate", "Regions", "Walls"]
+        [
+            "Contours",
+            "Infill",
+            "Infill",
+            "Plate",
+            "Regions",
+            "Skin mask",
+            "Skin mask",
+            "Solid lines",
+            "Solid lines",
+            "Split fill",
+            "Walls"
+        ]
     );
     p.get_mut(b).unwrap().offset[2] += 1.;
-    let lifted = run(&s, &p, Strength::default(), &HashMap::new());
+    let lifted = run(&s, &p, no_skins(), &HashMap::new());
     assert_eq!(lifted.layers.len(), 15);
     assert_eq!(lifted.plan.branches[0].id, a);
     assert_eq!(
@@ -226,7 +268,7 @@ fn independent_imports_share_content_but_z_changes_recut() {
             .all(|w| w.loops.is_empty())
     );
     p.set_visible(b, false);
-    let single = run(&s, &p, Strength::default(), &HashMap::new());
+    let single = run(&s, &p, no_skins(), &HashMap::new());
     assert_eq!(computed(&single), ["Plate"]);
     assert_eq!(single.plan.branches.len(), 1);
     assert_eq!(single.layers.len(), 10);
@@ -242,7 +284,7 @@ fn sloped_faces_cut_at_layer_midpoints_and_clip_diagonal_edges() {
     }
     let mut p = Plate::default();
     p.add("tetrahedron", shape).unwrap();
-    let r = run(&Slicer::default(), &p, Strength::default(), &HashMap::new());
+    let r = run(&Slicer::default(), &p, no_skins(), &HashMap::new());
     let part = &r.run.value.objects[0];
     assert_eq!(r.layers.len(), 10);
     assert_eq!(r.layers[0].walls, 2);
@@ -282,7 +324,7 @@ fn five_hundred_identical_sections_compute_one_wall_set_and_two_infill_direction
     let mut p = Plate::default();
     p.add("tower", Mesh::cuboid([0.; 3], [20., 20., 100.])).unwrap();
     let s = Slicer::default();
-    let r = run(&s, &p, Strength::default(), &HashMap::new());
+    let r = run(&s, &p, no_skins(), &HashMap::new());
     let b = &r.plan.branches[0];
     assert_eq!(r.layers.len(), 500);
     assert_eq!(r.run.stats(&b.cut.node).computed, 1);
@@ -300,7 +342,7 @@ fn five_hundred_identical_sections_compute_one_wall_set_and_two_infill_direction
     assert!(std::ptr::eq(&*obj.walls[0], &*obj.walls[499]));
     assert!(std::ptr::eq(&*obj.infill[0], &*obj.infill[498]));
     assert_ne!(obj.infill[0].fingerprint(), obj.infill[1].fingerprint());
-    let warm = run(&s, &p, Strength::default(), &HashMap::new());
+    let warm = run(&s, &p, no_skins(), &HashMap::new());
     assert!(computed(&warm).is_empty());
 }
 
@@ -309,14 +351,14 @@ fn a_new_island_on_one_layer_leaves_other_layers_warm() {
     let mut p = Plate::default();
     p.add("original", block(20.)).unwrap();
     let s = Slicer::default();
-    let initial = run(&s, &p, Strength::default(), &HashMap::new());
+    let initial = run(&s, &p, no_skins(), &HashMap::new());
     let mut changed = block(20.);
     changed
         .positions
         .extend(Mesh::cuboid([25., 0., 0.82], [35., 10., 0.98]).positions);
     let mut p = Plate::default();
     p.add("edited", changed).unwrap();
-    let r = run(&s, &p, Strength::default(), &HashMap::new());
+    let r = run(&s, &p, no_skins(), &HashMap::new());
     let b = &r.plan.branches[0];
     assert_eq!(r.event(&b.cut).unwrap().action, Action::Computed);
     for i in 0..10 {
@@ -332,7 +374,7 @@ fn a_new_island_on_one_layer_leaves_other_layers_warm() {
         let paths = |report: &Report| report.run.value.objects[0].walls[i].fingerprint();
         assert_eq!(paths(&initial) == paths(&r), i != 4);
     }
-    let cold = run(&Slicer::default(), &p, Strength::default(), &HashMap::new());
+    let cold = run(&Slicer::default(), &p, no_skins(), &HashMap::new());
     assert_eq!(r.run.value.fingerprint(), cold.run.value.fingerprint());
 }
 
@@ -342,14 +384,14 @@ fn indexed_infill_request_skips_unrelated_layers_objects_and_assembly() {
     p.add("first", block(20.)).unwrap();
     p.add("second", block(10.)).unwrap();
     let s = Slicer::default();
-    let plan = s.plan(&p, SliceSettings::default(), Strength::default(), &HashMap::new());
+    let plan = s.plan(&p, SliceSettings::default(), no_skins(), &HashMap::new());
     let b = &plan.branches[0];
     let id = LayerId(7);
     let result = s
         .engine
         .evaluate(&b.infill.at(id), &AtomicBool::new(false))
         .unwrap();
-    assert_eq!(result.events.len(), 4);
+    assert_eq!(result.events.len(), 7);
     assert_eq!(result.output(&b.cut).unwrap().layers.len(), 10);
     assert!(result.output(&plan.branches[1].cut).is_none());
     assert!(result.output(&plan.plate).is_none());

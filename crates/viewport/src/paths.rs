@@ -4,7 +4,10 @@
 use crate::preview::{PreviewBuffers, VertexChunks};
 use bytemuck::{Pod, Zeroable};
 use mesh::ObjectId;
-use slicer::{Fingerprint, Heights, LayerId, LayerPort, Point, Regions, Report};
+use slicer::{
+    Branch, Cuts, Fingerprint, Heights, InfillPaths, LayerId, LayerPort, LayerStack, PlacedPaths, Point,
+    Regions, Report, WallPaths,
+};
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex, Weak,
@@ -17,15 +20,29 @@ pub enum Feature {
     Regions,
     Walls,
     Interior,
+    TopMask,
+    BottomMask,
+    TopArea,
+    BottomArea,
+    SparseArea,
+    TopSkin,
+    BottomSkin,
     Infill,
 }
 
 impl Feature {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 12] = [
         Self::Contours,
         Self::Regions,
         Self::Walls,
         Self::Interior,
+        Self::TopMask,
+        Self::BottomMask,
+        Self::TopArea,
+        Self::BottomArea,
+        Self::SparseArea,
+        Self::TopSkin,
+        Self::BottomSkin,
         Self::Infill,
     ];
     pub fn label(self) -> &'static str {
@@ -34,7 +51,43 @@ impl Feature {
             Self::Regions => "Regions",
             Self::Walls => "Walls",
             Self::Interior => "Fill area",
+            Self::TopMask => "Top mask",
+            Self::BottomMask => "Bottom mask",
+            Self::TopArea => "Top area",
+            Self::BottomArea => "Bottom area",
+            Self::SparseArea => "Sparse area",
+            Self::TopSkin => "Top skin",
+            Self::BottomSkin => "Bottom skin",
             Self::Infill => "Infill",
+        }
+    }
+
+    pub fn is_path(self) -> bool {
+        matches!(
+            self,
+            Self::Walls | Self::TopSkin | Self::BottomSkin | Self::Infill
+        )
+    }
+
+    pub fn regions(self, b: &Branch) -> Option<&LayerPort<Regions>> {
+        Some(match self {
+            Self::Regions => &b.regions,
+            Self::Interior => &b.interior,
+            Self::TopMask => &b.top_mask,
+            Self::BottomMask => &b.bottom_mask,
+            Self::TopArea => &b.top_area,
+            Self::BottomArea => &b.bottom_area,
+            Self::SparseArea => &b.sparse_area,
+            _ => return None,
+        })
+    }
+
+    fn color(self) -> [u8; 4] {
+        match self {
+            Self::TopSkin | Self::TopMask | Self::TopArea => [80, 222, 164, 255],
+            Self::BottomSkin | Self::BottomMask | Self::BottomArea => [195, 146, 255, 255],
+            Self::Infill | Self::SparseArea => [55, 190, 255, 255],
+            _ => [100, 232, 186, 255],
         }
     }
 }
@@ -74,31 +127,64 @@ type CacheKey = (Feature, Fingerprint, Heights, usize);
 #[derive(Default, Clone)]
 pub struct PathCache(Arc<Mutex<HashMap<CacheKey, Weak<FeatureBuffers>>>>);
 
-struct Geometry<'a> {
-    contours: &'a slicer::Cuts,
-    regions: Vec<&'a Regions>,
-    interior: Vec<&'a Regions>,
-    part: &'a slicer::PlacedPaths,
+enum Geometry<'a> {
+    Contours(&'a Cuts),
+    Regions(Vec<&'a Regions>),
+    Walls(&'a LayerStack<WallPaths>),
+    Lines(&'a LayerStack<InfillPaths>),
 }
-impl Geometry<'_> {
-    fn count(&self, i: usize) -> usize {
-        let mut n = self.contours.layers[i]
-            .iter()
-            .map(|c| c.points.len() - usize::from(!c.closed))
-            .sum::<usize>();
-        for r in [self.regions[i], self.interior[i]] {
-            n += r.iter().map(Vec::len).sum::<usize>();
+
+impl<'a> Geometry<'a> {
+    // GPU buffers batch all layers of one feature. Borrow the layer data and
+    // use ordered child fingerprints for intermediate regions.
+    fn collect(
+        feature: Feature,
+        r: &'a Report,
+        branch: &Branch,
+        part: &'a PlacedPaths,
+    ) -> (Self, Fingerprint) {
+        match feature {
+            Feature::Contours => {
+                let cuts = r.run.output(&branch.cut).unwrap();
+                (Self::Contours(cuts), cuts.fingerprint())
+            }
+            Feature::Walls => (Self::Walls(&part.walls), part.walls.fingerprint()),
+            Feature::TopSkin => (Self::Lines(&part.top_skin), part.top_skin.fingerprint()),
+            Feature::BottomSkin => (Self::Lines(&part.bottom_skin), part.bottom_skin.fingerprint()),
+            Feature::Infill => (Self::Lines(&part.infill), part.infill.fingerprint()),
+            _ => {
+                let port = feature.regions(branch).unwrap();
+                let (layers, hashes): (Vec<_>, Vec<_>) = (0..part.walls.len())
+                    .map(|i| {
+                        let layer = r.run.layer_output(port, LayerId(i)).unwrap();
+                        (&**layer, layer.fingerprint())
+                    })
+                    .unzip();
+                (Self::Regions(layers), Fingerprint::of(&hashes))
+            }
         }
-        n + self.part.walls[i]
-            .loops
-            .iter()
-            .map(|w| w.points.len())
-            .sum::<usize>()
-            + self.part.infill[i].segments.len()
+    }
+    fn count(&self, i: usize) -> usize {
+        match self {
+            Self::Contours(cuts) => cuts.layers[i]
+                .iter()
+                .map(|c| c.points.len() - usize::from(!c.closed))
+                .sum(),
+            Self::Regions(regions) => regions[i].iter().map(Vec::len).sum(),
+            Self::Walls(walls) => walls[i].loops.iter().map(|w| w.points.len()).sum(),
+            Self::Lines(lines) => lines[i].segments.len(),
+        }
     }
     fn append(&self, feature: Feature, i: usize, span: mesh::LayerSpan, out: &mut Vec<Stroke>) {
         let mut path = |points: &[Point], closed: bool, width: f32, mut color: [u8; 4]| {
-            color[3] = if closed { 255 } else { 0 };
+            // vs_path uses the spare alpha channel to select the stroke profile.
+            color[3] = if closed {
+                255
+            } else if matches!(feature, Feature::TopSkin | Feature::BottomSkin) {
+                128
+            } else {
+                0
+            };
             let n = points.len();
             for j in 0..n.saturating_sub(usize::from(!closed)) {
                 let p = points[j];
@@ -112,9 +198,9 @@ impl Geometry<'_> {
                 }
             }
         };
-        match feature {
-            Feature::Contours => {
-                for c in self.contours.layers[i].iter() {
+        match self {
+            Self::Contours(cuts) => {
+                for c in cuts.layers[i].iter() {
                     path(
                         &c.points,
                         c.closed,
@@ -127,22 +213,17 @@ impl Geometry<'_> {
                     );
                 }
             }
-            Feature::Regions | Feature::Interior => {
-                let rings = if feature == Feature::Regions {
-                    self.regions[i]
-                } else {
-                    self.interior[i]
-                };
-                for r in rings {
-                    path(r, true, 0.16, [100, 232, 186, 255]);
+            Self::Regions(regions) => {
+                for r in regions[i] {
+                    path(r, true, 0.16, feature.color());
                 }
             }
-            Feature::Walls => {
-                for w in &self.part.walls[i].loops {
+            Self::Walls(walls) => {
+                for w in &walls[i].loops {
                     path(
                         &w.points,
                         true,
-                        self.part.walls[i].width_um as f32 / 1000.,
+                        walls[i].width_um as f32 / 1000.,
                         if w.depth == 0 {
                             [255, 166, 55, 255]
                         } else {
@@ -151,14 +232,9 @@ impl Geometry<'_> {
                     );
                 }
             }
-            Feature::Infill => {
-                for line in &self.part.infill[i].segments {
-                    path(
-                        line,
-                        false,
-                        self.part.infill[i].width_um as f32 / 1000.,
-                        [55, 190, 255, 255],
-                    );
+            Self::Lines(lines) => {
+                for line in &lines[i].segments {
+                    path(line, false, lines[i].width_um as f32 / 1000., feature.color());
                 }
             }
         }
@@ -178,39 +254,18 @@ impl PathCache {
         let mut counts = vec![0usize; report.layers.len()];
         let mut objects = vec![];
         for (branch, part) in report.plan.branches.iter().zip(&report.run.value.objects) {
-            let contours = report.run.output(&branch.cut).unwrap();
-            // The GPU still batches layers by feature. Combine only the ordered
-            // layer digests and borrow geometry directly from the evaluation.
-            let collect = |port: &LayerPort<Regions>| {
-                let (layers, hashes): (Vec<_>, Vec<_>) = (0..contours.layers.len())
-                    .map(|i| {
-                        let layer = report.run.layer_output(port, LayerId(i)).unwrap();
-                        (&**layer, layer.fingerprint())
-                    })
-                    .unzip();
-                (layers, Fingerprint::of(&hashes))
-            };
-            let (regions, region_key) = collect(&branch.regions);
-            let (interior, interior_key) = collect(&branch.interior);
-            let geometry = Geometry {
-                contours,
-                regions,
-                interior,
-                part,
-            };
-            for (i, total) in counts.iter_mut().take(contours.layers.len()).enumerate() {
-                *total += geometry.count(i);
+            let mut features = Vec::with_capacity(Feature::ALL.len());
+            for feature in Feature::ALL {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let (geometry, digest) = Geometry::collect(feature, report, branch, part);
+                for (i, total) in counts.iter_mut().take(part.walls.len()).enumerate() {
+                    *total += geometry.count(i);
+                }
+                features.push((feature, geometry, digest));
             }
-            objects.push((
-                geometry,
-                [
-                    contours.fingerprint(),
-                    region_key,
-                    part.walls.fingerprint(),
-                    interior_key,
-                    part.infill.fingerprint(),
-                ],
-            ));
+            objects.push((part, features));
         }
         let mut remaining = budget / size_of::<Stroke>();
         let layers = counts
@@ -225,10 +280,10 @@ impl PathCache {
             .count();
         let mut parts = vec![];
         self.0.lock().unwrap().retain(|_, entry| entry.strong_count() > 0);
-        for (geometry, digests) in objects {
-            let kept = layers.min(geometry.contours.layers.len());
+        for (part, outputs) in objects {
+            let kept = layers.min(part.walls.len());
             let mut features = vec![];
-            for (feature, digest) in Feature::ALL.into_iter().zip(digests) {
+            for (feature, geometry, digest) in outputs {
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }
@@ -254,8 +309,8 @@ impl PathCache {
                 features.push((feature, buffers));
             }
             parts.push(PathPart {
-                id: geometry.part.id,
-                xy: geometry.part.offset(),
+                id: part.id,
+                xy: part.offset(),
                 features,
             });
         }

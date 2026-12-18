@@ -1,13 +1,16 @@
 //! Headless FDM plan. PlateObject is the editable instance, Arc<Mesh> its
 //! shared asset. Only assembly needs the instance ID and XY placement.
 mod geometry;
+mod skin;
 mod stages;
 pub use geometry::{Point, Ring, Segment};
 use mesh::{LayerSpan, ObjectId, Plate, SliceSettings};
 pub use pipeline::{
-    Action, Event, Fingerprint, LayerId, LayerPort, LayerSchedule, LayerStack, Node, StageStats,
+    Action, Dependency, Event, Fingerprint, LayerId, LayerPort, LayerSchedule, LayerStack, Node, StageStats,
 };
 use pipeline::{Artifact, Evaluation, Port, Result, Stage};
+pub use skin::FillAreas;
+use skin::{Side, SolidLines, SplitFill};
 use stages::{Classic, Cut, Normalize, Rectilinear, Source};
 pub use stages::{
     Contour, Contours, Cuts, Direction, InfillPaths, LINE_WIDTH_UM, Perimeters, Regions, Wall, WallPaths,
@@ -29,12 +32,16 @@ impl Density {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Strength {
     pub walls: u8,
+    pub top_layers: u8,
+    pub bottom_layers: u8,
     pub density: Density,
 }
 impl Default for Strength {
     fn default() -> Self {
         Self {
             walls: 2,
+            top_layers: 3,
+            bottom_layers: 3,
             density: Density(15),
         }
     }
@@ -43,12 +50,16 @@ impl Default for Strength {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Overrides {
     pub walls: Option<u8>,
+    pub top_layers: Option<u8>,
+    pub bottom_layers: Option<u8>,
     pub density: Option<Density>,
 }
 impl Overrides {
     pub fn resolve(self, default: Strength) -> Strength {
         Strength {
             walls: self.walls.unwrap_or(default.walls),
+            top_layers: self.top_layers.unwrap_or(default.top_layers),
+            bottom_layers: self.bottom_layers.unwrap_or(default.bottom_layers),
             density: self.density.unwrap_or(default.density),
         }
     }
@@ -82,6 +93,8 @@ pub struct PlacedPaths {
     pub id: ObjectId,
     xy: [u32; 2],
     pub walls: Artifact<LayerStack<WallPaths>>,
+    pub top_skin: Artifact<LayerStack<InfillPaths>>,
+    pub bottom_skin: Artifact<LayerStack<InfillPaths>>,
     pub infill: Artifact<LayerStack<InfillPaths>>,
 }
 impl PlacedPaths {
@@ -96,7 +109,11 @@ pub struct PlatePaths {
     pub objects: Vec<PlacedPaths>,
 }
 
-type LocalPaths = (Artifact<LayerStack<WallPaths>>, Artifact<LayerStack<InfillPaths>>);
+type Lines = Artifact<LayerStack<InfillPaths>>;
+type LocalPaths = (
+    Artifact<(Artifact<LayerStack<WallPaths>>, Lines)>,
+    Artifact<(Lines, Lines)>,
+);
 #[derive(Hash)]
 struct Assemble {
     heights: Heights,
@@ -114,11 +131,17 @@ impl Stage for Assemble {
             .placements
             .iter()
             .zip(local)
-            .map(|(&(id, xy), p)| PlacedPaths {
-                id,
-                xy,
-                walls: p.0.clone(),
-                infill: p.1.clone(),
+            .map(|(&(id, xy), p)| {
+                let (walls, infill) = &*p.0;
+                let (top_skin, bottom_skin) = &*p.1;
+                PlacedPaths {
+                    id,
+                    xy,
+                    walls: walls.clone(),
+                    infill: infill.clone(),
+                    top_skin: top_skin.clone(),
+                    bottom_skin: bottom_skin.clone(),
+                }
             })
             .collect();
         Ok(PlatePaths {
@@ -135,14 +158,19 @@ impl Stage for Assemble {
         for o in &p.objects {
             bytes += o.walls.len()
                 * (size_of::<Artifact<WallPaths>>()
-                    + size_of::<Artifact<InfillPaths>>()
+                    + 3 * size_of::<Artifact<InfillPaths>>()
                     + size_of::<u64>());
             for w in o.walls.iter() {
                 if walls.insert(w.fingerprint()) {
                     bytes += stages::path_bytes(w);
                 }
             }
-            for f in o.infill.iter() {
+            for f in o
+                .infill
+                .iter()
+                .chain(o.top_skin.iter())
+                .chain(o.bottom_skin.iter())
+            {
                 if infill.insert(f.fingerprint()) {
                     bytes += Rectilinear::bytes(f);
                 }
@@ -163,7 +191,15 @@ pub struct Branch {
     pub perimeters: LayerPort<Perimeters>,
     pub walls: LayerPort<WallPaths>,
     pub interior: LayerPort<Regions>,
+    pub top_mask: LayerPort<Regions>,
+    pub bottom_mask: LayerPort<Regions>,
+    pub fill_areas: LayerPort<FillAreas>,
+    pub top_area: LayerPort<Regions>,
+    pub bottom_area: LayerPort<Regions>,
+    pub sparse_area: LayerPort<Regions>,
     pub direction: LayerPort<Direction>,
+    pub top_skin: LayerPort<InfillPaths>,
+    pub bottom_skin: LayerPort<InfillPaths>,
     pub infill: LayerPort<InfillPaths>,
 }
 pub struct Plan {
@@ -187,12 +223,13 @@ pub struct Plan {
 ///     engine.slice(plan, &AtomicBool::new(false)).unwrap()
 /// };
 /// let first = preview(&overrides);
-/// overrides.insert(id, Overrides { density: Density::new(30), walls: None });
+/// overrides.insert(id, Overrides { density: Density::new(30), ..Overrides::default() });
 /// let second = preview(&overrides);
 /// let branch = &second.plan.branches[0];
 /// assert_eq!(second.run.stats(&branch.perimeters.node).computed, 0);
-/// assert_eq!(second.run.stats(&branch.infill.node).computed, 2);
-/// assert_eq!(first.layers[0].infill * 2, second.layers[0].infill);
+/// assert_eq!(second.run.stats(&branch.top_skin.node).computed, 0);
+/// assert_eq!(first.layers[4].infill * 2, second.layers[4].infill);
+/// assert!(second.layers[0].bottom_skin > 0);
 /// ```
 #[derive(Clone)]
 pub struct Slicer {
@@ -245,6 +282,12 @@ impl Slicer {
             });
             let walls = perimeters.select("Wall paths", |p| &p.walls);
             let interior = perimeters.select("Fill area", |p| &p.interior);
+            let top_mask = Side::Top.mask(&regions, strength.top_layers);
+            let bottom_mask = Side::Bottom.mask(&regions, strength.bottom_layers);
+            let fill_areas = interior.zip(&top_mask.zip(&bottom_mask)).map(SplitFill);
+            let top_area = fill_areas.select("Top area", |areas| &areas.top);
+            let bottom_area = fill_areas.select("Bottom area", |areas| &areas.bottom);
+            let sparse_area = fill_areas.select("Sparse area", |areas| &areas.sparse);
             let direction = contours.context("Direction", |_, id| {
                 if id.0.is_multiple_of(2) {
                     Direction::Horizontal
@@ -252,11 +295,19 @@ impl Slicer {
                     Direction::Vertical
                 }
             });
-            let infill = interior.zip(&direction).map(Rectilinear {
+            let solid = |area: &LayerPort<Regions>| {
+                area.zip(&direction).map(SolidLines {
+                    width_um: LINE_WIDTH_UM,
+                })
+            };
+            let top_skin = solid(&top_area);
+            let bottom_skin = solid(&bottom_area);
+            let infill = sparse_area.zip(&direction).map(Rectilinear {
                 density: strength.density,
                 width_um: LINE_WIDTH_UM,
             });
-            parts.push(walls.all().zip(&infill.all()));
+            let skins = top_skin.all().zip(&bottom_skin.all());
+            parts.push(walls.all().zip(&infill.all()).zip(&skins));
             placements.push((id, [object.offset[0], object.offset[1]].map(f32::to_bits)));
             branches.push(Branch {
                 id,
@@ -269,7 +320,15 @@ impl Slicer {
                 perimeters,
                 walls,
                 interior,
+                top_mask,
+                bottom_mask,
+                fill_areas,
+                top_area,
+                bottom_area,
+                sparse_area,
                 direction,
+                top_skin,
+                bottom_skin,
                 infill,
             });
         }
@@ -301,6 +360,8 @@ impl Slicer {
                         index,
                         contours: 0,
                         walls: 0,
+                        top_skin: 0,
+                        bottom_skin: 0,
                         infill: 0,
                     });
                 }
@@ -309,6 +370,8 @@ impl Slicer {
                 let summary = &mut report.layers[i];
                 summary.contours += l.len();
                 summary.walls += part.walls[i].loops.len();
+                summary.top_skin += part.top_skin[i].segments.len();
+                summary.bottom_skin += part.bottom_skin[i].segments.len();
                 summary.infill += part.infill[i].segments.len();
             }
         }
@@ -321,6 +384,8 @@ pub struct Summary {
     pub span: LayerSpan,
     pub contours: usize,
     pub walls: usize,
+    pub top_skin: usize,
+    pub bottom_skin: usize,
     pub infill: usize,
 }
 pub struct Report {

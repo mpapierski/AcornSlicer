@@ -29,6 +29,8 @@ pub enum OptionKey {
     BedDepth,
     Walls,
     Infill,
+    TopLayers,
+    BottomLayers,
 }
 
 /// Printer settings and the Quality and Strength sections under Process.
@@ -44,7 +46,7 @@ impl OptionGroup {
         match self {
             OptionGroup::Bed => "Bed size",
             OptionGroup::Quality => "Layer height",
-            OptionGroup::Strength => "Walls and infill",
+            OptionGroup::Strength => "Walls, skins and infill",
         }
     }
 
@@ -64,19 +66,25 @@ pub struct OptionSpec {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 6] = [
+    pub const ALL: [OptionKey; 8] = [
         OptionKey::LayerHeight,
         OptionKey::FirstLayerHeight,
         OptionKey::BedWidth,
         OptionKey::BedDepth,
         OptionKey::Walls,
+        OptionKey::TopLayers,
+        OptionKey::BottomLayers,
         OptionKey::Infill,
     ];
 
     pub fn spec(self) -> OptionSpec {
         match self {
-            OptionKey::Walls => OptionSpec {
-                label: "Wall loops",
+            OptionKey::Walls | OptionKey::TopLayers | OptionKey::BottomLayers => OptionSpec {
+                label: match self {
+                    OptionKey::TopLayers => "Top layers",
+                    OptionKey::BottomLayers => "Bottom layers",
+                    _ => "Wall loops",
+                },
                 step: 1.0,
                 min: 0.0,
                 max: 100.0,
@@ -84,7 +92,7 @@ impl OptionKey {
                 unit: "",
             },
             OptionKey::Infill => OptionSpec {
-                label: "Infill",
+                label: "Sparse infill",
                 step: 1.0,
                 min: 0.0,
                 max: 100.0,
@@ -128,7 +136,9 @@ impl OptionKey {
 
     pub fn group(self) -> OptionGroup {
         match self {
-            OptionKey::Walls | OptionKey::Infill => OptionGroup::Strength,
+            OptionKey::Walls | OptionKey::Infill | OptionKey::TopLayers | OptionKey::BottomLayers => {
+                OptionGroup::Strength
+            }
             OptionKey::LayerHeight | OptionKey::FirstLayerHeight => OptionGroup::Quality,
             OptionKey::BedWidth | OptionKey::BedDepth => OptionGroup::Bed,
         }
@@ -142,6 +152,8 @@ impl OptionKey {
     pub fn get(self, o: &PrintOptions) -> f32 {
         match self {
             OptionKey::Walls => f32::from(o.strength.walls),
+            OptionKey::TopLayers => f32::from(o.strength.top_layers),
+            OptionKey::BottomLayers => f32::from(o.strength.bottom_layers),
             OptionKey::Infill => f32::from(o.strength.density.percent()),
             OptionKey::LayerHeight => o.slice.layer_height,
             OptionKey::FirstLayerHeight => o.slice.first_layer_height,
@@ -153,6 +165,8 @@ impl OptionKey {
     fn set(self, o: &mut PrintOptions, v: f32) {
         match self {
             OptionKey::Walls => o.strength.walls = v as u8,
+            OptionKey::TopLayers => o.strength.top_layers = v as u8,
+            OptionKey::BottomLayers => o.strength.bottom_layers = v as u8,
             OptionKey::Infill => o.strength.density = Density::new(v as u8).unwrap(),
             OptionKey::LayerHeight => o.slice.layer_height = v,
             OptionKey::FirstLayerHeight => o.slice.first_layer_height = v,
@@ -269,6 +283,13 @@ mod tests {
         let mut o = PrintOptions::default();
         assert_eq!(OptionKey::Walls.get(&o), 2.);
         assert_eq!(OptionKey::Infill.get(&o), 15.);
+        for key in [OptionKey::TopLayers, OptionKey::BottomLayers] {
+            assert_eq!(key.get(&o), 3.);
+            assert!(key.set_value(&mut o, 0.));
+            assert!(!key.step(&mut o, -1));
+            assert!(key.step(&mut o, 1));
+            assert_eq!(key.get(&o), 1.);
+        }
         assert!(OptionKey::Walls.set_value(&mut o, 3.8));
         assert_eq!(o.strength.walls, 4);
         assert!(OptionKey::Infill.set_value(&mut o, 120.));

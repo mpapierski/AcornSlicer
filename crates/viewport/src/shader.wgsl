@@ -145,7 +145,9 @@ fn vs_path(
     let side = select(-1.0, 1.0, select(quad == 1u, !upper, is_top));
     let end = select(ends.xy, ends.zw, last);
     let radius = info.z * 0.5;
-    let extension = select(0.0, radius, color.a > 0.5);
+    // Stroke profile in alpha: open line, solid fill, or closed loop.
+    let solid = color.a > 0.25 && color.a < 0.75;
+    let extension = select(0.0, radius, color.a > 0.75);
     let xy = end + cross_dir * (side * radius) + dir * select(-extension, extension, last);
     let z = select(info.x, info.y, is_top || upper);
     var out: LayerOut;
@@ -153,6 +155,8 @@ fn vs_path(
     out.clip = frame.view_proj * vec4<f32>(out.world, 1.0);
     out.normal = select(vec3<f32>(side * cross_dir, 0.0), vec3<f32>(0.0, 0.0, 1.0), is_top);
     out.color = color.rgb * select(0.55, 1.0, info.w == object.params.z);
-    out.v = select(select(0.0, 1.0, upper), 0.5, is_top);
+    // Reuse the antialiased bead shading across adjacent solid strokes.
+    let across = select(0.5, 0.5 + 0.5 * side, solid);
+    out.v = select(select(0.0, 1.0, upper), across, is_top);
     return out;
 }
