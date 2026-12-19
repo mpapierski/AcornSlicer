@@ -5,10 +5,7 @@ use crate::{Slicer, widgets::*};
 use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
 use slicer::{
     Branch, Fingerprint, LayerId, Node, Report,
-    procedures::{
-        Expansion, Inputs, Invocation, ProcedurePorts,
-        template::{Evaluation, Span},
-    },
+    procedures::{Expansion, Inputs, Invocation, ProcedurePorts, template::Span},
 };
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -174,17 +171,6 @@ fn location(span: Span, source: &str) -> String {
     format!("L{line}·{col}")
 }
 
-/// Literal mappings can cover many lines. A substituted value, including
-/// one containing newlines, always points back to its directive.
-fn output_source_line(source: &str, evaluation: &Evaluation, byte: usize) -> Option<usize> {
-    let m = evaluation.trace.as_ref()?.mapping_at(byte)?;
-    let mut span = m.source;
-    if source[m.source.range()] == evaluation.output[m.output.range()] {
-        span.start += byte as u32 - m.output.start;
-    }
-    Some(span.line_column(source)?.0 - 1)
-}
-
 fn listing_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
     text.split_inclusive('\n').scan(0, |offset, raw| {
         let start = *offset;
@@ -195,6 +181,27 @@ fn listing_lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
 
 const PAGE: usize = 12;
 impl Slicer {
+    pub(super) fn inspect_procedure_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        let Some(r) = self.slices.result.as_ref() else {
+            return;
+        };
+        let Some(source) = r.procedure_source(line) else {
+            return;
+        };
+        if let Some(m) = r.machine.print.moves.get(source.call.anchor_move()) {
+            self.top_layer = m.layer.0.min(self.layer_count().saturating_sub(1));
+            self.graph_object = Some(m.object);
+        }
+        self.playback.current = None;
+        self.code_inspector.open = false;
+        self.pipeline_open = true;
+        self.inspection = Some(Selection::Hook(source.hook, Step::Expand));
+        self.procedure_view.select(source.hook, Step::Expand);
+        self.procedure_view.show_line(source.line);
+        self.summary_scroll.scroll_to_bottom();
+        self.changed(cx);
+    }
+
     pub(crate) fn refresh_procedure_selection(&mut self, r: &Report) {
         let name = self
             .slices
@@ -216,6 +223,9 @@ impl Slicer {
                 self.procedure_view.highlight = None;
             }
             Some(Selection::Facts) if r.plan.procedures.is_none() => self.inspection = None,
+            Some(Selection::HookSchedule | Selection::Compose) if r.plan.composition.is_none() => {
+                self.inspection = None
+            }
             _ => {}
         }
     }
@@ -226,6 +236,16 @@ impl Slicer {
         let count = hooks.len();
         let preview = match h.hook.invocation {
             Invocation::SampleReload(_) => "reload sample",
+            _ if r.plan.composition.as_ref().is_some_and(|p| {
+                r.run
+                    .output(&p.schedule)
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.kind.name() == h.hook.name.as_ref())
+            }) =>
+            {
+                "scheduled"
+            }
             _ => "preview only",
         };
         let occurrence = h.occurrence(r, LayerId(self.top_layer), b.id);
@@ -513,7 +533,7 @@ impl Slicer {
                         |(n, (offset, line))| {
                             let target = rendered
                                 .filter(|_| tab == Tab::Output)
-                                .and_then(|e| output_source_line(source, e, offset));
+                                .and_then(|e| e.source_line(source, offset));
                             div()
                                 .id(("procedure-line", n))
                                 .flex()
@@ -602,7 +622,7 @@ mod tests {
             .unwrap();
         let lines = listing_lines(&rendered.output)
             .skip(PAGE)
-            .map(|(byte, text)| (text, output_source_line(&source, &rendered, byte).unwrap()))
+            .map(|(byte, text)| (text, rendered.source_line(&source, byte).unwrap()))
             .collect::<Vec<_>>();
         assert_eq!(
             lines,

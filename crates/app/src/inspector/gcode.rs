@@ -79,6 +79,10 @@ impl CodeInspector {
                     start
                 }
             });
+            if selected.is_none() && report.plan.composition.is_some() {
+                self.publish(code, None);
+                return;
+            }
             self.select_event(index, selected);
             return;
         }
@@ -205,10 +209,14 @@ impl Slicer {
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .child(header)
             .child(
-                hint(format!(
-                    "Inspection only · {:?} · generic startup and shutdown",
-                    r.plan.planning.job.firmware.dialect
-                ))
+                hint(if r.plan.composition.is_some() {
+                    "Inspection only · X1 Carbon · select a green line to view its template".into()
+                } else {
+                    format!(
+                        "Inspection only · {:?} · generic startup and shutdown",
+                        r.plan.planning.job.firmware.dialect
+                    )
+                })
                 .text_color(rgb(WARN)),
             );
         if r.truncated || r.open_contours > 0 || !r.machine.validation.warnings.is_empty() {
@@ -226,19 +234,28 @@ impl Slicer {
             );
         }
         let events = &r.job.events;
-        let selected = self.code_inspector.event.map(|(i, _)| i);
-        if !events.is_empty() {
-            let count = events.len();
-            let boundary = self
-                .playback
-                .current
-                .map_or(0, |m| events.partition_point(|e| e.before_move <= m));
-            let previous = (selected.unwrap_or(boundary) + count - 1) % count;
-            let next = selected.map_or(boundary, |i| i + 1) % count;
+        let kept = r
+            .plan
+            .composition
+            .as_ref()
+            .map(|plan| &r.run.output(&plan.compose).unwrap().retained_events);
+        let count = kept.map_or(events.len(), Vec::len);
+        let event_id = |ordinal: usize| kept.map_or(ordinal, |ids| ids[ordinal]);
+        let selected = self.code_inspector.event.and_then(|(i, _)| match kept {
+            Some(ids) => ids.binary_search(&i).ok(),
+            None => Some(i),
+        });
+        if count > 0 {
+            let boundary = self.playback.current.map_or(0, |m| match kept {
+                Some(ids) => ids.partition_point(|&i| events[i].before_move <= m),
+                None => events.partition_point(|e| e.before_move <= m),
+            });
+            let previous = event_id((selected.unwrap_or(boundary) + count - 1) % count);
+            let next = event_id(selected.map_or(boundary, |i| i + 1) % count);
             let label = selected.map_or_else(
                 || format!("{count} machine events"),
                 |i| {
-                    let event = events[i];
+                    let event = events[event_id(i)];
                     format!("{} / {count} · {:?}", i + 1, event.phase)
                 },
             );
@@ -261,7 +278,7 @@ impl Slicer {
                 panel = panel.child(
                     div()
                         .text_color(rgb(0x8bcaff))
-                        .child(events[i].action.description()),
+                        .child(events[event_id(i)].action.description()),
                 );
             } else if let Some(i) = self.playback.current.and_then(|m| r.cooling.index_at(m)) {
                 let t = r.thermal[i];
@@ -304,9 +321,12 @@ impl Slicer {
                         let text = code.line(line).unwrap();
                         let selected = active == Some(line);
                         let movement = code.move_for_line(line);
+                        let procedure = code.procedure_for_line(line).is_some();
                         let filament = movement.is_some_and(|i| code.line_for_move(i) != Some(line));
                         let color = if selected {
                             0xffed63
+                        } else if procedure {
+                            0x89ecb4
                         } else if text.starts_with(';') {
                             TEXT_DIM
                         } else if filament {
@@ -337,7 +357,12 @@ impl Slicer {
                                     .child((line + 1).to_string()),
                             )
                             .child(div().flex_none().child(text.to_owned()));
-                        row.when_some(code.event_for_line(line), |d, i| {
+                        row.when(procedure, |d| {
+                            d.cursor_pointer().hover(|d| d.bg(rgb(0x30443e))).on_click(
+                                cx.listener(move |s, _, _, cx| s.inspect_procedure_line(line, cx)),
+                            )
+                        })
+                        .when_some(code.event_for_line(line), |d, i| {
                             d.cursor_pointer()
                                 .when(!selected, |d| d.hover(|d| d.bg(rgb(0x343a42))))
                                 .on_click(

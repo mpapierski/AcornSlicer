@@ -382,10 +382,33 @@ impl Slicer {
                     })),
             );
         }
-        settings_group("Firmware")
+        let group = settings_group("Firmware")
             .child(row)
-            .child(hint(format!("Profile · {inherited:?}  /  Inspection only")))
-            .child(hint("Generic G-code · inspect vendor templates in Slices."))
+            .child(hint(format!("Profile · {inherited:?}  /  Inspection only")));
+        match self.profiles.resolved.procedures.policy {
+            slicer::procedures::FirmwarePolicy::Generic => {
+                group.child(hint("Generic startup and shutdown"))
+            }
+            slicer::procedures::FirmwarePolicy::X1Carbon { time_lapse } => {
+                let mut toggle = div().flex().gap_1().items_center().child("Time-lapse");
+                for (id, label, enabled) in
+                    [("time-lapse-off", "Off", false), ("time-lapse-on", "On", true)]
+                {
+                    toggle = toggle.child(scope_pill(id, label, time_lapse == enabled).px_2().on_click(
+                        cx.listener(move |s, _, _, cx| {
+                            let mut job = s.profiles.job.clone();
+                            job.overrides.time_lapse = enabled;
+                            s.set_job(Ok(job), cx);
+                        }),
+                    ));
+                }
+                group
+                    .child(hint(
+                        "X1 Carbon procedures · Marlin and Klipper use generic output.",
+                    ))
+                    .child(toggle)
+            }
+        }
     }
 
     pub(super) fn render_profiles(&self, cx: &mut Context<Self>) -> Div {

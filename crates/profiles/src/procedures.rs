@@ -2,7 +2,7 @@
 //! nozzle groups and AMS slots cannot be inferred from physical tool indices.
 use super::*;
 use gcode_template::{Array, ScalarType, Type, Value};
-use slicer::procedures::{Invocation, Procedure, Procedures, Variables};
+use slicer::procedures::{FirmwarePolicy, Invocation, Procedure, Procedures, Variables};
 
 /// Bambu uses nominal, rounded bead area for this startup placeholder.
 /// The generic motion planner has its own deposition model.
@@ -157,6 +157,17 @@ impl Registry {
         let tool = job.active_tool;
         let material = &job.materials[tool];
         let mut result = Procedures::default();
+        // An explicit dialect selects a generic listing, even when the
+        // machine's motion dialect is itself Marlin.
+        if job.overrides.dialect.is_none()
+            && job.printer.vendor.as_ref() == "Bambulab"
+            && printer.data.machine.model == "Bambu Lab X1 Carbon"
+            && printer.data.tools.len() == 1
+        {
+            result.policy = FirmwarePolicy::X1Carbon {
+                time_lapse: job.overrides.time_lapse,
+            };
+        }
         let vars = &mut result.variables;
         let mut fast_flush = false;
         for (role, id, meta) in [

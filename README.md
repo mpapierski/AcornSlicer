@@ -92,7 +92,8 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
     With a warm cache, **Thermal**, **Print job** and **G-code** run. Change
     the initial fan speed to see **Cooling** run in place of **Thermal**.
     Switching between **Marlin** and **Klipper** reuses the same print job.
-    **Profile** restores the selected printer’s dialect.
+    **Profile** restores the selected printer’s dialect and enables vendor
+    procedures on a single-tool Bambu Lab X1 Carbon.
 12. On a small cube, set **Minimum layer time** to 30 s. Inspect **Slowdown**
     and **Layer times**. Compare the nominal and final duration, then check
     the fan, temperature and cooling wait in **Slices**. Switch between
@@ -177,7 +178,8 @@ targets and template inputs while retaining the geometric toolpaths.
 `profiles::Registry` stores typed presets. A `profiles::Job` selects a
 printer configuration, a process, one material per physical tool, the active
 tool and explicit edits. Profile IDs, bundle versions and provenance stay
-outside computation keys. Procedure text affects only the template branch.
+outside computation keys. Editing procedure text affects its template branch
+and, for scheduled calls, the composed listing.
 
 ```rust
 let registry = profiles::Registry::local();
@@ -197,8 +199,9 @@ internal solid speed. Unsupported seam modes fall back to rear. Relative
 role widths use the base process width. Vendor compatibility expressions
 are listed as unevaluated. The viewport uses plate coordinates. The emitter
 adds the original bed origin once and assumes that the active tool is
-already selected and firmware handles tool offsets. **Vendor procedures
-are preview-only.** The G-code listing uses generic machine actions.
+already selected and firmware handles tool offsets. **All listings are
+inspection-only.** The X1 Carbon profile composes its own procedures.
+Other models use generic machine actions with independent template previews.
 
 ## How slicing works
 
@@ -250,7 +253,10 @@ job           initial layer flags + temperature targets → thermal
               layer times + fan policy + minimum time → cooling
               PrintPlan + extrusion + final feed ceilings + retraction → commands
               commands + lifecycle + thermal + cooling → PrintJob
-              PrintJob + linear E mapping + firmware + style → G-code
+generic       PrintJob + linear E mapping + firmware + style → G-code
+X1 Carbon     runs + time-lapse selection → hook schedule
+              job events + hook schedule + scheduled expansions → composition
+              PrintJob + composition + linear E mapping + firmware + style → G-code
 ```
 
 The slicer rounds local XY to integer micrometres, unions closed contours
@@ -432,6 +438,45 @@ parking have no printer-specific safety certification. The generic listing
 includes no vendor scripts or tool changes. File export and printer
 controls remain out of scope.
 
+### X1 Carbon composition
+
+Select **Bambu Lab X1 Carbon**, then **Process → Global → Job → Firmware → Profile**. In
+**Slices → G-code**, click a green line to open the corresponding template
+source, highlighted at the original line. The inspector follows the printed
+layer and object for that occurrence. Blue lines select retained machine
+events. **Marlin** and **Klipper** select the generic alternatives.
+
+**Hook order** schedules calls at XYZ move boundaries. **Compose** merges
+them with the machine events, retaining references to the original event
+indices. The following order applies to a nonempty, single-filament job.
+
+1. Run machine startup and active filament startup. These replace generic
+   startup heating, homing and priming. Restore millimetres, absolute XYZ and
+   relative E, then apply the initial fan setting and position at the start
+   of the first path.
+2. Run the layer-change hook before each nonempty run, including its initial
+   travel and any filament-only commands. Keep fan changes, subsequent
+   temperature targets and cooling waits. **Time-lapse** is off by default.
+   When enabled, its hook follows each completed run and any cooling wait,
+   before the next run's controls. The final run gets a snapshot too.
+3. Run filament shutdown followed by machine shutdown. These replace all
+   generic shutdown events. Pause and sample reload hooks remain unscheduled.
+
+The startup and shutdown order follows Bambu Studio's
+[filament startup](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L3000-L3029)
+and [shutdown](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L3367-L3385)
+sequence. Vendor commands remain opaque text. The preview does not model
+their movements, time, material, firmware state or collision clearance.
+It does not plan an AMS swap or a wipe tower. Never print this listing.
+
+Headless clients attach `resolved.procedures` with `Plan::with_procedures`.
+The registry chooses `FirmwarePolicy::X1Carbon` for the supported model
+unless `job.overrides.dialect` selects generic output. Set
+`job.overrides.time_lapse` before resolving the job. Inspect the ports in
+`plan.composition`, use `gcode.procedure_for_line` for the call and byte
+offset, or use `report.procedure_source` for the hook and zero-based source
+line. The direct `Firmware::emit` API always emits the generic job.
+
 ### Inspecting vendor procedures
 
 Select a printer with local procedures, such as a Bambu X1 Carbon or H2C,
@@ -489,9 +534,11 @@ use the selected filament variant. A zero purge speed selects the effective
 filament flow limit. A zero purge temperature selects the upper nozzle
 temperature. Missing inputs remain visible as diagnostics.
 
-The procedure outputs are independent leaves of the preview DAG. They
-never enter **Print job**, **Commands** or the firmware listing. A failed
-procedure leaves other previews available.
+Only scheduled expansions feed **Compose**. A missing, ambiguous or failed
+required hook blocks the whole vendor listing and reports the affected
+procedure. Other previews, geometry, **Print job** and **Commands** remain
+available. An unscheduled edit can rerun its own preview without invalidating
+composition. Time-lapse toggles reuse existing layer expansions.
 
 ### Standalone G-code templates
 
@@ -711,7 +758,10 @@ Set `SLICER_BBL_MANIFEST` to a local `BBL.json` outside the default macOS
 installation. The corpus test skips when the default bundle is absent.
 Set `SLICER_TEST_STL` to a local STL to exercise the installed printer
 procedure previews with that model. The X1 Carbon check requires all eight
-templates to expand, including every layer change and time-lapse occurrence.
+templates to expand, verifies source mappings and layer boundaries, and
+switches between vendor, time-lapse and generic listings.
+`cargo test -p slicer --test composition` exercises both print sequences,
+cache reuse and failure handling without an installed bundle.
 
 Run `cargo bench -p gcode-template --bench parse` to measure templates/s,
 MiB/s and µs/template for four synthetic workloads. The timer includes

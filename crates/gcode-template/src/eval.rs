@@ -75,6 +75,19 @@ pub struct Evaluation {
     pub next_seed: Option<u64>,
 }
 
+impl Evaluation {
+    /// Zero-based source line for a byte in this expansion. Literal ranges
+    /// can span many lines. Multiline substitutions belong to one directive.
+    pub fn source_line(&self, source: &str, byte: usize) -> Option<usize> {
+        let m = self.trace.as_ref()?.mapping_at(byte)?;
+        let mut span = m.source;
+        if source.get(m.source.range())? == self.output.get(m.output.range())? {
+            span.start += byte as u32 - m.output.start;
+        }
+        Some(span.line_column(source)?.0 - 1)
+    }
+}
+
 pub(crate) struct EvalState {
     pub active_filament: usize,
     pub rng: Option<SmallRng>,

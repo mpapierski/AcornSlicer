@@ -328,6 +328,7 @@ fn placement_affects_machine_space_extents_but_not_unchanged_layers() {
 
 #[test]
 fn installed_jobs_inspect_procedures() {
+    use slicer::procedures::HookKind::*;
     let supplied = std::env::var_os("SLICER_BBL_MANIFEST");
     let path = supplied
         .as_ref()
@@ -391,6 +392,84 @@ fn installed_jobs_inspect_procedures() {
         assert!(values.contains_key("first_layer_print_min"));
         assert!(values.contains_key("nozzle_temperature_initial_layer"));
         if model.contains("X1 Carbon") {
+            let listing = a.plan.composition.as_ref().expect("X1 Carbon profile policy");
+            let schedule = a.run.output(&listing.schedule).unwrap();
+            assert_eq!(schedule.len(), count + 4);
+            assert!(a.gcode.diagnostics.is_empty(), "{:?}", a.gcode.diagnostics);
+            assert!(
+                a.gcode
+                    .as_str()
+                    .contains(output(&a, "machine_start_gcode", 0).trim_end())
+            );
+            assert!(
+                a.gcode
+                    .as_str()
+                    .trim_end()
+                    .ends_with(output(&a, "machine_end_gcode", 0).trim_end())
+            );
+            let mut layers = 0;
+            for (line, entry) in a.gcode.procedure_lines() {
+                let source = a.procedure_source(line).expect("vendor source mapping");
+                assert_eq!(source.call, entry.call);
+                assert!(a.gcode.move_for_line(line).is_none());
+                assert!(a.gcode.event_for_line(line).is_none());
+                assert!(!matches!(entry.call.kind, TimeLapse));
+                if entry.call.kind == LayerChange && a.gcode.line(line).unwrap().starts_with("M73 L") {
+                    let run = &a.machine.print.by_layer.runs[layers];
+                    assert_eq!(entry.call.occurrence, layers);
+                    assert_eq!(entry.call.before_move, run.moves.start);
+                    assert!(line < a.gcode.line_for_move(run.moves.start).unwrap());
+                    assert!(
+                        run.moves.start == 0 || line > a.gcode.line_for_move(run.moves.start - 1).unwrap()
+                    );
+                    layers += 1;
+                }
+            }
+            assert_eq!(layers, count);
+            eprintln!(
+                "{model} · {} calls · {} mapped vendor lines · {} total lines",
+                schedule.len(),
+                a.gcode.procedure_lines().count(),
+                a.gcode.line_count()
+            );
+            let mut capture = j.clone();
+            capture.overrides.time_lapse = true;
+            let t = preview(&s, &r, &capture, &p, Sequence::ByLayer);
+            let timed = t.plan.composition.as_ref().unwrap();
+            assert_eq!(t.run.output(&timed.schedule).unwrap().len(), count * 2 + 4);
+            assert!(t.gcode.diagnostics.is_empty(), "{:?}", t.gcode.diagnostics);
+            let mut snapshots = std::collections::BTreeSet::new();
+            for (line, entry) in t
+                .gcode
+                .procedure_lines()
+                .filter(|(_, l)| l.call.kind == TimeLapse)
+            {
+                let i = entry.call.occurrence;
+                let run = &t.machine.print.by_layer.runs[i];
+                assert_eq!(entry.call.before_move, run.moves.end);
+                assert!(line > t.gcode.line_for_move(run.moves.end - 1).unwrap());
+                assert_eq!(t.procedure_source(line).unwrap().call, entry.call);
+                snapshots.insert(i);
+            }
+            assert_eq!(snapshots.len(), count);
+            eprintln!(
+                "{model} · time-lapse on · {} calls · {} snapshots · {} total lines",
+                t.run.output(&timed.schedule).unwrap().len(),
+                snapshots.len(),
+                t.gcode.line_count()
+            );
+            assert_eq!(t.run.stats(&t.plan.job.node).reused, 1);
+            assert_eq!(
+                t.run.stats(&hook(&t, "time_lapse_gcode").expand.node).reused,
+                count
+            );
+            let mut generic = j.clone();
+            generic.overrides.dialect = Some(slicer::Dialect::Marlin);
+            let g = preview(&s, &r, &generic, &p, Sequence::ByLayer);
+            assert!(g.plan.composition.is_none());
+            assert_eq!(g.job.fingerprint(), a.job.fingerprint());
+            assert_eq!(g.gcode.procedure_lines().count(), 0);
+            assert!(g.gcode.as_str().contains("generic Marlin"));
             for name in [
                 "machine_start_gcode",
                 "layer_change_gcode",
@@ -456,8 +535,17 @@ fn installed_jobs_inspect_procedures() {
                     assert!(!updated.contains("G29.1 Z-0.04 ; for Textured PEI Plate"));
                 }
             }
+        } else {
+            assert!(a.plan.composition.is_none());
         }
         let b = preview(&s, &r, &j, &p, Sequence::ByLayer);
-        assert!(b.run.events.values().all(|e| e.action == Action::Reused));
+        let misses = b
+            .run
+            .events
+            .values()
+            .filter(|e| e.action != Action::Reused)
+            .map(|e| e.node.name)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert!(misses.is_empty(), "Unexpected misses for {model} · {misses:?}");
     }
 }

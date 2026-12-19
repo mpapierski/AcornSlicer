@@ -1,5 +1,6 @@
 //! Inspection-only lowering. Body moves and sparse job events have
 //! independent source maps, including events that lower to multiple lines.
+use crate::procedures::{ComposedJob, Expansion, Part, ScheduledCall};
 use crate::{Command, CommandStream, FilamentMapping, Heater, JobAction, JobEvent, Position, PrintJob};
 use pipeline::{Artifact, Result, Stage};
 use std::fmt::Write;
@@ -51,7 +52,15 @@ pub struct Gcode {
     motion_lines: Vec<usize>,
     body_start: usize,
     event_lines: Vec<(usize, usize)>,
+    procedure_lines: Vec<(usize, ProcedureLine)>,
     pub diagnostics: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct ProcedureLine {
+    pub call: ScheduledCall,
+    /// Byte offset in this occurrence's unmodified expansion.
+    pub output_byte: usize,
 }
 
 impl Gcode {
@@ -71,7 +80,10 @@ impl Gcode {
         Some(&self.text[start..end - 1])
     }
     pub fn move_for_line(&self, line: usize) -> Option<usize> {
-        if !(self.body_start..self.line_count()).contains(&line) || self.event_for_line(line).is_some() {
+        if !(self.body_start..self.line_count()).contains(&line)
+            || self.event_for_line(line).is_some()
+            || self.procedure_for_line(line).is_some()
+        {
             return None;
         }
         let index = self.motion_lines.partition_point(|&i| i < line);
@@ -90,6 +102,48 @@ impl Gcode {
     pub fn line_for_event(&self, event: usize) -> Option<usize> {
         let i = self.event_lines.partition_point(|&(_, e)| e < event);
         self.event_lines.get(i).filter(|(_, e)| *e == event).map(|p| p.0)
+    }
+    pub fn procedure_for_line(&self, line: usize) -> Option<ProcedureLine> {
+        let i = self
+            .procedure_lines
+            .binary_search_by_key(&line, |&(l, _)| l)
+            .ok()?;
+        Some(self.procedure_lines[i].1)
+    }
+    pub fn procedure_lines(&self) -> impl Iterator<Item = (usize, ProcedureLine)> + '_ {
+        self.procedure_lines.iter().copied()
+    }
+
+    fn procedure(&mut self, call: ScheduledCall, text: &str) {
+        let mut offset = 0;
+        for raw in text.split_inclusive('\n') {
+            let line = raw.strip_suffix('\n').unwrap_or(raw);
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            let content = line.trim_start();
+            let output_byte = offset
+                + if content.is_empty() {
+                    0
+                } else {
+                    line.len() - content.len()
+                };
+            self.procedure_lines
+                .push((self.line_count(), ProcedureLine { call, output_byte }));
+            self.text.push_str(line);
+            self.end_line();
+            offset += raw.len();
+        }
+    }
+
+    fn body_modes(&mut self, dialect: Dialect) {
+        if dialect == Dialect::Marlin {
+            self.text.push_str("G21");
+            self.end_line();
+        }
+        for mode in ["G90", "M83"] {
+            self.text.push_str(mode);
+            self.end_line();
+        }
+        self.body_start = self.line_count();
     }
     fn end_line(&mut self) {
         let length = self.text.len() - self.line_ends.last().copied().unwrap_or(0);
@@ -131,7 +185,36 @@ impl Stage for Emit {
         p.text.capacity()
             + (p.line_ends.capacity() + p.motion_lines.capacity()) * size_of::<usize>()
             + p.event_lines.capacity() * size_of::<(usize, usize)>()
+            + p.procedure_lines.capacity() * size_of::<(usize, ProcedureLine)>()
             + p.diagnostics.iter().map(String::capacity).sum::<usize>()
+    }
+}
+
+#[derive(Hash)]
+pub(crate) struct EmitComposed(pub Emit);
+impl Stage for EmitComposed {
+    type Input = (
+        Artifact<(Artifact<PrintJob>, Artifact<ComposedJob>)>,
+        Artifact<FilamentMapping>,
+    );
+    type Output = Gcode;
+    const NAME: &'static str = "G-code";
+    fn settings(&self) -> String {
+        format!("X1 Carbon · {}", self.0.settings())
+    }
+    fn run(&self, (pair, mapping): &Self::Input) -> Result<Gcode> {
+        let (job, composed) = &**pair;
+        if !composed.diagnostics.is_empty() {
+            return Ok(Gcode {
+                diagnostics: composed.diagnostics.clone(),
+                ..Default::default()
+            });
+        }
+        self.0
+            .lower(&job.body, &job.events, mapping, Some(&composed.parts))
+    }
+    fn bytes(p: &Gcode) -> usize {
+        Emit::bytes(p)
     }
 }
 
@@ -143,7 +226,7 @@ impl Firmware {
             firmware: self,
             style,
         }
-        .lower(&job.body, &job.events, mapping)
+        .lower(&job.body, &job.events, mapping, None)
     }
 }
 
@@ -154,7 +237,7 @@ impl GcodeStyle {
             style: *self,
             firmware: Firmware::default(),
         }
-        .lower(stream, &[], mapping)
+        .lower(stream, &[], mapping, None)
     }
 }
 
@@ -284,11 +367,31 @@ impl Emit {
         }
         Ok(())
     }
+    fn part(
+        &self,
+        code: &mut Gcode,
+        part: Part,
+        events: &[JobEvent],
+        mapping: &FilamentMapping,
+    ) -> Result<()> {
+        match part {
+            Part::Event(i) => self.event(code, i, &events[i], mapping)?,
+            Part::BodyModes => code.body_modes(self.firmware.dialect),
+            Part::Procedure(call, expansion) => {
+                let Expansion::Rendered(e) = &*expansion else {
+                    return Err("Invalid composition with unresolved procedure".into());
+                };
+                code.procedure(call, &e.output);
+            }
+        }
+        Ok(())
+    }
     fn lower(
         &self,
         stream: &CommandStream,
         events: &[JobEvent],
         mapping: &FilamentMapping,
+        parts: Option<&[Part]>,
     ) -> Result<Gcode> {
         let mut code = Gcode::default();
         if stream.steps.is_empty() {
@@ -296,6 +399,12 @@ impl Emit {
         }
         let start = stream.start.ok_or("Missing motion body start position")?;
         code.diagnostics = self.validate(events);
+        if parts.is_some() && self.firmware.dialect != Dialect::Marlin {
+            code.diagnostics.push(
+                "X1 Carbon procedures require Marlin motion. Choose generic output for other dialects."
+                    .into(),
+            );
+        }
         if !code.diagnostics.is_empty() {
             return Ok(code);
         }
@@ -311,7 +420,10 @@ impl Emit {
                     50
                 },
         );
-        if events.is_empty() {
+        if parts.is_some() {
+            code.text
+                .push_str("; Inspection only - X1 Carbon vendor preview, do not print");
+        } else if events.is_empty() {
             code.text.push_str("; Inspection only - incomplete print job");
             code.end_line();
             code.text.push_str("; Assumed start");
@@ -325,23 +437,21 @@ impl Emit {
             .unwrap();
         }
         code.end_line();
-        if self.firmware.dialect == Dialect::Marlin {
-            code.text.push_str("G21");
-            code.end_line();
-        }
-        for mode in ["G90", "M83"] {
-            code.text.push_str(mode);
-            code.end_line();
-        }
-        code.body_start = code.line_count();
-        let mut pending = events.iter().enumerate().peekable();
+        let pending: Box<dyn Iterator<Item = Part> + '_> = match parts {
+            Some(parts) => Box::new(parts.iter().cloned()),
+            None => {
+                code.body_modes(self.firmware.dialect);
+                Box::new((0..events.len()).map(Part::Event))
+            }
+        };
+        let mut pending = pending.peekable();
         // Carry only deposition rounding error. Each retract/prime pair
         // remains exactly balanced, even across many short segments.
         let mut residual = 0.;
         for &command in &stream.steps {
             let at = code.motion_lines.len();
-            while let Some((index, event)) = pending.next_if(|(_, event)| event.before_move == at) {
-                self.event(&mut code, index, event, mapping)?;
+            while let Some(part) = pending.next_if(|p| p.before_move(events) == at) {
+                self.part(&mut code, part, events, mapping)?;
             }
             let (feed, label) = match command {
                 Command::Travel { to, feed_mm_s } | Command::Extrude { to, feed_mm_s, .. } => {
@@ -397,11 +507,11 @@ impl Emit {
             }
             code.end_line();
         }
-        for (index, event) in pending {
-            if event.before_move != code.motion_lines.len() {
+        for part in pending {
+            if part.before_move(events) != code.motion_lines.len() {
                 return Err("Job event outside motion body".into());
             }
-            self.event(&mut code, index, event, mapping)?;
+            self.part(&mut code, part, events, mapping)?;
         }
         Ok(code)
     }

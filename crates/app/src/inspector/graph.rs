@@ -34,6 +34,8 @@ pub(crate) enum Selection {
     Estimate,
     Commands,
     Gcode,
+    HookSchedule,
+    Compose,
     Facts,
     Hook(usize, Step),
     Other,
@@ -67,6 +69,8 @@ impl Selection {
             Estimate => &r.plan.estimate.node,
             Commands => &r.plan.commands.node,
             Gcode => &r.plan.gcode.node,
+            HookSchedule => &r.plan.composition.as_ref().unwrap().schedule.node,
+            Compose => &r.plan.composition.as_ref().unwrap().compose.node,
             Facts => &r.plan.procedures.as_ref().unwrap().facts.node,
             Hook(i, step) => step.node(&r.plan.procedures.as_ref().unwrap().hooks[i]),
             Other => unreachable!("other branches are grouped"),
@@ -82,12 +86,24 @@ impl Selection {
             Geometry(Feature::BottomMask) => format!("Bottom mask · {}", b.strength.bottom_layers),
             Geometry(f) => f.label().into(),
             Other => format!("+{} more", r.plan.branches.len() - 1),
+            HookSchedule => "Hook order".into(),
             _ => self.port(r, b).name.into(),
         }
     }
 
     fn status(self, r: &Report, b: &Branch, layer: LayerId) -> (String, u32) {
         let stage = match self {
+            Compose
+                if !r
+                    .run
+                    .output(&r.plan.composition.as_ref().unwrap().compose)
+                    .unwrap()
+                    .diagnostics
+                    .is_empty() =>
+            {
+                return ("Blocked".into(), WARN);
+            }
+            Gcode if !r.gcode.diagnostics.is_empty() => return ("Blocked".into(), WARN),
             Geometry(f) => node(b, f),
             Direction => {
                 return (
@@ -186,7 +202,6 @@ fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
         (Thermal, 0, 11 + shift),
         (Cooling, 1, 11 + shift),
         (Job, 1, 12 + shift),
-        (Gcode, 2, 12 + shift),
     ];
     if shift > 0 {
         cards.push((Slowdown, 1, 9));
@@ -200,6 +215,15 @@ fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
             (Hook(hook, Step::Expand), 2, 14 + shift),
         ]);
     }
+    if r.plan.composition.is_some() {
+        cards.extend([
+            (HookSchedule, 0, 15 + shift),
+            (Compose, 1, 15 + shift),
+            (Gcode, 2, 15 + shift),
+        ]);
+    } else {
+        cards.push((Gcode, 2, 12 + shift));
+    }
     if r.plan.branches.len() > 1 {
         cards.push((Other, 2, 5));
     }
@@ -210,8 +234,14 @@ fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
 }
 
 fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
-    fn nearest(input: &Node, visible: &HashMap<u64, Card>, into: Card, edges: &mut Vec<(Card, Card)>) {
-        if let Some(&from) = visible.get(&input.id) {
+    fn nearest(
+        input: &Node,
+        visible: &HashMap<u64, Option<Card>>,
+        into: Card,
+        edges: &mut Vec<(Card, Card)>,
+    ) {
+        if let Some(&card) = visible.get(&input.id) {
+            let Some(from) = card else { return };
             // Assembly retains the same geometry referenced by local order.
             // Bundle those parallel wires into the object branch's exit.
             if into.key != Plate || matches!(from.key, Order | Other) {
@@ -224,16 +254,21 @@ fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
         }
     }
     let mut visible = HashMap::new();
+    // Hide the other hook subgraphs at their expansion outputs. Otherwise
+    // their print facts would look like a direct input of Compose.
+    for h in r.plan.procedures.iter().flat_map(|p| &p.hooks) {
+        visible.insert(h.expand.node.id, None);
+    }
     for &card in cards {
         if card.key == Other {
             // One collapsed input per remaining object at the gather boundary.
             for (branch, input) in r.plan.branches.iter().zip(&r.plan.plate.node.inputs[0].inputs) {
                 if branch.id != b.id {
-                    visible.insert(input.id, card);
+                    visible.insert(input.id, Some(card));
                 }
             }
         } else {
-            visible.insert(card.key.port(r, b).id, card);
+            visible.insert(card.key.port(r, b).id, Some(card));
         }
     }
     let mut wires = Vec::new();
@@ -417,7 +452,10 @@ impl Slicer {
                             s.choose_branch(1, cx);
                             return;
                         }
-                        if !matches!(key, Commands | Job | Thermal | Cooling | Gcode) {
+                        if !matches!(
+                            key,
+                            Commands | Job | Thermal | Cooling | HookSchedule | Compose | Gcode
+                        ) {
                             s.playback.current = None;
                         }
                         s.inspection = (!active).then_some(key);
@@ -497,6 +535,53 @@ mod tests {
                 r.run.stats(Hook(i, Step::Expand).port(&r, b)).logical,
                 if i == 0 { 1 } else { 5 }
             );
+        }
+    }
+
+    #[test]
+    fn vendor_graph_shows_only_scheduled_dependencies_and_flags_blocked_listings() {
+        use slicer::procedures::{FirmwarePolicy, Procedure, Procedures};
+        let s = slicer::Slicer::default();
+        let mut plate = mesh::Plate::default();
+        plate
+            .add("test", mesh::Mesh::cuboid([0.; 3], [8., 8., 1.]))
+            .unwrap();
+        let mut spec = Procedures {
+            policy: FirmwarePolicy::X1Carbon { time_lapse: false },
+            ..Default::default()
+        };
+        for name in ["machine_start_gcode", "time_lapse_gcode", "machine_pause_gcode"] {
+            spec.hooks.push(Procedure::new(name, "printer", "G28"));
+        }
+        let plan = s
+            .plan(
+                &plate,
+                Default::default(),
+                Default::default(),
+                &Default::default(),
+            )
+            .with_procedures(spec);
+        let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
+        let b = &r.plan.branches[0];
+        for i in 0..3 {
+            let cards = layout_for(&r, i);
+            let wires = edges(&r, b, &cards);
+            let inputs = |key| {
+                wires
+                    .iter()
+                    .filter(|(_, end)| end.key == key)
+                    .map(|(start, _)| start.key)
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(inputs(HookSchedule), [Travel]);
+            let mut compose = vec![Job, HookSchedule];
+            if i == 0 {
+                compose.push(Hook(i, Step::Expand));
+            }
+            assert_eq!(inputs(Compose), compose);
+            assert_eq!(inputs(Gcode), [Job, Compose, Filament]);
+            assert_eq!(Compose.status(&r, b, LayerId(0)).0, "Blocked");
+            assert_eq!(Gcode.status(&r, b, LayerId(0)).0, "Blocked");
         }
     }
 

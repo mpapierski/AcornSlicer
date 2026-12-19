@@ -768,6 +768,8 @@ impl Slicer {
                             | Selection::Lifecycle
                             | Selection::Thermal
                             | Selection::Cooling
+                            | Selection::HookSchedule
+                            | Selection::Compose
                             | Selection::Gcode
                     ),
                     |d| {
@@ -1137,6 +1139,9 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         }
         Selection::Lifecycle => {
             let life = r.run.output(&r.plan.lifecycle).unwrap();
+            if r.plan.composition.is_some() {
+                info = info.child(hint("The X1 Carbon listing keeps the first path position and replaces the other lifecycle actions."));
+            }
             for action in life.startup.iter().chain(&life.shutdown) {
                 info = info.child(hint(action.description()));
             }
@@ -1148,9 +1153,11 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     group_thousands(r.job.body.steps.len()),
                 ))
                 .child(prop_row("Machine events", group_thousands(r.job.events.len())))
-                .child(hint(
-                    "Browse startup, layer changes and shutdown in the G-code inspector.",
-                ));
+                .child(hint(if r.plan.composition.is_some() {
+                    "Compose selects events from this generic job for the X1 Carbon listing."
+                } else {
+                    "Browse startup, layer changes and shutdown in the G-code inspector."
+                }));
         }
         Selection::Validation => {
             info = info
@@ -1216,6 +1223,32 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 }
             }
         }
+        Selection::HookSchedule => {
+            let plan = r.plan.composition.as_ref().unwrap();
+            let calls = r.run.output(&plan.schedule).unwrap();
+            info = info.child(prop_row("Scheduled calls", group_thousands(calls.len())));
+            let mut counts = std::collections::BTreeMap::new();
+            for call in calls.iter() {
+                *counts.entry(call.kind).or_insert(0) += 1;
+            }
+            for (kind, count) in counts {
+                info = info.child(prop_row(kind.name(), group_thousands(count)));
+            }
+            info = info.child(hint(
+                "Layer changes precede travel. Time-lapse follows each completed layer.",
+            ));
+        }
+        Selection::Compose => {
+            let plan = r.plan.composition.as_ref().unwrap();
+            let composed = r.run.output(&plan.compose).unwrap();
+            info = info
+                .child(prop_row("Kept job events", composed.retained_events.len().to_string()))
+                .child(prop_row("Vendor lines", group_thousands(r.gcode.procedure_lines().count())))
+                .child(hint("The printer handles startup heating, homing, purge and shutdown. Pause and reload samples stay out of the listing."));
+            for issue in &composed.diagnostics {
+                info = info.child(hint(issue.clone()).text_color(rgb(WARN)));
+            }
+        }
         Selection::Gcode => {
             info = info
                 .child(prop_row("Lines", group_thousands(r.gcode.line_count())))
@@ -1225,7 +1258,14 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     "Linear E mapping",
                     r.machine.filament.mapping.fingerprint().short(),
                 ))
-                .child(hint("Inspection only · generic machine procedures.").text_color(rgb(WARN)));
+                .child(
+                    hint(if r.plan.composition.is_some() {
+                        "Inspection only · X1 Carbon procedures."
+                    } else {
+                        "Inspection only · generic machine procedures."
+                    })
+                    .text_color(rgb(WARN)),
+                );
         }
         _ => unreachable!(),
     }

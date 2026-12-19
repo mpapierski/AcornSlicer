@@ -1201,7 +1201,12 @@ impl Slicer {
                         .child(self.render_settings(OptionGroup::Cooling, cx))
                         .child(hint("A zero fan threshold uses the maximum after the initial layers. A zero minimum layer time disables slowdown.").px_3())
                         .child(self.render_settings(OptionGroup::Lifecycle, cx))
-                        .child(hint("Set prime volume or park lift to zero to skip that action.").px_3().pb_2())
+                        .child(hint(match self.profiles.resolved.procedures.policy {
+                            slicer::procedures::FirmwarePolicy::Generic =>
+                                "Set prime volume or park lift to zero to skip that action.",
+                            slicer::procedures::FirmwarePolicy::X1Carbon { .. } =>
+                                "These settings apply to the generic job. X1 Carbon scripts control priming and parking in the listing.",
+                        }).px_3().pb_2())
                         .into_any_element(),
                     ProcessTab::Quality => self.render_settings(OptionGroup::Quality, cx).into_any_element(),
                     ProcessTab::Planning => self.render_planning(cx).into_any_element(),

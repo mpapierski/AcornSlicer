@@ -10,7 +10,7 @@ pub use job::{
 mod cooling;
 pub use cooling::{CoolingPlan, LayerControl, LayerTime, SlowdownSettings};
 mod gcode;
-pub use gcode::{Dialect, Firmware, Gcode, GcodeStyle};
+pub use gcode::{Dialect, Firmware, Gcode, GcodeStyle, ProcedureLine};
 mod geometry;
 mod kinematics;
 pub use kinematics::{
@@ -261,6 +261,8 @@ pub struct Branch {
 }
 pub struct Plan {
     pub procedures: Option<procedures::ProcedurePlan>,
+    pub composition: Option<procedures::CompositionPlan>,
+    runs: Port<Vec<LayerRun>>,
     pub branches: Vec<Branch>,
     pub plate: Port<PlatePaths>,
     pub planning: Planning,
@@ -541,6 +543,8 @@ impl Slicer {
             });
         Plan {
             procedures: None,
+            composition: None,
+            runs,
             branches,
             plate,
             planning,

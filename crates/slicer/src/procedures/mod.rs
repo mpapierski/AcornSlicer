@@ -1,7 +1,12 @@
-//! Preview-only procedure branches. The command stream and firmware emitters
-//! have no edge from these outputs. Failures are inspectable data.
+//! Independent previews. Only scheduled procedures feed a vendor listing.
+//! The motion body and generic job never depend on template output.
+mod composition;
 mod context;
 use crate::{LayerId, Plan, Report};
+pub(crate) use composition::Part;
+pub use composition::{
+    ComposedJob, CompositionPlan, FirmwarePolicy, HookKind, ProcedureSource, ScheduledCall,
+};
 pub use context::{DataValue, PrintFacts, PrintedLayer, Variable, Variables};
 pub use gcode_template as template;
 use pipeline::{Artifact, Port, Result, Stage};
@@ -47,6 +52,7 @@ impl Procedure {
 
 #[derive(Clone, Debug, Default)]
 pub struct Procedures {
+    pub policy: FirmwarePolicy,
     pub hooks: Vec<Procedure>,
     pub variables: Variables,
 }
@@ -100,11 +106,12 @@ pub struct ProcedurePlan {
 }
 
 impl Plan {
-    /// Add independent preview leaves. Empty profiles leave the existing plan intact.
+    /// Attach the inspector branches and select the final listing policy.
     pub fn with_procedures(mut self, mut procedures: Procedures) -> Self {
+        let policy = procedures.policy;
         if procedures.hooks.is_empty() {
             self.procedures = None;
-            return self;
+            return self.with_composition(policy);
         }
         let facts = self.print.then(context::Measure {
             sequence: self.planning.sequence,
@@ -190,7 +197,7 @@ impl Plan {
             hooks,
             all,
         });
-        self
+        self.with_composition(policy)
     }
 }
 

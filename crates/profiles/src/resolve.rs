@@ -8,6 +8,8 @@ pub struct JobOverrides {
     fields: BTreeMap<OptionKey, f32>,
     pub seam: Option<Seam>,
     pub dialect: Option<slicer::Dialect>,
+    /// Include the printer's time-lapse hook in compatible vendor previews.
+    pub time_lapse: bool,
     pub bed_surface: Option<BedSurface>,
 }
 impl JobOverrides {
@@ -24,6 +26,7 @@ impl JobOverrides {
         self.fields.is_empty()
             && self.seam.is_none()
             && self.dialect.is_none()
+            && !self.time_lapse
             && self.bed_surface.is_none()
     }
 }
