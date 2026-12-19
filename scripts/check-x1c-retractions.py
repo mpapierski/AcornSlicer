@@ -3,9 +3,9 @@
 # requires-python = ">=3.10"
 # dependencies = ["shapely>=2.1,<3"]
 # ///
-"""Audit direct X1C retractions in the local listing against compare_x1c JSON.
+"""Audit X1C retractions, wipes and lift geometry in the local listing against compare_x1c JSON.
 
-Reconstruct each transfer between deposits. Check the actual E-only pair
+Reconstruct each transfer between deposits. Check the signed filament budget
 and its position around the travel, or prove a planned exception against
 the closed sparse area and the wall paths read from the listing.
 """
@@ -48,6 +48,60 @@ def sparse_area(rings):
     return sh.union_all([face for face in faces if filled(face)])
 
 
+def check_lift(moves, start, end, history, shape, label):
+    """Use only the original strokes, the target and the selected lift type."""
+    kind, n = shape
+    check(0 <= n <= len(history) and len(moves) >= n + 3 and all(len(m) == 4 for m in moves[:n]),
+          f"Truncated wipe at {label}")
+    length = used = 0
+    departure = start
+    for i, (a, b, e, feed) in enumerate(moves[:n]):
+        previous, tip = history[-1 - i]
+        size = math.dist(a, b)
+        full = math.dist(a, previous)
+        check(a == tip and a[2] == b[2] and size > 0 and full > 0, f"Off stroke at {label}")
+        target = [x + (y - x) * min(1, (2000 - length) / full) for x, y in zip(a, previous)]
+        check(math.dist(target, b) <= 0.71, f"Wrong wipe direction or length at {label}")
+        length += size
+        used -= round(e * 1000)
+        check(e <= 0 and abs(e * 1000 - round(e * 1000)) < 1e-8 and abs(used - 760 * min(1, length / 2000)) <= 0.50001
+              and -e * feed / 60 <= 30 * size / 1000 + 1e-8, f"Wipe E or speed at {label}")
+        departure = b
+    check(length <= 2001 and 0 <= used <= 760, f"Wipe exceeds budget at {label}")
+    check(moves[n] == ((used - 800) / 1000, 1800) and moves[-1] == (0.8, 1800),
+          f"Wrong stationary finish or prime at {label}")
+    legs = moves[n + 1:-1]
+    check(all(len(m) == 4 and m[2] == 0 for m in legs), f"E during lift at {label}")
+    points = [m[1] for m in legs]
+    z = start[2] + 400
+    top = (*end[:2], z)
+    if kind == "Direct":
+        check(departure[:2] == end[:2] and points == [end], f"Missing lift at {label}")
+    elif kind == "Spiral":
+        check(len(points) == 34 and points[31:] == [(*departure[:2], z), top, end],
+              f"Open spiral at {label}")
+        radius = 400 / (2 * math.pi * math.tan(math.radians(3)))
+        center = [(x + y) / 2 for x, y in zip(departure[:2], points[15][:2])]
+        step = 2 * math.pi / 32
+        initial = math.atan2(departure[1] - center[1], departure[0] - center[0])
+        for i, q in enumerate(points[:32], 1):
+            angle = initial + step * i
+            expected = (center[0] + radius * math.cos(angle), center[1] + radius * math.sin(angle))
+            check(math.dist(q[:2], expected) < 1.6 and abs(q[2] - start[2] - i * 400 / 32) <= 0.5,
+                  f"Distorted spiral at {label}")
+    elif kind == "Slope":
+        check(start[2] == end[2] and len(points) in (2, 3) and points[-2:] == [top, end],
+              f"Wrong sloped lift at {label}")
+        distance = math.dist(departure[:2], end[:2])
+        fraction = min(1, 400 / math.tan(math.radians(3)) / distance)
+        expected = [x + fraction * (y - x) for x, y in zip(departure[:2], end[:2])]
+        check(points[0][2] == z and math.dist(points[0][:2], expected) <= 0.71,
+              f"Wrong slope or clearance at {label}")
+    else:
+        check(kind == "Normal" and points == [(*departure[:2], z), top, end],
+              f"Wrong normal lift at {label}")
+
+
 def verify(text, ours):
     plan = ours["retraction_checks"]
     settings = ours["settings"]
@@ -58,6 +112,13 @@ def verify(text, ours):
     check(len(skips) == len(plan["skipped"]), "Duplicate skip")
     check(not skips or (settings["reduce_infill_retraction"] and settings["walls"] >= 2
                         and settings["top_layers"] and settings["bottom_layers"]), "Unenclosed fill")
+    check((plan["hop_strategy"], plan["hop_um"], plan["above_um"], plan["below_um"],
+           plan["wipe_um"], plan["before_percent"]) == ("Auto", 400, 0, 249000, 2000, 0),
+          "Unexpected X1C transfer settings")
+    lifts = {i: (kind, n) for i, kind, n in plan["lifts"]}
+    check(len(lifts) == len(plan["lifts"]), "Duplicate lift")
+    counts = dict(wipes=0, slopes=0, spirals=0, normal=0)
+    history = []
     masks = {}
     for number, rings in plan["sparse_um"].items():
         masks[int(number)] = sparse_area(rings)
@@ -108,8 +169,14 @@ def verify(text, ours):
             continue
         check(words.keys() >= set("XYZ"), f"Incomplete XYZ at {label}")
         to = tuple(round(words[k] * 1000) for k in "XYZ")
-        if not e:
-            transfer.append((here, to))
+        if e <= 0:
+            speed = words.get("F", 0) / 60
+            check(all(abs(words[k] * 1000 - v) < 1e-8 for k, v in zip("XYZ", to)),
+                  f"Off-grid transfer at {label}")
+            length = math.dist(here, to)
+            check(length > 0 and 0 < speed <= 500.00001
+                  and speed * abs(to[2] - here[2]) <= 20.00001 * length, f"XYZ speed at {label}")
+            transfer.append((here, to, e, words["F"]))
             here = to
             continue
         check(e > 0 and to[2] == here[2] == layer * 200 and here != to, f"Bad deposit at {label}")
@@ -117,12 +184,8 @@ def verify(text, ours):
             start, number, before = last
             step = layer != number
             distance = math.dist(start[:2], here[:2])
-            route = []
-            if step:
-                changes += 1
-                route.append((start, (*start[:2], here[2])))
-            if distance:
-                route.append(((*start[:2], here[2]), here))
+            changes += int(step)
+            required = (step or distance >= 1000) and count not in skips
             if count in skips:
                 n, expected = skips.pop(count)
                 segment = [[p[0] - origin[0], p[1] - origin[1]] for p in (start, here)]
@@ -134,10 +197,20 @@ def verify(text, ours):
                       f"Wall clearance at {label}")
                 saved += 1
                 longest = max(longest, distance)
-            elif step or distance >= 1000:
+            if required:
                 pairs += 1
-                route = [(-0.8, 1800), *route, (0.8, 1800)]
-            check(transfer == route, f"Unexpected travel or E pair at {label}")
+                shape = lifts.pop(count, ("Direct", 0))
+                check_lift(transfer, start, here, history, shape, label)
+                counts["wipes"] += int(shape[1] > 0)
+                if shape[0] != "Direct":
+                    counts[dict(Spiral="spirals", Slope="slopes", Normal="normal")[shape[0]]] += 1
+            else:
+                check([m[:3] for m in transfer] == ([(start, here, 0)] if distance else []),
+                      f"Unexpected travel or E pair at {label}")
+            # Overhang classification can split the printed label inside
+            # one uninterrupted perimeter. Check continuity by coordinates.
+            if transfer or step:
+                history.clear()
         else:
             check(not transfer, "Unexpected move before first deposit")
         if role and role.endswith("wall"):
@@ -146,15 +219,16 @@ def verify(text, ours):
             walls.append((sh.LineString([here[:2], to[:2]]), width / (2 if role == "Outer wall" else 4)))
         check(role == "Sparse infill" or not last or last[1] != layer or last[2] != "Sparse infill",
               f"Unexpected deposit after sparse fill at {label}")
+        history.append((here, to))
         last = to, layer, role
         here = to
         count += 1
         transfer.clear()
     else:
         raise ValueError("Missing end of model")
-    check(not skips and not transfer and changes + 1 == layer, "Incomplete model")
+    check(not skips and not lifts and not transfer and changes + 1 == layer, "Incomplete model")
     check(pairs == ours["retractions"] and count == ours["deposition"]["segments"], "Plan count mismatch")
-    return dict(pairs=pairs, skipped=saved, longest_mm=longest / 1000, changes=changes, deposits=count)
+    return dict(pairs=pairs, skipped=saved, longest_mm=longest / 1000, changes=changes, deposits=count, **counts)
 
 
 if __name__ == "__main__":

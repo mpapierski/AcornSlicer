@@ -12,6 +12,11 @@ pub enum Command {
         to: Position,
         feed_mm_s: f64,
     },
+    Wipe {
+        to: Position,
+        feed_mm_s: f64,
+        distance_um: u32,
+    },
     Extrude {
         to: Position,
         feed_mm_s: f64,
@@ -50,6 +55,11 @@ impl Hash for Command {
     fn hash<H: Hasher>(&self, h: &mut H) {
         std::mem::discriminant(self).hash(h);
         match self {
+            Self::Wipe {
+                to,
+                feed_mm_s,
+                distance_um,
+            } => (to, feed_mm_s.to_bits(), distance_um).hash(h),
             Self::Travel { to, feed_mm_s } => (to, feed_mm_s.to_bits()).hash(h),
             Self::Extrude {
                 to,
@@ -95,10 +105,17 @@ impl Stage for BuildCommands {
         if feeds.0.len() != n || extrusion.deposits.len() != n {
             return Err("Command inputs disagree on move count".into());
         }
+        let mut wipes = retraction.wipes.iter().peekable();
         let moves = print.moves.iter().enumerate().map(|(i, m)| {
             let to = m.to;
             let feed_mm_s = feeds.0[i];
-            if m.kind == MoveKind::Travel {
+            if let Some(w) = wipes.next_if(|w| w.index == i) {
+                Command::Wipe {
+                    to,
+                    feed_mm_s,
+                    distance_um: w.distance_um,
+                }
+            } else if m.kind == MoveKind::Travel {
                 Command::Travel { to, feed_mm_s }
             } else {
                 Command::Extrude {
@@ -110,6 +127,9 @@ impl Stage for BuildCommands {
         });
         let mut commands = Vec::with_capacity(n + retraction.len());
         commands.extend(retraction.interleave(moves, Command::filament));
+        if wipes.next().is_some() {
+            return Err("Unmapped wipe".into());
+        }
         Ok(CommandStream {
             start: print.start,
             steps: commands,

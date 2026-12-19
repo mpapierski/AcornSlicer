@@ -150,6 +150,24 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
     if p.machine.speed.overhang_bands_mm_s != [0, 50, 30, 10] || p.machine.speed.bridge_mm_s != 50 {
         return Err("X1C requires the reviewed wall overhang and bridge speeds".into());
     }
+    if p.hop
+        != (slicer::HopSettings {
+            height_um: 400,
+            strategy: slicer::HopStrategy::Auto,
+            above_um: 0,
+            below_um: 249000,
+        })
+        || p.wipe
+            != (slicer::WipeSettings {
+                enabled: true,
+                distance_um: 2000,
+                before_percent: 0,
+            })
+    {
+        return Err(
+            "X1C requires 0.4 mm Auto lift through 249 mm and a 2 mm wipe with 0% pre-retract".into(),
+        );
+    }
     if !p.check_infill_links()
         || !p.machine.retraction.on_layer_change
         || p.machine.retraction.min_travel_um != 1000

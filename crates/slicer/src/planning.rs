@@ -25,6 +25,8 @@ pub struct Planning {
     pub routing: Routing,
     pub sequence: Sequence,
     pub travel: Travel,
+    pub hop: crate::HopSettings,
+    pub wipe: crate::WipeSettings,
     pub machine: crate::MachineSettings,
     pub profile: crate::MachineProfile,
     pub gcode: crate::GcodeStyle,
@@ -69,8 +71,10 @@ pub enum Sequence {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Travel {
+    /// Follow the profile. Transfers without an active hop or wipe are direct.
     #[default]
     Direct,
+    /// Diagnostic override. Lift every XY gap by 0.4 mm, with no wipe.
     Lift,
 }
 pub const LIFT_UM: i64 = 400;
@@ -567,21 +571,17 @@ pub struct Transfer {
     pub gap: Gap,
     pub lift_um: i64,
     pub moves: std::ops::Range<usize>,
+    pub kind: crate::LiftKind,
+    /// Leading legs retrace the preceding deposition, without adding material.
+    pub wipe_count: usize,
+    pub(crate) points: Vec<Position>,
 }
 impl Transfer {
-    /// The same iterator reserves the indices and emits the motion. Move
-    /// horizontally above the higher endpoint before any descent.
-    pub fn waypoints(&self) -> impl Iterator<Item = Position> {
-        let Gap { from, to, .. } = self.gap;
-        let z = from[2].max(to[2]) + self.lift_um;
-        let xy = from[..2] != to[..2];
-        [
-            (xy && from[2] != z).then_some([from[0], from[1], z]),
-            xy.then_some([to[0], to[1], z]),
-            (!xy || to[2] != z).then_some(to),
-        ]
-        .into_iter()
-        .flatten()
+    pub fn waypoints(&self) -> impl Iterator<Item = Position> + '_ {
+        self.points.iter().copied()
+    }
+    pub fn wipe(&self) -> &[Position] {
+        &self.points[..self.wipe_count]
     }
 }
 pub type TransferPlan = Vec<Transfer>;
@@ -598,41 +598,14 @@ impl Stage for Travel {
         }
     }
     fn run(&self, gaps: &Vec<Gap>) -> Result<TransferPlan> {
-        let mut result = Vec::with_capacity(gaps.len());
-        let mut travels = 0;
-        let mut previous = 0;
-        for &gap in gaps {
-            if gap.before_deposit <= previous || gap.from == gap.to {
-                return Err("Invalid transfer endpoints or order".into());
-            }
-            let start = gap
-                .before_deposit
-                .checked_add(travels)
-                .ok_or("Transfer index overflow")?;
-            let lift_um = if *self == Self::Lift && gap.from[..2] != gap.to[..2] {
-                LIFT_UM
-            } else {
-                0
-            };
-            gap.from[2]
-                .max(gap.to[2])
-                .checked_add(lift_um)
-                .ok_or("Transfer height overflow")?;
-            let mut t = Transfer {
-                gap,
-                lift_um,
-                moves: start..start,
-            };
-            let count = t.waypoints().count();
-            t.moves.end = start.checked_add(count).ok_or("Transfer index overflow")?;
-            travels += count;
-            previous = gap.before_deposit;
-            result.push(t);
-        }
-        Ok(result)
+        crate::transfer::plain(gaps, *self)
     }
     fn bytes(out: &TransferPlan) -> usize {
         out.capacity() * size_of::<Transfer>()
+            + out
+                .iter()
+                .map(|t| t.points.capacity() * size_of::<Position>())
+                .sum::<usize>()
     }
 }
 

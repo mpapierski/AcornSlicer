@@ -117,6 +117,11 @@ impl OptionEditor for OptionKey {
             Self::Multiplier => field("Extrusion multiplier", "×", 0.01, 0.01, 3.0, 3),
             Self::MaxFlow => field("Max volumetric flow", "mm³/s", 0.5, 0.01, 500.0, 2),
             Self::RetractDistance => field("Distance", "mm", 0.1, 0.0, 20.0, 2),
+            Self::HopHeight => field("Z-hop height", "mm", 0.1, 0., 10.0, 3),
+            Self::HopAbove => field("Lift above Z", "mm", 1.0, 0., 2000.0, 3),
+            Self::HopBelow => field("Lift below Z (0 off)", "mm", 1.0, 0., 2000.0, 3),
+            Self::WipeDistance => field("Wipe distance", "mm", 0.5, 0., 50.0, 3),
+            Self::BeforeWipe => field("Retract before wipe", "%", 5.0, 0., 100.0, 0),
             Self::MinTravel => field("Minimum XY travel", "mm", 0.5, 0.0, 500.0, 2),
             Self::InnerWallSpeed => field("Inner walls (0 = outer)", "mm/s", 5.0, 0.0, 1000.0, 0),
             Self::FirstLayerSpeed => field("First layer (0 = auto)", "mm/s", 5.0, 0.0, 1000.0, 0),
@@ -254,7 +259,14 @@ impl OptionEditor for OptionKey {
             | Self::OverhangFull
             | Self::SkinSpeed
             | Self::TravelSpeed => OptionGroup::Speed,
-            Self::RetractDistance | Self::RetractSpeed | Self::MinTravel => OptionGroup::Retraction,
+            Self::RetractDistance
+            | Self::RetractSpeed
+            | Self::HopHeight
+            | Self::HopAbove
+            | Self::HopBelow
+            | Self::WipeDistance
+            | Self::BeforeWipe
+            | Self::MinTravel => OptionGroup::Retraction,
         }
     }
 

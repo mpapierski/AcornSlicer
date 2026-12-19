@@ -240,6 +240,14 @@ pub fn covers(rings: &[Ring], [a, b]: Segment) -> Result<bool> {
     Ok(outside.is_empty())
 }
 
+pub(crate) fn intersects(rings: &[Ring], [a, b]: Segment) -> Result<bool> {
+    if rings.is_empty() {
+        return Ok(false);
+    }
+    let line = vec![vec![Point64::new(a[0], a[1]), Point64::new(b[0], b[1])]];
+    Ok(!clip_lines(rings, &line)?.is_empty())
+}
+
 fn clip_lines(rings: &[Ring], lines: &Paths64) -> Result<Vec<Segment>> {
     let mut clip = Clipper64::new();
     clip.add_open_subject(lines);

@@ -65,6 +65,7 @@ pub struct MachineProfile {
 
 #[derive(Clone, Debug)]
 pub struct ToolProfile {
+    pub transfers: TransferDefaults,
     pub nozzle_um: u32,
     pub offset_um: [i64; 2],
     pub layer_range_um: [u32; 2],
@@ -157,6 +158,7 @@ pub struct FlushSettings {
 
 #[derive(Clone, Debug)]
 pub struct MaterialProfile {
+    pub transfers: TransferDefaults,
     pub overhang_override: Option<OverhangSpeeds>,
     pub kind: String,
     /// Vendor tray identifier and material density are used for plate metadata.
@@ -190,6 +192,18 @@ pub struct MaterialProfile {
     pub retract_on_layer_change: Option<bool>,
     pub allow_auto_reduction: bool,
     pub compatible_processes: Vec<Id>,
+}
+
+/// Missing or "nil" filament entries inherit the active tool's values.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TransferDefaults {
+    pub hop_um: Option<u32>,
+    pub strategy: Option<slicer::HopStrategy>,
+    pub above_um: Option<u32>,
+    pub below_um: Option<u32>,
+    pub wipe: Option<bool>,
+    pub wipe_um: Option<u32>,
+    pub before_percent: Option<u32>,
 }
 
 /// When selected by a material this replaces the entire process policy,

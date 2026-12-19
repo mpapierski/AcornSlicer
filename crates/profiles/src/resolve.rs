@@ -12,6 +12,8 @@ pub struct JobOverrides {
     pub vertical_shell: Option<bool>,
     pub reduce_infill_retraction: Option<bool>,
     pub retract_on_layer_change: Option<bool>,
+    pub hop_strategy: Option<slicer::HopStrategy>,
+    pub wipe: Option<bool>,
     pub dialect: Option<slicer::Dialect>,
     /// Include the printer's time-lapse hook in compatible vendor previews.
     pub time_lapse: bool,
@@ -35,6 +37,8 @@ impl JobOverrides {
             && self.vertical_shell.is_none()
             && self.reduce_infill_retraction.is_none()
             && self.retract_on_layer_change.is_none()
+            && self.hop_strategy.is_none()
+            && self.wipe.is_none()
             && self.dialect.is_none()
             && !self.time_lapse
             && self.bed_surface.is_none()
@@ -309,11 +313,28 @@ impl Registry {
             },
             relative_e: fw.relative_e.unwrap_or(true),
         };
+        let (f, t) = (m.transfers, tool.transfers);
+        let hop = slicer::HopSettings {
+            height_um: f.hop_um.or(t.hop_um).unwrap_or_default(),
+            strategy: f.strategy.or(t.strategy).unwrap_or_default(),
+            above_um: f.above_um.or(t.above_um).unwrap_or_default(),
+            below_um: f.below_um.or(t.below_um).unwrap_or_default(),
+        };
+        let wipe = slicer::WipeSettings {
+            enabled: f.wipe.or(t.wipe).unwrap_or(false),
+            distance_um: f
+                .wipe_um
+                .or(t.wipe_um)
+                .unwrap_or(slicer::WipeSettings::default().distance_um),
+            before_percent: f.before_percent.or(t.before_percent).unwrap_or_default(),
+        };
         let inherited = PrintOptions {
             slice: p.slice,
             strength: p.strength,
             bed_size: machine.bed_um.map(|v| v as f32 / 1000.),
             planning: Planning {
+                hop,
+                wipe,
                 job: settings,
                 acceleration: v.acceleration,
                 profile: machine.motion,
@@ -367,6 +388,11 @@ impl Registry {
                 | Diameter | Multiplier | MaxFlow => (material, &mat.meta),
                 RetractDistance if m.retract_distance_um.is_some() => (material, &mat.meta),
                 RetractSpeed if m.retract_speed_mm_s.is_some() => (material, &mat.meta),
+                HopHeight if f.hop_um.is_some() => (material, &mat.meta),
+                HopAbove if f.above_um.is_some() => (material, &mat.meta),
+                HopBelow if f.below_um.is_some() => (material, &mat.meta),
+                WipeDistance if f.wipe_um.is_some() => (material, &mat.meta),
+                BeforeWipe if f.before_percent.is_some() => (material, &mat.meta),
                 MinTravel if m.retract_min_travel_um.is_some() => (material, &mat.meta),
                 BridgeSpeed
                 | OverhangWallSpeed
@@ -443,6 +469,12 @@ impl Registry {
         {
             let a = &mut options.planning.acceleration;
             a.sparse = (f64::from(a.default) * pct / 100.).round() as u32;
+        }
+        if let Some(v) = job.overrides.hop_strategy {
+            options.planning.hop.strategy = v;
+        }
+        if let Some(v) = job.overrides.wipe {
+            options.planning.wipe.enabled = v;
         }
         if let Some(enabled) = job.overrides.reduce_infill_retraction {
             options.planning.reduce_infill_retraction = enabled;

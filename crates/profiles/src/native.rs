@@ -17,6 +17,7 @@ impl Registry {
             r.materials.insert(
                 id(kind),
                 native(MaterialProfile {
+                    transfers: Default::default(),
                     overhang_override: None,
                     filament_id: None,
                     density_g_cm3: None,
@@ -85,6 +86,7 @@ impl Registry {
                             excluded: vec![],
                         },
                         tools: vec![ToolProfile {
+                            transfers: Default::default(),
                             nozzle_um: nozzle,
                             offset_um: [0; 2],
                             layer_range_um: [50, nozzle * 4 / 5],

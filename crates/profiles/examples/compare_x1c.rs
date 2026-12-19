@@ -81,11 +81,20 @@ fn retraction_checks(r: &Report) -> Result<Value, String> {
         }
     }
     let ret = r.plan.planning.machine.retraction;
+    let p = r.plan.planning;
+    let routes = r.run.output(&r.plan.transfers).ok_or("Missing transfer routes")?;
+    let lifts = routes
+        .iter()
+        .filter(|t| t.wipe_count != 0 || t.lift_um != 0)
+        .map(|t| (t.gap.before_deposit, format!("{:?}", t.kind), t.wipe_count))
+        .collect::<Vec<_>>();
     Ok(json!({
         "candidates":totals[0], "long":totals[1], "outside":totals[2],
         "near_wall":totals[3], "eligible":totals[4],
         "minimum_um":ret.min_travel_um, "distance_um":ret.distance_um, "speed_mm_s":ret.speed_mm_s,
-        "origin_um":origin, "skipped":skipped, "sparse_um":masks
+        "hop_um":p.hop.height_um,"hop_strategy":format!("{:?}",p.hop.strategy),"above_um":p.hop.above_um,"below_um":p.hop.below_um,
+        "wipe_um":if p.wipe.enabled{p.wipe.distance_um}else{0},"before_percent":p.wipe.before_percent,
+        "lifts":lifts, "origin_um":origin, "skipped":skipped, "sparse_um":masks
     }))
 }
 
@@ -807,6 +816,7 @@ fn main() -> Result<(), String> {
                 &replay.parse.node,
                 &replay.replay.node,
                 &replay.flow.node,
+                &replay.travel.as_ref().ok_or("Missing X1C travel audit")?.node,
                 &replay.x1c.as_ref().ok_or("Missing X1C procedure audit")?.node,
                 &replay
                     .controller
@@ -922,6 +932,13 @@ fn main() -> Result<(), String> {
     ours["replay_unknown_effects"] = json!(checks.unknowns());
     ours["replay_checked_commands"] = json!(checks.checked_commands);
     ours["replay_errors"] = json!(checks.errors());
+    if let Some(t) = report.transfer_audit() {
+        ours["travel_checks"] = json!({
+            "gaps":t.gaps, "pairs":t.pairs, "wipes":t.wipes,
+            "normal":t.normal, "slopes":t.slopes, "spirals":t.spirals,
+            "errors": t.issues.iter().map(|i|i.count).sum::<usize>(),
+        });
+    }
     let audit = report.flow_audit().unwrap();
     ours["physical_checks"] = json!({
         "moves": audit.moves, "deposits": audit.deposits, "overhang_walls": audit.overhang_walls,

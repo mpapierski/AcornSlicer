@@ -86,6 +86,11 @@ pub enum OptionKey {
     ShortTravelAccel,
     RetractDistance,
     RetractSpeed,
+    HopHeight,
+    HopAbove,
+    HopBelow,
+    WipeDistance,
+    BeforeWipe,
     MinTravel,
     BuildHeight,
     MaxX,
@@ -100,7 +105,7 @@ pub enum OptionKey {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 72] = [
+    pub const ALL: [OptionKey; 77] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -162,6 +167,11 @@ impl OptionKey {
         Self::ShortTravelAccel,
         OptionKey::RetractDistance,
         OptionKey::RetractSpeed,
+        OptionKey::HopHeight,
+        OptionKey::HopAbove,
+        OptionKey::HopBelow,
+        OptionKey::WipeDistance,
+        OptionKey::BeforeWipe,
         OptionKey::MinTravel,
         OptionKey::BuildHeight,
         OptionKey::MaxX,
@@ -244,6 +254,11 @@ impl OptionKey {
             Self::ShortTravelAccel => o.planning.acceleration.short_travel as f32,
             Self::RetractDistance => m.retraction.distance_um as f32 / 1000.,
             Self::RetractSpeed => m.retraction.speed_mm_s as f32,
+            Self::HopHeight => o.planning.hop.height_um as f32 / 1000.,
+            Self::HopAbove => o.planning.hop.above_um as f32 / 1000.,
+            Self::HopBelow => o.planning.hop.below_um as f32 / 1000.,
+            Self::WipeDistance => o.planning.wipe.distance_um as f32 / 1000.,
+            Self::BeforeWipe => o.planning.wipe.before_percent as f32,
             Self::MinTravel => m.retraction.min_travel_um as f32 / 1000.,
 
             OptionKey::Walls => f32::from(o.strength.walls),
@@ -337,6 +352,11 @@ impl OptionKey {
             Self::ShortTravelAccel => o.planning.acceleration.short_travel = v as u32,
             Self::RetractDistance => m.retraction.distance_um = (v * 1000.).round() as u32,
             Self::RetractSpeed => m.retraction.speed_mm_s = v as u32,
+            Self::HopHeight => o.planning.hop.height_um = (v * 1000.).round() as u32,
+            Self::HopAbove => o.planning.hop.above_um = (v * 1000.).round() as u32,
+            Self::HopBelow => o.planning.hop.below_um = (v * 1000.).round() as u32,
+            Self::WipeDistance => o.planning.wipe.distance_um = (v * 1000.).round() as u32,
+            Self::BeforeWipe => o.planning.wipe.before_percent = (v).round() as u32,
             Self::MinTravel => m.retraction.min_travel_um = (v * 1000.).round() as u32,
 
             OptionKey::Walls => o.strength.walls = v as u8,

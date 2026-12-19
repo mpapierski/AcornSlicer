@@ -19,6 +19,7 @@ use std::sync::{
 pub enum Feature {
     Contours,
     Regions,
+    HopAreas,
     Footprint,
     Walls,
     Interior,
@@ -38,9 +39,10 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Contours,
         Self::Regions,
+        Self::HopAreas,
         Self::Footprint,
         Self::Walls,
         Self::Interior,
@@ -62,6 +64,7 @@ impl Feature {
         match self {
             Self::Contours => "Contours",
             Self::Regions => "Regions",
+            Self::HopAreas => "Hop areas",
             Self::Footprint => "Footprint",
             Self::Walls => "Walls",
             Self::Interior => "Fill area",
@@ -105,6 +108,7 @@ impl Feature {
             Self::InternalSpan => &b.bridges.as_ref()?.internal_area,
             Self::ExternalSpan => &b.bridges.as_ref()?.external_area,
             Self::Regions => &b.regions,
+            Self::HopAreas => b.hop_areas.as_ref()?,
             Self::Footprint => &b.footprint,
             Self::Interior => &b.interior,
             Self::TopMask => &b.top_mask,
@@ -122,6 +126,7 @@ impl Feature {
             Self::TopSkin | Self::TopMask | Self::TopArea => [80, 222, 164, 255],
             Self::BottomSkin | Self::BottomMask | Self::BottomArea => [195, 146, 255, 255],
             Self::VerticalShell => [255, 164, 86, 255],
+            Self::HopAreas => [255, 108, 146, 255],
             Self::InternalSpan | Self::InternalBridge => [245, 196, 74, 255],
             Self::ExternalSpan | Self::ExternalBridge => [255, 134, 85, 255],
             Self::Infill | Self::SparseArea => [55, 190, 255, 255],
@@ -442,6 +447,7 @@ impl PathCache {
             let mut features = Vec::with_capacity(Feature::ALL.len());
             for feature in Feature::ALL {
                 if (feature.is_bridge() && branch.bridges.is_none())
+                    || (feature == Feature::HopAreas && branch.hop_areas.is_none())
                     || (feature == Feature::VerticalShell && branch.vertical_shell.is_none())
                 {
                     continue;

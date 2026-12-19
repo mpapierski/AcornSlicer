@@ -171,6 +171,12 @@ pub(super) fn parts(
         "textured_plate_temp":[t.bed_c.to_string()],"textured_plate_temp_initial_layer":[t.first_bed_c.to_string()],
     });
     let auxiliary = p.job.auxiliary_fan.ok_or("Missing auxiliary fan setting")?;
+    let lift = match p.hop.strategy {
+        slicer::HopStrategy::Auto => "Auto Lift",
+        slicer::HopStrategy::Spiral => "Spiral Lift",
+        slicer::HopStrategy::Slope => "Slope Lift",
+        slicer::HopStrategy::Normal => "Normal Lift",
+    };
     let process = json!({
         "auxiliary_fan":"1","additional_cooling_fan_speed":[auxiliary.percent.to_string()],
         "close_additional_fan_first_x_layers":[auxiliary.off_layers.to_string()],
@@ -186,7 +192,12 @@ pub(super) fn parts(
         "retraction_minimum_travel":[mm(p.machine.retraction.min_travel_um).to_string()],
         "retraction_length":[mm(p.machine.retraction.distance_um).to_string()],
         "retraction_speed":[p.machine.retraction.speed_mm_s.to_string()],
-        "wipe":["0"],"z_hop":["0"],
+        "wipe":[if p.wipe.enabled {"1"} else {"0"}],
+        "wipe_distance":[mm(p.wipe.distance_um).to_string()],
+        "retract_before_wipe":[format!("{}%",p.wipe.before_percent)],
+        "z_hop":[mm(p.hop.height_um).to_string()],"z_hop_types":[lift],
+        "retract_lift_above":[mm(p.hop.above_um).to_string()],
+        "retract_lift_below":[mm(p.hop.below_um).to_string()],
         "enable_overhang_speed":[if p.machine.speed.overhang_wall_mm_s.is_some() {"1"} else {"0"}],
         "overhang_1_4_speed":[p.machine.speed.overhang_bands_mm_s[0].to_string()],
         "overhang_2_4_speed":[p.machine.speed.overhang_bands_mm_s[1].to_string()],

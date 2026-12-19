@@ -52,6 +52,11 @@ pub use planning::{
     DepositPlan, Fill, Gap, LIFT_UM, LineWidths, LocalOrder, LocalPath, Move, MoveKind, Planning, Position,
     PrintPlan, Routing, RunIndex, Schedule, Seam, Sequence, Transfer, TransferPlan, Travel, Visit,
 };
+mod transfer;
+pub use transfer::{
+    HopSettings, HopStrategy, LiftKind, RetractionDecision, TransferBranch, WipeMove, WipePaths,
+    WipeSettings,
+};
 mod retraction;
 pub use retraction::InfillLinks;
 mod shell;
@@ -336,6 +341,7 @@ pub struct Branch {
     pub support: Option<SupportBranch>,
     pub order: LayerPort<LocalOrder>,
     pub infill_links: Option<LayerPort<InfillLinks>>,
+    pub hop_areas: Option<LayerPort<Regions>>,
 }
 /// Optional publication leaves supplied by a downstream file adapter. A policy
 /// failure is inspectable data, so it never prevents a diagnostic preview.
@@ -361,11 +367,13 @@ pub struct Plan {
     pub schedule: Port<Schedule>,
     pub deposits: Port<DepositPlan>,
     pub transfers: Port<TransferPlan>,
+    pub transfer_policy: Option<TransferBranch>,
     pub print: Port<PrintPlan>,
     pub extrusion: Port<ExtrusionPlan>,
     pub filament: Port<FilamentPlan>,
     pub overhangs: Port<Vec<WallChange>>,
     pub speed: Port<SpeedPlan>,
+    pub feature_speed: Port<SpeedPlan>,
     pub retraction: Port<RetractionPlan>,
     pub acceleration: Option<AccelerationBranch>,
     pub limits: Port<MotionLimits>,
@@ -501,6 +509,7 @@ impl Slicer {
             reads.bind(&cut.node, [FirstLayerHeight, LayerHeight]);
             let contours = cut.project_layers(|batch| &batch.layers);
             let regions = contours.map(Normalize);
+            let hop_areas = transfer::areas(planning, &regions);
             let widths = planning.widths;
             let line = |first: bool, width: u32| {
                 let (width, height) = if first {
@@ -802,6 +811,7 @@ impl Slicer {
                 infill,
                 support,
                 infill_links,
+                hop_areas,
                 order,
             });
         }
@@ -814,9 +824,12 @@ impl Slicer {
         });
         let schedule = assembled.select("Visits", |p| &p.visits).then(planning.sequence);
         let deposits = assembled.zip(&schedule).then(planning::PlaceDeposits);
-        let transfers = deposits
-            .select("Transfer gaps", |p| &p.gaps)
-            .then(planning.travel);
+        let gaps = deposits.select("Transfer gaps", |p| &p.gaps);
+        let transfer_policy =
+            TransferBranch::build(planning, plate.bed_size, &branches, &placements, &deposits, &gaps);
+        let transfers = transfer_policy
+            .as_ref()
+            .map_or_else(|| gaps.then(planning.travel), |t| t.routes.clone());
         let print = deposits.zip(&transfers).then(planning::ExpandMotion);
         let acceleration = AccelerationBranch::build(planning, &branches, &placements, &print, &transfers);
         if let Some(a) = &acceleration {
@@ -841,12 +854,34 @@ impl Slicer {
         } else {
             Port::source("No wall slowdown", Artifact::default())
         };
-        let retraction = if planning.check_infill_links() {
-            retraction::link(&branches, &placements, &transfers, planning.machine.retraction)
+        let retraction = if let Some(t) = &transfer_policy {
+            reads.bind(&t.decisions.node, [RetractDistance, MinTravel]);
+            if let Some(w) = &t.wipes {
+                reads.bind(&w.node, [WipeDistance]);
+            }
+            let mut keys = vec![HopHeight];
+            if planning.hop.height_um > 0 {
+                keys.extend([HopAbove, HopBelow]);
+                if matches!(planning.hop.strategy, HopStrategy::Spiral | HopStrategy::Auto) {
+                    keys.extend([BedWidth, BedDepth]);
+                }
+            }
+            reads.bind(&transfers.node, keys);
+            let mut keys = vec![RetractDistance, RetractSpeed];
+            if t.wipes.is_some() {
+                keys.extend([BeforeWipe, WipeDistance]);
+            }
+            reads.bind(&t.retraction.node, keys);
+            t.retraction.clone()
         } else {
-            transfers.then(planning.machine.retraction)
+            let plain = if planning.check_infill_links() {
+                retraction::link(&branches, &placements, &transfers, planning.machine.retraction)
+            } else {
+                transfers.then(planning.machine.retraction)
+            };
+            reads.bind(&plain.node, [RetractDistance, RetractSpeed, MinTravel]);
+            plain
         };
-        reads.bind(&retraction.node, [RetractDistance, RetractSpeed, MinTravel]);
         let plate = assembled;
         let extrusion = print.then(machine::Deposition {
             external: planning.bridges.external_flow(),
@@ -887,6 +922,14 @@ impl Slicer {
                 MaxFlow,
             ],
         );
+        let feature_speed = speed;
+        let speed = if transfer_policy.as_ref().is_some_and(|t| t.wipes.is_some()) {
+            let v = transfer::speed(planning, &feature_speed, &retraction);
+            reads.bind(&v.node, [RetractSpeed]);
+            v
+        } else {
+            feature_speed.clone()
+        };
         let limits = if let Some(a) = &acceleration {
             print
                 .zip(&a.plan)
@@ -999,6 +1042,8 @@ impl Slicer {
             planning,
             schedule,
             deposits,
+            transfer_policy,
+            feature_speed,
             transfers,
             print,
             extrusion,

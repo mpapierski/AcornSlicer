@@ -22,6 +22,10 @@ pub(crate) enum Selection {
     Plate,
     Schedule,
     Deposits,
+    RetractGaps,
+    WipePaths,
+    WipeLimits,
+    CheckTravel,
     Transfers,
     Travel,
     Extrusion,
@@ -89,11 +93,24 @@ impl Selection {
             Plate => &r.plan.plate.node,
             Schedule => &r.plan.schedule.node,
             Deposits => &r.plan.deposits.node,
+            RetractGaps => &r.plan.transfer_policy.as_ref().unwrap().decisions.node,
+            WipePaths => {
+                &r.plan
+                    .transfer_policy
+                    .as_ref()
+                    .unwrap()
+                    .wipes
+                    .as_ref()
+                    .unwrap()
+                    .node
+            }
+            WipeLimits => &r.plan.speed.node,
+            CheckTravel => &r.plan.replay.as_ref().unwrap().travel.as_ref().unwrap().node,
             Transfers => &r.plan.transfers.node,
             Travel => &r.plan.print.node,
             Extrusion => &r.plan.extrusion.node,
             Filament => &r.plan.filament.node,
-            Speed => &r.plan.speed.node,
+            Speed => &r.plan.feature_speed.node,
             Overhangs => &r.plan.overhangs.node,
             Retraction => &r.plan.retraction.node,
             LocalTops => &b.exposed_tops.as_ref().unwrap().node,
@@ -227,6 +244,9 @@ impl Selection {
             {
                 return ("Check ends".into(), WARN);
             }
+            CheckTravel if r.transfer_audit().is_some_and(|c| !c.issues.is_empty()) => {
+                return ("Mismatch".into(), WARN);
+            }
             CheckFlow if r.flow_audit().is_some_and(|c| !c.issues.is_empty()) => {
                 return ("Mismatch".into(), WARN);
             }
@@ -239,7 +259,8 @@ impl Selection {
             CheckMoves if r.checks().is_some_and(|c| c.errors() > 0) => {
                 return ("Mismatch".into(), WARN);
             }
-            Gcode | Listing | Parse | Replay | CheckFlow | CheckX1c | CheckLimits | CheckMoves
+            Gcode | Listing | Parse | Replay | CheckFlow | CheckTravel | CheckX1c | CheckLimits
+            | CheckMoves
                 if !r.gcode.diagnostics.is_empty() =>
             {
                 return ("Blocked".into(), WARN);
@@ -397,6 +418,10 @@ fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
             (CheckFlow, 0, row + 1),
             (CheckMoves, 1, row + 1),
         ]);
+        if r.transfer_audit().is_some() {
+            cards.push((CheckTravel, 0, row + 2));
+            cards.iter_mut().find(|c| c.0 == CheckMoves).unwrap().2 = row + 3;
+        }
         if r.x1c_audit().is_some() {
             cards.extend([(HookLines, 2, row + 1), (CheckX1c, 2, row + 2)]);
             for c in &mut cards {
@@ -521,6 +546,27 @@ fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
         }
     }
     cards.extend([(Deposits, 1, travel_row), (Transfers, 2, travel_row)]);
+    if let Some(t) = &r.plan.transfer_policy {
+        for (key, _, row) in &mut cards {
+            if *row > travel_row || *key == Transfers {
+                *row += 2;
+            }
+        }
+        cards.push((RetractGaps, 0, travel_row + 1));
+        if r.plan.branches.first().is_some_and(|b| b.hop_areas.is_some()) {
+            cards.push((Geometry(HopAreas), 2, travel_row + 1));
+        }
+        if t.wipes.is_some() {
+            cards.push((WipePaths, 1, travel_row + 1));
+            let speed = cards.iter().find(|c| c.0 == Speed).unwrap().2;
+            for (key, _, row) in &mut cards {
+                if *row > speed || *row == speed && *key != Speed {
+                    *row += 1;
+                }
+            }
+            cards.push((WipeLimits, 0, speed + 1));
+        }
+    }
     if r.plan.branches.first().is_some_and(|b| b.exposed_tops.is_some()) {
         let start = cards.iter().find(|c| c.0 == Order).unwrap().2;
         for (_, _, row) in &mut cards {
@@ -572,6 +618,9 @@ fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
                         visible.insert(other.node.id, Some(card));
                     }
                     visible.insert(branch.regions.node.id, Some(card));
+                    if let Some(other) = &branch.hop_areas {
+                        visible.insert(other.node.id, Some(card));
+                    }
                     if let Some(other) = &branch.infill_links {
                         visible.insert(other.node.id, Some(card));
                     }
@@ -785,6 +834,7 @@ impl Slicer {
                                 | ControlWords
                                 | HookLines
                                 | CheckFlow
+                                | CheckTravel
                                 | CheckX1c
                                 | CheckLimits
                                 | CheckMoves
@@ -1048,6 +1098,16 @@ mod tests {
         o.infill_overlap_percent = 15;
         o.acceleration.default = 9000;
         o.acceleration.top = 2000;
+        o.hop = slicer::HopSettings {
+            height_um: 400,
+            strategy: slicer::HopStrategy::Auto,
+            ..Default::default()
+        };
+        o.wipe = slicer::WipeSettings {
+            enabled: true,
+            distance_um: 2000,
+            before_percent: 0,
+        };
         o.profile.controller = Some(slicer::ControllerLimits {
             axes: o.profile.axes,
             e_velocity_mm_s: 30,
@@ -1137,7 +1197,16 @@ mod tests {
         assert!(linked(WallBands, InfillLinks));
         assert!(linked(Geometry(Infill), InfillLinks));
         assert!(linked(Geometry(SparseArea), InfillLinks));
-        assert!(linked(InfillLinks, Retraction));
+        assert!(linked(InfillLinks, RetractGaps));
+        assert!(linked(Deposits, RetractGaps));
+        assert!(linked(RetractGaps, WipePaths));
+        assert!(linked(WipePaths, Transfers));
+        assert!(linked(Geometry(Regions), Geometry(HopAreas)));
+        assert!(linked(Geometry(HopAreas), Transfers));
+        assert!(linked(Retraction, WipeLimits));
+        assert!(linked(WipeLimits, Kinematics));
+        assert!(linked(Replay, CheckTravel));
+        assert!(linked(CheckTravel, CheckMoves));
         assert!(linked(Transfers, Retraction));
         assert!(!linked(Travel, Retraction));
         assert!(!linked(Geometry(Walls), Geometry(Interior)));

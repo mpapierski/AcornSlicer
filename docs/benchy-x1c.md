@@ -10,8 +10,8 @@ five top layers and three bottom layers. Both produced 240 layers ending at
 ## Local G-code export
 
 The [desktop and CLI exporter](../README.md#local-x1-carbon-g-code-export)
-now produce a standalone X1C `.gcode` file. Bambu Studio 02.09.02.62 on
-macOS opened this file directly in Preview. It displayed the hull, cabin,
+produce a standalone X1C `.gcode` file. Bambu Studio 02.09.02.62 on
+macOS opened the earlier direct-travel file in Preview. It displayed the hull, cabin,
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm. No print or device action was taken.
 **File import and offline checks leave printer acceptance, adhesion,
@@ -23,17 +23,17 @@ bridge sag and physical print quality unverified.**
 | Filament in moving model deposits | 3,621.92 mm | 3,848.94 mm |
 | Moving deposits | 78,187 | 51,547 |
 | Depositing path | 111.74 m | 118.32 m |
-| Travel between deposits | 46.53 m | 30.13 m |
+| Travel between deposits | 63.24 m | 30.13 m |
 | Retraction pairs between deposits | 4,508 | 2,124 |
-| Each slicer's model estimate | 31m 32s | 31m 13s |
-| Studio viewer filament, including startup | 3.73 m | 3.96 m |
+| Each slicer's model estimate | 36m 42s | 31m 13s |
+| Earlier Studio viewer filament, including startup | 3.73 m | 3.96 m |
 
 Studio uses grid infill and connects more strokes. Our separate rectilinear
-strokes still require 16.40 m more travel and 2,384 more retractions.
+strokes and lift paths require 33.11 m more travel and 2,384 more retractions.
 The model uses 5.9% less filament. The estimates use different motion models
 and neither is an elapsed time measurement.
 
-### Studio viewer timing control
+### Studio viewer timing control for the earlier file
 
 Opening the local file directly in Studio gave an implausible **5h 17m**
 model estimate and 22m 24s preparation. Opening Studio's own raw reference
@@ -45,7 +45,44 @@ is consistent with this result. The export identifies its producer as
 `experimental_slicer`. Treat Studio's estimates for unfamiliar generators
 as unreliable. The reader test checks paths separately from estimates.
 
-### Retraction and travel
+### Milestone 5 travel and wiping
+
+The X1C file uses a 2 mm reverse wipe, 0% stationary pre-retract and a
+0.4 mm Auto lift for retracted transfers through Z 249 mm. A full wipe
+withdraws 0.76 mm while moving and finishes with 0.04 mm at rest.
+A shorter stroke moves less filament and finishes the balance at rest.
+Each recovery returns exactly 0.8 mm. Neither the wipe nor the lift
+contributes to deposition.
+
+All **78,187** deposited XYZ endpoints and E words matched the 4E file
+in order. All **4,508** retractions included a wipe. Auto chose **3,462**
+slopes and **1,046** spirals, including all **239** layer changes.
+Travel increased by 16.71 m and the estimate by 5m 10s relative to 4E.
+Studio uses helical `G3` moves in the reference. This planner approximates
+one turn with 32 linear segments, so preview, velocity limits, validation
+and replay all consume the same geometry. The overhang test uses adjacent
+object outlines. It does not predict actual curling or guarantee clearance
+from a warped part.
+
+The [independent reader](../scripts/check-x1c-retractions.py) checked
+the block, tower, pocket, span, ramp, slopes and Benchy against their own
+comparison JSON. It reconstructed reverse strokes, negative E, stationary
+finishes, lift shape, clearance, velocity limits, recovery and sparse
+exceptions. The [contact reader](../scripts/check-x1c-islands.py) also
+passed all seven files. Ten altered control listings were rejected,
+including a changed intermediate slope height, a missing wipe, excess
+wipe speed, a distorted spiral and incorrect recovery.
+
+The GCode Preview parser and interpreter independently recovered the
+deposition coordinates, layer count, filament and retraction totals on
+all seven files. The Benchy archive check matched the Standard tool's
+wipe, lift and retraction fields in the Studio reference and matched
+the embedded executable to the standalone export. Built-in replay
+checked 142,360 spatial moves with zero errors and zero machine
+warnings. **440 vendor commands still have opaque firmware effects.**
+These results cover offline validation only.
+
+### Retraction and travel before profile lifts
 
 The imported X1C policy retracts 0.8 mm at 30 mm/s on transfers of at
 least 1 mm and on every layer change. Honoring the latter added 23 short
@@ -62,13 +99,13 @@ was 8.430 mm. These decisions are cached in local coordinates and matched
 to actual directed moves after placement. Disable the policy with
 `SLICER_COMPARE_NO_REDUCTION=1` for the comparison run.
 
-| Same paths, all 239 layer changes retracted | Reduction off | Reduction on |
+| 4E direct travel, all 239 layer changes retracted | Reduction off | Reduction on |
 |---|---:|---:|
 | Retraction pairs | 5,185 | 4,508 |
 | Estimated model time | 32m 12s | 31m 32s |
 
-The [independent check](../scripts/check-x1c-retractions.py) reads the
-E-only moves around each transfer and checks exceptions against the plan's
+The earlier direct-travel check read the
+E-only moves around each transfer and checked exceptions against the plan's
 sparse polygons and the walls reconstructed from G-code. It rejected all
 seven mutations covering missing or extra moves, prime magnitude or speed,
 missing or misassigned exceptions and a hole added across an allowed link.

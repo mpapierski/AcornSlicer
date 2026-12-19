@@ -150,6 +150,19 @@ fn installed_archive_round_trip_cache_and_no_clobber() {
     };
     assert_eq!(read(GCODE), a.report.checked_x1c_preview().unwrap());
     assert_eq!(read(CHECKSUM).len(), 32);
+    let settings: serde_json::Value =
+        serde_json::from_str(&read("Metadata/project_settings.config")).unwrap();
+    for (field, expected) in [
+        ("wipe", "1"),
+        ("wipe_distance", "2"),
+        ("retract_before_wipe", "0%"),
+        ("z_hop", "0.4"),
+        ("z_hop_types", "Auto Lift"),
+        ("retract_lift_above", "0"),
+        ("retract_lift_below", "249"),
+    ] {
+        assert_eq!(settings[field], serde_json::json!([expected]), "{field}");
+    }
     let info = read("Metadata/slice_info.config");
     assert!(info.contains("part &lt;&apos;&amp;&quot;&gt;.stl"));
     assert!(info.contains("layer_ranges=\"0 24\""));
@@ -236,6 +249,12 @@ fn installed_archive_refuses_unreviewed_profiles_and_placements() {
         modified.overrides.capture(key, &changed);
         assert!(build(&registry, &modified, &plate).contains("overhang and bridge speeds"));
     }
+    let mut lift = job.clone();
+    lift.overrides.hop_strategy = Some(slicer::HopStrategy::Normal);
+    assert!(build(&registry, &lift, &plate).contains("Auto lift"));
+    let mut wipe = job.clone();
+    wipe.overrides.wipe = Some(false);
+    assert!(build(&registry, &wipe, &plate).contains("2 mm wipe"));
     let mut retraction = job.clone();
     retraction.overrides.retract_on_layer_change = Some(false);
     assert!(build(&registry, &retraction, &plate).contains("layer retraction"));

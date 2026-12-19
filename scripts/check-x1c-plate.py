@@ -206,8 +206,8 @@ def main():
     check(profile["ensure_vertical_shell_thickness"] == "enabled", "Unreinforced vertical shells")
     check(profile["detect_floating_vertical_shell"] == "0", "Unexpected floating shell role")
     slot, = [i for i, v in enumerate(studio["print_extruder_variant"]) if v.endswith("Standard")]
-    check(profile["wipe"] == ["0"] and profile["z_hop"] == ["0"], "Expected direct transfers")
-    for field in ("retract_when_changing_layer", "retraction_minimum_travel", "retraction_length",
+    for field in ("wipe", "wipe_distance", "retract_before_wipe", "z_hop", "z_hop_types",
+                  "retract_lift_above", "retract_lift_below", "retract_when_changing_layer", "retraction_minimum_travel", "retraction_length",
                   "retraction_speed", "enable_overhang_speed", "overhang_1_4_speed", "overhang_2_4_speed",
                   "overhang_3_4_speed", "overhang_4_4_speed", "overhang_totally_speed", "bridge_speed"):
         check(profile[field] == [studio[field][slot]], "Different Standard tool " + field)

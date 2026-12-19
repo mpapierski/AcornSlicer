@@ -55,6 +55,9 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
             "printer_extruder_id":["1","1","2"],"printer_extruder_variant":["Standard","High Flow","Standard"],
             "extruder_printable_area":["-100x-90,80x-90,80x90,-100x90","-80x-90,100x-90,100x90,-80x90"],
             "extruder_printable_height":["160","155"],"extruder_offset":["0X0","2.5x3"],
+            "z_hop":["0.4","0.5","0.6"],"z_hop_types":["Auto Lift","Slope Lift","Normal Lift"],
+            "retract_lift_above":["0.2"],"retract_lift_below":["165"],"wipe":["1","0","0"],
+            "wipe_distance":["2","4","3"],"retract_before_wipe":["0%","10%","20%"],
             "retraction_length":["1","9","0.55"],"retract_when_changing_layer":["0","0","1"],"unprintable_filament_types":["","PETG,ABS"]})),
         ("process",json!({"name":"Foundation","instantiation":"false","layer_height":"0.21","resolution":"0.012","elefant_foot_compensation":"0.075","bridge_flow":"0.86","bridge_angle":"135","thick_bridges":"1","infill_wall_overlap":"15%","initial_layer_speed":"50","wall_loops":"3","ensure_vertical_shell_thickness":"enabled","reduce_infill_retraction_mode":"Auto","line_width":"0.45","sparse_infill_density":"27%"})),
         ("process",json!({"name":"Quality","inherits":"Foundation","wall_loops":2,"compatible_printers":["Dual"],
@@ -65,6 +68,8 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
             "bridge_speed":[32,14,24],"outer_wall_speed":[100,500,130],"inner_wall_speed":[150,300,170],"initial_layer_infill_speed":[105,140,110],"travel_speed":["350","450","380"]})),
         ("process",json!({"name":"Different nozzle","compatible_printers":["Other"],"layer_height":"0.5"})),
         ("filament",json!({"name":"PLA","filament_type":["PLA"],"filament_density":["1.26"],"filament_id":"DemoPLA","filament_vendor":["Demo"],"filament_max_volumetric_speed":["8.75"],"filament_flow_ratio":"0.99",
+            "filament_z_hop":["0.3"],"filament_z_hop_types":["nil"],"filament_wipe":["nil"],
+            "filament_wipe_distance":["1.75"],"filament_retract_before_wipe":["25%"],
             "filament_retraction_length":["0.42"],"filament_metal_stickiness":["Low"],"filament_retract_when_changing_layer":["1"],"fan_max_speed":"87%","nozzle_temperature":["215"],"hot_plate_temp":["55"]})),
         ("filament",json!({"name":"PETG","filament_type":"PETG","filament_retraction_length":["nil"],"filament_metal_stickiness":["High"],"filament_diameter":"2.85"})),
     ]);
@@ -91,6 +96,25 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(r.processes_for(&job.printer).count(), 1);
     assert_eq!(r.materials[&job.materials[0]].data.fan_max_percent, Some(87));
     let a = r.resolve(&job).unwrap();
+    assert_eq!(
+        a.options.planning.hop,
+        slicer::HopSettings {
+            height_um: 300,
+            strategy: slicer::HopStrategy::Auto,
+            above_um: 200,
+            below_um: 165000
+        }
+    );
+    assert_eq!(
+        a.options.planning.wipe,
+        slicer::WipeSettings {
+            enabled: true,
+            distance_um: 1750,
+            before_percent: 25
+        }
+    );
+    assert_eq!(&*a.origins[&OptionKey::WipeDistance], "PLA");
+    assert_eq!(&*a.origins[&OptionKey::HopBelow], "Dual");
     assert_eq!(a.bed_surface, Some(profiles::BedSurface::HighTemp));
     assert_eq!(a.options.bed_size, [200., 180.]);
     assert_eq!(a.options.planning.profile.build_height_um, 170_000);
@@ -155,10 +179,16 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert!(a.options.planning.reduce_infill_retraction);
     assert!(a.options.planning.machine.retraction.on_layer_change);
     let mut travel = job.clone();
+    travel.overrides.hop_strategy = Some(slicer::HopStrategy::Spiral);
+    travel.overrides.wipe = Some(false);
     travel.overrides.reduce_infill_retraction = Some(false);
     travel.overrides.retract_on_layer_change = Some(false);
     assert!(!travel.overrides.is_empty());
     let off = r.resolve(&travel).unwrap();
+    assert_eq!(off.options.planning.hop.strategy, slicer::HopStrategy::Spiral);
+    assert!(!off.options.planning.wipe.enabled);
+    assert_eq!(off.inherited.planning.hop, a.options.planning.hop);
+    assert_eq!(off.inherited.planning.wipe, a.options.planning.wipe);
     assert!(off.inherited.planning.reduce_infill_retraction);
     assert!(!off.options.planning.reduce_infill_retraction);
     assert!(!off.options.planning.machine.retraction.on_layer_change);
@@ -204,6 +234,16 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert!(a.warnings.is_empty());
     job.active_tool = 1;
     let b = r.resolve(&job).unwrap();
+    assert_eq!(b.options.planning.hop.height_um, 600);
+    assert_eq!(b.options.planning.hop.strategy, slicer::HopStrategy::Normal);
+    assert_eq!(
+        b.options.planning.wipe,
+        slicer::WipeSettings {
+            enabled: false,
+            distance_um: 3000,
+            before_percent: 20
+        }
+    );
     assert_eq!(b.options.planning.machine.speed.wall_mm_s, 130);
     assert_eq!(b.options.planning.machine.speed.bridge_mm_s, 24);
     assert_eq!(b.options.planning.bridges.nozzle_um, 600);

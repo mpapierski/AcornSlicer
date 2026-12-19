@@ -42,7 +42,20 @@ impl Slicer {
         let option = |id, title, value: Planning| {
             scope_pill(id, title, value == options).on_click(cx.listener(move |s, _, _, cx| {
                 if s.options.planning != value {
-                    if value.reduce_infill_retraction != s.options.planning.reduce_infill_retraction {
+                    if value.hop.strategy != s.options.planning.hop.strategy {
+                        let mut job = s.profiles.job.clone();
+                        job.overrides.hop_strategy = (value.hop.strategy
+                            != s.profiles.resolved.inherited.planning.hop.strategy)
+                            .then_some(value.hop.strategy);
+                        s.set_job(Ok(job), cx);
+                    } else if value.wipe.enabled != s.options.planning.wipe.enabled {
+                        let mut job = s.profiles.job.clone();
+                        job.overrides.wipe = (value.wipe.enabled
+                            != s.profiles.resolved.inherited.planning.wipe.enabled)
+                            .then_some(value.wipe.enabled);
+                        s.set_job(Ok(job), cx);
+                    } else if value.reduce_infill_retraction != s.options.planning.reduce_infill_retraction
+                    {
                         let mut job = s.profiles.job.clone();
                         job.overrides.reduce_infill_retraction = (value.reduce_infill_retraction
                             != s.profiles.resolved.inherited.planning.reduce_infill_retraction)
@@ -243,7 +256,7 @@ impl Slicer {
                 row()
                     .child(option(
                         "direct",
-                        "Direct",
+                        "Profile",
                         Planning {
                             travel: Travel::Direct,
                             ..options
@@ -251,13 +264,46 @@ impl Slicer {
                     ))
                     .child(option(
                         "lift",
-                        "Lift 0.4 mm",
+                        "Always lift 0.4 mm",
                         Planning {
                             travel: Travel::Lift,
                             ..options
                         },
                     )),
             )
+            .when(options.travel == Travel::Direct, |panel| {
+                use slicer::HopStrategy::*;
+                let strategies = [
+                    ("auto-hop", "Auto", Auto),
+                    ("slope-hop", "Slope", Slope),
+                    ("spiral-hop", "Spiral", Spiral),
+                    ("normal-hop", "Normal", Normal),
+                ];
+                let modes = strategies.map(|(id, label, strategy)| {
+                    let mut value = options;
+                    value.hop.strategy = strategy;
+                    option(id, label, value).px_1p5()
+                });
+                let wipe = [("wipe-on", "On", true), ("wipe-off", "Off", false)];
+                let help = if options.hop.height_um == 0 {
+                    "Set a positive Z-hop height to enable lifts."
+                } else {
+                    "Auto uses a spiral near overhangs and at layer changes."
+                };
+                panel
+                    .child(div().mt_2().child("Lift on retraction"))
+                    .child(row().flex_wrap().children(modes))
+                    .child(hint(help))
+                    .child(div().mt_2().child("Wipe while retracting"))
+                    .child(row().children(wipe.map(|(id, label, enabled)| {
+                        let mut value = options;
+                        value.wipe.enabled = enabled;
+                        option(id, label, value)
+                    })))
+            })
+            .when(options.travel == Travel::Lift, |panel| {
+                panel.child(hint("Fixed lift overrides profile lifts and disables wiping."))
+            })
             .child(hint("Step through the result with Moves in Preview."))
     }
 
@@ -529,8 +575,14 @@ pub(super) fn move_readout(machine: &slicer::MachinePlan, index: usize) -> Strin
     let motion = machine.kinematics.moves[index];
     let speed = if rate.actual_mm_s < rate.requested_mm_s as f64 {
         format!(
-            "{} → {:.2} mm/s (flow limit)",
-            rate.requested_mm_s, rate.actual_mm_s
+            "{} → {:.2} mm/s ({} limit)",
+            rate.requested_mm_s,
+            rate.actual_mm_s,
+            if machine.retraction.wipe_at(index).is_some() {
+                "wipe"
+            } else {
+                "flow"
+            }
         )
     } else {
         format!("{} mm/s", rate.requested_mm_s)
@@ -551,6 +603,9 @@ pub(super) fn move_readout(machine: &slicer::MachinePlan, index: usize) -> Strin
         deposit.volume_mm3,
         motion.seconds * 1000.
     );
+    if machine.retraction.wipe_at(index).is_some() {
+        text = format!("Wipe · {text}");
+    }
     if let Ok(i) = machine.retraction.binary_search_by_key(&index, |e| e.before_move) {
         let e = machine.retraction[i];
         let action = if e.delta_um < 0 { "Retract" } else { "Prime" };

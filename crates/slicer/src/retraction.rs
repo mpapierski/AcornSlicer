@@ -9,7 +9,9 @@ use pipeline::{Artifact, Port, Result, Stage};
 
 impl Planning {
     pub fn check_infill_links(&self) -> bool {
-        self.reduce_infill_retraction && self.travel == Travel::Direct
+        self.reduce_infill_retraction
+            && self.travel == Travel::Direct
+            && self.machine.retraction.distance_um > 0
     }
 }
 
@@ -176,19 +178,27 @@ impl Stage for Reduce {
     }
     fn run(&self, (plan, layers): &Self::Input) -> Result<Self::Output> {
         let lookup = crate::placed_layers(layers)?;
-        self.settings.plan(plan, |t| {
-            let Some((id, layer)) = t.gap.sparse_pair else {
-                return Ok(false);
-            };
-            let &([x, y], stack) = lookup.get(&id).ok_or("Missing infill geometry")?;
-            let links = stack.at(layer).ok_or("Missing infill layer")?;
-            let segment = [t.gap.from, t.gap.to].map(|[a, b, _]| [a - x, b - y]);
-            Ok(links.eligible.binary_search(&segment).is_ok())
-        })
+        self.settings.plan(plan, |t| eligible(&t.gap, &lookup))
     }
     fn bytes(out: &Self::Output) -> usize {
         RetractionSettings::bytes(out)
     }
+}
+
+pub(crate) fn eligible(
+    gap: &crate::Gap,
+    lookup: &std::collections::BTreeMap<mesh::ObjectId, (Point, &crate::LayerStack<InfillLinks>)>,
+) -> Result<bool> {
+    let Some((id, layer)) = gap.sparse_pair else {
+        return Ok(false);
+    };
+    if lookup.is_empty() {
+        return Ok(false);
+    }
+    let &([x, y], stack) = lookup.get(&id).ok_or("Missing infill geometry")?;
+    let links = stack.at(layer).ok_or("Missing infill layer")?;
+    let segment = [gap.from, gap.to].map(|[a, b, _]| [a - x, b - y]);
+    Ok(links.eligible.binary_search(&segment).is_ok())
 }
 
 #[cfg(test)]

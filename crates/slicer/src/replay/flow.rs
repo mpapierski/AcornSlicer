@@ -24,8 +24,8 @@ pub struct FlowAudit {
 /// the last model command leaves the physical audit reusable.
 #[derive(Hash)]
 pub(super) struct Body {
-    blocked: bool,
-    blocks: Vec<(usize, Artifact<Replayed>)>,
+    pub(super) blocked: bool,
+    pub(super) blocks: Vec<(usize, Artifact<Replayed>)>,
 }
 pub(super) fn body((code, blocks): &(Artifact<Gcode>, Artifact<Blocks<Replayed>>)) -> Body {
     let mut line = 0;
@@ -56,6 +56,7 @@ pub(super) struct Audit {
     material: ExtrusionSettings,
     axes: [u32; 3],
     e_velocity: Option<u32>,
+    coordinated_wipe: bool,
     flow_hundredths: u32,
     wall_limits: Option<WallLimits>,
 }
@@ -64,6 +65,7 @@ impl From<&Planning> for Audit {
     fn from(p: &Planning) -> Self {
         Self {
             shape: p.bead_shape,
+            coordinated_wipe: p.coordinated_wipe(),
             external: p.bridges.external_flow(),
             material: p.machine.extrusion,
             axes: p.profile.axes.velocity_mm_s,
@@ -185,7 +187,15 @@ impl Stage for Audit {
                 );
             }
             if m.kind == MoveKind::Travel {
-                if e_nm != 0 {
+                // Check travel independently verifies the exact wipe range,
+                // retraction budget, ordering and recovery.
+                if e_nm < 0 && self.coordinated_wipe && delta[2] == 0. {
+                    if self.e_velocity.is_some_and(|cap| {
+                        speed * e_nm.unsigned_abs() as f64 / 1e6 / distance > f64::from(cap) + 1e-8
+                    }) {
+                        errors.note(line, Severity::Error, "Wipe exceeds extruder velocity");
+                    }
+                } else if e_nm != 0 {
                     errors.note(line, Severity::Error, "Unexpected E during travel");
                 }
                 continue;

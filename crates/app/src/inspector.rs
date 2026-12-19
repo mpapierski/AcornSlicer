@@ -35,6 +35,7 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
     match f {
         Feature::Contours => &b.cut.node,
         Feature::Regions => &b.regions.node,
+        Feature::HopAreas => b.hop_areas.as_ref().map_or(&b.regions.node, |p| &p.node),
         Feature::Footprint => &b.footprint.node,
         Feature::Walls if b.raw_walls.node.id != b.walls.node.id => &b.walls.node,
         Feature::Interior if b.raw_interior.node.id != b.interior.node.id => &b.interior.node,
@@ -73,7 +74,9 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
 
 fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprint, usize)> {
     let run = &r.run;
-    if (f.is_bridge() && b.bridges.is_none()) || (f == Feature::VerticalShell && b.vertical_shell.is_none())
+    if (f == Feature::HopAreas && b.hop_areas.is_none())
+        || (f.is_bridge() && b.bridges.is_none())
+        || (f == Feature::VerticalShell && b.vertical_shell.is_none())
     {
         return Some((Fingerprint::of(&()), 0));
     }
@@ -186,6 +189,7 @@ impl Previous {
         let reason = match f {
             Feature::Contours if old.cut_key != r.event(&b.cut)?.key => "Mesh or cut settings",
             Feature::Regions if changed(Feature::Contours) => "Contours",
+            Feature::HopAreas if changed(f) => "Adjacent regions or lift strategy",
             Feature::Footprint if changed(Feature::Regions) => "Regions",
             Feature::Footprint if old.elephant_foot_um != r.plan.planning.elephant_foot_um => {
                 "Elephant foot"
@@ -326,6 +330,9 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     let stage = node(b, f);
     let stats = r.run.stats(stage);
     let batch = f == Feature::Contours;
+    if f == Feature::HopAreas && b.hop_areas.is_none() {
+        return info.child(hint("Hop areas are used by Auto lift."));
+    }
     if f == Feature::VerticalShell && b.vertical_shell.is_none() {
         return info.child(hint("Vertical shell reinforcement is off."));
     }
@@ -422,6 +429,15 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 .child(prop_row(source.label(), area.short()))
                 .child(prop_row("Direction", angle));
         }
+        Feature::HopAreas => {
+            let Dependency::Window(spec) = stage.inputs[0].dependency else {
+                unreachable!()
+            };
+            let note = "Auto checks the highlighted overhangs at the start of travel, down to 0.4 mm below departure.";
+            info = info
+                .child(prop_row("Regions", layer_range(spec.inputs(id, layer_count))))
+                .child(hint(note));
+        }
         Feature::VerticalShell => {
             let Dependency::Window(spec) = stage.inputs[0].inputs[0].dependency else {
                 unreachable!()
@@ -503,6 +519,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::Regions if b.footprint.node.id != b.regions.node.id => "Footprint and skin masks",
         Feature::Regions => "Walls and skin masks",
         Feature::Footprint => "Walls and fill boundary",
+        Feature::HopAreas => "Auto lift in Transfers",
         Feature::Interior | Feature::TopMask | Feature::BottomMask => "Split fill",
         Feature::VerticalShell => "Reinforce fill",
         Feature::TopArea => "Top skin",
@@ -995,6 +1012,7 @@ impl Slicer {
                             | Selection::Listing
                             | Selection::Parse
                             | Selection::Replay
+                            | Selection::CheckTravel
                             | Selection::CheckFlow
                             | Selection::CheckX1c
                             | Selection::ControlWords
@@ -1078,14 +1096,32 @@ fn setting_sources(
     };
     let inputs = report.plan.setting_inputs(producer, LayerId(layer));
     let mut lines = vec![];
-    if matches!(key, InfillLinks | Retraction) {
+    if key == Transfers && report.plan.transfer_policy.is_some() && report.plan.planning.hop.height_um > 0 {
+        let source = if job.overrides.hop_strategy.is_some() {
+            "Job override"
+        } else {
+            "Tool and filament"
+        };
+        lines.push(format!("Lift strategy · {source}"));
+    }
+    if key == WipePaths {
+        let source = if job.overrides.wipe.is_some() {
+            "Job override"
+        } else {
+            "Tool and filament"
+        };
+        lines.push(format!("Wipe enabled · {source}"));
+    }
+    if matches!(key, InfillLinks | RetractGaps)
+        || (key == Retraction && report.plan.transfer_policy.is_none())
+    {
         let source = if job.overrides.reduce_infill_retraction.is_some() {
             "Job override"
         } else {
             "Process and filament"
         };
         lines.push(format!("Reduce sparse retraction · {source}"));
-        if key == Retraction {
+        if matches!(key, Retraction | RetractGaps) {
             let source = if job.overrides.retract_on_layer_change.is_some() {
                 "Job override"
             } else {
@@ -1327,8 +1363,75 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(prop_row("Deposits", group_thousands(plan.deposits.len())))
                 .child(prop_row("Gaps", group_thousands(plan.gaps.len())));
         }
+        Selection::RetractGaps => {
+            let choices = r
+                .run
+                .output(&r.plan.transfer_policy.as_ref().unwrap().decisions)
+                .unwrap();
+            for (name, decision) in [
+                ("Retract", slicer::RetractionDecision::Retract),
+                ("Within sparse fill", slicer::RetractionDecision::Sparse),
+                ("Direct", slicer::RetractionDecision::Direct),
+            ] {
+                info = info.child(prop_row(
+                    name,
+                    group_thousands(choices.iter().filter(|&&d| d == decision).count()),
+                ));
+            }
+            info = info.child(hint("Uses the original gap before wiping or lifting."));
+        }
+        Selection::WipePaths => {
+            let paths = r
+                .run
+                .output(r.plan.transfer_policy.as_ref().unwrap().wipes.as_ref().unwrap())
+                .unwrap();
+            info = info
+                .child(prop_row(
+                    "Wiped gaps",
+                    group_thousands(paths.iter().filter(|p| !p.is_empty()).count()),
+                ))
+                .child(hint(
+                    "Retraces the end of the last continuous stroke before lifting.",
+                ));
+        }
+        Selection::WipeLimits => {
+            let rates = r.run.output(&r.plan.feature_speed).unwrap();
+            let capped = r
+                .machine
+                .retraction
+                .wipes
+                .iter()
+                .filter(|w| r.machine.speed[w.index].actual_mm_s < rates[w.index].actual_mm_s)
+                .count();
+            info = info
+                .child(prop_row("Capped wipe moves", group_thousands(capped)))
+                .child(hint(
+                    "Wipe speed respects the retraction and extruder speed limits.",
+                ));
+        }
+        Selection::CheckTravel => {
+            let audit = r.transfer_audit().unwrap();
+            info = info
+                .child(prop_row("Checked gaps", group_thousands(audit.gaps)))
+                .child(prop_row("Pairs", group_thousands(audit.pairs)))
+                .child(prop_row("Wipes", group_thousands(audit.wipes)))
+                .child(prop_row("Issues", group_thousands(audit.issues.len())));
+            for issue in &audit.issues {
+                info = info.child(hint(issue.message.clone()).text_color(rgb(WARN)));
+            }
+        }
         Selection::Transfers => {
             let transfers = r.run.output(&r.plan.transfers).unwrap();
+            for (name, kind) in [
+                ("Normal", slicer::LiftKind::Normal),
+                ("Sloped", slicer::LiftKind::Slope),
+                ("Spiral", slicer::LiftKind::Spiral),
+            ] {
+                info = info.child(prop_row(
+                    name,
+                    group_thousands(transfers.iter().filter(|t| t.kind == kind).count()),
+                ));
+            }
             info = info
                 .child(prop_row("Transfers", group_thousands(transfers.len())))
                 .child(prop_row(
@@ -1418,7 +1521,11 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             info = info
                 .child(prop_row(
                     "Retract and prime pairs",
-                    group_thousands(r.machine.retraction.len() / 2),
+                    group_thousands(r.machine.retraction.pairs()),
+                ))
+                .child(prop_row(
+                    "Coordinated wipe moves",
+                    group_thousands(r.machine.retraction.wipes.len()),
                 ))
                 .child(prop_row(
                     "Sparse pairs saved",

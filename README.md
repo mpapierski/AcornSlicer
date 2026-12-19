@@ -255,19 +255,23 @@ per layer     contours → regions
 per layer     walls + preceding regions and unsplit paths + nozzle → optional wall bands
               final wall loops + fill paths + seam + routing → local path order
               local path order + sparse paths and area + walls → optional infill links
+              current and previous regions → optional hop areas
               regions + adjacent local paths → optional check islands
               top skin + next regions → optional exposed tops
 plate         local paths + order + instance IDs + XY offsets → plate paths
               nonempty visits + print sequence → schedule
               plate paths + schedule → deposits and gaps
-              gaps + travel policy → transfers
+              gaps + placed infill links + retraction policy → optional retract gaps
+              deposits + retract gaps + wipe distance → optional wipe paths
+              gaps + decisions + wipe paths + placed hop areas + lift settings → transfers
               deposits + transfers → PrintPlan
 
 machine       PrintPlan + bead shape + extrusion multiplier → extrusion
               total and peak deposited volume + filament diameter → filament
               PrintPlan + wall bands + unsupported segments + placements → overhangs in print order
               cross-sections + roles + first-layer flags + optional overhang indices + speed settings → speed
-              transfers + optional placed infill links + retraction settings → retract and prime commands
+              transfers + gap decisions + filament settings → retraction, wipe amounts and prime
+              speed + coordinated wipe amounts + E velocity → optional wipe limits
               PrintPlan + placed exposed tops → top moves
               PrintPlan + transfers + top moves + process rates + machine ceiling + travel threshold → acceleration
               PrintPlan + XYZ axis limits + optional acceleration → motion limits
@@ -292,6 +296,7 @@ X1 Carbon     runs + time-lapse selection → hook schedule
               PrintJob + composition + viewer tags + acceleration + controller limits + linear E mapping + flow limit + firmware + style → G-code
 inspection    listing → block ranges → parallel parsing → ordered state replay
               body replay + PrintPlan + bead shape + material + limits → check flow
+              body replay + deposits + decisions + transfers + policy → optional check travel
               listing + parsed blocks → control words
               control words + acceleration + controller limits → check limits
               listing → hook lines
@@ -483,14 +488,40 @@ the visits stay identical, travel can still be reused.
 
 **Deposits** places ordered strokes in integer micrometres on the plate.
 Each gap records the two endpoints, the next deposit index and any
-same-layer sparse pair. **Transfers** chooses a route and reserves the
-corresponding range of move indices. Direct travel crosses at the higher
-endpoint height. Lift adds 0.4 mm for the horizontal leg. A pure Z move
-goes straight to its destination.
+same-layer sparse pair. Changing the transfer policy reuses these placed
+deposits. **Planning → Travel → Profile** follows the selected tool and
+filament. Built-in presets default to direct travel. **Always lift 0.4 mm**
+is a separate preview override that clears the higher endpoint by 0.4 mm
+on every XY gap and disables wiping and sparse exceptions.
 
-**Travel** expands these routes into continuous XYZ motion. **Retraction**
-reads the same transfers independently, so changing retraction settings
-reuses XYZ motion. Changing the travel policy reuses placed deposits.
+With profile lifts or wiping active, the graph adds the following stages.
+
+- **Retract gaps** decides from the original endpoints, the layer change
+  rule, the XY threshold and any eligible sparse link. A wipe cannot
+  change which gaps qualify.
+- **Wipe paths** walks backward along the last continuous stroke, stopping
+  at the configured distance, a gap or a change of object, layer or role.
+  A short stroke leaves more filament to retract while stationary.
+- **Hop areas** is local to each object and layer. Auto alone requests
+  the difference between the current outline and the previous one.
+  Placement, wall count, density and speed edits reuse these regions.
+  Select **Hop areas** in the Slices graph to highlight them on a layer.
+- **Transfers** starts each lift at the actual wipe endpoint. Normal
+  lifts vertically. Slope rises along the travel direction, reaching
+  clearance at 3° or earlier for a short crossing. Spiral rises through
+  one turn, represented by 32 linear XYZ legs. If neither circle fits
+  the rectangular bed it lifts vertically. Auto chooses a spiral for
+  layer changes and where the rising part of a crossing intersects
+  overhangs in the preceding 0.4 mm, including the departure layer.
+  All other Auto lifts use a slope. Height limits apply at departure.
+  Zero hop height disables lifting. A higher destination consumes part
+  or all of the lift. The route lands at the next deposit.
+
+**Travel** expands the routes into continuous XYZ motion. **Retraction**
+assigns filament amounts to the reserved move ranges. Changing a positive
+retraction amount or speed reuses XYZ routes. With neither wipe nor lift
+enabled, the short graph chooses direct routes and applies retraction
+rules afterward. The same rules serve both graphs.
 There is no assumed starting position or final parking move.
 `PrintPlan::segments()` yields each start and its directed move, including
 destination, role, object, layer, extrusion width and height.
@@ -544,18 +575,25 @@ illustrative and have no association with a specific printer.
   effective bead area. Speed reads feature, first-layer flag, area and any
   mapped wall limits.
   Changing filament diameter alone leaves this projection unchanged.
-- **Retraction** brackets a continuous travel between extrusions with a
-  single pair of filament moves. The default is 0.8 mm each way at 30 mm/s
+- **Retraction** accounts for one withdrawal and one recovery per
+  qualifying gap. The default is 0.8 mm each way at 30 mm/s
   for at least 2 mm of XY travel. Zero distance disables retraction.
   The imported X1C preset uses a 1 mm threshold. **Retract on layer change**
   in **Planning** also covers shorter layer transitions.
-- **Reduce sparse infill retraction** enables **Infill links** for direct
+- **Wipe while retracting** splits the withdrawal into a configurable
+  stationary percentage, coordinated negative E along the reverse stroke
+  and a stationary finish. A full stroke uses 95% of the remaining budget.
+  A zero wipe distance or 100% pre-retract omits the wipe. **Wipe limits**
+  caps the feed before kinematics and cooling using both retraction speed
+  and the controller E limit. Recovery restores exactly the original
+  withdrawal. Wipes add no deposited volume or filament consumption.
+- **Reduce sparse infill retraction** enables **Infill links** for profile
   travel. This per-object, per-layer stage checks consecutive sparse strokes,
   the sparse area and clearance from the actual walls. A link can skip the
   pair only within one layer of one object, over at most 10 mm inside the
   sparse area. The policy requires two or more walls and closed skins.
   Moving instances or editing the travel threshold reuses these local
-  decisions. Lifted travel and disabled reduction omit this stage.
+  decisions. The fixed lift override and disabled retraction or reduction omit this stage.
 - Under **Process → Global → Speed → Feature acceleration**, set the default,
   first layer, outer and inner walls, top surface, sparse infill, travel,
   first-layer travel and short approaches to outer walls in mm/s². Zero
@@ -718,6 +756,11 @@ typed plan. No replay stage feeds the emitter or changes the print job.
   the flow limit for both nominal and encoded volume. It checks the modal
   feed of every classified wall against its rate limit. Its input excludes
   shutdown. `report.flow_audit()` exposes peaks and diagnostics.
+- **Check travel** groups replayed moves between positive deposits. It
+  checks the original gap decision, reverse stroke, E velocity, wipe
+  allocation, clearance, endpoint and exact recovery. Failures reach the
+  preview and export checks. `report.transfer_audit()` exposes counts and
+  issues when profile lifts or wipes are active.
 - **Check limits** compares the parsed X1C `M201`, `M203`, `M204` and
   `M205` setup with the selected machine, checks E-only feeds and verifies
   the active `M204 S` on every model XYZ move. It counts spatial moves
@@ -1242,8 +1285,9 @@ SLICER_TEST_STL="$PWD/3DBenchy.stl" SLICER_TEST_EXPECTED_GCODE="$PWD/target/boat
 
 The supported slice uses 0.20 mm layers, two classic walls, five top and
 three bottom layers, 15% alternating rectilinear infill, 220 °C nozzle,
-55 °C bed and a 21 mm³/s flow ceiling. It assumes a single filament and
-direct travel. It generates no supports. The CLI reports why a job failed
+55 °C bed and a 21 mm³/s flow ceiling. The single-filament export requires
+the reviewed 0.4 mm Auto lift, 2 mm wipe and 0% pre-retract. It generates no
+supports. The CLI reports why a job failed
 and refuses existing files, preview filenames and unsupported profiles.
 
 Desktop slicing and the CLI's `plate_archive::export_x1c` both use
@@ -1306,8 +1350,9 @@ paths. It cannot verify proprietary firmware behavior or printer acceptance.
 
 For the standalone export above, check against the same comparison JSON.
 The span check samples previous-layer contact at intervals up to 0.04 mm.
-The retraction check reconstructs the filament moves and independently
-tests each skipped pair against the sparse mask and emitted walls.
+The retraction check reconstructs reverse wipe strokes, filament withdrawal
+and recovery, sloped and spiral clearance and axis speeds. It tests each
+skipped pair against the sparse mask and emitted walls.
 
 ```sh
 uv run scripts/check-x1c-islands.py target/boat.gcode --plan target/boat.json --spans
@@ -1335,6 +1380,7 @@ the standard library. The optional `--exported` argument verifies the raw
 export against the embedded listing. It compares all 17 parts by name, verifies CRCs and the
 G-code sidecars, checks the relationships, plate settings, images, layer
 ranges, notifications and fan states, and compares the executable hooks.
+It also compares the active Standard tool's lift and wipe settings.
 It reports contact differences and the two procedure fingerprints.
 The [comparison notes](docs/benchy-x1c.md#sliced-plate-inspection) give the
 Studio CLI settings and the limits of this check.

@@ -289,7 +289,8 @@ impl Kinematics {
                 exit_mm_s: exit,
                 seconds,
             });
-            plan.flow_limited += usize::from(rate.actual_mm_s < rate.requested_mm_s as f64);
+            plan.flow_limited +=
+                usize::from(rate.flow_mm3_s > 0. && rate.actual_mm_s < rate.requested_mm_s as f64);
             plan.axis_limited += usize::from(limit.velocity_mm_s < rate.actual_mm_s);
             plan.acceleration_limited += usize::from(peak2 < ceiling * ceiling);
             plan.max_requested_mm_s = plan.max_requested_mm_s.max(rate.requested_mm_s);

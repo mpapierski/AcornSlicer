@@ -319,7 +319,7 @@ pub(crate) fn xy_um(from: Position, to: Position) -> f64 {
 #[derive(Clone, Copy, Debug)]
 pub struct Rate {
     pub requested_mm_s: u32,
-    /// After volumetric flow limiting. Motion::feed_mm_s also applies axis and cooling limits.
+    /// After volumetric flow or coordinated wipe limiting. Motion::feed_mm_s also applies axis and cooling limits.
     pub actual_mm_s: f64,
     pub flow_mm3_s: f64,
 }
@@ -440,16 +440,27 @@ pub struct FilamentMove {
 #[derive(Hash)]
 pub struct RetractionPlan {
     events: Vec<FilamentMove>,
+    pub wipes: Artifact<Vec<crate::WipeMove>>,
     /// Indices of direct sparse travels that would otherwise retract.
     pub skipped: Vec<usize>,
     // Kinematics only needs the indices where XYZ motion must stop.
     pub(crate) stops: Artifact<Vec<usize>>,
 }
 impl RetractionPlan {
-    fn new(events: Vec<FilamentMove>, skipped: Vec<usize>) -> Self {
+    pub fn wipe_at(&self, index: usize) -> Option<&crate::WipeMove> {
+        self.wipes
+            .binary_search_by_key(&index, |w| w.index)
+            .ok()
+            .map(|i| &self.wipes[i])
+    }
+    pub fn pairs(&self) -> usize {
+        self.events.iter().filter(|e| e.delta_um > 0).count()
+    }
+    pub(crate) fn new(events: Vec<FilamentMove>, skipped: Vec<usize>, wipes: Vec<crate::WipeMove>) -> Self {
         let stops = Artifact::new(events.iter().map(|e| e.before_move).collect());
         Self {
             events,
+            wipes: Artifact::new(wipes),
             stops,
             skipped,
         }
@@ -500,7 +511,8 @@ impl Stage for RetractionSettings {
         self.plan(plan, |_| Ok(false))
     }
     fn bytes(p: &RetractionPlan) -> usize {
-        p.events.capacity() * size_of::<FilamentMove>()
+        p.wipes.capacity() * size_of::<crate::WipeMove>()
+            + p.events.capacity() * size_of::<FilamentMove>()
             + (p.stops.capacity() + p.skipped.capacity()) * size_of::<usize>()
     }
 }
@@ -511,35 +523,18 @@ impl RetractionSettings {
         plan: &crate::TransferPlan,
         skip: impl Fn(&crate::Transfer) -> Result<bool>,
     ) -> Result<RetractionPlan> {
-        let mut events = Vec::new();
-        let mut skipped = Vec::new();
-        if self.distance_um == 0 {
-            return Ok(RetractionPlan::new(events, skipped));
-        }
-        if self.speed_mm_s == 0 {
+        if self.distance_um > 0 && self.speed_mm_s == 0 {
             return Err("Retraction speed must be positive".into());
         }
-        for transfer in plan {
-            let crate::Gap { from, to, .. } = transfer.gap;
-            let distance = xy_um(from, to);
-            let layer_change = self.on_layer_change && from[2] != to[2];
-            if !layer_change && (distance == 0. || distance < self.min_travel_um as f64) {
-                continue;
-            }
-            if !layer_change && transfer.moves.len() == 1 && skip(transfer)? {
-                skipped.push(transfer.moves.start);
-                continue;
-            }
-            let delta = i64::from(self.distance_um);
-            for (before_move, delta_um) in [(transfer.moves.start, -delta), (transfer.moves.end, delta)] {
-                events.push(FilamentMove {
-                    before_move,
-                    delta_um,
-                    speed_mm_s: self.speed_mm_s,
-                });
-            }
+        if plan.iter().any(|t| t.wipe_count != 0) {
+            return Err("Wipes require a coordinated retraction plan".into());
         }
-        Ok(RetractionPlan::new(events, skipped))
+        let rules = crate::transfer::Rules::from(*self);
+        let choices = plan
+            .iter()
+            .map(|t| rules.decide(&t.gap, || skip(t)))
+            .collect::<Result<Vec<_>>>()?;
+        crate::transfer::materialize(plan, &choices, self.distance_um, self.speed_mm_s, 0, 0)
     }
 }
 
@@ -681,6 +676,9 @@ pub enum MachineStep<'a> {
 }
 impl MachinePlan {
     pub fn filament_mm(&self, index: usize) -> f64 {
+        if let Some(w) = self.retraction.wipe_at(index) {
+            return -f64::from(w.distance_um) / 1000.;
+        }
         self.filament
             .mapping
             .length_mm(self.extrusion.deposits[index].volume_mm3)

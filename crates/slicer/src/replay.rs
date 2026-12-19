@@ -13,6 +13,8 @@ use std::hash::{Hash, Hasher};
 mod controller;
 pub use controller::{ControllerAudit, Observed as ControllerWords};
 mod flow;
+mod transfers;
+pub use transfers::TransferAudit;
 mod x1c;
 pub use flow::FlowAudit;
 pub use x1c::{HookLines, VendorLine, X1cAudit, X1cRequirements};
@@ -25,6 +27,7 @@ pub struct ReplayPlan {
     pub parse: Port<Blocks<Parsed>>,
     pub replay: Port<Blocks<Replayed>>,
     pub flow: Port<FlowAudit>,
+    pub travel: Option<Port<TransferAudit>>,
     pub controller_words: Option<Port<ControllerWords>>,
     pub hook_lines: Option<Port<HookLines>>,
     pub controller: Option<Port<ControllerAudit>>,
@@ -518,7 +521,7 @@ impl Check {
 }
 
 type Audits = (
-    Artifact<FlowAudit>,
+    Artifact<(Artifact<FlowAudit>, Artifact<TransferAudit>)>,
     Artifact<(Artifact<X1cAudit>, Artifact<ControllerAudit>)>,
 );
 type Expected = (
@@ -538,7 +541,8 @@ impl Stage for Check {
     fn run(&self, (listing, expected): &Self::Input) -> Result<Checks> {
         let (code, blocks) = &**listing;
         let (commands, audits) = &**expected;
-        let (flow, vendor) = &**audits;
+        let (physical, vendor) = &**audits;
+        let (flow, travel) = &**physical;
         let (x1c, controller) = &**vendor;
         let (job, mapping) = &**commands;
         let mut out = Checks {
@@ -546,6 +550,7 @@ impl Stage for Check {
             issues: flow
                 .issues
                 .iter()
+                .chain(&travel.issues)
                 .chain(&x1c.issues)
                 .chain(&controller.issues)
                 .cloned()
@@ -731,6 +736,15 @@ impl Stage for Check {
                             }
                             (rounded, feed)
                         }
+                        Command::Wipe {
+                            to,
+                            feed_mm_s,
+                            distance_um,
+                        } => {
+                            expected_at = Some(self.machine(to));
+                            out.checked_moves += 1;
+                            (-i64::from(distance_um) * 1000, feed_mm_s)
+                        }
                         Command::Travel { to, feed_mm_s } => {
                             expected_at = Some(self.machine(to));
                             out.checked_moves += 1;
@@ -824,6 +838,27 @@ impl Plan {
             .zip(&self.overhangs)
             .then(flow::Audit::from(&self.planning));
         use crate::OptionKey::*;
+        let travel = self.transfer_policy.as_ref().map(|t| {
+            let check = body
+                .zip(&self.deposits)
+                .zip(&t.decisions.zip(&t.routes))
+                .then(transfers::Audit::from(&self.planning));
+            let mut keys = vec![RetractDistance, RetractSpeed, MinTravel, HopHeight];
+            if self.planning.hop.height_um > 0 {
+                keys.extend([HopAbove, HopBelow]);
+            }
+            if t.wipes.is_some() {
+                keys.extend([WipeDistance, BeforeWipe]);
+            }
+            self.reads.bind(&check.node, keys);
+            check
+        });
+        let travel_check = travel.clone().unwrap_or_else(|| {
+            Port::source(
+                "No coordinated transfers",
+                Artifact::new(TransferAudit::default()),
+            )
+        });
         let mut flow_inputs = vec![Diameter, Multiplier, MaxFlow, MaxX, MaxY, MaxZ];
         if self.planning.machine.speed.overhang_wall_mm_s.is_some() {
             flow_inputs.extend([
@@ -861,7 +896,7 @@ impl Plan {
                 &self
                     .job
                     .zip(&self.filament.select("Linear E", |f| &f.mapping))
-                    .zip(&flow.zip(&audit.zip(&control_check))),
+                    .zip(&flow.zip(&travel_check).zip(&audit.zip(&control_check))),
             )
             .then(Check {
                 firmware,
@@ -874,6 +909,7 @@ impl Plan {
             parse,
             replay,
             flow,
+            travel,
             controller_words: controller.as_ref().map(|_| words),
             hook_lines: x1c.as_ref().map(|_| lines),
             controller,
@@ -898,6 +934,9 @@ impl Report {
     }
     pub fn x1c_audit(&self) -> Option<&X1cAudit> {
         Some(self.run.output(self.plan.replay.as_ref()?.x1c.as_ref()?)?)
+    }
+    pub fn transfer_audit(&self) -> Option<&TransferAudit> {
+        Some(self.run.output(self.plan.replay.as_ref()?.travel.as_ref()?)?)
     }
     pub fn flow_audit(&self) -> Option<&FlowAudit> {
         Some(self.run.output(&self.plan.replay.as_ref()?.flow)?)

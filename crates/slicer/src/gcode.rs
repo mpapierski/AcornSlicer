@@ -692,7 +692,9 @@ impl Emit {
                 }
             }
             let (feed, label) = match command {
-                Command::Travel { to, feed_mm_s } | Command::Extrude { to, feed_mm_s, .. } => {
+                Command::Wipe { to, feed_mm_s, .. }
+                | Command::Travel { to, feed_mm_s }
+                | Command::Extrude { to, feed_mm_s, .. } => {
                     let from = position;
                     position = to;
                     code.motion_lines.push(code.line_count());
@@ -722,6 +724,9 @@ impl Emit {
                             feed = feed.min(max_e * length / rounded);
                         }
                         (feed, "extrude")
+                    } else if let Command::Wipe { distance_um, .. } = command {
+                        write!(code.text, " E-{}.{:03}", distance_um / 1000, distance_um % 1000).unwrap();
+                        (feed_mm_s, "wipe")
                     } else {
                         (feed_mm_s, "travel")
                     }
@@ -1003,6 +1008,62 @@ mod tests {
                 .iter()
                 .any(|i| i.message.contains("Approach axes"))
         );
+    }
+
+    #[test]
+    fn travel_audit_rejects_tampered_wipe_and_lift_even_with_intact_source_maps() {
+        let s = crate::Slicer::default();
+        let mut plate = Plate::default();
+        plate.add("test", Mesh::cuboid([0.; 3], [8., 8., 1.])).unwrap();
+        let mut settings = crate::Planning::default();
+        settings.hop.height_um = 400;
+        settings.wipe.enabled = true;
+        settings.machine.retraction.on_layer_change = true;
+        let plan = || {
+            s.plan_with(
+                &plate,
+                Default::default(),
+                Default::default(),
+                &Default::default(),
+                settings,
+            )
+        };
+        let cancel = AtomicBool::new(false);
+        let r = s.slice(plan().with_replay(), &cancel).unwrap();
+        assert_eq!(r.checks().unwrap().errors(), 0);
+        let route = r
+            .run
+            .output(&r.plan.transfers)
+            .unwrap()
+            .iter()
+            .find(|t| t.wipe_count > 0 && t.lift_um > 0)
+            .unwrap();
+        for (index, word) in [
+            (route.moves.start, " E-0."),
+            (route.moves.start + route.wipe_count, " Z0."),
+        ] {
+            let mut code = Firmware::default()
+                .emit(
+                    &r.job,
+                    &r.machine.filament.mapping,
+                    GcodeStyle::Plain,
+                    &settings.machine.speed,
+                )
+                .unwrap();
+            let at = code.line_for_move(index).unwrap();
+            let digit = code.line_ends[at - 1] + code.line(at).unwrap().find(word).unwrap() + word.len();
+            let replacement = if code.text.as_bytes()[digit] == b'9' {
+                "8"
+            } else {
+                "9"
+            };
+            code.text.replace_range(digit..digit + 1, replacement);
+            let mut bad = plan();
+            bad.gcode = Port::source("Altered transfer", Artifact::new(code));
+            let broken = s.slice(bad.with_replay(), &cancel).unwrap();
+            assert!(!broken.transfer_audit().unwrap().issues.is_empty());
+            assert!(broken.checks().unwrap().errors() > 0);
+        }
     }
 
     #[test]

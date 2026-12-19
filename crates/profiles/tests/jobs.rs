@@ -112,15 +112,18 @@ fn optional_installed_bambu_round_trip() {
     let first = preview(&s, &r, &x, &mut p);
     let second = preview(&s, &r, &h, &mut p);
     eprintln!("X1C → H2C · {:?}", computed(&second));
-    assert_eq!(
-        first.machine.print.fingerprint(),
-        second.machine.print.fingerprint()
-    );
+    // Machine-specific wiping and lift policy can change XYZ travel. The
+    // placed deposits and their original gaps must be identical.
+    let deposits = |r: &slicer::Report| r.run.output(&r.plan.deposits).unwrap().fingerprint();
+    assert_eq!(deposits(&first), deposits(&second));
+    if first.plan.planning.wipe != second.plan.planning.wipe {
+        assert!(computed(&second).contains("Wipe paths"));
+    }
     assert!(computed(&second).contains("Validation"));
     for node in [
         &second.plan.plate.node,
         &second.plan.schedule.node,
-        &second.plan.print.node,
+        &second.plan.deposits.node,
     ] {
         assert_eq!(second.run.stats(node).computed, 0);
     }
@@ -135,11 +138,19 @@ fn optional_installed_bambu_round_trip() {
     h.materials[h.active_tool] = petg.clone();
     let third = preview(&s, &r, &h, &mut p);
     eprintln!("PLA → PETG · {:?}", computed(&third));
-    assert_eq!(
-        first.machine.print.fingerprint(),
-        third.machine.print.fingerprint()
-    );
-    assert_eq!(third.run.stats(&third.plan.print.node).computed, 0);
+    assert_eq!(deposits(&first), deposits(&third));
+    assert_eq!(third.run.stats(&third.plan.deposits.node).computed, 0);
+    if second.plan.planning.check_infill_links() == third.plan.planning.check_infill_links()
+        && second.plan.planning.wipe == third.plan.planning.wipe
+        && second.plan.planning.hop == third.plan.planning.hop
+        && second.plan.planning.machine.retraction == third.plan.planning.machine.retraction
+    {
+        assert_eq!(
+            second.machine.print.fingerprint(),
+            third.machine.print.fingerprint()
+        );
+        assert_eq!(third.run.stats(&third.plan.print.node).computed, 0);
+    }
     let returned = r.job_for(&a, Some(&h)).unwrap();
     assert_eq!(r.materials[&returned.materials[0]].data.kind, "PETG");
     assert!(computed(&preview(&s, &r, &x, &mut p)).is_empty());

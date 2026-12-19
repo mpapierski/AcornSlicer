@@ -59,6 +59,51 @@ impl Reader<'_> {
         })
     }
 
+    fn transfers(&mut self, i: usize, filament: bool) -> Result<TransferDefaults, String> {
+        let [hop, mode, above, below, wipe, distance, before] = if filament {
+            [
+                "filament_z_hop",
+                "filament_z_hop_types",
+                "filament_retract_lift_above",
+                "filament_retract_lift_below",
+                "filament_wipe",
+                "filament_wipe_distance",
+                "filament_retract_before_wipe",
+            ]
+        } else {
+            [
+                "z_hop",
+                "z_hop_types",
+                "retract_lift_above",
+                "retract_lift_below",
+                "wipe",
+                "wipe_distance",
+                "retract_before_wipe",
+            ]
+        };
+        use slicer::HopStrategy::*;
+        let strategy = match self.text(mode, i).as_deref() {
+            Some("Normal Lift" | "Normal" | "normal") => Some(Normal),
+            Some("Slope Lift" | "Slope" | "slope") => Some(Slope),
+            Some("Spiral Lift" | "Spiral" | "spiral") => Some(Spiral),
+            Some("Auto Lift" | "Auto" | "auto") => Some(Auto),
+            Some("nil" | "") | None => None,
+            Some(v) => return Err(format!("Unsupported {mode} · {v}")),
+        };
+        let before_percent = self.number(before, i, 1.)?;
+        if before_percent.is_some_and(|n| n > 100) {
+            return Err("Retraction before wipe exceeds 100%".into());
+        }
+        Ok(TransferDefaults {
+            strategy,
+            hop_um: self.number(hop, i, 1000.)?,
+            above_um: self.number(above, i, 1000.)?,
+            below_um: self.number(below, i, 1000.)?,
+            wipe: self.sourced_flag(wipe, i).map(|v| v.value),
+            wipe_um: self.number(distance, i, 1000.)?,
+            before_percent,
+        })
+    }
     fn nonnegative(&mut self, key: &'static str, index: usize) -> Option<Sourced<f64>> {
         self.optional_setting(key, index, |v: &f64| v.is_finite() && *v >= 0.)
     }
@@ -123,6 +168,11 @@ impl Reader<'_> {
             (Junction, "junction_deviation"),
             (RetractDistance, "retraction_length"),
             (RetractSpeed, "retraction_speed"),
+            (HopHeight, "z_hop"),
+            (HopAbove, "retract_lift_above"),
+            (HopBelow, "retract_lift_below"),
+            (WipeDistance, "wipe_distance"),
+            (BeforeWipe, "retract_before_wipe"),
             (MinTravel, "retraction_minimum_travel"),
         ] {
             self.origin(field, key);
@@ -225,6 +275,7 @@ impl Reader<'_> {
                 .filter(|s| !s.is_empty())
                 .collect();
             tools.push(ToolProfile {
+                transfers: self.transfers(slot, false)?,
                 nozzle_um,
                 offset_um,
                 layer_range_um: [min, max],
@@ -299,6 +350,11 @@ impl Reader<'_> {
             (MaxFlow, "filament_max_volumetric_speed"),
             (RetractDistance, "filament_retraction_length"),
             (RetractSpeed, "filament_retraction_speed"),
+            (HopHeight, "filament_z_hop"),
+            (HopAbove, "filament_retract_lift_above"),
+            (HopBelow, "filament_retract_lift_below"),
+            (WipeDistance, "filament_wipe_distance"),
+            (BeforeWipe, "filament_retract_before_wipe"),
             (MinTravel, "filament_retraction_minimum_travel"),
         ] {
             self.origin(field, key);
@@ -363,6 +419,7 @@ impl Reader<'_> {
             None
         };
         Ok(MaterialProfile {
+            transfers: self.transfers(i, true)?,
             overhang_override,
             auxiliary_fan,
             filament_id: self.text("filament_id", 0).filter(|s| !s.is_empty()),

@@ -1,0 +1,307 @@
+//! Exercise the real typed graph, including lazy evaluation and undo.
+use mesh::{Mesh, Plate};
+use slicer::{
+    Action, HopSettings, HopStrategy, LiftKind, MoveKind, Planning, Report, RetractionDecision, Slicer,
+    Travel, WipeSettings,
+};
+use std::sync::atomic::AtomicBool;
+
+fn settings() -> Planning {
+    let mut p = Planning {
+        hop: HopSettings {
+            height_um: 400,
+            strategy: HopStrategy::Auto,
+            above_um: 0,
+            below_um: 249000,
+        },
+        wipe: WipeSettings {
+            enabled: true,
+            distance_um: 2000,
+            before_percent: 0,
+        },
+        reduce_infill_retraction: true,
+        ..Default::default()
+    };
+    p.machine.retraction.min_travel_um = 1000;
+    p.machine.retraction.on_layer_change = true;
+    p
+}
+fn block() -> Plate {
+    let mut p = Plate::default();
+    p.add("block", Mesh::cuboid([0.; 3], [12., 12., 2.])).unwrap();
+    p
+}
+fn preview(s: &Slicer, plate: &Plate, p: Planning) -> Report {
+    let plan = s.plan_with(
+        plate,
+        Default::default(),
+        Default::default(),
+        &Default::default(),
+        p,
+    );
+    let r = s.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
+    let check = r.checks().unwrap();
+    assert!(
+        !check.blocked && check.errors() == 0,
+        "{:?}",
+        check.issues.iter().map(|i| &i.message).collect::<Vec<_>>()
+    );
+    r
+}
+#[test]
+fn original_gaps_own_decisions_even_after_wiping_and_lifting() {
+    let s = Slicer::default();
+    let plate = block();
+    let mut p = settings();
+    let r = preview(&s, &plate, p);
+    let t = r.plan.transfer_policy.as_ref().unwrap();
+    let routes = r.run.output(&t.routes).unwrap();
+    let decisions = r.run.output(&t.decisions).unwrap();
+    let audit = r.transfer_audit().unwrap();
+    assert!(audit.wipes > 0 && audit.slopes > 0 && audit.spirals > 0);
+    assert_eq!(audit.gaps, routes.len());
+    assert_eq!(audit.pairs, r.machine.retraction.pairs());
+    assert_eq!(audit.pairs, audit.wipes);
+    assert!(decisions.contains(&RetractionDecision::Sparse));
+    assert!(decisions.contains(&RetractionDecision::Direct));
+    for (route, &choice) in routes.iter().zip(decisions.iter()) {
+        let g = route.gap;
+        let points = route.waypoints().collect::<Vec<_>>();
+        assert_eq!(points.last(), Some(&g.to));
+        if choice != RetractionDecision::Retract {
+            assert_eq!(points, [g.to]);
+            assert_eq!(route.kind, LiftKind::Direct);
+            continue;
+        }
+        let changed = g.to[2] != g.from[2];
+        assert_eq!(
+            route.kind,
+            if changed {
+                LiftKind::Spiral
+            } else {
+                LiftKind::Slope
+            }
+        );
+        assert_eq!(points.iter().map(|p| p[2]).max(), Some(g.from[2] + 400));
+        assert!(route.wipe().iter().all(|p| p[2] == g.from[2]));
+        let moving: i64 = route
+            .moves
+            .clone()
+            .filter_map(|i| r.machine.retraction.wipe_at(i))
+            .map(|w| i64::from(w.distance_um))
+            .sum();
+        let stationary: i64 = r
+            .machine
+            .retraction
+            .iter()
+            .filter(|e| route.moves.contains(&e.before_move))
+            .map(|e| e.delta_um)
+            .sum();
+        assert_eq!(moving - stationary, 800);
+        assert!(moving > 0 && moving <= 760);
+    }
+    for w in r.machine.retraction.wipes.iter() {
+        let i = w.index;
+        assert_eq!(r.machine.print.moves[i].kind, MoveKind::Travel);
+        assert_eq!(r.machine.extrusion.deposits[i].volume_mm3, 0.);
+        assert!(r.machine.filament_mm(i) < 0.);
+        let line = r.gcode.line_for_move(i).unwrap();
+        assert!(r.gcode.line(line).unwrap().contains(" E-"));
+        assert_eq!(r.gcode.move_for_line(line), Some(i));
+    }
+    p.hop.height_um = 0;
+    p.wipe.enabled = false;
+    let direct = preview(&s, &plate, p);
+    assert!(direct.plan.transfer_policy.is_none());
+    assert_eq!(
+        r.run.output(&r.plan.deposits).unwrap().fingerprint(),
+        direct.run.output(&direct.plan.deposits).unwrap().fingerprint()
+    );
+    assert_eq!(direct.run.value.volume_mm3, r.run.value.volume_mm3);
+    assert_eq!(direct.machine.retraction.pairs(), audit.pairs);
+}
+
+#[test]
+fn changing_amount_or_speed_reuses_geometry_and_undo_reuses_the_whole_graph() {
+    let s = Slicer::default();
+    let plate = block();
+    let mut p = settings();
+    let plan = s.plan_with(
+        &plate,
+        Default::default(),
+        Default::default(),
+        &Default::default(),
+        p,
+    );
+    let run = s
+        .engine
+        .evaluate(&plan.transfers, &AtomicBool::new(false))
+        .unwrap();
+    assert!(run.output(&plan.print).is_none());
+    assert!(run.output(&plan.extrusion).is_none());
+    assert!(run.output(&plan.retraction).is_none());
+    let base = preview(&s, &plate, p);
+    for (amount, speed, before) in [(800, 13, 0), (500, 13, 0), (500, 13, 40)] {
+        p.machine.retraction.distance_um = amount;
+        p.machine.retraction.speed_mm_s = speed;
+        p.wipe.before_percent = before;
+        let r = preview(&s, &plate, p);
+        let t = r.plan.transfer_policy.as_ref().unwrap();
+        for n in [
+            &t.decisions.node,
+            &t.wipes.as_ref().unwrap().node,
+            &t.routes.node,
+            &r.plan.print.node,
+            &r.plan.extrusion.node,
+            &r.plan.feature_speed.node,
+        ] {
+            assert_eq!(r.run.stats(n).computed, 0, "{}", n.name);
+        }
+        assert_eq!(r.machine.print.fingerprint(), base.machine.print.fingerprint());
+        assert_ne!(r.gcode.fingerprint(), base.gcode.fingerprint());
+        assert_eq!(r.run.stats(&t.retraction.node).computed, 1);
+        assert_eq!(
+            r.machine.retraction.len(),
+            r.machine.retraction.pairs() * if before > 0 { 3 } else { 2 }
+        );
+    }
+    p.hop.strategy = HopStrategy::Normal;
+    let normal = preview(&s, &plate, p);
+    let t = normal.plan.transfer_policy.as_ref().unwrap();
+    assert_eq!(normal.run.stats(&t.wipes.as_ref().unwrap().node).computed, 0);
+    assert_eq!(normal.run.stats(&t.routes.node).computed, 1);
+    assert!(normal.plan.branches[0].hop_areas.is_none());
+    let restored = preview(&s, &plate, settings());
+    assert_eq!(restored.gcode.fingerprint(), base.gcode.fingerprint());
+    assert!(!restored.run.events.values().any(|e| e.action == Action::Computed));
+}
+
+#[test]
+fn bounds_disable_and_explicit_modes_match_the_replayed_bytes() {
+    let plate = block();
+    let s = Slicer::default();
+    let mut p = settings();
+    p.wipe.enabled = false;
+    for (strategy, kind) in [
+        (HopStrategy::Slope, LiftKind::Slope),
+        (HopStrategy::Normal, LiftKind::Normal),
+        (HopStrategy::Spiral, LiftKind::Spiral),
+    ] {
+        p.hop.strategy = strategy;
+        p.hop.above_um = 400;
+        p.hop.below_um = 800;
+        let r = preview(&s, &plate, p);
+        assert!(r.machine.retraction.wipes.is_empty());
+        let routes = r.run.output(&r.plan.transfers).unwrap();
+        assert!(routes.iter().any(|t| t.kind == kind));
+        for t in routes.iter().filter(|t| t.kind != LiftKind::Direct) {
+            assert_eq!(t.kind, kind);
+            assert!((400..=800).contains(&t.gap.from[2]));
+        }
+    }
+    p.wipe.enabled = true;
+    p.hop.height_um = 0;
+    let wipe = preview(&s, &plate, p);
+    let a = wipe.transfer_audit().unwrap();
+    assert!(a.wipes > 0);
+    assert_eq!((a.slopes, a.spirals, a.normal), (0, 0, 0));
+    p.hop.strategy = HopStrategy::Auto;
+    p.hop.above_um = 500;
+    let inactive = preview(&s, &plate, p);
+    assert!(!inactive.run.events.values().any(|e| e.action == Action::Computed));
+    p.wipe.before_percent = 100;
+    assert!(preview(&s, &plate, p).plan.transfer_policy.is_none());
+    p = settings();
+    p.machine.retraction.distance_um = 0;
+    let off = preview(&s, &plate, p);
+    assert!(off.plan.transfer_policy.is_none() && off.machine.retraction.is_empty());
+    assert!(off.plan.branches[0].hop_areas.is_none());
+    assert!(off.plan.branches[0].infill_links.is_none());
+    p.travel = Travel::Lift;
+    assert!(preview(&s, &plate, p).machine.print.travels > off.machine.print.travels);
+}
+
+#[test]
+fn auto_uses_local_overhangs_and_translation_reuses_both_objects() {
+    let s = Slicer::default();
+    let mut plate = block();
+    let mut ledge = Mesh::cuboid([0.; 3], [6., 12., 1.]);
+    let cap = Mesh::cuboid([0., 0., 1.], [16., 12., 2.]);
+    for t in cap.positions.as_chunks::<3>().0 {
+        ledge.push_triangle(t[0], t[1], t[2]);
+    }
+    let id = plate.add("ledge", ledge).unwrap();
+    let p = settings();
+    let first = preview(&s, &plate, p);
+    let spiral = |r: &Report| {
+        r.run
+            .output(&r.plan.transfers)
+            .unwrap()
+            .iter()
+            .filter(|t| t.kind == LiftKind::Spiral && t.gap.from[2] == t.gap.to[2])
+            .count()
+    };
+    assert!(spiral(&first) > 0);
+    plate.get_mut(id).unwrap().offset[0] += 3.;
+    let moved = preview(&s, &plate, p);
+    assert_eq!(spiral(&first), spiral(&moved));
+    for b in &moved.plan.branches {
+        for node in [
+            &b.order.node,
+            &b.hop_areas.as_ref().unwrap().node,
+            &b.infill_links.as_ref().unwrap().node,
+        ] {
+            assert_eq!(moved.run.stats(node).computed, 0, "{}", node.name);
+        }
+    }
+    assert!(moved.run.stats(&moved.plan.transfers.node).computed > 0);
+}
+
+#[test]
+fn density_and_threshold_edits_preserve_local_hop_areas() {
+    let s = Slicer::default();
+    let mut plate = block();
+    let id = plate
+        .add("second", Mesh::cuboid([0.; 3], [18., 10., 2.]))
+        .unwrap();
+    let mut p = settings();
+    preview(&s, &plate, p);
+    let overrides = [(
+        id,
+        slicer::Overrides {
+            density: slicer::Density::new(37),
+            ..Default::default()
+        },
+    )]
+    .into();
+    let with_density = |p| {
+        s.slice(
+            s.plan_with(&plate, Default::default(), Default::default(), &overrides, p)
+                .with_replay(),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    };
+    let edited = with_density(p);
+    for b in &edited.plan.branches {
+        assert_eq!(edited.run.stats(&b.hop_areas.as_ref().unwrap().node).computed, 0);
+        assert_eq!(edited.run.stats(&b.infill.node).computed > 0, b.id == id);
+    }
+    p.machine.retraction.min_travel_um = 9000;
+    let threshold = with_density(p);
+    assert!(threshold.machine.retraction.pairs() < edited.machine.retraction.pairs());
+    assert_eq!(threshold.run.stats(&threshold.plan.deposits.node).computed, 0);
+    for b in &threshold.plan.branches {
+        assert_eq!(
+            threshold.run.stats(&b.hop_areas.as_ref().unwrap().node).computed,
+            0
+        );
+        assert_eq!(
+            threshold
+                .run
+                .stats(&b.infill_links.as_ref().unwrap().node)
+                .computed,
+            0
+        );
+    }
+}
