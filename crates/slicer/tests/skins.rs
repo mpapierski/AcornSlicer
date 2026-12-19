@@ -57,7 +57,7 @@ fn three_skins_each_side_and_only_sparse_in_the_middle() {
         assert_eq!(l.walls, 2);
         assert_eq!(l.bottom_skin, if i < 3 { 41 } else { 0 });
         assert_eq!(l.top_skin, if i >= 7 { 41 } else { 0 });
-        assert_eq!(l.infill, if (3..7).contains(&i) { 6 } else { 0 });
+        assert_eq!(l.infill, if (3..7).contains(&i) { 7 } else { 0 });
         let lines = if i < 3 {
             &part.bottom_skin[i]
         } else {
@@ -338,6 +338,7 @@ fn edits_are_scoped_to_their_stage_and_object_and_undo_is_warm() {
             .all(|e| matches!(
                 e.node.name,
                 "Infill"
+                    | "Connect infill"
                     | "Order paths"
                     | "Plate"
                     | "Deposits"

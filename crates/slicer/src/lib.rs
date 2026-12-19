@@ -12,6 +12,9 @@ mod bead;
 mod bridge;
 pub use bead::BeadShape;
 pub use bridge::{BridgeAreas, BridgeBranch, BridgePaths, BridgeSettings};
+mod connect;
+use connect::ConnectInfill;
+pub use connect::{ConnectedInfill, InfillConnections};
 mod commands;
 pub use commands::{Command, CommandStream};
 mod job;
@@ -95,6 +98,7 @@ pub struct Strength {
     pub top_layers: u8,
     pub bottom_layers: u8,
     pub density: Density,
+    pub infill_connections: InfillConnections,
 }
 impl Default for Strength {
     fn default() -> Self {
@@ -103,6 +107,7 @@ impl Default for Strength {
             top_layers: 3,
             bottom_layers: 3,
             density: Density(15),
+            infill_connections: InfillConnections::default(),
         }
     }
 }
@@ -113,6 +118,7 @@ pub struct Overrides {
     pub top_layers: Option<u8>,
     pub bottom_layers: Option<u8>,
     pub density: Option<Density>,
+    pub infill_connections: Option<InfillConnections>,
 }
 impl Overrides {
     pub fn resolve(self, default: Strength) -> Strength {
@@ -121,6 +127,7 @@ impl Overrides {
             top_layers: self.top_layers.unwrap_or(default.top_layers),
             bottom_layers: self.bottom_layers.unwrap_or(default.bottom_layers),
             density: self.density.unwrap_or(default.density),
+            infill_connections: self.infill_connections.unwrap_or(default.infill_connections),
         }
     }
 }
@@ -156,7 +163,9 @@ pub struct PlacedPaths {
     pub walls: Artifact<LayerStack<WallPaths>>,
     pub top_skin: Artifact<LayerStack<InfillPaths>>,
     pub bottom_skin: Artifact<LayerStack<InfillPaths>>,
+    /// Original clips retained for inspection. Orders index connected_infill.
     pub infill: Artifact<LayerStack<InfillPaths>>,
+    pub connected_infill: Artifact<LayerStack<ConnectedInfill>>,
     pub internal_bridges: Artifact<LayerStack<InfillPaths>>,
     pub external_bridges: Artifact<LayerStack<InfillPaths>>,
 }
@@ -175,8 +184,9 @@ pub struct PlatePaths {
 
 type Lines = Artifact<LayerStack<InfillPaths>>;
 type LocalPaths = (Artifact<Features>, Artifact<LayerStack<LocalOrder>>);
+type SparsePaths = Artifact<(Lines, Artifact<LayerStack<ConnectedInfill>>)>;
 type Features = (
-    Artifact<(Artifact<LayerStack<WallPaths>>, Lines)>,
+    Artifact<(Artifact<LayerStack<WallPaths>>, SparsePaths)>,
     Artifact<(Artifact<(Lines, Lines)>, Artifact<(Lines, Lines)>)>,
 );
 #[derive(Hash)]
@@ -207,7 +217,8 @@ impl Stage for Assemble {
                     xy,
                     order: p.1.clone(),
                     walls: walls.clone(),
-                    infill: infill.clone(),
+                    infill: infill.0.clone(),
+                    connected_infill: infill.1.clone(),
                     internal_bridges: internal_bridges.clone(),
                     external_bridges: external_bridges.clone(),
                     top_skin: top_skin.clone(),
@@ -238,14 +249,21 @@ impl Stage for Assemble {
         // geometry. Count shared allocations once within the plate.
         let mut walls = std::collections::HashSet::new();
         let mut infill = std::collections::HashSet::new();
+        let mut connected = std::collections::HashSet::new();
         let mut orders = std::collections::HashSet::new();
         let mut bytes = Sequence::bytes(&p.visits) + p.objects.capacity() * size_of::<PlacedPaths>();
         for o in &p.objects {
             bytes += o.walls.len()
                 * (size_of::<Artifact<WallPaths>>()
                     + 5 * size_of::<Artifact<InfillPaths>>()
+                    + size_of::<Artifact<ConnectedInfill>>()
                     + size_of::<Artifact<LocalOrder>>()
                     + size_of::<u64>());
+            for paths in o.connected_infill.iter() {
+                if connected.insert(paths.fingerprint()) {
+                    bytes += ConnectInfill::bytes(paths);
+                }
+            }
             for order in o.order.iter() {
                 if orders.insert(order.fingerprint()) {
                     bytes += planning::OrderPaths::bytes(order);
@@ -338,6 +356,7 @@ pub struct Branch {
     pub top_skin: LayerPort<InfillPaths>,
     pub bottom_skin: LayerPort<InfillPaths>,
     pub infill: LayerPort<InfillPaths>,
+    pub connected_infill: LayerPort<ConnectedInfill>,
     pub support: Option<SupportBranch>,
     pub order: LayerPort<LocalOrder>,
     pub infill_links: Option<LayerPort<InfillLinks>>,
@@ -414,7 +433,7 @@ pub struct Plan {
 /// let branch = &second.plan.branches[0];
 /// assert_eq!(second.run.stats(&branch.perimeters.node).computed, 0);
 /// assert_eq!(second.run.stats(&branch.top_skin.node).computed, 0);
-/// assert_eq!(first.layers[4].infill * 2, second.layers[4].infill);
+/// assert_eq!((first.layers[4].infill, second.layers[4].infill), (7, 13));
 /// assert!(second.layers[0].bottom_skin > 0);
 /// ```
 #[derive(Clone)]
@@ -493,11 +512,11 @@ impl Slicer {
             let id = object.id;
             let overrides = overrides.get(&id).copied().unwrap_or_default();
             let strength = overrides.resolve(defaults);
-            if !assets.get(&id).is_some_and(|s| Arc::ptr_eq(&s.0, &object.mesh)) {
-                let shared = assets.values().find(|s| Arc::ptr_eq(&s.0, &object.mesh)).cloned();
+            if !assets.get(&id).is_some_and(|s| Arc::ptr_eq(&s.mesh, &object.mesh)) {
+                let shared = assets.values().find(|s| Arc::ptr_eq(&s.mesh, &object.mesh)).cloned();
                 assets.insert(
                     id,
-                    shared.unwrap_or_else(|| Artifact::new(Source(object.mesh.clone()))),
+                    shared.unwrap_or_else(|| Artifact::new(Source::new(object.mesh.clone()))),
                 );
             }
             let mesh = Port::source("Mesh", assets[&id].clone());
@@ -590,40 +609,36 @@ impl Slicer {
                 reads.bind(&walls.node, [WallResolution]);
             }
             let raw_interior = perimeters.select("Fill area", |p| &p.interior);
+            let (last_wall, last_key) = if strength.walls > 1 {
+                (widths.inner_um, InnerWidth)
+            } else {
+                (widths.outer_um, OuterWidth)
+            };
+            let overlap = |first| bead::Overlap {
+                percent: if strength.walls > 0 { planning.infill_overlap_percent } else { 0 },
+                wall_pitch_um: line(first, last_wall).pitch_um,
+                solid_pitch_um: line(first, widths.solid_um).pitch_um,
+            };
+            let overlap_keys = |first| {
+                let mut keys = Vec::new();
+                if strength.walls > 0 {
+                    keys.push(InfillOverlap);
+                    if planning.infill_overlap_percent != 0 {
+                        keys.push(width_key(last_key, first));
+                        if width_key(SolidWidth, first) != FirstWidth {
+                            keys.push(SolidWidth);
+                        }
+                    }
+                }
+                keys
+            };
             let interior = if strength.walls > 0 && planning.infill_overlap_percent > 0 {
-                let last = if strength.walls > 1 {
-                    widths.inner_um
-                } else {
-                    widths.outer_um
-                };
-                let overlap = |first| bead::Overlap {
-                    percent: planning.infill_overlap_percent,
-                    wall_pitch_um: line(first, last).pitch_um,
-                    solid_pitch_um: line(first, widths.solid_um).pitch_um,
-                };
-                raw_interior.map_first(overlap(true), overlap(false))
+                let interior = raw_interior.map_first(overlap(true), overlap(false));
+                reads.lines(&interior.node, planning.bead_shape, overlap_keys);
+                interior
             } else {
                 raw_interior.clone()
             };
-            if interior.node.id != raw_interior.node.id {
-                reads.lines(&interior.node, planning.bead_shape, |first| {
-                    let mut keys = vec![
-                        InfillOverlap,
-                        width_key(
-                            if strength.walls > 1 {
-                                InnerWidth
-                            } else {
-                                OuterWidth
-                            },
-                            first,
-                        ),
-                    ];
-                    if width_key(SolidWidth, first) != FirstWidth {
-                        keys.push(SolidWidth);
-                    }
-                    keys
-                });
-            }
             let top_mask = Side::Top.mask(&regions, strength.top_layers);
             let bottom_mask = Side::Bottom.mask(&regions, strength.bottom_layers);
             reads.bind(&top_mask.node, [TopLayers]);
@@ -694,11 +709,22 @@ impl Slicer {
             let top_skin = solid(&top_area);
             let exposed_tops = acceleration::classify(&planning, &top_skin, &regions);
             let bottom_skin = solid(&bottom_area);
-            let sparse = |first| Rectilinear {
-                density: strength.density,
-                line: line(first, widths.sparse_um),
+            // The grid follows the immutable source mesh, independent of placement
+            // metadata. Only the coordinate perpendicular to the lines sets phase.
+            let center = assets[&id].bounds.map_or([0.; 3], |b| b.center());
+            let grid = direction.derive("Sparse grid", move |&axis| {
+                let origin = center[usize::from(axis == Direction::Horizontal)];
+                (axis, (f64::from(origin) * 1e6).round() as i64)
+            });
+            let sparse = |first| {
+                let line = line(first, widths.sparse_um);
+                let height = if first { heights.first_um } else { heights.normal_um };
+                let pitch = planning.bead_shape.spacing_um(line.width_um, height);
+                Rectilinear::new(strength.density, line, pitch)
             };
-            let infill = sparse_area.zip(&direction).map_first(sparse(true), sparse(false));
+            let first_sparse = sparse(true);
+            let normal_sparse = sparse(false);
+            let infill = sparse_area.zip(&grid).map_first(first_sparse, normal_sparse);
             for node in [&top_skin.node, &bottom_skin.node] {
                 reads.lines(node, planning.bead_shape, |first| {
                     vec![width_key(SolidWidth, first)]
@@ -707,13 +733,33 @@ impl Slicer {
             reads.lines(&infill.node, planning.bead_shape, |first| {
                 vec![Infill, width_key(SparseWidth, first)]
             });
+            let connect = |first| ConnectInfill {
+                settings: strength.infill_connections,
+                grid: if first { first_sparse } else { normal_sparse },
+                overlap_um: overlap(first).extension(),
+                deviation_um: if strength.walls == 0 { 0 } else { planning.wall_resolution.max_deviation_um },
+            };
+            let connected_infill =
+                ConnectInfill::build(&infill, &sparse_area, &walls, connect(true), connect(false));
+            if strength.infill_connections == InfillConnections::Separate {
+                reads.bind(&connected_infill.node, [InfillConnectionLength]);
+            } else {
+                reads.lines(&connected_infill.node, planning.bead_shape, |first| {
+                    let mut keys = vec![InfillConnectionLength, Infill, width_key(SparseWidth, first)];
+                    keys.extend(overlap_keys(first).into_iter().filter(|k| *k != FirstWidth));
+                    if strength.walls > 0 {
+                        keys.push(WallResolution);
+                    }
+                    keys
+                });
+            }
             let bridges = bridge_areas.map(|areas| {
                 BridgeBranch::new(
                     planning.bridges,
                     line(false, widths.solid_um),
                     areas,
                     &walls,
-                    &infill,
+                    &connected_infill,
                     &raw_sparse,
                 )
             });
@@ -742,15 +788,14 @@ impl Slicer {
                 (empty.clone(), empty)
             };
             let fill_paths = top_skin.zip(&bottom_skin).zip(&internal.zip(&external));
-            let original = walls.zip(&infill).zip(&fill_paths);
-            let wall_bands = planning
-                .machine
-                .speed
-                .split_overhangs()
-                .then(|| overhang::build(&walls, &original, &regions, planning.bridges.nozzle_um));
+            let original = walls.zip(&connected_infill).zip(&fill_paths);
+            let wall_bands =
+                planning.machine.speed.split_overhangs().then(|| {
+                    overhang::build(&walls, &original, &regions, planning.bridges.nozzle_um)
+                });
             let (final_walls, paths) = if let Some(bands) = &wall_bands {
                 let split = bands.select("Split walls", |b| &b.walls);
-                let paths = split.zip(&infill).zip(&fill_paths);
+                let paths = split.zip(&connected_infill).zip(&fill_paths);
                 (split, paths)
             } else {
                 (walls.clone(), original)
@@ -764,7 +809,7 @@ impl Slicer {
             });
             let infill_links = planning.check_infill_links().then(|| {
                 order
-                    .zip(&infill)
+                    .zip(&connected_infill)
                     .zip(&sparse_area.zip(&final_walls))
                     .map(retraction::CheckLinks {
                         enclosed: strength.walls >= 2
@@ -779,7 +824,13 @@ impl Slicer {
                 .all()
                 .zip(&bottom_skin.all())
                 .zip(&internal.all().zip(&external.all()));
-            parts.push(final_walls.all().zip(&infill.all()).zip(&skins).zip(&order.all()));
+            parts.push(
+                final_walls
+                    .all()
+                    .zip(&infill.all().zip(&connected_infill.all()))
+                    .zip(&skins)
+                    .zip(&order.all()),
+            );
             placements.push(Placement::new(id, [object.offset[0], object.offset[1]]));
             branches.push(Branch {
                 id,
@@ -809,6 +860,7 @@ impl Slicer {
                 top_skin,
                 bottom_skin,
                 infill,
+                connected_infill,
                 support,
                 infill_links,
                 hop_areas,

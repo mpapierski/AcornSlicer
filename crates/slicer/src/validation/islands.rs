@@ -127,7 +127,8 @@ pub(crate) fn collect(paths: &LayerPaths, out: &mut Vec<Stroke>) -> usize {
         }
     }
     let wall_count = out.len() - start;
-    for lines in [sparse, top, bottom, internal, external] {
+    out.extend(sparse.segments().map(|s| Stroke::new(s, sparse.width_um)));
+    for lines in [top, bottom, internal, external] {
         for &[a, b] in &lines.segments {
             if a != b {
                 out.push(Stroke::new([a, b], lines.width_um));

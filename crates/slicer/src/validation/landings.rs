@@ -29,8 +29,9 @@ struct Stroke {
 impl Stroke {
     fn touches(&self, p: XY, radius: f64) -> bool {
         let reach = self.radius + radius;
-        (0..2).all(|k| p[k] > self.a[k].min(self.b[k]) - reach && p[k] < self.a[k].max(self.b[k]) + reach)
-            && super::area::distance2(p, self.a, self.b) < reach * reach
+        (0..2).all(|k| {
+            p[k] > self.a[k].min(self.b[k]) - reach && p[k] < self.a[k].max(self.b[k]) + reach
+        }) && crate::geometry::distance2(p, self.a, self.b) < reach * reach
     }
 }
 

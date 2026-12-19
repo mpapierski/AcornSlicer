@@ -1,13 +1,13 @@
 //! Avoid starting or finishing in free space when a landing extends past
 //! a sparse strand. Only the optional extension is eligible for trimming.
 use super::{BridgePaths, SpanLines, supported};
-use crate::{InfillPaths, Point, Regions, Segment, WallPaths, geometry};
+use crate::{ConnectedInfill, InfillPaths, Point, Regions, Segment, WallPaths, geometry};
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage};
 
 #[derive(Hash)]
 struct Contacts {
     walls: Artifact<WallPaths>,
-    sparse: Artifact<InfillPaths>,
+    sparse: Artifact<ConnectedInfill>,
     landings: Artifact<Regions>,
     optional: Artifact<Regions>,
 }
@@ -18,7 +18,7 @@ struct Anchor;
 pub(super) fn plan(
     proposed: &LayerPort<BridgePaths>,
     walls: &LayerPort<WallPaths>,
-    infill: &LayerPort<InfillPaths>,
+    infill: &LayerPort<ConnectedInfill>,
     landings: &LayerPort<Regions>,
     optional: &LayerPort<Regions>,
 ) -> LayerPort<BridgePaths> {
@@ -31,7 +31,9 @@ pub(super) fn plan(
             let inputs = local
                 .1
                 .at(-1)
-                .filter(|s| draft.without_two_landings > 0 && !s.segments.is_empty() && !areas.1.is_empty())
+                .filter(|s| {
+                    draft.without_two_landings > 0 && !s.chains.is_empty() && !areas.1.is_empty()
+                })
                 .map(|s| Contacts {
                     walls: local.0.clone(),
                     sparse: s.clone(),
@@ -78,9 +80,8 @@ impl Contacts {
             })
             || self
                 .sparse
-                .segments
-                .iter()
-                .any(|&s| touches(p, s, width + self.sparse.width_um))
+                .segments()
+                .any(|s| touches(p, s, width + self.sparse.width_um))
     }
 
     fn trim(&self, p: Point, q: Point, width: i64) -> Result<Option<Point>> {
@@ -88,7 +89,7 @@ impl Contacts {
             return Ok(None);
         }
         let mut nearest = 1.;
-        for &s in &self.sparse.segments {
+        for s in self.sparse.segments() {
             if let Some(t) = crossing([p, q], s)
                 && t < nearest
             {
@@ -160,9 +161,10 @@ mod tests {
     fn data() -> Contacts {
         Contacts {
             walls: Artifact::new(WallPaths { loops: vec![] }),
-            sparse: Artifact::new(InfillPaths {
+            sparse: Artifact::new(ConnectedInfill {
+                turns: 0,
                 width_um: 450,
-                segments: vec![[[2000, 0], [2000, 5000]], [[8000, 0], [8000, 5000]]],
+                chains: vec![vec![[2000, 0], [2000, 5000]], vec![[8000, 0], [8000, 5000]]],
             }),
             landings: Artifact::new(vec![]),
             optional: Artifact::new(vec![rectangle(0, 3000), rectangle(7000, 3000)]),

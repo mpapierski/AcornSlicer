@@ -1,5 +1,8 @@
 use super::IslandAudit;
-use crate::{Point, Segment, geometry::cross, validation::area::distance2};
+use crate::{
+    Point, Segment,
+    geometry::{cross, distance2},
+};
 
 pub(crate) struct Stroke {
     pub ends: Segment,
@@ -29,19 +32,9 @@ impl Stroke {
     }
 
     fn touches(&self, other: &Self) -> bool {
-        let [a, b] = self.ends;
-        let [c, d] = other.ends;
-        let opposite = |p, q, x, y| cross(p, q, x).signum() * cross(p, q, y).signum() < 0;
-        if opposite(a, b, c, d) && opposite(c, d, a, b) {
-            return true;
-        }
         // Tangency has no overlap area.
-        let limit = ((self.width + other.width) as f64 / 2.).powi(2);
-        let [a, b, c, d] = [a, b, c, d].map(xy);
-        distance2(a, c, d) < limit
-            || distance2(b, c, d) < limit
-            || distance2(c, a, b) < limit
-            || distance2(d, a, b) < limit
+        crate::geometry::segment_distance2(self.ends, other.ends)
+            < ((self.width + other.width) as f64 / 2.).powi(2)
     }
 }
 

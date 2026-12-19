@@ -44,6 +44,10 @@ fn three_instances_two_slices_and_undo() {
         computed(&base),
         [
             "Commands",
+            "Connect infill",
+            "Connect infill",
+            "Connect infill",
+            "Connect infill",
             "Contours",
             "Contours",
             "Cooling",
@@ -96,17 +100,18 @@ fn three_instances_two_slices_and_undo() {
     let interior = base.run.layer_output(&branch.interior, LayerId(0)).unwrap();
     let axis = base.run.layer_output(&branch.direction, LayerId(0)).unwrap();
     assert_eq!(**axis, Direction::Horizontal);
-    let input = slicer::Fingerprint::of(&(interior, axis));
+    let grid = pipeline::Artifact::new((**axis, 10_000_000_i64));
+    let input = slicer::Fingerprint::of(&(interior, grid));
     assert_eq!(base.layer_event(&branch.infill, LayerId(0)).unwrap().input, input);
     let pair = &branch.infill.node.inputs[0];
     assert_eq!(pair.inputs[0].id, branch.sparse_area.node.id);
-    assert_eq!(pair.inputs[1].id, branch.direction.node.id);
+    assert_eq!(pair.inputs[1].inputs[0].id, branch.direction.node.id);
     assert_eq!(branch.interior.node.inputs[0].id, branch.perimeters.node.id);
     assert_eq!(branch.walls.node.inputs[0].id, branch.perimeters.node.id);
     let lines = &obj.infill;
-    assert_eq!(lines[0].segments.len(), 6);
-    assert_eq!(lines[0].segments[0], [[900, 2500], [19100, 2500]]);
-    assert_eq!(lines[1].segments[0], [[2500, 900], [2500, 19100]]);
+    assert_eq!(lines[0].segments.len(), 7);
+    assert_eq!(lines[0].segments[0], [[900, 1000], [19100, 1000]]);
+    assert_eq!(lines[1].segments[0], [[1000, 900], [1000, 19100]]);
     opts.insert(
         copy,
         Overrides {
@@ -119,6 +124,8 @@ fn three_instances_two_slices_and_undo() {
         computed(&changed),
         [
             "Commands",
+            "Connect infill",
+            "Connect infill",
             "Cooling",
             "Deposits",
             "Estimate",
@@ -143,7 +150,7 @@ fn three_instances_two_slices_and_undo() {
             "Validation"
         ]
     );
-    assert_eq!(changed.plate.objects[2].infill[0].segments.len(), 12);
+    assert_eq!(changed.plate.objects[2].infill[0].segments.len(), 13);
     assert_eq!(
         changed.run.stats(&changed.plan.branches[2].infill.node).computed,
         2
@@ -176,6 +183,8 @@ fn three_instances_two_slices_and_undo() {
         computed(&walls),
         [
             "Commands",
+            "Connect infill",
+            "Connect infill",
             "Cooling",
             "Deposits",
             "Estimate",
@@ -265,6 +274,8 @@ fn zero_and_full_density_and_inheritance() {
         computed(&r),
         [
             "Commands",
+            "Connect infill",
+            "Connect infill",
             "Cooling",
             "Deposits",
             "Estimate",
@@ -368,6 +379,8 @@ fn independent_imports_share_content_but_z_changes_recut() {
         computed(&initial),
         [
             "Commands",
+            "Connect infill",
+            "Connect infill",
             "Contours",
             "Cooling",
             "Deposits",
@@ -530,7 +543,12 @@ fn five_hundred_identical_sections_compute_one_wall_set_and_two_infill_direction
     let b = &r.plan.branches[0];
     assert_eq!(r.layers.len(), 500);
     assert_eq!(r.run.stats(&b.cut.node).computed, 1);
-    for (node, unique) in [(&b.regions.node, 1), (&b.perimeters.node, 1), (&b.infill.node, 2)] {
+    for (node, unique) in [
+        (&b.regions.node, 1),
+        (&b.perimeters.node, 1),
+        (&b.infill.node, 2),
+        (&b.connected_infill.node, 2),
+    ] {
         let stats = r.run.stats(node);
         assert_eq!(
             (stats.logical, stats.unique_keys, stats.computed),
@@ -555,6 +573,8 @@ fn a_new_island_on_one_layer_leaves_other_layers_warm() {
     let s = Slicer::default();
     let initial = run(&s, &p, no_skins(), &HashMap::new());
     let mut changed = block(20.);
+    // Extend symmetrically to leave the object-local grid origin fixed.
+    changed.positions.extend(Mesh::cuboid([-15., 0., 0.82], [-5., 10., 0.98]).positions);
     changed
         .positions
         .extend(Mesh::cuboid([25., 0., 0.82], [35., 10., 0.98]).positions);
@@ -564,8 +584,17 @@ fn a_new_island_on_one_layer_leaves_other_layers_warm() {
     let b = &r.plan.branches[0];
     assert_eq!(r.event(&b.cut).unwrap().action, Action::Computed);
     for i in 0..10 {
-        let expected = if i == 4 { Action::Computed } else { Action::Reused };
-        for node in [&b.regions.node, &b.perimeters.node, &b.infill.node] {
+        let expected = if i == 4 {
+            Action::Computed
+        } else {
+            Action::Reused
+        };
+        for node in [
+            &b.regions.node,
+            &b.perimeters.node,
+            &b.infill.node,
+            &b.connected_infill.node,
+        ] {
             assert_eq!(
                 r.run.event(node, Some(LayerId(i))).unwrap().action,
                 expected,
@@ -579,6 +608,30 @@ fn a_new_island_on_one_layer_leaves_other_layers_warm() {
     let cold = run(&Slicer::default(), &p, no_skins(), &HashMap::new());
     assert_eq!(r.plate.fingerprint(), cold.plate.fingerprint());
     assert_eq!(r.machine.print.fingerprint(), cold.machine.print.fingerprint());
+}
+
+#[test]
+fn a_change_to_the_mesh_x_center_rephases_only_vertical_scanlines() {
+    let s = Slicer::default();
+    let slice = |mesh| {
+        let mut plate = Plate::default();
+        plate.add("model", mesh).unwrap();
+        run(&s, &plate, no_skins(), &HashMap::new())
+    };
+    let original = slice(block(20.));
+    let mut m = block(20.);
+    m.positions.extend(Mesh::cuboid([25., 0., 0.82], [35., 10., 0.98]).positions);
+    let shifted = slice(m);
+    let b = &shifted.plan.branches[0];
+    for layer in [0, 1] {
+        let id = LayerId(layer);
+        assert_eq!(shifted.layer_event(&b.perimeters, id).unwrap().action, Action::Reused);
+        let same = layer == 0;
+        assert_eq!(shifted.layer_event(&b.infill, id).unwrap().action == Action::Reused, same);
+        assert_eq!(shifted.layer_event(&b.connected_infill, id).unwrap().action == Action::Reused, same);
+        let paths = |r: &Report| r.plate.objects[0].infill[layer].fingerprint();
+        assert_eq!(paths(&original) == paths(&shifted), same);
+    }
 }
 
 #[test]
@@ -601,7 +654,7 @@ fn indexed_infill_request_skips_unrelated_layers_objects_and_assembly() {
     assert!(result.layer_output(&b.regions, LayerId(6)).is_none());
     assert!(result.layer_output(&b.walls, id).is_none());
     assert!(result.layer_output(&b.interior, id).is_some());
-    assert_eq!(result.value.segments[0], [[2500, 900], [2500, 19100]]);
+    assert_eq!(result.value.segments[0], [[1000, 900], [1000, 19100]]);
     let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
     let b = &r.plan.branches[0];
     assert_eq!(r.run.stats(&b.infill.node).computed, 1);

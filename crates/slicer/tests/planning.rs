@@ -62,8 +62,14 @@ fn seams_rotate_closed_walls_and_fill_snakes_in_local_space() {
     let count: usize = r
         .layers
         .iter()
-        .map(|l| l.walls * 4 + l.infill + l.top_skin + l.bottom_skin)
-        .sum();
+        .map(|l| l.walls * 4 + l.top_skin + l.bottom_skin)
+        .sum::<usize>()
+        + r.plate
+            .objects
+            .iter()
+            .flat_map(|o| o.connected_infill.iter())
+            .map(|paths| paths.segments().count())
+            .sum::<usize>();
     assert_eq!(print.moves.len() - print.travels, count);
     options.seam = Seam::Front;
     let front = preview(&s, &p, options);
@@ -325,6 +331,7 @@ fn empty_layers_add_no_visits_or_synthetic_origin_moves() {
         top_layers: 0,
         bottom_layers: 0,
         density: Density::new(0).unwrap(),
+        ..Default::default()
     };
     let plan = s.plan(&p, SliceSettings::default(), no_paths, &HashMap::new());
     let r = s.slice(plan, &AtomicBool::new(false)).unwrap();

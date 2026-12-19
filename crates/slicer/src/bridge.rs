@@ -371,7 +371,7 @@ impl BridgeBranch {
         solid: Line,
         areas: LayerPort<BridgeAreas>,
         walls: &LayerPort<crate::WallPaths>,
-        infill: &LayerPort<InfillPaths>,
+        infill: &LayerPort<crate::ConnectedInfill>,
         optional: &LayerPort<Regions>,
     ) -> Self {
         let internal_area = areas.select("Internal span", |a| &a.internal);

@@ -1,5 +1,8 @@
 //! Closed printable boundaries and keep-outs in plate coordinates (µm).
-use crate::{Point, Position, Ring};
+use crate::{
+    Point, Position, Ring,
+    geometry::{along, distance2, sub},
+};
 
 /// Empty printable/reach rings mean no restriction beyond the build box.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -38,28 +41,8 @@ impl PrintArea {
 }
 
 type XY = [f64; 2];
-fn sub([x, y]: XY, [u, v]: XY) -> XY {
-    [x - u, y - v]
-}
-fn dot(a: XY, b: XY) -> f64 {
-    a[0] * b[0] + a[1] * b[1]
-}
 fn cross(a: XY, b: XY) -> f64 {
     a[0] * b[1] - a[1] * b[0]
-}
-fn along(p: XY, d: XY, t: f64) -> XY {
-    [p[0] + d[0] * t, p[1] + d[1] * t]
-}
-pub(crate) fn distance2(p: XY, a: XY, b: XY) -> f64 {
-    let v = sub(b, a);
-    let len = dot(v, v);
-    let t = if len == 0. {
-        0.
-    } else {
-        (dot(sub(p, a), v) / len).clamp(0., 1.)
-    };
-    let delta = sub(p, along(a, v, t));
-    dot(delta, delta)
 }
 fn edges(ring: &[Point]) -> impl Iterator<Item = (XY, XY)> {
     ring.iter()

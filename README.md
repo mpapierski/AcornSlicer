@@ -12,6 +12,14 @@ standalone `.gcode` file for a single, checked PLA Basic configuration.
 Bambu Studio opened the [comparison Benchy](docs/benchy-x1c.md).
 Printer acceptance and actual print quality remain unverified.
 
+## License
+
+This workspace is licensed under the [GNU Affero General Public License,
+version 3](LICENSE). The sparse rectilinear infill implementation is a Rust
+port of [Bambu Studio 02.09.02.62](https://github.com/bambulab/BambuStudio/tree/v02.09.02.62/src/libslic3r/Fill),
+derived from PrusaSlicer by Prusa Research and Slic3r by Alessandro Ranellucci
+and contributors. See the [port notes](crates/slicer/src/connect.rs).
+
 ## Crates
 
 | crate | what | deps |
@@ -29,20 +37,25 @@ Printer acceptance and actual print quality remain unverified.
 ## Try the slicing pipeline
 
 1. Load a solid STL and choose **Slice plate**. **Process → Global → Strength**
-   starts at **2 wall loops**, **3 top layers**, **3 bottom layers** and
-   **15% sparse infill**. Click a field to type, or
+   starts at **2 wall loops**, **3 top layers**, **3 bottom layers**,
+   **15% sparse infill** and **Auto** for **Max infill turn**. Set the turn
+   limit to zero globally or on an object to keep separate strokes. Enter
+   a positive limit in mm, or scroll below zero to restore Auto.
+   Click a field to type, or
    scroll over it to step. **Quality** controls first and regular layer heights
    (0.04–0.60 mm, both initially 0.20 mm) and extrusion widths. Setting the
    first width to zero uses the individual role widths on every layer.
 2. In **Process → Objects**, click **Copy**. Change only the copy’s infill to
    30%. On a typical solid with room for infill, **Slices → Pipeline** shows
-   new infill and path ordering for the copy, followed by plate assembly
+   new infill, connections and ordering for the copy, followed by plate assembly
    and motion planning. Switch branches with the buttons beside the object name.
    **Reset** restores the global field and can reuse the original plan.
 3. Click a node to isolate its geometry on one layer. The inspector shows its
    settings, geometry count, input and output fingerprints, computation key
    and what changed since the previous preview at that layer index. Compare
-   **Sparse area** output with **Infill** input. Select a skin mask to see
+   **15% infill** (the clipped strokes at default density) with **Connect
+   infill** to see how strokes become continuous extrusion chains.
+   Select a skin mask to see
    which neighbouring layers it reads. Step through a block to see the top
    and bottom areas give way to sparse infill in the middle. Click
    **Show plate** to see walls (orange), top skin (green), bottom skin
@@ -249,8 +262,9 @@ per layer     contours → regions
               reinforce fill ← split fill + vertical shell
               optional bridge areas ← current fill partition + preceding regions and residual sparse area
               ordinary areas → top skin, bottom skin and sparse lines
+              sparse lines + sparse area + wall paths → connect infill
               bridge areas + landing mask → air bridges and proposed internal strands
-              proposals + walls + previous sparse lines + original sparse area → land bridges
+              proposals + walls + previous sparse chains + original sparse area → land bridges
 
 per layer     walls + preceding regions and unsplit paths + nozzle → optional wall bands
               final wall loops + fill paths + seam + routing → local path order
@@ -336,9 +350,11 @@ keeps walls and skins.
 Imported Bambu Lab profiles select `BeadShape::Rounded` in Planning.
 For supported lines, a rectangle with two semicircular ends gives a pitch
 of `width − height × (1 − π/4)`, following [Studio's flow geometry](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/Flow.cpp#L175-L203).
-Width must be at least the layer height. Wall offsets, solid spacing and
-sparse spacing use pitches rounded to micrometres. Extrusion uses the
-unrounded area. Geometry depends on the effective line dimensions for
+Width must be at least the layer height. Wall offsets and solid spacing
+use pitches rounded to micrometres. Sparse scanlines use Studio's 10 nm
+spacing precision until the final coordinate snaps to micrometres. Their
+grid is anchored to the source mesh centre in object space. Extrusion
+uses the unrounded area. Geometry depends on the effective line dimensions for
 each layer, so a change isolated to the first layer can reuse later walls.
 
 The optional **Infill overlap** stage expands the remaining interior before
@@ -431,7 +447,7 @@ Speed. Bridge speed edits reuse geometry and deposited volumes.
   also tries both principal axes over air. It favours a larger proportion
   of length with solid support at both ends, then a shorter maximum span.
   Set 180° for horizontal rows. This choice is per role and layer.
-- **Land bridges** uses actual sparse lines from the preceding layer and
+- **Land bridges** uses sparse chains including turns from the preceding layer and
   the current walls. It can shorten a free end to a crossing or omit a
   loose row only within the optional extension into the original sparse
   area. It preserves the part needed for solid coverage. The inspector
@@ -464,22 +480,48 @@ the start, extrema, seam candidates and winding. A crossing, new touch or
 changed loop containment keeps the original layer. Interior, skin and infill
 generation always use the full offsets. A resolution edit can reuse them.
 
+**Connect infill** runs the single-line
+[Studio rectilinear sweep](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L2825-L2949)
+on clipped sparse rows. The sparse area already includes wall overlap.
+Free ends lie 5% of a bead pitch inside that area. The contour for turns
+is another 45% of a pitch inward. The sweep skips grazing rows that
+miss the inner contour. The inspector reports actual extruded turns,
+so a skipped clip never counts as a join.
+
+The sweep ranks intersections by edge distance along each contour.
+It takes the shorter available link to either adjacent row first. If
+neither side is available, a return along the same contour can connect
+two pieces of the same row around a hole. Each stroke is used once.
+The local wall check also rejects a return that would run into an
+independently simplified wall.
+
+**Auto** follows [Studio's density rule](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/Fill.cpp#L798-L811).
+There is no arc length cap through 80% density. Above 80%, the limit
+is three bead pitches. A positive override limits the entire arc. Zero
+bypasses the sweep and uses the original clipped strokes, including their
+untrimmed ends. Each object and layer retains both the clips and the
+resulting polylines. Support checks and bridge landings use the deposited
+segments. Skins and bridge strands retain their own generators.
+
 **Order paths** stores references into the local path sets. It visits
 inner walls first, starting each closed loop at its rear or front vertex
-with the lowest X breaking ties. Air bridges, internal bridges, bottom skin, top skin and sparse lines
-follow. **Scanlines** alternates direction, including the order of fragments
-around holes. **Shorter travel** starts with that order and tries the nearest
-remaining path in batches of up to 256 within a wall depth or fill role.
-It can reverse fill lines and preserves wall winding. The shorter of that
-candidate and the original scanlines then gets up to four passes of
-bounded 2-opt refinement. Reversing up to 128 consecutive paths within
+with the lowest X breaking ties. Air bridges, internal bridges, bottom
+skin, top skin and sparse chains follow. **Scanlines** alternates direction,
+including the order of fragments around holes. **Shorter travel** starts
+with that order and tries the nearest remaining path in batches of up
+to 256 within a wall depth or fill role.
+It can reverse whole chains and individual solid lines while preserving
+wall winding. The shorter of the nearest-path candidate and the original
+scanlines then gets up to four passes of bounded 2-opt refinement.
+Reversing up to 128 consecutive paths within
 one role and depth preserves the travel distances inside that run.
 A reversal must shorten the combined entrance and exit without increasing
 either of their sorted lengths. That rule avoids extra retraction triggers
 during refinement regardless of the configured threshold. The first and last paths are fixed, so XY
 placement and print sequence stay independent of this per-layer decision.
 Shorter travel is the default. Neither policy checks for travel across open
-space or implements collision avoidance.
+space or implements collision avoidance. Travel, wiping, retraction and
+lift planning operate on the gaps between paths.
 
 **Plate** combines these references with the geometry, layer heights and XY
 placements. **Schedule** reads just the nonempty object and layer addresses.
@@ -589,7 +631,7 @@ illustrative and have no association with a specific printer.
   and the controller E limit. Recovery restores exactly the original
   withdrawal. Wipes add no deposited volume or filament consumption.
 - **Reduce sparse infill retraction** enables **Infill links** for profile
-  travel. This per-object, per-layer stage checks consecutive sparse strokes,
+  travel. This per-object, per-layer stage checks consecutive sparse chains,
   the sparse area and clearance from the actual walls. A link can skip the
   pair only within one layer of one object, over at most 10 mm inside the
   sparse area. The policy requires two or more walls and closed skins.
@@ -1020,8 +1062,13 @@ nesting and 64 patterns. Default evaluation limits are 200,000 steps,
 
 Each stage’s cache key hashes its Rust type, algorithm version, effective
 settings and input content. Infill consumes the remaining area’s fingerprint,
-so changing wall count only invalidates infill if that area changes. XY
-translation affects assembly and travel. Separate instances with identical inputs
+so changing wall count only invalidates clipping if that area changes.
+A mesh edit that moves the X centre shifts the grid for vertical lines
+only. A placement edit leaves the grid unchanged. Editing the turn limit
+reuses the clips. A wall simplification change can
+invalidate connections independently of clipping. With turns disabled,
+only the clips feed **Connect infill**. XY translation affects assembly and
+travel. Separate instances with identical inputs
 can share work. The Rayon pool evaluates independent objects and layers in
 parallel. After a burst of edits the app waits 120 ms before starting a new
 request. An in-progress stage finishes for reuse, and only the latest
@@ -1216,6 +1263,8 @@ Use `SLICER_COMPARE_RAW_WALLS=1` and `SLICER_COMPARE_SCANLINES=1` separately
 or together to control the two geometry and routing choices.
 `SLICER_COMPARE_RECTANGULAR=1` selects rectangular beads and
 `SLICER_COMPARE_NO_OVERLAP=1` disables the profile overlap.
+`SLICER_COMPARE_SEPARATE_INFILL=1` disables sparse turns for comparison.
+The report includes clipped strokes, chains and turns in `ours.infill_connections`.
 `SLICER_COMPARE_NO_FOOT=1` disables first-layer compensation.
 `SLICER_COMPARE_ABOVE=1` selects the original cutting rule.
 `SLICER_COMPARE_NO_VERTICAL_SHELL=1` bypasses vertical shell reinforcement.

@@ -109,11 +109,11 @@ pub fn expand(rings: &[Ring], distance: i64) -> Result<Vec<Ring>> {
 }
 
 pub enum Pattern {
-    Sparse(u8),
+    Sparse { center_nm: i64, step_nm: i64, full: bool },
     Solid,
 }
 
-/// Generate a centered set of lines and intersect all at once, including holes.
+/// Generate parallel lines and intersect all at once, including holes.
 /// Swap the two axes on odd layers. Return independent, open segments.
 pub fn lines(
     rings: &[Ring],
@@ -123,7 +123,7 @@ pub fn lines(
 ) -> Result<Vec<Segment>> {
     line.validate()?;
     let width = line.width_um;
-    if matches!(pattern, Pattern::Sparse(0)) || rings.is_empty() {
+    if matches!(pattern, Pattern::Sparse { step_nm: 0, .. }) || rings.is_empty() {
         return Ok(vec![]);
     }
     let (a, b) = (vertical as usize, (!vertical) as usize);
@@ -135,14 +135,24 @@ pub fn lines(
             max[i] = max[i].max(p[i]);
         }
     }
-    let pitch = line.pitch_um * 100;
     let span = max[b] - min[b];
-    if span < width {
-        return Ok(vec![]);
-    }
-    let count = match pattern {
-        Pattern::Sparse(pct) => 1 + (span - width) * i64::from(pct) / pitch,
-        Pattern::Solid => 1 + (span - width + line.pitch_um - 1) / line.pitch_um,
+    // Sparse grid adapted from Bambu Studio v02.09.02.62, FillRectilinear::
+    // fill_surface_by_lines and Fill::_adjust_solid_spacing (AGPL-3.0-only).
+    // Stay on the object grid as each layer, island or fill mask changes.
+    // Carry fractional micrometres through the multiplication, then snap once.
+    let (start, step, count) = match pattern {
+        Pattern::Sparse { center_nm, step_nm, full: false } => {
+            let phase = (center_nm - min[b] * 1000).rem_euclid(step_nm);
+            (phase, step_nm, (span * 1000 - phase + step_nm - 1) / step_nm)
+        }
+        Pattern::Sparse { step_nm, full: true, .. } => {
+            let width = span * 1000;
+            let gaps = width / step_nm;
+            let step = (width / gaps.max(1)).clamp(step_nm, (step_nm * 6 + 2) / 5);
+            (step / 2, step, (width + step - 1) / step)
+        }
+        Pattern::Solid if span < width => return Ok(vec![]),
+        Pattern::Solid => (0, 0, 1 + (span - width + line.pitch_um - 1) / line.pitch_um),
     };
     if count > 100_000 {
         return Err("Too many infill lines on one layer".into());
@@ -151,10 +161,7 @@ pub fn lines(
     for i in 0..count {
         let t = min[b]
             + match pattern {
-                Pattern::Sparse(pct) => {
-                    let pct = i64::from(pct);
-                    (span * pct + (2 * i + 1 - count) * pitch) / (2 * pct)
-                }
+                Pattern::Sparse { .. } => (start + i * step + 500) / 1000,
                 // Fit both outside strokes against the boundary and distribute
                 // the remainder so no interior pitch exceeds the nominal spacing.
                 Pattern::Solid if count == 1 => span / 2,
@@ -271,4 +278,56 @@ fn clip_lines(rings: &[Ring], lines: &Paths64) -> Result<Vec<Segment>> {
         }
     }
     Ok(segments)
+}
+
+pub(crate) fn edges(ring: &[Point]) -> impl Iterator<Item = Segment> + '_ {
+    ring.iter()
+        .zip(ring.iter().cycle().skip(1))
+        .map(|(&a, &b)| [a, b])
+}
+
+type XY = [f64; 2];
+pub(crate) fn sub([x, y]: XY, [u, v]: XY) -> XY {
+    [x - u, y - v]
+}
+fn dot(a: XY, b: XY) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+pub(crate) fn along(p: XY, d: XY, t: f64) -> XY {
+    [p[0] + d[0] * t, p[1] + d[1] * t]
+}
+pub(crate) fn distance2(p: XY, a: XY, b: XY) -> f64 {
+    let v = sub(b, a);
+    let len = dot(v, v);
+    let t = if len == 0. {
+        0.
+    } else {
+        (dot(sub(p, a), v) / len).clamp(0., 1.)
+    };
+    let delta = sub(p, along(a, v, t));
+    dot(delta, delta)
+}
+pub(crate) fn crosses([a, b]: Segment, [c, d]: Segment) -> bool {
+    let opposite = |p, q, x, y| cross(p, q, x).signum() * cross(p, q, y).signum() < 0;
+    opposite(a, b, c, d) && opposite(c, d, a, b)
+}
+/// Squared minimum separation, including crossings inside both segments.
+pub(crate) fn segment_distance2([a, b]: Segment, [c, d]: Segment) -> f64 {
+    if crosses([a, b], [c, d]) {
+        return 0.;
+    }
+    let [a, b, c, d] = [a, b, c, d].map(|p| p.map(|x| x as f64));
+    distance2(a, c, d)
+        .min(distance2(b, c, d))
+        .min(distance2(c, a, b))
+        .min(distance2(d, a, b))
+}
+
+pub(crate) fn closer_than([a, b]: Segment, [c, d]: Segment, gap: i64) -> bool {
+    if (0..2)
+        .any(|i| a[i].max(b[i]) + gap <= c[i].min(d[i]) || c[i].max(d[i]) + gap <= a[i].min(b[i]))
+    {
+        return false;
+    }
+    segment_distance2([a, b], [c, d]) < (gap as f64).powi(2)
 }

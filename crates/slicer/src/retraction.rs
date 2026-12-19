@@ -1,9 +1,9 @@
 //! A retraction exception is proved locally, then matched to an actual
 //! directed move on the plate. The XY path and deposit order never change.
 use crate::{
-    Branch, Fill, InfillPaths, LocalOrder, LocalPath, Planning, Point, Regions, RetractionPlan,
-    RetractionSettings, Ring, Segment, TransferPlan, Travel, WallPaths, geometry::cross,
-    validation::area::distance2,
+    Branch, ConnectedInfill, Fill, LocalOrder, LocalPath, Planning, Point, Regions, RetractionPlan,
+    RetractionSettings, Segment, TransferPlan, Travel, WallPaths,
+    geometry::{cross, crosses, edges, segment_distance2},
 };
 use pipeline::{Artifact, Port, Result, Stage};
 
@@ -27,15 +27,6 @@ pub struct InfillLinks {
     pub eligible: Vec<Segment>,
 }
 
-fn edges(ring: &Ring) -> impl Iterator<Item = (Point, Point)> {
-    ring.iter().copied().zip(ring.iter().copied().cycle().skip(1))
-}
-
-fn crosses([a, b]: Segment, c: Point, d: Point) -> bool {
-    cross(a, b, c).signum() * cross(a, b, d).signum() < 0
-        && cross(c, d, a).signum() * cross(c, d, b).signum() < 0
-}
-
 // Exact closed-set containment on the micron grid. The open segment
 // may follow a single boundary edge. Reject even a vertex in its interior
 // (a reflex corner could otherwise hide an excursion through a hole).
@@ -44,8 +35,8 @@ fn contained(area: &Regions, s @ [a, b]: Segment) -> bool {
     let y2 = a[1] + b[1];
     let mut inside = false;
     let mut boundary = false;
-    for (c, d) in area.iter().flat_map(edges) {
-        if crosses(s, c, d)
+    for [c, d] in area.iter().flat_map(|r| edges(r)) {
+        if crosses(s, [c, d])
             || (c != a
                 && c != b
                 && cross(a, b, c) == 0
@@ -68,7 +59,6 @@ fn contained(area: &Regions, s @ [a, b]: Segment) -> bool {
 // simplified wall paths. Stay out of the outer bead and away from the
 // inner centreline, including at the endpoints of the travel.
 fn clear(walls: &WallPaths, s @ [a, b]: Segment) -> bool {
-    let xy = |p: Point| p.map(|x| x as f64);
     !walls.loops.is_empty()
         && walls.loops.iter().all(|w| {
             let margin = if w.depth == 0 {
@@ -76,16 +66,13 @@ fn clear(walls: &WallPaths, s @ [a, b]: Segment) -> bool {
             } else {
                 (w.width_um + 3) / 4
             };
-            edges(&w.points).all(|(c, d)| {
+            edges(&w.points).all(|[c, d]| {
                 if (0..2).any(|i| {
                     a[i].max(b[i]) + margin < c[i].min(d[i]) || c[i].max(d[i]) + margin < a[i].min(b[i])
                 }) {
                     return true;
                 }
-                !crosses(s, c, d)
-                    && [(a, c, d), (b, c, d), (c, a, b), (d, a, b)]
-                        .iter()
-                        .all(|&(p, q, r)| distance2(xy(p), xy(q), xy(r)) > (margin as f64).powi(2))
+                segment_distance2(s, [c, d]) > (margin as f64).powi(2)
             })
         })
 }
@@ -96,7 +83,7 @@ pub(crate) struct CheckLinks {
 }
 impl Stage for CheckLinks {
     type Input = (
-        Artifact<(Artifact<LocalOrder>, Artifact<InfillPaths>)>,
+        Artifact<(Artifact<LocalOrder>, Artifact<ConnectedInfill>)>,
         Artifact<(Artifact<Regions>, Artifact<WallPaths>)>,
     );
     type Output = InfillLinks;
@@ -120,7 +107,7 @@ impl Stage for CheckLinks {
                 fill: Fill::Sparse,
                 index,
                 reverse,
-            } => Some(lines.segments[index][usize::from(reverse == start)]),
+            } => Some(lines.ends(index)[usize::from(reverse == start)]),
             _ => None,
         };
         for pair in order.windows(2) {

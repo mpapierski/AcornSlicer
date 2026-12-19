@@ -309,6 +309,7 @@ fn thin_parts_still_need_clearance_and_mesh_only_problems_remain_visible() {
         top_layers: 0,
         bottom_layers: 0,
         density: slicer::Density::new(0).unwrap(),
+        ..Default::default()
     };
     let plan = s.plan_with(&p, Default::default(), disabled, &Default::default(), options);
     let r = s.slice(plan, &AtomicBool::new(false)).unwrap();

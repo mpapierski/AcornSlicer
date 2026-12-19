@@ -688,6 +688,9 @@ impl Slicer {
                 OptionKey::TopLayers => local.top_layers = Some(options.strength.top_layers),
                 OptionKey::BottomLayers => local.bottom_layers = Some(options.strength.bottom_layers),
                 OptionKey::Infill => local.density = Some(options.strength.density),
+                OptionKey::InfillConnectionLength => {
+                    local.infill_connections = Some(options.strength.infill_connections)
+                }
                 _ => unreachable!(),
             }
             self.plate_changed(cx);
@@ -704,6 +707,7 @@ impl Slicer {
                 OptionKey::TopLayers => local.top_layers = None,
                 OptionKey::BottomLayers => local.bottom_layers = None,
                 OptionKey::Infill => local.density = None,
+                OptionKey::InfillConnectionLength => local.infill_connections = None,
                 _ => unreachable!(),
             }
             if *local == Overrides::default() {
@@ -1490,8 +1494,15 @@ impl Slicer {
                     OptionKey::TopLayers => o.top_layers.is_some(),
                     OptionKey::BottomLayers => o.bottom_layers.is_some(),
                     OptionKey::Infill => o.density.is_some(),
+                    OptionKey::InfillConnectionLength => o.infill_connections.is_some(),
                     _ => false,
                 });
+            let options = self.effective_options(object);
+            let unit = if editing.is_some_and(|e| !e.fresh) {
+                spec.unit
+            } else {
+                key.unit(&options)
+            };
             let value = match editing {
                 Some(e) if e.fresh => div()
                     .px_0p5()
@@ -1499,7 +1510,7 @@ impl Slicer {
                     .bg(rgb(0x2c5c40))
                     .child(e.text.clone()),
                 Some(e) => div().child(format!("{}|", e.text)),
-                None => div().child(key.value_text(&self.effective_options(object))),
+                None => div().child(key.value_text(&options)),
             };
             g = g.child(
                 div()
@@ -1552,7 +1563,7 @@ impl Slicer {
                             .on_scroll(cx.listener(move |this, e, _, cx| this.field_scroll(key, e, cx)))
                             .child(value)
                             .child(div().flex_1())
-                            .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(spec.unit)),
+                            .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(unit)),
                     ),
             );
         }

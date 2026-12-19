@@ -485,6 +485,13 @@ fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
             (Geometry(ExternalBridge), 2, 7),
         ]);
     }
+    let connect_row = cards.iter().find(|c| c.0 == Geometry(Infill)).unwrap().2 + 1;
+    for (_, _, row) in &mut cards {
+        if *row >= connect_row {
+            *row += 1;
+        }
+    }
+    cards.push((Geometry(ConnectedInfill), 0, connect_row));
     if r.plan.planning.vertical_shell {
         for (_, _, row) in &mut cards {
             if *row >= 3 {
@@ -1190,7 +1197,9 @@ mod tests {
         assert!(linked(Geometry(ExternalSpan), Geometry(ExternalBridge)));
         assert!(linked(Geometry(InternalSpan), BridgeDraft));
         assert!(linked(BridgeDraft, Geometry(InternalBridge)));
-        assert!(linked(Geometry(Infill), Geometry(InternalBridge)));
+        assert!(linked(Geometry(Infill), Geometry(ConnectedInfill)));
+        assert!(linked(Geometry(ConnectedInfill), Geometry(InternalBridge)));
+        assert!(linked(Geometry(ConnectedInfill), Islands));
         assert!(linked(Geometry(InternalBridge), Order));
         assert!(linked(Geometry(Regions), Geometry(Footprint)));
         assert!(linked(Geometry(Footprint), WallOffsets));
@@ -1201,7 +1210,7 @@ mod tests {
         assert!(linked(WallBands, Order));
         assert!(linked(Order, InfillLinks));
         assert!(linked(WallBands, InfillLinks));
-        assert!(linked(Geometry(Infill), InfillLinks));
+        assert!(linked(Geometry(ConnectedInfill), InfillLinks));
         assert!(linked(Geometry(SparseArea), InfillLinks));
         assert!(linked(InfillLinks, RetractGaps));
         assert!(linked(Deposits, RetractGaps));
@@ -1277,6 +1286,12 @@ mod tests {
                 assert_eq!(inputs(Split).len(), 3);
                 assert!(inputs(Split).contains(&Geometry(Interior)));
                 assert_eq!(inputs(Geometry(Infill)), [Geometry(SparseArea), Direction]);
+                assert_eq!(
+                    inputs(Geometry(ConnectedInfill)),
+                    [Geometry(Infill), Geometry(SparseArea), Geometry(Walls)]
+                );
+                assert!(inputs(Order).contains(&Geometry(ConnectedInfill)));
+                assert!(!inputs(Order).contains(&Geometry(Infill)));
                 assert_eq!(inputs(Order).len(), 4);
                 assert!(inputs(Order).contains(&Geometry(Walls)));
                 assert_eq!(inputs(Plate).len(), if n > 1 { 2 } else { 1 });

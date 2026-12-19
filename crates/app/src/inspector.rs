@@ -69,6 +69,7 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
         Feature::TopSkin => &b.top_skin.node,
         Feature::BottomSkin => &b.bottom_skin.node,
         Feature::Infill => &b.infill.node,
+        Feature::ConnectedInfill => &b.connected_infill.node,
     }
 }
 
@@ -90,6 +91,10 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
             };
             let paths = run.layer_output(port, id)?;
             (paths.lines.fingerprint(), paths.lines.segments.len())
+        }
+        Feature::ConnectedInfill => {
+            let paths = run.layer_output(&b.connected_infill, id)?;
+            (paths.fingerprint(), paths.chains.len())
         }
         Feature::Contours => {
             let value = run.layer_output(&b.contours, id)?;
@@ -280,6 +285,13 @@ impl Previous {
             {
                 "Area and density"
             }
+            Feature::ConnectedInfill if old.strength.infill_connections != b.strength.infill_connections => {
+                "Turn length limit"
+            }
+            Feature::ConnectedInfill if changed(Feature::Infill) => "Clipped strokes",
+            Feature::ConnectedInfill if changed(Feature::SparseArea) => "Sparse area",
+            Feature::ConnectedInfill if changed(Feature::Walls) => "Wall paths",
+            Feature::ConnectedInfill if changed(f) => "Bead clearance",
             Feature::Infill if old.strength.density != b.strength.density => "Density",
             Feature::Infill if changed(Feature::SparseArea) => "Sparse area",
             Feature::Infill if width(prior, prior.sparse_um) != width(current, current.sparse_um) => {
@@ -357,6 +369,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         | Feature::BottomSkin
         | Feature::InternalBridge
         | Feature::ExternalBridge => "segment",
+        Feature::ConnectedInfill => "chain",
         Feature::Contours => "contour",
         _ => "loop",
     };
@@ -411,6 +424,28 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                         group_thousands(count(raw)),
                         group_thousands(count(paths))
                     ),
+                ));
+        }
+        Feature::ConnectedInfill => {
+            let clips = r.run.layer_output(&b.infill, id).unwrap();
+            let chains = r.run.layer_output(&b.connected_infill, id).unwrap();
+            info = info.child(prop_row(
+                "Clipped strokes",
+                format!("{} · {}", clips.segments.len(), clips.fingerprint().short()),
+            ));
+            if b.strength.infill_connections != slicer::InfillConnections::Separate && !clips.segments.is_empty() {
+                for source in [Feature::SparseArea, Feature::Walls] {
+                    info = info.child(prop_row(
+                        source.label(),
+                        output(r, b, source, id).unwrap().0.short(),
+                    ));
+                }
+            }
+            info = info
+                .child(prop_row("Extruded turns", chains.turns.to_string()))
+                .child(prop_row("Extrusion segments", chains.segments().count().to_string()))
+                .child(hint(
+                    "Turns follow the inset contour, including around holes. Ordering may reverse each whole chain.",
                 ));
         }
         Feature::TopSkin | Feature::BottomSkin | Feature::Infill => {
@@ -524,11 +559,16 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::VerticalShell => "Reinforce fill",
         Feature::TopArea => "Top skin",
         Feature::BottomArea => "Bottom skin",
-        Feature::SparseArea => "Infill",
+        Feature::SparseArea if b.strength.infill_connections == slicer::InfillConnections::Separate => "Clipped infill",
+        Feature::SparseArea => "Clipping and connections",
+        Feature::Infill => "Connect infill",
         Feature::InternalSpan => "Internal bridge lines",
         Feature::ExternalSpan => "External bridge lines",
         Feature::ExternalBridge | Feature::InternalBridge => "Order paths",
-        Feature::Walls | Feature::Infill | Feature::TopSkin | Feature::BottomSkin => "Order paths",
+        Feature::Walls if b.strength.infill_connections == slicer::InfillConnections::Separate => "Order paths",
+        Feature::Walls => "Connect infill and order paths",
+        Feature::ConnectedInfill if b.bridges.is_some() => "Land bridges and order paths",
+        Feature::ConnectedInfill | Feature::TopSkin | Feature::BottomSkin => "Order paths",
     };
     info = info
         .child(prop_row("Feeds", feeds))
@@ -1159,6 +1199,7 @@ fn setting_sources(
         let local = match field {
             profiles::OptionKey::Walls => b.overrides.walls.is_some(),
             profiles::OptionKey::Infill => b.overrides.density.is_some(),
+            profiles::OptionKey::InfillConnectionLength => b.overrides.infill_connections.is_some(),
             TopLayers => b.overrides.top_layers.is_some(),
             BottomLayers => b.overrides.bottom_layers.is_some(),
             _ => false,
@@ -1169,12 +1210,7 @@ fn setting_sources(
             &profile.origins[&field]
         };
         let spec = field.spec();
-        lines.push(format!(
-            "{} {} {} · {source}",
-            spec.label,
-            field.value_text(&options),
-            spec.unit
-        ));
+        lines.push(format!("{} {} · {source}", spec.label, field.format(&options)));
     }
     lines.extend(bead_source);
     lines
@@ -2082,6 +2118,7 @@ mod tests {
             id,
             slicer::Overrides {
                 walls: Some(3),
+                infill_connections: Some(slicer::InfillConnections::Separate),
                 ..Default::default()
             },
         )]);
@@ -2107,6 +2144,14 @@ mod tests {
         assert!(labels[1].contains("Job override"));
         assert!(labels[2].contains("Standard"));
         assert!(labels.last().unwrap().contains("Rectangular bead"));
+        let labels = setting_sources(
+            Selection::Geometry(Feature::ConnectedInfill), b, 2, &job, &after, &report,
+        );
+        assert_eq!(labels.len(), 1);
+        assert!(labels[0].contains("Object override"));
+        let inputs = &b.connected_infill.node.inputs;
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0].id, b.infill.node.id);
     }
 
     #[test]

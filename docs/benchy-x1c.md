@@ -13,25 +13,59 @@ The [desktop and CLI exporter](../README.md#local-x1-carbon-g-code-export)
 produce a standalone X1C `.gcode` file. Bambu Studio 02.09.02.62 on
 macOS opened the earlier direct-travel file in Preview. It displayed the hull, cabin,
 roof, chimney and front purge lines, with the layer slider spanning 1 at
-0.20 mm to 240 at 48.00 mm. No print or device action was taken.
-**File import and offline checks leave printer acceptance, adhesion,
-bridge sag and physical print quality unverified.**
+0.20 mm to 240 at 48.00 mm.
 
-| Latest measurement | Local | Studio |
-|---|---:|---:|
-| Model layers | 240 | 240 |
-| Filament in moving model deposits | 3,621.92 mm | 3,848.94 mm |
-| Moving deposits | 78,187 | 51,547 |
-| Depositing path | 111.74 m | 118.32 m |
-| Travel between deposits | 63.24 m | 30.13 m |
-| Retraction pairs between deposits | 4,508 | 2,124 |
-| Each slicer's model estimate | 36m 42s | 31m 13s |
-| Earlier Studio viewer filament, including startup | 3.73 m | 3.96 m |
+### Connected sparse rectilinear infill
 
-Studio uses grid infill and connects more strokes. Our separate rectilinear
-strokes and lift paths require 33.11 m more travel and 2,384 more retractions.
-The model uses 5.9% less filament. The estimates use different motion models
-and neither is an elapsed time measurement.
+The [Rust sweep](../crates/slicer/src/connect/sweep.rs) ports Bambu Studio
+[02.09.02.62, FillRectilinear.cpp](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L2825-L2949).
+The previous local implementation paired adjacent strokes with a 5 mm
+limit. The two current local columns share the object-centred grid.
+The Studio Benchy reference uses **grid** infill and a different time
+estimator. Its column gives context for the overall gap.
+
+| Model measurement | Previous local | Current, turns off | Current, Auto | Studio |
+|---|---:|---:|---:|---:|
+| Layers | 240 | 240 | 240 | 240 |
+| Travel including wipes and lifts | 61.52 m | 61.78 m | 51.19 m | 30.13 m |
+| Retraction pairs between deposits | 4,256 | 4,338 | 2,969 | 2,124 |
+| Filament in moving deposits | 3,656.97 mm | 3,596.65 mm | 3,761.05 mm | 3,848.94 mm |
+| Moving deposits | 81,734 | 77,995 | 105,335 | 51,547 |
+| Depositing path | 112.79 m | 110.97 m | 115.93 m | 118.32 m |
+| Estimated model time | 36m 07s | 36m 12s | 32m 56s | 31m 13s |
+
+Auto produced 660 chains with 1,508 turns from 2,730 raw clips. Off uses
+all the raw clips. The sweep can discard shallow boundary crossings or
+merge fragments on the same scanline, so subtracting chains from clips
+would overcount the turns. Relative to the previous implementation, Auto
+saved 10.34 m of travel and 1,287 retractions while using 104.08 mm more
+filament. Following contour vertices raised the count of extruding moves
+shorter than 0.1 mm from 7,792 to 21,431.
+
+Use `SLICER_COMPARE_SEPARATE_INFILL=1` with `compare_x1c` to reproduce
+the current control. Turning off connections retains the new grid.
+On the Auto file, replay reported no errors. Independent checks found
+no detached layers or retraction mismatches. **The port has only been
+checked offline.** The checks cannot establish physical adhesion, finish
+or the effects of opaque firmware commands.
+
+#### Rectilinear reference cases
+
+The [block tests](../crates/slicer/tests/connected.rs) compare object-local
+paths from the Studio CLI using 0° Rectilinear, 15% overlap and 0.45 mm
+sparse width. They allow whole chains to be reordered or reversed. On
+layer 10 at 15%, the 20 × 20 × 5 mm block produced a single seven-stroke
+chain. A centred 6 × 6 mm through-hole produced two chains of two and eight
+strokes. The longer chain follows 10.372 mm of the hole contour. Free ends
+are 0.020 mm inside the sparse mask and turns are another 0.183 mm inward.
+
+With two inner-first classic walls and five top and three bottom layers,
+the holed block matched Studio's sparse vertices on layers 4–19 at 15%,
+30% and 85% density. On layer 20, immediately under the roof, Studio
+printed an additional floating vertical shell and used a smaller sparse
+mask. That upstream fill partition remains different. The port retains
+the local integer geometry kernel, independent wall simplification check,
+and downstream routing and motion policies.
 
 ### X1C progress reporting
 
@@ -47,8 +81,9 @@ and 137 for 3DBenchy. The initial commands are `M73 P0 R3` and
 printer procedures. Both listings end with `M73 P100 R0` after shutdown.
 Removing only the new display commands reproduced both previous standalone
 files byte for byte. The independent plate check also verified every layer
-notification and the progress sequence. The updated commands still need
-verification on the printer.
+notification and the progress sequence. The X1C subsequently reported
+100% and FINISH at layer 240 of 240 for the separate-stroke Benchy from
+`ae7529b`, with no alerts in the final telemetry.
 
 ### Studio viewer timing control for the earlier file
 
@@ -108,7 +143,7 @@ automatic infill retraction reduction. See Studio's
 [settings](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/PrintConfig.cpp#L5003-L5020)
 and [automatic policy](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L7753-L7774).
 
-Our **Infill links** stage considers only consecutive sparse strokes on
+At that milestone **Infill links** considered only consecutive sparse strokes on
 one layer of one object. Of 2,720 Benchy candidates, 480 exceeded 10 mm
 and 1,563 failed the closed sparse area test, which also rejects ambiguous
 vertex contacts. All 677 remaining links cleared the walls. The longest
@@ -246,8 +281,8 @@ experiment shortened travel to 44.30 m but raised retractions to 5,279.
 The retained refinement compares the two connections changed by a path
 reversal and requires that neither sorted length increase. It saved
 0.99 m and 30 retractions on the reinforced slice. Travel within sparse
-infill still accounts for about 15.86 m and 2,673 retractions. The local
-slice uses separate rectilinear strokes. Studio used grid and enabled
+infill accounted for about 15.86 m and 2,673 retractions. That local
+slice used separate rectilinear strokes. Studio used grid and enabled
 automatic infill retraction reduction.
 
 ### Offline validation

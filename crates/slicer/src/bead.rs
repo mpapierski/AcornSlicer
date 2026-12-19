@@ -12,7 +12,7 @@ pub enum BeadShape {
 }
 
 impl BeadShape {
-    fn spacing_um(self, width_um: i64, height_um: u32) -> f64 {
+    pub(crate) fn spacing_um(self, width_um: i64, height_um: u32) -> f64 {
         match self {
             Self::Rectangular => width_um as f64,
             Self::Rounded => width_um as f64 - f64::from(height_um) * (1. - std::f64::consts::FRAC_PI_4),
@@ -81,7 +81,7 @@ pub(crate) struct Overlap {
     pub solid_pitch_um: i64,
 }
 impl Overlap {
-    fn extension(&self) -> i64 {
+    pub(crate) fn extension(&self) -> i64 {
         ((self.wall_pitch_um + self.solid_pitch_um) * i64::from(self.percent) + 100) / 200
     }
 }

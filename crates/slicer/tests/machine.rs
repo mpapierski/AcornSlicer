@@ -14,13 +14,11 @@ fn plate() -> Plate {
 }
 
 fn preview(s: &Slicer, p: &Plate, options: Planning) -> Report {
-    let plan = s.plan_with(
-        p,
-        SliceSettings::default(),
-        Strength::default(),
-        &Default::default(),
-        options,
-    );
+    with_strength(s, p, options, Strength::default())
+}
+
+fn with_strength(s: &Slicer, p: &Plate, options: Planning, strength: Strength) -> Report {
+    let plan = s.plan_with(p, SliceSettings::default(), strength, &Default::default(), options);
     s.slice(plan, &AtomicBool::new(false)).unwrap()
 }
 
@@ -407,10 +405,15 @@ fn infill_exceptions_only_remove_eligible_pairs_and_reuse_local_geometry() {
     let mut plate = plate();
     let id = plate.objects()[0].id;
     let mut options = Planning::default();
+    // Keep sparse gaps on this rectangle to exercise the retraction exception.
+    let strength = Strength {
+        infill_connections: slicer::InfillConnections::Separate,
+        ..Default::default()
+    };
     options.machine.retraction.on_layer_change = true;
-    let before = preview(&s, &plate, options);
+    let before = with_strength(&s, &plate, options, strength);
     options.reduce_infill_retraction = true;
-    let after = preview(&s, &plate, options);
+    let after = with_strength(&s, &plate, options, strength);
     let links = |r: &Report, i: usize| {
         r.run
             .stats(&r.plan.branches[i].infill_links.as_ref().unwrap().node)
@@ -451,7 +454,7 @@ fn infill_exceptions_only_remove_eligible_pairs_and_reuse_local_geometry() {
     }
     options.machine.retraction.min_travel_um = 50_000;
     plate.get_mut(id).unwrap().offset[0] += 5.;
-    let high = preview(&s, &plate, options);
+    let high = with_strength(&s, &plate, options, strength);
     assert_eq!(links(&high, 0), 0);
     assert!(high.machine.retraction.skipped.is_empty());
     assert_eq!(
@@ -461,7 +464,7 @@ fn infill_exceptions_only_remove_eligible_pairs_and_reuse_local_geometry() {
     options.machine.retraction.min_travel_um = 2000;
     options.machine.retraction.speed_mm_s = 25;
     plate.duplicate(id).unwrap();
-    let two = preview(&s, &plate, options);
+    let two = with_strength(&s, &plate, options, strength);
     assert_eq!(two.machine.retraction.skipped.len(), ret.skipped.len() * 2);
     assert_eq!((links(&two, 0), links(&two, 1)), (0, 0));
     let overrides = [(
@@ -475,7 +478,7 @@ fn infill_exceptions_only_remove_eligible_pairs_and_reuse_local_geometry() {
     let plan = s.plan_with(
         &plate,
         Default::default(),
-        Strength::default(),
+        strength,
         &overrides,
         options,
     );
@@ -491,12 +494,12 @@ fn infill_exceptions_only_remove_eligible_pairs_and_reuse_local_geometry() {
             .all(|&i| changed.machine.print.moves[i].object != id)
     );
     options.travel = Travel::Lift;
-    let lift = preview(&s, &plate, options);
+    let lift = with_strength(&s, &plate, options, strength);
     assert!(lift.plan.branches.iter().all(|b| b.infill_links.is_none()));
     assert!(lift.machine.retraction.skipped.is_empty());
     options.travel = Travel::Direct;
     options.machine.retraction.distance_um = 0;
-    let disabled = preview(&s, &plate, options);
+    let disabled = with_strength(&s, &plate, options, strength);
     assert!(disabled.machine.retraction.is_empty());
     assert!(disabled.machine.retraction.skipped.is_empty());
 }

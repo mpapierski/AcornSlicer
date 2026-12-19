@@ -1,6 +1,6 @@
 //! Projection of a directed wall segment onto the previous material.
 //! Distances here and the endpoints of intervals are in micrometres.
-use crate::{Point, Regions, Segment, validation::area::distance2};
+use crate::{Point, Regions, Segment, geometry::distance2};
 use std::ops::Range;
 
 type XY = [f64; 2];

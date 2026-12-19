@@ -91,15 +91,23 @@ pub enum Fill {
 /// One continuous path. Wall winding is preserved, including the closing edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LocalPath {
-    Wall { index: usize, seam: usize },
-    Line { fill: Fill, index: usize, reverse: bool },
+    Wall {
+        index: usize,
+        seam: usize,
+    },
+    /// Sparse indices address whole connected polylines. Other roles index strokes.
+    Line {
+        fill: Fill,
+        index: usize,
+        reverse: bool,
+    },
 }
 
 pub type LocalOrder = Vec<LocalPath>;
 
 type LinePair = Artifact<(Artifact<InfillPaths>, Artifact<InfillPaths>)>;
 pub(crate) type LayerPaths = (
-    Artifact<(Artifact<WallPaths>, Artifact<InfillPaths>)>,
+    Artifact<(Artifact<WallPaths>, Artifact<crate::ConnectedInfill>)>,
     Artifact<(LinePair, LinePair)>,
 );
 
@@ -121,7 +129,7 @@ impl Stage for OrderPaths {
     type Input = LayerPaths;
     type Output = LocalOrder;
     const NAME: &'static str = "Order paths";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         let policy = match self.routing {
             Routing::Scanlines => "alternating scanlines",
@@ -153,27 +161,12 @@ impl Stage for OrderPaths {
             (Fill::InternalBridge, internal),
             (Fill::Bottom, bottom),
             (Fill::Top, top),
-            (Fill::Sparse, sparse),
         ] {
-            let mut first = 0;
-            let mut reverse = false;
-            for row in lines.segments.chunk_by(|a, b| {
-                // Use perpendicular distance for diagonal bridge rows too.
-                // Clipping rounds endpoints to the micrometre grid.
-                let dx = a[1][0] - a[0][0];
-                let dy = a[1][1] - a[0][1];
-                let cross = i128::from(dx) * i128::from(b[0][1] - a[0][1])
-                    - i128::from(dy) * i128::from(b[0][0] - a[0][0]);
-                cross.abs() <= 2 * i128::from(dx.abs() + dy.abs())
-            }) {
-                for j in 0..row.len() {
-                    let index = first + if reverse { row.len() - 1 - j } else { j };
-                    order.push(LocalPath::Line { fill, index, reverse });
-                }
-                reverse = !reverse;
-                first += row.len();
-            }
+            scanlines(&mut order, fill, &lines.segments, |s| *s);
         }
+        scanlines(&mut order, Fill::Sparse, &sparse.chains, |path| {
+            [path[0], path[1]]
+        });
         if self.routing == Routing::Shorter {
             shorten(&mut order, input);
         }
@@ -181,6 +174,37 @@ impl Stage for OrderPaths {
     }
     fn bytes(order: &LocalOrder) -> usize {
         order.capacity() * size_of::<LocalPath>()
+    }
+}
+
+fn scanlines<T>(
+    order: &mut LocalOrder,
+    fill: Fill,
+    paths: &[T],
+    first_edge: impl Fn(&T) -> crate::Segment,
+) {
+    let mut first = 0;
+    let mut reverse = false;
+    for row in paths.chunk_by(|a, b| {
+        let (a, b) = (first_edge(a), first_edge(b));
+        // Use perpendicular distance for diagonal bridge rows too.
+        // Clipping rounds endpoints to the micrometre grid.
+        let dx = a[1][0] - a[0][0];
+        let dy = a[1][1] - a[0][1];
+        let cross = i128::from(dx) * i128::from(b[0][1] - a[0][1])
+            - i128::from(dy) * i128::from(b[0][0] - a[0][0]);
+        cross.abs() <= 2 * i128::from(dx.abs() + dy.abs())
+    }) {
+        for j in 0..row.len() {
+            let index = first + if reverse { row.len() - 1 - j } else { j };
+            order.push(LocalPath::Line {
+                fill,
+                index,
+                reverse,
+            });
+        }
+        reverse = !reverse;
+        first += row.len();
     }
 }
 
@@ -200,15 +224,18 @@ impl Candidate {
         let (internal, external) = &*input.1.1;
         let [start, end] = match path {
             LocalPath::Wall { index, seam } => [walls.loops[index].points[seam]; 2],
-            LocalPath::Line { fill, index, reverse } => {
-                let paths = match fill {
-                    Fill::InternalBridge => internal,
-                    Fill::Bridge => external,
-                    Fill::Top => top,
-                    Fill::Bottom => bottom,
-                    Fill::Sparse => sparse,
+            LocalPath::Line {
+                fill,
+                index,
+                reverse,
+            } => {
+                let [a, b] = match fill {
+                    Fill::InternalBridge => internal.segments[index],
+                    Fill::Bridge => external.segments[index],
+                    Fill::Top => top.segments[index],
+                    Fill::Bottom => bottom.segments[index],
+                    Fill::Sparse => sparse.ends(index),
                 };
-                let [a, b] = paths.segments[index];
                 if reverse { [b, a] } else { [a, b] }
             }
         };
@@ -538,19 +565,25 @@ impl Stage for PlaceDeposits {
                         }
                     }
                     LocalPath::Line { fill, index, reverse } => {
-                        let lines = match fill {
-                            Fill::Bottom => &part.bottom_skin,
-                            Fill::InternalBridge => &part.internal_bridges,
-                            Fill::Bridge => &part.external_bridges,
-                            Fill::Top => &part.top_skin,
-                            Fill::Sparse => &part.infill,
+                        let (path, width) = match fill {
+                            Fill::Bottom => part.bottom_skin[layer.0].stroke(index),
+                            Fill::InternalBridge => part.internal_bridges[layer.0].stroke(index),
+                            Fill::Bridge => part.external_bridges[layer.0].stroke(index),
+                            Fill::Top => part.top_skin[layer.0].stroke(index),
+                            Fill::Sparse => {
+                                let paths = &part.connected_infill[layer.0];
+                                (paths.chains[index].as_slice(), paths.width_um)
+                            }
                         };
-                        let lines = &lines[layer.0];
-                        let [mut a, mut b] = lines.segments[index];
                         if reverse {
-                            std::mem::swap(&mut a, &mut b);
+                            for &[a, b] in path.array_windows().rev() {
+                                extrude(b, a, MoveKind::Line(fill), width);
+                            }
+                        } else {
+                            for &[a, b] in path.array_windows() {
+                                extrude(a, b, MoveKind::Line(fill), width);
+                            }
                         }
-                        extrude(a, b, MoveKind::Line(fill), lines.width_um);
                     }
                 }
             }

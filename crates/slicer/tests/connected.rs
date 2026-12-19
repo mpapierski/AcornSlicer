@@ -1,0 +1,388 @@
+//! Trace clipped strokes through the actual layer DAG, ordering and G-code.
+use mesh::{Mesh, Plate};
+use slicer::{
+    BeadShape, Fill, LayerId, LineWidths, LocalPath, MoveKind, OptionKey, Planning, Report,
+    Routing, Slicer,
+};
+use std::sync::atomic::AtomicBool;
+
+fn settings() -> Planning {
+    Planning {
+        bead_shape: BeadShape::Rounded,
+        widths: LineWidths {
+            first_um: Some(500),
+            outer_um: 420,
+            inner_um: 450,
+            solid_um: 420,
+            sparse_um: 450,
+        },
+        infill_overlap_percent: 15,
+        ..Default::default()
+    }
+}
+
+fn block(hole: bool) -> Plate {
+    let mut m = Mesh::cuboid([0.; 3], [20., 20., 5.]);
+    if hole {
+        let cut = Mesh::cuboid([7., 7., 0.], [13., 13., 5.]);
+        for &[a, b, c] in cut.positions.as_chunks::<3>().0 {
+            m.push_triangle(c, b, a);
+        }
+    }
+    let mut p = Plate::default();
+    p.add("block", m).unwrap();
+    p
+}
+
+fn preview(s: &Slicer, plate: &Plate, p: Planning) -> Report {
+    with_strength(s, plate, p, Default::default())
+}
+
+fn with_strength(s: &Slicer, plate: &Plate, p: Planning, strength: slicer::Strength) -> Report {
+    let plan = s.plan_with(plate, Default::default(), strength, &Default::default(), p);
+    let r = s
+        .slice(plan.with_replay(), &AtomicBool::new(false))
+        .unwrap();
+    assert_eq!(r.checks().unwrap().errors(), 0);
+    r
+}
+
+// Independent paths extracted from Studio 02.09.02.62 G-code, X1C 0.4,
+// 15% Rectilinear, 0°, 15% overlap, two classic walls. Subtract the
+// plate translation (118,116) mm. Compare modulo path order and reversal.
+fn canonical(mut paths: Vec<Vec<slicer::Point>>) -> Vec<Vec<slicer::Point>> {
+    for path in &mut paths {
+        if path.first() > path.last() {
+            path.reverse();
+        }
+    }
+    paths.sort_unstable();
+    paths
+}
+
+#[test]
+fn studio_sparse_extrusion_vertices_match_on_both_axes_including_the_hole_return() {
+    let plain = vec![vec![
+        [1858, 767],
+        [1858, 19050],
+        [4572, 19050],
+        [4572, 950],
+        [7286, 950],
+        [7286, 19050],
+        [10000, 19050],
+        [10000, 950],
+        [12714, 950],
+        [12714, 19050],
+        [15428, 19050],
+        [15428, 950],
+        [18142, 950],
+        [18142, 19233],
+    ]];
+    let hole = vec![
+        vec![[1858, 19233], [1858, 950], [4572, 950], [4572, 19233]],
+        vec![
+            [12714, 767],
+            [12714, 6050],
+            [10000, 6050],
+            [10000, 950],
+            [7286, 950],
+            [7286, 6050],
+            [6050, 6050],
+            [6050, 13950],
+            [7286, 13950],
+            [7286, 19050],
+            [10000, 19050],
+            [10000, 13950],
+            [12714, 13950],
+            [12714, 19050],
+            [15428, 19050],
+            [15428, 950],
+            [18142, 950],
+            [18142, 19233],
+        ],
+    ];
+    for (has_hole, strokes, expected) in [(false, 7, plain), (true, 10, hole)] {
+        let r = preview(&Slicer::default(), &block(has_hole), settings());
+        let part = &r.plate.objects[0];
+        for i in [9, 8] {
+            let paths = &part.connected_infill[i];
+            assert_eq!(part.infill[i].segments.len(), strokes);
+            assert_eq!(paths.turns, strokes - expected.len());
+            let mut reference = expected.clone();
+            if i == 8 {
+                for p in reference.iter_mut().flatten() {
+                    *p = [p[1], 20000 - p[0]];
+                }
+            }
+            assert_eq!(canonical(paths.chains.clone()), canonical(reference));
+        }
+    }
+}
+
+#[test]
+fn studio_dense_and_sparse_reference_chains_keep_their_endpoints() {
+    // Layer 10 of the same model at two more densities. At 85% Studio
+    // splits the long same-row return at the two inner intersections.
+    for (density, reference) in [
+        (
+            30,
+            vec![
+                (8, [1858, 19233], [5929, 19233]),
+                (30, [12714, 767], [18142, 19233]),
+            ],
+        ),
+        (
+            85,
+            vec![
+                (22, [1380, 767], [6169, 19233]),
+                (52, [6648, 6233], [18620, 19233]),
+                (30, [6648, 13767], [13352, 19233]),
+            ],
+        ),
+    ] {
+        let strength = slicer::Strength {
+            density: slicer::Density::new(density).unwrap(),
+            top_layers: 5,
+            ..Default::default()
+        };
+        let report = with_strength(&Slicer::default(), &block(true), settings(), strength);
+        let layers = &report.plate.objects[0].connected_infill;
+        let paths = canonical(layers[9].chains.clone());
+        let endpoints: Vec<_> = paths
+            .iter()
+            .map(|p| (p.len(), p[0], *p.last().unwrap()))
+            .collect();
+        assert_eq!(endpoints, reference);
+        for layer in 3..19 {
+            let mut actual = layers[layer].chains.clone();
+            if layer % 2 == 0 {
+                for p in actual.iter_mut().flatten() {
+                    *p = [20000 - p[1], p[0]];
+                }
+            }
+            assert_eq!(canonical(actual), paths);
+        }
+    }
+}
+
+#[test]
+fn cap_applies_to_the_arc_and_changes_only_the_connection_stage_and_its_consumers() {
+    let engine = Slicer::default();
+    let plate = block(true);
+    let slice = |max| {
+        let strength = slicer::Strength {
+            infill_connections: slicer::InfillConnections::Limited(max),
+            ..Default::default()
+        };
+        with_strength(&engine, &plate, settings(), strength)
+    };
+    // Two 1.236 mm legs and the 7.9 mm side of the inflated hole.
+    let short = slice(10371);
+    let exact = slice(10372);
+    assert_eq!(short.plate.objects[0].connected_infill[9].chains.len(), 3);
+    assert_eq!(exact.plate.objects[0].connected_infill[9].chains.len(), 2);
+    assert_eq!(
+        exact
+            .run
+            .stats(&exact.plan.branches[0].infill.node)
+            .computed,
+        0
+    );
+    assert_eq!(
+        preview(&engine, &plate, settings()).gcode.fingerprint(),
+        exact.gcode.fingerprint()
+    );
+}
+
+#[test]
+fn connection_edits_reuse_clips_and_only_change_order_and_deposits_as_needed() {
+    let s = Slicer::default();
+    let mut plate = block(false);
+    let mut p = settings();
+    let first = preview(&s, &plate, p);
+    let b = &first.plan.branches[0];
+    use OptionKey::*;
+    assert_eq!(
+        first
+            .plan
+            .setting_inputs(&b.connected_infill.node, LayerId(9))
+            .numeric,
+        [
+            InfillConnectionLength,
+            Infill,
+            SparseWidth,
+            InfillOverlap,
+            InnerWidth,
+            SolidWidth,
+            WallResolution,
+            LayerHeight
+        ]
+    );
+    assert_eq!(
+        first
+            .plan
+            .setting_inputs(&b.connected_infill.node, LayerId(0))
+            .numeric,
+        [
+            InfillConnectionLength,
+            Infill,
+            FirstWidth,
+            InfillOverlap,
+            WallResolution,
+            FirstLayerHeight
+        ]
+    );
+    let mut strength = slicer::Strength {
+        infill_connections: slicer::InfillConnections::Limited(2700),
+        ..Default::default()
+    };
+    let short = with_strength(&s, &plate, p, strength);
+    let b = &short.plan.branches[0];
+    for node in [
+        &b.cut.node,
+        &b.infill.node,
+        &b.top_skin.node,
+        &b.bottom_skin.node,
+        &b.perimeters.node,
+    ] {
+        assert_eq!(short.run.stats(node).computed, 0, "{}", node.name);
+    }
+    // Identical sections share the two axis keys and the empty skin sections.
+    assert!(short.run.stats(&b.connected_infill.node).computed > 0);
+    assert_ne!(
+        short
+            .layer_event(&b.connected_infill, LayerId(9))
+            .unwrap()
+            .key,
+        first
+            .layer_event(&first.plan.branches[0].connected_infill, LayerId(9))
+            .unwrap()
+            .key
+    );
+    assert_ne!(
+        first.machine.print.fingerprint(),
+        short.machine.print.fingerprint()
+    );
+    assert_eq!(short.plate.objects[0].connected_infill[9].chains.len(), 7);
+    strength.infill_connections = slicer::InfillConnections::Separate;
+    let off = with_strength(&s, &plate, p, strength);
+    // A small cap retains Studio's inset free ends. Off returns exact clips.
+    assert_ne!(off.gcode.fingerprint(), short.gcode.fingerprint());
+    let part = &off.plate.objects[0];
+    assert_eq!(part.connected_infill[9].chains, part.infill[9].segments);
+    assert_eq!(off.run.stats(&off.plan.branches[0].infill.node).computed, 0);
+    let undo = preview(&s, &plate, p);
+    assert_eq!(undo.gcode.fingerprint(), first.gcode.fingerprint());
+    assert!(undo.run.stage_stats().all(|stat| stat.computed == 0));
+    let id = plate.objects()[0].id;
+    plate.get_mut(id).unwrap().offset[0] += 15.;
+    p.routing = Routing::Scanlines;
+    let moved = preview(&s, &plate, p);
+    let b = &moved.plan.branches[0];
+    assert_eq!(moved.run.stats(&b.connected_infill.node).computed, 0);
+    assert_eq!(
+        moved.plate.objects[0].connected_infill.fingerprint(),
+        first.plate.objects[0].connected_infill.fingerprint()
+    );
+}
+
+#[test]
+fn every_turn_is_a_positive_extrusion_and_order_reverses_whole_chains() {
+    let mut p = settings();
+    p.routing = Routing::Scanlines;
+    let plate = block(true);
+    let r = preview(&Slicer::default(), &plate, p);
+    let cold = preview(&Slicer::default(), &plate, p);
+    assert_eq!(cold.gcode.fingerprint(), r.gcode.fingerprint());
+    let part = &r.plate.objects[0];
+    let layer = LayerId(9);
+    let mut reversed = false;
+    let mut expected = Vec::new();
+    for &path in part.order[layer.0].iter() {
+        if let LocalPath::Line {
+            fill: Fill::Sparse,
+            index,
+            reverse,
+        } = path
+        {
+            let mut points = part.connected_infill[layer.0].chains[index].clone();
+            if reverse {
+                reversed = true;
+                points.reverse();
+            }
+            expected.push(points);
+        }
+    }
+    assert!(reversed);
+    let [dx, dy] = part.offset().map(|mm| (mm * 1000.).round() as i64);
+    let print = &r.machine.print;
+    let mut actual = Vec::new();
+    let mut last = None;
+    for (i, m) in print.moves.iter().enumerate() {
+        if m.layer != layer || m.kind != MoveKind::Line(Fill::Sparse) {
+            continue;
+        }
+        let line = r.gcode.line(r.gcode.line_for_move(i).unwrap()).unwrap();
+        assert!(line.starts_with("G1 "));
+        assert!(
+            line.split_whitespace().any(|w| w
+                .strip_prefix('E')
+                .and_then(|v| v.parse::<f64>().ok())
+                .is_some_and(|e| e > 0.)),
+            "{line}"
+        );
+        let [x, y, _] = print.start_of(i).unwrap();
+        if last != Some(i - 1) {
+            actual.push(vec![[x - dx, y - dy]]);
+        }
+        let chain = actual.last_mut().unwrap();
+        assert_eq!(chain.last(), Some(&[x - dx, y - dy]));
+        chain.push([m.to[0] - dx, m.to[1] - dy]);
+        last = Some(i);
+    }
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn one_instance_can_disable_connections_and_inherit_the_cached_version_again() {
+    let s = Slicer::default();
+    let mut plate = block(false);
+    let first = plate.objects()[0].id;
+    let copy = plate.duplicate(first).unwrap();
+    let slice = |overrides| {
+        let plan = s.plan_with(
+            &plate,
+            Default::default(),
+            Default::default(),
+            &overrides,
+            settings(),
+        );
+        s.slice(plan, &AtomicBool::new(false)).unwrap()
+    };
+    let original = slice(Default::default());
+    let split = slice(
+        [(
+            copy,
+            slicer::Overrides {
+                infill_connections: Some(slicer::InfillConnections::Separate),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    );
+    for b in &split.plan.branches {
+        assert_eq!(split.run.stats(&b.infill.node).computed, 0);
+        assert_eq!(
+            split.run.stats(&b.connected_infill.node).computed > 0,
+            b.id == copy
+        );
+        assert_eq!(split.run.stats(&b.order.node).computed > 0, b.id == copy);
+    }
+    let parts = &split.plate.objects;
+    assert_eq!(parts[0].infill.fingerprint(), parts[1].infill.fingerprint());
+    assert_eq!(parts[0].connected_infill[9].chains.len(), 1);
+    assert_eq!(parts[1].connected_infill[9].chains.len(), 7);
+    let restored = slice(Default::default());
+    assert_eq!(original.gcode.fingerprint(), restored.gcode.fingerprint());
+    assert!(restored.run.stage_stats().all(|stat| stat.computed == 0));
+}

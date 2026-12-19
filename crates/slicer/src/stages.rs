@@ -8,10 +8,18 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 pub const LINE_WIDTH_UM: i64 = 450;
-pub struct Source(pub Arc<Mesh>);
+pub struct Source {
+    pub mesh: Arc<Mesh>,
+    pub bounds: Option<mesh::Aabb>,
+}
+impl Source {
+    pub fn new(mesh: Arc<Mesh>) -> Self {
+        Self { bounds: mesh.bounds(), mesh }
+    }
+}
 impl Hash for Source {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        for p in &self.0.positions {
+        for p in &self.mesh.positions {
             p.map(|v| if v == 0. { 0 } else { v.to_bits() }).hash(h)
         }
     }
@@ -55,6 +63,11 @@ pub struct InfillPaths {
     pub width_um: i64,
     pub segments: Vec<Segment>,
 }
+impl InfillPaths {
+    pub(crate) fn stroke(&self, index: usize) -> (&[Point], i64) {
+        (&self.segments[index], self.width_um)
+    }
+}
 #[derive(Hash)]
 pub struct Perimeters {
     pub walls: Artifact<WallPaths>,
@@ -86,8 +99,8 @@ impl Stage for Cut {
     }
     fn run(&self, source: &Source) -> Result<Cuts> {
         let z = f32::from_bits(self.z_bits);
-        let mesh = &source.0;
-        let bounds = mesh.bounds().ok_or("Empty mesh")?;
+        let mesh = &source.mesh;
+        let bounds = source.bounds.ok_or("Empty mesh")?;
         let height = bounds.max[2] + z;
         let spans = self.heights.settings().layers(height);
         let truncated = !height.is_finite() || spans.last().is_some_and(|s| s.top < height - 1e-6);
@@ -230,24 +243,44 @@ pub enum Direction {
     Vertical,
 }
 
-#[derive(Hash)]
+#[derive(Hash, Clone, Copy)]
 pub struct Rectilinear {
     pub density: Density,
     pub line: crate::bead::Line,
+    pub step_nm: i64,
 }
+impl Rectilinear {
+    pub fn new(density: Density, line: crate::bead::Line, pitch_um: f64) -> Self {
+        // Studio casts the scanline spacing to coord_t at 10 nm resolution
+        // before multiplying by the row index. Early µm rounding drifts.
+        let fraction = f64::from(f32::from(density.percent()) / 100.);
+        let step_nm = if fraction == 0. {
+            0
+        } else {
+            (pitch_um * 100. / fraction) as i64 * 10
+        };
+        Self { density, line, step_nm }
+    }
+}
+
 impl Stage for Rectilinear {
-    type Input = (Artifact<Regions>, Artifact<Direction>);
+    type Input = (Artifact<Regions>, Artifact<(Direction, i64)>);
     type Output = InfillPaths;
     const NAME: &'static str = "Infill";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!("{}% · 0° / 90° · {}", self.density.percent(), self.line)
     }
     fn run(&self, (area, direction): &Self::Input) -> Result<InfillPaths> {
         let segments = geometry::lines(
             area,
-            **direction == Direction::Vertical,
+            direction.0 == Direction::Vertical,
             self.line,
-            geometry::Pattern::Sparse(self.density.percent()),
+            geometry::Pattern::Sparse {
+                center_nm: direction.1,
+                step_nm: self.step_nm,
+                full: self.density.percent() == 100,
+            },
         )?;
         Ok(InfillPaths {
             width_um: self.line.width_um,

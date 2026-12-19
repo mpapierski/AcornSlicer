@@ -32,13 +32,11 @@ fn block() -> Plate {
     p
 }
 fn preview(s: &Slicer, plate: &Plate, p: Planning) -> Report {
-    let plan = s.plan_with(
-        plate,
-        Default::default(),
-        Default::default(),
-        &Default::default(),
-        p,
-    );
+    with_strength(s, plate, p, Default::default())
+}
+
+fn with_strength(s: &Slicer, plate: &Plate, p: Planning, strength: slicer::Strength) -> Report {
+    let plan = s.plan_with(plate, Default::default(), strength, &Default::default(), p);
     let r = s.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
     let check = r.checks().unwrap();
     assert!(
@@ -53,7 +51,12 @@ fn original_gaps_own_decisions_even_after_wiping_and_lifting() {
     let s = Slicer::default();
     let plate = block();
     let mut p = settings();
-    let r = preview(&s, &plate, p);
+    // Keep sparse gaps on this rectangle to exercise the retraction exception.
+    let strength = slicer::Strength {
+        infill_connections: slicer::InfillConnections::Separate,
+        ..Default::default()
+    };
+    let r = with_strength(&s, &plate, p, strength);
     let t = r.plan.transfer_policy.as_ref().unwrap();
     let routes = r.run.output(&t.routes).unwrap();
     let decisions = r.run.output(&t.decisions).unwrap();
@@ -111,7 +114,7 @@ fn original_gaps_own_decisions_even_after_wiping_and_lifting() {
     }
     p.hop.height_um = 0;
     p.wipe.enabled = false;
-    let direct = preview(&s, &plate, p);
+    let direct = with_strength(&s, &plate, p, strength);
     assert!(direct.plan.transfer_policy.is_none());
     assert_eq!(
         r.run.output(&r.plan.deposits).unwrap().fingerprint(),
@@ -286,6 +289,10 @@ fn density_and_threshold_edits_preserve_local_hop_areas() {
     for b in &edited.plan.branches {
         assert_eq!(edited.run.stats(&b.hop_areas.as_ref().unwrap().node).computed, 0);
         assert_eq!(edited.run.stats(&b.infill.node).computed > 0, b.id == id);
+        assert_eq!(
+            edited.run.stats(&b.connected_infill.node).computed > 0,
+            b.id == id
+        );
     }
     p.machine.retraction.min_travel_um = 9000;
     let threshold = with_density(p);

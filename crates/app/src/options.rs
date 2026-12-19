@@ -59,7 +59,7 @@ pub trait OptionEditor: Copy {
     fn group(self) -> OptionGroup;
     #[cfg(test)]
     fn changes_bed(self) -> bool;
-    #[cfg(test)]
+    fn unit(self, o: &PrintOptions) -> &'static str;
     fn format(self, o: &PrintOptions) -> String;
     fn value_text(self, o: &PrintOptions) -> String;
     fn set_value(self, o: &mut PrintOptions, v: f32) -> bool;
@@ -97,6 +97,9 @@ impl OptionEditor for OptionKey {
             Self::ParkLift => field("Park lift", "mm", 0.5, 0.0, 100.0, 2),
             Self::FirstWidth => field("First width (0 = auto)", "mm", 0.01, 0., 3., 3),
             Self::ElephantFoot => field("Elephant foot (0 = off)", "mm", 0.005, 0., 0.5, 3),
+            Self::InfillConnectionLength => {
+                field("Max infill turn (0 = off)", "mm", 1., -1., 50., 2)
+            }
             Self::InfillOverlap => field("Infill/wall overlap", "%", 1., 0., 50., 0),
             Self::WallResolution => field("Wall resolution (0 = off)", "mm", 0.001, 0., 0.1, 3),
             Self::OuterWidth => field("Outer wall width", "mm", 0.01, 0.05, 3., 3),
@@ -216,9 +219,11 @@ impl OptionEditor for OptionKey {
             | Self::MinLayerTime
             | Self::MinPrintSpeed => OptionGroup::Cooling,
             Self::ApproachLift | Self::StartupPrime | Self::ParkLift => OptionGroup::Lifecycle,
-            OptionKey::Walls | OptionKey::Infill | OptionKey::TopLayers | OptionKey::BottomLayers => {
-                OptionGroup::Strength
-            }
+            Self::InfillConnectionLength
+            | OptionKey::Walls
+            | OptionKey::Infill
+            | OptionKey::TopLayers
+            | OptionKey::BottomLayers => OptionGroup::Strength,
             Self::InfillOverlap
             | Self::BridgeAngle
             | Self::BridgeFlow
@@ -276,14 +281,23 @@ impl OptionEditor for OptionKey {
         matches!(self, OptionKey::BedWidth | OptionKey::BedDepth)
     }
 
-    #[cfg(test)]
+    fn unit(self, o: &PrintOptions) -> &'static str {
+        if self == Self::InfillConnectionLength && self.get(o) < 0. {
+            ""
+        } else {
+            self.spec().unit
+        }
+    }
+
     fn format(self, o: &PrintOptions) -> String {
-        let spec = self.spec();
-        format!("{:.*} {}", spec.decimals, self.get(o), spec.unit)
+        format!("{} {}", self.value_text(o), self.unit(o)).trim_end().to_owned()
     }
 
     /// The value as typed into its field, without the unit.
     fn value_text(self, o: &PrintOptions) -> String {
+        if self == Self::InfillConnectionLength && self.get(o) < 0. {
+            return "Auto".into();
+        }
         format!("{:.*}", self.spec().decimals, self.get(o))
     }
 
@@ -346,6 +360,21 @@ mod tests {
         assert!(!OptionKey::LayerHeight.set_value(&mut o, f32::NAN));
         assert!(OptionKey::BedWidth.set_value(&mut o, 256.4));
         assert_eq!(OptionKey::BedWidth.value_text(&o), "256");
+    }
+
+    #[test]
+    fn infill_turn_editor_round_trips_studio_separate_and_explicit_limits() {
+        let mut o = PrintOptions::default();
+        let k = OptionKey::InfillConnectionLength;
+        assert_eq!(k.format(&o), "Auto");
+        assert!(k.step(&mut o, 1));
+        assert_eq!(o.strength.infill_connections, slicer::InfillConnections::Separate);
+        assert!(k.set_value(&mut o, 10.37));
+        assert_eq!(k.format(&o), "10.37 mm");
+        assert_eq!(o.strength.infill_connections, slicer::InfillConnections::Limited(10370));
+        assert!(k.set_value(&mut o, 0.));
+        assert!(k.step(&mut o, -1));
+        assert_eq!(o.strength.infill_connections, slicer::InfillConnections::Studio);
     }
 
     #[test]

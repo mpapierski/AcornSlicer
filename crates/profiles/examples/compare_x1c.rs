@@ -726,6 +726,12 @@ fn main() -> Result<(), String> {
         options.planning.elephant_foot_um = 0;
         job.overrides.capture(profiles::OptionKey::ElephantFoot, &options);
     }
+    if env::var_os("SLICER_COMPARE_SEPARATE_INFILL").is_some() {
+        let mut options = registry.resolve(&job)?.options;
+        options.strength.infill_connections = slicer::InfillConnections::Separate;
+        job.overrides
+            .capture(profiles::OptionKey::InfillConnectionLength, &options);
+    }
     if env::var_os("SLICER_COMPARE_NO_OVERLAP").is_some() {
         let mut options = registry.resolve(&job)?.options;
         options.planning.infill_overlap_percent = 0;
@@ -895,6 +901,7 @@ fn main() -> Result<(), String> {
         "inner_wall_mm_s": o.planning.machine.speed.inner_wall_mm_s,
         "sparse_percent": o.strength.density.percent(),
         "sparse_pattern": "alternating rectilinear",
+        "max_infill_turn_um": o.strength.infill_connections.limit_um(),
         "top_layers": o.strength.top_layers,
         "bottom_layers": o.strength.bottom_layers,
         "layer_height": o.slice.layer_height,
@@ -910,6 +917,24 @@ fn main() -> Result<(), String> {
         })).collect::<Vec<_>>(),
     });
     ours["planned_filament_mm"] = json!(report.run.value.filament_mm);
+    let clips: usize = report.layers.iter().map(|layer| layer.infill).sum();
+    let chains: usize = report
+        .plate
+        .objects
+        .iter()
+        .flat_map(|part| part.connected_infill.iter())
+        .map(|layer| layer.chains.len())
+        .sum();
+    let turns: usize = report
+        .plate
+        .objects
+        .iter()
+        .flat_map(|part| part.connected_infill.iter())
+        .map(|layer| layer.turns)
+        .sum();
+    ours["infill_connections"] = json!({
+        "clipped_strokes": clips, "chains": chains, "turns": turns
+    });
     let mut limits = Vec::new();
     if let Some(changes) = report.run.output(&report.plan.overhangs) {
         let mut deposits = 0;

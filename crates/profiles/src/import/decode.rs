@@ -667,6 +667,7 @@ impl Reader<'_> {
             bottom_layers: n(self.number("bottom_shell_layers", 0, 1.)?.unwrap_or(3))?,
             density: slicer::Density::new(n(self.number("sparse_infill_density", 0, 1.)?.unwrap_or(15))?)
                 .ok_or("Invalid density")?,
+            infill_connections: Default::default(),
         };
         let base = self
             .number("line_width", 0, 1000.)?

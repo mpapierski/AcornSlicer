@@ -251,9 +251,13 @@ fn inspect_fdm_paths() {
         ))
     };
     let fill = inspect(Feature::Infill, top / 2);
+    let joined = inspect(Feature::ConnectedInfill, top / 2);
+    assert!(joined != fill, "turns should be visible in connected infill");
     let top_skin = inspect(Feature::TopSkin, top);
     let bottom_skin = inspect(Feature::BottomSkin, 0);
     let empty = inspect(Feature::Infill, top);
+    assert_eq!(empty, inspect(Feature::ConnectedInfill, top));
+    assert!(joined != empty);
     assert_eq!(empty, inspect(Feature::TopSkin, top / 2));
     assert_eq!(empty, inspect(Feature::BottomSkin, top));
     for (feature, layer) in [

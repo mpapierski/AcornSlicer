@@ -6,8 +6,8 @@ use crate::preview::{PreviewBuffers, VertexChunks};
 use bytemuck::{Pod, Zeroable};
 use mesh::ObjectId;
 use slicer::{
-    Branch, Cuts, Fingerprint, Heights, InfillPaths, LayerId, LayerPort, LayerStack, PlacedPaths, Point,
-    Regions, Report, WallPaths,
+    Branch, ConnectedInfill, Cuts, Fingerprint, Heights, InfillPaths, LayerId, LayerPort,
+    LayerStack, PlacedPaths, Point, Regions, Report, WallPaths,
 };
 use std::collections::HashMap;
 use std::sync::{
@@ -36,10 +36,11 @@ pub enum Feature {
     TopSkin,
     BottomSkin,
     Infill,
+    ConnectedInfill,
 }
 
 impl Feature {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Contours,
         Self::Regions,
         Self::HopAreas,
@@ -59,6 +60,7 @@ impl Feature {
         Self::TopSkin,
         Self::BottomSkin,
         Self::Infill,
+        Self::ConnectedInfill,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -80,7 +82,8 @@ impl Feature {
             Self::ExternalBridge => "Air bridge",
             Self::TopSkin => "Top skin",
             Self::BottomSkin => "Bottom skin",
-            Self::Infill => "Infill",
+            Self::Infill => "Clipped infill",
+            Self::ConnectedInfill => "Connect infill",
         }
     }
 
@@ -98,6 +101,7 @@ impl Feature {
                 | Self::TopSkin
                 | Self::BottomSkin
                 | Self::Infill
+                | Self::ConnectedInfill
                 | Self::InternalBridge
                 | Self::ExternalBridge
         )
@@ -129,7 +133,7 @@ impl Feature {
             Self::HopAreas => [255, 108, 146, 255],
             Self::InternalSpan | Self::InternalBridge => [245, 196, 74, 255],
             Self::ExternalSpan | Self::ExternalBridge => [255, 134, 85, 255],
-            Self::Infill | Self::SparseArea => [55, 190, 255, 255],
+            Self::Infill | Self::ConnectedInfill | Self::SparseArea => [55, 190, 255, 255],
             _ => [100, 232, 186, 255],
         }
     }
@@ -297,6 +301,7 @@ enum Geometry<'a> {
     Regions(Vec<&'a Regions>),
     Walls(&'a LayerStack<WallPaths>),
     Lines(&'a LayerStack<InfillPaths>),
+    Chains(&'a LayerStack<ConnectedInfill>),
 }
 
 impl<'a> Geometry<'a> {
@@ -325,6 +330,10 @@ impl<'a> Geometry<'a> {
             Feature::TopSkin => (Self::Lines(&part.top_skin), part.top_skin.fingerprint()),
             Feature::BottomSkin => (Self::Lines(&part.bottom_skin), part.bottom_skin.fingerprint()),
             Feature::Infill => (Self::Lines(&part.infill), part.infill.fingerprint()),
+            Feature::ConnectedInfill => (
+                Self::Chains(&part.connected_infill),
+                part.connected_infill.fingerprint(),
+            ),
             _ => {
                 let port = feature.regions(branch).unwrap();
                 // Only the contact layer has a distinct footprint. Don't
@@ -355,6 +364,7 @@ impl<'a> Geometry<'a> {
             Self::Regions(regions) => regions.get(i).map_or(0, |r| r.iter().map(Vec::len).sum()),
             Self::Walls(walls) => walls[i].loops.iter().map(|w| w.points.len()).sum(),
             Self::Lines(lines) => lines[i].segments.len(),
+            Self::Chains(lines) => lines[i].chains.iter().map(|chain| chain.len() - 1).sum(),
         }
     }
     fn append(&self, feature: Feature, i: usize, span: mesh::LayerSpan, out: &mut Vec<Stroke>) {
@@ -406,7 +416,22 @@ impl<'a> Geometry<'a> {
             }
             Self::Walls(walls) => {
                 for w in &walls[i].loops {
-                    path(&w.points, true, w.width_um as f32 / 1000., wall_color(w.depth));
+                    path(
+                        &w.points,
+                        true,
+                        w.width_um as f32 / 1000.,
+                        wall_color(w.depth),
+                    );
+                }
+            }
+            Self::Chains(lines) => {
+                for chain in &lines[i].chains {
+                    path(
+                        chain,
+                        false,
+                        lines[i].width_um as f32 / 1000.,
+                        feature.color(),
+                    );
                 }
             }
             Self::Lines(lines) => {

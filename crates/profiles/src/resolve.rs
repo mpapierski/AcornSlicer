@@ -414,6 +414,7 @@ impl Registry {
                 | OverhangFull
                 | ElephantFoot
                 | InfillOverlap
+                | InfillConnectionLength
                 | WallResolution
                 | FirstWidth
                 | InnerWidth
@@ -447,6 +448,8 @@ impl Registry {
             let origin = if let Some(value) = job.overrides.fields.get(&key) {
                 key.set(&mut options, *value);
                 Arc::from("Job override")
+            } else if key == InfillConnectionLength {
+                Arc::from("Slicer default")
             } else if key == ApproachLift {
                 Arc::from("X1 Carbon approach")
             } else if matches!(key, StartupPrime | ParkLift) {

@@ -1,5 +1,5 @@
 //! Typed effective settings shared by native presets, vendor adapters and job overrides.
-use crate::{Density, Planning, Strength};
+use crate::{Density, InfillConnections, Planning, Strength};
 use mesh::SliceSettings;
 
 /// Numeric settings, in slicer units, before per-object overrides.
@@ -44,6 +44,7 @@ pub enum OptionKey {
     ElephantFoot,
     WallResolution,
     InfillOverlap,
+    InfillConnectionLength,
     OuterWidth,
     InnerWidth,
     SolidWidth,
@@ -105,7 +106,7 @@ pub enum OptionKey {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 77] = [
+    pub const ALL: [OptionKey; 78] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -138,6 +139,7 @@ impl OptionKey {
         OptionKey::TopLayers,
         OptionKey::BottomLayers,
         OptionKey::Infill,
+        Self::InfillConnectionLength,
         OptionKey::Diameter,
         OptionKey::Multiplier,
         OptionKey::MaxFlow,
@@ -207,6 +209,11 @@ impl OptionKey {
             Self::StartupPrime => o.planning.job.lifecycle.prime_hundredths as f32 / 100.,
             Self::ParkLift => o.planning.job.lifecycle.park_lift_um as f32 / 1000.,
             Self::ElephantFoot => o.planning.elephant_foot_um as f32 / 1000.,
+            Self::InfillConnectionLength => match o.strength.infill_connections {
+                InfillConnections::Studio => -1.,
+                InfillConnections::Separate => 0.,
+                InfillConnections::Limited(um) => um as f32 / 1000.,
+            },
             Self::InfillOverlap => o.planning.infill_overlap_percent as f32,
             Self::WallResolution => o.planning.wall_resolution.max_deviation_um as f32 / 1000.,
             Self::OuterWidth => w.outer_um as f32 / 1000.,
@@ -300,6 +307,16 @@ impl OptionKey {
             Self::ApproachLift => o.planning.job.approach.lift_um = (v * 1000.).round() as u32,
             Self::StartupPrime => o.planning.job.lifecycle.prime_hundredths = (v * 100.).round() as u32,
             Self::ParkLift => o.planning.job.lifecycle.park_lift_um = (v * 1000.).round() as u32,
+            Self::InfillConnectionLength => {
+                o.strength.infill_connections = if v < 0. {
+                    InfillConnections::Studio
+                } else {
+                    match (v * 1000.).round() as u32 {
+                        0 => InfillConnections::Separate,
+                        um => InfillConnections::Limited(um),
+                    }
+                }
+            }
             Self::InfillOverlap => o.planning.infill_overlap_percent = v.round() as u8,
             Self::ElephantFoot => o.planning.elephant_foot_um = (v * 1000.).round() as u32,
             Self::WallResolution => {
