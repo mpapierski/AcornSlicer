@@ -133,6 +133,7 @@ dependencies = [
  "gpui_platform",
  "mesh",
  "objc2 0.6.5",
+ "plate-archive",
  "profiles",
  "raw-window-handle",
  "slicer",
@@ -3532,6 +3533,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "plate-archive"
+version = "0.1.0"
+dependencies = [
+ "md-5",
+ "mesh",
+ "pipeline",
+ "png",
+ "profiles",
+ "serde_json",
+ "sha2",
+ "slicer",
+ "tempfile",
+ "zip",
+]
+
+[[package]]
 name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4876,6 +4893,12 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 dependencies = [
  "core_maths",
 ]
+
+[[package]]
+name = "typed-path"
+version = "0.12.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8e28f89b80c87b8fb0cf04ab448d5dd0dd0ade2f8891bae878de66a75a28600e"
 
 [[package]]
 name = "typenum"
@@ -6353,6 +6376,19 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "zbus_utils",
+]
+
+[[package]]
+name = "zip"
+version = "8.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d04a6b5381502aa6087c94c669499eb1602eb9c5e8198e534de571f7154809b"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "indexmap",
+ "memchr",
+ "typed-path",
 ]
 
 [[package]]

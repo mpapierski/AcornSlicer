@@ -1,7 +1,7 @@
 //! Navigation is entirely local to a published preview generation.
 use crate::{Slicer, widgets::*};
 use gpui::{Bounds, Context, Div, MouseButton, Pixels, canvas, div, prelude::*, px, relative, rgb};
-use slicer::{Fill, MoveKind, Planning, Seam, Sequence, Travel};
+use slicer::{BeadShape, Fill, MoveKind, Planning, Routing, Seam, Sequence, Travel};
 use viewport::ColorMode;
 
 pub(super) struct Playback {
@@ -42,7 +42,46 @@ impl Slicer {
         let option = |id, title, value: Planning| {
             scope_pill(id, title, value == options).on_click(cx.listener(move |s, _, _, cx| {
                 if s.options.planning != value {
-                    if value.seam != s.options.planning.seam {
+                    if value.reduce_infill_retraction != s.options.planning.reduce_infill_retraction {
+                        let mut job = s.profiles.job.clone();
+                        job.overrides.reduce_infill_retraction = (value.reduce_infill_retraction
+                            != s.profiles.resolved.inherited.planning.reduce_infill_retraction)
+                            .then_some(value.reduce_infill_retraction);
+                        s.set_job(Ok(job), cx);
+                    } else if value.machine.retraction.on_layer_change
+                        != s.options.planning.machine.retraction.on_layer_change
+                    {
+                        let mut job = s.profiles.job.clone();
+                        let enabled = value.machine.retraction.on_layer_change;
+                        job.overrides.retract_on_layer_change = (enabled
+                            != s.profiles
+                                .resolved
+                                .inherited
+                                .planning
+                                .machine
+                                .retraction
+                                .on_layer_change)
+                            .then_some(enabled);
+                        s.set_job(Ok(job), cx);
+                    } else if value.vertical_shell != s.options.planning.vertical_shell {
+                        let mut job = s.profiles.job.clone();
+                        job.overrides.vertical_shell = (value.vertical_shell
+                            != s.profiles.resolved.inherited.planning.vertical_shell)
+                            .then_some(value.vertical_shell);
+                        s.set_job(Ok(job), cx);
+                    } else if value.bridges.enabled != s.options.planning.bridges.enabled {
+                        let mut job = s.profiles.job.clone();
+                        job.overrides.bridges = (value.bridges.enabled
+                            != s.profiles.resolved.inherited.planning.bridges.enabled)
+                            .then_some(value.bridges.enabled);
+                        s.set_job(Ok(job), cx);
+                    } else if value.bead_shape != s.options.planning.bead_shape {
+                        let mut job = s.profiles.job.clone();
+                        job.overrides.bead_shape = (value.bead_shape
+                            != s.profiles.resolved.inherited.planning.bead_shape)
+                            .then_some(value.bead_shape);
+                        s.set_job(Ok(job), cx);
+                    } else if value.seam != s.options.planning.seam {
                         let mut job = s.profiles.job.clone();
                         job.overrides.seam = (value.seam != s.profiles.resolved.inherited.planning.seam)
                             .then_some(value.seam);
@@ -89,6 +128,76 @@ impl Slicer {
                     hint("Preview checks approximate toolhead and gantry clearance.").text_color(rgb(WARN)),
                 )
             })
+            .child(div().mt_2().child("Bead shape"))
+            .child(
+                row()
+                    .child(option(
+                        "rounded-bead",
+                        "Rounded",
+                        Planning {
+                            bead_shape: BeadShape::Rounded,
+                            ..options
+                        },
+                    ))
+                    .child(option(
+                        "rectangular-bead",
+                        "Rectangular",
+                        Planning {
+                            bead_shape: BeadShape::Rectangular,
+                            ..options
+                        },
+                    )),
+            )
+            .child(div().mt_2().child("Vertical shell reinforcement"))
+            .child(
+                row().children([("shell-on", "On", true), ("shell-off", "Off", false)].map(
+                    |(id, label, vertical_shell)| {
+                        option(
+                            id,
+                            label,
+                            Planning {
+                                vertical_shell,
+                                ..options
+                            },
+                        )
+                    },
+                )),
+            )
+            .child(div().mt_2().child("Reduce sparse infill retraction"))
+            .child(
+                row().children([("reduce-on", "On", true), ("reduce-off", "Off", false)].map(
+                    |(id, label, reduce_infill_retraction)| {
+                        option(
+                            id,
+                            label,
+                            Planning {
+                                reduce_infill_retraction,
+                                ..options
+                            },
+                        )
+                    },
+                )),
+            )
+            .child(div().mt_2().child("Retract on layer change"))
+            .child(row().children(
+                [("layer-retract", "On", true), ("layer-threshold", "Off", false)].map(
+                    |(id, label, enabled)| {
+                        let mut value = options;
+                        value.machine.retraction.on_layer_change = enabled;
+                        option(id, label, value)
+                    },
+                ),
+            ))
+            .child(div().mt_2().child("Bridge detection"))
+            .child(
+                row().children([("bridge-on", "On", true), ("bridge-off", "Off", false)].map(
+                    |(id, label, enabled)| {
+                        let mut value = options;
+                        value.bridges.enabled = enabled;
+                        option(id, label, value)
+                    },
+                )),
+            )
             .child(div().mt_2().child("Wall seam"))
             .child(
                 row()
@@ -105,6 +214,26 @@ impl Slicer {
                         "Front",
                         Planning {
                             seam: Seam::Front,
+                            ..options
+                        },
+                    )),
+            )
+            .child(div().mt_2().child("Path order"))
+            .child(
+                row()
+                    .child(option(
+                        "scanlines",
+                        "Scanlines",
+                        Planning {
+                            routing: Routing::Scanlines,
+                            ..options
+                        },
+                    ))
+                    .child(option(
+                        "shorter",
+                        "Shorter travel",
+                        Planning {
+                            routing: Routing::Shorter,
                             ..options
                         },
                     )),
@@ -294,6 +423,8 @@ impl Slicer {
         let m = &report.machine.print.moves[index];
         let kind = match m.kind {
             MoveKind::Travel => "Travel",
+            MoveKind::Line(Fill::InternalBridge) => "Internal bridge",
+            MoveKind::Line(Fill::Bridge) => "External bridge",
             MoveKind::Line(Fill::Bottom) => "Bottom skin",
             MoveKind::Line(Fill::Top) => "Top skin",
             MoveKind::Line(Fill::Sparse) => "Infill",

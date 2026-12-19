@@ -208,6 +208,9 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
                     MoveKind::Wall { .. } => (1, 45),
                     MoveKind::Line(Fill::Bottom) => (2, 35),
                     MoveKind::Line(Fill::Top) => (3, 35),
+                    MoveKind::Line(Fill::Bridge | Fill::InternalBridge) => {
+                        panic!("Bridges disabled in this fixture")
+                    }
                     MoveKind::Line(Fill::Sparse) => (4, 80),
                 };
                 roles[role] = true;
@@ -290,6 +293,18 @@ fn retraction_brackets_a_whole_travel_and_ignores_vertical_distance() {
     assert!(config.run(&print).unwrap().is_empty());
     config.min_travel_um = 0;
     assert_eq!(&*config.run(&print).unwrap(), &*events);
+    config.on_layer_change = true;
+    config.min_travel_um = 2001;
+    let changes = config.run(&print).unwrap();
+    assert_eq!(
+        changes
+            .iter()
+            .map(|e| (e.before_move, e.delta_um))
+            .collect::<Vec<_>>(),
+        [(5, -800), (6, 800)]
+    );
+    config.distance_um = 0;
+    assert!(config.run(&print).unwrap().is_empty());
 }
 
 #[test]
@@ -326,4 +341,165 @@ fn empty_and_invalid_inputs_and_intermediate_requests() {
     options.machine.speed = Default::default();
     options.machine.retraction.speed_mm_s = 0;
     assert!(s.slice(build(options), &stop).is_err());
+}
+
+#[test]
+fn bed_contact_and_inner_wall_speeds_follow_each_object_and_reuse_geometry() {
+    let mut p = Plate::default();
+    let id = p.add("block", Mesh::cuboid([0.; 3], [12., 12., 2.])).unwrap();
+    p.duplicate(id).unwrap();
+    for sequence in [slicer::Sequence::ByLayer, slicer::Sequence::ByObject] {
+        let s = Slicer::default();
+        let mut o = Planning {
+            sequence,
+            ..Default::default()
+        };
+        let original = preview(&s, &p, o);
+        let speed = &mut o.machine.speed;
+        speed.inner_wall_mm_s = Some(155);
+        speed.first_layer_mm_s = Some(50);
+        speed.first_fill_mm_s = Some(105);
+        let r = preview(&s, &p, o);
+        let computed = ran(&r);
+        assert!(computed.contains("Speed"));
+        assert!(!computed.contains("Extrusion") && !computed.contains("Travel"));
+        assert_eq!(
+            r.machine.print.fingerprint(),
+            original.machine.print.fingerprint()
+        );
+        assert_eq!(
+            r.machine.extrusion.fingerprint(),
+            original.machine.extrusion.fingerprint()
+        );
+        let mut bottom = BTreeSet::new();
+        let mut inner = BTreeSet::new();
+        for step in r.machine.steps() {
+            if let MachineStep::Motion {
+                movement: m, rate, ..
+            } = step
+            {
+                let expected = match (m.layer.0, m.kind) {
+                    (_, MoveKind::Travel) => 150,
+                    (0, MoveKind::Line(Fill::Bottom)) => {
+                        bottom.insert(m.object);
+                        105
+                    }
+                    (0, _) => 50,
+                    (_, MoveKind::Wall { depth: 0 }) => 45,
+                    (_, MoveKind::Wall { .. }) => {
+                        inner.insert(m.object);
+                        near(rate.actual_mm_s, 12. / 0.09);
+                        155
+                    }
+                    (_, MoveKind::Line(Fill::Sparse)) => 80,
+                    (_, MoveKind::Line(_)) => 35,
+                };
+                assert_eq!(rate.requested_mm_s, expected);
+                assert!(rate.flow_mm3_s <= 12.);
+            }
+        }
+        assert_eq!(bottom.len(), 2);
+        assert_eq!(bottom, inner);
+        assert!(ran(&preview(&s, &p, original.plan.planning)).is_empty());
+    }
+}
+
+#[test]
+fn infill_exceptions_only_remove_eligible_pairs_and_reuse_local_geometry() {
+    let s = Slicer::default();
+    let mut plate = plate();
+    let id = plate.objects()[0].id;
+    let mut options = Planning::default();
+    options.machine.retraction.on_layer_change = true;
+    let before = preview(&s, &plate, options);
+    options.reduce_infill_retraction = true;
+    let after = preview(&s, &plate, options);
+    let links = |r: &Report, i: usize| {
+        r.run
+            .stats(&r.plan.branches[i].infill_links.as_ref().unwrap().node)
+            .computed
+    };
+    let ret = &after.machine.retraction;
+    assert!(!ret.skipped.is_empty());
+    assert_eq!(before.machine.retraction.len(), ret.len() + 2 * ret.skipped.len());
+    assert_eq!(
+        before.machine.print.fingerprint(),
+        after.machine.print.fingerprint()
+    );
+    assert_eq!(
+        before.machine.extrusion.fingerprint(),
+        after.machine.extrusion.fingerprint()
+    );
+    assert_eq!(after.run.stats(&after.plan.print.node).computed, 0);
+    assert!(links(&after, 0) > 0);
+    let expected = before
+        .machine
+        .retraction
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter(|pair| !ret.skipped.contains(&pair[0].before_move))
+        .flatten()
+        .copied()
+        .collect::<Vec<_>>();
+    assert_eq!(&expected[..], &ret[..]);
+    for &i in &ret.skipped {
+        let m = &after.machine.print.moves;
+        assert_eq!(m[i].kind, MoveKind::Travel);
+        for side in [i - 1, i + 1] {
+            assert_eq!(m[side].kind, MoveKind::Line(Fill::Sparse));
+            assert_eq!(m[side].layer, m[i].layer);
+            assert_eq!(m[side].object, m[i].object);
+        }
+    }
+    options.machine.retraction.min_travel_um = 50_000;
+    plate.get_mut(id).unwrap().offset[0] += 5.;
+    let high = preview(&s, &plate, options);
+    assert_eq!(links(&high, 0), 0);
+    assert!(high.machine.retraction.skipped.is_empty());
+    assert_eq!(
+        high.machine.retraction.len() / 2,
+        high.plate.objects[0].walls.len() - 1
+    );
+    options.machine.retraction.min_travel_um = 2000;
+    options.machine.retraction.speed_mm_s = 25;
+    plate.duplicate(id).unwrap();
+    let two = preview(&s, &plate, options);
+    assert_eq!(two.machine.retraction.skipped.len(), ret.skipped.len() * 2);
+    assert_eq!((links(&two, 0), links(&two, 1)), (0, 0));
+    let overrides = [(
+        id,
+        slicer::Overrides {
+            walls: Some(1),
+            ..Default::default()
+        },
+    )]
+    .into();
+    let plan = s.plan_with(
+        &plate,
+        Default::default(),
+        Strength::default(),
+        &overrides,
+        options,
+    );
+    let changed = s.slice(plan, &AtomicBool::new(false)).unwrap();
+    assert_eq!(links(&changed, 1), 0);
+    assert_eq!(changed.machine.retraction.skipped.len(), ret.skipped.len());
+    assert!(
+        changed
+            .machine
+            .retraction
+            .skipped
+            .iter()
+            .all(|&i| changed.machine.print.moves[i].object != id)
+    );
+    options.travel = Travel::Lift;
+    let lift = preview(&s, &plate, options);
+    assert!(lift.plan.branches.iter().all(|b| b.infill_links.is_none()));
+    assert!(lift.machine.retraction.skipped.is_empty());
+    options.travel = Travel::Direct;
+    options.machine.retraction.distance_um = 0;
+    let disabled = preview(&s, &plate, options);
+    assert!(disabled.machine.retraction.is_empty());
+    assert!(disabled.machine.retraction.skipped.is_empty());
 }

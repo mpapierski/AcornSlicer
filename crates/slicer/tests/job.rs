@@ -417,3 +417,42 @@ fn bed_origin_is_applied_once_at_lowering_including_lifecycle_moves() {
         }
     }
 }
+
+#[test]
+fn continuing_at_the_floor_reports_a_shortfall_without_forcing_a_stop() {
+    let slicer = Slicer::default();
+    let plate = fixture(0.6, false);
+    let mut options = Planning::default();
+    options.job.slowdown.min_layer_ms = 60_000;
+    options.job.slowdown.min_print_mm_s = 20;
+    let waited = preview(&slicer, &plate, options);
+    assert!(
+        waited
+            .cooling
+            .controls
+            .iter()
+            .all(|c| c.dwell_ms > 0 && c.shortfall_ms == 0)
+    );
+    options.job.slowdown.at_floor = slicer::CoolingAtFloor::Continue;
+    let moving = preview(&slicer, &plate, options);
+    assert_eq!(
+        moving.machine.print.fingerprint(),
+        waited.machine.print.fingerprint()
+    );
+    assert_eq!(moving.run.stats(&moving.plan.nominal.node).reused, 1);
+    assert_eq!(moving.run.stats(&moving.plan.kinematics.node).computed, 1);
+    assert_eq!(moving.commands.fingerprint(), waited.commands.fingerprint());
+    assert!(moving.machine.kinematics.waits.is_empty());
+    assert!(!moving.gcode.as_str().contains("G4 "));
+    assert_eq!(moving.run.value.cooling_seconds, 0.);
+    for (time, c) in moving.layer_times.iter().zip(&moving.cooling.controls) {
+        assert!(c.shortfall_ms > 0);
+        assert_eq!(time.duration_ms + u64::from(c.shortfall_ms), 60_000);
+        assert_eq!(time.dwell_ms, 0);
+        assert_eq!(c.fan_percent, if c.run.layer.0 == 0 { 0 } else { 100 });
+    }
+    options.job.slowdown.at_floor = slicer::CoolingAtFloor::Dwell;
+    let restored = preview(&slicer, &plate, options);
+    assert_eq!(restored.gcode.fingerprint(), waited.gcode.fingerprint());
+    assert!(computed(&restored).is_empty());
+}

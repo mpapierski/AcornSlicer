@@ -22,6 +22,17 @@ pub enum Heater {
     Bed,
 }
 
+/// Complete forms used by the legacy Marlin X1C motion profile. A
+/// partial or different dialect form must not silently replace all axes.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Control {
+    AxisAcceleration([u32; 4]),
+    AxisVelocity([u32; 4]),
+    JerkHundredths([u32; 4]),
+    Acceleration { print: u32, retract: u32, travel: u32 },
+    SharedAcceleration(u32),
+}
+
 /// One entry per physical source line, including blank lines and comments.
 /// Opaque and malformed instructions keep the original text for diagnostics.
 #[derive(Clone, Debug, PartialEq)]
@@ -41,6 +52,7 @@ pub enum Instruction {
     DwellMs(f64),
     Finish,
     Progress,
+    Control(Control),
     Motors(bool),
     Plane(u8),
     Unknown(String),
@@ -169,7 +181,7 @@ fn decode(code: &str) -> Option<Instruction> {
         (b'T', 0..=254) if rest.is_empty() => return Some(Tool(number)),
         (b'M', 17 | 18 | 84) if rest.is_empty() => return Some(Motors(number == 17)),
         (b'G', 0..=4 | 17..=21 | 28 | 90..=92)
-        | (b'M', 73 | 82 | 83 | 104 | 106 | 107 | 109 | 140 | 190 | 400) => {}
+        | (b'M', 73 | 82 | 83 | 104 | 106 | 107 | 109 | 140 | 190 | 201 | 203..=205 | 400) => {}
         _ => return Some(unknown()),
     }
     let words = Words::read(rest, command == (b'G', 28))?;
@@ -267,6 +279,44 @@ fn decode(code: &str) -> Option<Instruction> {
                 channel: channel as u8,
                 pwm,
             }
+        }
+        (b'M', 201 | 203..=205) => {
+            use crate::Control as C;
+            let number_at = |key, scale: f64| {
+                let v = w(key)? * scale;
+                (v >= 0. && v <= f64::from(u32::MAX) && (v - v.round()).abs() < 1e-7)
+                    .then_some(v.round() as u32)
+            };
+            let positive = |key| number_at(key, 1.).filter(|&v| v > 0);
+            let xyze = |scale| {
+                Some([
+                    number_at(b'X', scale)?,
+                    number_at(b'Y', scale)?,
+                    number_at(b'Z', scale)?,
+                    number_at(b'E', scale)?,
+                ])
+            };
+            let command = match number {
+                204 if words.only(b"S") => C::SharedAcceleration(positive(b'S')?),
+                204 if words.only(b"PRT") && b"PRT".iter().all(|&k| flag(k)) => C::Acceleration {
+                    print: positive(b'P')?,
+                    retract: positive(b'R')?,
+                    travel: positive(b'T')?,
+                },
+                201 | 203 | 205 if words.only(b"XYZE") && b"XYZE".iter().all(|&k| flag(k)) => {
+                    let values = xyze(if number == 205 { 100. } else { 1. })?;
+                    if number != 205 && values.contains(&0) {
+                        return None;
+                    }
+                    match number {
+                        201 => C::AxisAcceleration(values),
+                        203 => C::AxisVelocity(values),
+                        _ => C::JerkHundredths(values),
+                    }
+                }
+                _ => return Some(unknown()),
+            };
+            Control(command)
         }
         (b'M', 400) if rest.is_empty() => Finish,
         _ => unknown(),

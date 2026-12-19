@@ -112,7 +112,8 @@ impl Registry {
         if !doc["machine_list"].is_array() {
             return Err(format!("Missing machine_list in {}", manifest.display()));
         }
-        for kind in ["machine", "process", "filament"] {
+        let mut models = BTreeMap::new();
+        for kind in ["machine_model", "machine", "process", "filament"] {
             let Some(entries) = doc[format!("{kind}_list")].as_array() else {
                 continue;
             };
@@ -152,6 +153,14 @@ impl Registry {
                 }
                 raw.insert(name, item);
             }
+            if kind == "machine_model" {
+                for (name, doc) in raw {
+                    if let Some(id) = doc["model_id"].as_str().filter(|s| !s.is_empty()) {
+                        models.insert(name, id.to_owned());
+                    }
+                }
+                continue;
+            }
             for name in raw.keys().collect::<BTreeSet<_>>() {
                 let visible = &raw[name]["instantiation"];
                 if visible == false || visible == "false" || visible == "0" {
@@ -163,7 +172,10 @@ impl Registry {
                     let mut reader = Reader::new(vendor, version.clone(), fields);
                     match kind {
                         "machine" => {
-                            let data = reader.printer(name)?;
+                            let mut data = reader.printer(name)?;
+                            if let Some(id) = models.get(&data.machine.model) {
+                                data.machine.model_id = Some(id.clone());
+                            }
                             self.printers.insert(id, reader.preset(data));
                         }
                         "filament" => {

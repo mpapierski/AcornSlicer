@@ -15,11 +15,46 @@ pub enum Mode {
     Relative,
 }
 
+/// Last requested modal settings, independent of physical execution.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Controller {
+    pub acceleration: Option<[u32; 4]>,
+    pub velocity: Option<[u32; 4]>,
+    pub jerk_hundredths: Option<[u32; 4]>,
+    pub print: Option<u32>,
+    pub travel: Option<u32>,
+    pub retract: Option<u32>,
+}
+impl Controller {
+    fn apply(&mut self, control: crate::Control) {
+        use crate::Control::*;
+        match control {
+            AxisAcceleration(a) => self.acceleration = Some(a),
+            AxisVelocity(v) => self.velocity = Some(v),
+            JerkHundredths(j) => self.jerk_hundredths = Some(j),
+            Acceleration {
+                print,
+                travel,
+                retract,
+            } => {
+                self.print = Some(print);
+                self.travel = Some(travel);
+                self.retract = Some(retract);
+            }
+            SharedAcceleration(s) => {
+                self.print = Some(s);
+                self.travel = Some(s);
+            }
+        }
+    }
+}
+
 /// Commanded state under a linear reading of the file. An unknown coordinate
 /// is distinct from machine zero. Firmware conditionals are never executed.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct State {
     pub dialect: Dialect,
+    pub controller: Controller,
     pub millimetres: bool,
     /// G17 (XY), G18 (XZ) or G19 (YZ). Only XY arc lengths are supported.
     pub plane: u8,
@@ -43,6 +78,7 @@ pub struct State {
 
 impl Hash for State {
     fn hash<H: Hasher>(&self, h: &mut H) {
+        self.controller.hash(h);
         (
             self.dialect,
             self.millimetres,
@@ -72,6 +108,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             dialect: Dialect::Marlin,
+            controller: Controller::default(),
             millimetres: true,
             plane: 17,
             motors: None,
@@ -154,6 +191,7 @@ impl State {
         let mut distance = Some(0.);
         match *instruction {
             Empty | Finish | Progress | DwellMs(_) => {}
+            Control(c) => self.controller.apply(c),
             Invalid(_) | Unknown(_) => {
                 distance = None;
                 delta_e = None;

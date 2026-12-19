@@ -27,7 +27,7 @@ enum Choice {
 }
 
 pub(super) struct Profiles {
-    pub registry: Registry,
+    pub registry: Arc<Registry>,
     pub job: Job,
     pub resolved: Arc<Resolved>,
     picker: Option<Picker>,
@@ -44,7 +44,7 @@ impl Default for Profiles {
         let job = registry.initial_job();
         let resolved = Arc::new(registry.resolve(&job).unwrap());
         Self {
-            registry,
+            registry: Arc::new(registry),
             job,
             resolved,
             picker: None,
@@ -75,10 +75,11 @@ impl Profiles {
     }
     fn apply(&mut self, job: Job, options: &mut PrintOptions) -> Result<(), String> {
         let resolved = self.registry.resolve(&job)?;
-        // Sequence, travel policy and preview annotation style are job controls.
+        // Sequence, routing, travel and annotation style are job controls.
         let prior = options.planning;
         *options = resolved.options;
         options.planning.sequence = prior.sequence;
+        options.planning.routing = prior.routing;
         options.planning.travel = prior.travel;
         options.planning.gcode = prior.gcode;
         self.resolved = Arc::new(resolved);
@@ -211,7 +212,7 @@ impl Slicer {
         cx.spawn(async move |this, cx| {
             let (registry, unavailable) = work.await;
             let _ = this.update(cx, |s, cx| {
-                s.profiles.registry = registry;
+                s.profiles.registry = Arc::new(registry);
                 s.profiles.unavailable = unavailable;
                 s.profiles.loading = false;
                 cx.notify();
@@ -595,6 +596,76 @@ mod tests {
     use slicer::{GcodeStyle, Sequence, Travel};
 
     #[test]
+    fn installed_x1c_selection_exports_only_the_current_preview() {
+        let supplied = std::env::var_os("SLICER_BBL_MANIFEST");
+        let path = supplied
+            .as_ref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json".into());
+        if supplied.is_none() && !path.is_file() {
+            return;
+        }
+        let mut state = Profiles::default();
+        Arc::get_mut(&mut state.registry)
+            .unwrap()
+            .import_manifest(&path)
+            .unwrap();
+        state.filter = "X1 Carbon".into();
+        let choice = state
+            .entries(Printer)
+            .into_iter()
+            .find(|(label, _, _)| label == "Bambu Lab X1 Carbon")
+            .unwrap()
+            .1;
+        let mut options = state.resolved.options;
+        let selected = state.select(choice).unwrap();
+        state.apply(selected, &mut options).unwrap();
+        assert_eq!(options, state.resolved.options);
+        let mut plate = mesh::Plate::new(options.bed_size);
+        let mesh = match std::env::var_os("SLICER_TEST_STL") {
+            Some(p) => mesh::parse_stl(&std::fs::read(p).unwrap()).unwrap(),
+            None => mesh::Mesh::cuboid([0.; 3], [20., 20., 5.]),
+        };
+        let id = plate.add("model", mesh).unwrap();
+        let engine = slicer::Slicer::default();
+        let plan = engine
+            .plan_in_area(
+                &plate,
+                options.slice,
+                options.strength,
+                &Default::default(),
+                options.planning,
+                state.resolved.area.clone(),
+            )
+            .with_procedures(state.resolved.procedures.clone())
+            .with_replay();
+        let preview = engine
+            .slice(plan, &std::sync::atomic::AtomicBool::new(false))
+            .unwrap();
+        preview.checked_x1c_preview().unwrap();
+        let check = |plate: &mesh::Plate| {
+            crate::export::checked_file(&engine, &state.registry, &state.job, plate, &preview)
+        };
+        let file = check(&plate).unwrap();
+        assert_eq!(file.layers, preview.layer_times.len());
+        let output = std::env::temp_dir().join(format!("slicer-profile-{}.gcode", std::process::id()));
+        file.save(&output).unwrap();
+        let saved = std::fs::read_to_string(&output).unwrap();
+        std::fs::remove_file(output).unwrap();
+        assert_eq!(saved.len(), file.byte_len());
+        let listing = preview.gcode.as_str();
+        assert!(saved.contains(&listing[listing.find("M201 ").unwrap()..]));
+        if let Some(expected) = std::env::var_os("SLICER_TEST_EXPECTED_GCODE") {
+            assert!(
+                saved.as_bytes() == std::fs::read(expected).unwrap(),
+                "CLI and desktop files differ"
+            );
+        }
+        plate.get_mut(id).unwrap().offset[0] += 1.;
+        assert!(check(&plate).err().unwrap().contains("differs from the preview"));
+    }
+
+    #[test]
     fn selector_keeps_job_controls_edits_and_coordinates_between_configurations() {
         let mut state = Profiles::default();
         let mut o = state.resolved.options;
@@ -603,6 +674,7 @@ mod tests {
             .add("block", mesh::Mesh::cuboid([0.; 3], [5., 5., 1.]))
             .unwrap();
         plate.get_mut(id).unwrap().offset = [190., 60., 0.];
+        o.planning.routing = slicer::Routing::Scanlines;
         o.planning.sequence = Sequence::ByObject;
         o.planning.travel = Travel::Lift;
         o.planning.gcode = GcodeStyle::Annotated;
@@ -618,6 +690,7 @@ mod tests {
         assert_eq!(state.resolved.placement_warnings(&plate), 1);
         assert_eq!(o.bed_size, [180., 180.]);
         assert_eq!(o.strength.walls, 7);
+        assert_eq!(o.planning.routing, slicer::Routing::Scanlines);
         assert_eq!(o.planning.travel, Travel::Lift);
         assert_eq!(o.planning.sequence, Sequence::ByObject);
         assert_eq!(o.planning.gcode, GcodeStyle::Annotated);
@@ -642,7 +715,11 @@ mod tests {
         use profiles::{BedTargets, Sourced};
         let mut state = Profiles::default();
         let mut options = state.resolved.options;
-        let mat = state.registry.materials.get_mut(&state.job.materials[0]).unwrap();
+        let mat = Arc::get_mut(&mut state.registry)
+            .unwrap()
+            .materials
+            .get_mut(&state.job.materials[0])
+            .unwrap();
         for (surface, temperature) in [(BedSurface::HighTemp, 55), (BedSurface::TexturedPei, 61)] {
             let target = Sourced {
                 value: temperature,

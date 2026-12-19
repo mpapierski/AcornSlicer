@@ -22,7 +22,7 @@ impl Bundle {
         Self(path)
     }
     fn load(&self, docs: Vec<(&str, Value)>) -> Registry {
-        let mut manifest = json!({"name":"Example","version":"2.3","machine_list":[],"process_list":[],"filament_list":[]});
+        let mut manifest = json!({"name":"Example","version":"2.3","machine_model_list":[],"machine_list":[],"process_list":[],"filament_list":[]});
         for (i, (kind, doc)) in docs.into_iter().enumerate() {
             let file = format!("{i}.json");
             fs::write(self.0.join("Demo").join(&file), doc.to_string()).unwrap();
@@ -46,7 +46,8 @@ fn id(name: &str) -> Id {
 fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     let bundle = Bundle::new();
     let r=bundle.load(vec![
-        ("machine",json!({"name":"Base","instantiation":"false","printable_area":["-100x-90","100x-90","100x90","-100x90"],
+        ("machine_model",json!({"name":"Model D","model_id":"Demo02"})),
+        ("machine",json!({"name":"Base","printer_model":"Model D","instantiation":"false","printable_area":["-100x-90","100x-90","100x90","-100x90"],
             "printable_height":"175","machine_max_speed_x":["500","300"],"gcode_flavor":"klipper","bed_exclude_area":["-100x-90","-80x-90","-80x-70","-100x-70"]})),
         ("machine",json!({"name":"Start","instantiation":false,"machine_start_gcode":"G28\n{opaque_vendor_code}","custom_option":"unknown","printable_height":"160"})),
         ("machine",json!({"name":"Dual","inherits":"Base","include":["Start"],"printable_height":170,
@@ -54,15 +55,18 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
             "printer_extruder_id":["1","1","2"],"printer_extruder_variant":["Standard","High Flow","Standard"],
             "extruder_printable_area":["-100x-90,80x-90,80x90,-100x90","-80x-90,100x-90,100x90,-80x90"],
             "extruder_printable_height":["160","155"],"extruder_offset":["0X0","2.5x3"],
-            "retraction_length":["1","9","0.55"],"unprintable_filament_types":["","PETG,ABS"]})),
-        ("process",json!({"name":"Foundation","instantiation":"false","layer_height":"0.21","wall_loops":"3","line_width":"0.45","sparse_infill_density":"27%"})),
+            "retraction_length":["1","9","0.55"],"retract_when_changing_layer":["0","0","1"],"unprintable_filament_types":["","PETG,ABS"]})),
+        ("process",json!({"name":"Foundation","instantiation":"false","layer_height":"0.21","resolution":"0.012","elefant_foot_compensation":"0.075","bridge_flow":"0.86","bridge_angle":"135","thick_bridges":"1","infill_wall_overlap":"15%","initial_layer_speed":"50","wall_loops":"3","ensure_vertical_shell_thickness":"enabled","reduce_infill_retraction_mode":"Auto","line_width":"0.45","sparse_infill_density":"27%"})),
         ("process",json!({"name":"Quality","inherits":"Foundation","wall_loops":2,"compatible_printers":["Dual"],
             "initial_layer_line_width":"110%","outer_wall_line_width":"0.42","print_extruder_id":["1","1","2"],
-            "outer_wall_speed":[100,500,130],"travel_speed":["350","450","380"]})),
+            "enable_overhang_speed":[1,1,0],"overhang_totally_speed":[12,18,24],
+            "overhang_1_4_speed":[0,60,80],"overhang_2_4_speed":[50,70,80],
+            "overhang_3_4_speed":[30,40,50],"overhang_4_4_speed":[10,20,30],
+            "bridge_speed":[32,14,24],"outer_wall_speed":[100,500,130],"inner_wall_speed":[150,300,170],"initial_layer_infill_speed":[105,140,110],"travel_speed":["350","450","380"]})),
         ("process",json!({"name":"Different nozzle","compatible_printers":["Other"],"layer_height":"0.5"})),
-        ("filament",json!({"name":"PLA","filament_type":["PLA"],"filament_max_volumetric_speed":["8.75"],"filament_flow_ratio":"0.99",
-            "filament_retraction_length":["0.42"],"fan_max_speed":"87%","nozzle_temperature":["215"],"hot_plate_temp":["55"]})),
-        ("filament",json!({"name":"PETG","filament_type":"PETG","filament_retraction_length":["nil"],"filament_diameter":"2.85"})),
+        ("filament",json!({"name":"PLA","filament_type":["PLA"],"filament_density":["1.26"],"filament_id":"DemoPLA","filament_vendor":["Demo"],"filament_max_volumetric_speed":["8.75"],"filament_flow_ratio":"0.99",
+            "filament_retraction_length":["0.42"],"filament_metal_stickiness":["Low"],"filament_retract_when_changing_layer":["1"],"fan_max_speed":"87%","nozzle_temperature":["215"],"hot_plate_temp":["55"]})),
+        ("filament",json!({"name":"PETG","filament_type":"PETG","filament_retraction_length":["nil"],"filament_metal_stickiness":["High"],"filament_diameter":"2.85"})),
     ]);
     assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
     assert_eq!(r.printers.len(), 1);
@@ -70,6 +74,12 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     let printer = &r.printers[&job.printer];
     assert_eq!(&*printer.meta.version, "2.3");
     assert_eq!(printer.data.machine.origin_um, [-100_000, -90_000]);
+    assert_eq!(printer.data.machine.model_id.as_deref(), Some("Demo02"));
+    let pla = &r.materials[&id("PLA")].data;
+    assert_eq!(pla.filament_id.as_deref(), Some("DemoPLA"));
+    assert_eq!(pla.density_g_cm3.as_ref().unwrap().value, 1.26);
+    assert_eq!(pla.vendor.as_deref(), Some("Demo"));
+    assert!(r.materials[&id("PETG")].data.density_g_cm3.is_none());
     assert_eq!(printer.data.tools[1].offset_um, [2500, 3000]);
     assert_eq!(printer.data.firmware.dialect, "klipper");
     assert_eq!(
@@ -86,6 +96,44 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(a.options.planning.profile.build_height_um, 170_000);
     assert_eq!(a.area.excluded[0][0], [0, 0]);
     assert_eq!(a.options.planning.widths.first_um, Some(495));
+    assert_eq!(a.options.planning.wall_resolution.max_deviation_um, 12);
+    assert_eq!(a.options.planning.infill_overlap_percent, 15);
+    assert_eq!(a.options.planning.elephant_foot_um, 75);
+    assert_eq!(&*a.origins[&OptionKey::ElephantFoot], "Foundation");
+    assert_eq!(&*a.origins[&OptionKey::InfillOverlap], "Foundation");
+    let mut edited = job.clone();
+    edited.overrides.bead_shape = Some(slicer::BeadShape::Rounded);
+    let mut opts = a.options;
+    OptionKey::InfillOverlap.set(&mut opts, 0.);
+    OptionKey::ElephantFoot.set(&mut opts, 0.15);
+    edited.overrides.capture(OptionKey::ElephantFoot, &opts);
+    edited.overrides.capture(OptionKey::InfillOverlap, &opts);
+    let resolved = r.resolve(&edited).unwrap();
+    assert_eq!(resolved.options.planning.bead_shape, slicer::BeadShape::Rounded);
+    assert_eq!(
+        resolved.inherited.planning.bead_shape,
+        slicer::BeadShape::Rectangular
+    );
+    assert_eq!(resolved.options.planning.infill_overlap_percent, 0);
+    assert_eq!(resolved.options.planning.elephant_foot_um, 150);
+    assert_eq!(resolved.inherited.planning.elephant_foot_um, 75);
+    edited.overrides.reset(OptionKey::ElephantFoot);
+    assert_eq!(r.resolve(&edited).unwrap().options.planning.elephant_foot_um, 75);
+    assert_eq!(resolved.inherited.planning.infill_overlap_percent, 15);
+    assert_eq!(&*a.origins[&OptionKey::WallResolution], "Foundation");
+    let mut overrides = a.options;
+    OptionKey::WallResolution.set(&mut overrides, 0.);
+    job.overrides.capture(OptionKey::WallResolution, &overrides);
+    assert_eq!(
+        r.resolve(&job)
+            .unwrap()
+            .options
+            .planning
+            .wall_resolution
+            .max_deviation_um,
+        0
+    );
+    job.overrides.reset(OptionKey::WallResolution);
     assert_eq!(a.options.planning.widths.inner_um, 450);
     assert_eq!(a.options.strength.density.percent(), 27);
     assert_eq!(a.options.planning.machine.speed.max_flow_hundredths, 875);
@@ -94,13 +142,78 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(&*a.origins[&OptionKey::OuterWidth], "Quality");
     assert_eq!(&*a.origins[&OptionKey::InnerWidth], "Foundation");
     assert_eq!(&*a.origins[&OptionKey::RetractDistance], "PLA");
-    assert_eq!(a.options.planning.machine.speed.wall_mm_s, 100);
+    let speed = a.options.planning.machine.speed;
+    assert_eq!(speed.wall_mm_s, 100);
+    assert_eq!(speed.bridge_mm_s, 32);
+    let bridges = a.options.planning.bridges;
+    assert!(!bridges.enabled && bridges.thick_external);
+    assert_eq!(bridges.angle_degrees, 135);
+    assert_eq!(bridges.flow_permille, 860);
+    assert_eq!(bridges.nozzle_um, 400);
+    assert_eq!(&*a.origins[&OptionKey::BridgeFlow], "Foundation");
+    assert!(a.options.planning.vertical_shell);
+    assert!(a.options.planning.reduce_infill_retraction);
+    assert!(a.options.planning.machine.retraction.on_layer_change);
+    let mut travel = job.clone();
+    travel.overrides.reduce_infill_retraction = Some(false);
+    travel.overrides.retract_on_layer_change = Some(false);
+    assert!(!travel.overrides.is_empty());
+    let off = r.resolve(&travel).unwrap();
+    assert!(off.inherited.planning.reduce_infill_retraction);
+    assert!(!off.options.planning.reduce_infill_retraction);
+    assert!(!off.options.planning.machine.retraction.on_layer_change);
+    let mut shell_job = job.clone();
+    shell_job.overrides.vertical_shell = Some(false);
+    assert!(!shell_job.overrides.is_empty());
+    let off = r.resolve(&shell_job).unwrap();
+    assert!(off.inherited.planning.vertical_shell);
+    assert!(!off.options.planning.vertical_shell);
+    let mut bridged = job.clone();
+    bridged.overrides.bridges = Some(true);
+    OptionKey::BridgeFlow.set(&mut overrides, 1.15);
+    bridged.overrides.capture(OptionKey::BridgeFlow, &overrides);
+    let active = r.resolve(&bridged).unwrap();
+    assert!(active.options.planning.bridges.enabled);
+    assert_eq!(active.options.planning.bridges.flow_permille, 1150);
+    assert_eq!(active.inherited.planning.bridges.flow_permille, 860);
+    assert_eq!(speed.inner_wall_mm_s, Some(150));
+    assert_eq!(speed.overhang_wall_mm_s, Some(12));
+    assert_eq!(speed.overhang_bands_mm_s, [0, 50, 30, 10]);
+    OptionKey::OverhangHalf.set(&mut overrides, 37.);
+    assert_eq!(OptionKey::OverhangHalf.get(&overrides), 37.);
+    OptionKey::OverhangWallSpeed.set(&mut overrides, 0.);
+    assert_eq!(overrides.planning.machine.speed.overhang_wall_mm_s, None);
+    OptionKey::OverhangWallSpeed.set(&mut overrides, 9.);
+    assert_eq!(OptionKey::OverhangWallSpeed.get(&overrides), 9.);
+    assert_eq!(speed.first_layer_mm_s, Some(50));
+    assert_eq!(speed.first_fill_mm_s, Some(105));
+    assert_eq!(&*a.origins[&OptionKey::FirstLayerSpeed], "Foundation");
+    OptionKey::FirstLayerSpeed.set(&mut overrides, 0.);
+    job.overrides.capture(OptionKey::FirstLayerSpeed, &overrides);
+    assert_eq!(
+        r.resolve(&job)
+            .unwrap()
+            .options
+            .planning
+            .machine
+            .speed
+            .first_layer_mm_s,
+        None
+    );
+    job.overrides.reset(OptionKey::FirstLayerSpeed);
     assert!(a.warnings.is_empty());
     job.active_tool = 1;
     let b = r.resolve(&job).unwrap();
     assert_eq!(b.options.planning.machine.speed.wall_mm_s, 130);
+    assert_eq!(b.options.planning.machine.speed.bridge_mm_s, 24);
+    assert_eq!(b.options.planning.bridges.nozzle_um, 600);
+    assert_eq!(b.options.planning.machine.speed.inner_wall_mm_s, Some(170));
+    assert_eq!(b.options.planning.machine.speed.overhang_wall_mm_s, None);
+    assert_eq!(b.options.planning.machine.speed.first_fill_mm_s, Some(110));
     assert_eq!(b.options.planning.machine.extrusion.filament_diameter_um, 2850);
     assert_eq!(b.options.planning.machine.retraction.distance_um, 550);
+    assert!(b.options.planning.machine.retraction.on_layer_change);
+    assert!(!b.options.planning.reduce_infill_retraction);
     assert_eq!(b.area.reach[0], [20_000, 0]);
     assert_eq!(b.area.reach_height_um, Some(155_000));
     assert!(b.warnings.iter().any(|s| s.contains("excludes PETG")));
@@ -143,11 +256,12 @@ fn malformed_presets_are_isolated_and_fallbacks_are_visible() {
 fn imported_thermal_cooling_and_firmware_reach_the_job_without_templates() {
     let r=Bundle::new().load(vec![
         ("machine",json!({"name":"Printer","printable_area":["-50x-50","50x-50","50x50","-50x50"],
-            "nozzle_diameter":"0.4","printable_height":"100","gcode_flavor":"klipper","machine_start_gcode":"START_SECRET","machine_end_gcode":"END_SECRET"})),
+            "nozzle_diameter":"0.4","printable_height":"100","gcode_flavor":"klipper","auxiliary_fan":"1","machine_start_gcode":"START_SECRET","machine_end_gcode":"END_SECRET"})),
         ("process",json!({"name":"Standard","layer_height":"0.2"})),
-        ("filament",json!({"name":"Parent","instantiation":"false","nozzle_temperature":"205","hot_plate_temp":55,"fan_min_speed":"25%","fan_max_speed":"88%","fan_cooling_layer_time":"13.5","close_fan_the_first_x_layers":"2","first_x_layer_fan_speed":"5%","slow_down_layer_time":"7.25","slow_down_min_speed":"12"})),
+        ("filament",json!({"name":"Parent","instantiation":"false","nozzle_temperature":"205","hot_plate_temp":55,
+            "additional_cooling_fan_speed":["70"],"close_additional_fan_first_x_layers":["1"],"additional_fan_full_speed_layer":["0"],"fan_min_speed":"25%","fan_max_speed":"88%","fan_cooling_layer_time":"13.5","close_fan_the_first_x_layers":"2","first_x_layer_fan_speed":"5%","slow_down_layer_time":"7.25","slow_down_min_speed":"12"})),
         ("filament",json!({"name":"PLA","inherits":"Parent","nozzle_temperature_initial_layer":215,"filament_start_gcode":"VENDOR_PURGE"})),
-        ("filament",json!({"name":"Other","inherits":"Parent","slow_down_for_layer_cooling":"0"})),
+        ("filament",json!({"name":"Other","inherits":"Parent","additional_fan_full_speed_layer":"3","slow_down_for_layer_cooling":"0"})),
         ("filament",json!({"name":"Bad fan","inherits":"Parent","fan_max_speed":"101%"})),
     ]);
     assert_eq!(r.diagnostics.len(), 1);
@@ -158,6 +272,19 @@ fn imported_thermal_cooling_and_firmware_reach_the_job_without_templates() {
     let settings = o.planning.job;
     assert_eq!(settings.firmware.dialect, slicer::Dialect::Klipper);
     assert_eq!(settings.firmware.origin_um, [-50000, -50000]);
+    assert_eq!(r.printers[&job.printer].data.firmware.auxiliary_fan, Some(true));
+    assert_eq!(
+        r.materials[&id("PLA")].data.auxiliary_fan,
+        Some(slicer::AuxiliaryFanSettings {
+            off_layers: 1,
+            percent: 70
+        })
+    );
+    assert!(r.materials[&id("Other")].data.auxiliary_fan.is_none());
+    assert!(
+        settings.auxiliary_fan.is_none(),
+        "generic dialect must not inherit the X1C fan channel"
+    );
     assert_eq!(
         settings.thermal,
         slicer::ThermalSettings {
@@ -233,7 +360,9 @@ fn startup_bundle() -> Registry {
                 "name":"Standard", "print_extruder_id":["1","1"],
                 "print_extruder_variant":["High Flow","Standard"], "layer_height":0.2,
                 "outer_wall_line_width":0.42, "outer_wall_speed":[350,200],
-                "default_acceleration":["999","10000"], "outer_wall_acceleration":[888,5000]
+                "default_acceleration":["999","10000"], "outer_wall_acceleration":[888,5000],
+                "sparse_infill_acceleration":["500","65%"],"initial_layer_travel_acceleration":[1000,6000],
+                "top_surface_acceleration":[1500,2000], "travel_short_distance_acceleration":[120,250]
             }),
         ),
         (
@@ -386,6 +515,42 @@ fn reload_preview_uses_the_first_printed_position_and_scoped_filament_settings()
 }
 
 #[test]
+fn acceleration_preserves_tool_variant_provenance_ratios_and_template_overrides() {
+    let r = startup_bundle();
+    let mut job = r.job_for(&id("Printer"), None).unwrap();
+    let mut o = r.resolve(&job).unwrap().options;
+    let a = o.planning.acceleration;
+    assert_eq!(
+        (
+            a.default,
+            a.outer,
+            a.sparse,
+            a.top,
+            a.first_travel,
+            a.short_travel
+        ),
+        (10000, 5000, 6500, 2000, 6000, 250)
+    );
+    o.planning.acceleration.default = 8000;
+    o.planning.acceleration.outer = 3000;
+    for key in [OptionKey::DefaultAccel, OptionKey::OuterAccel] {
+        job.overrides.capture(key, &o);
+    }
+    let changed = r.resolve(&job).unwrap();
+    assert_eq!(changed.options.planning.acceleration.sparse, 5200);
+    assert_eq!(&*changed.origins[&OptionKey::DefaultAccel], "Job override");
+    assert_eq!(&*changed.origins[&OptionKey::TopAccel], "Standard");
+    let report = start_preview(&r, &job, &slicer::Slicer::default());
+    assert!(startup(&report).contains("8000 3000"));
+    o.planning.acceleration.sparse = 1234;
+    job.overrides.capture(OptionKey::SparseAccel, &o);
+    assert_eq!(
+        r.resolve(&job).unwrap().options.planning.acceleration.sparse,
+        1234
+    );
+}
+
+#[test]
 fn selected_plate_controls_thermal_targets_and_startup_without_reslicing() {
     use profiles::BedSurface;
     let r = startup_bundle();
@@ -446,4 +611,33 @@ fn purge_settings_use_real_limits_and_explicit_values_take_precedence() {
     ] {
         assert!(errors.iter().any(|e| e.message.contains(name)), "{errors:?}");
     }
+}
+
+#[test]
+fn material_can_replace_process_overhangs_before_job_overrides() {
+    let r=Bundle::new().load(vec![
+        ("machine",json!({"name":"Good","printable_area":["0x0","250x0","250x210","0x210"],"nozzle_diameter":0.4,"printable_height":200})),
+        ("process",json!({"name":"Standard","layer_height":0.2,"bridge_speed":50,"enable_overhang_speed":1,"overhang_totally_speed":10,"overhang_2_4_speed":50})),
+        ("process",json!({"name":"Invalid units","overhang_2_4_speed":"50%"})),
+        ("filament",json!({"name":"Material","filament_diameter":"1.75","override_process_overhang_speed":1,
+            "filament_extruder_variant":["High Flow","Standard"],"filament_enable_overhang_speed":[0,1],
+            "filament_bridge_speed":[35,25],"filament_overhang_totally_speed":[15,9],"filament_overhang_2_4_speed":[50,31]})),
+    ]);
+    assert!(!r.processes.contains_key(&id("Invalid units")));
+    let mut job = r.job_for(&id("Good"), None).unwrap();
+    let a = r.resolve(&job).unwrap();
+    let speed = a.options.planning.machine.speed;
+    assert_eq!(speed.bridge_mm_s, 25);
+    assert_eq!(speed.overhang_wall_mm_s, Some(9));
+    assert_eq!(speed.overhang_bands_mm_s, [0, 31, 0, 0]);
+    assert_eq!(&*a.origins[&OptionKey::OverhangHalf], "Material");
+    let mut options = a.options;
+    OptionKey::OverhangHalf.set(&mut options, 18.);
+    job.overrides.capture(OptionKey::OverhangHalf, &options);
+    let b = r.resolve(&job).unwrap();
+    assert_eq!(
+        b.options.planning.machine.speed.overhang_bands_mm_s,
+        [0, 18, 0, 0]
+    );
+    assert_eq!(&*b.origins[&OptionKey::OverhangHalf], "Job override");
 }

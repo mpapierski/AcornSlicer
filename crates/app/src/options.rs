@@ -13,6 +13,7 @@ pub enum OptionGroup {
     Strength,
     Filament,
     Speed,
+    FeatureAcceleration,
     Retraction,
     Velocity,
     Acceleration,
@@ -33,6 +34,7 @@ impl OptionGroup {
             OptionGroup::Strength => "Walls, skins and infill",
             OptionGroup::Filament => "Filament and flow",
             OptionGroup::Speed => "Move speeds",
+            OptionGroup::FeatureAcceleration => "Feature acceleration",
             OptionGroup::Retraction => "Retraction",
         }
     }
@@ -85,12 +87,18 @@ impl OptionEditor for OptionKey {
             Self::FirstFan => field("Initial fan", "%", 5.0, 0.0, 100.0, 0),
             Self::FanMin => field("Minimum fan", "%", 5.0, 0.0, 100.0, 0),
             Self::FanMax => field("Maximum fan", "%", 5.0, 0.0, 100.0, 0),
+            Self::AuxiliaryFan => field("Auxiliary fan", "%", 5.0, 0.0, 100.0, 0),
+            Self::AuxiliaryOffLayers => field("Aux off for layers", "", 1.0, 0.0, 100.0, 0),
             Self::FanThreshold => field("Fan threshold", "s", 1.0, 0.0, 600.0, 2),
             Self::MinLayerTime => field("Minimum layer time", "s", 0.5, 0.0, 600.0, 2),
             Self::MinPrintSpeed => field("Minimum print speed", "mm/s", 1.0, 1.0, 500.0, 0),
+            Self::ApproachLift => field("X1C approach lift", "mm", 0.05, 0.05, 5.0, 2),
             Self::StartupPrime => field("Startup prime", "mm³", 0.1, 0.0, 100.0, 2),
             Self::ParkLift => field("Park lift", "mm", 0.5, 0.0, 100.0, 2),
             Self::FirstWidth => field("First width (0 = auto)", "mm", 0.01, 0., 3., 3),
+            Self::ElephantFoot => field("Elephant foot (0 = off)", "mm", 0.005, 0., 0.5, 3),
+            Self::InfillOverlap => field("Infill/wall overlap", "%", 1., 0., 50., 0),
+            Self::WallResolution => field("Wall resolution (0 = off)", "mm", 0.001, 0., 0.1, 3),
             Self::OuterWidth => field("Outer wall width", "mm", 0.01, 0.05, 3., 3),
             Self::InnerWidth => field("Inner wall width", "mm", 0.01, 0.05, 3., 3),
             Self::SolidWidth => field("Solid width", "mm", 0.01, 0.05, 3., 3),
@@ -110,10 +118,30 @@ impl OptionEditor for OptionKey {
             Self::MaxFlow => field("Max volumetric flow", "mm³/s", 0.5, 0.01, 500.0, 2),
             Self::RetractDistance => field("Distance", "mm", 0.1, 0.0, 20.0, 2),
             Self::MinTravel => field("Minimum XY travel", "mm", 0.5, 0.0, 500.0, 2),
-            Self::WallSpeed => field("Walls", "mm/s", 5.0, 1.0, 1000.0, 0),
+            Self::InnerWallSpeed => field("Inner walls (0 = outer)", "mm/s", 5.0, 0.0, 1000.0, 0),
+            Self::FirstLayerSpeed => field("First layer (0 = auto)", "mm/s", 5.0, 0.0, 1000.0, 0),
+            Self::FirstFillSpeed => field("First bottom fill (0 = auto)", "mm/s", 5.0, 0.0, 1000.0, 0),
+            Self::WallSpeed => field("Outer walls", "mm/s", 5.0, 1.0, 1000.0, 0),
             Self::InfillSpeed => field("Sparse infill", "mm/s", 5.0, 1.0, 1000.0, 0),
+            Self::BridgeAngle => field("Bridge angle (0 = auto)", "°", 1., 0., 180., 0),
+            Self::BridgeFlow => field("Bridge flow", "×", 0.01, 0.1, 2., 3),
+            Self::BridgeSpeed => field("Bridges", "mm/s", 5., 1., 500., 0),
+            Self::OverhangWallSpeed => field("Unsupported walls (0 = off)", "mm/s", 1., 0., 500., 0),
+            Self::OverhangQuarter => field("Overhang 25% (0 = normal)", "mm/s", 1., 0., 500., 0),
+            Self::OverhangHalf => field("Overhang 50% (0 = normal)", "mm/s", 1., 0., 500., 0),
+            Self::OverhangThreeQuarters => field("Overhang 75% (0 = normal)", "mm/s", 1., 0., 500., 0),
+            Self::OverhangFull => field("Overhang 100% (0 = normal)", "mm/s", 1., 0., 500., 0),
             Self::SkinSpeed => field("Top and bottom skins", "mm/s", 5.0, 1.0, 1000.0, 0),
             Self::TravelSpeed => field("Travel", "mm/s", 5.0, 1.0, 1000.0, 0),
+            Self::DefaultAccel => field("Default (0 = off)", "mm/s²", 50., 0., 100000., 0),
+            Self::FirstAccel => field("First layer", "mm/s²", 50., 0., 100000., 0),
+            Self::OuterAccel => field("Outer walls", "mm/s²", 50., 0., 100000., 0),
+            Self::InnerAccel => field("Inner walls", "mm/s²", 50., 0., 100000., 0),
+            Self::TopAccel => field("Top surfaces", "mm/s²", 50., 0., 100000., 0),
+            Self::SparseAccel => field("Sparse infill", "mm/s²", 50., 0., 100000., 0),
+            Self::TravelAccel => field("Travel", "mm/s²", 50., 0., 100000., 0),
+            Self::FirstTravelAccel => field("First layer travel", "mm/s²", 50., 0., 100000., 0),
+            Self::ShortTravelAccel => field("Short trips to outer walls", "mm/s²", 50., 0., 100000., 0),
             Self::RetractSpeed => field("Retract and prime", "mm/s", 1.0, 1.0, 200.0, 0),
             OptionKey::Walls | OptionKey::TopLayers | OptionKey::BottomLayers => OptionSpec {
                 label: match self {
@@ -177,14 +205,21 @@ impl OptionEditor for OptionKey {
             | Self::FirstFan
             | Self::FanMin
             | Self::FanMax
+            | Self::AuxiliaryFan
+            | Self::AuxiliaryOffLayers
             | Self::FanThreshold
             | Self::MinLayerTime
             | Self::MinPrintSpeed => OptionGroup::Cooling,
-            Self::StartupPrime | Self::ParkLift => OptionGroup::Lifecycle,
+            Self::ApproachLift | Self::StartupPrime | Self::ParkLift => OptionGroup::Lifecycle,
             OptionKey::Walls | OptionKey::Infill | OptionKey::TopLayers | OptionKey::BottomLayers => {
                 OptionGroup::Strength
             }
-            Self::OuterWidth
+            Self::InfillOverlap
+            | Self::BridgeAngle
+            | Self::BridgeFlow
+            | Self::ElephantFoot
+            | Self::WallResolution
+            | Self::OuterWidth
             | Self::InnerWidth
             | Self::SolidWidth
             | Self::SparseWidth
@@ -193,11 +228,32 @@ impl OptionEditor for OptionKey {
             | OptionKey::FirstLayerHeight => OptionGroup::Quality,
             OptionKey::BedWidth | OptionKey::BedDepth | Self::BuildHeight => OptionGroup::Bed,
             Self::MaxX | Self::MaxY | Self::MaxZ => OptionGroup::Velocity,
+            Self::DefaultAccel
+            | Self::FirstAccel
+            | Self::OuterAccel
+            | Self::InnerAccel
+            | Self::TopAccel
+            | Self::SparseAccel
+            | Self::TravelAccel
+            | Self::FirstTravelAccel
+            | Self::ShortTravelAccel => OptionGroup::FeatureAcceleration,
             Self::AccelX | Self::AccelY | Self::AccelZ | Self::Junction => OptionGroup::Acceleration,
             Self::HeadRadius | Self::GantryHeight => OptionGroup::Clearance,
 
             Self::Diameter | Self::Multiplier | Self::MaxFlow => OptionGroup::Filament,
-            Self::WallSpeed | Self::InfillSpeed | Self::SkinSpeed | Self::TravelSpeed => OptionGroup::Speed,
+            Self::WallSpeed
+            | Self::InnerWallSpeed
+            | Self::FirstLayerSpeed
+            | Self::FirstFillSpeed
+            | Self::InfillSpeed
+            | Self::BridgeSpeed
+            | Self::OverhangWallSpeed
+            | Self::OverhangQuarter
+            | Self::OverhangHalf
+            | Self::OverhangThreeQuarters
+            | Self::OverhangFull
+            | Self::SkinSpeed
+            | Self::TravelSpeed => OptionGroup::Speed,
             Self::RetractDistance | Self::RetractSpeed | Self::MinTravel => OptionGroup::Retraction,
         }
     }
@@ -340,6 +396,7 @@ mod tests {
                 key.group(),
                 OptionGroup::Filament
                     | OptionGroup::Speed
+                    | OptionGroup::FeatureAcceleration
                     | OptionGroup::Retraction
                     | OptionGroup::Velocity
                     | OptionGroup::Acceleration

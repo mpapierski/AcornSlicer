@@ -50,7 +50,7 @@ fn cross(a: XY, b: XY) -> f64 {
 fn along(p: XY, d: XY, t: f64) -> XY {
     [p[0] + d[0] * t, p[1] + d[1] * t]
 }
-fn distance2(p: XY, a: XY, b: XY) -> f64 {
+pub(crate) fn distance2(p: XY, a: XY, b: XY) -> f64 {
     let v = sub(b, a);
     let len = dot(v, v);
     let t = if len == 0. {
@@ -66,7 +66,7 @@ fn edges(ring: &[Point]) -> impl Iterator<Item = (XY, XY)> {
         .zip(ring.iter().cycle().skip(1))
         .map(|(a, b)| (a.map(|n| n as f64), b.map(|n| n as f64)))
 }
-fn contains(ring: &[Point], [x, y]: XY) -> bool {
+pub(super) fn contains(ring: &[Point], [x, y]: XY) -> bool {
     let mut inside = false;
     for (a, b) in edges(ring) {
         if distance2([x, y], a, b) < 1e-10 {

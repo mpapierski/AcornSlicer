@@ -5,14 +5,26 @@ use crate::{
 };
 use pipeline::{Artifact, Result, Stage};
 
+/// What to do when a layer is still too short at minimum feed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CoolingAtFloor {
+    /// Come to a real stop and dwell at the last path endpoint.
+    #[default]
+    Dwell,
+    /// Keep moving and expose the remaining time deficit for inspection.
+    Continue,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SlowdownSettings {
+    pub at_floor: CoolingAtFloor,
     pub min_layer_ms: u32,
     pub min_print_mm_s: u32,
 }
 impl Default for SlowdownSettings {
     fn default() -> Self {
         Self {
+            at_floor: CoolingAtFloor::Dwell,
             min_layer_ms: 0,
             min_print_mm_s: 10,
         }
@@ -51,11 +63,16 @@ impl Stage for Slowdown {
     );
     type Output = KinematicPlan;
     const NAME: &'static str = "Slowdown";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
-            "Minimum {:.3} s · floor {} mm/s · wait at floor",
+            "Target {:.3} s · floor {} mm/s · {}",
             self.settings.min_layer_ms as f64 / 1000.,
-            self.settings.min_print_mm_s
+            self.settings.min_print_mm_s,
+            match self.settings.at_floor {
+                CoolingAtFloor::Dwell => "wait at floor",
+                CoolingAtFloor::Continue => "continue at floor",
+            }
         )
     }
     fn run(&self, input: &Self::Input) -> Result<KinematicPlan> {
@@ -101,8 +118,10 @@ impl Stage for Slowdown {
             if bound(0.) < target {
                 // A possible dwell requires a real XYZ stop. Recompute the
                 // remaining delay after acceleration and braking are known.
-                stops.push(run.moves.end);
-                short.push(run);
+                if self.settings.at_floor == CoolingAtFloor::Dwell {
+                    stops.push(run.moves.end);
+                    short.push(run);
+                }
             } else {
                 let mut high = 1.;
                 for _ in 0..22 {
@@ -193,6 +212,9 @@ impl Stage for LayerTimes {
 pub struct LayerControl {
     pub run: LayerRun,
     pub fan_percent: u32,
+    pub auxiliary_percent: Option<u32>,
+    /// Unmet target after slowdown and any dwell. This is diagnostic only.
+    pub shortfall_ms: u32,
     pub dwell_ms: u32,
 }
 
@@ -210,6 +232,7 @@ impl CoolingPlan {
 #[derive(Hash)]
 pub(crate) struct Cooling {
     pub fan: FanSettings,
+    pub auxiliary: Option<crate::AuxiliaryFanSettings>,
     pub full_fan_ms: u32,
 }
 impl Stage for Cooling {
@@ -218,15 +241,25 @@ impl Stage for Cooling {
     const NAME: &'static str = "Cooling";
     fn settings(&self) -> String {
         let f = self.fan;
-        format!(
+        let mut settings = format!(
             "First {} layers {}% · regular {}–{}%",
             f.first_layers, f.first_percent, f.min_percent, f.max_percent
-        )
+        );
+        if let Some(aux) = self.auxiliary {
+            settings.push_str(&format!(
+                " · auxiliary {}% after {} layers",
+                aux.percent, aux.off_layers
+            ));
+        }
+        settings
     }
     fn run(&self, input: &Self::Input) -> Result<CoolingPlan> {
         let f = self.fan;
         if f.first_percent > 100 || f.min_percent > 100 || f.max_percent > 100 {
             return Err("Part fan must be between 0 and 100%".into());
+        }
+        if self.auxiliary.is_some_and(|aux| aux.percent > 100) {
+            return Err("Auxiliary fan must be between 0 and 100%".into());
         }
         let mut controls = Vec::with_capacity(input.len());
         // Drive the curve from the uncooled layer time. A wait or extra
@@ -248,6 +281,14 @@ impl Stage for Cooling {
             controls.push(LayerControl {
                 run: run.clone(),
                 fan_percent,
+                auxiliary_percent: self.auxiliary.map(|aux| {
+                    if run.layer.0 < (aux.off_layers as usize) {
+                        0
+                    } else {
+                        aux.percent
+                    }
+                }),
+                shortfall_ms: u64::from(self.full_fan_ms).saturating_sub(layer.duration_ms) as u32,
                 dwell_ms: layer.dwell_ms,
             });
         }

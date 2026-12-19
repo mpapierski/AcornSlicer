@@ -9,6 +9,7 @@ use std::hash::{Hash, Hasher};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MachineProfile {
     pub axes: AxisLimits,
+    pub controller: Option<crate::ControllerLimits>,
     pub junction_deviation_um: u32,
     pub build_height_um: u32,
     pub clearance: ToolheadClearance,
@@ -24,6 +25,7 @@ pub struct ToolheadClearance {
 
 impl MachineProfile {
     pub const STANDARD: Self = Self {
+        controller: None,
         axes: AxisLimits {
             velocity_mm_s: [300, 300, 12],
             acceleration_mm_s2: [3000, 3000, 150],
@@ -36,6 +38,7 @@ impl MachineProfile {
         },
     };
     pub const COMPACT: Self = Self {
+        controller: None,
         axes: AxisLimits {
             velocity_mm_s: [120, 120, 8],
             acceleration_mm_s2: [800, 800, 80],

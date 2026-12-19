@@ -164,8 +164,13 @@ impl Reader<'_> {
                 .map(|s| ring(&s.join(","), origin_um))
                 .collect::<Result<_, _>>()?
         };
+        let model = self.text("printer_model", 0).unwrap_or_else(|| name.into());
+        if bambu && model == "Bambu Lab X1 Carbon" {
+            motion.controller = self.controller_limits(motion.axes);
+        }
         let machine = MachineProfile {
-            model: self.text("printer_model", 0).unwrap_or_else(|| name.into()),
+            model_id: self.text("printer_model_id", 0),
+            model,
             bed_um,
             origin_um,
             printable,
@@ -190,6 +195,9 @@ impl Reader<'_> {
                 .number("retraction_length", slot, 1000.)?
                 .unwrap_or(r.distance_um);
             r.speed_mm_s = self.positive("retraction_speed", slot, 1., r.speed_mm_s)?;
+            r.on_layer_change = self
+                .sourced_flag("retract_when_changing_layer", slot)
+                .is_some_and(|s| s.value);
             r.min_travel_um = self
                 .number("retraction_minimum_travel", slot, 1000.)?
                 .unwrap_or(r.min_travel_um);
@@ -244,6 +252,7 @@ impl Reader<'_> {
             dialect: self.text("gcode_flavor", 0).unwrap_or_else(|| "Unknown".into()),
             heated_bed: self.flag("has_heated_bed"),
             part_fan: self.flag("has_part_cooling_fan"),
+            auxiliary_fan: self.flag("auxiliary_fan"),
             relative_e: self.flag("supports_relative_e"),
             supports_arcs: self.flag("enable_arc_fitting"),
             firmware_retraction: self.flag("use_firmware_retraction"),
@@ -280,6 +289,8 @@ impl Reader<'_> {
             (FirstFan, "first_x_layer_fan_speed"),
             (FanMin, "fan_min_speed"),
             (FanMax, "fan_max_speed"),
+            (AuxiliaryFan, "additional_cooling_fan_speed"),
+            (AuxiliaryOffLayers, "close_additional_fan_first_x_layers"),
             (FanThreshold, "fan_cooling_layer_time"),
             (MinLayerTime, "slow_down_layer_time"),
             (MinPrintSpeed, "slow_down_min_speed"),
@@ -331,7 +342,32 @@ impl Reader<'_> {
         let fan_min_percent = fan_percent("fan_min_speed")?;
         let fan_max_percent = fan_percent("fan_max_speed")?;
         let first_fan_percent = fan_percent("first_x_layer_fan_speed")?;
+        // Preserve the difference between an explicitly disabled fan and
+        // an unknown policy. Ramped auxiliary cooling needs a separate curve.
+        let auxiliary_fan = match (
+            fan_percent("additional_cooling_fan_speed")?,
+            self.number("close_additional_fan_first_x_layers", 0, 1.)?,
+            self.number("additional_fan_full_speed_layer", 0, 1.)?,
+        ) {
+            (Some(percent), Some(off_layers), Some(0)) => {
+                Some(slicer::AuxiliaryFanSettings { off_layers, percent })
+            }
+            _ => None,
+        };
+        let overhang_override = if self
+            .sourced_flag("override_process_overhang_speed", i)
+            .is_some_and(|s| s.value)
+        {
+            Some(self.overhang(i, true)?)
+        } else {
+            None
+        };
         Ok(MaterialProfile {
+            overhang_override,
+            auxiliary_fan,
+            filament_id: self.text("filament_id", 0).filter(|s| !s.is_empty()),
+            density_g_cm3: self.optional_setting("filament_density", 0, |n: &f64| n.is_finite() && *n > 0.),
+            vendor: self.text("filament_vendor", 0),
             kind: self.text("filament_type", 0).unwrap_or_else(|| "Unknown".into()),
             extrusion: ExtrusionSettings {
                 filament_diameter_um: self.positive("filament_diameter", 0, 1000., 1750)?,
@@ -367,6 +403,18 @@ impl Reader<'_> {
             retract_speed_mm_s: self
                 .number("filament_retraction_speed", i, 1.)?
                 .filter(|v| *v > 0),
+            retract_on_layer_change: self
+                .sourced_flag("filament_retract_when_changing_layer", i)
+                .map(|s| s.value),
+            // Studio treats an unspecified stickiness as Low. Limit this
+            // fallback to its own PLA profiles, fail closed for other materials.
+            allow_auto_reduction: match self.text("filament_metal_stickiness", i).as_deref() {
+                Some("Low") => true,
+                Some("None") | None => {
+                    self.vendor == "Bambulab" && self.text("filament_type", 0).as_deref() == Some("PLA")
+                }
+                _ => false,
+            },
             retract_min_travel_um: self.number("filament_retraction_minimum_travel", i, 1000.)?,
             compatible_processes: self.ids("compatible_prints"),
         })
@@ -387,16 +435,130 @@ impl Reader<'_> {
         }
         Ok(width)
     }
+    // A partial profile cannot supply safe machine setup commands. In
+    // particular never substitute the native XYZ defaults for missing fields.
+    fn controller_limits(&mut self, axes: slicer::AxisLimits) -> Option<slicer::ControllerLimits> {
+        let mut read = |key, scale| self.number(key, 0, scale).ok().flatten().filter(|v| *v > 0);
+        for key in [
+            "machine_max_speed_x",
+            "machine_max_speed_y",
+            "machine_max_speed_z",
+            "machine_max_acceleration_x",
+            "machine_max_acceleration_y",
+            "machine_max_acceleration_z",
+        ] {
+            read(key, 1.)?;
+        }
+        Some(slicer::ControllerLimits {
+            axes,
+            e_velocity_mm_s: read("machine_max_speed_e", 1.)?,
+            e_acceleration_mm_s2: read("machine_max_acceleration_e", 1.)?,
+            print_mm_s2: read("machine_max_acceleration_extruding", 1.)?,
+            retract_mm_s2: read("machine_max_acceleration_retracting", 1.)?,
+            jerk_hundredths: [
+                read("machine_max_jerk_x", 100.)?,
+                read("machine_max_jerk_y", 100.)?,
+                read("machine_max_jerk_z", 100.)?,
+                read("machine_max_jerk_e", 100.)?,
+            ],
+        })
+    }
+
+    fn overhang(&mut self, i: usize, filament: bool) -> Result<OverhangSpeeds, String> {
+        let switch = if filament {
+            "filament_enable_overhang_speed"
+        } else {
+            "enable_overhang_speed"
+        };
+        let enabled = self.sourced_flag(switch, i).is_some_and(|s| s.value);
+        let mut read = |field, process_key, material_key| -> Result<Option<u32>, String> {
+            let key = if filament { material_key } else { process_key };
+            self.origin(field, key);
+            if self.text(key, i).is_some_and(|s| s.ends_with('%')) {
+                return Err(format!("Expected absolute speed for {key}"));
+            }
+            self.number(key, i, 1.)
+        };
+        let bridge_mm_s = read(BridgeSpeed, "bridge_speed", "filament_bridge_speed")?
+            .unwrap_or(slicer::SpeedSettings::default().bridge_mm_s);
+        if bridge_mm_s == 0 {
+            return Err("Expected positive bridge speed".into());
+        }
+        let unsupported = read(
+            OverhangWallSpeed,
+            "overhang_totally_speed",
+            "filament_overhang_totally_speed",
+        )?;
+        let bands_mm_s = [
+            read(
+                OverhangQuarter,
+                "overhang_1_4_speed",
+                "filament_overhang_1_4_speed",
+            )?
+            .unwrap_or(0),
+            read(OverhangHalf, "overhang_2_4_speed", "filament_overhang_2_4_speed")?.unwrap_or(0),
+            read(
+                OverhangThreeQuarters,
+                "overhang_3_4_speed",
+                "filament_overhang_3_4_speed",
+            )?
+            .unwrap_or(0),
+            read(OverhangFull, "overhang_4_4_speed", "filament_overhang_4_4_speed")?.unwrap_or(0),
+        ];
+        Ok(OverhangSpeeds {
+            bridge_mm_s,
+            unsupported_mm_s: unsupported.filter(|&v| enabled && v > 0),
+            bands_mm_s,
+        })
+    }
+
     fn speeds(&mut self, i: usize) -> Result<ProcessSpeeds, String> {
         let d = ProcessSpeeds::default();
+        let default_acceleration = self.nonnegative("default_acceleration", i);
+        let initial_layer_acceleration = self.nonnegative("initial_layer_acceleration", i);
+        let outer_wall_acceleration = self.nonnegative("outer_wall_acceleration", i);
+        let rate = |a: &Option<Sourced<f64>>| a.as_ref().map_or(0, |v| v.value.round() as u32);
+        let default = rate(&default_acceleration);
+        let sparse_key = "sparse_infill_acceleration";
+        let sparse_percent = self
+            .text(sparse_key, i)
+            .and_then(|v| v.strip_suffix('%')?.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.);
+        let sparse = if let Some(pct) = sparse_percent {
+            (f64::from(default) * pct / 100.).round() as u32
+        } else {
+            self.number(sparse_key, i, 1.)?.unwrap_or(0)
+        };
         Ok(ProcessSpeeds {
+            acceleration: slicer::AccelerationSettings {
+                default,
+                first: rate(&initial_layer_acceleration),
+                outer: rate(&outer_wall_acceleration),
+                sparse,
+                inner: self.number("inner_wall_acceleration", i, 1.)?.unwrap_or(0),
+                top: self.number("top_surface_acceleration", i, 1.)?.unwrap_or(0),
+                travel: self.number("travel_acceleration", i, 1.)?.unwrap_or(0),
+                first_travel: self
+                    .number("initial_layer_travel_acceleration", i, 1.)?
+                    .unwrap_or(0),
+                short_travel: self
+                    .number("travel_short_distance_acceleration", i, 1.)?
+                    .unwrap_or(0),
+            },
+            sparse_percent,
+            inner_wall_mm_s: self.number("inner_wall_speed", i, 1.)?.filter(|&v| v != 0),
+            first_layer_mm_s: self.number("initial_layer_speed", i, 1.)?.filter(|&v| v != 0),
+            first_fill_mm_s: self
+                .number("initial_layer_infill_speed", i, 1.)?
+                .filter(|&v| v != 0),
             wall_mm_s: self.positive("outer_wall_speed", i, 1., d.wall_mm_s)?,
+            overhang: self.overhang(i, false)?,
             skin_mm_s: self.positive("internal_solid_infill_speed", i, 1., d.skin_mm_s)?,
             infill_mm_s: self.positive("sparse_infill_speed", i, 1., d.infill_mm_s)?,
             travel_mm_s: self.positive("travel_speed", i, 1., d.travel_mm_s)?,
-            default_acceleration: self.nonnegative("default_acceleration", i),
-            initial_layer_acceleration: self.nonnegative("initial_layer_acceleration", i),
-            outer_wall_acceleration: self.nonnegative("outer_wall_acceleration", i),
+            default_acceleration,
+            initial_layer_acceleration,
+            outer_wall_acceleration,
         })
     }
     pub(super) fn process(&mut self) -> Result<ProcessProfile, String> {
@@ -404,13 +566,30 @@ impl Reader<'_> {
             (LayerHeight, "layer_height"),
             (FirstLayerHeight, "initial_layer_print_height"),
             (Walls, "wall_loops"),
+            (ElephantFoot, "elefant_foot_compensation"),
+            (WallResolution, "resolution"),
+            (InfillOverlap, "infill_wall_overlap"),
             (TopLayers, "top_shell_layers"),
             (BottomLayers, "bottom_shell_layers"),
             (Infill, "sparse_infill_density"),
             (WallSpeed, "outer_wall_speed"),
+            (InnerWallSpeed, "inner_wall_speed"),
+            (FirstLayerSpeed, "initial_layer_speed"),
+            (FirstFillSpeed, "initial_layer_infill_speed"),
             (InfillSpeed, "sparse_infill_speed"),
+            (BridgeAngle, "bridge_angle"),
+            (BridgeFlow, "bridge_flow"),
             (SkinSpeed, "internal_solid_infill_speed"),
             (TravelSpeed, "travel_speed"),
+            (DefaultAccel, "default_acceleration"),
+            (FirstAccel, "initial_layer_acceleration"),
+            (OuterAccel, "outer_wall_acceleration"),
+            (InnerAccel, "inner_wall_acceleration"),
+            (TopAccel, "top_surface_acceleration"),
+            (SparseAccel, "sparse_infill_acceleration"),
+            (TravelAccel, "travel_acceleration"),
+            (FirstTravelAccel, "initial_layer_travel_acceleration"),
+            (ShortTravelAccel, "travel_short_distance_acceleration"),
         ] {
             self.origin(field, key);
         }
@@ -442,6 +621,66 @@ impl Reader<'_> {
             self.origin(FirstWidth, "initial_layer_line_width");
             None
         };
+        if self.vendor == "Bambulab" {
+            p.bridges.enabled = true;
+            p.plane_side = mesh::PlaneSide::Solid;
+            p.bead_shape = slicer::BeadShape::Rounded;
+        }
+        // Studio supplies this default in the resolved listing even
+        // when the process JSON omits the switch.
+        p.vertical_shell = match self.text("ensure_vertical_shell_thickness", 0).as_deref() {
+            Some("enabled" | "1" | "true") => true,
+            Some("disabled" | "0" | "false") => false,
+            None => self.vendor == "Bambulab",
+            Some(mode) => {
+                self.meta
+                    .diagnostics
+                    .push(format!("Unsupported vertical shell mode · {mode}"));
+                false
+            }
+        };
+        p.infill_retraction = match self.text("reduce_infill_retraction_mode", 0).as_deref() {
+            Some("Auto") => InfillRetraction::Auto,
+            Some("Enabled") => InfillRetraction::Enabled,
+            Some("Disabled") => InfillRetraction::Disabled,
+            None if self.flag("reduce_infill_retraction") == Some(true) => InfillRetraction::Enabled,
+            None => InfillRetraction::Disabled,
+            Some(mode) => {
+                self.meta
+                    .diagnostics
+                    .push(format!("Unsupported infill retraction mode · {mode}"));
+                InfillRetraction::Disabled
+            }
+        };
+        // Bambu's field may also be a distance. Never read a millimetre
+        // value as a percentage when importing an unfamiliar bundle.
+        if let Some(raw) = self.text("infill_wall_overlap", 0) {
+            if let Some(percent) = raw.strip_suffix('%') {
+                p.infill_overlap_percent = percent
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|v| *v <= 100)
+                    .ok_or_else(|| format!("Invalid infill_wall_overlap · {raw}"))?;
+            } else if raw != "0" {
+                self.used.remove("infill_wall_overlap");
+                self.meta
+                    .diagnostics
+                    .push(format!("Unsupported absolute infill overlap · {raw}"));
+                self.meta.origins.insert(InfillOverlap, "Slicer default".into());
+            }
+        }
+        p.bridges.flow_permille = self.positive("bridge_flow", 0, 1000., 1000)?;
+        p.bridges.angle_degrees = self
+            .number("bridge_angle", 0, 1.)?
+            .unwrap_or(0)
+            .try_into()
+            .map_err(|_| "Invalid bridge angle")?;
+        if p.bridges.angle_degrees > 180 {
+            return Err("Invalid bridge angle".into());
+        }
+        p.bridges.thick_external = self.flag("thick_bridges").unwrap_or(false);
+        p.elephant_foot_um = self.number("elefant_foot_compensation", 0, 1000.)?.unwrap_or(0);
+        p.wall_resolution.max_deviation_um = self.number("resolution", 0, 1000.)?.unwrap_or(0);
         p.widths = LineWidths {
             first_um,
             outer_um: self.width(OuterWidth, "outer_wall_line_width", base)?,

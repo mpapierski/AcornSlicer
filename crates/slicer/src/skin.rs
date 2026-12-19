@@ -140,7 +140,7 @@ fn split(area: &Artifact<Regions>, mask: &Regions) -> Result<Masks> {
 /// printing role, so identical line geometry can share a cache entry.
 #[derive(Hash)]
 pub(crate) struct SolidLines {
-    pub width_um: i64,
+    pub line: crate::bead::Line,
 }
 
 impl Stage for SolidLines {
@@ -149,16 +149,16 @@ impl Stage for SolidLines {
     const NAME: &'static str = "Solid lines";
 
     fn settings(&self) -> String {
-        format!("Solid · 0° / 90° · {:.2} mm", self.width_um as f32 / 1000.)
+        format!("Solid · 0° / 90° · {}", self.line)
     }
 
     fn run(&self, (area, direction): &Self::Input) -> Result<InfillPaths> {
         Ok(InfillPaths {
-            width_um: self.width_um,
+            width_um: self.line.width_um,
             segments: geometry::lines(
                 area,
                 **direction == Direction::Vertical,
-                self.width_um,
+                self.line,
                 Pattern::Solid,
             )?,
         })

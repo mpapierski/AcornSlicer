@@ -1,0 +1,407 @@
+//! Local X1C exports and offline plate inspection. Both start from a
+//! typed job and a plate. Neither accepts arbitrary G-code.
+mod export;
+pub use export::{LocalGcode, export_x1c};
+mod manifest;
+mod procedures;
+mod thumbnail;
+
+use manifest::{CHECKSUM, GCODE, Parts};
+use md5::{Digest, Md5};
+use mesh::{Plate, PlateObject};
+use pipeline::{Artifact, Port, Result, Stage, StageStats};
+use profiles::{BedSurface, Job, Registry, Resolved};
+use slicer::{Gcode, Report, Slicer, procedures::FirmwarePolicy};
+use std::io::{Cursor, Read, Write};
+use std::path::Path;
+use std::sync::atomic::AtomicBool;
+use thumbnail::{Images, Render, Shape};
+use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct Appearance {
+    /// RGB display colour, independent of material and motion.
+    pub color: [u8; 3],
+}
+impl Default for Appearance {
+    fn default() -> Self {
+        Self { color: [0, 174, 66] }
+    }
+}
+
+pub struct InspectionPlate {
+    data: Artifact<Vec<u8>>,
+    pub report: Report,
+    pub thumbnails: StageStats,
+    pub procedures: StageStats,
+    pub packing: StageStats,
+}
+impl InspectionPlate {
+    pub fn byte_len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Publish once, after verifying the bytes read back from disk.
+    pub fn save_preview(&self, path: &Path) -> Result<()> {
+        if !path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .is_some_and(|s| s.ends_with(".preview.gcode.3mf") && s.len() > ".preview.gcode.3mf".len())
+        {
+            return Err("Use a new name ending in .preview.gcode.3mf".into());
+        }
+        publish(path, &self.data)
+    }
+}
+
+fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut pending = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
+    pending.write_all(bytes).map_err(err)?;
+    pending.as_file().sync_all().map_err(err)?;
+    let mut source = std::fs::File::open(pending.path()).map_err(err)?;
+    compare(&mut source, bytes)?;
+    pending.persist_noclobber(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<()> {
+    let printer = &registry.printers[&job.printer].data;
+    let machine = &printer.machine;
+    if !resolved.warnings.is_empty() {
+        return Err(resolved.warnings.join(" · "));
+    }
+    if job.active_tool != 0
+        || job.materials.len() != 1
+        || printer.tools.len() != 1
+        || !resolved.options.planning.job.firmware.heated_bed
+        || !resolved.options.planning.job.firmware.part_fan
+        || printer.tools[0].nozzle_um != 400
+        || machine.model_id.as_deref() != Some("BL-P001")
+        || machine.bed_um != [256000; 2]
+        || machine.origin_um != [0, 0]
+        || resolved.bed_surface != Some(BedSurface::TexturedPei)
+        || resolved.procedures.policy != (FirmwarePolicy::X1Carbon { time_lapse: false })
+    {
+        return Err("Requires X1 Carbon 0.4 mm, textured PEI, one filament and time-lapse off".into());
+    }
+    let material = &registry.materials[&job.materials[0]].data;
+    let o = &resolved.options;
+    let p = &o.planning;
+    let thermal = p.job.thermal;
+    if job.materials[0].family() != "Bambu PLA Basic"
+        || material.kind != "PLA"
+        || material.filament_id.as_deref() != Some("GFA00")
+        || material.density_g_cm3.as_ref().map(|d| d.value) != Some(1.26)
+        || material.vendor.as_deref() != Some("Bambu Lab")
+        || p.machine.extrusion.multiplier_permille != 980
+        || p.machine.extrusion.filament_diameter_um != 1750
+        || [thermal.first_bed_c, thermal.bed_c] != [55; 2]
+        || [thermal.first_nozzle_c, thermal.nozzle_c] != [220; 2]
+    {
+        return Err("Requires Bambu PLA Basic with the X1C textured PEI thermal profile".into());
+    }
+    let axes = slicer::AxisLimits {
+        velocity_mm_s: [500, 500, 20],
+        acceleration_mm_s2: [20000, 20000, 500],
+    };
+    let controller = slicer::ControllerLimits {
+        axes,
+        e_velocity_mm_s: 30,
+        e_acceleration_mm_s2: 5000,
+        print_mm_s2: 20000,
+        retract_mm_s2: 5000,
+        jerk_hundredths: [900, 900, 300, 250],
+    };
+    if p.profile.axes != axes
+        || p.profile.controller != Some(controller)
+        || p.profile.build_height_um != 250_000
+        || machine.printable != [[0, 0], [256000, 0], [256000, 256000], [0, 256000]]
+        || machine.excluded != [[[0, 0], [18000, 0], [18000, 28000], [0, 28000]]]
+        || printer.tools[0].offset_um != [0, 2000]
+        || p.job.firmware.tool_offset_um != printer.tools[0].offset_um
+        || p.machine.retraction.distance_um != 800
+        || p.machine.retraction.speed_mm_s != 30
+    {
+        return Err("X1C bed, motion limits or retraction differ from the supported profile".into());
+    }
+    let mut inherited = resolved.inherited.planning;
+    inherited.job.auxiliary_fan = p.job.auxiliary_fan;
+    if p.job
+        .auxiliary_fan
+        .is_none_or(|fan| fan.percent > 100 || fan.off_layers == 0)
+    {
+        return Err("Requires X1C auxiliary cooling with the first layer off".into());
+    }
+    if p.machine
+        .speed
+        .overhang_wall_mm_s
+        .is_none_or(|v| !(1..=10).contains(&v))
+    {
+        return Err("X1C requires unsupported wall slowdown to at most 10 mm/s".into());
+    }
+    if p.machine.speed.overhang_bands_mm_s != [0, 50, 30, 10] || p.machine.speed.bridge_mm_s != 50 {
+        return Err("X1C requires the reviewed wall overhang and bridge speeds".into());
+    }
+    if !p.check_infill_links()
+        || !p.machine.retraction.on_layer_change
+        || p.machine.retraction.min_travel_um != 1000
+        || registry.processes[&job.process].data.infill_retraction != profiles::InfillRetraction::Auto
+    {
+        return Err(
+            "Requires X1C automatic infill reduction and layer retraction at a 1 mm travel threshold"
+                .into(),
+        );
+    }
+    if !p.vertical_shell {
+        return Err("The X1C profile requires vertical shell reinforcement".into());
+    }
+    if job.process.family() != "0.20mm Standard"
+        || o.slice.layer_height != 0.2
+        || o.slice.first_layer_height != 0.2
+        || p != &inherited
+        || o.bed_size != resolved.inherited.bed_size
+        || p.support_check != Some(slicer::SupportSettings::default())
+        || !p.bridges.enabled
+        || p.machine.speed.max_flow_hundredths > 2100
+        || o.strength.walls == 0
+        || o.strength.top_layers == 0
+        || o.strength.bottom_layers == 0
+    {
+        return Err("Requires the X1C 0.20 mm Standard preset with walls and closed skins. Only strength and auxiliary fan overrides are supported".into());
+    }
+    Ok(())
+}
+
+fn single_object(plate: &Plate) -> Result<&PlateObject> {
+    let mut objects = plate.objects().iter().filter(|o| o.visible);
+    let object = objects.next().ok_or("Missing printable object")?;
+    if objects.next().is_some() {
+        return Err("Only a single visible object is supported".into());
+    }
+    if object.mesh.positions.is_empty()
+        || !object.mesh.positions.len().is_multiple_of(3)
+        || object
+            .mesh
+            .positions
+            .iter()
+            .flatten()
+            .chain(&object.offset)
+            .any(|p| !p.is_finite())
+        || object.mesh.bounds() != Some(object.local_bounds)
+        || object.world_bounds().min[2].abs() > 0.0005
+    {
+        return Err("Invalid mesh or object not resting on the plate".into());
+    }
+    Ok(object)
+}
+
+/// Validation covers model coordinates. Also check the carriage coordinates
+/// after compensation. The reviewed leveling and flow calibration branches
+/// can deposit up to Y12. Reserve that full strip and a 2 mm margin. Use
+/// closed, conservative XY bounds for the front-left cutter exclusion.
+fn check_envelope(report: &Report, [dx, dy]: [i64; 2]) -> Result<()> {
+    for (from, m) in report.machine.print.segments() {
+        let r = (m.width_um + 1) / 2;
+        let x = from[0].min(m.to[0]) - dx - r;
+        let y = from[1].min(m.to[1]) - dy - r;
+        if x < 0
+            || y < 14000
+            || from[0].max(m.to[0]) - dx + r > 256000
+            || from[1].max(m.to[1]) - dy + r > 256000
+            || (x <= 18000 && y <= 28000)
+        {
+            return Err(
+                "Compensated path enters the X1C purge strip, cutter exclusion or bed boundary".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+struct Prepared<'a> {
+    report: Report,
+    object: &'a PlateObject,
+    review: Port<()>,
+    reviewed: Port<Gcode>,
+}
+
+fn prepare<'a>(
+    slicer: &Slicer,
+    registry: &Registry,
+    job: &Job,
+    resolved: &Resolved,
+    plate: &'a Plate,
+    cancel: &AtomicBool,
+) -> Result<Prepared<'a>> {
+    check_profile(registry, job, resolved)?;
+    let o = resolved.options;
+    if plate.bed_size != o.bed_size {
+        return Err("Plate size differs from the selected printer".into());
+    }
+    let object = single_object(plate)?;
+    let plan = slicer
+        .plan_in_area(
+            plate,
+            o.slice,
+            o.strength,
+            &Default::default(),
+            o.planning,
+            resolved.area.clone(),
+        )
+        .with_procedures(resolved.procedures.clone())
+        .with_replay();
+    let report = slicer.slice(plan, cancel)?;
+    report.checked_x1c_preview()?;
+    if report
+        .job
+        .events
+        .iter()
+        .any(|e| matches!(e.action, slicer::JobAction::Dwell { .. }))
+    {
+        return Err("X1C model cooling must not dwell on the last deposit".into());
+    }
+    if report
+        .layer_times
+        .iter()
+        .enumerate()
+        .any(|(i, l)| l.run.layer.0 != i)
+    {
+        return Err("One or more model layers have no paths".into());
+    }
+    check_envelope(&report, o.planning.job.firmware.tool_offset_um)?;
+    manifest::contact(
+        &report,
+        object,
+        registry.printers[&job.printer].data.machine.bed_um,
+    )?;
+    let code = Port::source("Checked listing", report.gcode.clone());
+    let top_um = report.x1c_viewer_tags().ok_or("Missing layer metadata")?.max_z_um;
+    let review = code
+        .derive("Vendor commands", procedures::commands)
+        .then(procedures::Review { top_um });
+    let reviewed = code.zip(&review).select("Reviewed listing", |pair| &pair.0);
+    Ok(Prepared {
+        report,
+        object,
+        review,
+        reviewed,
+    })
+}
+
+/// Resolve, slice and check one coherent snapshot. These are the same ports
+/// as the preview, so a warm export can reuse geometry and verified motion.
+pub fn inspect(
+    slicer: &Slicer,
+    registry: &Registry,
+    job: &Job,
+    plate: &Plate,
+    appearance: Appearance,
+    cancel: &AtomicBool,
+) -> Result<InspectionPlate> {
+    let resolved = registry.resolve(job)?;
+    let checked = prepare(slicer, registry, job, &resolved, plate, cancel)?;
+    let Prepared {
+        report,
+        object,
+        review,
+        reviewed,
+    } = checked;
+    let parts = manifest::parts(registry, job, &resolved, object, &report, appearance.color)?;
+    let shape = Port::source("Mesh", Artifact::new(Shape(object.mesh.clone())));
+    let pictures = shape.then(Render {
+        offset_um: object.offset.map(|v| (f64::from(v) * 1000.).round() as i64),
+        bed_um: registry.printers[&job.printer].data.machine.bed_um,
+        color: appearance.color,
+        pick_id: manifest::PICK_ID,
+    });
+    let config = Port::source("Plate metadata", Artifact::new(parts));
+    let archive = reviewed.zip(&pictures.zip(&config)).then(Pack);
+    let run = slicer.engine.evaluate(&archive, cancel)?;
+    Ok(InspectionPlate {
+        thumbnails: run.stats(&pictures.node),
+        procedures: run.stats(&review.node),
+        packing: run.stats(&archive.node),
+        data: run.value,
+        report,
+    })
+}
+
+fn compare(read: &mut impl Read, expected: &[u8]) -> Result<()> {
+    let mut buffer = [0; 16384];
+    for chunk in expected.chunks(buffer.len()) {
+        let target = &mut buffer[..chunk.len()];
+        read.read_exact(target).map_err(err)?;
+        if target != chunk {
+            return Err("Plate bytes differ from the checked source".into());
+        }
+    }
+    if read.read(&mut buffer[..1]).map_err(err)? != 0 {
+        return Err("Trailing plate bytes".into());
+    }
+    Ok(())
+}
+
+type Contents<'a> = Vec<(&'static str, &'a [u8])>;
+
+fn verify(bytes: &[u8], entries: &Contents<'_>) -> Result<()> {
+    let mut package = ZipArchive::new(Cursor::new(bytes)).map_err(err)?;
+    if package.len() != entries.len() {
+        return Err("Incorrect plate entry count".into());
+    }
+    for (name, data) in entries {
+        let mut file = package.by_name(name).map_err(err)?;
+        if file.size() != data.len() as u64 {
+            return Err(format!("Incorrect size for {name}"));
+        }
+        compare(&mut file, data).map_err(|e| format!("{name} · {e}"))?;
+    }
+    Ok(())
+}
+
+#[derive(Hash)]
+struct Pack;
+impl Stage for Pack {
+    type Input = (Artifact<Gcode>, Artifact<(Artifact<Images>, Artifact<Parts>)>);
+    type Output = Vec<u8>;
+    const NAME: &'static str = "Pack plate";
+    fn settings(&self) -> String {
+        "Single plate · Deflate · read back all parts".into()
+    }
+    fn run(&self, (code, metadata): &Self::Input) -> Result<Self::Output> {
+        let (pictures, parts) = &**metadata;
+        let gcode = code.as_str().as_bytes();
+        // This digest is the format's required sidecar, not an authenticity check.
+        let digest = format!("{:032X}", u128::from_be_bytes(Md5::digest(gcode).into()));
+        let mut entries: Contents<'_> = parts
+            .0
+            .iter()
+            .map(|(name, data)| (*name, data.as_bytes()))
+            .collect();
+        entries.extend(pictures.files.iter().map(|(name, data)| (*name, data.as_slice())));
+        entries.push((CHECKSUM, digest.as_bytes()));
+        entries.push((GCODE, gcode));
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in &entries {
+            zip.start_file(*name, options).map_err(err)?;
+            zip.write_all(data).map_err(err)?;
+        }
+        let bytes = zip.finish().map_err(err)?.into_inner();
+        verify(&bytes, &entries)?;
+        Ok(bytes)
+    }
+    fn bytes(out: &Vec<u8>) -> usize {
+        out.capacity()
+    }
+}
+
+#[cfg(test)]
+mod tests;

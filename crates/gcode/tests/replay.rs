@@ -130,3 +130,31 @@ fn xy_arcs_include_direction_extra_turns_and_linear_z_lift() {
     let mut state = execute("G1 X1 Y0 Z0\nG18");
     assert_eq!(state.apply(&parse("G2 I-1")).distance, None);
 }
+
+#[test]
+fn legacy_acceleration_leaves_retraction_and_axis_limits_intact() {
+    let state = execute(
+        "M201 X20000 Y20000 Z500 E5000\nM203 X500 Y500 Z20 E30\nM204 P12000 R5000 T9000\nM205 X9.00 Y9 Z3 E2.50\nM204 S500",
+    );
+    let controls = state.controller;
+    assert_eq!(controls.acceleration, Some([20000, 20000, 500, 5000]));
+    assert_eq!(controls.velocity, Some([500, 500, 20, 30]));
+    assert_eq!(controls.jerk_hundredths, Some([900, 900, 300, 250]));
+    assert_eq!(
+        (controls.print, controls.travel, controls.retract),
+        (Some(500), Some(500), Some(5000))
+    );
+    for line in [
+        "M204 S0",
+        "M204 S-7",
+        "M204 S1.7",
+        "M203 X1 Y2 Z3 E0",
+        "M201 X1 Y2 Z3 E4 E5",
+        "M205 E2.55 Z0 X0 Y-1",
+    ] {
+        assert!(matches!(parse(line), Instruction::Invalid(_)), "{line}");
+    }
+    for line in ["M204 P300", "M205 X120", "M204 S500 R600", "M201.2 K1.0"] {
+        assert!(matches!(parse(line), Instruction::Unknown(_)), "{line}");
+    }
+}

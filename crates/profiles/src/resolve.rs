@@ -7,6 +7,11 @@ use slicer::{MachineSettings, Planning, PrintArea, SpeedSettings};
 pub struct JobOverrides {
     fields: BTreeMap<OptionKey, f32>,
     pub seam: Option<Seam>,
+    pub bead_shape: Option<slicer::BeadShape>,
+    pub bridges: Option<bool>,
+    pub vertical_shell: Option<bool>,
+    pub reduce_infill_retraction: Option<bool>,
+    pub retract_on_layer_change: Option<bool>,
     pub dialect: Option<slicer::Dialect>,
     /// Include the printer's time-lapse hook in compatible vendor previews.
     pub time_lapse: bool,
@@ -25,6 +30,11 @@ impl JobOverrides {
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
             && self.seam.is_none()
+            && self.bead_shape.is_none()
+            && self.bridges.is_none()
+            && self.vertical_shell.is_none()
+            && self.reduce_infill_retraction.is_none()
+            && self.retract_on_layer_change.is_none()
             && self.dialect.is_none()
             && !self.time_lapse
             && self.bed_surface.is_none()
@@ -218,6 +228,7 @@ impl Registry {
         }
         let p = &process.data;
         let v = p.tool_speeds.get(&job.active_tool).unwrap_or(&p.speeds);
+        let overhang = m.overhang_override.unwrap_or(v.overhang);
         let declared = [&mat.meta, &process.meta, &printer.meta]
             .into_iter()
             .find_map(|meta| meta.template_fields.get("curr_bed_type"));
@@ -242,6 +253,9 @@ impl Registry {
             ));
         }
         let mut retraction = tool.retraction;
+        if let Some(enabled) = m.retract_on_layer_change {
+            retraction.on_layer_change = enabled;
+        }
         if let Some(d) = m.retract_distance_um {
             retraction.distance_um = d;
         }
@@ -263,11 +277,21 @@ impl Registry {
             max_percent: m.fan_max_percent.unwrap_or(100),
             threshold_ms: m.fan_threshold_ms.unwrap_or(0),
         };
+        let x1c = job.single_x1c(config);
         settings.slowdown = slicer::SlowdownSettings {
+            at_floor: if x1c {
+                slicer::CoolingAtFloor::Continue
+            } else {
+                slicer::CoolingAtFloor::Dwell
+            },
             min_layer_ms: m.min_layer_ms.unwrap_or(0),
             min_print_mm_s: m.min_print_mm_s.unwrap_or(10),
         };
         let fw = &config.firmware;
+        let auxiliary_fan_p2 = x1c && fw.auxiliary_fan == Some(true);
+        if auxiliary_fan_p2 {
+            settings.auxiliary_fan = m.auxiliary_fan;
+        }
         settings.firmware = slicer::Firmware {
             dialect: match fw.dialect.to_ascii_lowercase().as_str() {
                 "marlin" | "marlin2" | "marlin_legacy" => slicer::Dialect::Marlin,
@@ -277,6 +301,12 @@ impl Registry {
             heated_bed: fw.heated_bed.unwrap_or(true),
             part_fan: fw.part_fan.unwrap_or(true),
             origin_um: machine.origin_um,
+            auxiliary_fan_p2,
+            tool_offset_um: if x1c && job.overrides.dialect.is_none() {
+                tool.offset_um
+            } else {
+                [0; 2]
+            },
             relative_e: fw.relative_e.unwrap_or(true),
         };
         let inherited = PrintOptions {
@@ -285,14 +315,37 @@ impl Registry {
             bed_size: machine.bed_um.map(|v| v as f32 / 1000.),
             planning: Planning {
                 job: settings,
+                acceleration: v.acceleration,
                 profile: machine.motion,
                 widths: p.widths,
+                plane_side: p.plane_side,
+                vertical_shell: p.vertical_shell,
+                reduce_infill_retraction: match p.infill_retraction {
+                    InfillRetraction::Disabled => false,
+                    InfillRetraction::Enabled => true,
+                    InfillRetraction::Auto => m.allow_auto_reduction,
+                },
+                bridges: slicer::BridgeSettings {
+                    nozzle_um: tool.nozzle_um,
+                    ..p.bridges
+                },
+                bead_shape: p.bead_shape,
+                elephant_foot_um: p.elephant_foot_um,
+                infill_overlap_percent: p.infill_overlap_percent,
+                wall_resolution: p.wall_resolution,
+                support_check: x1c.then(slicer::SupportSettings::default),
                 seam: p.seam,
                 machine: MachineSettings {
                     speed: SpeedSettings {
                         wall_mm_s: v.wall_mm_s,
+                        inner_wall_mm_s: v.inner_wall_mm_s,
+                        first_layer_mm_s: v.first_layer_mm_s,
+                        first_fill_mm_s: v.first_fill_mm_s,
                         infill_mm_s: v.infill_mm_s,
                         skin_mm_s: v.skin_mm_s,
+                        bridge_mm_s: overhang.bridge_mm_s,
+                        overhang_wall_mm_s: overhang.unsupported_mm_s,
+                        overhang_bands_mm_s: overhang.bands_mm_s,
                         travel_mm_s: v.travel_mm_s,
                         max_flow_hundredths: m
                             .max_flow_hundredths
@@ -310,20 +363,66 @@ impl Registry {
             use OptionKey::*;
             let (id, meta) = match key {
                 FirstNozzle | Nozzle | FirstBed | Bed | FirstFanLayers | FirstFan | FanMin | FanMax
-                | FanThreshold | MinLayerTime | MinPrintSpeed | Diameter | Multiplier | MaxFlow => {
-                    (material, &mat.meta)
-                }
+                | AuxiliaryFan | AuxiliaryOffLayers | FanThreshold | MinLayerTime | MinPrintSpeed
+                | Diameter | Multiplier | MaxFlow => (material, &mat.meta),
                 RetractDistance if m.retract_distance_um.is_some() => (material, &mat.meta),
                 RetractSpeed if m.retract_speed_mm_s.is_some() => (material, &mat.meta),
                 MinTravel if m.retract_min_travel_um.is_some() => (material, &mat.meta),
-                FirstWidth | InnerWidth | OuterWidth | SparseWidth | SolidWidth | LayerHeight
-                | FirstLayerHeight | Walls | TopLayers | BottomLayers | Infill | WallSpeed | SkinSpeed
-                | InfillSpeed | TravelSpeed => (&job.process, &process.meta),
+                BridgeSpeed
+                | OverhangWallSpeed
+                | OverhangQuarter
+                | OverhangHalf
+                | OverhangThreeQuarters
+                | OverhangFull
+                    if m.overhang_override.is_some() =>
+                {
+                    (material, &mat.meta)
+                }
+                BridgeFlow
+                | BridgeAngle
+                | BridgeSpeed
+                | OverhangWallSpeed
+                | OverhangQuarter
+                | OverhangHalf
+                | OverhangThreeQuarters
+                | OverhangFull
+                | ElephantFoot
+                | InfillOverlap
+                | WallResolution
+                | FirstWidth
+                | InnerWidth
+                | OuterWidth
+                | SparseWidth
+                | SolidWidth
+                | LayerHeight
+                | FirstLayerHeight
+                | Walls
+                | TopLayers
+                | BottomLayers
+                | Infill
+                | WallSpeed
+                | InnerWallSpeed
+                | FirstLayerSpeed
+                | FirstFillSpeed
+                | SkinSpeed
+                | InfillSpeed
+                | TravelSpeed
+                | DefaultAccel
+                | FirstAccel
+                | OuterAccel
+                | InnerAccel
+                | TopAccel
+                | SparseAccel
+                | TravelAccel
+                | FirstTravelAccel
+                | ShortTravelAccel => (&job.process, &process.meta),
                 _ => (&job.printer, &printer.meta),
             };
             let origin = if let Some(value) = job.overrides.fields.get(&key) {
                 key.set(&mut options, *value);
                 Arc::from("Job override")
+            } else if key == ApproachLift {
+                Arc::from("X1 Carbon approach")
             } else if matches!(key, StartupPrime | ParkLift) {
                 Arc::from("Generic lifecycle")
             } else if matches!(key, FirstBed | Bed)
@@ -338,6 +437,27 @@ impl Registry {
                 meta.origins.get(&key).unwrap_or(&id.name).clone()
             };
             origins.insert(key, origin);
+        }
+        if let Some(pct) = v.sparse_percent
+            && !job.overrides.contains(OptionKey::SparseAccel)
+        {
+            let a = &mut options.planning.acceleration;
+            a.sparse = (f64::from(a.default) * pct / 100.).round() as u32;
+        }
+        if let Some(enabled) = job.overrides.reduce_infill_retraction {
+            options.planning.reduce_infill_retraction = enabled;
+        }
+        if let Some(enabled) = job.overrides.retract_on_layer_change {
+            options.planning.machine.retraction.on_layer_change = enabled;
+        }
+        if let Some(enabled) = job.overrides.vertical_shell {
+            options.planning.vertical_shell = enabled;
+        }
+        if let Some(enabled) = job.overrides.bridges {
+            options.planning.bridges.enabled = enabled;
+        }
+        if let Some(shape) = job.overrides.bead_shape {
+            options.planning.bead_shape = shape;
         }
         if let Some(seam) = job.overrides.seam {
             options.planning.seam = seam;

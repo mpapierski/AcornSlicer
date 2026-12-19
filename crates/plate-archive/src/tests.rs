@@ -1,0 +1,399 @@
+use super::*;
+use mesh::Mesh;
+use profiles::{Id, OptionKey};
+use std::path::PathBuf;
+
+fn block() -> Plate {
+    let mut plate = Plate::new([256.; 2]);
+    plate
+        .add("part <'&\">.stl", Mesh::cuboid([0.; 3], [20., 20., 5.]))
+        .unwrap();
+    plate
+}
+
+fn read_rgba(data: &[u8], side: u32) -> Vec<u8> {
+    let mut reader = png::Decoder::new(Cursor::new(data)).read_info().unwrap();
+    let mut buf = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!(
+        (info.width, info.height, info.color_type),
+        (side, side, png::ColorType::Rgba)
+    );
+    buf
+}
+
+#[test]
+fn thumbnails_share_placement_and_pick_index_and_archive_verifies_every_byte() {
+    let p = block();
+    let shape = Shape(p.objects()[0].mesh.clone());
+    let images = Render {
+        offset_um: [30000, 40000, 0],
+        bed_um: [256000; 2],
+        color: [10, 255, 140],
+        pick_id: 0x10203,
+    }
+    .run(&shape)
+    .unwrap();
+    for (i, (_, data)) in images.files.iter().enumerate() {
+        let rgba = read_rgba(data, if i == 1 { 128 } else { 512 });
+        assert!(rgba.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+        if i >= 3 {
+            for (p, pixel) in rgba.as_chunks::<4>().0.iter().enumerate() {
+                let present = (60..100).contains(&(p % 512)) && (392..432).contains(&(p / 512));
+                assert_eq!(pixel[3] > 0, present);
+                if i == 4 && present {
+                    assert_eq!(*pixel, [3, 2, 1, 255]);
+                }
+            }
+        }
+    }
+    let parts = Parts(vec![("metadata", "test".into())]);
+    let data = Artifact::new((Artifact::new(images), Artifact::new(parts)));
+    let archive = Pack.run(&(Artifact::default(), data.clone())).unwrap();
+    let mut entries: Contents = vec![
+        ("metadata", b"test"),
+        (GCODE, b""),
+        (CHECKSUM, b"D41D8CD98F00B204E9800998ECF8427E"),
+    ];
+    entries.extend(data.0.files.iter().map(|(name, data)| (*name, data.as_slice())));
+    verify(&archive, &entries).unwrap();
+    assert!(verify(&archive[..archive.len() / 2], &entries).is_err());
+    entries[0].1 = b"edit";
+    assert!(verify(&archive, &entries).is_err());
+    entries.pop();
+    assert!(verify(&archive, &entries).is_err());
+    assert!(compare(&mut &b"test1"[..], b"test").is_err());
+}
+
+#[test]
+fn requires_one_finite_grounded_object() {
+    let mut p = block();
+    let id = single_object(&p).unwrap().id;
+    let copy = p.duplicate(id).unwrap();
+    assert!(single_object(&p).is_err());
+    p.set_visible(copy, false);
+    assert_eq!(single_object(&p).unwrap().id, id);
+    p.get_mut(id).unwrap().offset[2] = 0.1;
+    assert!(single_object(&p).is_err());
+    p.get_mut(id).unwrap().offset = [f32::NAN, 0., 0.];
+    assert!(single_object(&p).is_err());
+    p.set_visible(id, false);
+    assert!(single_object(&p).is_err());
+}
+
+fn installed() -> Option<(Registry, Job)> {
+    let supplied = std::env::var_os("SLICER_BBL_MANIFEST");
+    let path = supplied
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json".into());
+    if !path.is_file() && supplied.is_none() {
+        return None;
+    }
+    let mut registry = Registry::default();
+    registry.import_manifest(&path).unwrap();
+    let job = registry
+        .job_for(&Id::new("Bambulab", "Bambu Lab X1 Carbon 0.4 nozzle"), None)
+        .unwrap();
+    Some((registry, job))
+}
+
+#[test]
+fn installed_export_rejects_floating_material_in_an_otherwise_grounded_object() {
+    let Some((registry, job)) = installed() else {
+        return;
+    };
+    let mut m = Mesh::cuboid([0.; 3], [12., 12., 5.]);
+    let other = Mesh::cuboid([20., 2., 2.], [27., 9., 4.]);
+    m.positions.extend(other.positions);
+    m.normals.extend(other.normals);
+    let mut p = Plate::new([256.; 2]);
+    p.add("floating", m).unwrap();
+    let result = inspect(
+        &Slicer::default(),
+        &registry,
+        &job,
+        &p,
+        Appearance::default(),
+        &AtomicBool::new(false),
+    );
+    let err = result.err().expect("floating island was exportable");
+    assert!(err.contains("DetachedIsland on layer 11"), "{err}");
+}
+
+#[test]
+fn installed_archive_round_trip_cache_and_no_clobber() {
+    let Some((registry, mut job)) = installed() else {
+        return;
+    };
+    let slicer = Slicer::default();
+    let mut plate = block();
+    let build = |plate: &Plate, job: &Job, color| {
+        inspect(&slicer, &registry, job, plate, color, &AtomicBool::new(false)).unwrap()
+    };
+    let green = Appearance::default();
+    let a = build(&plate, &job, green);
+    let warm = build(&plate, &job, green);
+    assert_eq!(a.packing.computed, 1);
+    assert_eq!(warm.packing.reused, 1);
+    assert_eq!(*a.data, *warm.data);
+    let dir = tempfile::tempdir().unwrap();
+    let dest = dir.path().join("block.preview.gcode.3mf");
+    assert!(a.save_preview(&dir.path().join("block.gcode.3mf")).is_err());
+    a.save_preview(&dest).unwrap();
+    let mut zip = ZipArchive::new(std::fs::File::open(&dest).unwrap()).unwrap();
+    assert_eq!(zip.len(), 17);
+    let mut read = |name: &str| {
+        let mut s = String::new();
+        zip.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+        s
+    };
+    assert_eq!(read(GCODE), a.report.checked_x1c_preview().unwrap());
+    assert_eq!(read(CHECKSUM).len(), 32);
+    let info = read("Metadata/slice_info.config");
+    assert!(info.contains("part &lt;&apos;&amp;&quot;&gt;.stl"));
+    assert!(info.contains("layer_ranges=\"0 24\""));
+    let footprint: serde_json::Value = serde_json::from_str(&read("Metadata/plate_1.json")).unwrap();
+    assert_eq!(footprint["bbox_objects"][0]["area"], 400.);
+    assert_eq!(footprint["bbox_all"], serde_json::json!([118., 118., 138., 138.]));
+    let red = build(&plate, &job, Appearance { color: [255, 0, 0] });
+    assert_eq!(red.thumbnails.computed, 1);
+    assert_eq!(red.procedures.reused, 1);
+    assert_eq!(red.report.gcode.fingerprint(), a.report.gcode.fingerprint());
+    assert_ne!(red.data.fingerprint(), a.data.fingerprint());
+    assert!(red.save_preview(&dest).is_err());
+    assert_eq!(std::fs::read(dest).unwrap(), *a.data);
+    let mut opts = registry.resolve(&job).unwrap().options;
+    opts.strength.walls = 3;
+    job.overrides.capture(OptionKey::Walls, &opts);
+    let b = build(&plate, &job, green);
+    let mut fan_job = job.clone();
+    assert_eq!(OptionKey::AuxiliaryFan.get(&opts), 70.);
+    assert_eq!(OptionKey::AuxiliaryOffLayers.get(&opts), 1.);
+    OptionKey::AuxiliaryFan.set(&mut opts, 40.);
+    fan_job.overrides.capture(OptionKey::AuxiliaryFan, &opts);
+    let with_fan = build(&plate, &fan_job, green);
+    assert_eq!(with_fan.thumbnails.reused, 1);
+    assert_eq!(with_fan.procedures.reused, 1);
+    assert_eq!(with_fan.packing.computed, 1);
+    assert!(with_fan.report.gcode.as_str().contains("M106 P2 S102\n"));
+    assert_eq!(b.thumbnails.reused, 1);
+    assert_eq!(b.procedures.reused, 1);
+    assert_eq!(b.packing.computed, 1);
+    let layout = b
+        .report
+        .plan
+        .composition
+        .as_ref()
+        .unwrap()
+        .layout
+        .as_ref()
+        .unwrap();
+    assert_eq!(b.report.run.stats(&layout.node).reused, 1);
+    assert_ne!(b.report.gcode.fingerprint(), a.report.gcode.fingerprint());
+    let id = plate.objects()[0].id;
+    plate.get_mut(id).unwrap().offset[0] += 10.;
+    let c = build(&plate, &job, green);
+    assert_eq!(c.report.plate_layout().unwrap().contacts[0].min, [128000, 118000]);
+    assert_eq!(c.thumbnails.computed, 1);
+    assert_eq!(c.procedures.computed, 1);
+    assert_eq!(
+        c.report
+            .run
+            .stats(&c.report.plan.branches[0].perimeters.node)
+            .computed,
+        0
+    );
+}
+
+#[test]
+fn installed_archive_refuses_unreviewed_profiles_and_placements() {
+    let Some((mut registry, mut job)) = installed() else {
+        return;
+    };
+    let slicer = Slicer::default();
+    let build = |r: &Registry, j: &Job, p: &Plate| {
+        inspect(&slicer, r, j, p, Appearance::default(), &AtomicBool::new(false))
+            .err()
+            .expect("expected rejection")
+    };
+    let mut plate = block();
+    let mut invalid = job.clone();
+    let mut opts = registry.resolve(&job).unwrap().options;
+    for speed in [0., 11.] {
+        let mut unsafe_job = job.clone();
+        let mut unsafe_opts = opts;
+        OptionKey::OverhangWallSpeed.set(&mut unsafe_opts, speed);
+        unsafe_job
+            .overrides
+            .capture(OptionKey::OverhangWallSpeed, &unsafe_opts);
+        assert!(build(&registry, &unsafe_job, &plate).contains("unsupported wall slowdown"));
+    }
+    for key in [OptionKey::OverhangHalf, OptionKey::BridgeSpeed] {
+        let mut modified = job.clone();
+        let mut changed = opts;
+        key.set(&mut changed, 67.);
+        modified.overrides.capture(key, &changed);
+        assert!(build(&registry, &modified, &plate).contains("overhang and bridge speeds"));
+    }
+    let mut retraction = job.clone();
+    retraction.overrides.retract_on_layer_change = Some(false);
+    assert!(build(&registry, &retraction, &plate).contains("layer retraction"));
+    retraction = job.clone();
+    retraction.overrides.reduce_infill_retraction = Some(false);
+    assert!(build(&registry, &retraction, &plate).contains("infill reduction"));
+    let mut unreinforced = job.clone();
+    unreinforced.overrides.vertical_shell = Some(false);
+    assert!(build(&registry, &unreinforced, &plate).contains("vertical shell"));
+    OptionKey::AuxiliaryOffLayers.set(&mut opts, 0.);
+    invalid.overrides.capture(OptionKey::AuxiliaryOffLayers, &opts);
+    assert!(build(&registry, &invalid, &plate).contains("first layer off"));
+    job.overrides.time_lapse = true;
+    assert!(build(&registry, &job, &plate).contains("time-lapse"));
+    job.overrides.time_lapse = false;
+    let id = plate.objects()[0].id;
+    plate.get_mut(id).unwrap().offset[1] = 7.;
+    assert!(build(&registry, &job, &plate).contains("purge strip"));
+    plate.get_mut(id).unwrap().offset[1] = 240.;
+    build(&registry, &job, &plate);
+    let mut plate = block();
+    plate.get_mut(id).unwrap().name = "wrong\nname".into();
+    assert!(build(&registry, &job, &plate).contains("object name"));
+    let plate = block();
+    let procedures = &mut registry.printers.get_mut(&job.printer).unwrap().meta.procedures;
+    let start = procedures["machine_start_gcode"].clone();
+    let changed = start.replacen("M400 S1", "M400 S2", 1);
+    assert_ne!(&*start, changed);
+    procedures.insert("machine_start_gcode".into(), changed.into());
+    assert!(build(&registry, &job, &plate).contains("Unreviewed X1C startup command"));
+    let procedures = &mut registry.printers.get_mut(&job.printer).unwrap().meta.procedures;
+    procedures.insert("machine_start_gcode".into(), start);
+    let end = &procedures["machine_end_gcode"];
+    let changed = end.replacen("max_layer_z + 0.5", "max_layer_z + 0.6", 1);
+    assert_ne!(&**end, changed);
+    procedures.insert("machine_end_gcode".into(), changed.into());
+    assert!(build(&registry, &job, &plate).contains("parking height"));
+    registry
+        .materials
+        .get_mut(&job.materials[0])
+        .unwrap()
+        .data
+        .density_g_cm3 = None;
+    assert!(build(&registry, &job, &plate).contains("Bambu PLA Basic"));
+    registry
+        .printers
+        .get_mut(&job.printer)
+        .unwrap()
+        .data
+        .machine
+        .model_id = None;
+    assert!(build(&registry, &job, &plate).contains("X1 Carbon"));
+}
+
+#[test]
+fn installed_local_gcode_uses_the_reviewed_executable_and_refuses_stale_or_unsafe_jobs() {
+    let Some((mut registry, mut job)) = installed() else {
+        return;
+    };
+    let engine = Slicer::default();
+    let cancel = AtomicBool::new(false);
+    let mut plate = block();
+    let base = inspect(&engine, &registry, &job, &plate, Appearance::default(), &cancel).unwrap();
+    let file = export_x1c(&engine, &registry, &job, &plate, &cancel).unwrap();
+    assert!(file.matches_preview(&base.report));
+    assert_eq!(file.layers, 25);
+    assert_eq!(file.procedures.reused, 1);
+    assert_eq!(file.formatting.computed, 1);
+    let warm = export_x1c(&engine, &registry, &job, &plate, &cancel).unwrap();
+    assert_eq!(warm.formatting.reused, 1);
+    let dir = tempfile::tempdir().unwrap();
+    for invalid in ["x.preview.gcode", "x.gcode.3mf", "x.txt", "no-extension"] {
+        assert!(file.save(&dir.path().join(invalid)).is_err());
+    }
+    let path = dir.path().join("part.gcode");
+    file.save(&path).unwrap();
+    assert!(warm.save(&path).is_err());
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(saved.len(), file.byte_len());
+    assert!(saved.starts_with("; HEADER_BLOCK_START\n; Generated by experimental_slicer\n"));
+    assert!(!saved.contains("Inspection only"));
+    let body = saved
+        .split_once("; EXECUTABLE_BLOCK_START\n")
+        .unwrap()
+        .1
+        .strip_suffix("; EXECUTABLE_BLOCK_END\n")
+        .unwrap();
+    let preview = base.report.checked_x1c_preview().unwrap();
+    assert_eq!(body, &preview[preview.find("M201 ").unwrap()..]);
+    let id = plate.objects()[0].id;
+    plate.get_mut(id).unwrap().offset[0] += 5.;
+    let moved = export_x1c(&engine, &registry, &job, &plate, &cancel).unwrap();
+    assert!(!moved.matches_preview(&base.report));
+    let mut options = registry.resolve(&job).unwrap().options;
+    options.strength.walls = 3;
+    job.overrides.capture(OptionKey::Walls, &options);
+    assert!(
+        export_x1c(&engine, &registry, &job, &plate, &cancel)
+            .err()
+            .unwrap()
+            .contains("geometry")
+    );
+    job.overrides.reset(OptionKey::Walls);
+    let scripts = &mut registry.printers.get_mut(&job.printer).unwrap().meta.procedures;
+    scripts.insert(
+        "machine_start_gcode".into(),
+        scripts["machine_start_gcode"]
+            .replacen("M400 S1", "M400 S2", 1)
+            .into(),
+    );
+    assert!(
+        export_x1c(&engine, &registry, &job, &plate, &cancel)
+            .err()
+            .unwrap()
+            .contains("Unreviewed")
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+}
+
+#[test]
+fn installed_air_span_must_fit_the_checked_envelope_and_follow_the_banks() {
+    let Some((registry, job)) = installed() else {
+        return;
+    };
+    let engine = Slicer::default();
+    let cancel = AtomicBool::new(false);
+    let beam = |gap: f32| {
+        let mut mesh = Mesh::cuboid([0.; 3], [12., 15., 3.]);
+        for part in [
+            Mesh::cuboid([12. + gap, 0., 0.], [24. + gap, 15., 3.]),
+            Mesh::cuboid([0., 0., 3.], [24. + gap, 15., 5.]),
+        ] {
+            mesh.positions.extend(part.positions);
+            mesh.normals.extend(part.normals);
+        }
+        let mut p = Plate::new([256.; 2]);
+        p.add("beam", mesh).unwrap();
+        p
+    };
+    let small = beam(10.);
+    let checked = inspect(&engine, &registry, &job, &small, Appearance::default(), &cancel).unwrap();
+    let b = &checked.report.plan.branches[0];
+    let layer = slicer::LayerId(15);
+    let paths = checked
+        .report
+        .run
+        .layer_output(&b.bridges.as_ref().unwrap().external, layer)
+        .unwrap();
+    assert_eq!(paths.angle_degrees, 0);
+    let audit = checked
+        .report
+        .run
+        .layer_output(&b.support.as_ref().unwrap().islands, layer)
+        .unwrap();
+    assert!((9500..=9700).contains(&audit.free_line_um));
+    export_x1c(&engine, &registry, &job, &small, &cancel).unwrap();
+    let error = export_x1c(&engine, &registry, &job, &beam(40.), &cancel)
+        .err()
+        .unwrap();
+    assert!(error.contains("span"), "{error}");
+}

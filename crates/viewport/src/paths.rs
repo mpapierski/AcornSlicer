@@ -19,29 +19,41 @@ use std::sync::{
 pub enum Feature {
     Contours,
     Regions,
+    Footprint,
     Walls,
     Interior,
     TopMask,
     BottomMask,
+    VerticalShell,
     TopArea,
     BottomArea,
     SparseArea,
+    InternalSpan,
+    ExternalSpan,
+    InternalBridge,
+    ExternalBridge,
     TopSkin,
     BottomSkin,
     Infill,
 }
 
 impl Feature {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 18] = [
         Self::Contours,
         Self::Regions,
+        Self::Footprint,
         Self::Walls,
         Self::Interior,
         Self::TopMask,
         Self::BottomMask,
+        Self::VerticalShell,
         Self::TopArea,
         Self::BottomArea,
         Self::SparseArea,
+        Self::InternalSpan,
+        Self::ExternalSpan,
+        Self::InternalBridge,
+        Self::ExternalBridge,
         Self::TopSkin,
         Self::BottomSkin,
         Self::Infill,
@@ -50,32 +62,54 @@ impl Feature {
         match self {
             Self::Contours => "Contours",
             Self::Regions => "Regions",
+            Self::Footprint => "Footprint",
             Self::Walls => "Walls",
             Self::Interior => "Fill area",
             Self::TopMask => "Top mask",
             Self::BottomMask => "Bottom mask",
+            Self::VerticalShell => "Vertical shell",
             Self::TopArea => "Top area",
             Self::BottomArea => "Bottom area",
             Self::SparseArea => "Sparse area",
+            Self::InternalSpan => "Over sparse",
+            Self::ExternalSpan => "Over air",
+            Self::InternalBridge => "Inner bridge",
+            Self::ExternalBridge => "Air bridge",
             Self::TopSkin => "Top skin",
             Self::BottomSkin => "Bottom skin",
             Self::Infill => "Infill",
         }
     }
 
+    pub fn is_bridge(self) -> bool {
+        matches!(
+            self,
+            Self::InternalSpan | Self::ExternalSpan | Self::InternalBridge | Self::ExternalBridge
+        )
+    }
+
     pub fn is_path(self) -> bool {
         matches!(
             self,
-            Self::Walls | Self::TopSkin | Self::BottomSkin | Self::Infill
+            Self::Walls
+                | Self::TopSkin
+                | Self::BottomSkin
+                | Self::Infill
+                | Self::InternalBridge
+                | Self::ExternalBridge
         )
     }
 
     pub fn regions(self, b: &Branch) -> Option<&LayerPort<Regions>> {
         Some(match self {
+            Self::InternalSpan => &b.bridges.as_ref()?.internal_area,
+            Self::ExternalSpan => &b.bridges.as_ref()?.external_area,
             Self::Regions => &b.regions,
+            Self::Footprint => &b.footprint,
             Self::Interior => &b.interior,
             Self::TopMask => &b.top_mask,
             Self::BottomMask => &b.bottom_mask,
+            Self::VerticalShell => &b.vertical_shell.as_ref()?.mask,
             Self::TopArea => &b.top_area,
             Self::BottomArea => &b.bottom_area,
             Self::SparseArea => &b.sparse_area,
@@ -87,6 +121,9 @@ impl Feature {
         match self {
             Self::TopSkin | Self::TopMask | Self::TopArea => [80, 222, 164, 255],
             Self::BottomSkin | Self::BottomMask | Self::BottomArea => [195, 146, 255, 255],
+            Self::VerticalShell => [255, 164, 86, 255],
+            Self::InternalSpan | Self::InternalBridge => [245, 196, 74, 255],
+            Self::ExternalSpan | Self::ExternalBridge => [255, 134, 85, 255],
             Self::Infill | Self::SparseArea => [55, 190, 255, 255],
             _ => [100, 232, 186, 255],
         }
@@ -167,6 +204,8 @@ impl Motion {
             let [u, v, w] = m.to.map(|v| v as f32 / 1000.);
             let (mut color, profile) = match m.kind {
                 MoveKind::Wall { depth } => (wall_color(depth), 255),
+                MoveKind::Line(Fill::InternalBridge) => (Feature::InternalBridge.color(), 128),
+                MoveKind::Line(Fill::Bridge) => (Feature::ExternalBridge.color(), 128),
                 MoveKind::Line(Fill::Bottom) => (Feature::BottomSkin.color(), 128),
                 MoveKind::Line(Fill::Top) => (Feature::TopSkin.color(), 128),
                 MoveKind::Line(Fill::Sparse) => (Feature::Infill.color(), 0),
@@ -270,12 +309,29 @@ impl<'a> Geometry<'a> {
                 (Self::Contours(cuts), cuts.fingerprint())
             }
             Feature::Walls => (Self::Walls(&part.walls), part.walls.fingerprint()),
+            Feature::InternalBridge => (
+                Self::Lines(&part.internal_bridges),
+                part.internal_bridges.fingerprint(),
+            ),
+            Feature::ExternalBridge => (
+                Self::Lines(&part.external_bridges),
+                part.external_bridges.fingerprint(),
+            ),
             Feature::TopSkin => (Self::Lines(&part.top_skin), part.top_skin.fingerprint()),
             Feature::BottomSkin => (Self::Lines(&part.bottom_skin), part.bottom_skin.fingerprint()),
             Feature::Infill => (Self::Lines(&part.infill), part.infill.fingerprint()),
             _ => {
                 let port = feature.regions(branch).unwrap();
-                let (layers, hashes): (Vec<_>, Vec<_>) = (0..part.walls.len())
+                // Only the contact layer has a distinct footprint. Don't
+                // allocate duplicate region strokes for passthrough layers.
+                let n = if feature == Feature::Footprint {
+                    usize::from(
+                        !part.walls.is_empty() && branch.footprint.node.id != branch.regions.node.id,
+                    )
+                } else {
+                    part.walls.len()
+                };
+                let (layers, hashes): (Vec<_>, Vec<_>) = (0..n)
                     .map(|i| {
                         let layer = r.run.layer_output(port, LayerId(i)).unwrap();
                         (&**layer, layer.fingerprint())
@@ -291,7 +347,7 @@ impl<'a> Geometry<'a> {
                 .iter()
                 .map(|c| c.points.len() - usize::from(!c.closed))
                 .sum(),
-            Self::Regions(regions) => regions[i].iter().map(Vec::len).sum(),
+            Self::Regions(regions) => regions.get(i).map_or(0, |r| r.iter().map(Vec::len).sum()),
             Self::Walls(walls) => walls[i].loops.iter().map(|w| w.points.len()).sum(),
             Self::Lines(lines) => lines[i].segments.len(),
         }
@@ -301,7 +357,10 @@ impl<'a> Geometry<'a> {
             // vs_path uses the spare alpha channel to select the stroke profile.
             color[3] = if closed {
                 255
-            } else if matches!(feature, Feature::TopSkin | Feature::BottomSkin) {
+            } else if matches!(
+                feature,
+                Feature::TopSkin | Feature::BottomSkin | Feature::InternalBridge | Feature::ExternalBridge
+            ) {
                 128
             } else {
                 0
@@ -335,18 +394,14 @@ impl<'a> Geometry<'a> {
                 }
             }
             Self::Regions(regions) => {
-                for r in regions[i] {
+                let Some(layer) = regions.get(i) else { return };
+                for r in *layer {
                     path(r, true, 0.16, feature.color());
                 }
             }
             Self::Walls(walls) => {
                 for w in &walls[i].loops {
-                    path(
-                        &w.points,
-                        true,
-                        w.width_um as f32 / 1000.,
-                        wall_color(w.depth),
-                    );
+                    path(&w.points, true, w.width_um as f32 / 1000., wall_color(w.depth));
                 }
             }
             Self::Lines(lines) => {
@@ -386,6 +441,11 @@ impl PathCache {
         for (branch, part) in report.plan.branches.iter().zip(&report.plate.objects) {
             let mut features = Vec::with_capacity(Feature::ALL.len());
             for feature in Feature::ALL {
+                if (feature.is_bridge() && branch.bridges.is_none())
+                    || (feature == Feature::VerticalShell && branch.vertical_shell.is_none())
+                {
+                    continue;
+                }
                 if cancel.load(Ordering::Relaxed) {
                     return None;
                 }

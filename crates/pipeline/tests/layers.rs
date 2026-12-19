@@ -202,3 +202,65 @@ fn overlapping_requests_preserve_one_event_for_each_logical_address() {
     assert_eq!(out.events.len(), 500);
     assert_eq!(out.value.0[200].fingerprint(), out.value.1[0].fingerprint());
 }
+
+#[derive(Hash)]
+struct RunningSum;
+#[derive(Hash)]
+struct Accumulated {
+    sum: Artifact<i32>,
+}
+impl Stage for RunningSum {
+    type Input = (Artifact<i32>, Artifact<i32>);
+    type Output = Accumulated;
+    const NAME: &'static str = "Running sum";
+    fn settings(&self) -> String {
+        String::new()
+    }
+    fn run(&self, (value, prev): &Self::Input) -> Result<Accumulated> {
+        if **value < 0 {
+            return Err("Negative input".into());
+        }
+        Ok(Accumulated {
+            sum: Artifact::new(if **value == 0 { 0 } else { **value + **prev }),
+        })
+    }
+    fn bytes(_: &Accumulated) -> usize {
+        size_of::<Accumulated>()
+    }
+}
+
+#[test]
+fn scan_pulls_the_required_prefix_and_reuses_suffix_when_state_converges() {
+    let e = Engine::new(1 << 20);
+    let series = |edit| data([1, edit, 3, 0, 4, 5, 6], 200).scan(Artifact::new(0), RunningSum, |v| &v.sum);
+    let a = series(2);
+    assert_eq!(a.node.dependency, Dependency::Scan);
+    let first = e.evaluate(&a.at(LayerId(5)), &ACTIVE).unwrap();
+    assert_eq!(first.stats(&a.node).logical, 6);
+    assert_eq!(*first.value.sum, 9);
+    assert_eq!(*first.layer_output(&a, LayerId(2)).unwrap().sum, 6);
+    assert!(first.layer_output(&a, LayerId(6)).is_none());
+    let b = series(10);
+    let second = e.evaluate(&b.range(1..6), &ACTIVE).unwrap();
+    assert_eq!(
+        second.value.iter().map(|v| *v.sum).collect::<Vec<_>>(),
+        [11, 14, 0, 4, 9]
+    );
+    assert_eq!(second.stats(&b.node).computed, 3);
+    assert_eq!(second.stats(&b.node).reused, 3);
+    assert!(e.evaluate(&series(-1).at(LayerId(6)), &ACTIVE).is_err());
+    assert_eq!(*e.evaluate(&a.at(LayerId(6)), &ACTIVE).unwrap().value.sum, 15);
+}
+
+#[test]
+fn scan_handles_long_prefixes_and_overlapping_parallel_consumers() {
+    let e = Engine::new(1 << 23);
+    let a = data(std::iter::repeat_n(1, 10000), 100).scan(Artifact::new(0), RunningSum, |v| &v.sum);
+    let r = e.evaluate(&a.at(LayerId(9999)), &ACTIVE).unwrap();
+    assert_eq!(*r.value.sum, 10000);
+    let overlap = a.range(100..800).zip(&a.range(600..900));
+    let r = e.evaluate(&overlap, &ACTIVE).unwrap();
+    assert_eq!(r.stats(&a.node).logical, 900);
+    assert_eq!(*r.value.0[699].sum, 800);
+    assert_eq!(*r.value.1[299].sum, 900);
+}

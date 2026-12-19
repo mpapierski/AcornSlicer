@@ -244,6 +244,102 @@ impl<T: Data> LayerPort<T> {
             }),
         }
     }
+    /// Apply a same-type transform at schedule index zero. Later layers
+    /// forward the original artifact, without new stage keys or copies.
+    pub fn map_first_only<S: Stage<Input = T, Output = T>>(&self, first: S) -> Self {
+        let input = self.clone();
+        LayerPort {
+            node: Node::new(
+                S::NAME,
+                first.settings(),
+                vec![self.node.clone()],
+                Dependency::SameLayer,
+            ),
+            schedule: self.schedule.clone(),
+            read: Arc::new(move |r, node, s, id| {
+                let source = input.get(r, s, id)?;
+                if id.0 == 0 {
+                    r.compute(node, Some(id), &first, &source)
+                } else {
+                    Ok(source)
+                }
+            }),
+        }
+    }
+    /// Ordered state along a layer schedule. A request at N pulls at most
+    /// the prefix through N. Cache keys contain only the current input and
+    /// the projected state, so equal states can rejoin a cached suffix.
+    pub fn scan<C: Data, S: Stage<Input = (Artifact<T>, Artifact<C>)>>(
+        &self,
+        initial: Artifact<C>,
+        stage: S,
+        next: fn(&S::Output) -> &Artifact<C>,
+    ) -> LayerPort<S::Output> {
+        let input = self.clone();
+        LayerPort {
+            node: Node::new(
+                S::NAME,
+                stage.settings(),
+                vec![self.node.clone()],
+                Dependency::Scan,
+            ),
+            schedule: self.schedule.clone(),
+            read: Arc::new(move |r, node, s, id| {
+                // The caller already owns the slot at id. Walk backwards
+                // to the nearest completed predecessor, then publish the
+                // missing prefix in order. Never recurse on the layer count.
+                let mut missing = Vec::new();
+                let mut state = initial.clone();
+                for i in (0..id.0).rev() {
+                    let slot = r
+                        .layers
+                        .lock()
+                        .unwrap()
+                        .entry(node.address(Some(LayerId(i))))
+                        .or_default()
+                        .clone();
+                    if let Some(value) = slot.get() {
+                        let output = value.as_ref().map_err(Clone::clone)?;
+                        state = next(output.downcast_ref::<Artifact<S::Output>>().unwrap()).clone();
+                        break;
+                    }
+                    missing.push((LayerId(i), slot));
+                }
+                let compute = |at, state| {
+                    let pair = Artifact::new((input.get(r, s, at)?, state));
+                    r.compute(node, Some(at), &stage, &pair)
+                };
+                for (at, slot) in missing.into_iter().rev() {
+                    let output = slot
+                        .get_or_init(|| compute(at, state).map(|a| Arc::new(a) as Erased))
+                        .as_ref()
+                        .map_err(Clone::clone)?;
+                    state = next(output.downcast_ref::<Artifact<S::Output>>().unwrap()).clone();
+                }
+                compute(id, state)
+            }),
+        }
+    }
+
+    /// Project only the content needed by a downstream layer key. Like
+    /// Port::derive, this adapter does no cached computation of its own.
+    pub fn derive<U: Data + Hash>(
+        &self,
+        label: &'static str,
+        project: impl Fn(&T) -> U + Send + Sync + 'static,
+    ) -> LayerPort<U> {
+        let input = self.clone();
+        LayerPort {
+            node: Node::new(
+                label,
+                String::new(),
+                vec![self.node.clone()],
+                Dependency::SameLayer,
+            ),
+            schedule: self.schedule.clone(),
+            read: Arc::new(move |r, _, s, id| Ok(Artifact::new(project(&*input.get(r, s, id)?)))),
+        }
+    }
     pub fn select<U: Data>(&self, label: &'static str, field: fn(&T) -> &Artifact<U>) -> LayerPort<U> {
         let input = self.clone();
         LayerPort {

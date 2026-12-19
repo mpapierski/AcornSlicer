@@ -6,7 +6,7 @@ use slicer::{
 };
 use std::sync::atomic::AtomicBool;
 
-const START: &str = "G28\nM190 S55\nM109 S210\nG92 E0";
+const START: &str = "G28\nM190 S55\nM109 S210\nG92 E0\nG1 X239 Y12 Z0.2";
 const STOP: &str = "M104 S0\nM140 S0\nM84";
 const LAYER: &str = "M73 L{layer_num+1}";
 
@@ -167,6 +167,7 @@ fn shutdown_edits_reuse_prior_blocks_and_restored_state_stops_invalidation() {
     let edited = run(START, &format!("; extra line\n{STOP}"));
     verified(&edited);
     let p = edited.plan.replay.as_ref().unwrap();
+    assert_eq!(edited.run.stats(&p.flow.node).computed, 0);
     for node in [&p.parse.node, &p.replay.node] {
         let stats = edited.run.stats(node);
         assert_eq!(stats.computed, 1, "{stats:?}");
@@ -210,4 +211,152 @@ fn blocked_and_empty_listings_have_no_fabricated_line_states() {
     assert!(!empty.checks().unwrap().blocked);
     assert_eq!(empty.checks().unwrap().checked_commands, 0);
     assert!(empty.line_state(0).is_none());
+}
+
+#[test]
+fn purge_transfer_separates_axes_balances_e_and_obeys_profile_limits() {
+    let s = Slicer::default();
+    let mut o = Planning::default();
+    o.profile.axes.velocity_mm_s = [190, 130, 9];
+    o.job.firmware.origin_um = [-105_000, -103_000];
+    o.machine.retraction.distance_um = 650;
+    o.machine.retraction.speed_mm_s = 25;
+    o.gcode = GcodeStyle::Annotated;
+    let unknown = preview(&s, o, vendor("G28\nM190 S55\nM109 S210", LAYER, STOP));
+    assert!(
+        unknown
+            .checks()
+            .unwrap()
+            .issues
+            .iter()
+            .any(|e| e.severity == Severity::Unknown && e.message.contains("Unknown position"))
+    );
+    let spec = vendor(START, LAYER, STOP);
+    let r = preview(&s, o, spec.clone());
+    verified(&r);
+    let index = r
+        .job
+        .events
+        .iter()
+        .position(|event| matches!(event.action, slicer::JobAction::Position { .. }))
+        .unwrap();
+    let start = r.gcode.line_for_event(index).unwrap();
+    let [x, y, z] = r.job.body.start.unwrap();
+    let x = (x - 105_000) as f64 / 1000.;
+    let y = (y - 103_000) as f64 / 1000.;
+    assert_eq!(z, 200);
+    for (i, (xyz, delta, feed)) in [
+        ([239., 12., 0.2], -0.65, 1500.),
+        ([239., 12., 0.4], 0., 540.),
+        ([x, y, 0.4], 0., 7800.),
+        ([x, y, 0.2], 0., 540.),
+        ([x, y, 0.2], 0.65, 1500.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let step = r.line_state(start + i).unwrap();
+        assert_eq!(step.after.xyz, xyz.map(Some));
+        assert_eq!(step.after.feed, Some(feed));
+        assert_eq!(step.delta_e, Some(delta));
+        assert_eq!(r.gcode.event_for_line(start + i), Some(index));
+        assert_eq!(r.gcode.move_for_line(start + i), None);
+    }
+    o.job.approach.lift_um = 350;
+    let higher = preview(&s, o, spec.clone());
+    verified(&higher);
+    assert_eq!(higher.line_state(start + 1).unwrap().after.xyz[2], Some(0.55));
+    assert_eq!(r.job.fingerprint(), higher.job.fingerprint());
+    assert_eq!(
+        higher.event(&higher.plan.job).unwrap().action,
+        slicer::Action::Reused
+    );
+    assert_eq!(
+        higher
+            .event(&higher.plan.composition.as_ref().unwrap().compose)
+            .unwrap()
+            .action,
+        slicer::Action::Computed
+    );
+    o.machine.retraction.distance_um = 0;
+    let plain = preview(&s, o, spec.clone());
+    verified(&plain);
+    assert_eq!(plain.gcode.event_for_line(start + 2), Some(index));
+    assert_ne!(plain.gcode.event_for_line(start + 3), Some(index));
+    let unsafe_start = vendor(&format!("{START}\nG1 X239 Y12 Z0.8"), LAYER, STOP);
+    let blocked = preview(&s, o, unsafe_start);
+    assert!(
+        blocked
+            .checks()
+            .unwrap()
+            .issues
+            .iter()
+            .any(|e| e.severity == Severity::Error && e.message.contains("clear the end"))
+    );
+    o.job.approach.lift_um = o.profile.build_height_um;
+    let outside = preview(&s, o, spec);
+    assert!(outside.gcode.as_str().is_empty() && outside.checks().unwrap().blocked);
+}
+
+#[test]
+fn auxiliary_fan_is_independent_of_motion_and_restarts_by_object() {
+    let s = Slicer::default();
+    let mut options = Planning {
+        sequence: Sequence::ByObject,
+        ..Default::default()
+    };
+    let spec = vendor(START, LAYER, "M106 P2 S0\nM104 S0\nM140 S0\nM84");
+    let a = preview(&s, options, spec.clone());
+    verified(&a);
+    options.job.firmware.auxiliary_fan_p2 = true;
+    options.job.auxiliary_fan = Some(slicer::AuxiliaryFanSettings {
+        off_layers: 1,
+        percent: 70,
+    });
+    let b = preview(&s, options, spec.clone());
+    verified(&b);
+    assert_eq!(b.commands.fingerprint(), a.commands.fingerprint());
+    assert_eq!(b.run.stats(&b.plan.layer_times.node).reused, 1);
+    assert_eq!(b.run.stats(&b.plan.cooling.node).computed, 1);
+    let pwm: Vec<_> = b
+        .gcode
+        .as_str()
+        .lines()
+        .filter_map(|s| s.strip_prefix("M106 P2 S"))
+        .collect();
+    assert_eq!(pwm, ["0", "178", "0", "178", "0"]);
+    for c in &b.cooling.controls {
+        let expected = if c.run.layer.0 == 0 { 0 } else { 178 };
+        for i in c.run.moves.clone() {
+            let at = b.gcode.line_for_move(i).unwrap();
+            assert_eq!(b.line_state(at).unwrap().before.fans[2], Some(expected));
+        }
+    }
+    options.job.auxiliary_fan.as_mut().unwrap().off_layers = 2;
+    let c = preview(&s, options, spec);
+    verified(&c);
+    assert_eq!(c.cooling.controls[1].auxiliary_percent, Some(0));
+    assert_eq!(c.cooling.controls[2].auxiliary_percent, Some(70));
+    let bad = preview(&s, options, vendor(START, "M106 P2 S7", STOP));
+    assert!(
+        bad.checks()
+            .unwrap()
+            .issues
+            .iter()
+            .any(|e| e.message.contains("Auxiliary fan"))
+    );
+    let marlin = preview(&s, options, Procedures::default());
+    verified(&marlin);
+    assert_eq!(marlin.job.fingerprint(), c.job.fingerprint());
+    assert!(marlin.gcode.as_str().contains("M106 P2 S178"));
+    options.job.firmware.auxiliary_fan_p2 = false;
+    let blocked = preview(&s, options, Procedures::default());
+    assert!(
+        blocked
+            .gcode
+            .diagnostics
+            .iter()
+            .any(|e| e.contains("Auxiliary cooling"))
+    );
+    assert!(blocked.gcode.as_str().is_empty());
 }

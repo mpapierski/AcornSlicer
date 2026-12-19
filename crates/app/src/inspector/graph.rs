@@ -12,15 +12,23 @@ use viewport::Feature;
 pub(crate) enum Selection {
     Geometry(Feature),
     Direction,
+    WallOffsets,
     Split,
+    Reinforce,
+    BridgeAreas,
+    BridgeDraft,
     Order,
+    InfillLinks,
     Plate,
     Schedule,
     Travel,
     Extrusion,
     Filament,
     Speed,
+    Overhangs,
     Retraction,
+    ExposedTops,
+    Acceleration,
     Limits,
     Kinematics,
     Slowdown,
@@ -29,6 +37,10 @@ pub(crate) enum Selection {
     Cooling,
     Lifecycle,
     Job,
+    Shells,
+    WallBands,
+    Islands,
+    Landings,
     Validation,
     Timing,
     Estimate,
@@ -37,8 +49,13 @@ pub(crate) enum Selection {
     Listing,
     Parse,
     Replay,
+    CheckFlow,
+    CheckX1c,
+    CheckLimits,
     CheckMoves,
     HookSchedule,
+    PlateLayout,
+    ViewerTags,
     Compose,
     Facts,
     Hook(usize, Step),
@@ -51,15 +68,26 @@ impl Selection {
         match self {
             Geometry(f) => f.regions(b).map_or_else(|| node(b, f), |p| &p.node),
             Direction => &b.direction.node,
+            WallOffsets => &b.perimeters.node,
             Split => &b.fill_areas.node,
+            Reinforce => &b.vertical_shell.as_ref().unwrap().areas.node,
+            BridgeDraft => b
+                .bridges
+                .as_ref()
+                .map_or(&b.fill_areas.node, |p| &p.proposed.node),
+            BridgeAreas => b.bridges.as_ref().map_or(&b.fill_areas.node, |p| &p.areas.node),
             Order => &b.order.node,
+            InfillLinks => &b.infill_links.as_ref().unwrap().node,
             Plate => &r.plan.plate.node,
             Schedule => &r.plan.schedule.node,
             Travel => &r.plan.print.node,
             Extrusion => &r.plan.extrusion.node,
             Filament => &r.plan.filament.node,
             Speed => &r.plan.speed.node,
+            Overhangs => &r.plan.overhangs.node,
             Retraction => &r.plan.retraction.node,
+            ExposedTops => &r.plan.acceleration.as_ref().unwrap().exposed.node,
+            Acceleration => &r.plan.acceleration.as_ref().unwrap().plan.node,
             Limits => &r.plan.limits.node,
             Kinematics => &r.plan.nominal.node,
             Slowdown => &r.plan.kinematics.node,
@@ -68,6 +96,10 @@ impl Selection {
             Cooling => &r.plan.cooling.node,
             Lifecycle => &r.plan.lifecycle.node,
             Job => &r.plan.job.node,
+            Shells => &b.support.as_ref().unwrap().mesh.node,
+            WallBands => &b.wall_bands.as_ref().unwrap().node,
+            Islands => &b.support.as_ref().unwrap().islands.node,
+            Landings => &r.plan.landings.node,
             Validation => &r.plan.validation.node,
             Timing => &r.plan.timing.node,
             Estimate => &r.plan.estimate.node,
@@ -76,8 +108,13 @@ impl Selection {
             Listing => &r.plan.replay.as_ref().unwrap().blocks.node,
             Parse => &r.plan.replay.as_ref().unwrap().parse.node,
             Replay => &r.plan.replay.as_ref().unwrap().replay.node,
+            CheckFlow => &r.plan.replay.as_ref().unwrap().flow.node,
+            CheckLimits => &r.plan.replay.as_ref().unwrap().controller.as_ref().unwrap().node,
+            CheckX1c => &r.plan.replay.as_ref().unwrap().x1c.as_ref().unwrap().node,
             CheckMoves => &r.plan.replay.as_ref().unwrap().check.node,
             HookSchedule => &r.plan.composition.as_ref().unwrap().schedule.node,
+            PlateLayout => &r.plan.composition.as_ref().unwrap().layout.as_ref().unwrap().node,
+            ViewerTags => &r.plan.composition.as_ref().unwrap().viewer.as_ref().unwrap().node,
             Compose => &r.plan.composition.as_ref().unwrap().compose.node,
             Facts => &r.plan.procedures.as_ref().unwrap().facts.node,
             Hook(i, step) => step.node(&r.plan.procedures.as_ref().unwrap().hooks[i]),
@@ -87,8 +124,12 @@ impl Selection {
 
     fn label(self, r: &Report, b: &Branch) -> String {
         match self {
-            Geometry(Feature::Walls) if b.strength.walls == 1 => "1 wall".into(),
-            Geometry(Feature::Walls) => format!("{} walls", b.strength.walls),
+            Geometry(Feature::Interior) if b.raw_interior.node.id != b.interior.node.id => {
+                "Infill overlap".into()
+            }
+            Geometry(Feature::Walls) if b.raw_walls.node.id != b.walls.node.id => "Simplify walls".into(),
+            WallOffsets | Geometry(Feature::Walls) if b.strength.walls == 1 => "1 wall".into(),
+            WallOffsets | Geometry(Feature::Walls) => format!("{} walls", b.strength.walls),
             Geometry(Feature::Infill) => format!("{}% infill", b.strength.density.percent()),
             Geometry(Feature::TopMask) => format!("Top mask · {}", b.strength.top_layers),
             Geometry(Feature::BottomMask) => format!("Bottom mask · {}", b.strength.bottom_layers),
@@ -111,10 +152,55 @@ impl Selection {
             {
                 return ("Blocked".into(), WARN);
             }
+            Shells => {
+                let mesh = &r.run.output(&b.cut).unwrap().mesh;
+                return if mesh.shells == 0
+                    || mesh.unbalanced_edges + mesh.invalid_faces + mesh.unsliced_shells > 0
+                {
+                    ("Check mesh".into(), WARN)
+                } else {
+                    ("Output".into(), TEXT_DIM)
+                };
+            }
+            Islands => {
+                let port = &b.support.as_ref().unwrap().islands;
+                if let Some(a) = r.run.layer_output(port, layer) {
+                    if !a.missing.is_empty()
+                        || !a.detached.is_empty()
+                        || a.max_reach_um
+                            > u64::from(r.plan.planning.support_check.unwrap().max_cantilever_um)
+                    {
+                        return ("Check paths".into(), WARN);
+                    }
+                    if !a.details.is_empty() {
+                        return ("Detail loss".into(), WARN);
+                    }
+                }
+                &port.node
+            }
+            Landings
+                if r.run
+                    .output(&r.plan.landings)
+                    .is_some_and(|a| !a.unsupported_moves.is_empty()) =>
+            {
+                return ("Check ends".into(), WARN);
+            }
+            CheckFlow if r.flow_audit().is_some_and(|c| !c.issues.is_empty()) => {
+                return ("Mismatch".into(), WARN);
+            }
+            CheckLimits if r.controller_audit().is_some_and(|c| !c.issues.is_empty()) => {
+                return ("Mismatch".into(), WARN);
+            }
+            CheckX1c if r.x1c_audit().is_some_and(|c| !c.issues.is_empty()) => {
+                return ("Mismatch".into(), WARN);
+            }
             CheckMoves if r.checks().is_some_and(|c| c.errors() > 0) => return ("Mismatch".into(), WARN),
-            Gcode | Listing | Parse | Replay | CheckMoves if !r.gcode.diagnostics.is_empty() => {
+            Gcode | Listing | Parse | Replay | CheckFlow | CheckX1c | CheckLimits | CheckMoves
+                if !r.gcode.diagnostics.is_empty() =>
+            {
                 return ("Blocked".into(), WARN);
             }
+            Geometry(Feature::Footprint) if layer.0 != 0 => return ("Bypassed".into(), TEXT_DIM),
             Geometry(f) => node(b, f),
             Direction => {
                 return (
@@ -143,7 +229,14 @@ impl Selection {
         let (text, color) = stage_status(r.run.stats(stage));
         if matches!(
             self,
-            Geometry(Feature::Interior | Feature::TopArea | Feature::BottomArea | Feature::SparseArea)
+            Geometry(
+                Feature::Interior
+                    | Feature::TopArea
+                    | Feature::BottomArea
+                    | Feature::SparseArea
+                    | Feature::InternalSpan
+                    | Feature::ExternalSpan
+            )
         ) {
             ("Output".into(), color)
         } else {
@@ -214,6 +307,16 @@ fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
         (Cooling, 1, 11 + shift),
         (Job, 1, 12 + shift),
     ];
+    if r.plan.planning.wall_resolution.max_deviation_um > 0 {
+        for (key, col, row) in &mut cards {
+            match *key {
+                Geometry(Walls) => *row = 2,
+                Geometry(Interior) | Split => *col += 1,
+                _ => {}
+            }
+        }
+        cards.push((WallOffsets, 0, 1));
+    }
     if shift > 0 {
         cards.push((Slowdown, 1, 9));
     }
@@ -226,7 +329,13 @@ fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
             (Hook(hook, Step::Expand), 2, 14 + shift),
         ]);
     }
-    if r.plan.composition.is_some() {
+    if let Some(c) = &r.plan.composition {
+        if c.layout.is_some() {
+            cards.push((PlateLayout, 0, 12 + shift));
+        }
+        if c.viewer.is_some() {
+            cards.push((ViewerTags, 0, 14 + shift));
+        }
         cards.extend([
             (HookSchedule, 0, 15 + shift),
             (Compose, 1, 15 + shift),
@@ -241,11 +350,108 @@ fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
             (Listing, 2, row),
             (Parse, 1, row),
             (Replay, 0, row),
+            (CheckFlow, 0, row + 1),
             (CheckMoves, 1, row + 1),
         ]);
+        if r.x1c_audit().is_some() {
+            cards.push((CheckX1c, 2, row + 1));
+        }
+        if r.controller_audit().is_some() {
+            cards.retain(|(key, _, _)| *key != CheckMoves);
+            cards.extend([(CheckLimits, 1, row + 1), (CheckMoves, 1, row + 2)]);
+        }
+    }
+    if r.plan.acceleration.is_some() {
+        for (_, _, row) in &mut cards {
+            if *row >= 7 {
+                *row += 1;
+            }
+        }
+        if r.plan.planning.acceleration.top != 0 || r.plan.planning.profile.controller.is_some() {
+            cards.push((ExposedTops, 0, 7));
+        }
+        cards.push((Acceleration, 1, 7));
     }
     if r.plan.branches.len() > 1 {
         cards.push((Other, 2, 5));
+    }
+    if r.plan.planning.bridges.enabled {
+        for (key, _, row) in &mut cards {
+            match *key {
+                Validation => *row = if r.plan.acceleration.is_some() { 10 } else { 11 },
+                Geometry(SparseArea) => *row += 1,
+                Geometry(Infill) => *row = 5,
+                Geometry(TopArea | BottomArea | TopSkin | BottomSkin) => *row += 1,
+                _ if *row >= 5 => *row += 3,
+                _ => {}
+            }
+        }
+        cards.extend([
+            (Landings, 2, 9),
+            (BridgeAreas, 1, 3),
+            (Geometry(InternalSpan), 1, 6),
+            (Geometry(ExternalSpan), 2, 6),
+            (BridgeDraft, 0, 6),
+            (Geometry(InternalBridge), 1, 7),
+            (Geometry(ExternalBridge), 2, 7),
+        ]);
+    }
+    if r.plan.planning.vertical_shell {
+        for (_, _, row) in &mut cards {
+            if *row >= 3 {
+                *row += 2;
+            }
+        }
+        cards.extend([(Geometry(VerticalShell), 0, 3), (Reinforce, 1, 4)]);
+    }
+    if r.plan.planning.elephant_foot_um != 0 {
+        for (_, _, row) in &mut cards {
+            if *row > 0 {
+                *row += 1;
+            }
+        }
+        cards.push((Geometry(Footprint), 0, 1));
+    }
+    if r.plan.planning.machine.speed.overhang_wall_mm_s.is_some() {
+        let start = cards.iter().find(|c| c.0 == Speed).unwrap().2;
+        for (_, _, row) in &mut cards {
+            if *row >= start {
+                *row += 1;
+            }
+        }
+        cards.push((Overhangs, 0, start));
+    }
+    if r.plan.planning.support_check.is_some() {
+        let start = cards.iter().find(|c| c.0 == Order).unwrap().2;
+        for (_, _, row) in &mut cards {
+            if *row >= start {
+                *row += 1;
+            }
+        }
+        cards.extend([(Shells, 0, start), (Islands, 1, start)]);
+    }
+    if r.plan.planning.check_infill_links() {
+        let start = cards.iter().find(|c| c.0 == Order).unwrap().2 + 1;
+        for (_, _, row) in &mut cards {
+            if *row >= start {
+                *row += 1;
+            }
+        }
+        cards.push((InfillLinks, 2, start));
+    }
+    if r.plan.planning.machine.speed.split_overhangs() {
+        let start = cards
+            .iter()
+            .filter(|c| matches!(c.0, Islands | Order))
+            .map(|c| c.2)
+            .min()
+            .unwrap();
+        for (_, _, row) in &mut cards {
+            if *row >= start {
+                *row += 1;
+            }
+        }
+        cards.push((WallBands, 0, start));
     }
     cards
         .into_iter()
@@ -285,6 +491,16 @@ fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
             for (branch, input) in r.plan.branches.iter().zip(&r.plan.plate.node.inputs[0].inputs) {
                 if branch.id != b.id {
                     visible.insert(input.id, Some(card));
+                    if let Some(other) = &branch.infill_links {
+                        visible.insert(other.node.id, Some(card));
+                    }
+                    if let Some(other) = &branch.wall_bands {
+                        visible.insert(other.node.id, Some(card));
+                    }
+                    if let Some(other) = &branch.support {
+                        visible.insert(other.mesh.node.id, Some(card));
+                        visible.insert(other.islands.node.id, Some(card));
+                    }
                 }
             }
         } else {
@@ -478,12 +694,16 @@ impl Slicer {
                                 | Job
                                 | Thermal
                                 | Cooling
+                                | ViewerTags
                                 | HookSchedule
                                 | Compose
                                 | Gcode
                                 | Listing
                                 | Parse
                                 | Replay
+                                | CheckFlow
+                                | CheckX1c
+                                | CheckLimits
                                 | CheckMoves
                         ) {
                             s.playback.current = None;
@@ -496,7 +716,7 @@ impl Slicer {
                             match key {
                                 Extrusion | Filament => s.playback.color = viewport::ColorMode::Extrusion,
                                 Speed => s.playback.color = viewport::ColorMode::Requested,
-                                Limits | Kinematics | Slowdown | Cooling | Timing => {
+                                Acceleration | Limits | Kinematics | Slowdown | Cooling | Timing => {
                                     s.playback.color = viewport::ColorMode::Speed
                                 }
                                 _ => {}
@@ -504,7 +724,21 @@ impl Slicer {
                             s.summary_scroll.scroll_to_bottom();
                         }
                         if !active
-                            && matches!(key, Geometry(_) | Direction | Split | Order | Schedule)
+                            && matches!(
+                                key,
+                                Geometry(_)
+                                    | Direction
+                                    | WallOffsets
+                                    | Split
+                                    | Reinforce
+                                    | BridgeDraft
+                                    | BridgeAreas
+                                    | Order
+                                    | InfillLinks
+                                    | WallBands
+                                    | Islands
+                                    | Schedule
+                            )
                             && height > 0
                             && s.top_layer >= height
                         {
@@ -565,7 +799,8 @@ mod tests {
             assert_eq!(inputs(Listing), [Gcode]);
             assert_eq!(inputs(Parse), [Gcode, Listing]);
             assert_eq!(inputs(Replay), [Parse]);
-            assert_eq!(inputs(CheckMoves), [Gcode, Replay, Job, Filament]);
+            assert_eq!(inputs(CheckFlow), [Travel, Gcode, Replay]);
+            assert_eq!(inputs(CheckMoves), [Gcode, Replay, Job, Filament, CheckFlow]);
             assert_eq!(
                 r.run.stats(Hook(i, Step::Expand).port(&r, b)).logical,
                 if i == 0 { 1 } else { 5 }
@@ -585,6 +820,7 @@ mod tests {
             policy: FirmwarePolicy::X1Carbon { time_lapse: false },
             ..Default::default()
         };
+        spec.x1c = Some(slicer::replay::X1cRequirements { textured_pei: true });
         for name in ["machine_start_gcode", "time_lapse_gcode", "machine_pause_gcode"] {
             spec.hooks.push(Procedure::new(name, "printer", "G28"));
         }
@@ -595,7 +831,8 @@ mod tests {
                 Default::default(),
                 &Default::default(),
             )
-            .with_procedures(spec);
+            .with_procedures(spec)
+            .with_replay();
         let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
         let b = &r.plan.branches[0];
         for i in 0..3 {
@@ -615,9 +852,148 @@ mod tests {
             }
             assert_eq!(inputs(Compose), compose);
             assert_eq!(inputs(Gcode), [Job, Compose, Filament]);
+            assert_eq!(inputs(CheckX1c), [Gcode, Facts]);
+            assert!(inputs(CheckMoves).contains(&CheckX1c));
             assert_eq!(Compose.status(&r, b, LayerId(0)).0, "Blocked");
             assert_eq!(Gcode.status(&r, b, LayerId(0)).0, "Blocked");
         }
+    }
+
+    #[test]
+    fn wall_simplification_branches_after_offsets_before_ordering() {
+        use Feature::*;
+        let s = slicer::Slicer::default();
+        let mut plate = mesh::Plate::default();
+        plate.add("a", mesh::Mesh::cuboid([0.; 3], [8., 8., 1.])).unwrap();
+        let mut o = slicer::Planning {
+            support_check: Some(Default::default()),
+            ..Default::default()
+        };
+        o.machine.speed.overhang_wall_mm_s = Some(10);
+        o.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10];
+        o.wall_resolution.max_deviation_um = 12;
+        o.elephant_foot_um = 150;
+        o.bridges.enabled = true;
+        o.vertical_shell = true;
+        o.reduce_infill_retraction = true;
+        o.infill_overlap_percent = 15;
+        o.acceleration.default = 9000;
+        o.acceleration.top = 2000;
+        o.profile.controller = Some(slicer::ControllerLimits {
+            axes: o.profile.axes,
+            e_velocity_mm_s: 30,
+            e_acceleration_mm_s2: 5000,
+            print_mm_s2: 20000,
+            retract_mm_s2: 5000,
+            jerk_hundredths: [900, 900, 300, 250],
+        });
+        let mut spec = slicer::procedures::Procedures {
+            policy: slicer::procedures::FirmwarePolicy::X1Carbon { time_lapse: false },
+            ..Default::default()
+        };
+        spec.hooks.push(slicer::procedures::Procedure::new(
+            "machine_start_gcode",
+            "printer",
+            "G28",
+        ));
+        let plan = s
+            .plan_with(
+                &plate,
+                Default::default(),
+                Default::default(),
+                &Default::default(),
+                o,
+            )
+            .with_procedures(spec)
+            .with_replay();
+        let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
+        let cards = layout(&r);
+        let cells = cards
+            .iter()
+            .map(|c| (c.col, c.row))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(cells.len(), cards.len());
+        let wires = edges(&r, &r.plan.branches[0], &cards);
+        let linked = |a, b| wires.iter().any(|(from, to)| from.key == a && to.key == b);
+        assert!(linked(Plate, PlateLayout));
+        assert!(linked(Geometry(Regions), PlateLayout));
+        assert!(!linked(Geometry(Footprint), PlateLayout));
+        assert!(!linked(PlateLayout, Gcode));
+        assert!(linked(Travel, Landings));
+        assert!(linked(Travel, ExposedTops));
+        assert!(linked(Geometry(Regions), ExposedTops));
+        assert!(linked(ExposedTops, Acceleration));
+        assert!(linked(Acceleration, Limits));
+        assert!(linked(Landings, Validation));
+        assert!(linked(Geometry(Contours), Shells));
+        assert!(linked(Shells, Validation));
+        assert!(linked(Islands, Validation));
+        assert!(linked(Islands, Overhangs));
+        assert!(linked(Travel, Overhangs));
+        assert!(linked(Overhangs, Speed));
+        assert!(linked(Overhangs, CheckFlow));
+        assert!(linked(Overhangs, ViewerTags));
+        assert!(linked(Geometry(Walls), WallBands));
+        assert!(linked(WallBands, Islands));
+        assert!(linked(WallBands, Overhangs));
+        assert!(linked(Geometry(InternalBridge), Islands));
+        assert!(!linked(Order, Islands));
+        assert!(!linked(Islands, Plate));
+        assert!(linked(Split, Geometry(VerticalShell)));
+        assert!(linked(WallOffsets, Geometry(VerticalShell)));
+        assert!(linked(Split, Reinforce));
+        assert!(linked(Geometry(VerticalShell), Reinforce));
+        assert!(linked(Reinforce, BridgeAreas));
+        assert!(!linked(Split, BridgeAreas));
+        assert!(linked(BridgeAreas, Geometry(SparseArea)));
+        assert!(linked(Geometry(Regions), BridgeAreas));
+        assert!(linked(BridgeAreas, Geometry(InternalSpan)));
+        assert!(linked(Geometry(ExternalSpan), Geometry(ExternalBridge)));
+        assert!(linked(Geometry(InternalSpan), BridgeDraft));
+        assert!(linked(BridgeDraft, Geometry(InternalBridge)));
+        assert!(linked(Geometry(Infill), Geometry(InternalBridge)));
+        assert!(linked(Geometry(InternalBridge), Order));
+        assert!(linked(Geometry(Regions), Geometry(Footprint)));
+        assert!(linked(Geometry(Footprint), WallOffsets));
+        assert!(linked(Geometry(Regions), Geometry(BottomMask)));
+        assert!(!linked(Geometry(Footprint), Geometry(BottomMask)));
+        assert!(linked(WallOffsets, Geometry(Walls)));
+        assert!(linked(WallOffsets, Geometry(Interior)));
+        assert!(linked(WallBands, Order));
+        assert!(linked(Order, InfillLinks));
+        assert!(linked(WallBands, InfillLinks));
+        assert!(linked(Geometry(Infill), InfillLinks));
+        assert!(linked(Geometry(SparseArea), InfillLinks));
+        assert!(linked(InfillLinks, Retraction));
+        assert!(linked(Travel, Retraction));
+        assert!(!linked(Geometry(Walls), Geometry(Interior)));
+    }
+
+    #[test]
+    fn shell_without_overlap_reads_the_visible_fill_boundary() {
+        use Feature::*;
+        let s = slicer::Slicer::default();
+        let mut plate = mesh::Plate::default();
+        plate.add("a", mesh::Mesh::cuboid([0.; 3], [6., 6., 2.])).unwrap();
+        let opts = slicer::Planning {
+            vertical_shell: true,
+            ..Default::default()
+        };
+        let plan = s.plan_with(
+            &plate,
+            Default::default(),
+            Default::default(),
+            &Default::default(),
+            opts,
+        );
+        let r = s.slice(plan, &std::sync::atomic::AtomicBool::new(false)).unwrap();
+        let cards = layout(&r);
+        let wires = edges(&r, &r.plan.branches[0], &cards);
+        let linked = |a, b| wires.iter().any(|(from, to)| from.key == a && to.key == b);
+        assert!(linked(Geometry(Interior), Geometry(VerticalShell)));
+        assert!(linked(Geometry(VerticalShell), Reinforce));
+        assert!(linked(Reinforce, Geometry(SparseArea)));
+        assert!(linked(Reinforce, Geometry(TopArea)));
     }
 
     #[test]

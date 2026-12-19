@@ -1,5 +1,5 @@
 //! Compare model-only motion against a local, single-filament Bambu Studio
-//! reference. Print statistics as JSON. No G-code files or devices are written.
+//! reference. Print JSON. A local viewer copy is opt-in.
 use mesh::{Plate, parse_stl};
 use profiles::Registry;
 use serde_json::{Value, json};
@@ -29,12 +29,331 @@ impl Totals {
     }
 }
 
+fn area_mm2(regions: &slicer::Regions) -> f64 {
+    let twice: i128 = regions
+        .iter()
+        .flat_map(|r| r.iter().zip(r.iter().cycle().skip(1)))
+        .map(|(a, b)| i128::from(a[0]) * i128::from(b[1]) - i128::from(a[1]) * i128::from(b[0]))
+        .sum();
+    twice as f64 / 2e6
+}
+
+fn retraction_checks(r: &Report) -> Result<Value, String> {
+    let mut skipped = vec![];
+    let mut masks = BTreeMap::new();
+    let mut totals = [0; 5];
+    let b = &r.plan.branches[0];
+    let xy = r.plate.objects[0]
+        .offset()
+        .map(|mm| (mm as f64 * 1000.).round() as i64);
+    let offset = r.plan.planning.job.firmware.tool_offset_um;
+    let origin = [xy[0] - offset[0], xy[1] - offset[1]];
+    if let Some(links) = &b.infill_links {
+        for i in 0..r.plate.objects[0].walls.len() {
+            let v = r
+                .run
+                .layer_output(links, slicer::LayerId(i))
+                .ok_or("Missing infill links")?;
+            for (sum, n) in
+                totals
+                    .iter_mut()
+                    .zip([v.candidates, v.long, v.outside, v.near_wall, v.eligible.len()])
+            {
+                *sum += n;
+            }
+        }
+        let mut count = 0;
+        let mut indices = r.machine.retraction.skipped.iter().copied().peekable();
+        for (i, (from, m)) in r.machine.print.segments().enumerate() {
+            if indices.next_if_eq(&i).is_some() {
+                let layer = m.layer.0 + 1;
+                let local = [from, m.to].map(|[x, y, _]| [x - xy[0], y - xy[1]]);
+                skipped.push(json!([count, layer, local]));
+                if let std::collections::btree_map::Entry::Vacant(entry) = masks.entry(layer) {
+                    let area = r
+                        .run
+                        .layer_output(&b.sparse_area, m.layer)
+                        .ok_or("Missing sparse mask")?;
+                    entry.insert(json!(&**area));
+                }
+            }
+            count += usize::from(m.kind != MoveKind::Travel);
+        }
+    }
+    let ret = r.plan.planning.machine.retraction;
+    Ok(json!({
+        "candidates":totals[0], "long":totals[1], "outside":totals[2],
+        "near_wall":totals[3], "eligible":totals[4],
+        "minimum_um":ret.min_travel_um, "distance_um":ret.distance_um, "speed_mm_s":ret.speed_mm_s,
+        "origin_um":origin, "skipped":skipped, "sparse_um":masks
+    }))
+}
+
+fn support_checks(report: &Report) -> Result<Value, String> {
+    let mut objects = vec![];
+    for b in &report.plan.branches {
+        let support = b.support.as_ref().ok_or("Missing support checks")?;
+        let mesh = report.run.output(&support.mesh).ok_or("Missing shell audit")?;
+        let mut layers = vec![];
+        for i in 0..report.run.output(&b.cut).ok_or("Missing cuts")?.layers.len() {
+            let id = slicer::LayerId(i);
+            let audit = report
+                .run
+                .layer_output(&support.islands, id)
+                .ok_or("Missing layer audit")?;
+            let shell = if let Some(v) = &b.vertical_shell {
+                let mask = report
+                    .run
+                    .layer_output(&v.mask, id)
+                    .ok_or("Missing vertical shell mask")?;
+                let before = report
+                    .run
+                    .layer_output(&b.fill_areas, id)
+                    .ok_or("Missing original partition")?;
+                let after = report
+                    .run
+                    .layer_output(&v.areas, id)
+                    .ok_or("Missing reinforced partition")?;
+                let gained = area_mm2(&after.top) - area_mm2(&before.top);
+                let removed = area_mm2(&before.sparse) - area_mm2(&after.sparse);
+                if before.bottom.fingerprint() != after.bottom.fingerprint() {
+                    return Err("Shell changed bottom skin".into());
+                }
+                json!({"mask_mm2":area_mm2(mask),"solid_gain_mm2":gained,"sparse_loss_mm2":removed})
+            } else {
+                Value::Null
+            };
+            let bands = b
+                .wall_bands
+                .as_ref()
+                .and_then(|port| report.run.layer_output(port, id));
+            layers.push(json!({
+                "vertical_shell":shell,
+                "wall_splits":bands.map_or(0,|v| v.splits),
+                "layer": i+1, "regions": audit.regions, "missing": audit.missing,
+                "deposits": audit.deposits, "groups": audit.groups, "detached": audit.detached, "details": audit.details,
+                "free_wall_um":audit.free_wall_um, "free_line_um":audit.free_line_um,
+                "reach_um": audit.max_reach_um, "unsupported_wall_moves": audit.overhangs.len(),
+            }));
+        }
+        objects.push(json!({
+            "shells": mesh.shells, "invalid_faces": mesh.invalid_faces,
+            "unbalanced_edges": mesh.unbalanced_edges, "unsliced_shells": mesh.unsliced_shells,
+            "layers": layers,
+        }));
+    }
+    Ok(Value::Array(objects))
+}
+
+/// Walk the original vertices between each pair of retained vertices and
+/// independently measure point-to-segment distance in floating point.
+fn deviation(raw: &slicer::WallPaths, out: &slicer::WallPaths, split: bool) -> Result<f64, String> {
+    let length = |p: slicer::Point, q: slicer::Point| ((p[0] - q[0]) as f64).hypot((p[1] - q[1]) as f64);
+    let mut maximum = 0_f64;
+    if raw.loops.len() != out.loops.len() {
+        return Err("Wall count changed".into());
+    }
+    for (source, wall) in raw.loops.iter().zip(&out.loops) {
+        if source.depth != wall.depth || source.width_um != wall.width_um {
+            return Err("Wall attributes changed".into());
+        }
+        let mut i = 0;
+        for (&a, &b) in wall.points.iter().zip(wall.points.iter().cycle().skip(1)) {
+            if source.points.get(i) != Some(&a) {
+                return Err("Wall vertex order changed".into());
+            }
+            let [dx, dy] = [(b[0] - a[0]) as f64, (b[1] - a[1]) as f64];
+            let length2 = dx * dx + dy * dy;
+            if length2 == 0. {
+                return Err("Degenerate wall segment".into());
+            }
+            i += 1;
+            let mut last_t = 0.;
+            let mut last = a;
+            while let Some(&v) = source.points.get(i) {
+                if v == b {
+                    break;
+                }
+                let x = (v[0] - a[0]) as f64;
+                let y = (v[1] - a[1]) as f64;
+                let t = ((x * dx + y * dy) / length2).clamp(0., 1.);
+                if split && (t <= last_t || t >= 1. || length(last, v) < 98.5) {
+                    return Err("Wall split reversed or too short".into());
+                }
+                last_t = t;
+                last = v;
+                maximum = maximum.max((x - t * dx).hypot(y - t * dy));
+                i += 1;
+            }
+            if split && last != a && length(last, b) < 98.5 {
+                return Err("Final wall split too short".into());
+            }
+        }
+        if i != source.points.len() {
+            return Err("Incomplete wall traversal".into());
+        }
+    }
+    Ok(maximum)
+}
+
+fn wall_error(report: &Report) -> Result<Value, String> {
+    let mut splits = 0;
+    let mut split_error = 0_f64;
+    let mut maximum = 0_f64;
+    let mut original = 0_usize;
+    let mut kept = 0_usize;
+    for b in &report.plan.branches {
+        let n = report.run.output(&b.cut).ok_or("Missing cuts")?.layers.len();
+        for layer in (0..n).map(slicer::LayerId) {
+            let raw = report
+                .run
+                .layer_output(&b.raw_walls, layer)
+                .ok_or("Missing raw walls")?;
+            let out = report
+                .run
+                .layer_output(&b.walls, layer)
+                .ok_or("Missing ordered walls")?;
+            let count =
+                |paths: &slicer::WallPaths| paths.loops.iter().map(|w| w.points.len()).sum::<usize>();
+            original += count(raw);
+            kept += count(out);
+            maximum = maximum.max(deviation(raw, out, false)?);
+            if let Some(port) = &b.wall_bands {
+                let bands = report
+                    .run
+                    .layer_output(port, layer)
+                    .ok_or("Missing split walls")?;
+                let delta = deviation(&bands.walls, out, true)?;
+                if delta > 0.5_f64.sqrt() + 1e-8 || count(&bands.walls) != count(out) + bands.splits {
+                    return Err("Wall split exceeds grid rounding tolerance".into());
+                }
+                split_error = split_error.max(delta);
+                splits += bands.splits;
+            }
+        }
+    }
+    if maximum > f64::from(report.plan.planning.wall_resolution.max_deviation_um) + 1e-8 {
+        return Err(format!(
+            "Wall deviation {maximum} µm exceeds configured tolerance"
+        ));
+    }
+    Ok(
+        json!({"original_segments": original, "retained_segments": kept, "max_deviation_um": maximum,"splits":splits,"max_split_error_um":split_error}),
+    )
+}
+
+// Check the deposited paths independently of the polygon-based direction
+// heuristic. End caps are disks. Count projected contact with the layer
+// below or a wall already printed on this layer, excluding other bridges
+// on this layer. This cannot establish adhesion or sag in a physical print.
+fn landing_checks(r: &Report) -> Value {
+    type Stroke = ([f64; 2], [f64; 2], f64, bool);
+    let mut previous: Vec<Stroke> = Vec::new();
+    let mut here: Vec<Stroke> = Vec::new();
+    let mut layer = None;
+    let mut rows = vec![];
+    let mut total = 0;
+    let mut missed = 0;
+    let mut starts = 0;
+    let mut ends = 0;
+    for (from, m) in r.machine.print.segments() {
+        if m.kind == MoveKind::Travel {
+            continue;
+        }
+        let address = (m.object, m.layer.0);
+        if layer != Some(address) {
+            previous = std::mem::take(&mut here);
+            if m.layer.0 == 0 || layer != Some((m.object, m.layer.0 - 1)) {
+                previous.clear();
+            }
+            layer = Some(address);
+        }
+        let point = |p: slicer::Position| [p[0] as f64, p[1] as f64];
+        let a = point(from);
+        let b = point(m.to);
+        let radius = m.width_um as f64 * 0.5;
+        if matches!(m.kind, MoveKind::Line(Fill::Bridge | Fill::InternalBridge)) {
+            total += 1;
+            let gap = |[x, y]: [f64; 2]| -> Option<f64> {
+                previous
+                    .iter()
+                    .chain(here.iter().filter(|s| s.3))
+                    .map(|&([u, v], [p, q], w, _)| {
+                        let (dx, dy) = (p - u, q - v);
+                        let t = (((x - u) * dx + (y - v) * dy) / (dx * dx + dy * dy).max(1.)).clamp(0., 1.);
+                        (x - u - dx * t).hypot(y - v - dy * t) - w - radius
+                    })
+                    .reduce(f64::min)
+                    .map(|d| d / 1000.)
+            };
+            let (start, end) = (gap(a), gap(b));
+            let missing = |g: Option<f64>| g.is_none_or(|d| d >= 0.);
+            starts += usize::from(missing(start));
+            ends += usize::from(missing(end));
+            if missing(start) || missing(end) {
+                missed += 1;
+                rows.push(json!({"layer":m.layer.0+1,"start_gap_mm":start,"end_gap_mm":end,
+                    "from_um":from,"to_um":m.to,"internal":m.kind==MoveKind::Line(Fill::InternalBridge)}));
+            }
+        }
+        here.push((a, b, radius, matches!(m.kind, MoveKind::Wall { .. })));
+    }
+    json!({"lines":total,"without_contact":missed,"unsupported_starts":starts,"unsupported_ends":ends,"gaps":rows})
+}
+
+// Integrate signed polygons independently of the clipping implementation.
+// Report net area error. Equal losses and overlaps could cancel.
+fn bridge_checks(r: &Report) -> Result<Value, String> {
+    let mut rows = vec![];
+    let mut max_error = 0_f64;
+    let mut uncovered = 0_f64;
+    for b in &r.plan.branches {
+        let Some(bridge) = &b.bridges else { continue };
+        let n = r.run.output(&b.cut).ok_or("Missing cuts")?.layers.len();
+        for i in 0..n {
+            let id = slicer::LayerId(i);
+            let interior = r.run.layer_output(&b.interior, id).ok_or("Missing interior")?;
+            let a = r
+                .run
+                .layer_output(&bridge.areas, id)
+                .ok_or("Missing bridge areas")?;
+            let after = area_mm2(&a.top)
+                + area_mm2(&a.bottom)
+                + area_mm2(&a.sparse)
+                + area_mm2(&a.internal)
+                + area_mm2(&a.external);
+            max_error = max_error.max((after - area_mm2(interior)).abs());
+            for (name, mask, port) in [
+                ("internal", &a.internal, &bridge.internal),
+                ("external", &a.external, &bridge.external),
+            ] {
+                if mask.is_empty() {
+                    continue;
+                }
+                let p = r.run.layer_output(port, id).ok_or("Missing bridge paths")?;
+                if p.lines.segments.is_empty() {
+                    uncovered += area_mm2(mask);
+                }
+                rows.push(json!({"layer":i+1, "type":name, "area_mm2":area_mm2(mask),
+                    "angle_degrees":p.angle_degrees, "lines":p.lines.segments.len(),
+                    "omitted_extensions":p.omitted_extensions, "adjusted_ends":p.adjusted_ends,"without_two_solid_ends":p.without_two_landings}));
+            }
+        }
+    }
+    Ok(json!({"max_partition_error_mm2": max_error,"mask_without_lines_mm2":uncovered,"spans":rows}))
+}
+
 fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, String> {
     let mut state = State::default();
     let mut feature = "Unclassified";
+    let mut approach = Vec::new();
+    let mut first_feeds = BTreeMap::<&str, [f64; 2]>::new();
     let mut layer = 0;
     let mut active = false;
     let mut total = Totals::default();
+    let mut setup = vec![];
+    let mut acceleration = BTreeMap::<String, BTreeMap<u32, usize>>::new();
+    let mut changes = BTreeMap::<u32, usize>::new();
     let mut roles = BTreeMap::<&str, Totals>::new();
     let mut layers = BTreeMap::<usize, Totals>::new();
     let mut paths = BTreeMap::<usize, BTreeMap<&str, Vec<Vec<f64>>>>::new();
@@ -48,10 +367,35 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
     let mut pending_retracts = 0;
     let mut missing_lengths = 0;
     let mut invalid = 0;
+    let mut previous_fans = None;
+    let mut fan_changes = Vec::new();
     let mut unknown = BTreeMap::new();
     for (n, line) in text.lines().enumerate() {
         let op = language::parse(line);
         let step = state.apply(&op);
+        if let Instruction::Control(c) = op {
+            if let language::Control::SharedAcceleration(s) = c {
+                if active || report.is_some_and(|r| r.gcode.move_for_line(n).is_some()) {
+                    *changes.entry(s).or_default() += 1;
+                }
+            } else {
+                setup.push(line.trim());
+            }
+        }
+        // Studio begins the transfer at its first layer marker. Our motion
+        // belongs to the explicit position event, outside the body.
+        let positioning = report.map_or(active && layer == 1 && total.moves == 0, |r| {
+            r.gcode
+                .event_for_line(n)
+                .is_some_and(|i| matches!(r.job.events[i].action, slicer::JobAction::Position { .. }))
+        });
+        if positioning
+            && let Instruction::Linear { motion, .. } = &op
+            && (motion.xyz.iter().any(Option::is_some) || motion.e.is_some())
+            && !(step.distance.is_some_and(|d| d > 0.) && step.delta_e.is_some_and(|e| e > 0.))
+        {
+            approach.push(json!({"xyz_mm": step.after.xyz, "delta_e_mm": step.delta_e, "feed_mm_min": step.after.feed}));
+        }
         if let Some(r) = report {
             let Some(i) = r.gcode.move_for_line(n) else {
                 continue;
@@ -61,6 +405,8 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
                 MoveKind::Travel => "Travel",
                 MoveKind::Wall { depth: 0 } => "Outer wall",
                 MoveKind::Wall { .. } => "Inner wall",
+                MoveKind::Line(Fill::Bridge) => "External bridge",
+                MoveKind::Line(Fill::InternalBridge) => "Internal bridge",
                 MoveKind::Line(Fill::Bottom) => "Bottom",
                 MoveKind::Line(Fill::Top) => "Top",
                 MoveKind::Line(Fill::Sparse) => "Sparse infill",
@@ -115,6 +461,25 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
         if distance == 0. {
             continue;
         }
+        let modal = state.controller;
+        let rate = if e > 0. { modal.print } else { modal.travel };
+        if let Some(rate) = rate
+            && (e > 0. || total.moves > 0)
+        {
+            let role = if e > 0. {
+                feature
+            } else if e < 0. {
+                "Wipe"
+            } else {
+                "Travel"
+            };
+            let phase = if layer == 1 { "first" } else { "rest" };
+            *acceleration
+                .entry(format!("{phase} {role}"))
+                .or_default()
+                .entry(rate)
+                .or_default() += 1;
+        }
         if e <= 0. {
             if total.moves != 0 {
                 pending.short += usize::from(distance < 0.1);
@@ -123,6 +488,18 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
                 pending.path += distance;
             }
             continue;
+        }
+        let fans = (step.after.fans[0], step.after.fans[2]);
+        if previous_fans != Some(fans) {
+            fan_changes.push(json!({"layer":layer, "part":fans.0,"auxiliary":fans.1}));
+            previous_fans = Some(fans);
+        }
+        if layer == 1
+            && let Some(feed) = step.after.feed
+        {
+            let speed = feed / 60.;
+            let range = first_feeds.entry(feature).or_insert([speed; 2]);
+            *range = [range[0].min(speed), range[1].max(speed)];
         }
         // Exclude the approach from the purge line and the final park.
         travel.short += pending.short;
@@ -180,6 +557,10 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
     let roles: BTreeMap<_, _> = roles.into_iter().map(|(k, v)| (k, v.value())).collect();
     let layers: BTreeMap<_, _> = layers.into_iter().map(|(k, v)| (k, v.value())).collect();
     Ok(json!({
+        "controller_setup":setup,
+        "acceleration_changes":changes,
+        "moves_by_acceleration":acceleration,
+        "deposition_fan_pwm":fan_changes,
         "deposition": total.value(),
         "travel": travel.value(),
         "retractions": retracts,
@@ -190,9 +571,112 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
         "paths_xy": paths,
         "endpoint_bounds_mm": [min, max],
         "feature_filament_by_layer_mm": breakdown,
+        "first_layer_feed_range_mm_s": first_feeds,
+        "approach": approach,
         "features": roles,
         "layers": layers,
     }))
+}
+
+// Inspect executable procedure commands apart from the motion metrics.
+// Ignore only spacing, comments and Studio's inserted time estimates.
+fn procedure_comparison(r: &Report, studio: &str) -> Result<Value, String> {
+    use slicer::procedures::HookKind::*;
+    let command = |line: &str| {
+        let s = line
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!s.is_empty()).then_some(s)
+    };
+    let section = |start: &str, end: &str| -> Result<Vec<String>, String> {
+        let (_, tail) = studio
+            .split_once(start)
+            .ok_or_else(|| format!("Missing Studio marker {start}"))?;
+        let (body, _) = tail
+            .split_once(end)
+            .ok_or_else(|| format!("Missing Studio marker {end}"))?;
+        Ok(body
+            .lines()
+            .filter_map(command)
+            .filter(|s| !s.starts_with("M73 P"))
+            .collect())
+    };
+    let mut result = json!({});
+    for (name, kinds, reference) in [
+        (
+            "start",
+            &[MachineStart][..],
+            section("\n; FEATURE: Custom\n", "\n; MACHINE_START_GCODE_END")?,
+        ),
+        (
+            "filament",
+            &[FilamentStart][..],
+            section("\n; filament start gcode", "\n;VT0 ")?,
+        ),
+        (
+            "layers",
+            &[LayerChange][..],
+            studio
+                .lines()
+                .filter(|s| s.trim_start().starts_with("M73 ") || s.trim_start().starts_with("M991 "))
+                .filter_map(command)
+                .filter(|s| s.starts_with("M73 L") || (s.starts_with("M991 ") && s != "M991 S0 P-1"))
+                .collect(),
+        ),
+        (
+            "end",
+            &[FilamentEnd, MachineEnd][..],
+            section("\n; MACHINE_END_GCODE_START", "\n; EXECUTABLE_BLOCK_END")?,
+        ),
+    ] {
+        let ours = r
+            .gcode
+            .procedure_lines()
+            .filter(|(_, l)| kinds.contains(&l.call.kind))
+            .filter_map(|(i, _)| command(r.gcode.line(i)?))
+            .collect::<Vec<_>>();
+        let mut mismatches =
+            (0..ours.len().max(reference.len())).filter(|&i| ours.get(i) != reference.get(i));
+        let count = mismatches.clone().count();
+        let examples = mismatches
+            .by_ref()
+            .take(6)
+            .map(|i| json!({"command":i+1, "ours":ours.get(i), "studio":reference.get(i)}))
+            .collect::<Vec<_>>();
+        result[name] =
+            json!({"ours":ours.len(),"studio":reference.len(),"differences":count,"examples":examples});
+    }
+    Ok(result)
+}
+
+// Keep diagnostics outside the print/export UI and never overwrite a file.
+// No output file exists until the complete listing has passed the checks.
+fn preview(text: &str, name: &str) -> Result<PathBuf, String> {
+    use std::io::Write;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+    {
+        return Err("Use a preview name with letters, digits, underscores or hyphens".into());
+    }
+    let dir = PathBuf::from("target/x1c/inspection");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let file = dir.join(format!("{name}.preview.gcode"));
+    let pending = file.with_extension("partial");
+    let mut output = fs::File::create_new(&pending).map_err(|e| format!("{} · {e}", pending.display()))?;
+    let result = output
+        .write_all(text.as_bytes())
+        .and_then(|_| output.sync_all())
+        .and_then(|_| fs::hard_link(&pending, &file));
+    drop(output);
+    fs::remove_file(&pending).map_err(|e| format!("{} · {e}", pending.display()))?;
+    result.map_err(|e| format!("{} · {e}", file.display()))?;
+    Ok(file)
 }
 
 fn main() -> Result<(), String> {
@@ -218,9 +702,56 @@ fn main() -> Result<(), String> {
         .keys()
         .find(|id| id.name.as_ref() == "Bambu Lab X1 Carbon 0.4 nozzle")
         .ok_or("Missing X1C 0.4 preset")?;
-    let job = registry.job_for(id, None)?;
+    let mut job = registry.job_for(id, None)?;
+    if env::var_os("SLICER_COMPARE_RAW_WALLS").is_some() {
+        let mut options = registry.resolve(&job)?.options;
+        options.planning.wall_resolution.max_deviation_um = 0;
+        job.overrides
+            .capture(profiles::OptionKey::WallResolution, &options);
+    }
+    if env::var_os("SLICER_COMPARE_RECTANGULAR").is_some() {
+        job.overrides.bead_shape = Some(slicer::BeadShape::Rectangular);
+    }
+    if env::var_os("SLICER_COMPARE_NO_FOOT").is_some() {
+        let mut options = registry.resolve(&job)?.options;
+        options.planning.elephant_foot_um = 0;
+        job.overrides.capture(profiles::OptionKey::ElephantFoot, &options);
+    }
+    if env::var_os("SLICER_COMPARE_NO_OVERLAP").is_some() {
+        let mut options = registry.resolve(&job)?.options;
+        options.planning.infill_overlap_percent = 0;
+        job.overrides
+            .capture(profiles::OptionKey::InfillOverlap, &options);
+    }
     let resolved = registry.resolve(&job)?;
-    let o = resolved.options;
+    let mut o = resolved.options;
+    if env::var_os("SLICER_COMPARE_NO_REDUCTION").is_some() {
+        o.planning.reduce_infill_retraction = false;
+    }
+    if env::var_os("SLICER_COMPARE_NO_VERTICAL_SHELL").is_some() {
+        o.planning.vertical_shell = false;
+    }
+    if env::var_os("SLICER_COMPARE_WHOLE_WALLS").is_some() {
+        o.planning.machine.speed.overhang_bands_mm_s = [0; 4];
+    }
+    if env::var_os("SLICER_COMPARE_NO_OVERHANG_SPEED").is_some() {
+        o.planning.machine.speed.overhang_wall_mm_s = None;
+    }
+    if env::var_os("SLICER_COMPARE_NO_BRIDGES").is_some() {
+        o.planning.bridges.enabled = false;
+    }
+    if env::var_os("SLICER_COMPARE_BRIDGE_X").is_some() {
+        o.planning.bridges.angle_degrees = 180;
+    }
+    if env::var_os("SLICER_COMPARE_BELOW").is_some() {
+        o.planning.plane_side = mesh::PlaneSide::Below;
+    }
+    if env::var_os("SLICER_COMPARE_ABOVE").is_some() {
+        o.planning.plane_side = mesh::PlaneSide::Above;
+    }
+    if env::var_os("SLICER_COMPARE_SCANLINES").is_some() {
+        o.planning.routing = slicer::Routing::Scanlines;
+    }
     eprintln!(
         "{} · {} · {} · {:?} · {:?} · {:?}",
         id.name, job.process.name, job.materials[0].name, resolved.bed_surface, o.slice, o.strength
@@ -264,8 +795,24 @@ fn main() -> Result<(), String> {
             for node in [
                 &next.plan.print.node,
                 &next.plan.gcode.node,
+                &next
+                    .plan
+                    .composition
+                    .as_ref()
+                    .unwrap()
+                    .viewer
+                    .as_ref()
+                    .unwrap()
+                    .node,
                 &replay.parse.node,
                 &replay.replay.node,
+                &replay.flow.node,
+                &replay.x1c.as_ref().ok_or("Missing X1C procedure audit")?.node,
+                &replay
+                    .controller
+                    .as_ref()
+                    .ok_or("Missing X1C controller audit")?
+                    .node,
                 &replay.check.node,
             ] {
                 eprintln!("Shutdown edit {edit} · {} {:?}", node.name, next.run.stats(node));
@@ -294,12 +841,48 @@ fn main() -> Result<(), String> {
         );
     }
     let mut ours = model(report.gcode.as_str(), Some(&report), &draw)?;
+    ours["support_checks"] = support_checks(&report)?;
+    ours["wall_resolution"] = wall_error(&report)?;
+    ours["bridge_checks"] = bridge_checks(&report)?;
+    let landings = landing_checks(&report);
+    let validation = report
+        .run
+        .output(&report.plan.landings)
+        .ok_or("Missing landing audit")?;
+    if landings["lines"] != validation.checked
+        || landings["without_contact"] != validation.unsupported_moves.len()
+        || landings["unsupported_starts"] != validation.unsupported_starts
+        || landings["unsupported_ends"] != validation.unsupported_ends
+    {
+        return Err("Bridge endpoints disagree with independent path check".into());
+    }
+    ours["bridge_landings"] = landings;
     ours["settings"] = json!({
         "printer": id.name.as_ref(),
         "process": job.process.name.as_ref(),
         "material": job.materials[0].name.as_ref(),
         "bed": format!("{:?}",resolved.bed_surface),
         "walls": o.strength.walls,
+        "bead_shape": format!("{:?}",o.planning.bead_shape),
+        "bridges": o.planning.bridges.enabled,
+        "vertical_shell":o.planning.vertical_shell,
+        "reduce_infill_retraction":o.planning.reduce_infill_retraction,
+        "retract_when_changing_layer":o.planning.machine.retraction.on_layer_change,
+        "bridge_angle": o.planning.bridges.angle_degrees,
+        "bridge_flow": o.planning.bridges.flow_permille,
+        "thick_bridges": o.planning.bridges.thick_external,
+        "bridge_mm_s": o.planning.machine.speed.bridge_mm_s,
+        "overhang_wall_mm_s": o.planning.machine.speed.overhang_wall_mm_s,
+        "overhang_bands_mm_s": o.planning.machine.speed.overhang_bands_mm_s,
+        "wall_mm_s": o.planning.machine.speed.wall_mm_s,
+        "plane_side": format!("{:?}",o.planning.plane_side),
+        "elephant_foot_um": o.planning.elephant_foot_um,
+        "infill_overlap_percent": o.planning.infill_overlap_percent,
+        "routing": format!("{:?}", o.planning.routing),
+        "wall_resolution_um": o.planning.wall_resolution.max_deviation_um,
+        "first_layer_mm_s": o.planning.machine.speed.first_layer_mm_s,
+        "first_fill_mm_s": o.planning.machine.speed.first_fill_mm_s,
+        "inner_wall_mm_s": o.planning.machine.speed.inner_wall_mm_s,
         "sparse_percent": o.strength.density.percent(),
         "sparse_pattern": "alternating rectilinear",
         "top_layers": o.strength.top_layers,
@@ -307,12 +890,57 @@ fn main() -> Result<(), String> {
         "layer_height": o.slice.layer_height,
     });
     ours["estimated_seconds"] = json!(report.run.value.seconds());
+    ours["cooling"] = json!({
+        "floor_policy":format!("{:?}",o.planning.job.slowdown.at_floor),
+        "target_ms":o.planning.job.slowdown.min_layer_ms,
+        "floor_mm_s":o.planning.job.slowdown.min_print_mm_s,
+        "dwell_ms":report.layer_times.iter().map(|l|u64::from(l.dwell_ms)).sum::<u64>(),
+        "below_target":report.cooling.controls.iter().filter(|c|c.shortfall_ms>0).map(|c|json!({
+            "layer":c.run.layer.0+1,"shortfall_ms":c.shortfall_ms
+        })).collect::<Vec<_>>(),
+    });
     ours["planned_filament_mm"] = json!(report.run.value.filament_mm);
+    let mut limits = Vec::new();
+    if let Some(changes) = report.run.output(&report.plan.overhangs) {
+        let mut deposits = 0;
+        let mut changes = changes.iter().peekable();
+        for (i, d) in report.machine.extrusion.deposits.iter().enumerate() {
+            if let Some(w) = changes.next_if(|w| w.index == i) {
+                let band = match w.band {
+                    slicer::WallBand::Unsupported => json!("free"),
+                    slicer::WallBand::Span => json!("span"),
+                    slicer::WallBand::Partial(degree) => json!(degree),
+                };
+                limits.push(json!([deposits, band, report.machine.speed[i].requested_mm_s]));
+            }
+            deposits += usize::from(d.volume_mm3 > 0.);
+        }
+    }
+    ours["wall_limits"] = json!(limits);
+    ours["retraction_checks"] = retraction_checks(&report)?;
     ours["planned_moves"] = json!(report.machine.print.moves.len());
     ours["replay_unknown_effects"] = json!(checks.unknowns());
     ours["replay_checked_commands"] = json!(checks.checked_commands);
     ours["replay_errors"] = json!(checks.errors());
+    let audit = report.flow_audit().unwrap();
+    ours["physical_checks"] = json!({
+        "moves": audit.moves, "deposits": audit.deposits, "overhang_walls": audit.overhang_walls,
+        "max_cumulative_e_error_nm": audit.max_error_pm as f64 / 1000.,
+        "nominal_peak_mm3_s": audit.peak_flow_micros as f64 / 1e6,
+        "encoded_peak_mm3_s": audit.peak_encoded_flow_micros as f64 / 1e6,
+        "flow_limit_mm3_s": o.planning.machine.speed.max_flow_mm3_s(),
+        "machine_warnings": report.machine.validation.warnings.len(),
+        "errors": audit.issues.iter().map(|i| i.count).sum::<usize>(),
+    });
     let external = fs::read_to_string(reference).map_err(|e| e.to_string())?;
+    ours["procedures"] = procedure_comparison(&report, &external)?;
+    let ctrl = report.controller_audit().ok_or("Missing X1C controller audit")?;
+    ours["controller_checks"] = json!({"setup":ctrl.setup_commands,"moves":ctrl.moves,"changes":ctrl.transitions,"errors":ctrl.issues.iter().map(|i|i.count).sum::<usize>()});
+    let x1c = report.x1c_audit().ok_or("Missing X1C procedure audit")?;
+    ours["procedure_checks"] = json!({
+        "startup_cases": x1c.startup_cases, "shutdown_cases": x1c.shutdown_cases,
+        "layer_notifications": x1c.layers, "errors": x1c.issues.iter().map(|i| i.count).sum::<usize>(),
+    });
     let mut reference = model(&external, None, &draw)?;
     reference["header"] = json!(
         external
@@ -339,6 +967,31 @@ fn main() -> Result<(), String> {
             .any(|key| line.starts_with(key)))
             .collect::<Vec<_>>()
     );
+    let tags = report.x1c_viewer_tags().ok_or("Missing X1C layer metadata")?;
+    let by_comments = model(report.gcode.as_str(), None, &[])?;
+    for key in [
+        "deposition",
+        "travel",
+        "layers",
+        "retractions",
+        "endpoint_bounds_mm",
+        "deposition_fan_pwm",
+    ] {
+        if by_comments[key] != ours[key] {
+            return Err(format!("G-code comments disagree with the source map for {key}"));
+        }
+    }
+    ours["viewer"] = json!({
+        "layers": tags.layers,
+        "features": tags.features,
+        "widths": tags.widths,
+        "max_z_mm": tags.max_z_um as f64 / 1000.,
+        "by_comments": by_comments["features"],
+    });
+    if let Some(name) = env::var_os("SLICER_COMPARE_PREVIEW") {
+        let file = preview(report.checked_x1c_preview()?, &name.to_string_lossy())?;
+        eprintln!("Inspection only · {} · do not print", file.display());
+    }
     println!(
         "{}",
         serde_json::to_string(&json!({"ours":ours,"bambu":reference})).unwrap()
@@ -347,10 +1000,28 @@ fn main() -> Result<(), String> {
 }
 
 #[test]
+fn inspection_copies_require_a_plain_name_and_never_overwrite_an_existing_file() {
+    for name in ["", ".", "..", "job.gcode", "../elsewhere", "/tmp/file", "a\\b"] {
+        assert!(preview("test", name).unwrap_err().contains("preview name"));
+    }
+    let name = format!("test-{}", std::process::id());
+    let path = preview("first", &name).unwrap();
+    assert_eq!(
+        path.file_name().unwrap().to_str().unwrap(),
+        format!("{name}.preview.gcode")
+    );
+    assert!(preview("replacement", &name).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "first");
+    assert!(!path.with_extension("partial").exists());
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn reference_excludes_procedures_and_combines_split_wipe_retractions() {
-    let source = "G1 X0 Y0 Z0\nM83\nG1 X20 E2\n; CHANGE_LAYER\n; FEATURE: Inner wall\nG1 X30\nG1 X31 E1\nG1 E-0.1\nG1 X32 E-0.2\nG1 X33\nG1 E0.3\nG3 X34 Y1 I0 J1 E0.5\nG1 E-1\n; FEATURE: Custom\nG1 X0 Y0 E4";
+    let source = "G1 X0 Y0 Z0\nM83\nG1 X20 E2\n; CHANGE_LAYER\n; FEATURE: Inner wall\nG1 X30\nG1 X31 E1 F3000\nG1 E-0.1\nG1 X32 E-0.2\nG1 X33\nG1 E0.3\nG3 X34 Y1 I0 J1 E0.5\nG1 E-1\n; FEATURE: Custom\nG1 X0 Y0 E4";
     let m = model(source, None, &[1]).unwrap();
     assert_eq!(m["retractions"], 1);
+    assert_eq!(m["first_layer_feed_range_mm_s"]["Inner wall"], json!([50., 50.]));
     assert_eq!(m["travel"]["path_mm"], 2.);
     assert_eq!(m["deposition"]["filament_mm"], 1.5);
     assert_eq!(m["deposition"]["arcs"], 1);

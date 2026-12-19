@@ -55,6 +55,7 @@ pub struct Preset<T> {
 #[derive(Clone, Debug)]
 pub struct MachineProfile {
     pub model: String,
+    pub model_id: Option<String>,
     pub bed_um: [u32; 2],
     /// Machine-space origin of the lower left of the local bed.
     pub origin_um: [i64; 2],
@@ -157,7 +158,12 @@ pub struct FlushSettings {
 
 #[derive(Clone, Debug)]
 pub struct MaterialProfile {
+    pub overhang_override: Option<OverhangSpeeds>,
     pub kind: String,
+    /// Vendor tray identifier and material density are used for plate metadata.
+    pub filament_id: Option<String>,
+    pub density_g_cm3: Option<Sourced<f64>>,
+    pub vendor: Option<String>,
     pub extrusion: ExtrusionSettings,
     /// Only a declared positive limit can supply a purge speed. The motion
     /// preview has a separate default for missing or unlimited flow.
@@ -172,6 +178,7 @@ pub struct MaterialProfile {
     pub air_filtration: Option<Sourced<bool>>,
     pub exhaust_percent: Option<Sourced<u8>>,
     pub first_fan_layers: Option<u32>,
+    pub auxiliary_fan: Option<slicer::AuxiliaryFanSettings>,
     pub first_fan_percent: Option<u32>,
     pub fan_threshold_ms: Option<u32>,
     pub min_layer_ms: Option<u32>,
@@ -181,15 +188,33 @@ pub struct MaterialProfile {
     pub retract_distance_um: Option<u32>,
     pub retract_speed_mm_s: Option<u32>,
     pub retract_min_travel_um: Option<u32>,
+    pub retract_on_layer_change: Option<bool>,
+    pub allow_auto_reduction: bool,
     pub compatible_processes: Vec<Id>,
+}
+
+/// When selected by a material this replaces the entire process policy,
+/// including its enable switch and bridge speed.
+#[derive(Clone, Copy, Debug)]
+pub struct OverhangSpeeds {
+    pub bridge_mm_s: u32,
+    pub unsupported_mm_s: Option<u32>,
+    pub bands_mm_s: [u32; 4],
 }
 
 #[derive(Clone, Debug)]
 pub struct ProcessSpeeds {
     pub wall_mm_s: u32,
+    pub inner_wall_mm_s: Option<u32>,
+    pub first_layer_mm_s: Option<u32>,
+    pub first_fill_mm_s: Option<u32>,
     pub infill_mm_s: u32,
     pub skin_mm_s: u32,
+    pub overhang: OverhangSpeeds,
     pub travel_mm_s: u32,
+    pub acceleration: slicer::AccelerationSettings,
+    /// Relative presets must follow later edits of the default acceleration.
+    pub sparse_percent: Option<f64>,
     pub default_acceleration: Option<Sourced<f64>>,
     pub initial_layer_acceleration: Option<Sourced<f64>>,
     pub outer_wall_acceleration: Option<Sourced<f64>>,
@@ -199,9 +224,19 @@ impl Default for ProcessSpeeds {
         let v = slicer::SpeedSettings::default();
         Self {
             wall_mm_s: v.wall_mm_s,
+            inner_wall_mm_s: v.inner_wall_mm_s,
+            first_layer_mm_s: v.first_layer_mm_s,
+            first_fill_mm_s: v.first_fill_mm_s,
             infill_mm_s: v.infill_mm_s,
             skin_mm_s: v.skin_mm_s,
+            overhang: OverhangSpeeds {
+                bridge_mm_s: v.bridge_mm_s,
+                unsupported_mm_s: v.overhang_wall_mm_s,
+                bands_mm_s: v.overhang_bands_mm_s,
+            },
             travel_mm_s: v.travel_mm_s,
+            acceleration: Default::default(),
+            sparse_percent: None,
             default_acceleration: None,
             initial_layer_acceleration: None,
             outer_wall_acceleration: None,
@@ -209,11 +244,27 @@ impl Default for ProcessSpeeds {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InfillRetraction {
+    #[default]
+    Disabled,
+    Auto,
+    Enabled,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProcessProfile {
     pub slice: SliceSettings,
     pub strength: Strength,
     pub widths: LineWidths,
+    pub plane_side: mesh::PlaneSide,
+    pub bridges: slicer::BridgeSettings,
+    pub vertical_shell: bool,
+    pub infill_retraction: InfillRetraction,
+    pub bead_shape: slicer::BeadShape,
+    pub elephant_foot_um: u32,
+    pub infill_overlap_percent: u8,
+    pub wall_resolution: slicer::WallResolution,
     pub seam: Seam,
     pub speeds: ProcessSpeeds,
     /// Optional per-extruder overrides, indexed by zero-based physical tool.
@@ -225,6 +276,7 @@ pub struct FirmwareProfile {
     pub dialect: String,
     pub heated_bed: Option<bool>,
     pub part_fan: Option<bool>,
+    pub auxiliary_fan: Option<bool>,
     pub relative_e: Option<bool>,
     pub supports_arcs: Option<bool>,
     pub firmware_retraction: Option<bool>,

@@ -5,13 +5,13 @@ use gcode_template::{Array, ScalarType, Type, Value};
 use slicer::procedures::{FirmwarePolicy, Invocation, Procedure, Procedures, Variables};
 
 /// Bambu uses nominal, rounded bead area for this startup placeholder.
-/// The generic motion planner has its own deposition model.
-fn outer_wall_flow(options: &PrintOptions) -> f64 {
-    let height = (options.slice.layer_height as f64 * 1000.).round() / 1000.;
-    let width = options.planning.widths.outer_um as f64 / 1000.;
+/// Calibration stays nominal even when comparing the rectangular model.
+fn outer_wall_flow(options: &PrintOptions) -> Option<f64> {
+    let height = (options.slice.layer_height as f64 * 1000.).round() as u32;
+    let width = options.planning.widths.outer_um;
     let speed = options.planning.machine.speed;
-    let area = height * (width - height * (1. - std::f64::consts::FRAC_PI_4));
-    (area * speed.wall_mm_s as f64).min(speed.max_flow_mm3_s())
+    let area = slicer::BeadShape::Rounded.area_mm2(width.into(), height).ok()?;
+    Some((area * speed.wall_mm_s as f64).min(speed.max_flow_mm3_s()))
 }
 
 /// Keep missing slots in place and preserve each value's origin.
@@ -143,6 +143,14 @@ fn filament_settings(
     Ok(())
 }
 
+impl Job {
+    pub(crate) fn single_x1c(&self, printer: &Printer) -> bool {
+        self.printer.vendor.as_ref() == "Bambulab"
+            && printer.machine.model == "Bambu Lab X1 Carbon"
+            && printer.tools.len() == 1
+    }
+}
+
 impl Registry {
     pub(crate) fn procedures(
         &self,
@@ -159,14 +167,17 @@ impl Registry {
         let mut result = Procedures::default();
         // An explicit dialect selects a generic listing, even when the
         // machine's motion dialect is itself Marlin.
-        if job.overrides.dialect.is_none()
-            && job.printer.vendor.as_ref() == "Bambulab"
-            && printer.data.machine.model == "Bambu Lab X1 Carbon"
-            && printer.data.tools.len() == 1
-        {
-            result.policy = FirmwarePolicy::X1Carbon {
-                time_lapse: job.overrides.time_lapse,
-            };
+        if job.single_x1c(&printer.data) {
+            if job.overrides.dialect.is_none() {
+                result.policy = FirmwarePolicy::X1Carbon {
+                    time_lapse: job.overrides.time_lapse,
+                };
+            }
+            if printer.data.tools[0].nozzle_um == 400 {
+                result.x1c = bed_surface.map(|bed| slicer::replay::X1cRequirements {
+                    textured_pei: bed == BedSurface::TexturedPei,
+                });
+            }
         }
         let vars = &mut result.variables;
         let mut fast_flush = false;
@@ -213,13 +224,21 @@ impl Registry {
         }
         let process = &self.processes[&job.process].data;
         let speeds = process.tool_speeds.get(&tool).unwrap_or(&process.speeds);
-        for (name, setting) in [
-            ("default_acceleration", &speeds.default_acceleration),
-            ("initial_layer_acceleration", &speeds.initial_layer_acceleration),
-            ("outer_wall_acceleration", &speeds.outer_wall_acceleration),
+        for (name, key, setting) in [
+            ("default_acceleration", DefaultAccel, &speeds.default_acceleration),
+            (
+                "initial_layer_acceleration",
+                FirstAccel,
+                &speeds.initial_layer_acceleration,
+            ),
+            (
+                "outer_wall_acceleration",
+                OuterAccel,
+                &speeds.outer_wall_acceleration,
+            ),
         ] {
-            if let Some(setting) = setting {
-                vars.scalar(name, setting.value, setting.origin.clone());
+            if setting.is_some() || job.overrides.contains(key) {
+                vars.scalar(name, f64::from(key.get(options)), origins[&key].clone());
             }
         }
         for name in [
@@ -309,8 +328,9 @@ impl Registry {
             Array::partial(Float, limits.iter().copied()).map_err(|e| e.to_string())?,
             sources(Some(MaxFlow)),
         );
-        let flow = outer_wall_flow(options);
-        if flow > 0. && limits[tool].is_some() {
+        if let Some(flow) = outer_wall_flow(options).filter(|v| *v > 0.)
+            && limits[tool].is_some()
+        {
             vars.scalar(
                 "outer_wall_volumetric_speed",
                 flow,
@@ -439,6 +459,7 @@ impl Registry {
             ("layer_height", LayerHeight),
             ("initial_layer_print_height", FirstLayerHeight),
             ("max_print_z", BuildHeight),
+            ("resolution", WallResolution),
             ("outer_wall_speed", WallSpeed),
             ("travel_speed", TravelSpeed),
             ("sparse_infill_speed", InfillSpeed),
@@ -446,6 +467,23 @@ impl Registry {
         ] {
             let value = (key.get(options) as f64 * 1000.).round() / 1000.;
             vars.scalar(name, value, origins[&key].clone());
+        }
+        for (name, key) in [
+            ("inner_wall_speed", InnerWallSpeed),
+            ("initial_layer_speed", FirstLayerSpeed),
+            ("initial_layer_infill_speed", FirstFillSpeed),
+        ] {
+            let speed = key.get(options);
+            if speed > 0. {
+                vars.scalar(name, f64::from(speed), origins[&key].clone());
+            } else {
+                vars.unavailable(
+                    name,
+                    Type::Scalar(Float),
+                    origins[&key].clone(),
+                    "No explicit speed set",
+                );
+            }
         }
         for (name, key) in [
             ("wall_loops", Walls),

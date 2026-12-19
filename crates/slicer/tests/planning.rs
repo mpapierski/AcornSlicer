@@ -1,7 +1,7 @@
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::{
-    Action, Density, Fill, LIFT_UM, LayerId, MoveKind, Planning, Report, Seam, Sequence, Slicer, Strength,
-    Travel,
+    Action, Density, Fill, LIFT_UM, LayerId, MoveKind, Planning, Report, Routing, Seam, Sequence, Slicer,
+    Strength, Travel,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::AtomicBool;
@@ -297,8 +297,7 @@ fn unchanged_sequence_reuses_motion_and_unequal_layer_heights_survive() {
     }
 }
 
-#[test]
-fn split_scanlines_traverse_holes_without_extruding_across_them() {
+fn frame() -> Plate {
     let mut shape = Mesh::cuboid([0.; 3], [20., 20., 2.]);
     let hole = Mesh::cuboid([6., 6., 0.], [14., 14., 2.]);
     for t in hole.positions.as_chunks::<3>().0 {
@@ -307,7 +306,19 @@ fn split_scanlines_traverse_holes_without_extruding_across_them() {
     let mut p = Plate::default();
     let a = p.add("frame", shape).unwrap();
     p.get_mut(a).unwrap().offset = [0.; 3];
-    let r = preview(&Slicer::default(), &p, Planning::default());
+    p
+}
+
+#[test]
+fn split_scanlines_traverse_holes_without_extruding_across_them() {
+    let r = preview(
+        &Slicer::default(),
+        &frame(),
+        Planning {
+            routing: Routing::Scanlines,
+            ..Default::default()
+        },
+    );
     let mut seen = [false; 2];
     let mut last: Option<slicer::Position> = None;
     for (from, m) in r.machine.print.segments() {
@@ -343,4 +354,80 @@ fn rejects_unrepresentable_placements_before_motion() {
             .unwrap()
             .contains("placement")
     );
+}
+
+#[test]
+fn shorter_routes_only_permute_existing_deposits_within_roles() {
+    let s = Slicer::default();
+    let p = frame();
+    let run = |routing| {
+        preview(
+            &s,
+            &p,
+            Planning {
+                routing,
+                ..Default::default()
+            },
+        )
+    };
+    let baseline = run(Routing::Scanlines);
+    let routed = run(Routing::Shorter);
+    assert!(ran(&routed).contains("Order paths"));
+    for stage in [
+        "Walls",
+        "Split fill",
+        "Infill",
+        "Bottom skin",
+        "Top skin",
+        "Schedule",
+    ] {
+        assert!(!ran(&routed).contains(stage), "{stage}");
+    }
+    let travel = |r: &Report| {
+        let mut lengths = vec![0.; r.layers.len()];
+        for (start, m) in r
+            .machine
+            .print
+            .segments()
+            .filter(|(_, m)| m.kind == MoveKind::Travel)
+        {
+            lengths[m.layer.0] += ((m.to[0] - start[0]) as f64).hypot((m.to[1] - start[1]) as f64);
+        }
+        lengths
+    };
+    let old = travel(&baseline);
+    let new = travel(&routed);
+    assert!(new.iter().zip(&old).all(|(a, b)| *a <= b + 1e-8));
+    assert!(new.iter().sum::<f64>() < old.iter().sum::<f64>());
+    let deposits = |r: &Report| {
+        let mut features = Vec::new();
+        let mut segments = HashMap::new();
+        for (mut a, m) in r
+            .machine
+            .print
+            .segments()
+            .filter(|(_, m)| m.kind != MoveKind::Travel)
+        {
+            let mut b = m.to;
+            if matches!(m.kind, MoveKind::Line(_)) && a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            features.push((m.layer, m.kind));
+            *segments
+                .entry((m.layer, m.kind, m.width_um, m.height_um, a, b))
+                .or_insert(0usize) += 1;
+        }
+        (features, segments)
+    };
+    assert_eq!(deposits(&baseline), deposits(&routed));
+    for (a, b) in baseline.plate.objects[0]
+        .order
+        .iter()
+        .zip(routed.plate.objects[0].order.iter())
+    {
+        assert_eq!((a.first(), a.last()), (b.first(), b.last()));
+    }
+    for routing in [Routing::Scanlines, Routing::Shorter] {
+        assert!(ran(&run(routing)).is_empty());
+    }
 }

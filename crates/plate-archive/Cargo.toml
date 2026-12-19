@@ -1,0 +1,17 @@
+[package]
+name = "plate-archive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+md-5 = "0.11.0"
+mesh = { version = "0.1.0", path = "../mesh" }
+pipeline = { version = "0.1.0", path = "../pipeline" }
+png = "0.18.1"
+profiles = { version = "0.1.0", path = "../profiles" }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+slicer = { version = "0.1.0", path = "../slicer" }
+tempfile = "3.27.0"
+zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2"] }

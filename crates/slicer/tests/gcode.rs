@@ -126,7 +126,15 @@ fn check_body(report: &Report) {
             } => {
                 assert_eq!(code.line_for_move(index), Some(line));
                 assert_eq!(axes.map(|v| (v.unwrap() * 1000.).round() as i64), movement.to);
-                let error = motion.feed_mm_s * 60. - f.unwrap();
+                let limit = report.plan.planning.machine.speed.max_flow_mm3_s();
+                let expected = if let Some(e) = e {
+                    let actual_area = e * area / deposit.length_mm;
+                    assert!(actual_area * f.unwrap() / 60. <= limit + 1e-8);
+                    motion.feed_mm_s.min(limit / actual_area)
+                } else {
+                    motion.feed_mm_s
+                };
+                let error = expected * 60. - f.unwrap();
                 assert!((-1e-9..0.001000001).contains(&error), "feed error {error}");
                 capped |= motion.feed_mm_s < rate.actual_mm_s;
                 index += 1;
@@ -335,7 +343,12 @@ fn geometry_commands_gcode_and_checks_can_be_requested_independently() {
     let body = s.engine.evaluate(&plan.gcode, &stop).unwrap();
     let mapping = &body.output(&plan.filament).unwrap().mapping;
     let manual = slicer::Firmware::default()
-        .emit(&job.value, mapping, GcodeStyle::Plain)
+        .emit(
+            &job.value,
+            mapping,
+            GcodeStyle::Plain,
+            &plan.planning.machine.speed,
+        )
         .unwrap();
     assert_eq!(manual.as_str(), body.value.as_str());
     assert_eq!(body.stats(&plan.commands.node).reused, 1);
@@ -367,7 +380,9 @@ fn small_relative_extrusions_carry_rounding_and_invalid_commands_fail() {
             })
             .collect(),
     };
-    let code = GcodeStyle::Plain.emit(&body, &mapping).unwrap();
+    let code = GcodeStyle::Plain
+        .emit(&body, &mapping, &Default::default())
+        .unwrap();
     assert_eq!(code.line(1), Some("; Assumed start X-0.001 Y0.000 Z0.100"));
     assert_eq!(code.as_str().matches("E0.000002 ").count(), 400);
     assert_eq!(code.as_str().matches("E0.000001 ").count(), 600);
@@ -375,13 +390,25 @@ fn small_relative_extrusions_carry_rounding_and_invalid_commands_fail() {
         to: [0; 3],
         feed_mm_s: 0.,
     };
-    assert!(GcodeStyle::Plain.emit(&body, &mapping).is_err());
+    assert!(
+        GcodeStyle::Plain
+            .emit(&body, &mapping, &Default::default())
+            .is_err()
+    );
     body.steps[0] = Command::Extrude {
         to: [0; 3],
         feed_mm_s: 1.,
         volume_mm3: f64::NAN,
     };
-    assert!(GcodeStyle::Plain.emit(&body, &mapping).is_err());
+    assert!(
+        GcodeStyle::Plain
+            .emit(&body, &mapping, &Default::default())
+            .is_err()
+    );
     body.start = None;
-    assert!(GcodeStyle::Plain.emit(&body, &mapping).is_err());
+    assert!(
+        GcodeStyle::Plain
+            .emit(&body, &mapping, &Default::default())
+            .is_err()
+    );
 }

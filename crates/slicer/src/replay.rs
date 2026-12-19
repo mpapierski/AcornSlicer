@@ -4,11 +4,18 @@
 use crate::{
     Command, Dialect, FilamentMapping, Firmware, Gcode, Heater, JobAction, JobPhase, Plan, Position,
     PrintJob, Report,
-    procedures::{HookKind, ScheduledCall},
+    procedures::{Approach, HookKind, ScheduledCall},
 };
 pub use ::gcode::{self as language, Instruction, Mode, State, Step};
 use pipeline::{Artifact, Fingerprint, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
+
+mod controller;
+pub use controller::ControllerAudit;
+mod flow;
+mod x1c;
+pub use flow::FlowAudit;
+pub use x1c::{X1cAudit, X1cRequirements};
 
 const BLOCK: usize = 256;
 type Blocks<T> = Vec<Artifact<T>>;
@@ -17,6 +24,9 @@ pub struct ReplayPlan {
     pub blocks: Port<Vec<BlockRange>>,
     pub parse: Port<Blocks<Parsed>>,
     pub replay: Port<Blocks<Replayed>>,
+    pub flow: Port<FlowAudit>,
+    pub controller: Option<Port<ControllerAudit>>,
+    pub x1c: Option<Port<X1cAudit>>,
     pub check: Port<Checks>,
 }
 
@@ -202,7 +212,15 @@ impl Checks {
 // Quantize only at the emitter's precision for comparison. UI inspection
 // replays at full precision from the nearest cached entry state.
 #[derive(Hash)]
+enum SampleKind {
+    Comment,
+    Acceleration,
+    Spatial,
+    Filament,
+}
+#[derive(Hash)]
 struct Sample {
+    kind: SampleKind,
     xyz_nm: Option<[i64; 3]>,
     delta_nm: Option<i64>,
     feed_milli: Option<i64>,
@@ -275,7 +293,24 @@ impl Stage for Replay {
                     notes.push((i, Severity::Unknown, "Arc length unavailable".into()));
                     None
                 }
-                Instruction::Linear { .. } => Some(Sample {
+                Instruction::Empty | Instruction::Control(language::Control::SharedAcceleration(_)) => {
+                    Some(Sample {
+                        kind: if matches!(instruction, Instruction::Empty) {
+                            SampleKind::Comment
+                        } else {
+                            SampleKind::Acceleration
+                        },
+                        xyz_nm: xyz(&state),
+                        delta_nm: Some(0),
+                        feed_milli: None,
+                    })
+                }
+                Instruction::Linear { motion, .. } => Some(Sample {
+                    kind: if motion.xyz.iter().any(Option::is_some) {
+                        SampleKind::Spatial
+                    } else {
+                        SampleKind::Filament
+                    },
                     xyz_nm: xyz(&state),
                     delta_nm: step.delta_e.map(nm),
                     feed_milli: state.feed.map(|v| (v * 1000.).round() as i64),
@@ -330,6 +365,9 @@ impl Stage for Replay {
 #[derive(Hash)]
 struct Check {
     firmware: Firmware,
+    max_flow_hundredths: u32,
+    approach: Option<Approach>,
+    has_acceleration: bool,
 }
 
 fn modes(checks: &mut Checks, line: usize, state: &State) {
@@ -366,6 +404,9 @@ fn hook_transition(out: &mut Checks, start: usize, before: &State, after: &State
     {
         out.note(start, Severity::Error, "Layer hook changed motion modes");
     }
+    if before.controller != after.controller {
+        out.note(start, Severity::Error, "Layer hook changed motion limits");
+    }
     if before.tool != after.tool {
         out.note(start, Severity::Error, "Layer hook changed active tool");
     }
@@ -381,7 +422,63 @@ fn hook_transition(out: &mut Checks, start: usize, before: &State, after: &State
 impl Check {
     fn machine(&self, [x, y, z]: Position) -> [i64; 3] {
         let [u, v] = self.firmware.origin_um;
-        [(x + u) * 1000, (y + v) * 1000, z * 1000]
+        let [a, b] = self.firmware.tool_offset_um;
+        [(x + u - a) * 1000, (y + v - b) * 1000, z * 1000]
+    }
+
+    // Check axis words as well as endpoints. A diagonal move straight to the
+    // first path has the correct endpoint and net E but can drag the nozzle.
+    fn check_approach(&self, out: &mut Checks, code: &Gcode, line: usize, block: &Replayed, to: Position) {
+        let Some(a) = self.approach else { return };
+        modes(out, line, &block.before);
+        let [x, y, z] = self.machine(to);
+        let high = z + 1000 * i64::from(a.lift_um);
+        if xyz(&block.before).is_none() {
+            out.note(
+                line,
+                Severity::Unknown,
+                "Unknown position at the end of the purge procedure",
+            );
+        }
+        if block.before.xyz[2].is_some_and(|v| nm(v) >= high) {
+            out.note(
+                line,
+                Severity::Error,
+                "Approach does not clear the end of the purge procedure",
+            );
+        }
+        let retract = 1000 * i64::from(a.retract_um);
+        let steps = [
+            ([None; 3], Some(-retract), a.retract_mm_s),
+            ([None, None, Some(high)], None, a.z_mm_s),
+            ([Some(x), Some(y), None], None, a.xy_mm_s),
+            ([None, None, Some(z)], None, a.z_mm_s),
+            ([None; 3], Some(retract), a.retract_mm_s),
+        ];
+        let expected = if retract == 0 { &steps[1..4] } else { &steps[..] };
+        if block.samples.len() != expected.len() || block.net_e != 0 {
+            out.note(
+                line,
+                Severity::Error,
+                "Incomplete or unbalanced X1 Carbon approach",
+            );
+        }
+        for (i, &(axes, extrusion, speed)) in expected.iter().enumerate() {
+            let Some(Instruction::Linear { motion, .. }) = code.line(line + i).map(language::parse) else {
+                out.note(line + i, Severity::Error, "Missing approach motion");
+                continue;
+            };
+            if motion.xyz.map(|v| v.map(nm)) != axes
+                || motion.e.map(nm) != extrusion
+                || motion.feed != Some(60. * f64::from(speed))
+            {
+                out.note(
+                    line + i,
+                    Severity::Error,
+                    "Approach axes, feed or extrusion differ from plan",
+                );
+            }
+        }
     }
 
     fn matches_event(&self, action: JobAction, block: &Replayed, mapping: &FilamentMapping) -> bool {
@@ -410,6 +507,7 @@ impl Check {
             JobAction::Fan { percent } => {
                 !self.firmware.part_fan || end.fans[0] == Some(((percent * 255 + 50) / 100) as u8)
             }
+            JobAction::AuxiliaryFan { percent } => end.fans[2] == Some((percent * 255 / 100) as u8),
             JobAction::MotorsOff => end.motors == Some(false),
             JobAction::Dwell { ms } => block.barrier == Some(Barrier::DwellMicros(u64::from(ms) * 1000)),
             JobAction::FinishMoves => block.barrier == Some(Barrier::Finish),
@@ -417,10 +515,18 @@ impl Check {
     }
 }
 
+type Audits = (
+    Artifact<FlowAudit>,
+    Artifact<(Artifact<X1cAudit>, Artifact<ControllerAudit>)>,
+);
+type Expected = (
+    Artifact<(Artifact<PrintJob>, Artifact<FilamentMapping>)>,
+    Artifact<Audits>,
+);
 impl Stage for Check {
     type Input = (
         Artifact<(Artifact<Gcode>, Artifact<Blocks<Replayed>>)>,
-        Artifact<(Artifact<PrintJob>, Artifact<FilamentMapping>)>,
+        Artifact<Expected>,
     );
     type Output = Checks;
     const NAME: &'static str = "Check moves";
@@ -429,9 +535,19 @@ impl Stage for Check {
     }
     fn run(&self, (listing, expected): &Self::Input) -> Result<Checks> {
         let (code, blocks) = &**listing;
-        let (job, mapping) = &**expected;
+        let (commands, audits) = &**expected;
+        let (flow, vendor) = &**audits;
+        let (x1c, controller) = &**vendor;
+        let (job, mapping) = &**commands;
         let mut out = Checks {
             blocked: !code.diagnostics.is_empty(),
+            issues: flow
+                .issues
+                .iter()
+                .chain(&x1c.issues)
+                .chain(&controller.issues)
+                .cloned()
+                .collect(),
             ..Default::default()
         };
         if out.blocked || job.body.steps.is_empty() {
@@ -441,7 +557,9 @@ impl Stage for Check {
         let mut targets = [None; 2];
         let mut events = job.events.iter().peekable();
         let mut fan = None;
+        let mut auxiliary = None;
         let mut hook_start = None;
+        let mut positioned = false;
         let mut shutdown = false;
         let mut setup = Setup::default();
         let mut line = 0;
@@ -477,6 +595,13 @@ impl Stage for Check {
             }
             if let Section::Event(i) = section {
                 let event = &job.events[i];
+                if let JobAction::Position { to } = event.action {
+                    if positioned || out.checked_commands != 0 {
+                        out.note(line, Severity::Error, "Unexpected repeated positioning");
+                    }
+                    positioned = true;
+                    self.check_approach(&mut out, code, line, block, to);
+                }
                 if !self.matches_event(event.action, block, mapping) {
                     out.note(
                         line,
@@ -518,11 +643,17 @@ impl Stage for Check {
                     if let JobAction::Fan { percent } = event.action {
                         fan = Some(((percent * 255 + 50) / 100) as u8);
                     }
+                    if let JobAction::AuxiliaryFan { percent } = event.action {
+                        auxiliary = Some((percent * 255 / 100) as u8);
+                    }
                     if let JobAction::Temperature { heater, celsius, .. } = event.action {
                         targets[usize::from(heater == Heater::Bed)] = Some(f64::from(celsius));
                     }
                 }
                 if out.checked_commands == 0 {
+                    if !positioned {
+                        out.note(line, Severity::Error, "Missing first-path positioning");
+                    }
                     if !setup.absolute_xyz
                         || !setup.relative_e
                         || (self.firmware.dialect == Dialect::Marlin && !setup.metric)
@@ -538,6 +669,9 @@ impl Stage for Check {
                 }
                 if self.firmware.part_fan && fan != state.fans[0] {
                     out.note(line, Severity::Error, "Part fan differs from planned speed")
+                }
+                if auxiliary.is_some() && auxiliary != state.fans[2] {
+                    out.note(line, Severity::Error, "Auxiliary fan differs from planned speed")
                 }
                 if targets[0] != state.nozzle {
                     out.note(
@@ -555,6 +689,11 @@ impl Stage for Check {
                 }
                 for (offset, sample) in block.samples.iter().enumerate() {
                     let at = line + offset;
+                    match sample.as_ref().map(|s| &s.kind) {
+                        Some(SampleKind::Comment) => continue,
+                        Some(SampleKind::Acceleration) if self.has_acceleration => continue,
+                        _ => (),
+                    }
                     last_body = Some(at);
                     let Some(&command) = job.body.steps.get(out.checked_commands) else {
                         out.note(at, Severity::Error, "Extra body instruction");
@@ -567,12 +706,26 @@ impl Stage for Check {
                             volume_mm3,
                             feed_mm_s,
                         } => {
-                            expected_at = Some(self.machine(to));
+                            let end = self.machine(to);
+                            let start = expected_at.replace(end);
                             out.checked_moves += 1;
                             let exact = mapping.length_mm(volume_mm3) + residual;
                             let rounded = nm(exact);
                             residual = exact - rounded as f64 / 1e6;
-                            (rounded, feed_mm_s)
+                            let mut feed = feed_mm_s;
+                            if let Some(start) = start
+                                && rounded > 0
+                            {
+                                let d = (0..3)
+                                    .map(|i| (end[i].abs_diff(start[i]) / 1000) as f64)
+                                    .map(|x| x * x)
+                                    .sum::<f64>()
+                                    .sqrt()
+                                    / 1000.;
+                                let max_e = mapping.length_mm(f64::from(self.max_flow_hundredths) / 100.);
+                                feed = feed.min(max_e * d / (rounded as f64 / 1e6));
+                            }
+                            (rounded, feed)
                         }
                         Command::Travel { to, feed_mm_s } => {
                             expected_at = Some(self.machine(to));
@@ -658,21 +811,56 @@ impl Plan {
             })
             .map_items(Parse);
         let replay = parse.scan_items(State::new(dialect), Replay, |block| block.after);
-        let check = self
-            .gcode
-            .zip(&replay)
-            .zip(&self.job.zip(&self.filament.select("Linear E", |f| &f.mapping)))
-            .then(Check { firmware });
+        let listing = self.gcode.zip(&replay);
+        let body = listing.derive("Body replay", flow::body);
+        let flow = self
+            .print
+            .zip(&body)
+            .zip(&self.overhangs)
+            .then(flow::Audit::from(&self.planning));
+        let controller = controller::attach(&self, &parse);
+        let control_check = controller.clone().unwrap_or_else(|| {
+            Port::source("No controller overlay", Artifact::new(ControllerAudit::default()))
+        });
+        let x1c = x1c::attach(&self);
+        let audit = x1c
+            .clone()
+            .unwrap_or_else(|| Port::source("No X1C contract", Artifact::new(X1cAudit::default())));
+        let check = listing
+            .zip(
+                &self
+                    .job
+                    .zip(&self.filament.select("Linear E", |f| &f.mapping))
+                    .zip(&flow.zip(&audit.zip(&control_check))),
+            )
+            .then(Check {
+                firmware,
+                max_flow_hundredths: self.planning.machine.speed.max_flow_hundredths,
+                approach: self.composition.as_ref().map(|_| Approach::from(&self.planning)),
+                has_acceleration: controller.is_some(),
+            });
         self.replay = Some(ReplayPlan {
             blocks,
             parse,
             replay,
+            flow,
+            controller,
+            x1c,
             check,
         });
         self
     }
 }
 impl Report {
+    pub fn controller_audit(&self) -> Option<&ControllerAudit> {
+        Some(self.run.output(self.plan.replay.as_ref()?.controller.as_ref()?)?)
+    }
+    pub fn x1c_audit(&self) -> Option<&X1cAudit> {
+        Some(self.run.output(self.plan.replay.as_ref()?.x1c.as_ref()?)?)
+    }
+    pub fn flow_audit(&self) -> Option<&FlowAudit> {
+        Some(self.run.output(&self.plan.replay.as_ref()?.flow)?)
+    }
     pub fn checks(&self) -> Option<&Checks> {
         Some(self.run.output(&self.plan.replay.as_ref()?.check)?)
     }

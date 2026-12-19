@@ -14,8 +14,10 @@ pub struct LayerRun {
 pub struct JobSettings {
     pub thermal: ThermalSettings,
     pub fan: FanSettings,
+    pub auxiliary_fan: Option<AuxiliaryFanSettings>,
     pub slowdown: crate::SlowdownSettings,
     pub lifecycle: LifecycleSettings,
+    pub approach: ApproachSettings,
     pub firmware: crate::Firmware,
 }
 
@@ -86,6 +88,14 @@ pub struct FanSettings {
     /// Zero selects a constant maximum after the initial layers.
     pub threshold_ms: u32,
 }
+/// A separate air stream across the plate. The X1C controller maps this
+/// to P2. The layer count resets for each object in sequential printing.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct AuxiliaryFanSettings {
+    pub off_layers: u32,
+    pub percent: u32,
+}
+
 impl Default for FanSettings {
     fn default() -> Self {
         Self {
@@ -95,6 +105,18 @@ impl Default for FanSettings {
             max_percent: 100,
             threshold_ms: 0,
         }
+    }
+}
+
+/// Vertical clearance above the first path when leaving a vendor purge line.
+/// Independent of the generic lifecycle and of hops within the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApproachSettings {
+    pub lift_um: u32,
+}
+impl Default for ApproachSettings {
+    fn default() -> Self {
+        Self { lift_um: 200 }
     }
 }
 
@@ -130,6 +152,9 @@ pub enum JobAction {
     Fan {
         percent: u32,
     },
+    AuxiliaryFan {
+        percent: u32,
+    },
     Position {
         to: Position,
     },
@@ -156,6 +181,7 @@ impl JobAction {
                 wait,
             } => format!("{heater:?} · {celsius} °C{}", if wait { " · wait" } else { "" }),
             Self::Fan { percent } => format!("Part fan · {percent}%"),
+            Self::AuxiliaryFan { percent } => format!("Auxiliary fan · {percent}%"),
             Self::Position { .. } => "Position at first path".into(),
             Self::Prime { hundredths_mm3 } => format!("Prime · {:.2} mm³", hundredths_mm3 as f64 / 100.),
             Self::Dwell { ms } => format!("Cooling wait · {:.3} s", ms as f64 / 1000.),
@@ -258,6 +284,7 @@ impl Stage for AssembleJob {
             })
         };
         let mut previous = None;
+        let mut auxiliary = None;
         use JobPhase::*;
         for (&target, control) in targets.iter().zip(controls.iter()) {
             let at = control.run.moves.start;
@@ -290,6 +317,12 @@ impl Stage for AssembleJob {
                     },
                 );
             }
+            if let Some(percent) = control.auxiliary_percent
+                && auxiliary != Some(percent)
+            {
+                add(phase, at, JobAction::AuxiliaryFan { percent });
+                auxiliary = Some(percent);
+            }
             if at == 0 {
                 for &action in &life.startup {
                     add(Startup, 0, action);
@@ -307,6 +340,13 @@ impl Stage for AssembleJob {
         if let Some(last) = controls.last() {
             for &action in &life.shutdown {
                 add(Shutdown, last.run.moves.end, action);
+                if matches!(action, JobAction::Fan { .. }) && auxiliary.is_some() {
+                    add(
+                        Shutdown,
+                        last.run.moves.end,
+                        JobAction::AuxiliaryFan { percent: 0 },
+                    );
+                }
             }
         }
         Ok(PrintJob {

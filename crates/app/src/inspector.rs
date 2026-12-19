@@ -35,10 +35,36 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
     match f {
         Feature::Contours => &b.cut.node,
         Feature::Regions => &b.regions.node,
+        Feature::Footprint => &b.footprint.node,
+        Feature::Walls if b.raw_walls.node.id != b.walls.node.id => &b.walls.node,
+        Feature::Interior if b.raw_interior.node.id != b.interior.node.id => &b.interior.node,
         Feature::Walls | Feature::Interior => &b.perimeters.node,
         Feature::TopMask => &b.top_mask.node,
         Feature::BottomMask => &b.bottom_mask.node,
-        Feature::TopArea | Feature::BottomArea | Feature::SparseArea => &b.fill_areas.node,
+        Feature::VerticalShell => b
+            .vertical_shell
+            .as_ref()
+            .map_or(&b.fill_areas.node, |p| &p.mask.node),
+        Feature::InternalBridge => b
+            .bridges
+            .as_ref()
+            .map_or(&b.fill_areas.node, |p| &p.internal.node),
+        Feature::ExternalBridge => b
+            .bridges
+            .as_ref()
+            .map_or(&b.fill_areas.node, |p| &p.external.node),
+        Feature::SparseArea
+        | Feature::TopArea
+        | Feature::BottomArea
+        | Feature::InternalSpan
+        | Feature::ExternalSpan => b.bridges.as_ref().map_or_else(
+            || {
+                b.vertical_shell
+                    .as_ref()
+                    .map_or(&b.fill_areas.node, |p| &p.areas.node)
+            },
+            |p| &p.areas.node,
+        ),
         Feature::TopSkin => &b.top_skin.node,
         Feature::BottomSkin => &b.bottom_skin.node,
         Feature::Infill => &b.infill.node,
@@ -47,7 +73,21 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
 
 fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprint, usize)> {
     let run = &r.run;
+    if (f.is_bridge() && b.bridges.is_none()) || (f == Feature::VerticalShell && b.vertical_shell.is_none())
+    {
+        return Some((Fingerprint::of(&()), 0));
+    }
     Some(match f {
+        Feature::InternalBridge | Feature::ExternalBridge => {
+            let bridges = b.bridges.as_ref()?;
+            let port = if f == Feature::InternalBridge {
+                &bridges.internal
+            } else {
+                &bridges.external
+            };
+            let paths = run.layer_output(port, id)?;
+            (paths.lines.fingerprint(), paths.lines.segments.len())
+        }
         Feature::Contours => {
             let value = run.layer_output(&b.contours, id)?;
             (value.fingerprint(), value.len())
@@ -81,6 +121,11 @@ pub(super) struct Previous(
 );
 struct PriorBranch {
     widths: slicer::LineWidths,
+    wall_resolution: slicer::WallResolution,
+    bead_shape: slicer::BeadShape,
+    overlap_percent: u8,
+    elephant_foot_um: u32,
+    bridges: slicer::BridgeSettings,
     strength: slicer::Strength,
     cut_key: Fingerprint,
     layers: Vec<[Fingerprint; Feature::ALL.len()]>,
@@ -101,6 +146,11 @@ impl Previous {
                         b.id,
                         PriorBranch {
                             widths: r.plan.planning.widths,
+                            wall_resolution: r.plan.planning.wall_resolution,
+                            bead_shape: r.plan.planning.bead_shape,
+                            overlap_percent: r.plan.planning.infill_overlap_percent,
+                            elephant_foot_um: r.plan.planning.elephant_foot_um,
+                            bridges: r.plan.planning.bridges,
                             strength: b.strength,
                             cut_key: r.event(&b.cut).unwrap().key,
                             layers,
@@ -134,6 +184,11 @@ impl Previous {
         let reason = match f {
             Feature::Contours if old.cut_key != r.event(&b.cut)?.key => "Mesh or cut settings",
             Feature::Regions if changed(Feature::Contours) => "Contours",
+            Feature::Footprint if changed(Feature::Regions) => "Regions",
+            Feature::Footprint if old.elephant_foot_um != r.plan.planning.elephant_foot_um => {
+                "Elephant foot"
+            }
+            Feature::Footprint if changed(Feature::Footprint) => "First-layer line width",
             Feature::Walls | Feature::Interior
                 if old.strength.walls != b.strength.walls && changed(Feature::Regions) =>
             {
@@ -141,6 +196,7 @@ impl Previous {
             }
             Feature::Walls | Feature::Interior if old.strength.walls != b.strength.walls => "Wall count",
             Feature::Walls | Feature::Interior if changed(Feature::Regions) => "Regions",
+            Feature::Walls | Feature::Interior if changed(Feature::Footprint) => "Footprint",
             Feature::Walls | Feature::Interior
                 if (b.strength.walls > 0
                     && width(prior, prior.outer_um) != width(current, current.outer_um))
@@ -149,6 +205,21 @@ impl Previous {
             {
                 "Wall width"
             }
+            Feature::Interior if old.overlap_percent != r.plan.planning.infill_overlap_percent => {
+                "Infill overlap"
+            }
+            Feature::Walls
+            | Feature::Interior
+            | Feature::TopSkin
+            | Feature::BottomSkin
+            | Feature::Infill
+                if old.bead_shape != r.plan.planning.bead_shape =>
+            {
+                "Bead shape"
+            }
+            Feature::Walls if old.wall_resolution != r.plan.planning.wall_resolution => "Wall resolution",
+            Feature::VerticalShell if changed(f) => "Wall insets or skin depth",
+            Feature::TopArea | Feature::SparseArea if changed(Feature::VerticalShell) => "Vertical shell",
             Feature::TopMask if old.strength.top_layers != b.strength.top_layers => "Top layers",
             Feature::BottomMask if old.strength.bottom_layers != b.strength.bottom_layers => {
                 "Bottom layers"
@@ -169,6 +240,18 @@ impl Previous {
                 } else {
                     "None"
                 }
+            }
+            Feature::InternalBridge | Feature::ExternalBridge if old.bridges != r.plan.planning.bridges => {
+                "Bridge settings"
+            }
+            Feature::InternalBridge if changed(Feature::InternalSpan) => "Internal span",
+            Feature::ExternalBridge if changed(Feature::ExternalSpan) => "Air span",
+            Feature::InternalBridge | Feature::ExternalBridge if changed(f) => "Bridge landings",
+            Feature::InternalSpan | Feature::ExternalSpan if changed(f) => "Solid fill or previous support",
+            Feature::SparseArea | Feature::TopArea | Feature::BottomArea
+                if changed(Feature::InternalSpan) || changed(Feature::ExternalSpan) =>
+            {
+                "Bridge areas"
             }
             Feature::SparseArea | Feature::TopArea | Feature::BottomArea => {
                 match (
@@ -241,6 +324,17 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     let stage = node(b, f);
     let stats = r.run.stats(stage);
     let batch = f == Feature::Contours;
+    if f == Feature::VerticalShell && b.vertical_shell.is_none() {
+        return info.child(hint("Vertical shell reinforcement is off."));
+    }
+    if f.is_bridge() && b.bridges.is_none() {
+        return info.child(hint("Bridge detection is off."));
+    }
+    if f == Feature::Footprint && (layer > 0 || b.footprint.node.id == b.regions.node.id) {
+        return info.child(hint(
+            "Compensation only runs on layer one when enabled. Other layers use Regions unchanged.",
+        ));
+    }
     let Some((hash, count)) = output(r, b, f, id) else {
         return info.child(hint("No object at this layer").text_color(rgb(WARN)));
     };
@@ -249,7 +343,11 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         .event(stage, (!batch).then_some(id))
         .expect("an evaluated layer has a producer");
     let units = match f {
-        Feature::Infill | Feature::TopSkin | Feature::BottomSkin => "segment",
+        Feature::Infill
+        | Feature::TopSkin
+        | Feature::BottomSkin
+        | Feature::InternalBridge
+        | Feature::ExternalBridge => "segment",
         Feature::Contours => "contour",
         _ => "loop",
     };
@@ -283,6 +381,29 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     }
     info = info.child(div().h_px().bg(rgb(PANEL_BORDER)));
     match f {
+        Feature::Interior if b.raw_interior.node.id != b.interior.node.id => {
+            let raw = r.run.layer_output(&b.raw_interior, id).unwrap();
+            info = info
+                .child(prop_row("Before overlap", raw.fingerprint().short()))
+                .child(hint(
+                    "The expanded interior feeds all three fill roles. Wall paths stay unchanged.",
+                ));
+        }
+        Feature::Walls if b.raw_walls.node.id != b.walls.node.id => {
+            let raw = r.run.layer_output(&b.raw_walls, id).unwrap();
+            let paths = r.run.layer_output(&b.walls, id).unwrap();
+            let count = |p: &slicer::WallPaths| p.loops.iter().map(|w| w.points.len()).sum::<usize>();
+            info = info
+                .child(prop_row("Original walls", raw.fingerprint().short()))
+                .child(prop_row(
+                    "Segments",
+                    format!(
+                        "{} → {}",
+                        group_thousands(count(raw)),
+                        group_thousands(count(paths))
+                    ),
+                ));
+        }
         Feature::TopSkin | Feature::BottomSkin | Feature::Infill => {
             let source = match f {
                 Feature::TopSkin => Feature::TopArea,
@@ -299,6 +420,15 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 .child(prop_row(source.label(), area.short()))
                 .child(prop_row("Direction", angle));
         }
+        Feature::VerticalShell => {
+            let Dependency::Window(spec) = stage.inputs[0].inputs[0].dependency else {
+                unreachable!()
+            };
+            let split = r.run.layer_output(&b.fill_areas, id).unwrap();
+            info=info.child(prop_row("Wall insets",layer_range(spec.inputs(id,layer_count))))
+                .child(prop_row("Sparse input",split.sparse.fingerprint().short()))
+                .child(hint("Highlighted regions become solid to support adjacent walls. Bridge detection runs on the reinforced fill."));
+        }
         Feature::TopMask | Feature::BottomMask => {
             let Dependency::Window(spec) = stage.inputs[0].dependency else {
                 unreachable!()
@@ -312,8 +442,47 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 info = info.child(prop_row("Beyond object", format!("{missing} empty")));
             }
         }
+        Feature::InternalBridge | Feature::ExternalBridge => {
+            let bridge = b.bridges.as_ref().unwrap();
+            let port = if f == Feature::InternalBridge {
+                &bridge.internal
+            } else {
+                &bridge.external
+            };
+            let paths = r.run.layer_output(port, id).unwrap();
+            if !paths.lines.segments.is_empty() {
+                info = info
+                    .child(prop_row("Direction", format!("{}°", paths.angle_degrees)))
+                    .when(f == Feature::InternalBridge, |d| {
+                        d.child(prop_row("Ends on sparse lines", paths.adjusted_ends.to_string()))
+                            .child(prop_row(
+                                "Loose extensions omitted",
+                                paths.omitted_extensions.to_string(),
+                            ))
+                    })
+                    .child(prop_row(
+                        "Draft without solid ends",
+                        paths.without_two_landings.to_string(),
+                    ))
+                    .child(hint(
+                        "This estimate excludes sparse strands. Check the layer below for support.",
+                    ));
+            }
+        }
+        Feature::InternalSpan | Feature::ExternalSpan => {
+            let prev = if layer == 0 {
+                "Build plate".into()
+            } else {
+                format!("Layer {layer}")
+            };
+            info = info.child(prop_row("Support", prev));
+        }
         Feature::TopArea | Feature::BottomArea | Feature::SparseArea => {
-            for source in [Feature::Interior, Feature::TopMask, Feature::BottomMask] {
+            let shell = b.vertical_shell.as_ref().map(|_| Feature::VerticalShell);
+            for source in [Feature::Interior, Feature::TopMask, Feature::BottomMask]
+                .into_iter()
+                .chain(shell)
+            {
                 info = info.child(prop_row(
                     source.label(),
                     output(r, b, source, id).unwrap().0.short(),
@@ -329,11 +498,17 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     }
     let feeds = match f {
         Feature::Contours => "Regions",
+        Feature::Regions if b.footprint.node.id != b.regions.node.id => "Footprint and skin masks",
         Feature::Regions => "Walls and skin masks",
+        Feature::Footprint => "Walls and fill boundary",
         Feature::Interior | Feature::TopMask | Feature::BottomMask => "Split fill",
+        Feature::VerticalShell => "Reinforce fill",
         Feature::TopArea => "Top skin",
         Feature::BottomArea => "Bottom skin",
         Feature::SparseArea => "Infill",
+        Feature::InternalSpan => "Internal bridge lines",
+        Feature::ExternalSpan => "External bridge lines",
+        Feature::ExternalBridge | Feature::InternalBridge => "Order paths",
         Feature::Walls | Feature::Infill | Feature::TopSkin | Feature::BottomSkin => "Order paths",
     };
     info = info
@@ -380,6 +555,13 @@ fn warning_text(r: &Report, warning: &slicer::Warning) -> String {
         TravelOutside(axis) => format!("{part} · travel outside the {axis:?} bounds"),
         OutsidePrintableArea => format!("{part} · path outside printable region"),
         ExcludedArea => format!("{part} · path enters a bed exclusion zone"),
+        InvalidSurface => format!("{part} · invalid or empty surface"),
+        UnbalancedShell => format!("{part} · unbalanced mesh edges"),
+        UnslicedShell => format!("{part} · surface missed by all section planes"),
+        MissingIsland => format!("{part} · region without a printable path"),
+        DetachedIsland => format!("{part} · detached paths above empty space"),
+        Cantilever => format!("{part} · unsupported extension beyond the limit"),
+        UnsupportedBridge => format!("{part} · bridge end without projected contact"),
         ParkOutside => format!("{part} · park lift exceeds available height"),
         OutsideToolReach => format!("{part} · path beyond active tool reach"),
         Toolhead { obstacle } => format!("{part} · toolhead may hit {}", name(obstacle)),
@@ -395,10 +577,21 @@ impl Slicer {
         let w = &warnings[index];
         let object = w.object;
         let movement = w.first_move.filter(|&i| i < self.playback.count);
-        let layer = w.first_move.map(|i| r.machine.print.moves[i].layer.0);
+        let layer = w
+            .first_move
+            .map(|i| r.machine.print.moves[i].layer.0)
+            .or_else(|| w.first_layer.map(|l| l.0));
+        let inspection = match w.kind {
+            slicer::WarningKind::UnslicedShell
+            | slicer::WarningKind::UnbalancedShell
+            | slicer::WarningKind::InvalidSurface => Selection::Shells,
+            _ if w.first_layer.is_some() => Selection::Islands,
+            _ => Selection::Geometry(Feature::Contours),
+        };
         let target = match (movement, layer) {
             (Some(i), Some(l)) => format!("Layer {} · move {}", l + 1, group_thousands(i + 1)),
             (_, Some(l)) => format!("Layer {}", l + 1),
+            _ if inspection == Selection::Shells => "Mesh surface".into(),
             _ => "Object bounds".into(),
         };
         let row = div()
@@ -436,7 +629,7 @@ impl Slicer {
             .child(row)
             .child(warning_text(r, w))
             .when(w.occurrences > 1, |d| {
-                d.child(hint(format!("{} affected moves", group_thousands(w.occurrences))))
+                d.child(hint(format!("{} occurrences", group_thousands(w.occurrences))))
             })
             .child(
                 div()
@@ -461,7 +654,7 @@ impl Slicer {
                             } else {
                                 s.graph_object = Some(object);
                                 s.pipeline_open = true;
-                                s.inspection = Some(Selection::Geometry(Feature::Contours));
+                                s.inspection = Some(inspection);
                                 s.set_top_layer(layer.unwrap_or_default(), cx);
                                 s.changed(cx);
                             }
@@ -518,6 +711,9 @@ impl Slicer {
                 })
                 .text_color(rgb(WARN)),
             );
+        }
+        if self.slices_current() && !running && r.x1c_viewer_tags().is_some() {
+            panel = panel.child(self.export_panel(r, cx));
         }
         for issue in &r.gcode.diagnostics {
             panel = panel.child(hint(format!("G-code blocked · {issue}")).text_color(rgb(WARN)));
@@ -592,6 +788,15 @@ impl Slicer {
                         r.layer_times[i].duration_ms as f64 / 1000.
                     ),
                 ))
+                .when_some(layer.auxiliary_percent, |d, pct| {
+                    d.child(prop_row("Auxiliary fan", format!("{pct}%")))
+                })
+                .when(layer.shortfall_ms > 0, |d| {
+                    d.child(prop_row(
+                        "Below cooling target",
+                        format!("{:.3} s", layer.shortfall_ms as f64 / 1000.),
+                    ))
+                })
                 .when(layer.dwell_ms > 0, |d| {
                     d.child(prop_row(
                         "Cooling wait",
@@ -781,12 +986,16 @@ impl Slicer {
                             | Selection::Lifecycle
                             | Selection::Thermal
                             | Selection::Cooling
+                            | Selection::ViewerTags
                             | Selection::HookSchedule
                             | Selection::Compose
                             | Selection::Gcode
                             | Selection::Listing
                             | Selection::Parse
                             | Selection::Replay
+                            | Selection::CheckFlow
+                            | Selection::CheckX1c
+                            | Selection::CheckLimits
                             | Selection::CheckMoves
                     ),
                     |d| {
@@ -829,8 +1038,19 @@ fn setting_sources(
     use profiles::OptionKey::*;
     let first = layer == 0 && profile.options.planning.widths.first_um.is_some();
     let mut keys = match key {
-        Geometry(Contours) => vec![FirstLayerHeight, LayerHeight],
-        Geometry(Feature::Walls | Interior) => {
+        Shells | Geometry(Contours) => vec![FirstLayerHeight, LayerHeight],
+        Geometry(Footprint) => vec![
+            ElephantFoot,
+            if profile.options.planning.widths.first_um.is_some() {
+                FirstWidth
+            } else if b.strength.walls > 0 {
+                OuterWidth
+            } else {
+                SolidWidth
+            },
+        ],
+        Geometry(Feature::Walls) if b.raw_walls.node.id != b.walls.node.id => vec![WallResolution],
+        WallOffsets | Geometry(Feature::Walls | Interior) => {
             let mut keys = vec![profiles::OptionKey::Walls];
             if b.strength.walls > 0 {
                 keys.push(if first { FirstWidth } else { OuterWidth });
@@ -838,7 +1058,23 @@ fn setting_sources(
                     keys.push(InnerWidth);
                 }
             }
+            if key == Geometry(Feature::Walls) {
+                keys.push(WallResolution);
+            }
+            if key == Geometry(Interior) && b.strength.walls > 0 {
+                keys.push(InfillOverlap);
+                if b.raw_interior.node.id != b.interior.node.id && !first {
+                    keys.push(SolidWidth);
+                }
+            }
             keys
+        }
+        BridgeAreas | Geometry(InternalSpan | ExternalSpan) => {
+            vec![profiles::OptionKey::Infill, SolidWidth]
+        }
+        BridgeDraft | Geometry(InternalBridge | ExternalBridge) => vec![BridgeAngle, BridgeFlow],
+        Geometry(VerticalShell) | Reinforce => {
+            vec![TopLayers, BottomLayers, profiles::OptionKey::Walls, SolidWidth]
         }
         Geometry(TopMask) => vec![TopLayers],
         Geometry(BottomMask) => vec![BottomLayers],
@@ -848,10 +1084,55 @@ fn setting_sources(
             if first { FirstWidth } else { SparseWidth },
         ],
         Extrusion => vec![Multiplier],
+        CheckFlow => vec![
+            Diameter,
+            Multiplier,
+            MaxFlow,
+            MaxX,
+            MaxY,
+            MaxZ,
+            BridgeSpeed,
+            WallSpeed,
+            InnerWallSpeed,
+            OverhangWallSpeed,
+            OverhangQuarter,
+            OverhangHalf,
+            OverhangThreeQuarters,
+            OverhangFull,
+        ],
+        CheckX1c => vec![FirstNozzle, FirstBed, BuildHeight],
         Filament => vec![Diameter],
+        InfillLinks => vec![profiles::OptionKey::Walls, TopLayers, BottomLayers],
         Retraction => vec![RetractDistance, RetractSpeed, MinTravel],
-        Speed => vec![WallSpeed, InfillSpeed, SkinSpeed, TravelSpeed, MaxFlow],
-        Limits => vec![MaxX, MaxY, MaxZ, AccelX, AccelY, AccelZ],
+        Speed => vec![
+            FirstLayerSpeed,
+            FirstFillSpeed,
+            OverhangWallSpeed,
+            OverhangQuarter,
+            OverhangHalf,
+            OverhangThreeQuarters,
+            OverhangFull,
+            WallSpeed,
+            InnerWallSpeed,
+            InfillSpeed,
+            SkinSpeed,
+            BridgeSpeed,
+            TravelSpeed,
+            MaxFlow,
+        ],
+        Acceleration => vec![
+            DefaultAccel,
+            FirstAccel,
+            InnerAccel,
+            OuterAccel,
+            TopAccel,
+            SparseAccel,
+            TravelAccel,
+            FirstTravelAccel,
+            ShortTravelAccel,
+            MinTravel,
+        ],
+        Limits | CheckLimits => vec![MaxX, MaxY, MaxZ, AccelX, AccelY, AccelZ],
         Gcode => {
             let fw = profile.options.planning.job.firmware;
             let source = if job.overrides.dialect.is_some() {
@@ -866,6 +1147,11 @@ fn setting_sources(
                     fw.origin_um[0] as f64 / 1000.,
                     fw.origin_um[1] as f64 / 1000.
                 ),
+                format!(
+                    "Tool offset · {:.3}, {:.3} mm",
+                    fw.tool_offset_um[0] as f64 / 1000.,
+                    fw.tool_offset_um[1] as f64 / 1000.
+                ),
             ];
         }
         Kinematics => vec![Junction],
@@ -879,6 +1165,16 @@ fn setting_sources(
             FanThreshold,
             MinLayerTime,
         ],
+        Compose => vec![
+            ApproachLift,
+            RetractDistance,
+            RetractSpeed,
+            TravelSpeed,
+            MaxX,
+            MaxY,
+            MaxZ,
+            BuildHeight,
+        ],
         Lifecycle => vec![StartupPrime, ParkLift],
         Validation => vec![BedWidth, BedDepth, BuildHeight, ParkLift],
         Order => {
@@ -888,6 +1184,30 @@ fn setting_sources(
         _ => return vec![],
     };
     let mut lines = vec![];
+    if matches!(key, InfillLinks | Retraction) {
+        let source = if job.overrides.reduce_infill_retraction.is_some() {
+            "Job override"
+        } else {
+            "Process and filament"
+        };
+        lines.push(format!("Reduce sparse retraction · {source}"));
+        if key == Retraction {
+            let source = if job.overrides.retract_on_layer_change.is_some() {
+                "Job override"
+            } else {
+                "Tool and filament"
+            };
+            lines.push(format!("Layer retraction · {source}"));
+        }
+    }
+    if matches!(key, Geometry(VerticalShell) | Reinforce) {
+        let source = if job.overrides.vertical_shell.is_some() {
+            "Job override"
+        } else {
+            &job.process.name
+        };
+        lines.push(format!("Vertical shell · {source}"));
+    }
     if key == Validation {
         if sequence == slicer::Sequence::ByObject {
             keys.extend([HeadRadius, GantryHeight]);
@@ -896,6 +1216,29 @@ fn setting_sources(
         lines.extend(profile.warnings.iter().cloned());
     }
     let mut options = profile.options;
+    if key == Cooling && options.planning.job.auxiliary_fan.is_some() {
+        keys.extend([AuxiliaryFan, AuxiliaryOffLayers]);
+    }
+    let mut bead_source = None;
+    if matches!(
+        key,
+        WallOffsets
+            | Geometry(Feature::Walls | Interior | VerticalShell | TopSkin | BottomSkin | Feature::Infill)
+            | Extrusion
+            | CheckFlow
+    ) {
+        let source = if job.overrides.bead_shape.is_some() {
+            "Job override"
+        } else {
+            "Process default"
+        };
+        bead_source = Some(format!("{:?} bead · {source}", options.planning.bead_shape));
+        if options.planning.bead_shape == slicer::BeadShape::Rounded
+            && matches!(key, WallOffsets | Geometry(_))
+        {
+            keys.push(if layer == 0 { FirstLayerHeight } else { LayerHeight });
+        }
+    }
     options.strength = b.strength;
     for field in keys {
         let local = match field {
@@ -918,6 +1261,7 @@ fn setting_sources(
             spec.unit
         ));
     }
+    lines.extend(bead_source);
     lines
 }
 
@@ -931,6 +1275,18 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         .bg(rgb(FIELD_BG))
         .px_2()
         .py_1();
+    if key == Selection::Shells {
+        let audit = &r.run.output(&b.cut).unwrap().mesh;
+        return info
+            .child("Shells")
+            .child(hint(
+                "Measured during sectioning after mesh welding and orientation.",
+            ))
+            .child(prop_row("Connected surfaces", audit.shells.to_string()))
+            .child(prop_row("Unsliced surfaces", audit.unsliced_shells.to_string()))
+            .child(prop_row("Unbalanced edges", audit.unbalanced_edges.to_string()))
+            .child(prop_row("Invalid faces", audit.invalid_faces.to_string()));
+    }
     if key == Selection::Direction {
         return info
             .child("Scan direction")
@@ -947,7 +1303,18 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             .child(prop_row("Reused", group_thousands(stats.reused)))
             .child(prop_row("Shared", group_thousands(stats.joined)));
     }
-    let local = matches!(key, Selection::Split | Selection::Order);
+    let local = matches!(
+        key,
+        Selection::Split
+            | Selection::Reinforce
+            | Selection::BridgeAreas
+            | Selection::BridgeDraft
+            | Selection::Order
+            | Selection::InfillLinks
+            | Selection::WallBands
+            | Selection::Islands
+            | Selection::WallOffsets
+    );
     let Some(event) = r.run.event(port, local.then_some(layer)) else {
         return info.child(hint("No object at this layer").text_color(rgb(WARN)));
     };
@@ -962,17 +1329,81 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         .child(hint(port.settings.clone()));
     let visits = r.run.output(&r.plan.schedule).unwrap();
     match key {
-        Selection::Split => {
-            for f in [Feature::SparseArea, Feature::TopArea, Feature::BottomArea] {
-                let (hash, count) = output(r, b, f, layer).unwrap();
-                info = info.child(prop_row(f.label(), format!("{count} loops · {}", hash.short())));
+        Selection::WallOffsets => {
+            let raw = r.run.layer_output(&b.raw_walls, layer).unwrap();
+            info = info
+                .child(prop_row("Loops", group_thousands(raw.loops.len())))
+                .child(prop_row(
+                    "Segments",
+                    group_thousands(raw.loops.iter().map(|w| w.points.len()).sum()),
+                ))
+                .child(prop_row("Unmodified walls", raw.fingerprint().short()))
+                .child(hint(
+                    "The full offsets also define the interior for skins and infill.",
+                ));
+        }
+        Selection::BridgeDraft => {
+            if let Some(b) = &b.bridges
+                && let Some(p) = r.run.layer_output(&b.proposed, layer)
+            {
+                info=info.child(prop_row("Proposed lines",p.lines.segments.len().to_string()))
+                    .child(prop_row("Without two solid ends",p.without_two_landings.to_string()))
+                    .child(hint("The next stage uses sparse strands from the preceding layer to adjust optional extensions."));
             }
+        }
+        Selection::BridgeAreas => {
+            info = info.child(hint("Separate supported skin, solid fill over sparse infill and open-air spans. Each area is printed once."));
+            if let Some(b) = &b.bridges
+                && let Some(a) = r.run.layer_output(&b.areas, layer)
+            {
+                info = info
+                    .child(prop_row("Internal loops", a.internal.len().to_string()))
+                    .child(prop_row("Over air", a.external.len().to_string()))
+                    .child(prop_row("Landing mask", a.landings.fingerprint().short()));
+            }
+        }
+        Selection::Split | Selection::Reinforce => {
+            let port = if key == Selection::Reinforce {
+                &b.vertical_shell.as_ref().unwrap().areas
+            } else {
+                &b.fill_areas
+            };
+            let split = r.run.layer_output(port, layer).unwrap();
+            for (f, area) in [
+                (Feature::SparseArea, &split.sparse),
+                (Feature::TopArea, &split.top),
+                (Feature::BottomArea, &split.bottom),
+            ] {
+                info = info.child(prop_row(
+                    f.label(),
+                    format!("{} loops · {}", area.len(), area.fingerprint().short()),
+                ));
+            }
+        }
+        Selection::InfillLinks => {
+            let links = r
+                .run
+                .layer_output(b.infill_links.as_ref().unwrap(), layer)
+                .unwrap();
+            info = info
+                .child(prop_row("Sparse transfers", group_thousands(links.candidates)))
+                .child(prop_row("Over 10 mm", group_thousands(links.long)))
+                .child(prop_row("Outside sparse area", group_thousands(links.outside)))
+                .child(prop_row("Near walls", group_thousands(links.near_wall)))
+                .child(prop_row("Eligible", group_thousands(links.eligible.len())))
+                .child(hint("Retraction applies the travel threshold after placement."));
         }
         Selection::Order => {
             let paths = r.run.layer_output(&b.order, layer).unwrap();
             info = info.child(prop_row("Ordered paths", group_thousands(paths.len())));
             if let Some(slicer::LocalPath::Wall { index, seam }) = paths.first() {
-                let [x, y] = r.run.layer_output(&b.walls, layer).unwrap().loops[*index].points[*seam];
+                // Seams index the final (possibly subdivided) loops.
+                let walls = if let Some(port) = &b.wall_bands {
+                    &r.run.layer_output(port, layer).unwrap().walls
+                } else {
+                    r.run.layer_output(&b.walls, layer).unwrap()
+                };
+                let [x, y] = walls.loops[*index].points[*seam];
                 info = info.child(prop_row(
                     "First local seam",
                     format!("{:.3}, {:.3} mm", x as f64 / 1000., y as f64 / 1000.),
@@ -1058,6 +1489,24 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     filament.usage.fingerprint().short(),
                 ));
         }
+        Selection::Overhangs => {
+            let ids = r.run.output(&r.plan.overhangs).unwrap();
+            let mm: f64 = ids
+                .iter()
+                .map(|w| r.machine.extrusion.deposits[w.index].length_mm)
+                .sum();
+            let count = |band| group_thousands(ids.iter().filter(|w| w.band == band).count());
+            let partial = ids
+                .iter()
+                .filter(|w| matches!(w.band, slicer::WallBand::Partial(_)))
+                .count();
+            info = info
+                .child(prop_row("Partial wall moves",group_thousands(partial)))
+                .child(prop_row("Straight spans",count(slicer::WallBand::Span)))
+                .child(prop_row("Unsupported wall moves",count(slicer::WallBand::Unsupported)))
+                .child(prop_row("Path length",format!("{mm:.2} mm")))
+                .child(hint("Speed uses the local support class in print order. Only straight gaps with two landings may use the bridge speed."));
+        }
         Selection::Speed => {
             info = info
                 .child(hint("Flow demand uses line area and feature type. Filament diameter only affects feed length."))
@@ -1073,8 +1522,38 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     "Retract and prime pairs",
                     group_thousands(r.machine.retraction.len() / 2),
                 ))
+                .child(prop_row(
+                    "Sparse pairs saved",
+                    group_thousands(r.machine.retraction.skipped.len()),
+                ))
                 .child(prop_row("Time", duration(r.run.value.retraction_seconds)))
                 .child(hint("One pair per qualifying travel, including any lift."));
+        }
+        Selection::ExposedTops => {
+            let surface = r
+                .run
+                .output(&r.plan.acceleration.as_ref().unwrap().exposed)
+                .unwrap();
+            info=info.child(prop_row("Exposed strokes",group_thousands(surface.len())))
+                .child(hint("A top-fill stroke uses surface acceleration if any of its centerline is exposed to air on the next layer."));
+        }
+        Selection::Acceleration => {
+            let a = r.run.output(&r.plan.acceleration.as_ref().unwrap().plan).unwrap();
+            info = info
+                .child(prop_row("Approach", format!("{} mm/s²", a.approach_mm_s2)))
+                .child(prop_row("XYZ moves", group_thousands(a.mm_s2.len())))
+                .child(hint(
+                    "Selected layer · moves by requested acceleration before axis limits",
+                ));
+            let mut bins = std::collections::BTreeMap::new();
+            for (&rate, m) in a.mm_s2.iter().zip(&r.machine.print.moves) {
+                if m.layer == layer {
+                    *bins.entry(rate).or_insert(0usize) += 1;
+                }
+            }
+            for (rate, count) in bins {
+                info = info.child(hint(format!("{rate} mm/s² · {} moves", group_thousands(count))));
+            }
         }
         Selection::Limits => {
             info = info
@@ -1111,7 +1590,11 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                         "Slowed extrusions",
                         group_thousands(motion.slowed_moves),
                     ))
-                    .child(prop_row("Layer waits", group_thousands(motion.waits.len())));
+                    .child(prop_row("Layer waits", group_thousands(motion.waits.len())))
+                    .child(prop_row(
+                        "Below cooling target",
+                        group_thousands(r.cooling.controls.iter().filter(|c| c.shortfall_ms > 0).count()),
+                    ));
             }
             if motion.fingerprint() == r.machine.kinematics.fingerprint() {
                 info = info
@@ -1186,6 +1669,67 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     "Browse startup, layer changes and shutdown in the G-code inspector."
                 }));
         }
+        Selection::WallBands => {
+            let a = r.run.layer_output(b.wall_bands.as_ref().unwrap(), layer).unwrap();
+            let total: usize = a.walls.loops.iter().map(|w| w.points.len()).sum();
+            info=info.child(prop_row("Original segments",group_thousands(total-a.splits)))
+                .child(prop_row("New split points",group_thousands(a.splits)))
+                .child(prop_row("Classified segments",group_thousands(a.limits.len())))
+                .child(hint("The previous layer’s outline sets the partial support estimate. Gaps follow the deposited bead widths. Rates apply after ordering."));
+        }
+        Selection::Islands => {
+            let a = r
+                .run
+                .layer_output(&b.support.as_ref().unwrap().islands, layer)
+                .unwrap();
+            let limit = r.plan.planning.support_check.unwrap().max_cantilever_um;
+            info = info
+                .child(prop_row("Material regions", a.regions.to_string()))
+                .child(prop_row("Missing regions", a.missing.len().to_string()))
+                .child(prop_row("Omitted details", a.details.len().to_string()))
+                .child(prop_row("Deposits", group_thousands(a.deposits)))
+                .child(prop_row("Connected groups", a.groups.to_string()))
+                .child(prop_row("Unsupported wall moves", a.overhangs.len().to_string()))
+                .child(prop_row("Detached groups", a.detached.len().to_string()))
+                .child(prop_row(
+                    "Free wall / fill",
+                    format!(
+                        "{:.3} / {:.3} mm",
+                        a.free_wall_um as f64 / 1000.,
+                        a.free_line_um as f64 / 1000.
+                    ),
+                ))
+                .child(prop_row(
+                    "Reach / limit",
+                    format!(
+                        "{:.3} / {:.2} mm",
+                        a.max_reach_um as f64 / 1000.,
+                        limit as f64 / 1000.
+                    ),
+                ));
+            for (name, point) in [
+                ("First missing", a.missing.first()),
+                ("First detail", a.details.first()),
+                ("First detached", a.detached.first()),
+                ("Farthest", a.farthest.as_ref()),
+            ] {
+                if let Some([x, y]) = point {
+                    info = info.child(prop_row(
+                        name,
+                        format!("X {:.3} Y {:.3} mm", *x as f64 / 1000., *y as f64 / 1000.),
+                    ));
+                }
+            }
+            info = info.child(hint("Coordinates are local to the model. Reach uses the hull of contacted paths below. Only single-shell parts can omit small details."));
+        }
+        Selection::Landings => {
+            if let Some(a) = r.run.output(&r.plan.landings) {
+                info=info.child(prop_row("Bridge lines",a.checked.to_string()))
+                    .child(prop_row("Missing start contact",a.unsupported_starts.to_string()))
+                    .child(prop_row("Missing end contact",a.unsupported_ends.to_string()))
+                    .child(hint("Projected bead overlap cannot verify adhesion, cooling or unsupported span length."));
+            }
+        }
         Selection::Validation => {
             info = info
                 .child(prop_row("Warnings", group_thousands(r.machine.validation.warnings.len())))
@@ -1249,6 +1793,48 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     ));
                 }
             }
+            if r.plan.composition.is_some()
+                && let Some(area) = facts.probe_area
+            {
+                for (label, xy) in [("Leveling min", area.min_nm), ("Leveling max", area.max_nm)] {
+                    info = info.child(prop_row(
+                        label,
+                        format!("{:.4} × {:.4} mm", xy[0] as f64 / 1e6, xy[1] as f64 / 1e6),
+                    ));
+                }
+            }
+        }
+        Selection::PlateLayout => {
+            let layout = r.plate_layout().unwrap();
+            info = info.child(hint("First-layer material before compensation · machine XY"));
+            for c in &layout.contacts {
+                let [x, y] = c.min.map(|v| v as f64 / 1000.);
+                let [u, v] = c.max.map(|v| v as f64 / 1000.);
+                info = info
+                    .child(prop_row(
+                        "Object contact",
+                        format!("#{} · {:.2} mm²", c.id.0, c.twice_area as f64 / 2e6),
+                    ))
+                    .child(hint(format!("({x:.3}, {y:.3}) – ({u:.3}, {v:.3}) mm")));
+            }
+            for id in &layout.missing {
+                info =
+                    info.child(hint(format!("Object {} has no bed contact", id.0)).text_color(rgb(WARN)));
+            }
+        }
+        Selection::ViewerTags => {
+            let tags = r.x1c_viewer_tags().unwrap();
+            info = info
+                .child(prop_row("Layer markers", group_thousands(tags.layers)))
+                .child(prop_row(
+                    "Highest plane",
+                    format!("{:.3} mm", tags.max_z_um as f64 / 1000.),
+                ))
+                .child(prop_row("Feature labels", group_thousands(tags.features)))
+                .child(prop_row("Line widths", group_thousands(tags.widths)))
+                .child(hint(
+                    "Reader comments use the first deposit on each layer, excluding travel lifts.",
+                ));
         }
         Selection::HookSchedule => {
             let plan = r.plan.composition.as_ref().unwrap();
@@ -1271,7 +1857,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             info = info
                 .child(prop_row("Kept job events", composed.retained_events.len().to_string()))
                 .child(prop_row("Vendor lines", group_thousands(r.gcode.procedure_lines().count())))
-                .child(hint("The printer handles startup heating, homing, purge and shutdown. Pause and reload samples stay out of the listing."));
+                .child(hint("The printer scripts handle heating, homing, purge and shutdown. Positioning lifts above the first path before XY travel, then lowers and restores any retraction."));
             for issue in &composed.diagnostics {
                 info = info.child(hint(issue.clone()).text_color(rgb(WARN)));
             }
@@ -1281,6 +1867,42 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             info = info
                 .child(prop_row("Blocks", group_thousands(blocks.len())))
                 .child(hint("Each procedure and machine event begins a new block."));
+        }
+        Selection::CheckFlow => {
+            let flow = r.flow_audit().unwrap();
+            info = info
+                .child(prop_row("XYZ moves", group_thousands(flow.moves)))
+                .child(prop_row("Deposits", group_thousands(flow.deposits)))
+                .child(prop_row("Checked overhang moves",group_thousands(flow.overhang_walls)))
+                .child(prop_row("Peak encoded flow", format!("{:.4} mm³/s",flow.peak_encoded_flow_micros as f64/1e6)))
+                .child(prop_row("Peak cumulative E error", format!("{:.3} nm",flow.max_error_pm as f64/1000.)))
+                .child(prop_row("Errors",group_thousands(flow.issues.iter().map(|e|e.count).sum())))
+                .child(hint("Recomputes bead volume, filament and axis speeds from geometric paths and replayed moves. Excludes vendor procedures."));
+        }
+        Selection::CheckLimits => {
+            let audit = r.controller_audit().unwrap();
+            info=info.child(prop_row("XYZE setup commands",audit.setup_commands.to_string()))
+              .child(prop_row("Acceleration changes",group_thousands(audit.transitions)))
+              .child(prop_row("XYZ moves",group_thousands(audit.moves)))
+              .child(prop_row("Errors",group_thousands(audit.issues.iter().map(|e|e.count).sum())))
+              .child(hint("Checks M201, M203, M204 and M205 against the X1C profile and the acceleration schedule."));
+            for issue in audit.issues.iter().take(3) {
+                info = info
+                    .child(hint(format!("L{} · {}", issue.line + 1, issue.message)).text_color(rgb(WARN)));
+            }
+        }
+        Selection::CheckX1c => {
+            let audit = r.x1c_audit().unwrap();
+            info = info
+                .child(prop_row("Startup cases", audit.startup_cases.to_string()))
+                .child(prop_row("Layer notifications", group_thousands(audit.layers)))
+                .child(prop_row("Shutdown cases", audit.shutdown_cases.to_string()))
+                .child(prop_row("Errors",group_thousands(audit.issues.iter().map(|e|e.count).sum())))
+                .child(hint("Static checks of X1C leveling, trim, temperature waits, purge and parking across flag choices. Firmware and physical effects remain unverified."));
+            for issue in audit.issues.iter().take(3) {
+                info = info
+                    .child(hint(format!("L{} · {}", issue.line + 1, issue.message)).text_color(rgb(WARN)));
+            }
         }
         Selection::CheckMoves => {
             let checks = r.checks().unwrap();
@@ -1333,6 +1955,9 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         _ => unreachable!(),
     }
     let input = match key {
+        Selection::Speed if r.plan.planning.machine.speed.overhang_wall_mm_s.is_some() => {
+            "Flow and overhangs"
+        }
         Selection::Speed => "Flow demand",
         Selection::Filament => "Volumes",
         _ => "Input",
@@ -1416,6 +2041,7 @@ mod tests {
         assert!(labels[0].contains("Object override"));
         assert!(labels[1].contains("Job override"));
         assert!(labels[2].contains("Standard"));
+        assert!(labels.last().unwrap().contains("Rectangular bead"));
     }
 
     #[test]

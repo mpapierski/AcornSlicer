@@ -1,10 +1,15 @@
 //! Conservative diagnostics in plate coordinates. Invalid paths remain
 //! inspectable. No repairs or changes to the execution order are made here.
-mod area;
+pub(crate) mod area;
+pub(crate) mod islands;
+mod landings;
 use crate::{MoveKind, Planning, Position, PrintPlan, Sequence, ToolheadClearance};
 pub use area::PrintArea;
+pub use islands::{IslandAudit, MeshAudit, SupportBranch, SupportSettings};
+pub(crate) use landings::CheckLandings;
+pub use landings::LandingAudit;
 use mesh::{ObjectId, Plate};
-use pipeline::{Result, Stage};
+use pipeline::{Artifact, Result, Stage};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -23,6 +28,13 @@ pub enum WarningKind {
     ExcludedArea,
     OutsideToolReach,
     ParkOutside,
+    UnsupportedBridge,
+    InvalidSurface,
+    UnbalancedShell,
+    UnslicedShell,
+    MissingIsland,
+    DetachedIsland,
+    Cantilever,
     Toolhead { obstacle: ObjectId },
     Gantry { obstacle: ObjectId },
 }
@@ -33,6 +45,8 @@ pub struct Warning {
     pub object: ObjectId,
     /// First offending segment. A mesh-only warning has no move index.
     pub first_move: Option<usize>,
+    /// Object-local layer for geometry without a corresponding move.
+    pub first_layer: Option<crate::LayerId>,
     pub occurrences: usize,
 }
 
@@ -95,6 +109,7 @@ pub(crate) struct Validate {
     park_lift_um: u32,
     objects: Vec<(ObjectId, Bounds)>,
     clearance: Option<ToolheadClearance>,
+    support_check: Option<SupportSettings>,
 }
 
 impl Validate {
@@ -118,6 +133,7 @@ impl Validate {
         let [x, y] = plate.bed_size.map(|mm| if mm.is_finite() { um(mm) } else { 0 });
         Self {
             area,
+            support_check: planning.support_check,
             park_lift_um: planning.job.lifecycle.park_lift_um,
             size: [x, y, planning.profile.build_height_um as i64],
             clearance: (planning.sequence == Sequence::ByObject && objects.len() > 1)
@@ -128,7 +144,10 @@ impl Validate {
 }
 
 impl Stage for Validate {
-    type Input = PrintPlan;
+    type Input = (
+        Artifact<(Artifact<PrintPlan>, Artifact<LandingAudit>)>,
+        Artifact<Vec<Artifact<islands::Results>>>,
+    );
     type Output = Validation;
     const NAME: &'static str = "Validation";
     fn settings(&self) -> String {
@@ -143,6 +162,12 @@ impl Stage for Validate {
         if !self.area.reach.is_empty() || self.area.reach_height_um.is_some() {
             text.push_str(" · tool reach");
         }
+        if let Some(settings) = self.support_check {
+            text.push_str(&format!(
+                " · max cantilever {:.2} mm",
+                settings.max_cantilever_um as f64 / 1000.
+            ));
+        }
         if let Some(c) = self.clearance {
             text.push_str(&format!(
                 " · head ±{} mm · gantry {} mm",
@@ -152,7 +177,8 @@ impl Stage for Validate {
         }
         text
     }
-    fn run(&self, print: &PrintPlan) -> Result<Validation> {
+    fn run(&self, (motion, support): &Self::Input) -> Result<Validation> {
+        let (print, landings) = &**motion;
         if self.size.iter().any(|&v| v <= 0) {
             return Err("Build volume dimensions must be finite and positive".into());
         }
@@ -160,18 +186,31 @@ impl Stage for Validate {
         // One link to the first offending move per object and cause. Keep
         // counts without producing a UI row per segment on a large plate.
         let mut indices = HashMap::new();
-        let mut warn = |object, kind, first_move| {
+        let mut record = |object, kind, first_move, first_layer, count| {
             let index = *indices.entry((object, kind)).or_insert_with(|| {
                 warnings.push(Warning {
                     object,
                     kind,
                     first_move,
+                    first_layer,
                     occurrences: 0,
                 });
                 warnings.len() - 1
             });
-            warnings[index].occurrences += 1;
+            warnings[index].occurrences += count;
         };
+        if let Some(settings) = self.support_check {
+            if support.len() != self.objects.len() {
+                return Err("Missing object support checks".into());
+            }
+            for (&(object, _), audit) in self.objects.iter().zip(support.iter()) {
+                settings.warnings(audit, |kind, layer, n| record(object, kind, None, layer, n));
+            }
+        }
+        let mut warn = |object, kind, first_move| record(object, kind, first_move, None, 1);
+        for &i in &landings.unsupported_moves {
+            warn(print.moves[i].object, WarningKind::UnsupportedBridge, Some(i));
+        }
         let axes = [Axis::X, Axis::Y, Axis::Z];
         let mut bounds: HashMap<_, _> = self.objects.iter().copied().collect();
         let mut completed = Vec::new();

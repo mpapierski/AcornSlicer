@@ -1,0 +1,189 @@
+//! Sparse reader annotations. A layer starts at its first transfer, whose
+//! destination may be a lift. Derive the plane from the first deposit.
+use super::Gcode;
+use crate::{Fill, LayerRun, MoveKind, PrintPlan};
+use pipeline::{Artifact, Result, Stage};
+use std::fmt::Write;
+
+#[derive(Default, Hash)]
+pub struct ViewerTags {
+    pub layers: usize,
+    pub features: usize,
+    pub widths: usize,
+    pub max_z_um: i64,
+    pub(super) tags: Vec<(usize, Tag)>,
+}
+
+#[derive(Hash)]
+pub(super) enum Tag {
+    Layer { z_um: i64, height_um: u32 },
+    Feature(&'static str),
+    Width(i64),
+}
+
+impl Tag {
+    pub(super) fn write(&self, code: &mut Gcode) {
+        let mm = |um: i64| um as f64 / 1000.;
+        match *self {
+            Self::Layer { z_um, height_um } => {
+                code.text.push_str("; CHANGE_LAYER");
+                code.end_line();
+                write!(code.text, "; Z_HEIGHT: {}", mm(z_um)).unwrap();
+                code.end_line();
+                write!(code.text, "; LAYER_HEIGHT: {}", mm(height_um.into())).unwrap();
+            }
+            Self::Feature(role) => write!(code.text, "; FEATURE: {role}").unwrap(),
+            Self::Width(um) => write!(code.text, "; LINE_WIDTH: {}", mm(um)).unwrap(),
+        }
+        code.end_line();
+    }
+}
+
+#[derive(Hash)]
+pub(crate) struct Annotate;
+
+impl Stage for Annotate {
+    type Input = (
+        Artifact<(Artifact<PrintPlan>, Artifact<Vec<LayerRun>>)>,
+        Artifact<(Artifact<Vec<usize>>, Artifact<Vec<crate::WallChange>>)>,
+    );
+    type Output = ViewerTags;
+    const NAME: &'static str = "Viewer tags";
+
+    fn settings(&self) -> String {
+        "X1C · layer planes, feature changes and line widths".into()
+    }
+    fn run(&self, (paths, roles): &Self::Input) -> Result<ViewerTags> {
+        let (exposed, overhangs) = &**roles;
+        let mut walls = overhangs
+            .iter()
+            .filter(|w| !matches!(w.band, crate::WallBand::Partial(_)))
+            .map(|w| w.index)
+            .peekable();
+        let (print, runs) = &**paths;
+        let mut out = ViewerTags::default();
+        let mut tops = exposed.iter().copied().peekable();
+        for run in runs.iter() {
+            let at = run.moves.start;
+            let moves = &print.moves[run.moves.clone()];
+            let deposit = moves
+                .iter()
+                .find(|m| m.kind != MoveKind::Travel)
+                .ok_or("Empty viewer layer")?;
+            let z_um = deposit.to[2];
+            out.max_z_um = out.max_z_um.max(z_um);
+            out.layers += 1;
+            out.tags.push((
+                at,
+                Tag::Layer {
+                    z_um,
+                    height_um: deposit.height_um,
+                },
+            ));
+            let mut last = ("", 0);
+            for (i, m) in run.moves.clone().zip(moves) {
+                let role = match m.kind {
+                    MoveKind::Travel => continue,
+                    MoveKind::Wall { .. } if walls.next_if_eq(&i).is_some() => "Overhang wall",
+                    MoveKind::Wall { depth: 0 } => "Outer wall",
+                    MoveKind::Wall { .. } => "Inner wall",
+                    MoveKind::Line(Fill::Bridge | Fill::InternalBridge) => "Bridge",
+                    MoveKind::Line(Fill::Bottom) => "Bottom surface",
+                    MoveKind::Line(Fill::Top) if tops.next_if_eq(&i).is_some() => "Top surface",
+                    MoveKind::Line(Fill::Top) => "Internal solid infill",
+                    MoveKind::Line(Fill::Sparse) => "Sparse infill",
+                };
+                if role != last.0 {
+                    out.tags.push((i, Tag::Feature(role)));
+                    out.features += 1;
+                }
+                if m.width_um != last.1 {
+                    out.tags.push((i, Tag::Width(m.width_um)));
+                    out.widths += 1;
+                }
+                last = (role, m.width_um);
+            }
+        }
+        if tops.next().is_some() || walls.next().is_some() {
+            return Err("Viewer surface indices disagree with motion".into());
+        }
+        Ok(out)
+    }
+    fn bytes(out: &ViewerTags) -> usize {
+        out.tags.capacity() * size_of::<(usize, Tag)>()
+    }
+}
+
+impl crate::Report {
+    pub fn x1c_viewer_tags(&self) -> Option<&ViewerTags> {
+        Some(
+            self.run
+                .output(self.plan.composition.as_ref()?.viewer.as_ref()?)?,
+        )
+    }
+
+    /// A diagnostic copy for a desktop reader. Firmware effects in vendor
+    /// procedures remain unresolved. This is never a printer-ready artifact.
+    pub fn checked_x1c_preview(&self) -> Result<&str> {
+        let checks = self.checks().ok_or("Preview requires replay")?;
+        let listing = self
+            .run
+            .output(&self.plan.gcode)
+            .ok_or("Missing evaluated G-code")?;
+        if listing.fingerprint() != self.gcode.fingerprint() {
+            return Err("The listing changed after replay".into());
+        }
+        if checks.blocked || checks.errors() != 0 || !self.gcode.diagnostics.is_empty() {
+            return Err("Cannot write an invalid X1C preview".into());
+        }
+        let tags = self.x1c_viewer_tags().ok_or("Missing X1C viewer metadata")?;
+        let limits = self.controller_audit().ok_or("Missing X1C motion checks")?;
+        let procedures = self.x1c_audit().ok_or("Missing X1C procedure checks")?;
+        let flow = self.flow_audit().ok_or("Missing flow checks")?;
+        let moves = self.machine.print.moves.len();
+        if self.truncated || self.open_contours > 0 {
+            return Err("Incomplete contours".into());
+        }
+        if self.plan.planning.support_check != Some(crate::SupportSettings::default())
+            || self.plan.branches.iter().any(|b| b.support.is_none())
+        {
+            return Err("X1C preview requires shell and layer support checks".into());
+        }
+        if let Some(first) = self.machine.validation.warnings.first() {
+            let at = first
+                .first_layer
+                .map(|i| format!(" on layer {}", i.0 + 1))
+                .unwrap_or_default();
+            return Err(format!(
+                "Geometry warning {:?}{at} (count {})",
+                first.kind, first.occurrences
+            ));
+        }
+        if tags.layers == 0
+            || tags.layers != procedures.layers
+            || tags.layers != self.layer_times.len()
+            || limits.setup_commands != 4
+            || limits.moves != moves
+            || procedures.startup_cases != 8
+            || procedures.shutdown_cases != 2
+            || flow.moves != moves
+            || flow.deposits == 0
+            || self
+                .run
+                .output(&self.plan.overhangs)
+                .is_none_or(|ids| ids.len() != flow.overhang_walls)
+            || checks.checked_moves != moves
+            || checks.checked_commands != self.job.body.steps.len()
+        {
+            return Err("Incomplete X1C preview checks".into());
+        }
+        if !self
+            .gcode
+            .as_str()
+            .starts_with("; Inspection only - X1 Carbon vendor preview, do not print\n")
+        {
+            return Err("Missing inspection warning".into());
+        }
+        Ok(self.gcode.as_str())
+    }
+}

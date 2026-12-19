@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["shapely>=2.1,<3"]
+# ///
+"""Audit direct X1C retractions in the local listing against compare_x1c JSON.
+
+Reconstruct each transfer between deposits. Check the actual E-only pair
+and its position around the travel, or prove a planned exception against
+the closed sparse area and the wall paths read from the listing.
+"""
+import argparse
+import json
+import math
+import zipfile
+from pathlib import Path
+
+import shapely as sh
+
+
+def read(path):
+    if path.suffix == ".gcode":
+        return path.read_text()
+    with zipfile.ZipFile(path) as archive:
+        return archive.read("Metadata/plate_1.gcode").decode()
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sparse_area(rings):
+    # A Clipper path can touch itself or another path. Node and
+    # polygonize all edges first, then select faces by winding just
+    # as for the open-line intersection. Never drop an entire loop.
+    loops = [r + [r[0]] for r in rings]
+    lines = sh.node(sh.MultiLineString(loops))
+    faces = sh.get_parts(sh.polygonize(sh.get_parts(lines)))
+    edges = [(a, b) for r in loops for a, b in zip(r, r[1:]) if a[1] != b[1]]
+
+    def filled(face):
+        point = face.representative_point()
+        x, y = point.x, point.y
+        return sum(1 if by > ay else -1 for (ax, ay), (bx, by) in edges
+                   if (ay > y) != (by > y) and ax + (bx - ax) * (y - ay) / (by - ay) > x) != 0
+
+    return sh.union_all([face for face in faces if filled(face)])
+
+
+def verify(text, ours):
+    plan = ours["retraction_checks"]
+    settings = ours["settings"]
+    check((plan["minimum_um"], plan["distance_um"], plan["speed_mm_s"]) == (1000, 800, 30),
+          "Unexpected X1C retraction settings")
+    check(settings["retract_when_changing_layer"], "Layer retractions disabled")
+    skips = {i: (layer, points) for i, layer, points in plan["skipped"]}
+    check(len(skips) == len(plan["skipped"]), "Duplicate skip")
+    check(not skips or (settings["reduce_infill_retraction"] and settings["walls"] >= 2
+                        and settings["top_layers"] and settings["bottom_layers"]), "Unenclosed fill")
+    masks = {}
+    for number, rings in plan["sparse_um"].items():
+        masks[int(number)] = sparse_area(rings)
+    origin = plan["origin_um"]
+    count = layer = pairs = saved = changes = 0
+    longest = 0
+    last = role = width = None
+    here = (None, None, None)
+    absolute = relative_e = False
+    transfer = []
+    walls = []
+    for line_number, line in enumerate(text.splitlines(), 1):
+        if line == "; CHANGE_LAYER":
+            layer += 1
+            walls = []
+        if line.startswith("; FEATURE: "):
+            role = line.removeprefix("; FEATURE: ").strip()
+            if role == "Custom" and layer:
+                break
+        if line.startswith("; LINE_WIDTH: "):
+            width = float(line.removeprefix("; LINE_WIDTH: ")) * 1000
+        parts = line.partition(";")[0].split()
+        if not parts:
+            continue
+        op = parts[0]
+        if op in ("G90", "G91"):
+            absolute = op == "G90"
+        if op in ("M82", "M83"):
+            relative_e = op == "M83"
+        label = f"layer {layer}, line {line_number}"
+        if op not in ("G0", "G1"):
+            check(not layer or op not in ("G2", "G3", "G10", "G11", "G20", "G91", "M82", "G92"),
+                  f"Unsupported model command at {label}")
+            continue
+        words = {w[0]: float(w[1:]) for w in parts[1:] if w[0] in "XYZEF" and len(w) > 1}
+        if not layer:
+            if absolute:
+                here = tuple(round(words[k] * 1000) if k in words else here[j]
+                             for j, k in enumerate("XYZ"))
+            else:
+                here = (None, None, None)
+            continue
+        check(absolute and relative_e and None not in here, f"Missing motion state at {label}")
+        e = words.get("E", 0)
+        if not words.keys() & set("XYZ"):
+            if e:
+                transfer.append((e, words.get("F")))
+            continue
+        check(words.keys() >= set("XYZ"), f"Incomplete XYZ at {label}")
+        to = tuple(round(words[k] * 1000) for k in "XYZ")
+        if not e:
+            transfer.append((here, to))
+            here = to
+            continue
+        check(e > 0 and to[2] == here[2] == layer * 200 and here != to, f"Bad deposit at {label}")
+        if last:
+            start, number, before = last
+            step = layer != number
+            distance = math.dist(start[:2], here[:2])
+            route = []
+            if step:
+                changes += 1
+                route.append((start, (*start[:2], here[2])))
+            if distance:
+                route.append(((*start[:2], here[2]), here))
+            if count in skips:
+                n, expected = skips.pop(count)
+                segment = [[p[0] - origin[0], p[1] - origin[1]] for p in (start, here)]
+                check(not step and layer == n and expected == segment and before == role == "Sparse infill"
+                      and 1000 <= distance <= 10000, f"Wrong skip at {label}")
+                check(masks[layer].covers(sh.LineString(segment)), f"Outside sparse area at {label}")
+                link = sh.LineString([start[:2], here[:2]])
+                check(walls and all(link.distance(w) > radius for w, radius in walls),
+                      f"Wall clearance at {label}")
+                saved += 1
+                longest = max(longest, distance)
+            elif step or distance >= 1000:
+                pairs += 1
+                route = [(-0.8, 1800), *route, (0.8, 1800)]
+            check(transfer == route, f"Unexpected travel or E pair at {label}")
+        else:
+            check(not transfer, "Unexpected move before first deposit")
+        if role and role.endswith("wall"):
+            # Overhang tags can represent either depth. Use the inner
+            # limit for those and the full bead radius for named outer walls.
+            walls.append((sh.LineString([here[:2], to[:2]]), width / (2 if role == "Outer wall" else 4)))
+        check(role == "Sparse infill" or not last or last[1] != layer or last[2] != "Sparse infill",
+              f"Unexpected deposit after sparse fill at {label}")
+        last = to, layer, role
+        here = to
+        count += 1
+        transfer.clear()
+    else:
+        raise ValueError("Missing end of model")
+    check(not skips and not transfer and changes + 1 == layer, "Incomplete model")
+    check(pairs == ours["retractions"] and count == ours["deposition"]["segments"], "Plan count mismatch")
+    return dict(pairs=pairs, skipped=saved, longest_mm=longest / 1000, changes=changes, deposits=count)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("listing", type=Path)
+    parser.add_argument("--plan", required=True, type=Path)
+    args = parser.parse_args()
+    print(json.dumps(verify(read(args.listing), json.loads(args.plan.read_text())["ours"])))

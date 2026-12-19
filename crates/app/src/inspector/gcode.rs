@@ -35,6 +35,7 @@ impl CodeInspector {
         if self.filament
             && let Some(previous) = motion.checked_sub(1)
             && code.move_for_line(previous) == Some(index)
+            && code.line(previous).is_some_and(|s| s.starts_with("G1 E"))
         {
             return Some(previous);
         }
@@ -165,6 +166,12 @@ fn replay_state(step: Step) -> gpui::Div {
             number(step.distance, 3),
             number(step.delta_e, 6)
         )))
+        .when_some(step.after.controller.print, |row, a| {
+            row.child(div().child(format!("Print acceleration {a} mm/s²")))
+        })
+        .when_some(step.after.controller.travel, |row, a| {
+            row.child(div().child(format!("Travel acceleration {a} mm/s²")))
+        })
 }
 
 impl Slicer {
@@ -440,7 +447,11 @@ impl Slicer {
             }
             if let Some(step) = active.and_then(|i| r.line_state(i)) {
                 panel = panel.child(replay_state(step));
-                extra += 132.;
+                extra += if step.after.controller.print.is_some() {
+                    150.
+                } else {
+                    132.
+                };
             } else {
                 panel = panel.child(hint(
                     "Select a line for before and after state. Firmware branches are unverified.",
@@ -473,7 +484,7 @@ impl Slicer {
                     .map(|line| {
                         let text = code.line(line).unwrap();
                         let selected = active == Some(line);
-                        let movement = code.move_for_line(line);
+                        let movement = code.move_for_line(line).filter(|_| !text.starts_with("M204 "));
                         let procedure = code.procedure_for_line(line).is_some();
                         let filament = movement.is_some_and(|i| code.line_for_move(i) != Some(line));
                         let color = if selected {

@@ -8,8 +8,21 @@ use std::cmp::Reverse;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Planning {
     pub job: crate::JobSettings,
+    pub acceleration: crate::AccelerationSettings,
+    pub plane_side: mesh::PlaneSide,
+    pub bridges: crate::BridgeSettings,
+    pub vertical_shell: bool,
+    pub reduce_infill_retraction: bool,
+    pub support_check: Option<crate::SupportSettings>,
     pub widths: LineWidths,
+    pub bead_shape: crate::BeadShape,
+    /// Percentage of the mean adjacent spacing, applied only when walls exist.
+    pub infill_overlap_percent: u8,
+    /// Inward correction on the bed contact layer. Zero disables it.
+    pub elephant_foot_um: u32,
+    pub wall_resolution: crate::WallResolution,
     pub seam: Seam,
+    pub routing: Routing,
     pub sequence: Sequence,
     pub travel: Travel,
     pub machine: crate::MachineSettings,
@@ -64,6 +77,8 @@ pub const LIFT_UM: i64 = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fill {
+    InternalBridge,
+    Bridge,
     Bottom,
     Top,
     Sparse,
@@ -78,21 +93,42 @@ pub enum LocalPath {
 
 pub type LocalOrder = Vec<LocalPath>;
 
-type LayerPaths = (
+type LinePair = Artifact<(Artifact<InfillPaths>, Artifact<InfillPaths>)>;
+pub(crate) type LayerPaths = (
     Artifact<(Artifact<WallPaths>, Artifact<InfillPaths>)>,
-    Artifact<(Artifact<InfillPaths>, Artifact<InfillPaths>)>,
+    Artifact<(LinePair, LinePair)>,
 );
 
-impl Stage for Seam {
+/// Object-local path order. Both policies keep wall depth, seam and fill roles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Routing {
+    Scanlines,
+    #[default]
+    Shorter,
+}
+
+#[derive(Hash)]
+pub(crate) struct OrderPaths {
+    pub seam: Seam,
+    pub routing: Routing,
+}
+
+impl Stage for OrderPaths {
     type Input = LayerPaths;
     type Output = LocalOrder;
     const NAME: &'static str = "Order paths";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        format!("{self:?} seam · inner walls first · alternating lines")
+        let policy = match self.routing {
+            Routing::Scanlines => "alternating scanlines",
+            Routing::Shorter => "nearest paths and shorter connections",
+        };
+        format!("{:?} seam · inner walls first · {policy}", self.seam)
     }
     fn run(&self, input: &LayerPaths) -> Result<LocalOrder> {
         let (walls, sparse) = &*input.0;
-        let (top, bottom) = &*input.1;
+        let (top, bottom) = &*input.1.0;
+        let (internal, external) = &*input.1.1;
         let mut order = Vec::new();
         let mut indices: Vec<_> = (0..walls.loops.len()).collect();
         indices.sort_by_key(|&i| Reverse(walls.loops[i].depth));
@@ -101,19 +137,30 @@ impl Stage for Seam {
             let seam = (0..ring.len())
                 .min_by_key(|&i| {
                     let [x, y] = ring[i];
-                    (if *self == Self::Rear { -y } else { y }, x)
+                    (if self.seam == Seam::Rear { -y } else { y }, x)
                 })
                 .ok_or("Empty wall loop")?;
             order.push(LocalPath::Wall { index, seam });
         }
         // Clipping around holes can split a scanline. Reverse the order of
         // its fragments as well as their directions on every other row.
-        for (fill, lines) in [(Fill::Bottom, bottom), (Fill::Top, top), (Fill::Sparse, sparse)] {
+        for (fill, lines) in [
+            (Fill::Bridge, external),
+            (Fill::InternalBridge, internal),
+            (Fill::Bottom, bottom),
+            (Fill::Top, top),
+            (Fill::Sparse, sparse),
+        ] {
             let mut first = 0;
             let mut reverse = false;
             for row in lines.segments.chunk_by(|a, b| {
-                let axis = usize::from(a[0][0] != a[1][0]);
-                a[0][axis] == b[0][axis]
+                // Use perpendicular distance for diagonal bridge rows too.
+                // Clipping rounds endpoints to the micrometre grid.
+                let dx = a[1][0] - a[0][0];
+                let dy = a[1][1] - a[0][1];
+                let cross = i128::from(dx) * i128::from(b[0][1] - a[0][1])
+                    - i128::from(dy) * i128::from(b[0][0] - a[0][0]);
+                cross.abs() <= 2 * i128::from(dx.abs() + dy.abs())
             }) {
                 for j in 0..row.len() {
                     let index = first + if reverse { row.len() - 1 - j } else { j };
@@ -123,10 +170,167 @@ impl Stage for Seam {
                 first += row.len();
             }
         }
+        if self.routing == Routing::Shorter {
+            shorten(&mut order, input);
+        }
         Ok(order)
     }
     fn bytes(order: &LocalOrder) -> usize {
         order.capacity() * size_of::<LocalPath>()
+    }
+}
+
+/// A closed wall always starts and ends at its seam. An open fill line can
+/// be printed in either direction without changing its deposited geometry.
+#[derive(Clone, Copy)]
+struct Candidate {
+    path: LocalPath,
+    start: Point,
+    end: Point,
+}
+
+impl Candidate {
+    fn new(path: LocalPath, input: &LayerPaths) -> Self {
+        let (walls, sparse) = &*input.0;
+        let (top, bottom) = &*input.1.0;
+        let (internal, external) = &*input.1.1;
+        let [start, end] = match path {
+            LocalPath::Wall { index, seam } => [walls.loops[index].points[seam]; 2],
+            LocalPath::Line { fill, index, reverse } => {
+                let paths = match fill {
+                    Fill::InternalBridge => internal,
+                    Fill::Bridge => external,
+                    Fill::Top => top,
+                    Fill::Bottom => bottom,
+                    Fill::Sparse => sparse,
+                };
+                let [a, b] = paths.segments[index];
+                if reverse { [b, a] } else { [a, b] }
+            }
+        };
+        Self { path, start, end }
+    }
+    fn reverse(&mut self) {
+        if let LocalPath::Line { reverse, .. } = &mut self.path {
+            *reverse = !*reverse;
+            std::mem::swap(&mut self.start, &mut self.end);
+        }
+    }
+}
+
+fn squared(a: Point, b: Point) -> i128 {
+    let x = i128::from(a[0]) - i128::from(b[0]);
+    let y = i128::from(a[1]) - i128::from(b[1]);
+    x * x + y * y
+}
+
+fn travel_length(paths: &[Candidate]) -> f64 {
+    paths
+        .windows(2)
+        .map(|p| (squared(p[0].end, p[1].start) as f64).sqrt())
+        .sum()
+}
+
+fn shorten(order: &mut [LocalPath], input: &LayerPaths) {
+    // Preserve both visit endpoints, including orientation. This makes the
+    // comparison independent of placement, adjacent layers and print order.
+    if order.len() < 3 {
+        return;
+    }
+    let mut paths: Vec<_> = order.iter().map(|&p| Candidate::new(p, input)).collect();
+    let before = travel_length(&paths);
+    let mut at = paths[0].end;
+    let walls = &input.0.0.loops;
+    let last = paths.len() - 1;
+    for group in paths[1..last].chunk_by_mut(|a, b| same_role(a.path, b.path, walls)) {
+        // Bound the search on large solid layers. Equal distances keep the
+        // earlier candidate, and ties between endpoints retain orientation.
+        for batch in group.chunks_mut(256) {
+            for i in 0..batch.len() {
+                let mut best = (i128::MAX, i, false);
+                for (j, p) in batch.iter().enumerate().skip(i) {
+                    let forward = squared(at, p.start);
+                    let back = squared(at, p.end);
+                    best = best.min((forward.min(back), j, back < forward));
+                }
+                batch.swap(i, best.1);
+                if best.2 {
+                    batch[i].reverse();
+                }
+                at = batch[i].end;
+            }
+        }
+    }
+    // Start the refinement from whichever of the two orders won.
+    if before - travel_length(&paths) <= 1e-6 {
+        for (c, &original) in paths.iter_mut().zip(order.iter()) {
+            *c = Candidate::new(original, input);
+        }
+    }
+    untangle(&mut paths, walls);
+    if before - travel_length(&paths) > 1e-6 {
+        for (original, p) in order.iter_mut().zip(paths) {
+            *original = p.path;
+        }
+    }
+}
+
+fn same_role(a: LocalPath, b: LocalPath, walls: &[crate::Wall]) -> bool {
+    match (a, b) {
+        (LocalPath::Wall { index: i, .. }, LocalPath::Wall { index: j, .. }) => {
+            walls[i].depth == walls[j].depth
+        }
+        (LocalPath::Line { fill: i, .. }, LocalPath::Line { fill: j, .. }) => i == j,
+        _ => false,
+    }
+}
+
+// Reversing a run and flipping each open path swaps its entrance and
+// exit. All internal travel distances are unchanged. Only two links
+// need to be priced, even when the run contains many scanline fragments.
+fn untangle(paths: &mut [Candidate], walls: &[crate::Wall]) {
+    let length = |p, q| (squared(p, q) as f64).sqrt();
+    let last = paths.len() - 1;
+    for _ in 0..4 {
+        let mut improved = false;
+        for i in 1..last {
+            let from = paths[i - 1].end;
+            let enter = length(from, paths[i].start);
+            let mut best = 1e-6;
+            let mut stop = None;
+            // Keep each visit's endpoints fixed. Never move a line past
+            // another feature, or a wall past a different perimeter depth.
+            for j in i..last.min(i + 128) {
+                if !same_role(paths[i].path, paths[j].path, walls) {
+                    break;
+                }
+                let to = paths[j + 1].start;
+                let exit = length(paths[j].end, to);
+                let a = length(from, paths[j].end);
+                let b = length(paths[i].start, to);
+                // Neither sorted connection may lengthen. The number of
+                // links above *any* retraction threshold cannot increase.
+                if a.min(b) > enter.min(exit) || a.max(b) > enter.max(exit) {
+                    continue;
+                }
+                let saved = enter + exit - a - b;
+                if saved > best {
+                    stop = Some(j);
+                    best = saved;
+                }
+            }
+            if let Some(j) = stop {
+                let run = &mut paths[i..=j];
+                run.reverse();
+                for path in run {
+                    path.reverse();
+                }
+                improved = true;
+            }
+        }
+        if !improved {
+            break;
+        }
     }
 }
 
@@ -330,6 +534,8 @@ impl Stage for Travel {
                     LocalPath::Line { fill, index, reverse } => {
                         let lines = match fill {
                             Fill::Bottom => &part.bottom_skin,
+                            Fill::InternalBridge => &part.internal_bridges,
+                            Fill::Bridge => &part.external_bridges,
                             Fill::Top => &part.top_skin,
                             Fill::Sparse => &part.infill,
                         };
@@ -365,5 +571,59 @@ impl Stage for Travel {
         plan.moves.capacity() * size_of::<Move>()
             + (plan.by_layer.runs.capacity() + plan.by_object.runs.capacity())
                 * (size_of::<crate::LayerRun>() + size_of::<bool>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refine_crossing_lines_preserves_each_role_and_all_retraction_thresholds() {
+        let path = |index, x, y, u, v| Candidate {
+            path: LocalPath::Line {
+                fill: Fill::Top,
+                index,
+                reverse: false,
+            },
+            start: [x, y],
+            end: [u, v],
+        };
+        let original = [
+            path(0, -100, 0, 0, 0),
+            path(1, 5000, 5000, 5100, 5000),
+            path(2, 100, 5000, 0, 5000),
+            path(3, 5000, 0, 5100, 0),
+        ];
+        let mut routed = original;
+        untangle(&mut routed, &[]);
+        assert!(travel_length(&routed) < travel_length(&original));
+        assert_eq!(routed[0].path, original[0].path);
+        assert_eq!(routed[3].path, original[3].path);
+        let distances = |v: &[Candidate]| {
+            let mut d: Vec<_> = v.windows(2).map(|p| squared(p[0].end, p[1].start)).collect();
+            d.sort_unstable();
+            d
+        };
+        assert!(
+            distances(&routed)
+                .iter()
+                .zip(distances(&original))
+                .all(|(&a, b)| a <= b)
+        );
+        let mut mixed = original;
+        mixed[2].path = LocalPath::Line {
+            fill: Fill::Sparse,
+            index: 0,
+            reverse: false,
+        };
+        untangle(&mut mixed, &[]);
+        assert!(matches!(mixed[1].path, LocalPath::Line { fill: Fill::Top, .. }));
+        assert!(matches!(
+            mixed[2].path,
+            LocalPath::Line {
+                fill: Fill::Sparse,
+                ..
+            }
+        ));
     }
 }

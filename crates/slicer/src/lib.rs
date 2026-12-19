@@ -1,25 +1,41 @@
 //! Headless FDM plan. `PlateObject` is the editable instance, `Arc<Mesh>` its
 //! shared asset. Assembly introduces the instance ID and XY placement.
+mod acceleration;
+mod overhang;
+pub use acceleration::{AccelerationBranch, AccelerationPlan, AccelerationSettings, ControllerLimits};
+pub use overhang::{WallBand, WallBands, WallChange};
+mod bead;
+mod bridge;
+pub use bead::BeadShape;
+pub use bridge::{BridgeAreas, BridgeBranch, BridgePaths, BridgeSettings};
 mod commands;
 pub use commands::{Command, CommandStream};
 mod job;
 pub use job::{
-    FanSettings, Heater, JobAction, JobEvent, JobPhase, JobSettings, LayerRun, Lifecycle,
-    LifecycleSettings, PrintJob, Targets, ThermalPlan, ThermalSettings,
+    ApproachSettings, AuxiliaryFanSettings, FanSettings, Heater, JobAction, JobEvent, JobPhase,
+    JobSettings, LayerRun, Lifecycle, LifecycleSettings, PrintJob, Targets, ThermalPlan, ThermalSettings,
 };
 mod cooling;
-pub use cooling::{CoolingPlan, LayerControl, LayerTime, SlowdownSettings};
+pub use cooling::{CoolingAtFloor, CoolingPlan, LayerControl, LayerTime, SlowdownSettings};
 mod gcode;
 pub mod replay;
-pub use gcode::{Dialect, Firmware, Gcode, GcodeStyle, ProcedureLine};
+pub use gcode::{Dialect, Firmware, Gcode, GcodeStyle, ProcedureLine, ViewerTags};
+mod footprint;
+mod layout;
+pub use layout::{Contact, PlateLayout};
 mod geometry;
+mod resolution;
+pub use resolution::WallResolution;
 mod kinematics;
 pub use kinematics::{
     AxisLimits, KinematicPlan, MachineProfile, Motion, MotionLimits, MotionTotals, SegmentLimits,
     ToolheadClearance,
 };
 mod validation;
-pub use validation::{Axis, PrintArea, Validation, Warning, WarningKind};
+pub use validation::{
+    Axis, IslandAudit, LandingAudit, MeshAudit, PrintArea, SupportBranch, SupportSettings, Validation,
+    Warning, WarningKind,
+};
 mod machine;
 pub use machine::{
     Deposit, Estimate, ExtrusionPlan, ExtrusionSettings, FilamentMapping, FilamentMove, FilamentPlan,
@@ -30,9 +46,13 @@ mod planning;
 pub mod procedures;
 pub use planning::{
     Fill, LIFT_UM, LineWidths, LocalOrder, LocalPath, Move, MoveKind, Planning, Position, PrintPlan,
-    RunIndex, Schedule, Seam, Sequence, Travel, Visit,
+    Routing, RunIndex, Schedule, Seam, Sequence, Travel, Visit,
 };
+mod retraction;
+pub use retraction::InfillLinks;
+mod shell;
 mod skin;
+pub use shell::ShellBranch;
 mod stages;
 pub use geometry::{Point, Ring, Segment};
 use mesh::{LayerSpan, ObjectId, Plate, SliceSettings};
@@ -128,6 +148,8 @@ pub struct PlacedPaths {
     pub top_skin: Artifact<LayerStack<InfillPaths>>,
     pub bottom_skin: Artifact<LayerStack<InfillPaths>>,
     pub infill: Artifact<LayerStack<InfillPaths>>,
+    pub internal_bridges: Artifact<LayerStack<InfillPaths>>,
+    pub external_bridges: Artifact<LayerStack<InfillPaths>>,
 }
 impl PlacedPaths {
     pub fn offset(&self) -> [f32; 2] {
@@ -146,7 +168,7 @@ type Lines = Artifact<LayerStack<InfillPaths>>;
 type LocalPaths = (Artifact<Features>, Artifact<LayerStack<LocalOrder>>);
 type Features = (
     Artifact<(Artifact<LayerStack<WallPaths>>, Lines)>,
-    Artifact<(Lines, Lines)>,
+    Artifact<(Artifact<(Lines, Lines)>, Artifact<(Lines, Lines)>)>,
 );
 #[derive(Hash)]
 struct Assemble {
@@ -167,13 +189,16 @@ impl Stage for Assemble {
             .zip(local)
             .map(|(&(id, xy), p)| {
                 let (walls, infill) = &*p.0.0;
-                let (top_skin, bottom_skin) = &*p.0.1;
+                let (top_skin, bottom_skin) = &*p.0.1.0;
+                let (internal_bridges, external_bridges) = &*p.0.1.1;
                 PlacedPaths {
                     id,
                     xy,
                     order: p.1.clone(),
                     walls: walls.clone(),
                     infill: infill.clone(),
+                    internal_bridges: internal_bridges.clone(),
+                    external_bridges: external_bridges.clone(),
                     top_skin: top_skin.clone(),
                     bottom_skin: bottom_skin.clone(),
                 }
@@ -209,12 +234,12 @@ impl Stage for Assemble {
         for o in &p.objects {
             bytes += o.walls.len()
                 * (size_of::<Artifact<WallPaths>>()
-                    + 3 * size_of::<Artifact<InfillPaths>>()
+                    + 5 * size_of::<Artifact<InfillPaths>>()
                     + size_of::<Artifact<LocalOrder>>()
                     + size_of::<u64>());
             for order in o.order.iter() {
                 if orders.insert(order.fingerprint()) {
-                    bytes += Seam::bytes(order);
+                    bytes += planning::OrderPaths::bytes(order);
                 }
             }
             for w in o.walls.iter() {
@@ -227,6 +252,8 @@ impl Stage for Assemble {
                 .iter()
                 .chain(o.top_skin.iter())
                 .chain(o.bottom_skin.iter())
+                .chain(o.external_bridges.iter())
+                .chain(o.internal_bridges.iter())
             {
                 if infill.insert(f.fingerprint()) {
                     bytes += Rectilinear::bytes(f);
@@ -237,6 +264,16 @@ impl Stage for Assemble {
     }
 }
 
+fn placements_um(branches: &[Branch], plate: &Plate) -> Vec<(ObjectId, Point)> {
+    branches
+        .iter()
+        .map(|b| {
+            let [x, y, _] = plate.get(b.id).unwrap().offset;
+            (b.id, [x, y].map(|v| (f64::from(v) * 1000.).round() as i64))
+        })
+        .collect()
+}
+
 pub struct Branch {
     pub id: ObjectId,
     pub name: String,
@@ -245,12 +282,19 @@ pub struct Branch {
     pub cut: Port<Cuts>,
     pub contours: LayerPort<Contours>,
     pub regions: LayerPort<Regions>,
+    /// Contact-layer correction, with untouched regions on later layers.
+    pub footprint: LayerPort<Regions>,
     pub perimeters: LayerPort<Perimeters>,
+    pub raw_walls: LayerPort<WallPaths>,
     pub walls: LayerPort<WallPaths>,
+    pub wall_bands: Option<LayerPort<WallBands>>,
+    pub raw_interior: LayerPort<Regions>,
     pub interior: LayerPort<Regions>,
     pub top_mask: LayerPort<Regions>,
     pub bottom_mask: LayerPort<Regions>,
     pub fill_areas: LayerPort<FillAreas>,
+    pub vertical_shell: Option<ShellBranch>,
+    pub bridges: Option<BridgeBranch>,
     pub top_area: LayerPort<Regions>,
     pub bottom_area: LayerPort<Regions>,
     pub sparse_area: LayerPort<Regions>,
@@ -258,13 +302,17 @@ pub struct Branch {
     pub top_skin: LayerPort<InfillPaths>,
     pub bottom_skin: LayerPort<InfillPaths>,
     pub infill: LayerPort<InfillPaths>,
+    pub support: Option<SupportBranch>,
     pub order: LayerPort<LocalOrder>,
+    pub infill_links: Option<LayerPort<InfillLinks>>,
 }
 pub struct Plan {
     pub replay: Option<replay::ReplayPlan>,
     pub procedures: Option<procedures::ProcedurePlan>,
     pub composition: Option<procedures::CompositionPlan>,
     runs: Port<Vec<LayerRun>>,
+    // The full projected mesh can extend beyond every first-layer path.
+    model_xy: Option<procedures::ProbeArea>,
     pub branches: Vec<Branch>,
     pub plate: Port<PlatePaths>,
     pub planning: Planning,
@@ -272,8 +320,10 @@ pub struct Plan {
     pub print: Port<PrintPlan>,
     pub extrusion: Port<ExtrusionPlan>,
     pub filament: Port<FilamentPlan>,
+    pub overhangs: Port<Vec<WallChange>>,
     pub speed: Port<SpeedPlan>,
     pub retraction: Port<RetractionPlan>,
+    pub acceleration: Option<AccelerationBranch>,
     pub limits: Port<MotionLimits>,
     pub nominal: Port<KinematicPlan>,
     pub kinematics: Port<KinematicPlan>,
@@ -282,11 +332,13 @@ pub struct Plan {
     pub cooling: Port<CoolingPlan>,
     pub lifecycle: Port<Lifecycle>,
     pub job: Port<PrintJob>,
+    pub landings: Port<LandingAudit>,
     pub validation: Port<Validation>,
     pub timing: Port<Timing>,
     pub estimate: Port<Estimate>,
     pub commands: Port<CommandStream>,
     pub gcode: Port<Gcode>,
+    emit: gcode::Emit,
 }
 
 /// The executor and mesh digests persist across preview generations.
@@ -369,9 +421,14 @@ impl Slicer {
         settings: SliceSettings,
         defaults: Strength,
         overrides: &HashMap<ObjectId, Overrides>,
-        planning: Planning,
+        mut planning: Planning,
         area: PrintArea,
     ) -> Plan {
+        // The wall speed policy consumes the same local contact observations
+        // as validation. Build these only once, also for custom profiles.
+        if planning.machine.speed.overhang_wall_mm_s.is_some() {
+            planning.support_check.get_or_insert_default();
+        }
         let heights = Heights::from(settings);
         let mut branches = vec![];
         let mut placements = vec![];
@@ -391,34 +448,109 @@ impl Slicer {
             }
             let mesh = Port::source("Mesh", assets[&id].clone());
             let cut = mesh.then(Cut {
+                side: planning.plane_side,
                 heights,
                 z_bits: object.offset[2].to_bits(),
             });
             let contours = cut.project_layers(|batch| &batch.layers);
             let regions = contours.map(Normalize);
             let widths = planning.widths;
-            let classic = |first: Option<u32>| Classic {
+            let line = |first: bool, width: u32| {
+                let (width, height) = if first {
+                    (widths.first_um.unwrap_or(width), heights.first_um)
+                } else {
+                    (width, heights.normal_um)
+                };
+                planning.bead_shape.line(width, height)
+            };
+            let classic = |first| Classic {
                 count: strength.walls,
-                outer_um: if strength.walls > 0 {
-                    first.unwrap_or(widths.outer_um).into()
+                outer: if strength.walls > 0 {
+                    line(first, widths.outer_um)
                 } else {
-                    0
+                    Default::default()
                 },
-                inner_um: if strength.walls > 1 {
-                    first.unwrap_or(widths.inner_um).into()
+                inner: if strength.walls > 1 {
+                    line(first, widths.inner_um)
                 } else {
-                    0
+                    Default::default()
                 },
             };
-            let perimeters = regions.map_first(classic(widths.first_um), classic(None));
-            let walls = perimeters.select("Wall paths", |p| &p.walls);
-            let interior = perimeters.select("Fill area", |p| &p.interior);
+            let footprint = if planning.elephant_foot_um == 0 {
+                regions.clone()
+            } else {
+                let role = if strength.walls == 0 {
+                    widths.solid_um
+                } else {
+                    widths.outer_um
+                };
+                regions.map_first_only(footprint::Compensate {
+                    distance_um: planning.elephant_foot_um,
+                    width_um: widths.first_um.unwrap_or(role),
+                })
+            };
+            let perimeters = footprint.map_first(classic(true), classic(false));
+            let raw_walls = perimeters.select("Wall paths", |p| &p.walls);
+            let walls = if planning.wall_resolution.max_deviation_um > 0 {
+                raw_walls.map(planning.wall_resolution)
+            } else {
+                raw_walls.clone()
+            };
+            let raw_interior = perimeters.select("Fill area", |p| &p.interior);
+            let interior = if strength.walls > 0 && planning.infill_overlap_percent > 0 {
+                let last = if strength.walls > 1 {
+                    widths.inner_um
+                } else {
+                    widths.outer_um
+                };
+                let overlap = |first| bead::Overlap {
+                    percent: planning.infill_overlap_percent,
+                    wall_pitch_um: line(first, last).pitch_um,
+                    solid_pitch_um: line(first, widths.solid_um).pitch_um,
+                };
+                raw_interior.map_first(overlap(true), overlap(false))
+            } else {
+                raw_interior.clone()
+            };
             let top_mask = Side::Top.mask(&regions, strength.top_layers);
             let bottom_mask = Side::Bottom.mask(&regions, strength.bottom_layers);
             let fill_areas = interior.zip(&top_mask.zip(&bottom_mask)).map(SplitFill);
-            let top_area = fill_areas.select("Top area", |areas| &areas.top);
-            let bottom_area = fill_areas.select("Bottom area", |areas| &areas.bottom);
-            let sparse_area = fill_areas.select("Sparse area", |areas| &areas.sparse);
+            let vertical_shell = planning.vertical_shell.then(|| {
+                ShellBranch::build(
+                    &raw_interior,
+                    &fill_areas,
+                    strength,
+                    line(true, widths.solid_um).pitch_um,
+                    line(false, widths.solid_um).pitch_um,
+                )
+            });
+            let partition = vertical_shell.as_ref().map_or(&fill_areas, |p| &p.areas);
+            let raw_sparse = partition.select("Sparse area", |areas| &areas.sparse);
+            let bridge_areas = planning.bridges.enabled.then(|| {
+                BridgeBranch::detect(
+                    line(false, widths.solid_um),
+                    line(false, widths.sparse_um),
+                    &regions,
+                    partition,
+                    strength.density.percent(),
+                )
+            });
+            let sparse_area = if let Some(areas) = &bridge_areas {
+                areas.select("Residual sparse area", |a| &a.sparse)
+            } else {
+                raw_sparse.clone()
+            };
+            let (top_area, bottom_area) = if let Some(areas) = &bridge_areas {
+                (
+                    areas.select("Top area", |a| &a.top),
+                    areas.select("Bottom area", |a| &a.bottom),
+                )
+            } else {
+                (
+                    partition.select("Top area", |a| &a.top),
+                    partition.select("Bottom area", |a| &a.bottom),
+                )
+            };
             let direction = contours.context("Direction", |_, id| {
                 if id.0.is_multiple_of(2) {
                     Direction::Horizontal
@@ -427,30 +559,76 @@ impl Slicer {
                 }
             });
             let solid = |area: &LayerPort<Regions>| {
-                let lines = |width: u32| SolidLines {
-                    width_um: width.into(),
+                let lines = |first| SolidLines {
+                    line: line(first, widths.solid_um),
                 };
-                area.zip(&direction).map_first(
-                    lines(widths.first_um.unwrap_or(widths.solid_um)),
-                    lines(widths.solid_um),
-                )
+                area.zip(&direction).map_first(lines(true), lines(false))
             };
             let top_skin = solid(&top_area);
             let bottom_skin = solid(&bottom_area);
-            let sparse = |width: u32| Rectilinear {
+            let sparse = |first| Rectilinear {
                 density: strength.density,
-                width_um: width.into(),
+                line: line(first, widths.sparse_um),
             };
-            let infill = sparse_area.zip(&direction).map_first(
-                sparse(widths.first_um.unwrap_or(widths.sparse_um)),
-                sparse(widths.sparse_um),
-            );
-            let order = walls
-                .zip(&infill)
-                .zip(&top_skin.zip(&bottom_skin))
-                .map(planning.seam);
-            let skins = top_skin.all().zip(&bottom_skin.all());
-            parts.push(walls.all().zip(&infill.all()).zip(&skins).zip(&order.all()));
+            let infill = sparse_area.zip(&direction).map_first(sparse(true), sparse(false));
+            let bridges = bridge_areas.map(|areas| {
+                BridgeBranch::new(
+                    planning.bridges,
+                    line(false, widths.solid_um),
+                    areas,
+                    &walls,
+                    &infill,
+                    &raw_sparse,
+                )
+            });
+            let (internal, external) = if let Some(b) = &bridges {
+                (
+                    b.internal.select("Internal bridge lines", |p| &p.lines),
+                    b.external.select("External bridge lines", |p| &p.lines),
+                )
+            } else {
+                let empty = top_skin.context("No bridges", |_, _| InfillPaths {
+                    width_um: 0,
+                    segments: vec![],
+                });
+                (empty.clone(), empty)
+            };
+            let fill_paths = top_skin.zip(&bottom_skin).zip(&internal.zip(&external));
+            let original = walls.zip(&infill).zip(&fill_paths);
+            let wall_bands = planning
+                .machine
+                .speed
+                .split_overhangs()
+                .then(|| overhang::build(&walls, &original, &regions, planning.bridges.nozzle_um));
+            let (final_walls, paths) = if let Some(bands) = &wall_bands {
+                let split = bands.select("Split walls", |b| &b.walls);
+                let paths = split.zip(&infill).zip(&fill_paths);
+                (split, paths)
+            } else {
+                (walls.clone(), original)
+            };
+            let support = planning
+                .support_check
+                .map(|settings| SupportBranch::build(settings, &cut, &regions, &paths));
+            let order = paths.map(planning::OrderPaths {
+                seam: planning.seam,
+                routing: planning.routing,
+            });
+            let infill_links = planning.check_infill_links().then(|| {
+                order
+                    .zip(&infill)
+                    .zip(&sparse_area.zip(&final_walls))
+                    .map(retraction::CheckLinks {
+                        enclosed: strength.walls >= 2
+                            && strength.top_layers > 0
+                            && strength.bottom_layers > 0,
+                    })
+            });
+            let skins = top_skin
+                .all()
+                .zip(&bottom_skin.all())
+                .zip(&internal.all().zip(&external.all()));
+            parts.push(final_walls.all().zip(&infill.all()).zip(&skins).zip(&order.all()));
             placements.push((id, [object.offset[0], object.offset[1]].map(f32::to_bits)));
             branches.push(Branch {
                 id,
@@ -460,12 +638,18 @@ impl Slicer {
                 cut,
                 contours,
                 regions,
+                footprint,
                 perimeters,
+                raw_walls,
                 walls,
+                wall_bands,
+                raw_interior,
                 interior,
                 top_mask,
                 bottom_mask,
                 fill_areas,
+                vertical_shell,
+                bridges,
                 top_area,
                 bottom_area,
                 sparse_area,
@@ -473,14 +657,31 @@ impl Slicer {
                 top_skin,
                 bottom_skin,
                 infill,
+                support,
+                infill_links,
                 order,
             });
         }
+        let model_xy = plate.visible_bounds().map(procedures::ProbeArea::from);
         let validate = validation::Validate::new(plate, planning, area);
-        let plate = Port::gather(parts).then(Assemble { heights, placements });
-        let schedule = plate.select("Visits", |p| &p.visits).then(planning.sequence);
-        let print = plate.zip(&schedule).then(planning.travel);
+        let assembled = Port::gather(parts).then(Assemble { heights, placements });
+        let schedule = assembled.select("Visits", |p| &p.visits).then(planning.sequence);
+        let print = assembled.zip(&schedule).then(planning.travel);
+        let acceleration = AccelerationBranch::build(planning, &branches, plate, &print);
+        let overhangs = if planning.machine.speed.overhang_wall_mm_s.is_some() {
+            overhang::link(&branches, plate, &print)
+        } else {
+            Port::source("No wall slowdown", Artifact::default())
+        };
+        let retraction = if planning.check_infill_links() {
+            retraction::link(&branches, plate, &print, planning.machine.retraction)
+        } else {
+            print.then(planning.machine.retraction)
+        };
+        let plate = assembled;
         let extrusion = print.then(machine::Deposition {
+            external: planning.bridges.external_flow(),
+            shape: planning.bead_shape,
             multiplier_permille: planning.machine.extrusion.multiplier_permille,
         });
         let filament = extrusion
@@ -488,11 +689,21 @@ impl Slicer {
             .then(machine::MapFilament {
                 diameter_um: planning.machine.extrusion.filament_diameter_um,
             });
-        let speed = extrusion
-            .select("Flow demand", |p| &p.demand)
-            .then(planning.machine.speed);
-        let retraction = print.then(planning.machine.retraction);
-        let limits = print.then(planning.profile.axes);
+        let demand = extrusion.select("Flow demand", |p| &p.demand);
+        let speed = if planning.machine.speed.overhang_wall_mm_s.is_some() {
+            demand
+                .zip(&overhangs)
+                .then(machine::WithOverhangs(planning.machine.speed))
+        } else {
+            demand.then(planning.machine.speed)
+        };
+        let limits = if let Some(a) = &acceleration {
+            print
+                .zip(&a.plan)
+                .then(acceleration::Directed(planning.profile.axes))
+        } else {
+            print.then(planning.profile.axes)
+        };
         let stops = retraction.select("XYZ stops", |r| &r.stops);
         let runs = match planning.sequence {
             Sequence::ByLayer => print.select("Plate layers", |p| &p.by_layer),
@@ -525,9 +736,21 @@ impl Slicer {
             .then(cooling::LayerTimes);
         let cooling = layer_times.then(cooling::Cooling {
             fan: settings.fan,
+            auxiliary: settings.auxiliary_fan,
             full_fan_ms: settings.slowdown.min_layer_ms,
         });
-        let validation = print.then(validate);
+        let landings = if planning.bridges.enabled {
+            print.then(validation::CheckLandings)
+        } else {
+            Port::source("No bridges", Artifact::default())
+        };
+        let support = Port::gather(
+            branches
+                .iter()
+                .filter_map(|b| b.support.as_ref().map(SupportBranch::results))
+                .collect(),
+        );
+        let validation = print.zip(&landings).zip(&support).then(validate);
         let timing = extrusion
             .zip(&kinematics)
             .zip(&retraction)
@@ -544,13 +767,12 @@ impl Slicer {
             .zip(&lifecycle)
             .zip(&thermal.zip(&cooling))
             .then(job::AssembleJob);
-        let gcode = job
-            .zip(&filament.select("Linear E", |f| &f.mapping))
-            .then(gcode::Emit {
-                style: planning.gcode,
-                firmware: settings.firmware,
-            });
+        let emit = gcode::Emit::planned(&planning, heights);
+        let gcode = job.zip(&filament.select("Linear E", |f| &f.mapping)).then(emit);
         Plan {
+            emit,
+            model_xy,
+            acceleration,
             replay: None,
             procedures: None,
             composition: None,
@@ -562,6 +784,7 @@ impl Slicer {
             print,
             extrusion,
             filament,
+            overhangs,
             speed,
             retraction,
             limits,
@@ -572,6 +795,7 @@ impl Slicer {
             cooling,
             lifecycle,
             job,
+            landings,
             validation,
             timing,
             estimate,
@@ -592,6 +816,10 @@ impl Slicer {
         };
         let preview = match &plan.replay {
             Some(p) => preview.zip(&p.check).select("Preview with replay", |v| &v.0),
+            None => preview,
+        };
+        let preview = match plan.composition.as_ref().and_then(|p| p.layout.as_ref()) {
+            Some(layout) => preview.zip(layout).select("Preview with plate layout", |v| &v.0),
             None => preview,
         };
         let run = self.engine.evaluate(&preview, superseded)?;

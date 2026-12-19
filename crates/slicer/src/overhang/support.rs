@@ -1,0 +1,224 @@
+//! Projection of a directed wall segment onto the previous material.
+//! Distances here and the endpoints of intervals are in micrometres.
+use crate::{Point, Regions, Segment, validation::area::distance2};
+use std::ops::Range;
+
+type XY = [f64; 2];
+
+fn xy(p: Point) -> XY {
+    p.map(|x| x as f64)
+}
+fn sub(a: XY, b: XY) -> XY {
+    [a[0] - b[0], a[1] - b[1]]
+}
+fn dot(a: XY, b: XY) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+fn cross(a: XY, b: XY) -> f64 {
+    a[0] * b[1] - a[1] * b[0]
+}
+
+pub(crate) struct Axis {
+    from: XY,
+    unit: XY,
+    pub length: f64,
+}
+
+impl Axis {
+    pub fn new([a, b]: Segment) -> Self {
+        let from = xy(a);
+        let d = sub(xy(b), from);
+        let length = d[0].hypot(d[1]);
+        debug_assert!(length > 0.);
+        Self {
+            from,
+            unit: d.map(|x| x / length),
+            length,
+        }
+    }
+
+    pub fn at(&self, distance: f64) -> XY {
+        std::array::from_fn(|i| self.from[i] + self.unit[i] * distance)
+    }
+
+    // Intersect this axis with the lower strand expanded by the current
+    // radius. A capsule is a rectangle and two endpoint disks. Its
+    // intersection with any line is a single interval, possibly empty.
+    pub fn interval(&self, [c, d]: Segment, radius: f64) -> Option<Range<f64>> {
+        let c = sub(xy(c), self.from);
+        let d = sub(xy(d), self.from);
+        let delta = sub(d, c);
+        let len = delta[0].hypot(delta[1]);
+        let along = delta.map(|v| v / len);
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        for p in [c, d] {
+            let perpendicular = cross(self.unit, p);
+            let half2 = radius * radius - perpendicular * perpendicular;
+            if half2 > 0. {
+                let half = half2.sqrt();
+                let center = dot(self.unit, p);
+                lo = lo.min(center - half);
+                hi = hi.max(center + half);
+            }
+        }
+        let mut rect = 0.0..self.length;
+        // Intersect the projection and perpendicular slabs. Their open
+        // boundaries exclude tangencies, including a parallel shared edge.
+        for (rate, start, end) in [
+            (dot(self.unit, along), dot(c, along), dot(c, along) + len),
+            (
+                cross(self.unit, along),
+                cross(c, along) - radius,
+                cross(c, along) + radius,
+            ),
+        ] {
+            if rate.abs() < 1e-14 {
+                if start >= 0. || end <= 0. {
+                    rect.end = -1.;
+                    break;
+                }
+            } else {
+                let (a, b) = (start / rate, end / rate);
+                rect.start = rect.start.max(a.min(b));
+                rect.end = rect.end.min(a.max(b));
+            }
+        }
+        if rect.end > rect.start {
+            lo = lo.min(rect.start);
+            hi = hi.max(rect.end);
+        }
+        let range = lo.max(0.)..hi.min(self.length);
+        (range.end > range.start).then_some(range)
+    }
+}
+
+pub(crate) fn union(intervals: &mut Vec<Range<f64>>) {
+    intervals.sort_unstable_by(|a, b| a.start.total_cmp(&b.start));
+    let mut count = 0;
+    for i in 0..intervals.len() {
+        if count > 0 && intervals[i].start <= intervals[count - 1].end + 1e-7 {
+            intervals[count - 1].end = intervals[count - 1].end.max(intervals[i].end);
+        } else {
+            intervals[count] = intervals[i].clone();
+            count += 1;
+        }
+    }
+    intervals.truncate(count);
+}
+
+pub(super) struct Outline {
+    edges: Vec<[XY; 2]>,
+}
+
+impl Outline {
+    pub fn new(regions: &Regions) -> Self {
+        let edges = regions
+            .iter()
+            .flat_map(|ring| ring.iter().zip(ring.iter().cycle().skip(1)))
+            .map(|(&a, &b)| [xy(a), xy(b)])
+            .collect();
+        Self { edges }
+    }
+
+    // Keep only nearby boundary edges for distance and the edges that
+    // can intersect a +X ray anywhere on this segment for the inside test.
+    pub fn local(&self, [a, b]: Segment, width: i64, nozzle: u32) -> Boundary {
+        let half = width as f64 / 2.;
+        let range = half + f64::from(nozzle) / 2.;
+        let margin = range.max(half);
+        let (left, right) = (a[0].min(b[0]) as f64, a[0].max(b[0]) as f64);
+        let (bottom, top) = (a[1].min(b[1]) as f64, a[1].max(b[1]) as f64);
+        let mut edges = Vec::new();
+        let mut rays = Vec::new();
+        for &[p, q] in &self.edges {
+            let high = p[1].max(q[1]);
+            let low = p[1].min(q[1]);
+            let x = p[0].max(q[0]);
+            if high < bottom - margin || low > top + margin || x < left - margin {
+                continue;
+            }
+            if p[0].min(q[0]) <= right + margin {
+                edges.push([p, q]);
+            }
+            if high > bottom && low <= top && x >= left {
+                rays.push([p, q]);
+            }
+        }
+        Boundary {
+            edges,
+            rays,
+            half,
+            range,
+        }
+    }
+}
+
+pub(super) struct Boundary {
+    edges: Vec<[XY; 2]>,
+    rays: Vec<[XY; 2]>,
+    half: f64,
+    range: f64,
+}
+impl Boundary {
+    fn inside(&self, [x, y]: XY) -> bool {
+        let mut inside = false;
+        for &[p, q] in &self.rays {
+            if (p[1] > y) != (q[1] > y) && x < p[0] + (y - p[1]) * (q[0] - p[0]) / (q[1] - p[1]) {
+                inside = !inside;
+            }
+        }
+        inside
+    }
+
+    // The first sampling plane is half a quarter from the fully seated
+    // edge. The positive extreme is one nozzle radius outside material.
+    // Quantise the degree independently of the configured feed values.
+    pub fn degree(&self, p: XY) -> u16 {
+        let d = self
+            .edges
+            .iter()
+            .map(|&[a, b]| distance2(p, a, b))
+            .fold(f64::INFINITY, f64::min)
+            .sqrt();
+        let signed = if self.inside(p) { -d } else { d };
+        let fraction = (self.half + signed) / self.range;
+        if fraction <= 0.125 {
+            return 0;
+        }
+        (1000. + 4000. * (fraction - 0.125) / 0.875).round().min(4000.) as u16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn intersect_both_round_caps_parallel_sides_and_crossings() {
+        let x = Axis::new([[0, 0], [9000, 0]]);
+        for seg in [[[2000, 300], [6000, 300]], [[6000, 300], [2000, 300]]] {
+            assert_eq!(x.interval(seg, 500.), Some(1600.0..6400.0));
+            assert_eq!(x.interval(seg, 300.), None);
+        }
+        assert_eq!(x.interval([[500, -2000], [500, 1000]], 400.), Some(100.0..900.0));
+        assert_eq!(x.interval([[0, 0], [9000, 0]], 401.), Some(0.0..9000.0));
+        let mut spans = vec![100.0..200., 40.0..130., 50.0..80., 350.0..400.];
+        union(&mut spans);
+        assert_eq!(spans, [40.0..200., 350.0..400.]);
+    }
+
+    #[test]
+    fn signed_distance_handles_holes_and_both_wall_directions() {
+        let outline = Outline::new(&vec![
+            vec![[0, 0], [3000, 0], [3000, 3000], [0, 3000]],
+            vec![[1000, 1000], [1000, 2000], [2000, 2000], [2000, 1000]],
+        ]);
+        for edge in [[[0, 1500], [3000, 1500]], [[3000, 1500], [0, 1500]]] {
+            let b = outline.local(edge, 420, 400);
+            assert_eq!(b.degree([500., 1500.]), 0);
+            assert_eq!(b.degree([1500., 1500.]), 4000);
+            assert_eq!(b.degree([100., 1500.]), b.degree([900., 1500.]));
+            assert!(b.degree([1050., 1500.]) > b.degree([900., 1500.]));
+        }
+    }
+}

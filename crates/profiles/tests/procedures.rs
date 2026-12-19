@@ -355,6 +355,23 @@ fn installed_jobs_inspect_procedures() {
             plate()
         };
         let a = preview(&s, &r, &j, &p, Sequence::ByLayer);
+        assert_eq!(a.plan.planning.bead_shape, slicer::BeadShape::Rounded);
+        assert!(a.plan.planning.bridges.enabled);
+        assert_eq!(a.plan.planning.plane_side, mesh::PlaneSide::Solid);
+        if model.contains("X1 Carbon") {
+            assert_eq!(a.plan.planning.bridges.nozzle_um, 400);
+            assert_eq!(a.plan.planning.machine.speed.bridge_mm_s, 50);
+            assert!(!a.plan.planning.bridges.thick_external);
+            assert_eq!(a.plan.planning.bridges.flow_permille, 1000);
+        }
+        let flow = a.flow_audit().unwrap();
+        assert_eq!(flow.moves, a.machine.print.moves.len());
+        assert_eq!(flow.deposits, flow.moves - a.machine.print.travels);
+        assert!(flow.max_error_pm <= 500);
+        assert!(
+            flow.peak_encoded_flow_micros
+                <= u64::from(a.plan.planning.machine.speed.max_flow_hundredths) * 10000
+        );
         let checks = a.checks().unwrap();
         assert!(!checks.blocked, "{:?}", a.gcode.diagnostics);
         assert_eq!(checks.checked_moves, a.machine.print.moves.len());
@@ -398,6 +415,17 @@ fn installed_jobs_inspect_procedures() {
         assert!(values.contains_key("first_layer_print_min"));
         assert!(values.contains_key("nozzle_temperature_initial_layer"));
         if model.contains("X1 Carbon") {
+            let limits = a.controller_audit().expect("Installed motion controls");
+            assert_eq!(limits.setup_commands, 4);
+            assert_eq!(limits.moves, a.machine.print.moves.len());
+            assert!(limits.issues.is_empty());
+            assert!(a.gcode.as_str().contains("M201 X20000 Y20000 Z500 E5000\nM203 X500 Y500 Z20 E30\nM204 P20000 R5000 T20000\nM205 X9.00 Y9.00 Z3.00 E2.50\n"));
+            let audit = a.x1c_audit().expect("Installed X1C 0.4 mm checks");
+            assert_eq!(
+                (audit.startup_cases, audit.shutdown_cases, audit.layers),
+                (8, 2, count)
+            );
+            assert!(audit.issues.is_empty());
             let listing = a.plan.composition.as_ref().expect("X1 Carbon profile policy");
             let schedule = a.run.output(&listing.schedule).unwrap();
             assert_eq!(schedule.len(), count + 4);
@@ -476,6 +504,8 @@ fn installed_jobs_inspect_procedures() {
             generic.overrides.dialect = Some(slicer::Dialect::Marlin);
             let g = preview(&s, &r, &generic, &p, Sequence::ByLayer);
             assert!(g.plan.composition.is_none());
+            assert!(g.controller_audit().is_none());
+            assert!(!g.gcode.as_str().contains("M204"));
             assert_eq!(g.job.fingerprint(), a.job.fingerprint());
             assert_eq!(g.gcode.procedure_lines().count(), 0);
             assert!(g.gcode.as_str().contains("generic Marlin"));

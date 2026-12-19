@@ -188,7 +188,14 @@ pub fn slice_plate_with(plate: &Plate, settings: &SliceSettings, cancel: &Atomic
         .collect();
     let mut open_contours = 0;
     for object in plate.objects().iter().filter(|o| o.visible) {
-        let per_plane = slice_mesh_with(&object.mesh.positions, object.offset, &planes, cancel)?;
+        let per_plane = slice_mesh_with(
+            &object.mesh.positions,
+            object.offset,
+            &planes,
+            PlaneSide::Above,
+            None,
+            cancel,
+        )?;
         for (layer, polylines) in layers.iter_mut().zip(per_plane) {
             for p in polylines {
                 open_contours += usize::from(!p.closed);
@@ -226,21 +233,98 @@ pub struct Polyline {
 /// inside out (negative volume) is cut as if its winding were reversed, so
 /// outer loops still come out counter-clockwise.
 pub fn slice_mesh(positions: &[Vec3], offset: Vec3, planes: &[f32]) -> Vec<Vec<Polyline>> {
-    slice_mesh_with(positions, offset, planes, &AtomicBool::new(false)).expect("never cancelled")
+    slice_mesh_on(positions, offset, planes, PlaneSide::Above)
+}
+
+/// Which side of an exactly coplanar surface to sample. Non-coincident
+/// intersections use identical coordinates under all policies.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PlaneSide {
+    #[default]
+    Above,
+    Below,
+    /// Keep upward-facing horizontal surfaces and downward-facing ones
+    /// on the cutting plane. Other ties use Above.
+    Solid,
+}
+
+impl PlaneSide {
+    fn inclusive_vertices(self, mesh: &Welded) -> Vec<bool> {
+        let mut above = vec![self == Self::Below; mesh.vertices.len()];
+        if self == Self::Solid {
+            for tri in &mesh.triangles {
+                let [a, b, c] = tri.map(|v| mesh.vertices[v as usize]);
+                if a[2] == b[2]
+                    && b[2] == c[2]
+                    && (b[0] - a[0]) * (c[1] - a[1]) > (b[1] - a[1]) * (c[0] - a[0])
+                {
+                    // Use one decision per welded vertex across incident
+                    // triangles, including the sides of each horizontal cap.
+                    for &v in tri {
+                        above[v as usize] = true;
+                    }
+                }
+            }
+        }
+        above
+    }
+}
+
+/// Like `slice_mesh`, with explicit ownership of vertices on the plane.
+pub fn slice_mesh_on(
+    positions: &[Vec3],
+    offset: Vec3,
+    planes: &[f32],
+    side: PlaneSide,
+) -> Vec<Vec<Polyline>> {
+    slice_mesh_with(positions, offset, planes, side, None, &AtomicBool::new(false))
+        .expect("never cancelled")
+}
+
+/// Connectivity of the welded, oriented surface used for sectioning.
+/// A balanced shared edge may have more than two incident triangles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct MeshAudit {
+    pub shells: usize,
+    pub unbalanced_edges: usize,
+    pub unsliced_shells: usize,
+    pub invalid_faces: usize,
+}
+
+/// Collect actual intersections while the welded mesh is still available.
+/// This also catches missing horizontal caps invisible in the sections.
+pub fn slice_mesh_checked(
+    positions: &[Vec3],
+    offset: Vec3,
+    planes: &[f32],
+    side: PlaneSide,
+) -> (Vec<Vec<Polyline>>, MeshAudit) {
+    let mut audit = MeshAudit::default();
+    let slices = slice_mesh_with(
+        positions,
+        offset,
+        planes,
+        side,
+        Some(&mut audit),
+        &AtomicBool::new(false),
+    )
+    .expect("never cancelled");
+    (slices, audit)
 }
 
 fn slice_mesh_with(
     positions: &[Vec3],
     offset: Vec3,
     planes: &[f32],
+    side: PlaneSide,
+    audit: Option<&mut MeshAudit>,
     cancel: &AtomicBool,
 ) -> Option<Vec<Vec<Polyline>>> {
     let welded = Welded::new(positions, offset, cancel)?;
     let mut result = vec![Vec::new(); planes.len()];
-    if welded.triangles.is_empty() || planes.is_empty() {
-        return Some(result);
-    }
+    let mut sampled = audit.as_ref().map(|_| vec![false; welded.triangles.len()]);
 
+    let inclusive = side.inclusive_vertices(&welded);
     // Visit planes bottom-up, sweeping an active set of triangles.
     let mut plane_order: Vec<usize> = (0..planes.len()).collect();
     plane_order.sort_by(|&a, &b| planes[a].total_cmp(&planes[b]));
@@ -270,17 +354,49 @@ fn slice_mesh_with(
             active.push(by_min[next]);
             next += 1;
         }
-        // A vertex counts as above the plane only when strictly above, so a
-        // triangle crosses when its lowest vertex is <= z < its highest.
-        active.retain(|&t| z_range[t].1 > z);
+        // Both limits are candidates. The vertex policy resolves exact ties.
+        active.retain(|&t| z_range[t].1 >= z);
 
         segments.clear();
         for &t in &active {
-            if let Some(seg) = welded.cut(t, z) {
+            if let Some(seg) = welded.cut(t, z, &inclusive) {
+                if let Some(hits) = &mut sampled
+                    && !hits[t]
+                    && welded.edge_point(seg.0, z) != welded.edge_point(seg.1, z)
+                {
+                    hits[t] = true;
+                }
                 segments.push(seg);
             }
         }
         result[pi] = chain(&segments, |key| welded.edge_point(key, z));
+    }
+    if let (Some(audit), Some(sampled)) = (audit, sampled) {
+        audit.invalid_faces = positions
+            .chunks(3)
+            .filter(|t| t.len() != 3 || !t.iter().flatten().all(|v| v.is_finite()))
+            .count();
+        let mut components = ParityUnion::new(welded.triangles.len());
+        let mut edges = HashMap::with_capacity(welded.triangles.len() * 3 / 2);
+        for (i, &[a, b, c]) in welded.triangles.iter().enumerate() {
+            for (v, w) in [(a, b), (b, c), (c, a)] {
+                let (first, balance) = edges.entry(edge_key(v, w)).or_insert((i, 0_i64));
+                components.union(i, *first, false);
+                *balance += if v < w { 1 } else { -1 };
+            }
+        }
+        audit.unbalanced_edges = edges.values().filter(|(_, balance)| *balance != 0).count();
+        let mut hits = vec![false; sampled.len()];
+        for (i, hit) in sampled.into_iter().enumerate() {
+            let root = components.find(i).0;
+            hits[root] |= hit;
+        }
+        for (i, hit) in hits.into_iter().enumerate() {
+            if components.find(i).0 == i {
+                audit.shells += 1;
+                audit.unsliced_shells += usize::from(!hit);
+            }
+        }
     }
     Some(result)
 }
@@ -989,9 +1105,12 @@ impl Welded {
     /// end edge). Walking the triangle in winding order, the segment runs from
     /// the edge that goes down through the plane to the edge that goes up, so
     /// outer loops come out counter-clockwise seen from above.
-    fn cut(&self, t: usize, z: f64) -> Option<(u64, u64)> {
+    fn cut(&self, t: usize, z: f64, inclusive: &[bool]) -> Option<(u64, u64)> {
         let tri = self.triangles[t];
-        let above = tri.map(|v| self.vertices[v as usize][2] > z);
+        let above = tri.map(|v| {
+            let vertex_z = self.vertices[v as usize][2];
+            vertex_z > z || (vertex_z == z && inclusive[v as usize])
+        });
         let mut down = None;
         let mut up = None;
         for i in 0..3 {
@@ -2706,6 +2825,36 @@ mod tests {
             first_layer_height: -1.0,
         };
         assert_eq!(silly.layers(1.0).len(), 100);
+    }
+
+    #[test]
+    fn coincident_surfaces_have_one_owner_without_shifting_the_plane() {
+        let mesh = crate::Mesh::cuboid([0.; 3], [3., 4., 1.]);
+        let planes = [1., 0.5, 0., 0.5, 1_f32.next_down(), 1_f32.next_up()];
+        let a = slice_mesh(&mesh.positions, [0.; 3], &planes);
+        let b = slice_mesh_on(&mesh.positions, [0.; 3], &planes, PlaneSide::Below);
+        let c = slice_mesh_on(&mesh.positions, [0.; 3], &planes, PlaneSide::Solid);
+        assert_eq!(c[0], b[0]);
+        assert_eq!(c[2], a[2]);
+        assert!(a[0].is_empty() && b[2].is_empty());
+        assert_eq!(a[2].len(), 1);
+        assert_eq!(b[0].len(), 1);
+        assert!(b[0][0].closed && a[2][0].closed);
+        for i in [1, 3, 4, 5] {
+            assert_eq!(a[i], b[i]);
+        }
+    }
+
+    #[test]
+    fn coincident_top_and_bottom_on_different_islands_both_survive() {
+        let mut mesh = crate::Mesh::cuboid([0.; 3], [5., 5., 1.]);
+        mesh.positions
+            .extend(crate::Mesh::cuboid([6., 0., 1.], [9., 3., 3.]).positions);
+        let cuts = slice_mesh_on(&mesh.positions, [0.; 3], &[1., 0.999, 1.001], PlaneSide::Solid);
+        assert_eq!(cuts[0].len(), 2);
+        assert_eq!(cuts[1].len(), 1);
+        assert_eq!(cuts[2].len(), 1);
+        assert!(cuts.iter().flatten().all(|c| c.closed));
     }
 
     #[test]

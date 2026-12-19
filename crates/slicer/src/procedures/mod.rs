@@ -3,11 +3,11 @@
 mod composition;
 mod context;
 use crate::{LayerId, Plan, Report};
-pub(crate) use composition::Part;
+pub(crate) use composition::{Approach, Part};
 pub use composition::{
     ComposedJob, CompositionPlan, FirmwarePolicy, HookKind, ProcedureSource, ScheduledCall,
 };
-pub use context::{DataValue, PrintFacts, PrintedLayer, Variable, Variables};
+pub use context::{DataValue, PrintFacts, PrintedLayer, ProbeArea, Variable, Variables};
 pub use gcode_template as template;
 use pipeline::{Artifact, Port, Result, Stage};
 use std::{collections::BTreeMap, sync::Arc};
@@ -53,6 +53,8 @@ impl Procedure {
 #[derive(Clone, Debug, Default)]
 pub struct Procedures {
     pub policy: FirmwarePolicy,
+    /// Present only on resolved printers with a supported procedure contract.
+    pub x1c: Option<crate::replay::X1cRequirements>,
     pub hooks: Vec<Procedure>,
     pub variables: Variables,
 }
@@ -99,6 +101,7 @@ pub struct ProcedurePorts {
     pub expand: Port<Vec<Artifact<Expansion>>>,
 }
 pub struct ProcedurePlan {
+    pub x1c: Option<crate::replay::X1cRequirements>,
     pub variables: Arc<Variables>,
     pub facts: Port<PrintFacts>,
     pub hooks: Vec<ProcedurePorts>,
@@ -119,10 +122,13 @@ impl Plan {
             return self.with_composition(policy);
         }
         let facts = self.print.then(context::Measure {
+            models: self.model_xy,
             sequence: self.planning.sequence,
             origin_um: self.planning.job.firmware.origin_um,
         });
-        procedures.variables.define_facts();
+        procedures
+            .variables
+            .define_facts(procedures.x1c.is_some() || matches!(policy, FirmwarePolicy::X1Carbon { .. }));
         let variables = Arc::new(procedures.variables);
         let providers = Port::source("Template variables", Artifact::new(variables.clone()));
         let mut hooks = Vec::new();
@@ -197,6 +203,7 @@ impl Plan {
         }
         let all = Port::gather(hooks.iter().map(|h| h.expand.clone()).collect());
         self.procedures = Some(ProcedurePlan {
+            x1c: procedures.x1c,
             variables,
             facts,
             hooks,

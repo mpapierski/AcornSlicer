@@ -29,8 +29,17 @@ impl Default for ExtrusionSettings {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct SpeedSettings {
     pub wall_mm_s: u32,
+    pub inner_wall_mm_s: Option<u32>,
+    pub first_layer_mm_s: Option<u32>,
+    pub first_fill_mm_s: Option<u32>,
     pub infill_mm_s: u32,
     pub skin_mm_s: u32,
+    pub bridge_mm_s: u32,
+    /// Process speed controls for the four partial overhang bands.
+    /// A zero entry inherits the ordinary wall speed.
+    pub overhang_bands_mm_s: [u32; 4],
+    /// No-contact speed. None disables wall slowdown and splitting.
+    pub overhang_wall_mm_s: Option<u32>,
     pub travel_mm_s: u32,
     /// Hundredths of a cubic millimetre per second.
     pub max_flow_hundredths: u32,
@@ -39,14 +48,40 @@ impl Default for SpeedSettings {
     fn default() -> Self {
         Self {
             wall_mm_s: 45,
+            inner_wall_mm_s: None,
+            first_layer_mm_s: None,
+            first_fill_mm_s: None,
             infill_mm_s: 80,
             skin_mm_s: 35,
+            bridge_mm_s: 25,
+            overhang_wall_mm_s: None,
+            overhang_bands_mm_s: [0; 4],
             travel_mm_s: 150,
             max_flow_hundredths: 1200,
         }
     }
 }
 impl SpeedSettings {
+    fn requested(self, d: &FlowDemand) -> u32 {
+        let regular = match d.kind {
+            MoveKind::Travel => return self.travel_mm_s,
+            MoveKind::Wall { depth: 0 } => self.wall_mm_s,
+            MoveKind::Wall { .. } => self.inner_wall_mm_s.unwrap_or(self.wall_mm_s),
+            MoveKind::Line(Fill::Bridge | Fill::InternalBridge) => self.bridge_mm_s,
+            MoveKind::Line(Fill::Sparse) => self.infill_mm_s,
+            MoveKind::Line(Fill::Bottom | Fill::Top) => self.skin_mm_s,
+        };
+        if !d.first_layer {
+            return regular;
+        }
+        // Only bottom surfaces touching the bed get the faster fill setting.
+        if d.kind == MoveKind::Line(Fill::Bottom) {
+            self.first_fill_mm_s.or(self.first_layer_mm_s).unwrap_or(regular)
+        } else {
+            self.first_layer_mm_s.unwrap_or(regular)
+        }
+    }
+
     pub fn max_flow_mm3_s(self) -> f64 {
         self.max_flow_hundredths as f64 / 100.
     }
@@ -58,6 +93,8 @@ pub struct RetractionSettings {
     pub distance_um: u32,
     /// Inclusive threshold for the combined XY distance of a travel.
     pub min_travel_um: u32,
+    /// Retract across a change in print Z even for a short or pure Z move.
+    pub on_layer_change: bool,
     pub speed_mm_s: u32,
 }
 impl Default for RetractionSettings {
@@ -65,21 +102,24 @@ impl Default for RetractionSettings {
         Self {
             distance_um: 800,
             min_travel_um: 2000,
+            on_layer_change: false,
             speed_mm_s: 30,
         }
     }
 }
 
-/// Only the feature and deposited cross-section determine the speed limit.
+/// Requested speed depends on the feature and contact layer. Flow depends on bead area.
 /// Filament diameter and move length are deliberately absent from this key.
 #[derive(Clone, Copy, Debug)]
 pub struct FlowDemand {
     pub kind: MoveKind,
     pub area_mm2: f64,
+    pub first_layer: bool,
 }
 impl Hash for FlowDemand {
     fn hash<H: Hasher>(&self, h: &mut H) {
         self.kind.hash(h);
+        self.first_layer.hash(h);
         self.area_mm2.to_bits().hash(h);
     }
 }
@@ -119,6 +159,8 @@ pub struct ExtrusionPlan {
 
 #[derive(Hash)]
 pub(crate) struct Deposition {
+    pub external: crate::bridge::ExternalFlow,
+    pub shape: crate::BeadShape,
     pub multiplier_permille: u32,
 }
 impl Stage for Deposition {
@@ -126,7 +168,11 @@ impl Stage for Deposition {
     type Output = ExtrusionPlan;
     const NAME: &'static str = "Extrusion";
     fn settings(&self) -> String {
-        format!("Deposited volume · ×{}", self.multiplier_permille as f64 / 1000.)
+        format!(
+            "{:?} bead · ×{}",
+            self.shape,
+            self.multiplier_permille as f64 / 1000.
+        )
     }
     fn run(&self, plan: &PrintPlan) -> Result<ExtrusionPlan> {
         if self.multiplier_permille == 0 {
@@ -138,14 +184,24 @@ impl Stage for Deposition {
         let mut demand = Vec::with_capacity(plan.moves.len());
         for (from, m) in plan.segments() {
             let length_mm = xy_um(from, m.to).hypot(from[2].abs_diff(m.to[2]) as f64) / 1000.;
-            // Nominal rectangular bead, consistent with the preview's line pitch.
+            use crate::bridge::ExternalFlow;
+            let strand = match m.kind {
+                MoveKind::Line(Fill::InternalBridge) => ExternalFlow::Round,
+                MoveKind::Line(Fill::Bridge) => self.external,
+                _ => ExternalFlow::Thin(1000),
+            };
             let area_mm2 = if m.kind == MoveKind::Travel {
                 0.
             } else {
-                if m.width_um <= 0 || m.height_um == 0 {
-                    return Err("Extruding moves require positive width and height".into());
-                }
-                m.width_um as f64 * m.height_um as f64 * self.multiplier_permille as f64 / 1e9
+                let area = match strand {
+                    ExternalFlow::Round => {
+                        std::f64::consts::FRAC_PI_4 * (m.width_um as f64 / 1000.).powi(2)
+                    }
+                    ExternalFlow::Thin(ratio) => {
+                        self.shape.area_mm2(m.width_um, m.height_um)? * (f64::from(ratio) / 1000.)
+                    }
+                };
+                area * f64::from(self.multiplier_permille) / 1000.
             };
             let volume_mm3 = area_mm2 * length_mm;
             // Compensate for lost low bits when summing in execution order.
@@ -165,6 +221,7 @@ impl Stage for Deposition {
             });
             demand.push(FlowDemand {
                 kind: m.kind,
+                first_layer: m.layer.0 == 0,
                 area_mm2,
             });
         }
@@ -280,20 +337,62 @@ impl Stage for SpeedSettings {
     type Output = SpeedPlan;
     const NAME: &'static str = "Speed";
     fn settings(&self) -> String {
+        let auto = |speed: Option<u32>| speed.map_or_else(|| "auto".to_owned(), |v| v.to_string());
         format!(
-            "Walls {} · infill {} · skins {} · travel {} mm/s · max {} mm³/s",
+            "First layer {} · first bottom {} · outer {} · inner {} · infill {} · skins {} · bridges {} · wall bands {:?} · unsupported walls {} · travel {} mm/s · max {} mm³/s",
+            auto(self.first_layer_mm_s),
+            auto(self.first_fill_mm_s),
             self.wall_mm_s,
+            self.inner_wall_mm_s.unwrap_or(self.wall_mm_s),
             self.infill_mm_s,
             self.skin_mm_s,
+            self.bridge_mm_s,
+            self.overhang_bands_mm_s,
+            self.overhang_wall_mm_s
+                .map_or_else(|| "off".to_owned(), |v| v.to_string()),
             self.travel_mm_s,
             self.max_flow_mm3_s()
         )
     }
-    fn run(&self, demand: &Vec<FlowDemand>) -> Result<SpeedPlan> {
+    fn run(&self, demand: &Self::Input) -> Result<SpeedPlan> {
+        if self.overhang_wall_mm_s.is_some() {
+            return Err("Wall slowdown requires contact indices".into());
+        }
+        self.rates(demand, &[])
+    }
+    fn bytes(p: &SpeedPlan) -> usize {
+        p.capacity() * size_of::<Rate>()
+    }
+}
+
+#[derive(Hash)]
+pub(crate) struct WithOverhangs(pub SpeedSettings);
+impl Stage for WithOverhangs {
+    type Input = (Artifact<Vec<FlowDemand>>, Artifact<Vec<crate::WallChange>>);
+    type Output = SpeedPlan;
+    const NAME: &'static str = SpeedSettings::NAME;
+    fn settings(&self) -> String {
+        self.0.settings()
+    }
+    fn run(&self, (demand, overhangs): &Self::Input) -> Result<SpeedPlan> {
+        self.0.rates(demand, overhangs)
+    }
+    fn bytes(p: &SpeedPlan) -> usize {
+        SpeedSettings::bytes(p)
+    }
+}
+
+impl SpeedSettings {
+    fn rates(&self, demand: &[FlowDemand], overhangs: &[crate::WallChange]) -> Result<SpeedPlan> {
         if [
             self.wall_mm_s,
+            self.inner_wall_mm_s.unwrap_or(self.wall_mm_s),
+            self.first_layer_mm_s.unwrap_or(self.wall_mm_s),
+            self.first_fill_mm_s.unwrap_or(self.skin_mm_s),
             self.infill_mm_s,
             self.skin_mm_s,
+            self.bridge_mm_s,
+            self.overhang_wall_mm_s.unwrap_or(self.wall_mm_s),
             self.travel_mm_s,
             self.max_flow_hundredths,
         ]
@@ -302,15 +401,19 @@ impl Stage for SpeedSettings {
             return Err("Speeds and maximum volumetric flow must be positive".into());
         }
         let max_flow = self.max_flow_mm3_s();
+        let mut walls = overhangs.iter().copied().peekable();
         Ok(demand
             .iter()
-            .map(|d| {
-                let requested_mm_s = match d.kind {
-                    MoveKind::Travel => self.travel_mm_s,
-                    MoveKind::Wall { .. } => self.wall_mm_s,
-                    MoveKind::Line(Fill::Sparse) => self.infill_mm_s,
-                    MoveKind::Line(Fill::Bottom | Fill::Top) => self.skin_mm_s,
-                };
+            .enumerate()
+            .map(|(i, d)| {
+                let mut requested_mm_s = self.requested(d);
+                if let Some(cap) = self.overhang_wall_mm_s
+                    && let Some(wall) = walls.next_if(|w| w.index == i)
+                {
+                    requested_mm_s =
+                        wall.band
+                            .request(requested_mm_s, self.overhang_bands_mm_s, cap, self.bridge_mm_s);
+                }
                 let requested = requested_mm_s as f64;
                 let (actual_mm_s, flow_mm3_s) = if requested * d.area_mm2 > max_flow {
                     (max_flow / d.area_mm2, max_flow)
@@ -325,9 +428,6 @@ impl Stage for SpeedSettings {
             })
             .collect())
     }
-    fn bytes(p: &SpeedPlan) -> usize {
-        p.capacity() * size_of::<Rate>()
-    }
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
@@ -340,13 +440,19 @@ pub struct FilamentMove {
 #[derive(Hash)]
 pub struct RetractionPlan {
     events: Vec<FilamentMove>,
+    /// Indices of direct sparse travels that would otherwise retract.
+    pub skipped: Vec<usize>,
     // Kinematics only needs the indices where XYZ motion must stop.
     pub(crate) stops: Artifact<Vec<usize>>,
 }
 impl RetractionPlan {
-    fn new(events: Vec<FilamentMove>) -> Self {
+    fn new(events: Vec<FilamentMove>, skipped: Vec<usize>) -> Self {
         let stops = Artifact::new(events.iter().map(|e| e.before_move).collect());
-        Self { events, stops }
+        Self {
+            events,
+            stops,
+            skipped,
+        }
     }
 
     /// There is at most one E-only event immediately before each XYZ move.
@@ -376,19 +482,39 @@ impl Stage for RetractionSettings {
     type Input = PrintPlan;
     type Output = RetractionPlan;
     const NAME: &'static str = "Retraction";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         format!(
-            "{} mm at {} mm/s · min XY {} mm",
+            "{} mm at {} mm/s · min XY {} mm{}",
             self.distance_um as f64 / 1000.,
             self.speed_mm_s,
-            self.min_travel_um as f64 / 1000.
+            self.min_travel_um as f64 / 1000.,
+            if self.on_layer_change {
+                " · every layer"
+            } else {
+                ""
+            },
         )
     }
     fn run(&self, plan: &PrintPlan) -> Result<RetractionPlan> {
+        self.plan(plan, |_| Ok(false))
+    }
+    fn bytes(p: &RetractionPlan) -> usize {
+        p.events.capacity() * size_of::<FilamentMove>()
+            + (p.stops.capacity() + p.skipped.capacity()) * size_of::<usize>()
+    }
+}
+
+impl RetractionSettings {
+    pub(crate) fn plan(
+        &self,
+        plan: &PrintPlan,
+        skip: impl Fn(usize) -> Result<bool>,
+    ) -> Result<RetractionPlan> {
         let mut events = Vec::new();
+        let mut skipped = Vec::new();
         if self.distance_um == 0 {
-            return Ok(RetractionPlan::new(events));
+            return Ok(RetractionPlan::new(events, skipped));
         }
         if self.speed_mm_s == 0 {
             return Err("Retraction speed must be positive".into());
@@ -401,26 +527,28 @@ impl Stage for RetractionSettings {
                 continue;
             }
             // One pair around the whole transition, including any Z hop.
-            if first > 0 && distance > 0. && distance >= self.min_travel_um as f64 {
-                let delta_um = i64::from(self.distance_um);
-                events.push(FilamentMove {
-                    before_move: first,
-                    delta_um: -delta_um,
-                    speed_mm_s: self.speed_mm_s,
-                });
-                events.push(FilamentMove {
-                    before_move: i,
-                    delta_um,
-                    speed_mm_s: self.speed_mm_s,
-                });
+            let layer_change = self.on_layer_change && first > 0 && plan.moves[first - 1].to[2] != from[2];
+            if first > 0 && (layer_change || (distance > 0. && distance >= self.min_travel_um as f64)) {
+                if !layer_change && i == first + 1 && skip(first)? {
+                    skipped.push(first);
+                } else {
+                    let delta_um = i64::from(self.distance_um);
+                    events.push(FilamentMove {
+                        before_move: first,
+                        delta_um: -delta_um,
+                        speed_mm_s: self.speed_mm_s,
+                    });
+                    events.push(FilamentMove {
+                        before_move: i,
+                        delta_um,
+                        speed_mm_s: self.speed_mm_s,
+                    });
+                }
             }
             first = i + 1;
             distance = 0.;
         }
-        Ok(RetractionPlan::new(events))
-    }
-    fn bytes(p: &RetractionPlan) -> usize {
-        p.events.capacity() * size_of::<FilamentMove>() + p.stops.capacity() * size_of::<usize>()
+        Ok(RetractionPlan::new(events, skipped))
     }
 }
 

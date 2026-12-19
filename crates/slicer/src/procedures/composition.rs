@@ -139,8 +139,37 @@ impl Stage for ScheduleCalls {
     }
 }
 
+/// Use only the settings consumed at the purge-to-model boundary. Travel
+/// direction is unknown until replay, so the XY feed respects both axes.
+#[derive(Clone, Copy, Hash)]
+pub(crate) struct Approach {
+    pub lift_um: u32,
+    pub retract_um: u32,
+    pub retract_mm_s: u32,
+    pub xy_mm_s: u32,
+    pub z_mm_s: u32,
+    pub build_height_um: u32,
+}
+
+impl From<&crate::Planning> for Approach {
+    fn from(p: &crate::Planning) -> Self {
+        let [x, y, z] = p.profile.axes.velocity_mm_s;
+        let r = p.machine.retraction;
+        let travel = p.machine.speed.travel_mm_s;
+        Self {
+            lift_um: p.job.approach.lift_um,
+            retract_um: r.distance_um,
+            retract_mm_s: if r.distance_um == 0 { 0 } else { r.speed_mm_s },
+            xy_mm_s: travel.min(x).min(y),
+            z_mm_s: travel.min(z),
+            build_height_um: p.profile.build_height_um,
+        }
+    }
+}
+
 #[derive(Clone, Hash)]
 pub(crate) enum Part {
+    Approach(usize, Approach),
     Event(usize),
     Procedure(ScheduledCall, Artifact<Expansion>),
     /// Restore the motion formatter's contract after the startup scripts.
@@ -150,7 +179,7 @@ pub(crate) enum Part {
 impl Part {
     pub(crate) fn before_move(&self, events: &[JobEvent]) -> usize {
         match self {
-            Self::Event(i) => events[*i].before_move,
+            Self::Event(i) | Self::Approach(i, _) => events[*i].before_move,
             Self::Procedure(call, _) => call.before_move,
             Self::BodyModes => 0,
         }
@@ -170,7 +199,7 @@ impl Part {
                 LayerChange => 8,
             },
             Self::BodyModes => 6,
-            Self::Event(_) => 7,
+            Self::Event(_) | Self::Approach(..) => 7,
         };
         (self.before_move(events), priority)
     }
@@ -190,6 +219,7 @@ type Expansions = Vec<Artifact<Expansion>>;
 struct Compose {
     /// Parallel to the gathered expansion ports, independent of picker order.
     kinds: Vec<HookKind>,
+    approach: Approach,
 }
 impl Compose {
     fn resolve(&self, call: ScheduledCall, expansions: &[Artifact<Expansions>]) -> Result<Part> {
@@ -237,7 +267,14 @@ impl Stage for Compose {
     type Output = ComposedJob;
     const NAME: &'static str = "Compose";
     fn settings(&self) -> String {
-        "X1 Carbon · vendor startup and shutdown · retain positioning and layer controls".into()
+        let a = self.approach;
+        format!(
+            "X1 Carbon · retract {:.3} mm · approach +{:.3} mm · XY {} / Z {} mm/s",
+            a.retract_um as f64 / 1000.,
+            a.lift_um as f64 / 1000.,
+            a.xy_mm_s,
+            a.z_mm_s
+        )
     }
     fn run(&self, (pair, expansions): &Self::Input) -> Result<ComposedJob> {
         let (events, calls) = &**pair;
@@ -268,14 +305,34 @@ impl Stage for Compose {
             // shutdown. The body still needs its exact origin and fan target.
             let keep = match event.phase {
                 JobPhase::Startup => {
-                    matches!(event.action, JobAction::Position { .. } | JobAction::Fan { .. })
+                    matches!(
+                        event.action,
+                        JobAction::Position { .. } | JobAction::Fan { .. } | JobAction::AuxiliaryFan { .. }
+                    )
                 }
                 JobPhase::Layer => true,
                 JobPhase::Shutdown => false,
             };
             if keep {
                 composed.retained_events.push(i);
-                composed.parts.push(Part::Event(i));
+                if let JobAction::Position { to } = event.action {
+                    let a = self.approach;
+                    if a.lift_um == 0
+                        || to[2] <= 0
+                        || to[2] > i64::from(a.build_height_um) - i64::from(a.lift_um)
+                    {
+                        composed.diagnostics.push(
+                            "The X1 Carbon approach requires positive lift and room above the first path"
+                                .into(),
+                        );
+                        composed.parts.clear();
+                        composed.retained_events.clear();
+                        return Ok(composed);
+                    }
+                    composed.parts.push(Part::Approach(i, a));
+                } else {
+                    composed.parts.push(Part::Event(i));
+                }
             }
         }
         composed.parts.sort_by_key(|part| part.order(events));
@@ -300,14 +357,13 @@ pub struct CompositionPlan {
     pub policy: FirmwarePolicy,
     pub schedule: Port<Vec<ScheduledCall>>,
     pub compose: Port<ComposedJob>,
+    pub viewer: Option<Port<gcode::ViewerTags>>,
+    pub layout: Option<Port<crate::PlateLayout>>,
 }
 
 impl Plan {
     pub(super) fn with_composition(mut self, policy: FirmwarePolicy) -> Self {
-        let emit = gcode::Emit {
-            style: self.planning.gcode,
-            firmware: self.planning.job.firmware,
-        };
+        let emit = self.emit;
         let mapping = self.filament.select("Linear E", |f| &f.mapping);
         let FirmwarePolicy::X1Carbon { time_lapse } = policy else {
             if self.composition.take().is_some() {
@@ -341,19 +397,44 @@ impl Plan {
         // The sparse overlay only needs boundary events. Keep the much
         // larger motion body out of every cached policy or template variant.
         let events = self.job.derive("Job events", |job| job.events.clone());
-        let compose = events
-            .zip(&schedule)
-            .zip(&Port::gather(ports))
-            .then(Compose { kinds });
-        self.gcode = self
-            .job
-            .zip(&compose)
-            .zip(&mapping)
-            .then(gcode::EmitComposed(emit));
+        let compose = events.zip(&schedule).zip(&Port::gather(ports)).then(Compose {
+            kinds,
+            approach: Approach::from(&self.planning),
+        });
+        let rates = self
+            .acceleration
+            .as_ref()
+            .map(|a| a.plan.clone())
+            .unwrap_or_else(|| Port::source("Firmware acceleration", Artifact::default()));
+        let profile = self.planning.profile;
+        let viewer = self
+            .acceleration
+            .as_ref()
+            .filter(|_| profile.controller.is_some())
+            .map(|a| {
+                self.print
+                    .zip(&self.runs)
+                    .zip(&a.exposed.zip(&self.overhangs))
+                    .then(gcode::Annotate)
+            });
+        let tags = viewer
+            .clone()
+            .unwrap_or_else(|| Port::source("No viewer metadata", Artifact::default()));
+        self.gcode =
+            self.job
+                .zip(&compose)
+                .zip(&mapping.zip(&rates).zip(&tags))
+                .then(gcode::EmitComposed {
+                    emit,
+                    controller: profile.controller.map(|c| (c, profile.axes)),
+                });
+        let layout = viewer.as_ref().map(|_| crate::layout::attach(&self));
         self.composition = Some(CompositionPlan {
+            layout,
             policy,
             schedule,
             compose,
+            viewer,
         });
         self
     }

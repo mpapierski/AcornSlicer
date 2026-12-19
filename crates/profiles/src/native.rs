@@ -17,6 +17,10 @@ impl Registry {
             r.materials.insert(
                 id(kind),
                 native(MaterialProfile {
+                    overhang_override: None,
+                    filament_id: None,
+                    density_g_cm3: None,
+                    vendor: None,
                     kind: kind.into(),
                     max_flow_hundredths: Some(max_flow_hundredths),
                     extrusion: Default::default(),
@@ -30,6 +34,7 @@ impl Registry {
                     air_filtration: None,
                     exhaust_percent: None,
                     first_fan_layers: Some(1),
+                    auxiliary_fan: None,
                     first_fan_percent: Some(0),
                     fan_threshold_ms: Some(0),
                     min_layer_ms: Some(0),
@@ -39,6 +44,8 @@ impl Registry {
                     retract_distance_um: None,
                     retract_speed_mm_s: None,
                     retract_min_travel_um: None,
+                    retract_on_layer_change: None,
+                    allow_auto_reduction: false,
                     compatible_processes: vec![],
                 }),
             );
@@ -69,6 +76,7 @@ impl Registry {
                     key,
                     native(Printer {
                         machine: MachineProfile {
+                            model_id: None,
                             model: model.into(),
                             motion,
                             bed_um: [bed; 2],
@@ -91,6 +99,7 @@ impl Registry {
                             dialect: "Marlin".into(),
                             heated_bed: Some(true),
                             part_fan: Some(true),
+                            auxiliary_fan: None,
                             relative_e: Some(true),
                             supports_arcs: None,
                             firmware_retraction: Some(false),

@@ -25,18 +25,19 @@ pub struct Contour {
 pub type Contours = Vec<Contour>;
 #[derive(Hash)]
 pub struct Cuts {
+    pub mesh: Artifact<mesh::MeshAudit>,
     pub layers: LayerStack<Contours>,
     pub open: usize,
     pub truncated: bool,
 }
 pub type Regions = Vec<Ring>;
-#[derive(Hash)]
+#[derive(Clone, Hash)]
 pub struct Wall {
     pub width_um: i64,
     pub depth: u8,
     pub points: Ring,
 }
-#[derive(Hash)]
+#[derive(Clone, Hash)]
 pub struct WallPaths {
     pub loops: Vec<Wall>,
 }
@@ -57,6 +58,7 @@ fn ring_bytes(r: &Ring) -> usize {
 
 #[derive(Hash)]
 pub struct Cut {
+    pub side: mesh::PlaneSide,
     pub heights: Heights,
     pub z_bits: u32,
 }
@@ -66,9 +68,10 @@ impl Stage for Cut {
     const NAME: &'static str = "Contours";
     fn settings(&self) -> String {
         format!(
-            "{:.2} mm · first {:.2} mm",
+            "{:.2} mm · first {:.2} mm · {:?} at ties",
             self.heights.normal_um as f32 / 1000.,
-            self.heights.first_um as f32 / 1000.
+            self.heights.first_um as f32 / 1000.,
+            self.side
         )
     }
     fn run(&self, source: &Source) -> Result<Cuts> {
@@ -81,7 +84,8 @@ impl Stage for Cut {
         let mut open = 0;
         let mut layers = Vec::with_capacity(spans.len());
         // Keep the plate's Z registration, but all paths use object-local XY.
-        for cuts in mesh::slice_mesh(&mesh.positions, [0., 0., z], &planes) {
+        let (slices, audit) = mesh::slice_mesh_checked(&mesh.positions, [0., 0., z], &planes, self.side);
+        for cuts in slices {
             let mut contours = Vec::new();
             for c in cuts {
                 let mut points = Vec::with_capacity(c.points.len());
@@ -112,6 +116,7 @@ impl Stage for Cut {
             .collect();
         let schedule = LayerSchedule::new(tops)?;
         Ok(Cuts {
+            mesh: Artifact::new(audit),
             layers: LayerStack::new(schedule, layers.into_iter().map(Artifact::new).collect())?,
             open,
             truncated,
@@ -152,8 +157,8 @@ impl Stage for Normalize {
 #[derive(Hash)]
 pub struct Classic {
     pub count: u8,
-    pub outer_um: i64,
-    pub inner_um: i64,
+    pub outer: crate::bead::Line,
+    pub inner: crate::bead::Line,
 }
 impl Stage for Classic {
     type Input = Regions;
@@ -164,13 +169,11 @@ impl Stage for Classic {
             return "No walls".into();
         }
         if self.count == 1 {
-            return format!("1 wall · {:.3} mm", self.outer_um as f32 / 1000.);
+            return format!("1 wall · {}", self.outer);
         }
         format!(
-            "{} walls · outer {:.3} / inner {:.3} mm",
-            self.count,
-            self.outer_um as f32 / 1000.,
-            self.inner_um as f32 / 1000.
+            "{} walls · outer {} · inner {}",
+            self.count, self.outer, self.inner
         )
     }
     fn run(&self, layer: &Regions) -> Result<Perimeters> {
@@ -179,14 +182,14 @@ impl Stage for Classic {
             layer.clone()
         } else {
             let mut offsets = geometry::Insets::new(layer);
-            let mut inset = 0;
+            // Keep the outside edge on the contour. Subsequent centres use
+            // half the pitch of each adjacent bead, in half-micrometre units.
+            let mut inset2 = self.outer.width_um - self.outer.pitch_um;
             for depth in 0..self.count {
-                let width_um = if depth == 0 { self.outer_um } else { self.inner_um };
-                if width_um <= 0 {
-                    return Err("Wall width must be positive".into());
-                }
-                let distance = inset + width_um / 2;
-                inset += width_um;
+                let line = if depth == 0 { self.outer } else { self.inner };
+                line.validate()?;
+                let distance = (inset2 + line.pitch_um) / 2;
+                inset2 += 2 * line.pitch_um;
                 let loops = offsets.at(distance)?;
                 if loops.is_empty() {
                     break;
@@ -194,10 +197,10 @@ impl Stage for Classic {
                 walls.extend(loops.into_iter().map(|points| Wall {
                     depth,
                     points,
-                    width_um,
+                    width_um: line.width_um,
                 }));
             }
-            offsets.at(inset)?
+            offsets.at((inset2 + 1) / 2)?
         };
         Ok(Perimeters {
             walls: Artifact::new(WallPaths { loops: walls }),
@@ -218,28 +221,24 @@ pub enum Direction {
 #[derive(Hash)]
 pub struct Rectilinear {
     pub density: Density,
-    pub width_um: i64,
+    pub line: crate::bead::Line,
 }
 impl Stage for Rectilinear {
     type Input = (Artifact<Regions>, Artifact<Direction>);
     type Output = InfillPaths;
     const NAME: &'static str = "Infill";
     fn settings(&self) -> String {
-        format!(
-            "{}% · 0° / 90° · {:.2} mm",
-            self.density.percent(),
-            self.width_um as f32 / 1000.
-        )
+        format!("{}% · 0° / 90° · {}", self.density.percent(), self.line)
     }
     fn run(&self, (area, direction): &Self::Input) -> Result<InfillPaths> {
         let segments = geometry::lines(
             area,
             **direction == Direction::Vertical,
-            self.width_um,
+            self.line,
             geometry::Pattern::Sparse(self.density.percent()),
         )?;
         Ok(InfillPaths {
-            width_um: self.width_um,
+            width_um: self.line.width_um,
             segments,
         })
     }

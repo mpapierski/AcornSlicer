@@ -7,6 +7,11 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 
 (The screenshot shows an earlier layout.)
 
+The [local X1 Carbon export](#local-x1-carbon-g-code-export) writes a
+standalone `.gcode` file for a single, checked PLA Basic configuration.
+Bambu Studio opened the [comparison Benchy](docs/benchy-x1c.md).
+Printer acceptance and actual print quality remain unverified.
+
 ## Crates
 
 | crate | what | deps |
@@ -15,10 +20,11 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 | `crates/pipeline` | Typed computation graph, content fingerprints, shared work and execution traces | blake3, rayon |
 | `crates/slicer` | FDM stages, per-object options, integer polygon operations, print planning, G-code and procedure previews | mesh, pipeline, clipper2-rust, gcode-template, gcode |
 | `crates/profiles` | Local printer, tool, process, material and firmware presets, inheritance, provenance, compatibility and template inputs | mesh, slicer, serde_json, gcode-template |
+| `crates/plate-archive` | Offline X1C sliced-plate inspection, thumbnails and checked local writer | mesh, slicer, profiles, pipeline, zip, png, serde_json, md-5, sha2, tempfile |
 | `crates/gcode` | Typed line parser, modal machine state and motion replay | none |
 | `crates/gcode-template` | Standalone Bambu-style template compiler, dependency projection, text expansion and tracing | memchr, rand, regex, regex-syntax |
 | `crates/viewport` | Z-up camera, lit meshes, bed, path preview and stage inspection with 4× MSAA | wgpu, glam, slicer |
-| `crates/app` | GPUI binary `slicer` with Prepare and Preview tabs, settings, Slices inspector and layer slider | gpui, gpui_platform, mesh, profiles, slicer, viewport |
+| `crates/app` | GPUI binary `slicer` with Prepare and Preview tabs, settings, Slices inspector, layer slider and local export | gpui, gpui_platform, mesh, plate-archive, profiles, slicer, viewport |
 
 ## Try the slicing pipeline
 
@@ -40,7 +46,8 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
    which neighbouring layers it reads. Step through a block to see the top
    and bottom areas give way to sparse infill in the middle. Click
    **Show plate** to see walls (orange), top skin (green), bottom skin
-   (purple) and sparse infill (blue) through the
+   (purple), sparse infill (blue), internal bridges (yellow) and
+   open-air bridges (orange-red) through the
    selected layer. Use the slider, ↑/↓, Shift for ten layers, or Home/End.
    Press `1` for Prepare and `2` for Preview.
 4. On a stepped object, change only **Top layers**. Watch the top mask
@@ -195,13 +202,18 @@ let plan = engine.plan_in_area(
 ```
 
 The adapter uses standard-flow entries, one active tool, classic walls and
-rectilinear fill. All walls use the outer wall speed and both skins use the
-internal solid speed. Unsupported seam modes fall back to rear. Relative
+rectilinear fill. The process supplies wall resolution, outer and inner
+wall speeds, first-layer speed and first-layer bottom fill speed. Above the
+bed, both skins use the internal solid speed. Unsupported seam modes fall back to rear. Relative
 role widths use the base process width. Vendor compatibility expressions
 are listed as unevaluated. The viewport uses plate coordinates. The emitter
-adds the original bed origin once and assumes that the active tool is
-already selected and firmware handles tool offsets. **All listings are
-inspection-only.** The X1 Carbon profile composes its own procedures.
+adds the original bed origin once. For the single-tool X1 Carbon policy it
+subtracts the imported `extruder_offset` on the approach and model motion.
+Probe bounds, thumbnails, contact metadata and vendor macros keep their
+original coordinates. Generic listings assume firmware-managed offsets.
+The listings in Slices are for inspection. The X1 Carbon profile composes
+its own procedures. A separate [local export](#local-x1-carbon-g-code-export)
+checks the selected profile, plate and executable before saving.
 Other models use generic machine actions with independent template previews.
 
 ## How slicing works
@@ -218,35 +230,46 @@ can stop at `plan.print` for geometric motion, `plan.commands` for the
 motion body or `plan.job` for the complete firmware-independent job.
 
 ```text
-per object    mesh + Z + layer heights → batched contours
+per object    mesh + Z + layer heights + plane tie policy → batched contours
 
 per layer     contours → regions
-                           ├─ count + widths → walls → wall paths
-                           │                 └─ fill area ─┐
-                           ├─ look above → top mask ───────┤
-                           └─ look below → bottom mask ────┤
+                           ├─ [footprint] → walls → optional simplification → wall paths
+                           │                   └─ interior → optional overlap ──┐
+                           ├─ look above → top mask ────────────────────────────┤
+                           └─ look below → bottom mask ─────────────────────────┤
+                                                           ┌────────────────────┘
                                                            ↓
                                                       split fill
-                                             ┌─────────┬─────────┐
-                                          top area  bottom area  sparse area
-                                             ↓         ↓          ↓ + density
-                                          top skin  bottom skin  infill
+                                                           ↓
+              optional vertical shell ← neighboring raw fill boundaries + sparse candidate
+              reinforce fill ← split fill + vertical shell
+              optional bridge areas ← current fill partition + preceding regions and residual sparse area
+              ordinary areas → top skin, bottom skin and sparse lines
+              bridge areas + landing mask → air bridges and proposed internal strands
+              proposals + walls + previous sparse lines + original sparse area → land bridges
 
-per layer     wall loops + three fill roles + seam → local path order
+per layer     walls + preceding regions and unsplit paths + nozzle → optional wall bands
+              final wall loops + fill paths + seam + routing → local path order
+              local path order + sparse paths and area + walls → optional infill links
+              regions + adjacent local paths → optional check islands
 plate         local paths + order + instance IDs + XY offsets → plate paths
               nonempty visits + print sequence → schedule
               plate paths + schedule + travel policy → PrintPlan
 
-machine       PrintPlan + extrusion multiplier → extrusion
+machine       PrintPlan + bead shape + extrusion multiplier → extrusion
               total and peak deposited volume + filament diameter → filament
-              extrusion cross-sections + roles + speed settings → speed
-              PrintPlan + retraction settings → retract and prime commands
-              PrintPlan + XYZ axis limits → motion limits
+              PrintPlan + wall bands + unsupported segments + placements → overhangs in print order
+              cross-sections + roles + first-layer flags + optional overhang indices + speed settings → speed
+              PrintPlan + optional placed infill links + retraction settings → retract and prime commands
+              PrintPlan + object regions and placements → optional exposed tops
+              PrintPlan + exposed tops + process rates + machine ceiling + travel threshold → acceleration
+              PrintPlan + XYZ axis limits + optional acceleration → motion limits
               motion limits + speed + retract stops + corner setting → kinematics
               nominal kinematics + runs + limits + speed + retraction → optional slowdown
               extrusion + final kinematics + retraction → timing
               timing + filament consumption → estimate
-              PrintPlan + bounds + build volume + reach + exclusions + clearance + park lift → validation
+              PrintPlan → optional check spans
+              PrintPlan + shell, island and span checks + bed and motion constraints → validation
 
 job           initial layer flags + temperature targets → thermal
               endpoints + prime volume + park lift → lifecycle
@@ -254,17 +277,36 @@ job           initial layer flags + temperature targets → thermal
               layer times + fan policy + minimum time → cooling
               PrintPlan + extrusion + final feed ceilings + retraction → commands
               commands + lifecycle + thermal + cooling → PrintJob
-generic       PrintJob + linear E mapping + firmware + style → G-code
+generic       PrintJob + linear E mapping + flow limit + firmware + style → G-code
 X1 Carbon     runs + time-lapse selection → hook schedule
-              job events + hook schedule + scheduled expansions → composition
-              PrintJob + composition + linear E mapping + firmware + style → G-code
+              first sections + placements + bed origin → plate layout
+              job events + hook schedule + scheduled expansions + approach settings → composition
+              PrintPlan + runs + exposed tops → viewer tags
+              PrintJob + composition + viewer tags + acceleration + controller limits + linear E mapping + flow limit + firmware + style → G-code
 inspection    listing → block ranges → parallel parsing → ordered state replay
-              replay + listing source map + PrintJob + linear E mapping + firmware → checks
+              body replay + PrintPlan + bead shape + material + limits → check flow
+              parsed controller words + acceleration + controller limits → check limits
+              emitted procedures + print facts + X1C profile → check X1C
+              replay + listing source map + PrintJob + linear E mapping + firmware + approach + audits → checks
+local plate   checked procedure commands + top Z → plate procedures
+              reviewed listing + opaque command count → X1C file
+              mesh + placement + display colour → plate thumbnails
+              reviewed listing + thumbnails + typed metadata → pack plate
 ```
 
+On a cutting plane exactly coincident with a horizontal surface, imported
+Bambu profiles use `mesh::PlaneSide::Solid`. Vertices belonging to an
+upward-facing cap count as above the plane. Other ties count as below.
+Each welded vertex gets one decision for all adjacent triangles. This keeps
+both top and bottom faces on separate islands at the same Z. The default
+`slice_mesh` entry point retains its original half-open rule. Call
+`slice_mesh_on` for explicit control. None of these policies moves the plane.
+
 The slicer rounds local XY to integer micrometres, unions closed contours
-using positive winding and offsets each region inward. Each wall centre
-uses the sum of the preceding widths plus half its own width. With the default 0.45 mm
+using positive winding and offsets each region inward. The outer wall is
+half its width from the edge. Adjacent walls are separated by the mean
+of their pitches. In the native rectangular model, pitch equals width.
+With the default 0.45 mm
 line width, the first two wall centre lines lie 0.225 mm and 0.675 mm from
 the boundary. The remaining area starts at 0.90 mm. Offsets expand holes,
 and walls stop where the feature disappears. Open contours are flagged
@@ -273,6 +315,38 @@ infill alternates X and Y each layer. At 15% with a 0.45 mm sparse width,
 the nominal pitch is 3 mm.
 Zero walls makes the whole region available for fill. Zero sparse density
 keeps walls and skins.
+
+Imported Bambu Lab profiles select `BeadShape::Rounded` in Planning.
+For supported lines, a rectangle with two semicircular ends gives a pitch
+of `width − height × (1 − π/4)`, following [Studio's flow geometry](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/Flow.cpp#L175-L203).
+Width must be at least the layer height. Wall offsets, solid spacing and
+sparse spacing use pitches rounded to micrometres. Extrusion uses the
+unrounded area. Geometry depends on the effective line dimensions for
+each layer, so a change isolated to the first layer can reuse later walls.
+
+The optional **Infill overlap** stage expands the remaining interior before
+splitting the fill roles. The imported `infill_wall_overlap` percentage
+uses the mean pitch of the innermost wall and solid fill, following
+[Studio's overlap convention](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/PerimeterGenerator.cpp#L1294-L1321).
+The X1C Standard profile uses 15%. Only whole percentages are supported.
+Absolute nonzero distances produce an import diagnostic. The stage rejects
+an extension past the last wall centre and is bypassed with zero overlap or
+zero walls. Changing overlap reuses the walls and the top and bottom masks.
+
+**Footprint** applies the process setting `elefant_foot_compensation`
+(`Planning::elephant_foot_um`) before generating walls and the fill boundary.
+As in [Studio's object slicing](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/PrintObjectSlice.cpp#L2184-L2216),
+this is an inward correction on the bed layer. Zero bypasses the stage.
+The X1C Standard profile requests 0.15 mm. Our implementation compares
+possible line centres before and after the inset and locally protects thin
+islands and necks that would otherwise lose those centres. It rejects a
+correction larger than the first line width. This heuristic does not
+recover details already too small for the wall generator.
+
+Select layer one in the graph to compare **Regions** with **Footprint**.
+The latter uses `LayerPort::map_first_only`. Later layers pass through their
+original artifacts without an extra computation or polygon copy. Both skin
+masks read the original regions, even when compensation is enabled.
 
 ### Top and bottom skins
 
@@ -288,15 +362,107 @@ parts get one set of lines. Solid lines alternate X and Y with the layer
 and use a pitch no greater than the active solid width (0.45 mm by default).
 Each area has its own fingerprint.
 Only a change in its geometry or path settings requires new lines. A
-density edit leaves both masks and both solid path generators reusable.
+density edit leaves both masks reusable. With bridge detection enabled,
+density can change the landing distance and the remaining solid areas.
+
+### Vertical shell reinforcement
+
+The **Planning** toggle controls `Planning::vertical_shell`. Native profiles
+default to off. Imported Bambu profiles default to on, following the
+resolved X1C project. An explicit `ensure_vertical_shell_thickness` value
+of `enabled` or `disabled` takes precedence. Unsupported modes produce an
+import diagnostic and leave the feature off. A job override survives
+profile selection.
+
+**Vertical shell** reads the raw fill boundaries from up to
+`top_layers − 1` layers above and `bottom_layers − 1` below, including the
+current layer. The difference between the current boundary and the common
+interior identifies where a neighboring wall occupies a column. The
+stage intersects that difference with the sparse candidate, removes
+sub-line slivers and closes narrow gaps. Click this node to inspect the
+added solid regions in orange and see the contributing layer range.
+
+**Reinforce fill** moves the mask out of sparse fill and merges it with
+the solid area generated by the top skin stage. Bottom skin remains
+unchanged. This precedes bridge detection and ordering. The original
+**Split fill** partition and exposure masks are independently cached.
+Changing density, seam, placement or speeds reuses the shell calculation.
+A wall edit can change the projection in the surrounding layer window
+of that object. The [Benchy measurements](docs/benchy-x1c.md#vertical-shell-reinforcement)
+include the tower and pocket controls, travel cost and remaining limits.
+
+### Bridges
+
+Imported Bambu profiles enable **Bridge detection** under Planning.
+Native profiles default to off. The process supplies `bridge_flow`,
+`bridge_angle`, `thick_bridges` and `bridge_speed`. The active tool supplies
+the nozzle diameter. Adjust angle and flow under Quality and speed under
+Speed. Bridge speed edits reuse geometry and deposited volumes.
+
+- **Bridge areas** reads the current split, the preceding layer's regions
+  and its remaining sparse area. The plate supports layer one. Solid fill
+  over air gets an external span. At densities below 100%, a solid patch
+  over sparse fill can seed an internal span. Eroding the sparse region
+  by three solid pitches first filters narrow supported strips, following
+  the approach in [Studio's bridge detection](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/PrintObject.cpp#L2678-L2704).
+  The extension toward sparse supports is bounded by twelve solid pitches.
+  The stage removes both bridge masks from the ordinary fill roles.
+  Internal spans stay inside the preceding sparse region so adjacent layers
+  do not stack round strands in the same footprint.
+- **Bridge lines** clips straight rows in the selected direction. At zero
+  degrees the automatic search tries 45° and 135° over sparse lines. It
+  also tries both principal axes over air. It favours a larger proportion
+  of length with solid support at both ends, then a shorter maximum span.
+  Set 180° for horizontal rows. This choice is per role and layer.
+- **Land bridges** uses actual sparse lines from the preceding layer and
+  the current walls. It can shorten a free end to a crossing or omit a
+  loose row only within the optional extension into the original sparse
+  area. It preserves the part needed for solid coverage. The inspector
+  reports the number of adjusted ends and omitted extensions.
+- Internal strands and thick external strands use a circular cross section
+  with diameter `nozzle × √bridge_flow` rounded to micrometres and a
+  nominal 0.05 mm extra pitch. Thin external strands keep the solid pitch
+  and scale the bead area by the bridge ratio. This follows the distinction
+  in [Studio's fill selection](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/Fill/Fill.cpp#L299-L313)
+  and [flow calculation](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/LayerRegion.cpp#L28-L44).
+  The material multiplier applies once. Nominal layer height and nozzle
+  Z stay on the original schedule.
+- **Check spans** independently checks both endpoints of every planned
+  bridge against the preceding layer's strokes and earlier walls on the
+  same layer. It keeps separate histories per object for both print orders.
+  An endpoint without positive projected bead overlap produces an
+  `UnsupportedBridge` warning in **Validation**, grouped by object and
+  linked to the first offending move. A bridge speed edit reuses this check.
+
+These are geometric heuristics. The masks do not model sag, adhesion,
+bridge cooling, the load capacity of an overhang or the maximum safe
+unsupported length. The slicer does not generate supports.
 
 ### Print planning
 
-**Order paths** stores references into the four local path sets. It visits
+**Wall resolution** in Quality enables **Simplify walls** after offsetting.
+Zero keeps the original paths. A positive value bounds the distance from
+each original vertex to its replacement segment. Simplification preserves
+the start, extrema, seam candidates and winding. A crossing, new touch or
+changed loop containment keeps the original layer. Interior, skin and infill
+generation always use the full offsets. A resolution edit can reuse them.
+
+**Order paths** stores references into the local path sets. It visits
 inner walls first, starting each closed loop at its rear or front vertex
-with the lowest X breaking ties. Bottom skin, top skin and sparse lines
-follow. Adjacent scanlines alternate direction, including the order of
-fragments around holes. This stage can run independently for each layer.
+with the lowest X breaking ties. Air bridges, internal bridges, bottom skin, top skin and sparse lines
+follow. **Scanlines** alternates direction, including the order of fragments
+around holes. **Shorter travel** starts with that order and tries the nearest
+remaining path in batches of up to 256 within a wall depth or fill role.
+It can reverse fill lines and preserves wall winding. The shorter of that
+candidate and the original scanlines then gets up to four passes of
+bounded 2-opt refinement. Reversing up to 128 consecutive paths within
+one role and depth preserves the travel distances inside that run.
+A reversal must shorten the combined entrance and exit without increasing
+either of their sorted lengths. That rule avoids extra retraction triggers
+during refinement regardless of the configured threshold. The first and last paths are fixed, so XY
+placement and print sequence stay independent of this per-layer decision.
+Shorter travel is the default. Neither policy checks for travel across open
+space or implements collision avoidance.
 
 **Plate** combines these references with the geometry, layer heights and XY
 placements. **Schedule** reads just the nonempty object and layer addresses.
@@ -317,8 +483,9 @@ object, layer, extrusion width and height.
 uses only its own settings and typed inputs. The preview defaults are
 illustrative and have no association with a specific printer.
 
-- **Extrusion** uses a nominal rectangular bead. Volume in mm³ equals
-  length × width × layer height × extrusion multiplier (default 1.0).
+- **Extrusion** computes volume in mm³ as length × nominal bead area ×
+  extrusion multiplier (default 1.0). For ordinary supported lines, area
+  equals pitch × layer height. Bridges use the role-specific areas above.
   Travel deposits zero material. A separate output holds total volume
   and the largest single deposit. Compensated summation reduces sensitivity
   to the order in which the same deposits are visited.
@@ -327,19 +494,71 @@ illustrative and have no association with a specific printer.
   totals for **Estimate** and a separate `FilamentMapping` for **G-code**.
   A diameter edit needs no pass over the moves to estimate consumption.
   Retracting and restoring the same filament consumes no additional material.
-- **Speed** requests 45 mm/s for walls, 80 for sparse infill, 35 for skins
-  and 150 for travel. The flow limit (12 mm³/s by default) caps extrusion
-  speed at maximum flow divided by the effective bead area. Speed reads a
-  projection of extrusion containing the feature and area of each move.
+- **Speed** defaults to 45 mm/s for walls, 80 for sparse infill, 35 for skins
+  and 150 for travel. An optional inner speed overrides the outer speed.
+  On layer zero of each object, the first-layer setting overrides all
+  deposition speeds. A separate setting takes priority for bottom fill
+  touching the bed, following the [Studio speed selection](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L7099-L7167).
+  Zero in the optional controls restores the fallback.
+  **Unsupported walls** imports `overhang_totally_speed` when the selected
+  tool enables slowdown. The four partial speeds come from
+  `overhang_1_4_speed` through `overhang_4_4_speed`. An enabled filament
+  override replaces this group, including bridge speed and the enable
+  switch. Job values take priority. Band speeds are absolute mm/s with
+  zero meaning ordinary wall speed. Setting the unsupported limit to zero
+  disables the policy. With all four bands zero, only whole moves without
+  contact are limited.
+- **Wall bands** runs per object and layer. It uses the nozzle diameter,
+  current simplified walls and the preceding layer's regions and nominal
+  bead paths. Intersecting the straight wall with the previous beads finds
+  gaps even between supported endpoints. The distance to the material
+  outline estimates partial support between gaps. The stage preserves
+  existing vertices and adds split points only where needed. Its input
+  uses the preceding paths before subdivision to avoid a serial dependency
+  through the stack. The graph shows the split count on the selected layer.
+- **Overhangs** matches these directed segments and **Check islands**
+  results to ordered moves. A straight crossing qualifies for bridge speed
+  only with two continuous landings. **Speed** interpolates partial rates
+  and caps the result at ordinary wall speed. Rate edits within an enabled
+  policy reuse local classification, order, the move mapping and extrusion.
+  Placement reuses the local work. The flow limit
+  (12 mm³/s by default) caps extrusion speed at maximum flow divided by
+  effective bead area. Speed reads feature, first-layer flag, area and any
+  mapped wall limits.
   Changing filament diameter alone leaves this projection unchanged.
 - **Retraction** brackets a continuous travel between extrusions with a
   single pair of filament moves. The default is 0.8 mm each way at 30 mm/s
-  for at least 2 mm of XY travel. Z motion contributes to time only. Zero
-  retraction distance disables the stage’s commands.
+  for at least 2 mm of XY travel. Zero distance disables retraction.
+  The imported X1C preset uses a 1 mm threshold. **Retract on layer change**
+  in **Planning** also covers shorter layer transitions.
+- **Reduce sparse infill retraction** enables **Infill links** for direct
+  travel. This per-object, per-layer stage checks consecutive sparse strokes,
+  the sparse area and clearance from the actual walls. A link can skip the
+  pair only within one layer of one object, over at most 10 mm inside the
+  sparse area. The policy requires two or more walls and closed skins.
+  Moving instances or editing the travel threshold reuses these local
+  decisions. Lifted travel and disabled reduction omit this stage.
+- Under **Process → Global → Speed → Feature acceleration**, set the default,
+  first layer, outer and inner walls, top surface, sparse infill, travel,
+  first-layer travel and short approaches to outer walls in mm/s². Zero
+  disables the short approach rule or restores the fallback for a feature.
+  An imported sparse percentage follows edits to the default. Zero default
+  turns off this branch. The X1C controller profile requires a positive default.
+- **Exposed tops** checks each top fill segment against its object's next
+  layer. A segment with any exposed length gets the surface rate. Buried
+  strokes use the default. X1C reader labels also use this classification
+  when the top acceleration override is zero.
+  **Acceleration** assigns a request to each XYZ move. A lift, traverse
+  and descent share one travel request. Below the XY retraction threshold,
+  a short approach to an outer wall can slow down. A short level connector
+  between exposed top strokes keeps the lower of top and travel rates.
+  First-layer rates take precedence. Editing a rate can reuse the paths,
+  exposed indices, bead volumes and requested speeds.
 - **Motion limits** projects the machine’s XYZ velocity and acceleration
   limits onto the unit direction of each segment. For example, on a diagonal
   that travels 3 mm in X and 4 mm in Y, an X limit of 60 mm/s permits a
   path speed of 100 mm/s, subject to the Y limit and material flow.
+  The feature request can further reduce the projected acceleration.
 - **Kinematics** combines those limits with flow-limited feed rates. A
   junction-deviation model estimates corner speeds. A backward pass limits
   speeds for upcoming stops, then a forward pass limits acceleration.
@@ -351,9 +570,12 @@ illustrative and have no association with a specific printer.
   layer gets a common extrusion speed scale. The solver leaves travel feeds
   alone and respects both the minimum print speed and any lower existing
   feed limit. A binary search uses a conservative duration bound, then
-  the planner solves junctions and acceleration again. A layer still short
-  at the floor gets a stop and a millisecond wait. The final time can
-  exceed the target. An unchanged feed projection reuses **Commands**.
+  the planner solves junctions and acceleration again. For a layer still
+  short at the speed floor, `CoolingAtFloor::Dwell` plans a real stop and
+  millisecond wait. X1 Carbon profiles select `CoolingAtFloor::Continue`
+  to avoid holding a hot nozzle on the last deposit. Slices reports
+  the number of short layers and the selected layer's time deficit.
+  An unchanged feed projection reuses **Commands**.
 - **Timing** sums modeled XYZ times, retraction and recovery, and cooling
   waits. Heating, homing, initial positioning, startup purge, parking,
   extruder acceleration and firmware overhead are excluded. Material totals
@@ -385,7 +607,7 @@ step, `deposit.volume_mm3` is the deposited volume and `filament_mm` is the
 resolved feed length. `rate.actual_mm_s` is the flow-limited request and `motion.feed_mm_s`
 is the machine-limited feed ceiling used by the emitter. The modeled
 entry, peak and exit speeds describe the estimated motion under that ceiling.
-Supports, bridges, thin-wall and gap recovery remain outside the preview.
+Supports, thin-wall and gap recovery remain outside the preview.
 
 ### Print jobs and G-code inspection
 
@@ -403,6 +625,15 @@ selects a constant maximum. The initial layer count and fan percentage take
 precedence. Fan edits reuse the timing reduction. A cooling wait cannot
 reduce the planned fan speed.
 
+The X1 Carbon profile exposes **Auxiliary fan** and **Aux off for layers**
+in Cooling when the machine provides channel P2 and the material supplies a
+constant target and initial delay. Bambu PLA Basic requests 70% after one
+layer. The inspector reports both fans for the current layer. The auxiliary
+delay restarts per object in sequential mode. The typed job carries only
+changes in fan target. Replay checks both the event and the state during
+motion. A missing channel mapping or an incompatible dialect blocks a job
+that requests auxiliary cooling. Ramped auxiliary profiles are unsupported.
+
 **Commands** preserves the execution order of either sequence. Deposits
 carry volume in mm³. Retract and recovery distances are linear filament
 lengths. **Lifecycle** uses only the first and last coordinates and its
@@ -414,8 +645,9 @@ wait precedes the next layer or shutdown. The generic ending lifts vertically,
 finishes moves and disables the part fan, heaters and motors. A zero
 prime volume or park lift skips that step. Empty plates have no events.
 
-**G-code** consumes the job and linear E mapping. `Firmware::emit` can
-also lower an existing job directly. Marlin and Klipper use absolute XYZ
+**G-code** consumes the job, linear E mapping and any binding flow limit.
+Direct callers of `Firmware::emit` and `GcodeStyle::emit` pass the matching
+`&SpeedSettings` as the last argument. Marlin and Klipper use absolute XYZ
 and relative E. The Marlin listing includes `G21`, uses `M104` and `M140`
 for target changes and shuts down each heater separately. Klipper uses
 `SET_HEATER_TEMPERATURE` and `TURN_OFF_HEATERS`. The emitters assume one
@@ -426,8 +658,10 @@ Changing dialect or annotation style reuses the print job and updates the listin
 
 The emitter converts deposition and startup prime volume to linear E with
 the selected filament diameter. XYZ retains integer micrometre precision.
-Feed is rounded down to 0.001 mm/min. Deposition carries rounding error
-between segments at six decimal places. Retraction and recovery use exactly
+Deposition carries E rounding error between segments at six decimal places.
+The emitter lowers the feed if the rounded E would exceed the material
+flow limit, then rounds feed down to 0.001 mm/min. This final correction
+is outside the motion time estimate. Retraction and recovery use exactly
 opposite E distances. `Planning::gcode` selects plain or annotated output.
 
 `report.gcode.as_str()` returns the text. `line`, `move_for_line`,
@@ -438,8 +672,9 @@ The inspector displays one-based numbers and only lays out visible rows.
 
 **Inspection only.** Generic homing, positioning, priming, cooling waits and
 parking have no printer-specific safety certification. The generic listing
-includes no vendor scripts or tool changes. File export and printer
-controls remain out of scope.
+includes no vendor scripts or tool changes. The desktop app has no
+printer controls. The comparison example can save an
+[offline viewer copy](#independent-reader-check).
 
 ### G-code replay and checks
 
@@ -456,11 +691,37 @@ typed plan. No replay stage feeds the emitter or changes the print job.
   the parsed block and incoming machine state. Subsequent blocks can be
   reused as soon as both inputs match. A change to shutdown leaves earlier
   blocks reusable. The trace index on these ports is a block ordinal.
-- **Check moves** compares replayed XYZ, feed and relative E to each planned
+- **Check flow** pairs spatial moves in replayed model blocks with the
+  geometric plan. It recomputes bead volume independently from width,
+  height, shape and material, checks displacements, axis velocities,
+  travel E, positive deposition and cumulative filament error, and enforces
+  the flow limit for both nominal and encoded volume. It checks the modal
+  feed of every classified wall against its rate limit. Its input excludes
+  shutdown. `report.flow_audit()` exposes peaks and diagnostics.
+- **Check limits** compares the parsed X1C `M201`, `M203`, `M204` and
+  `M205` setup with the selected machine, checks E-only feeds and verifies
+  the active `M204 S` on every model XYZ move. It counts spatial moves
+  independently of the emitter's move index. `report.controller_audit()`
+  exposes setup, change and move counts and errors. The preset's original
+  XYZ maxima constrain overrides. The generic Marlin and Klipper listings
+  omit the X1C setup and modal requests.
+- **Check X1C** inspects the actual executable lines of the resolved
+  0.4 mm X1 Carbon procedures. It checks the leveling and full homing
+  alternatives, Z trim for the selected surface, speed and flow resets,
+  soft endstop save and restore, heater waits and purge handoff. It pairs
+  each one-based `M73 L` update with a zero-based `M991 S0 P` notification.
+  At shutdown it checks the first lift before XY, Z clearance and limits,
+  capture termination, fans and heaters. `report.x1c_audit()` exposes the
+  case counts and errors. Absence of the stage means the selected profile
+  has no such check.
+- **Check moves** includes the flow, controller and procedure diagnostics and compares replayed XYZ,
+  feed and relative E to each planned
   deposit, travel, retract and prime, accounting for machine origin and
   output rounding. It checks startup homing and temperature waits, fan and
   heater targets, retained events, state changes across layer and snapshot
-  procedures, and the transition to shutdown. This final comparison runs
+  procedures, and the transition to shutdown. For the X1 Carbon approach it
+  checks the separate axis commands, clearance over the final purge Z,
+  feeds and balanced retraction. This final comparison runs
   over the assembled job when its inputs change.
 
 Open **Slices → G-code** and select any line. The inspector reconstructs
@@ -477,7 +738,12 @@ synchronisation commands. It distinguishes [Marlin extrusion mode
 resets](https://marlinfw.org/docs/gcode/M083.html) from [Klipper move
 semantics](https://github.com/Klipper3d/klipper/blob/master/klippy/extras/gcode_move.py#L132-L190).
 Unrecognised commands preserve their original line and leave tracked values
-unchanged. Firmware conditionals are read in file order. Unknown effects
+unchanged. Replay reads firmware conditionals in file order. **Check X1C**
+separately considers both values of the leveling, extrusion calibration,
+calibration success and shutdown recording flags. Each flag holds its value
+throughout a procedure. Its restricted parser reports unbalanced or unknown
+conditions. It cannot predict sensor readings, firmware effects or AMS behavior.
+Unknown effects
 are reported separately from malformed commands or proven mismatches.
 A clean comparison cannot establish that the printer will follow this path.
 
@@ -487,6 +753,15 @@ An empty plate has no commands to check. Blocked emission keeps the original
 diagnostics and has no line states.
 
 ### X1 Carbon composition
+
+**Viewer tags** adds reader comments to the composed X1C listing before
+replay. Each nonempty layer run starts with `CHANGE_LAYER`, `Z_HEIGHT` and
+`LAYER_HEIGHT`. Its first deposit determines the plane even when the first
+motion is a lift. `FEATURE` and `LINE_WIDTH` track subsequent changes. Both
+bridge types use the viewer's Bridge role. The inspector retains separate
+internal and external geometry. `report.x1c_viewer_tags()` exposes counts
+and maximum model height. A speed, acceleration or procedure edit can
+reuse all tags while the same paths and layer boundaries are active.
 
 Select **Bambu Lab X1 Carbon**, then **Process → Global → Job → Firmware → Profile**. In
 **Slices → G-code**, click a green line to inspect its state and choose
@@ -515,7 +790,7 @@ The startup and shutdown order follows Bambu Studio's
 and [shutdown](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L3367-L3385)
 sequence. Replay interprets the supported commands within these procedures.
 Time, material and collision estimates still cover the planned job only.
-It does not plan an AMS swap or a wipe tower. Never print this listing.
+It does not plan an AMS swap or a wipe tower. Keep preview files offline.
 
 Headless clients attach `resolved.procedures` with `Plan::with_procedures`.
 The registry chooses `FirmwarePolicy::X1Carbon` for the supported model
@@ -545,7 +820,12 @@ The inspector compares inputs against the previous published preview.
 Changing the selection or browsing the text uses existing results.
 
 **Print facts** measures deposited paths, excluding travel and lifts.
-First-layer bounds include bead width and machine origin. Layer changes and
+First-layer bounds include bead width and machine origin. The X1 Carbon
+also shows leveling bounds. Following [Studio's projection](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L1834-L1852),
+the `first_layer_print_min`, `first_layer_print_max` and `first_layer_print_size`
+placeholders cover both the contact paths and the full XY projections of
+all visible models. A flared hull and first-layer compensation can make
+the contact paths narrower than the models above them. Layer changes and
 time-lapse procedures use the nonempty print runs in execution order.
 `layer_num` is the zero-based run index, `total_layer_count` counts those
 runs and `layer_z` is the physical deposition height. When printing by
@@ -587,6 +867,13 @@ required hook blocks the whole vendor listing and reports the affected
 procedure. Other previews, geometry, **Print job** and **Commands** remain
 available. An unscheduled edit can rerun its own preview without invalidating
 composition. Time-lapse toggles reuse existing layer expansions.
+
+The X1 Carbon policy replaces generic positioning with a transfer from the
+purge line. It retracts, raises Z to the first path height plus **X1C approach
+lift** (0.20 mm by default), travels in XY, lowers Z and restores the
+retraction. A zero retraction length skips both E moves. XY and Z feeds
+respect their respective velocity limits. A lift outside build height
+blocks composition. Changing this clearance reuses the entire **Print job**.
 
 ### Standalone G-code templates
 
@@ -702,7 +989,14 @@ the whole plate for interactive scrubbing.
 
 - `map` runs a typed stage. `map_first` selects a separate stage configuration
   for layer zero. Only the chosen configuration enters the key for each layer.
-  `select` exposes one output. `zip` pairs inputs with matching physical schedules.
+  `select` exposes one output. `derive` projects a smaller key from a layer.
+  `zip` pairs inputs with matching physical schedules.
+- `scan` carries a typed state between adjacent layers. A late request
+  evaluates the preceding states in order, while other objects remain
+  independent. Only the current input and incoming state enter each key.
+  A change can rejoin a cached suffix when those inputs agree again.
+  Bridge detection carries the residual sparse polygon set. A bridge
+  angle edit does not rerun this scan.
 - The cache key includes only the content and settings a stage consumes.
   `context` makes inputs derived from the schedule explicit. For example,
   infill takes the X or Y direction. A uniform 500-layer block can reuse one
@@ -815,11 +1109,12 @@ cache reuse and failure handling without an installed bundle.
 Run `cargo test -p gcode -p slicer --test replay` for line parsing, state,
 round trips, deliberately broken procedures and cache convergence.
 The installed-profile test also checks the X1 Carbon listing with and
-without time-lapse.
+without time-lapse. Run `cargo test -p slicer --test x1c` for independent
+synthetic procedure faults, placement, both print orders and cache reuse.
 
 ### Comparing a reference slice
 
-For a model-only comparison, slice the same unscaled
+For a comparison of model motion and scheduled procedures, slice the same unscaled
 STL in Bambu Studio with its X1 Carbon 0.4 mm, 0.20 mm Standard and PLA
 Basic presets. Use a single filament, textured PEI and the same orientation.
 Pass the plate G-code from the sliced 3MF and optional one-based layers
@@ -831,6 +1126,61 @@ cargo run -p profiles --example compare_x1c -- 3DBenchy.stl plate_1.gcode 38 39 
 
 The example resolves the installed profiles and writes JSON to stdout.
 Set `SLICER_COMPARE_CACHE=1` for a warm run and a shutdown-only edit.
+Use `SLICER_COMPARE_RAW_WALLS=1` and `SLICER_COMPARE_SCANLINES=1` separately
+or together to control the two geometry and routing choices.
+`SLICER_COMPARE_RECTANGULAR=1` selects rectangular beads and
+`SLICER_COMPARE_NO_OVERLAP=1` disables the profile overlap.
+`SLICER_COMPARE_NO_FOOT=1` disables first-layer compensation.
+`SLICER_COMPARE_ABOVE=1` selects the original cutting rule.
+`SLICER_COMPARE_NO_VERTICAL_SHELL=1` bypasses vertical shell reinforcement.
+With it enabled, each layer in `support_checks` reports the mask area,
+solid gain and sparse loss in mm².
+`SLICER_COMPARE_NO_OVERHANG_SPEED=1` measures the effect of turning off
+all overhang speed handling. `SLICER_COMPARE_WHOLE_WALLS=1` instead
+retains the whole-move check and omits partial bands and splits.
+`wall_resolution` checks the added points against their original chords.
+`wall_limits` lists the zero-based model deposit ordinal, support class
+or degree in thousandths and requested mm/s before motion limits.
+`SLICER_COMPARE_NO_BRIDGES=1` disables bridge detection and
+`SLICER_COMPARE_BRIDGE_X=1` forces horizontal spans. The report
+includes the largest measured wall deviation, the purge-to-model moves,
+first-layer feed ranges by feature and `physical_checks` for the emitted body.
+`procedures` compares the executable startup, filament, layer notification
+and shutdown commands in order, ignoring whitespace, comments and inserted
+Studio time estimates. `procedure_checks` summarizes the X1C branch checks.
+`deposition_fan_pwm` records part and auxiliary fan changes as observed at
+moving deposits. `cooling` lists the target, speed floor, residual waits
+and shortfall per affected model layer.
+`controller_setup`, `acceleration_changes` and `moves_by_acceleration`
+show setup commands, modal changes and per-feature rates for both listings.
+`controller_checks` summarizes independent verification of the local listing.
+`bridge_checks` measures mask areas and reports the direction and landing
+adjustments on each bridge layer. `bridge_landings` independently measures
+the gaps on the single model's planned endpoints. The example fails if
+its endpoint counts disagree with **Check spans**. Contact here means
+overlap in XY.
+`support_checks` records welded mesh diagnostics and the per-layer island
+checks. Coordinates of omitted details and detached paths are in local
+micrometres. To check the commanded footprints independently with Shapely,
+run the following against the same local slice and its comparison JSON.
+
+```sh
+uv run scripts/check-x1c-islands.py target/boat.preview.gcode.3mf --plan comparison.json
+uv run scripts/check-x1c-islands.py plate_1.gcode --layers > studio-islands.json
+```
+
+The script accepts tagged, single-filament X1C listings or sliced 3MFs.
+It exits unsuccessfully on a plan discrepancy, a detached group or a
+reach greater than 3 mm. It samples each wall at up to 0.08 mm intervals
+to detect gaps within moves. The 1.5 µm contact allowance covers integer
+rounding of both paths. With `--plan` it checks wall feature tags, counts,
+interpolated rates, actual feed and both landings of every straight span.
+See the [measured comparison](docs/benchy-x1c.md#partial-wall-support).
+The reference run omits `--plan` because its
+paths and layer groups differ. The reader cannot find missing STL regions
+from the emitted listing alone.
+
+The comparison example counts movement using the two listings.
 It uses our source maps and Bambu Studio's `CHANGE_LAYER` and `FEATURE`
 comments. Positive E on a moving path counts as deposition. Travel includes
 non-depositing wipes and Z lifts between the first and last deposits.
@@ -838,6 +1188,150 @@ Consecutive negative E commands count as one retraction until E advances.
 Inspect unknown opcodes, invalid lines and unresolved lengths before using
 the totals. The reference header includes the slicer's own estimates,
 which have different accounting boundaries. See the [Benchy comparison](docs/benchy-x1c.md).
+
+### Local X1 Carbon G-code export
+
+Select **Bambu Lab X1 Carbon 0.4 nozzle**, **0.20mm Standard @BBL X1C**,
+**Bambu PLA Basic @BBL X1C** and **Textured PEI Plate**. Use one grounded
+object with the stock settings, time-lapse off and no object overrides.
+Slice it, then use **Preview → Slices → Export X1C G-code…** and choose a
+new `.gcode` name. The app checks that the result still matches the
+displayed slice before saving. To center and slice an upright STL from
+the command line, use the same local Bambu Studio profiles on macOS or
+set `SLICER_BBL_MANIFEST` to the installed `BBL.json`. The app uses
+`SLICER_PROFILE_PATH` for custom profile locations.
+
+```sh
+cargo run --locked -p plate-archive -- --export-x1c 3DBenchy.stl target/boat.gcode
+```
+
+To compare the desktop save code with these exact bytes, use absolute paths
+for both inputs. This test exercises profile selection, replay, saving and
+stale preview rejection. It bypasses the native file chooser.
+
+```sh
+SLICER_TEST_STL="$PWD/3DBenchy.stl" SLICER_TEST_EXPECTED_GCODE="$PWD/target/boat.gcode" \
+  cargo test --locked -p app installed_x1c_selection_exports_only_the_current_preview
+```
+
+The supported slice uses 0.20 mm layers, two classic walls, five top and
+three bottom layers, 15% alternating rectilinear infill, 220 °C nozzle,
+55 °C bed and a 21 mm³/s flow ceiling. It assumes a single filament and
+direct travel. It generates no supports. The CLI reports why a job failed
+and refuses existing files, preview filenames and unsupported profiles.
+
+`plate_archive::export_x1c` takes a slicer, registry, typed job, plate and
+cancellation flag. It reuses cached slicing and replay, checks the
+compensated envelope, shell coverage, landings, layer contact and longest
+unsupported runs, then verifies each scheduled vendor procedure.
+**X1C file** wraps the checked commands in reader metadata and verifies
+that every executable line survives unchanged. `LocalGcode::save` writes
+and reopens a temporary file before publishing without replacement.
+
+**Experimental, offline validation only.** The [comparison and limits](docs/benchy-x1c.md#local-g-code-export)
+cover Studio import, the known viewer timing discrepancy, opaque firmware
+commands and the tested span limits. No hardware was operated. The
+`.preview.gcode` and `.preview.gcode.3mf` outputs are diagnostic artifacts.
+Do not use them for printing.
+
+### Independent reader check
+
+The comparison example reads the local listing a second time using only
+its comments to find layers and deposition roles. Totals, bounds, layer
+metrics, travel and retractions must agree with the source map. The
+`viewer` JSON field contains the resulting feature totals.
+
+Set `SLICER_COMPARE_PREVIEW` to a new name to write the exact replayed
+listing under `target/x1c/inspection`. Use letters, digits, hyphens and
+underscores. The example refuses to replace an existing file.
+`Report::checked_x1c_preview()` requires complete, unchanged replay,
+positive deposition, passing motion and procedure checks, closed contours
+and no geometry warnings. Unknown vendor effects can still be present.
+**Keep this diagnostic file offline. Do not send it to a printer.**
+
+To cross-check the paths with [GCode Preview](https://github.com/xyz-tools/gcode-preview),
+run these commands at the workspace root with a local Studio reference.
+
+```sh
+mkdir -p target
+SLICER_COMPARE_PREVIEW=boat cargo run -p profiles --example compare_x1c -- \
+  3DBenchy.stl plate_1.gcode > target/boat.json
+npm install --prefix target/x1c/reader --ignore-scripts --no-audit --no-fund --save-exact \
+  gcode-preview@3.0.0-alpha.7 three@0.185.0
+node scripts/x1c-reader.mjs target/x1c/inspection/boat.preview.gcode \
+  target/boat.json plate_1.gcode > target/boat.html
+```
+
+Open `target/boat.html` in a WebGL 2 browser. The page embeds both input
+files and the reader and blocks network requests. Keep it local. It checks
+the model's deposition count, path length, bounds, filament, retractions
+and layer count, then compares every deposited segment endpoint with the
+corresponding part of the full-file read. The full-file plane count also
+includes startup extrusion. A successful read verifies the interpreted
+paths. It cannot verify proprietary firmware behavior or printer acceptance.
+
+For the standalone export above, check against the same comparison JSON.
+The span check samples previous-layer contact at intervals up to 0.04 mm.
+The retraction check reconstructs the filament moves and independently
+tests each skipped pair against the sparse mask and emitted walls.
+
+```sh
+uv run scripts/check-x1c-islands.py target/boat.gcode --plan target/boat.json --spans
+uv run scripts/check-x1c-retractions.py target/boat.gcode --plan target/boat.json
+node scripts/x1c-reader.mjs target/boat.gcode target/boat.json plate_1.gcode > target/export.html
+```
+
+### Offline X1 Carbon plate inspection
+
+The local writer takes one upright STL and a **new** preview filename.
+It uses the installed Bambu Studio profile directory on macOS, or the
+`BBL.json` path in `SLICER_BBL_MANIFEST`. The output is a mesh-free
+inspection archive. **Keep it offline. Do not send it to a printer.**
+
+```sh
+cargo run -p plate-archive -- 3DBenchy.stl target/boat.preview.gcode.3mf
+python3 scripts/check-x1c-plate.py target/boat.preview.gcode.3mf \
+  studio-boat.gcode.3mf --listing target/x1c/inspection/boat.preview.gcode \
+  --exported target/boat.gcode
+```
+
+Use the listing from the independent reader check above and a sliced-only
+Studio export of the same model with matching presets. The Python check uses
+the standard library. The optional `--exported` argument verifies the raw
+export against the embedded listing. It compares all 17 parts by name, verifies CRCs and the
+G-code sidecars, checks the relationships, plate settings, images, layer
+ranges, notifications and fan states, and compares the executable hooks.
+It reports contact differences and the two procedure fingerprints.
+The [comparison notes](docs/benchy-x1c.md#sliced-plate-inspection) give the
+Studio CLI settings and the limits of this check.
+
+`plate_archive::inspect` resolves a typed job and slices it on the supplied
+`Slicer`. The current scope is one visible grounded object, X1 Carbon 0.4 mm,
+0.20 mm Standard, textured PEI, Bambu PLA Basic and time-lapse off. Strength
+and auxiliary fan overrides are allowed with positive wall and skin counts
+and auxiliary cooling off on the first layer. **Plate layout** in Slices
+shows the uncorrected contact bounds and area including islands and holes.
+The reviewed profile requires vertical shell reinforcement, wall bands
+of 0, 50, 30 and 10 mm/s, a bridge speed of 50 mm/s and an unsupported
+wall limit of at most 10 mm/s.
+The archive also checks compensated motion against the cutter exclusion
+and reserves the front 14 mm of carriage travel for startup calibration.
+
+**Shells** shows unbalanced edges and disconnected surfaces missed by the
+section planes. **Check islands** compares each material region to the
+local paths, groups overlapping beads and measures support from the layer
+below. **Validation** links a warning to the first affected object and layer.
+The X1C writer blocks these warnings even if a different region on the same
+layer printed successfully. Small omitted details on a single shell remain
+visible in the inspector. See the [limits and control cases](docs/benchy-x1c.md#shells-and-layer-support)
+for the thresholds and known gaps. These checks do not generate supports.
+
+The library returns separate cache statistics for **Plate procedures**,
+**Plate thumbnails** and **Pack plate**. A colour change reuses the listing
+and procedure checks. A wall change can reuse the contact and all five
+images. The archive uses the exact replayed bytes. Its writer reopens every
+ZIP part for comparison, checks a temporary file on disk and publishes it
+without overwriting an existing file. There is no printer connection.
 
 ### Template benchmarks and pipeline tests
 
