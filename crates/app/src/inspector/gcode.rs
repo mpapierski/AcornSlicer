@@ -5,19 +5,28 @@ use gpui::{
     Context, FontWeight, ListHorizontalSizingBehavior, ScrollStrategy, UniformListScrollHandle, div,
     prelude::*, px, rgb, uniform_list,
 };
-use slicer::{Gcode, GcodeStyle};
+use slicer::{
+    Gcode, GcodeStyle,
+    replay::{Mode, State, Step},
+};
 
 #[derive(Default)]
 pub(crate) struct CodeInspector {
     pub open: bool,
     scroll: UniformListScrollHandle,
     filament: bool,
+    // Source-only lines (including procedures) have no playback cursor.
+    raw: Option<usize>,
+    issue: Option<usize>,
     // Preserve the exact clicked line when one event emits several commands.
     event: Option<(usize, Option<usize>)>,
 }
 
 impl CodeInspector {
     fn line(&self, code: &Gcode, current: Option<usize>) -> Option<usize> {
+        if self.raw.is_some() {
+            return self.raw;
+        }
         if let Some((_, line)) = self.event {
             return line;
         }
@@ -33,7 +42,7 @@ impl CodeInspector {
     }
 
     pub fn follow(&mut self, code: &Gcode, index: usize, filament: bool) {
-        self.event = None;
+        self.clear_event();
         self.filament = filament;
         if self.open
             && let Some(line) = self.line(code, Some(index))
@@ -44,6 +53,7 @@ impl CodeInspector {
 
     fn select_event(&mut self, index: usize, line: Option<usize>) {
         self.filament = false;
+        self.clear_event();
         self.event = Some((index, line));
         if let Some(line) = line {
             self.scroll.scroll_to_item(line, ScrollStrategy::Center);
@@ -52,6 +62,8 @@ impl CodeInspector {
 
     pub fn clear_event(&mut self) {
         self.event = None;
+        self.raw = None;
+        self.issue = None;
     }
 
     pub fn refresh(
@@ -90,7 +102,7 @@ impl CodeInspector {
     }
 
     fn publish(&mut self, code: &Gcode, current: Option<usize>) {
-        self.event = None;
+        self.clear_event();
         if let Some(i) = current {
             // Derive the new line from the move. A retraction edit may
             // have inserted or removed any number of preceding lines.
@@ -103,7 +115,70 @@ impl CodeInspector {
     }
 }
 
+fn number(v: Option<f64>, decimals: usize) -> String {
+    v.map_or_else(|| "?".into(), |v| format!("{v:.decimals$}"))
+}
+
+fn state_row(label: &'static str, state: State) -> gpui::Div {
+    let [x, y, z] = state.xyz.map(|v| number(v, 3));
+    let mode = |m| if m == Mode::Absolute { "abs" } else { "rel" };
+    let tool = state.tool.map_or_else(|| "?".into(), |t| t.to_string());
+    let fans = state
+        .fans
+        .map(|v| v.map_or_else(|| "?".into(), |p| p.to_string()))
+        .join("/");
+    div()
+        .flex()
+        .flex_col()
+        .gap_0p5()
+        .child(div().child(format!("{label}  X{x} Y{y} Z{z}  E{}", number(state.e, 6))))
+        .child(div().text_color(rgb(TEXT_DIM)).child(format!(
+            "XYZ {} · E {} · {} · F{} · T{tool}",
+            mode(state.xyz_mode),
+            mode(state.extrusion_mode()),
+            if state.millimetres { "mm" } else { "in" },
+            number(state.feed, 2)
+        )))
+        .child(div().text_color(rgb(TEXT_DIM)).child(format!(
+            "Nozzle {}° · Bed {}° · Fans {fans}",
+            number(state.nozzle, 0),
+            number(state.bed, 0)
+        )))
+}
+
+fn replay_state(step: Step) -> gpui::Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .bg(rgb(FIELD_BG))
+        .rounded_md()
+        .font_family("Menlo")
+        .text_size(px(11.))
+        .line_height(px(14.))
+        .child(state_row("Before", step.before))
+        .child(state_row("After ", step.after))
+        .child(div().text_color(rgb(0x8bcaff)).child(format!(
+            "Distance {} mm · ΔE {} mm",
+            number(step.distance, 3),
+            number(step.delta_e, 6)
+        )))
+}
+
 impl Slicer {
+    fn inspect_line(&mut self, line: usize, issue: Option<usize>, cx: &mut Context<Self>) {
+        self.playback.current = None;
+        self.code_inspector.clear_event();
+        self.code_inspector.raw = Some(line);
+        self.code_inspector.issue = issue;
+        self.code_inspector
+            .scroll
+            .scroll_to_item(line, ScrollStrategy::Center);
+        self.changed(cx);
+    }
+
     pub(super) fn open_gcode(&mut self, cx: &mut Context<Self>) {
         let Some(r) = &self.slices.result else { return };
         self.code_inspector.open = true;
@@ -210,7 +285,7 @@ impl Slicer {
             .child(header)
             .child(
                 hint(if r.plan.composition.is_some() {
-                    "Inspection only · X1 Carbon · select a green line to view its template".into()
+                    "Inspection only · X1 Carbon · select a line to inspect it".into()
                 } else {
                     format!(
                         "Inspection only · {:?} · generic startup and shutdown",
@@ -298,6 +373,81 @@ impl Slicer {
         if code.line_count() == 0 {
             return panel.child(hint("No path commands on this plate."));
         }
+        let mut extra = 0.;
+        if let Some(checks) = r.checks() {
+            let count = checks.issues.len();
+            let current = self.code_inspector.issue.filter(|&i| i < count);
+            let mut controls = div().flex().items_center().justify_between().child(format!(
+                "{} errors · {} unknown effects",
+                checks.errors(),
+                checks.unknowns()
+            ));
+            if count > 0 {
+                let prev = current.map_or(count - 1, |i| (i + count - 1) % count);
+                let next = current.map_or(0, |i| (i + 1) % count);
+                let jump = |id, label, index: usize| {
+                    let line = checks.issues[index].line;
+                    small_button(id, label)
+                        .on_click(cx.listener(move |s, _, _, cx| s.inspect_line(line, Some(index), cx)))
+                };
+                controls =
+                    controls.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(jump("prev-check", "‹", prev))
+                            .child(current.map_or_else(
+                                || format!("{count} issues"),
+                                |i| format!("{} / {count}", i + 1),
+                            ))
+                            .child(jump("next-check", "›", next)),
+                    );
+            }
+            panel = panel.child(controls);
+            extra += 32.;
+            let issue = current
+                .map(|i| &checks.issues[i])
+                .or_else(|| checks.issues.iter().find(|i| Some(i.line) == active));
+            if let Some(issue) = issue {
+                panel = panel.child(
+                    hint(format!(
+                        "{} ×{} · first at L{}",
+                        issue.message,
+                        issue.count,
+                        issue.line + 1
+                    ))
+                    .text_color(rgb(WARN)),
+                );
+                extra += 36.;
+            }
+            if issue.is_none()
+                && let Some(instruction) = active.and_then(|i| r.instruction(i))
+            {
+                let message = match instruction {
+                    slicer::replay::Instruction::Unknown(_) => {
+                        Some("Firmware effects unknown · state carried forward")
+                    }
+                    slicer::replay::Instruction::Invalid(_) => {
+                        Some("Malformed instruction · state carried forward")
+                    }
+                    _ => None,
+                };
+                if let Some(message) = message {
+                    panel = panel.child(hint(message).text_color(rgb(WARN)));
+                    extra += 26.;
+                }
+            }
+            if let Some(step) = active.and_then(|i| r.line_state(i)) {
+                panel = panel.child(replay_state(step));
+                extra += 132.;
+            } else {
+                panel = panel.child(hint(
+                    "Select a line for before and after state. Firmware branches are unverified.",
+                ));
+                extra += 36.;
+            }
+        }
         let status = match (active, self.playback.current) {
             (Some(line), Some(i)) => format!(
                 "Line {} · move {} · layer {}",
@@ -305,6 +455,9 @@ impl Slicer {
                 group_thousands(i + 1),
                 self.top_layer + 1
             ),
+            (Some(line), None) if self.code_inspector.raw.is_some() => {
+                format!("Line {}", group_thousands(line + 1))
+            }
             (Some(line), None) => format!("Line {} · machine event", group_thousands(line + 1)),
             _ if self.playback.count == 0 => "Move playback unavailable".into(),
             _ => "Select a command to show its move".into(),
@@ -357,11 +510,15 @@ impl Slicer {
                                     .child((line + 1).to_string()),
                             )
                             .child(div().flex_none().child(text.to_owned()));
-                        row.when(procedure, |d| {
-                            d.cursor_pointer().hover(|d| d.bg(rgb(0x30443e))).on_click(
-                                cx.listener(move |s, _, _, cx| s.inspect_procedure_line(line, cx)),
-                            )
-                        })
+                        row.when(
+                            code.event_for_line(line).is_none()
+                                && movement.is_none_or(|i| i >= s.playback.count),
+                            |d| {
+                                d.cursor_pointer().hover(|d| d.bg(rgb(0x30443e))).on_click(
+                                    cx.listener(move |s, _, _, cx| s.inspect_line(line, None, cx)),
+                                )
+                            },
+                        )
                         .when_some(code.event_for_line(line), |d, i| {
                             d.cursor_pointer()
                                 .when(!selected, |d| d.hover(|d| d.bg(rgb(0x343a42))))
@@ -389,7 +546,7 @@ impl Slicer {
         .with_width_from_item(code.widest_line())
         .track_scroll(&self.code_inspector.scroll)
         .size_full();
-        let height = (f32::from(self.viewport_bounds.size.height) - top - 294.).clamp(96., 512.);
+        let height = (f32::from(self.viewport_bounds.size.height) - top - 294. - extra).clamp(96., 512.);
         panel
             .child(
                 div()
@@ -399,7 +556,26 @@ impl Slicer {
                     .h(px(height))
                     .child(rows),
             )
-            .child(div().flex().justify_between().child(status).child(hint(range)))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(status)
+                    .when_some(
+                        active.filter(|&i| code.procedure_for_line(i).is_some()),
+                        |d, line| {
+                            d.child(
+                                small_button("gcode-source", "Template source ›")
+                                    .text_color(rgb(ACCENT_HOVER))
+                                    .on_click(
+                                        cx.listener(move |s, _, _, cx| s.inspect_procedure_line(line, cx)),
+                                    ),
+                            )
+                        },
+                    )
+                    .child(hint(range)),
+            )
     }
 }
 

@@ -108,6 +108,11 @@ pub struct ProcedurePlan {
 impl Plan {
     /// Attach the inspector branches and select the final listing policy.
     pub fn with_procedures(mut self, mut procedures: Procedures) -> Self {
+        // Reattach the checker to the new listing when a caller changes
+        // firmware policy after requesting replay.
+        if self.replay.take().is_some() {
+            return self.with_procedures(procedures).with_replay();
+        }
         let policy = procedures.policy;
         if procedures.hooks.is_empty() {
             self.procedures = None;

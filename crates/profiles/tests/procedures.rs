@@ -17,7 +17,8 @@ fn preview(s: &Slicer, r: &Registry, j: &Job, p: &Plate, sequence: Sequence) -> 
     o.planning.sequence = sequence;
     let plan = s
         .plan_in_area(p, o.slice, o.strength, &Default::default(), o.planning, res.area)
-        .with_procedures(res.procedures);
+        .with_procedures(res.procedures)
+        .with_replay();
     s.slice(plan, &AtomicBool::new(false)).unwrap()
 }
 fn hook<'a>(r: &'a Report, name: &str) -> &'a ProcedurePorts {
@@ -354,6 +355,11 @@ fn installed_jobs_inspect_procedures() {
             plate()
         };
         let a = preview(&s, &r, &j, &p, Sequence::ByLayer);
+        let checks = a.checks().unwrap();
+        assert!(!checks.blocked, "{:?}", a.gcode.diagnostics);
+        assert_eq!(checks.checked_moves, a.machine.print.moves.len());
+        assert_eq!(checks.checked_commands, a.job.body.steps.len());
+        assert_eq!(checks.errors(), 0, "{model} · {:?}", checks.issues);
         let procedures = a.plan.procedures.as_ref().unwrap();
         let count = a.run.output(&procedures.facts).unwrap().runs.len();
         assert_eq!(count, a.machine.print.by_layer.runs.len());
@@ -436,6 +442,9 @@ fn installed_jobs_inspect_procedures() {
             capture.overrides.time_lapse = true;
             let t = preview(&s, &r, &capture, &p, Sequence::ByLayer);
             let timed = t.plan.composition.as_ref().unwrap();
+            let checks = t.checks().unwrap();
+            assert_eq!(checks.checked_commands, t.job.body.steps.len());
+            assert_eq!(checks.errors(), 0, "{model} time-lapse · {:?}", checks.issues);
             assert_eq!(t.run.output(&timed.schedule).unwrap().len(), count * 2 + 4);
             assert!(t.gcode.diagnostics.is_empty(), "{:?}", t.gcode.diagnostics);
             let mut snapshots = std::collections::BTreeSet::new();

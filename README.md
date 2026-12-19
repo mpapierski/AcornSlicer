@@ -13,8 +13,9 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
 |---|---|---|
 | `crates/mesh` | binary + ASCII STL parser, `Aabb`, `Plate` scene (drop to z=0, grid arrange, ray pick), planar slicer (`slice_plate`) | none (wasm-friendly) |
 | `crates/pipeline` | Typed computation graph, content fingerprints, shared work and execution traces | blake3, rayon |
-| `crates/slicer` | FDM stages, per-object options, integer polygon operations, print planning, G-code and procedure previews | mesh, pipeline, clipper2-rust, gcode-template |
+| `crates/slicer` | FDM stages, per-object options, integer polygon operations, print planning, G-code and procedure previews | mesh, pipeline, clipper2-rust, gcode-template, gcode |
 | `crates/profiles` | Local printer, tool, process, material and firmware presets, inheritance, provenance, compatibility and template inputs | mesh, slicer, serde_json, gcode-template |
+| `crates/gcode` | Typed line parser, modal machine state and motion replay | none |
 | `crates/gcode-template` | Standalone Bambu-style template compiler, dependency projection, text expansion and tracing | memchr, rand, regex, regex-syntax |
 | `crates/viewport` | Z-up camera, lit meshes, bed, path preview and stage inspection with 4× MSAA | wgpu, glam, slicer |
 | `crates/app` | GPUI binary `slicer` with Prepare and Preview tabs, settings, Slices inspector and layer slider | gpui, gpui_platform, mesh, profiles, slicer, viewport |
@@ -85,7 +86,7 @@ interface, wgpu (Metal) for a hardware-rendered plate viewport.
     in yellow. Retract and prime lines select the move immediately following
     them. Drag the move slider or use ←/→ to follow the motion in the listing.
     Switch from **Plain** to **Annotated**, then return to **Slices**.
-    Only the **G-code** node should run on the first change. Click a blue
+    The first change reruns **G-code** and downstream inspection. Click a blue
     machine command or use **‹ Event** and **Event ›** to step through
     startup, target changes, cooling waits and shutdown.
 11. In **Process → Global → Job**, change the initial nozzle temperature.
@@ -257,6 +258,8 @@ generic       PrintJob + linear E mapping + firmware + style → G-code
 X1 Carbon     runs + time-lapse selection → hook schedule
               job events + hook schedule + scheduled expansions → composition
               PrintJob + composition + linear E mapping + firmware + style → G-code
+inspection    listing → block ranges → parallel parsing → ordered state replay
+              replay + listing source map + PrintJob + linear E mapping + firmware → checks
 ```
 
 The slicer rounds local XY to integer micrometres, unions closed contours
@@ -419,7 +422,7 @@ for target changes and shuts down each heater separately. Klipper uses
 active tool. Unsupported dialects, unavailable requested bed or fan features,
 missing nozzle targets and lack of relative E support produce diagnostics
 and an empty listing. The typed job and geometry remain inspectable.
-Changing dialect or annotation style affects only this final stage.
+Changing dialect or annotation style reuses the print job and updates the listing and its inspection.
 
 The emitter converts deposition and startup prime volume to linear E with
 the selected filament diameter. XYZ retains integer micrometre precision.
@@ -438,11 +441,56 @@ parking have no printer-specific safety certification. The generic listing
 includes no vendor scripts or tool changes. File export and printer
 controls remain out of scope.
 
+### G-code replay and checks
+
+The desktop preview enables `Plan::with_replay()`. Headless callers can add it
+before or after `with_procedures`. The inputs are the final listing and the
+typed plan. No replay stage feeds the emitter or changes the print job.
+
+- **Listing blocks** records byte ranges and text fingerprints. A new
+  procedure invocation, job event or body starts a new block. Long runs
+  split every 256 lines. The ranges share the published listing.
+- **Parse G-code** parses blocks in parallel. Identical text shares a cache
+  entry across source positions, jobs and firmware variants.
+- **Replay** uses `Port::scan_items` in execution order. Each key includes
+  the parsed block and incoming machine state. Subsequent blocks can be
+  reused as soon as both inputs match. A change to shutdown leaves earlier
+  blocks reusable. The trace index on these ports is a block ordinal.
+- **Check moves** compares replayed XYZ, feed and relative E to each planned
+  deposit, travel, retract and prime, accounting for machine origin and
+  output rounding. It checks startup homing and temperature waits, fan and
+  heater targets, retained events, state changes across layer and snapshot
+  procedures, and the transition to shutdown. This final comparison runs
+  over the assembled job when its inputs change.
+
+Open **Slices → G-code** and select any line. The inspector reconstructs
+before and after state from the nearest cached block boundary. Positions,
+distances and linear E use mm. Feed uses mm/min, temperatures are commanded
+°C targets and the four fan values are PWM channels 0 through 3. A question
+mark indicates an unknown value. The issue arrows navigate to the first
+occurrence of each grouped diagnostic, with definite errors first.
+
+The standalone `gcode` crate accepts linear motion, [XY arcs with I/J centre
+offsets](https://marlinfw.org/docs/gcode/G002-G003.html) including Z lifts,
+axis modes, homing, G92 offsets, temperatures, fans, tools and common
+synchronisation commands. It distinguishes [Marlin extrusion mode
+resets](https://marlinfw.org/docs/gcode/M083.html) from [Klipper move
+semantics](https://github.com/Klipper3d/klipper/blob/master/klippy/extras/gcode_move.py#L132-L190).
+Unrecognised commands preserve their original line and leave tracked values
+unchanged. Firmware conditionals are read in file order. Unknown effects
+are reported separately from malformed commands or proven mismatches.
+A clean comparison cannot establish that the printer will follow this path.
+
+`report.checks()` provides the counts, grouped issues and blocked flag.
+`report.instruction(line)` and `report.line_state(line)` use zero-based lines.
+An empty plate has no commands to check. Blocked emission keeps the original
+diagnostics and has no line states.
+
 ### X1 Carbon composition
 
 Select **Bambu Lab X1 Carbon**, then **Process → Global → Job → Firmware → Profile**. In
-**Slices → G-code**, click a green line to open the corresponding template
-source, highlighted at the original line. The inspector follows the printed
+**Slices → G-code**, click a green line to inspect its state and choose
+**Template source ›** to open the template at the original line. The inspector follows the printed
 layer and object for that occurrence. Blue lines select retained machine
 events. **Marlin** and **Klipper** select the generic alternatives.
 
@@ -465,8 +513,8 @@ indices. The following order applies to a nonempty, single-filament job.
 The startup and shutdown order follows Bambu Studio's
 [filament startup](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L3000-L3029)
 and [shutdown](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L3367-L3385)
-sequence. Vendor commands remain opaque text. The preview does not model
-their movements, time, material, firmware state or collision clearance.
+sequence. Replay interprets the supported commands within these procedures.
+Time, material and collision estimates still cover the planned job only.
 It does not plan an AMS swap or a wipe tower. Never print this listing.
 
 Headless clients attach `resolved.procedures` with `Plan::with_procedures`.
@@ -612,8 +660,9 @@ parallel. After a burst of edits the app waits 120 ms before starting a new
 request. An in-progress stage finishes for reuse, and only the latest
 revision can replace the preview.
 
-The process-local cache keeps multiple versions under an estimated 256 MiB
-budget, evicting least recently used results. The active report retains its
+The process-local cache keeps multiple versions under an estimated 384 MiB
+budget, evicting least recently used results. Set a different byte budget
+with `Slicer::with_cache_budget(bytes)`. The active report retains its
 own references. GPU buffers are shared by feature and geometry while live,
 with XY placement supplied separately. Preview uploads run on a worker in
 chunks of at most 8 MiB. If the combined preview and inspector geometry
@@ -762,6 +811,35 @@ templates to expand, verifies source mappings and layer boundaries, and
 switches between vendor, time-lapse and generic listings.
 `cargo test -p slicer --test composition` exercises both print sequences,
 cache reuse and failure handling without an installed bundle.
+
+Run `cargo test -p gcode -p slicer --test replay` for line parsing, state,
+round trips, deliberately broken procedures and cache convergence.
+The installed-profile test also checks the X1 Carbon listing with and
+without time-lapse.
+
+### Comparing a reference slice
+
+For a model-only comparison, slice the same unscaled
+STL in Bambu Studio with its X1 Carbon 0.4 mm, 0.20 mm Standard and PLA
+Basic presets. Use a single filament, textured PEI and the same orientation.
+Pass the plate G-code from the sliced 3MF and optional one-based layers
+to the comparison example.
+
+```sh
+cargo run -p profiles --example compare_x1c -- 3DBenchy.stl plate_1.gcode 38 39 43 > comparison.json
+```
+
+The example resolves the installed profiles and writes JSON to stdout.
+Set `SLICER_COMPARE_CACHE=1` for a warm run and a shutdown-only edit.
+It uses our source maps and Bambu Studio's `CHANGE_LAYER` and `FEATURE`
+comments. Positive E on a moving path counts as deposition. Travel includes
+non-depositing wipes and Z lifts between the first and last deposits.
+Consecutive negative E commands count as one retraction until E advances.
+Inspect unknown opcodes, invalid lines and unresolved lengths before using
+the totals. The reference header includes the slicer's own estimates,
+which have different accounting boundaries. See the [Benchy comparison](docs/benchy-x1c.md).
+
+### Template benchmarks and pipeline tests
 
 Run `cargo bench -p gcode-template --bench parse` to measure templates/s,
 MiB/s and µs/template for four synthetic workloads. The timer includes

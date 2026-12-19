@@ -10,6 +10,7 @@ pub use job::{
 mod cooling;
 pub use cooling::{CoolingPlan, LayerControl, LayerTime, SlowdownSettings};
 mod gcode;
+pub mod replay;
 pub use gcode::{Dialect, Firmware, Gcode, GcodeStyle, ProcedureLine};
 mod geometry;
 mod kinematics;
@@ -260,6 +261,7 @@ pub struct Branch {
     pub order: LayerPort<LocalOrder>,
 }
 pub struct Plan {
+    pub replay: Option<replay::ReplayPlan>,
     pub procedures: Option<procedures::ProcedurePlan>,
     pub composition: Option<procedures::CompositionPlan>,
     runs: Port<Vec<LayerRun>>,
@@ -318,13 +320,20 @@ pub struct Slicer {
 }
 impl Default for Slicer {
     fn default() -> Self {
-        Self {
-            engine: pipeline::Engine::new(256 << 20),
-            assets: Arc::default(),
-        }
+        // Retain a Benchy job, several firmware listings and their replay
+        // checkpoints when switching between profile and generic previews.
+        Self::with_cache_budget(384 << 20)
     }
 }
 impl Slicer {
+    /// Estimated retained artifact bytes, excluding live reports and GPU buffers.
+    pub fn with_cache_budget(bytes: usize) -> Self {
+        Self {
+            engine: pipeline::Engine::new(bytes),
+            assets: Arc::default(),
+        }
+    }
+
     pub fn plan(
         &self,
         plate: &Plate,
@@ -542,6 +551,7 @@ impl Slicer {
                 firmware: settings.firmware,
             });
         Plan {
+            replay: None,
             procedures: None,
             composition: None,
             runs,
@@ -578,6 +588,10 @@ impl Slicer {
             .select("Preview", |p| &p.0);
         let preview = match &plan.procedures {
             Some(p) => preview.zip(&p.all).select("Preview with procedures", |v| &v.0),
+            None => preview,
+        };
+        let preview = match &plan.replay {
+            Some(p) => preview.zip(&p.check).select("Preview with replay", |v| &v.0),
             None => preview,
         };
         let run = self.engine.evaluate(&preview, superseded)?;

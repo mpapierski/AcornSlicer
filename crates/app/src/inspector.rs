@@ -522,6 +522,19 @@ impl Slicer {
         for issue in &r.gcode.diagnostics {
             panel = panel.child(hint(format!("G-code blocked · {issue}")).text_color(rgb(WARN)));
         }
+        if let Some(checks) = r.checks().filter(|c| c.checked_commands > 0 || c.errors() > 0) {
+            panel = panel.child(
+                hint(format!(
+                    "Replay · {} moves · {} errors · {} unknown",
+                    group_thousands(checks.checked_moves),
+                    checks.errors(),
+                    checks.unknowns()
+                ))
+                .when(checks.errors() + checks.unknowns() > 0, |d| {
+                    d.text_color(rgb(WARN))
+                }),
+            );
+        }
         let warnings = &r.machine.validation.warnings;
         if !warnings.is_empty() && self.inspection != Some(Selection::Validation) {
             panel = panel.child(self.warning_card(r, cx));
@@ -771,6 +784,10 @@ impl Slicer {
                             | Selection::HookSchedule
                             | Selection::Compose
                             | Selection::Gcode
+                            | Selection::Listing
+                            | Selection::Parse
+                            | Selection::Replay
+                            | Selection::CheckMoves
                     ),
                     |d| {
                         d.child(
@@ -919,6 +936,16 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             .child("Scan direction")
             .child(hint("Even layer indices use X, odd indices use Y."))
             .child(prop_row("Feeds", "Top skin, bottom skin and infill"));
+    }
+    if matches!(key, Selection::Parse | Selection::Replay) {
+        let stats = r.run.stats(port);
+        return info
+            .child(port.name)
+            .child(hint(port.settings.clone()))
+            .child(prop_row("Blocks", group_thousands(stats.logical)))
+            .child(prop_row("Computed", group_thousands(stats.computed)))
+            .child(prop_row("Reused", group_thousands(stats.reused)))
+            .child(prop_row("Shared", group_thousands(stats.joined)));
     }
     let local = matches!(key, Selection::Split | Selection::Order);
     let Some(event) = r.run.event(port, local.then_some(layer)) else {
@@ -1248,6 +1275,42 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             for issue in &composed.diagnostics {
                 info = info.child(hint(issue.clone()).text_color(rgb(WARN)));
             }
+        }
+        Selection::Listing => {
+            let blocks = r.run.output(&r.plan.replay.as_ref().unwrap().blocks).unwrap();
+            info = info
+                .child(prop_row("Blocks", group_thousands(blocks.len())))
+                .child(hint("Each procedure and machine event begins a new block."));
+        }
+        Selection::CheckMoves => {
+            let checks = r.checks().unwrap();
+            info = info
+                .child(prop_row("XYZ moves", group_thousands(checks.checked_moves)))
+                .child(prop_row(
+                    "Body commands",
+                    group_thousands(checks.checked_commands),
+                ))
+                .child(prop_row("Errors", group_thousands(checks.errors())))
+                .child(prop_row("Unknown effects", group_thousands(checks.unknowns())));
+            if checks.blocked {
+                info = info.child(hint("Blocked by emission diagnostics.").text_color(rgb(WARN)));
+            } else if checks.checked_commands == 0 {
+                info = info.child(hint("No body to verify."));
+            }
+            for issue in checks.issues.iter().take(3) {
+                info = info.child(
+                    hint(format!(
+                        "L{} · {} ×{}",
+                        issue.line + 1,
+                        issue.message,
+                        issue.count
+                    ))
+                    .text_color(rgb(WARN)),
+                );
+            }
+            info = info.child(hint(
+                "Linear replay only. Firmware branches and physical effects are unverified.",
+            ));
         }
         Selection::Gcode => {
             info = info

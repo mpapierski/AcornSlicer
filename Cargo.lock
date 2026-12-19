@@ -1433,6 +1433,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "gcode"
+version = "0.1.0"
+
+[[package]]
 name = "gcode-template"
 version = "0.1.0"
 dependencies = [
@@ -4377,6 +4381,7 @@ name = "slicer"
 version = "0.1.0"
 dependencies = [
  "clipper2-rust",
+ "gcode",
  "gcode-template",
  "mesh",
  "pipeline",

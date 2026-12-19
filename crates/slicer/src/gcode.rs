@@ -516,3 +516,73 @@ impl Emit {
         Ok(code)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mesh::{Mesh, Plate};
+    use pipeline::Port;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn replay_detects_corrupt_deposition_bytes_even_when_source_maps_are_intact() {
+        let s = crate::Slicer::default();
+        let mut plate = Plate::default();
+        plate.add("test", Mesh::cuboid([0.; 3], [8., 8., 1.])).unwrap();
+        let plan = || {
+            s.plan(
+                &plate,
+                Default::default(),
+                Default::default(),
+                &Default::default(),
+            )
+        };
+        let cancel = AtomicBool::new(false);
+        let r = s.slice(plan(), &cancel).unwrap();
+        for (field, message) in [(" X", "XYZ"), (" E", "Filament"), (" F", "Feed")] {
+            let mut code = Firmware::default()
+                .emit(&r.job, &r.machine.filament.mapping, GcodeStyle::Plain)
+                .unwrap();
+            let line = code
+                .motion_lines
+                .iter()
+                .copied()
+                .find(|&n| code.line(n).unwrap().contains(" E"))
+                .unwrap();
+            let digit = code.line_ends[line - 1] + code.line(line).unwrap().find(field).unwrap() + 2;
+            let replacement = if code.text.as_bytes()[digit] == b'9' {
+                "8"
+            } else {
+                "9"
+            };
+            code.text.replace_range(digit..digit + 1, replacement);
+            let mut p = plan();
+            p.gcode = Port::source("Altered listing", Artifact::new(code));
+            let broken = s.slice(p.with_replay(), &cancel).unwrap();
+            let checks = broken.checks().unwrap();
+            assert!(
+                checks
+                    .issues
+                    .iter()
+                    .any(|issue| issue.line == line && issue.message.starts_with(message)),
+                "{:?}",
+                checks.issues
+            );
+        }
+        let mut code = Firmware::default()
+            .emit(&r.job, &r.machine.filament.mapping, GcodeStyle::Plain)
+            .unwrap();
+        code.text = code.text.replacen("G90\n", "G17\n", 1);
+        let mut p = plan();
+        p.gcode = Port::source("Missing G90", Artifact::new(code));
+        let broken = s.slice(p.with_replay(), &cancel).unwrap();
+        assert!(
+            broken
+                .checks()
+                .unwrap()
+                .issues
+                .iter()
+                .any(|issue| issue.message.contains("body mode setup"))
+        );
+    }
+}

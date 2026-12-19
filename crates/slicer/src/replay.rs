@@ -1,0 +1,704 @@
+//! Optional, read-only verification of the bytes emitted by this plan.
+//! Cache keys omit absolute line numbers. Diagnostics get their offsets only
+//! when the checked blocks are assembled into a publication.
+use crate::{
+    Command, Dialect, FilamentMapping, Firmware, Gcode, Heater, JobAction, JobPhase, Plan, Position,
+    PrintJob, Report,
+    procedures::{HookKind, ScheduledCall},
+};
+pub use ::gcode::{self as language, Instruction, Mode, State, Step};
+use pipeline::{Artifact, Fingerprint, Port, Result, Stage};
+use std::hash::{Hash, Hasher};
+
+const BLOCK: usize = 256;
+type Blocks<T> = Vec<Artifact<T>>;
+
+pub struct ReplayPlan {
+    pub blocks: Port<Vec<BlockRange>>,
+    pub parse: Port<Blocks<Parsed>>,
+    pub replay: Port<Blocks<Replayed>>,
+    pub check: Port<Checks>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Body,
+    Hook(ScheduledCall),
+    Event(usize),
+    Header,
+}
+
+fn section(code: &Gcode, line: usize) -> Section {
+    if let Some(p) = code.procedure_for_line(line) {
+        Section::Hook(p.call)
+    } else if let Some(i) = code.event_for_line(line) {
+        Section::Event(i)
+    } else if code.move_for_line(line).is_some() {
+        Section::Body
+    } else {
+        Section::Header
+    }
+}
+
+/// A range in the published listing. Keep a single copy of the large
+/// motion text, even when several firmware variants are cached.
+#[derive(Clone, Hash)]
+pub struct BlockRange {
+    pub bytes: std::ops::Range<usize>,
+    digest: Fingerprint,
+}
+
+#[derive(Hash)]
+struct Split;
+impl Stage for Split {
+    type Input = Gcode;
+    type Output = Vec<BlockRange>;
+    const NAME: &'static str = "Listing blocks";
+    fn settings(&self) -> String {
+        format!("Up to {BLOCK} lines per block")
+    }
+    fn bytes(out: &Self::Output) -> usize {
+        out.capacity() * size_of::<BlockRange>()
+    }
+    fn run(&self, code: &Gcode) -> Result<Self::Output> {
+        let mut result = Vec::new();
+        let mut previous = Section::Header;
+        let mut start = 0;
+        let mut end = 0;
+        let mut count = 0;
+        let range = |bytes: std::ops::Range<usize>| {
+            let text = &code.as_str()[bytes.clone()];
+            BlockRange {
+                digest: Fingerprint::of(&text),
+                bytes,
+            }
+        };
+        for (line, text) in code.as_str().split_inclusive('\n').enumerate() {
+            let kind = section(code, line);
+            if count == BLOCK || (count > 0 && kind != previous) {
+                result.push(range(start..end));
+                start = end;
+                count = 0;
+            }
+            end += text.len();
+            previous = kind;
+            count += 1;
+        }
+        if count > 0 {
+            result.push(range(start..end));
+        }
+        Ok(result)
+    }
+}
+
+// This view lives only in the current evaluation. Parse outputs own their
+// instructions and never pin a previous variant's entire G-code listing.
+struct SourceBlock {
+    code: Artifact<Gcode>,
+    range: BlockRange,
+}
+impl Hash for SourceBlock {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.range.digest.hash(state)
+    }
+}
+
+pub struct Parsed {
+    digest: Fingerprint,
+    pub instructions: Vec<Instruction>,
+}
+impl Hash for Parsed {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.digest.hash(state)
+    }
+}
+
+#[derive(Hash)]
+struct Parse;
+impl Stage for Parse {
+    type Input = SourceBlock;
+    type Output = Parsed;
+    const NAME: &'static str = "Parse G-code";
+    fn settings(&self) -> String {
+        format!("Up to {BLOCK} lines · split at procedure and job boundaries")
+    }
+    fn run(&self, block: &SourceBlock) -> Result<Parsed> {
+        let text = &block.code.as_str()[block.range.bytes.clone()];
+        Ok(Parsed {
+            digest: block.range.digest,
+            instructions: text.lines().map(language::parse).collect(),
+        })
+    }
+    fn bytes(out: &Parsed) -> usize {
+        out.instructions.capacity() * size_of::<Instruction>()
+            + out
+                .instructions
+                .iter()
+                .map(|i| match i {
+                    Instruction::Invalid(s) | Instruction::Unknown(s) => s.capacity(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Hash)]
+pub struct Issue {
+    pub severity: Severity,
+    /// First affected line, zero based.
+    pub line: usize,
+    pub message: String,
+    pub count: usize,
+}
+
+#[derive(Default, Hash)]
+pub struct Checks {
+    pub checked_moves: usize,
+    pub checked_commands: usize,
+    pub issues: Vec<Issue>,
+    pub blocked: bool,
+    starts: Vec<usize>,
+}
+impl Checks {
+    pub fn errors(&self) -> usize {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == Severity::Error)
+            .map(|i| i.count)
+            .sum()
+    }
+    pub fn unknowns(&self) -> usize {
+        self.issues
+            .iter()
+            .filter(|i| i.severity == Severity::Unknown)
+            .map(|i| i.count)
+            .sum()
+    }
+    fn note(&mut self, line: usize, severity: Severity, message: impl Into<String>) {
+        let message = message.into();
+        if let Some(old) = self
+            .issues
+            .iter_mut()
+            .find(|i| i.severity == severity && i.message == message)
+        {
+            old.count += 1;
+        } else {
+            self.issues.push(Issue {
+                line,
+                severity,
+                message,
+                count: 1,
+            });
+        }
+    }
+}
+
+// Quantize only at the emitter's precision for comparison. UI inspection
+// replays at full precision from the nearest cached entry state.
+#[derive(Hash)]
+struct Sample {
+    xyz_nm: Option<[i64; 3]>,
+    delta_nm: Option<i64>,
+    feed_milli: Option<i64>,
+}
+fn nm(mm: f64) -> i64 {
+    (mm * 1e6).round() as i64
+}
+fn xyz(state: &State) -> Option<[i64; 3]> {
+    let [Some(x), Some(y), Some(z)] = state.xyz else {
+        return None;
+    };
+    Some([x, y, z].map(nm))
+}
+#[derive(Hash)]
+pub struct Replayed {
+    pub before: State,
+    pub after: State,
+    samples: Vec<Option<Sample>>,
+    net_e: i64,
+    setup: Setup,
+    barrier: Option<Barrier>,
+    notes: Vec<(usize, Severity, String)>,
+}
+#[derive(Default, Hash)]
+struct Setup {
+    metric: bool,
+    absolute_xyz: bool,
+    relative_e: bool,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum Barrier {
+    Finish,
+    DwellMicros(u64),
+}
+#[derive(Hash)]
+struct Replay;
+impl Stage for Replay {
+    type Input = (Artifact<Parsed>, Artifact<State>);
+    type Output = Replayed;
+    const NAME: &'static str = "Replay";
+    fn settings(&self) -> String {
+        "Ordered blocks · modal state, motion, filament and targets".into()
+    }
+    fn run(&self, (block, initial): &Self::Input) -> Result<Replayed> {
+        let mut state = **initial;
+        let mut samples = Vec::with_capacity(block.instructions.len());
+        let mut notes = Vec::new();
+        let mut net_e = 0i64;
+        let mut setup = Setup::default();
+        for (i, instruction) in block.instructions.iter().enumerate() {
+            let step = state.apply(instruction);
+            if let Some(e) = step.delta_e {
+                net_e = net_e.saturating_add(nm(e));
+            }
+            samples.push(match instruction {
+                Instruction::Millimetres(true) => {
+                    setup.metric = true;
+                    None
+                }
+                Instruction::AbsoluteXyz(true) => {
+                    setup.absolute_xyz = true;
+                    None
+                }
+                Instruction::AbsoluteE(false) => {
+                    setup.relative_e = true;
+                    None
+                }
+                Instruction::Arc { .. } if step.distance.is_none() => {
+                    notes.push((i, Severity::Unknown, "Arc length unavailable".into()));
+                    None
+                }
+                Instruction::Linear { .. } => Some(Sample {
+                    xyz_nm: xyz(&state),
+                    delta_nm: step.delta_e.map(nm),
+                    feed_milli: state.feed.map(|v| (v * 1000.).round() as i64),
+                }),
+                Instruction::Invalid(_) => {
+                    notes.push((i, Severity::Error, "Malformed instruction".into()));
+                    None
+                }
+                Instruction::Unknown(s) => {
+                    let opcode = s
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("?")
+                        .chars()
+                        .take(32)
+                        .collect::<String>();
+                    notes.push((
+                        i,
+                        Severity::Unknown,
+                        format!("{opcode} · firmware effects unknown"),
+                    ));
+                    None
+                }
+                _ => None,
+            });
+        }
+        Ok(Replayed {
+            before: **initial,
+            after: state,
+            samples,
+            net_e,
+            setup,
+            barrier: match block.instructions.as_slice() {
+                [Instruction::Finish] => Some(Barrier::Finish),
+                [Instruction::DwellMs(ms)] => Some(Barrier::DwellMicros((ms * 1000.).round() as u64)),
+                _ => None,
+            },
+            notes,
+        })
+    }
+    fn bytes(out: &Replayed) -> usize {
+        size_of::<Replayed>()
+            + out.samples.capacity() * size_of::<Option<Sample>>()
+            + out.notes.capacity() * size_of::<(usize, Severity, String)>()
+            + out.notes.iter().map(|n| n.2.capacity()).sum::<usize>()
+    }
+}
+
+#[derive(Hash)]
+struct Check {
+    firmware: Firmware,
+}
+
+fn modes(checks: &mut Checks, line: usize, state: &State) {
+    if !state.millimetres {
+        checks.note(line, Severity::Error, "Expected millimetres (G21)")
+    }
+    if state.xyz_mode != Mode::Absolute {
+        checks.note(line, Severity::Error, "Expected absolute XYZ (G90)")
+    }
+    if state.extrusion_mode() != Mode::Relative {
+        checks.note(line, Severity::Error, "Expected relative extrusion (M83)")
+    }
+    if state.tool.is_some_and(|t| t != 0) {
+        checks.note(
+            line,
+            Severity::Error,
+            "Unexpected active tool in single-tool body",
+        )
+    }
+}
+
+fn hook_transition(out: &mut Checks, start: usize, before: &State, after: &State, net_e: i64) {
+    if xyz(before) != xyz(after) || before.offset != after.offset || before.homed != after.homed {
+        out.note(
+            start,
+            Severity::Error,
+            "Layer hook changed position, homing or coordinate origin",
+        );
+    }
+    if before.xyz_mode != after.xyz_mode
+        || before.extrusion_mode() != after.extrusion_mode()
+        || before.millimetres != after.millimetres
+        || before.plane != after.plane
+    {
+        out.note(start, Severity::Error, "Layer hook changed motion modes");
+    }
+    if before.tool != after.tool {
+        out.note(start, Severity::Error, "Layer hook changed active tool");
+    }
+    if net_e != 0 {
+        out.note(
+            start,
+            Severity::Error,
+            "Layer hook left unbalanced filament displacement",
+        );
+    }
+}
+
+impl Check {
+    fn machine(&self, [x, y, z]: Position) -> [i64; 3] {
+        let [u, v] = self.firmware.origin_um;
+        [(x + u) * 1000, (y + v) * 1000, z * 1000]
+    }
+
+    fn matches_event(&self, action: JobAction, block: &Replayed, mapping: &FilamentMapping) -> bool {
+        let end = &block.after;
+        match action {
+            JobAction::Home => end.homed == [true; 3],
+            JobAction::Temperature {
+                heater,
+                celsius,
+                wait,
+            } => {
+                let (target, waited) = if heater == Heater::Nozzle {
+                    (end.nozzle, end.nozzle_wait)
+                } else {
+                    (end.bed, end.bed_wait)
+                };
+                target == Some(f64::from(celsius)) && (!wait || waited)
+            }
+            JobAction::Position { to } | JobAction::Park { to } => xyz(end) == Some(self.machine(to)),
+            JobAction::Prime { hundredths_mm3 } => {
+                block.net_e == nm(mapping.length_mm(f64::from(hundredths_mm3) / 100.))
+            }
+            JobAction::HeatersOff => {
+                end.nozzle == Some(0.) && (!self.firmware.heated_bed || end.bed == Some(0.))
+            }
+            JobAction::Fan { percent } => {
+                !self.firmware.part_fan || end.fans[0] == Some(((percent * 255 + 50) / 100) as u8)
+            }
+            JobAction::MotorsOff => end.motors == Some(false),
+            JobAction::Dwell { ms } => block.barrier == Some(Barrier::DwellMicros(u64::from(ms) * 1000)),
+            JobAction::FinishMoves => block.barrier == Some(Barrier::Finish),
+        }
+    }
+}
+
+impl Stage for Check {
+    type Input = (
+        Artifact<(Artifact<Gcode>, Artifact<Blocks<Replayed>>)>,
+        Artifact<(Artifact<PrintJob>, Artifact<FilamentMapping>)>,
+    );
+    type Output = Checks;
+    const NAME: &'static str = "Check moves";
+    fn settings(&self) -> String {
+        "Body positions, feed, filament and lifecycle transitions".into()
+    }
+    fn run(&self, (listing, expected): &Self::Input) -> Result<Checks> {
+        let (code, blocks) = &**listing;
+        let (job, mapping) = &**expected;
+        let mut out = Checks {
+            blocked: !code.diagnostics.is_empty(),
+            ..Default::default()
+        };
+        if out.blocked || job.body.steps.is_empty() {
+            return Ok(out);
+        }
+        let mut expected_at = job.body.start.map(|p| self.machine(p));
+        let mut targets = [None; 2];
+        let mut events = job.events.iter().peekable();
+        let mut fan = None;
+        let mut hook_start = None;
+        let mut shutdown = false;
+        let mut setup = Setup::default();
+        let mut line = 0;
+        let mut residual = 0.;
+        let mut last_body = None;
+        for block in blocks.iter() {
+            out.starts.push(line);
+            for (relative, severity, msg) in &block.notes {
+                out.note(line + relative, *severity, msg.clone());
+            }
+            let section = section(code, line);
+            let state = &block.before;
+            // Do not mistake interpreter defaults for explicit body setup.
+            if section == Section::Header {
+                setup.metric |= block.setup.metric;
+                setup.absolute_xyz |= block.setup.absolute_xyz;
+                setup.relative_e |= block.setup.relative_e;
+            }
+            if let Section::Hook(call) = section
+                && matches!(call.kind, HookKind::LayerChange | HookKind::TimeLapse)
+            {
+                // A long hook may temporarily change state across a block
+                // boundary. Compare only once at the end of the invocation.
+                let (start, before, net) = hook_start.get_or_insert((line, *state, 0i64));
+                *net = net.saturating_add(block.net_e);
+                if code
+                    .procedure_for_line(line + block.samples.len())
+                    .is_none_or(|p| p.call != call)
+                {
+                    hook_transition(&mut out, *start, before, &block.after, *net);
+                    hook_start = None;
+                }
+            }
+            if let Section::Event(i) = section {
+                let event = &job.events[i];
+                if !self.matches_event(event.action, block, mapping) {
+                    out.note(
+                        line,
+                        Severity::Error,
+                        format!("Unexpected event result · {}", event.action.description()),
+                    )
+                }
+            }
+            let ending = match section {
+                Section::Event(i) => job.events[i].phase == JobPhase::Shutdown,
+                Section::Hook(call) => matches!(call.kind, HookKind::FilamentEnd | HookKind::MachineEnd),
+                _ => false,
+            };
+            if ending && !shutdown {
+                shutdown = true;
+                modes(&mut out, line, state);
+                if xyz(state) != expected_at {
+                    out.note(line, Severity::Error, "Position changed before shutdown")
+                }
+                if out.checked_commands != job.body.steps.len() {
+                    out.note(line, Severity::Error, "Shutdown before motion completed")
+                }
+            }
+            if section == Section::Body {
+                if shutdown {
+                    out.note(line, Severity::Error, "Motion after shutdown")
+                }
+                modes(&mut out, line, state);
+                if xyz(state) != expected_at {
+                    out.note(
+                        line,
+                        Severity::Error,
+                        "Motion discontinuity · check preceding procedure and initial positioning",
+                    )
+                }
+                while let Some(event) =
+                    events.next_if(|e| e.before_move <= out.checked_moves && e.phase != JobPhase::Shutdown)
+                {
+                    if let JobAction::Fan { percent } = event.action {
+                        fan = Some(((percent * 255 + 50) / 100) as u8);
+                    }
+                    if let JobAction::Temperature { heater, celsius, .. } = event.action {
+                        targets[usize::from(heater == Heater::Bed)] = Some(f64::from(celsius));
+                    }
+                }
+                if out.checked_commands == 0 {
+                    if !setup.absolute_xyz
+                        || !setup.relative_e
+                        || (self.firmware.dialect == Dialect::Marlin && !setup.metric)
+                    {
+                        out.note(line, Severity::Error, "Missing explicit body mode setup");
+                    }
+                    if !state.homed.iter().all(|v| *v) {
+                        out.note(line, Severity::Error, "Missing startup homing (G28)");
+                    }
+                    if !state.nozzle_wait || (targets[1].is_some_and(|t| t > 0.) && !state.bed_wait) {
+                        out.note(line, Severity::Error, "Missing startup temperature wait");
+                    }
+                }
+                if self.firmware.part_fan && fan != state.fans[0] {
+                    out.note(line, Severity::Error, "Part fan differs from planned speed")
+                }
+                if targets[0] != state.nozzle {
+                    out.note(
+                        line,
+                        Severity::Error,
+                        "Nozzle target differs from planned temperature",
+                    )
+                }
+                if targets[1].is_some() && targets[1] != state.bed {
+                    out.note(
+                        line,
+                        Severity::Error,
+                        "Bed target differs from planned temperature",
+                    )
+                }
+                for (offset, sample) in block.samples.iter().enumerate() {
+                    let at = line + offset;
+                    last_body = Some(at);
+                    let Some(&command) = job.body.steps.get(out.checked_commands) else {
+                        out.note(at, Severity::Error, "Extra body instruction");
+                        continue;
+                    };
+                    out.checked_commands += 1;
+                    let (delta, feed) = match command {
+                        Command::Extrude {
+                            to,
+                            volume_mm3,
+                            feed_mm_s,
+                        } => {
+                            expected_at = Some(self.machine(to));
+                            out.checked_moves += 1;
+                            let exact = mapping.length_mm(volume_mm3) + residual;
+                            let rounded = nm(exact);
+                            residual = exact - rounded as f64 / 1e6;
+                            (rounded, feed_mm_s)
+                        }
+                        Command::Travel { to, feed_mm_s } => {
+                            expected_at = Some(self.machine(to));
+                            out.checked_moves += 1;
+                            (0, feed_mm_s)
+                        }
+                        Command::Retract {
+                            distance_um,
+                            speed_mm_s,
+                        } => (-(distance_um as i64) * 1000, f64::from(speed_mm_s)),
+                        Command::Prime {
+                            distance_um,
+                            speed_mm_s,
+                        } => (distance_um as i64 * 1000, f64::from(speed_mm_s)),
+                    };
+                    let Some(actual) = sample else {
+                        out.note(at, Severity::Error, "Expected a linear body command");
+                        continue;
+                    };
+                    if actual.xyz_nm != expected_at {
+                        out.note(at, Severity::Error, "XYZ differs from planned position")
+                    }
+                    if actual.delta_nm != Some(delta) {
+                        out.note(
+                            at,
+                            Severity::Error,
+                            "Filament displacement differs from planned E",
+                        )
+                    }
+                    if actual.feed_milli != Some((feed * 60000.).floor() as i64) {
+                        out.note(at, Severity::Error, "Feed differs from planned limit")
+                    }
+                }
+            }
+            line += block.samples.len();
+        }
+        let last = line.saturating_sub(1);
+        if out.checked_commands != job.body.steps.len() {
+            out.note(last, Severity::Error, "Incomplete motion body")
+        }
+        if !shutdown || last_body.is_none() {
+            out.note(last, Severity::Error, "Missing body or shutdown transition")
+        }
+        if let Some(end) = blocks.last().map(|b| &b.after)
+            && (end.nozzle != Some(0.) || end.bed.is_some_and(|t| t != 0.))
+        {
+            out.note(last, Severity::Error, "Heaters still targeted after shutdown");
+        }
+        out.issues
+            .sort_by_key(|i| (i.severity == Severity::Unknown, i.line));
+        Ok(out)
+    }
+    fn bytes(out: &Checks) -> usize {
+        out.starts.capacity() * size_of::<usize>()
+            + out.issues.capacity() * size_of::<Issue>()
+            + out.issues.iter().map(|i| i.message.capacity()).sum::<usize>()
+    }
+}
+
+impl Plan {
+    /// Attach verification after choosing the final firmware listing.
+    pub fn with_replay(mut self) -> Self {
+        let firmware = self.planning.job.firmware;
+        let dialect = if firmware.dialect == Dialect::Klipper {
+            language::Dialect::Klipper
+        } else {
+            language::Dialect::Marlin
+        };
+        let blocks = self.gcode.then(Split);
+        let parse = self
+            .gcode
+            .zip(&blocks)
+            .derive("Block text", |(code, ranges)| {
+                ranges
+                    .iter()
+                    .map(|range| {
+                        Artifact::new(SourceBlock {
+                            code: code.clone(),
+                            range: range.clone(),
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .map_items(Parse);
+        let replay = parse.scan_items(State::new(dialect), Replay, |block| block.after);
+        let check = self
+            .gcode
+            .zip(&replay)
+            .zip(&self.job.zip(&self.filament.select("Linear E", |f| &f.mapping)))
+            .then(Check { firmware });
+        self.replay = Some(ReplayPlan {
+            blocks,
+            parse,
+            replay,
+            check,
+        });
+        self
+    }
+}
+impl Report {
+    pub fn checks(&self) -> Option<&Checks> {
+        Some(self.run.output(&self.plan.replay.as_ref()?.check)?)
+    }
+    /// Retrieve the cached parsed instruction at a zero-based source line.
+    pub fn instruction(&self, line: usize) -> Option<&Instruction> {
+        let plan = self.plan.replay.as_ref()?;
+        let (i, offset) = self.block_index(line)?;
+        self.run.output(&plan.parse)?.get(i)?.instructions.get(offset)
+    }
+
+    fn block_index(&self, line: usize) -> Option<(usize, usize)> {
+        let starts = &self.checks()?.starts;
+        let i = starts.partition_point(|&start| start <= line).checked_sub(1)?;
+        Some((i, line - starts[i]))
+    }
+
+    /// Reconstruct one line from a checkpoint, with at most BLOCK applications.
+    pub fn line_state(&self, line: usize) -> Option<Step> {
+        let plan = self.plan.replay.as_ref()?;
+        let (i, offset) = self.block_index(line)?;
+        let mut state = self.run.output(&plan.replay)?.get(i)?.before;
+        let instructions = &self.run.output(&plan.parse)?.get(i)?.instructions;
+        let (last, prior) = instructions.get(..=offset)?.split_last()?;
+        for op in prior {
+            state.apply(op);
+        }
+        Some(state.apply(last))
+    }
+}

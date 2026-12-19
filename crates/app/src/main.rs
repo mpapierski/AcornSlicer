@@ -368,7 +368,8 @@ impl Slicer {
                 let started = Instant::now();
                 let plan = slicer
                     .plan_in_area(&plate, options.slice, options.strength, &overrides, options.planning, area)
-                    .with_procedures(procedures);
+                    .with_procedures(procedures)
+                    .with_replay();
                 let sliced = slicer.slice(plan, &cancel)?;
                 let elapsed = started.elapsed();
                 if cancel.load(Ordering::Relaxed) {

@@ -34,6 +34,10 @@ pub(crate) enum Selection {
     Estimate,
     Commands,
     Gcode,
+    Listing,
+    Parse,
+    Replay,
+    CheckMoves,
     HookSchedule,
     Compose,
     Facts,
@@ -69,6 +73,10 @@ impl Selection {
             Estimate => &r.plan.estimate.node,
             Commands => &r.plan.commands.node,
             Gcode => &r.plan.gcode.node,
+            Listing => &r.plan.replay.as_ref().unwrap().blocks.node,
+            Parse => &r.plan.replay.as_ref().unwrap().parse.node,
+            Replay => &r.plan.replay.as_ref().unwrap().replay.node,
+            CheckMoves => &r.plan.replay.as_ref().unwrap().check.node,
             HookSchedule => &r.plan.composition.as_ref().unwrap().schedule.node,
             Compose => &r.plan.composition.as_ref().unwrap().compose.node,
             Facts => &r.plan.procedures.as_ref().unwrap().facts.node,
@@ -103,7 +111,10 @@ impl Selection {
             {
                 return ("Blocked".into(), WARN);
             }
-            Gcode if !r.gcode.diagnostics.is_empty() => return ("Blocked".into(), WARN),
+            CheckMoves if r.checks().is_some_and(|c| c.errors() > 0) => return ("Mismatch".into(), WARN),
+            Gcode | Listing | Parse | Replay | CheckMoves if !r.gcode.diagnostics.is_empty() => {
+                return ("Blocked".into(), WARN);
+            }
             Geometry(f) => node(b, f),
             Direction => {
                 return (
@@ -223,6 +234,15 @@ fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
         ]);
     } else {
         cards.push((Gcode, 2, 12 + shift));
+    }
+    if r.plan.replay.is_some() {
+        let row = cards.iter().map(|c| c.2).max().unwrap() + 1;
+        cards.extend([
+            (Listing, 2, row),
+            (Parse, 1, row),
+            (Replay, 0, row),
+            (CheckMoves, 1, row + 1),
+        ]);
     }
     if r.plan.branches.len() > 1 {
         cards.push((Other, 2, 5));
@@ -454,7 +474,17 @@ impl Slicer {
                         }
                         if !matches!(
                             key,
-                            Commands | Job | Thermal | Cooling | HookSchedule | Compose | Gcode
+                            Commands
+                                | Job
+                                | Thermal
+                                | Cooling
+                                | HookSchedule
+                                | Compose
+                                | Gcode
+                                | Listing
+                                | Parse
+                                | Replay
+                                | CheckMoves
                         ) {
                             s.playback.current = None;
                         }
@@ -513,7 +543,8 @@ mod tests {
                 Default::default(),
                 &Default::default(),
             )
-            .with_procedures(spec);
+            .with_procedures(spec)
+            .with_replay();
         let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
         let b = &r.plan.branches[0];
         for i in 0..2 {
@@ -531,6 +562,10 @@ mod tests {
             assert_eq!(inputs(Hook(i, Step::Project)), [Hook(i, Step::Bind), Facts]);
             assert_eq!(inputs(Hook(i, Step::Expand)), [Hook(i, Step::Project)]);
             assert_eq!(inputs(Gcode), [Job, Filament]);
+            assert_eq!(inputs(Listing), [Gcode]);
+            assert_eq!(inputs(Parse), [Gcode, Listing]);
+            assert_eq!(inputs(Replay), [Parse]);
+            assert_eq!(inputs(CheckMoves), [Gcode, Replay, Job, Filament]);
             assert_eq!(
                 r.run.stats(Hook(i, Step::Expand).port(&r, b)).logical,
                 if i == 0 { 1 } else { 5 }

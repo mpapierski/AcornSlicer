@@ -115,6 +115,8 @@ pub enum Dependency {
     Batch,
     /// Ordered occurrences in execution order, which can revisit a physical layer.
     Each,
+    /// Ordered occurrences with a typed state passed between neighbours.
+    Scan,
     SameLayer,
     Window(WindowSpec),
     Schedule,
@@ -484,6 +486,35 @@ impl<T: Data> Port<T> {
     }
 }
 impl<T: Data> Port<Vec<Artifact<T>>> {
+    /// Cache each step by content and incoming state. A suffix can rejoin
+    /// the cache as soon as the state converges, even at a new ordinal.
+    pub fn scan_items<C: Data + Hash + Clone, S: Stage<Input = (Artifact<T>, Artifact<C>)>>(
+        &self,
+        initial: C,
+        stage: S,
+        next: fn(&S::Output) -> C,
+    ) -> Port<Vec<Artifact<S::Output>>> {
+        let input = self.clone();
+        Port::with_dependency(
+            S::NAME,
+            stage.settings(),
+            vec![self.node.clone()],
+            Dependency::Scan,
+            move |run, node| {
+                let items = input.get(run)?;
+                let mut state = Artifact::new(initial.clone());
+                let mut outputs = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    let pair = Artifact::new((item.clone(), state));
+                    let result = run.compute(node, Some(LayerId(i)), &stage, &pair)?;
+                    state = Artifact::new(next(&result));
+                    outputs.push(result);
+                }
+                Ok(Artifact::new(outputs))
+            },
+        )
+    }
+
     /// One independent address per item. The event index is the ordinal in
     /// this batch, while only the item's content contributes to the cache key.
     pub fn map_items<S: Stage<Input = T>>(&self, stage: S) -> Port<Vec<Artifact<S::Output>>> {
