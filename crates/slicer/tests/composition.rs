@@ -93,7 +93,7 @@ fn calls_follow_real_runs_and_their_sources_in_both_print_orders() {
         let text = code.as_str();
         assert!(code.diagnostics.is_empty(), "{:?}", code.diagnostics);
         assert!(text.contains("; µ start\nG28\nM109 S215\nG91\nM82\n; load\nG21\nG90\nM83\n"));
-        assert!(text.ends_with("; unload\n; stop\nM84\n"));
+        assert!(text.ends_with("; unload\n; stop\nM84\nM73 P100 R0\n"));
         assert!(!text.contains("UNSCHEDULED"));
         for command in ["G28\n", "M109 S215\n", "M84\n"] {
             assert_eq!(text.matches(command).count(), 1);
@@ -233,6 +233,7 @@ fn only_required_calls_can_block_and_no_partial_listing_escapes() {
     assert_eq!(none.gcode.diagnostics.len(), 5);
     let empty = preview(&s, &Plate::default(), Planning::default(), missing);
     assert!(empty.gcode.as_str().is_empty());
+    assert!(empty.x1c_progress().unwrap().is_empty());
     assert!(empty.gcode.diagnostics.is_empty());
     let mut duplicate = procedures(false);
     duplicate
@@ -260,9 +261,10 @@ fn inactive_edits_and_policy_switches_have_precise_cache_boundaries() {
             .action,
         Action::Reused
     );
+    let first = base.gcode.procedure_lines().next().unwrap().0;
     assert_ne!(
-        base.procedure_source(1).unwrap().hook,
-        b.procedure_source(1).unwrap().hook
+        base.procedure_source(first).unwrap().hook,
+        b.procedure_source(first).unwrap().hook
     );
     spec.policy = FirmwarePolicy::X1Carbon { time_lapse: true };
     let timed = preview(&s, &p, o, spec.clone());
@@ -285,6 +287,8 @@ fn inactive_edits_and_policy_switches_have_precise_cache_boundaries() {
         let generic = preview(&s, &p, o, spec.clone());
         assert_eq!(computed(&generic), ["G-code"]);
         assert!(generic.plan.composition.is_none());
+        assert!(generic.x1c_progress().is_none());
+        assert!(!generic.gcode.as_str().contains("M73 P"));
         assert_eq!(generic.gcode.procedure_lines().count(), 0);
         assert!(generic.gcode.as_str().contains("generic"));
     }

@@ -102,6 +102,83 @@ fn valid(report: &Report) {
 }
 
 #[test]
+fn display_tracks_model_time_independently_of_layer_hooks_and_filament_mapping() {
+    let s = Slicer::default();
+    let plate = block();
+    let preview = |options| run(&s, &plate, options, procedures(START, LAYER, END));
+    let mut options = Planning::default();
+    let base = preview(options);
+    valid(&base);
+    let updates = base.x1c_progress().unwrap();
+    let code = &base.gcode;
+    let seconds = base.run.output(&base.plan.timing).unwrap().seconds();
+    assert_eq!(updates[0].remaining_minutes, (seconds / 60.).ceil() as u64);
+    assert_eq!(updates[0].percent, 0);
+    assert_eq!(
+        updates.last().unwrap().before_move,
+        base.machine.print.moves.len()
+    );
+    assert!(updates.windows(2).all(|w| {
+        let [a, b] = [w[0], w[1]];
+        a.before_move < b.before_move
+            && a.percent < 100
+            && a.remaining_minutes > 0
+            && a.percent <= b.percent
+            && a.remaining_minutes >= b.remaining_minutes
+            && (a.percent, a.remaining_minutes) != (b.percent, b.remaining_minutes)
+    }));
+    assert!(updates.len() > base.layer_times.len());
+    assert_eq!(base.checks().unwrap().checked_progress, updates.len());
+    assert_eq!(code.as_str().matches("\nM73 P").count(), updates.len());
+    assert_eq!(
+        code.as_str().matches("\nM73 L").count(),
+        base.layer_times.len()
+    );
+    assert!(code.as_str().ends_with("M623\nM73 P100 R0\n"));
+    for (i, update) in updates.iter().enumerate() {
+        let line = code.line_for_progress(i).unwrap();
+        assert_eq!(code.progress_for_line(line), Some(i));
+        assert_eq!(code.move_for_line(line), None);
+        assert_eq!(code.event_for_line(line), None);
+        assert_eq!(code.procedure_for_line(line), None);
+        assert_eq!(
+            code.line(line).unwrap(),
+            format!("M73 P{} R{}", update.percent, update.remaining_minutes)
+        );
+        assert!(matches!(
+            base.instruction(line),
+            Some(slicer::replay::Instruction::Progress)
+        ));
+    }
+
+    options.machine.extrusion.filament_diameter_um = 2850;
+    let wider = preview(options);
+    valid(&wider);
+    assert_eq!(wider.x1c_progress().unwrap(), updates);
+    assert_eq!(
+        wider
+            .run
+            .stats(&wider.plan.composition.as_ref().unwrap().progress.node)
+            .reused,
+        1
+    );
+    assert_ne!(base.gcode.fingerprint(), wider.gcode.fingerprint());
+
+    options.job.slowdown.min_layer_ms = 120_000;
+    options.job.slowdown.min_print_mm_s = 15;
+    let slow = preview(options);
+    valid(&slow);
+    assert_eq!(
+        slow.run
+            .stats(&slow.plan.composition.as_ref().unwrap().progress.node)
+            .computed,
+        1
+    );
+    assert_eq!(slow.run.stats(&slow.plan.print.node).computed, 0);
+    assert!(slow.x1c_progress().unwrap()[0].remaining_minutes > updates[0].remaining_minutes);
+}
+
+#[test]
 fn leveling_encloses_models_despite_contact_compensation_and_sequential_order() {
     let s = Slicer::default();
     let mut plate = block();
@@ -162,7 +239,14 @@ fn x1c_contract_rejects_bad_conditionals_bounds_trim_notifications_and_park() {
         (changed("M221 S100", "M221 S100\nM221 S\nM221 Z0"), "endstop"),
         (changed("M622 J0\nM109", "M622 J2\nM109"), "Expected M622"),
         (changed("M623\nM623", "M623"), "Unclosed"),
-        (changed("M622 J0\nM109", "M622 J0\nG92 X0\nM109"), "purge handoff"),
+        (
+            procedures(START, LAYER, &format!("{END}\nM73 P100 R0")),
+            "Unexpected progress",
+        ),
+        (
+            changed("M622 J0\nM109", "M622 J0\nG92 X0\nM109"),
+            "purge handoff",
+        ),
         (
             procedures(START, "M73 L{layer_num+1}\nM991 S0 P{layer_num+1}", END),
             "notification pair",

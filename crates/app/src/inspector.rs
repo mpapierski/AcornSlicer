@@ -1006,6 +1006,7 @@ impl Slicer {
                             | Selection::Thermal
                             | Selection::Cooling
                             | Selection::ViewerTags
+                            | Selection::Progress
                             | Selection::HookSchedule
                             | Selection::Compose
                             | Selection::Gcode
@@ -1871,6 +1872,19 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     info.child(hint(format!("Object {} has no bed contact", id.0)).text_color(rgb(WARN)));
             }
         }
+        Selection::Progress => {
+            let updates = r.x1c_progress().unwrap();
+            info = info.child(prop_row("Display updates", group_thousands(updates.len())));
+            if let Some(first) = updates.first() {
+                info = info.child(prop_row(
+                    "Initial estimate",
+                    format!("{} min", first.remaining_minutes),
+                ));
+            }
+            info = info.child(hint(
+                "Includes model motion, retractions and cooling waits. Heating, leveling and printer scripts are untimed.",
+            ));
+        }
         Selection::ViewerTags => {
             let tags = r.x1c_viewer_tags().unwrap();
             info = info
@@ -1962,7 +1976,16 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     group_thousands(checks.checked_commands),
                 ))
                 .child(prop_row("Errors", group_thousands(checks.errors())))
-                .child(prop_row("Unknown effects", group_thousands(checks.unknowns())));
+                .child(prop_row(
+                    "Unknown effects",
+                    group_thousands(checks.unknowns()),
+                ));
+            if r.plan.composition.is_some() {
+                info = info.child(prop_row(
+                    "Progress updates",
+                    group_thousands(checks.checked_progress),
+                ));
+            }
             if checks.blocked {
                 info = info.child(hint("Blocked by emission diagnostics.").text_color(rgb(WARN)));
             } else if checks.checked_commands == 0 {

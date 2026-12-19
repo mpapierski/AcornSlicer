@@ -357,6 +357,7 @@ pub struct CompositionPlan {
     pub policy: FirmwarePolicy,
     pub schedule: Port<Vec<ScheduledCall>>,
     pub compose: Port<ComposedJob>,
+    pub progress: Port<Vec<gcode::ProgressUpdate>>,
     pub viewer: Option<Port<gcode::ViewerTags>>,
     pub layout: Option<Port<crate::PlateLayout>>,
 }
@@ -434,20 +435,27 @@ impl Plan {
         let tags = viewer
             .clone()
             .unwrap_or_else(|| Port::source("No viewer metadata", Artifact::default()));
-        self.gcode =
-            self.job
-                .zip(&compose)
-                .zip(&mapping.zip(&rates).zip(&tags))
-                .then(gcode::EmitComposed {
-                    emit,
-                    controller: profile.controller.map(|c| (c, profile.axes)),
-                });
+        // Progress uses final move times. Its sparse output is independent
+        // of procedure selection, appearance, E conversion and text style.
+        let progress = self
+            .kinematics
+            .zip(&self.retraction)
+            .then(gcode::PlanProgress);
+        self.gcode = self
+            .job
+            .zip(&compose)
+            .zip(&mapping.zip(&rates).zip(&tags.zip(&progress)))
+            .then(gcode::EmitComposed {
+                emit,
+                controller: profile.controller.map(|c| (c, profile.axes)),
+            });
         let layout = viewer.as_ref().map(|_| crate::layout::attach(&self));
         self.composition = Some(CompositionPlan {
             layout,
             policy,
             schedule,
             compose,
+            progress,
             viewer,
         });
         self

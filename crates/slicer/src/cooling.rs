@@ -36,7 +36,7 @@ fn retraction_seconds(run: &LayerRun, ret: &RetractionPlan) -> f64 {
     ret[first..]
         .iter()
         .take_while(|e| e.before_move < run.moves.end)
-        .map(|e| e.delta_um.unsigned_abs() as f64 / 1000. / e.speed_mm_s as f64)
+        .map(crate::FilamentMove::seconds)
         .sum()
 }
 fn duration(run: &LayerRun, plan: &KinematicPlan, ret: &RetractionPlan) -> f64 {

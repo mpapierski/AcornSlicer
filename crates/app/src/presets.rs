@@ -651,7 +651,7 @@ mod tests {
         std::fs::remove_file(output).unwrap();
         assert_eq!(saved.len(), file.byte_len());
         let listing = preview.gcode.as_str();
-        assert!(saved.contains(&listing[listing.find("M201 ").unwrap()..]));
+        assert!(saved.contains(&listing[listing.find("M73 P0 R").unwrap()..]));
         if let Some(expected) = std::env::var_os("SLICER_TEST_EXPECTED_GCODE") {
             assert!(
                 saved.as_bytes() == std::fs::read(expected).unwrap(),

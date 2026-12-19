@@ -2,8 +2,8 @@
 //! Cache keys omit absolute line numbers. Diagnostics get their offsets only
 //! when the checked blocks are assembled into a publication.
 use crate::{
-    Command, Dialect, FilamentMapping, Firmware, Gcode, Heater, JobAction, JobPhase, Plan, Position,
-    PrintJob, Report,
+    Command, Dialect, FilamentMapping, Firmware, Gcode, Heater, JobAction, JobPhase, Plan,
+    Position, PrintJob, ProgressUpdate, Report,
     procedures::{Approach, HookKind, ScheduledCall},
 };
 pub use ::gcode::{self as language, Instruction, Mode, State, Step};
@@ -40,6 +40,7 @@ enum Section {
     Body,
     Hook(ScheduledCall),
     Event(usize),
+    Progress(usize),
     Header,
 }
 
@@ -50,6 +51,8 @@ fn section(code: &Gcode, line: usize) -> Section {
         Section::Event(i)
     } else if code.move_for_line(line).is_some() {
         Section::Body
+    } else if let Some(i) = code.progress_for_line(line) {
+        Section::Progress(i)
     } else {
         Section::Header
     }
@@ -176,6 +179,7 @@ pub struct Issue {
 pub struct Checks {
     pub checked_moves: usize,
     pub checked_commands: usize,
+    pub checked_progress: usize,
     pub issues: Vec<Issue>,
     pub blocked: bool,
     starts: Vec<usize>,
@@ -195,6 +199,47 @@ impl Checks {
             .map(|i| i.count)
             .sum()
     }
+    // M73 has no modal effect. Verify its exact bytes and location against
+    // the planned update and the number of XYZ moves actually replayed.
+    fn matches_progress(
+        &self,
+        code: &Gcode,
+        line: usize,
+        updates: &[ProgressUpdate],
+        shutdown: bool,
+    ) -> bool {
+        let i = self.checked_progress;
+        let Some(update) = updates.get(i) else {
+            return false;
+        };
+        let expected = format!("M73 P{} R{}", update.percent, update.remaining_minutes);
+        if update.before_move != self.checked_moves || code.line(line) != Some(expected.as_str()) {
+            return false;
+        }
+        if i == 0 {
+            return updates.len() >= 2
+                && update.percent == 0
+                && update.remaining_minutes > 0
+                && code.as_str().lines().take(line).all(|s| s.starts_with(';'));
+        }
+        let prev = &updates[i - 1];
+        if prev.before_move >= update.before_move
+            || prev.percent > update.percent
+            || prev.remaining_minutes < update.remaining_minutes
+            || (prev.percent, prev.remaining_minutes) == (update.percent, update.remaining_minutes)
+        {
+            return false;
+        }
+        if i + 1 == updates.len() {
+            shutdown
+                && line + 1 == code.line_count()
+                && update.percent == 100
+                && update.remaining_minutes == 0
+        } else {
+            !shutdown && update.percent < 100 && update.remaining_minutes > 0
+        }
+    }
+
     fn note(&mut self, line: usize, severity: Severity, message: impl Into<String>) {
         let message = message.into();
         if let Some(old) = self
@@ -525,7 +570,10 @@ type Audits = (
     Artifact<(Artifact<X1cAudit>, Artifact<ControllerAudit>)>,
 );
 type Expected = (
-    Artifact<(Artifact<PrintJob>, Artifact<FilamentMapping>)>,
+    Artifact<(
+        Artifact<(Artifact<PrintJob>, Artifact<FilamentMapping>)>,
+        Artifact<Vec<ProgressUpdate>>,
+    )>,
     Artifact<Audits>,
 );
 impl Stage for Check {
@@ -536,11 +584,12 @@ impl Stage for Check {
     type Output = Checks;
     const NAME: &'static str = "Check moves";
     fn settings(&self) -> String {
-        "Body positions, feed, filament and lifecycle transitions".into()
+        "Body positions, feed, filament, progress and lifecycle transitions".into()
     }
     fn run(&self, (listing, expected): &Self::Input) -> Result<Checks> {
         let (code, blocks) = &**listing;
-        let (commands, audits) = &**expected;
+        let (inputs, audits) = &**expected;
+        let (commands, progress) = &**inputs;
         let (physical, vendor) = &**audits;
         let (flow, travel) = &**physical;
         let (x1c, controller) = &**vendor;
@@ -579,6 +628,16 @@ impl Stage for Check {
             }
             let section = section(code, line);
             let state = &block.before;
+            if let Section::Progress(i) = section {
+                if i != out.checked_progress || !out.matches_progress(code, line, progress, shutdown) {
+                    out.note(
+                        line,
+                        Severity::Error,
+                        "Unexpected X1C progress command or position",
+                    );
+                }
+                out.checked_progress += 1;
+            }
             // Do not mistake interpreter defaults for explicit body setup.
             if section == Section::Header {
                 setup.metric |= block.setup.metric;
@@ -781,6 +840,9 @@ impl Stage for Check {
             line += block.samples.len();
         }
         let last = line.saturating_sub(1);
+        if out.checked_progress != progress.len() {
+            out.note(last, Severity::Error, "Incomplete X1C progress updates");
+        }
         if out.checked_commands != job.body.steps.len() {
             out.note(last, Severity::Error, "Incomplete motion body")
         }
@@ -891,11 +953,16 @@ impl Plan {
         let audit = x1c
             .clone()
             .unwrap_or_else(|| Port::source("No X1C contract", Artifact::new(X1cAudit::default())));
+        let progress = self.composition.as_ref().map_or_else(
+            || Port::source("No progress commands", Artifact::default()),
+            |plan| plan.progress.clone(),
+        );
         let check = listing
             .zip(
                 &self
                     .job
                     .zip(&self.filament.select("Linear E", |f| &f.mapping))
+                    .zip(&progress)
                     .zip(&flow.zip(&travel_check).zip(&audit.zip(&control_check))),
             )
             .then(Check {

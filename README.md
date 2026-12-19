@@ -293,7 +293,8 @@ X1 Carbon     runs + time-lapse selection → hook schedule
               first sections + placements + bed origin → plate layout
               job events + hook schedule + scheduled expansions + approach settings → composition
               PrintPlan + runs + top moves → viewer tags
-              PrintJob + composition + viewer tags + acceleration + controller limits + linear E mapping + flow limit + firmware + style → G-code
+              final kinematics + retractions → progress
+              PrintJob + composition + viewer tags + progress + acceleration + controller limits + linear E mapping + flow limit + firmware + style → G-code
 inspection    listing → block ranges → parallel parsing → ordered state replay
               body replay + PrintPlan + bead shape + material + limits → check flow
               body replay + deposits + decisions + transfers + policy → optional check travel
@@ -301,7 +302,7 @@ inspection    listing → block ranges → parallel parsing → ordered state re
               control words + acceleration + controller limits → check limits
               listing → hook lines
               hook lines + print facts + X1C profile → check X1C
-              replay + listing source map + PrintJob + linear E mapping + firmware + approach + audits → checks
+              replay + listing source map + PrintJob + linear E mapping + progress + firmware + approach + audits → checks
 local export  fixed hook lines + top Z → vendor policy
               listing + parsed blocks + opaque command count → instructions
               listing + profile + preview checks + bed check + coverage + vendor policy + instructions → eligibility
@@ -784,7 +785,9 @@ typed plan. No replay stage feeds the emitter or changes the print job.
   heater targets, retained events, state changes across layer and snapshot
   procedures, and the transition to shutdown. For the X1 Carbon approach it
   checks the separate axis commands, clearance over the final purge Z,
-  feeds and balanced retraction. This final comparison runs
+  feeds and balanced retraction. It verifies the X1C display commands against
+  the planned values and replayed move boundaries, including the first
+  executable line and the final update after shutdown. This final comparison runs
   over the assembled job when its inputs change.
 
 Open **Slices → G-code** and select any line. The inspector reconstructs
@@ -816,6 +819,20 @@ An empty plate has no commands to check. Blocked emission keeps the original
 diagnostics and has no line states.
 
 ### X1 Carbon composition
+
+**Progress** schedules `M73 P… R…` from the final motion times, including
+slowdown, wipes, filament-only retractions and primes, and cooling waits.
+The estimate excludes heating, leveling and other printer procedures.
+The first executable line reports 0% and the model time rounded up to
+whole minutes. At move boundaries the emitter sends a new pair only when
+the whole percent or remaining minute changes. It reserves 100% and zero
+minutes for a single `M73 P100 R0` after machine shutdown. The existing
+`M73 L` and `M991` layer notifications stay in the layer-change template.
+
+`report.x1c_progress()` returns the schedule in print order.
+`Gcode::line_for_progress` and `Gcode::progress_for_line` link each update
+to its listing line. Edits to templates, filament diameter or text style
+can reuse the schedule. The generic Marlin and Klipper pipelines omit it.
 
 **Viewer tags** adds reader comments to the composed X1C listing before
 replay. Each nonempty layer run starts with `CHANGE_LAYER`, `Z_HEIGHT` and

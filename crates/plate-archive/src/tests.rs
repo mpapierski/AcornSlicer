@@ -343,7 +343,9 @@ fn installed_local_gcode_uses_the_reviewed_executable_and_refuses_stale_or_unsaf
         .strip_suffix("; EXECUTABLE_BLOCK_END\n")
         .unwrap();
     let preview = base.report.checked_x1c_preview().unwrap();
-    assert_eq!(body, &preview[preview.find("M201 ").unwrap()..]);
+    assert_eq!(body, &preview[preview.find("M73 P0 R").unwrap()..]);
+    assert!(body.ends_with("\nM73 P100 R0\n"));
+    assert_eq!(body.matches("M73 P100").count(), 1);
     let id = plate.objects()[0].id;
     plate.get_mut(id).unwrap().offset[0] += 5.;
     let moved = export_x1c(&engine, &registry, &job, &plate, &cancel).unwrap();

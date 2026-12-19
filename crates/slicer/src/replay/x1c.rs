@@ -187,11 +187,19 @@ fn program(lines: &[Line]) -> std::result::Result<Vec<Op<'_>>, (usize, &'static 
             s if s.starts_with("M1002 judge") || s.starts_with("M622") || s.starts_with("M623") => {
                 return Err(bad("Unsupported X1C condition"));
             }
-            _ => ops.push(Op {
-                line,
-                when: scope.clone(),
-                instruction: language::parse(code),
-            }),
+            _ => {
+                let instruction = language::parse(code);
+                if matches!(instruction, Instruction::Progress)
+                    && line.call.kind != HookKind::LayerChange
+                {
+                    return Err(bad("Unexpected progress command in X1C procedure"));
+                }
+                ops.push(Op {
+                    line,
+                    when: scope.clone(),
+                    instruction,
+                });
+            }
         }
     }
     if pending.is_some() || !scope.is_empty() {

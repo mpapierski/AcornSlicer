@@ -43,7 +43,7 @@ def procedure_groups(gcode, studio):
     else:
         start = between("\n; FEATURE: Custom\n", "\n; filament start gcode")
         filament = between("\n; filament start gcode", "\nM204 S")
-        end = gcode.rsplit("\n; FEATURE: Custom\n", 1)[1]
+        end = gcode.rsplit("\n; FEATURE: Custom\n", 1)[1].removesuffix("M73 P100 R0\n")
     groups = [commands(s) for s in (start, filament, end)]
     if studio:
         groups = [[c for c in group if not c.startswith("M73 P")] for group in groups]
@@ -87,6 +87,21 @@ def check_cooling(gcode, profile, count):
             check(fans.get(2) == (0 if layer <= off else pwm), f"Auxiliary fan on layer {layer}")
             seen.add(layer)
     check(seen == set(range(1, count + 1)), "Layer without deposition")
+
+
+def check_progress(program):
+    """Validate display updates independently of the slicer's source map."""
+    updates = []
+    for line in program:
+        if line.split()[0] != "M73" or line.startswith("M73 L"):
+            continue
+        match = re.fullmatch(r"M73 P(\d+) R(\d+)", line)
+        check(match, "Malformed progress command")
+        updates.append(tuple(map(int, match.groups())))
+    check(len(updates) >= 2 and program[0].startswith("M73 P0 R") and
+          program[1].startswith("M201 ") and program[-1] == "M73 P100 R0", "Progress boundaries")
+    for (p, r), (q, s) in zip(updates, updates[1:]):
+        check(p < 100 and r > 0 and p <= q and r >= s and (p, r) != (q, s), "Progress sequence")
 
 
 def read(path, studio):
@@ -162,7 +177,10 @@ def read(path, studio):
     use, = plate.findall("layer_filament_lists/layer_filament_list")
     check(use.get("filament_list") == "0" and use.get("layer_ranges") == f"0 {count - 1}", "Layer range")
     check_cooling(text, project, count)
-    notes = [c for c in commands(text) if c.startswith(("M73 L", "M991 ")) and c != "M991 S0 P-1"]
+    program = commands(text)
+    if not studio:
+        check_progress(program)
+    notes = [c for c in program if c.startswith(("M73 L", "M991 ")) and c != "M991 S0 P-1"]
     check(notes == [c for i in range(count) for c in (f"M73 L{i+1}", f"M991 S0 P{i}")], "Notifications")
     return code, project, contact, planes, procedure_groups(text, studio)
 
@@ -183,7 +201,7 @@ def check_export(path, code, planes):
                   "; filament_diameter = 1.75", "; use_relative_e_distances = 1",
                   f"; total layer number: {len(planes)}", f"; max_z_height: {planes[-1]:g}"):
         check(fields.count(entry) == 1, "Missing or duplicate " + entry)
-    check(body == code[code.index(b"\nM201 ") + 1:], "Executable differs from the checked listing")
+    check(body == code[code.index(b"\nM73 P0 R") + 1:], "Executable differs from the checked listing")
     return hashlib.sha256(data).hexdigest()
 
 
@@ -215,6 +233,7 @@ def main():
     check(procedures == expected, "Different machine procedures including dynamic coordinates")
     print(json.dumps({
         "layers": len(layers), "parts": len(PARTS),
+        "progress_updates": code.count(b"\nM73 P"),
         "local_sha256": hashlib.sha256(code).hexdigest(),
         "export_sha256": check_export(args.exported, code, planes) if args.exported else None,
         "studio_sha256": hashlib.sha256(reference).hexdigest(),

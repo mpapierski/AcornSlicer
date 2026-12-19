@@ -33,6 +33,23 @@ strokes and lift paths require 33.11 m more travel and 2,384 more retractions.
 The model uses 5.9% less filament. The estimates use different motion models
 and neither is an elapsed time measurement.
 
+### X1C progress reporting
+
+The 20 × 20 × 5 mm block printed from `421d178` reached layer 25 of 25.
+The operator reported a good finished part. Progress stayed at 0% and the
+job was reported as failed after parking. The file contained layer
+notifications but lacked percentage and remaining-time commands. The
+cause of the final job status remains unconfirmed.
+
+The subsequent offline export adds 102 display updates for the block
+and 137 for 3DBenchy. The initial commands are `M73 P0 R3` and
+`M73 P0 R37` respectively. These estimates cover model time and exclude
+printer procedures. Both listings end with `M73 P100 R0` after shutdown.
+Removing only the new display commands reproduced both previous standalone
+files byte for byte. The independent plate check also verified every layer
+notification and the progress sequence. The updated commands still need
+verification on the printer.
+
 ### Studio viewer timing control for the earlier file
 
 Opening the local file directly in Studio gave an implausible **5h 17m**
@@ -665,7 +682,7 @@ corrected the probe command without changing any model paths.
 On both models, command 182 of the startup procedure (`G29 A`) was the only
 difference in the scheduled hooks. After correcting the projection, the
 comparison found zero differing commands in the four groups below. It
-ignores whitespace, comments and Studio's inserted `M73 P` time estimates.
+ignores whitespace, comments and the `M73 P` time estimates inserted by each slicer.
 
 | Compared executable commands | 3DBenchy | Block |
 |---|---:|---:|

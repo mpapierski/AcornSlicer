@@ -438,6 +438,8 @@ fn installed_jobs_inspect_procedures() {
             assert!(
                 a.gcode
                     .as_str()
+                    .strip_suffix("M73 P100 R0\n")
+                    .unwrap()
                     .trim_end()
                     .ends_with(output(&a, "machine_end_gcode", 0).trim_end())
             );

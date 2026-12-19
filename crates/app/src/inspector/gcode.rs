@@ -445,6 +445,16 @@ impl Slicer {
                     extra += 26.;
                 }
             }
+            if let Some(update) = active
+                .and_then(|line| code.progress_for_line(line))
+                .and_then(|i| r.x1c_progress()?.get(i))
+            {
+                panel = panel.child(hint(format!(
+                    "Model progress · {}% · {} min remaining",
+                    update.percent, update.remaining_minutes
+                )));
+                extra += 26.;
+            }
             if let Some(step) = active.and_then(|i| r.line_state(i)) {
                 panel = panel.child(replay_state(step));
                 extra += if step.after.controller.print.is_some() {

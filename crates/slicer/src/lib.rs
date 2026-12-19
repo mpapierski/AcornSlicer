@@ -23,7 +23,7 @@ mod cooling;
 pub use cooling::{CoolingAtFloor, CoolingPlan, LayerControl, LayerTime, SlowdownSettings};
 mod gcode;
 pub mod replay;
-pub use gcode::{Dialect, Firmware, Gcode, GcodeStyle, ProcedureLine, ViewerTags};
+pub use gcode::{Dialect, Firmware, Gcode, GcodeStyle, ProcedureLine, ProgressUpdate, ViewerTags};
 mod footprint;
 mod layout;
 pub use layout::{Contact, PlateLayout};

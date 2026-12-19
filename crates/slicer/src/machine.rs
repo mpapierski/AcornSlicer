@@ -437,6 +437,11 @@ pub struct FilamentMove {
     pub delta_um: i64,
     pub speed_mm_s: u32,
 }
+impl FilamentMove {
+    pub(crate) fn seconds(&self) -> f64 {
+        self.delta_um.unsigned_abs() as f64 / 1000. / self.speed_mm_s as f64
+    }
+}
 #[derive(Hash)]
 pub struct RetractionPlan {
     events: Vec<FilamentMove>,
@@ -549,6 +554,21 @@ pub struct Timing {
     pub limited_moves: usize,
 }
 impl Timing {
+    pub(crate) fn from_motion(kinematics: &KinematicPlan, retractions: &RetractionPlan) -> Self {
+        Self {
+            motion_seconds: kinematics.totals.seconds,
+            retraction_seconds: retractions.iter().map(FilamentMove::seconds).sum(),
+            cooling_seconds: kinematics
+                .waits
+                .iter()
+                .map(|(_, ms)| *ms as f64 / 1000.)
+                .sum(),
+            peak_speed_mm_s: kinematics.totals.peak_mm_s,
+            limited_moves: kinematics.flow_limited,
+            ..Default::default()
+        }
+    }
+
     pub fn seconds(&self) -> f64 {
         self.motion_seconds + self.retraction_seconds + self.cooling_seconds
     }
@@ -579,21 +599,12 @@ impl Stage for EstimateTime {
     }
     fn run(&self, input: &Self::Input) -> Result<Timing> {
         let (extrusion, kinematics) = &*input.0;
-        let mut result = Timing {
-            motion_seconds: kinematics.totals.seconds,
-            peak_speed_mm_s: kinematics.totals.peak_mm_s,
-            limited_moves: kinematics.flow_limited,
-            cooling_seconds: kinematics.waits.iter().map(|(_, ms)| *ms as f64 / 1000.).sum(),
-            ..Default::default()
-        };
+        let mut result = Timing::from_motion(kinematics, &input.1);
         for (i, (d, motion)) in extrusion.deposits.iter().zip(&kinematics.moves).enumerate() {
             result.max_average_mm_s = result.max_average_mm_s.max(d.length_mm / motion.seconds);
             result.peak_flow_mm3_s = result
                 .peak_flow_mm3_s
                 .max(motion.peak_mm_s * extrusion.demand[i].area_mm2);
-        }
-        for e in input.1.iter() {
-            result.retraction_seconds += e.delta_um.unsigned_abs() as f64 / 1000. / e.speed_mm_s as f64;
         }
         Ok(result)
     }

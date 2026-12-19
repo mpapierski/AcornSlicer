@@ -214,6 +214,7 @@ impl PreviewEvidence {
             || self.overhangs != flow.overhang_walls
             || checks.checked_moves != self.moves
             || checks.checked_commands != self.commands
+            || checks.checked_progress < 2
         {
             return Err("Incomplete X1C preview checks".into());
         }

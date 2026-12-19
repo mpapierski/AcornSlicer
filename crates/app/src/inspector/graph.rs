@@ -65,6 +65,7 @@ pub(crate) enum Selection {
     HookSchedule,
     PlateLayout,
     ViewerTags,
+    Progress,
     Compose,
     Facts,
     Hook(usize, Step),
@@ -154,6 +155,7 @@ impl Selection {
             HookSchedule => &r.plan.composition.as_ref().unwrap().schedule.node,
             PlateLayout => &r.plan.composition.as_ref().unwrap().layout.as_ref().unwrap().node,
             ViewerTags => &r.plan.composition.as_ref().unwrap().viewer.as_ref().unwrap().node,
+            Progress => &r.plan.composition.as_ref().unwrap().progress.node,
             Compose => &r.plan.composition.as_ref().unwrap().compose.node,
             Facts => &r.plan.procedures.as_ref().unwrap().facts.node,
             Hook(i, step) => step.node(&r.plan.procedures.as_ref().unwrap().hooks[i]),
@@ -402,6 +404,7 @@ fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
             cards.push((ViewerTags, 0, 14 + shift));
         }
         cards.extend([
+            (Progress, 2, 11 + shift),
             (HookSchedule, 0, 15 + shift),
             (Compose, 1, 15 + shift),
             (Gcode, 2, 15 + shift),
@@ -825,6 +828,7 @@ impl Slicer {
                                 | Thermal
                                 | Cooling
                                 | ViewerTags
+                                | Progress
                                 | HookSchedule
                                 | Compose
                                 | Gcode
@@ -1069,7 +1073,9 @@ mod tests {
                 compose.push(Hook(i, Step::Expand));
             }
             assert_eq!(inputs(Compose), compose);
-            assert_eq!(inputs(Gcode), [Job, Compose, Filament]);
+            assert_eq!(inputs(Progress), [Kinematics, Retraction]);
+            assert_eq!(inputs(Gcode), [Job, Compose, Filament, Progress]);
+            assert!(inputs(CheckMoves).contains(&Progress));
             assert_eq!(inputs(HookLines), [Gcode]);
             assert_eq!(inputs(CheckX1c), [HookLines, Facts]);
             assert!(inputs(CheckMoves).contains(&CheckX1c));
