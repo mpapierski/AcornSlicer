@@ -47,6 +47,7 @@ fn three_instances_two_slices_and_undo() {
             "Contours",
             "Contours",
             "Cooling",
+            "Deposits",
             "Estimate",
             "Extrusion",
             "Filament",
@@ -80,6 +81,7 @@ fn three_instances_two_slices_and_undo() {
             "Split fill",
             "Thermal",
             "Timing",
+            "Transfers",
             "Travel",
             "Validation",
             "Walls",
@@ -118,6 +120,7 @@ fn three_instances_two_slices_and_undo() {
         [
             "Commands",
             "Cooling",
+            "Deposits",
             "Estimate",
             "Extrusion",
             "Filament",
@@ -135,6 +138,7 @@ fn three_instances_two_slices_and_undo() {
             "Retraction",
             "Speed",
             "Timing",
+            "Transfers",
             "Travel",
             "Validation"
         ]
@@ -150,6 +154,7 @@ fn three_instances_two_slices_and_undo() {
         [
             "Commands",
             "Cooling",
+            "Deposits",
             "Estimate",
             "Extrusion",
             "G-code",
@@ -160,6 +165,7 @@ fn three_instances_two_slices_and_undo() {
             "Print job",
             "Retraction",
             "Timing",
+            "Transfers",
             "Travel",
             "Validation"
         ]
@@ -171,6 +177,7 @@ fn three_instances_two_slices_and_undo() {
         [
             "Commands",
             "Cooling",
+            "Deposits",
             "Estimate",
             "Extrusion",
             "Filament",
@@ -189,6 +196,7 @@ fn three_instances_two_slices_and_undo() {
             "Speed",
             "Split fill",
             "Timing",
+            "Transfers",
             "Travel",
             "Validation",
             "Walls"
@@ -258,6 +266,7 @@ fn zero_and_full_density_and_inheritance() {
         [
             "Commands",
             "Cooling",
+            "Deposits",
             "Estimate",
             "Extrusion",
             "Filament",
@@ -277,6 +286,7 @@ fn zero_and_full_density_and_inheritance() {
             "Speed",
             "Thermal",
             "Timing",
+            "Transfers",
             "Travel",
             "Validation"
         ]
@@ -360,6 +370,7 @@ fn independent_imports_share_content_but_z_changes_recut() {
             "Commands",
             "Contours",
             "Cooling",
+            "Deposits",
             "Estimate",
             "Extrusion",
             "Filament",
@@ -385,6 +396,7 @@ fn independent_imports_share_content_but_z_changes_recut() {
             "Split fill",
             "Thermal",
             "Timing",
+            "Transfers",
             "Travel",
             "Validation",
             "Walls"
@@ -414,6 +426,7 @@ fn independent_imports_share_content_but_z_changes_recut() {
         [
             "Commands",
             "Cooling",
+            "Deposits",
             "Estimate",
             "Extrusion",
             "Filament",
@@ -428,6 +441,7 @@ fn independent_imports_share_content_but_z_changes_recut() {
             "Schedule",
             "Speed",
             "Timing",
+            "Transfers",
             "Travel",
             "Validation"
         ]
@@ -480,6 +494,7 @@ fn recutting_at_new_heights_preserves_identical_local_paths() {
         [
             "Commands",
             "Contours",
+            "Deposits",
             "Estimate",
             "Extrusion",
             "Filament",
@@ -492,6 +507,7 @@ fn recutting_at_new_heights_preserves_identical_local_paths() {
             "Retraction",
             "Speed",
             "Timing",
+            "Transfers",
             "Travel",
             "Validation"
         ]

@@ -1,8 +1,9 @@
 //! Scalar acceleration requests for the firmware and Cartesian planner.
 //! An axis may still limit a directed move below its requested acceleration.
 use crate::{AxisLimits, Branch, Fill, MotionLimits, MoveKind, Planning, PrintPlan, Regions, geometry};
-use mesh::ObjectId;
-use pipeline::{Artifact, LayerStack, Port, Result, Stage};
+use crate::{InfillPaths, Segment};
+use pipeline::{Artifact, Port, Result, Stage};
+use pipeline::{Boundary, LayerPort, Window};
 
 /// All rates are mm/s². Zero disables the default, inherits it for feature
 /// overrides, or disables the short approach rule.
@@ -44,39 +45,77 @@ pub struct AccelerationBranch {
     pub plan: Port<AccelerationPlan>,
 }
 
-#[derive(Hash)]
-struct Exposed {
-    placements: Vec<(ObjectId, [i64; 2])>,
+fn needs_exposure(p: &Planning) -> bool {
+    p.acceleration.default != 0 && (p.acceleration.top != 0 || p.profile.controller.is_some())
 }
 
+pub(crate) fn classify(
+    p: &Planning,
+    top: &LayerPort<InfillPaths>,
+    regions: &LayerPort<Regions>,
+) -> Option<LayerPort<Vec<Segment>>> {
+    needs_exposure(p).then(|| {
+        let above = regions.window(1..=1, Boundary::Empty).expect("next layer");
+        top.zip(&above).map(Exposed)
+    })
+}
+
+// Path ordering can reverse a stroke. Exposure belongs to the undirected line.
+fn canonical([a, b]: Segment) -> Segment {
+    if a <= b { [a, b] } else { [b, a] }
+}
+
+#[derive(Hash)]
+struct Exposed;
 impl Stage for Exposed {
-    type Input = (Artifact<PrintPlan>, Artifact<Vec<Artifact<LayerStack<Regions>>>>);
-    type Output = Vec<usize>;
+    type Input = (Artifact<InfillPaths>, Artifact<Window<Regions>>);
+    type Output = Vec<Segment>;
     const NAME: &'static str = "Exposed tops";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        "Top fill exposed to air anywhere along the next layer".into()
+        "Local top strokes · coverage by the next layer".into()
     }
-    fn run(&self, (print, regions): &Self::Input) -> Result<Self::Output> {
-        let objects = self
-            .placements
-            .iter()
-            .zip(regions.iter())
-            .map(|(&(id, xy), stack)| (id, (xy, stack)))
-            .collect::<std::collections::BTreeMap<_, _>>();
+    fn run(&self, (top, window): &Self::Input) -> Result<Self::Output> {
+        let above = window.at(1).filter(|r| !r.is_empty());
+        let mut out = Vec::new();
+        for &line in &top.segments {
+            if let Some(regions) = above
+                && geometry::covers(regions, line)?
+            {
+                continue;
+            }
+            out.push(canonical(line));
+        }
+        out.sort_unstable();
+        Ok(out)
+    }
+    fn bytes(out: &Self::Output) -> usize {
+        out.capacity() * size_of::<Segment>()
+    }
+}
+
+#[derive(Hash)]
+struct Locate;
+impl Stage for Locate {
+    type Input = (Artifact<PrintPlan>, Artifact<crate::PlacedLayers<Vec<Segment>>>);
+    type Output = Vec<usize>;
+    const NAME: &'static str = "Top moves";
+    fn settings(&self) -> String {
+        "Exposed top strokes in print order".into()
+    }
+    fn run(&self, (print, local): &Self::Input) -> Result<Self::Output> {
+        let objects = crate::placed_layers(local)?;
         let mut exposed = Vec::new();
         for (i, (from, m)) in print.segments().enumerate() {
             if m.kind != MoveKind::Line(Fill::Top) {
                 continue;
             }
             let &([x, y], stack) = objects.get(&m.object).ok_or("Missing surface geometry")?;
-            let local = [[from[0] - x, from[1] - y], [m.to[0] - x, m.to[1] - y]];
-            if let Some(above) = stack.get(m.layer.0 + 1)
-                && !above.is_empty()
-                && geometry::covers(above, local)?
-            {
-                continue;
+            let lines = stack.at(m.layer).ok_or("Missing surface layer")?;
+            let line = canonical([from, m.to].map(|[a, b, _]| [a - x, b - y]));
+            if lines.binary_search(&line).is_ok() {
+                exposed.push(i);
             }
-            exposed.push(i);
         }
         Ok(exposed)
     }
@@ -93,7 +132,10 @@ struct Select {
 }
 
 impl Stage for Select {
-    type Input = (Artifact<PrintPlan>, Artifact<Vec<usize>>);
+    type Input = (
+        Artifact<(Artifact<PrintPlan>, Artifact<crate::TransferPlan>)>,
+        Artifact<Vec<usize>>,
+    );
     type Output = AccelerationPlan;
     const NAME: &'static str = "Acceleration";
     fn settings(&self) -> String {
@@ -103,7 +145,8 @@ impl Stage for Select {
             r.default, r.outer, r.top, r.travel
         )
     }
-    fn run(&self, (print, exposed): &Self::Input) -> Result<Self::Output> {
+    fn run(&self, (motion, exposed): &Self::Input) -> Result<Self::Output> {
+        let (print, transfers) = &**motion;
         let r = self.rates;
         if r.default == 0 || self.ceiling == 0 {
             return Err("Acceleration limits must be positive".into());
@@ -116,27 +159,29 @@ impl Stage for Select {
         });
         let mut mm_s2 = Vec::with_capacity(print.moves.len());
         let mut surface = exposed.iter().copied().peekable();
-        for (i, (from, m)) in print.segments().enumerate() {
-            if m.kind == MoveKind::Travel {
-                continue;
-            }
+        let mut routes = transfers.iter().peekable();
+        let mut previous_surface = None;
+        while mm_s2.len() < print.moves.len() {
+            // Give every leg of the planned route the same request. Read
+            // the destination role from the deposit just beyond that range.
+            let route = routes.next_if(|t| t.moves.start == mm_s2.len());
+            let i = route.map_or(mm_s2.len(), |t| t.moves.end);
+            let m = print
+                .moves
+                .get(i)
+                .filter(|m| m.kind != MoveKind::Travel)
+                .ok_or("Missing acceleration destination")?;
             let top = surface.next_if_eq(&i).is_some();
-            // A transfer can be Z up, XY, Z down. Select one setting for
-            // the entire transfer based on its destination and XY distance.
-            if i > mm_s2.len() {
-                let start = print.start_of(mm_s2.len()).unwrap();
-                let dx = (from[0] - start[0]) as f64;
-                let dy = (from[1] - start[1]) as f64;
-                let short = dx.hypot(dy) < f64::from(self.threshold_um);
+            if let Some(t) = route {
+                let crate::Gap { from, to, .. } = t.gap;
+                let short = crate::machine::xy_um(from, to) < f64::from(self.threshold_um);
                 // Keep the surface rate across a short, unretracted XY
                 // connector between two exposed strokes of this object.
                 let on_surface = top
                     && short
-                    && i == mm_s2.len() + 1
-                    && start[2] == from[2]
-                    && mm_s2.len().checked_sub(1).is_some_and(|prev| {
-                        print.moves[prev].object == m.object && exposed.binary_search(&prev).is_ok()
-                    });
+                    && t.moves.len() == 1
+                    && from[2] == to[2]
+                    && previous_surface == Some(m.object);
                 let travel = if m.layer.0 == 0 {
                     first_travel
                 } else if r.short_travel > 0 && m.kind == (MoveKind::Wall { depth: 0 }) && short {
@@ -156,9 +201,10 @@ impl Stage for Select {
                 MoveKind::Line(Fill::Sparse) => r.sparse,
                 _ => r.default,
             };
+            previous_surface = top.then_some(m.object);
             mm_s2.push(rate(a));
         }
-        if mm_s2.len() != print.moves.len() || surface.next().is_some() {
+        if routes.next().is_some() || surface.next().is_some() {
             return Err("Acceleration roles disagree with motion".into());
         }
         Ok(AccelerationPlan {
@@ -199,21 +245,26 @@ impl AccelerationBranch {
     pub(crate) fn build(
         settings: Planning,
         branches: &[Branch],
-        plate: &mesh::Plate,
+        placements: &Port<Vec<crate::Placement>>,
         print: &Port<PrintPlan>,
+        transfers: &Port<crate::TransferPlan>,
     ) -> Option<Self> {
         let rates = settings.acceleration;
         if rates.default == 0 {
             return None;
         }
-        let exposed = if rates.top == 0 && settings.profile.controller.is_none() {
+        let exposed = if !needs_exposure(&settings) {
             Port::source("Default top acceleration", Artifact::new(vec![]))
         } else {
-            let regions = Port::gather(branches.iter().map(|b| b.regions.all()).collect());
-            let placements = crate::placements_um(branches, plate);
-            print.zip(&regions).then(Exposed { placements })
+            let local = Port::gather(
+                branches
+                    .iter()
+                    .map(|b| b.exposed_tops.as_ref().unwrap().all())
+                    .collect(),
+            );
+            print.zip(&placements.zip(&local)).then(Locate)
         };
-        let plan = print.zip(&exposed).then(Select {
+        let plan = print.zip(transfers).zip(&exposed).then(Select {
             rates,
             ceiling: settings.profile.controller.map_or(u32::MAX, |m| m.print_mm_s2),
             threshold_um: if rates.short_travel == 0 && rates.top == 0 {

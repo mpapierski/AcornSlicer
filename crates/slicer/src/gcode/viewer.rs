@@ -133,23 +133,66 @@ impl crate::Report {
         if listing.fingerprint() != self.gcode.fingerprint() {
             return Err("The listing changed after replay".into());
         }
-        if checks.blocked || checks.errors() != 0 || !self.gcode.diagnostics.is_empty() {
+        let tags = self.x1c_viewer_tags().ok_or("Missing X1C viewer metadata")?;
+        PreviewEvidence {
+            incomplete: self.truncated || self.open_contours > 0,
+            support: self.plan.has_support_audit(),
+            moves: self.machine.print.moves.len(),
+            layers: self.layer_times.len(),
+            commands: self.job.body.steps.len(),
+            overhangs: self
+                .run
+                .output(&self.plan.overhangs)
+                .ok_or("Missing overhang audit")?
+                .len(),
+        }
+        .verify(
+            &self.gcode,
+            checks,
+            &self.machine.validation,
+            tags,
+            self.controller_audit().ok_or("Missing X1C motion checks")?,
+            self.x1c_audit().ok_or("Missing X1C procedure checks")?,
+            self.flow_audit().ok_or("Missing flow checks")?,
+        )?;
+        Ok(self.gcode.as_str())
+    }
+}
+
+use crate::replay::{Checks, ControllerAudit, FlowAudit, X1cAudit};
+use pipeline::Port;
+
+#[derive(Hash)]
+struct PreviewEvidence {
+    incomplete: bool,
+    support: bool,
+    moves: usize,
+    layers: usize,
+    commands: usize,
+    overhangs: usize,
+}
+impl PreviewEvidence {
+    #[allow(clippy::too_many_arguments)]
+    fn verify(
+        &self,
+        code: &Gcode,
+        checks: &Checks,
+        validation: &crate::Validation,
+        tags: &ViewerTags,
+        limits: &ControllerAudit,
+        procedures: &X1cAudit,
+        flow: &FlowAudit,
+    ) -> Result<()> {
+        if checks.blocked || checks.errors() != 0 || !code.diagnostics.is_empty() {
             return Err("Cannot write an invalid X1C preview".into());
         }
-        let tags = self.x1c_viewer_tags().ok_or("Missing X1C viewer metadata")?;
-        let limits = self.controller_audit().ok_or("Missing X1C motion checks")?;
-        let procedures = self.x1c_audit().ok_or("Missing X1C procedure checks")?;
-        let flow = self.flow_audit().ok_or("Missing flow checks")?;
-        let moves = self.machine.print.moves.len();
-        if self.truncated || self.open_contours > 0 {
+        if self.incomplete {
             return Err("Incomplete contours".into());
         }
-        if self.plan.planning.support_check != Some(crate::SupportSettings::default())
-            || self.plan.branches.iter().any(|b| b.support.is_none())
-        {
+        if !self.support {
             return Err("X1C preview requires shell and layer support checks".into());
         }
-        if let Some(first) = self.machine.validation.warnings.first() {
+        if let Some(first) = validation.warnings.first() {
             let at = first
                 .first_layer
                 .map(|i| format!(" on layer {}", i.0 + 1))
@@ -161,29 +204,102 @@ impl crate::Report {
         }
         if tags.layers == 0
             || tags.layers != procedures.layers
-            || tags.layers != self.layer_times.len()
+            || tags.layers != self.layers
             || limits.setup_commands != 4
-            || limits.moves != moves
+            || limits.moves != self.moves
             || procedures.startup_cases != 8
             || procedures.shutdown_cases != 2
-            || flow.moves != moves
+            || flow.moves != self.moves
             || flow.deposits == 0
-            || self
-                .run
-                .output(&self.plan.overhangs)
-                .is_none_or(|ids| ids.len() != flow.overhang_walls)
-            || checks.checked_moves != moves
-            || checks.checked_commands != self.job.body.steps.len()
+            || self.overhangs != flow.overhang_walls
+            || checks.checked_moves != self.moves
+            || checks.checked_commands != self.commands
         {
             return Err("Incomplete X1C preview checks".into());
         }
-        if !self
-            .gcode
+        if !code
             .as_str()
             .starts_with("; Inspection only - X1 Carbon vendor preview, do not print\n")
         {
             return Err("Missing inspection warning".into());
         }
-        Ok(self.gcode.as_str())
+        Ok(())
+    }
+}
+
+type Pair<A, B> = (Artifact<A>, Artifact<B>);
+#[derive(Hash)]
+struct CheckPreview;
+impl Stage for CheckPreview {
+    type Input = Pair<
+        Pair<Pair<Gcode, Checks>, Pair<crate::Validation, ViewerTags>>,
+        Pair<Pair<ControllerAudit, X1cAudit>, Pair<FlowAudit, PreviewEvidence>>,
+    >;
+    type Output = Result<()>;
+    const NAME: &'static str = "Check preview";
+    fn settings(&self) -> String {
+        "Complete contours, replay, geometry and motion coverage".into()
+    }
+    fn run(&self, (listing, audits): &Self::Input) -> Result<Self::Output> {
+        Ok(audits.1.1.verify(
+            &listing.0.0,
+            &listing.0.1,
+            &listing.1.0,
+            &listing.1.1,
+            &audits.0.0,
+            &audits.0.1,
+            &audits.1.0,
+        ))
+    }
+    fn bytes(out: &Self::Output) -> usize {
+        out.as_ref().err().map_or(0, String::capacity)
+    }
+}
+
+impl crate::Plan {
+    fn has_support_audit(&self) -> bool {
+        self.planning.support_check == Some(crate::SupportSettings::default())
+            && self.branches.iter().all(|b| b.support.is_some())
+    }
+    /// The same verification used by the diagnostic reader, with every input
+    /// taken from the plan that generated the listing.
+    pub fn x1c_preview_gate(&self) -> Option<Port<Result<()>>> {
+        let r = self.replay.as_ref()?;
+        let tags = self.composition.as_ref()?.viewer.as_ref()?;
+        let contours = Port::gather(
+            self.branches
+                .iter()
+                .map(|b| {
+                    b.cut
+                        .derive("Incomplete contours", |c| c.open != 0 || c.truncated)
+                })
+                .collect(),
+        );
+        let support = self.has_support_audit();
+        let evidence = self
+            .print
+            .zip(&self.layer_times)
+            .zip(&self.job.zip(&self.overhangs))
+            .zip(&contours)
+            .derive("Preview counts", move |(facts, cuts)| PreviewEvidence {
+                support,
+                incomplete: cuts.iter().any(|v| **v),
+                moves: facts.0.0.moves.len(),
+                layers: facts.0.1.len(),
+                commands: facts.1.0.body.steps.len(),
+                overhangs: facts.1.1.len(),
+            });
+        Some(
+            self.gcode
+                .zip(&r.check)
+                .zip(&self.validation.zip(tags))
+                .zip(
+                    &r.controller
+                        .as_ref()?
+                        .zip(r.x1c.as_ref()?)
+                        .zip(&r.flow.zip(&evidence)),
+                )
+                .then(CheckPreview),
+        )
     }
 }

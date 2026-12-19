@@ -228,6 +228,12 @@ impl Slicer {
             }
             _ => {}
         }
+        if self
+            .inspection
+            .is_some_and(|key| !key.available(r, self.procedure_view.hook))
+        {
+            self.inspection = None;
+        }
     }
     pub(super) fn procedure_picker(&self, r: &Report, b: &Branch, cx: &mut Context<Self>) -> Div {
         let hooks = &r.plan.procedures.as_ref().unwrap().hooks;
@@ -473,7 +479,9 @@ impl Slicer {
                         .take(PAGE - rows.len())
                     {
                         let index = match (read.requested_index, read.actual_index) {
-                            (Some(n), Some(a)) if usize::try_from(n) != Ok(a) => format!("[{n} → {a}]"),
+                            (Some(n), Some(a)) if usize::try_from(n) != Ok(a) => {
+                                format!("[{n} → {a}]")
+                            }
                             (_, Some(a)) => format!("[{a}]"),
                             _ => String::new(),
                         };

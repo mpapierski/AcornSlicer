@@ -1,13 +1,11 @@
 //! A retraction exception is proved locally, then matched to an actual
 //! directed move on the plate. The XY path and deposit order never change.
 use crate::{
-    Branch, Fill, InfillPaths, LayerStack, LocalOrder, LocalPath, MoveKind, Planning, Point, PrintPlan,
-    Regions, RetractionPlan, RetractionSettings, Ring, Segment, Travel, WallPaths, geometry::cross,
+    Branch, Fill, InfillPaths, LocalOrder, LocalPath, Planning, Point, Regions, RetractionPlan,
+    RetractionSettings, Ring, Segment, TransferPlan, Travel, WallPaths, geometry::cross,
     validation::area::distance2,
 };
-use mesh::{ObjectId, Plate};
 use pipeline::{Artifact, Port, Result, Stage};
-use std::collections::BTreeMap;
 
 impl Planning {
     pub fn check_infill_links(&self) -> bool {
@@ -152,8 +150,8 @@ impl Stage for CheckLinks {
 
 pub(crate) fn link(
     branches: &[Branch],
-    plate: &Plate,
-    print: &Port<PrintPlan>,
+    placements: &Port<Vec<crate::Placement>>,
+    transfers: &Port<TransferPlan>,
     settings: RetractionSettings,
 ) -> Port<RetractionPlan> {
     let local = Port::gather(
@@ -162,49 +160,29 @@ pub(crate) fn link(
             .map(|b| b.infill_links.as_ref().unwrap().all())
             .collect(),
     );
-    print.zip(&local).then(Reduce {
-        placements: crate::placements_um(branches, plate),
-        settings,
-    })
+    transfers.zip(&placements.zip(&local)).then(Reduce { settings })
 }
 
 #[derive(Hash)]
 struct Reduce {
-    placements: Vec<(ObjectId, Point)>,
     settings: RetractionSettings,
 }
 impl Stage for Reduce {
-    type Input = (
-        Artifact<PrintPlan>,
-        Artifact<Vec<Artifact<LayerStack<InfillLinks>>>>,
-    );
+    type Input = (Artifact<TransferPlan>, Artifact<crate::PlacedLayers<InfillLinks>>);
     type Output = RetractionPlan;
     const NAME: &'static str = "Retraction";
     fn settings(&self) -> String {
         format!("{} · reduce within sparse fill", self.settings.settings())
     }
     fn run(&self, (plan, layers): &Self::Input) -> Result<Self::Output> {
-        let lookup = self
-            .placements
-            .iter()
-            .zip(layers.iter())
-            .map(|(&(id, xy), stack)| (id, (xy, stack)))
-            .collect::<BTreeMap<_, _>>();
-        self.settings.plan(plan, |i| {
-            let m = &plan.moves[i];
-            let prev = &plan.moves[i - 1];
-            let next = &plan.moves[i + 1];
-            if [prev, next].iter().any(|d| {
-                d.kind != MoveKind::Line(Fill::Sparse)
-                    || d.object != m.object
-                    || d.layer != m.layer
-                    || d.to[2] != m.to[2]
-            }) {
+        let lookup = crate::placed_layers(layers)?;
+        self.settings.plan(plan, |t| {
+            let Some((id, layer)) = t.gap.sparse_pair else {
                 return Ok(false);
-            }
-            let &([x, y], stack) = lookup.get(&m.object).ok_or("Missing infill geometry")?;
-            let links = stack.get(m.layer.0).ok_or("Missing infill layer")?;
-            let segment = [prev.to, m.to].map(|[a, b, _]| [a - x, b - y]);
+            };
+            let &([x, y], stack) = lookup.get(&id).ok_or("Missing infill geometry")?;
+            let links = stack.at(layer).ok_or("Missing infill layer")?;
+            let segment = [t.gap.from, t.gap.to].map(|[a, b, _]| [a - x, b - y]);
             Ok(links.eligible.binary_search(&segment).is_ok())
         })
     }

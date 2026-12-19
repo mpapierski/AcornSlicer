@@ -1,5 +1,9 @@
 //! Headless FDM plan. `PlateObject` is the editable instance, `Arc<Mesh>` its
 //! shared asset. Assembly introduces the instance ID and XY placement.
+mod settings;
+pub use settings::{OptionKey, PrintOptions};
+mod reads;
+pub use reads::SettingInputs;
 mod acceleration;
 mod overhang;
 pub use acceleration::{AccelerationBranch, AccelerationPlan, AccelerationSettings, ControllerLimits};
@@ -45,8 +49,8 @@ pub use machine::{
 mod planning;
 pub mod procedures;
 pub use planning::{
-    Fill, LIFT_UM, LineWidths, LocalOrder, LocalPath, Move, MoveKind, Planning, Position, PrintPlan,
-    Routing, RunIndex, Schedule, Seam, Sequence, Travel, Visit,
+    DepositPlan, Fill, Gap, LIFT_UM, LineWidths, LocalOrder, LocalPath, Move, MoveKind, Planning, Position,
+    PrintPlan, Routing, RunIndex, Schedule, Seam, Sequence, Transfer, TransferPlan, Travel, Visit,
 };
 mod retraction;
 pub use retraction::InfillLinks;
@@ -80,7 +84,7 @@ impl Density {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Strength {
     pub walls: u8,
     pub top_layers: u8,
@@ -173,21 +177,23 @@ type Features = (
 #[derive(Hash)]
 struct Assemble {
     heights: Heights,
-    placements: Vec<(ObjectId, [u32; 2])>,
+    count: usize,
 }
 impl Stage for Assemble {
-    type Input = Vec<Artifact<LocalPaths>>;
+    type Input = (Artifact<Vec<Artifact<LocalPaths>>>, Artifact<Vec<Placement>>);
     type Output = PlatePaths;
     const NAME: &'static str = "Plate";
     fn settings(&self) -> String {
-        format!("{} visible", self.placements.len())
+        format!("{} visible", self.count)
     }
-    fn run(&self, local: &Self::Input) -> Result<PlatePaths> {
-        let objects: Vec<_> = self
-            .placements
+    fn run(&self, (local, placements): &Self::Input) -> Result<PlatePaths> {
+        if self.count != local.len() || local.len() != placements.len() {
+            return Err("Placement and path counts differ".into());
+        }
+        let objects: Vec<_> = placements
             .iter()
-            .zip(local)
-            .map(|(&(id, xy), p)| {
+            .zip(local.iter())
+            .map(|(&Placement { id, xy }, p)| {
                 let (walls, infill) = &*p.0.0;
                 let (top_skin, bottom_skin) = &*p.0.1.0;
                 let (internal_bridges, external_bridges) = &*p.0.1.1;
@@ -206,9 +212,7 @@ impl Stage for Assemble {
             .collect();
         let mut visits = Vec::new();
         for (slot, part) in objects.iter().enumerate() {
-            if part.offset().iter().any(|mm| !mm.is_finite() || mm.abs() > 1e8) {
-                return Err("Object placement exceeds the path coordinate range".into());
-            }
+            placements[slot].offset_um()?;
             for (i, paths) in part.order.iter().enumerate() {
                 if !paths.is_empty() {
                     visits.push(Visit {
@@ -264,13 +268,39 @@ impl Stage for Assemble {
     }
 }
 
-fn placements_um(branches: &[Branch], plate: &Plate) -> Vec<(ObjectId, Point)> {
-    branches
+/// One source for plate assembly, bed contact and mapping local observations
+/// to machine moves. Retain the original floats for the viewport.
+#[derive(Clone, Copy, Hash)]
+pub struct Placement {
+    pub id: ObjectId,
+    xy: [u32; 2],
+}
+impl Placement {
+    fn new(id: ObjectId, xy: [f32; 2]) -> Self {
+        Self {
+            id,
+            xy: xy.map(f32::to_bits),
+        }
+    }
+    pub fn offset_um(&self) -> Result<Point> {
+        let xy = self.xy.map(f32::from_bits);
+        if xy.iter().any(|mm| !mm.is_finite() || mm.abs() > 1e8) {
+            return Err("Object placement exceeds the path coordinate range".into());
+        }
+        Ok(xy.map(|mm| (f64::from(mm) * 1000.).round() as i64))
+    }
+}
+type PlacedLayers<T> = (Artifact<Vec<Placement>>, Artifact<Vec<Artifact<LayerStack<T>>>>);
+fn placed_layers<T>(
+    (placements, layers): &PlacedLayers<T>,
+) -> Result<std::collections::BTreeMap<ObjectId, (Point, &LayerStack<T>)>> {
+    if placements.len() != layers.len() {
+        return Err("Placement and layer counts differ".into());
+    }
+    placements
         .iter()
-        .map(|b| {
-            let [x, y, _] = plate.get(b.id).unwrap().offset;
-            (b.id, [x, y].map(|v| (f64::from(v) * 1000.).round() as i64))
-        })
+        .zip(layers.iter())
+        .map(|(p, stack)| Ok((p.id, (p.offset_um()?, &**stack))))
         .collect()
 }
 
@@ -299,6 +329,7 @@ pub struct Branch {
     pub bottom_area: LayerPort<Regions>,
     pub sparse_area: LayerPort<Regions>,
     pub direction: LayerPort<Direction>,
+    pub exposed_tops: Option<LayerPort<Vec<Segment>>>,
     pub top_skin: LayerPort<InfillPaths>,
     pub bottom_skin: LayerPort<InfillPaths>,
     pub infill: LayerPort<InfillPaths>,
@@ -306,7 +337,17 @@ pub struct Branch {
     pub order: LayerPort<LocalOrder>,
     pub infill_links: Option<LayerPort<InfillLinks>>,
 }
+/// Optional publication leaves supplied by a downstream file adapter. A policy
+/// failure is inspectable data, so it never prevents a diagnostic preview.
+pub struct ExportPlan {
+    pub gates: Vec<Port<Result<()>>>,
+    pub checked: Port<Result<Artifact<Gcode>>>,
+    pub file: Port<Result<Artifact<String>>>,
+}
+
 pub struct Plan {
+    pub export: Option<ExportPlan>,
+    reads: reads::Reads,
     pub replay: Option<replay::ReplayPlan>,
     pub procedures: Option<procedures::ProcedurePlan>,
     pub composition: Option<procedures::CompositionPlan>,
@@ -314,9 +355,12 @@ pub struct Plan {
     // The full projected mesh can extend beyond every first-layer path.
     model_xy: Option<procedures::ProbeArea>,
     pub branches: Vec<Branch>,
+    pub placements: Port<Vec<Placement>>,
     pub plate: Port<PlatePaths>,
     pub planning: Planning,
     pub schedule: Port<Schedule>,
+    pub deposits: Port<DepositPlan>,
+    pub transfers: Port<TransferPlan>,
     pub print: Port<PrintPlan>,
     pub extrusion: Port<ExtrusionPlan>,
     pub filament: Port<FilamentPlan>,
@@ -430,6 +474,8 @@ impl Slicer {
             planning.support_check.get_or_insert_default();
         }
         let heights = Heights::from(settings);
+        use OptionKey::*;
+        let mut reads = reads::Reads::default();
         let mut branches = vec![];
         let mut placements = vec![];
         let mut parts = vec![];
@@ -452,6 +498,7 @@ impl Slicer {
                 heights,
                 z_bits: object.offset[2].to_bits(),
             });
+            reads.bind(&cut.node, [FirstLayerHeight, LayerHeight]);
             let contours = cut.project_layers(|batch| &batch.layers);
             let regions = contours.map(Normalize);
             let widths = planning.widths;
@@ -489,13 +536,50 @@ impl Slicer {
                     width_um: widths.first_um.unwrap_or(role),
                 })
             };
+            let width_key = |role, first| {
+                if first && widths.first_um.is_some() {
+                    FirstWidth
+                } else {
+                    role
+                }
+            };
+            if planning.elephant_foot_um != 0 {
+                reads.first(
+                    &footprint.node,
+                    [
+                        ElephantFoot,
+                        width_key(
+                            if strength.walls == 0 {
+                                SolidWidth
+                            } else {
+                                OuterWidth
+                            },
+                            true,
+                        ),
+                    ],
+                );
+            }
             let perimeters = footprint.map_first(classic(true), classic(false));
+            if strength.walls == 0 {
+                reads.bind(&perimeters.node, [Walls]);
+            } else {
+                reads.lines(&perimeters.node, planning.bead_shape, |first| {
+                    let mut keys = vec![Walls, width_key(OuterWidth, first)];
+                    if strength.walls > 1 && width_key(InnerWidth, first) != FirstWidth {
+                        keys.push(InnerWidth);
+                    }
+                    keys
+                });
+            }
             let raw_walls = perimeters.select("Wall paths", |p| &p.walls);
             let walls = if planning.wall_resolution.max_deviation_um > 0 {
                 raw_walls.map(planning.wall_resolution)
             } else {
                 raw_walls.clone()
             };
+            if walls.node.id != raw_walls.node.id {
+                reads.bind(&walls.node, [WallResolution]);
+            }
             let raw_interior = perimeters.select("Fill area", |p| &p.interior);
             let interior = if strength.walls > 0 && planning.infill_overlap_percent > 0 {
                 let last = if strength.walls > 1 {
@@ -512,8 +596,29 @@ impl Slicer {
             } else {
                 raw_interior.clone()
             };
+            if interior.node.id != raw_interior.node.id {
+                reads.lines(&interior.node, planning.bead_shape, |first| {
+                    let mut keys = vec![
+                        InfillOverlap,
+                        width_key(
+                            if strength.walls > 1 {
+                                InnerWidth
+                            } else {
+                                OuterWidth
+                            },
+                            first,
+                        ),
+                    ];
+                    if width_key(SolidWidth, first) != FirstWidth {
+                        keys.push(SolidWidth);
+                    }
+                    keys
+                });
+            }
             let top_mask = Side::Top.mask(&regions, strength.top_layers);
             let bottom_mask = Side::Bottom.mask(&regions, strength.bottom_layers);
+            reads.bind(&top_mask.node, [TopLayers]);
+            reads.bind(&bottom_mask.node, [BottomLayers]);
             let fill_areas = interior.zip(&top_mask.zip(&bottom_mask)).map(SplitFill);
             let vertical_shell = planning.vertical_shell.then(|| {
                 ShellBranch::build(
@@ -524,6 +629,11 @@ impl Slicer {
                     line(false, widths.solid_um).pitch_um,
                 )
             });
+            if let Some(shell) = &vertical_shell {
+                reads.lines(&shell.mask.node, planning.bead_shape, |first| {
+                    vec![TopLayers, BottomLayers, Walls, width_key(SolidWidth, first)]
+                });
+            }
             let partition = vertical_shell.as_ref().map_or(&fill_areas, |p| &p.areas);
             let raw_sparse = partition.select("Sparse area", |areas| &areas.sparse);
             let bridge_areas = planning.bridges.enabled.then(|| {
@@ -535,6 +645,14 @@ impl Slicer {
                     strength.density.percent(),
                 )
             });
+            if let Some(areas) = &bridge_areas {
+                // Both pitches use normal layers even at the plate boundary.
+                let mut keys = vec![Infill, SolidWidth];
+                if (1..100).contains(&strength.density.percent()) {
+                    keys.push(SparseWidth);
+                }
+                reads.pitch(&areas.node, planning.bead_shape, keys);
+            }
             let sparse_area = if let Some(areas) = &bridge_areas {
                 areas.select("Residual sparse area", |a| &a.sparse)
             } else {
@@ -565,12 +683,21 @@ impl Slicer {
                 area.zip(&direction).map_first(lines(true), lines(false))
             };
             let top_skin = solid(&top_area);
+            let exposed_tops = acceleration::classify(&planning, &top_skin, &regions);
             let bottom_skin = solid(&bottom_area);
             let sparse = |first| Rectilinear {
                 density: strength.density,
                 line: line(first, widths.sparse_um),
             };
             let infill = sparse_area.zip(&direction).map_first(sparse(true), sparse(false));
+            for node in [&top_skin.node, &bottom_skin.node] {
+                reads.lines(node, planning.bead_shape, |first| {
+                    vec![width_key(SolidWidth, first)]
+                });
+            }
+            reads.lines(&infill.node, planning.bead_shape, |first| {
+                vec![Infill, width_key(SparseWidth, first)]
+            });
             let bridges = bridge_areas.map(|areas| {
                 BridgeBranch::new(
                     planning.bridges,
@@ -581,6 +708,18 @@ impl Slicer {
                     &raw_sparse,
                 )
             });
+            if let Some(b) = &bridges {
+                reads.bind(&b.proposed.node, [BridgeAngle, BridgeFlow]);
+                if planning.bridges.thick_external {
+                    reads.bind(&b.external.node, [BridgeAngle, BridgeFlow]);
+                } else {
+                    reads.pitch(
+                        &b.external.node,
+                        planning.bead_shape,
+                        vec![BridgeAngle, SolidWidth],
+                    );
+                }
+            }
             let (internal, external) = if let Some(b) = &bridges {
                 (
                     b.internal.select("Internal bridge lines", |p| &p.lines),
@@ -624,12 +763,15 @@ impl Slicer {
                             && strength.bottom_layers > 0,
                     })
             });
+            if let Some(links) = &infill_links {
+                reads.bind(&links.node, [Walls, TopLayers, BottomLayers]);
+            }
             let skins = top_skin
                 .all()
                 .zip(&bottom_skin.all())
                 .zip(&internal.all().zip(&external.all()));
             parts.push(final_walls.all().zip(&infill.all()).zip(&skins).zip(&order.all()));
-            placements.push((id, [object.offset[0], object.offset[1]].map(f32::to_bits)));
+            placements.push(Placement::new(id, [object.offset[0], object.offset[1]]));
             branches.push(Branch {
                 id,
                 name: object.name.clone(),
@@ -654,6 +796,7 @@ impl Slicer {
                 bottom_area,
                 sparse_area,
                 direction,
+                exposed_tops,
                 top_skin,
                 bottom_skin,
                 infill,
@@ -664,20 +807,46 @@ impl Slicer {
         }
         let model_xy = plate.visible_bounds().map(procedures::ProbeArea::from);
         let validate = validation::Validate::new(plate, planning, area);
-        let assembled = Port::gather(parts).then(Assemble { heights, placements });
+        let placements = Port::source("XY placement", Artifact::new(placements));
+        let assembled = Port::gather(parts).zip(&placements).then(Assemble {
+            heights,
+            count: branches.len(),
+        });
         let schedule = assembled.select("Visits", |p| &p.visits).then(planning.sequence);
-        let print = assembled.zip(&schedule).then(planning.travel);
-        let acceleration = AccelerationBranch::build(planning, &branches, plate, &print);
+        let deposits = assembled.zip(&schedule).then(planning::PlaceDeposits);
+        let transfers = deposits
+            .select("Transfer gaps", |p| &p.gaps)
+            .then(planning.travel);
+        let print = deposits.zip(&transfers).then(planning::ExpandMotion);
+        let acceleration = AccelerationBranch::build(planning, &branches, &placements, &print, &transfers);
+        if let Some(a) = &acceleration {
+            let mut keys = vec![
+                DefaultAccel,
+                FirstAccel,
+                InnerAccel,
+                OuterAccel,
+                TopAccel,
+                SparseAccel,
+                TravelAccel,
+                FirstTravelAccel,
+                ShortTravelAccel,
+            ];
+            if planning.acceleration.top != 0 || planning.acceleration.short_travel != 0 {
+                keys.push(MinTravel);
+            }
+            reads.bind(&a.plan.node, keys);
+        }
         let overhangs = if planning.machine.speed.overhang_wall_mm_s.is_some() {
-            overhang::link(&branches, plate, &print)
+            overhang::link(&branches, &placements, &print)
         } else {
             Port::source("No wall slowdown", Artifact::default())
         };
         let retraction = if planning.check_infill_links() {
-            retraction::link(&branches, plate, &print, planning.machine.retraction)
+            retraction::link(&branches, &placements, &transfers, planning.machine.retraction)
         } else {
-            print.then(planning.machine.retraction)
+            transfers.then(planning.machine.retraction)
         };
+        reads.bind(&retraction.node, [RetractDistance, RetractSpeed, MinTravel]);
         let plate = assembled;
         let extrusion = print.then(machine::Deposition {
             external: planning.bridges.external_flow(),
@@ -689,6 +858,8 @@ impl Slicer {
             .then(machine::MapFilament {
                 diameter_um: planning.machine.extrusion.filament_diameter_um,
             });
+        reads.deposition(&extrusion.node, planning.bridges, [Multiplier]);
+        reads.bind(&filament.node, [Diameter]);
         let demand = extrusion.select("Flow demand", |p| &p.demand);
         let speed = if planning.machine.speed.overhang_wall_mm_s.is_some() {
             demand
@@ -697,6 +868,25 @@ impl Slicer {
         } else {
             demand.then(planning.machine.speed)
         };
+        reads.bind(
+            &speed.node,
+            [
+                FirstLayerSpeed,
+                FirstFillSpeed,
+                OverhangWallSpeed,
+                OverhangQuarter,
+                OverhangHalf,
+                OverhangThreeQuarters,
+                OverhangFull,
+                WallSpeed,
+                InnerWallSpeed,
+                InfillSpeed,
+                SkinSpeed,
+                BridgeSpeed,
+                TravelSpeed,
+                MaxFlow,
+            ],
+        );
         let limits = if let Some(a) = &acceleration {
             print
                 .zip(&a.plan)
@@ -704,6 +894,7 @@ impl Slicer {
         } else {
             print.then(planning.profile.axes)
         };
+        reads.bind(&limits.node, [MaxX, MaxY, MaxZ, AccelX, AccelY, AccelZ]);
         let stops = retraction.select("XYZ stops", |r| &r.stops);
         let runs = match planning.sequence {
             Sequence::ByLayer => print.select("Plate layers", |p| &p.by_layer),
@@ -730,6 +921,12 @@ impl Slicer {
                     junction_deviation_um: planning.profile.junction_deviation_um,
                 })
         };
+        reads.bind(&nominal.node, [Junction]);
+        reads.bind(&lifecycle.node, [StartupPrime, ParkLift]);
+        reads.bind(&thermal.node, [FirstNozzle, Nozzle, FirstBed, Bed]);
+        if kinematics.node.id != nominal.node.id {
+            reads.bind(&kinematics.node, [MinLayerTime, MinPrintSpeed, Junction]);
+        }
         let layer_times = runs
             .zip(&nominal)
             .zip(&kinematics.zip(&retraction))
@@ -739,6 +936,18 @@ impl Slicer {
             auxiliary: settings.auxiliary_fan,
             full_fan_ms: settings.slowdown.min_layer_ms,
         });
+        let mut fans = vec![
+            FirstFanLayers,
+            FirstFan,
+            FanMin,
+            FanMax,
+            FanThreshold,
+            MinLayerTime,
+        ];
+        if settings.auxiliary_fan.is_some() {
+            fans.extend([AuxiliaryFan, AuxiliaryOffLayers]);
+        }
+        reads.bind(&cooling.node, fans);
         let landings = if planning.bridges.enabled {
             print.then(validation::CheckLandings)
         } else {
@@ -751,6 +960,11 @@ impl Slicer {
                 .collect(),
         );
         let validation = print.zip(&landings).zip(&support).then(validate);
+        let mut bed = vec![BedWidth, BedDepth, BuildHeight, ParkLift];
+        if planning.sequence == planning::Sequence::ByObject {
+            bed.extend([HeadRadius, GantryHeight]);
+        }
+        reads.bind(&validation.node, bed);
         let timing = extrusion
             .zip(&kinematics)
             .zip(&retraction)
@@ -770,6 +984,8 @@ impl Slicer {
         let emit = gcode::Emit::planned(&planning, heights);
         let gcode = job.zip(&filament.select("Linear E", |f| &f.mapping)).then(emit);
         Plan {
+            reads,
+            export: None,
             emit,
             model_xy,
             acceleration,
@@ -778,9 +994,12 @@ impl Slicer {
             composition: None,
             runs,
             branches,
+            placements,
             plate,
             planning,
             schedule,
+            deposits,
+            transfers,
             print,
             extrusion,
             filament,
@@ -820,6 +1039,12 @@ impl Slicer {
         };
         let preview = match plan.composition.as_ref().and_then(|p| p.layout.as_ref()) {
             Some(layout) => preview.zip(layout).select("Preview with plate layout", |v| &v.0),
+            None => preview,
+        };
+        let preview = match &plan.export {
+            Some(export) => preview
+                .zip(&export.file)
+                .select("Preview with export checks", |v| &v.0),
             None => preview,
         };
         let run = self.engine.evaluate(&preview, superseded)?;

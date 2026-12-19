@@ -628,25 +628,22 @@ mod tests {
         };
         let id = plate.add("model", mesh).unwrap();
         let engine = slicer::Slicer::default();
-        let plan = engine
-            .plan_in_area(
-                &plate,
-                options.slice,
-                options.strength,
+        let slice = |plate: &mesh::Plate| {
+            plate_archive::slice_preview(
+                &engine,
+                &state.registry,
+                &state.job,
+                plate,
+                Some(options),
                 &Default::default(),
-                options.planning,
-                state.resolved.area.clone(),
+                &std::sync::atomic::AtomicBool::new(false),
             )
-            .with_procedures(state.resolved.procedures.clone())
-            .with_replay();
-        let preview = engine
-            .slice(plan, &std::sync::atomic::AtomicBool::new(false))
-            .unwrap();
-        preview.checked_x1c_preview().unwrap();
-        let check = |plate: &mesh::Plate| {
-            crate::export::checked_file(&engine, &state.registry, &state.job, plate, &preview)
+            .unwrap()
         };
-        let file = check(&plate).unwrap();
+        let published = slice(&plate);
+        let preview = published.report;
+        preview.checked_x1c_preview().unwrap();
+        let file = crate::export::checked_file(&preview, published.file.as_ref().ok()).unwrap();
         assert_eq!(file.layers, preview.layer_times.len());
         let output = std::env::temp_dir().join(format!("slicer-profile-{}.gcode", std::process::id()));
         file.save(&output).unwrap();
@@ -662,7 +659,13 @@ mod tests {
             );
         }
         plate.get_mut(id).unwrap().offset[0] += 1.;
-        assert!(check(&plate).err().unwrap().contains("differs from the preview"));
+        let moved = slice(&plate);
+        assert!(
+            crate::export::checked_file(&moved.report, Some(file))
+                .err()
+                .unwrap()
+                .contains("differs from the preview")
+        );
     }
 
     #[test]

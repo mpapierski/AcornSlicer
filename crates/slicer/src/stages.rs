@@ -25,10 +25,19 @@ pub struct Contour {
 pub type Contours = Vec<Contour>;
 #[derive(Hash)]
 pub struct Cuts {
+    source_bounds: [[u32; 3]; 2],
     pub mesh: Artifact<mesh::MeshAudit>,
     pub layers: LayerStack<Contours>,
     pub open: usize,
     pub truncated: bool,
+}
+impl Cuts {
+    /// Retain the bounds used to cut this exact mesh. Export checks can
+    /// compare the placement metadata without visiting the vertices again.
+    pub fn source_bounds(&self) -> mesh::Aabb {
+        let [min, max] = self.source_bounds.map(|p| p.map(f32::from_bits));
+        mesh::Aabb::new(min, max)
+    }
 }
 pub type Regions = Vec<Ring>;
 #[derive(Clone, Hash)]
@@ -66,6 +75,7 @@ impl Stage for Cut {
     type Input = Source;
     type Output = Cuts;
     const NAME: &'static str = "Contours";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "{:.2} mm · first {:.2} mm · {:?} at ties",
@@ -77,7 +87,8 @@ impl Stage for Cut {
     fn run(&self, source: &Source) -> Result<Cuts> {
         let z = f32::from_bits(self.z_bits);
         let mesh = &source.0;
-        let height = mesh.bounds().ok_or("Empty mesh")?.max[2] + z;
+        let bounds = mesh.bounds().ok_or("Empty mesh")?;
+        let height = bounds.max[2] + z;
         let spans = self.heights.settings().layers(height);
         let truncated = !height.is_finite() || spans.last().is_some_and(|s| s.top < height - 1e-6);
         let planes: Vec<_> = spans.iter().map(mesh::LayerSpan::slice_z).collect();
@@ -116,6 +127,7 @@ impl Stage for Cut {
             .collect();
         let schedule = LayerSchedule::new(tops)?;
         Ok(Cuts {
+            source_bounds: [bounds.min, bounds.max].map(|p| p.map(f32::to_bits)),
             mesh: Artifact::new(audit),
             layers: LayerStack::new(schedule, layers.into_iter().map(Artifact::new).collect())?,
             open,

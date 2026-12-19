@@ -73,6 +73,7 @@ fn seams_rotate_closed_walls_and_fill_snakes_in_local_space() {
         BTreeSet::from([
             "Commands",
             "Cooling",
+            "Deposits",
             "Estimate",
             "Extrusion",
             "G-code",
@@ -85,6 +86,7 @@ fn seams_rotate_closed_walls_and_fill_snakes_in_local_space() {
             "Print job",
             "Retraction",
             "Timing",
+            "Transfers",
             "Travel",
             "Validation"
         ])
@@ -119,6 +121,7 @@ fn schedules_have_real_visits_and_continuous_travel_across_objects() {
         BTreeSet::from([
             "Commands",
             "Cooling",
+            "Deposits",
             "Estimate",
             "Extrusion",
             "G-code",
@@ -131,6 +134,7 @@ fn schedules_have_real_visits_and_continuous_travel_across_objects() {
             "Speed",
             "Thermal",
             "Timing",
+            "Transfers",
             "Travel",
             "Validation"
         ])
@@ -161,6 +165,7 @@ fn schedules_have_real_visits_and_continuous_travel_across_objects() {
             "Retraction",
             "Speed",
             "Timing",
+            "Transfers",
             "Travel",
             "Validation"
         ])
@@ -201,6 +206,72 @@ fn schedules_have_real_visits_and_continuous_travel_across_objects() {
 }
 
 #[test]
+fn transfer_routes_and_retraction_can_be_requested_independently() {
+    let p = fixture();
+    let s = Slicer::default();
+    let cancel = AtomicBool::new(false);
+    let mut options = Planning {
+        sequence: Sequence::ByObject,
+        travel: Travel::Lift,
+        ..Default::default()
+    };
+    let plan = s.plan_with(
+        &p,
+        Default::default(),
+        Strength::default(),
+        &Default::default(),
+        options,
+    );
+    let decisions = s.engine.evaluate(&plan.retraction, &cancel).unwrap();
+    assert!(decisions.output(&plan.transfers).is_some());
+    assert!(decisions.output(&plan.print).is_none());
+    let xyz = s.engine.evaluate(&plan.print, &cancel).unwrap();
+    assert!(xyz.output(&plan.retraction).is_none());
+    let transfers = xyz.output(&plan.transfers).unwrap();
+    let print = &xyz.value;
+    assert_eq!(
+        transfers.iter().map(|t| t.moves.len()).sum::<usize>(),
+        print.travels
+    );
+    assert!(transfers.iter().any(|t| t.gap.from[2] > t.gap.to[2]));
+    for t in transfers.iter() {
+        assert_eq!(print.start_of(t.moves.start), Some(t.gap.from));
+        assert_eq!(print.start_of(t.moves.end), Some(t.gap.to));
+        let next = print.moves[t.moves.end];
+        assert_ne!(next.kind, MoveKind::Travel);
+        let moves = &print.moves[t.moves.clone()];
+        assert!(moves.iter().map(|m| m.to).eq(t.waypoints()));
+        assert!(
+            moves
+                .iter()
+                .all(|m| m.kind == MoveKind::Travel && m.object == next.object && m.layer == next.layer)
+        );
+    }
+    options.machine.retraction.min_travel_um += 500;
+    let edited = s.plan_with(
+        &p,
+        Default::default(),
+        Strength::default(),
+        &Default::default(),
+        options,
+    );
+    let replay = s
+        .engine
+        .evaluate(&edited.print.zip(&edited.retraction), &cancel)
+        .unwrap();
+    assert_eq!(replay.value.0.fingerprint(), print.fingerprint());
+    assert_eq!(
+        replay
+            .events
+            .values()
+            .filter(|e| e.action == Action::Computed)
+            .map(|e| e.node.name)
+            .collect::<Vec<_>>(),
+        ["Retraction"]
+    );
+}
+
+#[test]
 fn translation_and_undo_reuse_local_order_and_visits() {
     let mut p = fixture();
     let s = Slicer::default();
@@ -213,6 +284,7 @@ fn translation_and_undo_reuse_local_order_and_visits() {
         BTreeSet::from([
             "Commands",
             "Cooling",
+            "Deposits",
             "Estimate",
             "Extrusion",
             "G-code",
@@ -224,6 +296,7 @@ fn translation_and_undo_reuse_local_order_and_visits() {
             "Print job",
             "Retraction",
             "Timing",
+            "Transfers",
             "Travel",
             "Validation"
         ])

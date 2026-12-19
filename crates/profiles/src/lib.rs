@@ -4,12 +4,11 @@ mod import;
 mod native;
 mod procedures;
 mod resolve;
-mod settings;
 
 use mesh::SliceSettings;
 pub use resolve::{Job, JobOverrides, Resolved};
-pub use settings::{OptionKey, PrintOptions};
 use slicer::{ExtrusionSettings, LineWidths, RetractionSettings, Ring, Seam, Strength};
+pub use slicer::{OptionKey, PrintOptions};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

@@ -2,12 +2,10 @@
 //! execution indices. Numeric speed edits only affect downstream rates.
 mod split;
 pub(crate) mod support;
-use crate::{Branch, LayerStack, MoveKind, PrintPlan, Segment, SpeedSettings};
-use mesh::{ObjectId, Plate};
+use crate::{Branch, MoveKind, PrintPlan, Segment, SpeedSettings};
 use pipeline::{Artifact, Port, Result, Stage};
 pub use split::WallBands;
 pub(crate) use split::build;
-use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum WallBand {
@@ -54,7 +52,11 @@ impl WallBand {
     }
 }
 
-pub(crate) fn link(branches: &[Branch], plate: &Plate, print: &Port<PrintPlan>) -> Port<Vec<WallChange>> {
+pub(crate) fn link(
+    branches: &[Branch],
+    placements: &Port<Vec<crate::Placement>>,
+    print: &Port<PrintPlan>,
+) -> Port<Vec<WallChange>> {
     let local = Port::gather(
         branches
             .iter()
@@ -74,9 +76,7 @@ pub(crate) fn link(branches: &[Branch], plate: &Plate, print: &Port<PrintPlan>) 
             })
             .collect(),
     );
-    print.zip(&local).then(Locate {
-        placements: crate::placements_um(branches, plate),
-    })
+    print.zip(&placements.zip(&local)).then(Locate)
 }
 
 // A seam or a transfer can interrupt an otherwise continuous shoulder.
@@ -128,26 +128,16 @@ fn continuous_landing(print: &PrintPlan, i: usize, from: crate::Position) -> boo
 
 type LayerBands = (Artifact<Vec<Segment>>, Artifact<Vec<(Segment, WallBand)>>);
 #[derive(Hash)]
-struct Locate {
-    placements: Vec<(ObjectId, [i64; 2])>,
-}
+struct Locate;
 impl Stage for Locate {
-    type Input = (
-        Artifact<PrintPlan>,
-        Artifact<Vec<Artifact<LayerStack<LayerBands>>>>,
-    );
+    type Input = (Artifact<PrintPlan>, Artifact<crate::PlacedLayers<LayerBands>>);
     type Output = Vec<WallChange>;
     const NAME: &'static str = "Overhangs";
     fn settings(&self) -> String {
         "Partial walls, straight spans and unsupported moves in print order".into()
     }
     fn run(&self, (print, layers): &Self::Input) -> Result<Self::Output> {
-        let objects = self
-            .placements
-            .iter()
-            .zip(layers.iter())
-            .map(|(&(id, xy), stack)| (id, (xy, stack)))
-            .collect::<BTreeMap<_, _>>();
+        let objects = crate::placed_layers(layers)?;
         let mut indices = Vec::new();
         let mut found = [0; 2];
         for (i, (from, m)) in print.segments().enumerate() {
@@ -176,7 +166,7 @@ impl Stage for Locate {
             indices.push(WallChange { index: i, band });
         }
         let mut expected = [0; 2];
-        for layer in layers.iter().flat_map(|s| s.iter()) {
+        for layer in layers.1.iter().flat_map(|s| s.iter()) {
             expected[0] += layer.0.len();
             expected[1] += layer.1.len();
         }
@@ -200,7 +190,7 @@ mod tests {
             kind: MoveKind::Wall { depth: 0 },
             width_um: 420,
             height_um: 200,
-            object: ObjectId(1),
+            object: mesh::ObjectId(1),
             layer: crate::LayerId(1),
         };
         let mut p = PrintPlan {

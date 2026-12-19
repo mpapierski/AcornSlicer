@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 
 /// XY dimensions come from the plate. A profile holds the rest of the
 /// printer geometry and dynamics. Only the fields used by a stage are keyed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct MachineProfile {
     pub axes: AxisLimits,
     pub controller: Option<crate::ControllerLimits>,

@@ -392,8 +392,111 @@ fn installed_air_span_must_fit_the_checked_envelope_and_follow_the_banks() {
         .unwrap();
     assert!((9500..=9700).contains(&audit.free_line_um));
     export_x1c(&engine, &registry, &job, &small, &cancel).unwrap();
-    let error = export_x1c(&engine, &registry, &job, &beam(40.), &cancel)
+    let large = beam(40.);
+    let preview = slice_preview(
+        &engine,
+        &registry,
+        &job,
+        &large,
+        None,
+        &Default::default(),
+        &cancel,
+    )
+    .unwrap();
+    preview.report.checked_x1c_preview().unwrap();
+    let graph = preview.report.plan.export.as_ref().unwrap();
+    let reason = preview.file.err().unwrap();
+    assert_eq!(
+        preview.report.run.output(&graph.checked).unwrap().as_ref().err(),
+        Some(&reason)
+    );
+    assert_eq!(
+        preview.report.run.output(&graph.file).unwrap().as_ref().err(),
+        Some(&reason)
+    );
+    assert!(
+        graph
+            .gates
+            .iter()
+            .all(|gate| preview.report.run.stats(&gate.node).logical == 1)
+    );
+    let error = export_x1c(&engine, &registry, &job, &large, &cancel)
         .err()
         .unwrap();
     assert!(error.contains("span"), "{error}");
+    assert_eq!(reason, error);
+}
+
+#[test]
+fn export_rechecks_bounds_even_when_mesh_and_motion_are_cached() {
+    let Some((registry, job)) = installed() else {
+        return;
+    };
+    let engine = Slicer::default();
+    let mut plate = block();
+    let id = plate.objects()[0].id;
+    let cancel = AtomicBool::new(false);
+    let slice =
+        |p: &Plate| slice_preview(&engine, &registry, &job, p, None, &Default::default(), &cancel).unwrap();
+    let original = slice(&plate);
+    original.file.unwrap();
+    plate.get_mut(id).unwrap().local_bounds.max[0] += 1.;
+    let edited = slice(&plate);
+    assert_eq!(
+        edited
+            .report
+            .run
+            .stats(&edited.report.plan.branches[0].cut.node)
+            .reused,
+        1
+    );
+    assert_eq!(
+        edited.report.machine.print.fingerprint(),
+        original.report.machine.print.fingerprint()
+    );
+    assert!(edited.file.err().unwrap().contains("Invalid mesh"));
+    plate.get_mut(id).unwrap().local_bounds.max[0] -= 1.;
+    assert!(slice(&plate).file.is_ok());
+}
+
+#[test]
+fn export_is_a_leaf_of_the_preview_and_local_strength_cannot_be_discarded() {
+    let Some((registry, job)) = installed() else {
+        return;
+    };
+    let engine = Slicer::default();
+    let plate = block();
+    let cancel = AtomicBool::new(false);
+    let slice = |overrides: &std::collections::HashMap<_, _>| {
+        slice_preview(&engine, &registry, &job, &plate, None, overrides, &cancel).unwrap()
+    };
+    let fresh = slice(&Default::default());
+    let file = fresh.file.unwrap();
+    assert!(file.matches_preview(&fresh.report));
+    let graph = fresh.report.plan.export.as_ref().unwrap();
+    assert_eq!(
+        graph.checked.node.inputs[0].inputs[0].id,
+        fresh.report.plan.gcode.node.id
+    );
+    assert_eq!(graph.file.node.inputs[0].id, graph.checked.node.id);
+    for gate in &graph.gates {
+        assert!(fresh.report.run.output(gate).unwrap().is_ok());
+        assert_eq!(fresh.report.run.stats(&gate.node).computed, 1);
+    }
+    let warm = slice(&Default::default());
+    assert!(warm.report.run.stage_stats().all(|stats| stats.computed == 0));
+    let overrides = std::collections::HashMap::from([(
+        plate.objects()[0].id,
+        slicer::Overrides {
+            walls: Some(3),
+            ..Default::default()
+        },
+    )]);
+    let custom = slice(&overrides);
+    assert_eq!(custom.report.plan.branches[0].strength.walls, 3);
+    assert!(custom.file.err().unwrap().contains("global strength"));
+    assert!(!file.matches_preview(&custom.report));
+    let restored = slice(&Default::default());
+    assert!(restored.file.unwrap().matches_preview(&fresh.report));
+    assert!(restored.report.run.stage_stats().all(|stats| stats.computed == 0));
 }

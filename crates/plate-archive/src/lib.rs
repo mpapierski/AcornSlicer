@@ -1,7 +1,7 @@
 //! Local X1C exports and offline plate inspection. Both start from a
 //! typed job and a plate. Neither accepts arbitrary G-code.
 mod export;
-pub use export::{LocalGcode, export_x1c};
+pub use export::{LocalGcode, Preview, export_x1c, slice_preview};
 mod manifest;
 mod procedures;
 mod thumbnail;
@@ -181,6 +181,16 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
 }
 
 fn single_object(plate: &Plate) -> Result<&PlateObject> {
+    let object = single_placement(plate)?;
+    if object.mesh.positions.iter().flatten().any(|p| !p.is_finite())
+        || object.mesh.bounds() != Some(object.local_bounds)
+    {
+        return Err("Invalid mesh or object not resting on the plate".into());
+    }
+    Ok(object)
+}
+
+fn single_placement(plate: &Plate) -> Result<&PlateObject> {
     let mut objects = plate.objects().iter().filter(|o| o.visible);
     let object = objects.next().ok_or("Missing printable object")?;
     if objects.next().is_some() {
@@ -188,14 +198,7 @@ fn single_object(plate: &Plate) -> Result<&PlateObject> {
     }
     if object.mesh.positions.is_empty()
         || !object.mesh.positions.len().is_multiple_of(3)
-        || object
-            .mesh
-            .positions
-            .iter()
-            .flatten()
-            .chain(&object.offset)
-            .any(|p| !p.is_finite())
-        || object.mesh.bounds() != Some(object.local_bounds)
+        || object.offset.iter().any(|p| !p.is_finite())
         || object.world_bounds().min[2].abs() > 0.0005
     {
         return Err("Invalid mesh or object not resting on the plate".into());
@@ -207,8 +210,8 @@ fn single_object(plate: &Plate) -> Result<&PlateObject> {
 /// after compensation. The reviewed leveling and flow calibration branches
 /// can deposit up to Y12. Reserve that full strip and a 2 mm margin. Use
 /// closed, conservative XY bounds for the front-left cutter exclusion.
-fn check_envelope(report: &Report, [dx, dy]: [i64; 2]) -> Result<()> {
-    for (from, m) in report.machine.print.segments() {
+fn check_envelope(print: &slicer::PrintPlan, [dx, dy]: [i64; 2]) -> Result<()> {
+    for (from, m) in print.segments() {
         let r = (m.width_um + 1) / 2;
         let x = from[0].min(m.to[0]) - dx - r;
         let y = from[1].min(m.to[1]) - dy - r;
@@ -226,10 +229,28 @@ fn check_envelope(report: &Report, [dx, dy]: [i64; 2]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Hash)]
+struct Reviewed;
+impl Stage for Reviewed {
+    type Input = (Artifact<Gcode>, Artifact<Result<()>>);
+    type Output = Artifact<Gcode>;
+    const NAME: &'static str = "Reviewed preview";
+    fn settings(&self) -> String {
+        "Inspection archive only".into()
+    }
+    fn run(&self, (code, decision): &Self::Input) -> Result<Self::Output> {
+        (**decision).clone()?;
+        Ok(code.clone())
+    }
+    fn bytes(_: &Self::Output) -> usize {
+        size_of::<Artifact<Gcode>>()
+    }
+}
+
 struct Prepared<'a> {
     report: Report,
     object: &'a PlateObject,
-    review: Port<()>,
+    review: Port<Result<()>>,
     reviewed: Port<Gcode>,
 }
 
@@ -276,18 +297,19 @@ fn prepare<'a>(
     {
         return Err("One or more model layers have no paths".into());
     }
-    check_envelope(&report, o.planning.job.firmware.tool_offset_um)?;
+    check_envelope(&report.machine.print, o.planning.job.firmware.tool_offset_um)?;
     manifest::contact(
         &report,
         object,
         registry.printers[&job.printer].data.machine.bed_um,
     )?;
-    let code = Port::source("Checked listing", report.gcode.clone());
-    let top_um = report.x1c_viewer_tags().ok_or("Missing layer metadata")?.max_z_um;
-    let review = code
-        .derive("Vendor commands", procedures::commands)
-        .then(procedures::Review { top_um });
-    let reviewed = code.zip(&review).select("Reviewed listing", |pair| &pair.0);
+    let review = procedures::review(&report.plan).ok_or("Missing vendor procedures")?;
+    let reviewed = report
+        .plan
+        .gcode
+        .zip(&review)
+        .then(Reviewed)
+        .select("Reviewed listing", |code| code);
     Ok(Prepared {
         report,
         object,

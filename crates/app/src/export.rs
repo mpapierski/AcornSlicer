@@ -1,41 +1,35 @@
-//! Build and check an immutable snapshot before opening a local save dialog.
+//! Save only the immutable file checked with the current preview.
 use crate::{Slicer, widgets::*};
 use gpui::{Context, Div, div, prelude::*, rgb};
 use slicer::Report;
-use std::{path::PathBuf, sync::atomic::AtomicBool};
+use std::path::PathBuf;
 
-pub(super) fn checked_file(
-    engine: &slicer::Slicer,
-    registry: &profiles::Registry,
-    job: &profiles::Job,
-    plate: &mesh::Plate,
+pub(super) fn checked_file<'a>(
     preview: &Report,
-) -> Result<plate_archive::LocalGcode, String> {
-    let file = plate_archive::export_x1c(engine, registry, job, plate, &AtomicBool::new(false))?;
-    if !file.matches_preview(preview) {
-        return Err("The checked listing differs from the preview.".into());
-    }
-    Ok(file)
+    file: Option<&'a plate_archive::LocalGcode>,
+) -> Result<&'a plate_archive::LocalGcode, String> {
+    let graph = preview
+        .plan
+        .export
+        .as_ref()
+        .ok_or("Requires a complete X1 Carbon preview and replay")?;
+    preview
+        .run
+        .output(&graph.file)
+        .ok_or("Missing checked X1C file")?
+        .as_ref()
+        .map_err(Clone::clone)?;
+    file.filter(|f| f.matches_preview(preview))
+        .ok_or_else(|| "The checked listing differs from the preview.".into())
 }
 
 impl Slicer {
     pub(super) fn export_panel(&self, report: &Report, cx: &mut Context<Self>) -> Div {
         let mut panel = div().flex().flex_col().gap_1();
         if self.slices.exporting {
-            return panel.child(hint("Checking X1C export…"));
+            return panel.child(hint("Saving X1C export…"));
         }
-        if self.options != self.profiles.resolved.options
-            || report
-                .plan
-                .branches
-                .iter()
-                .any(|b| b.strength != self.options.strength)
-        {
-            return panel.child(hint(
-                "Export requires the profile’s path settings and global strength.",
-            ));
-        }
-        if let Err(reason) = report.checked_x1c_preview() {
+        if let Err(reason) = checked_file(report, self.slices.file.as_deref()) {
             return panel.child(hint(format!("X1C export blocked · {reason}")).text_color(rgb(WARN)));
         }
         panel = panel
@@ -60,20 +54,18 @@ impl Slicer {
         let Some(preview) = self.slices.result.clone() else {
             return;
         };
-        let plate = self.plate.clone();
-        let job = self.profiles.job.clone();
-        let registry = self.profiles.registry.clone();
-        let slicer = self.slicer.clone();
+        let Some(file) = self.slices.file.clone() else {
+            return;
+        };
+        if checked_file(&preview, Some(&file)).is_err() {
+            return;
+        }
         let generation = self.slices.generation;
         self.slices.exporting = true;
         self.slices.export_note = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome: Result<Option<String>, String> = async {
-                let file = cx
-                    .background_executor()
-                    .spawn(async move { checked_file(&slicer, &registry, &job, &plate, &preview) })
-                    .await?;
                 let current = |s: &Slicer| s.slices_current() && s.slices.generation == generation;
                 let picker = this
                     .update(cx, |s, cx| {

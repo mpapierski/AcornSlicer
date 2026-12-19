@@ -21,12 +21,15 @@ pub(crate) enum Selection {
     InfillLinks,
     Plate,
     Schedule,
+    Deposits,
+    Transfers,
     Travel,
     Extrusion,
     Filament,
     Speed,
     Overhangs,
     Retraction,
+    LocalTops,
     ExposedTops,
     Acceleration,
     Limits,
@@ -51,6 +54,8 @@ pub(crate) enum Selection {
     Replay,
     CheckFlow,
     CheckX1c,
+    ControlWords,
+    HookLines,
     CheckLimits,
     CheckMoves,
     HookSchedule,
@@ -59,6 +64,9 @@ pub(crate) enum Selection {
     Compose,
     Facts,
     Hook(usize, Step),
+    Gate(usize),
+    Eligibility,
+    ExportFile,
     Other,
 }
 use Selection::*;
@@ -80,12 +88,15 @@ impl Selection {
             InfillLinks => &b.infill_links.as_ref().unwrap().node,
             Plate => &r.plan.plate.node,
             Schedule => &r.plan.schedule.node,
+            Deposits => &r.plan.deposits.node,
+            Transfers => &r.plan.transfers.node,
             Travel => &r.plan.print.node,
             Extrusion => &r.plan.extrusion.node,
             Filament => &r.plan.filament.node,
             Speed => &r.plan.speed.node,
             Overhangs => &r.plan.overhangs.node,
             Retraction => &r.plan.retraction.node,
+            LocalTops => &b.exposed_tops.as_ref().unwrap().node,
             ExposedTops => &r.plan.acceleration.as_ref().unwrap().exposed.node,
             Acceleration => &r.plan.acceleration.as_ref().unwrap().plan.node,
             Limits => &r.plan.limits.node,
@@ -109,6 +120,17 @@ impl Selection {
             Parse => &r.plan.replay.as_ref().unwrap().parse.node,
             Replay => &r.plan.replay.as_ref().unwrap().replay.node,
             CheckFlow => &r.plan.replay.as_ref().unwrap().flow.node,
+            ControlWords => {
+                &r.plan
+                    .replay
+                    .as_ref()
+                    .unwrap()
+                    .controller_words
+                    .as_ref()
+                    .unwrap()
+                    .node
+            }
+            HookLines => &r.plan.replay.as_ref().unwrap().hook_lines.as_ref().unwrap().node,
             CheckLimits => &r.plan.replay.as_ref().unwrap().controller.as_ref().unwrap().node,
             CheckX1c => &r.plan.replay.as_ref().unwrap().x1c.as_ref().unwrap().node,
             CheckMoves => &r.plan.replay.as_ref().unwrap().check.node,
@@ -118,6 +140,9 @@ impl Selection {
             Compose => &r.plan.composition.as_ref().unwrap().compose.node,
             Facts => &r.plan.procedures.as_ref().unwrap().facts.node,
             Hook(i, step) => step.node(&r.plan.procedures.as_ref().unwrap().hooks[i]),
+            Gate(i) => &r.plan.export.as_ref().unwrap().gates[i].node,
+            Eligibility => &r.plan.export.as_ref().unwrap().checked.node,
+            ExportFile => &r.plan.export.as_ref().unwrap().file.node,
             Other => unreachable!("other branches are grouped"),
         }
     }
@@ -140,7 +165,24 @@ impl Selection {
         }
     }
 
+    pub(crate) fn available(self, r: &Report, hook: usize) -> bool {
+        layout_for(r, hook).iter().any(|card| card.key == self)
+    }
+    pub(super) fn failure(self, r: &Report) -> Option<&str> {
+        let export = r.plan.export.as_ref()?;
+        match self {
+            Gate(i) => r.run.output(export.gates.get(i)?)?.as_ref().err(),
+            Eligibility => r.run.output(&export.checked)?.as_ref().err(),
+            ExportFile => r.run.output(&export.file)?.as_ref().err(),
+            _ => None,
+        }
+        .map(String::as_str)
+    }
+
     fn status(self, r: &Report, b: &Branch, layer: LayerId) -> (String, u32) {
+        if self.failure(r).is_some() {
+            return ("Blocked".into(), WARN);
+        }
         let stage = match self {
             Compose
                 if !r
@@ -194,7 +236,9 @@ impl Selection {
             CheckX1c if r.x1c_audit().is_some_and(|c| !c.issues.is_empty()) => {
                 return ("Mismatch".into(), WARN);
             }
-            CheckMoves if r.checks().is_some_and(|c| c.errors() > 0) => return ("Mismatch".into(), WARN),
+            CheckMoves if r.checks().is_some_and(|c| c.errors() > 0) => {
+                return ("Mismatch".into(), WARN);
+            }
             Gcode | Listing | Parse | Replay | CheckFlow | CheckX1c | CheckLimits | CheckMoves
                 if !r.gcode.diagnostics.is_empty() =>
             {
@@ -354,12 +398,29 @@ fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
             (CheckMoves, 1, row + 1),
         ]);
         if r.x1c_audit().is_some() {
-            cards.push((CheckX1c, 2, row + 1));
+            cards.extend([(HookLines, 2, row + 1), (CheckX1c, 2, row + 2)]);
+            for c in &mut cards {
+                if c.0 == CheckMoves {
+                    c.2 = row + 3;
+                }
+            }
         }
         if r.controller_audit().is_some() {
             cards.retain(|(key, _, _)| *key != CheckMoves);
-            cards.extend([(CheckLimits, 1, row + 1), (CheckMoves, 1, row + 2)]);
+            cards.extend([
+                (ControlWords, 1, row + 1),
+                (CheckLimits, 1, row + 2),
+                (CheckMoves, 1, row + 3),
+            ]);
         }
+    }
+    if let Some(export) = &r.plan.export {
+        let start = cards.iter().map(|c| c.2).max().unwrap() + 1;
+        for i in 0..export.gates.len() {
+            cards.push((Gate(i), i % 3, start + i / 3));
+        }
+        let row = start + export.gates.len().div_ceil(3);
+        cards.extend([(Eligibility, 1, row), (ExportFile, 1, row + 1)]);
     }
     if r.plan.acceleration.is_some() {
         for (_, _, row) in &mut cards {
@@ -453,6 +514,22 @@ fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
         }
         cards.push((WallBands, 0, start));
     }
+    let travel_row = cards.iter().find(|c| c.0 == Travel).unwrap().2;
+    for (key, _, row) in &mut cards {
+        if *row >= travel_row && *key != Schedule {
+            *row += 1;
+        }
+    }
+    cards.extend([(Deposits, 1, travel_row), (Transfers, 2, travel_row)]);
+    if r.plan.branches.first().is_some_and(|b| b.exposed_tops.is_some()) {
+        let start = cards.iter().find(|c| c.0 == Order).unwrap().2;
+        for (_, _, row) in &mut cards {
+            if *row >= start {
+                *row += 1;
+            }
+        }
+        cards.push((LocalTops, 1, start));
+    }
     cards
         .into_iter()
         .map(|(key, col, row)| Card { key, col, row })
@@ -488,9 +565,13 @@ fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
     for &card in cards {
         if card.key == Other {
             // One collapsed input per remaining object at the gather boundary.
-            for (branch, input) in r.plan.branches.iter().zip(&r.plan.plate.node.inputs[0].inputs) {
+            for branch in &r.plan.branches {
                 if branch.id != b.id {
-                    visible.insert(input.id, Some(card));
+                    visible.insert(branch.order.node.id, Some(card));
+                    if let Some(other) = &branch.exposed_tops {
+                        visible.insert(other.node.id, Some(card));
+                    }
+                    visible.insert(branch.regions.node.id, Some(card));
                     if let Some(other) = &branch.infill_links {
                         visible.insert(other.node.id, Some(card));
                     }
@@ -701,6 +782,8 @@ impl Slicer {
                                 | Listing
                                 | Parse
                                 | Replay
+                                | ControlWords
+                                | HookLines
                                 | CheckFlow
                                 | CheckX1c
                                 | CheckLimits
@@ -734,6 +817,7 @@ impl Slicer {
                                     | BridgeDraft
                                     | BridgeAreas
                                     | Order
+                                    | LocalTops
                                     | InfillLinks
                                     | WallBands
                                     | Islands
@@ -756,6 +840,90 @@ impl Slicer {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn installed_x1c_export_edges_and_blocked_preview_are_inspectable() {
+        let supplied = std::env::var_os("SLICER_BBL_MANIFEST");
+        let path = supplied
+            .as_ref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json".into());
+        if supplied.is_none() && !path.is_file() {
+            return;
+        }
+        let mut registry = profiles::Registry::default();
+        registry.import_manifest(&path).unwrap();
+        let job = registry
+            .job_for(
+                &profiles::Id::new("Bambulab", "Bambu Lab X1 Carbon 0.4 nozzle"),
+                None,
+            )
+            .unwrap();
+        let mut plate = mesh::Plate::new([256.; 2]);
+        let id = plate
+            .add("test", mesh::Mesh::cuboid([0.; 3], [20., 20., 5.]))
+            .unwrap();
+        let engine = slicer::Slicer::default();
+        let preview = |overrides| {
+            plate_archive::slice_preview(
+                &engine,
+                &registry,
+                &job,
+                &plate,
+                None,
+                &overrides,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+        };
+        let eligible = preview(HashMap::new());
+        eligible.file.unwrap();
+        let r = &eligible.report;
+        let cards = layout(r);
+        let mut slots = std::collections::BTreeSet::new();
+        for card in &cards {
+            assert!(
+                slots.insert((card.col, card.row)),
+                "Overlapping card {:?}",
+                card.key
+            );
+        }
+        let wires = edges(r, &r.plan.branches[0], &cards);
+        let connected = |a, b| wires.iter().any(|(start, end)| start.key == a && end.key == b);
+        assert!(connected(ControlWords, CheckLimits));
+        assert!(connected(HookLines, CheckX1c));
+        assert!(connected(Gcode, Eligibility));
+        assert!(connected(Eligibility, ExportFile));
+        let export = r.plan.export.as_ref().unwrap();
+        assert!(
+            export
+                .gates
+                .iter()
+                .enumerate()
+                .any(|(i, _)| connected(CheckMoves, Gate(i)))
+        );
+        for i in 0..export.gates.len() {
+            assert!(connected(Gate(i), Eligibility));
+            assert_eq!(Gate(i).failure(r), None);
+        }
+        let edited = preview(HashMap::from([(
+            id,
+            slicer::Overrides {
+                walls: Some(3),
+                ..Default::default()
+            },
+        )]));
+        let reason = edited.file.err().unwrap();
+        assert_eq!(Eligibility.failure(&edited.report), Some(reason.as_str()));
+        assert_eq!(ExportFile.failure(&edited.report), Some(reason.as_str()));
+        assert!(
+            export
+                .gates
+                .iter()
+                .enumerate()
+                .any(|(i, _)| Gate(i).failure(&edited.report) == Some(reason.as_str()))
+        );
+    }
 
     #[test]
     fn procedure_cards_follow_the_selected_branch_without_feeding_the_emitter() {
@@ -852,7 +1020,8 @@ mod tests {
             }
             assert_eq!(inputs(Compose), compose);
             assert_eq!(inputs(Gcode), [Job, Compose, Filament]);
-            assert_eq!(inputs(CheckX1c), [Gcode, Facts]);
+            assert_eq!(inputs(HookLines), [Gcode]);
+            assert_eq!(inputs(CheckX1c), [HookLines, Facts]);
             assert!(inputs(CheckMoves).contains(&CheckX1c));
             assert_eq!(Compose.status(&r, b, LayerId(0)).0, "Blocked");
             assert_eq!(Gcode.status(&r, b, LayerId(0)).0, "Blocked");
@@ -915,14 +1084,18 @@ mod tests {
         assert_eq!(cells.len(), cards.len());
         let wires = edges(&r, &r.plan.branches[0], &cards);
         let linked = |a, b| wires.iter().any(|(from, to)| from.key == a && to.key == b);
-        assert!(linked(Plate, PlateLayout));
+        assert!(!linked(Plate, PlateLayout));
         assert!(linked(Geometry(Regions), PlateLayout));
         assert!(!linked(Geometry(Footprint), PlateLayout));
         assert!(!linked(PlateLayout, Gcode));
         assert!(linked(Travel, Landings));
         assert!(linked(Travel, ExposedTops));
-        assert!(linked(Geometry(Regions), ExposedTops));
+        assert!(linked(Geometry(Regions), LocalTops));
+        assert!(linked(Geometry(TopSkin), LocalTops));
+        assert!(linked(LocalTops, ExposedTops));
+        assert!(!linked(Travel, LocalTops));
         assert!(linked(ExposedTops, Acceleration));
+        assert!(linked(Transfers, Acceleration));
         assert!(linked(Acceleration, Limits));
         assert!(linked(Landings, Validation));
         assert!(linked(Geometry(Contours), Shells));
@@ -965,7 +1138,8 @@ mod tests {
         assert!(linked(Geometry(Infill), InfillLinks));
         assert!(linked(Geometry(SparseArea), InfillLinks));
         assert!(linked(InfillLinks, Retraction));
-        assert!(linked(Travel, Retraction));
+        assert!(linked(Transfers, Retraction));
+        assert!(!linked(Travel, Retraction));
         assert!(!linked(Geometry(Walls), Geometry(Interior)));
     }
 
@@ -1033,10 +1207,12 @@ mod tests {
                 assert_eq!(inputs(Plate).len(), if n > 1 { 2 } else { 1 });
                 assert_eq!(inputs(Plate).contains(&Other), n > 1);
                 assert_eq!(inputs(Schedule), [Plate]);
-                assert_eq!(inputs(Travel), [Plate, Schedule]);
+                assert_eq!(inputs(Deposits), [Plate, Schedule]);
+                assert_eq!(inputs(Transfers), [Deposits]);
+                assert_eq!(inputs(Travel), [Deposits, Transfers]);
                 assert_eq!(inputs(Extrusion), [Travel]);
                 assert_eq!(inputs(Speed), [Extrusion]);
-                assert_eq!(inputs(Retraction), [Travel]);
+                assert_eq!(inputs(Retraction), [Transfers]);
                 assert_eq!(inputs(Limits), [Travel]);
                 assert_eq!(inputs(Validation), [Travel]);
                 assert_eq!(inputs(Kinematics), [Limits, Speed, Retraction]);
@@ -1097,7 +1273,7 @@ mod tests {
         assert!(
             cards
                 .iter()
-                .all(|a| cards.iter().filter(|b| a.row == b.row && a.col == b.col).count() == 1)
+                .all(|a| { cards.iter().filter(|b| a.row == b.row && a.col == b.col).count() == 1 })
         );
         let readout = crate::playback::move_readout(&r.machine, 0);
         assert!(readout.contains("(cooling)"));
@@ -1131,8 +1307,9 @@ mod tests {
             let (_, color) = c.key.status(&r, &r.plan.branches[0], LayerId(0));
             let expected = match c.key {
                 Direction => TEXT_DIM,
-                Schedule | Travel | Extrusion | Speed | Retraction | Limits | Kinematics | Validation
-                | Timing | Estimate | Commands | Job | LayerTimes | Cooling | Thermal | Gcode => 0xffbd70,
+                Schedule | Deposits | Transfers | Travel | Extrusion | Speed | Retraction | Limits
+                | Kinematics | Validation | Timing | Estimate | Commands | Job | LayerTimes | Cooling
+                | Thermal | Gcode => 0xffbd70,
                 _ => 0x65d79c,
             };
             assert_eq!(color, expected, "{:?}", c.key);

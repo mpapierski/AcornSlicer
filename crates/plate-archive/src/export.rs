@@ -1,13 +1,14 @@
 //! An opt-in local file for the single reviewed X1C configuration. All
 //! executable bytes come from the replayed listing, including the vendor
 //! procedures. Inspection archives and generic jobs cannot be converted.
-use crate::{Prepared, prepare, publish};
+use crate::{check_envelope, check_profile, manifest, procedures, publish, single_placement};
 use mesh::Plate;
-use pipeline::{Artifact, Result, Stage, StageStats};
-use profiles::{Job, PrintOptions, Registry};
+use pipeline::{Artifact, Port, Result, Stage, StageStats};
+use profiles::{Job, PrintOptions, Registry, Resolved};
 use slicer::{
-    Gcode, Slicer,
-    replay::{Instruction, language},
+    ExportPlan, Gcode, IslandAudit, LayerStack, LayerTime, Plan, Planning, PlateLayout, PrintJob,
+    PrintPlan, Report, Slicer, Strength, ViewerTags,
+    replay::{Instruction, Parsed},
 };
 use std::{path::Path, sync::atomic::AtomicBool};
 
@@ -45,9 +46,7 @@ impl LocalGcode {
 // A preset name alone doesn't constrain a locally edited vendor bundle.
 // In addition to the shared thermal, material and motion checks, bind
 // export to the geometry, cooling and speed policies tested together.
-fn profile(o: &PrintOptions) -> Result<()> {
-    let p = o.planning;
-    let s = o.strength;
+fn profile(p: Planning, s: Strength) -> Result<()> {
     let w = p.widths;
     if s.walls != 2
         || s.top_layers != 5
@@ -110,6 +109,13 @@ fn profile(o: &PrintOptions) -> Result<()> {
     Ok(())
 }
 
+/// A single immutable evaluation for the viewer and the local writer.
+/// A blocked export leaves the full report available for diagnosis.
+pub struct Preview {
+    pub report: Report,
+    pub file: Result<LocalGcode>,
+}
+
 pub fn export_x1c(
     slicer: &Slicer,
     registry: &Registry,
@@ -117,7 +123,85 @@ pub fn export_x1c(
     plate: &Plate,
     cancel: &AtomicBool,
 ) -> Result<LocalGcode> {
+    slice_preview(slicer, registry, job, plate, None, &Default::default(), cancel)?.file
+}
+
+/// Resolve the trusted profile here. The caller may preview arbitrary edits,
+/// but only a plan matching the reviewed resolved settings can yield a file.
+pub fn slice_preview(
+    slicer: &Slicer,
+    registry: &Registry,
+    job: &Job,
+    plate: &Plate,
+    edited: Option<PrintOptions>,
+    overrides: &std::collections::HashMap<mesh::ObjectId, slicer::Overrides>,
+    cancel: &AtomicBool,
+) -> Result<Preview> {
     let resolved = registry.resolve(job)?;
+    let o = edited.unwrap_or(resolved.options);
+    let mut plan = slicer
+        .plan_in_area(
+            plate,
+            o.slice,
+            o.strength,
+            overrides,
+            o.planning,
+            resolved.area.clone(),
+        )
+        .with_procedures(resolved.procedures.clone())
+        .with_replay();
+    let review = procedures::review(&plan);
+    if let Some(port) = review.as_ref() {
+        plan.export = attach(&plan, registry, job, &resolved, plate, o, port);
+    }
+    let report = slicer.slice(plan, cancel)?;
+    let file = local_file(&report, review.as_ref());
+    Ok(Preview { report, file })
+}
+
+// Only callable on the fresh evaluation above. Never mint an export from
+// user-supplied bytes or a public, potentially edited Report.
+fn local_file(report: &Report, review: Option<&Port<Result<()>>>) -> Result<LocalGcode> {
+    let graph = report
+        .plan
+        .export
+        .as_ref()
+        .ok_or("Requires a complete X1 Carbon preview and replay")?;
+    let data = report
+        .run
+        .output(&graph.file)
+        .ok_or("Missing checked X1C file")?
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let checked = report
+        .run
+        .output(&graph.checked)
+        .ok_or("Missing export decision")?
+        .as_ref()
+        .map_err(Clone::clone)?;
+    if checked.fingerprint() != report.gcode.fingerprint() {
+        return Err("The checked listing differs from the preview.".into());
+    }
+    Ok(LocalGcode {
+        data: data.clone(),
+        source: checked.fingerprint(),
+        layers: report.layer_times.len(),
+        deposits: report.flow_audit().ok_or("Missing X1C flow checks")?.deposits,
+        opaque_commands: report.checks().ok_or("Missing X1C replay")?.unknowns(),
+        procedures: report.run.stats(&review.ok_or("Missing procedure gate")?.node),
+        formatting: report.run.stats(&graph.file.node),
+    })
+}
+
+type Pair<A, B> = (Artifact<A>, Artifact<B>);
+type Decision = Result<()>;
+fn decision_bytes(out: &Decision) -> usize {
+    out.as_ref().err().map_or(0, String::capacity)
+}
+
+// Bind registry identities and vendor metadata once, outside the geometry
+// cache. Numeric release constraints belong only to the export leaf.
+fn bind(registry: &Registry, job: &Job, r: &Resolved, plate: &Plate) -> Result<mesh::ObjectId> {
     if job.printer.name.as_ref() != "Bambu Lab X1 Carbon 0.4 nozzle"
         || job.process.name.as_ref() != "0.20mm Standard @BBL X1C"
         || job.materials.len() != 1
@@ -125,89 +209,276 @@ pub fn export_x1c(
     {
         return Err("Select X1 Carbon 0.4 mm, 0.20 mm Standard and Bambu PLA Basic for the X1C".into());
     }
-    profile(&resolved.options)?;
-    let Prepared {
-        report,
-        reviewed,
-        review,
-        ..
-    } = prepare(slicer, registry, job, &resolved, plate, cancel)?;
-    let layers = report.layer_times.len();
-    let support = report.plan.branches[0]
-        .support
-        .as_ref()
-        .ok_or("Missing support checks")?;
-    for i in 0..layers {
-        let layer = report
-            .run
-            .layer_output(&support.islands, slicer::LayerId(i))
-            .ok_or("Missing contact audit")?;
-        // Round the measured comparison envelope up to whole millimetres.
-        // These are software coverage limits, not material ratings.
-        for (role, length, limit) in [("wall", layer.free_wall_um, 19), ("fill", layer.free_line_um, 14)] {
-            if length > limit * 1000 {
-                return Err(format!(
-                    "Unsupported {role} run of {:.3} mm on layer {} exceeds the reviewed {limit} mm span",
-                    length as f64 / 1000.,
-                    i + 1
-                ));
-            }
-        }
+    check_profile(registry, job, r)?;
+    if plate.bed_size != r.options.bed_size {
+        return Err("Plate size differs from the selected printer".into());
     }
-    let tags = report.x1c_viewer_tags().ok_or("Missing X1C layer metadata")?;
-    if tags.max_z_um != 200 * layers as i64 || report.layer_times.iter().any(|l| l.duration_ms == 0) {
-        return Err("X1C export requires complete 0.20 mm layers".into());
-    }
-    let opaque_commands = report.checks().ok_or("Missing X1C replay")?.unknowns();
-    let deposits = report.flow_audit().ok_or("Missing X1C flow checks")?.deposits;
-    let file = reviewed.then(Format { opaque_commands });
-    let run = slicer.engine.evaluate(&file, cancel)?;
-    Ok(LocalGcode {
-        layers,
-        deposits,
-        opaque_commands,
-        procedures: run.stats(&review.node),
-        formatting: run.stats(&file.node),
-        data: run.value,
-        source: report.gcode.fingerprint(),
-    })
+    Ok(single_placement(plate)?.id)
 }
 
 #[derive(Hash)]
-struct Format {
-    opaque_commands: usize,
+struct Policy {
+    same_settings: bool,
+    planning: Planning,
+    strength: Strength,
 }
-impl Stage for Format {
-    type Input = Gcode;
-    type Output = String;
-    const NAME: &'static str = "X1C file";
+impl Stage for Policy {
+    type Input = Result<mesh::ObjectId>;
+    type Output = Decision;
+    const NAME: &'static str = "X1C profile";
     fn settings(&self) -> String {
-        "Local G-code · single-filament PLA Basic · textured PEI".into()
+        "Single object · Standard 0.20 mm · PLA Basic · textured PEI".into()
     }
-    fn run(&self, code: &Gcode) -> Result<String> {
+    fn run(&self, bound: &Self::Input) -> Result<Decision> {
+        Ok(if !self.same_settings {
+            Err("Export requires the profile’s path settings and global strength.".into())
+        } else {
+            bound
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|_| profile(self.planning, self.strength))
+        })
+    }
+    fn bytes(out: &Decision) -> usize {
+        decision_bytes(out)
+    }
+}
+
+#[derive(Hash)]
+struct Envelope {
+    offset: [i64; 2],
+    bed: [u32; 2],
+}
+impl Stage for Envelope {
+    type Input = Pair<PrintPlan, Pair<PlateLayout, Result<mesh::ObjectId>>>;
+    type Output = Decision;
+    const NAME: &'static str = "Bed check";
+    fn settings(&self) -> String {
+        "Carriage limits, purge strip, cutter exclusion and bed contact".into()
+    }
+    fn run(&self, (print, plate): &Self::Input) -> Result<Decision> {
+        Ok(plate.1.as_ref().map_err(Clone::clone).and_then(|&id| {
+            check_envelope(print, self.offset)?;
+            manifest::check_contact(&plate.0, id, self.bed)?;
+            Ok(())
+        }))
+    }
+    fn bytes(out: &Decision) -> usize {
+        decision_bytes(out)
+    }
+}
+
+#[derive(Hash)]
+struct Coverage {
+    wall_um: u64,
+    fill_um: u64,
+}
+type Spans = Vec<Artifact<LayerStack<IslandAudit>>>;
+impl Coverage {
+    fn verify(&self, layers: &[LayerTime], top: i64, job: &PrintJob, spans: &Spans) -> Decision {
+        if job
+            .events
+            .iter()
+            .any(|e| matches!(e.action, slicer::JobAction::Dwell { .. }))
+        {
+            return Err("X1C model cooling must not dwell on the last deposit".into());
+        }
+        let [stack] = spans.as_slice() else {
+            return Err("Expected one support audit".into());
+        };
+        if stack.len() != layers.len() || layers.iter().enumerate().any(|(i, l)| l.run.layer.0 != i) {
+            return Err("One or more model layers have no paths".into());
+        }
+        if top != 200 * layers.len() as i64 || layers.iter().any(|l| l.duration_ms == 0) {
+            return Err("X1C export requires complete 0.20 mm layers".into());
+        }
+        for (i, layer) in stack.iter().enumerate() {
+            for (role, length, limit) in [
+                ("wall", layer.free_wall_um, self.wall_um),
+                ("fill", layer.free_line_um, self.fill_um),
+            ] {
+                if length > limit {
+                    return Err(format!(
+                        "Unsupported {role} run of {:.3} mm on layer {} exceeds the reviewed {} mm span",
+                        length as f64 / 1000.,
+                        i + 1,
+                        limit / 1000
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+impl Stage for Coverage {
+    type Input = Pair<Pair<Vec<LayerTime>, ViewerTags>, Pair<PrintJob, Spans>>;
+    type Output = Decision;
+    const NAME: &'static str = "Coverage";
+    fn settings(&self) -> String {
+        format!(
+            "Reviewed spans · walls {} mm · fill {} mm",
+            self.wall_um / 1000,
+            self.fill_um / 1000
+        )
+    }
+    fn run(&self, (timing, model): &Self::Input) -> Result<Decision> {
+        Ok(self.verify(&timing.0, timing.1.max_z_um, &model.0, &model.1))
+    }
+    fn bytes(out: &Decision) -> usize {
+        decision_bytes(out)
+    }
+}
+
+#[derive(Hash)]
+struct Instructions;
+impl Instructions {
+    fn verify(code: &Gcode, blocks: &[Artifact<Parsed>], expected: usize) -> Decision {
         let mut opaque = 0;
-        for i in 0..code.line_count() {
+        let mut count = 0;
+        for (i, instruction) in blocks.iter().flat_map(|b| &b.instructions).enumerate() {
+            count += 1;
             let line = code.line(i).ok_or("Missing G-code line")?;
             if !line.bytes().all(|b| b == b'\t' || (32..127).contains(&b)) {
                 return Err(format!("Unsupported X1C file character on line {}", i + 1));
             }
-            let vendor = code.procedure_for_line(i).is_some();
-            match language::parse(line) {
-                Instruction::Unknown(_) if vendor => opaque += 1,
+            match instruction {
+                Instruction::Unknown(_) if code.procedure_for_line(i).is_some() => opaque += 1,
                 Instruction::Unknown(_) | Instruction::Invalid(_) => {
                     return Err(format!("Unreviewed instruction on line {}", i + 1));
                 }
                 _ => {}
             }
         }
-        if opaque != self.opaque_commands {
+        if count != code.line_count() || opaque != expected {
             return Err("Unresolved replay effects outside the reviewed X1C procedures".into());
         }
-        wrap(code.as_str())
+        Ok(())
     }
-    fn bytes(out: &String) -> usize {
-        out.capacity()
+}
+impl Stage for Instructions {
+    type Input = Pair<Gcode, Pair<Vec<Artifact<Parsed>>, usize>>;
+    type Output = Decision;
+    const NAME: &'static str = "Instructions";
+    fn settings(&self) -> String {
+        "ASCII, complete parsing and reviewed vendor instructions".into()
     }
+    fn run(&self, (code, replay): &Self::Input) -> Result<Decision> {
+        Ok(Self::verify(code, &replay.0, *replay.1))
+    }
+    fn bytes(out: &Decision) -> usize {
+        decision_bytes(out)
+    }
+}
+
+#[derive(Hash)]
+struct Approve;
+impl Stage for Approve {
+    type Input = Pair<Gcode, Vec<Artifact<Decision>>>;
+    type Output = Result<Artifact<Gcode>>;
+    const NAME: &'static str = "Eligibility";
+    fn settings(&self) -> String {
+        "All export checks must pass for this exact listing".into()
+    }
+    fn run(&self, (code, decisions): &Self::Input) -> Result<Self::Output> {
+        Ok(decisions
+            .iter()
+            .try_for_each(|d| (**d).clone())
+            .map(|()| code.clone()))
+    }
+    fn bytes(out: &Self::Output) -> usize {
+        out.as_ref().err().map_or(0, String::capacity)
+    }
+}
+
+#[derive(Hash)]
+struct Format;
+impl Stage for Format {
+    type Input = Result<Artifact<Gcode>>;
+    type Output = Result<Artifact<String>>;
+    const NAME: &'static str = "X1C file";
+    fn settings(&self) -> String {
+        "Wrap verified executable bytes in the local file header".into()
+    }
+    fn run(&self, checked: &Self::Input) -> Result<Self::Output> {
+        Ok(checked
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|code| wrap(code.as_str()))
+            .map(Artifact::new))
+    }
+    fn bytes(out: &Self::Output) -> usize {
+        match out {
+            Ok(data) => data.capacity(),
+            Err(msg) => msg.capacity(),
+        }
+    }
+}
+
+fn attach(
+    plan: &Plan,
+    registry: &Registry,
+    job: &Job,
+    resolved: &Resolved,
+    plate: &Plate,
+    options: PrintOptions,
+    review: &Port<Decision>,
+) -> Option<ExportPlan> {
+    let c = plan.composition.as_ref()?;
+    let replay = plan.replay.as_ref()?;
+    let bound = match bind(registry, job, resolved, plate) {
+        Ok(id) => {
+            let expected = plate.get(id)?.local_bounds;
+            let branch = plan.branches.iter().find(|b| b.id == id)?;
+            branch.cut.derive("Reviewed configuration", move |cut| {
+                if cut.mesh.invalid_faces == 0 && cut.source_bounds() == expected {
+                    Ok(id)
+                } else {
+                    Err("Invalid mesh or object not resting on the plate".into())
+                }
+            })
+        }
+        Err(msg) => Port::source("Reviewed configuration", Artifact::new(Err(msg))),
+    };
+    let policy = bound.then(Policy {
+        same_settings: options == resolved.options
+            && plan.branches.iter().all(|b| b.strength == options.strength),
+        planning: options.planning,
+        strength: options.strength,
+    });
+    let envelope = plan.print.zip(&c.layout.as_ref()?.zip(&bound)).then(Envelope {
+        offset: options.planning.job.firmware.tool_offset_um,
+        bed: registry.printers[&job.printer].data.machine.bed_um,
+    });
+    let support = Port::gather(
+        plan.branches
+            .iter()
+            .filter_map(|b| b.support.as_ref().map(|s| s.islands.all()))
+            .collect(),
+    );
+    // Offline comparison bounds, not material ratings.
+    let coverage = plan
+        .layer_times
+        .zip(c.viewer.as_ref()?)
+        .zip(&plan.job.zip(&support))
+        .then(Coverage {
+            wall_um: 19000,
+            fill_um: 14000,
+        });
+    let opaque = replay
+        .check
+        .derive("Opaque instructions", |checks| checks.unknowns());
+    let instructions = plan.gcode.zip(&replay.parse.zip(&opaque)).then(Instructions);
+    let gates = vec![
+        policy,
+        plan.x1c_preview_gate()?,
+        envelope,
+        coverage,
+        review.clone(),
+        instructions,
+    ];
+    let checked = plan.gcode.zip(&Port::gather(gates.clone())).then(Approve);
+    let file = checked.then(Format);
+    Some(ExportPlan { gates, checked, file })
 }
 
 const HEADER: &str = "; HEADER_BLOCK_START

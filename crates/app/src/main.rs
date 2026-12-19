@@ -109,6 +109,7 @@ struct Slices {
     key: Option<SliceKey>,
     /// Bumped with every new `result`; the GPU copy is tagged with it.
     generation: u64,
+    file: Option<Arc<plate_archive::LocalGcode>>,
     exporting: bool,
     export_note: Option<Result<String, String>>,
     /// Layers of `result` the GPU preview holds; any above did not fit.
@@ -127,6 +128,7 @@ struct Slices {
 /// What a background slicing job hands back.
 struct SliceJob {
     sliced: Report,
+    file: Option<Arc<plate_archive::LocalGcode>>,
     previous: inspector::Previous,
     /// The preview, already in GPU buffers (none without a GPU).
     buffers: Option<PreviewBuffers>,
@@ -339,8 +341,8 @@ impl Slicer {
     fn start_slicing(&mut self, key: SliceKey, replaced: bool, cx: &mut Context<Self>) {
         let plate = self.plate.clone();
         let options = self.options;
-        let area = self.profiles.resolved.area.clone();
-        let procedures = self.profiles.resolved.procedures.clone();
+        let registry = self.profiles.registry.clone();
+        let profile_job = self.profiles.job.clone();
         let overrides = self.overrides.clone();
         let slicer = self.slicer.clone();
         let cache = self.path_cache.clone();
@@ -372,18 +374,17 @@ impl Slicer {
             }
             let job = cx.background_executor().spawn(async move {
                 let started = Instant::now();
-                let plan = slicer
-                    .plan_in_area(
-                        &plate,
-                        options.slice,
-                        options.strength,
-                        &overrides,
-                        options.planning,
-                        area,
-                    )
-                    .with_procedures(procedures)
-                    .with_replay();
-                let sliced = slicer.slice(plan, &cancel)?;
+                let preview = plate_archive::slice_preview(
+                    &slicer,
+                    &registry,
+                    &profile_job,
+                    &plate,
+                    Some(options),
+                    &overrides,
+                    &cancel,
+                )?;
+                let sliced = preview.report;
+                let file = preview.file.ok().map(Arc::new);
                 let elapsed = started.elapsed();
                 if cancel.load(Ordering::Relaxed) {
                     return Err("Request superseded".to_owned());
@@ -401,6 +402,7 @@ impl Slicer {
                 Ok::<_, String>(SliceJob {
                     previous: inspector::Previous::capture(prior.as_deref()),
                     sliced,
+                    file,
                     buffers,
                     shown_layers,
                     elapsed,
@@ -504,6 +506,7 @@ impl Slicer {
     fn drop_slices(&mut self, cx: &mut Context<Self>) {
         self.slices.anchor_z = self.viewed_z();
         self.replace_report(None, inspector::Previous::default(), cx);
+        self.slices.file = None;
         self.slices.profiles = None;
         self.slices.key = None;
         self.slices.shown_layers = 0;
@@ -531,6 +534,7 @@ impl Slicer {
             return;
         }
         let SliceJob {
+            file,
             sliced,
             previous,
             buffers,
@@ -586,39 +590,8 @@ impl Slicer {
         {
             self.inspection = Some(inspector::Selection::Kinematics);
         }
-        if matches!(
-            self.inspection,
-            Some(inspector::Selection::Shells | inspector::Selection::Islands)
-        ) && sliced.plan.planning.support_check.is_none()
-        {
-            self.inspection = None;
-        }
-        if matches!(
-            self.inspection,
-            Some(
-                inspector::Selection::Geometry(viewport::Feature::VerticalShell)
-                    | inspector::Selection::Reinforce
-            )
-        ) && !sliced.plan.planning.vertical_shell
-        {
-            self.inspection = None;
-        }
-        if self.inspection == Some(inspector::Selection::InfillLinks)
-            && !sliced.plan.planning.check_infill_links()
-        {
-            self.inspection = None;
-        }
-        if self.inspection == Some(inspector::Selection::WallBands)
-            && !sliced.plan.planning.machine.speed.split_overhangs()
-        {
-            self.inspection = None;
-        }
-        if self.inspection == Some(inspector::Selection::Overhangs)
-            && sliced.plan.planning.machine.speed.overhang_wall_mm_s.is_none()
-        {
-            self.inspection = None;
-        }
         self.refresh_procedure_selection(&sliced);
+        self.slices.file = file;
         self.replace_report(Some(Arc::new(sliced)), previous, cx);
         self.slices.profiles = Some((self.profiles.job.clone(), self.profiles.resolved.clone()));
         self.slices.key = Some(key);
@@ -1056,7 +1029,9 @@ impl Slicer {
             }
             return;
         }
-        let Some(drag) = self.drag.as_mut() else { return };
+        let Some(drag) = self.drag.as_mut() else {
+            return;
+        };
         // The button was released somewhere we did not hear about.
         if e.pressed_button != Some(drag.button) {
             self.drag = None;

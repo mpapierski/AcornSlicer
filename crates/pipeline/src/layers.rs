@@ -432,6 +432,25 @@ impl<T: Data> LayerPort<T> {
             }),
         })
     }
+    /// Read one layer if it exists. An empty schedule has no contact layer.
+    /// Errors evaluating an existing layer still propagate.
+    pub fn get_optional(&self, id: LayerId) -> Port<Option<Artifact<T>>> {
+        let input = self.clone();
+        Port::with_dependency(
+            "Optional layer",
+            id.0.to_string(),
+            vec![self.node.clone()],
+            Dependency::At(id),
+            move |r, _| {
+                let schedule = (input.schedule)(r)?;
+                let value = (id.0 < schedule.len())
+                    .then(|| input.get(r, &schedule, id))
+                    .transpose()?;
+                Ok(Artifact::new(value))
+            },
+        )
+    }
+
     pub fn at(&self, id: LayerId) -> Port<T> {
         let input = self.clone();
         Port::with_dependency(

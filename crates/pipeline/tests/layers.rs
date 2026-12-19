@@ -156,6 +156,36 @@ fn warm_edit_affects_exactly_the_reverse_window() {
 }
 
 #[test]
+fn optional_projection_only_requests_the_selected_layer() {
+    let engine = Engine::new(4096);
+    let first = data([1, 2], 200).map(Double);
+    let run = engine.evaluate(&first.get_optional(LayerId(0)), &ACTIVE).unwrap();
+    assert_eq!(run.value.as_deref(), Some(&2));
+    assert!(run.event(&first.node, Some(LayerId(0))).is_some());
+    assert!(run.event(&first.node, Some(LayerId(1))).is_none());
+    let edited = data([1, 9, 8], 200).map(Double);
+    let reuse = engine
+        .evaluate(&edited.get_optional(LayerId(0)), &ACTIVE)
+        .unwrap();
+    assert_eq!(run.value.fingerprint(), reuse.value.fingerprint());
+    for (port, id) in [(data([], 200), 0), (data([1, 2], 200), 2)] {
+        let doubled = port.map(Double);
+        let missing = engine
+            .evaluate(&doubled.get_optional(LayerId(id)), &ACTIVE)
+            .unwrap();
+        assert!(missing.value.is_none());
+        assert_eq!(
+            missing
+                .events
+                .values()
+                .filter(|e| e.node.id == doubled.node.id)
+                .count(),
+            0
+        );
+    }
+}
+
+#[test]
 fn invalid_requests_and_incompatible_z_schedules_are_rejected() {
     let engine = Engine::new(4096);
     let a = data([1, 2], 200);

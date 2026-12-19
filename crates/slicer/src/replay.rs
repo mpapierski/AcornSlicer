@@ -11,11 +11,11 @@ use pipeline::{Artifact, Fingerprint, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 
 mod controller;
-pub use controller::ControllerAudit;
+pub use controller::{ControllerAudit, Observed as ControllerWords};
 mod flow;
 mod x1c;
 pub use flow::FlowAudit;
-pub use x1c::{X1cAudit, X1cRequirements};
+pub use x1c::{HookLines, VendorLine, X1cAudit, X1cRequirements};
 
 const BLOCK: usize = 256;
 type Blocks<T> = Vec<Artifact<T>>;
@@ -25,6 +25,8 @@ pub struct ReplayPlan {
     pub parse: Port<Blocks<Parsed>>,
     pub replay: Port<Blocks<Replayed>>,
     pub flow: Port<FlowAudit>,
+    pub controller_words: Option<Port<ControllerWords>>,
+    pub hook_lines: Option<Port<HookLines>>,
     pub controller: Option<Port<ControllerAudit>>,
     pub x1c: Option<Port<X1cAudit>>,
     pub check: Port<Checks>,
@@ -612,7 +614,9 @@ impl Stage for Check {
             }
             let ending = match section {
                 Section::Event(i) => job.events[i].phase == JobPhase::Shutdown,
-                Section::Hook(call) => matches!(call.kind, HookKind::FilamentEnd | HookKind::MachineEnd),
+                Section::Hook(call) => {
+                    matches!(call.kind, HookKind::FilamentEnd | HookKind::MachineEnd)
+                }
                 _ => false,
             };
             if ending && !shutdown {
@@ -788,6 +792,7 @@ impl Stage for Check {
 impl Plan {
     /// Attach verification after choosing the final firmware listing.
     pub fn with_replay(mut self) -> Self {
+        self.export = None;
         let firmware = self.planning.job.firmware;
         let dialect = if firmware.dialect == Dialect::Klipper {
             language::Dialect::Klipper
@@ -818,11 +823,36 @@ impl Plan {
             .zip(&body)
             .zip(&self.overhangs)
             .then(flow::Audit::from(&self.planning));
-        let controller = controller::attach(&self, &parse);
+        use crate::OptionKey::*;
+        let mut flow_inputs = vec![Diameter, Multiplier, MaxFlow, MaxX, MaxY, MaxZ];
+        if self.planning.machine.speed.overhang_wall_mm_s.is_some() {
+            flow_inputs.extend([
+                BridgeSpeed,
+                WallSpeed,
+                InnerWallSpeed,
+                OverhangWallSpeed,
+                OverhangQuarter,
+                OverhangHalf,
+                OverhangThreeQuarters,
+                OverhangFull,
+            ]);
+        }
+        self.reads
+            .deposition(&flow.node, self.planning.bridges, flow_inputs);
+        let words = self.gcode.zip(&parse).then(controller::Observe);
+        let controller = controller::attach(&self, &words);
+        if let Some(port) = &controller {
+            self.reads
+                .bind(&port.node, [MaxX, MaxY, MaxZ, AccelX, AccelY, AccelZ]);
+        }
         let control_check = controller.clone().unwrap_or_else(|| {
             Port::source("No controller overlay", Artifact::new(ControllerAudit::default()))
         });
-        let x1c = x1c::attach(&self);
+        let lines = self.gcode.then(x1c::Extract);
+        let x1c = x1c::attach(&self, &lines);
+        if let Some(port) = &x1c {
+            self.reads.bind(&port.node, [FirstNozzle, FirstBed, BuildHeight]);
+        }
         let audit = x1c
             .clone()
             .unwrap_or_else(|| Port::source("No X1C contract", Artifact::new(X1cAudit::default())));
@@ -844,6 +874,8 @@ impl Plan {
             parse,
             replay,
             flow,
+            controller_words: controller.as_ref().map(|_| words),
+            hook_lines: x1c.as_ref().map(|_| lines),
             controller,
             x1c,
             check,
@@ -852,6 +884,15 @@ impl Plan {
     }
 }
 impl Report {
+    pub fn controller_words(&self) -> Option<&ControllerWords> {
+        Some(
+            self.run
+                .output(self.plan.replay.as_ref()?.controller_words.as_ref()?)?,
+        )
+    }
+    pub fn hook_lines(&self) -> Option<&HookLines> {
+        Some(self.run.output(self.plan.replay.as_ref()?.hook_lines.as_ref()?)?)
+    }
     pub fn controller_audit(&self) -> Option<&ControllerAudit> {
         Some(self.run.output(self.plan.replay.as_ref()?.controller.as_ref()?)?)
     }

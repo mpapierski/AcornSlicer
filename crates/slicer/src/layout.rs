@@ -25,7 +25,7 @@ struct Layout {
     origin: Point,
 }
 
-type Placements = Vec<(ObjectId, Point)>;
+type Placements = Vec<crate::Placement>;
 type Sections = Vec<Artifact<Option<Artifact<Regions>>>>;
 
 impl Stage for Layout {
@@ -41,7 +41,9 @@ impl Stage for Layout {
             return Err("Object and contact counts differ".into());
         }
         let mut layout = PlateLayout::default();
-        for (&(id, shift), section) in placements.iter().zip(sections.iter()) {
+        for (place, section) in placements.iter().zip(sections.iter()) {
+            let id = place.id;
+            let shift = place.offset_um()?;
             let mut min = [i64::MAX; 2];
             let mut max = [i64::MIN; 2];
             let mut twice_area = 0i128;
@@ -80,24 +82,13 @@ impl Stage for Layout {
 }
 
 pub(crate) fn attach(plan: &Plan) -> Port<PlateLayout> {
-    let placements = plan.plate.derive("XY placement", |plate| {
-        plate
-            .objects
-            .iter()
-            .map(|o| (o.id, o.offset().map(|x| (f64::from(x) * 1000.).round() as i64)))
-            .collect::<Placements>()
-    });
     let contacts = Port::gather(
         plan.branches
             .iter()
-            .map(|b| {
-                b.regions
-                    .all()
-                    .derive("Contact layer", |stack| stack.first().cloned())
-            })
+            .map(|b| b.regions.get_optional(crate::LayerId(0)))
             .collect(),
     );
-    placements.zip(&contacts).then(Layout {
+    plan.placements.zip(&contacts).then(Layout {
         origin: plan.planning.job.firmware.origin_um,
     })
 }
@@ -127,7 +118,10 @@ mod tests {
             Artifact::new(Some(Artifact::new(regions))),
             Artifact::new(None),
         ]);
-        let places = Artifact::new(vec![(a, [400, 600]), (b, [600, 600])]);
+        let places = Artifact::new(vec![
+            crate::Placement::new(a, [0.4, 0.6]),
+            crate::Placement::new(b, [0.6, 0.6]),
+        ]);
         let layout = Layout { origin: [-200, -800] }.run(&(places, sections)).unwrap();
         assert_eq!(
             layout.contacts,

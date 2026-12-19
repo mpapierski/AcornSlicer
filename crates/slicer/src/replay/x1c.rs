@@ -38,28 +38,79 @@ struct Line {
     index: usize,
     call: ScheduledCall,
     text: String,
+    invalid_ascii: bool,
+}
+
+/// The fixed procedure policy does not depend on absolute line numbers
+/// or on per-layer notifications. The full audit still sees every line.
+#[derive(Hash)]
+pub struct VendorLine {
+    pub kind: HookKind,
+    pub text: String,
+    pub invalid_ascii: bool,
+}
+
+#[derive(Hash)]
+pub struct HookLines {
+    all: Vec<Line>,
+    pub fixed: Artifact<Vec<VendorLine>>,
+}
+
+impl HookLines {
+    pub fn line_count(&self) -> usize {
+        self.all.len()
+    }
+}
+
+#[derive(Hash)]
+pub(super) struct Extract;
+impl Stage for Extract {
+    type Input = Gcode;
+    type Output = HookLines;
+    const NAME: &'static str = "Hook lines";
+    fn settings(&self) -> String {
+        "Extract executable procedure lines and source positions".into()
+    }
+    fn run(&self, code: &Gcode) -> Result<Self::Output> {
+        let all = commands(code);
+        let fixed = all
+            .iter()
+            .filter(|l| l.call.kind != HookKind::LayerChange)
+            .map(|l| VendorLine {
+                kind: l.call.kind,
+                text: l.text.clone(),
+                invalid_ascii: l.invalid_ascii,
+            })
+            .collect();
+        Ok(HookLines {
+            all,
+            fixed: Artifact::new(fixed),
+        })
+    }
+    fn bytes(out: &Self::Output) -> usize {
+        out.all.capacity() * size_of::<Line>()
+            + out.all.iter().map(|l| l.text.capacity()).sum::<usize>()
+            + out.fixed.capacity() * size_of::<VendorLine>()
+            + out.fixed.iter().map(|l| l.text.capacity()).sum::<usize>()
+    }
 }
 
 fn commands(code: &Gcode) -> Vec<Line> {
     code.procedure_lines()
         .filter_map(|(index, source)| {
-            let text = code
-                .line(index)?
-                .split(';')
-                .next()?
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let raw = code.line(index)?.split(';').next()?;
+            let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
             (!text.is_empty()).then_some(Line {
                 index,
                 call: source.call,
+                invalid_ascii: raw.bytes().any(|b| b != b'\t' && !(32..127).contains(&b)),
                 text,
             })
         })
         .collect()
 }
 
-pub(super) fn attach(plan: &Plan) -> Option<Port<X1cAudit>> {
+pub(super) fn attach(plan: &Plan, procedures: &Port<HookLines>) -> Option<Port<X1cAudit>> {
     plan.composition.as_ref()?;
     let p = plan.procedures.as_ref()?;
     let requirements = p.x1c?;
@@ -69,7 +120,6 @@ pub(super) fn attach(plan: &Plan) -> Option<Port<X1cAudit>> {
         layers: f.runs.len(),
         max_z_um: f.max_z_um,
     });
-    let procedures = plan.gcode.derive("Emitted procedures", commands);
     Some(procedures.zip(&expected).then(Audit {
         requirements,
         first_nozzle_c: t.first_nozzle_c,
@@ -307,7 +357,7 @@ impl Audit {
 }
 
 impl Stage for Audit {
-    type Input = (Artifact<Vec<Line>>, Artifact<Expected>);
+    type Input = (Artifact<HookLines>, Artifact<Expected>);
     type Output = X1cAudit;
     const NAME: &'static str = "Check X1C";
     fn settings(&self) -> String {
@@ -325,6 +375,7 @@ impl Stage for Audit {
         let (Some(probe), Some(top)) = (expected.probe, expected.max_z_um) else {
             return Ok(audit);
         };
+        let commands = &commands.all;
         if commands.is_empty() {
             return Ok(audit);
         }

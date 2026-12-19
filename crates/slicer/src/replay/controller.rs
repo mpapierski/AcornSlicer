@@ -17,7 +17,7 @@ pub struct ControllerAudit {
 }
 
 #[derive(Default, Hash)]
-struct Observed {
+pub struct Observed {
     blocked: bool,
     setup: Vec<(usize, Control)>,
     startup: Vec<(usize, u32)>,
@@ -28,6 +28,38 @@ struct Observed {
     first: Option<usize>,
     // Largest E-only feed commanded during transfer or model motion.
     e_feed: (u64, usize),
+}
+
+impl Observed {
+    pub fn setup_count(&self) -> usize {
+        self.setup.len()
+    }
+    pub fn change_count(&self) -> usize {
+        self.changes.len()
+    }
+    pub fn unexpected_count(&self) -> usize {
+        self.unexpected.len()
+    }
+}
+
+#[derive(Hash)]
+pub(super) struct Observe;
+impl Stage for Observe {
+    type Input = (Artifact<Gcode>, Artifact<Blocks<Parsed>>);
+    type Output = Observed;
+    const NAME: &'static str = "Control words";
+    fn settings(&self) -> String {
+        "Read controller limits, modal changes and E-only feeds".into()
+    }
+    fn run(&self, input: &Self::Input) -> Result<Observed> {
+        Ok(observe(input))
+    }
+    fn bytes(o: &Observed) -> usize {
+        o.setup.capacity() * size_of::<(usize, Control)>()
+            + (o.startup.capacity() + o.approach.capacity()) * size_of::<(usize, u32)>()
+            + o.changes.capacity() * size_of::<(usize, usize, u32)>()
+            + o.unexpected.capacity() * size_of::<usize>()
+    }
 }
 
 fn observe((code, blocks): &(Artifact<Gcode>, Artifact<Blocks<Parsed>>)) -> Observed {
@@ -220,11 +252,10 @@ impl Stage for Audit {
     }
 }
 
-pub(super) fn attach(plan: &Plan, parse: &Port<Blocks<Parsed>>) -> Option<Port<ControllerAudit>> {
+pub(super) fn attach(plan: &Plan, words: &Port<Observed>) -> Option<Port<ControllerAudit>> {
     plan.composition.as_ref()?;
     let rates = &plan.acceleration.as_ref()?.plan;
     let profile = plan.planning.profile;
-    let words = plan.gcode.zip(parse).derive("Controller words", observe);
     Some(words.zip(rates).then(Audit {
         axes: profile.axes,
         controller: profile.controller,

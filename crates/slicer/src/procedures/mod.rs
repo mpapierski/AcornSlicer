@@ -111,6 +111,7 @@ pub struct ProcedurePlan {
 impl Plan {
     /// Attach the inspector branches and select the final listing policy.
     pub fn with_procedures(mut self, mut procedures: Procedures) -> Self {
+        self.export = None;
         // Reattach the checker to the new listing when a caller changes
         // firmware policy after requesting replay.
         if self.replay.take().is_some() {

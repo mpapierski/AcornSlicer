@@ -1,11 +1,11 @@
 //! FDM motion planning. The local stage refers to immutable geometry by
-//! index. Only the final stage resolves placement and connects visits.
+//! index. Place deposits, plan transfers, then expand the agreed XYZ routes.
 use crate::{InfillPaths, LayerId, PlatePaths, Point, WallPaths};
 use mesh::ObjectId;
 use pipeline::{Artifact, Result, Stage};
 use std::cmp::Reverse;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Planning {
     pub job: crate::JobSettings,
     pub acceleration: crate::AccelerationSettings,
@@ -32,7 +32,7 @@ pub struct Planning {
 
 /// Resolved physical widths in micrometres. A first-layer override
 /// applies to all roles. The normal widths are keyed independently.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LineWidths {
     pub first_um: Option<u32>,
     pub outer_um: u32,
@@ -439,40 +439,6 @@ impl PrintPlan {
             .zip(&self.moves)
     }
 
-    fn extrude(&mut self, from: Position, extrusion: Move, travel: Travel) {
-        if from == extrusion.to {
-            return;
-        }
-        let previous = self.moves.last().map_or(from, |m| m.to);
-        self.start.get_or_insert(from);
-        if previous != from {
-            let mut last = previous;
-            let mut connect = |to| {
-                if last != to {
-                    self.moves.push(Move {
-                        to,
-                        kind: MoveKind::Travel,
-                        width_um: 0,
-                        height_um: 0,
-                        ..extrusion
-                    });
-                    self.travels += 1;
-                    last = to;
-                }
-            };
-            // Across objects we may descend. Move horizontally at the
-            // higher endpoint (plus any lift) before dropping to the next start.
-            if previous[..2] != from[..2] {
-                let lift = if travel == Travel::Lift { LIFT_UM } else { 0 };
-                let z = previous[2].max(from[2]) + lift;
-                connect([previous[0], previous[1], z]);
-                connect([from[0], from[1], z]);
-            }
-            connect(from);
-        }
-        self.moves.push(extrusion);
-    }
-
     pub fn start_of(&self, index: usize) -> Option<Position> {
         self.moves.get(index)?;
         if index == 0 {
@@ -483,22 +449,37 @@ impl PrintPlan {
     }
 }
 
-impl Stage for Travel {
+/// A break between two consecutive deposits in execution order. No XYZ
+/// travel moves or machine-specific filament amounts have been generated.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct Gap {
+    pub before_deposit: usize,
+    pub from: Position,
+    pub to: Position,
+    /// Only same-object, same-layer sparse pairs may use a local exception.
+    pub sparse_pair: Option<(ObjectId, LayerId)>,
+}
+
+#[derive(Default, Hash)]
+pub struct DepositPlan {
+    pub start: Option<Position>,
+    pub deposits: Vec<Move>,
+    pub gaps: Artifact<Vec<Gap>>,
+}
+
+#[derive(Hash)]
+pub(crate) struct PlaceDeposits;
+impl Stage for PlaceDeposits {
     type Input = (Artifact<PlatePaths>, Artifact<Schedule>);
-    type Output = PrintPlan;
-    const NAME: &'static str = "Travel";
+    type Output = DepositPlan;
+    const NAME: &'static str = "Deposits";
     fn settings(&self) -> String {
-        match self {
-            Self::Direct => "Direct · Z up before XY, Z down after".into(),
-            Self::Lift => format!("Lift {:.2} mm for XY travel", LIFT_UM as f64 / 1000.),
-        }
+        "Ordered deposits and transfer endpoints in plate coordinates".into()
     }
-    fn run(&self, (plate, schedule): &Self::Input) -> Result<PrintPlan> {
-        let mut plan = PrintPlan::default();
-        let mut by_layer: Vec<crate::LayerRun> = vec![];
-        let mut by_object = vec![];
+    fn run(&self, (plate, schedule): &Self::Input) -> Result<DepositPlan> {
+        let mut plan = DepositPlan::default();
+        let mut gaps = Vec::new();
         for &Visit { slot, layer } in schedule.iter() {
-            let first_move = plan.moves.len();
             let part = &plate.objects[slot];
             let span = part.order.schedule().span_um(layer).unwrap();
             let z = span.end as i64;
@@ -513,7 +494,28 @@ impl Stage for Travel {
                     object: part.id,
                     layer,
                 };
-                plan.extrude(world(a), m, *self);
+                let start = world(a);
+                if start == m.to {
+                    return;
+                }
+                plan.start.get_or_insert(start);
+                if let Some(prev) = plan.deposits.last()
+                    && prev.to != start
+                {
+                    let sparse_pair = (prev.kind == MoveKind::Line(Fill::Sparse)
+                        && m.kind == prev.kind
+                        && prev.object == m.object
+                        && prev.layer == layer
+                        && prev.to[2] == start[2])
+                        .then_some((m.object, layer));
+                    gaps.push(Gap {
+                        before_deposit: plan.deposits.len(),
+                        from: prev.to,
+                        to: start,
+                        sparse_pair,
+                    });
+                }
+                plan.deposits.push(m);
             };
             for &path in part.order[layer.0].iter() {
                 match path {
@@ -548,19 +550,149 @@ impl Stage for Travel {
                     }
                 }
             }
-            let end = plan.moves.len();
-            if end > first_move {
-                let run = crate::LayerRun {
-                    layer,
-                    moves: first_move..end,
-                };
-                if let Some(last) = by_layer.last_mut().filter(|l| l.layer == layer) {
-                    last.moves.end = end;
-                } else {
-                    by_layer.push(run.clone());
-                }
-                by_object.push(run);
+        }
+        plan.gaps = Artifact::new(gaps);
+        Ok(plan)
+    }
+    fn bytes(out: &DepositPlan) -> usize {
+        out.deposits.capacity() * size_of::<Move>() + out.gaps.capacity() * size_of::<Gap>()
+    }
+}
+
+/// A transfer owns the whole transition. Its range addresses eventual XYZ
+/// moves and excludes the destination deposit. Filament policy can inspect
+/// the endpoints without traversing or reconstructing expanded moves.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct Transfer {
+    pub gap: Gap,
+    pub lift_um: i64,
+    pub moves: std::ops::Range<usize>,
+}
+impl Transfer {
+    /// The same iterator reserves the indices and emits the motion. Move
+    /// horizontally above the higher endpoint before any descent.
+    pub fn waypoints(&self) -> impl Iterator<Item = Position> {
+        let Gap { from, to, .. } = self.gap;
+        let z = from[2].max(to[2]) + self.lift_um;
+        let xy = from[..2] != to[..2];
+        [
+            (xy && from[2] != z).then_some([from[0], from[1], z]),
+            xy.then_some([to[0], to[1], z]),
+            (!xy || to[2] != z).then_some(to),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+pub type TransferPlan = Vec<Transfer>;
+
+impl Stage for Travel {
+    type Input = Vec<Gap>;
+    type Output = TransferPlan;
+    const NAME: &'static str = "Transfers";
+    const VERSION: u32 = 2;
+    fn settings(&self) -> String {
+        match self {
+            Self::Direct => "Direct · Z up before XY, Z down after".into(),
+            Self::Lift => format!("Lift {:.2} mm for XY travel", LIFT_UM as f64 / 1000.),
+        }
+    }
+    fn run(&self, gaps: &Vec<Gap>) -> Result<TransferPlan> {
+        let mut result = Vec::with_capacity(gaps.len());
+        let mut travels = 0;
+        let mut previous = 0;
+        for &gap in gaps {
+            if gap.before_deposit <= previous || gap.from == gap.to {
+                return Err("Invalid transfer endpoints or order".into());
             }
+            let start = gap
+                .before_deposit
+                .checked_add(travels)
+                .ok_or("Transfer index overflow")?;
+            let lift_um = if *self == Self::Lift && gap.from[..2] != gap.to[..2] {
+                LIFT_UM
+            } else {
+                0
+            };
+            gap.from[2]
+                .max(gap.to[2])
+                .checked_add(lift_um)
+                .ok_or("Transfer height overflow")?;
+            let mut t = Transfer {
+                gap,
+                lift_um,
+                moves: start..start,
+            };
+            let count = t.waypoints().count();
+            t.moves.end = start.checked_add(count).ok_or("Transfer index overflow")?;
+            travels += count;
+            previous = gap.before_deposit;
+            result.push(t);
+        }
+        Ok(result)
+    }
+    fn bytes(out: &TransferPlan) -> usize {
+        out.capacity() * size_of::<Transfer>()
+    }
+}
+
+#[derive(Hash)]
+pub(crate) struct ExpandMotion;
+impl Stage for ExpandMotion {
+    type Input = (Artifact<DepositPlan>, Artifact<TransferPlan>);
+    type Output = PrintPlan;
+    const NAME: &'static str = "Travel";
+    fn settings(&self) -> String {
+        "Expand transfer routes into continuous XYZ motion".into()
+    }
+    fn run(&self, (deposits, transfers): &Self::Input) -> Result<PrintPlan> {
+        let mut by_layer: Vec<crate::LayerRun> = Vec::new();
+        let mut by_object: Vec<crate::LayerRun> = Vec::new();
+        let mut plan = PrintPlan {
+            start: deposits.start,
+            ..Default::default()
+        };
+        let mut next = transfers.iter().peekable();
+        let mut visit = None;
+        for (index, &m) in deposits.deposits.iter().enumerate() {
+            let first = plan.moves.len();
+            if let Some(t) = next.next_if(|t| t.gap.before_deposit == index) {
+                if t.moves.start != first || plan.moves.last().map(|m| m.to) != Some(t.gap.from) {
+                    return Err("Transfer does not follow its source deposit".into());
+                }
+                for to in t.waypoints() {
+                    plan.moves.push(Move {
+                        to,
+                        kind: MoveKind::Travel,
+                        width_um: 0,
+                        height_um: 0,
+                        ..m
+                    });
+                    plan.travels += 1;
+                }
+                if plan.moves.len() != t.moves.end {
+                    return Err("Transfer range differs from expanded route".into());
+                }
+            }
+            plan.moves.push(m);
+            let run = crate::LayerRun {
+                layer: m.layer,
+                moves: first..plan.moves.len(),
+            };
+            if visit == Some((m.object, m.layer)) {
+                by_object.last_mut().unwrap().moves.end = run.moves.end;
+            } else {
+                by_object.push(run.clone());
+                visit = Some((m.object, m.layer));
+            }
+            if let Some(last) = by_layer.last_mut().filter(|l| l.layer == m.layer) {
+                last.moves.end = run.moves.end;
+            } else {
+                by_layer.push(run);
+            }
+        }
+        if next.next().is_some() {
+            return Err("Transfer has no destination deposit".into());
         }
         plan.endpoints = Artifact::new(plan.start.zip(plan.moves.last().map(|m| m.to)));
         plan.by_layer = RunIndex::new(by_layer);

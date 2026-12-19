@@ -116,6 +116,10 @@ counts ready results. Each card covers the entire request, with amber taking
 priority when some layers ran. Click a node to see the selected layer’s
 action. **Output** cards inherit their producer’s color. They add no stage
 executions. Inspecting the graph and scrubbing both previews reuse the report.
+The slicer records numeric setting keys and bead shape dependencies beside
+the ports that consume them. `Plan::setting_inputs(node, layer)` exposes
+these to the inspector and headless callers, including first-layer width
+and height choices. Profile names and setting origins stay outside cache keys.
 
 ## Printer and process profiles
 
@@ -221,7 +225,7 @@ Other models use generic machine actions with independent template previews.
 `slicer::Slicer::plan` builds an immutable graph of typed Rust ports for the
 visible objects. `Slicer::plan_with` also accepts explicit `Planning` options.
 `Slicer::slice` evaluates the independent leaves `plan.estimate`, `plan.validation`,
-`plan.gcode` and any attached procedure previews together. The report retains
+`plan.gcode` and any attached procedures, replay and export checks together. The report retains
 the estimate in `run.value`,
 resolved motion and diagnostics in `machine`, assembled geometry in `plate`,
 the `layer_times`, `thermal` and `cooling` plans, the typed `commands` and
@@ -252,17 +256,20 @@ per layer     walls + preceding regions and unsplit paths + nozzle → optional 
               final wall loops + fill paths + seam + routing → local path order
               local path order + sparse paths and area + walls → optional infill links
               regions + adjacent local paths → optional check islands
+              top skin + next regions → optional exposed tops
 plate         local paths + order + instance IDs + XY offsets → plate paths
               nonempty visits + print sequence → schedule
-              plate paths + schedule + travel policy → PrintPlan
+              plate paths + schedule → deposits and gaps
+              gaps + travel policy → transfers
+              deposits + transfers → PrintPlan
 
 machine       PrintPlan + bead shape + extrusion multiplier → extrusion
               total and peak deposited volume + filament diameter → filament
               PrintPlan + wall bands + unsupported segments + placements → overhangs in print order
               cross-sections + roles + first-layer flags + optional overhang indices + speed settings → speed
-              PrintPlan + optional placed infill links + retraction settings → retract and prime commands
-              PrintPlan + object regions and placements → optional exposed tops
-              PrintPlan + exposed tops + process rates + machine ceiling + travel threshold → acceleration
+              transfers + optional placed infill links + retraction settings → retract and prime commands
+              PrintPlan + placed exposed tops → top moves
+              PrintPlan + transfers + top moves + process rates + machine ceiling + travel threshold → acceleration
               PrintPlan + XYZ axis limits + optional acceleration → motion limits
               motion limits + speed + retract stops + corner setting → kinematics
               nominal kinematics + runs + limits + speed + retraction → optional slowdown
@@ -281,16 +288,20 @@ generic       PrintJob + linear E mapping + flow limit + firmware + style → G-
 X1 Carbon     runs + time-lapse selection → hook schedule
               first sections + placements + bed origin → plate layout
               job events + hook schedule + scheduled expansions + approach settings → composition
-              PrintPlan + runs + exposed tops → viewer tags
+              PrintPlan + runs + top moves → viewer tags
               PrintJob + composition + viewer tags + acceleration + controller limits + linear E mapping + flow limit + firmware + style → G-code
 inspection    listing → block ranges → parallel parsing → ordered state replay
               body replay + PrintPlan + bead shape + material + limits → check flow
-              parsed controller words + acceleration + controller limits → check limits
-              emitted procedures + print facts + X1C profile → check X1C
+              listing + parsed blocks → control words
+              control words + acceleration + controller limits → check limits
+              listing → hook lines
+              hook lines + print facts + X1C profile → check X1C
               replay + listing source map + PrintJob + linear E mapping + firmware + approach + audits → checks
-local plate   checked procedure commands + top Z → plate procedures
-              reviewed listing + opaque command count → X1C file
-              mesh + placement + display colour → plate thumbnails
+local export  fixed hook lines + top Z → vendor policy
+              listing + parsed blocks + opaque command count → instructions
+              listing + profile + preview checks + bed check + coverage + vendor policy + instructions → eligibility
+              approved listing → X1C file
+local archive mesh + placement + display colour → plate thumbnails
               reviewed listing + thumbnails + typed metadata → pack plate
 ```
 
@@ -470,12 +481,19 @@ By layer visits objects in plate order at each height. By object exhausts
 each object’s layers before starting the next. If the sequence changes but
 the visits stay identical, travel can still be reused.
 
-**Travel** transforms the paths into integer micrometres on the plate and
-connects consecutive extrusions. Direct travel crosses at the higher of the
-two endpoint heights. Lift adds 0.4 mm for the horizontal leg. There is no
-assumed starting position or final parking move. `PrintPlan::segments()`
-yields each start and its directed move, including destination, role,
-object, layer, extrusion width and height.
+**Deposits** places ordered strokes in integer micrometres on the plate.
+Each gap records the two endpoints, the next deposit index and any
+same-layer sparse pair. **Transfers** chooses a route and reserves the
+corresponding range of move indices. Direct travel crosses at the higher
+endpoint height. Lift adds 0.4 mm for the horizontal leg. A pure Z move
+goes straight to its destination.
+
+**Travel** expands these routes into continuous XYZ motion. **Retraction**
+reads the same transfers independently, so changing retraction settings
+reuses XYZ motion. Changing the travel policy reuses placed deposits.
+There is no assumed starting position or final parking move.
+`PrintPlan::segments()` yields each start and its directed move, including
+destination, role, object, layer, extrusion width and height.
 
 ### Machine planning
 
@@ -545,9 +563,11 @@ illustrative and have no association with a specific printer.
   An imported sparse percentage follows edits to the default. Zero default
   turns off this branch. The X1C controller profile requires a positive default.
 - **Exposed tops** checks each top fill segment against its object's next
-  layer. A segment with any exposed length gets the surface rate. Buried
-  strokes use the default. X1C reader labels also use this classification
-  when the top acceleration override is zero.
+  layer in local coordinates. **Top moves** matches the exposed strokes to
+  placed moves in either direction. A change to XY placement, routing or
+  print sequence reuses the local checks. A segment with any exposed length
+  gets the surface rate. Buried strokes use the default. X1C reader labels
+  also use this classification when the top acceleration override is zero.
   **Acceleration** assigns a request to each XYZ move. A lift, traverse
   and descent share one travel request. Below the XY retraction threshold,
   a short approach to an outer wall can slow down. A short level connector
@@ -987,6 +1007,12 @@ Use `.range(40..46)` for a
 half-open range or `.all()` for an ordered `LayerStack<T>`. The app requests
 the whole plate for interactive scrubbing.
 
+`get_optional(LayerId(0))` requests just the first layer and returns
+`None` for an empty schedule. **Plate layout** combines that region from
+each object with the shared XY placements. A cold layout request still
+cuts each mesh in one batch, then normalizes only the contact layer.
+It skips walls, infill, ordering and motion.
+
 - `map` runs a typed stage. `map_first` selects a separate stage configuration
   for layer zero. Only the chosen configuration enters the key for each layer.
   `select` exposes one output. `derive` projects a smaller key from a layer.
@@ -1220,13 +1246,21 @@ three bottom layers, 15% alternating rectilinear infill, 220 °C nozzle,
 direct travel. It generates no supports. The CLI reports why a job failed
 and refuses existing files, preview filenames and unsupported profiles.
 
-`plate_archive::export_x1c` takes a slicer, registry, typed job, plate and
-cancellation flag. It reuses cached slicing and replay, checks the
-compensated envelope, shell coverage, landings, layer contact and longest
-unsupported runs, then verifies each scheduled vendor procedure.
-**X1C file** wraps the checked commands in reader metadata and verifies
-that every executable line survives unchanged. `LocalGcode::save` writes
-and reopens a temporary file before publishing without replacement.
+Desktop slicing and the CLI's `plate_archive::export_x1c` both use
+`plate_archive::slice_preview`. A single evaluation produces the report
+and the export decision. In **Slices**, follow **X1C profile**, **Check
+preview**, **Bed check**, **Coverage**, **Vendor policy** and **Instructions**
+to **Eligibility**. Select a blocked card to inspect the reason. The preview
+remains available even when export is blocked. The checks cover the
+compensated envelope, shell coverage, landings, layer contact, longest
+unsupported runs and scheduled vendor procedures. **Control words** and
+**Hook lines** cache the listing projections used by these checks.
+
+**X1C file** wraps the approved commands in reader metadata and verifies
+that every executable line survives unchanged. The desktop retains this
+immutable file with the displayed preview and checks its generation and
+listing fingerprint before saving. `LocalGcode::save` writes and reopens
+a temporary file before publishing without replacement.
 
 **Experimental, offline validation only.** The [comparison and limits](docs/benchy-x1c.md#local-g-code-export)
 cover Studio import, the known viewer timing discrepancy, opaque firmware
@@ -1326,7 +1360,7 @@ layer printed successfully. Small omitted details on a single shell remain
 visible in the inspector. See the [limits and control cases](docs/benchy-x1c.md#shells-and-layer-support)
 for the thresholds and known gaps. These checks do not generate supports.
 
-The library returns separate cache statistics for **Plate procedures**,
+The library returns separate cache statistics for **Vendor policy**,
 **Plate thumbnails** and **Pack plate**. A colour change reuses the listing
 and procedure checks. A wall change can reuse the contact and all five
 images. The archive uses the exact replayed bytes. Its writer reopens every

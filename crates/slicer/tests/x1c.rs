@@ -478,3 +478,183 @@ fn nozzle_offset_only_changes_machine_motion_and_approach() {
         assert!(line.contains(&machine(m.to)), "{line}");
     }
 }
+
+#[test]
+fn cold_layout_requests_only_contact_regions_even_with_empty_schedules() {
+    let engine = Slicer::default();
+    let mut plate = block();
+    let empty = plate.add("thin", Mesh::cuboid([0.; 3], [3., 3., 0.01])).unwrap();
+    let build = |plate: &Plate| {
+        engine
+            .plan_with(
+                plate,
+                Default::default(),
+                Default::default(),
+                &Default::default(),
+                dynamics(),
+            )
+            .with_procedures(procedures(START, LAYER, END))
+    };
+    let plan = build(&plate);
+    let cancel = AtomicBool::new(false);
+    let layout = plan.composition.as_ref().unwrap().layout.as_ref().unwrap();
+    let run = engine.engine.evaluate(layout, &cancel).unwrap();
+    assert_eq!(run.value.contacts.len(), 1);
+    assert_eq!(run.value.missing, [empty]);
+    for b in &plan.branches {
+        assert_eq!(run.stats(&b.regions.node).logical, usize::from(b.id != empty));
+        for n in [
+            &b.perimeters.node,
+            &b.infill.node,
+            &b.order.node,
+            &plan.plate.node,
+            &plan.print.node,
+        ] {
+            assert_eq!(run.stats(n).logical, 0, "{}", n.name);
+        }
+    }
+    let id = plate.objects()[0].id;
+    plate.get_mut(id).unwrap().offset[0] += 5.;
+    let moved = build(&plate);
+    let after = engine
+        .engine
+        .evaluate(
+            moved.composition.as_ref().unwrap().layout.as_ref().unwrap(),
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(
+        after.value.contacts[0].min[0],
+        run.value.contacts[0].min[0] + 5000
+    );
+    assert_eq!(after.stats(&moved.branches[0].regions.node).reused, 1);
+}
+
+#[test]
+fn local_exposure_survives_placement_routing_and_other_object_edits() {
+    use slicer::{Density, Fill, MoveKind, Overrides, Travel};
+    let engine = Slicer::default();
+    let mut plate = block();
+    let id = plate
+        .add("second", Mesh::cuboid([0.; 3], [13., 14., 4.]))
+        .unwrap();
+    plate.arrange();
+    let mut p = dynamics();
+    let eval = |plate: &Plate, settings, overrides: &std::collections::HashMap<_, _>| {
+        let plan = engine.plan_with(plate, Default::default(), Default::default(), overrides, settings);
+        engine.slice(plan, &AtomicBool::new(false)).unwrap()
+    };
+    let mut overrides = std::collections::HashMap::new();
+    let before = eval(&plate, p, &overrides);
+    plate.get_mut(id).unwrap().offset[0] += 5.;
+    let moved = eval(&plate, p, &overrides);
+    let exposures = |r: &Report| {
+        r.run
+            .output(&r.plan.acceleration.as_ref().unwrap().exposed)
+            .unwrap()
+            .fingerprint()
+    };
+    assert_eq!(exposures(&before), exposures(&moved));
+    for b in &moved.plan.branches {
+        let stats = moved.run.stats(&b.exposed_tops.as_ref().unwrap().node);
+        assert!(stats.logical > 0);
+        assert_eq!(stats.computed, 0);
+    }
+    p.travel = Travel::Lift;
+    p.sequence = Sequence::ByObject;
+    p.routing = slicer::Routing::Scanlines;
+    let rerouted = eval(&plate, p, &overrides);
+    for b in &rerouted.plan.branches {
+        assert_eq!(
+            rerouted
+                .run
+                .stats(&b.exposed_tops.as_ref().unwrap().node)
+                .computed,
+            0
+        );
+    }
+    let indices = rerouted
+        .run
+        .output(&rerouted.plan.acceleration.as_ref().unwrap().exposed)
+        .unwrap();
+    assert!(!indices.is_empty());
+    for (i, m) in rerouted.machine.print.moves.iter().enumerate() {
+        let expected =
+            m.kind == MoveKind::Line(Fill::Top) && m.layer.0 == if m.object == id { 19 } else { 4 };
+        assert_eq!(indices.binary_search(&i).is_ok(), expected);
+    }
+    overrides.insert(
+        id,
+        Overrides {
+            density: Density::new(30),
+            ..Default::default()
+        },
+    );
+    let edited = eval(&plate, p, &overrides);
+    let a = &edited.plan.branches[0];
+    for n in [
+        &a.order.node,
+        &a.infill.node,
+        &a.exposed_tops.as_ref().unwrap().node,
+    ] {
+        assert_eq!(edited.run.stats(n).computed, 0);
+    }
+    let restored = eval(&plate, p, &Default::default());
+    assert!(restored.run.stage_stats().all(|s| s.computed == 0));
+}
+
+#[test]
+fn settings_and_cached_replay_projections_are_visible_to_headless_callers() {
+    use slicer::{LayerId, OptionKey::*};
+    let engine = Slicer::default();
+    let plate = block();
+    let mut p = dynamics();
+    p.bridges.enabled = true;
+    p.widths.first_um = Some(500);
+    p.bead_shape = slicer::BeadShape::Rounded;
+    let build = |p| run(&engine, &plate, p, procedures(START, LAYER, END));
+    let first = build(p);
+    let b = &first.plan.branches[0];
+    let areas = &b.bridges.as_ref().unwrap().areas.node;
+    let settings = first.plan.setting_inputs(areas, LayerId(0));
+    assert_eq!(settings.numeric, [Infill, SolidWidth, SparseWidth, LayerHeight]);
+    assert!(settings.bead);
+    assert_eq!(
+        first.plan.setting_inputs(&b.infill.node, LayerId(0)).numeric,
+        [Infill, FirstWidth, FirstLayerHeight]
+    );
+    assert_eq!(
+        first.plan.setting_inputs(&b.infill.node, LayerId(1)).numeric,
+        [Infill, SparseWidth, LayerHeight]
+    );
+    for node in [
+        &first.plan.extrusion.node,
+        &first.plan.replay.as_ref().unwrap().flow.node,
+    ] {
+        let inputs = first.plan.setting_inputs(node, LayerId(1));
+        assert!(inputs.bead);
+        assert!(inputs.numeric.contains(&BridgeFlow));
+    }
+    let warm = build(p);
+    let replay = warm.plan.replay.as_ref().unwrap();
+    let words = warm.controller_words().unwrap();
+    assert_eq!(
+        words.setup_count(),
+        warm.controller_audit().unwrap().setup_commands
+    );
+    assert_eq!(words.change_count(), warm.controller_audit().unwrap().transitions);
+    assert_eq!(words.unexpected_count(), 0);
+    let lines = warm.hook_lines().unwrap();
+    assert!(lines.line_count() > lines.fixed.len());
+    for n in [
+        &replay.controller_words.as_ref().unwrap().node,
+        &replay.hook_lines.as_ref().unwrap().node,
+    ] {
+        assert_eq!(warm.run.stats(n).reused, 1);
+    }
+    p.widths.sparse_um += 25;
+    let wider = build(p);
+    let areas2 = &wider.plan.branches[0].bridges.as_ref().unwrap().areas.node;
+    assert_ne!(areas.settings, areas2.settings);
+    assert!(wider.run.stats(areas2).computed > 0);
+}

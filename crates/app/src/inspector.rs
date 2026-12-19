@@ -132,7 +132,9 @@ struct PriorBranch {
 }
 impl Previous {
     pub(super) fn capture(previous: Option<&Report>) -> Self {
-        let Some(r) = previous else { return Self::default() };
+        let Some(r) = previous else {
+            return Self::default();
+        };
         Self(
             r.plan
                 .branches
@@ -995,6 +997,8 @@ impl Slicer {
                             | Selection::Replay
                             | Selection::CheckFlow
                             | Selection::CheckX1c
+                            | Selection::ControlWords
+                            | Selection::HookLines
                             | Selection::CheckLimits
                             | Selection::CheckMoves
                     ),
@@ -1013,7 +1017,7 @@ impl Slicer {
         };
         match (&self.slices.profiles, self.inspection) {
             (Some((job, profile)), Some(key)) => panel.children(
-                setting_sources(key, b, self.top_layer, job, profile, r.plan.planning.sequence)
+                setting_sources(key, b, self.top_layer, job, profile, r)
                     .into_iter()
                     .map(hint),
             ),
@@ -1030,109 +1034,13 @@ fn setting_sources(
     layer: usize,
     job: &profiles::Job,
     profile: &profiles::Resolved,
-    sequence: slicer::Sequence,
+    report: &Report,
 ) -> Vec<String> {
     use crate::options::OptionEditor;
     use Feature::*;
     use Selection::*;
-    use profiles::OptionKey::*;
-    let first = layer == 0 && profile.options.planning.widths.first_um.is_some();
-    let mut keys = match key {
-        Shells | Geometry(Contours) => vec![FirstLayerHeight, LayerHeight],
-        Geometry(Footprint) => vec![
-            ElephantFoot,
-            if profile.options.planning.widths.first_um.is_some() {
-                FirstWidth
-            } else if b.strength.walls > 0 {
-                OuterWidth
-            } else {
-                SolidWidth
-            },
-        ],
-        Geometry(Feature::Walls) if b.raw_walls.node.id != b.walls.node.id => vec![WallResolution],
-        WallOffsets | Geometry(Feature::Walls | Interior) => {
-            let mut keys = vec![profiles::OptionKey::Walls];
-            if b.strength.walls > 0 {
-                keys.push(if first { FirstWidth } else { OuterWidth });
-                if !first && b.strength.walls > 1 {
-                    keys.push(InnerWidth);
-                }
-            }
-            if key == Geometry(Feature::Walls) {
-                keys.push(WallResolution);
-            }
-            if key == Geometry(Interior) && b.strength.walls > 0 {
-                keys.push(InfillOverlap);
-                if b.raw_interior.node.id != b.interior.node.id && !first {
-                    keys.push(SolidWidth);
-                }
-            }
-            keys
-        }
-        BridgeAreas | Geometry(InternalSpan | ExternalSpan) => {
-            vec![profiles::OptionKey::Infill, SolidWidth]
-        }
-        BridgeDraft | Geometry(InternalBridge | ExternalBridge) => vec![BridgeAngle, BridgeFlow],
-        Geometry(VerticalShell) | Reinforce => {
-            vec![TopLayers, BottomLayers, profiles::OptionKey::Walls, SolidWidth]
-        }
-        Geometry(TopMask) => vec![TopLayers],
-        Geometry(BottomMask) => vec![BottomLayers],
-        Geometry(TopSkin | BottomSkin) => vec![if first { FirstWidth } else { SolidWidth }],
-        Geometry(Feature::Infill) => vec![
-            profiles::OptionKey::Infill,
-            if first { FirstWidth } else { SparseWidth },
-        ],
-        Extrusion => vec![Multiplier],
-        CheckFlow => vec![
-            Diameter,
-            Multiplier,
-            MaxFlow,
-            MaxX,
-            MaxY,
-            MaxZ,
-            BridgeSpeed,
-            WallSpeed,
-            InnerWallSpeed,
-            OverhangWallSpeed,
-            OverhangQuarter,
-            OverhangHalf,
-            OverhangThreeQuarters,
-            OverhangFull,
-        ],
-        CheckX1c => vec![FirstNozzle, FirstBed, BuildHeight],
-        Filament => vec![Diameter],
-        InfillLinks => vec![profiles::OptionKey::Walls, TopLayers, BottomLayers],
-        Retraction => vec![RetractDistance, RetractSpeed, MinTravel],
-        Speed => vec![
-            FirstLayerSpeed,
-            FirstFillSpeed,
-            OverhangWallSpeed,
-            OverhangQuarter,
-            OverhangHalf,
-            OverhangThreeQuarters,
-            OverhangFull,
-            WallSpeed,
-            InnerWallSpeed,
-            InfillSpeed,
-            SkinSpeed,
-            BridgeSpeed,
-            TravelSpeed,
-            MaxFlow,
-        ],
-        Acceleration => vec![
-            DefaultAccel,
-            FirstAccel,
-            InnerAccel,
-            OuterAccel,
-            TopAccel,
-            SparseAccel,
-            TravelAccel,
-            FirstTravelAccel,
-            ShortTravelAccel,
-            MinTravel,
-        ],
-        Limits | CheckLimits => vec![MaxX, MaxY, MaxZ, AccelX, AccelY, AccelZ],
+    use profiles::OptionKey::{BottomLayers, TopLayers};
+    match key {
         Gcode => {
             let fw = profile.options.planning.job.firmware;
             let source = if job.overrides.dialect.is_some() {
@@ -1154,35 +1062,21 @@ fn setting_sources(
                 ),
             ];
         }
-        Kinematics => vec![Junction],
-        Thermal => vec![FirstNozzle, Nozzle, FirstBed, Bed],
-        Slowdown => vec![MinLayerTime, MinPrintSpeed, Junction],
-        Cooling => vec![
-            FirstFanLayers,
-            FirstFan,
-            FanMin,
-            FanMax,
-            FanThreshold,
-            MinLayerTime,
-        ],
-        Compose => vec![
-            ApproachLift,
-            RetractDistance,
-            RetractSpeed,
-            TravelSpeed,
-            MaxX,
-            MaxY,
-            MaxZ,
-            BuildHeight,
-        ],
-        Lifecycle => vec![StartupPrime, ParkLift],
-        Validation => vec![BedWidth, BedDepth, BuildHeight, ParkLift],
         Order => {
-            let source = &profile.seam_origin;
-            return vec![format!("Seam · {source}")];
+            return vec![
+                format!("Seam · {}", profile.seam_origin),
+                format!("Routing · {:?}", report.plan.planning.routing),
+            ];
         }
-        _ => return vec![],
+        Other => return vec![],
+        _ => {}
+    }
+    let producer = match key {
+        Geometry(f) => node(b, f),
+        Shells => &b.cut.node,
+        _ => key.port(report, b),
     };
+    let inputs = report.plan.setting_inputs(producer, LayerId(layer));
     let mut lines = vec![];
     if matches!(key, InfillLinks | Retraction) {
         let source = if job.overrides.reduce_infill_retraction.is_some() {
@@ -1209,38 +1103,22 @@ fn setting_sources(
         lines.push(format!("Vertical shell · {source}"));
     }
     if key == Validation {
-        if sequence == slicer::Sequence::ByObject {
-            keys.extend([HeadRadius, GantryHeight]);
-        }
         lines.push(format!("{} · Tool {}", job.printer.name, job.active_tool + 1));
         lines.extend(profile.warnings.iter().cloned());
     }
     let mut options = profile.options;
-    if key == Cooling && options.planning.job.auxiliary_fan.is_some() {
-        keys.extend([AuxiliaryFan, AuxiliaryOffLayers]);
-    }
+    options.planning = report.plan.planning;
     let mut bead_source = None;
-    if matches!(
-        key,
-        WallOffsets
-            | Geometry(Feature::Walls | Interior | VerticalShell | TopSkin | BottomSkin | Feature::Infill)
-            | Extrusion
-            | CheckFlow
-    ) {
+    if inputs.bead {
         let source = if job.overrides.bead_shape.is_some() {
             "Job override"
         } else {
             "Process default"
         };
         bead_source = Some(format!("{:?} bead · {source}", options.planning.bead_shape));
-        if options.planning.bead_shape == slicer::BeadShape::Rounded
-            && matches!(key, WallOffsets | Geometry(_))
-        {
-            keys.push(if layer == 0 { FirstLayerHeight } else { LayerHeight });
-        }
     }
     options.strength = b.strength;
-    for field in keys {
+    for field in inputs.numeric {
         let local = match field {
             profiles::OptionKey::Walls => b.overrides.walls.is_some(),
             profiles::OptionKey::Infill => b.overrides.density.is_some(),
@@ -1310,6 +1188,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             | Selection::BridgeAreas
             | Selection::BridgeDraft
             | Selection::Order
+            | Selection::LocalTops
             | Selection::InfillLinks
             | Selection::WallBands
             | Selection::Islands
@@ -1442,6 +1321,25 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 info = info.child(hint("No visit for this object and layer"));
             }
         }
+        Selection::Deposits => {
+            let plan = r.run.output(&r.plan.deposits).unwrap();
+            info = info
+                .child(prop_row("Deposits", group_thousands(plan.deposits.len())))
+                .child(prop_row("Gaps", group_thousands(plan.gaps.len())));
+        }
+        Selection::Transfers => {
+            let transfers = r.run.output(&r.plan.transfers).unwrap();
+            info = info
+                .child(prop_row("Transfers", group_thousands(transfers.len())))
+                .child(prop_row(
+                    "Lifted",
+                    group_thousands(transfers.iter().filter(|t| t.lift_um > 0).count()),
+                ))
+                .child(prop_row("XYZ moves", group_thousands(r.machine.print.travels)))
+                .child(hint(
+                    "Retraction, acceleration and motion share each transfer’s move range.",
+                ));
+        }
         Selection::Travel => {
             let plan = &r.machine.print;
             info = info
@@ -1528,6 +1426,50 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 ))
                 .child(prop_row("Time", duration(r.run.value.retraction_seconds)))
                 .child(hint("One pair per qualifying travel, including any lift."));
+        }
+        Selection::LocalTops => {
+            let lines = r
+                .run
+                .layer_output(b.exposed_tops.as_ref().unwrap(), layer)
+                .unwrap();
+            info = info
+                .child(prop_row("Exposed strokes on layer", group_thousands(lines.len())))
+                .child(hint(
+                    "Coverage uses this object's next section, before placement or routing.",
+                ));
+        }
+        Selection::Gate(_) | Selection::Eligibility | Selection::ExportFile => {
+            if let Some(issue) = key.failure(r) {
+                info = info.child(hint(issue.to_owned()).text_color(rgb(WARN)));
+            } else {
+                info = info.child(hint("Passed for this listing").text_color(rgb(ACCENT_HOVER)));
+            }
+        }
+        Selection::ControlWords => {
+            let words = r.controller_words().unwrap();
+            info = info
+                .child(prop_row("Setup commands", group_thousands(words.setup_count())))
+                .child(prop_row(
+                    "Model rate changes",
+                    group_thousands(words.change_count()),
+                ))
+                .child(prop_row(
+                    "Unexpected commands",
+                    group_thousands(words.unexpected_count()),
+                ));
+        }
+        Selection::HookLines => {
+            let lines = r.hook_lines().unwrap();
+            info = info
+                .child(prop_row("Executable lines", group_thousands(lines.line_count())))
+                .child(prop_row(
+                    "Layer change lines",
+                    group_thousands(lines.line_count() - lines.fixed.len()),
+                ))
+                .child(prop_row(
+                    "Vendor policy lines",
+                    group_thousands(lines.fixed.len()),
+                ));
         }
         Selection::ExposedTops => {
             let surface = r
@@ -2030,14 +1972,7 @@ mod tests {
             history.compare(&report, b, Feature::Walls, LayerId(2)).unwrap().1,
             "Wall width"
         );
-        let labels = setting_sources(
-            Selection::Geometry(Feature::Walls),
-            b,
-            2,
-            &job,
-            &after,
-            slicer::Sequence::ByLayer,
-        );
+        let labels = setting_sources(Selection::Geometry(Feature::Walls), b, 2, &job, &after, &report);
         assert!(labels[0].contains("Object override"));
         assert!(labels[1].contains("Job override"));
         assert!(labels[2].contains("Standard"));

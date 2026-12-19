@@ -401,6 +401,20 @@ impl Plan {
             kinds,
             approach: Approach::from(&self.planning),
         });
+        use crate::OptionKey::*;
+        self.reads.bind(
+            &compose.node,
+            [
+                ApproachLift,
+                RetractDistance,
+                RetractSpeed,
+                TravelSpeed,
+                MaxX,
+                MaxY,
+                MaxZ,
+                BuildHeight,
+            ],
+        );
         let rates = self
             .acceleration
             .as_ref()

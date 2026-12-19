@@ -74,10 +74,18 @@ pub(super) fn contact<'a>(
     bed_um: [u32; 2],
 ) -> Result<&'a slicer::Contact> {
     let layout = report.plate_layout().ok_or("Missing plate layout")?;
+    check_contact(layout, object.id, bed_um)
+}
+
+pub(super) fn check_contact(
+    layout: &slicer::PlateLayout,
+    id: mesh::ObjectId,
+    bed_um: [u32; 2],
+) -> Result<&slicer::Contact> {
     let [contact] = layout.contacts.as_slice() else {
         return Err("Expected one bed contact".into());
     };
-    if contact.id != object.id
+    if contact.id != id
         || !layout.missing.is_empty()
         || contact.min.iter().any(|&v| v < 0)
         || contact.max.iter().zip(bed_um).any(|(&v, b)| v > i64::from(b))

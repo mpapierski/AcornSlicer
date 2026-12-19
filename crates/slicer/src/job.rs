@@ -10,7 +10,7 @@ pub struct LayerRun {
     pub moves: Range<usize>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct JobSettings {
     pub thermal: ThermalSettings,
     pub fan: FanSettings,
@@ -110,7 +110,7 @@ impl Default for FanSettings {
 
 /// Vertical clearance above the first path when leaving a vendor purge line.
 /// Independent of the generic lifecycle and of hops within the model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ApproachSettings {
     pub lift_um: u32,
 }
@@ -183,7 +183,9 @@ impl JobAction {
             Self::Fan { percent } => format!("Part fan · {percent}%"),
             Self::AuxiliaryFan { percent } => format!("Auxiliary fan · {percent}%"),
             Self::Position { .. } => "Position at first path".into(),
-            Self::Prime { hundredths_mm3 } => format!("Prime · {:.2} mm³", hundredths_mm3 as f64 / 100.),
+            Self::Prime { hundredths_mm3 } => {
+                format!("Prime · {:.2} mm³", hundredths_mm3 as f64 / 100.)
+            }
             Self::Dwell { ms } => format!("Cooling wait · {:.3} s", ms as f64 / 1000.),
             Self::Park { to } => format!("Park · Z {:.3} mm", to[2] as f64 / 1000.),
             Self::FinishMoves => "Finish moves".into(),

@@ -4,7 +4,7 @@ use crate::{Fill, KinematicPlan, Motion, MotionLimits, Move, MoveKind, Position,
 use pipeline::{Artifact, Result, Stage};
 use std::hash::{Hash, Hasher};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct MachineSettings {
     pub extrusion: ExtrusionSettings,
     pub speed: SpeedSettings,
@@ -312,7 +312,7 @@ impl Stage for MapFilament {
     }
 }
 
-fn xy_um(from: Position, to: Position) -> f64 {
+pub(crate) fn xy_um(from: Position, to: Position) -> f64 {
     (from[0].abs_diff(to[0]) as f64).hypot(from[1].abs_diff(to[1]) as f64)
 }
 
@@ -479,10 +479,10 @@ impl std::ops::Deref for RetractionPlan {
 }
 
 impl Stage for RetractionSettings {
-    type Input = PrintPlan;
+    type Input = crate::TransferPlan;
     type Output = RetractionPlan;
     const NAME: &'static str = "Retraction";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         format!(
             "{} mm at {} mm/s · min XY {} mm{}",
@@ -496,7 +496,7 @@ impl Stage for RetractionSettings {
             },
         )
     }
-    fn run(&self, plan: &PrintPlan) -> Result<RetractionPlan> {
+    fn run(&self, plan: &crate::TransferPlan) -> Result<RetractionPlan> {
         self.plan(plan, |_| Ok(false))
     }
     fn bytes(p: &RetractionPlan) -> usize {
@@ -508,8 +508,8 @@ impl Stage for RetractionSettings {
 impl RetractionSettings {
     pub(crate) fn plan(
         &self,
-        plan: &PrintPlan,
-        skip: impl Fn(usize) -> Result<bool>,
+        plan: &crate::TransferPlan,
+        skip: impl Fn(&crate::Transfer) -> Result<bool>,
     ) -> Result<RetractionPlan> {
         let mut events = Vec::new();
         let mut skipped = Vec::new();
@@ -519,34 +519,25 @@ impl RetractionSettings {
         if self.speed_mm_s == 0 {
             return Err("Retraction speed must be positive".into());
         }
-        let mut first = 0;
-        let mut distance = 0.;
-        for (i, (from, m)) in plan.segments().enumerate() {
-            if m.kind == MoveKind::Travel {
-                distance += xy_um(from, m.to);
+        for transfer in plan {
+            let crate::Gap { from, to, .. } = transfer.gap;
+            let distance = xy_um(from, to);
+            let layer_change = self.on_layer_change && from[2] != to[2];
+            if !layer_change && (distance == 0. || distance < self.min_travel_um as f64) {
                 continue;
             }
-            // One pair around the whole transition, including any Z hop.
-            let layer_change = self.on_layer_change && first > 0 && plan.moves[first - 1].to[2] != from[2];
-            if first > 0 && (layer_change || (distance > 0. && distance >= self.min_travel_um as f64)) {
-                if !layer_change && i == first + 1 && skip(first)? {
-                    skipped.push(first);
-                } else {
-                    let delta_um = i64::from(self.distance_um);
-                    events.push(FilamentMove {
-                        before_move: first,
-                        delta_um: -delta_um,
-                        speed_mm_s: self.speed_mm_s,
-                    });
-                    events.push(FilamentMove {
-                        before_move: i,
-                        delta_um,
-                        speed_mm_s: self.speed_mm_s,
-                    });
-                }
+            if !layer_change && transfer.moves.len() == 1 && skip(transfer)? {
+                skipped.push(transfer.moves.start);
+                continue;
             }
-            first = i + 1;
-            distance = 0.;
+            let delta = i64::from(self.distance_um);
+            for (before_move, delta_um) in [(transfer.moves.start, -delta), (transfer.moves.end, delta)] {
+                events.push(FilamentMove {
+                    before_move,
+                    delta_um,
+                    speed_mm_s: self.speed_mm_s,
+                });
+            }
         }
         Ok(RetractionPlan::new(events, skipped))
     }

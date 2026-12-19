@@ -1,8 +1,8 @@
-use mesh::{Mesh, ObjectId, Plate, SliceSettings};
+use mesh::{Mesh, Plate, SliceSettings};
 use pipeline::Stage;
 use slicer::{
-    Action, Fill, LayerId, MachineStep, Move, MoveKind, Planning, PrintPlan, Report, RetractionSettings,
-    Slicer, Strength, Travel,
+    Action, Fill, Gap, MachineStep, MoveKind, Planning, Report, RetractionSettings, Slicer, Strength,
+    Travel,
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
@@ -256,32 +256,29 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
 
 #[test]
 fn retraction_brackets_a_whole_travel_and_ignores_vertical_distance() {
-    let mut print = PrintPlan {
-        start: Some([0; 3]),
-        ..Default::default()
-    };
-    let wall = MoveKind::Wall { depth: 0 };
-    let travel = MoveKind::Travel;
-    for (to, kind) in [
-        ([1000, 0, 0], wall),
-        ([1000, 0, 400], travel),
-        ([2200, 1600, 400], travel),
-        ([2200, 1600, 0], travel),
-        ([3000, 1600, 0], wall),
-        ([3000, 1600, 3000], travel),
-        ([4000, 1600, 3000], wall),
-    ] {
-        print.moves.push(Move {
-            to,
-            kind,
-            object: ObjectId(1),
-            layer: LayerId(0),
-            width_um: 450,
-            height_um: 200,
-        });
-    }
+    let transfers = Travel::Lift
+        .run(&vec![
+            Gap {
+                before_deposit: 1,
+                from: [1000, 0, 0],
+                to: [2200, 1600, 0],
+                sparse_pair: None,
+            },
+            Gap {
+                before_deposit: 2,
+                from: [3000, 1600, 0],
+                to: [3000, 1600, 3000],
+                sparse_pair: None,
+            },
+        ])
+        .unwrap();
+    assert_eq!(
+        transfers[0].waypoints().collect::<Vec<_>>(),
+        [[1000, 0, 400], [2200, 1600, 400], [2200, 1600, 0]]
+    );
+    assert_eq!(transfers[1].waypoints().collect::<Vec<_>>(), [[3000, 1600, 3000]]);
     let mut config = RetractionSettings::default();
-    let events = config.run(&print).unwrap();
+    let events = config.run(&transfers).unwrap();
     assert_eq!(
         events
             .iter()
@@ -290,12 +287,12 @@ fn retraction_brackets_a_whole_travel_and_ignores_vertical_distance() {
         [(1, -800), (4, 800)]
     );
     config.min_travel_um = 2001;
-    assert!(config.run(&print).unwrap().is_empty());
+    assert!(config.run(&transfers).unwrap().is_empty());
     config.min_travel_um = 0;
-    assert_eq!(&*config.run(&print).unwrap(), &*events);
+    assert_eq!(&*config.run(&transfers).unwrap(), &*events);
     config.on_layer_change = true;
     config.min_travel_um = 2001;
-    let changes = config.run(&print).unwrap();
+    let changes = config.run(&transfers).unwrap();
     assert_eq!(
         changes
             .iter()
@@ -304,7 +301,7 @@ fn retraction_brackets_a_whole_travel_and_ignores_vertical_distance() {
         [(5, -800), (6, 800)]
     );
     config.distance_um = 0;
-    assert!(config.run(&print).unwrap().is_empty());
+    assert!(config.run(&transfers).unwrap().is_empty());
 }
 
 #[test]

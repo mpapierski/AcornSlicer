@@ -1,13 +1,13 @@
 //! Typed effective settings shared by native presets, vendor adapters and job overrides.
+use crate::{Density, Planning, Strength};
 use mesh::SliceSettings;
-use slicer::{Density, Strength};
 
 /// Numeric settings, in slicer units, before per-object overrides.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PrintOptions {
     pub slice: SliceSettings,
     pub strength: Strength,
-    pub planning: slicer::Planning,
+    pub planning: Planning,
     pub bed_size: [f32; 2],
 }
 
@@ -16,7 +16,7 @@ impl Default for PrintOptions {
         Self {
             slice: SliceSettings::default(),
             strength: Strength::default(),
-            planning: slicer::Planning::default(),
+            planning: Planning::default(),
             bed_size: [220.0, 220.0],
         }
     }
