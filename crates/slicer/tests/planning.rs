@@ -632,3 +632,118 @@ fn disjoint_islands_keep_local_inner_outer_and_sparse_chains_together() {
         part.order.fingerprint()
     );
 }
+
+#[test]
+fn aligned_gapped_islands_preserve_wall_bands_and_reuse_order_after_motion_edits() {
+    // Each tower shifts a little every layer to create partial overhangs.
+    let mut model = Mesh::new();
+    for (x, y) in [(0., 0.), (20., 28.), (44., 0.), (68., 28.)] {
+        let tower = Mesh::cuboid([x, y, 0.], [x + 12., y + 12., 3.]);
+        for &[a, b, c] in tower.positions.as_chunks::<3>().0 {
+            model.push_triangle(a, b, c);
+        }
+    }
+    for p in &mut model.positions {
+        p[0] += 1.2 * p[2];
+    }
+    let mut plate = Plate::default();
+    let id = plate.add("leaning towers", model).unwrap();
+    let s = Slicer::default();
+    let mut options = Planning {
+        seam: Seam::Aligned,
+        seam_gap_um: 60,
+        support_check: Some(Default::default()),
+        ..Default::default()
+    };
+    options.machine.speed.overhang_wall_mm_s = Some(10);
+    options.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10];
+    let scan = preview(
+        &s,
+        &plate,
+        Planning {
+            routing: Routing::Scanlines,
+            ..options
+        },
+    );
+    let routed = preview(&s, &plate, options);
+    let part = &routed.plate.objects[0];
+    let original = &scan.plate.objects[0];
+    assert_eq!(
+        original.wall_starts.fingerprint(),
+        part.wall_starts.fingerprint()
+    );
+    assert_eq!(
+        original.connected_infill.fingerprint(),
+        part.connected_infill.fingerprint()
+    );
+    for (layer, order) in part.order.iter().enumerate() {
+        let baseline = &original.order[layer];
+        assert_eq!(
+            (order.first(), order.last()),
+            (baseline.first(), baseline.last())
+        );
+        assert!(part.wall_starts[layer].iter().all(|w| w.entry != w.exit));
+        assert_eq!(order.len(), baseline.len());
+    }
+    let wall_edges = |r: &Report| {
+        let bands: HashMap<_, _> = r
+            .run
+            .output(&r.plan.overhangs)
+            .unwrap()
+            .iter()
+            .map(|w| (w.index, w.band))
+            .collect();
+        assert!(
+            bands
+                .values()
+                .any(|b| matches!(b, slicer::WallBand::Partial(_)))
+        );
+        let mut edges = Vec::new();
+        for (i, (from, m)) in r.machine.print.segments().enumerate() {
+            if let MoveKind::Wall { depth } = m.kind {
+                edges.push((
+                    from,
+                    m.to,
+                    depth,
+                    m.width_um,
+                    m.height_um,
+                    bands.get(&i).copied(),
+                ));
+            }
+        }
+        edges.sort_unstable();
+        edges
+    };
+    assert_eq!(wall_edges(&scan), wall_edges(&routed));
+    let wall_gaps = |object: &slicer::PlacedPaths| {
+        let mut length = 0.;
+        for (layer, order) in object.order.iter().enumerate() {
+            let starts = &object.wall_starts[layer];
+            for pair in order.array_windows() {
+                use slicer::LocalPath::Wall;
+                if let [Wall { index: a, .. }, Wall { index: b, .. }] = *pair {
+                    let [x, y] = starts[a].exit;
+                    let [u, v] = starts[b].entry;
+                    length += ((u - x) as f64).hypot((v - y) as f64);
+                }
+            }
+        }
+        length
+    };
+    assert!(wall_gaps(part) < wall_gaps(original));
+    let cold = preview(&Slicer::default(), &plate, options);
+    assert_eq!(
+        part.order.fingerprint(),
+        cold.plate.objects[0].order.fingerprint()
+    );
+    plate.get_mut(id).unwrap().offset[0] += 1.25;
+    options.machine.retraction.min_travel_um += 500;
+    options.machine.speed.wall_mm_s += 5;
+    options.travel = Travel::Lift;
+    let moved = preview(&s, &plate, options);
+    assert!(!ran(&moved).contains("Order paths"));
+    assert_eq!(
+        part.order.fingerprint(),
+        moved.plate.objects[0].order.fingerprint()
+    );
+}

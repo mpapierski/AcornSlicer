@@ -576,7 +576,7 @@ It can reverse whole chains and individual solid lines while preserving
 wall winding. The shorter of the nearest-path candidate and the original
 scanlines then gets up to four passes of bounded 2-opt refinement.
 This refinement reverses up to 128 consecutive paths within one role and
-depth, preserving internal travel distances. It skips runs containing
+depth, preserving internal travel distances. This 2-opt pass skips
 gapped walls because their entry and exit differ and winding is fixed.
 A reversal must shorten the combined entrance and exit without increasing
 either of their sorted lengths. That rule avoids extra retraction triggers
@@ -605,6 +605,18 @@ must shorten total local XY gaps including changes of feature. Wipes,
 lifts and retractions are planned downstream and can increase on individual
 layers. The retraction reader checks skipped gaps against all walls of the
 layer, including those printed later.
+
+After choosing the island and fill route, **Order paths** makes a final
+[directed wall pass](crates/slicer/src/planning/islands/walls.rs). It
+searches overlapping windows of up to nine consecutive movable walls.
+Each wall has a fixed entry, exit and winding. The search counts every
+exit-to-entry distance, including the links to the two fixed neighbours.
+It respects the nesting order of contours and holes, walking through
+ancestors outside the window. Where the depth-based fallback conflicts
+with nesting, the search can keep that island's existing subsequence or
+restore tree order. Only strict improvements replace the current route.
+Fill paths, visit endpoints and seam locations stay fixed. This is a
+local optimization and does not guarantee a shortest route for the plate.
 
 For internal solids the planner follows Studio's
 [nearest eligible path rule](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillFloatingConcentric.cpp#L806-L878).

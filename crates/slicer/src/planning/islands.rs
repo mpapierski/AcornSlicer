@@ -3,8 +3,13 @@
 //! (traverse_loops) and GCode.cpp (island grouping and extrude_infill).
 //! Use local path references and fixed visit endpoints. No machine state,
 //! placement, neighbouring visits or emitted moves enter the search.
+mod walls;
+
 use super::{Candidate, Fill, LayerPaths, LocalPath, shorten_run, squared, travel_length};
 use crate::{Point, WallNesting};
+
+// At most 9,216 subset/end states with two orientations per path.
+const EXACT_LIMIT: usize = 9;
 
 fn sparse(p: &Candidate) -> bool {
     matches!(
@@ -30,43 +35,51 @@ fn shorten_sparse(paths: &mut [Candidate]) {
             i += 1;
         }
         let span = &mut paths[start - 1..=i];
-        if i - start <= 9 {
-            exact_sparse(span);
+        if i - start <= EXACT_LIMIT {
+            exact(span, &[0; EXACT_LIMIT]);
         } else {
             shorten_run(span, &mut trial);
         }
     }
 }
 
-// Held–Karp with two possible orientations per chain. A state ends at
-// one directed chain and has visited a subset of the undirected ones.
-// Nine chains cap the table at 9,216 entries, independent of vertex count.
-fn exact_sparse(span: &mut [Candidate]) {
+// Held–Karp between two fixed neighbours. A bit represents one path,
+// even when a sparse chain offers two orientations. A wall has only
+// one orientation and may require other walls to have been visited.
+fn exact(span: &mut [Candidate], required: &[usize; EXACT_LIMIT]) {
+    let reversible = sparse(&span[1]);
+    let orientations = if reversible { 2 } else { 1 };
     let n = span.len() - 2;
-    let mut choices = Vec::with_capacity(2 * n);
+    debug_assert!((1..=EXACT_LIMIT).contains(&n));
+    let mut choices = Vec::with_capacity(orientations * n);
     for &path in &span[1..=n] {
+        debug_assert_eq!(sparse(&path), reversible);
         choices.push(path);
-        let mut reversed = path;
-        reversed.reverse();
-        choices.push(reversed);
+        if reversible {
+            let mut reversed = path;
+            reversed.reverse();
+            choices.push(reversed);
+        }
     }
     let count = choices.len();
-    let bit = |i: usize| 1usize << (i / 2);
+    let bit = |i: usize| 1usize << (i / orientations);
     let full = (1 << n) - 1;
     let mut table = vec![(f64::INFINITY, 0usize); (full + 1) * count];
     let mut links = Vec::with_capacity(count * count);
     for (i, p) in choices.iter().enumerate() {
-        table[bit(i) * count + i].0 = distance(span[0].end, p.start);
+        if required[i / orientations] == 0 {
+            table[bit(i) * count + i].0 = distance(span[0].end, p.start);
+        }
         links.extend(choices.iter().map(|q| distance(p.end, q.start)));
     }
     for mask in 1..full {
         for (i, row) in links.chunks_exact(count).enumerate() {
-            if mask & bit(i) == 0 {
+            let cost = table[mask * count + i].0;
+            if !cost.is_finite() {
                 continue;
             }
-            let cost = table[mask * count + i].0;
             for (j, &link) in row.iter().enumerate() {
-                if mask & bit(j) != 0 {
+                if mask & bit(j) != 0 || required[j / orientations] & !mask != 0 {
                     continue;
                 }
                 let next = &mut table[(mask | bit(j)) * count + j];
@@ -245,6 +258,9 @@ pub(super) fn improve(paths: &mut [Candidate], input: &LayerPaths, tree: &WallNe
             best = cost;
         }
     }
+    // Preserve the winning candidate on ties, including its island
+    // assignments, fill order and both oriented visit endpoints.
+    walls::refine(paths, tree);
 }
 
 // Preserve the exact relative order of bridges, skins and solids.

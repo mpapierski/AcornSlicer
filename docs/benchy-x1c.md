@@ -15,6 +15,49 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Directed wall routing
+
+The final milestone 6 run uses the installed X1C profile, 15% Rectilinear
+at 0°, aligned seams and a 0.060 mm seam gap. The comparison uses the
+same Studio listing throughout. Travel covers the model between deposits,
+including wipes and lifts. It excludes startup and shutdown.
+
+| Model measurement | Before milestone 6 | Aligned (6D) | Directed walls (6E) | Studio |
+|---|---:|---:|---:|---:|
+| Travel | 36.915 m | 34.140 m | 33.593 m | 28.730 m |
+| Direct XY gaps | 25.947 m | 26.166 m | 25.718 m | 21.722 m |
+| Same-layer wall-to-wall XY | 5.576 m | 6.139 m | 5.759 m | 2.458 m |
+| Wall-to-wall gaps over 10 mm | 258 | 278 | 266 | 99 |
+| Retraction pairs | 2,254 | 2,326 | 2,298 | 2,199 |
+| Filament in moving deposits | 3,750.83 mm | 3,747.99 mm | 3,747.99 mm | 3,861.36 mm |
+
+The [directed search](../crates/slicer/src/planning/islands/walls.rs)
+reduced travel by 0.548 m and removed 28 retractions relative to 6D.
+Direct XY gaps within layers shortened on 37 layers and were unchanged
+on the other 203. Layer 45 had the largest saving at 43.5 mm. The router
+scores only direct XY gaps. Later stages choose retractions and lifts.
+
+Against the pre-milestone run (`9055a38`), travel fell by 3.323 m and
+retractions rose by 44. Most of the travel saving came from the
+[Auto lift changes](#auto-lifts-and-seam-gaps). The remaining 4.863 m
+relative to Studio is mostly between walls. Positive distances in the
+table represent extra local travel. Values are rounded independently.
+
+| Contribution to the travel difference | Local minus Studio |
+|---|---:|
+| Direct XY between consecutive walls on one layer | +3.302 m |
+| Other direct XY on the same layer | +1.744 m |
+| Direct XY between layers | −1.050 m |
+| Travel beyond straight XY, including wipes and lifts | +0.866 m |
+
+The independent [listing reader](../scripts/check-x1c-islands.py) with
+`--same-deposits` matched all 108,931 moving deposits against the 6D
+listing by layer, width, role, XY geometry and multiplicity, preserving
+wall direction. All 11,426 overhang band and rate assignments matched
+their directed segments. The readers verified all 2,298 retraction pairs
+and found no detached layers. Replay reported zero errors and 440 unknown
+firmware effects. These checks were offline.
+
 ### Aligned wall seams
 
 These runs use the same 0.060 mm seam gap and 15% Rectilinear at 0°.

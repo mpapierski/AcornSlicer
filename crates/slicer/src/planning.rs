@@ -159,11 +159,11 @@ impl Stage for OrderPaths {
     );
     type Output = LocalOrder;
     const NAME: &'static str = "Order paths";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         let policy = match self.routing {
             Routing::Scanlines => "alternating scanlines",
-            Routing::Shorter => "nested walls · island infill · open solids by pass",
+            Routing::Shorter => "directed nested walls · island infill · open solids by pass",
         };
         format!("Inner walls first · {policy}")
     }
