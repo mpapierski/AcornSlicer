@@ -115,6 +115,30 @@ pub fn expand(rings: &[Ring], distance: i64) -> Result<Vec<Ring>> {
     Ok(canonical(result))
 }
 
+pub(crate) fn simplify_open(line: &Ring, tolerance: f64) -> Ring {
+    let path = paths(std::slice::from_ref(line));
+    clipper2_rust::ramer_douglas_peucker(&path[0], tolerance)
+        .into_iter()
+        .map(|p| [p.x, p.y])
+        .collect()
+}
+
+/// Nominal footprint of an open extrusion, including its end caps.
+pub(crate) fn stroke_area(line: &Ring, diameter: i64) -> Result<Vec<Ring>> {
+    let mut offset = ClipperOffset::new(2., 1., false, false);
+    offset.add_paths(
+        &paths(std::slice::from_ref(line)),
+        JoinType::Round,
+        EndType::Round,
+    );
+    let mut result = vec![];
+    offset.execute(diameter as f64 / 2., &mut result);
+    if offset.error_code() != 0 {
+        return Err("Stroke offset failed".into());
+    }
+    Ok(canonical(result))
+}
+
 pub enum Pattern {
     Sparse { center_nm: i64, step_nm: i64, full: bool },
     Solid,
@@ -239,8 +263,14 @@ pub fn angled_lines(rings: &[Ring], degrees: u16, line: crate::bead::Line) -> Re
 /// True only if no portion of the open segment lies outside the region.
 /// Used to trim an optional bridge landing without cutting into solid fill.
 pub fn covers(rings: &[Ring], [a, b]: Segment) -> Result<bool> {
+    covers_path(rings, &[a, b])
+}
+
+pub(crate) fn covers_path(rings: &[Ring], line: &[Point]) -> Result<bool> {
     let mut clip = Clipper64::new();
-    clip.add_open_subject(&vec![vec![Point64::new(a[0], a[1]), Point64::new(b[0], b[1])]]);
+    clip.add_open_subject(&vec![
+        line.iter().map(|&[x, y]| Point64::new(x, y)).collect(),
+    ]);
     clip.add_clip(&paths(rings));
     let mut outside = vec![];
     if !clip.execute(

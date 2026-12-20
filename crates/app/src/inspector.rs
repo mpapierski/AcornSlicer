@@ -44,7 +44,12 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
             .areas
             .as_ref()
             .map_or(&b.fill_areas.node, |p| &p.node),
-        Feature::Concentric => &b.solids.paths.node,
+        Feature::Concentric => b
+            .solids
+            .draft
+            .as_ref()
+            .map_or(&b.solids.paths.node, |p| &p.node),
+        Feature::SolidContinuity => &b.solids.paths.node,
         Feature::SolidPaths => &b.solids.marked.node,
         Feature::SparseArea if b.solids.rims.is_some() => &b.solids.rims.as_ref().unwrap().node,
         Feature::TopArea | Feature::BottomArea if b.solids.areas.is_some() => {
@@ -96,16 +101,9 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
         return Some((Fingerprint::of(&()), 0));
     }
     Some(match f {
-        Feature::SolidPaths | Feature::Concentric => {
-            let paths = run.layer_output(
-                if f == Feature::SolidPaths {
-                    &b.solids.marked
-                } else {
-                    &b.solids.paths
-                },
-                id,
-            )?;
-            (paths.fingerprint(), paths.paths.len())
+        Feature::SolidPaths | Feature::SolidContinuity | Feature::Concentric => {
+            let (paths, hash) = f.shell_paths(r, b, id)?;
+            (hash, paths.paths.len())
         }
         Feature::InternalBridge | Feature::ExternalBridge => {
             let bridges = b.bridges.as_ref()?;
@@ -260,7 +258,8 @@ impl Previous {
             Feature::NarrowArea if changed(f) => "Internal solids or bridge rims",
             Feature::BridgeRim if changed(f) => "Upper bridge or interior",
             Feature::SolidPaths if changed(f) => "Shell geometry or lower support",
-            Feature::Concentric if changed(f) => "Narrow solids or bead shape",
+            Feature::Concentric if changed(f) => "Covered rows, narrow solids or bead shape",
+            Feature::SolidContinuity if changed(f) => "Solid passes or wall clearance",
             Feature::VerticalShell if changed(f) => "Wall insets or skin depth",
             Feature::TopArea | Feature::SparseArea if changed(Feature::VerticalShell) => "Vertical shell",
             Feature::TopMask if old.strength.top_layers != b.strength.top_layers => "Top layers",
@@ -377,7 +376,11 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     if !f.enabled(b)
         && matches!(
             f,
-            Feature::BridgeRim | Feature::NarrowArea | Feature::SolidPaths | Feature::Concentric
+            Feature::BridgeRim
+                | Feature::NarrowArea
+                | Feature::SolidPaths
+                | Feature::Concentric
+                | Feature::SolidContinuity
         )
     {
         return info.child(hint("This branch has no internal shell paths."));
@@ -409,7 +412,10 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         | Feature::BottomSkin
         | Feature::InternalBridge
         | Feature::ExternalBridge => "segment",
-        Feature::SolidPaths | Feature::Concentric | Feature::ConnectedInfill => "chain",
+        Feature::SolidPaths
+        | Feature::Concentric
+        | Feature::SolidContinuity
+        | Feature::ConnectedInfill => "chain",
         Feature::Contours => "contour",
         _ => "loop",
     };
@@ -513,18 +519,14 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 .child(prop_row("Regions", layer_range(spec.inputs(id, layer_count))))
                 .child(hint(note));
         }
-        Feature::SolidPaths | Feature::Concentric => {
-            let paths = r
-                .run
-                .layer_output(
-                    if f == Feature::Concentric {
-                        &b.solids.paths
-                    } else {
-                        &b.solids.marked
-                    },
-                    id,
-                )
-                .unwrap();
+        Feature::SolidPaths | Feature::SolidContinuity | Feature::Concentric => {
+            let (paths, _) = f.shell_paths(r, b, id).unwrap();
+            if f == Feature::SolidContinuity {
+                let (raw, _) = Feature::Concentric.shell_paths(r, b, id).unwrap();
+                info = info
+                    .child(prop_row("Solid chains", format!("{} → {}", raw.paths.len(), paths.paths.len())))
+                    .child(hint("Trace one-bead strips and turn between adjacent rows within a pass. Uncertain passes keep their original strokes."));
+            }
             let free = paths
                 .paths
                 .iter()
@@ -634,8 +636,9 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::Interior | Feature::TopMask | Feature::BottomMask => "Split fill",
         Feature::VerticalShell => "Reinforce fill",
         Feature::BridgeRim => "Sparse area and solid fill",
-        Feature::NarrowArea => "Concentric paths and remaining skins",
-        Feature::Concentric => "Shell seams",
+        Feature::NarrowArea => "Solid strokes and remaining skins",
+        Feature::Concentric => "Solid continuity",
+        Feature::SolidContinuity => "Shell seams",
         Feature::SolidPaths if b.solids.detect_floating => "Plate and segment speeds",
         Feature::SolidPaths => "Order paths and support checks",
         Feature::TopArea => "Top skin",
@@ -1343,7 +1346,10 @@ fn setting_sources(
         };
         lines.push(format!("Vertical shell · {source}"));
     }
-    if matches!(key, Geometry(NarrowArea | Concentric | SolidPaths)) {
+    if matches!(
+        key,
+        Geometry(NarrowArea | Concentric | SolidContinuity | SolidPaths)
+    ) {
         let origin = |local: Option<bool>, global: Option<bool>| {
             if local.is_some() {
                 "Object override"

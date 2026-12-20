@@ -200,24 +200,9 @@ fn split(path: &mut SolidPath, lower: &Regions) -> Result<()> {
     Ok(())
 }
 
-fn trim(path: &mut SolidPath, mut amount: f64) {
-    while path.points.len() > 1 && amount > 0. {
-        let n = path.points.len();
-        let (a, b) = (path.points[n - 2], path.points[n - 1]);
-        let length = dist(a, b);
-        if length > amount {
-            let p = std::array::from_fn(|i| {
-                b[i] + ((a[i] - b[i]) as f64 * amount / length).round() as i64
-            });
-            if p != a {
-                path.points[n - 1] = p;
-                break;
-            }
-        }
-        path.points.pop();
-        path.floating.pop();
-        amount -= length;
-    }
+fn trim(path: &mut SolidPath, amount: f64) {
+    super::trim_end(&mut path.points, amount);
+    path.floating.truncate(path.points.len().saturating_sub(1));
 }
 
 #[cfg(test)]

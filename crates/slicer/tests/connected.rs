@@ -23,9 +23,14 @@ fn settings() -> Planning {
 }
 
 fn block(hole: bool) -> Plate {
-    let mut m = Mesh::cuboid([0.; 3], [20., 20., 5.]);
+    block_of_size(20., hole)
+}
+
+fn block_of_size(size: f32, hole: bool) -> Plate {
+    let mut m = Mesh::cuboid([0.; 3], [size, size, 5.]);
     if hole {
-        let cut = Mesh::cuboid([7., 7., 0.], [13., 13., 5.]);
+        let mid = size / 2.;
+        let cut = Mesh::cuboid([mid - 3., mid - 3., 0.], [mid + 3., mid + 3., 5.]);
         for &[a, b, c] in cut.positions.as_chunks::<3>().0 {
             m.push_triangle(c, b, a);
         }
@@ -315,12 +320,17 @@ fn every_turn_is_a_positive_extrusion_and_order_reverses_whole_chains() {
         }
     }
     assert!(reversed);
+    assert_eq!(printed_runs(&r, layer, Fill::Sparse), expected);
+}
+
+fn printed_runs(r: &Report, layer: LayerId, fill: Fill) -> Vec<Vec<slicer::Point>> {
+    let part = &r.plate.objects[0];
     let [dx, dy] = part.offset().map(|mm| (mm * 1000.).round() as i64);
     let print = &r.machine.print;
     let mut actual = Vec::new();
     let mut last = None;
     for (i, m) in print.moves.iter().enumerate() {
-        if m.layer != layer || m.kind != MoveKind::Line(Fill::Sparse) {
+        if m.layer != layer || m.kind != MoveKind::Line(fill) {
             continue;
         }
         let line = r.gcode.line(r.gcode.line_for_move(i).unwrap()).unwrap();
@@ -341,7 +351,7 @@ fn every_turn_is_a_positive_extrusion_and_order_reverses_whole_chains() {
         chain.push([m.to[0] - dx, m.to[1] - dy]);
         last = Some(i);
     }
-    assert_eq!(actual, expected);
+    actual
 }
 
 #[test]
@@ -396,6 +406,164 @@ fn shell_options() -> Planning {
     p.bridges.enabled = true;
     p.machine.speed.vertical_shell = slicer::ShellSpeed::Percent(80);
     p
+}
+
+#[test]
+fn covered_solids_turn_inside_walls_and_print_as_whole_reversible_chains() {
+    let mut p = shell_options();
+    p.bridges.enabled = false;
+    // Leave room for a 3 mm inset on both sides of the through hole so
+    // this exercises the covered raster, independently of narrow detection.
+    let plate = block_of_size(30., true);
+    let mut off = p;
+    off.detect_narrow_internal_solid_infill = false;
+    let s = Slicer::default();
+    let original = preview(&s, &plate, off);
+    let r = preview(&s, &plate, p);
+    let part = &r.plate.objects[0];
+    let b = &r.plan.branches[0];
+    let draft = b.solids.draft.as_ref().unwrap();
+    assert_eq!(
+        part.top_skin[24].fingerprint(),
+        original.plate.objects[0].top_skin[24].fingerprint()
+    );
+    assert_eq!(
+        part.bottom_skin.fingerprint(),
+        original.plate.objects[0].bottom_skin.fingerprint()
+    );
+    assert_eq!(
+        part.connected_infill.fingerprint(),
+        original.plate.objects[0].connected_infill.fingerprint()
+    );
+    assert!(part.solid_paths[24].paths.is_empty());
+    let mut reversed = false;
+    for i in [22, 23] {
+        let id = LayerId(i);
+        let raw = &r.run.layer_output(draft, id).unwrap().raw.paths;
+        let chains = &part.solid_paths[i].paths;
+        assert!(part.top_skin[i].segments.is_empty());
+        assert_eq!(
+            raw.len(),
+            original.plate.objects[0].top_skin[i].segments.len()
+        );
+        assert!(!chains.is_empty() && chains.len() < raw.len() / 2);
+        let mut expected = Vec::new();
+        for &path in part.order[i].iter() {
+            if let LocalPath::Line {
+                fill: Fill::Solid,
+                index,
+                reverse,
+            } = path
+            {
+                let chain = &chains[index];
+                assert_eq!(chain.floating.len() + 1, chain.points.len());
+                assert_eq!(chain.width_um, 420);
+                assert!(!chain.from_loop && !chain.vertical);
+                let mut points = chain.points.clone();
+                if reverse {
+                    reversed |= points.len() > 2;
+                    points.reverse();
+                }
+                expected.push(points);
+            }
+        }
+        assert_eq!(expected.len(), chains.len());
+        assert_eq!(printed_runs(&r, id, Fill::Solid), expected);
+    }
+    assert!(reversed);
+    assert_eq!(
+        preview(&Slicer::default(), &plate, p).gcode.fingerprint(),
+        r.gcode.fingerprint()
+    );
+    assert_eq!(
+        preview(&s, &plate, off).gcode.fingerprint(),
+        original.gcode.fingerprint()
+    );
+}
+
+#[test]
+fn a_partly_exposed_grid_keeps_its_original_surface_phase() {
+    let mut m = Mesh::cuboid([0.; 3], [20., 20., 5.]);
+    let taller = Mesh::cuboid([25., 0., 0.], [45., 20., 5.2]);
+    m.positions.extend(taller.positions);
+    m.normals.extend(taller.normals);
+    let mut plate = Plate::default();
+    plate.add("steps", m).unwrap();
+    let mut p = shell_options();
+    p.bridges.enabled = false;
+    p.vertical_shell = slicer::VerticalShell::Disabled;
+    let s = Slicer::default();
+    let r = preview(&s, &plate, p);
+    let part = &r.plate.objects[0];
+    // Both islands are covered one layer down. Only the taller one is
+    // covered on the mixed layer. Keep its rows on the same grid.
+    assert!(part.top_skin[23].segments.is_empty());
+    assert!(
+        part.solid_paths[23]
+            .paths
+            .iter()
+            .any(|p| p.points.len() > 2)
+    );
+    assert!(part.solid_paths[24].paths.is_empty());
+    assert!(!part.top_skin[24].segments.is_empty());
+    p.detect_narrow_internal_solid_infill = false;
+    let original = preview(&s, &plate, p);
+    assert_eq!(
+        part.top_skin[24].fingerprint(),
+        original.plate.objects[0].top_skin[24].fingerprint()
+    );
+}
+
+#[test]
+fn solid_continuity_is_local_to_geometry_and_independent_of_routing_and_speeds() {
+    let s = Slicer::default();
+    let mut plate = block(false);
+    let id = plate.objects()[0].id;
+    let mut p = shell_options();
+    p.bridges.enabled = false;
+    let first = preview(&s, &plate, p);
+    let layer = LayerId(23);
+    let b = &first.plan.branches[0];
+    let output = first.run.layer_output(&b.solids.paths, layer).unwrap();
+    assert!(output.paths.iter().any(|p| p.points.len() > 4));
+    let inputs = first.plan.setting_inputs(&b.solids.paths.node, layer);
+    assert_eq!(
+        inputs.numeric,
+        [OptionKey::SolidWidth, OptionKey::LayerHeight]
+    );
+    assert!(inputs.bead);
+    p.routing = Routing::Scanlines;
+    p.machine.speed.skin_mm_s += 3;
+    p.detect_floating_vertical_shell = false;
+    plate.get_mut(id).unwrap().offset[0] += 1.;
+    let warm = preview(&s, &plate, p);
+    let b = &warm.plan.branches[0];
+    for node in [
+        &b.solids.draft.as_ref().unwrap().node,
+        &b.solids.paths.node,
+        &b.solids.seamed.node,
+    ] {
+        assert_eq!(warm.run.stats(node).computed, 0, "{}", node.name);
+    }
+    assert_eq!(
+        output.fingerprint(),
+        warm.run
+            .layer_output(&b.solids.paths, layer)
+            .unwrap()
+            .fingerprint()
+    );
+    p.widths.solid_um += 20;
+    let wider = preview(&s, &plate, p);
+    let b = &wider.plan.branches[0];
+    assert!(wider.run.stats(&b.solids.paths.node).computed > 0);
+    assert_ne!(
+        output.fingerprint(),
+        wider
+            .run
+            .layer_output(&b.solids.paths, layer)
+            .unwrap()
+            .fingerprint()
+    );
 }
 
 #[test]

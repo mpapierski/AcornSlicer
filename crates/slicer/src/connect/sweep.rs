@@ -6,7 +6,8 @@
 
 use super::{ConnectInfill, ConnectedInfill};
 use crate::{
-    InfillPaths, Point, Regions, Ring, WallPaths,
+    InfillPaths, Point, Regions, Ring, Segment, WallPaths,
+    bead::Line,
     geometry::{self, Insets},
 };
 use pipeline::Result;
@@ -77,16 +78,20 @@ struct Graph {
     strokes: Vec<Stroke>,
 }
 
+struct Turns {
+    line: Line,
+    max_step: i64,
+    limit: Option<f64>,
+    allowance: i64,
+    same_row: bool,
+}
+
 pub(super) fn connect(
     stage: &ConnectInfill,
     clips: &InfillPaths,
     area: &Regions,
     walls: &WallPaths,
 ) -> Result<ConnectedInfill> {
-    let first = clips.segments[0];
-    let sweep = Sweep {
-        vertical: first[0][0] == first[1][0],
-    };
     let (outer, inner) = stage.offsets();
     let mut rings = Insets::new(area).at(outer)?;
     let inside = Insets::new(&rings).at(inner)?;
@@ -97,11 +102,109 @@ pub(super) fn connect(
     rings.retain(significant);
     let n_outer = rings.len();
     rings.extend(inside.into_iter().filter(significant));
+    let (mut graph, sweep) = prepare(&clips.segments, rings, n_outer);
+    graph.sparse_strokes()?;
+    let step = if stage.grid.density.percent() == 100 {
+        (stage.grid.step_nm * 6 + 2) / 5
+    } else {
+        stage.grid.step_nm
+    };
+    graph.link(
+        &Turns {
+            line: stage.grid.line,
+            max_step: (step + 999) / 1000,
+            limit: stage.limit(),
+            allowance: stage.overlap_um + i64::from(stage.deviation_um),
+            same_row: true,
+        },
+        sweep,
+        walls,
+    );
+    Ok(graph.walk(sweep, clips.width_um))
+}
+
+/// Same contour walk, with the original clips as the outer anchors.
+/// Dense rows that graze the inset still have to be printed. Keep them
+/// whole, and never return along a row around a hole or across a void.
+pub(crate) fn solid_turns(
+    line: Line,
+    segments: &[Segment],
+    area: &Regions,
+    walls: &WallPaths,
+) -> Result<Option<Vec<Ring>>> {
+    if segments.len() < 2 {
+        return Ok(None);
+    }
+    let rings = Insets::new(area).at((line.pitch_um + 1) / 2)?;
+    let tolerance = line.pitch_um / 40;
+    let rings = crate::resolution::simplify_contours(rings, line.width_um, tolerance as u32)?;
+    let (mut graph, sweep) = prepare(segments, rings, 0);
+    let mut untouched = Vec::new();
+    for &segment in segments {
+        let [a, b] = segment.map(|p| sweep.local(p));
+        let [lo, hi] = [a.min(b), a.max(b)];
+        let Ok(row) = graph.rows.binary_search_by_key(&lo[0], |r| r.x) else {
+            return Ok(None);
+        };
+        let hits = &mut graph.rows[row].hits;
+        let first = hits.partition_point(|h| h.y < lo[1]);
+        let end = hits.partition_point(|h| h.y <= hi[1]);
+        // Require an unambiguous entry and exit. A long tapered end can
+        // lose material if trimmed back to a distant contour crossing.
+        if lo[0] != hi[0]
+            || end <= first + 1
+            || !(end - first).is_multiple_of(2)
+            || hits[first..end]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|pair| !pair[0].low || pair[1].low || pair[0].y >= pair[1].y)
+            || hits[first].y - lo[1] > 3 * line.pitch_um
+            || hi[1] - hits[end - 1].y > 3 * line.pitch_um
+        {
+            untouched.push(segment.to_vec());
+            continue;
+        }
+        let ends = [first, end - 1].map(|index| Id { row, index });
+        for id in ends {
+            if hits[id.index].stroke.replace(graph.strokes.len()).is_some() {
+                return Ok(None);
+            }
+        }
+        graph.strokes.push(Stroke {
+            ends,
+            anchors: [lo, hi],
+        });
+    }
+    graph.link(
+        &Turns {
+            line,
+            max_step: line.pitch_um,
+            limit: Some(3. * line.pitch_um as f64),
+            allowance: tolerance,
+            same_row: false,
+        },
+        sweep,
+        walls,
+    );
+    let mut paths = graph.walk(sweep, line.width_um);
+    paths.chains.extend(untouched);
+    Ok(
+        (paths.turns > 0 && paths.turns + paths.chains.len() == segments.len())
+            .then_some(paths.chains),
+    )
+}
+
+fn prepare(segments: &[Segment], mut rings: Regions, n_outer: usize) -> (Graph, Sweep) {
+    let first = segments[0];
+    let sweep = Sweep {
+        vertical: first[0][0] == first[1][0],
+    };
     for point in rings.iter_mut().flatten() {
         *point = sweep.local(*point);
     }
     let mut rows = Vec::new();
-    for &[a, _] in &clips.segments {
+    for &[a, _] in segments {
         let x = sweep.local(a)[0];
         if rows.last().is_none_or(|r: &Row| r.x != x) {
             rows.push(Row {
@@ -119,9 +222,8 @@ pub(super) fn connect(
         n_outer,
         strokes: Vec::new(),
     };
-    graph.intersect()?;
-    graph.link(stage, sweep, walls);
-    Ok(graph.walk(sweep, clips.width_um))
+    graph.crossings();
+    (graph, sweep)
 }
 
 impl Graph {
@@ -136,8 +238,7 @@ impl Graph {
     // slice_region_by_vertical_lines. Intersect both contours on the
     // same rows. Skip tangencies, keep endpoint identity for vertical
     // edges, and round signed rational crossings half away from zero.
-    fn intersect(&mut self) -> Result<()> {
-        let n_outer = self.n_outer;
+    fn crossings(&mut self) {
         for (ring, points) in self.rings.iter().enumerate() {
             let n = points.len();
             for edge in 0..n {
@@ -171,7 +272,7 @@ impl Graph {
                 }
             }
         }
-        for (row, line) in self.rows.iter_mut().enumerate() {
+        for line in &mut self.rows {
             let hits = &mut line.hits;
             hits.sort_by_key(|h| (h.y, h.ring, !h.low));
             // A scan coincident with an edge has two endpoint events.
@@ -192,6 +293,13 @@ impl Graph {
                 }
                 false
             });
+        }
+    }
+
+    fn sparse_strokes(&mut self) -> Result<()> {
+        let n_outer = self.n_outer;
+        for (row, line) in self.rows.iter_mut().enumerate() {
+            let hits = &mut line.hits;
             // Rounding can put two distinct contours at the same coordinate.
             // Restore outer low, (inner low, inner high)*, outer high order.
             let mut inside = false;
@@ -271,7 +379,7 @@ impl Graph {
     // connect_segment_intersections_by_contours. Rank by *edge count*
     // along the winding, before testing length. An equal-distance hit
     // on an adjacent row wins over a return to the same row.
-    fn candidate(&self, from: Id, right: bool, max_step: i64) -> Option<Link> {
+    fn candidate(&self, from: Id, right: bool, turns: &Turns) -> Option<Link> {
         let a = self.hit(from);
         let n = self.rings[a.ring].len();
         let other = if right {
@@ -281,13 +389,13 @@ impl Graph {
         };
         let mut best = None;
         let mut cost = usize::MAX;
-        for row in other.into_iter().chain([from.row]) {
+        for row in other.into_iter().chain(turns.same_row.then_some(from.row)) {
             let Some(line) = self.rows.get(row) else {
                 continue;
             };
             // Empty rows aren't stored by the clipping port. Never bridge
             // an absent scanline by treating its neighbours as consecutive.
-            if (self.rows[from.row].x - line.x).abs() > max_step {
+            if (self.rows[from.row].x - line.x).abs() > turns.max_step {
                 continue;
             }
             let same = row == from.row;
@@ -303,6 +411,18 @@ impl Graph {
             }
         }
         let to = best?;
+        // A solid turn must stay in the strip between the two adjacent
+        // rows. A detour around a re-entrant corner could overlap a row
+        // which still has its original free end.
+        if !turns.same_row {
+            let (a, b) = (self.point(from)[0], self.point(to)[0]);
+            if self
+                .arc(from, to, right)
+                .any(|[x, _]| x < a.min(b) || x > a.max(b))
+            {
+                return None;
+            }
+        }
         let mut quality = Quality::Valid;
         if from.row == to.row {
             // An outside return may skip outer crossings only.
@@ -317,20 +437,14 @@ impl Graph {
         Some(Link { to, quality })
     }
 
-    fn link(&mut self, stage: &ConnectInfill, sweep: Sweep, walls: &WallPaths) {
-        let step = if stage.grid.density.percent() == 100 {
-            (stage.grid.step_nm * 6 + 2) / 5
-        } else {
-            stage.grid.step_nm
-        };
-        let max_step = (step + 999) / 1000;
+    fn link(&mut self, turns: &Turns, sweep: Sweep, walls: &WallPaths) {
         for row in 0..self.rows.len() {
             for index in 0..self.rows[row].hits.len() {
                 let from = Id { row, index };
                 if self.hit(from).ring < self.n_outer {
                     continue;
                 }
-                let mut links = [false, true].map(|right| self.candidate(from, right, max_step));
+                let mut links = [false, true].map(|right| self.candidate(from, right, turns));
                 // Both directions return to the same side of one line.
                 if let [Some(a), Some(b)] = links
                     && a.to.row == row
@@ -347,14 +461,14 @@ impl Graph {
                         continue;
                     }
                     let right = side == 1;
-                    if stage
-                        .limit()
+                    if turns
+                        .limit
                         .is_some_and(|max| self.length(from, link.to, right) > max)
                     {
                         link.quality = Quality::TooLong;
                     } else if self.hit(from).stroke.is_some()
                         && self.hit(link.to).stroke.is_some()
-                        && !self.clear_walls(from, link.to, right, stage, sweep, walls)
+                        && !self.clear_walls(from, link.to, right, turns, sweep, walls)
                     {
                         link.quality = Quality::Invalid;
                     }
@@ -385,7 +499,7 @@ impl Graph {
         from: Id,
         to: Id,
         right: bool,
-        stage: &ConnectInfill,
+        turns: &Turns,
         sweep: Sweep,
         walls: &WallPaths,
     ) -> bool {
@@ -395,12 +509,12 @@ impl Graph {
             let edge = [start, end];
             start = end;
             walls.loops.iter().all(|w| {
-                let combined = (w.width_um + stage.grid.line.width_um + 1) / 2;
-                let spacing = combined - (stage.grid.line.width_um - stage.grid.line.pitch_um);
+                let combined = (w.width_um + turns.line.width_um + 1) / 2;
+                let spacing = combined - (turns.line.width_um - turns.line.pitch_um);
                 // Allow the configured simplification deviation and the
                 // independent rounding of the wall and the two insets.
-                let gap = (spacing - stage.overlap_um - i64::from(stage.deviation_um) - 2)
-                    .max((w.width_um.max(stage.grid.line.width_um) + 1) / 2);
+                let gap = (spacing - turns.allowance - 2)
+                    .max((w.width_um.max(turns.line.width_um) + 1) / 2);
                 geometry::edges(&w.points).all(|wall| !geometry::closer_than(edge, wall, gap))
             })
         })

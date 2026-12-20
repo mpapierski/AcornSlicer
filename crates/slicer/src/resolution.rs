@@ -1,5 +1,5 @@
-//! Simplify only the printable wall centre lines. Fill boundaries always
-//! come from the full-resolution offsets, independently of this stage.
+//! Simplify printable contours. Fill boundaries always come from the
+//! full-resolution offsets, independently of the wall resolution setting.
 use crate::geometry::{cross, twice_area as area};
 use crate::{Point, Ring, Wall, WallPaths, stages::path_bytes};
 use pipeline::{Result, Stage};
@@ -9,6 +9,27 @@ use pipeline::{Result, Stage};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct WallResolution {
     pub max_deviation_um: u32,
+}
+
+/// Use the same winding, containment and intersection guards on closed
+/// fill contours before opening them at their seam or scanline crossings.
+pub(crate) fn simplify_contours(
+    rings: Vec<Ring>,
+    width_um: i64,
+    max_deviation_um: u32,
+) -> Result<Vec<Ring>> {
+    let lines = WallPaths {
+        loops: rings
+            .into_iter()
+            .map(|points| Wall {
+                depth: 0,
+                width_um,
+                points,
+            })
+            .collect(),
+    };
+    let reduced = WallResolution { max_deviation_um }.run(&lines)?;
+    Ok(reduced.loops.into_iter().map(|w| w.points).collect())
 }
 
 fn dot(a: Point, b: Point, p: Point) -> i128 {

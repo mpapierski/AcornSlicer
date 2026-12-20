@@ -265,6 +265,7 @@ fn single_object_switches_restore_cached_geometry_independently() {
             assert!(b.solids.detect_floating);
             for node in [
                 &shell.mask.node,
+                &b.solids.draft.as_ref().unwrap().node,
                 &b.solids.paths.node,
                 &b.solids.marked.node,
                 &b.order.node,
@@ -274,6 +275,7 @@ fn single_object_switches_restore_cached_geometry_independently() {
         } else {
             assert_eq!(shell.mode, slicer::VerticalShell::Partial);
             assert!(b.solids.areas.is_none());
+            assert!(b.solids.draft.is_none());
             assert!(!b.solids.detect_floating);
         }
     }

@@ -265,9 +265,10 @@ per layer     contours → regions
               optional bridge areas ← current fill partition + preceding regions and residual sparse area
               next bridge footprint + current interior and sparse → bridge rims and residual sparse
               residual sparse → sparse lines → connect infill with sparse area and wall paths
-              internal fill + rims + adjacent regions → optional narrow solids + remaining skins
-              narrow solids + raw interior + preceding sparse mask → concentric solids
-              concentric solids + preceding sparse strands and mask → shell seams
+              internal fill + rims + adjacent regions → narrow solids, covered fill and remaining skins
+              narrow solids + covered rows + raw interior + preceding sparse mask → solid strokes
+              solid strokes + raw interior + wall paths → solid continuity
+              solid continuity + preceding sparse strands and mask → shell seams
               shell seams + preceding sparse mask → optional floating shell speed boundaries
               remaining skins → top and bottom lines
               bridge areas + landing mask → air bridges and proposed internal strands
@@ -432,13 +433,14 @@ settings and use the Studio defaults when they are absent.
   to solid before bridge detection.
 - **Detect narrow internal solid infill** selects internal components
   that disappear after a 3 mm inset. Exposed skins keep their original
-  paths. **Concentric paths** uses the local integer offset kernel and
+  paths. **Solid strokes** uses the local integer offset kernel and
   fits the last bead to narrow bands. The centre lines stay outside
   the wall overlap allowance. For multi-bead islands the generator
   checks for long edges over the lower sparse region. It can switch
   to shorter transverse strokes. The inspector reports the number of
-  affected islands. **Shell seams** uses the preceding sparse strands
-  to prefer supported starts.
+  affected islands. **Solid continuity** connects eligible strokes
+  before **Shell seams** uses the preceding sparse strands to prefer
+  supported starts.
 - **Detect floating vertical shells** acts on those narrow paths.
   Overlapping the preceding sparse region selects the vertical shell
   speed. Detection additionally marks unsupported runs of open paths
@@ -454,6 +456,28 @@ clipping. The landing search still consumes the completed sparse chains.
 This keeps the graph acyclic. With narrow detection off, the rim uses
 ordinary solid lines. The rim and sparse chains stay cached across
 detector edits. Placement and speed edits reuse all local paths.
+
+With narrow detection enabled, **Slices → Solid strokes** shows the
+original paths. A remaining top raster joins this branch only if the
+layers above and below cover the entire mask. Mixed top surfaces keep
+their original grid phase. Bottom rasters stay on the skin branch.
+Only narrow components need the preceding sparse mask. Only covered
+rasters need the layer's fill direction.
+
+**Slices → Solid continuity** compares the stroke and chain counts per
+object and layer. A curved strip can follow the post-wall boundary at
+half the fitted bead spacing if a single open path covers it. The
+[coverage checks](crates/slicer/src/solid/continuity.rs) bound missing
+material and spill, check wall clearance and reject self-intersections.
+Wider rasters use the [contour walk](crates/slicer/src/connect/sweep.rs)
+to turn between adjacent rows within three pitches. Unpaired ends keep
+their original anchors. Ambiguous strips and rows without a valid turn
+keep their strokes. Closed loops keep their seams and winding.
+
+The continuity stage reads wall paths only for eligible passes and the
+post-wall interior only for strip tracing. Ordering can reverse complete
+open chains. Placement, speeds, retraction, lifts and G-code stay
+downstream. See the [Benchy measurements](docs/benchy-x1c.md#solid-infill-continuity).
 
 The [reference fixtures](docs/benchy-x1c.md#rectilinear-reference-cases)
 cover the hole, ledge and slope cases and describe the remaining differences
@@ -624,7 +648,7 @@ Fill paths, visit endpoints and seam locations stay fixed during this pass.
 For internal solids the planner follows Studio's
 [nearest eligible path rule](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillFloatingConcentric.cpp#L806-L878).
 Studio derives precedence from adjacent Arachne insets. Here each strip,
-transverse fill or rim raster identifies its own pass. Passes stay in
+transverse fill or covered raster identifies its own pass. Passes stay in
 generation order. A trimmed loop keeps its relative order, supported start and
 winding even when its endpoints differ. Within each run of open strokes
 the planner tries nearest endpoints from both ends of the run and scores
@@ -1416,6 +1440,7 @@ cargo run -p profiles --example compare_x1c -- 3DBenchy.stl plate_1.gcode 38 39 
 
 The example resolves the installed profiles and writes JSON to stdout.
 Set `SLICER_COMPARE_CACHE=1` for a warm run and a shutdown-only edit.
+With narrow detection enabled this logs reuse for both solid stages.
 For aligned profiles this also logs cache statistics from visibility through
 path ordering. `ours.routing` reports the baseline and selected XY totals,
 the count of changed visits and the alternatives available on each visit.
@@ -1461,7 +1486,10 @@ the gaps on the single model's planned endpoints. The example fails if
 its endpoint counts disagree with **Check spans**. Contact here means
 overlap in XY.
 `support_checks` records welded mesh diagnostics, per-layer island checks,
-solid chains, vertical chains and floating edges. The offline controls
+solid chains, vertical chains and floating edges. Compare
+`solid_before_connections` with `solid_after_connections` to isolate the
+continuity stage. `solid_chains` counts paths after seam trimming.
+The offline controls
 `SLICER_COMPARE_PARTIAL_VERTICAL_SHELL=1`, `SLICER_COMPARE_NO_NARROW=1`
 and `SLICER_COMPARE_NO_FLOATING=1` isolate each policy. Coordinates of
 omitted details and detached paths are in local micrometres. To check the commanded footprints independently with Shapely,
@@ -1491,6 +1519,10 @@ The comparison example counts movement using the two listings.
 It uses our source maps and Bambu Studio's `CHANGE_LAYER` and `FEATURE`
 comments. Positive E on a moving path counts as deposition. Travel includes
 non-depositing wipes and Z lifts between the first and last deposits.
+`gaps.under_1_mm` selects gaps by direct XY separation and reports both
+the straight and travelled distances. Compare `ours.viewer.runs_by_start_feature`
+with `bambu.runs_by_start_feature` for uninterrupted extrusion runs grouped
+by their initial feature tag. A speed or tag change alone does not split a run.
 Consecutive negative E commands count as one retraction until E advances.
 Inspect unknown opcodes, invalid lines and unresolved lengths before using
 the totals. The reference header includes the slicer's own estimates,

@@ -15,6 +15,55 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Solid infill continuity
+
+The [continuity stage](../crates/slicer/src/solid/continuity.rs) reduced
+5,176 generated strokes to 1,357 chains before seam trimming. The baseline
+is `f4beb0f`. Both local slices used aligned seams, Shorter travel, Auto
+lift, narrow solid detection and 15% Rectilinear at 0°. Studio is the same
+matched 02.09.02.62 listing used below. Travel covers the model between
+the first and last deposits, including wipes and lifts.
+
+| Model measurement | Before | With continuity | Studio |
+|---|---:|---:|---:|
+| Travel | 31.437 m | 29.945 m | 28.730 m |
+| Direct XY gaps | 23.847 m | 22.327 m | 21.722 m |
+| Gaps between extrusion runs | 9,053 | 5,234 | 5,625 |
+| Gaps under 1 mm in XY | 6,904 | 3,080 | 3,088 |
+| Travel on those short gaps | 3.126 m | 1.585 m | 1.532 m |
+| Gaps over 10 mm in XY | 896 | 905 | 854 |
+| Retraction pairs | 2,149 | 2,155 | 2,199 |
+| Spiral lifts | 385 | 384 | 289 |
+| Filament in moving deposits | 3,747.99 mm | 3,745.93 mm | 3,861.36 mm |
+
+Travel fell by 1.493 m, closing 55.1% of the previous difference. Short
+gaps saved 1.541 m and all other gaps cost an extra 0.048 m. Our model
+time estimate fell by 43.7 seconds. Of the remaining 1.215 m to Studio,
+0.605 m is direct XY and 0.610 m is motion beyond that distance. Figures
+are rounded independently.
+
+In **Slices**, compare **Solid strokes** and **Solid continuity** on layer
+19 for a narrow hull band (57 strokes to 2 chains) and layer 40 for a
+covered raster (182 to 16). Layer 41 illustrates the tradeoff. It went
+from 138 to 33, but the longest gap between internal solid runs grew
+from 13.9 to 33.8 mm. Total travel including the approach rose by 14.2 mm.
+
+The listings each have 594 runs starting with an internal solid infill
+tag. Vertical shell starts still differ, with 1,022 here and 261 in
+Studio. Studio also has 1,579 gap infill starts. Tags describe the first
+deposit of each uninterrupted run and can cover different geometry.
+Studio uses variable-width Arachne paths. The local generator fits one
+width per strip and retains separate strokes when a turn or a single
+centreline cannot pass the geometry checks.
+
+Run the [comparison example](../README.md#comparing-a-reference-slice)
+with `SLICER_COMPARE_CACHE=1`. The warm repeat and a shutdown-only edit
+each reused all 240 layers of both solid stages. Independent readers
+verified 110,974 moving deposits, 2,155 retraction pairs and 16 skipped
+gaps. No layer was detached. Desktop and CLI exports matched byte for
+byte. Replay reported zero errors and 440 unknown firmware effects.
+These checks were offline.
+
 ### Route selection across visits
 
 The [plate selector](../crates/slicer/src/planning/routes.rs) chose among

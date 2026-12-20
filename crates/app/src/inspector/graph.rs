@@ -543,6 +543,7 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
     if b.solids.areas.is_some() {
         insert_before(Geometry(TopArea), Geometry(NarrowArea));
         insert_before(Order, Geometry(Concentric));
+        insert_before(Order, Geometry(SolidContinuity));
     }
     if b.solids.detect_floating {
         insert_before(Order, ShellSeams);
@@ -1345,7 +1346,9 @@ mod tests {
         assert!(linked(Geometry(BridgeRim), Geometry(SparseArea)));
         assert!(linked(Geometry(BridgeRim), Geometry(NarrowArea)));
         assert!(linked(Geometry(NarrowArea), Geometry(Concentric)));
-        assert!(linked(Geometry(Concentric), ShellSeams));
+        assert!(linked(Geometry(Concentric), Geometry(SolidContinuity)));
+        assert!(linked(Geometry(Walls), Geometry(SolidContinuity)));
+        assert!(linked(Geometry(SolidContinuity), ShellSeams));
         assert!(linked(Geometry(ConnectedInfill), ShellSeams));
         assert!(linked(ShellSeams, Geometry(SolidPaths)));
         assert!(linked(ShellSeams, Order));

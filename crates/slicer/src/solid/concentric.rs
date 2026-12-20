@@ -2,13 +2,13 @@
 //! Studio's FillConcentricInternal / FillFloatingConcentric use Arachne.
 //! Use the local offset kernel here. Fit the last band to the available
 //! material, particularly the single track between a wall and a bridge.
-use super::{Areas, NARROW_RADIUS_UM, SolidPath, SolidPaths};
+use super::{NARROW_RADIUS_UM, SolidDraft, SolidPath, SolidPaths, continuity::Strategy};
 use crate::{
-    Regions, Ring,
+    Direction, Regions, Ring,
     bead::Line,
     geometry::{self, Insets},
 };
-use pipeline::{Artifact, Result, Stage, Window};
+use pipeline::{Artifact, Result, Stage};
 
 #[derive(Hash)]
 pub(super) struct Generate {
@@ -16,53 +16,75 @@ pub(super) struct Generate {
     pub nozzle_um: u32,
 }
 
+#[derive(Hash)]
+pub(super) struct Inputs {
+    pub narrow: Artifact<Regions>,
+    pub interior: Artifact<Regions>,
+    pub lower: Option<Artifact<Regions>>,
+    pub rows: Option<(Artifact<Regions>, Direction)>,
+}
+
 impl Stage for Generate {
-    type Input = (Artifact<Areas>, Artifact<Window<Regions>>);
-    type Output = SolidPaths;
-    const NAME: &'static str = "Concentric solids";
-    const VERSION: u32 = 2;
+    type Input = Option<Inputs>;
+    type Output = SolidDraft;
+    const NAME: &'static str = "Solid strokes";
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         format!(
-            "{} · {:.2} mm nozzle · transverse fill across long sparse gaps",
+            "{} · {:.2} mm nozzle · covered rows and concentric shells",
             self.line,
             self.nozzle_um as f64 / 1000.
         )
     }
-    fn run(&self, (layer, below): &Self::Input) -> Result<SolidPaths> {
+    fn run(&self, inputs: &Self::Input) -> Result<SolidDraft> {
         self.line.validate()?;
         if self.nozzle_um == 0 {
             return Err("Expected positive nozzle diameter".into());
         }
-        let mut paths = SolidPaths::default();
+        let mut draft = SolidDraft::default();
+        let Some(Inputs {
+            narrow,
+            interior,
+            lower,
+            rows,
+        }) = inputs
+        else {
+            return Ok(draft);
+        };
+        if let Some((area, direction)) = rows {
+            // Endpoints retain overlap. Only the return turns need to fit
+            // the unexpanded, wall-free interior.
+            draft.raw = SolidPaths::raster(area, *direction, self.line)?;
+            draft.record(0, geometry::intersection(area, interior)?, Strategy::Raster);
+        }
         let mut unsupported = None;
-        for part in geometry::components(&layer.0) {
-            let vertical = if let Some(lower) = below.at(-1) {
+        for part in geometry::components(narrow) {
+            let vertical = if let Some(lower) = lower {
                 !geometry::intersection(&geometry::expand(&part, 1)?, lower)?.is_empty()
             } else {
                 false
             };
             // Unlike rectilinear endpoints, a longitudinal bead must not
             // run in the overlap allowance on top of a printed wall.
-            let material = geometry::intersection(&part, &layer.1)?;
+            let material = geometry::intersection(&part, interior)?;
             for island in geometry::components(&material) {
+                let paths = &mut draft.raw;
                 let first = paths.paths.len();
-                self.fill(&island, vertical, &mut paths)?;
-                if vertical && let Some(lower) = below.at(-1) {
+                self.fill(&island, vertical, paths)?;
+                let strategy = if vertical && let Some(lower) = lower {
                     if unsupported.is_none() {
                         unsupported = Some(Insets::new(lower).at(self.line.pitch_um)?);
                     }
-                    self.cross_long_spans(
-                        &island,
-                        unsupported.as_ref().unwrap(),
-                        first,
-                        &mut paths,
-                    )?;
-                }
+                    self.cross_long_spans(&island, unsupported.as_ref().unwrap(), first, paths)?
+                } else {
+                    Strategy::Strip
+                };
+                draft.record(first, island, strategy);
             }
         }
-        Ok(paths)
+        Ok(draft)
     }
-    fn bytes(out: &SolidPaths) -> usize {
+    fn bytes(out: &SolidDraft) -> usize {
         out.bytes()
     }
 }
@@ -219,7 +241,7 @@ impl Generate {
         unsupported: &Regions,
         first: usize,
         out: &mut SolidPaths,
-    ) -> Result<()> {
+    ) -> Result<Strategy> {
         let mut longest = (2 * NARROW_RADIUS_UM) as f64;
         let mut across = None;
         for path in &out.paths[first..] {
@@ -237,14 +259,14 @@ impl Generate {
             }
         }
         let Some(vertical) = across else {
-            return Ok(());
+            return Ok(Strategy::Strip);
         };
         if Insets::new(island).at(self.line.pitch_um)?.is_empty() {
-            return Ok(());
+            return Ok(Strategy::Strip);
         }
         let lines = geometry::lines(island, vertical, self.line, geometry::Pattern::Solid)?;
         if lines.is_empty() || lines.iter().any(|&[a, b]| distance(a, b) >= longest) {
-            return Ok(());
+            return Ok(Strategy::Strip);
         }
         out.transverse_islands += 1;
         out.paths.truncate(first);
@@ -254,7 +276,7 @@ impl Generate {
             }
             self.stroke(out, segment.to_vec(), true, self.line.pitch_um, first);
         }
-        Ok(())
+        Ok(Strategy::Raster)
     }
 
     fn strip(
@@ -302,21 +324,7 @@ impl Generate {
     ) -> Result<()> {
         // Use the existing winding and intersection guards to suppress
         // offset tessellation below a tenth of the minimum feature size.
-        let lines = crate::WallPaths {
-            loops: rings
-                .into_iter()
-                .map(|points| crate::Wall {
-                    depth: 0,
-                    width_um: width,
-                    points,
-                })
-                .collect(),
-        };
-        let tolerance = crate::WallResolution {
-            max_deviation_um: self.nozzle_um / 40,
-        };
-        for ring in tolerance.run(&lines)?.loops {
-            let mut points = ring.points;
+        for mut points in crate::resolution::simplify_contours(rings, width, self.nozzle_um / 40)? {
             points.push(points[0]);
             self.stroke(out, points, vertical, width, out.paths.len());
         }

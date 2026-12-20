@@ -72,7 +72,7 @@ mod shell;
 mod skin;
 pub use shell::{ShellBranch, VerticalShell};
 mod solid;
-pub use solid::{BridgeRims, SolidAreas, SolidBranch, SolidPath, SolidPaths};
+pub use solid::{BridgeRims, SolidAreas, SolidBranch, SolidDraft, SolidPath, SolidPaths};
 mod stages;
 pub use geometry::{Point, Ring, Segment};
 use mesh::{LayerSpan, ObjectId, Plate, SliceSettings};
@@ -829,6 +829,7 @@ impl Slicer {
             .build(solid::SolidInput {
                 regions: &regions,
                 interior: &raw_interior,
+                walls: &walls,
                 top: &top_area,
                 bottom: &bottom_area,
                 rims,
@@ -847,7 +848,10 @@ impl Slicer {
             let top_skin = solid(&top_area);
             let bottom_skin = solid(&bottom_area);
             let exposed_tops = acceleration::classify(&planning, &top_skin, &regions);
-            for node in [&top_skin.node, &bottom_skin.node, &solids.paths.node] {
+            for node in [&top_skin.node, &bottom_skin.node, &solids.paths.node]
+                .into_iter()
+                .chain(solids.draft.as_ref().map(|d| &d.node))
+            {
                 reads.lines(node, planning.bead_shape, |first| {
                     vec![width_key(SolidWidth, first)]
                 });

@@ -29,6 +29,7 @@ pub enum Feature {
     BridgeRim,
     NarrowArea,
     Concentric,
+    SolidContinuity,
     SolidPaths,
     TopArea,
     BottomArea,
@@ -44,7 +45,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 24] = [
+    pub const ALL: [Self; 25] = [
         Self::Contours,
         Self::Regions,
         Self::HopAreas,
@@ -57,6 +58,7 @@ impl Feature {
         Self::BridgeRim,
         Self::NarrowArea,
         Self::Concentric,
+        Self::SolidContinuity,
         Self::SolidPaths,
         Self::TopArea,
         Self::BottomArea,
@@ -83,7 +85,8 @@ impl Feature {
             Self::VerticalShell => "Vertical shell",
             Self::BridgeRim => "Bridge rims",
             Self::NarrowArea => "Narrow solids",
-            Self::Concentric => "Concentric paths",
+            Self::Concentric => "Solid strokes",
+            Self::SolidContinuity => "Solid continuity",
             Self::SolidPaths => "Shell paths",
             Self::TopArea => "Top area",
             Self::BottomArea => "Bottom area",
@@ -104,10 +107,29 @@ impl Feature {
             Self::VerticalShell => b.vertical_shell.is_some(),
             Self::HopAreas => b.hop_areas.is_some(),
             Self::BridgeRim => b.solids.rims.is_some(),
-            Self::NarrowArea | Self::Concentric => b.solids.areas.is_some(),
+            Self::NarrowArea | Self::Concentric | Self::SolidContinuity => b.solids.areas.is_some(),
             Self::SolidPaths => b.solids.rims.is_some() || b.solids.areas.is_some(),
             _ => !self.is_bridge() || b.bridges.is_some(),
         }
+    }
+
+    pub fn shell_paths<'a>(
+        self,
+        r: &'a Report,
+        b: &Branch,
+        id: LayerId,
+    ) -> Option<(&'a slicer::SolidPaths, Fingerprint)> {
+        let port = match self {
+            Self::Concentric => {
+                let draft = r.run.layer_output(b.solids.draft.as_ref()?, id)?;
+                return Some((&draft.raw, draft.fingerprint()));
+            }
+            Self::SolidContinuity => &b.solids.paths,
+            Self::SolidPaths => &b.solids.marked,
+            _ => return None,
+        };
+        let paths = r.run.layer_output(port, id)?;
+        Some((paths, paths.fingerprint()))
     }
 
     pub fn is_bridge(self) -> bool {
@@ -156,7 +178,9 @@ impl Feature {
             Self::TopSkin | Self::TopMask | Self::TopArea => [80, 222, 164, 255],
             Self::BottomSkin | Self::BottomMask | Self::BottomArea => [195, 146, 255, 255],
             Self::VerticalShell | Self::BridgeRim => [255, 164, 86, 255],
-            Self::SolidPaths | Self::NarrowArea | Self::Concentric => [231, 149, 235, 255],
+            Self::SolidPaths | Self::NarrowArea | Self::Concentric | Self::SolidContinuity => {
+                [231, 149, 235, 255]
+            }
             Self::HopAreas => [255, 108, 146, 255],
             Self::InternalSpan | Self::InternalBridge => [245, 196, 74, 255],
             Self::ExternalSpan | Self::ExternalBridge => [255, 134, 85, 255],
@@ -349,17 +373,9 @@ impl<'a> Geometry<'a> {
                 let cuts = r.run.output(&branch.cut).unwrap();
                 (Self::Contours(cuts), cuts.fingerprint())
             }
-            Feature::Concentric | Feature::SolidPaths => {
-                let port = if feature == Feature::Concentric {
-                    &branch.solids.paths
-                } else {
-                    &branch.solids.marked
-                };
+            Feature::Concentric | Feature::SolidContinuity | Feature::SolidPaths => {
                 let (layers, hashes): (Vec<_>, Vec<_>) = (0..part.walls.len())
-                    .map(|i| {
-                        let paths = r.run.layer_output(port, LayerId(i)).unwrap();
-                        (&**paths, paths.fingerprint())
-                    })
+                    .map(|i| feature.shell_paths(r, branch, LayerId(i)).unwrap())
                     .unzip();
                 (Self::Shells(layers), Fingerprint::of(&hashes))
             }
@@ -422,6 +438,7 @@ impl<'a> Geometry<'a> {
                 feature,
                 Feature::SolidPaths
                     | Feature::Concentric
+                    | Feature::SolidContinuity
                     | Feature::TopSkin
                     | Feature::BottomSkin
                     | Feature::InternalBridge

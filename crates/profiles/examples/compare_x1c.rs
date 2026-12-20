@@ -209,7 +209,22 @@ fn support_checks(report: &Report) -> Result<Value, String> {
                 .run
                 .layer_output(&b.solids.marked, id)
                 .ok_or("Missing solid paths")?;
+            let continuous = report
+                .run
+                .layer_output(&b.solids.paths, id)
+                .ok_or("Missing solid chains")?;
+            let generated = if let Some(port) = &b.solids.draft {
+                &report
+                    .run
+                    .layer_output(port, id)
+                    .ok_or("Missing solid strokes")?
+                    .raw
+            } else {
+                &**continuous
+            };
             layers.push(json!({
+                "solid_before_connections":generated.paths.len(),
+                "solid_after_connections":continuous.paths.len(),
                 "solid_chains":paths.paths.len(),
                 "transverse_islands":paths.transverse_islands,
                 "vertical_chains":paths.paths.iter().filter(|p|p.vertical).count(),
@@ -533,6 +548,8 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
     let mut previous_deposit: Option<(usize, bool, [f64; 2])> = None;
     let mut rise = Rise::default();
     let mut gaps = Gaps::default();
+    let mut short_gaps = Gaps::default();
+    let mut runs = BTreeMap::<&str, usize>::new();
     let mut wall_gaps = Gaps::default();
     let mut wall_xy = BTreeMap::<usize, f64>::new();
     let mut entering_xy = BTreeMap::<usize, f64>::new();
@@ -683,12 +700,18 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
         }
         // Exclude the approach from the purge line and the final park.
         let wall = feature.ends_with(" wall");
+        if previous_deposit.is_none() || pending.moves > 0 {
+            *runs.entry(feature).or_default() += 1;
+        }
         if pending.moves > 0
             && let Some((prev_layer, prev_wall, [x, y])) = previous_deposit
         {
             let [u, v, _] = step.before.xyz;
             let xy = (u.ok_or("Missing gap X")? - x).hypot(v.ok_or("Missing gap Y")? - y);
             gaps.add(xy, pending.path, rise.spiral);
+            if xy < 1. {
+                short_gaps.add(xy, pending.path, rise.spiral);
+            }
             if layer != prev_layer {
                 layer_gaps.add(xy, pending.path, rise.spiral);
                 *entering_xy.entry(layer).or_default() += xy;
@@ -760,9 +783,11 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
         "moves_by_acceleration":acceleration,
         "deposition_fan_pwm":fan_changes,
         "deposition": total.value(),
+        "runs_by_start_feature": runs,
         "travel": travel.value(),
         "gaps": {
             "all": gaps.value(),
+            "under_1_mm": short_gaps.value(),
             "wall_to_wall": wall_gaps.value(),
             "layer_changes": layer_gaps.value(),
             "wall_to_wall_xy_mm_by_layer": wall_xy,
@@ -1019,6 +1044,15 @@ fn main() -> Result<(), String> {
             let next = slice(procedures.clone())?;
             let replay = next.plan.replay.as_ref().unwrap();
             let branch = &next.plan.branches[0];
+            if let Some(draft) = &branch.solids.draft {
+                for node in [&draft.node, &branch.solids.paths.node] {
+                    eprintln!(
+                        "Shutdown edit {edit} · {} {:?}",
+                        node.name,
+                        next.run.stats(node)
+                    );
+                }
+            }
             if let (Some(routes), Some(selection)) =
                 (&branch.route_candidates, &next.plan.route_selection)
             {
@@ -1278,6 +1312,7 @@ fn main() -> Result<(), String> {
         "widths": tags.widths,
         "max_z_mm": tags.max_z_um as f64 / 1000.,
         "by_comments": by_comments["features"],
+        "runs_by_start_feature":by_comments["runs_by_start_feature"],
     });
     if let Some(name) = env::var_os("SLICER_COMPARE_PREVIEW") {
         let file = preview(report.checked_x1c_preview()?, &name.to_string_lossy())?;
@@ -1305,6 +1340,18 @@ fn inspection_copies_require_a_plain_name_and_never_overwrite_an_existing_file()
     assert_eq!(fs::read_to_string(&path).unwrap(), "first");
     assert!(!path.with_extension("partial").exists());
     fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn runs_keep_continuous_turns_and_separate_sub_millimetre_gaps() {
+    let m = model(
+        "G1 X0 Y0 Z0.2\nM83\n; CHANGE_LAYER\n; FEATURE: Internal solid infill\nG1 X8 E1\nG1 Y0.4 E0.05\nG1 X0 E1\nG1 Y0.8\nG1 X8 E1\nG1 X9\nG1 X10 E0.1",
+        None, &[],
+    ).unwrap();
+    assert_eq!(m["runs_by_start_feature"]["Internal solid infill"], 3);
+    assert_eq!(m["gaps"]["all"]["count"], 2);
+    assert_eq!(m["gaps"]["under_1_mm"]["count"], 1);
+    assert_eq!(m["gaps"]["under_1_mm"]["travel_mm"], 0.4);
 }
 
 #[test]

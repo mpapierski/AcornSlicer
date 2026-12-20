@@ -4,10 +4,12 @@
 //! Prusa Research and contributors). Distinguish the region, its centre
 //! lines, and the portions of those lines that need bridge speed.
 mod concentric;
+mod continuity;
 mod floating;
 use crate::{
     BridgeAreas, Direction, Point, Regions, Ring, bead::Line, geometry, stages::Normalize,
 };
+pub use continuity::SolidDraft;
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window};
 
 #[derive(Hash)]
@@ -76,9 +78,31 @@ pub struct SolidAreas {
     pub top: Artifact<Regions>,
     pub bottom: Artifact<Regions>,
     pub narrow: Artifact<Regions>,
+    /// Covered rows on the original solid grid, separate from exposed skin.
+    pub internal: Artifact<Regions>,
 }
 
 const NARROW_RADIUS_UM: i64 = 3000;
+
+fn trim_end(points: &mut Ring, mut amount: f64) {
+    while points.len() > 1 && amount > 0. {
+        let n = points.len();
+        let (a, b) = (points[n - 2], points[n - 1]);
+        let length = ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64);
+        if length > amount {
+            let p = std::array::from_fn(|i| {
+                b[i] + ((a[i] - b[i]) as f64 * amount / length).round() as i64
+            });
+            if p != a {
+                points[n - 1] = p;
+                break;
+            }
+        }
+        points.pop();
+        amount -= length;
+    }
+}
+
 #[derive(Hash)]
 struct Narrow;
 type Areas = (Artifact<Regions>, Artifact<Regions>);
@@ -89,6 +113,7 @@ impl Stage for Narrow {
     );
     type Output = SolidAreas;
     const NAME: &'static str = "Narrow solids";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Internal components · 3 mm inset · preserve exposed faces".into()
     }
@@ -131,14 +156,29 @@ impl Stage for Narrow {
                 Ok(Artifact::new(geometry::difference(area, &narrow)?))
             }
         };
+        // Keep the entire raster together. Splitting a mixed mask would
+        // change its grid phase, moving lines on the visible surface.
+        let mut top = remainder(&full_top)?;
+        let mut internal = Artifact::default();
+        if !top.is_empty()
+            && let (Some(below), Some(above)) = (neighbours.at(-1), neighbours.at(1))
+            && geometry::difference(&top, above)?.is_empty()
+            && geometry::difference(&top, below)?.is_empty()
+        {
+            std::mem::swap(&mut top, &mut internal);
+        }
         Ok(SolidAreas {
-            top: remainder(&full_top)?,
+            top,
             bottom: remainder(bottom)?,
             narrow: Artifact::new(narrow),
+            internal,
         })
     }
     fn bytes(out: &SolidAreas) -> usize {
-        Normalize::bytes(&out.top) + Normalize::bytes(&out.bottom) + Normalize::bytes(&out.narrow)
+        Normalize::bytes(&out.top)
+            + Normalize::bytes(&out.bottom)
+            + Normalize::bytes(&out.narrow)
+            + Normalize::bytes(&out.internal)
     }
 }
 
@@ -163,6 +203,29 @@ pub struct SolidPaths {
     pub transverse_islands: usize,
 }
 impl SolidPaths {
+    fn raster(area: &Regions, direction: Direction, line: Line) -> Result<Self> {
+        let segments = geometry::lines(
+            area,
+            direction == Direction::Vertical,
+            line,
+            geometry::Pattern::Solid,
+        )?;
+        Ok(Self {
+            transverse_islands: 0,
+            paths: segments
+                .into_iter()
+                .map(|s| SolidPath {
+                    points: s.to_vec(),
+                    width_um: line.width_um,
+                    pass: 0,
+                    vertical: false,
+                    from_loop: false,
+                    floating: vec![false],
+                })
+                .collect(),
+        })
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         self.paths.capacity() * size_of::<SolidPath>()
             + self
@@ -178,6 +241,9 @@ pub struct SolidBranch {
     pub rim: LayerPort<Regions>,
     pub areas: Option<LayerPort<SolidAreas>>,
     pub narrow: Option<LayerPort<Regions>>,
+    /// Generated strokes and the material assigned to each eligible pass.
+    pub draft: Option<LayerPort<SolidDraft>>,
+    /// Continuous, reversible chains, before seams or floating speed splits.
     pub paths: LayerPort<SolidPaths>,
     pub seamed: LayerPort<SolidPaths>,
     pub marked: LayerPort<SolidPaths>,
@@ -196,6 +262,7 @@ impl SolidOptions {
         let SolidInput {
             regions,
             interior,
+            walls,
             top,
             bottom,
             rims,
@@ -219,6 +286,7 @@ impl SolidOptions {
                 rim,
                 areas: None,
                 narrow: None,
+                draft: None,
                 seamed: paths.clone(),
                 marked: paths.clone(),
                 paths,
@@ -233,10 +301,27 @@ impl SolidOptions {
             line,
             nozzle_um: self.nozzle_um,
         };
-        let paths = narrow
+        let internal = areas.select("Covered fill", |a| &a.internal);
+        let draft = narrow
             .zip(interior)
             .zip(&previous)
+            .zip(&internal.zip(direction))
+            .derive("Solid inputs", |(bands, raster)| {
+                let ((narrow, interior), below) = (&*bands.0, &bands.1);
+                let (area, direction) = &**raster;
+                (!narrow.is_empty() || !area.is_empty()).then(|| concentric::Inputs {
+                    narrow: narrow.clone(),
+                    interior: interior.clone(),
+                    lower: if narrow.is_empty() {
+                        None
+                    } else {
+                        below.at(-1).cloned()
+                    },
+                    rows: (!area.is_empty()).then(|| (area.clone(), **direction)),
+                })
+            })
             .map_first(contours(self.first), contours(self.normal));
+        let paths = continuity::build(&draft, interior, walls, self.first, self.normal);
         let seamed = floating::seams(&paths, &previous, connected, self.nozzle_um);
         let marked = if self.floating {
             floating::mark(&seamed, &previous)
@@ -248,6 +333,7 @@ impl SolidOptions {
             rim,
             areas: Some(areas),
             narrow: Some(narrow),
+            draft: Some(draft),
             paths,
             seamed,
             marked,
@@ -258,6 +344,7 @@ impl SolidOptions {
 pub(crate) struct SolidInput<'a> {
     pub regions: &'a LayerPort<Regions>,
     pub interior: &'a LayerPort<Regions>,
+    pub walls: &'a LayerPort<crate::WallPaths>,
     pub top: &'a LayerPort<Regions>,
     pub bottom: &'a LayerPort<Regions>,
     pub rims: Option<LayerPort<BridgeRims>>,
@@ -277,26 +364,7 @@ impl Stage for Raster {
         format!("Narrow detection off · {}", self.0)
     }
     fn run(&self, (area, direction): &Self::Input) -> Result<SolidPaths> {
-        let segments = geometry::lines(
-            area,
-            **direction == Direction::Vertical,
-            self.0,
-            geometry::Pattern::Solid,
-        )?;
-        Ok(SolidPaths {
-            transverse_islands: 0,
-            paths: segments
-                .into_iter()
-                .map(|s| SolidPath {
-                    points: s.to_vec(),
-                    width_um: self.0.width_um,
-                    pass: 0,
-                    vertical: false,
-                    from_loop: false,
-                    floating: vec![false],
-                })
-                .collect(),
-        })
+        SolidPaths::raster(area, **direction, self.0)
     }
     fn bytes(out: &SolidPaths) -> usize {
         out.bytes()
