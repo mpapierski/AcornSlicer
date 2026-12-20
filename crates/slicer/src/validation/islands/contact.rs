@@ -79,7 +79,12 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
 // Contacts on opposite banks can put a void entirely inside the
 // footprint's convex hull. Measure the actual unsupported distance
 // along the path as well, using the same candidate pairs.
-fn longest_spans(paths: &[Stroke], walls: usize, n: usize, below: &[(usize, usize)]) -> [u64; 2] {
+fn longest_spans(
+    paths: &[Stroke],
+    wall_ends: &[usize],
+    n: usize,
+    below: &[(usize, usize)],
+) -> [u64; 2] {
     use crate::overhang::support::{Axis, union};
     let mut coverage = vec![vec![]; n];
     let axes: Vec<_> = paths[..n].iter().map(|s| Axis::new(s.ends)).collect();
@@ -91,13 +96,17 @@ fn longest_spans(paths: &[Stroke], walls: usize, n: usize, below: &[(usize, usiz
     }
     let mut maxima = [0_f64; 2];
     let mut start = 0;
+    // Open walls can meet at a point. Use loop identity to stop each run
+    // and only wrap its own tail when the wall was actually closed.
+    let mut ends = wall_ends.iter();
     while start < n {
-        let longest = &mut maxima[usize::from(start >= walls)];
-        let mut i = start;
+        let wall = ends.next();
+        let end = wall.copied().unwrap_or(start + 1);
+        let longest = &mut maxima[usize::from(wall.is_none())];
         let mut offset = 0.;
         let mut first = None;
         let mut last = 0.;
-        loop {
+        for i in start..end {
             union(&mut coverage[i]);
             for contact in &coverage[i] {
                 first.get_or_insert(offset + contact.start);
@@ -105,25 +114,17 @@ fn longest_spans(paths: &[Stroke], walls: usize, n: usize, below: &[(usize, usiz
                 last = offset + contact.end;
             }
             offset += axes[i].length;
-            i += 1;
-            // Each fill stroke stands alone. Wall loops are contiguous
-            // in the collected paths, regardless of print order.
-            if i >= walls
-                || paths[i - 1].ends[1] == paths[start].ends[0]
-                || paths[i - 1].ends[1] != paths[i].ends[0]
-            {
-                break;
-            }
         }
-        let closed = start < walls && paths[i - 1].ends[1] == paths[start].ends[0];
+        let closed = wall.is_some() && paths[end - 1].ends[1] == paths[start].ends[0];
         let tail = offset - last + if closed { first.unwrap_or(0.) } else { 0. };
         *longest = longest.max(tail);
-        start = i;
+        start = end;
     }
     maxima.map(|mm| (mm - 1e-7).ceil() as u64)
 }
 
-pub(super) fn analyze(paths: &[Stroke], walls: usize, bed: bool, out: &mut IslandAudit) {
+pub(super) fn analyze(paths: &[Stroke], wall_ends: &[usize], bed: bool, out: &mut IslandAudit) {
+    let walls = wall_ends.last().copied().unwrap_or(0);
     let n = out.deposits;
     if n == 0 {
         return;
@@ -149,7 +150,7 @@ pub(super) fn analyze(paths: &[Stroke], walls: usize, bed: bool, out: &mut Islan
         .collect();
     out.overhangs.sort_unstable();
     if !bed {
-        [out.free_wall_um, out.free_line_um] = longest_spans(paths, walls, n, &below);
+        [out.free_wall_um, out.free_line_um] = longest_spans(paths, wall_ends, n, &below);
     }
     let mut landings = vec![Vec::new(); n];
     for (i, j) in below {
@@ -244,9 +245,11 @@ mod tests {
             p([0, 10000], [0, 0]),
             p([5000, -1000], [5000, 11000]),
         ];
-        assert_eq!(longest_spans(&ring, 4, 4, &[(0, 4), (2, 4)]), [19200, 0]);
-        assert_eq!(longest_spans(&ring, 0, 4, &[(0, 4), (2, 4)]), [0, 10000]);
-        assert_eq!(longest_spans(&ring, 4, 4, &[]), [40000, 0]);
+        assert_eq!(longest_spans(&ring, &[4], 4, &[(0, 4), (2, 4)]), [19200, 0]);
+        assert_eq!(longest_spans(&ring, &[], 4, &[(0, 4), (2, 4)]), [0, 10000]);
+        assert_eq!(longest_spans(&ring, &[4], 4, &[]), [40000, 0]);
+        // The same four edges split between two open, touching traversals.
+        assert_eq!(longest_spans(&ring, &[2, 4], 4, &[]), [20000, 0]);
     }
 
     #[test]
@@ -260,7 +263,7 @@ mod tests {
             deposits: 2,
             ..Default::default()
         };
-        analyze(&strokes, 2, false, &mut out);
+        analyze(&strokes, &[1, 2], false, &mut out);
         assert_eq!((out.groups, out.max_reach_um), (2, 2000));
         assert!(out.detached.is_empty());
     }

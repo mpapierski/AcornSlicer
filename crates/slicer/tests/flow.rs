@@ -90,6 +90,8 @@ fn three_instances_two_slices_and_undo() {
             "Validation",
             "Wall nesting",
             "Wall nesting",
+            "Wall starts",
+            "Wall starts",
             "Walls",
             "Walls"
         ]
@@ -211,6 +213,7 @@ fn three_instances_two_slices_and_undo() {
             "Travel",
             "Validation",
             "Wall nesting",
+            "Wall starts",
             "Walls"
         ]
     );
@@ -416,6 +419,7 @@ fn independent_imports_share_content_but_z_changes_recut() {
             "Travel",
             "Validation",
             "Wall nesting",
+            "Wall starts",
             "Walls"
         ]
     );

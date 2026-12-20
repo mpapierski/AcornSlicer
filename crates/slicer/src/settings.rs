@@ -43,6 +43,7 @@ pub enum OptionKey {
 
     ElephantFoot,
     WallResolution,
+    SeamGap,
     InfillOverlap,
     InfillConnectionLength,
     OuterWidth,
@@ -107,7 +108,7 @@ pub enum OptionKey {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 79] = [
+    pub const ALL: [OptionKey; 80] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -128,6 +129,7 @@ impl OptionKey {
         OptionKey::FirstLayerHeight,
         Self::FirstWidth,
         Self::WallResolution,
+        Self::SeamGap,
         Self::ElephantFoot,
         Self::InfillOverlap,
         Self::OuterWidth,
@@ -217,6 +219,7 @@ impl OptionKey {
                 InfillConnections::Limited(um) => um as f32 / 1000.,
             },
             Self::InfillOverlap => o.planning.infill_overlap_percent as f32,
+            Self::SeamGap => o.planning.seam_gap_um as f32 / 1000.,
             Self::WallResolution => o.planning.wall_resolution.max_deviation_um as f32 / 1000.,
             Self::OuterWidth => w.outer_um as f32 / 1000.,
             Self::InnerWidth => w.inner_um as f32 / 1000.,
@@ -322,6 +325,7 @@ impl OptionKey {
             }
             Self::InfillOverlap => o.planning.infill_overlap_percent = v.round() as u8,
             Self::ElephantFoot => o.planning.elephant_foot_um = (v * 1000.).round() as u32,
+            Self::SeamGap => o.planning.seam_gap_um = (v * 1000.).round() as u32,
             Self::WallResolution => {
                 o.planning.wall_resolution.max_deviation_um = (v * 1000.).round() as u32
             }

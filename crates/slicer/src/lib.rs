@@ -50,6 +50,8 @@ pub use machine::{
     RetractionPlan, RetractionSettings, ShellSpeed, SpeedPlan, SpeedSettings, Timing, VolumeStats,
 };
 mod nesting;
+mod wall_starts;
+pub use wall_starts::{WallStart, WallStarts};
 mod planning;
 pub use nesting::WallNesting;
 pub mod procedures;
@@ -179,6 +181,7 @@ pub struct PlacedPaths {
     xy: [u32; 2],
     pub order: Artifact<LayerStack<LocalOrder>>,
     pub walls: Artifact<LayerStack<WallPaths>>,
+    pub wall_starts: Artifact<LayerStack<Vec<WallStart>>>,
     pub top_skin: Artifact<LayerStack<InfillPaths>>,
     pub solid_paths: Artifact<LayerStack<SolidPaths>>,
     pub bottom_skin: Artifact<LayerStack<InfillPaths>>,
@@ -202,7 +205,11 @@ pub struct PlatePaths {
 }
 
 type Lines = Artifact<LayerStack<InfillPaths>>;
-type LocalPaths = (Artifact<Features>, Artifact<LayerStack<LocalOrder>>);
+type LocalPaths = (Artifact<Features>, Artifact<LocalRoute>);
+type LocalRoute = (
+    Artifact<LayerStack<LocalOrder>>,
+    Artifact<LayerStack<Vec<WallStart>>>,
+);
 type SparsePaths = Artifact<(Lines, Artifact<LayerStack<ConnectedInfill>>)>;
 type SolidStacks = Artifact<(Artifact<(Lines, Lines)>, Artifact<LayerStack<SolidPaths>>)>;
 type Features = (
@@ -218,6 +225,7 @@ impl Stage for Assemble {
     type Input = (Artifact<Vec<Artifact<LocalPaths>>>, Artifact<Vec<Placement>>);
     type Output = PlatePaths;
     const NAME: &'static str = "Plate";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!("{} visible", self.count)
     }
@@ -236,7 +244,8 @@ impl Stage for Assemble {
                 PlacedPaths {
                     id,
                     xy,
-                    order: p.1.clone(),
+                    order: p.1.0.clone(),
+                    wall_starts: p.1.1.clone(),
                     walls: walls.clone(),
                     infill: infill.0.clone(),
                     connected_infill: infill.1.clone(),
@@ -274,6 +283,7 @@ impl Stage for Assemble {
         let mut connected = std::collections::HashSet::new();
         let mut solids = std::collections::HashSet::new();
         let mut orders = std::collections::HashSet::new();
+        let mut starts = std::collections::HashSet::new();
         let mut bytes = Sequence::bytes(&p.visits) + p.objects.capacity() * size_of::<PlacedPaths>();
         for o in &p.objects {
             bytes += o.walls.len()
@@ -282,6 +292,7 @@ impl Stage for Assemble {
                     + size_of::<Artifact<ConnectedInfill>>()
                     + size_of::<Artifact<SolidPaths>>()
                     + size_of::<Artifact<LocalOrder>>()
+                    + size_of::<Artifact<Vec<WallStart>>>()
                     + size_of::<u64>());
             for paths in o.solid_paths.iter() {
                 if solids.insert(paths.fingerprint()) {
@@ -296,6 +307,11 @@ impl Stage for Assemble {
             for order in o.order.iter() {
                 if orders.insert(order.fingerprint()) {
                     bytes += planning::OrderPaths::bytes(order);
+                }
+            }
+            for layer in o.wall_starts.iter() {
+                if starts.insert(layer.fingerprint()) {
+                    bytes += layer.capacity() * size_of::<WallStart>();
                 }
             }
             for w in o.walls.iter() {
@@ -371,6 +387,7 @@ pub struct Branch {
     pub walls: LayerPort<WallPaths>,
     pub wall_nesting: Option<LayerPort<WallNesting>>,
     pub wall_bands: Option<LayerPort<WallBands>>,
+    pub wall_starts: LayerPort<WallStarts>,
     pub raw_interior: LayerPort<Regions>,
     pub interior: LayerPort<Regions>,
     pub top_mask: LayerPort<Regions>,
@@ -882,6 +899,7 @@ impl Slicer {
                         let (skins, solids) = &**dense;
                         planning::LayerPaths {
                             walls: walls.clone(),
+                            wall_cuts: None,
                             sparse: sparse.clone(),
                             top: skins.0.clone(),
                             bottom: skins.1.clone(),
@@ -904,6 +922,17 @@ impl Slicer {
             } else {
                 (walls.clone(), original)
             };
+            let limits = if let Some(bands) = &wall_bands {
+                bands.select("Local wall bands", |a| &a.limits)
+            } else {
+                walls.context("No partial overhangs", |_, _| vec![])
+            };
+            let wall_starts = final_walls.zip(&limits).map(wall_starts::SelectStarts {
+                seam: planning.seam,
+                gap_um: planning.seam_gap_um,
+            });
+            reads.bind(&wall_starts.node, [SeamGap]);
+            let starts = wall_starts.select("Wall traversals", |a| &a.loops);
             // The audit counts actual deposits, including speed splits.
             // Ordering and wall bands only require unsplit chain geometry.
             let support = planning.support_check.map(|settings| {
@@ -912,6 +941,12 @@ impl Slicer {
                 } else {
                     paths.clone()
                 };
+                let checked = checked
+                    .zip(&wall_starts)
+                    .derive("Deposited paths", |(p, starts)| planning::LayerPaths {
+                        wall_cuts: starts.changed.then(|| starts.loops.clone()),
+                        ..(**p).clone()
+                    });
                 SupportBranch::build(settings, &cut, &regions, &checked)
             });
             // Simplification and overhang splits preserve loop indices. Nest
@@ -921,8 +956,7 @@ impl Slicer {
             let nesting = wall_nesting
                 .clone()
                 .unwrap_or_else(|| paths.context("No wall nesting", |_, _| WallNesting::default()));
-            let order = paths.zip(&nesting).map(planning::OrderPaths {
-                seam: planning.seam,
+            let order = paths.zip(&nesting.zip(&starts)).map(planning::OrderPaths {
                 routing: planning.routing,
             });
             let infill_links = planning.check_infill_links().then(|| {
@@ -948,7 +982,7 @@ impl Slicer {
                     .all()
                     .zip(&infill.all().zip(&connected_infill.all()))
                     .zip(&skins)
-                    .zip(&order.all()),
+                    .zip(&order.all().zip(&starts.all())),
             );
             placements.push(Placement::new(id, [object.offset[0], object.offset[1]]));
             branches.push(Branch {
@@ -964,6 +998,7 @@ impl Slicer {
                 raw_walls,
                 walls,
                 wall_bands,
+                wall_starts,
                 raw_interior,
                 interior,
                 top_mask,

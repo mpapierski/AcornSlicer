@@ -1,7 +1,7 @@
 //! FDM motion planning. The local stage refers to immutable geometry by
 //! index. Place deposits, plan transfers, then expand the agreed XYZ routes.
 mod islands;
-use crate::{InfillPaths, LayerId, PlatePaths, Point, WallPaths};
+use crate::{InfillPaths, LayerId, PlatePaths, Point, WallPaths, WallStart};
 use mesh::ObjectId;
 use pipeline::{Artifact, Result, Stage};
 use std::cmp::Reverse;
@@ -27,6 +27,8 @@ pub struct Planning {
     pub elephant_foot_um: u32,
     pub wall_resolution: crate::WallResolution,
     pub seam: Seam,
+    /// Resolved length to trim from the end of each wall. Zero keeps loops closed.
+    pub seam_gap_um: u32,
     pub routing: Routing,
     pub sequence: Sequence,
     pub travel: Travel,
@@ -96,11 +98,12 @@ pub enum Fill {
     Sparse,
 }
 
-/// One continuous path. Wall winding is preserved, including the closing edge.
+/// One continuous path. Walls always follow their original winding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LocalPath {
     Wall {
         index: usize,
+        /// First directed source edge. See PlacedPaths::wall_starts for the exact endpoints.
         seam: usize,
     },
     /// Sparse and solid indices address whole polylines. Other roles index strokes.
@@ -115,9 +118,12 @@ pub type LocalOrder = Vec<LocalPath>;
 
 /// Geometry shared by routing, layer contact checks and wall speed bands.
 /// Floating speed boundaries are annotations applied after these consumers.
-#[derive(Hash)]
+#[derive(Clone, Hash)]
 pub(crate) struct LayerPaths {
     pub walls: Artifact<WallPaths>,
+    /// Only contact checks need this projection, and only if a split or gap
+    /// changed the deposited pieces. Pure rotations share the original audit.
+    pub wall_cuts: Option<Artifact<Vec<WallStart>>>,
     pub sparse: Artifact<crate::ConnectedInfill>,
     pub top: Artifact<InfillPaths>,
     pub bottom: Artifact<InfillPaths>,
@@ -136,23 +142,26 @@ pub enum Routing {
 
 #[derive(Hash)]
 pub(crate) struct OrderPaths {
-    pub seam: Seam,
     pub routing: Routing,
 }
 
 impl Stage for OrderPaths {
-    type Input = (Artifact<LayerPaths>, Artifact<crate::WallNesting>);
+    type Input = (
+        Artifact<LayerPaths>,
+        Artifact<(Artifact<crate::WallNesting>, Artifact<Vec<WallStart>>)>,
+    );
     type Output = LocalOrder;
     const NAME: &'static str = "Order paths";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         let policy = match self.routing {
             Routing::Scanlines => "alternating scanlines",
             Routing::Shorter => "nested walls · island infill · open solids by pass",
         };
-        format!("{:?} seam · inner walls first · {policy}", self.seam)
+        format!("Inner walls first · {policy}")
     }
-    fn run(&self, (input, nesting): &Self::Input) -> Result<LocalOrder> {
+    fn run(&self, (input, layout): &Self::Input) -> Result<LocalOrder> {
+        let (nesting, starts) = &**layout;
         let LayerPaths {
             walls,
             sparse,
@@ -161,19 +170,16 @@ impl Stage for OrderPaths {
             solids,
             internal,
             external,
+            ..
         } = &**input;
         let mut order = Vec::new();
         let mut indices: Vec<_> = (0..walls.loops.len()).collect();
         indices.sort_by_key(|&i| Reverse(walls.loops[i].depth));
         for index in indices {
-            let ring = &walls.loops[index].points;
-            let seam = (0..ring.len())
-                .min_by_key(|&i| {
-                    let [x, y] = ring[i];
-                    (if self.seam == Seam::Rear { -y } else { y }, x)
-                })
-                .ok_or("Empty wall loop")?;
-            order.push(LocalPath::Wall { index, seam });
+            order.push(LocalPath::Wall {
+                index,
+                seam: starts[index].edge,
+            });
         }
         // Clipping around holes can split a scanline. Reverse the order of
         // its fragments as well as their directions on every other row.
@@ -196,7 +202,7 @@ impl Stage for OrderPaths {
             [path[0], path[1]]
         });
         if self.routing == Routing::Shorter {
-            shorten(&mut order, input, nesting);
+            shorten(&mut order, input, nesting, starts);
         }
         Ok(order)
     }
@@ -236,8 +242,8 @@ fn scanlines<T>(
     }
 }
 
-/// A closed wall always starts and ends at its seam. An open fill line can
-/// be printed in either direction without changing its deposited geometry.
+/// Wall endpoints are directed, even if a seam gap separates them.
+/// An open fill line can be printed in either direction.
 #[derive(Clone, Copy)]
 struct Candidate {
     path: LocalPath,
@@ -246,18 +252,18 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn new(path: LocalPath, input: &LayerPaths) -> Self {
+    fn new(path: LocalPath, input: &LayerPaths, starts: &[WallStart]) -> Self {
         let LayerPaths {
-            walls,
             sparse,
             top,
             bottom,
             solids,
             internal,
             external,
+            ..
         } = input;
         let [start, end] = match path {
-            LocalPath::Wall { index, seam } => [walls.loops[index].points[seam]; 2],
+            LocalPath::Wall { index, .. } => [starts[index].entry, starts[index].exit],
             LocalPath::Line {
                 fill,
                 index,
@@ -322,7 +328,10 @@ fn nearest(paths: &mut [Candidate], mut at: Point) {
             let mut best = (i128::MAX, i, false);
             for (j, p) in batch.iter().enumerate().skip(i) {
                 let forward = squared(at, p.start);
-                let back = squared(at, p.end);
+                let back = match p.path {
+                    LocalPath::Line { .. } => squared(at, p.end),
+                    LocalPath::Wall { .. } => forward,
+                };
                 best = best.min((forward.min(back), j, back < forward));
             }
             batch.swap(i, best.1);
@@ -334,13 +343,21 @@ fn nearest(paths: &mut [Candidate], mut at: Point) {
     }
 }
 
-fn shorten(order: &mut [LocalPath], input: &LayerPaths, nesting: &crate::WallNesting) {
+fn shorten(
+    order: &mut [LocalPath],
+    input: &LayerPaths,
+    nesting: &crate::WallNesting,
+    starts: &[WallStart],
+) {
     // Preserve both visit endpoints, including orientation. This makes the
     // comparison independent of placement, adjacent layers and print order.
     if order.len() < 3 {
         return;
     }
-    let mut paths: Vec<_> = order.iter().map(|&p| Candidate::new(p, input)).collect();
+    let mut paths: Vec<_> = order
+        .iter()
+        .map(|&p| Candidate::new(p, input, starts))
+        .collect();
     let before = travel_length(&paths);
     let mut at = paths[0].end;
     let walls = &input.walls.loops;
@@ -354,7 +371,7 @@ fn shorten(order: &mut [LocalPath], input: &LayerPaths, nesting: &crate::WallNes
     // Start the refinement from whichever of the two orders won.
     if before - travel_length(&paths) <= 1e-6 {
         for (c, &original) in paths.iter_mut().zip(order.iter()) {
-            *c = Candidate::new(original, input);
+            *c = Candidate::new(original, input, starts);
         }
     }
     untangle(&mut paths, |a, b| {
@@ -458,7 +475,11 @@ fn untangle(paths: &mut [Candidate], same_group: impl Fn(&Candidate, &Candidate)
             // Keep each visit's endpoints fixed. Never move a line past
             // another feature, or a wall past a different perimeter depth.
             for j in i..last.min(i + 128) {
-                if !same_group(&paths[i], &paths[j]) {
+                // A gapped wall cannot flip. The two-link identity no
+                // longer holds for a reversal that includes one.
+                if (matches!(paths[j].path, LocalPath::Wall { .. }) && paths[j].start != paths[j].end)
+                    || !same_group(&paths[i], &paths[j])
+                {
                     break;
                 }
                 let to = paths[j + 1].start;
@@ -626,6 +647,7 @@ impl Stage for PlaceDeposits {
     type Input = (Artifact<PlatePaths>, Artifact<Schedule>);
     type Output = DepositPlan;
     const NAME: &'static str = "Deposits";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Ordered deposits and transfer endpoints in plate coordinates".into()
     }
@@ -672,18 +694,11 @@ impl Stage for PlaceDeposits {
             };
             for &path in part.order[layer.0].iter() {
                 match path {
-                    LocalPath::Wall { index, seam } => {
-                        let walls = &part.walls[layer.0];
-                        let wall = &walls.loops[index];
-                        let ring = &wall.points;
-                        let n = ring.len();
-                        for i in seam..seam + n {
-                            extrude(
-                                ring[i % n],
-                                ring[(i + 1) % n],
-                                MoveKind::Wall { depth: wall.depth },
-                                wall.width_um,
-                            );
+                    LocalPath::Wall { index, .. } => {
+                        let wall = &part.walls[layer.0].loops[index];
+                        let start = part.wall_starts[layer.0][index];
+                        for [a, b] in start.pieces(wall) {
+                            extrude(a, b, MoveKind::Wall { depth: wall.depth }, wall.width_um);
                         }
                     }
                     LocalPath::Line {
@@ -861,6 +876,29 @@ impl Stage for ExpandMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wall_exit_is_neither_a_possible_entry_nor_a_reversible_path() {
+        let wall = |index, start, end| Candidate {
+            path: LocalPath::Wall { index, seam: 0 },
+            start: [start, 0],
+            end: [end, 0],
+        };
+        let mut run = [wall(0, 100, 1), wall(1, 20, 70), wall(2, 68, 0)];
+        nearest(&mut run, [0, 0]);
+        assert_eq!(run.map(|w| w.start[0]), [20, 68, 100]);
+        // Pricing a reversal from the back would choose a free entrance
+        // and exit here. The actual forward entries make that move worse.
+        let mut paths = [
+            wall(0, 0, 0),
+            wall(1, 90, 100),
+            wall(2, 100, 0),
+            wall(3, 90, 90),
+        ];
+        let original = paths;
+        untangle(&mut paths, |_, _| true);
+        assert_eq!(paths.map(|p| p.path), original.map(|p| p.path));
+    }
 
     #[test]
     fn open_shell_fragments_stay_in_their_pass_and_leave_seams_fixed() {
