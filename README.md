@@ -1510,7 +1510,33 @@ to the comparison example.
 cargo run -p profiles --example compare_x1c -- 3DBenchy.stl plate_1.gcode 38 39 43 > comparison.json
 ```
 
-The example resolves the installed profiles and writes JSON to stdout.
+Set `SLICER_COMPARE_GEOMETRY=1` to add a [per-layer footprint comparison](docs/benchy-x1c.md#deposited-geometry)
+to that run. To compare two already sliced files without an STL, installed
+profiles or a new slice, use the same example in listing mode.
+
+```sh
+cargo run -p profiles --example compare_x1c -- --listings ours.gcode plate_1.gcode 3 29 39 240 > coverage.json
+```
+
+Both files need the same plate placement, one filament, planar model
+extrusion and matching layer tops. The reader uses the emitted `CHANGE_LAYER`,
+`Z_HEIGHT`, `FEATURE` and `LINE_WIDTH` tags on both sides. Coordinates stay
+in the plate frame. Different physical layer schedules fail the comparison.
+
+- `geometry.layers` provides every layer's Z, combined footprint (`all`) and
+  footprint by feature (`roles`). The optional one-based layer numbers select
+  which entries also include `polygons_um` for inspection. Rings use integer
+  XY pairs in micrometres with clockwise holes.
+- `geometry.totals` sums each area over layers. `iou` divides shared area by
+  the union of both footprints. `only_ours_mm2` and `only_bambu_mm2` measure
+  each side separately. `shared_different_roles_mm2` is the part of the shared
+  footprint with no matching feature. Role areas can overlap.
+- Each side reports moving deposits, path length, commanded filament,
+  width range and length-weighted mean width. `filament_delta_mm` is ours
+  minus Studio. Repeated passes count towards filament even where their
+  nominal footprints coincide.
+
+In STL mode the example resolves the installed profiles and writes JSON to stdout.
 Set `SLICER_COMPARE_CACHE=1` for a warm run and a shutdown-only edit.
 With narrow detection enabled this logs reuse for both solid stages.
 For aligned profiles this also logs cache statistics from visibility through

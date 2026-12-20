@@ -16,6 +16,11 @@ pub(crate) fn twice_area(ring: &[Point]) -> i128 {
     ring.windows(2).map(|p| cross(ring[0], p[0], p[1])).sum()
 }
 
+/// Projected area of normalized material with oppositely wound holes.
+pub fn area_mm2(regions: &[Ring]) -> f64 {
+    regions.iter().map(|r| twice_area(r)).sum::<i128>() as f64 / 2e6
+}
+
 fn paths(rings: &[Ring]) -> Paths64 {
     rings
         .iter()

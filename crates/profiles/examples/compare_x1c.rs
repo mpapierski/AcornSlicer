@@ -4,10 +4,13 @@ use mesh::{Plate, parse_stl};
 use profiles::Registry;
 use serde_json::{Value, json};
 use slicer::{
-    Fill, MoveKind, Report, Slicer,
+    Fill, MoveKind, Report, Slicer, area_mm2,
     replay::{Instruction, State, language},
 };
 use std::{collections::BTreeMap, env, fs, path::PathBuf, sync::atomic::AtomicBool};
+
+#[path = "compare_x1c/geometry.rs"]
+mod geometry;
 
 #[derive(Default)]
 struct Totals {
@@ -81,15 +84,6 @@ impl Rise {
             self.lateral = false;
         }
     }
-}
-
-fn area_mm2(regions: &slicer::Regions) -> f64 {
-    let twice: i128 = regions
-        .iter()
-        .flat_map(|r| r.iter().zip(r.iter().cycle().skip(1)))
-        .map(|(a, b)| i128::from(a[0]) * i128::from(b[1]) - i128::from(a[1]) * i128::from(b[0]))
-        .sum();
-    twice as f64 / 2e6
 }
 
 fn retraction_checks(r: &Report) -> Result<Value, String> {
@@ -937,10 +931,11 @@ fn preview(text: &str, name: &str) -> Result<PathBuf, String> {
 }
 
 fn main() -> Result<(), String> {
-    let mut paths = env::args_os().skip(1);
+    let mut paths = env::args_os().skip(1).peekable();
+    let listings = paths.next_if(|s| s == "--listings").is_some();
     let stl = paths
         .next()
-        .ok_or("Pass a model STL and a reference plate G-code file")?;
+        .ok_or("Pass a model STL or --listings and a candidate G-code file, followed by Studio G-code")?;
     let reference = paths.next().ok_or("Missing Bambu Studio G-code")?;
     let draw = paths
         .map(|s| {
@@ -949,6 +944,15 @@ fn main() -> Result<(), String> {
                 .map_err(|e| format!("Invalid layer number: {e}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    if listings {
+        let candidate = fs::read_to_string(stl).map_err(|e| e.to_string())?;
+        let studio = fs::read_to_string(reference).map_err(|e| e.to_string())?;
+        let ours = model(&candidate, None, &draw)?;
+        let bambu = model(&studio, None, &draw)?;
+        let geometry = geometry::compare(&Slicer::default(), candidate, studio, &draw, &ours, &bambu)?;
+        println!("{}", json!({"ours":ours,"bambu":bambu,"geometry":geometry}));
+        return Ok(());
+    }
     let manifest = env::var_os("SLICER_BBL_MANIFEST")
         .map(PathBuf::from)
         .unwrap_or_else(|| "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json".into());
@@ -1394,14 +1398,17 @@ fn main() -> Result<(), String> {
         "by_comments": by_comments["features"],
         "runs_by_start_feature":by_comments["runs_by_start_feature"],
     });
+    let mut result = json!({"ours":ours,"bambu":reference});
+    if env::var_os("SLICER_COMPARE_GEOMETRY").is_some() {
+        result["geometry"] = geometry::compare(
+            &s, report.gcode.as_str().to_owned(), external, &draw, &by_comments, &reference,
+        )?;
+    }
     if let Some(name) = env::var_os("SLICER_COMPARE_PREVIEW") {
         let file = preview(report.checked_x1c_preview()?, &name.to_string_lossy())?;
         eprintln!("Inspection only · {} · do not print", file.display());
     }
-    println!(
-        "{}",
-        serde_json::to_string(&json!({"ours":ours,"bambu":reference})).unwrap()
-    );
+    println!("{result}");
     Ok(())
 }
 

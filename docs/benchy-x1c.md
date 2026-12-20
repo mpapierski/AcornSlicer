@@ -15,6 +15,64 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Deposited geometry
+
+The [footprint comparison](../crates/slicer/src/replay/coverage.rs) uses
+the whole-island export at `1621da8` and the matched Studio listing below.
+Both use aligned seams, 15% Rectilinear at 0°, 15% overlap and Auto lift.
+[Replaying both listings and slicing from STL](../README.md#comparing-a-reference-slice)
+gave identical geometry reports across all 240 layers.
+
+| Nominal XY coverage | Shared mm² | Only ours mm² | Only Studio mm² | Intersection / union |
+|---|---:|---:|---:|---:|
+| All features combined | 46,495.46 | 754.44 | 1,300.72 | 95.77% |
+| Outer wall | 13,603.06 | 96.98 | 75.33 | 98.75% |
+| Inner wall | 12,939.23 | 648.69 | 452.11 | 92.16% |
+| Overhang wall | 77.78 | 1.21 | 19.63 | 78.87% |
+| Sparse infill | 7,164.95 | 457.83 | 344.02 | 89.94% |
+| Gap infill | 3,131.70 | 135.62 | 290.14 | 88.03% |
+| Bridge | 1,257.38 | 669.57 | 697.26 | 47.91% |
+| Internal solid infill | 3,290.85 | 518.17 | 2,969.80 | 48.55% |
+| Floating vertical shell | 1,437.12 | 2,341.03 | 660.73 | 32.38% |
+| Bottom surface | 185.79 | 927.90 | 6.18 | 16.59% |
+| Top surface | 933.50 | 430.93 | 1,218.47 | 36.14% |
+
+Each combined footprint unions the strokes on one layer before comparison.
+The table sums areas across the stack. A point can belong to several roles.
+Of the shared area, 4,620.96 mm² has no common role. For example, layer 3
+has 99.49% combined overlap, yet 474.29 mm² is covered under different
+labels, primarily bottom surface here and internal solid infill in Studio.
+
+Layer 39 at Z 7.8 mm has the largest absolute difference, 126.60 mm²
+only here and 73.03 mm² only in Studio. The bridge footprints differ by
+219.10 mm² on that layer alone. Layer 29 at Z 5.8 mm has the lowest
+combined overlap at 69.88%. Together these two layers account for 17.12%
+of the combined one-sided area across the model. Total commanded filament
+for moving model deposits was 3,821.928 mm here and 3,861.360 mm in Studio.
+
+On layers 29 and 39 our bridge strokes run at 45°. Horizontal strokes
+account for over 96% of Studio's bridge length on each. Forcing horizontal
+bridges with `SLICER_COMPARE_BRIDGE_X=1` increased the one-sided area on
+layer 39 from 199.62 to 215.43 mm² and reduced whole-model overlap from
+95.77% to 95.65%. Matching the dominant angle alone leaves differences
+in the regions each slicer bridges and where it places the lines.
+
+The comparison is an optional read-only pipeline. Each listing replays
+modal G-code into a stack of tagged strokes and separate usage totals.
+Per-layer sweeps depend on XY geometry, width and feature. Reversing or
+reordering straight strokes and changing positive E reuse their geometry.
+The engine pairs equal physical schedules and clips each requested layer
+independently. Neither listing feeds a slicing or routing decision.
+
+The replay uses round caps, integer micrometres and a nominal 1 µm chord
+tolerance for XY arcs. It excludes travel, wipes, stationary primes and
+custom procedures. The footprints describe commanded paths and tagged
+widths. Actual bead shape, flow and adhesion can differ. A separate
+Shapely buffer and union check also measured 95.77% overall overlap.
+The largest layer-level discrepancy between the two measurements was
+0.13 percentage points. Self-comparison and the routing-only control
+both had zero one-sided area across every layer and feature.
+
 ### Whole-island routing
 
 The [local route search](../crates/slicer/src/planning/islands.rs) now

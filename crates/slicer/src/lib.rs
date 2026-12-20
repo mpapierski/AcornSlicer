@@ -76,7 +76,7 @@ pub use shell::{ShellBranch, VerticalShell};
 mod solid;
 pub use solid::{BridgeRims, SolidAreas, SolidBranch, SolidDraft, SolidPath, SolidPaths};
 mod stages;
-pub use geometry::{Point, Ring, Segment};
+pub use geometry::{Point, Ring, Segment, area_mm2};
 use mesh::{LayerSpan, ObjectId, Plate, SliceSettings};
 pub use pipeline::{
     Action, Dependency, Event, Fingerprint, LayerId, LayerPort, LayerSchedule, LayerStack, Node, StageStats,

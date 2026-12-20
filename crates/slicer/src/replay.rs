@@ -11,6 +11,7 @@ use pipeline::{Artifact, Fingerprint, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 
 mod controller;
+pub mod coverage;
 pub use controller::{ControllerAudit, Observed as ControllerWords};
 mod flow;
 mod transfers;
