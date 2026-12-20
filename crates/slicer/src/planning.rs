@@ -143,11 +143,11 @@ impl Stage for OrderPaths {
     type Input = LayerPaths;
     type Output = LocalOrder;
     const NAME: &'static str = "Order paths";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         let policy = match self.routing {
             Routing::Scanlines => "alternating scanlines",
-            Routing::Shorter => "nearest paths and shorter connections",
+            Routing::Shorter => "nearest paths · route open solids by pass · keep loop seams",
         };
         format!("{:?} seam · inner walls first · {policy}", self.seam)
     }
@@ -281,6 +281,17 @@ impl Candidate {
         };
         Self { path, start, end }
     }
+    fn solid_index(&self) -> Option<usize> {
+        match self.path {
+            LocalPath::Line {
+                fill: Fill::Solid,
+                index,
+                ..
+            } => Some(index),
+            _ => None,
+        }
+    }
+
     fn reverse(&mut self) {
         if let LocalPath::Line { reverse, .. } = &mut self.path {
             *reverse = !*reverse;
@@ -302,6 +313,26 @@ fn travel_length(paths: &[Candidate]) -> f64 {
         .sum()
 }
 
+// Bound the search on large layers. Equal distances keep the earlier
+// candidate, and ties between endpoints retain orientation.
+fn nearest(paths: &mut [Candidate], mut at: Point) {
+    for batch in paths.chunks_mut(256) {
+        for i in 0..batch.len() {
+            let mut best = (i128::MAX, i, false);
+            for (j, p) in batch.iter().enumerate().skip(i) {
+                let forward = squared(at, p.start);
+                let back = squared(at, p.end);
+                best = best.min((forward.min(back), j, back < forward));
+            }
+            batch.swap(i, best.1);
+            if best.2 {
+                batch[i].reverse();
+            }
+            at = batch[i].end;
+        }
+    }
+}
+
 fn shorten(order: &mut [LocalPath], input: &LayerPaths) {
     // Preserve both visit endpoints, including orientation. This makes the
     // comparison independent of placement, adjacent layers and print order.
@@ -314,35 +345,10 @@ fn shorten(order: &mut [LocalPath], input: &LayerPaths) {
     let walls = &input.walls.loops;
     let last = paths.len() - 1;
     for group in paths[1..last].chunk_by_mut(|a, b| same_role(a.path, b.path, walls)) {
-        // Keep concentric offsets in generation order and enter loops
-        // at the seam chosen using the previous layer's support.
-        if matches!(
-            group[0].path,
-            LocalPath::Line {
-                fill: Fill::Solid,
-                ..
-            }
-        ) {
-            at = group.last().unwrap().end;
-            continue;
+        if group[0].solid_index().is_none() {
+            nearest(group, at);
         }
-        // Bound the search on large solid layers. Equal distances keep the
-        // earlier candidate, and ties between endpoints retain orientation.
-        for batch in group.chunks_mut(256) {
-            for i in 0..batch.len() {
-                let mut best = (i128::MAX, i, false);
-                for (j, p) in batch.iter().enumerate().skip(i) {
-                    let forward = squared(at, p.start);
-                    let back = squared(at, p.end);
-                    best = best.min((forward.min(back), j, back < forward));
-                }
-                batch.swap(i, best.1);
-                if best.2 {
-                    batch[i].reverse();
-                }
-                at = batch[i].end;
-            }
-        }
+        at = group.last().unwrap().end;
     }
     // Start the refinement from whichever of the two orders won.
     if before - travel_length(&paths) <= 1e-6 {
@@ -350,11 +356,73 @@ fn shorten(order: &mut [LocalPath], input: &LayerPaths) {
             *c = Candidate::new(original, input);
         }
     }
-    untangle(&mut paths, walls);
+    untangle(&mut paths, |a, b| {
+        a.solid_index().is_none() && same_role(a.path, b.path, walls)
+    });
+    shorten_solids(&mut paths, &input.solids);
     if before - travel_length(&paths) > 1e-6 {
         for (original, p) in order.iter_mut().zip(paths) {
             *original = p.path;
         }
+    }
+}
+
+// Adapted from Bambu Studio v02.09.02.62, FillFloatingConcentric.cpp
+// (toplogic_sort_extruisons). Studio chooses the nearest available path
+// subject to inset dependencies. Our offset kernel emits those passes in
+// order, so only open fragments of the current pass are available. A loop
+// stays fixed even though seam clipping left distinct endpoints.
+fn shorten_solids(paths: &mut [Candidate], solids: &crate::SolidPaths) {
+    if solids.paths.is_empty() {
+        return;
+    }
+    let pass = |p: &Candidate| {
+        let s = &solids.paths[p.solid_index()?];
+        (!s.from_loop).then_some(s.pass)
+    };
+    let mut trial = Vec::new();
+    let last = paths.len() - 1;
+    let mut first = 1;
+    while first < last {
+        let Some(id) = pass(&paths[first]) else {
+            first += 1;
+            continue;
+        };
+        let mut end = first + 1;
+        while end < last && pass(&paths[end]) == Some(id) {
+            end += 1;
+        }
+        // Include both links to the already routed neighbours. A cheaper
+        // interior is no win if its new exit costs more than it saves.
+        let span = &mut paths[first - 1..=end];
+        let last = span.len() - 1;
+        let mut best = travel_length(span);
+        for from_exit in [false, true] {
+            trial.clear();
+            trial.extend_from_slice(span);
+            let run = &mut trial[1..last];
+            if from_exit {
+                reverse_run(run);
+                nearest(run, span[last].start);
+                reverse_run(run);
+            } else {
+                nearest(run, span[0].end);
+            }
+            let cost = travel_length(&trial);
+            if best - cost > 1e-6 {
+                span.copy_from_slice(&trial);
+                best = cost;
+            }
+        }
+        untangle(span, |_, _| true);
+        first = end;
+    }
+}
+
+fn reverse_run(run: &mut [Candidate]) {
+    run.reverse();
+    for path in run {
+        path.reverse();
     }
 }
 
@@ -371,21 +439,12 @@ fn same_role(a: LocalPath, b: LocalPath, walls: &[crate::Wall]) -> bool {
 // Reversing a run and flipping each open path swaps its entrance and
 // exit. All internal travel distances are unchanged. Only two links
 // need to be priced, even when the run contains many scanline fragments.
-fn untangle(paths: &mut [Candidate], walls: &[crate::Wall]) {
+fn untangle(paths: &mut [Candidate], same_group: impl Fn(&Candidate, &Candidate) -> bool) {
     let length = |p, q| (squared(p, q) as f64).sqrt();
     let last = paths.len() - 1;
     for _ in 0..4 {
         let mut improved = false;
         for i in 1..last {
-            if matches!(
-                paths[i].path,
-                LocalPath::Line {
-                    fill: Fill::Solid,
-                    ..
-                }
-            ) {
-                continue;
-            }
             let from = paths[i - 1].end;
             let enter = length(from, paths[i].start);
             let mut best = 1e-6;
@@ -393,7 +452,7 @@ fn untangle(paths: &mut [Candidate], walls: &[crate::Wall]) {
             // Keep each visit's endpoints fixed. Never move a line past
             // another feature, or a wall past a different perimeter depth.
             for j in i..last.min(i + 128) {
-                if !same_role(paths[i].path, paths[j].path, walls) {
+                if !same_group(&paths[i], &paths[j]) {
                     break;
                 }
                 let to = paths[j + 1].start;
@@ -412,11 +471,7 @@ fn untangle(paths: &mut [Candidate], walls: &[crate::Wall]) {
                 }
             }
             if let Some(j) = stop {
-                let run = &mut paths[i..=j];
-                run.reverse();
-                for path in run {
-                    path.reverse();
-                }
+                reverse_run(&mut paths[i..=j]);
                 improved = true;
             }
         }
@@ -800,6 +855,98 @@ impl Stage for ExpandMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_shell_fragments_stay_in_their_pass_and_leave_seams_fixed() {
+        let mut solids = crate::SolidPaths::default();
+        let mut paths = Vec::new();
+        let mut add = |pass, from_loop, start, end| {
+            let index = solids.paths.len();
+            solids.paths.push(crate::SolidPath {
+                points: vec![start, end],
+                width_um: 420,
+                pass,
+                vertical: true,
+                from_loop,
+                floating: vec![false],
+            });
+            paths.push(Candidate {
+                path: LocalPath::Line {
+                    fill: Fill::Solid,
+                    index,
+                    reverse: false,
+                },
+                start,
+                end,
+            });
+        };
+        // A thin U gives two short clips per row, initially alternating
+        // between opposite sides of the hull. The visit endpoints are open.
+        for y in (0..20_000).step_by(400) {
+            for x in [0, 40_000] {
+                add(0, false, [x, y], [x + 400, y]);
+            }
+        }
+        // A 60 µm seam gap must not turn a closed offset into a free path.
+        add(100, true, [8000, 5000], [8060, 5000]);
+        for pass in [101, 105] {
+            for x in [0, 40_000, 400, 40_400] {
+                add(pass, false, [x, 0], [x, 400]);
+            }
+        }
+        let original = paths.clone();
+        shorten_solids(&mut paths, &solids);
+        assert!(travel_length(&paths[..100]) < travel_length(&original[..100]) / 20.);
+        for i in [0, 100, paths.len() - 1] {
+            assert_eq!(paths[i].path, original[i].path);
+        }
+        let mut indices = Vec::new();
+        for (i, p) in paths.iter().enumerate() {
+            let index = p.solid_index().unwrap();
+            assert_eq!(solids.paths[index].pass, solids.paths[i].pass);
+            indices.push(index);
+        }
+        indices.sort_unstable();
+        assert!(indices.into_iter().eq(0..paths.len()));
+        assert!(
+            paths
+                .iter()
+                .any(|p| matches!(p.path, LocalPath::Line { reverse: true, .. }))
+        );
+    }
+
+    #[test]
+    fn a_nearer_solid_entry_cannot_buy_a_longer_overall_route() {
+        let solids = crate::SolidPaths {
+            paths: vec![crate::SolidPath {
+                points: vec![[100, 0], [0, 0]],
+                width_um: 420,
+                pass: 0,
+                vertical: false,
+                from_loop: false,
+                floating: vec![false],
+            }],
+            ..Default::default()
+        };
+        let anchor = |x| Candidate {
+            path: LocalPath::Wall { index: 0, seam: 0 },
+            start: [x, 0],
+            end: [x, 0],
+        };
+        let stroke = Candidate {
+            path: LocalPath::Line {
+                fill: Fill::Solid,
+                index: 0,
+                reverse: false,
+            },
+            start: [100, 0],
+            end: [0, 0],
+        };
+        let mut paths = [anchor(40), stroke, anchor(0)];
+        shorten_solids(&mut paths, &solids);
+        assert_eq!(paths[1].path, stroke.path);
+    }
+
     #[test]
     fn refine_crossing_lines_preserves_each_role_and_all_retraction_thresholds() {
         let path = |index, x, y, u, v| Candidate {
@@ -818,7 +965,7 @@ mod tests {
             path(3, 5000, 0, 5100, 0),
         ];
         let mut routed = original;
-        untangle(&mut routed, &[]);
+        untangle(&mut routed, |a, b| same_role(a.path, b.path, &[]));
         assert!(travel_length(&routed) < travel_length(&original));
         assert_eq!(routed[0].path, original[0].path);
         assert_eq!(routed[3].path, original[3].path);
@@ -839,7 +986,7 @@ mod tests {
             index: 0,
             reverse: false,
         };
-        untangle(&mut mixed, &[]);
+        untangle(&mut mixed, |a, b| same_role(a.path, b.path, &[]));
         assert!(matches!(mixed[1].path, LocalPath::Line { fill: Fill::Top, .. }));
         assert!(matches!(
             mixed[2].path,

@@ -529,8 +529,9 @@ segments. Skins and bridge strands retain their own generators.
 **Order paths** stores references into the local path sets. It visits
 inner walls first, starting each closed loop at its rear or front vertex
 with the lowest X breaking ties. Air bridges, internal bridges, bottom
-skin, top skin and sparse chains follow. **Scanlines** alternates direction,
-including the order of fragments around holes. **Shorter travel** starts
+skin, top skin, internal solids and sparse chains follow. **Scanlines**
+alternates raster rows around holes and keeps internal solid paths in
+generation order. **Shorter travel** starts
 with that order and tries the nearest remaining path in batches of up
 to 256 within a wall depth or fill role.
 It can reverse whole chains and individual solid lines while preserving
@@ -542,6 +543,20 @@ A reversal must shorten the combined entrance and exit without increasing
 either of their sorted lengths. That rule avoids extra retraction triggers
 during refinement regardless of the configured threshold. The first and last paths are fixed, so XY
 placement and print sequence stay independent of this per-layer decision.
+
+For internal solids the planner follows Studio's
+[nearest eligible path rule](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillFloatingConcentric.cpp#L806-L878).
+Studio derives precedence from adjacent Arachne insets. Here each strip,
+transverse fill or rim raster identifies its own pass. Passes stay in
+generation order. A trimmed loop keeps its position, supported start and
+winding even when its endpoints differ. Within each run of open strokes
+the planner tries nearest endpoints from both ends of the run and scores
+the two links to neighbouring paths as well as the gaps inside. It refines
+the shortest candidate with the same bounded 2-opt search. Only complete
+paths can reverse. Speed annotations stay on their original edges.
+**Slices → Order paths** compares the summed XY gaps between solid chains
+before and after ordering, excluding entry and exit travel.
+
 Shorter travel is the default. Neither policy checks for travel across open
 space or implements collision avoidance. Travel, wiping, retraction and
 lift planning operate on the gaps between paths.

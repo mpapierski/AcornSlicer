@@ -20,6 +20,7 @@ impl Stage for Generate {
     type Input = (Artifact<Areas>, Artifact<Window<Regions>>);
     type Output = SolidPaths;
     const NAME: &'static str = "Concentric solids";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "{} · {:.2} mm nozzle · transverse fill across long sparse gaps",
@@ -79,7 +80,16 @@ fn spacing(part: &Regions) -> i64 {
 }
 
 impl Generate {
-    fn stroke(&self, out: &mut SolidPaths, points: Ring, vertical: bool, spacing: i64) {
+    // The first output index identifies a pass without a separate counter.
+    // It stays an ID if seam trimming later drops a degenerate loop.
+    fn stroke(
+        &self,
+        out: &mut SolidPaths,
+        points: Ring,
+        vertical: bool,
+        spacing: i64,
+        pass: usize,
+    ) {
         if points.len() < 2 {
             return;
         }
@@ -91,6 +101,7 @@ impl Generate {
             - pitch;
         out.paths.push(SolidPath {
             width_um,
+            pass,
             vertical,
             from_loop: points.first() == points.last(),
             floating: vec![false; points.len() - 1],
@@ -166,11 +177,12 @@ impl Generate {
                     if width < min_feature {
                         continue;
                     }
+                    let pass = out.paths.len();
                     for edge in Insets::new(&part[..1]).at((width + 1) / 2)? {
                         for path in geometry::clip_contour(&edge, &strip)? {
                             let len: f64 = path.array_windows().map(|&[a, b]| distance(a, b)).sum();
                             if len >= min_feature as f64 {
-                                self.stroke(out, path, vertical, width.min(pitch));
+                                self.stroke(out, path, vertical, width.min(pitch), pass);
                             }
                         }
                     }
@@ -240,7 +252,7 @@ impl Generate {
             if i % 2 == 1 {
                 segment.reverse();
             }
-            self.stroke(out, segment.to_vec(), true, self.line.pitch_um);
+            self.stroke(out, segment.to_vec(), true, self.line.pitch_um, first);
         }
         Ok(())
     }
@@ -266,6 +278,7 @@ impl Generate {
             width_um: self.line.width_um.max(width),
             ..self.line
         };
+        let pass = out.paths.len();
         for [a, b] in geometry::angled_lines(part, angle, line)? {
             if distance(a, b) >= f64::from(self.nozzle_um) * 0.25 {
                 self.stroke(
@@ -273,6 +286,7 @@ impl Generate {
                     vec![a, b],
                     vertical,
                     width.min(3 * self.line.pitch_um / 2),
+                    pass,
                 );
             }
         }
@@ -304,7 +318,7 @@ impl Generate {
         for ring in tolerance.run(&lines)?.loops {
             let mut points = ring.points;
             points.push(points[0]);
-            self.stroke(out, points, vertical, width);
+            self.stroke(out, points, vertical, width, out.paths.len());
         }
         Ok(())
     }
@@ -317,6 +331,40 @@ fn distance(a: crate::Point, b: crate::Point) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipped_rows_share_a_pass_only_within_one_strip() {
+        let g = Generate {
+            line: Line {
+                width_um: 420,
+                pitch_um: 377,
+            },
+            nozzle_um: 400,
+        };
+        let mut out = SolidPaths::default();
+        for x in [0, 30000] {
+            let strip = vec![vec![
+                [x, 0],
+                [x + 20000, 0],
+                [x + 20000, 10000],
+                [x + 19600, 10000],
+                [x + 19600, 400],
+                [x + 400, 400],
+                [x + 400, 10000],
+                [x, 10000],
+            ]];
+            let first = out.paths.len();
+            g.fill(&strip, true, &mut out).unwrap();
+            let strokes = &out.paths[first..];
+            assert!(strokes.len() > 40);
+            assert!(
+                strokes
+                    .iter()
+                    .all(|p| !p.from_loop && p.pass == strokes[0].pass)
+            );
+        }
+        assert_ne!(out.paths[0].pass, out.paths.last().unwrap().pass);
+    }
 
     #[test]
     fn long_shell_over_a_sparse_gap_can_use_short_transverse_spans() {
@@ -337,7 +385,9 @@ mod tests {
         g.cross_long_spans(&band, &band, 0, &mut out).unwrap();
         assert_eq!(out.transverse_islands, 1);
         assert!(out.paths.len() > 50);
+        let pass = out.paths[0].pass;
         for p in out.paths {
+            assert_eq!(p.pass, pass);
             assert!(p.vertical && !p.from_loop);
             assert_eq!(p.points[0][1], p.points[1][1]);
             assert_eq!((p.points[0][0] - p.points[1][0]).abs(), 1800);

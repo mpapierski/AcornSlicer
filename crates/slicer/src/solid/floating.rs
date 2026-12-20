@@ -235,6 +235,7 @@ mod tests {
             let mut p = SolidPath {
                 points,
                 width_um: 420,
+                pass: 0,
                 vertical: true,
                 from_loop: false,
                 floating: vec![false],

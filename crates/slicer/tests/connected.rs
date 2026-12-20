@@ -398,6 +398,58 @@ fn shell_options() -> Planning {
 }
 
 #[test]
+fn routing_a_split_rim_reuses_geometry_and_preserves_every_deposit() {
+    let s = Slicer::default();
+    let plate = block(true);
+    let run = |s: &Slicer, routing| {
+        let mut p = shell_options();
+        p.detect_narrow_internal_solid_infill = false;
+        p.routing = routing;
+        preview(s, &plate, p)
+    };
+    let scan = run(&s, Routing::Scanlines);
+    let short = run(&s, Routing::Shorter);
+    let b = &short.plan.branches[0];
+    assert!(short.run.stats(&b.order.node).computed > 0);
+    for node in [
+        &b.solids.paths.node,
+        &b.connected_infill.node,
+        &b.perimeters.node,
+    ] {
+        assert_eq!(short.run.stats(node).computed, 0, "{}", node.name);
+    }
+
+    let rim = |r: &Report| {
+        let mut previous: Option<[i64; 3]> = None;
+        let mut travel = 0.;
+        let mut edges = Vec::new();
+        for (a, m) in r.machine.print.segments() {
+            if m.kind != MoveKind::Line(Fill::Solid) {
+                continue;
+            }
+            if let Some([x, y, z]) = previous
+                && a[2] == z
+            {
+                travel += ((x - a[0]) as f64).hypot((y - a[1]) as f64);
+            }
+            previous = Some(m.to);
+            edges.push((a.min(m.to), a.max(m.to), m.width_um, m.height_um));
+        }
+        edges.sort_unstable();
+        (edges, travel)
+    };
+    let (old, before) = rim(&scan);
+    let (new, after) = rim(&short);
+    assert_eq!(old, new);
+    assert!(after < before / 2., "{before} → {after}");
+    let cold = run(&Slicer::default(), Routing::Shorter);
+    assert_eq!(cold.gcode.fingerprint(), short.gcode.fingerprint());
+    let undo = run(&s, Routing::Scanlines);
+    assert!(undo.run.stage_stats().all(|stat| stat.computed == 0));
+    assert_eq!(undo.gcode.fingerprint(), scan.gcode.fingerprint());
+}
+
+#[test]
 fn studio_bridge_rims_leave_room_for_the_hole_and_the_outer_walls() {
     let s = Slicer::default();
     let plate = block(true);

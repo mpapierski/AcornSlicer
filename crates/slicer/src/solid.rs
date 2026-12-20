@@ -146,6 +146,9 @@ impl Stage for Narrow {
 pub struct SolidPath {
     pub points: Ring,
     pub width_um: i64,
+    /// Opaque layer-local ID for the strip, transverse fill or raster
+    /// that produced these strokes. Ordering cannot cross a pass boundary.
+    pub pass: usize,
     /// An internal component overlapping lower sparse fill has its own rate.
     pub vertical: bool,
     /// The source contour was closed before leaving the nozzle-sized seam gap.
@@ -269,6 +272,7 @@ impl Stage for Raster {
     type Input = (Artifact<Regions>, Artifact<Direction>);
     type Output = SolidPaths;
     const NAME: &'static str = "Solid rim lines";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!("Narrow detection off · {}", self.0)
     }
@@ -286,6 +290,7 @@ impl Stage for Raster {
                 .map(|s| SolidPath {
                     points: s.to_vec(),
                     width_um: self.0.width_um,
+                    pass: 0,
                     vertical: false,
                     from_loop: false,
                     floating: vec![false],

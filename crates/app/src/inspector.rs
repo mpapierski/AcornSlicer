@@ -1333,6 +1333,38 @@ fn setting_sources(
     lines
 }
 
+// Compare the local gaps between solid chains. Travel moves also include
+// the approach, wipe and lift, which belong to later stages.
+fn solid_gaps_mm(solids: &slicer::SolidPaths, order: &[slicer::LocalPath]) -> (f64, f64) {
+    let length = |a: slicer::Point, b: slicer::Point| {
+        ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64) / 1000.
+    };
+    let generated = solids
+        .paths
+        .array_windows()
+        .map(|[a, b]| length(*a.points.last().unwrap(), b.points[0]))
+        .sum();
+    let mut routed = 0.;
+    let mut last = None;
+    for &path in order {
+        if let slicer::LocalPath::Line {
+            fill: slicer::Fill::Solid,
+            index,
+            reverse,
+        } = path
+        {
+            let points = &solids.paths[index].points;
+            let (a, b) = (points[0], *points.last().unwrap());
+            let (start, end) = if reverse { (b, a) } else { (a, b) };
+            if let Some(from) = last {
+                routed += length(from, start);
+            }
+            last = Some(end);
+        }
+    }
+    (generated, routed)
+}
+
 fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
     let port = key.port(r, b);
     let mut info = div()
@@ -1471,6 +1503,13 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         Selection::Order => {
             let paths = r.run.layer_output(&b.order, layer).unwrap();
             info = info.child(prop_row("Ordered paths", group_thousands(paths.len())));
+            let solids = r.run.layer_output(&b.solids.seamed, layer).unwrap();
+            if solids.paths.len() > 1 {
+                let (before, after) = solid_gaps_mm(solids, paths);
+                info = info
+                    .child(prop_row("Solid XY gaps", format!("{before:.1} → {after:.1} mm")))
+                    .child(hint("Between solid paths, before and after ordering. Excludes approach, wipe and lift."));
+            }
             if let Some(slicer::LocalPath::Wall { index, seam }) = paths.first() {
                 // Seams index the final (possibly subdivided) loops.
                 let walls = if let Some(port) = &b.wall_bands {
@@ -2204,6 +2243,29 @@ mod tests {
     use mesh::{Mesh, Plate, SliceSettings};
     use slicer::{Density, Strength};
     use std::{collections::HashMap, sync::atomic::AtomicBool};
+
+    #[test]
+    fn solid_gap_measurement_follows_whole_path_reversals() {
+        let solids = slicer::SolidPaths {
+            paths: [0, 4000, 2000]
+                .map(|x| slicer::SolidPath {
+                    points: vec![[x, 0], [x + 1000, 0], [x + 2000, 0]],
+                    width_um: 420,
+                    pass: 0,
+                    vertical: true,
+                    from_loop: false,
+                    floating: vec![false, true],
+                })
+                .into(),
+            ..Default::default()
+        };
+        let order = [1, 2, 0].map(|index| slicer::LocalPath::Line {
+            fill: slicer::Fill::Solid,
+            index,
+            reverse: true,
+        });
+        assert_eq!(solid_gaps_mm(&solids, &order), (6., 0.));
+    }
 
     #[test]
     fn warnings_identify_both_objects_and_the_destination_move() {

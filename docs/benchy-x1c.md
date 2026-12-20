@@ -15,12 +15,43 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Solid path ordering
+
+This comparison uses **15% Rectilinear at 0°** in Studio and the local
+alternating rectilinear pattern. The two local runs use **Shorter travel**
+with all three shell options enabled. The baseline is `79c0189`. Times
+are model estimates from different estimators. Travel includes wipes and
+lifts between deposits. Startup and shutdown are excluded.
+
+| Model measurement | Before | Open solids ordered | Studio |
+|---|---:|---:|---:|
+| Travel | 62.49 m | 47.64 m | 28.73 m |
+| Retraction pairs | 3,661 | 2,556 | 2,199 |
+| Layer 38 travel | 5,392 mm | 284 mm | 264 mm |
+| Layer 43 travel | 4,508 mm | 528 mm | 340 mm |
+| Filament in moving deposits | 3,750.83 mm | 3,750.83 mm | 3,861.36 mm |
+| Estimated model time | 33m 53s | 30m 27s | 30m 21s |
+
+On layers 38 and 43, alternate clips from the same thin strip lay on
+opposite sides of the hull. The [local planner](../crates/slicer/src/planning.rs)
+now orders eligible strokes within each pass. On those two layers the
+number of XY gaps over 10 mm between consecutive shell deposits fell
+from 311 to 7. Studio had 5. The remaining whole-model travel difference
+includes wall and sparse infill transfers.
+
+Comparing the local listings by layer, role, bead width and undirected
+endpoints preserved all 108,526 deposits including multiplicities. The
+independent readers found no detached layers and verified all 2,556
+retractions. The longest sampled unsupported fill span remained 13.017 mm.
+These checks were offline.
+
 ### Connected sparse rectilinear infill
 
 The [Rust sweep](../crates/slicer/src/connect/sweep.rs) ports Bambu Studio
 [02.09.02.62, FillRectilinear.cpp](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L2825-L2949).
 The previous local implementation paired adjacent strokes with a 5 mm
-limit. The two current local columns share the object-centred grid.
+limit. The two local controls below predate vertical shell reinforcement
+and share the object-centred grid.
 The Studio Benchy reference uses **grid** infill and a different time
 estimator. Its column gives context for the overall gap.
 
