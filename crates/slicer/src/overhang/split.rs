@@ -14,7 +14,7 @@ use crate::{
 use pipeline::{Artifact, Boundary as Padding, Result, Stage, Window};
 use std::ops::Range;
 
-/// The seam and traversal order are chosen after splitting. Each directed
+/// Final wall starts and order are resolved after splitting. Each directed
 /// segment occurs at most once in the sorted list of local rate inputs.
 #[derive(Hash)]
 pub struct WallBands {

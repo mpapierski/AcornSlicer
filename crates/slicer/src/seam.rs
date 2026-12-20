@@ -3,15 +3,20 @@
 //! and Slic3r. See src/libslic3r/GCode/SeamPlacer.cpp and SeamPlacer.hpp.
 //! https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/SeamPlacer.cpp
 //!
-//! Initial aligned seams for classic, single-region objects. All walls
+//! Aligned seams for classic, single-region objects. All walls
 //! have neutral paint and no multi-material embedding or adaptive merging.
 //! Keep mesh samples in source coordinates, wall XY in object coordinates
-//! and seam Z on the physical slice plane, before any alignment or routing.
+//! and seam Z on the physical slice plane. Route after placing the seams.
+mod align;
 mod candidates;
+mod index;
+mod place;
 mod score;
+mod spline;
 mod visibility;
 
-use crate::{Regions, WallPaths, stages::Source};
+use crate::{Point, Regions, WallPaths, stages::Source};
+pub use align::{AlignedSeam, Alignment, SeamChain};
 pub use candidates::{Candidate, Candidates, Perimeter};
 use pipeline::{Boundary, LayerPort, Port};
 pub use score::{Score, Scores};
@@ -34,11 +39,14 @@ pub struct SeamStages {
     pub visibility: Port<Visibility>,
     pub candidates: LayerPort<Candidates>,
     pub scores: LayerPort<Scores>,
+    pub alignment: Port<Alignment>,
+    /// Object-local µm targets for all loops, in WallPaths order. Wall
+    /// starts projects them onto the final (possibly subdivided) paths.
+    pub targets: LayerPort<Vec<Point>>,
 }
 
 /// Supply the simplified wall loops before any overhang band splits and
 /// the same Z translation as Cut. XY placement never enters this branch.
-#[allow(dead_code)] // 6D will connect this constructor to path planning.
 pub(crate) fn build(
     mesh: &Port<Source>,
     walls: &LayerPort<WallPaths>,
@@ -61,10 +69,15 @@ pub(crate) fn build(
         .zip(&span)
         .zip_shared(&visibility)
         .map_first(stage(false), stage(settings.away_from_overhangs));
+    let alignment = scores.all().then(align::Align);
+    let external = alignment.project_layers(|a| &a.external);
+    let targets = walls.zip(&candidates).zip(&external).map(place::Place);
     SeamStages {
         visibility,
         candidates,
         scores,
+        alignment,
+        targets,
     }
 }
 

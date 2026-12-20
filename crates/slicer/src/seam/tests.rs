@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    LayerId, LayerSchedule, LayerStack, Planning, Ring, Slicer, Strength, Wall, WallResolution,
+    LayerId, LayerSchedule, LayerStack, Planning, Ring, Seam, Slicer, Strength, Wall, WallResolution,
 };
 use mesh::{Mesh, Plate, SliceSettings};
 use pipeline::{Action, Artifact, Engine, Stage};
@@ -21,7 +21,6 @@ fn benchy_cold_and_warm() {
     let mut plate = Plate::default();
     let id = plate.add("Benchy", mesh).unwrap();
     let object = plate.get(id).unwrap();
-    let source = Port::source("Mesh", Artifact::new(Source::new(object.mesh.clone())));
     let slicer = Slicer::default();
     let plan = slicer.plan_with(
         &plate,
@@ -30,28 +29,42 @@ fn benchy_cold_and_warm() {
         &Default::default(),
         Planning {
             wall_resolution: WallResolution { max_deviation_um: 12 },
+            seam: Seam::Aligned,
+            seam_placement_away_from_overhangs: true,
             ..Planning::default()
         },
     );
     let branch = &plan.branches[0];
-    let stages = build(
-        &source,
-        &branch.walls,
-        &branch.regions,
-        object.offset[2],
-        SETTINGS,
-    );
-    let all = stages.scores.all();
+    let stages = branch.seams.as_ref().unwrap();
+    let all = branch.wall_starts.all();
     let start = std::time::Instant::now();
     let cold = slicer.engine.evaluate(&all, &ACTIVE).unwrap();
     let elapsed = start.elapsed();
     let visibility = cold.event(&stages.visibility.node, None).unwrap();
     let field = cold.output(&stages.visibility).unwrap();
+    let alignment = cold.output(&stages.alignment).unwrap();
+    assert!(!alignment.chains.is_empty());
+    assert_eq!(cold.value.len(), alignment.layers.len());
     assert_eq!(field.samples().len(), 30_000);
     let mut points = 0;
     let mut winners = 0;
-    let mut bytes = visibility::SampleMesh::bytes(field);
-    for layer in cold.value.iter() {
+    let mut bytes = visibility::SampleMesh::bytes(field) + align::Align::bytes(alignment);
+    let mut occluded = false;
+    let mut overhanging = false;
+    for (i, starts) in cold.value.iter().enumerate() {
+        let layer = cold.layer_output(&stages.scores, LayerId(i)).unwrap();
+        let targets = cold.layer_output(&stages.targets, LayerId(i)).unwrap();
+        assert_eq!(targets.len(), starts.loops.len());
+        assert_eq!(alignment.layers[i].len(), layer.winners.len());
+        for (seam, perimeter) in alignment.layers[i].iter().zip(&layer.candidates.perimeters) {
+            assert!(perimeter.range.contains(&seam.candidate));
+            assert!(seam.position_mm.into_iter().all(f32::is_finite));
+            if let Some(id) = seam.chain {
+                assert!(alignment.chains[id].layers.contains(&i));
+            }
+        }
+        occluded |= layer.points.iter().any(|s| s.visibility < 0.5);
+        overhanging |= layer.points.iter().any(|s| s.overhang_mm > 0.);
         assert_eq!(layer.points.len(), layer.candidates.points.len());
         assert_eq!(layer.winners.len(), layer.candidates.perimeters.len());
         for (p, winner) in layer.candidates.perimeters.iter().zip(&layer.winners) {
@@ -70,34 +83,28 @@ fn benchy_cold_and_warm() {
         );
         points += layer.points.len();
         winners += layer.winners.len();
-        bytes += score::Evaluate::bytes(layer);
+        bytes += score::Evaluate::bytes(layer) + place::Place::bytes(targets);
     }
-    assert!(
-        cold.value
-            .iter()
-            .flat_map(|s| &s.points)
-            .any(|s| s.visibility < 0.5)
-    );
-    assert!(
-        cold.value
-            .iter()
-            .flat_map(|s| &s.points)
-            .any(|s| s.overhang_mm > 0.)
-    );
+    assert!(occluded && overhanging);
     let start = std::time::Instant::now();
     let warm = slicer.engine.evaluate(&all, &ACTIVE).unwrap();
     eprintln!(
-        "{} triangles, {} layers, {points} points, {winners} winners, {bytes} bytes, \
-        cold {elapsed:?}, visibility {:?}, warm {:?}, fingerprint {}",
+        "{} triangles, {} layers, {points} points, {winners} winners, {} chains, {bytes} bytes, \
+        cold {elapsed:?}, visibility {:?}, alignment {:?}, warm {:?}, fingerprint {}",
         object.triangle_count(),
         cold.value.len(),
+        alignment.chains.len(),
         visibility.elapsed,
+        cold.event(&stages.alignment.node, None).unwrap().elapsed,
         start.elapsed(),
         cold.value.fingerprint().short()
     );
     assert_eq!(cold.value.fingerprint(), warm.value.fingerprint());
     assert_eq!(warm.stats(&stages.scores.node).computed, 0);
     assert_eq!(warm.stats(&stages.visibility.node).reused, 1);
+    assert_eq!(warm.stats(&stages.alignment.node).reused, 1);
+    assert_eq!(warm.stats(&stages.targets.node).computed, 0);
+    assert_eq!(warm.stats(&branch.wall_starts.node).computed, 0);
 }
 
 fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Ring {
@@ -380,3 +387,5 @@ fn stage_keys_follow_effective_settings_and_only_two_outlines() {
     assert_eq!(run.stats(&taller.candidates.node).computed, 0);
     assert_eq!(run.stats(&taller.visibility.node).reused, 1);
 }
+
+mod alignment;
