@@ -150,6 +150,9 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
     if p.machine.speed.overhang_bands_mm_s != [0, 50, 30, 10] || p.machine.speed.bridge_mm_s != 50 {
         return Err("X1C requires the reviewed wall overhang and bridge speeds".into());
     }
+    if p.widths.base_um != 420 {
+        return Err("X1C Auto lift requires a 0.42 mm base line width".into());
+    }
     if p.hop
         != (slicer::HopSettings {
             height_um: 400,

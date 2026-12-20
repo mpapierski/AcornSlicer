@@ -102,6 +102,20 @@ fn retraction_checks(r: &Report) -> Result<Value, String> {
         .map(|mm| (mm as f64 * 1000.).round() as i64);
     let offset = r.plan.planning.job.firmware.tool_offset_um;
     let origin = [xy[0] - offset[0], xy[1] - offset[1]];
+    // Export local masks so the independent reader can test the original
+    // crossing from listing coordinates without relying on planned hits.
+    let mut hop_areas = BTreeMap::new();
+    if let Some(areas) = &b.hop_areas {
+        for i in 0..r.plate.objects[0].walls.len() {
+            let mask = r
+                .run
+                .layer_output(areas, slicer::LayerId(i))
+                .ok_or("Missing Auto lift mask")?;
+            if !mask.is_empty() {
+                hop_areas.insert(i + 1, &**mask);
+            }
+        }
+    }
     if let Some(links) = &b.infill_links {
         for i in 0..r.plate.objects[0].walls.len() {
             let v = r
@@ -146,6 +160,7 @@ fn retraction_checks(r: &Report) -> Result<Value, String> {
         "candidates":totals[0], "long":totals[1], "outside":totals[2],
         "near_wall":totals[3], "eligible":totals[4],
         "minimum_um":ret.min_travel_um, "distance_um":ret.distance_um, "speed_mm_s":ret.speed_mm_s,
+        "line_width_um":p.widths.base_um, "hop_areas_um":hop_areas,
         "hop_um":p.hop.height_um,"hop_strategy":format!("{:?}",p.hop.strategy),"above_um":p.hop.above_um,"below_um":p.hop.below_um,
         "wipe_um":if p.wipe.enabled{p.wipe.distance_um}else{0},"before_percent":p.wipe.before_percent,
         "lifts":lifts, "origin_um":origin, "skipped":skipped, "sparse_um":masks

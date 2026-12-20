@@ -59,6 +59,7 @@ impl Registry {
                     first_layer_height: 0.3,
                 };
                 profile.widths = LineWidths {
+                    base_um: 650,
                     first_um: None,
                     outer_um: 650,
                     inner_um: 650,

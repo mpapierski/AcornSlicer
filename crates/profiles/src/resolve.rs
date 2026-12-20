@@ -427,6 +427,7 @@ impl Registry {
                 | InfillConnectionLength
                 | OptionKey::SeamGap
                 | WallResolution
+                | LineWidth
                 | FirstWidth
                 | InnerWidth
                 | OuterWidth

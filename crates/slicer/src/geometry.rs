@@ -82,13 +82,20 @@ pub fn difference(a: &[Ring], b: &[Ring]) -> Result<Vec<Ring>> {
 pub struct Insets(ClipperOffset);
 impl Insets {
     pub fn new(rings: &[Ring]) -> Self {
-        let mut offset = ClipperOffset::new(2., 0., false, false);
+        Self::with_miter_limit(rings, 2.)
+    }
+    pub fn with_miter_limit(rings: &[Ring], limit: f64) -> Self {
+        let mut offset = ClipperOffset::new(limit, 0., false, false);
         offset.add_paths(&paths(rings), JoinType::Miter, EndType::Polygon);
         Self(offset)
     }
     pub fn at(&mut self, distance: i64) -> Result<Vec<Ring>> {
+        self.at_um(distance as f64)
+    }
+    /// Keep a fractional inset until Clipper rounds the resulting vertices.
+    pub fn at_um(&mut self, distance: f64) -> Result<Vec<Ring>> {
         let mut result = vec![];
-        self.0.execute(-(distance as f64), &mut result);
+        self.0.execute(-distance, &mut result);
         if self.0.error_code() != 0 {
             return Err("Polygon offset failed".into());
         }

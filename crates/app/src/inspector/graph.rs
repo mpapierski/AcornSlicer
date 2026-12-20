@@ -26,6 +26,7 @@ pub(crate) enum Selection {
     Schedule,
     Deposits,
     RetractGaps,
+    Crossings,
     WipePaths,
     WipeLimits,
     CheckTravel,
@@ -102,6 +103,10 @@ impl Selection {
             Schedule => &r.plan.schedule.node,
             Deposits => &r.plan.deposits.node,
             RetractGaps => &r.plan.transfer_policy.as_ref().unwrap().decisions.node,
+            Crossings => {
+                let policy = r.plan.transfer_policy.as_ref().unwrap();
+                &policy.crossings.as_ref().unwrap().node
+            }
             WipePaths => {
                 &r.plan
                     .transfer_policy
@@ -604,8 +609,9 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
             }
         }
         cards.push((RetractGaps, 0, travel_row + 1));
-        if r.plan.branches.first().is_some_and(|b| b.hop_areas.is_some()) {
-            cards.push((Geometry(HopAreas), 2, travel_row + 1));
+        if t.crossings.is_some() {
+            cards.push((Geometry(HopAreas), 2, travel_row));
+            cards.push((Crossings, 2, travel_row + 1));
         }
         if t.wipes.is_some() {
             cards.push((WipePaths, 1, travel_row + 1));
@@ -1286,7 +1292,11 @@ mod tests {
         assert!(linked(RetractGaps, WipePaths));
         assert!(linked(WipePaths, Transfers));
         assert!(linked(Geometry(Regions), Geometry(HopAreas)));
-        assert!(linked(Geometry(HopAreas), Transfers));
+        assert!(linked(Geometry(HopAreas), Crossings));
+        assert!(linked(Deposits, Crossings));
+        assert!(linked(RetractGaps, Crossings));
+        assert!(!linked(WipePaths, Crossings));
+        assert!(linked(Crossings, Transfers));
         assert!(linked(Retraction, WipeLimits));
         assert!(linked(WipeLimits, Kinematics));
         assert!(linked(Replay, CheckTravel));

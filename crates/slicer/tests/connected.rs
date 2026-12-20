@@ -10,6 +10,7 @@ fn settings() -> Planning {
     Planning {
         bead_shape: BeadShape::Rounded,
         widths: LineWidths {
+            base_um: 420,
             first_um: Some(500),
             outer_um: 420,
             inner_um: 450,

@@ -43,6 +43,9 @@ pub struct Planning {
 /// applies to all roles. The normal widths are keyed independently.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LineWidths {
+    /// Process line_width used by Auto lift. Role widths are already resolved
+    /// at import, so changing this tolerance leaves deposited paths alone.
+    pub base_um: u32,
     pub first_um: Option<u32>,
     pub outer_um: u32,
     pub inner_um: u32,
@@ -53,6 +56,7 @@ impl Default for LineWidths {
     fn default() -> Self {
         let width = crate::LINE_WIDTH_UM as u32;
         Self {
+            base_um: width,
             first_um: None,
             outer_um: width,
             inner_um: width,

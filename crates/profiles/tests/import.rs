@@ -156,6 +156,9 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(a.options.planning.profile.build_height_um, 170_000);
     assert_eq!(a.area.excluded[0][0], [0, 0]);
     assert_eq!(a.options.planning.widths.first_um, Some(495));
+    assert_eq!(a.options.planning.widths.base_um, 450);
+    assert_eq!(a.options.planning.widths.outer_um, 420);
+    assert_eq!(&*a.origins[&OptionKey::LineWidth], "Foundation");
     assert_eq!(a.options.planning.wall_resolution.max_deviation_um, 12);
     assert_eq!(a.options.planning.seam_gap_um, 60);
     assert_eq!(&*a.origins[&OptionKey::SeamGap], "Foundation");
@@ -168,6 +171,8 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     let mut opts = a.options;
     OptionKey::SeamGap.set(&mut opts, 0.);
     edited.overrides.capture(OptionKey::SeamGap, &opts);
+    OptionKey::LineWidth.set(&mut opts, 0.42);
+    edited.overrides.capture(OptionKey::LineWidth, &opts);
     OptionKey::InfillOverlap.set(&mut opts, 0.);
     OptionKey::ElephantFoot.set(&mut opts, 0.15);
     edited.overrides.capture(OptionKey::ElephantFoot, &opts);
@@ -178,6 +183,10 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(&*resolved.origins[&OptionKey::SeamGap], "Job override");
     edited.overrides.reset(OptionKey::SeamGap);
     assert_eq!(r.resolve(&edited).unwrap().options.planning.seam_gap_um, 60);
+    assert_eq!(resolved.options.planning.widths.base_um, 420);
+    assert_eq!(resolved.options.planning.widths.inner_um, 450);
+    assert_eq!(resolved.inherited.planning.widths.base_um, 450);
+    assert_eq!(&*resolved.origins[&OptionKey::LineWidth], "Job override");
     assert_eq!(resolved.options.planning.bead_shape, slicer::BeadShape::Rounded);
     assert_eq!(
         resolved.inherited.planning.bead_shape,

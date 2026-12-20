@@ -1,8 +1,8 @@
 //! Exercise the real typed graph, including lazy evaluation and undo.
 use mesh::{Mesh, Plate};
 use slicer::{
-    Action, HopSettings, HopStrategy, LiftKind, MoveKind, Planning, Report, RetractionDecision, Slicer,
-    Travel, WipeSettings,
+    Action, Crossing, HopSettings, HopStrategy, LayerId, LiftKind, MoveKind, OptionKey, Planning, Report,
+    RetractionDecision, Slicer, Travel, WipeSettings,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -30,6 +30,14 @@ fn block() -> Plate {
     let mut p = Plate::default();
     p.add("block", Mesh::cuboid([0.; 3], [12., 12., 2.])).unwrap();
     p
+}
+fn ledge() -> Mesh {
+    let mut ledge = Mesh::cuboid([0.; 3], [6., 12., 1.]);
+    let cap = Mesh::cuboid([0., 0., 1.], [16., 12., 2.]);
+    for t in cap.positions.as_chunks::<3>().0 {
+        ledge.push_triangle(t[0], t[1], t[2]);
+    }
+    ledge
 }
 fn preview(s: &Slicer, plate: &Plate, p: Planning) -> Report {
     with_strength(s, plate, p, Default::default())
@@ -152,6 +160,7 @@ fn changing_amount_or_speed_reuses_geometry_and_undo_reuses_the_whole_graph() {
         let t = r.plan.transfer_policy.as_ref().unwrap();
         for n in [
             &t.decisions.node,
+            &t.crossings.as_ref().unwrap().node,
             &t.wipes.as_ref().unwrap().node,
             &t.routes.node,
             &r.plan.print.node,
@@ -174,6 +183,10 @@ fn changing_amount_or_speed_reuses_geometry_and_undo_reuses_the_whole_graph() {
     assert_eq!(normal.run.stats(&t.wipes.as_ref().unwrap().node).computed, 0);
     assert_eq!(normal.run.stats(&t.routes.node).computed, 1);
     assert!(normal.plan.branches[0].hop_areas.is_none());
+    assert!(t.crossings.is_none());
+    p.widths.base_um = 420;
+    let fixed = preview(&s, &plate, p);
+    assert!(!fixed.run.events.values().any(|e| e.action == Action::Computed));
     let restored = preview(&s, &plate, settings());
     assert_eq!(restored.gcode.fingerprint(), base.gcode.fingerprint());
     assert!(!restored.run.events.values().any(|e| e.action == Action::Computed));
@@ -228,12 +241,7 @@ fn bounds_disable_and_explicit_modes_match_the_replayed_bytes() {
 fn auto_uses_local_overhangs_and_translation_reuses_both_objects() {
     let s = Slicer::default();
     let mut plate = block();
-    let mut ledge = Mesh::cuboid([0.; 3], [6., 12., 1.]);
-    let cap = Mesh::cuboid([0., 0., 1.], [16., 12., 2.]);
-    for t in cap.positions.as_chunks::<3>().0 {
-        ledge.push_triangle(t[0], t[1], t[2]);
-    }
-    let id = plate.add("ledge", ledge).unwrap();
+    let id = plate.add("ledge", ledge()).unwrap();
     let p = settings();
     let first = preview(&s, &plate, p);
     let spiral = |r: &Report| {
@@ -258,6 +266,74 @@ fn auto_uses_local_overhangs_and_translation_reuses_both_objects() {
         }
     }
     assert!(moved.run.stats(&moved.plan.transfers.node).computed > 0);
+}
+
+#[test]
+fn base_width_only_drives_non_bed_masks_and_wipe_edits_reuse_crossings() {
+    let s = Slicer::default();
+    let mut plate = Plate::default();
+    plate.add("ledge", ledge()).unwrap();
+    let mut p = settings();
+    let first = preview(&s, &plate, p);
+    p.widths.base_um = 420;
+    let edited = preview(&s, &plate, p);
+    let b = &edited.plan.branches[0];
+    let areas = b.hop_areas.as_ref().unwrap();
+    let t = edited.plan.transfer_policy.as_ref().unwrap();
+    let crossings = t.crossings.as_ref().unwrap();
+    assert!(
+        edited
+            .plan
+            .setting_inputs(&areas.node, LayerId(0))
+            .numeric
+            .is_empty()
+    );
+    assert_eq!(
+        edited.plan.setting_inputs(&areas.node, LayerId(5)).numeric,
+        [OptionKey::LineWidth]
+    );
+    assert_eq!(
+        edited.plan.setting_inputs(&crossings.node, LayerId(5)).numeric,
+        [OptionKey::HopHeight]
+    );
+    assert_eq!(
+        edited.run.event(&areas.node, Some(LayerId(0))).unwrap().action,
+        Action::Reused
+    );
+    let before = first.plan.branches[0].hop_areas.as_ref().unwrap();
+    let at_step = LayerId(5);
+    assert_ne!(
+        first.run.layer_output(before, at_step).unwrap().fingerprint(),
+        edited.run.layer_output(areas, at_step).unwrap().fingerprint()
+    );
+    assert_eq!(edited.run.stats(&crossings.node).computed, 1);
+    let checked = edited.run.output(crossings).unwrap();
+    assert!(checked.contains(&Crossing::Overhang) && checked.contains(&Crossing::Clear));
+    for node in [
+        &b.cut.node,
+        &b.regions.node,
+        &b.perimeters.node,
+        &b.order.node,
+        &edited.plan.deposits.node,
+        &t.decisions.node,
+        &t.wipes.as_ref().unwrap().node,
+    ] {
+        assert_eq!(edited.run.stats(node).computed, 0, "{}", node.name);
+    }
+
+    p.wipe.distance_um = 500;
+    let shorter = preview(&s, &plate, p);
+    let t = shorter.plan.transfer_policy.as_ref().unwrap();
+    assert_eq!(shorter.run.stats(&t.crossings.as_ref().unwrap().node).computed, 0);
+    assert_eq!(shorter.run.stats(&t.routes.node).computed, 1);
+
+    p.widths.outer_um = 430;
+    p.widths.first_um = Some(500);
+    p.hop.height_um = 300;
+    let changed = preview(&s, &plate, p);
+    let b = &changed.plan.branches[0];
+    assert_eq!(changed.run.stats(&b.hop_areas.as_ref().unwrap().node).computed, 0);
+    assert!(changed.run.stats(&b.perimeters.node).computed > 0);
 }
 
 #[test]
