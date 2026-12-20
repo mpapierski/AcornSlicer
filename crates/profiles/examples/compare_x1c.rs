@@ -282,6 +282,50 @@ fn deviation(raw: &slicer::WallPaths, out: &slicer::WallPaths, split: bool) -> R
     Ok(maximum)
 }
 
+fn aligned_seams(report: &Report) -> Result<Value, String> {
+    let b = &report.plan.branches[0];
+    let Some(seams) = &b.seams else {
+        return Ok(Value::Null);
+    };
+    let alignment = report
+        .run
+        .output(&seams.alignment)
+        .ok_or("Missing seam alignment")?;
+    let mut candidates = 0;
+    let mut external = 0;
+    let mut in_chains = 0;
+    let mut replaced = 0;
+    let mut loops = 0;
+    let mut open = 0;
+    for (i, layer) in alignment.layers.iter().enumerate() {
+        let id = slicer::LayerId(i);
+        let scores = report
+            .run
+            .layer_output(&seams.scores, id)
+            .ok_or("Missing seam scores")?;
+        let starts = report
+            .run
+            .layer_output(&b.wall_starts, id)
+            .ok_or("Missing wall starts")?;
+        candidates += scores.points.len();
+        external += layer.len();
+        in_chains += layer.iter().filter(|s| s.chain.is_some()).count();
+        replaced += layer
+            .iter()
+            .zip(&scores.winners)
+            .filter(|(s, winner)| s.candidate != **winner)
+            .count();
+        loops += starts.loops.len();
+        open += starts.loops.iter().filter(|s| s.entry != s.exit).count();
+    }
+    Ok(json!({
+        "candidates": candidates, "external_loops": external, "in_chains": in_chains,
+        "replaced_candidates": replaced, "chains": alignment.chains.len(),
+        "longest_chain_layers": alignment.chains.iter().map(|chain| chain.layers.len()).max().unwrap_or(0),
+        "wall_loops": loops, "open_loops": open,
+    }))
+}
+
 fn wall_error(report: &Report) -> Result<Value, String> {
     let mut splits = 0;
     let mut split_error = 0_f64;
@@ -930,6 +974,20 @@ fn main() -> Result<(), String> {
             }
             let next = slice(procedures.clone())?;
             let replay = next.plan.replay.as_ref().unwrap();
+            let branch = &next.plan.branches[0];
+            if let Some(seams) = &branch.seams {
+                for node in [
+                    &seams.visibility.node,
+                    &seams.candidates.node,
+                    &seams.scores.node,
+                    &seams.alignment.node,
+                    &seams.targets.node,
+                    &branch.wall_starts.node,
+                    &branch.order.node,
+                ] {
+                    eprintln!("Shutdown edit {edit} · {} {:?}", node.name, next.run.stats(node));
+                }
+            }
             for node in [
                 &next.plan.print.node,
                 &next.plan.gcode.node,
@@ -982,6 +1040,7 @@ fn main() -> Result<(), String> {
     let mut ours = model(report.gcode.as_str(), Some(&report), &draw)?;
     ours["support_checks"] = support_checks(&report)?;
     ours["wall_resolution"] = wall_error(&report)?;
+    ours["aligned_seams"] = aligned_seams(&report)?;
     ours["bridge_checks"] = bridge_checks(&report)?;
     let landings = landing_checks(&report);
     let validation = report

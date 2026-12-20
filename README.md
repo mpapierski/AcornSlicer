@@ -1367,6 +1367,11 @@ cargo run -p profiles --example compare_x1c -- 3DBenchy.stl plate_1.gcode 38 39 
 
 The example resolves the installed profiles and writes JSON to stdout.
 Set `SLICER_COMPARE_CACHE=1` for a warm run and a shutdown-only edit.
+For aligned profiles this also logs cache statistics from visibility through
+path ordering. `ours.aligned_seams` reports candidate and chain counts,
+how often the chain search replaced the initial choice, and the number of
+open wall loops. `SLICER_COMPARE_REAR_SEAM=1` selects Rear and
+`SLICER_COMPARE_CLOSED_WALLS=1` sets the wall gap to zero independently.
 Use `SLICER_COMPARE_RAW_WALLS=1` and `SLICER_COMPARE_SCANLINES=1` separately
 or together to control the two geometry and routing choices.
 `SLICER_COMPARE_RECTANGULAR=1` selects rectangular beads and
@@ -1415,6 +1420,10 @@ uv run scripts/check-x1c-islands.py plate_1.gcode --layers > studio-islands.json
 ```
 
 The script accepts tagged, single-filament X1C listings or sliced 3MFs.
+To check a routing-only change, add `--same-deposits previous.gcode`.
+This compares every layer's XY strokes by role, width and multiplicity.
+It preserves wall direction and permits reversed fill strokes. The
+comparison omits travel, feed rates and E amounts.
 It exits unsuccessfully on a plan discrepancy, a detached group or a
 reach greater than 3 mm. It samples each wall at up to 0.08 mm intervals
 to detect gaps within moves. The 1.5 µm contact allowance covers integer

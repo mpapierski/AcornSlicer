@@ -15,6 +15,39 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Aligned wall seams
+
+These runs use the same 0.060 mm seam gap and 15% Rectilinear at 0°.
+The local comparison holds **Shorter travel** and the Auto lift policy
+fixed. The X1C preset selects Aligned with extra overhang avoidance off.
+The reference is the same Studio listing used in the routing comparisons.
+
+| Model measurement | Rear | Aligned (`9053e5c`) | Studio |
+|---|---:|---:|---:|
+| Travel including wipes and lifts | 34.242 m | 34.140 m | 28.730 m |
+| Direct XY gaps | 26.028 m | 26.166 m | 21.722 m |
+| Same-layer wall-to-wall XY | 5.589 m | 6.139 m | 2.458 m |
+| Wall-to-wall gaps over 10 mm | 261 | 278 | 99 |
+| Layer-change XY | 3.027 m | 2.848 m | 3.898 m |
+| Same-layer spiral lifts | 167 | 155 | 50 |
+| Retraction pairs | 2,258 | 2,326 | 2,199 |
+| Filament in moving deposits | 3,747.99 mm | 3,747.99 mm | 3,861.36 mm |
+
+The [alignment stage](../crates/slicer/src/seam/align.rs) joined 729 of
+750 external loops into 22 chains. The longest spans 140 layers. It chose
+a different candidate on 389 loops before fitting. Across 1,481 inner
+and outer loops, 1,480 retained a gap. A warm run and an edit to the
+shutdown procedure both reused every seam stage, wall start and local
+path order.
+
+Alignment shortened layer-change XY by 0.180 m but added 0.550 m between
+walls on the same layer. The small total travel saving includes 12 fewer
+spirals. Retractions increased by 68. These measures describe the commanded
+motion and cannot establish how visible the seams will be on a print.
+The independent readers verified all 2,326 retraction pairs and found
+no detached layers. Replay reported zero errors and 440 unknown firmware
+effects. The comparison was offline.
+
 ### Auto lifts and seam gaps
 
 These offline runs isolate two changes from `9055a38`. All four local

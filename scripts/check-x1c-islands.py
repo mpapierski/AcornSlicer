@@ -291,12 +291,27 @@ def free_spans(current, previous):
     return maxima
 
 
-def measure(path, plan=None, spans=False):
+def listing(path):
     if path.suffix == ".gcode":
-        text = path.read_text()
-    else:
-        with zipfile.ZipFile(path) as archive:
-            text = archive.read("Metadata/plate_1.gcode").decode()
+        return path.read_text()
+    with zipfile.ZipFile(path) as archive:
+        return archive.read("Metadata/plate_1.gcode").decode()
+
+
+def deposits(strokes):
+    """Compare local routing variants, retaining multiplicity and wall winding."""
+    counts = Counter()
+    for path, width, role, _ in strokes:
+        xy = tuple(path.coords)
+        if not role.lower().endswith("wall"):
+            xy = min(xy, xy[::-1])
+        counts[role, width, xy] += 1
+    return counts
+
+
+def measure(path, plan=None, spans=False, same_deposits=None):
+    text = listing(path)
+    reference = layers(listing(same_deposits)) if same_deposits else None
     previous = None
     result = []
     offset = 0
@@ -308,6 +323,14 @@ def measure(path, plan=None, spans=False):
         if len(limits) != plan["physical_checks"]["overhang_walls"] or len(limits) != len(plan["wall_limits"]):
             raise ValueError("Missing or repeated wall limits")
     for number, current in enumerate(layers(text), 1):
+        if reference is not None:
+            baseline = next(reference, None)
+            if baseline is None:
+                raise ValueError(f"Extra layer {number} compared with {same_deposits}")
+            before, after = deposits(baseline), deposits(current)
+            if before != after:
+                raise ValueError(f"Layer {number} changed deposited geometry: "
+                                 f"{(before - after).total()} removed, {(after - before).total()} added")
         result.append(analyze(number, current, previous, settings and settings["overhang_wall_mm_s"]))
         if previous is not None:
             if spans:
@@ -319,6 +342,8 @@ def measure(path, plan=None, spans=False):
                 result[-1]["unbridged_mm"] = unbridged
         previous = current
         offset += len(current)
+    if reference is not None and next(reference, None) is not None:
+        raise ValueError(f"Missing layer {len(result) + 1} compared with {same_deposits}")
     if limits:
         raise ValueError("Wall limits refer to missing or non-wall deposits")
     return result
@@ -344,9 +369,11 @@ def main():
     parser.add_argument("--plan", type=Path, help="Local compare_x1c JSON for this exact input")
     parser.add_argument("--layers", action="store_true", help="Include per-layer measurements")
     parser.add_argument("--spans", action="store_true", help="Sample uninterrupted gaps along walls and lines")
+    parser.add_argument("--same-deposits", type=Path,
+                        help="Require identical XY strokes per layer, role and width, preserving wall direction")
     args = parser.parse_args()
     ours = json.loads(args.plan.read_text())["ours"] if args.plan else None
-    measured = measure(args.listing, ours, args.spans)
+    measured = measure(args.listing, ours, args.spans, args.same_deposits)
     if args.plan:
         [obj] = ours["support_checks"]
         compare(measured, obj["layers"])
@@ -370,6 +397,8 @@ def main():
             k: max(row.get("free_spans_mm", {}).get(k, 0) for row in measured)
             for k in ("wall", "line")
         }
+    if args.same_deposits:
+        summary["same_deposits_as"] = str(args.same_deposits)
     if args.layers:
         summary["measurements"] = measured
     print(json.dumps(summary))
