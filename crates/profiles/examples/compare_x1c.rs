@@ -29,6 +29,60 @@ impl Totals {
     }
 }
 
+// Measure transfers between moving deposits. This keeps changes in extrusion
+// tessellation and Studio's arc fitting out of the endpoint comparison.
+#[derive(Default)]
+struct Gaps {
+    count: usize,
+    long: usize,
+    xy: f64,
+    travel: f64,
+    spirals: usize,
+}
+impl Gaps {
+    fn add(&mut self, xy: f64, travel: f64, spiral: bool) {
+        self.count += 1;
+        self.long += usize::from(xy > 10.);
+        self.xy += xy;
+        self.travel += travel;
+        self.spirals += usize::from(spiral);
+    }
+
+    fn value(&self) -> Value {
+        json!({
+            "count": self.count,
+            "over_10_mm": self.long,
+            "xy_mm": self.xy,
+            "travel_mm": self.travel,
+            "spirals": self.spirals,
+        })
+    }
+}
+
+// Studio emits a complete rising arc. Our emitter linearizes the same
+// motion. In both cases the ascent returns to its starting XY after moving
+// laterally. Exclude the wipe, the planar crossing and the descent.
+#[derive(Default)]
+struct Rise {
+    origin: Option<[f64; 2]>,
+    lateral: bool,
+    spiral: bool,
+}
+impl Rise {
+    fn observe(&mut self, from: [Option<f64>; 3], to: [Option<f64>; 3], arc: bool) {
+        if let ([Some(x), Some(y), Some(z)], [Some(u), Some(v), Some(w)]) = (from, to)
+            && w > z
+        {
+            let origin = self.origin.get_or_insert([x, y]);
+            self.lateral |= arc || [u, v] != [x, y];
+            self.spiral |= self.lateral && [u, v] == *origin;
+        } else {
+            self.origin = None;
+            self.lateral = false;
+        }
+    }
+}
+
 fn area_mm2(regions: &slicer::Regions) -> f64 {
     let twice: i128 = regions
         .iter()
@@ -379,6 +433,11 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
     let mut max = [f64::NEG_INFINITY; 3];
     let mut travel = Totals::default();
     let mut pending = Totals::default();
+    let mut previous_deposit: Option<(usize, bool, [f64; 2])> = None;
+    let mut rise = Rise::default();
+    let mut gaps = Gaps::default();
+    let mut wall_gaps = Gaps::default();
+    let mut layer_gaps = Gaps::default();
     let mut retracted = false;
     let mut retracts = 0;
     let mut pending_retracts = 0;
@@ -503,6 +562,7 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
         }
         if e <= 0. {
             if total.moves != 0 {
+                rise.observe(step.before.xyz, step.after.xyz, arc);
                 pending.short += usize::from(distance < 0.1);
                 pending.moves += 1;
                 pending.arcs += usize::from(arc);
@@ -523,6 +583,22 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
             *range = [range[0].min(speed), range[1].max(speed)];
         }
         // Exclude the approach from the purge line and the final park.
+        let wall = feature.ends_with(" wall");
+        if pending.moves > 0
+            && let Some((prev_layer, prev_wall, [x, y])) = previous_deposit
+        {
+            let [u, v, _] = step.before.xyz;
+            let xy = (u.ok_or("Missing gap X")? - x).hypot(v.ok_or("Missing gap Y")? - y);
+            gaps.add(xy, pending.path, rise.spiral);
+            if layer != prev_layer {
+                layer_gaps.add(xy, pending.path, rise.spiral);
+            } else if wall && prev_wall {
+                wall_gaps.add(xy, pending.path, rise.spiral);
+            }
+        }
+        let [x, y, _] = step.after.xyz;
+        previous_deposit = Some((layer, wall, [x.ok_or("Missing end X")?, y.ok_or("Missing end Y")?]));
+        rise = Rise::default();
         travel.short += pending.short;
         travel.path += pending.path;
         travel.moves += pending.moves;
@@ -584,6 +660,11 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
         "deposition_fan_pwm":fan_changes,
         "deposition": total.value(),
         "travel": travel.value(),
+        "gaps": {
+            "all": gaps.value(),
+            "wall_to_wall": wall_gaps.value(),
+            "layer_changes": layer_gaps.value(),
+        },
         "retractions": retracts,
         "unknown_body_opcodes": unknown,
         "invalid": invalid,
@@ -1023,6 +1104,9 @@ fn main() -> Result<(), String> {
                 "; curr_bed_type =",
                 "; layer_height =",
                 "; wall_loops =",
+                "; seam_position =",
+                "; seam_gap =",
+                "; z_hop_types =",
                 "; sparse_infill_density =",
                 "; sparse_infill_pattern =",
                 "; top_shell_layers =",
@@ -1038,6 +1122,7 @@ fn main() -> Result<(), String> {
     for key in [
         "deposition",
         "travel",
+        "gaps",
         "layers",
         "retractions",
         "endpoint_bounds_mm",
@@ -1089,7 +1174,53 @@ fn reference_excludes_procedures_and_combines_split_wipe_retractions() {
     assert_eq!(m["retractions"], 1);
     assert_eq!(m["first_layer_feed_range_mm_s"]["Inner wall"], json!([50., 50.]));
     assert_eq!(m["travel"]["path_mm"], 2.);
+    assert_eq!(m["gaps"]["wall_to_wall"]["xy_mm"], 2.);
+    assert_eq!(m["gaps"]["all"]["count"], 1);
     assert_eq!(m["deposition"]["filament_mm"], 1.5);
     assert_eq!(m["deposition"]["arcs"], 1);
     assert_eq!(m["paths_xy"]["1"]["Inner wall"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn gaps_count_helical_and_segmented_lifts_separately_from_wipes_and_vertical_hops() {
+    let m = model(
+        "G1 X0 Y0 Z0.2
+M83
+; CHANGE_LAYER
+; FEATURE: Inner wall
+G1 X1 E1
+G1 X0 E-0.8
+G3 Z0.6 I1 J0 P1
+G1 X4 Y4
+G1 Z0.2
+; FEATURE: Outer wall
+G1 X5 E1
+G1 X6 Z0.3
+G1 Y5 Z0.4
+G1 X5 Z0.5
+G1 Y4 Z0.6
+; CHANGE_LAYER
+G1 X20
+G1 Z0.4
+G1 X21 E1
+G1 Z0.8
+G1 X24
+G1 Z0.4
+; FEATURE: Sparse infill
+G1 X25 E1
+G1 X100",
+        None,
+        &[],
+    )
+    .unwrap();
+    let g = &m["gaps"];
+    assert_eq!(g["all"]["count"], 3);
+    assert_eq!(g["all"]["xy_mm"], 23.);
+    assert_eq!(g["all"]["over_10_mm"], 1);
+    assert_eq!(g["all"]["spirals"], 2);
+    assert_eq!(g["wall_to_wall"]["xy_mm"], 5.);
+    assert_eq!(g["wall_to_wall"]["spirals"], 1);
+    assert_eq!(g["layer_changes"]["xy_mm"], 15.);
+    assert_eq!(g["layer_changes"]["spirals"], 1);
+    assert_eq!(g["all"]["travel_mm"], m["travel"]["path_mm"]);
 }
