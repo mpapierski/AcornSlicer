@@ -476,7 +476,7 @@ impl FilamentMove {
 pub struct RetractionPlan {
     events: Vec<FilamentMove>,
     pub wipes: Artifact<Vec<crate::WipeMove>>,
-    /// Indices of direct sparse travels that would otherwise retract.
+    /// Indices of internal fill travels that would otherwise retract.
     pub skipped: Vec<usize>,
     // Kinematics only needs the indices where XYZ motion must stop.
     pub(crate) stops: Artifact<Vec<usize>>,

@@ -73,7 +73,7 @@ fn original_gaps_own_decisions_even_after_wiping_and_lifting() {
     assert_eq!(audit.gaps, routes.len());
     assert_eq!(audit.pairs, r.machine.retraction.pairs());
     assert_eq!(audit.pairs, audit.wipes);
-    assert!(decisions.contains(&RetractionDecision::Sparse));
+    assert!(decisions.contains(&RetractionDecision::Infill));
     assert!(decisions.contains(&RetractionDecision::Direct));
     for (route, &choice) in routes.iter().zip(decisions.iter()) {
         let g = route.gap;
@@ -260,6 +260,8 @@ fn auto_uses_local_overhangs_and_translation_reuses_both_objects() {
         for node in [
             &b.order.node,
             &b.hop_areas.as_ref().unwrap().node,
+            &b.internal_regions.as_ref().unwrap().node,
+            &b.infill_crossings.as_ref().unwrap().node,
             &b.infill_links.as_ref().unwrap().node,
         ] {
             assert_eq!(moved.run.stats(node).computed, 0, "{}", node.name);
@@ -337,7 +339,7 @@ fn base_width_only_drives_non_bed_masks_and_wipe_edits_reuse_crossings() {
 }
 
 #[test]
-fn density_and_threshold_edits_preserve_local_hop_areas() {
+fn density_and_threshold_edits_preserve_independent_transfer_geometry() {
     let s = Slicer::default();
     let mut plate = block();
     let id = plate
@@ -366,6 +368,13 @@ fn density_and_threshold_edits_preserve_local_hop_areas() {
         assert_eq!(edited.run.stats(&b.hop_areas.as_ref().unwrap().node).computed, 0);
         assert_eq!(edited.run.stats(&b.infill.node).computed > 0, b.id == id);
         assert_eq!(
+            edited
+                .run
+                .stats(&b.internal_regions.as_ref().unwrap().node)
+                .computed,
+            0
+        );
+        assert_eq!(
             edited.run.stats(&b.connected_infill.node).computed > 0,
             b.id == id
         );
@@ -379,12 +388,133 @@ fn density_and_threshold_edits_preserve_local_hop_areas() {
             threshold.run.stats(&b.hop_areas.as_ref().unwrap().node).computed,
             0
         );
-        assert_eq!(
+        for node in [
+            &b.internal_regions.as_ref().unwrap().node,
+            &b.infill_crossings.as_ref().unwrap().node,
+        ] {
+            assert_eq!(threshold.run.stats(node).computed, 0, "{}", node.name);
+        }
+        assert!(
             threshold
                 .run
                 .stats(&b.infill_links.as_ref().unwrap().node)
-                .computed,
-            0
+                .computed
+                > 0
         );
     }
+}
+
+#[test]
+fn buried_skin_can_skip_on_a_single_wall_block_but_exposed_faces_cannot() {
+    let s = Slicer::default();
+    let plate = block();
+    let mut p = settings();
+    p.machine.retraction.min_travel_um = p.widths.solid_um;
+    let strength = slicer::Strength {
+        walls: 1,
+        ..Default::default()
+    };
+    let r = with_strength(&s, &plate, p, strength);
+    let b = &r.plan.branches[0];
+    let internal = b.internal_regions.as_ref().unwrap();
+    let checks = b.infill_crossings.as_ref().unwrap();
+    let links = b.infill_links.as_ref().unwrap();
+    for (node, keys) in [
+        (
+            &internal.node,
+            vec![
+                OptionKey::TopLayers,
+                OptionKey::BottomLayers,
+                OptionKey::OuterWidth,
+            ],
+        ),
+        (&checks.node, vec![OptionKey::Infill]),
+        (
+            &links.node,
+            vec![OptionKey::InnerWidth, OptionKey::MinTravel],
+        ),
+    ] {
+        assert_eq!(r.plan.setting_inputs(node, LayerId(1)).numeric, keys);
+    }
+    let last = r.plate.objects[0].order.len() - 1;
+    for i in 0..=last {
+        let mask = r.run.layer_output(internal, LayerId(i)).unwrap();
+        assert_eq!(mask.is_empty(), i == 0 || i == last);
+    }
+    let mut buried = false;
+    for &i in &r.machine.retraction.skipped {
+        let m = &r.machine.print.moves;
+        assert!((1..last).contains(&m[i].layer.0));
+        assert_eq!(m[i].kind, MoveKind::Travel);
+        for side in [i - 1, i + 1] {
+            let MoveKind::Line(fill) = m[side].kind else {
+                panic!("Skipped across wall")
+            };
+            buried |= fill != slicer::Fill::Sparse;
+        }
+    }
+    assert!(buried);
+    let no_density = slicer::Strength {
+        density: slicer::Density::new(0).unwrap(),
+        ..strength
+    };
+    let hollow = with_strength(&s, &plate, p, no_density);
+    assert!(hollow.machine.retraction.skipped.is_empty());
+    let mut off = p;
+    off.reduce_infill_retraction = false;
+    let control = with_strength(&s, &plate, off, strength);
+    assert!(control.plan.branches[0].internal_regions.is_none());
+    assert_eq!(control.run.stats(&control.plan.deposits.node).computed, 0);
+    assert_eq!(
+        control.machine.retraction.pairs(),
+        r.machine.retraction.pairs() + r.machine.retraction.skipped.len()
+    );
+    let restored = with_strength(&s, &plate, p, strength);
+    assert_eq!(
+        restored.machine.retraction.skipped,
+        r.machine.retraction.skipped
+    );
+    assert_eq!(
+        restored
+            .run
+            .stats(
+                &restored.plan.branches[0]
+                    .infill_links
+                    .as_ref()
+                    .unwrap()
+                    .node
+            )
+            .computed,
+        0
+    );
+}
+
+#[test]
+fn immediate_bottom_face_excludes_only_the_overhanging_side_of_a_ledge() {
+    let s = Slicer::default();
+    let mut plate = Plate::default();
+    plate.add("ledge", ledge()).unwrap();
+    let r = preview(&s, &plate, settings());
+    let b = &r.plan.branches[0];
+    let mask = |i| {
+        r.run
+            .layer_output(b.internal_regions.as_ref().unwrap(), LayerId(i))
+            .unwrap()
+    };
+    // The supported half of the first overhanging slice is internal.
+    assert_eq!(
+        mask(5).fingerprint(),
+        r.run
+            .layer_output(&b.regions, LayerId(4))
+            .unwrap()
+            .fingerprint()
+    );
+    // The remaining bottom skin depth does not affect the next slice.
+    assert_eq!(
+        mask(6).fingerprint(),
+        r.run
+            .layer_output(&b.regions, LayerId(6))
+            .unwrap()
+            .fingerprint()
+    );
 }

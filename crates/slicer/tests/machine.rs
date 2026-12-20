@@ -263,13 +263,13 @@ fn retraction_brackets_a_whole_travel_and_ignores_vertical_distance() {
                 before_deposit: 1,
                 from: [1000, 0, 0],
                 to: [2200, 1600, 0],
-                sparse_pair: None,
+                fill_pair: None,
             },
             Gap {
                 before_deposit: 2,
                 from: [3000, 1600, 0],
                 to: [3000, 1600, 3000],
-                sparse_pair: None,
+                fill_pair: None,
             },
         ])
         .unwrap();
@@ -450,15 +450,31 @@ fn infill_exceptions_only_remove_eligible_pairs_and_reuse_local_geometry() {
         let m = &after.machine.print.moves;
         assert_eq!(m[i].kind, MoveKind::Travel);
         for side in [i - 1, i + 1] {
-            assert_eq!(m[side].kind, MoveKind::Line(Fill::Sparse));
+            assert!(matches!(m[side].kind, MoveKind::Line(_)));
             assert_eq!(m[side].layer, m[i].layer);
             assert_eq!(m[side].object, m[i].object);
         }
     }
-    options.machine.retraction.min_travel_um = 50_000;
     plate.get_mut(id).unwrap().offset[0] += 5.;
+    let moved = with_strength(&s, &plate, options, strength);
+    assert_eq!(links(&moved, 0), 0);
+    assert_eq!(moved.machine.retraction.skipped, ret.skipped);
+    options.machine.retraction.min_travel_um = 50_000;
     let high = with_strength(&s, &plate, options, strength);
-    assert_eq!(links(&high, 0), 0);
+    let b = &high.plan.branches[0];
+    assert_eq!(
+        high.run
+            .stats(&b.internal_regions.as_ref().unwrap().node)
+            .computed,
+        0
+    );
+    assert_eq!(
+        high.run
+            .stats(&b.infill_crossings.as_ref().unwrap().node)
+            .computed,
+        0
+    );
+    assert!(links(&high, 0) > 0);
     assert!(high.machine.retraction.skipped.is_empty());
     assert_eq!(
         high.machine.retraction.len() / 2,
@@ -468,7 +484,7 @@ fn infill_exceptions_only_remove_eligible_pairs_and_reuse_local_geometry() {
     options.machine.retraction.speed_mm_s = 25;
     plate.duplicate(id).unwrap();
     let two = with_strength(&s, &plate, options, strength);
-    // Copies can now have different sparse adjacencies. Every eligible
+    // Copies can have different fill adjacencies. Every eligible
     // gap over this fixture's threshold must be skipped on its own visit.
     let check_skips = |r: &Report| {
         let expected = r
@@ -484,11 +500,7 @@ fn infill_exceptions_only_remove_eligible_pairs_and_reuse_local_geometry() {
                             .layer_output(links, slicer::LayerId(i))
                             .unwrap()
                             .eligible
-                            .iter()
-                            .filter(|[a, b]| {
-                                (a[0] - b[0]).pow(2) + (a[1] - b[1]).pow(2) >= 2000_i64.pow(2)
-                            })
-                            .count()
+                            .len()
                     })
                     .sum::<usize>()
             })
@@ -508,7 +520,7 @@ fn infill_exceptions_only_remove_eligible_pairs_and_reuse_local_geometry() {
     let overrides = [(
         id,
         slicer::Overrides {
-            walls: Some(1),
+            density: slicer::Density::new(0),
             ..Default::default()
         },
     )]

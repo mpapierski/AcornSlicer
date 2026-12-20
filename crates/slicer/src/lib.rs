@@ -67,7 +67,7 @@ pub use transfer::{
     WipeSettings,
 };
 mod retraction;
-pub use retraction::InfillLinks;
+pub use retraction::{InfillCrossings, InfillLinks};
 mod shell;
 mod skin;
 pub use shell::{ShellBranch, VerticalShell};
@@ -401,6 +401,8 @@ pub struct Branch {
     /// The placement-independent baseline. PlacedPaths::order is the chosen order.
     pub order: LayerPort<LocalOrder>,
     pub route_candidates: Option<LayerPort<RouteCandidates>>,
+    pub internal_regions: Option<LayerPort<Regions>>,
+    pub infill_crossings: Option<LayerPort<InfillCrossings>>,
     pub infill_links: Option<LayerPort<InfillLinks>>,
     pub hop_areas: Option<LayerPort<Regions>>,
 }
@@ -994,7 +996,7 @@ impl Slicer {
                 .all()
                 .zip(&infill.all().zip(&connected_infill.all()))
                 .zip(&skins);
-            parts.push((features, final_walls, starts.all()));
+            parts.push((features, paths, final_walls, starts.all()));
             placements.push(Placement::new(id, [object.offset[0], object.offset[1]]));
             branches.push(Branch {
                 id,
@@ -1029,6 +1031,8 @@ impl Slicer {
                 infill,
                 connected_infill,
                 support,
+                internal_regions: None,
+                infill_crossings: None,
                 infill_links: None,
                 route_candidates,
                 hop_areas,
@@ -1042,18 +1046,11 @@ impl Slicer {
         let schedule = planning::routes::schedule(&branches, planning.sequence);
         let (route_selection, orders) = planning::routes::build(&branches, &placements, &schedule);
         let mut ordered = Vec::with_capacity(parts.len());
-        for ((b, (features, walls, starts)), order) in branches.iter_mut().zip(parts).zip(orders) {
+        for ((b, (features, paths, final_walls, starts)), order) in
+            branches.iter_mut().zip(parts).zip(orders)
+        {
             if planning.check_infill_links() {
-                let links = order
-                    .zip(&b.connected_infill)
-                    .zip(&b.sparse_area.zip(&walls))
-                    .map(retraction::CheckLinks {
-                        enclosed: b.strength.walls >= 2
-                            && b.strength.top_layers > 0
-                            && b.strength.bottom_layers > 0,
-                    });
-                reads.bind(&links.node, [Walls, TopLayers, BottomLayers]);
-                b.infill_links = Some(links);
+                retraction::build(b, &order, &paths, &final_walls, planning, &mut reads);
             }
             ordered.push(features.zip(&order.all().zip(&starts)));
         }

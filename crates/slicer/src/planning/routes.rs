@@ -323,7 +323,7 @@ pub(crate) fn build(
         .zip(schedule)
         .then(SelectRoutes);
     // Project only the winning order. Neither a changed price nor another
-    // visit's choice enters the key for this layer's sparse link checks.
+    // visit's choice enters the key for this layer's infill link checks.
     let orders = stacks
         .iter()
         .enumerate()

@@ -15,6 +15,74 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Infill retraction inside covered regions
+
+The [retraction stages](../crates/slicer/src/retraction.rs) now use the
+immediately adjacent slices to find internal regions. A travel between
+fill paths can qualify even when the layer has no sparse strokes.
+The port follows Studio's [surface classification](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp),
+[retraction decision](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp)
+and [perimeter tests](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/RetractWhenCrossingPerimeters.cpp).
+
+The baseline is `a3a92a1`. Both local runs and the matching Studio
+02.09.02.62 listing used aligned seams, 15% Rectilinear at 0°, 15%
+overlap and Auto lift. The local 0.4 mm Z window for Auto lift is
+unchanged. Measurements cover travel between the first and last model
+deposits, including wipes and lifts.
+
+| Model measurement | Before | Broader eligibility | Studio |
+|---|---:|---:|---:|
+| Travel | 29.945 m | 29.034 m | 28.730 m |
+| Direct XY gaps | 22.327 m | 22.327 m | 21.722 m |
+| Travel beyond direct XY | 7.618 m | 6.707 m | 7.008 m |
+| Gaps between extrusion runs | 5,234 | 5,234 | 5,625 |
+| Retraction pairs with reduction disabled | 2,171 | 2,171 | 2,544 |
+| Pairs skipped by the policy | 16 | 305 | 345 |
+| Skips involving a role other than sparse infill | 0 | 292 | 331 |
+| Skips over 10 mm | 0 | 93 | 79 |
+| Remaining retraction pairs | 2,155 | 1,866 | 2,199 |
+| Same-layer spiral lifts | 145 | 107 | 50 |
+| Filament in moving deposits | 3,745.93 mm | 3,745.93 mm | 3,861.36 mm |
+
+Travel fell by 0.911 m, closing 75.0% of the previous difference. The
+remaining 0.304 m is the sum of 0.605 m more direct XY and 0.301 m less
+additional motion. The local model time estimate fell by 40.6 seconds.
+Layer 4 went from 34 same-layer spiral lifts to 2. Studio had none there.
+All three runs also had 239 layer-change spirals.
+
+To isolate the policy, compare each slicer with itself using
+`SLICER_COMPARE_NO_REDUCTION=1` here and `reduce_infill_retraction_mode=Disabled`
+in Studio. Each pair of listings had identical deposition paths and gap
+endpoints. Travel with reduction disabled measured 29.994 m here and
+29.463 m in Studio. The new policy saved 0.960 m here and Studio's saved
+0.733 m. Studio starts with 373 more retraction pairs and skips 40 more,
+which explains the 333-pair difference. The two slicers generate different
+paths, so their skip counts cannot establish agreement on individual moves.
+
+In **Slices**, **Infill crossings** found 3,330 directed fill gaps. Of
+these, 556 started outside the mask and 430 touched a boundary or wall.
+Of the 2,344 clear gaps, **Infill links** counted 1,776 below the usual
+1 mm threshold and kept retraction on 263 with sustained proximity to a
+boundary within 0.45 mm. Of the 305 skips, 301 were new. Twelve old sparse
+skips now retract. The longest eligible move measured 32.849 mm.
+
+The local checks use integer micrometre boundaries, closed wall centerlines
+including seam openings, and floating-point sample positions. Studio's
+submicrometre clipping tolerance falls below our grid resolution. The
+existing material policy still limits automatic reduction for unspecified
+metal stickiness to Bambu PLA profiles. These details can affect other
+models and materials.
+
+The [comparison example](../README.md#comparing-a-reference-slice) with
+`SLICER_COMPARE_CACHE=1` reused all 240 layers of **Internal regions**,
+**Infill crossings** and **Infill links** on both a warm repeat and a
+shutdown-only edit. The [retraction reader](../scripts/check-x1c-retractions.py)
+verified every skip and all 1,866 wipe and retraction pairs. The
+[island reader](../scripts/check-x1c-islands.py) verified all 110,974
+moving deposits against the baseline and found no detached layers.
+Desktop and CLI exports matched byte for byte. Replay reported zero
+errors and 440 opaque firmware effects. These checks were offline.
+
 ### Solid infill continuity
 
 The [continuity stage](../crates/slicer/src/solid/continuity.rs) reduced

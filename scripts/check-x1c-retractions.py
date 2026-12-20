@@ -8,7 +8,7 @@
 Reconstruct each transfer between deposits. Check the original crossing
 against the Auto lift masks and the motion from the end of the wipe.
 Check the signed filament budget and its position around the travel, or
-prove a planned exception against the sparse area and listed wall paths.
+prove an exception against internal regions, closed and emitted walls.
 """
 import argparse
 import json
@@ -123,11 +123,28 @@ def check_lift(moves, start, end, history, shape, label, origin, areas):
 
 
 def check_clearance(links, walls):
-    # With island routing some walls are printed after sparse infill.
-    # Test the complete layer, just as the planner does for each link.
-    for link, label in links:
-        check(walls and all(link.distance(w) > radius for w, radius in walls),
-              f"Wall clearance at {label}")
+    # Some walls may be printed after the link. Include all listed walls,
+    # even those whose overhang classifications change within the loop.
+    if links and walls:
+        printed = sh.MultiLineString(walls)
+        for link, label in links:
+            check(link.disjoint(printed), f"Crossed a printed wall at {label}")
+
+
+def check_internal(link, mask, boundaries, minimum, radius, label):
+    check(mask.contains(link) and link.disjoint(boundaries), f"Outside or crossing at {label}")
+    if link.length <= minimum or not minimum or not radius:
+        return
+    # Use GEOS interpolation and nearest distance on all the original
+    # centerlines, including sections trimmed off for seam gaps.
+    offset = 0
+    run = 0
+    while offset <= link.length:
+        distance = boundaries.distance(link.interpolate(offset))
+        run = run + 1 if distance <= radius else 0
+        # Three successive samples span one full minimum travel distance.
+        check(run < 3, f"Sustained wall proximity at {label}")
+        offset += max(minimum / 2, distance - radius)
 
 
 def verify(text, ours):
@@ -141,8 +158,10 @@ def verify(text, ours):
     check(1 not in areas, "Unexpected first-layer overhang")
     skips = {i: (layer, points) for i, layer, points in plan["skipped"]}
     check(len(skips) == len(plan["skipped"]), "Duplicate skip")
-    check(not skips or (settings["reduce_infill_retraction"] and settings["walls"] >= 2
-                        and settings["top_layers"] and settings["bottom_layers"]), "Unenclosed fill")
+    check(not skips or (settings["reduce_infill_retraction"] and settings["sparse_percent"] > 0),
+          "Unexpected reduction")
+    check(plan["wall_proximity_um"] == 450, "Unexpected X1C wall proximity")
+    check(len(skips) == plan["eligible"], "Unused or duplicate eligible links")
     check((plan["hop_strategy"], plan["hop_um"], plan["above_um"], plan["below_um"],
            plan["wipe_um"], plan["before_percent"]) == ("Auto", 400, 0, 249000, 2000, 0),
           "Unexpected X1C transfer settings")
@@ -151,12 +170,16 @@ def verify(text, ours):
     counts = dict(wipes=0, slopes=0, spirals=0, normal=0)
     history = []
     masks = {}
-    for number, rings in plan["sparse_um"].items():
-        masks[int(number)] = material_area(rings)
+    for number, rings in plan["internal_um"].items():
+        lines = rings + plan["walls_um"][number]
+        boundaries = sh.MultiLineString([r + [r[0]] for r in lines])
+        masks[int(number)] = material_area(rings), boundaries
+    fill_roles = {"Sparse infill", "Internal solid infill", "Floating vertical shell",
+                  "Vertical shell", "Bridge", "Internal bridge", "Top surface", "Bottom surface"}
     origin = plan["origin_um"]
     count = layer = pairs = saved = changes = 0
     longest = 0
-    last = role = width = None
+    last = role = None
     here = (None, None, None)
     absolute = relative_e = False
     transfer = []
@@ -172,8 +195,6 @@ def verify(text, ours):
             role = line.removeprefix("; FEATURE: ").strip()
             if role == "Custom" and layer:
                 break
-        if line.startswith("; LINE_WIDTH: "):
-            width = float(line.removeprefix("; LINE_WIDTH: ")) * 1000
         parts = line.partition(";")[0].split()
         if not parts:
             continue
@@ -219,14 +240,14 @@ def verify(text, ours):
             step = layer != number
             distance = math.dist(start[:2], here[:2])
             changes += int(step)
-            required = (step or distance >= 1000) and count not in skips
+            required = (step or distance >= plan["minimum_um"]) and count not in skips
             if count in skips:
                 n, expected = skips.pop(count)
                 segment = [[p[0] - origin[0], p[1] - origin[1]] for p in (start, here)]
-                check(not step and layer == n and expected == segment and before == role == "Sparse infill"
-                      and 1000 <= distance <= 10000, f"Wrong skip at {label}")
-                check(masks[layer].covers(sh.LineString(segment)), f"Outside sparse area at {label}")
-                check(walls, f"Skipped retraction before walls at {label}")
+                check(not step and layer == n and expected == segment and before in fill_roles
+                      and role in fill_roles and distance >= plan["minimum_um"], f"Wrong skip at {label}")
+                check_internal(sh.LineString(segment), *masks[layer], plan["minimum_um"],
+                               plan["wall_proximity_um"], label)
                 links.append((sh.LineString([start[:2], here[:2]]), label))
                 saved += 1
                 longest = max(longest, distance)
@@ -247,9 +268,7 @@ def verify(text, ours):
         else:
             check(not transfer, "Unexpected move before first deposit")
         if role and role.endswith("wall"):
-            # Overhang tags can represent either depth. Use the inner
-            # limit for those and the full bead radius for named outer walls.
-            walls.append((sh.LineString([here[:2], to[:2]]), width / (2 if role == "Outer wall" else 4)))
+            walls.append([here[:2], to[:2]])
         history.append((here, to))
         last = to, layer, role
         here = to

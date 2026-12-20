@@ -28,6 +28,7 @@ pub(crate) enum Selection {
     Order,
     RouteCandidates,
     SelectRoutes,
+    InfillCrossings,
     InfillLinks,
     Plate,
     Schedule,
@@ -112,6 +113,7 @@ impl Selection {
             Order => &b.order.node,
             RouteCandidates => &b.route_candidates.as_ref().unwrap().node,
             SelectRoutes => &r.plan.route_selection.as_ref().unwrap().node,
+            InfillCrossings => &b.infill_crossings.as_ref().unwrap().node,
             InfillLinks => &b.infill_links.as_ref().unwrap().node,
             Plate => &r.plan.plate.node,
             Schedule => &r.plan.schedule.node,
@@ -551,6 +553,9 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
     if SolidPaths.enabled(b) {
         insert_before(Order, Geometry(SolidPaths));
     }
+    if b.internal_regions.is_some() {
+        insert_before(Order, Geometry(InternalRegions));
+    }
     if b.wall_nesting.is_some() {
         insert_before(Order, WallNesting);
     }
@@ -609,8 +614,8 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
             (SelectRoutes, 1, order + 1),
         ]);
     }
-    if b.infill_links.is_some() {
-        cards.push((InfillLinks, 2, plate));
+    if b.infill_crossings.is_some() {
+        cards.push((InfillCrossings, 2, plate));
     }
     // Both contact checks and ordering consume the actual wall traversals.
     let start = cards
@@ -651,6 +656,9 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         }
     }
     cards.extend([(Deposits, 1, travel_row), (Transfers, 2, travel_row)]);
+    if b.infill_links.is_some() {
+        cards.push((InfillLinks, 0, travel_row));
+    }
     if let Some(t) = &r.plan.transfer_policy {
         for (key, _, row) in &mut cards {
             if *row > travel_row || *key == Transfers {
@@ -1000,6 +1008,7 @@ impl Slicer {
                                     | RouteCandidates
                                     | SelectRoutes
                                     | LocalTops
+                                    | InfillCrossings
                                     | InfillLinks
                                     | WallBands
                                     | Islands
@@ -1377,12 +1386,17 @@ mod tests {
         assert!(linked(Order, RouteCandidates));
         assert!(linked(Schedule, SelectRoutes));
         assert!(linked(RouteCandidates, SelectRoutes));
-        assert!(linked(SelectRoutes, InfillLinks));
-        assert!(linked(RouteCandidates, InfillLinks));
-        assert!(!linked(Order, InfillLinks));
-        assert!(linked(WallBands, InfillLinks));
-        assert!(linked(Geometry(ConnectedInfill), InfillLinks));
-        assert!(linked(Geometry(SparseArea), InfillLinks));
+        assert!(linked(Geometry(Regions), Geometry(InternalRegions)));
+        assert!(linked(SelectRoutes, InfillCrossings));
+        assert!(linked(RouteCandidates, InfillCrossings));
+        assert!(!linked(Order, InfillCrossings));
+        assert!(linked(Geometry(ConnectedInfill), InfillCrossings));
+        for key in [InfillCrossings, InfillLinks] {
+            assert!(linked(WallBands, key));
+            assert!(linked(Geometry(InternalRegions), key));
+        }
+        assert!(linked(InfillCrossings, InfillLinks));
+        assert!(!linked(SelectRoutes, InfillLinks));
         assert!(linked(InfillLinks, RetractGaps));
         assert!(linked(Deposits, RetractGaps));
         assert!(linked(RetractGaps, WipePaths));

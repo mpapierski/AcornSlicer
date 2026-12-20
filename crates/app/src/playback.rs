@@ -164,7 +164,7 @@ impl Slicer {
                         },
                     )),
             )
-            .child(div().mt_2().child("Reduce sparse infill retraction"))
+            .child(div().mt_2().child("Reduce infill retraction"))
             .child(
                 row().children([("reduce-on", "On", true), ("reduce-off", "Off", false)].map(
                     |(id, label, reduce_infill_retraction)| {

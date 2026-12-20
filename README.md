@@ -19,6 +19,8 @@ version 3](LICENSE). The sparse rectilinear infill implementation is a Rust
 port of [Bambu Studio 02.09.02.62](https://github.com/bambulab/BambuStudio/tree/v02.09.02.62/src/libslic3r/Fill),
 derived from PrusaSlicer by Prusa Research and Slic3r by Alessandro Ranellucci
 and contributors. See the [port notes](crates/slicer/src/connect.rs).
+The [infill retraction checks](crates/slicer/src/retraction.rs) also adapt
+[Studio's perimeter checks](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/RetractWhenCrossingPerimeters.cpp).
 
 ## Crates
 
@@ -284,12 +286,14 @@ per layer     walls + preceding regions and unsplit paths + nozzle → optional 
               final wall loops + speed bands + targets or fixed seam + gap → wall starts
               wall starts + loops + nesting + fill paths + routing → baseline order
               baseline order + local geometry and nesting → optional route candidates
+              regions + enabled adjacent faces + outer width → optional internal regions
               current and previous regions + base line width → optional hop areas
               regions + adjacent deposited paths including trimmed walls → optional check islands
               top skin + next regions → optional exposed tops
 plate         nonempty baseline orders + print sequence → schedule
               schedule + candidate endpoints and costs + relative XY → optional route selection
-per layer     selected order + sparse paths and area + walls → optional infill links
+per layer     selected fill gaps + internal regions + walls + nonzero density → infill crossings
+              clear gaps + internal regions + walls + inner width + minimum travel → infill links
 plate         local paths + selected orders + instance IDs + XY offsets → plate paths
               plate paths + schedule → deposits and gaps
               gaps + placed infill links + retraction policy → optional retract gaps
@@ -695,7 +699,7 @@ Changing XY placement or print sequence reuses local candidates. Translating
 all instances together on the micrometre grid also reuses the selection.
 The selector reads only the schedule, relative positions, endpoints and
 costs. **Plate** combines the chosen order with geometry, layer heights and
-absolute placements. Sparse link checks receive just their layer's chosen
+absolute placements. Infill link checks receive just their layer's chosen
 order and local geometry. **Scanlines** bypasses both new stages.
 
 In Rust, `Branch::order` is the baseline. `Branch::route_candidates` and
@@ -704,16 +708,40 @@ zero-based. `PlacedPaths::order` is the actual order used for deposits.
 
 **Deposits** places ordered strokes in integer micrometres on the plate.
 Each gap records the two endpoints, the next deposit index and any
-same-layer sparse pair. Changing the transfer policy reuses these placed
+same-object, same-layer fill pair. Changing the transfer policy reuses these placed
 deposits. **Planning → Travel → Profile** follows the selected tool and
 filament. Built-in presets default to direct travel. **Always lift 0.4 mm**
 is a separate preview override that clears the higher endpoint by 0.4 mm
-on every XY gap and disables wiping and sparse exceptions.
+on every XY gap and disables wiping and infill exceptions.
+
+**Reduce infill retraction** adds three per-object, per-layer stages.
+Inspect the region geometry and rejection counts in **Slices**.
+
+- **Internal regions** removes exposed faces found against the immediate
+  neighbours on sides with top or bottom skins enabled. An opening with
+  radius 10% of the outer line width filters thin slivers. The number of
+  buried skin layers does not shrink the mask.
+- **Infill crossings** considers directed moves between consecutive fill
+  paths of any role when sparse density is positive. The original straight
+  move must stay in one internal region and avoid all region boundaries and
+  wall centerlines. Even a vertex touch or a crossing through a seam gap
+  disqualifies it. The check includes walls printed later.
+- **Infill links** excludes moves below the ordinary retraction threshold.
+  On longer moves, it keeps retraction if consecutive samples stay within
+  one nominal inner wall width of a boundary for at least that threshold.
+  Samples are half a threshold apart near boundaries and farther apart
+  where clearance allows. There is no separate maximum length.
+
+Changing the minimum travel reuses the masks and crossing checks. Moving
+an instance reuses all three stages when its chosen local gaps stay the
+same. Both direct travel and coordinated wipe/lift planning match the
+directed links to the original placed gaps. Disabling retraction or
+reduction, or forcing a fixed lift, omits the three stages.
 
 With profile lifts or wiping active, the graph adds the following stages.
 
 - **Retract gaps** decides from the original endpoints, the layer change
-  rule, the XY threshold and any eligible sparse link. A wipe cannot
+  rule, the XY threshold and any eligible infill link. A wipe cannot
   change which gaps qualify.
 - **Wipe paths** walks backward along the last continuous stroke, stopping
   at the configured distance, a gap or a change of object, layer or role.
@@ -811,13 +839,9 @@ illustrative and have no association with a specific printer.
   caps the feed before kinematics and cooling using both retraction speed
   and the controller E limit. Recovery restores exactly the original
   withdrawal. Wipes add no deposited volume or filament consumption.
-- **Reduce sparse infill retraction** enables **Infill links** for profile
-  travel. This per-object, per-layer stage checks consecutive sparse chains,
-  the sparse area and clearance from the actual walls. A link can skip the
-  pair only within one layer of one object, over at most 10 mm inside the
-  sparse area. The policy requires two or more walls and closed skins.
-  Editing the travel threshold reuses these local decisions. After a
-  placement or sequence edit, only a changed order can invalidate them. The fixed lift override and disabled retraction or reduction omit this stage.
+- **Reduce infill retraction** applies the internal region, crossing and
+  proximity checks above. The profile default comes from the process and
+  filament. The On/Off override affects transfer planning only.
 - Under **Process → Global → Speed → Feature acceleration**, set the default,
   first layer, outer and inner walls, top surface, sparse infill, travel,
   first-layer travel and short approaches to outer walls in mm/s². Zero
@@ -1623,7 +1647,8 @@ The span check samples previous-layer contact at intervals up to 0.04 mm.
 The retraction check tests the original gaps against the Auto lift masks
 in the comparison JSON. It reconstructs reverse wipe strokes, filament
 withdrawal and recovery, clearance from the wipe endpoint and axis speeds.
-It tests each skipped pair against the sparse mask and emitted walls.
+It checks each skipped pair against its internal mask, closed perimeters
+and emitted walls, including the duration of near-wall travel.
 
 ```sh
 uv run scripts/check-x1c-islands.py target/boat.gcode --plan target/boat.json --spans

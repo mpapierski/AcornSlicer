@@ -20,6 +20,7 @@ pub enum Feature {
     Contours,
     Regions,
     HopAreas,
+    InternalRegions,
     Footprint,
     Walls,
     Interior,
@@ -45,10 +46,11 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::Contours,
         Self::Regions,
         Self::HopAreas,
+        Self::InternalRegions,
         Self::Footprint,
         Self::Walls,
         Self::Interior,
@@ -77,6 +79,7 @@ impl Feature {
             Self::Contours => "Contours",
             Self::Regions => "Regions",
             Self::HopAreas => "Hop areas",
+            Self::InternalRegions => "Internal regions",
             Self::Footprint => "Footprint",
             Self::Walls => "Walls",
             Self::Interior => "Fill area",
@@ -106,6 +109,7 @@ impl Feature {
         match self {
             Self::VerticalShell => b.vertical_shell.is_some(),
             Self::HopAreas => b.hop_areas.is_some(),
+            Self::InternalRegions => b.internal_regions.is_some(),
             Self::BridgeRim => b.solids.rims.is_some(),
             Self::NarrowArea | Self::Concentric | Self::SolidContinuity => b.solids.areas.is_some(),
             Self::SolidPaths => b.solids.rims.is_some() || b.solids.areas.is_some(),
@@ -159,6 +163,7 @@ impl Feature {
             Self::ExternalSpan => &b.bridges.as_ref()?.external_area,
             Self::Regions => &b.regions,
             Self::HopAreas => b.hop_areas.as_ref()?,
+            Self::InternalRegions => b.internal_regions.as_ref()?,
             Self::Footprint => &b.footprint,
             Self::Interior => &b.interior,
             Self::TopMask => &b.top_mask,
@@ -182,6 +187,7 @@ impl Feature {
                 [231, 149, 235, 255]
             }
             Self::HopAreas => [255, 108, 146, 255],
+            Self::InternalRegions => [65, 201, 188, 255],
             Self::InternalSpan | Self::InternalBridge => [245, 196, 74, 255],
             Self::ExternalSpan | Self::ExternalBridge => [255, 134, 85, 255],
             Self::Infill | Self::ConnectedInfill | Self::SparseArea => [55, 190, 255, 255],

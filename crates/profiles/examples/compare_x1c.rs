@@ -95,7 +95,8 @@ fn area_mm2(regions: &slicer::Regions) -> f64 {
 fn retraction_checks(r: &Report) -> Result<Value, String> {
     let mut skipped = vec![];
     let mut masks = BTreeMap::new();
-    let mut totals = [0; 5];
+    let mut walls = BTreeMap::new();
+    let mut totals = [0; 6];
     let b = &r.plan.branches[0];
     let xy = r.plate.objects[0]
         .offset()
@@ -117,16 +118,31 @@ fn retraction_checks(r: &Report) -> Result<Value, String> {
         }
     }
     if let Some(links) = &b.infill_links {
+        let crossings = b
+            .infill_crossings
+            .as_ref()
+            .ok_or("Missing crossing checks")?;
+        let internal = b
+            .internal_regions
+            .as_ref()
+            .ok_or("Missing internal regions")?;
         for i in 0..r.plate.objects[0].walls.len() {
+            let c = r
+                .run
+                .layer_output(crossings, slicer::LayerId(i))
+                .ok_or("Missing infill crossings")?;
             let v = r
                 .run
                 .layer_output(links, slicer::LayerId(i))
                 .ok_or("Missing infill links")?;
-            for (sum, n) in
-                totals
-                    .iter_mut()
-                    .zip([v.candidates, v.long, v.outside, v.near_wall, v.eligible.len()])
-            {
+            for (sum, n) in totals.iter_mut().zip([
+                c.candidates,
+                c.outside,
+                c.crossed,
+                v.short,
+                v.near_wall,
+                v.eligible.len(),
+            ]) {
                 *sum += n;
             }
         }
@@ -140,9 +156,12 @@ fn retraction_checks(r: &Report) -> Result<Value, String> {
                 if let std::collections::btree_map::Entry::Vacant(entry) = masks.entry(layer) {
                     let area = r
                         .run
-                        .layer_output(&b.sparse_area, m.layer)
-                        .ok_or("Missing sparse mask")?;
+                        .layer_output(internal, m.layer)
+                        .ok_or("Missing internal mask")?;
                     entry.insert(json!(&**area));
+                    // Include the complete centerlines across seam openings.
+                    let loops = &r.plate.objects[0].walls[m.layer.0].loops;
+                    walls.insert(layer, loops.iter().map(|w| &w.points).collect::<Vec<_>>());
                 }
             }
             count += usize::from(m.kind != MoveKind::Travel);
@@ -157,13 +176,14 @@ fn retraction_checks(r: &Report) -> Result<Value, String> {
         .map(|t| (t.gap.before_deposit, format!("{:?}", t.kind), t.wipe_count))
         .collect::<Vec<_>>();
     Ok(json!({
-        "candidates":totals[0], "long":totals[1], "outside":totals[2],
-        "near_wall":totals[3], "eligible":totals[4],
+        "candidates":totals[0], "outside":totals[1], "crossed":totals[2],
+        "short": totals[3], "near_wall":totals[4], "eligible":totals[5],
         "minimum_um":ret.min_travel_um, "distance_um":ret.distance_um, "speed_mm_s":ret.speed_mm_s,
         "line_width_um":p.widths.base_um, "hop_areas_um":hop_areas,
         "hop_um":p.hop.height_um,"hop_strategy":format!("{:?}",p.hop.strategy),"above_um":p.hop.above_um,"below_um":p.hop.below_um,
         "wipe_um":if p.wipe.enabled{p.wipe.distance_um}else{0},"before_percent":p.wipe.before_percent,
-        "lifts":lifts, "origin_um":origin, "skipped":skipped, "sparse_um":masks
+        "lifts":lifts, "origin_um":origin, "skipped":skipped, "internal_um":masks,
+        "wall_proximity_um":p.wall_proximity_um(), "walls_um":walls
     }))
 }
 
@@ -1044,6 +1064,19 @@ fn main() -> Result<(), String> {
             let next = slice(procedures.clone())?;
             let replay = next.plan.replay.as_ref().unwrap();
             let branch = &next.plan.branches[0];
+            if let (Some(regions), Some(crossings), Some(links)) = (
+                &branch.internal_regions,
+                &branch.infill_crossings,
+                &branch.infill_links,
+            ) {
+                for node in [&regions.node, &crossings.node, &links.node] {
+                    eprintln!(
+                        "Shutdown edit {edit} · {} {:?}",
+                        node.name,
+                        next.run.stats(node)
+                    );
+                }
+            }
             if let Some(draft) = &branch.solids.draft {
                 for node in [&draft.node, &branch.solids.paths.node] {
                     eprintln!(

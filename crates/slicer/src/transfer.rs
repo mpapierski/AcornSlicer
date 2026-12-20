@@ -68,7 +68,7 @@ pub enum LiftKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RetractionDecision {
     Direct,
-    Sparse,
+    Infill,
     Retract,
 }
 
@@ -102,8 +102,8 @@ impl Rules {
         let d = xy_um(gap.from, gap.to);
         Ok(if d == 0. || d < f64::from(self.threshold_um) {
             RetractionDecision::Direct
-        } else if gap.sparse_pair.is_some() && skip()? {
-            RetractionDecision::Sparse
+        } else if gap.fill_pair.is_some() && skip()? {
+            RetractionDecision::Infill
         } else {
             RetractionDecision::Retract
         })
@@ -638,7 +638,7 @@ pub(crate) fn materialize(
     for (t, choice) in plan.iter().zip(choices) {
         match choice {
             RetractionDecision::Direct => continue,
-            RetractionDecision::Sparse => {
+            RetractionDecision::Infill => {
                 skipped.push(t.moves.start);
                 continue;
             }
@@ -866,7 +866,7 @@ mod tests {
         before_deposit: 1,
         from: [5000, 5000, 800],
         to: [17000, 5000, 800],
-        sparse_pair: None,
+        fill_pair: None,
     };
 
     #[test]
@@ -953,7 +953,7 @@ mod tests {
             before_deposit: 1,
             from: [100, 100, 200],
             to: [9000, 100, 200],
-            sparse_pair: None,
+            fill_pair: None,
         };
         let edge = route.plan(gap, &[], true, None).unwrap();
         assert_eq!(edge.kind, LiftKind::Normal);

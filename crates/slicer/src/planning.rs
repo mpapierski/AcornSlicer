@@ -2,7 +2,7 @@
 //! index. Place deposits, plan transfers, then expand the agreed XYZ routes.
 mod islands;
 pub(crate) mod routes;
-use crate::{InfillPaths, LayerId, PlatePaths, Point, WallPaths, WallStart};
+use crate::{InfillPaths, LayerId, PlatePaths, Point, Segment, WallPaths, WallStart};
 use mesh::ObjectId;
 use pipeline::{Artifact, Result, Stage};
 use std::cmp::Reverse;
@@ -140,6 +140,61 @@ pub(crate) struct LayerPaths {
     pub external: Artifact<InfillPaths>,
 }
 
+impl LayerPaths {
+    fn line_ends(&self, fill: Fill, index: usize, reverse: bool) -> Segment {
+        let LayerPaths {
+            sparse,
+            top,
+            bottom,
+            solids,
+            internal,
+            external,
+            ..
+        } = self;
+        let [a, b] = match fill {
+            Fill::InternalBridge => internal.segments[index],
+            Fill::Bridge => external.segments[index],
+            Fill::Top => top.segments[index],
+            Fill::Bottom => bottom.segments[index],
+            Fill::Solid => {
+                let p = &solids.paths[index].points;
+                [p[0], *p.last().unwrap()]
+            }
+            Fill::VerticalShell | Fill::FloatingShell => {
+                unreachable!("shell rates are assigned per edge")
+            }
+            Fill::Sparse => sparse.ends(index),
+        };
+        if reverse { [b, a] } else { [a, b] }
+    }
+
+    /// Project the selected order to the directed, pre-wipe fill gaps. A
+    /// wall terminates the run. Never join across one or split a chain.
+    pub(crate) fn fill_gaps(&self, order: &LocalOrder) -> Vec<Segment> {
+        let mut gaps = Vec::new();
+        let mut previous = None;
+        for &path in order {
+            let LocalPath::Line {
+                fill,
+                index,
+                reverse,
+            } = path
+            else {
+                previous = None;
+                continue;
+            };
+            let [start, end] = self.line_ends(fill, index, reverse);
+            if let Some(from) = previous
+                && from != start
+            {
+                gaps.push([from, start]);
+            }
+            previous = Some(end);
+        }
+        gaps
+    }
+}
+
 /// Both policies keep wall seams and whole chains. Shorter also selects
 /// among local alternatives in scheduled plate order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -262,38 +317,13 @@ struct Candidate {
 
 impl Candidate {
     fn new(path: LocalPath, input: &LayerPaths, starts: &[WallStart]) -> Self {
-        let LayerPaths {
-            sparse,
-            top,
-            bottom,
-            solids,
-            internal,
-            external,
-            ..
-        } = input;
         let [start, end] = match path {
             LocalPath::Wall { index, .. } => [starts[index].entry, starts[index].exit],
             LocalPath::Line {
                 fill,
                 index,
                 reverse,
-            } => {
-                let [a, b] = match fill {
-                    Fill::InternalBridge => internal.segments[index],
-                    Fill::Bridge => external.segments[index],
-                    Fill::Top => top.segments[index],
-                    Fill::Bottom => bottom.segments[index],
-                    Fill::Solid => {
-                        let p = &solids.paths[index].points;
-                        [p[0], *p.last().unwrap()]
-                    }
-                    Fill::VerticalShell | Fill::FloatingShell => {
-                        unreachable!("shell rates are assigned per edge")
-                    }
-                    Fill::Sparse => sparse.ends(index),
-                };
-                if reverse { [b, a] } else { [a, b] }
-            }
+            } => input.line_ends(fill, index, reverse),
         };
         Self { path, start, end }
     }
@@ -639,8 +669,8 @@ pub struct Gap {
     pub before_deposit: usize,
     pub from: Position,
     pub to: Position,
-    /// Only same-object, same-layer sparse pairs may use a local exception.
-    pub sparse_pair: Option<(ObjectId, LayerId)>,
+    /// Only consecutive fill paths of one object on one layer can use a local exception.
+    pub fill_pair: Option<(ObjectId, LayerId)>,
 }
 
 #[derive(Default, Hash)]
@@ -729,7 +759,7 @@ impl Stage for PlaceDeposits {
     type Input = (Artifact<PlatePaths>, Artifact<Schedule>);
     type Output = DepositPlan;
     const NAME: &'static str = "Deposits";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         "Ordered deposits and transfer endpoints in plate coordinates".into()
     }
@@ -759,8 +789,8 @@ impl Stage for PlaceDeposits {
                 if let Some(prev) = plan.deposits.last()
                     && prev.to != start
                 {
-                    let sparse_pair = (prev.kind == MoveKind::Line(Fill::Sparse)
-                        && m.kind == prev.kind
+                    let fill_pair = (matches!(prev.kind, MoveKind::Line(_))
+                        && matches!(m.kind, MoveKind::Line(_))
                         && prev.object == m.object
                         && prev.layer == layer
                         && prev.to[2] == start[2])
@@ -769,7 +799,7 @@ impl Stage for PlaceDeposits {
                         before_deposit: plan.deposits.len(),
                         from: prev.to,
                         to: start,
-                        sparse_pair,
+                        fill_pair,
                     });
                 }
                 plan.deposits.push(m);

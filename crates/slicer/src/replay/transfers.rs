@@ -179,9 +179,19 @@ impl Audit {
         let required = (changed && self.retract.on_layer_change)
             || (d > 0. && d >= f64::from(self.retract.min_travel_um));
         let retract = choice == RetractionDecision::Retract;
+        let fill_pair = || {
+            let i = gap.before_deposit;
+            let a = plan.deposits.get(i.checked_sub(1)?)?;
+            let b = plan.deposits.get(i)?;
+            (matches!(a.kind, crate::MoveKind::Line(_))
+                && matches!(b.kind, crate::MoveKind::Line(_))
+                && (a.object, a.layer) == (b.object, b.layer))
+                .then_some((a.object, a.layer))
+        };
         if t.gap != *gap
             || (choice != RetractionDecision::Direct) != required
-            || (choice == RetractionDecision::Sparse && (changed || gap.sparse_pair.is_none()))
+            || (choice == RetractionDecision::Infill
+                && (changed || gap.fill_pair.is_none() || gap.fill_pair != fill_pair()))
         {
             errors.note(
                 line,

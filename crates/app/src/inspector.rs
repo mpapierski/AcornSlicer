@@ -57,6 +57,10 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
         }
         Feature::Contours => &b.cut.node,
         Feature::Regions => &b.regions.node,
+        Feature::InternalRegions => b
+            .internal_regions
+            .as_ref()
+            .map_or(&b.regions.node, |p| &p.node),
         Feature::HopAreas => b.hop_areas.as_ref().map_or(&b.regions.node, |p| &p.node),
         Feature::Footprint => &b.footprint.node,
         Feature::Walls if b.raw_walls.node.id != b.walls.node.id => &b.walls.node,
@@ -217,7 +221,12 @@ impl Previous {
         let reason = match f {
             Feature::Contours if old.cut_key != r.event(&b.cut)?.key => "Mesh or cut settings",
             Feature::Regions if changed(Feature::Contours) => "Contours",
-            Feature::HopAreas if changed(f) && current.base_um != prior.base_um => "Base line width",
+            Feature::InternalRegions if changed(f) => {
+                "Adjacent regions, exposed faces or wall width"
+            }
+            Feature::HopAreas if changed(f) && current.base_um != prior.base_um => {
+                "Base line width"
+            }
             Feature::HopAreas if changed(f) => "Adjacent regions or lift strategy",
             Feature::Footprint if changed(Feature::Regions) => "Regions",
             Feature::Footprint if old.elephant_foot_um != r.plan.planning.elephant_foot_um => {
@@ -385,6 +394,11 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     {
         return info.child(hint("This branch has no internal shell paths."));
     }
+    if f == Feature::InternalRegions && b.internal_regions.is_none() {
+        return info.child(hint(
+            "Enable infill retraction reduction for direct travel.",
+        ));
+    }
     if f == Feature::HopAreas && b.hop_areas.is_none() {
         return info.child(hint("Hop areas are used by Auto lift."));
     }
@@ -510,11 +524,15 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 .child(prop_row(source.label(), area.short()))
                 .child(prop_row("Direction", angle));
         }
-        Feature::HopAreas => {
+        Feature::InternalRegions | Feature::HopAreas => {
             let Dependency::Window(spec) = stage.inputs[0].dependency else {
                 unreachable!()
             };
-            let note = "Auto expands the previous outline by 30% of the base line width. It removes narrow slivers by shrinking and growing the remaining overhangs by 10% of that width.";
+            let note = if f == Feature::InternalRegions {
+                "Exclude exposed top and bottom faces where those skins are enabled. Buried solid fill can still qualify."
+            } else {
+                "Auto expands the previous outline by 30% of the base line width. It removes narrow slivers by shrinking and growing the remaining overhangs by 10% of that width."
+            };
             info = info
                 .child(prop_row("Regions", layer_range(spec.inputs(id, layer_count))))
                 .child(hint(note));
@@ -632,6 +650,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::Regions if b.footprint.node.id != b.regions.node.id => "Footprint and skin masks",
         Feature::Regions => "Walls and skin masks",
         Feature::Footprint => "Walls and fill boundary",
+        Feature::InternalRegions => "Infill crossings and infill links",
         Feature::HopAreas => "Crossings for Auto lift",
         Feature::Interior | Feature::TopMask | Feature::BottomMask => "Split fill",
         Feature::VerticalShell => "Reinforce fill",
@@ -1318,7 +1337,7 @@ fn setting_sources(
         };
         lines.push(format!("Wipe enabled · {source}"));
     }
-    if matches!(key, InfillLinks | RetractGaps)
+    if matches!(key, InfillCrossings | InfillLinks | RetractGaps)
         || (key == Retraction && report.plan.transfer_policy.is_none())
     {
         let source = if job.overrides.reduce_infill_retraction.is_some() {
@@ -1326,7 +1345,7 @@ fn setting_sources(
         } else {
             "Process and filament"
         };
-        lines.push(format!("Reduce sparse retraction · {source}"));
+        lines.push(format!("Reduce infill retraction · {source}"));
         if matches!(key, Retraction | RetractGaps) {
             let source = if job.overrides.retract_on_layer_change.is_some() {
                 "Job override"
@@ -1493,6 +1512,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             | Selection::Order
             | Selection::RouteCandidates
             | Selection::LocalTops
+            | Selection::InfillCrossings
             | Selection::InfillLinks
             | Selection::WallBands
             | Selection::Islands
@@ -1606,18 +1626,28 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 ));
             }
         }
+        Selection::InfillCrossings => {
+            let checks = r
+                .run
+                .layer_output(b.infill_crossings.as_ref().unwrap(), layer)
+                .unwrap();
+            info = info
+                .child(prop_row("Fill transfers", group_thousands(checks.candidates)))
+                .child(prop_row("Start outside", group_thousands(checks.outside)))
+                .child(prop_row("Boundary or wall contact", group_thousands(checks.crossed)))
+                .child(prop_row("Clear", group_thousands(checks.clear.len())))
+                .child(hint("Check the direct move before wiping against the internal region and all perimeter lines on this layer."));
+        }
         Selection::InfillLinks => {
             let links = r
                 .run
                 .layer_output(b.infill_links.as_ref().unwrap(), layer)
                 .unwrap();
             info = info
-                .child(prop_row("Sparse transfers", group_thousands(links.candidates)))
-                .child(prop_row("Over 10 mm", group_thousands(links.long)))
-                .child(prop_row("Outside sparse area", group_thousands(links.outside)))
-                .child(prop_row("Near walls", group_thousands(links.near_wall)))
+                .child(prop_row("Below travel threshold", group_thousands(links.short)))
+                .child(prop_row("Sustained wall proximity", group_thousands(links.near_wall)))
                 .child(prop_row("Eligible", group_thousands(links.eligible.len())))
-                .child(hint("Retraction applies the travel threshold after placement."));
+                .child(hint("Only matching same-object, same-layer fill moves skip retraction after placement. Short moves use the ordinary travel threshold."));
         }
         Selection::RouteCandidates => {
             let routes = r
@@ -1756,7 +1786,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .unwrap();
             for (name, decision) in [
                 ("Retract", slicer::RetractionDecision::Retract),
-                ("Within sparse fill", slicer::RetractionDecision::Sparse),
+                ("Within internal fill", slicer::RetractionDecision::Infill),
                 ("Direct", slicer::RetractionDecision::Direct),
             ] {
                 info = info.child(prop_row(
@@ -1931,7 +1961,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     group_thousands(r.machine.retraction.wipes.len()),
                 ))
                 .child(prop_row(
-                    "Sparse pairs saved",
+                    "Infill pairs saved",
                     group_thousands(r.machine.retraction.skipped.len()),
                 ))
                 .child(prop_row("Time", duration(r.run.value.retraction_seconds)))
