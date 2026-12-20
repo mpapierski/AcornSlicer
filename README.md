@@ -272,7 +272,8 @@ per layer     contours → regions
               proposals + walls + previous sparse chains + original sparse area → land bridges
 
 per layer     walls + preceding regions and unsplit paths + nozzle → optional wall bands
-              final wall loops + fill paths + seam + routing → local path order
+              walls before band splitting → optional wall nesting
+              final wall loops + nesting + fill paths + seam + routing → local path order
               local path order + sparse paths and area + walls → optional infill links
               current and previous regions → optional hop areas
               regions + adjacent local paths → optional check islands
@@ -526,14 +527,13 @@ untrimmed ends. Each object and layer retains both the clips and the
 resulting polylines. Support checks and bridge landings use the deposited
 segments. Skins and bridge strands retain their own generators.
 
-**Order paths** stores references into the local path sets. It visits
-inner walls first, starting each closed loop at its rear or front vertex
-with the lowest X breaking ties. Air bridges, internal bridges, bottom
-skin, top skin, internal solids and sparse chains follow. **Scanlines**
+**Order paths** stores references into the local path sets. Each wall starts
+at its rear or front vertex with the lowest X breaking ties. **Scanlines**
+visits all inner walls first, followed by outer walls, air bridges, internal
+bridges, bottom skin, top skin, internal solids and sparse chains. It
 alternates raster rows around holes and keeps internal solid paths in
-generation order. **Shorter travel** starts
-with that order and tries the nearest remaining path in batches of up
-to 256 within a wall depth or fill role.
+generation order. **Shorter travel** starts with that order and tries the
+nearest remaining path in batches of up to 256 within a wall depth or fill role.
 It can reverse whole chains and individual solid lines while preserving
 wall winding. The shorter of the nearest-path candidate and the original
 scanlines then gets up to four passes of bounded 2-opt refinement.
@@ -544,18 +544,41 @@ either of their sorted lengths. That rule avoids extra retraction triggers
 during refinement regardless of the configured threshold. The first and last paths are fixed, so XY
 placement and print sequence stay independent of this per-layer decision.
 
+**Wall nesting** runs for Shorter travel with walls enabled. Following
+[Studio's classic perimeter traversal](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PerimeterGenerator.cpp#L470-L504),
+the planner visits inner offsets before their outer walls, accounting for
+holes growing as contours shrink. Disconnected contours, including islands
+inside holes, form separate roots. The tree depends only on the current
+layer's walls before overhang splitting. Seam, infill and placement edits
+reuse it. Missing parents, degenerate loops or more than 1,024 loops on
+a layer leave the original depth-based wall order in place.
+
+The planner compares a walls-only regrouping with a route based on
+[Studio's island grouping](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L5333-L5358).
+Each island's walls precede its fill. A path with endpoints on different
+islands or outside the contours disables the grouped fill candidate.
+Bridges, skins and solids retain their relative order. Sparse chains may
+fit between complete solid passes after their walls. They never split or
+join during ordering. A subset search checks both directions and every
+permutation for up to nine movable sparse chains between fixed neighbours.
+Longer runs use bounded nearest-endpoint and 2-opt searches. A candidate
+must shorten total local XY gaps including changes of feature. Wipes,
+lifts and retractions are planned downstream and can increase on individual
+layers. The retraction reader checks skipped gaps against all walls of the
+layer, including those printed later.
+
 For internal solids the planner follows Studio's
 [nearest eligible path rule](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillFloatingConcentric.cpp#L806-L878).
 Studio derives precedence from adjacent Arachne insets. Here each strip,
 transverse fill or rim raster identifies its own pass. Passes stay in
-generation order. A trimmed loop keeps its position, supported start and
+generation order. A trimmed loop keeps its relative order, supported start and
 winding even when its endpoints differ. Within each run of open strokes
 the planner tries nearest endpoints from both ends of the run and scores
 the two links to neighbouring paths as well as the gaps inside. It refines
 the shortest candidate with the same bounded 2-opt search. Only complete
 paths can reverse. Speed annotations stay on their original edges.
 **Slices → Order paths** compares the summed XY gaps between solid chains
-before and after ordering, excluding entry and exit travel.
+before and after ordering, excluding entry, exit and intervening features.
 
 Shorter travel is the default. Neither policy checks for travel across open
 space or implements collision avoidance. Travel, wiping, retraction and

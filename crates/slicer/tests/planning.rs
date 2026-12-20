@@ -511,3 +511,123 @@ fn shorter_routes_only_permute_existing_deposits_within_roles() {
         assert!(ran(&run(routing)).is_empty());
     }
 }
+
+#[test]
+fn disjoint_islands_keep_local_inner_outer_and_sparse_chains_together() {
+    use slicer::LocalPath;
+    let mut model = Mesh::new();
+    for x in [0., 40., 80.] {
+        let tower = Mesh::cuboid([x, 0., 0.], [x + 12., 12., 4.]);
+        for &[a, b, c] in tower.positions.as_chunks::<3>().0 {
+            model.push_triangle(a, b, c);
+        }
+    }
+    let mut plate = Plate::default();
+    let id = plate.add("three islands", model).unwrap();
+    let s = Slicer::default();
+    let scan = preview(
+        &s,
+        &plate,
+        Planning {
+            routing: Routing::Scanlines,
+            ..Default::default()
+        },
+    );
+    assert!(scan.plan.branches[0].wall_nesting.is_none());
+    let routed = preview(&s, &plate, Planning::default());
+    let b = &routed.plan.branches[0];
+    let tree = b.wall_nesting.as_ref().unwrap();
+    let layer = LayerId(9);
+    assert_eq!(routed.run.layer_output(tree, layer).unwrap().roots.len(), 3);
+    assert_eq!(routed.run.stats(&b.walls.node).computed, 0);
+    assert_eq!(routed.run.stats(&b.connected_infill.node).computed, 0);
+
+    let original = &scan.plate.objects[0].order[layer.0];
+    let part = &routed.plate.objects[0];
+    let order = &part.order[layer.0];
+    assert_eq!(
+        (original.first(), original.last()),
+        (order.first(), order.last())
+    );
+    let walls = &part.walls[layer.0].loops;
+    let chains = &part.connected_infill[layer.0].chains;
+    assert_eq!(chains.len(), 3);
+    assert!(chains.iter().all(|chain| chain.len() > 2));
+    let mut sequence = [vec![], vec![], vec![]];
+    for &path in order.iter() {
+        let (x, role) = match path {
+            LocalPath::Wall { index, seam } => {
+                assert!(original.contains(&path));
+                let wall = &walls[index];
+                (wall.points[seam][0], wall.depth)
+            }
+            LocalPath::Line {
+                fill: Fill::Sparse,
+                index,
+                ..
+            } => (chains[index][0][0], 2),
+            other => panic!("unexpected path {other:?}"),
+        };
+        sequence[(x / 40000) as usize].push(role);
+    }
+    for island in sequence {
+        assert_eq!(island, [1, 0, 2]);
+    }
+    let travel = |r: &Report| {
+        r.machine
+            .print
+            .segments()
+            .filter(|(a, m)| m.layer == layer && a[2] == m.to[2] && m.kind == MoveKind::Travel)
+            .map(|(a, m)| ((a[0] - m.to[0]) as f64).hypot((a[1] - m.to[1]) as f64))
+            .sum::<f64>()
+    };
+    assert!(travel(&routed) < travel(&scan) * 0.6);
+    let deposits = |r: &Report| {
+        let mut edges = HashMap::new();
+        for (mut a, m) in r
+            .machine
+            .print
+            .segments()
+            .filter(|(_, m)| m.kind != MoveKind::Travel)
+        {
+            let mut end = m.to;
+            if matches!(m.kind, MoveKind::Line(_)) && a > end {
+                std::mem::swap(&mut a, &mut end);
+            }
+            *edges
+                .entry((m.kind, a, end, m.width_um, m.height_um))
+                .or_insert(0usize) += 1;
+        }
+        edges
+    };
+    assert_eq!(deposits(&routed), deposits(&scan));
+    assert_eq!(
+        preview(&Slicer::default(), &plate, Planning::default())
+            .gcode
+            .fingerprint(),
+        routed.gcode.fingerprint()
+    );
+
+    let strength = Strength {
+        density: Density::new(32).unwrap(),
+        ..Default::default()
+    };
+    let changed = s
+        .slice(
+            s.plan(&plate, Default::default(), strength, &HashMap::new()),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    assert!(!ran(&changed).contains("Wall nesting"));
+    assert!(ran(&changed).contains("Order paths"));
+    let undo = preview(&s, &plate, Planning::default());
+    assert!(ran(&undo).is_empty());
+    plate.get_mut(id).unwrap().offset[0] += 5.;
+    let moved = preview(&s, &plate, Planning::default());
+    assert!(!ran(&moved).contains("Wall nesting"));
+    assert!(!ran(&moved).contains("Order paths"));
+    assert_eq!(
+        moved.plate.objects[0].order.fingerprint(),
+        part.order.fingerprint()
+    );
+}

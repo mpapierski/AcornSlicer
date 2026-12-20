@@ -102,6 +102,14 @@ def check_lift(moves, start, end, history, shape, label):
               f"Wrong normal lift at {label}")
 
 
+def check_clearance(links, walls):
+    # With island routing some walls are printed after sparse infill.
+    # Test the complete layer, just as the planner does for each link.
+    for link, label in links:
+        check(walls and all(link.distance(w) > radius for w, radius in walls),
+              f"Wall clearance at {label}")
+
+
 def verify(text, ours):
     plan = ours["retraction_checks"]
     settings = ours["settings"]
@@ -130,10 +138,13 @@ def verify(text, ours):
     absolute = relative_e = False
     transfer = []
     walls = []
+    links = []
     for line_number, line in enumerate(text.splitlines(), 1):
         if line == "; CHANGE_LAYER":
+            check_clearance(links, walls)
             layer += 1
-            walls = []
+            walls.clear()
+            links.clear()
         if line.startswith("; FEATURE: "):
             role = line.removeprefix("; FEATURE: ").strip()
             if role == "Custom" and layer:
@@ -192,9 +203,8 @@ def verify(text, ours):
                 check(not step and layer == n and expected == segment and before == role == "Sparse infill"
                       and 1000 <= distance <= 10000, f"Wrong skip at {label}")
                 check(masks[layer].covers(sh.LineString(segment)), f"Outside sparse area at {label}")
-                link = sh.LineString([start[:2], here[:2]])
-                check(walls and all(link.distance(w) > radius for w, radius in walls),
-                      f"Wall clearance at {label}")
+                check(walls, f"Skipped retraction before walls at {label}")
+                links.append((sh.LineString([start[:2], here[:2]]), label))
                 saved += 1
                 longest = max(longest, distance)
             if required:
@@ -217,8 +227,6 @@ def verify(text, ours):
             # Overhang tags can represent either depth. Use the inner
             # limit for those and the full bead radius for named outer walls.
             walls.append((sh.LineString([here[:2], to[:2]]), width / (2 if role == "Outer wall" else 4)))
-        check(role == "Sparse infill" or not last or last[1] != layer or last[2] != "Sparse infill",
-              f"Unexpected deposit after sparse fill at {label}")
         history.append((here, to))
         last = to, layer, role
         here = to
@@ -226,6 +234,7 @@ def verify(text, ours):
         transfer.clear()
     else:
         raise ValueError("Missing end of model")
+    check_clearance(links, walls)
     check(not skips and not lifts and not transfer and changes + 1 == layer, "Incomplete model")
     check(pairs == ours["retractions"] and count == ours["deposition"]["segments"], "Plan count mismatch")
     return dict(pairs=pairs, skipped=saved, longest_mm=longest / 1000, changes=changes, deposits=count, **counts)

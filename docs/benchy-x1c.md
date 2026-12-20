@@ -15,6 +15,39 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Wall and sparse infill routing
+
+The baseline is `97df4ed` with solid ordering already enabled. Studio used
+the same STL and 15% Rectilinear at 0°. Both local runs used **Shorter
+travel**. Model measurements exclude startup and shutdown. Estimated times
+come from each slicer's own motion model.
+
+| Model measurement | Before | Island routing | Studio |
+|---|---:|---:|---:|
+| XY gaps between deposits | 34.01 m | 25.95 m | 21.72 m |
+| Travel including wipes and lifts | 47.64 m | 36.92 m | 28.73 m |
+| Retraction pairs | 2,556 | 2,254 | 2,199 |
+| XY gaps over 10 mm | 1,451 | 1,003 | 854 |
+| Filament in moving deposits | 3,750.83 mm | 3,750.83 mm | 3,861.36 mm |
+| Estimated model time | 30m 27s | 29m 43s | 30m 21s |
+
+The [wall tree](../crates/slicer/src/nesting.rs) and
+[island routing](../crates/slicer/src/planning/islands.rs) reduced travel
+on layer 110 from 409 to 239 mm. Studio used 225 mm. Across the model,
+travel directly between walls fell from 16.71 to 8.10 m and travel between
+sparse chains fell from 8.36 to 2.73 m. These reductions include transfers
+that now change roles. Total travel fell by 10.72 m after counting every
+transfer. The sum of straight XY gaps decreased on 145 layers and increased
+on none. Once wipes and lifts were included, layers 36, 178 and 184 gained
+6.5, 2.8 and 4.7 mm respectively.
+
+The emitted files matched on all 108,526 deposits by layer, role, bead
+width and endpoints, retaining direction on walls. The independent
+readers checked all 2,254 retraction pairs, 11 sparse exceptions and 239
+layer changes. They found no detached layers. The longest sampled free
+fill span was 13.017 mm. This comparison was offline and replay still
+reports 440 commands with unknown firmware effects.
+
 ### Solid path ordering
 
 This comparison uses **15% Rectilinear at 0°** in Studio and the local

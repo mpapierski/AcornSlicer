@@ -1,5 +1,6 @@
 //! FDM motion planning. The local stage refers to immutable geometry by
 //! index. Place deposits, plan transfers, then expand the agreed XYZ routes.
+mod islands;
 use crate::{InfillPaths, LayerId, PlatePaths, Point, WallPaths};
 use mesh::ObjectId;
 use pipeline::{Artifact, Result, Stage};
@@ -125,7 +126,7 @@ pub(crate) struct LayerPaths {
     pub external: Artifact<InfillPaths>,
 }
 
-/// Object-local path order. Both policies keep wall depth, seam and fill roles.
+/// Object-local path order. Both policies keep wall seams and whole chains.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Routing {
     Scanlines,
@@ -140,18 +141,18 @@ pub(crate) struct OrderPaths {
 }
 
 impl Stage for OrderPaths {
-    type Input = LayerPaths;
+    type Input = (Artifact<LayerPaths>, Artifact<crate::WallNesting>);
     type Output = LocalOrder;
     const NAME: &'static str = "Order paths";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         let policy = match self.routing {
             Routing::Scanlines => "alternating scanlines",
-            Routing::Shorter => "nearest paths · route open solids by pass · keep loop seams",
+            Routing::Shorter => "nested walls · island infill · open solids by pass",
         };
         format!("{:?} seam · inner walls first · {policy}", self.seam)
     }
-    fn run(&self, input: &LayerPaths) -> Result<LocalOrder> {
+    fn run(&self, (input, nesting): &Self::Input) -> Result<LocalOrder> {
         let LayerPaths {
             walls,
             sparse,
@@ -160,7 +161,7 @@ impl Stage for OrderPaths {
             solids,
             internal,
             external,
-        } = input;
+        } = &**input;
         let mut order = Vec::new();
         let mut indices: Vec<_> = (0..walls.loops.len()).collect();
         indices.sort_by_key(|&i| Reverse(walls.loops[i].depth));
@@ -195,7 +196,7 @@ impl Stage for OrderPaths {
             [path[0], path[1]]
         });
         if self.routing == Routing::Shorter {
-            shorten(&mut order, input);
+            shorten(&mut order, input, nesting);
         }
         Ok(order)
     }
@@ -333,7 +334,7 @@ fn nearest(paths: &mut [Candidate], mut at: Point) {
     }
 }
 
-fn shorten(order: &mut [LocalPath], input: &LayerPaths) {
+fn shorten(order: &mut [LocalPath], input: &LayerPaths, nesting: &crate::WallNesting) {
     // Preserve both visit endpoints, including orientation. This makes the
     // comparison independent of placement, adjacent layers and print order.
     if order.len() < 3 {
@@ -360,6 +361,7 @@ fn shorten(order: &mut [LocalPath], input: &LayerPaths) {
         a.solid_index().is_none() && same_role(a.path, b.path, walls)
     });
     shorten_solids(&mut paths, &input.solids);
+    islands::improve(&mut paths, input, nesting);
     if before - travel_length(&paths) > 1e-6 {
         for (original, p) in order.iter_mut().zip(paths) {
             *original = p.path;
@@ -394,29 +396,33 @@ fn shorten_solids(paths: &mut [Candidate], solids: &crate::SolidPaths) {
         }
         // Include both links to the already routed neighbours. A cheaper
         // interior is no win if its new exit costs more than it saves.
-        let span = &mut paths[first - 1..=end];
-        let last = span.len() - 1;
-        let mut best = travel_length(span);
-        for from_exit in [false, true] {
-            trial.clear();
-            trial.extend_from_slice(span);
-            let run = &mut trial[1..last];
-            if from_exit {
-                reverse_run(run);
-                nearest(run, span[last].start);
-                reverse_run(run);
-            } else {
-                nearest(run, span[0].end);
-            }
-            let cost = travel_length(&trial);
-            if best - cost > 1e-6 {
-                span.copy_from_slice(&trial);
-                best = cost;
-            }
-        }
-        untangle(span, |_, _| true);
+        shorten_run(&mut paths[first - 1..=end], &mut trial);
         first = end;
     }
+}
+
+// A reversible run and its two fixed neighbours.
+fn shorten_run(span: &mut [Candidate], trial: &mut Vec<Candidate>) {
+    let last = span.len() - 1;
+    let mut best = travel_length(span);
+    for from_exit in [false, true] {
+        trial.clear();
+        trial.extend_from_slice(span);
+        let run = &mut trial[1..last];
+        if from_exit {
+            reverse_run(run);
+            nearest(run, span[last].start);
+            reverse_run(run);
+        } else {
+            nearest(run, span[0].end);
+        }
+        let cost = travel_length(trial);
+        if best - cost > 1e-6 {
+            span.copy_from_slice(trial);
+            best = cost;
+        }
+    }
+    untangle(span, |_, _| true);
 }
 
 fn reverse_run(run: &mut [Candidate]) {

@@ -1416,6 +1416,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             | Selection::WallBands
             | Selection::Islands
             | Selection::WallOffsets
+            | Selection::WallNesting
     );
     let Some(event) = r.run.event(port, local.then_some(layer)) else {
         return info.child(hint("No object at this layer").text_color(rgb(WARN)));
@@ -1443,6 +1444,20 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(hint(
                     "The full offsets also define the interior for skins and infill.",
                 ));
+        }
+        Selection::WallNesting => {
+            let tree = r
+                .run
+                .layer_output(b.wall_nesting.as_ref().unwrap(), layer)
+                .unwrap();
+            if tree.roots.is_empty() {
+                info = info.child(hint("No usable wall groups. Keep depth ordering."));
+            } else {
+                info = info
+                    .child(prop_row("Wall islands", group_thousands(tree.roots.len())))
+                    .child(prop_row("Hole loops", group_thousands(tree.holes())))
+                    .child(hint("Nest inner and outer walls before assigning fill. Seam and infill edits reuse this hierarchy."));
+            }
         }
         Selection::ShellSeams => {
             let paths = r.run.layer_output(&b.solids.seamed, layer).unwrap();
@@ -1508,7 +1523,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 let (before, after) = solid_gaps_mm(solids, paths);
                 info = info
                     .child(prop_row("Solid XY gaps", format!("{before:.1} → {after:.1} mm")))
-                    .child(hint("Between solid paths, before and after ordering. Excludes approach, wipe and lift."));
+                    .child(hint("Direct XY gaps in the solid path sequence. Excludes intervening features, approach, wipe and lift."));
             }
             if let Some(slicer::LocalPath::Wall { index, seam }) = paths.first() {
                 // Seams index the final (possibly subdivided) loops.

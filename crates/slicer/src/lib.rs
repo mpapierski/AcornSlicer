@@ -49,7 +49,9 @@ pub use machine::{
     FilamentPlan, FilamentUsage, FlowDemand, MachinePlan, MachineSettings, MachineStep, Rate,
     RetractionPlan, RetractionSettings, ShellSpeed, SpeedPlan, SpeedSettings, Timing, VolumeStats,
 };
+mod nesting;
 mod planning;
+pub use nesting::WallNesting;
 pub mod procedures;
 pub use planning::{
     DepositPlan, Fill, Gap, LIFT_UM, LineWidths, LocalOrder, LocalPath, Move, MoveKind, Planning, Position,
@@ -367,6 +369,7 @@ pub struct Branch {
     pub perimeters: LayerPort<Perimeters>,
     pub raw_walls: LayerPort<WallPaths>,
     pub walls: LayerPort<WallPaths>,
+    pub wall_nesting: Option<LayerPort<WallNesting>>,
     pub wall_bands: Option<LayerPort<WallBands>>,
     pub raw_interior: LayerPort<Regions>,
     pub interior: LayerPort<Regions>,
@@ -911,7 +914,14 @@ impl Slicer {
                 };
                 SupportBranch::build(settings, &cut, &regions, &checked)
             });
-            let order = paths.map(planning::OrderPaths {
+            // Simplification and overhang splits preserve loop indices. Nest
+            // before splitting so lower-layer support cannot invalidate it.
+            let wall_nesting = (planning.routing == Routing::Shorter && strength.walls > 0)
+                .then(|| walls.map(nesting::NestWalls));
+            let nesting = wall_nesting
+                .clone()
+                .unwrap_or_else(|| paths.context("No wall nesting", |_, _| WallNesting::default()));
+            let order = paths.zip(&nesting).map(planning::OrderPaths {
                 seam: planning.seam,
                 routing: planning.routing,
             });
@@ -974,6 +984,7 @@ impl Slicer {
                 support,
                 infill_links,
                 hop_areas,
+                wall_nesting,
                 order,
             });
         }

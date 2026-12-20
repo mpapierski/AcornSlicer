@@ -13,6 +13,7 @@ pub(crate) enum Selection {
     Geometry(Feature),
     Direction,
     WallOffsets,
+    WallNesting,
     Split,
     Reinforce,
     ShellSeams,
@@ -84,6 +85,7 @@ impl Selection {
             Geometry(f) => f.regions(b).map_or_else(|| node(b, f), |p| &p.node),
             Direction => &b.direction.node,
             WallOffsets => &b.perimeters.node,
+            WallNesting => &b.wall_nesting.as_ref().unwrap().node,
             Split => &b.fill_areas.node,
             ShellSeams => &b.solids.seamed.node,
             Reinforce => &b.vertical_shell.as_ref().unwrap().areas.node,
@@ -523,6 +525,9 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
     if SolidPaths.enabled(b) {
         insert_before(Order, Geometry(SolidPaths));
     }
+    if b.wall_nesting.is_some() {
+        insert_before(Order, WallNesting);
+    }
     if b.vertical_shell.is_some() {
         for (_, _, row) in &mut cards {
             if *row >= 3 {
@@ -909,6 +914,7 @@ impl Slicer {
                                 Geometry(_)
                                     | Direction
                                     | WallOffsets
+                                    | WallNesting
                                     | Split
                                     | Reinforce
                                     | ShellSeams
@@ -1257,6 +1263,9 @@ mod tests {
         assert!(linked(WallOffsets, Geometry(Walls)));
         assert!(linked(WallOffsets, Geometry(Interior)));
         assert!(linked(WallBands, Order));
+        assert!(linked(Geometry(Walls), WallNesting));
+        assert!(linked(WallNesting, Order));
+        assert!(!linked(WallBands, WallNesting));
         assert!(linked(Order, InfillLinks));
         assert!(linked(WallBands, InfillLinks));
         assert!(linked(Geometry(ConnectedInfill), InfillLinks));
@@ -1341,7 +1350,9 @@ mod tests {
                 );
                 assert!(inputs(Order).contains(&Geometry(ConnectedInfill)));
                 assert!(!inputs(Order).contains(&Geometry(Infill)));
-                assert_eq!(inputs(Order).len(), 4);
+                assert_eq!(inputs(WallNesting), [Geometry(Walls)]);
+                assert!(inputs(Order).contains(&WallNesting));
+                assert_eq!(inputs(Order).len(), 5);
                 assert!(inputs(Order).contains(&Geometry(Walls)));
                 assert_eq!(inputs(Plate).len(), if n > 1 { 2 } else { 1 });
                 assert_eq!(inputs(Plate).contains(&Other), n > 1);
