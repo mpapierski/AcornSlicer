@@ -185,13 +185,15 @@ impl WallStarts {
     }
 }
 
+type ClassifiedWalls = (Artifact<WallPaths>, Artifact<Vec<(Segment, WallBand)>>);
+
 #[derive(Hash)]
 pub(crate) struct SelectStarts {
     pub seam: Seam,
     pub gap_um: u32,
 }
 impl Stage for SelectStarts {
-    type Input = (Artifact<WallPaths>, Artifact<Vec<(Segment, WallBand)>>);
+    type Input = ClassifiedWalls;
     type Output = WallStarts;
     const NAME: &'static str = "Wall starts";
     fn settings(&self) -> String {
@@ -216,6 +218,34 @@ impl Stage for SelectStarts {
         size_of::<WallStarts>()
             + out.loops.capacity() * size_of::<WallStart>()
             + out.limits.capacity() * size_of::<(Segment, WallBand)>()
+    }
+}
+
+#[derive(Hash)]
+pub(crate) struct AlignedStarts {
+    pub gap_um: u32,
+}
+
+impl Stage for AlignedStarts {
+    type Input = (Artifact<ClassifiedWalls>, Artifact<Vec<Point>>);
+    type Output = WallStarts;
+    const NAME: &'static str = SelectStarts::NAME;
+
+    fn settings(&self) -> String {
+        SelectStarts {
+            seam: Seam::Aligned,
+            gap_um: self.gap_um,
+        }
+        .settings()
+    }
+
+    fn run(&self, (classified, targets): &Self::Input) -> Result<WallStarts> {
+        let (walls, limits) = &**classified;
+        WallStarts::from_targets(walls, limits, targets, self.gap_um)
+    }
+
+    fn bytes(out: &WallStarts) -> usize {
+        SelectStarts::bytes(out)
     }
 }
 

@@ -88,6 +88,15 @@ impl Slicer {
                             != s.profiles.resolved.inherited.planning.bead_shape)
                             .then_some(value.bead_shape);
                         s.set_job(Ok(job), cx);
+                    } else if value.seam_placement_away_from_overhangs
+                        != s.options.planning.seam_placement_away_from_overhangs
+                    {
+                        let mut job = s.profiles.job.clone();
+                        let enabled = value.seam_placement_away_from_overhangs;
+                        let inherited = s.profiles.resolved.inherited.planning;
+                        job.overrides.seam_placement_away_from_overhangs =
+                            (enabled != inherited.seam_placement_away_from_overhangs).then_some(enabled);
+                        s.set_job(Ok(job), cx);
                     } else if value.seam != s.options.planning.seam {
                         let mut job = s.profiles.job.clone();
                         job.overrides.seam = (value.seam != s.profiles.resolved.inherited.planning.seam)
@@ -194,6 +203,14 @@ impl Slicer {
             .child(
                 row()
                     .child(option(
+                        "aligned",
+                        "Aligned",
+                        Planning {
+                            seam: Seam::Aligned,
+                            ..options
+                        },
+                    ))
+                    .child(option(
                         "rear",
                         "Rear",
                         Planning {
@@ -210,6 +227,19 @@ impl Slicer {
                         },
                     )),
             )
+            .when(options.seam == Seam::Aligned, |panel| {
+                panel
+                    .child(div().mt_2().child("Avoid seams near overhangs"))
+                    .child(row().children(
+                        [("local-seam", "Off", false), ("avoid-overhangs", "On", true)]
+                            .map(|(id, title, enabled)| {
+                                option(id, title, Planning {
+                                    seam_placement_away_from_overhangs: enabled,
+                                    ..options
+                                })
+                            }),
+                    ))
+            })
             .child(div().mt_2().child("Path order"))
             .child(
                 row()

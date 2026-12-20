@@ -221,7 +221,9 @@ let plan = engine.plan_in_area(
 The adapter uses standard-flow entries, one active tool, classic walls and
 rectilinear fill. The process supplies wall resolution, outer and inner
 wall speeds, first-layer speed and first-layer bottom fill speed. Above the
-bed, both skins use the internal solid speed. Unsupported seam modes fall back to rear. Relative
+bed, both skins use the internal solid speed. Imported aligned, back and
+front seams map to Aligned, Rear and Front. Other explicit modes produce
+a warning and fall back to Rear. Relative
 role widths use the base process width. Vendor compatibility expressions
 are listed as unevaluated. The viewport uses plate coordinates. The emitter
 adds the original bed origin once. For the single-tool X1 Carbon policy it
@@ -271,9 +273,14 @@ per layer     contours → regions
               bridge areas + landing mask → air bridges and proposed internal strands
               proposals + walls + previous sparse chains + original sparse area → land bridges
 
+aligned only  object mesh → visibility
+              simplified walls + nozzle → seam candidates per layer
+              candidates + visibility + slice plane + current and previous regions → seam scores
+              all layer scores → object seam alignment → external targets per layer
+              external targets + candidates + simplified walls → all wall targets per layer
 per layer     walls + preceding regions and unsplit paths + nozzle → optional wall bands
               walls before band splitting → optional wall nesting
-              final wall loops + speed bands + seam + gap → wall starts
+              final wall loops + speed bands + targets or fixed seam + gap → wall starts
               wall starts + loops + nesting + fill paths + routing → local path order
               local path order + sparse paths and area + walls → optional infill links
               current and previous regions + base line width → optional hop areas
@@ -528,6 +535,25 @@ bypasses the sweep and uses the original clipped strokes, including their
 untrimmed ends. Each object and layer retains both the clips and the
 resulting polylines. Support checks and bridge landings use the deposited
 segments. Skins and bridge strands retain their own generators.
+
+**Aligned seams** follow [Studio's seam placer](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/SeamPlacer.cpp)
+for classic, single-region objects. In Slices, **Visibility** shows how
+exposed each candidate is on the mesh. **Seam points** includes vertices
+and long-edge midpoints on external contours and holes. **Seam scores**
+uses visibility, corner angle and support from below. **Avoid seams near
+overhangs** extends the penalty by 1 mm along the contour above layer one.
+**Align seams** follows compatible points in both directions from each
+seed. Chains of at least six layers use a weighted cubic spline. Sharp
+corners stay close to the selected vertex. **Seam targets** also shows
+the inner-wall targets, including the adjustment for recessed corners.
+
+Alignment runs once per object. Only the relevant external positions and
+corner references feed each layer's target calculation. XY placement,
+infill, wall speed bands, seam gap and path ordering reuse the alignment.
+Rear, Front and zero-wall jobs skip these five stages. The visibility
+sampler uses the full positive mesh. Mesh reduction, seam painting and
+multi-region embedding are outside this implementation. Tie breaks and
+spline rounding can differ from Studio.
 
 **Wall starts** chooses an entry on each final wall loop. Rear and Front
 pick the corresponding Y extreme, breaking ties by lowest X. **Wall seam

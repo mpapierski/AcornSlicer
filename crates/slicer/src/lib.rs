@@ -388,6 +388,7 @@ pub struct Branch {
     pub walls: LayerPort<WallPaths>,
     pub wall_nesting: Option<LayerPort<WallNesting>>,
     pub wall_bands: Option<LayerPort<WallBands>>,
+    pub seams: Option<seam::SeamStages>,
     pub wall_starts: LayerPort<WallStarts>,
     pub raw_interior: LayerPort<Regions>,
     pub interior: LayerPort<Regions>,
@@ -932,10 +933,30 @@ impl Slicer {
             } else {
                 walls.context("No partial overhangs", |_, _| vec![])
             };
-            let wall_starts = final_walls.zip(&limits).map(wall_starts::SelectStarts {
-                seam: planning.seam,
-                gap_um: planning.seam_gap_um,
+            let seams = (planning.seam == Seam::Aligned && strength.walls > 0).then(|| {
+                seam::build(
+                    &mesh,
+                    &walls,
+                    &regions,
+                    object.offset[2],
+                    seam::AlignedSettings {
+                        nozzle_um: planning.bridges.nozzle_um,
+                        away_from_overhangs: planning.seam_placement_away_from_overhangs,
+                    },
+                )
             });
+            let classified = final_walls.zip(&limits);
+            let gap_um = planning.seam_gap_um;
+            let wall_starts = if let Some(stages) = &seams {
+                classified
+                    .zip(&stages.targets)
+                    .map(wall_starts::AlignedStarts { gap_um })
+            } else {
+                classified.map(wall_starts::SelectStarts {
+                    seam: planning.seam,
+                    gap_um,
+                })
+            };
             reads.bind(&wall_starts.node, [SeamGap]);
             let starts = wall_starts.select("Wall traversals", |a| &a.loops);
             // The audit counts actual deposits, including speed splits.
@@ -1003,6 +1024,7 @@ impl Slicer {
                 raw_walls,
                 walls,
                 wall_bands,
+                seams,
                 wall_starts,
                 raw_interior,
                 interior,

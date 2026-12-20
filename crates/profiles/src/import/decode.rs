@@ -821,6 +821,7 @@ impl Reader<'_> {
                 .into(),
         );
         match self.text("seam_position", 0).as_deref() {
+            Some("aligned") => p.seam = Seam::Aligned,
             Some("front") => p.seam = Seam::Front,
             Some("back" | "rear") | None => {}
             Some(s) => {

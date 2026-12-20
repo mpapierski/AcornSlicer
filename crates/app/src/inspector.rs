@@ -1222,8 +1222,16 @@ fn setting_sources(
     };
     let inputs = report.plan.setting_inputs(producer, LayerId(layer));
     let mut lines = vec![];
-    if key == WallStarts {
-        lines.push(format!("Seam · {}", profile.seam_origin));
+    if key == WallStarts || key == SeamAlignment {
+        lines.push(format!("Seam · {:?} · {}", report.plan.planning.seam, profile.seam_origin));
+    }
+    if key == SeamScores && layer > 0 {
+        let source = if job.overrides.seam_placement_away_from_overhangs.is_some() {
+            "Job override"
+        } else {
+            &job.process.name
+        };
+        lines.push(format!("Avoid seams near overhangs · {source}"));
     }
     if key == Transfers && report.plan.transfer_policy.is_some() && report.plan.planning.hop.height_um > 0 {
         let source = if job.overrides.hop_strategy.is_some() {
@@ -1417,6 +1425,9 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             | Selection::Islands
             | Selection::WallOffsets
             | Selection::WallNesting
+            | Selection::SeamCandidates
+            | Selection::SeamScores
+            | Selection::SeamTargets
             | Selection::WallStarts
     );
     let Some(event) = r.run.event(port, local.then_some(layer)) else {
@@ -1445,6 +1456,16 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(hint(
                     "The full offsets also define the interior for skins and infill.",
                 ));
+        }
+        Selection::SeamVisibility
+        | Selection::SeamCandidates
+        | Selection::SeamScores
+        | Selection::SeamAlignment => {
+            info = walls::seams(info, r, b.seams.as_ref().unwrap(), key, layer);
+        }
+        Selection::SeamTargets => {
+            let targets = r.run.layer_output(&b.seams.as_ref().unwrap().targets, layer).unwrap();
+            info = walls::targets(info, r.run.layer_output(&b.walls, layer).unwrap(), targets);
         }
         Selection::WallStarts => {
             let starts = r.run.layer_output(&b.wall_starts, layer).unwrap();

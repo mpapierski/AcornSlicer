@@ -112,6 +112,7 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
             "retraction_length":["1","9","0.55"],"retract_when_changing_layer":["0","0","1"],"unprintable_filament_types":["","PETG,ABS"]})),
         ("process",json!({"name":"Foundation","instantiation":"false","layer_height":"0.21","resolution":"0.012","elefant_foot_compensation":"0.075","bridge_flow":"0.86","bridge_angle":"135","thick_bridges":"1","infill_wall_overlap":"15%","initial_layer_speed":"50","wall_loops":"3","ensure_vertical_shell_thickness":"enabled",
             "top_shell_thickness":"1.2","bottom_shell_thickness":"0.4","vertical_shell_speed":"75%","seam_gap":"15%",
+            "seam_position":"aligned","seam_placement_away_from_overhangs":"true",
             "detect_narrow_internal_solid_infill":"1","detect_floating_vertical_shell":"true","reduce_infill_retraction_mode":"Auto","line_width":"0.45","sparse_infill_density":"27%"})),
         ("process",json!({"name":"Quality","inherits":"Foundation","wall_loops":2,"compatible_printers":["Dual"],
             "initial_layer_line_width":"110%","outer_wall_line_width":"0.42","print_extruder_id":["1","1","2"],
@@ -177,6 +178,9 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(a.options.planning.widths.outer_um, 420);
     assert_eq!(&*a.origins[&OptionKey::LineWidth], "Foundation");
     assert_eq!(a.options.planning.wall_resolution.max_deviation_um, 12);
+    assert_eq!(a.options.planning.seam, slicer::Seam::Aligned);
+    assert_eq!(&*a.seam_origin, "Foundation");
+    assert!(a.options.planning.seam_placement_away_from_overhangs);
     assert_eq!(a.options.planning.seam_gap_um, 60);
     assert_eq!(&*a.origins[&OptionKey::SeamGap], "Foundation");
     assert_eq!(a.options.planning.infill_overlap_percent, 15);
@@ -184,6 +188,9 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(&*a.origins[&OptionKey::ElephantFoot], "Foundation");
     assert_eq!(&*a.origins[&OptionKey::InfillOverlap], "Foundation");
     let mut edited = job.clone();
+    edited.overrides.seam_placement_away_from_overhangs = Some(false);
+    assert!(!edited.overrides.is_empty());
+    edited.overrides.seam = Some(slicer::Seam::Rear);
     edited.overrides.bead_shape = Some(slicer::BeadShape::Rounded);
     let mut opts = a.options;
     OptionKey::SeamGap.set(&mut opts, 0.);
@@ -195,6 +202,10 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     edited.overrides.capture(OptionKey::ElephantFoot, &opts);
     edited.overrides.capture(OptionKey::InfillOverlap, &opts);
     let resolved = r.resolve(&edited).unwrap();
+    assert_eq!(resolved.options.planning.seam, slicer::Seam::Rear);
+    assert_eq!(&*resolved.seam_origin, "Job override");
+    assert!(!resolved.options.planning.seam_placement_away_from_overhangs);
+    assert!(resolved.inherited.planning.seam_placement_away_from_overhangs);
     assert_eq!(resolved.options.planning.seam_gap_um, 0);
     assert_eq!(resolved.inherited.planning.seam_gap_um, 60);
     assert_eq!(&*resolved.origins[&OptionKey::SeamGap], "Job override");

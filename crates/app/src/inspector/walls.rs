@@ -1,5 +1,6 @@
 //! Top view of one object's wall paths. The starts view shows local
 //! traversals. The order view reads a visit and omits wipes and lifts.
+use super::graph::Selection;
 use crate::widgets::*;
 use gpui::{Div, PathBuilder, canvas, point, prelude::*, px, rgb};
 use slicer::{LayerId, MoveKind, Point, PrintPlan, Segment};
@@ -11,6 +12,8 @@ const START: u32 = 0x65d79c;
 struct Drawing {
     walls: Vec<Segment>,
     gaps: Vec<Segment>,
+    samples: Vec<Point>,
+    highlights: Vec<Point>,
     starts: Vec<Point>,
 }
 
@@ -34,7 +37,186 @@ pub(super) fn starts(info: Div, walls: &slicer::WallPaths, starts: &slicer::Wall
         .child(prop_row("Loop 1 entry", mm(first.entry)))
         .child(prop_row("Loop 1 exit", mm(first.exit)))
         .child(drawing.plot())
-        .child(hint("Green marks entry points before wall ordering. Coordinates are local to the object."))
+        .child(hint(
+            "Green marks entry points before wall ordering. Coordinates are local to the object.",
+        ))
+}
+
+fn microns(xy: [f32; 2]) -> Point {
+    xy.map(|v| (v * 1000.).round() as i64)
+}
+
+fn outlines(candidates: &slicer::seam::Candidates) -> Drawing {
+    let mut drawing = Drawing::default();
+    for perimeter in &candidates.perimeters {
+        let ring = &candidates.points[perimeter.range.clone()];
+        for (a, b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            drawing.walls.push([microns(a.xy_mm), microns(b.xy_mm)]);
+        }
+    }
+    drawing
+}
+
+pub(super) fn seams(
+    mut info: Div,
+    report: &slicer::Report,
+    stages: &slicer::seam::SeamStages,
+    key: Selection,
+    layer: LayerId,
+) -> Div {
+    if key == Selection::SeamVisibility {
+        let field = report.run.output(&stages.visibility).unwrap();
+        info = info
+            .child(prop_row(
+                "Surface samples",
+                group_thousands(field.samples().len()),
+            ))
+            .child(prop_row(
+                "Search radius",
+                format!("{:.3} mm", field.radius_mm),
+            ));
+    }
+    let Some(candidates) = report.run.layer_output(&stages.candidates, layer) else {
+        return info.child(hint("No object at this layer."));
+    };
+    if candidates.points.is_empty() {
+        return info.child(hint("No external loops on this layer."));
+    }
+    let mut drawing = outlines(candidates);
+    let at = |i: usize| microns(candidates.points[i].xy_mm);
+    if key == Selection::SeamCandidates {
+        for p in &candidates.points {
+            if p.midpoint {
+                drawing.highlights.push(microns(p.xy_mm));
+            } else {
+                drawing.samples.push(microns(p.xy_mm));
+            }
+        }
+        let holes = candidates.perimeters.iter().filter(|p| p.hole).count();
+        return info
+            .child(prop_row(
+                "External loops",
+                group_thousands(candidates.perimeters.len()),
+            ))
+            .child(prop_row("Hole loops", group_thousands(holes)))
+            .child(prop_row("Vertices", group_thousands(drawing.samples.len())))
+            .child(prop_row(
+                "Midpoints",
+                group_thousands(drawing.highlights.len()),
+            ))
+            .child(drawing.plot())
+            .child(hint(
+                "Blue marks vertices. Orange marks extra candidates on long edges.",
+            ));
+    }
+    let scores = report.run.layer_output(&stages.scores, layer).unwrap();
+    if key == Selection::SeamVisibility {
+        for (i, score) in scores.points.iter().enumerate() {
+            if score.visibility >= 0.5 {
+                drawing.highlights.push(at(i));
+            } else {
+                drawing.samples.push(at(i));
+            }
+        }
+        return info
+            .child(prop_row("Visible candidates", group_thousands(drawing.highlights.len())))
+            .child(drawing.plot())
+            .child(hint("Surface visibility at this layer’s seam candidates. Orange is at least 50% visible, blue is below 50%."));
+    }
+    if key == Selection::SeamAlignment {
+        return alignment(info, report, stages, layer, scores, drawing);
+    }
+    for (i, score) in scores.points.iter().enumerate() {
+        if score.overhang_mm > 0. {
+            drawing.highlights.push(at(i));
+        } else {
+            drawing.samples.push(at(i));
+        }
+    }
+    drawing
+        .starts
+        .extend(scores.winners.iter().copied().map(at));
+    let winner = scores.points[scores.winners[0]];
+    info.child(prop_row("Candidates", group_thousands(scores.points.len())))
+        .child(prop_row("Overhanging", group_thousands(drawing.highlights.len())))
+        .child(prop_row("Loop 1 penalty", format!("{:.3}", winner.penalty)))
+        .child(prop_row("Loop 1 visibility", format!("{:.1}%", winner.visibility * 100.)))
+        .child(prop_row("Loop 1 overhang", format!("{:.3} mm", winner.overhang_mm)))
+        .child(drawing.plot())
+        .child(hint("Green marks the initial choice on each loop. Orange marks overhangs and blue marks supported points."))
+}
+
+fn alignment(
+    mut info: Div,
+    report: &slicer::Report,
+    stages: &slicer::seam::SeamStages,
+    layer: LayerId,
+    scores: &slicer::seam::Scores,
+    mut drawing: Drawing,
+) -> Div {
+    let alignment = report.run.output(&stages.alignment).unwrap();
+    let aligned = &alignment.layers[layer.0];
+    let mut moved = 0;
+    for (seam, &winner) in aligned.iter().zip(&scores.winners) {
+        let initial = microns(scores.candidates.points[winner].xy_mm);
+        let [x, y, _] = seam.position_mm;
+        let target = microns([x, y]);
+        if initial != target {
+            drawing.highlights.push(initial);
+            drawing.gaps.push([initial, target]);
+            moved += 1;
+        }
+        drawing.starts.push(target);
+    }
+    let active = aligned.iter().filter_map(|s| s.chain).count();
+    info = info
+        .child(prop_row(
+            "Object chains",
+            group_thousands(alignment.chains.len()),
+        ))
+        .child(prop_row("Chains on layer", group_thousands(active)))
+        .child(prop_row("Moved seams", group_thousands(moved)));
+    if let Some(id) = aligned.iter().find_map(|s| s.chain) {
+        let chain = &alignment.chains[id];
+        info = info
+            .child(prop_row(
+                "Chain and layers",
+                format!(
+                    "#{} · {}–{}",
+                    id + 1,
+                    chain.layers.start + 1,
+                    chain.layers.end
+                ),
+            ))
+            .child(prop_row("Seed layer", (chain.seed_layer.0 + 1).to_string()))
+            .child(prop_row("Spline segments", chain.segments.to_string()));
+    }
+    info.child(drawing.plot())
+        .child(hint("Green marks aligned positions. Orange lines start at the initial selections and show how far they moved."))
+}
+
+pub(super) fn targets(info: Div, walls: &slicer::WallPaths, points: &[Point]) -> Div {
+    if points.is_empty() {
+        return info.child(hint("No walls on this layer."));
+    }
+    let mut drawing = Drawing::default();
+    for (wall, &target) in walls.loops.iter().zip(points) {
+        let ring = &wall.points;
+        drawing.walls.extend(
+            ring.iter()
+                .zip(ring.iter().cycle().skip(1))
+                .map(|(&a, &b)| [a, b]),
+        );
+        if wall.depth == 0 {
+            drawing.starts.push(target);
+        } else {
+            drawing.highlights.push(target);
+        }
+    }
+    info.child(prop_row("External targets", group_thousands(drawing.starts.len())))
+        .child(prop_row("Inner targets", group_thousands(drawing.highlights.len())))
+        .child(drawing.plot())
+        .child(hint("Green marks external targets and orange marks inner targets. Wall starts projects each target onto its loop."))
 }
 
 fn visit(plan: &PrintPlan, object: mesh::ObjectId, layer: LayerId) -> Option<Drawing> {
@@ -88,7 +270,13 @@ impl Drawing {
     fn plot(self) -> impl IntoElement {
         let mut min = [i64::MAX; 2];
         let mut max = [i64::MIN; 2];
-        for p in self.walls.iter().flatten() {
+        for p in self
+            .walls
+            .iter()
+            .flatten()
+            .chain(&self.starts)
+            .chain(&self.highlights)
+        {
             for i in 0..2 {
                 min[i] = min[i].min(p[i]);
                 max[i] = max[i].max(p[i]);
@@ -118,17 +306,26 @@ impl Drawing {
                         window.paint_path(path, rgb(color));
                     }
                 }
-                let mut marks = PathBuilder::fill();
-                for &p in &self.starts {
-                    let centre = project(p);
-                    marks.move_to(centre + point(px(0.), px(-3.)));
-                    for (x, y) in [(3., 0.), (0., 3.), (-3., 0.)] {
-                        marks.line_to(centre + point(px(x), px(y)));
+                for (points, radius, color) in [
+                    (&self.samples, 1.8, 0x78baff),
+                    (&self.highlights, 2.2, GAP),
+                    (&self.starts, 3.2, START),
+                ] {
+                    if points.is_empty() {
+                        continue;
                     }
-                    marks.close();
-                }
-                if let Ok(path) = marks.build() {
-                    window.paint_path(path, rgb(START));
+                    let mut marks = PathBuilder::fill();
+                    for &p in points {
+                        let centre = project(p);
+                        marks.move_to(centre + point(px(0.), px(-radius)));
+                        for (x, y) in [(radius, 0.), (0., radius), (-radius, 0.)] {
+                            marks.line_to(centre + point(px(x), px(y)));
+                        }
+                        marks.close();
+                    }
+                    if let Ok(path) = marks.build() {
+                        window.paint_path(path, rgb(color));
+                    }
                 }
             },
         )

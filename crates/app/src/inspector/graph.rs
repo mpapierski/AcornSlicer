@@ -14,6 +14,11 @@ pub(crate) enum Selection {
     Direction,
     WallOffsets,
     WallNesting,
+    SeamVisibility,
+    SeamCandidates,
+    SeamScores,
+    SeamAlignment,
+    SeamTargets,
     WallStarts,
     Split,
     Reinforce,
@@ -88,6 +93,11 @@ impl Selection {
             Direction => &b.direction.node,
             WallOffsets => &b.perimeters.node,
             WallNesting => &b.wall_nesting.as_ref().unwrap().node,
+            SeamVisibility => &b.seams.as_ref().unwrap().visibility.node,
+            SeamCandidates => &b.seams.as_ref().unwrap().candidates.node,
+            SeamScores => &b.seams.as_ref().unwrap().scores.node,
+            SeamAlignment => &b.seams.as_ref().unwrap().alignment.node,
+            SeamTargets => &b.seams.as_ref().unwrap().targets.node,
             WallStarts => &b.wall_starts.node,
             Split => &b.fill_areas.node,
             ShellSeams => &b.solids.seamed.node,
@@ -187,6 +197,9 @@ impl Selection {
             WallOffsets | Geometry(Feature::Walls) if b.strength.walls == 1 => "1 wall".into(),
             WallOffsets | Geometry(Feature::Walls) => format!("{} walls", b.strength.walls),
             Geometry(Feature::Infill) => format!("{}% infill", b.strength.density.percent()),
+            SeamVisibility => "Visibility".into(),
+            SeamCandidates => "Seam points".into(),
+            SeamAlignment => "Align seams".into(),
             Geometry(Feature::TopMask) => format!("Top mask · {}", b.strength.top_layers),
             Geometry(Feature::BottomMask) => format!("Bottom mask · {}", b.strength.bottom_layers),
             Geometry(Feature::SolidPaths) if b.solids.detect_floating => "Floating shells".into(),
@@ -585,16 +598,31 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         .map(|c| c.2)
         .min()
         .unwrap();
-    let bands = usize::from(b.wall_bands.is_some());
+    // Alignment and dynamic speed bands branch independently from
+    // simplified loops. Only the final start selection needs both.
+    let rows = if b.seams.is_some() {
+        4
+    } else {
+        usize::from(b.wall_bands.is_some())
+    };
     for (_, _, row) in &mut cards {
         if *row >= start {
-            *row += 1 + bands;
+            *row += 1 + rows;
         }
     }
-    if b.wall_bands.is_some() {
-        cards.push((WallBands, 0, start));
+    if b.seams.is_some() {
+        cards.extend([
+            (SeamCandidates, 0, start),
+            (SeamVisibility, 2, start),
+            (SeamScores, 1, start + 1),
+            (SeamAlignment, 1, start + 2),
+            (SeamTargets, 1, start + 3),
+        ]);
     }
-    cards.push((WallStarts, 1, start + bands));
+    if b.wall_bands.is_some() {
+        cards.push((WallBands, 0, start + rows - 1));
+    }
+    cards.push((WallStarts, 1, start + rows));
     let travel_row = cards.iter().find(|c| c.0 == Travel).unwrap().2;
     for (key, _, row) in &mut cards {
         if *row >= travel_row && *key != Schedule {
@@ -927,6 +955,11 @@ impl Slicer {
                                     | Direction
                                     | WallOffsets
                                     | WallNesting
+                                    | SeamCandidates
+                                    | SeamVisibility
+                                    | SeamScores
+                                    | SeamAlignment
+                                    | SeamTargets
                                     | WallStarts
                                     | Split
                                     | Reinforce
@@ -1159,6 +1192,7 @@ mod tests {
         };
         o.machine.speed.overhang_wall_mm_s = Some(10);
         o.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10];
+        o.seam = slicer::Seam::Aligned;
         o.wall_resolution.max_deviation_um = 12;
         o.elephant_foot_um = 150;
         o.bridges.enabled = true;
@@ -1240,6 +1274,20 @@ mod tests {
         assert!(linked(Geometry(Walls), WallBands));
         assert!(linked(WallBands, Islands));
         assert!(linked(WallBands, WallStarts));
+        assert!(linked(Geometry(Walls), SeamCandidates));
+        assert!(linked(Geometry(Regions), SeamScores));
+        assert!(linked(SeamVisibility, SeamScores));
+        assert!(linked(SeamCandidates, SeamScores));
+        assert!(linked(SeamScores, SeamAlignment));
+        assert!(linked(SeamAlignment, SeamTargets));
+        assert!(linked(SeamCandidates, SeamTargets));
+        assert!(linked(Geometry(Walls), SeamTargets));
+        assert!(linked(SeamTargets, WallStarts));
+        assert!(!linked(WallBands, SeamCandidates));
+        assert!(!linked(SeamAlignment, Order));
+        for key in [SeamVisibility, SeamCandidates, SeamScores, SeamAlignment, SeamTargets] {
+            let _ = super::super::stage_detail(&r, &r.plan.branches[0], key, LayerId(0));
+        }
         assert!(linked(WallStarts, Islands));
         assert!(linked(WallStarts, Order));
         assert!(linked(WallStarts, Overhangs));
@@ -1374,6 +1422,10 @@ mod tests {
                 assert_eq!(inputs(WallNesting), [Geometry(Walls)]);
                 assert!(inputs(Order).contains(&WallNesting));
                 assert_eq!(inputs(WallStarts), [Geometry(Walls)]);
+                assert!(!cards.iter().any(|c| matches!(
+                    c.key,
+                    SeamVisibility | SeamCandidates | SeamScores | SeamAlignment | SeamTargets
+                )));
                 assert!(inputs(Order).contains(&WallStarts));
                 assert_eq!(inputs(Order).len(), 6);
                 assert!(inputs(Order).contains(&Geometry(Walls)));

@@ -183,6 +183,12 @@ pub(super) fn parts(
         "additional_fan_full_speed_layer":["0"],
         "layer_height":o.slice.layer_height.to_string(),"initial_layer_print_height":o.slice.first_layer_height.to_string(),
         "line_width":mm(p.widths.base_um).to_string(),
+        "seam_position":match p.seam {
+            slicer::Seam::Aligned => "aligned",
+            slicer::Seam::Rear => "back",
+            slicer::Seam::Front => "front",
+        },
+        "seam_placement_away_from_overhangs":if p.seam_placement_away_from_overhangs {"1"} else {"0"},
         "seam_gap":format!("{}%", 100. * f64::from(p.seam_gap_um) / f64::from(tool.nozzle_um)),
         "wall_loops":o.strength.walls.to_string(),"top_shell_layers":o.strength.top_layers.to_string(),
         "bottom_shell_layers":o.strength.bottom_layers.to_string(),
@@ -193,6 +199,9 @@ pub(super) fn parts(
         "vertical_shell_speed":[p.machine.speed.vertical_shell.to_string()],
         "top_shell_thickness":mm(p.top_shell_thickness_um).to_string(),
         "bottom_shell_thickness":mm(p.bottom_shell_thickness_um).to_string(),
+        "enable_support":"0","enable_arc_fitting":"0",
+    });
+    let motion = json!({
         "reduce_infill_retraction_mode":"Auto",
         "retract_when_changing_layer":[if p.machine.retraction.on_layer_change {"1"} else {"0"}],
         "retraction_minimum_travel":[mm(p.machine.retraction.min_travel_um).to_string()],
@@ -211,12 +220,10 @@ pub(super) fn parts(
         "overhang_4_4_speed":[p.machine.speed.overhang_bands_mm_s[3].to_string()],
         "overhang_totally_speed":[p.machine.speed.overhang_wall_mm_s.unwrap_or(0).to_string()],
         "bridge_speed":[p.machine.speed.bridge_mm_s.to_string()],
-        "enable_support":"0","enable_arc_fitting":"0",
     });
-    project
-        .as_object_mut()
-        .unwrap()
-        .extend(process.as_object().unwrap().clone());
+    for mut settings in [process, motion] {
+        project.as_object_mut().unwrap().append(settings.as_object_mut().unwrap());
+    }
     let estimate = &report.run.value;
     let seconds = estimate.seconds().ceil() as u64;
     let grams = estimate.volume_mm3 * density / 1000.;

@@ -27,6 +27,8 @@ pub struct Planning {
     pub elephant_foot_um: u32,
     pub wall_resolution: crate::WallResolution,
     pub seam: Seam,
+    /// Spread overhang penalties along external walls when aligning seams.
+    pub seam_placement_away_from_overhangs: bool,
     /// Resolved length to trim from the end of each wall. Zero keeps loops closed.
     pub seam_gap_um: u32,
     pub routing: Routing,
@@ -71,6 +73,7 @@ pub enum Seam {
     #[default]
     Rear,
     Front,
+    Aligned,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

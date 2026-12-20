@@ -1003,6 +1003,7 @@ fn main() -> Result<(), String> {
         "bed": format!("{:?}",resolved.bed_surface),
         "walls": o.strength.walls,
         "seam_position": format!("{:?}",o.planning.seam),
+        "seam_placement_away_from_overhangs": o.planning.seam_placement_away_from_overhangs,
         "seam_gap_um": o.planning.seam_gap_um,
         "bead_shape": format!("{:?}",o.planning.bead_shape),
         "bridges": o.planning.bridges.enabled,
