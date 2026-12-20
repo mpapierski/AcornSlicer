@@ -15,6 +15,38 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Auto lifts and seam gaps
+
+These offline runs isolate two changes from `9055a38`. All four local
+runs use Rear seams and **Shorter travel**. Studio uses Aligned seams.
+All runs use 15% Rectilinear at 0°. Travel includes wipes and lifts between
+deposits. XY gaps measure the straight distance from the previous extrusion
+end to the next start. The spiral column excludes the 239 layer changes
+that used spiral lifts in every file.
+
+| Model measurement | XY gaps | Travel | Same-layer spirals | Retraction pairs | Deposited filament |
+|---|---:|---:|---:|---:|---:|
+| Before | 25.947 m | 36.915 m | 534 | 2,254 | 3,750.83 mm |
+| 0.060 mm seam gap only | 26.028 m | 37.030 m | 533 | 2,258 | 3,747.99 mm |
+| Auto lift change only | 25.947 m | 34.127 m | 168 | 2,254 | 3,750.83 mm |
+| Both changes | 26.028 m | 34.242 m | 167 | 2,258 | 3,747.99 mm |
+| Studio | 21.722 m | 28.730 m | 50 | 2,199 | 3,861.36 mm |
+
+With the same 0.060 mm seam gap, the revised overhang masks and pre-wipe
+crossing test changed 389 spirals to slopes and 23 slopes to spirals.
+That removed 2.788 m of travel.
+The XY gaps, retraction count and deposited filament were unchanged.
+Of the remaining 4.306 m difference in direct XY gaps, 3.131 m came
+from consecutive walls on the same layer. Layer changes were 0.870 m
+shorter here than in Studio.
+
+The [comparison example](../crates/profiles/examples/compare_x1c.rs)
+accepts `SLICER_COMPARE_REAR_SEAM=1` and `SLICER_COMPARE_CLOSED_WALLS=1`
+independently. The independent retraction and island checks on the combined
+run verified 2,258 pairs, 11 sparse exceptions and 108,496 deposits and
+found no detached layers. Replay reported zero errors and 440 unknown
+firmware effects.
+
 ### Wall and sparse infill routing
 
 The baseline is `97df4ed` with solid ordering already enabled. Studio used
