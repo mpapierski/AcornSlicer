@@ -122,8 +122,8 @@ and contributors. See the [port notes](crates/slicer/src/connect.rs).
     paths share a cooling interval. **Do not send the preview to a printer.**
 
 The Slices graph follows the typed port dependencies. It expands one object
-at a time and groups the other branches at the input to **Plate**. Dashed
-lines carry scan direction. **Ran** (amber) counts computations, **Joined**
+at a time and groups other branches where scheduling, route selection and
+assembly combine objects. Dashed lines carry scan direction. **Ran** (amber) counts computations, **Joined**
 (blue) counts requests sharing work in progress, and **Cached** (green)
 counts ready results. Each card covers the entire request, with amber taking
 priority when some layers ran. Click a node to see the selected layer’s
@@ -281,13 +281,15 @@ aligned only  object mesh → visibility
 per layer     walls + preceding regions and unsplit paths + nozzle → optional wall bands
               walls before band splitting → optional wall nesting
               final wall loops + speed bands + targets or fixed seam + gap → wall starts
-              wall starts + loops + nesting + fill paths + routing → local path order
-              local path order + sparse paths and area + walls → optional infill links
+              wall starts + loops + nesting + fill paths + routing → baseline order
+              baseline order + local geometry and nesting → optional route candidates
               current and previous regions + base line width → optional hop areas
               regions + adjacent deposited paths including trimmed walls → optional check islands
               top skin + next regions → optional exposed tops
-plate         local paths + order + instance IDs + XY offsets → plate paths
-              nonempty visits + print sequence → schedule
+plate         nonempty baseline orders + print sequence → schedule
+              schedule + candidate endpoints and costs + relative XY → optional route selection
+per layer     selected order + sparse paths and area + walls → optional infill links
+plate         local paths + selected orders + instance IDs + XY offsets → plate paths
               plate paths + schedule → deposits and gaps
               gaps + placed infill links + retraction policy → optional retract gaps
               deposits + retract gaps + wipe distance → optional wipe paths
@@ -564,7 +566,8 @@ when the field is absent, or 0.060 mm on a 0.4 mm nozzle. Explicit zero
 still wins. Built-in profiles keep zero. Changing the gap reuses the
 wall offsets, nesting and fill. Contact checks and overhang speeds follow
 the surviving directed pieces. Select **Wall starts** in Slices to see local
-entry points and **Order paths** to see direct XY gaps between walls.
+entry points and **Select routes** to see the winning wall-to-wall gaps
+under Shorter travel.
 
 **Order paths** stores references into the local path sets. **Scanlines**
 visits all inner walls first, followed by outer walls, air bridges, internal
@@ -580,8 +583,9 @@ depth, preserving internal travel distances. This 2-opt pass skips
 gapped walls because their entry and exit differ and winding is fixed.
 A reversal must shorten the combined entrance and exit without increasing
 either of their sorted lengths. That rule avoids extra retraction triggers
-during refinement regardless of the configured threshold. The first and last paths are fixed, so XY
-placement and print sequence stay independent of this per-layer decision.
+during refinement regardless of the configured threshold. This baseline
+keeps the first and last paths fixed. The next local stage can offer
+alternatives with other entries and exits.
 
 **Wall nesting** runs for Shorter travel with walls enabled. Following
 [Studio's classic perimeter traversal](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PerimeterGenerator.cpp#L470-L504),
@@ -615,8 +619,7 @@ It respects the nesting order of contours and holes, walking through
 ancestors outside the window. Where the depth-based fallback conflicts
 with nesting, the search can keep that island's existing subsequence or
 restore tree order. Only strict improvements replace the current route.
-Fill paths, visit endpoints and seam locations stay fixed. This is a
-local optimization and does not guarantee a shortest route for the plate.
+Fill paths, visit endpoints and seam locations stay fixed during this pass.
 
 For internal solids the planner follows Studio's
 [nearest eligible path rule](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillFloatingConcentric.cpp#L806-L878).
@@ -631,15 +634,49 @@ paths can reverse. Speed annotations stay on their original edges.
 **Slices → Order paths** compares the summed XY gaps between solid chains
 before and after ordering, excluding entry, exit and intervening features.
 
-Shorter travel is the default. Neither policy checks for travel across open
-space or implements collision avoidance. Travel, wiping, retraction and
-lift planning operate on the gaps between paths.
+### Selecting routes across visits
 
-**Plate** combines these references with the geometry, layer heights and XY
-placements. **Schedule** reads just the nonempty object and layer addresses.
-By layer visits objects in plate order at each height. By object exhausts
-each object’s layers before starting the next. If the sequence changes but
-the visits stay identical, travel can still be reused.
+**Shorter travel** is the default. In **Slices → Local routes**, use the
+arrows to inspect up to eight [candidate orders](crates/slicer/src/planning/routes.rs)
+per object and layer. Green and blue mark the local entry and exit. Orange
+shows direct XY gaps. Route 1 always retains the baseline. Each alternative
+references the same paths by index and orientation. Previewing a different
+route leaves the selected order and G-code unchanged.
+
+The subset search opens either end of a visit, keeping the neighbouring
+path at the other side of the window fixed when present. It searches up to
+nine consecutive walls, sparse chains or open solids in the same pass.
+For an open entry it walks the dependencies and directed costs backwards.
+Wall winding, seams and the order of holes relative to their enclosing
+contours still apply. Missing wall nesting leaves the wall order unchanged.
+Bridges, skins and trimmed solid loops stay fixed. Disjoint windows can
+combine. The shortlist keeps the baseline, the cheapest internal route and
+a range of endpoints that could shorten links to neighbouring visits.
+
+**Schedule** reads just the nonempty object and layer addresses. By layer
+visits objects in plate order at each height. By object exhausts each
+object’s layers before starting the next. **Select routes** then minimizes
+the sum of internal XY gaps and straight exit-to-entry distances between
+consecutive visits. It uses dynamic programming over the fixed schedule,
+with at most 64 transitions per adjacent pair. The first approach and
+final parking move are excluded. The search is exact over the retained
+candidates. On ties it prefers earlier indices, keeping the baseline if it
+costs the same. A visit can have longer internal gaps if the surrounding
+links save more. Inspect the chosen visit to see this trade-off, cumulative
+cost and the plate saving. Wipe, lift and retraction decisions still happen
+downstream. Actual travel and print time can increase. Neither routing
+policy checks travel across open space or implements collision avoidance.
+
+Changing XY placement or print sequence reuses local candidates. Translating
+all instances together on the micrometre grid also reuses the selection.
+The selector reads only the schedule, relative positions, endpoints and
+costs. **Plate** combines the chosen order with geometry, layer heights and
+absolute placements. Sparse link checks receive just their layer's chosen
+order and local geometry. **Scanlines** bypasses both new stages.
+
+In Rust, `Branch::order` is the baseline. `Branch::route_candidates` and
+`Plan::route_selection` expose the optional stages. Candidate indices are
+zero-based. `PlacedPaths::order` is the actual order used for deposits.
 
 **Deposits** places ordered strokes in integer micrometres on the plate.
 Each gap records the two endpoints, the next deposit index and any
@@ -755,8 +792,8 @@ illustrative and have no association with a specific printer.
   the sparse area and clearance from the actual walls. A link can skip the
   pair only within one layer of one object, over at most 10 mm inside the
   sparse area. The policy requires two or more walls and closed skins.
-  Moving instances or editing the travel threshold reuses these local
-  decisions. The fixed lift override and disabled retraction or reduction omit this stage.
+  Editing the travel threshold reuses these local decisions. After a
+  placement or sequence edit, only a changed order can invalidate them. The fixed lift override and disabled retraction or reduction omit this stage.
 - Under **Process → Global → Speed → Feature acceleration**, set the default,
   first layer, outer and inner walls, top surface, sparse infill, travel,
   first-layer travel and short approaches to outer walls in mm/s². Zero
@@ -1380,7 +1417,11 @@ cargo run -p profiles --example compare_x1c -- 3DBenchy.stl plate_1.gcode 38 39 
 The example resolves the installed profiles and writes JSON to stdout.
 Set `SLICER_COMPARE_CACHE=1` for a warm run and a shutdown-only edit.
 For aligned profiles this also logs cache statistics from visibility through
-path ordering. `ours.aligned_seams` reports candidate and chain counts,
+path ordering. `ours.routing` reports the baseline and selected XY totals,
+the count of changed visits and the alternatives available on each visit.
+`gaps.wall_to_wall_xy_mm_by_layer` and `gaps.incoming_xy_mm_by_layer` record
+the direct wall gaps and approaches from the previous layer in each listing.
+`ours.aligned_seams` reports candidate and chain counts,
 how often the chain search replaced the initial choice, and the number of
 open wall loops. `SLICER_COMPARE_REAR_SEAM=1` selects Rear and
 `SLICER_COMPARE_CLOSED_WALLS=1` sets the wall gap to zero independently.

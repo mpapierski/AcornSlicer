@@ -468,8 +468,43 @@ fn infill_exceptions_only_remove_eligible_pairs_and_reuse_local_geometry() {
     options.machine.retraction.speed_mm_s = 25;
     plate.duplicate(id).unwrap();
     let two = with_strength(&s, &plate, options, strength);
-    assert_eq!(two.machine.retraction.skipped.len(), ret.skipped.len() * 2);
-    assert_eq!((links(&two, 0), links(&two, 1)), (0, 0));
+    // Copies can now have different sparse adjacencies. Every eligible
+    // gap over this fixture's threshold must be skipped on its own visit.
+    let check_skips = |r: &Report| {
+        let expected = r
+            .plan
+            .branches
+            .iter()
+            .enumerate()
+            .map(|(slot, b)| {
+                let links = b.infill_links.as_ref().unwrap();
+                (0..r.plate.objects[slot].order.len())
+                    .map(|i| {
+                        r.run
+                            .layer_output(links, slicer::LayerId(i))
+                            .unwrap()
+                            .eligible
+                            .iter()
+                            .filter(|[a, b]| {
+                                (a[0] - b[0]).pow(2) + (a[1] - b[1]).pow(2) >= 2000_i64.pow(2)
+                            })
+                            .count()
+                    })
+                    .sum::<usize>()
+            })
+            .sum::<usize>();
+        assert!(expected > 0);
+        assert_eq!(r.machine.retraction.skipped.len(), expected);
+    };
+    check_skips(&two);
+    for b in &two.plan.branches {
+        assert_eq!(
+            two.run
+                .stats(&b.route_candidates.as_ref().unwrap().node)
+                .computed,
+            0
+        );
+    }
     let overrides = [(
         id,
         slicer::Overrides {
@@ -486,8 +521,9 @@ fn infill_exceptions_only_remove_eligible_pairs_and_reuse_local_geometry() {
         options,
     );
     let changed = s.slice(plan, &AtomicBool::new(false)).unwrap();
-    assert_eq!(links(&changed, 1), 0);
-    assert_eq!(changed.machine.retraction.skipped.len(), ret.skipped.len());
+    let unchanged = changed.plan.branches[1].route_candidates.as_ref().unwrap();
+    assert_eq!(changed.run.stats(&unchanged.node).computed, 0);
+    check_skips(&changed);
     assert!(
         changed
             .machine

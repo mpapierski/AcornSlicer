@@ -36,7 +36,7 @@ pub(super) fn refine(paths: &mut [Candidate], tree: &WallNesting) {
 // Return the mask of walls in this subtree that belong to this window.
 // Walk through absent ancestors too. A contour follows *all* descendants,
 // a hole precedes them, even if a fixed anchor removed an intermediate wall.
-fn prerequisites(
+pub(super) fn prerequisites(
     index: usize,
     tree: &WallNesting,
     window: &[Candidate],

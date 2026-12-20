@@ -198,6 +198,7 @@ struct Slicer {
     pipeline_open: bool,
     summary_scroll: gpui::ScrollHandle,
     inspection: Option<inspector::Selection>,
+    route_index: Option<usize>,
     procedure_view: inspector::ProcedureView,
     graph_object: Option<ObjectId>,
     warning_index: usize,
@@ -266,6 +267,7 @@ impl Slicer {
             pipeline_open: true,
             summary_scroll: gpui::ScrollHandle::new(),
             inspection: None,
+            route_index: None,
             procedure_view: Default::default(),
             graph_object: None,
             warning_index: 0,
@@ -546,6 +548,7 @@ impl Slicer {
         let previous_top_z = self.viewed_z().or(self.slices.anchor_z.take());
         self.slices.anchor_z = None;
         let last = shown.saturating_sub(1);
+        self.route_index = None;
         self.top_layer = match previous_top_z {
             None => last,
             Some(z) => sliced.layers[..shown]
@@ -620,6 +623,7 @@ impl Slicer {
                 self.summary_scroll.scroll_to_bottom();
             }
             self.top_layer = layer;
+            self.route_index = None;
             self.changed(cx);
         }
     }

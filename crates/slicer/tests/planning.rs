@@ -91,6 +91,8 @@ fn seams_rotate_closed_walls_and_fill_snakes_in_local_space() {
             "Plate",
             "Print job",
             "Retraction",
+            "Route candidates",
+            "Select routes",
             "Timing",
             "Transfers",
             "Travel",
@@ -98,10 +100,21 @@ fn seams_rotate_closed_walls_and_fill_snakes_in_local_space() {
             "Wall starts"
         ])
     );
-    assert_eq!(
-        front.plate.objects[0].order.fingerprint(),
-        front.plate.objects[1].order.fingerprint()
-    );
+    // Identical instances share the alternatives, even if their neighbours
+    // make different routes win.
+    for i in 0..front.layers.len() {
+        let routes = |slot: usize| {
+            front
+                .run
+                .layer_output(
+                    front.plan.branches[slot].route_candidates.as_ref().unwrap(),
+                    LayerId(i),
+                )
+                .unwrap()
+                .fingerprint()
+        };
+        assert_eq!(routes(0), routes(1));
+    }
     assert_eq!(
         front.plate.objects[0].walls.fingerprint(),
         r.plate.objects[0].walls.fingerprint()
@@ -135,9 +148,11 @@ fn schedules_have_real_visits_and_continuous_travel_across_objects() {
             "Kinematics",
             "Layer times",
             "Motion limits",
+            "Plate",
             "Print job",
             "Retraction",
             "Schedule",
+            "Select routes",
             "Speed",
             "Thermal",
             "Timing",
@@ -302,6 +317,7 @@ fn translation_and_undo_reuse_local_order_and_visits() {
             "Plate",
             "Print job",
             "Retraction",
+            "Select routes",
             "Timing",
             "Transfers",
             "Travel",
@@ -337,6 +353,12 @@ fn empty_layers_add_no_visits_or_synthetic_origin_moves() {
     let plan = s.plan(&p, SliceSettings::default(), no_paths, &HashMap::new());
     let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
     assert!(r.run.output(&r.plan.schedule).unwrap().is_empty());
+    let selected = r
+        .run
+        .output(r.plan.route_selection.as_ref().unwrap())
+        .unwrap();
+    assert!(selected.decisions.is_empty());
+    assert_eq!(selected.total_nm(), 0);
     assert_eq!(r.machine.print.start, None);
     assert!(r.machine.print.moves.is_empty());
     assert_eq!(r.machine.print.start_of(0), None);
@@ -478,7 +500,14 @@ fn shorter_routes_only_permute_existing_deposits_within_roles() {
     };
     let old = travel(&baseline);
     let new = travel(&routed);
-    assert!(new.iter().zip(&old).all(|(a, b)| *a <= b + 1e-8));
+    let selected = routed
+        .run
+        .output(routed.plan.route_selection.as_ref().unwrap())
+        .unwrap();
+    assert!(selected.total_nm() <= selected.baseline_nm);
+    assert!(
+        (new.iter().sum::<f64>() * 1000. - selected.total_nm() as f64).abs() <= new.len() as f64
+    );
     assert!(new.iter().sum::<f64>() < old.iter().sum::<f64>());
     let deposits = |r: &Report| {
         let mut features = Vec::new();
@@ -493,7 +522,9 @@ fn shorter_routes_only_permute_existing_deposits_within_roles() {
             if matches!(m.kind, MoveKind::Line(_)) && a > b {
                 std::mem::swap(&mut a, &mut b);
             }
-            features.push((m.layer, m.kind));
+            if let MoveKind::Line(fill) = m.kind {
+                features.push((m.layer, fill));
+            }
             *segments
                 .entry((m.layer, m.kind, m.width_um, m.height_um, a, b))
                 .or_insert(0usize) += 1;
@@ -501,12 +532,21 @@ fn shorter_routes_only_permute_existing_deposits_within_roles() {
         (features, segments)
     };
     assert_eq!(deposits(&baseline), deposits(&routed));
-    for (a, b) in baseline.plate.objects[0]
-        .order
-        .iter()
-        .zip(routed.plate.objects[0].order.iter())
-    {
-        assert_eq!((a.first(), a.last()), (b.first(), b.last()));
+    assert!(baseline.plan.route_selection.is_none());
+    assert!(baseline.plan.branches[0].route_candidates.is_none());
+    for (i, scan) in baseline.plate.objects[0].order.iter().enumerate() {
+        let routes = routed
+            .run
+            .layer_output(
+                routed.plan.branches[0].route_candidates.as_ref().unwrap(),
+                LayerId(i),
+            )
+            .unwrap();
+        let fallback = &routes.orders[0];
+        assert_eq!(
+            (scan.first(), scan.last()),
+            (fallback.first(), fallback.last())
+        );
     }
     for routing in [Routing::Scanlines, Routing::Shorter] {
         assert!(ran(&run(routing)).is_empty());
@@ -678,9 +718,23 @@ fn aligned_gapped_islands_preserve_wall_bands_and_reuse_order_after_motion_edits
     );
     for (layer, order) in part.order.iter().enumerate() {
         let baseline = &original.order[layer];
+        let routes = routed
+            .run
+            .layer_output(
+                routed.plan.branches[0].route_candidates.as_ref().unwrap(),
+                LayerId(layer),
+            )
+            .unwrap();
+        let fixed = &routes.orders[0];
         assert_eq!(
-            (order.first(), order.last()),
+            (fixed.first(), fixed.last()),
             (baseline.first(), baseline.last())
+        );
+        assert!(
+            routes
+                .orders
+                .iter()
+                .any(|o| o.fingerprint() == order.fingerprint())
         );
         assert!(part.wall_starts[layer].iter().all(|w| w.entry != w.exit));
         assert_eq!(order.len(), baseline.len());

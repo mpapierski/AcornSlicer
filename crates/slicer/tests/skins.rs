@@ -340,6 +340,8 @@ fn edits_are_scoped_to_their_stage_and_object_and_undo_is_warm() {
                 "Infill"
                     | "Connect infill"
                     | "Order paths"
+                    | "Route candidates"
+                    | "Select routes"
                     | "Plate"
                     | "Deposits"
                     | "Transfers"

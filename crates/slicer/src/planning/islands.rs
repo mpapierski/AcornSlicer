@@ -9,7 +9,7 @@ use super::{Candidate, Fill, LayerPaths, LocalPath, shorten_run, squared, travel
 use crate::{Point, WallNesting};
 
 // At most 9,216 subset/end states with two orientations per path.
-const EXACT_LIMIT: usize = 9;
+pub(super) const EXACT_LIMIT: usize = 9;
 
 fn sparse(p: &Candidate) -> bool {
     matches!(
@@ -43,17 +43,46 @@ fn shorten_sparse(paths: &mut [Candidate]) {
     }
 }
 
-// Held–Karp between two fixed neighbours. A bit represents one path,
-// even when a sparse chain offers two orientations. A wall has only
-// one orientation and may require other walls to have been visited.
-fn exact(span: &mut [Candidate], required: &[usize; EXACT_LIMIT]) {
-    let reversible = sparse(&span[1]);
-    let orientations = if reversible { 2 } else { 1 };
-    let n = span.len() - 2;
+// A subset/end table can answer both a fixed-neighbour query and one
+// query per free endpoint. One bit covers both directions of an open path.
+struct Subsets {
+    choices: Vec<Candidate>,
+    table: Vec<(f64, usize)>,
+    orientations: usize,
+    full: usize,
+}
+
+impl Subsets {
+    fn endings(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
+        self.table[self.full * self.choices.len()..]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &(cost, _))| cost.is_finite().then_some((i, cost)))
+    }
+
+    fn trace(&self, mut i: usize, out: &mut [Candidate]) {
+        let mut mask = self.full;
+        for path in out.iter_mut().rev() {
+            *path = self.choices[i];
+            let prev = self.table[mask * self.choices.len() + i].1;
+            mask ^= 1 << (i / self.orientations);
+            i = prev;
+        }
+    }
+}
+
+fn subsets(
+    paths: &[Candidate],
+    required: &[usize; EXACT_LIMIT],
+    reversible: bool,
+    from: Option<Point>,
+    backwards: bool,
+) -> Subsets {
+    let n = paths.len();
     debug_assert!((1..=EXACT_LIMIT).contains(&n));
+    let orientations = if reversible { 2 } else { 1 };
     let mut choices = Vec::with_capacity(orientations * n);
-    for &path in &span[1..=n] {
-        debug_assert_eq!(sparse(&path), reversible);
+    for &path in paths {
         choices.push(path);
         if reversible {
             let mut reversed = path;
@@ -61,6 +90,8 @@ fn exact(span: &mut [Candidate], required: &[usize; EXACT_LIMIT]) {
             choices.push(reversed);
         }
     }
+    let enter = |p: &Candidate| if backwards { p.end } else { p.start };
+    let leave = |p: &Candidate| if backwards { p.start } else { p.end };
     let count = choices.len();
     let bit = |i: usize| 1usize << (i / orientations);
     let full = (1 << n) - 1;
@@ -68,9 +99,9 @@ fn exact(span: &mut [Candidate], required: &[usize; EXACT_LIMIT]) {
     let mut links = Vec::with_capacity(count * count);
     for (i, p) in choices.iter().enumerate() {
         if required[i / orientations] == 0 {
-            table[bit(i) * count + i].0 = distance(span[0].end, p.start);
+            table[bit(i) * count + i].0 = from.map_or(0., |at| distance(at, enter(p)));
         }
-        links.extend(choices.iter().map(|q| distance(p.end, q.start)));
+        links.extend(choices.iter().map(|q| distance(leave(p), enter(q))));
     }
     for mask in 1..full {
         for (i, row) in links.chunks_exact(count).enumerate() {
@@ -90,24 +121,75 @@ fn exact(span: &mut [Candidate], required: &[usize; EXACT_LIMIT]) {
             }
         }
     }
+    Subsets {
+        choices,
+        table,
+        orientations,
+        full,
+    }
+}
+
+fn exact(span: &mut [Candidate], required: &[usize; EXACT_LIMIT]) {
+    let n = span.len() - 2;
+    let search = subsets(
+        &span[1..=n],
+        required,
+        sparse(&span[1]),
+        Some(span[0].end),
+        false,
+    );
     let mut best = travel_length(span);
     let mut end = None;
-    for (i, p) in choices.iter().enumerate() {
-        let cost = table[full * count + i].0 + distance(p.end, span[n + 1].start);
+    for (i, internal) in search.endings() {
+        let cost = internal + distance(search.choices[i].end, span[n + 1].start);
         if best - cost > 1e-6 {
             best = cost;
             end = Some(i);
         }
     }
-    if let Some(mut i) = end {
-        let mut mask = full;
-        for path in span[1..=n].iter_mut().rev() {
-            *path = choices[i];
-            let prev = table[mask * count + i].1;
-            mask ^= bit(i);
-            i = prev;
+    if let Some(i) = end {
+        search.trace(i, &mut span[1..=n]);
+    }
+}
+
+// For a free entry, walk the transposed graph from the next fixed path.
+// Reversing the search direction never reverses a deposited wall.
+pub(super) fn boundary(
+    window: &[Candidate],
+    tree: &WallNesting,
+    neighbour: Option<Point>,
+    prefix: bool,
+) -> Vec<Vec<Candidate>> {
+    let walls = matches!(window[0].path, LocalPath::Wall { .. });
+    let mut required = [0; EXACT_LIMIT];
+    if walls {
+        for &root in &tree.roots {
+            walls::prerequisites(root, tree, window, &mut required);
+        }
+        if prefix {
+            let forward = required;
+            for (i, mask) in required.iter_mut().enumerate() {
+                *mask = 0;
+                for (j, &deps) in forward.iter().enumerate() {
+                    if deps & (1 << i) != 0 {
+                        *mask |= 1 << j;
+                    }
+                }
+            }
         }
     }
+    let search = subsets(window, &required, !walls, neighbour, prefix);
+    search
+        .endings()
+        .map(|(i, _)| {
+            let mut paths = window.to_vec();
+            search.trace(i, &mut paths);
+            if prefix {
+                paths.reverse();
+            }
+            paths
+        })
+        .collect()
 }
 
 // Contours follow their children. A hole grows with each inset, so

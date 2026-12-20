@@ -1,6 +1,7 @@
 //! FDM motion planning. The local stage refers to immutable geometry by
 //! index. Place deposits, plan transfers, then expand the agreed XYZ routes.
 mod islands;
+pub(crate) mod routes;
 use crate::{InfillPaths, LayerId, PlatePaths, Point, WallPaths, WallStart};
 use mesh::ObjectId;
 use pipeline::{Artifact, Result, Stage};
@@ -139,7 +140,8 @@ pub(crate) struct LayerPaths {
     pub external: Artifact<InfillPaths>,
 }
 
-/// Object-local path order. Both policies keep wall seams and whole chains.
+/// Both policies keep wall seams and whole chains. Shorter also selects
+/// among local alternatives in scheduled plate order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Routing {
     Scanlines,
@@ -552,7 +554,7 @@ impl Stage for Sequence {
         .into()
     }
     fn run(&self, visits: &Schedule) -> Result<Schedule> {
-        // Assembly produces object-major order with ascending layers.
+        // The visit projection is object-major with ascending layers.
         let mut order = visits.clone();
         if *self == Self::ByLayer {
             order.sort_unstable_by_key(|&v| self.key(v));
@@ -648,6 +650,79 @@ pub struct DepositPlan {
     pub gaps: Artifact<Vec<Gap>>,
 }
 
+impl crate::PlacedPaths {
+    /// Resolve a candidate from this object's layer in local coordinates.
+    /// The inspector and deposition stage walk exactly the same directed
+    /// pieces, including seam cuts and per-edge solid roles.
+    pub fn for_each_segment(
+        &self,
+        layer: LayerId,
+        order: &[LocalPath],
+        mut extrude: impl FnMut(Point, Point, MoveKind, i64),
+    ) {
+        for &path in order {
+            match path {
+                LocalPath::Wall { index, .. } => {
+                    let wall = &self.walls[layer.0].loops[index];
+                    let start = self.wall_starts[layer.0][index];
+                    for [a, b] in start.pieces(wall) {
+                        extrude(a, b, MoveKind::Wall { depth: wall.depth }, wall.width_um);
+                    }
+                }
+                LocalPath::Line {
+                    fill: Fill::Solid,
+                    index,
+                    reverse,
+                } => {
+                    let path = &self.solid_paths[layer.0].paths[index];
+                    let n = path.points.len() - 1;
+                    for step in 0..n {
+                        let i = if reverse { n - step - 1 } else { step };
+                        let (a, b) = (path.points[i], path.points[i + 1]);
+                        let role = if path.floating[i] {
+                            Fill::FloatingShell
+                        } else if path.vertical {
+                            Fill::VerticalShell
+                        } else {
+                            Fill::Solid
+                        };
+                        let (a, b) = if reverse { (b, a) } else { (a, b) };
+                        extrude(a, b, MoveKind::Line(role), path.width_um);
+                    }
+                }
+                LocalPath::Line {
+                    fill,
+                    index,
+                    reverse,
+                } => {
+                    let (path, width) = match fill {
+                        Fill::VerticalShell | Fill::FloatingShell | Fill::Solid => {
+                            unreachable!("solid paths handled separately")
+                        }
+                        Fill::Bottom => self.bottom_skin[layer.0].stroke(index),
+                        Fill::InternalBridge => self.internal_bridges[layer.0].stroke(index),
+                        Fill::Bridge => self.external_bridges[layer.0].stroke(index),
+                        Fill::Top => self.top_skin[layer.0].stroke(index),
+                        Fill::Sparse => {
+                            let paths = &self.connected_infill[layer.0];
+                            (paths.chains[index].as_slice(), paths.width_um)
+                        }
+                    };
+                    if reverse {
+                        for &[a, b] in path.array_windows().rev() {
+                            extrude(b, a, MoveKind::Line(fill), width);
+                        }
+                    } else {
+                        for &[a, b] in path.array_windows() {
+                            extrude(a, b, MoveKind::Line(fill), width);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Hash)]
 pub(crate) struct PlaceDeposits;
 impl Stage for PlaceDeposits {
@@ -667,7 +742,7 @@ impl Stage for PlaceDeposits {
             let z = span.end as i64;
             let [dx, dy] = part.offset().map(|mm| (mm as f64 * 1000.).round() as i64);
             let world = |[x, y]: Point| [x + dx, y + dy, z];
-            let mut extrude = |a: Point, b: Point, kind, width_um| {
+            let extrude = |a: Point, b: Point, kind, width_um| {
                 let m = Move {
                     to: world(b),
                     kind,
@@ -699,62 +774,7 @@ impl Stage for PlaceDeposits {
                 }
                 plan.deposits.push(m);
             };
-            for &path in part.order[layer.0].iter() {
-                match path {
-                    LocalPath::Wall { index, .. } => {
-                        let wall = &part.walls[layer.0].loops[index];
-                        let start = part.wall_starts[layer.0][index];
-                        for [a, b] in start.pieces(wall) {
-                            extrude(a, b, MoveKind::Wall { depth: wall.depth }, wall.width_um);
-                        }
-                    }
-                    LocalPath::Line {
-                        fill: Fill::Solid,
-                        index,
-                        reverse,
-                    } => {
-                        let path = &part.solid_paths[layer.0].paths[index];
-                        let n = path.points.len() - 1;
-                        for step in 0..n {
-                            let i = if reverse { n - step - 1 } else { step };
-                            let (a, b) = (path.points[i], path.points[i + 1]);
-                            let role = if path.floating[i] {
-                                Fill::FloatingShell
-                            } else if path.vertical {
-                                Fill::VerticalShell
-                            } else {
-                                Fill::Solid
-                            };
-                            let (a, b) = if reverse { (b, a) } else { (a, b) };
-                            extrude(a, b, MoveKind::Line(role), path.width_um);
-                        }
-                    }
-                    LocalPath::Line { fill, index, reverse } => {
-                        let (path, width) = match fill {
-                            Fill::VerticalShell | Fill::FloatingShell | Fill::Solid => {
-                                unreachable!("solid paths handled separately")
-                            }
-                            Fill::Bottom => part.bottom_skin[layer.0].stroke(index),
-                            Fill::InternalBridge => part.internal_bridges[layer.0].stroke(index),
-                            Fill::Bridge => part.external_bridges[layer.0].stroke(index),
-                            Fill::Top => part.top_skin[layer.0].stroke(index),
-                            Fill::Sparse => {
-                                let paths = &part.connected_infill[layer.0];
-                                (paths.chains[index].as_slice(), paths.width_um)
-                            }
-                        };
-                        if reverse {
-                            for &[a, b] in path.array_windows().rev() {
-                                extrude(b, a, MoveKind::Line(fill), width);
-                            }
-                        } else {
-                            for &[a, b] in path.array_windows() {
-                                extrude(a, b, MoveKind::Line(fill), width);
-                            }
-                        }
-                    }
-                }
-            }
+            part.for_each_segment(layer, &part.order[layer.0], extrude);
         }
         plan.gaps = Artifact::new(gaps);
         Ok(plan)

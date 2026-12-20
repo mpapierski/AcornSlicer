@@ -219,6 +219,34 @@ pub(super) fn targets(info: Div, walls: &slicer::WallPaths, points: &[Point]) ->
         .child(hint("Green marks external targets and orange marks inner targets. Wall starts projects each target onto its loop."))
 }
 
+pub(super) fn local_order(
+    info: Div,
+    part: &slicer::PlacedPaths,
+    layer: LayerId,
+    paths: &[slicer::LocalPath],
+) -> Div {
+    let mut drawing = Drawing::default();
+    let mut last = None;
+    part.for_each_segment(layer, paths, |a, b, _, _| {
+        if let Some(prev) = last {
+            if prev != a {
+                drawing.gaps.push([prev, a]);
+            }
+        } else {
+            drawing.starts.push(a);
+        }
+        drawing.walls.push([a, b]);
+        last = Some(b);
+    });
+    let Some(exit) = last else {
+        return info.child(hint("No paths on this layer."));
+    };
+    drawing.samples.push(exit);
+    info.child(drawing.plot()).child(hint(
+        "Green marks entry, blue marks exit and orange shows direct gaps between paths.",
+    ))
+}
+
 fn visit(plan: &PrintPlan, object: mesh::ObjectId, layer: LayerId) -> Option<Drawing> {
     let visit = plan
         .by_object

@@ -1127,6 +1127,9 @@ impl Slicer {
             }
             Some(key) => panel
                 .child(stage_detail(r, b, key, LayerId(self.top_layer)))
+                .when(key == Selection::RouteCandidates, |panel| {
+                    panel.child(self.route_picker(r, b, cx))
+                })
                 .when(
                     matches!(
                         key,
@@ -1173,6 +1176,66 @@ impl Slicer {
             _ => panel,
         }
     }
+
+    fn route_picker(&self, r: &Report, b: &Branch, cx: &mut Context<Self>) -> Div {
+        let layer = LayerId(self.top_layer);
+        let visits = r.run.output(&r.plan.schedule).unwrap();
+        let slot = r.plan.branches.iter().position(|o| o.id == b.id).unwrap();
+        let Some(i) = r
+            .plan
+            .planning
+            .sequence
+            .index_of(visits, slicer::Visit { slot, layer })
+        else {
+            return hint("No visit on this layer.");
+        };
+        let routes = r
+            .run
+            .layer_output(b.route_candidates.as_ref().unwrap(), layer)
+            .unwrap();
+        let selected = r
+            .run
+            .output(r.plan.route_selection.as_ref().unwrap())
+            .unwrap();
+        let winner = selected.decisions[i].candidate;
+        let n = routes.costs.len();
+        let index = self.route_index.filter(|&j| j < n).unwrap_or(winner);
+        let cost = routes.costs[index];
+        let xy =
+            |[x, y]: slicer::Point| format!("{:.3}, {:.3} mm", x as f64 / 1000., y as f64 / 1000.);
+        let label = if index == winner { " · selected" } else { "" };
+        let info = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(step_button("prev-route", "‹", n > 1).on_click(cx.listener(
+                        move |s, _, _, cx| {
+                            s.route_index = Some((index + n - 1) % n);
+                            cx.notify();
+                        },
+                    )))
+                    .child(format!("Route {} / {n}{label}", index + 1))
+                    .child(step_button("next-route", "›", n > 1).on_click(cx.listener(
+                        move |s, _, _, cx| {
+                            s.route_index = Some((index + 1) % n);
+                            cx.notify();
+                        },
+                    ))),
+            )
+            .child(prop_row("Local entry", xy(cost.entry)))
+            .child(prop_row("Local exit", xy(cost.exit)))
+            .child(prop_row(
+                "Internal XY",
+                format!("{:.3} mm", cost.internal_nm as f64 / 1e6),
+            ));
+        walls::local_order(info, &r.plate.objects[slot], layer, &routes.orders[index])
+    }
 }
 
 /// Read the settings bound to the displayed report. A newly selected
@@ -1211,7 +1274,10 @@ fn setting_sources(
                 ),
             ];
         }
-        Order => return vec![format!("Routing · {:?}", report.plan.planning.routing)],
+        Order | RouteCandidates => {
+            return vec![format!("Routing · {:?}", report.plan.planning.routing)];
+        }
+        SelectRoutes => return vec![format!("Sequence · {:?}", report.plan.planning.sequence)],
         Other => return vec![],
         _ => {}
     }
@@ -1419,6 +1485,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             | Selection::BridgeAreas
             | Selection::BridgeDraft
             | Selection::Order
+            | Selection::RouteCandidates
             | Selection::LocalTops
             | Selection::InfillLinks
             | Selection::WallBands
@@ -1546,10 +1613,83 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(prop_row("Eligible", group_thousands(links.eligible.len())))
                 .child(hint("Retraction applies the travel threshold after placement."));
         }
+        Selection::RouteCandidates => {
+            let routes = r
+                .run
+                .layer_output(b.route_candidates.as_ref().unwrap(), layer)
+                .unwrap();
+            info = info.child(prop_row("Local routes", routes.costs.len().to_string()));
+            if let Some(tree) = b
+                .wall_nesting
+                .as_ref()
+                .and_then(|p| r.run.layer_output(p, layer))
+            {
+                info = info
+                    .child(prop_row("Wall islands", tree.roots.len().to_string()))
+                    .child(prop_row("Hole loops", tree.holes().to_string()));
+            }
+            info = info.child(hint("Route 1 keeps the original endpoints. Browsing alternatives leaves the print unchanged."));
+        }
+        Selection::SelectRoutes => {
+            let selected = r
+                .run
+                .output(r.plan.route_selection.as_ref().unwrap())
+                .unwrap();
+            let mm = |n: u128| format!("{:.3} mm", n as f64 / 1e6);
+            info = info
+                .child(prop_row("Baseline XY", mm(selected.baseline_nm)))
+                .child(prop_row("Selected XY", mm(selected.total_nm())))
+                .child(prop_row(
+                    "Plate saving",
+                    mm(selected.baseline_nm - selected.total_nm()),
+                ));
+            let slot = r.plan.branches.iter().position(|o| o.id == b.id).unwrap();
+            let Some(i) = r
+                .plan
+                .planning
+                .sequence
+                .index_of(visits, slicer::Visit { slot, layer })
+            else {
+                return info.child(hint("No visit on this layer."));
+            };
+            let decision = selected.decisions[i];
+            let routes = r
+                .run
+                .layer_output(b.route_candidates.as_ref().unwrap(), layer)
+                .unwrap();
+            let cost = routes.costs[decision.candidate];
+            let minimum = routes.costs.iter().map(|c| c.internal_nm).min().unwrap();
+            let outgoing = selected.decisions.get(i + 1).map_or(0, |d| d.incoming_nm);
+            info = info
+                .child(prop_row("Visit", format!("{} / {}", i + 1, visits.len())))
+                .child(prop_row(
+                    "Selected route",
+                    format!("{} / {}", decision.candidate + 1, routes.costs.len()),
+                ))
+                .child(prop_row(
+                    "Incoming XY",
+                    mm(u128::from(decision.incoming_nm)),
+                ))
+                .child(prop_row("Within visit", mm(u128::from(cost.internal_nm))))
+                .child(prop_row("Outgoing XY", mm(u128::from(outgoing))))
+                .child(prop_row("Through this visit", mm(decision.cumulative_nm)));
+            info = info.child(hint(if cost.internal_nm > minimum {
+                format!("This route spends {} more inside the visit to shorten links to neighbouring visits.", mm(u128::from(cost.internal_nm - minimum)))
+            } else {
+                "This route also has the shortest internal gaps among the candidates.".into()
+            }));
+            info = walls::order(info, &r.machine.print, b.id, layer);
+        }
         Selection::Order => {
             let paths = r.run.layer_output(&b.order, layer).unwrap();
             info = info.child(prop_row("Ordered paths", group_thousands(paths.len())));
-            info = walls::order(info, &r.machine.print, b.id, layer);
+            if b.route_candidates.is_some() {
+                info = info.child(hint("This is the baseline. Open Local routes to inspect alternative entries and exits."));
+                let part = r.plate.objects.iter().find(|o| o.id == b.id).unwrap();
+                info = walls::local_order(info, part, layer, paths);
+            } else {
+                info = walls::order(info, &r.machine.print, b.id, layer);
+            }
             let solids = r.run.layer_output(&b.solids.seamed, layer).unwrap();
             if solids.paths.len() > 1 {
                 let (before, after) = solid_gaps_mm(solids, paths);

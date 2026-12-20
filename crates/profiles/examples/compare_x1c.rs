@@ -282,6 +282,44 @@ fn deviation(raw: &slicer::WallPaths, out: &slicer::WallPaths, split: bool) -> R
     Ok(maximum)
 }
 
+fn routing(report: &Report) -> Result<Value, String> {
+    let Some(selection) = &report.plan.route_selection else {
+        return Ok(Value::Null);
+    };
+    let selected = report
+        .run
+        .output(selection)
+        .ok_or("Missing route selection")?;
+    let schedule = report
+        .run
+        .output(&report.plan.schedule)
+        .ok_or("Missing schedule")?;
+    let mut visits = Vec::new();
+    for (visit, d) in schedule.iter().zip(&selected.decisions) {
+        let branch = &report.plan.branches[visit.slot];
+        let routes = branch
+            .route_candidates
+            .as_ref()
+            .and_then(|p| report.run.layer_output(p, visit.layer))
+            .ok_or("Missing local route candidates")?;
+        let cost = routes.costs[d.candidate];
+        visits.push(json!({
+            "layer": visit.layer.0 + 1, "slot": visit.slot, "candidates": routes.costs.len(),
+            "selected": d.candidate, "entry_um": cost.entry, "exit_um": cost.exit,
+            "incoming_mm": d.incoming_nm as f64 / 1e6,
+            "internal_mm": cost.internal_nm as f64 / 1e6,
+            "baseline_internal_mm": routes.costs[0].internal_nm as f64 / 1e6,
+            "best_internal_mm": routes.costs.iter().map(|c| c.internal_nm).min().unwrap() as f64 / 1e6,
+        }));
+    }
+    Ok(json!({
+        "baseline_xy_mm": selected.baseline_nm as f64 / 1e6,
+        "selected_xy_mm": selected.total_nm() as f64 / 1e6,
+        "changed": selected.decisions.iter().filter(|d| d.candidate != 0).count(),
+        "visits": visits,
+    }))
+}
+
 fn aligned_seams(report: &Report) -> Result<Value, String> {
     let b = &report.plan.branches[0];
     let Some(seams) = &b.seams else {
@@ -496,6 +534,8 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
     let mut rise = Rise::default();
     let mut gaps = Gaps::default();
     let mut wall_gaps = Gaps::default();
+    let mut wall_xy = BTreeMap::<usize, f64>::new();
+    let mut entering_xy = BTreeMap::<usize, f64>::new();
     let mut layer_gaps = Gaps::default();
     let mut retracted = false;
     let mut retracts = 0;
@@ -651,8 +691,10 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
             gaps.add(xy, pending.path, rise.spiral);
             if layer != prev_layer {
                 layer_gaps.add(xy, pending.path, rise.spiral);
+                *entering_xy.entry(layer).or_default() += xy;
             } else if wall && prev_wall {
                 wall_gaps.add(xy, pending.path, rise.spiral);
+                *wall_xy.entry(layer).or_default() += xy;
             }
         }
         let [x, y, _] = step.after.xyz;
@@ -723,6 +765,8 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
             "all": gaps.value(),
             "wall_to_wall": wall_gaps.value(),
             "layer_changes": layer_gaps.value(),
+            "wall_to_wall_xy_mm_by_layer": wall_xy,
+            "incoming_xy_mm_by_layer": entering_xy,
         },
         "retractions": retracts,
         "unknown_body_opcodes": unknown,
@@ -975,6 +1019,17 @@ fn main() -> Result<(), String> {
             let next = slice(procedures.clone())?;
             let replay = next.plan.replay.as_ref().unwrap();
             let branch = &next.plan.branches[0];
+            if let (Some(routes), Some(selection)) =
+                (&branch.route_candidates, &next.plan.route_selection)
+            {
+                for node in [&routes.node, &selection.node] {
+                    eprintln!(
+                        "Shutdown edit {edit} · {} {:?}",
+                        node.name,
+                        next.run.stats(node)
+                    );
+                }
+            }
             if let Some(seams) = &branch.seams {
                 for node in [
                     &seams.visibility.node,
@@ -1041,6 +1096,7 @@ fn main() -> Result<(), String> {
     ours["support_checks"] = support_checks(&report)?;
     ours["wall_resolution"] = wall_error(&report)?;
     ours["aligned_seams"] = aligned_seams(&report)?;
+    ours["routing"] = routing(&report)?;
     ours["bridge_checks"] = bridge_checks(&report)?;
     let landings = landing_checks(&report);
     let validation = report
@@ -1305,6 +1361,8 @@ G1 X100",
     assert_eq!(g["wall_to_wall"]["xy_mm"], 5.);
     assert_eq!(g["wall_to_wall"]["spirals"], 1);
     assert_eq!(g["layer_changes"]["xy_mm"], 15.);
+    assert_eq!(g["wall_to_wall_xy_mm_by_layer"], json!({"1": 5.}));
+    assert_eq!(g["incoming_xy_mm_by_layer"], json!({"2": 15.}));
     assert_eq!(g["layer_changes"]["spirals"], 1);
     assert_eq!(g["all"]["travel_mm"], m["travel"]["path_mm"]);
 }

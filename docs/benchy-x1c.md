@@ -15,6 +15,58 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Route selection across visits
+
+The [plate selector](../crates/slicer/src/planning/routes.rs) chose among
+1,069 orders across 240 visits. It changed 183 visits from the fixed
+endpoint baseline at `e5cb551`. For 79 visits it chose a longer internal
+route to shorten the links between visits. Both local listings use
+Shorter travel, aligned seams with a 0.060 mm gap, Auto lift and 15%
+Rectilinear at 0°. The reference is the same Bambu Studio 02.09.02.62
+listing used for milestone 6.
+
+| Model measurement | Fixed endpoints (6E) | Selected routes | Studio |
+|---|---:|---:|---:|
+| Travel including wipes and lifts | 33.593 m | 31.437 m | 28.730 m |
+| Direct XY gaps | 25.718 m | 23.847 m | 21.722 m |
+| Same-layer wall-to-wall XY | 5.759 m | 4.575 m | 2.458 m |
+| Wall-to-wall gaps over 10 mm | 266 | 217 | 99 |
+| Layer-change XY | 2.848 m | 2.377 m | 3.898 m |
+| Spiral lifts | 393 | 385 | 289 |
+| Retraction pairs | 2,298 | 2,149 | 2,199 |
+| Filament in moving deposits | 3,747.99 mm | 3,747.99 mm | 3,861.36 mm |
+
+Model travel fell by 2.155 m (6.4%), closing 44.3% of the difference
+to Studio. Our time estimate fell by 16.7 seconds. These distances
+exclude startup, the approach from the purge line and final parking.
+Figures are rounded independently.
+
+On layer 182, the selected route starts at the nearby hole, prints its
+two walls and then the enclosing contour pair. The approach from layer
+181 fell from 24.714 mm to 1.785 mm. Between the four walls, direct XY
+fell from 47.685 mm to 24.168 mm. Studio measured 24.176 mm between
+walls on that layer. On layer 183, the chosen route spends 6.112 mm more
+inside the visit than the cheapest local candidate.
+
+| Contribution to the remaining 2.707 m | Selected routes minus Studio |
+|---|---:|
+| Same-layer wall-to-wall XY | +2.117 m |
+| Other same-layer XY | +1.529 m |
+| Layer-change XY | −1.521 m |
+| Travel beyond straight XY, including wipes and lifts | +0.582 m |
+
+The independent readers matched all 108,931 moving deposits to 6E,
+including wall direction. All 11,426 overhang band and rate assignments
+matched the same directed edges. The retraction reader verified 2,149
+pairs and 17 skipped gaps. No detached layers were found. Replay reported
+zero errors and 440 unknown firmware effects. These are offline checks.
+
+Run the [comparison example](../README.md#comparing-a-reference-slice)
+with `SLICER_COMPARE_CACHE=1` and include `182` in the layer arguments.
+The warm repeat and a shutdown-only edit each reused all 240 local route
+sets and the plate selection. The planned direct XY total agreed with
+the listing to within 0.001 mm.
+
 ### Directed wall routing
 
 The final milestone 6 run uses the installed X1C profile, 15% Rectilinear

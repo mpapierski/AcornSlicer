@@ -56,6 +56,7 @@ pub use wall_starts::{WallStart, WallStarts};
 mod planning;
 pub use nesting::WallNesting;
 pub mod procedures;
+pub use planning::routes::{RouteCandidates, RouteCost, RouteDecision, RouteSelection};
 pub use planning::{
     DepositPlan, Fill, Gap, LIFT_UM, LineWidths, LocalOrder, LocalPath, Move, MoveKind, Planning, Position,
     PrintPlan, Routing, RunIndex, Schedule, Seam, Sequence, Transfer, TransferPlan, Travel, Visit,
@@ -202,7 +203,6 @@ impl PlacedPaths {
 pub struct PlatePaths {
     pub heights: Heights,
     pub objects: Vec<PlacedPaths>,
-    visits: Artifact<Schedule>,
 }
 
 type Lines = Artifact<LayerStack<InfillPaths>>;
@@ -226,7 +226,7 @@ impl Stage for Assemble {
     type Input = (Artifact<Vec<Artifact<LocalPaths>>>, Artifact<Vec<Placement>>);
     type Output = PlatePaths;
     const NAME: &'static str = "Plate";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         format!("{} visible", self.count)
     }
@@ -258,20 +258,10 @@ impl Stage for Assemble {
                 }
             })
             .collect();
-        let mut visits = Vec::new();
-        for (slot, part) in objects.iter().enumerate() {
-            placements[slot].offset_um()?;
-            for (i, paths) in part.order.iter().enumerate() {
-                if !paths.is_empty() {
-                    visits.push(Visit {
-                        slot,
-                        layer: LayerId(i),
-                    });
-                }
-            }
+        for placement in placements.iter() {
+            placement.offset_um()?;
         }
         Ok(PlatePaths {
-            visits: Artifact::new(visits),
             heights: self.heights,
             objects,
         })
@@ -285,7 +275,7 @@ impl Stage for Assemble {
         let mut solids = std::collections::HashSet::new();
         let mut orders = std::collections::HashSet::new();
         let mut starts = std::collections::HashSet::new();
-        let mut bytes = Sequence::bytes(&p.visits) + p.objects.capacity() * size_of::<PlacedPaths>();
+        let mut bytes = p.objects.capacity() * size_of::<PlacedPaths>();
         for o in &p.objects {
             bytes += o.walls.len()
                 * (size_of::<Artifact<WallPaths>>()
@@ -408,7 +398,9 @@ pub struct Branch {
     pub infill: LayerPort<InfillPaths>,
     pub connected_infill: LayerPort<ConnectedInfill>,
     pub support: Option<SupportBranch>,
+    /// The placement-independent baseline. PlacedPaths::order is the chosen order.
     pub order: LayerPort<LocalOrder>,
+    pub route_candidates: Option<LayerPort<RouteCandidates>>,
     pub infill_links: Option<LayerPort<InfillLinks>>,
     pub hop_areas: Option<LayerPort<Regions>>,
 }
@@ -434,6 +426,7 @@ pub struct Plan {
     pub plate: Port<PlatePaths>,
     pub planning: Planning,
     pub schedule: Port<Schedule>,
+    pub route_selection: Option<Port<RouteSelection>>,
     pub deposits: Port<DepositPlan>,
     pub transfers: Port<TransferPlan>,
     pub transfer_policy: Option<TransferBranch>,
@@ -982,34 +975,22 @@ impl Slicer {
             let nesting = wall_nesting
                 .clone()
                 .unwrap_or_else(|| paths.context("No wall nesting", |_, _| WallNesting::default()));
-            let order = paths.zip(&nesting.zip(&starts)).map(planning::OrderPaths {
+            let routing_input = paths.zip(&nesting.zip(&starts));
+            let order = routing_input.map(planning::OrderPaths {
                 routing: planning.routing,
             });
-            let infill_links = planning.check_infill_links().then(|| {
-                order
-                    .zip(&connected_infill)
-                    .zip(&sparse_area.zip(&final_walls))
-                    .map(retraction::CheckLinks {
-                        enclosed: strength.walls >= 2
-                            && strength.top_layers > 0
-                            && strength.bottom_layers > 0,
-                    })
-            });
-            if let Some(links) = &infill_links {
-                reads.bind(&links.node, [Walls, TopLayers, BottomLayers]);
-            }
+            let route_candidates = (planning.routing == Routing::Shorter)
+                .then(|| order.zip(&routing_input).map(planning::routes::BuildRoutes));
             let skins = top_skin
                 .all()
                 .zip(&bottom_skin.all())
                 .zip(&solids.marked.all())
                 .zip(&internal.all().zip(&external.all()));
-            parts.push(
-                final_walls
-                    .all()
-                    .zip(&infill.all().zip(&connected_infill.all()))
-                    .zip(&skins)
-                    .zip(&order.all().zip(&starts.all())),
-            );
+            let features = final_walls
+                .all()
+                .zip(&infill.all().zip(&connected_infill.all()))
+                .zip(&skins);
+            parts.push((features, final_walls, starts.all()));
             placements.push(Placement::new(id, [object.offset[0], object.offset[1]]));
             branches.push(Branch {
                 id,
@@ -1044,7 +1025,8 @@ impl Slicer {
                 infill,
                 connected_infill,
                 support,
-                infill_links,
+                infill_links: None,
+                route_candidates,
                 hop_areas,
                 wall_nesting,
                 order,
@@ -1053,11 +1035,28 @@ impl Slicer {
         let model_xy = plate.visible_bounds().map(procedures::ProbeArea::from);
         let validate = validation::Validate::new(plate, planning, area);
         let placements = Port::source("XY placement", Artifact::new(placements));
-        let assembled = Port::gather(parts).zip(&placements).then(Assemble {
+        let schedule = planning::routes::schedule(&branches, planning.sequence);
+        let (route_selection, orders) = planning::routes::build(&branches, &placements, &schedule);
+        let mut ordered = Vec::with_capacity(parts.len());
+        for ((b, (features, walls, starts)), order) in branches.iter_mut().zip(parts).zip(orders) {
+            if planning.check_infill_links() {
+                let links = order
+                    .zip(&b.connected_infill)
+                    .zip(&b.sparse_area.zip(&walls))
+                    .map(retraction::CheckLinks {
+                        enclosed: b.strength.walls >= 2
+                            && b.strength.top_layers > 0
+                            && b.strength.bottom_layers > 0,
+                    });
+                reads.bind(&links.node, [Walls, TopLayers, BottomLayers]);
+                b.infill_links = Some(links);
+            }
+            ordered.push(features.zip(&order.all().zip(&starts)));
+        }
+        let assembled = Port::gather(ordered).zip(&placements).then(Assemble {
             heights,
             count: branches.len(),
         });
-        let schedule = assembled.select("Visits", |p| &p.visits).then(planning.sequence);
         let deposits = assembled.zip(&schedule).then(planning::PlaceDeposits);
         let gaps = deposits.select("Transfer gaps", |p| &p.gaps);
         let transfer_policy =
@@ -1280,6 +1279,7 @@ impl Slicer {
             plate,
             planning,
             schedule,
+            route_selection,
             deposits,
             transfer_policy,
             feature_speed,

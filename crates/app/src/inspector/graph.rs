@@ -26,6 +26,8 @@ pub(crate) enum Selection {
     BridgeAreas,
     BridgeDraft,
     Order,
+    RouteCandidates,
+    SelectRoutes,
     InfillLinks,
     Plate,
     Schedule,
@@ -108,6 +110,8 @@ impl Selection {
                 .map_or(&b.fill_areas.node, |p| &p.proposed.node),
             BridgeAreas => b.bridges.as_ref().map_or(&b.fill_areas.node, |p| &p.areas.node),
             Order => &b.order.node,
+            RouteCandidates => &b.route_candidates.as_ref().unwrap().node,
+            SelectRoutes => &r.plan.route_selection.as_ref().unwrap().node,
             InfillLinks => &b.infill_links.as_ref().unwrap().node,
             Plate => &r.plan.plate.node,
             Schedule => &r.plan.schedule.node,
@@ -197,6 +201,7 @@ impl Selection {
             WallOffsets | Geometry(Feature::Walls) if b.strength.walls == 1 => "1 wall".into(),
             WallOffsets | Geometry(Feature::Walls) => format!("{} walls", b.strength.walls),
             Geometry(Feature::Infill) => format!("{}% infill", b.strength.density.percent()),
+            RouteCandidates => "Local routes".into(),
             SeamVisibility => "Visibility".into(),
             SeamCandidates => "Seam points".into(),
             SeamAlignment => "Align seams".into(),
@@ -582,14 +587,29 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         }
         cards.extend([(Shells, 0, start), (Islands, 1, start)]);
     }
-    if r.plan.planning.check_infill_links() {
-        let start = cards.iter().find(|c| c.0 == Order).unwrap().2 + 1;
-        for (_, _, row) in &mut cards {
-            if *row >= start {
-                *row += 1;
+    // Visit membership branches off before the selected orders reach
+    // assembly. Leave the local alternatives beside their plate selector.
+    let order = cards.iter().find(|c| c.0 == Order).unwrap().2;
+    let plate = order + 1 + usize::from(b.route_candidates.is_some());
+    for (key, col, row) in &mut cards {
+        match key {
+            Schedule => {
+                *col = 1;
+                *row = order;
             }
+            Plate => *row = plate,
+            _ if *row > order => *row += plate - order,
+            _ => {}
         }
-        cards.push((InfillLinks, 2, start));
+    }
+    if b.route_candidates.is_some() {
+        cards.extend([
+            (RouteCandidates, 0, order + 1),
+            (SelectRoutes, 1, order + 1),
+        ]);
+    }
+    if b.infill_links.is_some() {
+        cards.push((InfillLinks, 2, plate));
     }
     // Both contact checks and ordering consume the actual wall traversals.
     let start = cards
@@ -676,13 +696,18 @@ fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
     ) {
         if let Some(&card) = visible.get(&input.id) {
             let Some(from) = card else { return };
-            // Assembly retains the same geometry referenced by local order.
-            // Bundle those parallel wires into the object branch's exit.
-            if into.key != Plate
-                || matches!(from.key, Order | Other | Geometry(Feature::SolidPaths))
-            {
-                edges.push((from, into));
+            // Bundle geometry wires already represented by the local order.
+            // Preserve both inputs to the projection of the chosen paths.
+            match (into.key, from.key) {
+                (
+                    Plate,
+                    Order | Other | RouteCandidates | SelectRoutes | Geometry(Feature::SolidPaths),
+                )
+                | (RouteCandidates, Order) => {}
+                (Plate | RouteCandidates, _) => return,
+                _ => {}
             }
+            edges.push((from, into));
         } else {
             for parent in &input.inputs {
                 nearest(parent, visible, into, edges);
@@ -704,6 +729,9 @@ fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
             for branch in &r.plan.branches {
                 if branch.id != b.id {
                     visible.insert(branch.order.node.id, Some(card));
+                    if let Some(other) = &branch.route_candidates {
+                        visible.insert(other.node.id, Some(card));
+                    }
                     visible.insert(branch.wall_starts.node.id, Some(card));
                     if let Some(other) = &branch.exposed_tops {
                         visible.insert(other.node.id, Some(card));
@@ -934,6 +962,7 @@ impl Slicer {
                             s.playback.current = None;
                         }
                         s.inspection = (!active).then_some(key);
+                        s.route_index = None;
                         if let Hook(i, step) = key {
                             s.procedure_view.select(i, step);
                         }
@@ -967,6 +996,8 @@ impl Slicer {
                                     | BridgeDraft
                                     | BridgeAreas
                                     | Order
+                                    | RouteCandidates
+                                    | SelectRoutes
                                     | LocalTops
                                     | InfillLinks
                                     | WallBands
@@ -1285,7 +1316,16 @@ mod tests {
         assert!(linked(SeamTargets, WallStarts));
         assert!(!linked(WallBands, SeamCandidates));
         assert!(!linked(SeamAlignment, Order));
-        for key in [SeamVisibility, SeamCandidates, SeamScores, SeamAlignment, SeamTargets] {
+        for key in [
+            SeamVisibility,
+            SeamCandidates,
+            SeamScores,
+            SeamAlignment,
+            SeamTargets,
+            Order,
+            RouteCandidates,
+            SelectRoutes,
+        ] {
             let _ = super::super::stage_detail(&r, &r.plan.branches[0], key, LayerId(0));
         }
         assert!(linked(WallStarts, Islands));
@@ -1331,7 +1371,12 @@ mod tests {
         assert!(linked(Geometry(Walls), WallNesting));
         assert!(linked(WallNesting, Order));
         assert!(!linked(WallBands, WallNesting));
-        assert!(linked(Order, InfillLinks));
+        assert!(linked(Order, RouteCandidates));
+        assert!(linked(Schedule, SelectRoutes));
+        assert!(linked(RouteCandidates, SelectRoutes));
+        assert!(linked(SelectRoutes, InfillLinks));
+        assert!(linked(RouteCandidates, InfillLinks));
+        assert!(!linked(Order, InfillLinks));
         assert!(linked(WallBands, InfillLinks));
         assert!(linked(Geometry(ConnectedInfill), InfillLinks));
         assert!(linked(Geometry(SparseArea), InfillLinks));
@@ -1429,9 +1474,17 @@ mod tests {
                 assert!(inputs(Order).contains(&WallStarts));
                 assert_eq!(inputs(Order).len(), 6);
                 assert!(inputs(Order).contains(&Geometry(Walls)));
-                assert_eq!(inputs(Plate).len(), if n > 1 { 2 } else { 1 });
+                assert_eq!(inputs(RouteCandidates), [Order]);
+                assert!(inputs(SelectRoutes).contains(&RouteCandidates));
+                assert!(inputs(SelectRoutes).contains(&Schedule));
+                assert_eq!(inputs(SelectRoutes).contains(&Other), n > 1);
+                assert!(inputs(Plate).contains(&SelectRoutes));
+                assert!(inputs(Plate).contains(&RouteCandidates));
+                assert_eq!(inputs(Plate).len(), if n > 1 { 3 } else { 2 });
                 assert_eq!(inputs(Plate).contains(&Other), n > 1);
-                assert_eq!(inputs(Schedule), [Plate]);
+                assert!(inputs(Schedule).contains(&Order));
+                assert_eq!(inputs(Schedule).contains(&Other), n > 1);
+                assert!(!inputs(Schedule).contains(&Plate));
                 assert_eq!(inputs(Deposits), [Plate, Schedule]);
                 assert_eq!(inputs(Transfers), [Deposits]);
                 assert_eq!(inputs(Travel), [Deposits, Transfers]);
@@ -1532,9 +1585,9 @@ mod tests {
             let (_, color) = c.key.status(&r, &r.plan.branches[0], LayerId(0));
             let expected = match c.key {
                 Direction => TEXT_DIM,
-                Schedule | Deposits | Transfers | Travel | Extrusion | Speed | Retraction | Limits
-                | Kinematics | Validation | Timing | Estimate | Commands | Job | LayerTimes | Cooling
-                | Thermal | Gcode => 0xffbd70,
+                Schedule | SelectRoutes | Plate | Deposits | Transfers | Travel | Extrusion
+                | Speed | Retraction | Limits | Kinematics | Validation | Timing | Estimate
+                | Commands | Job | LayerTimes | Cooling | Thermal | Gcode => 0xffbd70,
                 _ => 0x65d79c,
             };
             assert_eq!(color, expected, "{:?}", c.key);
