@@ -4400,6 +4400,7 @@ dependencies = [
  "clipper2-rust",
  "gcode",
  "gcode-template",
+ "glam",
  "mesh",
  "pipeline",
 ]

@@ -51,6 +51,30 @@ impl Stage for Sum {
 }
 
 #[test]
+fn shared_pair_is_lazy_and_keyed_by_both_contents() {
+    let engine = Engine::new(1 << 20);
+    let layers = data([2, 4, 4, 7], 200).map(Double);
+    let shared = Port::source("Shared", Artifact::new(3)).then(Double);
+    let pair = layers.zip_shared(&shared);
+    assert_eq!(pair.node.dependency, Dependency::Shared);
+    let empty = engine.evaluate(&pair.range(0..0), &ACTIVE).unwrap();
+    assert!(empty.output(&shared).is_none());
+    let one = engine.evaluate(&pair.at(LayerId(2)), &ACTIVE).unwrap();
+    assert_eq!((*one.value.0, *one.value.1), (8, 6));
+    assert_eq!(one.stats(&layers.node).logical, 1);
+    assert_eq!(one.stats(&shared.node).computed, 1);
+    assert_eq!(one.output(&shared).map(|a| **a), Some(6));
+
+    let all = engine.evaluate(&pair.all(), &ACTIVE).unwrap();
+    assert_eq!(all.stats(&shared.node).reused, 1);
+    assert_eq!(all.value[1].fingerprint(), one.value.fingerprint());
+    assert_ne!(all.value[0].fingerprint(), one.value.fingerprint());
+    let changed = layers.zip_shared(&Port::source("Shared", Artifact::new(9)));
+    let other = engine.evaluate(&changed.at(LayerId(2)), &ACTIVE).unwrap();
+    assert_ne!(other.value.fingerprint(), one.value.fingerprint());
+}
+
+#[test]
 fn one_requested_output_only_pulls_its_window() {
     let engine = Engine::new(1 << 20);
     let doubles = data(0..100, 200).map(Double);

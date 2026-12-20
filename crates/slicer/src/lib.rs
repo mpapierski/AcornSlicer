@@ -50,6 +50,7 @@ pub use machine::{
     RetractionPlan, RetractionSettings, ShellSpeed, SpeedPlan, SpeedSettings, Timing, VolumeStats,
 };
 mod nesting;
+pub mod seam;
 mod wall_starts;
 pub use wall_starts::{WallStart, WallStarts};
 mod planning;

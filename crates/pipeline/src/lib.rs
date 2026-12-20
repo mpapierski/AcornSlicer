@@ -118,6 +118,8 @@ pub enum Dependency {
     /// Ordered occurrences with a typed state passed between neighbours.
     Scan,
     SameLayer,
+    /// The first input at this layer and the second input as a whole.
+    Shared,
     Window(WindowSpec),
     Schedule,
     At(LayerId),
