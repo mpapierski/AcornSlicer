@@ -632,6 +632,34 @@ impl Reader<'_> {
             outer_wall_acceleration,
         })
     }
+    fn seam_gap(&mut self) -> Result<SeamGap, String> {
+        // Studio v02.09.02.62, PrintConfig.cpp (coPercent). The BBL
+        // process bundle omits this field even when Studio applies 15%.
+        let studio = self.vendor == "Bambulab";
+        let raw = self.text("seam_gap", 0);
+        let Some(value) = raw.as_deref().filter(|v| !matches!(*v, "" | "nil")) else {
+            return Ok(if studio {
+                SeamGap::NozzlePercent(15.)
+            } else {
+                SeamGap::None
+            });
+        };
+        let percent = value.strip_suffix('%');
+        let number = percent
+            .unwrap_or(value)
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.)
+            .ok_or_else(|| format!("Invalid seam_gap · {value}"))?;
+        if studio || percent.is_some() {
+            Ok(SeamGap::NozzlePercent(number))
+        } else if number * 1000. <= f64::from(u32::MAX) {
+            Ok(SeamGap::FixedUm((number * 1000.).round() as u32))
+        } else {
+            Err(format!("Invalid seam_gap · {value}"))
+        }
+    }
+
     pub(super) fn process(&mut self) -> Result<ProcessProfile, String> {
         for (field, key) in [
             (LayerHeight, "layer_height"),
@@ -777,6 +805,7 @@ impl Reader<'_> {
             solid_um: self.width(SolidWidth, "internal_solid_infill_line_width", base)?,
             sparse_um: self.width(SparseWidth, "sparse_infill_line_width", base)?,
         };
+        p.seam_gap = self.seam_gap()?;
         self.meta.seam_origin = Some(
             self.fields
                 .get("seam_position")

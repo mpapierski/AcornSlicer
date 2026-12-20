@@ -22,7 +22,10 @@ impl Bundle {
         Self(path)
     }
     fn load(&self, docs: Vec<(&str, Value)>) -> Registry {
-        let mut manifest = json!({"name":"Example","version":"2.3","machine_model_list":[],"machine_list":[],"process_list":[],"filament_list":[]});
+        self.load_vendor("Example", docs)
+    }
+    fn load_vendor(&self, vendor: &str, docs: Vec<(&str, Value)>) -> Registry {
+        let mut manifest = json!({"name":vendor,"version":"2.3","machine_model_list":[],"machine_list":[],"process_list":[],"filament_list":[]});
         for (i, (kind, doc)) in docs.into_iter().enumerate() {
             let file = format!("{i}.json");
             fs::write(self.0.join("Demo").join(&file), doc.to_string()).unwrap();
@@ -40,6 +43,35 @@ impl Bundle {
 
 fn id(name: &str) -> Id {
     Id::new("Example", name)
+}
+
+#[test]
+fn studio_seam_gap_follows_the_nozzle_and_honours_explicit_zero() {
+    let r = Bundle::new().load_vendor("Bambulab", vec![
+        ("process", json!({"name":"Standard"})),
+        ("process", json!({"name":"Closed","seam_gap":"0%"})),
+        ("process", json!({"name":"Fractional","seam_gap":12.5})),
+        ("process", json!({"name":"Bad","seam_gap":"-12%"})),
+    ]);
+    assert_eq!(r.diagnostics.len(), 1);
+    let gap = |name| r.processes[&Id::new("Bambulab", name)].data.seam_gap;
+    assert_eq!(gap("Standard").resolve_um(400).unwrap(), 60);
+    assert_eq!(gap("Standard").resolve_um(600).unwrap(), 90);
+    assert_eq!(gap("Closed").resolve_um(400).unwrap(), 0);
+    assert_eq!(gap("Fractional").resolve_um(400).unwrap(), 50);
+}
+
+#[test]
+fn other_bundles_distinguish_absolute_gaps_from_percentages() {
+    let r = Bundle::new().load(vec![
+        ("process", json!({"name":"Default"})),
+        ("process", json!({"name":"Fixed","seam_gap":"0.075"})),
+        ("process", json!({"name":"Relative","seam_gap":"10%"})),
+    ]);
+    let gap = |name| r.processes[&id(name)].data.seam_gap;
+    assert_eq!(gap("Default").resolve_um(400).unwrap(), 0);
+    assert_eq!(gap("Fixed").resolve_um(600).unwrap(), 75);
+    assert_eq!(gap("Relative").resolve_um(600).unwrap(), 60);
 }
 
 #[test]

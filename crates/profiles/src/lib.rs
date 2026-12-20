@@ -267,6 +267,31 @@ pub enum InfillRetraction {
     Enabled,
 }
 
+/// Resolve percentages only once the job has selected a physical nozzle.
+/// A native process has no seam gap unless explicitly configured.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum SeamGap {
+    #[default]
+    None,
+    NozzlePercent(f64),
+    FixedUm(u32),
+}
+impl SeamGap {
+    pub fn resolve_um(self, nozzle_um: u32) -> Result<u32, String> {
+        match self {
+            Self::None => Ok(0),
+            Self::FixedUm(um) => Ok(um),
+            Self::NozzlePercent(percent) => {
+                let um = f64::from(nozzle_um) * percent / 100.;
+                if !(0.0..=f64::from(u32::MAX)).contains(&um) {
+                    return Err("Invalid wall seam gap".into());
+                }
+                Ok(um.round() as u32)
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ProcessProfile {
     pub slice: SliceSettings,
@@ -285,6 +310,7 @@ pub struct ProcessProfile {
     pub infill_overlap_percent: u8,
     pub wall_resolution: slicer::WallResolution,
     pub seam: Seam,
+    pub seam_gap: SeamGap,
     pub speeds: ProcessSpeeds,
     /// Optional per-extruder overrides, indexed by zero-based physical tool.
     pub tool_speeds: BTreeMap<usize, ProcessSpeeds>,
