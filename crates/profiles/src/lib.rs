@@ -310,6 +310,7 @@ pub struct ProcessProfile {
     pub infill_overlap_percent: u8,
     pub wall_resolution: slicer::WallResolution,
     pub seam: Seam,
+    pub seam_placement_away_from_overhangs: bool,
     pub seam_gap: SeamGap,
     pub speeds: ProcessSpeeds,
     /// Optional per-extruder overrides, indexed by zero-based physical tool.

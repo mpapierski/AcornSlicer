@@ -183,6 +183,7 @@ pub(super) fn parts(
         "additional_fan_full_speed_layer":["0"],
         "layer_height":o.slice.layer_height.to_string(),"initial_layer_print_height":o.slice.first_layer_height.to_string(),
         "line_width":mm(p.widths.base_um).to_string(),
+        "seam_gap":format!("{}%", 100. * f64::from(p.seam_gap_um) / f64::from(tool.nozzle_um)),
         "wall_loops":o.strength.walls.to_string(),"top_shell_layers":o.strength.top_layers.to_string(),
         "bottom_shell_layers":o.strength.bottom_layers.to_string(),
         "sparse_infill_density":format!("{}%",o.strength.density.percent()),"sparse_infill_pattern":"rectilinear",

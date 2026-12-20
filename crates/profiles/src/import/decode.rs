@@ -753,14 +753,16 @@ impl Reader<'_> {
         p.bottom_shell_thickness_um = self
             .number("bottom_shell_thickness", 0, 1000.)?
             .unwrap_or_default();
-        let mut switch = |key| match self.text(key, 0).as_deref() {
+        let studio = self.vendor == "Bambulab";
+        let mut switch = |key, fallback| match self.text(key, 0).as_deref() {
             Some("1" | "true") => Ok(true),
             Some("0" | "false") => Ok(false),
-            None => Ok(self.vendor == "Bambulab"),
+            None => Ok(fallback),
             Some(s) => Err(format!("Invalid {key} · {s}")),
         };
-        p.detect_narrow_internal_solid_infill = switch("detect_narrow_internal_solid_infill")?;
-        p.detect_floating_vertical_shell = switch("detect_floating_vertical_shell")?;
+        p.detect_narrow_internal_solid_infill = switch("detect_narrow_internal_solid_infill", studio)?;
+        p.detect_floating_vertical_shell = switch("detect_floating_vertical_shell", studio)?;
+        p.seam_placement_away_from_overhangs = switch("seam_placement_away_from_overhangs", false)?;
         p.infill_retraction = match self.text("reduce_infill_retraction_mode", 0).as_deref() {
             Some("Auto") => InfillRetraction::Auto,
             Some("Enabled") => InfillRetraction::Enabled,

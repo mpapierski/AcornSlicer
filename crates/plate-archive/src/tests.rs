@@ -153,6 +153,7 @@ fn installed_archive_round_trip_cache_and_no_clobber() {
     let settings: serde_json::Value =
         serde_json::from_str(&read("Metadata/project_settings.config")).unwrap();
     assert_eq!(settings["line_width"], "0.42");
+    assert_eq!(settings["seam_gap"], "15%");
     for (field, expected) in [
         ("wipe", "1"),
         ("wipe_distance", "2"),

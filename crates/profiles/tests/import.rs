@@ -64,6 +64,23 @@ fn studio_seam_gap_follows_the_nozzle_and_honours_explicit_zero() {
 }
 
 #[test]
+fn seam_overhang_avoidance_inherits_and_defaults_off_in_studio() {
+    let r = Bundle::new().load_vendor("Bambulab", vec![
+        ("process", json!({"name":"Default"})),
+        ("process", json!({"name":"Avoid","seam_placement_away_from_overhangs":"1"})),
+        ("process", json!({"name":"Inherited","inherits":"Avoid"})),
+        ("process", json!({"name":"Local","inherits":"Avoid","seam_placement_away_from_overhangs":false})),
+        ("process", json!({"name":"Invalid","seam_placement_away_from_overhangs":"yes"})),
+    ]);
+    assert_eq!(r.diagnostics.len(), 1);
+    let avoid = |name| r.processes[&Id::new("Bambulab", name)].data.seam_placement_away_from_overhangs;
+    assert!(!avoid("Default"));
+    assert!(avoid("Avoid"));
+    assert!(avoid("Inherited"));
+    assert!(!avoid("Local"));
+}
+
+#[test]
 fn other_bundles_distinguish_absolute_gaps_from_percentages() {
     let r = Bundle::new().load(vec![
         ("process", json!({"name":"Default"})),

@@ -887,6 +887,9 @@ fn main() -> Result<(), String> {
     if env::var_os("SLICER_COMPARE_CLOSED_WALLS").is_some() {
         o.planning.seam_gap_um = 0;
     }
+    if env::var_os("SLICER_COMPARE_REAR_SEAM").is_some() {
+        o.planning.seam = slicer::Seam::Rear;
+    }
     eprintln!(
         "{} · {} · {} · {:?} · {:?} · {:?}",
         id.name, job.process.name, job.materials[0].name, resolved.bed_surface, o.slice, o.strength
@@ -1125,6 +1128,7 @@ fn main() -> Result<(), String> {
                 "; layer_height =",
                 "; wall_loops =",
                 "; seam_position =",
+                "; seam_placement_away_from_overhangs =",
                 "; seam_gap =",
                 "; z_hop_types =",
                 "; sparse_infill_density =",
