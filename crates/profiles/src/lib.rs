@@ -222,6 +222,7 @@ pub struct ProcessSpeeds {
     pub first_layer_mm_s: Option<u32>,
     pub first_fill_mm_s: Option<u32>,
     pub infill_mm_s: u32,
+    pub gap_mm_s: u32,
     pub skin_mm_s: u32,
     pub vertical_shell: slicer::ShellSpeed,
     pub overhang: OverhangSpeeds,
@@ -242,6 +243,7 @@ impl Default for ProcessSpeeds {
             first_layer_mm_s: v.first_layer_mm_s,
             first_fill_mm_s: v.first_fill_mm_s,
             infill_mm_s: v.infill_mm_s,
+            gap_mm_s: v.gap_mm_s,
             skin_mm_s: v.skin_mm_s,
             vertical_shell: v.vertical_shell,
             overhang: OverhangSpeeds {
@@ -300,6 +302,7 @@ pub struct ProcessProfile {
     pub plane_side: mesh::PlaneSide,
     pub bridges: slicer::BridgeSettings,
     pub vertical_shell: slicer::VerticalShell,
+    pub classic: Option<slicer::ClassicSettings>,
     pub detect_narrow_internal_solid_infill: bool,
     pub detect_floating_vertical_shell: bool,
     pub top_shell_thickness_um: u32,

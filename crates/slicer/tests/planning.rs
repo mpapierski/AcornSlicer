@@ -586,10 +586,25 @@ fn disjoint_islands_keep_local_inner_outer_and_sparse_chains_together() {
     let original = &scan.plate.objects[0].order[layer.0];
     let part = &routed.plate.objects[0];
     let order = &part.order[layer.0];
+    // Order paths preserves the scanline endpoints. The plate can now
+    // finish on a different island to shorten the next layer change.
+    let routes = routed
+        .run
+        .layer_output(b.route_candidates.as_ref().unwrap(), layer)
+        .unwrap();
+    let fixed = &routes.orders[0];
     assert_eq!(
         (original.first(), original.last()),
-        (order.first(), order.last())
+        (fixed.first(), fixed.last())
     );
+    let selection = routed
+        .run
+        .output(routed.plan.route_selection.as_ref().unwrap())
+        .unwrap();
+    let chosen = selection.decisions[layer.0].candidate;
+    assert_eq!(routes.kinds[chosen], slicer::RouteKind::Islands);
+    assert_eq!(order.fingerprint(), routes.orders[chosen].fingerprint());
+    assert_ne!(original.last(), order.last());
     let walls = &part.walls[layer.0].loops;
     let chains = &part.connected_infill[layer.0].chains;
     assert_eq!(chains.len(), 3);

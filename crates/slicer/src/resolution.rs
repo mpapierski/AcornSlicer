@@ -1,5 +1,6 @@
-//! Simplify printable contours. Fill boundaries always come from the
-//! full-resolution offsets, independently of the wall resolution setting.
+//! Simplify printable contours. Fill boundaries come from the offsets
+//! before this stage. Studio Classic also applies a separate polygon
+//! tolerance before offsetting and extracting medial axes.
 use crate::geometry::{cross, twice_area as area};
 use crate::{Point, Ring, Wall, WallPaths, stages::path_bytes};
 use pipeline::{Result, Stage};

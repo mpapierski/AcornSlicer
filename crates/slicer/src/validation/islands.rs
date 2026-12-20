@@ -122,6 +122,7 @@ fn collect_paths(paths: &LayerPaths, out: &mut Vec<Stroke>, mut wall_end: impl F
     let LayerPaths {
         walls,
         wall_cuts,
+        gaps,
         sparse,
         top,
         bottom,
@@ -137,6 +138,14 @@ fn collect_paths(paths: &LayerPaths, out: &mut Vec<Stroke>, mut wall_end: impl F
             out.extend(crate::geometry::edges(&wall.points).map(stroke));
         }
         wall_end(out.len());
+    }
+    for thin in [true, false] {
+        for path in gaps.paths.iter().filter(|p| p.thin_wall == thin) {
+            out.extend(path.segments().map(|(s, w)| Stroke::new(s, w)));
+            if thin {
+                wall_end(out.len());
+            }
+        }
     }
     out.extend(sparse.segments().map(|s| Stroke::new(s, sparse.width_um)));
     for path in &solids.paths {

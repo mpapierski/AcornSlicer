@@ -58,6 +58,8 @@ pub struct SpeedSettings {
     pub first_layer_mm_s: Option<u32>,
     pub first_fill_mm_s: Option<u32>,
     pub infill_mm_s: u32,
+    /// Zero disables Classic gap fill.
+    pub gap_mm_s: u32,
     pub skin_mm_s: u32,
     pub bridge_mm_s: u32,
     /// Process speed controls for the four partial overhang bands.
@@ -77,6 +79,7 @@ impl Default for SpeedSettings {
             first_layer_mm_s: None,
             first_fill_mm_s: None,
             infill_mm_s: 80,
+            gap_mm_s: 80,
             skin_mm_s: 35,
             vertical_shell: ShellSpeed::Absolute(28),
             bridge_mm_s: 25,
@@ -94,6 +97,8 @@ impl SpeedSettings {
             MoveKind::Wall { depth: 0 } => self.wall_mm_s,
             MoveKind::Wall { .. } => self.inner_wall_mm_s.unwrap_or(self.wall_mm_s),
             MoveKind::Line(Fill::Bridge | Fill::InternalBridge) => self.bridge_mm_s,
+            MoveKind::Line(Fill::Gap) => self.gap_mm_s,
+            MoveKind::Line(Fill::ThinWall) => self.wall_mm_s,
             MoveKind::Line(Fill::Sparse) => self.infill_mm_s,
             MoveKind::Line(Fill::Bottom | Fill::Top | Fill::Solid) => self.skin_mm_s,
             MoveKind::Line(Fill::VerticalShell) => self.vertical_shell.resolve(self.skin_mm_s),
@@ -220,6 +225,17 @@ impl Stage for Deposition {
             };
             let area_mm2 = if m.kind == MoveKind::Travel {
                 0.
+            } else if matches!(m.kind, MoveKind::Line(Fill::Gap | Fill::ThinWall)) {
+                // Studio Flow::mm3_per_mm uses height × centre spacing.
+                // A medial-axis taper can be narrower than the layer. The
+                // minimum nominal line width still applies to fixed tracks.
+                let pitch = self.shape.spacing_um(m.width_um, m.height_um);
+                if pitch <= 0. || m.height_um == 0 {
+                    return Err(
+                        "Variable-width extrusion requires positive spacing and height".into(),
+                    );
+                }
+                pitch * f64::from(m.height_um) / 1e6 * f64::from(self.multiplier_permille) / 1000.
             } else {
                 let area = match strand {
                     ExternalFlow::Round => {
@@ -367,12 +383,13 @@ impl Stage for SpeedSettings {
     fn settings(&self) -> String {
         let auto = |speed: Option<u32>| speed.map_or_else(|| "auto".to_owned(), |v| v.to_string());
         format!(
-            "First layer {} · first bottom {} · outer {} · inner {} · infill {} · skins {} · vertical shells {} · bridges {} · wall bands {:?} · unsupported walls {} · travel {} mm/s · max {} mm³/s",
+            "First layer {} · first bottom {} · outer {} · inner {} · infill {} · gaps {} · skins {} · vertical shells {} · bridges {} · wall bands {:?} · unsupported walls {} · travel {} mm/s · max {} mm³/s",
             auto(self.first_layer_mm_s),
             auto(self.first_fill_mm_s),
             self.wall_mm_s,
             self.inner_wall_mm_s.unwrap_or(self.wall_mm_s),
             self.infill_mm_s,
+            self.gap_mm_s,
             self.skin_mm_s,
             self.vertical_shell,
             self.bridge_mm_s,

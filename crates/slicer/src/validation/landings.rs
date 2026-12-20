@@ -82,7 +82,7 @@ impl Stage for CheckLandings {
                 a: xy(from),
                 b: xy(m.to),
                 radius: m.width_um as f64 / 2.,
-                wall: matches!(m.kind, MoveKind::Wall { .. }),
+                wall: m.kind.is_wall(),
             };
             if matches!(m.kind, MoveKind::Line(Fill::Bridge | Fill::InternalBridge)) {
                 let start = history.touches(stroke.a, stroke.radius);

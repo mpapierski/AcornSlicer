@@ -84,7 +84,7 @@ impl Stage for Annotate {
             for (i, m) in run.moves.clone().zip(moves) {
                 let role = match m.kind {
                     MoveKind::Travel => continue,
-                    MoveKind::Wall { .. } if walls.next_if_eq(&i).is_some() => "Overhang wall",
+                    kind if kind.is_wall() && walls.next_if_eq(&i).is_some() => "Overhang wall",
                     MoveKind::Wall { depth: 0 } => "Outer wall",
                     MoveKind::Wall { .. } => "Inner wall",
                     MoveKind::Line(Fill::Bridge | Fill::InternalBridge) => "Bridge",
@@ -94,6 +94,8 @@ impl Stage for Annotate {
                     MoveKind::Line(Fill::VerticalShell | Fill::FloatingShell) => {
                         "Floating vertical shell"
                     }
+                    MoveKind::Line(Fill::Gap) => "Gap infill",
+                    MoveKind::Line(Fill::ThinWall) => "Outer wall",
                     MoveKind::Line(Fill::Sparse) => "Sparse infill",
                 };
                 if role != last.0 {

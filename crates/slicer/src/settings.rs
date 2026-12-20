@@ -68,6 +68,9 @@ pub enum OptionKey {
     FirstLayerSpeed,
     FirstFillSpeed,
     InfillSpeed,
+    GapSpeed,
+    GapFilter,
+    ThinWalls,
     BridgeAngle,
     BridgeFlow,
     BridgeSpeed,
@@ -109,7 +112,7 @@ pub enum OptionKey {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 81] = [
+    pub const ALL: [OptionKey; 84] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -153,6 +156,9 @@ impl OptionKey {
         OptionKey::FirstLayerSpeed,
         OptionKey::FirstFillSpeed,
         OptionKey::InfillSpeed,
+        Self::GapSpeed,
+        Self::GapFilter,
+        Self::ThinWalls,
         OptionKey::BridgeAngle,
         OptionKey::BridgeFlow,
         OptionKey::BridgeSpeed,
@@ -248,6 +254,17 @@ impl OptionKey {
             Self::FirstLayerSpeed => m.speed.first_layer_mm_s.unwrap_or(0) as f32,
             Self::FirstFillSpeed => m.speed.first_fill_mm_s.unwrap_or(0) as f32,
             Self::InfillSpeed => m.speed.infill_mm_s as f32,
+            Self::GapSpeed => m.speed.gap_mm_s as f32,
+            Self::GapFilter => {
+                o.planning
+                    .classic
+                    .unwrap_or_default()
+                    .filter_out_gap_fill_um as f32
+                    / 1000.
+            }
+            Self::ThinWalls => {
+                u8::from(o.planning.classic.is_some_and(|s| s.detect_thin_wall)) as f32
+            }
             Self::BridgeAngle => o.planning.bridges.angle_degrees as f32,
             Self::BridgeFlow => o.planning.bridges.flow_permille as f32 / 1000.,
             Self::BridgeSpeed => m.speed.bridge_mm_s as f32,
@@ -359,6 +376,16 @@ impl OptionKey {
             Self::FirstLayerSpeed => m.speed.first_layer_mm_s = (v >= 1.).then_some(v as u32),
             Self::FirstFillSpeed => m.speed.first_fill_mm_s = (v >= 1.).then_some(v as u32),
             Self::InfillSpeed => m.speed.infill_mm_s = v as u32,
+            Self::GapSpeed => m.speed.gap_mm_s = v as u32,
+            Self::GapFilter => {
+                o.planning
+                    .classic
+                    .get_or_insert_default()
+                    .filter_out_gap_fill_um = (v * 1000.).round() as u32
+            }
+            Self::ThinWalls => {
+                o.planning.classic.get_or_insert_default().detect_thin_wall = v != 0.
+            }
             Self::BridgeAngle => o.planning.bridges.angle_degrees = v.round() as u16,
             Self::BridgeFlow => o.planning.bridges.flow_permille = (v * 1000.).round() as u32,
             Self::BridgeSpeed => m.speed.bridge_mm_s = v as u32,

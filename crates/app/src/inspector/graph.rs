@@ -649,6 +649,22 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         cards.push((WallBands, 0, start + rows - 1));
     }
     cards.push((WallStarts, 1, start + rows));
+    if b.gap_fill.is_some() {
+        cards.push((Geometry(GapStarts), 2, start + rows));
+        let at = cards.iter().find(|c| c.0 == Geometry(Interior)).unwrap().2;
+        for (_, _, row) in &mut cards {
+            if *row >= at {
+                *row += 2;
+            }
+        }
+        cards.extend([
+            (Geometry(GapAreas), 0, at),
+            (Geometry(GapAxes), 1, at),
+            (Geometry(GapPaths), 0, at + 1),
+            (Geometry(GapCoverage), 1, at + 1),
+            (Geometry(GapInterior), 2, at + 1),
+        ]);
+    }
     let travel_row = cards.iter().find(|c| c.0 == Travel).unwrap().2;
     for (key, _, row) in &mut cards {
         if *row >= travel_row && *key != Schedule {
@@ -1238,6 +1254,7 @@ mod tests {
         o.elephant_foot_um = 150;
         o.bridges.enabled = true;
         o.vertical_shell = slicer::VerticalShell::Enabled;
+        o.classic = Some(Default::default());
         o.detect_narrow_internal_solid_infill = true;
         o.detect_floating_vertical_shell = true;
         o.reduce_infill_retraction = true;
@@ -1312,6 +1329,17 @@ mod tests {
         assert!(linked(Overhangs, Speed));
         assert!(linked(Overhangs, CheckFlow));
         assert!(linked(Overhangs, ViewerTags));
+        assert!(linked(WallOffsets, Geometry(GapAreas)));
+        assert!(linked(Geometry(GapAreas), Geometry(GapAxes)));
+        assert!(linked(Geometry(GapAxes), Geometry(GapPaths)));
+        assert!(linked(Geometry(GapPaths), Geometry(GapCoverage)));
+        assert!(linked(Geometry(GapCoverage), Geometry(GapInterior)));
+        assert!(linked(Geometry(GapInterior), Geometry(Interior)));
+        assert!(linked(Geometry(GapPaths), Geometry(GapStarts)));
+        assert!(linked(WallStarts, Geometry(GapStarts)));
+        assert!(linked(Geometry(GapStarts), Order));
+        assert!(linked(Geometry(GapStarts), Islands));
+        assert!(!linked(Geometry(GapStarts), Geometry(Interior)));
         assert!(linked(Geometry(Walls), WallBands));
         assert!(linked(WallBands, Islands));
         assert!(linked(WallBands, WallStarts));
@@ -1346,7 +1374,7 @@ mod tests {
         assert!(!linked(Order, Islands));
         assert!(!linked(Islands, Plate));
         assert!(linked(Split, Geometry(VerticalShell)));
-        assert!(linked(WallOffsets, Geometry(VerticalShell)));
+        assert!(linked(Geometry(GapInterior), Geometry(VerticalShell)));
         assert!(linked(Split, Reinforce));
         assert!(linked(Geometry(VerticalShell), Reinforce));
         assert!(linked(Reinforce, BridgeAreas));
@@ -1378,7 +1406,7 @@ mod tests {
         assert!(linked(Geometry(Regions), Geometry(BottomMask)));
         assert!(!linked(Geometry(Footprint), Geometry(BottomMask)));
         assert!(linked(WallOffsets, Geometry(Walls)));
-        assert!(linked(WallOffsets, Geometry(Interior)));
+        assert!(linked(WallOffsets, Geometry(GapInterior)));
         assert!(linked(WallBands, Order));
         assert!(linked(Geometry(Walls), WallNesting));
         assert!(linked(WallNesting, Order));

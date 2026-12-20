@@ -210,6 +210,9 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
                         panic!("Bridges disabled in this fixture")
                     }
                     MoveKind::Line(Fill::Sparse) => (4, 80),
+                    MoveKind::Line(Fill::Gap | Fill::ThinWall) => {
+                        panic!("Classic disabled in this fixture")
+                    }
                     MoveKind::Line(Fill::Solid | Fill::VerticalShell | Fill::FloatingShell) => {
                         panic!("Shell paths disabled in this fixture")
                     }

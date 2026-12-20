@@ -86,11 +86,12 @@ fn profile(p: Planning, s: Strength) -> Result<()> {
     if [
         v.wall_mm_s,
         v.infill_mm_s,
+        v.gap_mm_s,
         v.skin_mm_s,
         v.vertical_shell.resolve(v.skin_mm_s),
         v.travel_mm_s,
         v.max_flow_hundredths,
-    ] != [200, 270, 250, 200, 500, 2100]
+    ] != [200, 270, 250, 250, 200, 500, 2100]
         || [v.inner_wall_mm_s, v.first_layer_mm_s, v.first_fill_mm_s] != [Some(300), Some(50), Some(105)]
         || [
             a.default,
@@ -513,6 +514,10 @@ const CONFIG: &str = "; HEADER_BLOCK_END
 ; print_settings_id = 0.20mm Standard @BBL X1C
 ; layer_height = 0.2
 ; wall_loops = 2
+; wall_generator = classic
+; gap_infill_speed = 250
+; filter_out_gap_fill = 0
+; detect_thin_wall = 0
 ; sparse_infill_pattern = rectilinear
 ; sparse_infill_density = 15%
 ; top_shell_layers = 5

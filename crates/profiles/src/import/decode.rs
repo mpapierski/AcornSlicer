@@ -626,6 +626,9 @@ impl Reader<'_> {
             wall_mm_s: self.positive("outer_wall_speed", i, 1., d.wall_mm_s)?,
             overhang: self.overhang(i, false)?,
             skin_mm_s: self.positive("internal_solid_infill_speed", i, 1., d.skin_mm_s)?,
+            gap_mm_s: self
+                .number("gap_infill_speed", i, 1.)?
+                .unwrap_or(d.gap_mm_s),
             infill_mm_s: self.positive("sparse_infill_speed", i, 1., d.infill_mm_s)?,
             travel_mm_s: self.positive("travel_speed", i, 1., d.travel_mm_s)?,
             default_acceleration,
@@ -681,6 +684,9 @@ impl Reader<'_> {
             (FirstLayerSpeed, "initial_layer_speed"),
             (FirstFillSpeed, "initial_layer_infill_speed"),
             (InfillSpeed, "sparse_infill_speed"),
+            (GapSpeed, "gap_infill_speed"),
+            (GapFilter, "filter_out_gap_fill"),
+            (ThinWalls, "detect_thin_wall"),
             (BridgeAngle, "bridge_angle"),
             (BridgeFlow, "bridge_flow"),
             (SkinSpeed, "internal_solid_infill_speed"),
@@ -763,6 +769,14 @@ impl Reader<'_> {
         p.detect_narrow_internal_solid_infill = switch("detect_narrow_internal_solid_infill", studio)?;
         p.detect_floating_vertical_shell = switch("detect_floating_vertical_shell", studio)?;
         p.seam_placement_away_from_overhangs = switch("seam_placement_away_from_overhangs", false)?;
+        let thin = switch("detect_thin_wall", false)?;
+        let generator = self.text("wall_generator", 0);
+        if matches!(generator.as_deref(), Some("classic")) || (studio && generator.is_none()) {
+            p.classic = Some(slicer::ClassicSettings {
+                detect_thin_wall: thin,
+                filter_out_gap_fill_um: self.number("filter_out_gap_fill", 0, 1000.)?.unwrap_or(0),
+            });
+        }
         p.infill_retraction = match self.text("reduce_infill_retraction_mode", 0).as_deref() {
             Some("Auto") => InfillRetraction::Auto,
             Some("Enabled") => InfillRetraction::Enabled,

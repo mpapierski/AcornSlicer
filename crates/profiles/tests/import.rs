@@ -111,6 +111,7 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
             "wipe_distance":["2","4","3"],"retract_before_wipe":["0%","10%","20%"],
             "retraction_length":["1","9","0.55"],"retract_when_changing_layer":["0","0","1"],"unprintable_filament_types":["","PETG,ABS"]})),
         ("process",json!({"name":"Foundation","instantiation":"false","layer_height":"0.21","resolution":"0.012","elefant_foot_compensation":"0.075","bridge_flow":"0.86","bridge_angle":"135","thick_bridges":"1","infill_wall_overlap":"15%","initial_layer_speed":"50","wall_loops":"3","ensure_vertical_shell_thickness":"enabled",
+            "wall_generator":"classic","detect_thin_wall":"1","gap_infill_speed":["77","110","0"],"filter_out_gap_fill":"0.32",
             "top_shell_thickness":"1.2","bottom_shell_thickness":"0.4","vertical_shell_speed":"75%","seam_gap":"15%",
             "seam_position":"aligned","seam_placement_away_from_overhangs":"true",
             "detect_narrow_internal_solid_infill":"1","detect_floating_vertical_shell":"true","reduce_infill_retraction_mode":"Auto","line_width":"0.45","sparse_infill_density":"27%"})),
@@ -178,6 +179,15 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(a.options.planning.widths.outer_um, 420);
     assert_eq!(&*a.origins[&OptionKey::LineWidth], "Foundation");
     assert_eq!(a.options.planning.wall_resolution.max_deviation_um, 12);
+    assert_eq!(
+        a.options.planning.classic,
+        Some(slicer::ClassicSettings {
+            detect_thin_wall: true,
+            filter_out_gap_fill_um: 320
+        })
+    );
+    assert_eq!(a.options.planning.machine.speed.gap_mm_s, 77);
+    assert_eq!(&*a.origins[&OptionKey::GapSpeed], "Foundation");
     assert_eq!(a.options.planning.seam, slicer::Seam::Aligned);
     assert_eq!(&*a.seam_origin, "Foundation");
     assert!(a.options.planning.seam_placement_away_from_overhangs);

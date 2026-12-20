@@ -195,7 +195,7 @@ impl Stage for Select {
             }
             let a = match m.kind {
                 _ if m.layer.0 == 0 && r.first > 0 => r.first,
-                MoveKind::Wall { depth: 0 } => r.outer,
+                MoveKind::Wall { depth: 0 } | MoveKind::Line(Fill::ThinWall) => r.outer,
                 MoveKind::Wall { .. } => r.inner,
                 MoveKind::Line(Fill::Top) if top => r.top,
                 MoveKind::Line(Fill::Sparse) => r.sparse,

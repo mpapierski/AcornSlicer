@@ -2,7 +2,7 @@
 use mesh::{Mesh, Plate};
 use slicer::{
     Action, Density, Fill, LayerId, LocalPath, MoveKind, Overrides, Planning, Report,
-    RouteCandidates, RouteSelection, Seam, Sequence, Slicer, Strength, Travel,
+    RouteCandidates, RouteKind, RouteSelection, Seam, Sequence, Slicer, Strength, Travel,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -33,6 +33,8 @@ fn check_all(r: &Report) {
         let part = &r.plate.objects[visit.slot];
         let candidates = routes(r, visit.slot, layer);
         assert_eq!(candidates.orders.len(), candidates.costs.len());
+        assert_eq!(candidates.kinds.len(), candidates.costs.len());
+        assert_eq!(candidates.kinds[0], RouteKind::Baseline);
         assert!((1..=8).contains(&candidates.orders.len()));
         let baseline = r
             .run
@@ -162,6 +164,82 @@ fn local_alternatives_keep_directed_holes_seams_and_complete_chains() {
         }
         assert!(alternate_entry);
     }
+}
+
+#[test]
+fn whole_island_routes_preserve_deposits_and_are_reused_after_placement() {
+    let mut model = Mesh::new();
+    for x in [0., 32., 64.] {
+        let tower = Mesh::cuboid([x, 0., 0.], [x + 12., 12., 2.]);
+        model.positions.extend(tower.positions);
+        model.normals.extend(tower.normals);
+    }
+    let mut plate = Plate::default();
+    let id = plate.add("three islands", model).unwrap();
+    let run = |s: &Slicer, plate: &Plate| {
+        let plan = s.plan_with(
+            plate,
+            Default::default(),
+            Strength::default(),
+            &Default::default(),
+            Planning {
+                classic: Some(Default::default()),
+                seam_gap_um: 60,
+                ..Default::default()
+            },
+        );
+        s.slice(plan.with_replay(), &AtomicBool::new(false))
+            .unwrap()
+    };
+    let s = Slicer::default();
+    let first = run(&s, &plate);
+    check_all(&first);
+    let selected = selection(&first);
+    assert!(selected.total_nm() < selected.baseline_nm);
+    assert!(
+        selected.decisions.iter().enumerate().any(|(i, d)| {
+            routes(&first, 0, LayerId(i)).kinds[d.candidate] == RouteKind::Islands
+        })
+    );
+    let part = &first.plate.objects[0];
+    for i in 0..part.order.len() {
+        let layer = LayerId(i);
+        let r = routes(&first, 0, layer);
+        // The narrowest distance between towers is 20 mm. Each island
+        // candidate must cross between towers exactly twice, in any order.
+        for (kind, order) in r.kinds.iter().zip(&r.orders) {
+            if *kind != RouteKind::Islands {
+                continue;
+            }
+            let mut last = None;
+            let mut crossings = 0;
+            part.for_each_segment(layer, order, |a, b, _, _| {
+                if last.is_some_and(|x: i64| x.abs_diff(a[0]) >= 20000) {
+                    crossings += 1;
+                }
+                last = Some(b[0]);
+            });
+            assert_eq!(crossings, 2);
+        }
+    }
+    assert_eq!(first.checks().unwrap().errors(), 0);
+    assert_eq!(
+        first.gcode.fingerprint(),
+        run(&Slicer::default(), &plate).gcode.fingerprint()
+    );
+    plate.get_mut(id).unwrap().offset[0] += 5.;
+    let moved = run(&s, &plate);
+    let b = &moved.plan.branches[0];
+    for node in [&b.order.node, &b.route_candidates.as_ref().unwrap().node] {
+        assert_eq!(moved.run.stats(node).computed, 0);
+    }
+    assert_eq!(
+        moved
+            .event(moved.plan.route_selection.as_ref().unwrap())
+            .unwrap()
+            .action,
+        Action::Reused
+    );
 }
 
 #[test]

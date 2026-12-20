@@ -29,6 +29,15 @@ pub struct RouteCandidates {
     /// layer retains that empty order for assembly and has no priced visit.
     pub orders: Vec<Artifact<LocalOrder>>,
     pub costs: Artifact<Vec<RouteCost>>,
+    /// Local search provenance. The plate search reads only `costs`.
+    pub kinds: Vec<RouteKind>,
+}
+
+#[derive(Clone, Copy, Hash, Debug, PartialEq, Eq)]
+pub enum RouteKind {
+    Baseline,
+    Endpoints,
+    Islands,
 }
 
 #[derive(Hash)]
@@ -38,8 +47,9 @@ impl Stage for BuildRoutes {
     type Input = (Artifact<LocalOrder>, Artifact<<OrderPaths as Stage>::Input>);
     type Output = RouteCandidates;
     const NAME: &'static str = "Route candidates";
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
-        format!("Up to {LIMIT} local orders · directed walls and whole open paths")
+        format!("Up to {LIMIT} local orders · endpoints and whole islands")
     }
     fn run(&self, (order, inputs): &Self::Input) -> Result<RouteCandidates> {
         let (paths, layout) = &**inputs;
@@ -50,13 +60,35 @@ impl Stage for BuildRoutes {
             .collect();
         let mut orders = vec![order.clone()];
         let mut costs = Vec::new();
+        let mut kinds = Vec::new();
         if !base.is_empty() {
             let heads = edge(&base, &paths.solids, tree, true);
-            let tails = edge(&base, &paths.solids, tree, false);
-            let trials = alternatives(&base, &heads, &tails);
+            let mut tails = edge(&base, &paths.solids, tree, false);
+            if !paths.gaps.paths.is_empty() {
+                gap_exits(&base, &mut tails);
+            }
+            let groups = islands::groups(&base, &paths.walls, tree);
+            let mut trials = alternatives(&base, &heads, &tails);
+            if let Some(groups) = &groups {
+                islands::tours(groups, |slices, length| {
+                    trials.push(Trial {
+                        cost: RouteCost {
+                            entry: slices[0][0].start,
+                            exit: slices.last().unwrap().last().unwrap().end,
+                            internal_nm: (length * 1000.).round() as u64,
+                        },
+                        spans: Spans::Islands(slices),
+                    });
+                });
+            }
             for i in shortlist(&trials) {
                 let t = &trials[i];
                 costs.push(t.cost);
+                kinds.push(match t.spans {
+                    Spans::Islands(_) => RouteKind::Islands,
+                    Spans::Ends(_) if i == 0 => RouteKind::Baseline,
+                    Spans::Ends(_) => RouteKind::Endpoints,
+                });
                 if i != 0 {
                     orders.push(Artifact::new(t.paths().map(|p| p.path).collect()));
                 }
@@ -65,6 +97,7 @@ impl Stage for BuildRoutes {
         Ok(RouteCandidates {
             orders,
             costs: Artifact::new(costs),
+            kinds,
         })
     }
     fn bytes(out: &RouteCandidates) -> usize {
@@ -75,6 +108,7 @@ impl Stage for BuildRoutes {
                 .map(|o| OrderPaths::bytes(o))
                 .sum::<usize>()
             + out.costs.capacity() * size_of::<RouteCost>()
+            + out.kinds.capacity() * size_of::<RouteKind>()
     }
 }
 
@@ -98,10 +132,12 @@ fn edge(
         (LocalPath::Wall { .. }, LocalPath::Wall { .. }) => !tree.roots.is_empty(),
         (
             LocalPath::Line {
-                fill: Fill::Sparse, ..
+                fill: Fill::Sparse | Fill::Gap,
+                ..
             },
             LocalPath::Line {
-                fill: Fill::Sparse, ..
+                fill: Fill::Sparse | Fill::Gap,
+                ..
             },
         ) => true,
         (
@@ -136,15 +172,54 @@ fn edge(
     islands::boundary(span, tree, neighbour, prefix)
 }
 
+// An island may finish with one of its earlier gap paths. Expose both
+// endpoints to plate selection without moving walls or reordering any
+// other fill. Bound the copied suffix independently of layer size.
+fn gap_exits(base: &[Candidate], tails: &mut Vec<Vec<Candidate>>) {
+    let n = base.len();
+    let mut in_run = true;
+    for i in (n.saturating_sub(128)..n).rev() {
+        let LocalPath::Line { fill, .. } = base[i].path else {
+            break;
+        };
+        if fill == Fill::ThinWall {
+            break;
+        }
+        if fill != Fill::Gap {
+            in_run &= fill == Fill::Sparse;
+            continue;
+        }
+        // The free-end subset search already covers an all-chain suffix.
+        if in_run && n - i <= islands::EXACT_LIMIT {
+            continue;
+        }
+        let mut tail = base[i + 1..].to_vec();
+        let mut p = base[i];
+        tail.push(p);
+        tails.push(tail.clone());
+        p.reverse();
+        *tail.last_mut().unwrap() = p;
+        tails.push(tail);
+    }
+}
+
 // Keep only references until the list is pruned. Score a long unchanged
 // middle once, even when both ends have many alternatives.
+enum Spans<'a> {
+    Ends([&'a [Candidate]; 3]),
+    Islands(Vec<&'a [Candidate]>),
+}
 struct Trial<'a> {
-    slices: [&'a [Candidate]; 3],
+    spans: Spans<'a>,
     cost: RouteCost,
 }
 impl Trial<'_> {
     fn paths(&self) -> impl Iterator<Item = &Candidate> {
-        self.slices.iter().flat_map(|s| s.iter())
+        let spans = match &self.spans {
+            Spans::Ends(s) => s.as_slice(),
+            Spans::Islands(s) => s.as_slice(),
+        };
+        spans.iter().flat_map(|s| s.iter())
     }
 }
 
@@ -188,7 +263,10 @@ fn alternatives<'a>(
                 exit,
                 internal_nm: (internal * 1000.).round() as u64,
             };
-            trials.push(Trial { slices, cost });
+            trials.push(Trial {
+                spans: Spans::Ends(slices),
+                cost,
+            });
         }
     }
     trials

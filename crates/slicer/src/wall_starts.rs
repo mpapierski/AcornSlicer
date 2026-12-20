@@ -27,7 +27,7 @@ pub struct WallStart {
 }
 
 impl WallStart {
-    fn piece(self, ring: &[Point], step: usize) -> Segment {
+    pub(crate) fn piece(self, ring: &[Point], step: usize) -> Segment {
         let i = (self.edge + step) % ring.len();
         [
             if step == 0 { self.entry } else { ring[i] },
@@ -44,7 +44,7 @@ impl WallStart {
         (0..self.segments).map(move |step| self.piece(&wall.points, step))
     }
 
-    fn new(ring: &[Point], edge: usize, entry: Point, gap_um: u32) -> Self {
+    pub(crate) fn new(ring: &[Point], edge: usize, entry: Point, gap_um: u32) -> Self {
         let closed = Self {
             edge,
             entry,
@@ -90,7 +90,7 @@ fn near(a: Point, b: Point) -> bool {
     a[0].abs_diff(b[0]) <= 1 && a[1].abs_diff(b[1]) <= 1
 }
 
-fn project(ring: &[Point], target: Point) -> (usize, Point) {
+pub(crate) fn project(ring: &[Point], target: Point) -> (usize, Point) {
     let point = xy(target);
     let (_, edge, [a, b]) = geometry::edges(ring)
         .enumerate()

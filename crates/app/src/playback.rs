@@ -485,6 +485,8 @@ impl Slicer {
             MoveKind::Line(Fill::Solid) => "Internal solid infill",
             MoveKind::Line(Fill::VerticalShell) => "Vertical shell",
             MoveKind::Line(Fill::FloatingShell) => "Floating shell · bridge speed",
+            MoveKind::Line(Fill::Gap) => "Gap infill",
+            MoveKind::Line(Fill::ThinWall) => "Outer wall",
             MoveKind::Line(Fill::Sparse) => "Infill",
             MoveKind::Wall { depth: 0 } => "Outer wall",
             MoveKind::Wall { .. } => "Inner wall",

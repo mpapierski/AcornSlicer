@@ -463,6 +463,8 @@ impl Registry {
             ("outer_wall_speed", WallSpeed),
             ("travel_speed", TravelSpeed),
             ("sparse_infill_speed", InfillSpeed),
+            ("gap_infill_speed", GapSpeed),
+            ("filter_out_gap_fill", GapFilter),
             ("sparse_infill_density", Infill),
         ] {
             let value = (key.get(options) as f64 * 1000.).round() / 1000.;

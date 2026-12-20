@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+boostvoronoi = "0.12.1"
 clipper2-rust = "2.0.4"
 gcode = { version = "0.1.0", path = "../gcode" }
 gcode-template = { version = "0.1.0", path = "../gcode-template" }

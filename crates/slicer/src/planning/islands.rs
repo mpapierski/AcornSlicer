@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Adapted from Bambu Studio v02.09.02.62, PerimeterGenerator.cpp
 //! (traverse_loops) and GCode.cpp (island grouping and extrude_infill).
-//! Use local path references and fixed visit endpoints. No machine state,
+//! Use local path references and directed island visits. No machine state,
 //! placement, neighbouring visits or emitted moves enter the search.
 mod walls;
 
@@ -10,6 +10,16 @@ use crate::{Point, WallNesting};
 
 // At most 9,216 subset/end states with two orientations per path.
 pub(super) const EXACT_LIMIT: usize = 9;
+
+fn gap(p: &Candidate) -> bool {
+    matches!(
+        p.path,
+        LocalPath::Line {
+            fill: Fill::Gap,
+            ..
+        }
+    )
+}
 
 fn sparse(p: &Candidate) -> bool {
     matches!(
@@ -21,17 +31,17 @@ fn sparse(p: &Candidate) -> bool {
     )
 }
 
-fn shorten_sparse(paths: &mut [Candidate]) {
+fn shorten_chains(paths: &mut [Candidate]) {
     let mut trial = Vec::new();
     let last = paths.len() - 1;
     let mut i = 1;
     while i < last {
-        if !sparse(&paths[i]) {
+        if !sparse(&paths[i]) && !gap(&paths[i]) {
             i += 1;
             continue;
         }
         let start = i;
-        while i < last && sparse(&paths[i]) {
+        while i < last && (sparse(&paths[i]) || gap(&paths[i])) {
             i += 1;
         }
         let span = &mut paths[start - 1..=i];
@@ -45,14 +55,14 @@ fn shorten_sparse(paths: &mut [Candidate]) {
 
 // A subset/end table can answer both a fixed-neighbour query and one
 // query per free endpoint. One bit covers both directions of an open path.
-struct Subsets {
-    choices: Vec<Candidate>,
+struct Subsets<T> {
+    choices: Vec<T>,
     table: Vec<(f64, usize)>,
     orientations: usize,
     full: usize,
 }
 
-impl Subsets {
+impl<T: Copy> Subsets<T> {
     fn endings(&self) -> impl Iterator<Item = (usize, f64)> + '_ {
         self.table[self.full * self.choices.len()..]
             .iter()
@@ -60,7 +70,7 @@ impl Subsets {
             .filter_map(|(i, &(cost, _))| cost.is_finite().then_some((i, cost)))
     }
 
-    fn trace(&self, mut i: usize, out: &mut [Candidate]) {
+    fn trace(&self, mut i: usize, out: &mut [T]) {
         let mut mask = self.full;
         for path in out.iter_mut().rev() {
             *path = self.choices[i];
@@ -74,25 +84,41 @@ impl Subsets {
 fn subsets(
     paths: &[Candidate],
     required: &[usize; EXACT_LIMIT],
-    reversible: bool,
+    reversible: impl Fn(&Candidate) -> bool,
     from: Option<Point>,
     backwards: bool,
-) -> Subsets {
+) -> Subsets<Candidate> {
     let n = paths.len();
-    debug_assert!((1..=EXACT_LIMIT).contains(&n));
-    let orientations = if reversible { 2 } else { 1 };
+    let orientations = if paths.iter().any(&reversible) { 2 } else { 1 };
     let mut choices = Vec::with_capacity(orientations * n);
     for &path in paths {
         choices.push(path);
-        if reversible {
+        if orientations == 2 {
             let mut reversed = path;
-            reversed.reverse();
+            if reversible(&path) {
+                reversed.reverse();
+            }
             choices.push(reversed);
         }
     }
     let enter = |p: &Candidate| if backwards { p.end } else { p.start };
     let leave = |p: &Candidate| if backwards { p.start } else { p.end };
+    directed(choices, orientations, required, from, enter, leave)
+}
+
+// Both individual paths and whole islands have directed entry and exit
+// points. The state table needs only the distances between them.
+fn directed<T>(
+    choices: Vec<T>,
+    orientations: usize,
+    required: &[usize; EXACT_LIMIT],
+    from: Option<Point>,
+    enter: impl Fn(&T) -> Point,
+    leave: impl Fn(&T) -> Point,
+) -> Subsets<T> {
     let count = choices.len();
+    let n = count / orientations;
+    debug_assert!((1..=EXACT_LIMIT).contains(&n));
     let bit = |i: usize| 1usize << (i / orientations);
     let full = (1 << n) - 1;
     let mut table = vec![(f64::INFINITY, 0usize); (full + 1) * count];
@@ -134,7 +160,7 @@ fn exact(span: &mut [Candidate], required: &[usize; EXACT_LIMIT]) {
     let search = subsets(
         &span[1..=n],
         required,
-        sparse(&span[1]),
+        |p| sparse(p) || gap(p),
         Some(span[0].end),
         false,
     );
@@ -178,7 +204,7 @@ pub(super) fn boundary(
             }
         }
     }
-    let search = subsets(window, &required, !walls, neighbour, prefix);
+    let search = subsets(window, &required, |_| !walls, neighbour, prefix);
     search
         .endings()
         .map(|(i, _)| {
@@ -190,6 +216,80 @@ pub(super) fn boundary(
             paths
         })
         .collect()
+}
+
+// Use the same ownership rule for fixed-endpoint grouping and for the
+// complete-island alternatives. A bridge may span separate contours.
+fn fill_island(p: &Candidate, walls: &crate::WallPaths, tree: &WallNesting) -> Option<usize> {
+    let i = tree.island(p.start, walls)?;
+    (tree.island(p.end, walls)? == i).then_some(i)
+}
+
+/// Recover complete islands from the fixed-endpoint order. A hole and
+/// all of its insets belong to the enclosing contour. A separate island
+/// inside the hole still has its own root. Preserve the directed order
+/// within each island, including all wall, bridge and solid dependencies.
+pub(super) fn groups(
+    order: &[Candidate],
+    walls: &crate::WallPaths,
+    tree: &WallNesting,
+) -> Option<Vec<Vec<Candidate>>> {
+    let n = tree.roots.len();
+    if !(2..=EXACT_LIMIT).contains(&n) {
+        return None;
+    }
+    let mut owner = vec![0; tree.nodes.len()];
+    let mut groups = vec![vec![]; n];
+    let mut stack = Vec::new();
+    for (i, &root) in tree.roots.iter().enumerate() {
+        stack.push(root);
+        while let Some(w) = stack.pop() {
+            owner[w] = i;
+            stack.extend_from_slice(&tree.nodes[w].children);
+        }
+    }
+    for &path in order {
+        let island = match path.path {
+            LocalPath::Wall { index, .. } => owner[index],
+            // A thin wall can itself be a whole island without a loop.
+            LocalPath::Line {
+                fill: Fill::ThinWall,
+                ..
+            } => return None,
+            LocalPath::Line { .. } => fill_island(&path, walls, tree)?,
+        };
+        groups[island].push(path);
+    }
+    Some(groups)
+}
+
+/// Price each island as a directed group. Its internal cost is invariant
+/// across permutations. Fix one entry at a time to recover the cheapest
+/// traversal for every ordered pair of distinct first and last islands.
+pub(super) fn tours<'a>(
+    groups: &'a [Vec<Candidate>],
+    mut emit: impl FnMut(Vec<&'a [Candidate]>, f64),
+) {
+    let n = groups.len();
+    let slices: Vec<_> = groups.iter().map(Vec::as_slice).collect();
+    let fixed = groups.iter().map(|g| travel_length(g)).sum::<f64>();
+    for first in 0..n {
+        let mut required = [1 << first; EXACT_LIMIT];
+        required[first] = 0;
+        let search = directed(
+            slices.clone(),
+            1,
+            &required,
+            None,
+            |g| g[0].start,
+            |g| g.last().unwrap().end,
+        );
+        for (last, links) in search.endings() {
+            let mut visit = slices.clone();
+            search.trace(last, &mut visit);
+            emit(visit, fixed + links);
+        }
+    }
 }
 
 // Contours follow their children. A hole grows with each inset, so
@@ -273,6 +373,63 @@ fn place_chains(paths: &mut [Candidate], solids: &crate::SolidPaths) {
     }
 }
 
+// Studio chains gap fill with the island's other fill collections. Move
+// whole chains only, retaining the relative order of every non-gap path
+// and both visit endpoints. Never move a gap through a wall.
+fn place_gaps(paths: &mut [Candidate]) {
+    let mut first = 0;
+    for end in 1..paths.len() {
+        if end + 1 < paths.len()
+            && matches!(paths[end].path, LocalPath::Line { fill, .. } if fill != Fill::ThinWall)
+        {
+            continue;
+        }
+        let span = &mut paths[first..=end];
+        first = end;
+        if !span[1..span.len() - 1].iter().any(gap) {
+            continue;
+        }
+        if span.len() - 2 <= EXACT_LIMIT {
+            // Fixed roles form an ordered subsequence. Only independent
+            // gap paths may enter between them, in either direction.
+            let mut required = [0; EXACT_LIMIT];
+            let mut seen = 0;
+            for (i, p) in span[1..span.len() - 1].iter().enumerate() {
+                if !gap(p) {
+                    required[i] = seen;
+                    seen |= 1 << i;
+                }
+            }
+            exact(span, &required);
+            continue;
+        }
+        let mut trial = Vec::with_capacity(span.len());
+        trial.push(span[0]);
+        let middle = &span[1..span.len() - 1];
+        trial.extend(middle.iter().filter(|p| !gap(p)).copied());
+        trial.push(*span.last().unwrap());
+        for mut p in middle.iter().copied().filter(gap) {
+            let mut best = (f64::INFINITY, 0, false);
+            for (j, [left, right]) in trial.array_windows().enumerate() {
+                let (a, b) = (left.end, right.start);
+                let forward = distance(a, p.start) + distance(p.end, b);
+                let reverse = distance(a, p.end) + distance(p.start, b);
+                let delta = forward.min(reverse) - distance(a, b);
+                if delta < best.0 {
+                    best = (delta, j + 1, reverse < forward);
+                }
+            }
+            if best.2 {
+                p.reverse();
+            }
+            trial.insert(best.1, p);
+        }
+        if travel_length(span) - travel_length(&trial) > 1e-6 {
+            span.copy_from_slice(&trial);
+        }
+    }
+}
+
 // Insert a complete island at the cheapest break between existing runs.
 // The first and last blocks are the immutable endpoints of this visit.
 fn insert(blocks: &mut Vec<Vec<Candidate>>, island: Vec<Candidate>) {
@@ -294,9 +451,10 @@ fn insert(blocks: &mut Vec<Vec<Candidate>>, island: Vec<Candidate>) {
 }
 
 pub(super) fn improve(paths: &mut [Candidate], input: &LayerPaths, tree: &WallNesting) {
-    shorten_sparse(paths);
+    shorten_chains(paths);
     if tree.roots.is_empty() || input.walls.loops.len() < 2 {
         place_chains(paths, &input.solids);
+        place_gaps(paths);
         return;
     }
     let first = paths[0];
@@ -328,12 +486,14 @@ pub(super) fn improve(paths: &mut [Candidate], input: &LayerPaths, tree: &WallNe
     }
     let grouped = group_fill(groups, fill, first, last, tree, &input.walls);
     place_chains(paths, &input.solids);
+    place_gaps(paths);
     let mut best = travel_length(paths);
     for blocks in std::iter::once(nested).chain(grouped) {
         let mut route: Vec<_> = blocks.into_iter().flatten().collect();
         debug_assert_eq!(route.len(), paths.len());
-        shorten_sparse(&mut route);
+        shorten_chains(&mut route);
         place_chains(&mut route, &input.solids);
+        place_gaps(&mut route);
         let cost = travel_length(&route);
         if best - cost > 1e-6 {
             paths.copy_from_slice(&route);
@@ -363,11 +523,8 @@ fn group_fill(
     let mut remaining = vec![0; groups.len()];
     let mut chains = vec![vec![]; groups.len()];
     for &p in &fill[..fill.len() - 1] {
-        let i = tree.island(p.start, walls)?;
-        if tree.island(p.end, walls)? != i {
-            return None;
-        }
-        if sparse(&p) {
+        let i = fill_island(&p, walls, tree)?;
+        if sparse(&p) || gap(&p) {
             chains[i].push(p);
         } else {
             if runs.last().is_none_or(|r| r.0 != i) {
@@ -412,6 +569,141 @@ mod tests {
     }
 
     #[test]
+    fn island_orders_keep_holes_with_their_contour_and_reject_uncertain_ownership() {
+        use crate::{Wall, WallPaths, nesting::NestWalls};
+        use pipeline::Stage;
+
+        let square = |a, b, hole| {
+            let mut points = vec![[a, a], [b, a], [b, b], [a, b]];
+            if hole {
+                points.reverse();
+            }
+            Wall {
+                depth: 0,
+                width_um: 420,
+                points,
+            }
+        };
+        let walls = WallPaths {
+            loops: vec![
+                square(0, 40000, false),
+                square(5000, 35000, true),
+                square(10000, 30000, false),
+            ],
+        };
+        let tree = NestWalls.run(&walls).unwrap();
+        let wall = |index: usize| Candidate {
+            path: LocalPath::Wall { index, seam: 0 },
+            start: walls.loops[index].points[0],
+            end: walls.loops[index].points[0],
+        };
+        let mut order = [
+            wall(1),
+            wall(2),
+            wall(0),
+            line(Fill::Bottom, 0, [1000, 1000], [3000, 3000]),
+            line(Fill::Bridge, 0, [12000, 12000], [28000, 12000]),
+            line(Fill::Gap, 0, [2000, 2000], [3000, 2000]),
+        ];
+        let grouped = groups(&order, &walls, &tree).unwrap();
+        for (group, indices) in grouped.iter().zip([vec![1, 4], vec![0, 2, 3, 5]]) {
+            assert!(
+                group
+                    .iter()
+                    .map(|p| p.path)
+                    .eq(indices.iter().map(|&i| order[i].path))
+            );
+        }
+        // A bridge to another island, a point in the void and an isolated
+        // thin feature cannot use a complete island permutation.
+        for path in [
+            line(Fill::Bridge, 0, [1000, 1000], [12000, 12000]),
+            line(Fill::Bridge, 0, [6000, 6000], [8000, 8000]),
+            line(Fill::ThinWall, 0, [2000, 1000], [3000, 1000]),
+        ] {
+            order[4] = path;
+            assert!(groups(&order, &walls, &tree).is_none());
+        }
+        assert!(groups(&order, &walls, &WallNesting::default()).is_none());
+    }
+
+    #[test]
+    fn directed_island_prices_match_every_first_and_last_pair_by_exhaustion() {
+        let groups: Vec<_> = [(12, 3), (0, 45), (29, 19), (52, -1), (-3, 22)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (x, y))| {
+                vec![
+                    line(Fill::Top, i, [x, y], [x + 2, y + 1]),
+                    line(Fill::Top, i + 5, [x + 3, y], [x + 4, y - 5]),
+                ]
+            })
+            .collect();
+        fn enumerate(groups: &mut [&[Candidate]], at: usize, prices: &mut [[f64; 5]; 5]) {
+            if at == groups.len() {
+                let all: Vec<_> = groups.iter().flat_map(|g| g.iter().copied()).collect();
+                let id = |g: &[Candidate]| match g[0].path {
+                    LocalPath::Line { index, .. } => index,
+                    _ => unreachable!(),
+                };
+                let price = &mut prices[id(groups[0])][id(groups[4])];
+                *price = price.min(travel_length(&all));
+                return;
+            }
+            for i in at..groups.len() {
+                groups.swap(at, i);
+                enumerate(groups, at + 1, prices);
+                groups.swap(at, i);
+            }
+        }
+        let mut prices = [[f64::INFINITY; 5]; 5];
+        let mut slices: Vec<_> = groups.iter().map(Vec::as_slice).collect();
+        enumerate(&mut slices, 0, &mut prices);
+        let mut count = 0;
+        tours(&groups, |visit, price| {
+            let id = |v: &[Candidate]| slices.iter().position(|g| g[0].path == v[0].path).unwrap();
+            let optimum = &mut prices[id(visit[0])][id(visit[4])];
+            assert!((*optimum - price).abs() < 1e-6);
+            *optimum = f64::INFINITY;
+            let paths: Vec<_> = visit.iter().flat_map(|g| g.iter().copied()).collect();
+            assert!((travel_length(&paths) - price).abs() < 1e-6);
+            count += 1;
+        });
+        assert_eq!(count, 20);
+    }
+
+    #[test]
+    fn gap_routing_can_interleave_whole_tracks_without_crossing_walls_or_reversing_rasters() {
+        let wall = Candidate {
+            path: LocalPath::Wall { index: 0, seam: 0 },
+            start: [0, 0],
+            end: [0, 0],
+        };
+        let mut paths = [
+            line(Fill::Gap, 0, [-10, 0], [-1, 0]),
+            wall,
+            line(Fill::Gap, 1, [200, 0], [100, 0]),
+            line(Fill::Bottom, 0, [1, 0], [99, 0]),
+            line(Fill::Bottom, 1, [201, 0], [300, 0]),
+            line(Fill::Top, 0, [301, 0], [310, 0]),
+        ];
+        let before = paths;
+        place_gaps(&mut paths);
+        for (i, j) in [(0, 0), (1, 1), (2, 3), (4, 4), (5, 5)] {
+            assert_eq!(paths[i].path, before[j].path);
+        }
+        assert_eq!(
+            paths[3].path,
+            LocalPath::Line {
+                fill: Fill::Gap,
+                index: 1,
+                reverse: true
+            }
+        );
+        assert!(travel_length(&paths) < travel_length(&before));
+    }
+
+    #[test]
     fn sparse_subset_search_matches_all_permutations_and_orientations() {
         fn exhaustive(from: Point, paths: &mut [Candidate], to: Point) -> f64 {
             if paths.is_empty() {
@@ -441,12 +733,12 @@ mod tests {
         ];
         let original = paths;
         let optimum = exhaustive(paths[0].end, &mut paths[1..6], original[6].start);
-        shorten_sparse(&mut paths);
+        shorten_chains(&mut paths);
         assert!((travel_length(&paths) - optimum).abs() < 1e-6);
         assert_eq!(paths[0].path, original[0].path);
         assert_eq!(paths[6].path, original[6].path);
         let routed = paths.map(|p| p.path);
-        shorten_sparse(&mut paths);
+        shorten_chains(&mut paths);
         assert_eq!(paths.map(|p| p.path), routed);
     }
 

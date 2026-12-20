@@ -47,6 +47,7 @@ impl Stage for Split {
     type Input = (Artifact<WallPaths>, Artifact<Window<Prior>>);
     type Output = WallBands;
     const NAME: &'static str = "Wall bands";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "Previous footprint and bead contact · {:.2} mm nozzle",
@@ -174,10 +175,14 @@ fn divide(axis: &Axis, contact: &[Range<f64>], boundary: &Boundary, width: f64) 
         let after = contact.get(i + 1).map_or(axis.length, |s| s.start);
         if span.start > 0. {
             span.start += (MIN_SPLIT - (span.start - before)).max(0.) / if i == 0 { 1. } else { 2. };
+            // A neighbouring sliver can disappear entirely. Its half of
+            // the margin then has to fit before the original endpoint.
+            span.start = span.start.max(MIN_SPLIT);
         }
         if span.end < axis.length {
             span.end -=
                 (MIN_SPLIT - (after - span.end)).max(0.) / if i + 1 == contact.len() { 1. } else { 2. };
+            span.end = span.end.min(axis.length - MIN_SPLIT);
         }
         if span.end - span.start < MIN_SPLIT && !(span.start == 0. && span.end == axis.length) {
             continue;
@@ -254,6 +259,15 @@ mod tests {
         assert_eq!(parts[1].band, Some(WallBand::Unsupported));
         assert_eq!(parts[1].end - parts[0].end, 100.);
         assert_eq!(parts[2].band, None);
+        let trimmed = divide(
+            &axis,
+            &[0.0..20., 32.0..14968., 14980.0..15000.],
+            &boundary,
+            420.,
+        );
+        assert_eq!(trimmed.len(), 3);
+        assert_eq!(trimmed[0].end, MIN_SPLIT);
+        assert_eq!(axis.length - trimmed[1].end, MIN_SPLIT);
         for contact in [
             vec![0.0..500., 5000.0..15000.],
             vec![0.0..2500., 5000.0..5050., 9000.0..15000.],

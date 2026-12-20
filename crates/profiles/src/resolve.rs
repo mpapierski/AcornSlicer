@@ -347,6 +347,7 @@ impl Registry {
                 widths: p.widths,
                 plane_side: p.plane_side,
                 vertical_shell: p.vertical_shell,
+                classic: p.classic,
                 detect_narrow_internal_solid_infill: p.detect_narrow_internal_solid_infill,
                 detect_floating_vertical_shell: p.detect_floating_vertical_shell,
                 top_shell_thickness_um: p.top_shell_thickness_um,
@@ -375,6 +376,7 @@ impl Registry {
                         first_layer_mm_s: v.first_layer_mm_s,
                         first_fill_mm_s: v.first_fill_mm_s,
                         infill_mm_s: v.infill_mm_s,
+                        gap_mm_s: v.gap_mm_s,
                         skin_mm_s: v.skin_mm_s,
                         vertical_shell: v.vertical_shell,
                         bridge_mm_s: overhang.bridge_mm_s,
@@ -449,6 +451,9 @@ impl Registry {
                 | VerticalShellSpeed
                 | SkinSpeed
                 | InfillSpeed
+                | GapSpeed
+                | GapFilter
+                | ThinWalls
                 | TravelSpeed
                 | DefaultAccel
                 | FirstAccel

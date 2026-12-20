@@ -183,9 +183,7 @@ impl Audit {
             let i = gap.before_deposit;
             let a = plan.deposits.get(i.checked_sub(1)?)?;
             let b = plan.deposits.get(i)?;
-            (matches!(a.kind, crate::MoveKind::Line(_))
-                && matches!(b.kind, crate::MoveKind::Line(_))
-                && (a.object, a.layer) == (b.object, b.layer))
+            (a.kind.is_fill() && b.kind.is_fill() && (a.object, a.layer) == (b.object, b.layer))
                 .then_some((a.object, a.layer))
         };
         if t.gap != *gap

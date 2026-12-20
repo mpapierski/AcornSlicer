@@ -181,6 +181,9 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
                 .into(),
         );
     }
+    if p.classic != Some(slicer::ClassicSettings::default()) || p.machine.speed.gap_mm_s != 250 {
+        return Err("The X1C profile requires Classic walls with gap infill at 250 mm/s and thin wall detection off".into());
+    }
     if p.vertical_shell != slicer::VerticalShell::Enabled {
         return Err("The X1C profile requires vertical shell reinforcement".into());
     }

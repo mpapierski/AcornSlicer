@@ -693,6 +693,13 @@ impl Slicer {
                 OptionKey::TopLayers => local.top_layers = Some(options.strength.top_layers),
                 OptionKey::BottomLayers => local.bottom_layers = Some(options.strength.bottom_layers),
                 OptionKey::Infill => local.density = Some(options.strength.density),
+                OptionKey::ThinWalls => {
+                    local.detect_thin_wall = options.planning.classic.map(|c| c.detect_thin_wall)
+                }
+                OptionKey::GapFilter => {
+                    local.filter_out_gap_fill_um =
+                        options.planning.classic.map(|c| c.filter_out_gap_fill_um)
+                }
                 OptionKey::InfillConnectionLength => {
                     local.infill_connections = Some(options.strength.infill_connections)
                 }
@@ -712,6 +719,8 @@ impl Slicer {
                 OptionKey::TopLayers => local.top_layers = None,
                 OptionKey::BottomLayers => local.bottom_layers = None,
                 OptionKey::Infill => local.density = None,
+                OptionKey::ThinWalls => local.detect_thin_wall = None,
+                OptionKey::GapFilter => local.filter_out_gap_fill_um = None,
                 OptionKey::InfillConnectionLength => local.infill_connections = None,
                 _ => unreachable!(),
             }
@@ -1480,6 +1489,13 @@ impl Slicer {
     fn render_settings(&self, group: OptionGroup, cx: &mut Context<Self>) -> impl IntoElement {
         let mut g = settings_group(group.title());
         for key in group.keys() {
+            if matches!(
+                key,
+                OptionKey::ThinWalls | OptionKey::GapFilter | OptionKey::GapSpeed
+            ) && self.options.planning.classic.is_none()
+            {
+                continue;
+            }
             if matches!(key, OptionKey::AuxiliaryFan | OptionKey::AuxiliaryOffLayers)
                 && self.options.planning.job.auxiliary_fan.is_none()
             {
@@ -1499,6 +1515,8 @@ impl Slicer {
                     OptionKey::TopLayers => o.top_layers.is_some(),
                     OptionKey::BottomLayers => o.bottom_layers.is_some(),
                     OptionKey::Infill => o.density.is_some(),
+                    OptionKey::ThinWalls => o.detect_thin_wall.is_some(),
+                    OptionKey::GapFilter => o.filter_out_gap_fill_um.is_some(),
                     OptionKey::InfillConnectionLength => o.infill_connections.is_some(),
                     _ => false,
                 });

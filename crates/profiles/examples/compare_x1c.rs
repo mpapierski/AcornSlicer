@@ -299,7 +299,9 @@ fn deviation(raw: &slicer::WallPaths, out: &slicer::WallPaths, split: bool) -> R
                 let y = (v[1] - a[1]) as f64;
                 let t = ((x * dx + y * dy) / length2).clamp(0., 1.);
                 if split && (t <= last_t || t >= 1. || length(last, v) < 98.5) {
-                    return Err("Wall split reversed or too short".into());
+                    return Err(format!(
+                        "Wall split reversed or too short · {a:?} to {b:?} via {last:?}, {v:?}"
+                    ));
                 }
                 last_t = t;
                 last = v;
@@ -340,6 +342,7 @@ fn routing(report: &Report) -> Result<Value, String> {
         let cost = routes.costs[d.candidate];
         visits.push(json!({
             "layer": visit.layer.0 + 1, "slot": visit.slot, "candidates": routes.costs.len(),
+            "kind": format!("{:?}", routes.kinds[d.candidate]),
             "selected": d.candidate, "entry_um": cost.entry, "exit_um": cost.exit,
             "incoming_mm": d.incoming_nm as f64 / 1e6,
             "internal_mm": cost.internal_nm as f64 / 1e6,
@@ -426,8 +429,10 @@ fn wall_error(report: &Report) -> Result<Value, String> {
                     .run
                     .layer_output(port, layer)
                     .ok_or("Missing split walls")?;
-                let delta = deviation(&bands.walls, out, true)?;
-                if delta > 0.5_f64.sqrt() + 1e-8 || count(&bands.walls) != count(out) + bands.splits {
+                let delta = deviation(&bands.walls, out, true)
+                    .map_err(|e| format!("Layer {} · {e}", layer.0 + 1))?;
+                if delta > 0.5_f64.sqrt() + 1e-8 || count(&bands.walls) != count(out) + bands.splits
+                {
                     return Err("Wall split exceeds grid rounding tolerance".into());
                 }
                 split_error = split_error.max(delta);
@@ -499,7 +504,7 @@ fn landing_checks(r: &Report) -> Value {
                     "from_um":from,"to_um":m.to,"internal":m.kind==MoveKind::Line(Fill::InternalBridge)}));
             }
         }
-        here.push((a, b, radius, matches!(m.kind, MoveKind::Wall { .. })));
+        here.push((a, b, radius, m.kind.is_wall()));
     }
     json!({"lines":total,"without_contact":missed,"unsupported_starts":starts,"unsupported_ends":ends,"gaps":rows})
 }
@@ -625,6 +630,8 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
                 MoveKind::Line(Fill::VerticalShell | Fill::FloatingShell) => {
                     "Floating vertical shell"
                 }
+                MoveKind::Line(Fill::Gap) => "Gap infill",
+                MoveKind::Line(Fill::ThinWall) => "Outer wall",
                 MoveKind::Line(Fill::Sparse) => "Sparse infill",
             };
             layer = m.layer.0 + 1;
@@ -981,6 +988,20 @@ fn main() -> Result<(), String> {
     }
     let resolved = registry.resolve(&job)?;
     let mut o = resolved.options;
+    if env::var_os("SLICER_COMPARE_NO_CLASSIC").is_some() {
+        o.planning.classic = None;
+    }
+    if env::var_os("SLICER_COMPARE_NO_GAP_FILL").is_some() {
+        o.planning.machine.speed.gap_mm_s = 0;
+    }
+    if env::var_os("SLICER_COMPARE_THIN_WALLS").is_some() {
+        let classic = o
+            .planning
+            .classic
+            .as_mut()
+            .ok_or("Thin walls require Classic")?;
+        classic.detect_thin_wall = true;
+    }
     if env::var_os("SLICER_COMPARE_NO_REDUCTION").is_some() {
         o.planning.reduce_infill_retraction = false;
     }
@@ -1160,6 +1181,24 @@ fn main() -> Result<(), String> {
         );
     }
     let mut ours = model(report.gcode.as_str(), Some(&report), &draw)?;
+    if let Some(g) = &report.plan.branches[0].gap_fill {
+        let mut detail = Vec::new();
+        for &layer in &draw {
+            let Some(i) = layer.checked_sub(1).map(slicer::LayerId) else {
+                continue;
+            };
+            let Some(areas) = report.run.layer_output(&g.areas, i) else {
+                continue;
+            };
+            let paths = report
+                .run
+                .layer_output(&g.paths, i)
+                .ok_or("Missing gap paths")?;
+            detail.push(json!({"layer":layer, "gaps_um":areas.gaps,"thin_um":areas.thin,
+                "paths":paths.paths.iter().map(|p|json!({"thin":p.thin_wall,"points_um":p.points,"widths_um":p.widths_um})).collect::<Vec<_>>()}));
+        }
+        ours["classic_layers"] = json!(detail);
+    }
     ours["support_checks"] = support_checks(&report)?;
     ours["wall_resolution"] = wall_error(&report)?;
     ours["aligned_seams"] = aligned_seams(&report)?;
@@ -1191,6 +1230,10 @@ fn main() -> Result<(), String> {
         "bridges": o.planning.bridges.enabled,
         "vertical_shell":o.planning.vertical_shell.as_str(),
         "detect_floating_vertical_shell":o.planning.detect_floating_vertical_shell,
+        "classic":o.planning.classic.is_some(),
+        "detect_thin_wall":o.planning.classic.is_some_and(|s|s.detect_thin_wall),
+        "filter_out_gap_fill_um":o.planning.classic.map(|s|s.filter_out_gap_fill_um),
+        "gap_infill_speed":o.planning.machine.speed.gap_mm_s,
         "detect_narrow_internal_solid_infill":o.planning.detect_narrow_internal_solid_infill,
         "vertical_shell_speed":o.planning.machine.speed.vertical_shell.to_string(),
         "reduce_infill_retraction":o.planning.reduce_infill_retraction,
@@ -1310,6 +1353,10 @@ fn main() -> Result<(), String> {
                 "; curr_bed_type =",
                 "; layer_height =",
                 "; wall_loops =",
+                "; wall_generator =",
+                "; gap_infill_speed =",
+                "; filter_out_gap_fill =",
+                "; detect_thin_wall =",
                 "; seam_position =",
                 "; seam_placement_away_from_overhangs =",
                 "; seam_gap =",

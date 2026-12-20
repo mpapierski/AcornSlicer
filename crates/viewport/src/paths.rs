@@ -23,6 +23,12 @@ pub enum Feature {
     InternalRegions,
     Footprint,
     Walls,
+    GapAreas,
+    GapAxes,
+    GapPaths,
+    GapCoverage,
+    GapInterior,
+    GapStarts,
     Interior,
     TopMask,
     BottomMask,
@@ -46,13 +52,19 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 32] = [
         Self::Contours,
         Self::Regions,
         Self::HopAreas,
         Self::InternalRegions,
         Self::Footprint,
         Self::Walls,
+        Self::GapAreas,
+        Self::GapAxes,
+        Self::GapPaths,
+        Self::GapCoverage,
+        Self::GapInterior,
+        Self::GapStarts,
         Self::Interior,
         Self::TopMask,
         Self::BottomMask,
@@ -82,6 +94,12 @@ impl Feature {
             Self::InternalRegions => "Internal regions",
             Self::Footprint => "Footprint",
             Self::Walls => "Walls",
+            Self::GapAreas => "Wall gaps",
+            Self::GapAxes => "Gap axes",
+            Self::GapPaths => "Gap paths",
+            Self::GapCoverage => "Gap coverage",
+            Self::GapInterior => "After gaps",
+            Self::GapStarts => "Gap starts",
             Self::Interior => "Fill area",
             Self::TopMask => "Top mask",
             Self::BottomMask => "Bottom mask",
@@ -107,6 +125,12 @@ impl Feature {
 
     pub fn enabled(self, b: &Branch) -> bool {
         match self {
+            Self::GapAreas
+            | Self::GapAxes
+            | Self::GapPaths
+            | Self::GapCoverage
+            | Self::GapInterior
+            | Self::GapStarts => b.gap_fill.is_some(),
             Self::VerticalShell => b.vertical_shell.is_some(),
             Self::HopAreas => b.hop_areas.is_some(),
             Self::InternalRegions => b.internal_regions.is_some(),
@@ -114,6 +138,16 @@ impl Feature {
             Self::NarrowArea | Self::Concentric | Self::SolidContinuity => b.solids.areas.is_some(),
             Self::SolidPaths => b.solids.rims.is_some() || b.solids.areas.is_some(),
             _ => !self.is_bridge() || b.bridges.is_some(),
+        }
+    }
+
+    pub fn gap_paths(self, b: &Branch) -> Option<&LayerPort<slicer::GapPaths>> {
+        let g = b.gap_fill.as_ref()?;
+        match self {
+            Self::GapAxes => Some(&g.axes),
+            Self::GapPaths => Some(&g.paths),
+            Self::GapStarts => Some(&b.gap_paths),
+            _ => None,
         }
     }
 
@@ -147,6 +181,7 @@ impl Feature {
         matches!(
             self,
             Self::Walls
+                | Self::GapStarts
                 | Self::SolidPaths
                 | Self::TopSkin
                 | Self::BottomSkin
@@ -166,6 +201,8 @@ impl Feature {
             Self::InternalRegions => b.internal_regions.as_ref()?,
             Self::Footprint => &b.footprint,
             Self::Interior => &b.interior,
+            Self::GapCoverage => &b.gap_fill.as_ref()?.coverage,
+            Self::GapInterior => &b.raw_interior,
             Self::TopMask => &b.top_mask,
             Self::BottomMask => &b.bottom_mask,
             Self::VerticalShell => &b.vertical_shell.as_ref()?.mask,
@@ -188,6 +225,11 @@ impl Feature {
             }
             Self::HopAreas => [255, 108, 146, 255],
             Self::InternalRegions => [65, 201, 188, 255],
+            Self::GapAreas
+            | Self::GapAxes
+            | Self::GapPaths
+            | Self::GapStarts
+            | Self::GapCoverage => [255, 207, 100, 255],
             Self::InternalSpan | Self::InternalBridge => [245, 196, 74, 255],
             Self::ExternalSpan | Self::ExternalBridge => [255, 134, 85, 255],
             Self::Infill | Self::ConnectedInfill | Self::SparseArea => [55, 190, 255, 255],
@@ -274,6 +316,8 @@ impl Motion {
                 MoveKind::Line(Fill::Bridge) => (Feature::ExternalBridge.color(), 128),
                 MoveKind::Line(Fill::Bottom) => (Feature::BottomSkin.color(), 128),
                 MoveKind::Line(Fill::Top) => (Feature::TopSkin.color(), 128),
+                MoveKind::Line(Fill::Gap) => (Feature::GapStarts.color(), 128),
+                MoveKind::Line(Fill::ThinWall) => (wall_color(0), 255),
                 MoveKind::Line(Fill::Solid) => (Feature::SolidPaths.color(), 128),
                 MoveKind::Line(Fill::VerticalShell) => (Feature::VerticalShell.color(), 128),
                 MoveKind::Line(Fill::FloatingShell) => (Feature::HopAreas.color(), 128),
@@ -359,6 +403,8 @@ struct Buffers {
 enum Geometry<'a> {
     Contours(&'a Cuts),
     Regions(Vec<&'a Regions>),
+    GapAreas(Vec<&'a slicer::GapAreas>),
+    Gaps(Vec<&'a slicer::GapPaths>),
     Shells(Vec<&'a slicer::SolidPaths>),
     Walls(&'a LayerStack<WallPaths>),
     Lines(&'a LayerStack<InfillPaths>),
@@ -378,6 +424,26 @@ impl<'a> Geometry<'a> {
             Feature::Contours => {
                 let cuts = r.run.output(&branch.cut).unwrap();
                 (Self::Contours(cuts), cuts.fingerprint())
+            }
+            Feature::GapAreas => {
+                let port = &branch.gap_fill.as_ref().unwrap().areas;
+                let (layers, hashes): (Vec<_>, Vec<_>) = (0..part.walls.len())
+                    .map(|i| {
+                        let p = r.run.layer_output(port, LayerId(i)).unwrap();
+                        (&**p, p.fingerprint())
+                    })
+                    .unzip();
+                (Self::GapAreas(layers), Fingerprint::of(&hashes))
+            }
+            Feature::GapAxes | Feature::GapPaths | Feature::GapStarts => {
+                let port = feature.gap_paths(branch).unwrap();
+                let (layers, hashes): (Vec<_>, Vec<_>) = (0..part.walls.len())
+                    .map(|i| {
+                        let p = r.run.layer_output(port, LayerId(i)).unwrap();
+                        (&**p, p.fingerprint())
+                    })
+                    .unzip();
+                (Self::Gaps(layers), Fingerprint::of(&hashes))
             }
             Feature::Concentric | Feature::SolidContinuity | Feature::SolidPaths => {
                 let (layers, hashes): (Vec<_>, Vec<_>) = (0..part.walls.len())
@@ -429,6 +495,13 @@ impl<'a> Geometry<'a> {
                 .map(|c| c.points.len() - usize::from(!c.closed))
                 .sum(),
             Self::Regions(regions) => regions.get(i).map_or(0, |r| r.iter().map(Vec::len).sum()),
+            Self::GapAreas(layers) => layers[i]
+                .gaps
+                .iter()
+                .chain(&layers[i].thin)
+                .map(Vec::len)
+                .sum(),
+            Self::Gaps(layers) => layers[i].paths.iter().map(|p| p.widths_um.len()).sum(),
             Self::Shells(layers) => layers[i].paths.iter().map(|p| p.points.len() - 1).sum(),
             Self::Walls(walls) => walls[i].loops.iter().map(|w| w.points.len()).sum(),
             Self::Lines(lines) => lines[i].segments.len(),
@@ -486,6 +559,27 @@ impl<'a> Geometry<'a> {
                 let Some(layer) = regions.get(i) else { return };
                 for r in *layer {
                     path(r, true, 0.16, feature.color());
+                }
+            }
+            Self::GapAreas(layers) => {
+                for r in layers[i].gaps.iter().chain(&layers[i].thin) {
+                    path(r, true, 0.12, feature.color());
+                }
+            }
+            Self::Gaps(layers) => {
+                for p in &layers[i].paths {
+                    for (edge, w) in p.segments() {
+                        path(
+                            &edge,
+                            false,
+                            w as f32 / 1000.,
+                            if p.thin_wall {
+                                wall_color(0)
+                            } else {
+                                feature.color()
+                            },
+                        );
+                    }
                 }
             }
             Self::Shells(layers) => {

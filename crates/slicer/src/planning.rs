@@ -13,6 +13,8 @@ pub struct Planning {
     pub acceleration: crate::AccelerationSettings,
     pub plane_side: mesh::PlaneSide,
     pub bridges: crate::BridgeSettings,
+    /// Studio Classic offsets and variable-width residual paths.
+    pub classic: Option<crate::ClassicSettings>,
     pub vertical_shell: crate::VerticalShell,
     pub detect_narrow_internal_solid_infill: bool,
     pub detect_floating_vertical_shell: bool,
@@ -96,6 +98,8 @@ pub const LIFT_UM: i64 = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fill {
+    Gap,
+    ThinWall,
     InternalBridge,
     Bridge,
     Bottom,
@@ -114,7 +118,7 @@ pub enum LocalPath {
         /// First directed source edge. See PlacedPaths::wall_starts for the exact endpoints.
         seam: usize,
     },
-    /// Sparse and solid indices address whole polylines. Other roles index strokes.
+    /// Sparse, solid, gap and thin wall indices address whole polylines.
     Line {
         fill: Fill,
         index: usize,
@@ -132,6 +136,7 @@ pub(crate) struct LayerPaths {
     /// Only contact checks need this projection, and only if a split or gap
     /// changed the deposited pieces. Pure rotations share the original audit.
     pub wall_cuts: Option<Artifact<Vec<WallStart>>>,
+    pub gaps: Artifact<crate::GapPaths>,
     pub sparse: Artifact<crate::ConnectedInfill>,
     pub top: Artifact<InfillPaths>,
     pub bottom: Artifact<InfillPaths>,
@@ -152,6 +157,10 @@ impl LayerPaths {
             ..
         } = self;
         let [a, b] = match fill {
+            Fill::Gap | Fill::ThinWall => {
+                let p = &self.gaps.paths[index].points;
+                [p[0], *p.last().unwrap()]
+            }
             Fill::InternalBridge => internal.segments[index],
             Fill::Bridge => external.segments[index],
             Fill::Top => top.segments[index],
@@ -183,6 +192,10 @@ impl LayerPaths {
                 previous = None;
                 continue;
             };
+            if fill == Fill::ThinWall {
+                previous = None;
+                continue;
+            }
             let [start, end] = self.line_ends(fill, index, reverse);
             if let Some(from) = previous
                 && from != start
@@ -216,7 +229,7 @@ impl Stage for OrderPaths {
     );
     type Output = LocalOrder;
     const NAME: &'static str = "Order paths";
-    const VERSION: u32 = 8;
+    const VERSION: u32 = 9;
     fn settings(&self) -> String {
         let policy = match self.routing {
             Routing::Scanlines => "alternating scanlines",
@@ -243,6 +256,13 @@ impl Stage for OrderPaths {
             order.push(LocalPath::Wall {
                 index,
                 seam: starts[index].edge,
+            });
+        }
+        for (index, path) in input.gaps.paths.iter().enumerate() {
+            order.push(LocalPath::Line {
+                fill: path.fill(),
+                index,
+                reverse: false,
             });
         }
         // Clipping around holes can split a scanline. Reverse the order of
@@ -603,6 +623,14 @@ pub enum MoveKind {
     Line(Fill),
 }
 
+impl MoveKind {
+    pub fn is_wall(self) -> bool {
+        matches!(self, Self::Wall { .. } | Self::Line(Fill::ThinWall))
+    }
+    pub fn is_fill(self) -> bool {
+        matches!(self, Self::Line(fill) if fill != Fill::ThinWall)
+    }
+}
 pub type Position = [i64; 3];
 
 /// Coordinates and widths are in micrometres. Travel belongs to its
@@ -700,6 +728,22 @@ impl crate::PlacedPaths {
                     }
                 }
                 LocalPath::Line {
+                    fill: fill @ (Fill::Gap | Fill::ThinWall),
+                    index,
+                    reverse,
+                } => {
+                    let path = &self.gap_paths[layer.0].paths[index];
+                    if reverse {
+                        for ([a, b], w) in path.segments().rev() {
+                            extrude(b, a, MoveKind::Line(fill), w);
+                        }
+                    } else {
+                        for ([a, b], w) in path.segments() {
+                            extrude(a, b, MoveKind::Line(fill), w);
+                        }
+                    }
+                }
+                LocalPath::Line {
                     fill: Fill::Solid,
                     index,
                     reverse,
@@ -728,6 +772,9 @@ impl crate::PlacedPaths {
                     let (path, width) = match fill {
                         Fill::VerticalShell | Fill::FloatingShell | Fill::Solid => {
                             unreachable!("solid paths handled separately")
+                        }
+                        Fill::Gap | Fill::ThinWall => {
+                            unreachable!("variable paths handled separately")
                         }
                         Fill::Bottom => self.bottom_skin[layer.0].stroke(index),
                         Fill::InternalBridge => self.internal_bridges[layer.0].stroke(index),
@@ -789,8 +836,8 @@ impl Stage for PlaceDeposits {
                 if let Some(prev) = plan.deposits.last()
                     && prev.to != start
                 {
-                    let fill_pair = (matches!(prev.kind, MoveKind::Line(_))
-                        && matches!(m.kind, MoveKind::Line(_))
+                    let fill_pair = (prev.kind.is_fill()
+                        && m.kind.is_fill()
                         && prev.object == m.object
                         && prev.layer == layer
                         && prev.to[2] == start[2])

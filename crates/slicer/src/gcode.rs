@@ -232,10 +232,12 @@ impl Emit {
         Self {
             style: p.gcode,
             firmware: p.job.firmware,
-            // Circular bridges can be taller than the layer. The rectangular
-            // upper bound only proves the limit redundant without them.
-            flow_hundredths: (p.bridges.enabled || upper >= s.max_flow_mm3_s())
-                .then_some(s.max_flow_hundredths),
+            // Bridges and variable-width beads can exceed the nominal
+            // dimensions. Always retain the encoded flow limit for them.
+            flow_hundredths: (p.bridges.enabled
+                || p.classic.is_some()
+                || upper >= s.max_flow_mm3_s())
+            .then_some(s.max_flow_hundredths),
         }
     }
 }

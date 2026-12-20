@@ -71,7 +71,9 @@ impl InfillPaths {
 #[derive(Hash)]
 pub struct Perimeters {
     pub walls: Artifact<WallPaths>,
+    /// In Studio mode the last wall centres are retained until gap coverage is known.
     pub interior: Artifact<Regions>,
+    pub(crate) residual: Artifact<crate::classic::Residual>,
 }
 
 fn ring_bytes(r: &Ring) -> usize {
@@ -184,14 +186,33 @@ pub struct Classic {
     pub count: u8,
     pub outer: crate::bead::Line,
     pub inner: crate::bead::Line,
+    pub studio: Option<crate::classic::OffsetSettings>,
 }
 impl Stage for Classic {
     type Input = Regions;
     type Output = Perimeters;
     const NAME: &'static str = "Walls";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         if self.count == 0 {
             return "No walls".into();
+        }
+        if let Some(s) = self.studio {
+            let inner = if self.count > 1 {
+                format!(" · inner {}", self.inner)
+            } else {
+                String::new()
+            };
+            return format!(
+                "Classic · {} walls · outer {}{inner} · {}",
+                self.count,
+                self.outer,
+                if s.thin_nozzle_um.is_some() {
+                    "detect thin walls"
+                } else {
+                    "narrow loops"
+                }
+            );
         }
         if self.count == 1 {
             return format!("1 wall · {}", self.outer);
@@ -202,6 +223,9 @@ impl Stage for Classic {
         )
     }
     fn run(&self, layer: &Regions) -> Result<Perimeters> {
+        if let Some(s) = self.studio {
+            return crate::classic::perimeters(self, s, layer);
+        }
         let mut walls = vec![];
         let interior = if self.count == 0 || layer.is_empty() {
             layer.clone()
@@ -230,10 +254,14 @@ impl Stage for Classic {
         Ok(Perimeters {
             walls: Artifact::new(WallPaths { loops: walls }),
             interior: Artifact::new(interior),
+            residual: Artifact::new(Default::default()),
         })
     }
     fn bytes(p: &Perimeters) -> usize {
-        size_of::<Perimeters>() + path_bytes(&p.walls) + Normalize::bytes(&p.interior)
+        size_of::<Perimeters>()
+            + path_bytes(&p.walls)
+            + Normalize::bytes(&p.interior)
+            + p.residual.bytes()
     }
 }
 

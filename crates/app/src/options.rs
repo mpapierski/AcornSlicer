@@ -132,6 +132,9 @@ impl OptionEditor for OptionKey {
             Self::FirstLayerSpeed => field("First layer (0 = auto)", "mm/s", 5.0, 0.0, 1000.0, 0),
             Self::FirstFillSpeed => field("First bottom fill (0 = auto)", "mm/s", 5.0, 0.0, 1000.0, 0),
             Self::WallSpeed => field("Outer walls", "mm/s", 5.0, 1.0, 1000.0, 0),
+            Self::GapSpeed => field("Gap infill (0 = off)", "mm/s", 5., 0., 1000., 0),
+            Self::GapFilter => field("Minimum gap path", "mm", 0.1, 0., 100., 2),
+            Self::ThinWalls => field("Detect thin walls (0 = off)", "", 1., 0., 1., 0),
             Self::InfillSpeed => field("Sparse infill", "mm/s", 5.0, 1.0, 1000.0, 0),
             Self::BridgeAngle => field("Bridge angle (0 = auto)", "°", 1., 0., 180., 0),
             Self::BridgeFlow => field("Bridge flow", "×", 0.01, 0.1, 2., 3),
@@ -223,6 +226,8 @@ impl OptionEditor for OptionKey {
             | Self::MinPrintSpeed => OptionGroup::Cooling,
             Self::ApproachLift | Self::StartupPrime | Self::ParkLift => OptionGroup::Lifecycle,
             Self::InfillConnectionLength
+            | Self::ThinWalls
+            | Self::GapFilter
             | OptionKey::Walls
             | OptionKey::Infill
             | OptionKey::TopLayers
@@ -261,6 +266,7 @@ impl OptionEditor for OptionKey {
             | Self::FirstLayerSpeed
             | Self::FirstFillSpeed
             | Self::InfillSpeed
+            | Self::GapSpeed
             | Self::BridgeSpeed
             | Self::OverhangWallSpeed
             | Self::OverhangQuarter

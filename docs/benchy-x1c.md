@@ -15,6 +15,149 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Whole-island routing
+
+The [local route search](../crates/slicer/src/planning/islands.rs) now
+offers complete island visits alongside the previous endpoint choices.
+The [plate selector](../crates/slicer/src/planning/routes.rs) still sees
+only directed endpoints, internal XY cost, relative placement and the
+schedule. There are no model coordinates, layer numbers or Studio travel
+targets in the optimizer.
+
+The baseline is the Classic port below. Both local slices used the same
+X1C presets and model as the matched Studio 02.09.02.62 listing, with
+aligned seams, 15% Rectilinear at 0°, 15% overlap and Auto lift. The
+comparison covers travel between moving model deposits, including
+wipes and lifts. It excludes approach, parking and vendor procedures.
+
+| Model measurement | Classic before | Whole islands | Studio |
+|---|---:|---:|---:|
+| Travel | 29,871.411 mm | 28,086.057 mm | 28,730.056 mm |
+| Direct XY gaps | 22,453.919 mm | 20,899.824 mm | 21,721.902 mm |
+| Layer changes including lifts | 5,296.216 mm | 4,236.860 mm | 6,365.828 mm |
+| Same-layer wall to wall | 4,614.346 mm | 4,034.354 mm | 3,002.449 mm |
+| Other same-layer travel | 19,960.849 mm | 19,814.843 mm | 19,361.779 mm |
+| XY gaps over 10 mm | 893 | 831 | 854 |
+| Retraction pairs | 1,980 | 1,972 | 2,199 |
+| Spiral lifts | 341 | 333 | 289 |
+| Filament in moving deposits | 3,821.93 mm | 3,821.93 mm | 3,861.36 mm |
+
+Travel fell by 1,785.355 mm, finishing 643.999 mm below Studio. About
+59% of the saving came from layer changes. The selector chose whole
+islands on 66 of 240 visits. In **Slices → Select routes**, inspect
+layers 130 and 131. Finishing on the island near the next entry reduced
+the direct XY return from 32.244 to 1.100 mm. The actual transfer
+including the wipe and lift fell from 43.47 to 10.31 mm.
+
+The total still hides differences by region. For destination layers
+1–152 the new listing travels 1,534.0 mm less than Studio. On 153–201
+it travels 779.6 mm more, and on 202–240 it travels 110.4 mm more.
+The local model time estimate fell by 5.23 s. All differences use
+unrounded measurements.
+
+The [independent reader](../scripts/check-x1c-islands.py) compared all
+99,535 moving deposits against the preceding Classic export using
+`--same-deposits`. Their coordinates, widths, feature labels, multiplicity
+and wall winding matched layer by layer. It found no detached layers
+or cantilever violations. The [retraction reader](../scripts/check-x1c-retractions.py)
+verified 1,972 pairs and 388 skips. The desktop and CLI exports matched
+byte for byte. All 133,636 executable lines matched the inspection
+listing. Replay reported zero errors and 440 opaque firmware effects.
+This was an offline comparison.
+
+### Classic perimeter gaps and narrow walls
+
+The [Classic stages](../crates/slicer/src/classic.rs) follow Studio
+02.09.02.62's [perimeter offsets](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PerimeterGenerator.cpp#L859),
+[medial axis](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Geometry/MedialAxis.cpp)
+and [width grouping](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/VariableWidth.cpp).
+The baseline is `68160fe`. All three listings use aligned seams, 15%
+Rectilinear at 0°, 15% overlap and Auto lift. The X1C profile uses
+250 mm/s gap infill, a zero length filter and thin wall detection off.
+The [thin wall tests](../crates/slicer/tests/classic.rs) exercise the
+optional single tracks separately. Travel includes wipes and lifts
+between the first and last moving model deposits.
+
+| Model measurement | Before | Classic | Studio |
+|---|---:|---:|---:|
+| Travel | 29.034 m | 29.871 m | 28.730 m |
+| Direct XY gaps | 22.327 m | 22.454 m | 21.722 m |
+| Gaps between extrusion runs | 5,234 | 5,593 | 5,625 |
+| Retraction pairs | 1,866 | 1,980 | 2,199 |
+| Spiral lifts | 346 | 341 | 289 |
+| Filament in moving deposits | 3,745.93 mm | 3,821.93 mm | 3,861.36 mm |
+| Gap infill path length | 0 m | 7.053 m | 7.816 m |
+| Gap infill filament | 0 mm | 231.36 mm | 241.15 mm |
+| Runs starting with gap infill | 0 | 985 | 1,579 |
+
+The filament shortfall fell from 115.43 to 39.43 mm. Some gap paths
+replace other walls and fill, so the net increase is only 76.00 mm.
+In `compare_x1c`, `SLICER_COMPARE_NO_CLASSIC=1` reproduced every executable
+command from the baseline. Keeping Classic offsets and setting
+`SLICER_COMPARE_NO_GAP_FILL=1` gave 29.286 m of travel and 3,728.90 mm
+of filament. Of the 0.838 m travel increase, 0.252 m came with the
+offset and fill area changes and 0.586 m with gap fill and its downstream
+effects. Values are rounded independently.
+
+| Travel by destination layer | Before | Classic | Studio | Classic minus Studio |
+|---|---:|---:|---:|---:|
+| 1–152 | 22.969 m | 23.972 m | 23.971 m | +0.001 m |
+| 153–201 | 5.049 m | 5.059 m | 4.043 m | +1.015 m |
+| 202–240 | 1.015 m | 0.841 m | 0.716 m | +0.125 m |
+
+The earlier travel saving on layers 1–152 offset most of the excess
+above them. Those lower layers now come within 1 mm of Studio in
+aggregate. Layers 153–201 account for 89% of the remaining 1.141 m.
+Across the model, same-layer wall-to-wall moves add 1.612 m, other
+same-layer moves add 0.599 m and layer changes save 1.070 m.
+
+The chimney matches Studio's count of runs by starting feature on all
+38 layers from 202 through 239. Layers 202–213 have two outer loops
+and a gap ring, 214–225 have four loops, and 226–239 have four loops
+and a gap ring. In **Slices**, inspect **Gap axes** on layer
+203 for a 0.603 mm ring and layer 230 for widths from 0.408 to 0.432 mm.
+On the top layer 240, Studio uses two outer loops and a mixture of
+gap and top fill. Here four loops and a gap ring remain.
+
+Matching counts do not imply matching coordinates. The local
+[axis tracer](../crates/slicer/src/classic/axis.rs) rounds to micrometres
+and preserves junction degrees while pruning short spurs to keep rings
+intact. The planner routes each connected width sequence together.
+Studio can order open width runs separately and used 795 gap infill
+arcs. The local output uses straight segments.
+
+The desktop and CLI exports matched byte for byte. All 133,909 executable
+lines matched the inspection listing. The [retraction reader](../scripts/check-x1c-retractions.py)
+verified 1,980 pairs and 389 skips. The [island reader](../scripts/check-x1c-islands.py)
+checked 99,535 moving deposits across 240 layers and reported no detached
+layers or cantilever violations. The encoded peak flow was 21 mm³/s.
+Replay reported zero errors and 440 opaque firmware effects. These are
+offline checks only.
+
+#### Narrow wall comparison
+
+The [six-rib fixture](../crates/slicer/tests/classic.rs) has a 1.2 mm
+base and six ribs 3 mm tall. Studio and the local slicer both omitted
+the 0.30 mm rib with detection off. The local geometry check correctly
+flagged the missing island on layers 7–21 and blocked the checked
+listing. That comparison uses the diagnostic paths from `compare_x1c`.
+With `SLICER_COMPARE_THIN_WALLS=1` and Studio's `detect_thin_wall=1`,
+both slicers produced all six ribs. The widths below are in millimetres,
+rounded to the nearest micrometre.
+
+| Rib width × length | Detection off | Detection on |
+|---|---|---|
+| 0.30 × 8 | No path | Single 0.343 track |
+| 0.55 × 5 | Narrow 0.379 loop | Single 0.593 track |
+| 0.55 × 20 | Regular 0.420 loop | Single 0.593 track |
+| 1.40 × 20 | Outer loop and 0.631 gap | Same |
+| 1.60 × 20 | Outer and inner loops | Same |
+| 2.00 × 20 | Both loops and 0.432 gap | Same |
+
+On layer 12, matching segments by role in either direction gave 30
+matches with detection off and 25 with it on. Every X and Y endpoint
+coordinate was within 0.001 mm of Studio. Visit order differed.
+
 ### Infill retraction inside covered regions
 
 The [retraction stages](../crates/slicer/src/retraction.rs) now use the

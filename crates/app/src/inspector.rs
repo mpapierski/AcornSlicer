@@ -34,6 +34,19 @@ fn timing(event: &Event) -> String {
 /// action can be a cache hit even if another layer did the original work.
 fn node(b: &Branch, f: Feature) -> &slicer::Node {
     match f {
+        Feature::GapAreas => b
+            .gap_fill
+            .as_ref()
+            .map_or(&b.perimeters.node, |g| &g.areas.node),
+        Feature::GapAxes | Feature::GapPaths | Feature::GapStarts => {
+            f.gap_paths(b).map_or(&b.perimeters.node, |p| &p.node)
+        }
+        Feature::GapInterior => &b.raw_interior.node,
+        Feature::GapCoverage => b
+            .gap_fill
+            .as_ref()
+            .map_or(&b.perimeters.node, |g| &g.coverage.node),
+        Feature::Interior if b.gap_fill.is_some() => &b.interior.node,
         Feature::BridgeRim => b
             .solids
             .rims
@@ -105,6 +118,14 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
         return Some((Fingerprint::of(&()), 0));
     }
     Some(match f {
+        Feature::GapAreas => {
+            let g = run.layer_output(&b.gap_fill.as_ref()?.areas, id)?;
+            (g.fingerprint(), g.gaps.len() + g.thin.len())
+        }
+        Feature::GapAxes | Feature::GapPaths | Feature::GapStarts => {
+            let p = run.layer_output(f.gap_paths(b)?, id)?;
+            (p.fingerprint(), p.paths.len())
+        }
         Feature::SolidPaths | Feature::SolidContinuity | Feature::Concentric => {
             let (paths, hash) = f.shell_paths(r, b, id)?;
             (hash, paths.paths.len())
@@ -221,6 +242,14 @@ impl Previous {
         let reason = match f {
             Feature::Contours if old.cut_key != r.event(&b.cut)?.key => "Mesh or cut settings",
             Feature::Regions if changed(Feature::Contours) => "Contours",
+            Feature::GapAreas if changed(f) => "Remaining space between walls",
+            Feature::GapAxes if changed(f) => "Medial axes or extrusion widths",
+            Feature::GapPaths if changed(f) => "Gap axes or minimum length",
+            Feature::GapCoverage if changed(f) => "Accepted paths",
+            Feature::GapStarts if changed(f) => "Gap paths or wall exits",
+            Feature::GapInterior | Feature::Interior if changed(Feature::GapCoverage) => {
+                "Gap coverage"
+            }
             Feature::InternalRegions if changed(f) => {
                 "Adjacent regions, exposed faces or wall width"
             }
@@ -394,6 +423,18 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     {
         return info.child(hint("This branch has no internal shell paths."));
     }
+    if matches!(
+        f,
+        Feature::GapAreas
+            | Feature::GapAxes
+            | Feature::GapPaths
+            | Feature::GapCoverage
+            | Feature::GapInterior
+            | Feature::GapStarts
+    ) && b.gap_fill.is_none()
+    {
+        return info.child(hint("Classic perimeter gap handling is off."));
+    }
     if f == Feature::InternalRegions && b.internal_regions.is_none() {
         return info.child(hint(
             "Enable infill retraction reduction for direct travel.",
@@ -429,6 +470,9 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::SolidPaths
         | Feature::Concentric
         | Feature::SolidContinuity
+        | Feature::GapAxes
+        | Feature::GapPaths
+        | Feature::GapStarts
         | Feature::ConnectedInfill => "chain",
         Feature::Contours => "contour",
         _ => "loop",
@@ -463,6 +507,18 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     }
     info = info.child(div().h_px().bg(rgb(PANEL_BORDER)));
     match f {
+        Feature::GapAxes | Feature::GapPaths | Feature::GapStarts => {
+            let p = r.run.layer_output(f.gap_paths(b).unwrap(), id).unwrap();
+            let thin = p.paths.iter().filter(|p| p.thin_wall).count();
+            let widths = p.paths.iter().flat_map(|p| p.widths_um.iter());
+            info = info.child(prop_row(
+                "Gap fill / thin walls",
+                format!("{} / {}", count - thin, thin),
+            ));
+            if let (Some(a), Some(b)) = (widths.clone().min(), widths.max()) {
+                info = info.child(prop_row("Bead widths", format!("{a}–{b} µm")));
+            }
+        }
         Feature::Interior if b.raw_interior.node.id != b.interior.node.id => {
             let raw = r.run.layer_output(&b.raw_interior, id).unwrap();
             info = info
@@ -652,6 +708,12 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::Footprint => "Walls and fill boundary",
         Feature::InternalRegions => "Infill crossings and infill links",
         Feature::HopAreas => "Crossings for Auto lift",
+        Feature::GapAreas => "Variable width paths",
+        Feature::GapAxes => "Gap length filter",
+        Feature::GapPaths => "Gap coverage, wall contact and loop starts",
+        Feature::GapCoverage => "After gaps",
+        Feature::GapInterior => "Infill overlap and shell geometry",
+        Feature::GapStarts => "Ordering and contact checks",
         Feature::Interior | Feature::TopMask | Feature::BottomMask => "Split fill",
         Feature::VerticalShell => "Reinforce fill",
         Feature::BridgeRim => "Sparse area and solid fill",
@@ -1025,12 +1087,28 @@ impl Slicer {
                             .child(format!("● {} bottom lines", group_thousands(l.bottom_skin))),
                     ),
             );
+            if l.gap_paths > 0 || l.thin_walls > 0 {
+                panel = panel.child(prop_row(
+                    "Gap paths / thin walls",
+                    format!(
+                        "{} / {}",
+                        group_thousands(l.gap_paths),
+                        group_thousands(l.thin_walls)
+                    ),
+                ));
+            }
             if l.solid_paths > 0 {
                 panel = panel.child(prop_row(
                     "Internal solid paths",
                     group_thousands(l.solid_paths),
                 ));
-            } else if l.walls == 0 && l.infill == 0 && l.top_skin == 0 && l.bottom_skin == 0 {
+            } else if l.walls == 0
+                && l.gap_paths == 0
+                && l.thin_walls == 0
+                && l.infill == 0
+                && l.top_skin == 0
+                && l.bottom_skin == 0
+            {
                 panel = panel.child(hint("No paths on this layer").text_color(rgb(WARN)));
             }
         }
@@ -1084,6 +1162,14 @@ impl Slicer {
                 .child(prop_row("Total layers", group_thousands(r.layers.len())))
                 .child(prop_row("Total contours", group_thousands(contours)))
                 .child(prop_row("Total wall loops", group_thousands(walls)))
+                .child(prop_row(
+                    "Total gap paths",
+                    group_thousands(r.layers.iter().map(|l| l.gap_paths).sum()),
+                ))
+                .child(prop_row(
+                    "Total thin walls",
+                    group_thousands(r.layers.iter().map(|l| l.thin_walls).sum()),
+                ))
                 .child(prop_row(
                     "Total top lines",
                     group_thousands(r.layers.iter().map(|l| l.top_skin).sum()),
@@ -1250,6 +1336,7 @@ impl Slicer {
                         },
                     ))),
             )
+            .child(prop_row("Order", route_kind(routes.kinds[index])))
             .child(prop_row("Local entry", xy(cost.entry)))
             .child(prop_row("Local exit", xy(cost.exit)))
             .child(prop_row(
@@ -1257,6 +1344,14 @@ impl Slicer {
                 format!("{:.3} mm", cost.internal_nm as f64 / 1e6),
             ));
         walls::local_order(info, &r.plate.objects[slot], layer, &routes.orders[index])
+    }
+}
+
+fn route_kind(kind: slicer::RouteKind) -> &'static str {
+    match kind {
+        slicer::RouteKind::Baseline => "Original",
+        slicer::RouteKind::Endpoints => "Alternate endpoints",
+        slicer::RouteKind::Islands => "Whole islands",
     }
 }
 
@@ -1411,10 +1506,13 @@ fn setting_sources(
         bead_source = Some(format!("{:?} bead · {source}", options.planning.bead_shape));
     }
     options.strength = b.strength;
+    b.overrides.apply_shells(&mut options.planning);
     for field in inputs.numeric {
         let local = match field {
             profiles::OptionKey::Walls => b.overrides.walls.is_some(),
             profiles::OptionKey::Infill => b.overrides.density.is_some(),
+            profiles::OptionKey::ThinWalls => b.overrides.detect_thin_wall.is_some(),
+            profiles::OptionKey::GapFilter => b.overrides.filter_out_gap_fill_um.is_some(),
             profiles::OptionKey::InfillConnectionLength => b.overrides.infill_connections.is_some(),
             TopLayers => b.overrides.top_layers.is_some(),
             BottomLayers => b.overrides.bottom_layers.is_some(),
@@ -1702,6 +1800,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     "Selected route",
                     format!("{} / {}", decision.candidate + 1, routes.costs.len()),
                 ))
+                .child(prop_row("Order", route_kind(routes.kinds[decision.candidate])))
                 .child(prop_row(
                     "Incoming XY",
                     mm(u128::from(decision.incoming_nm)),

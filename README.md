@@ -21,6 +21,10 @@ derived from PrusaSlicer by Prusa Research and Slic3r by Alessandro Ranellucci
 and contributors. See the [port notes](crates/slicer/src/connect.rs).
 The [infill retraction checks](crates/slicer/src/retraction.rs) also adapt
 [Studio's perimeter checks](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/RetractWhenCrossingPerimeters.cpp).
+The [Classic wall stages](crates/slicer/src/classic.rs) adapt Studio's
+[perimeter generator](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PerimeterGenerator.cpp),
+[medial axis](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Geometry/MedialAxis.cpp)
+and [variable-width extrusion](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/VariableWidth.cpp).
 
 ## Crates
 
@@ -28,7 +32,7 @@ The [infill retraction checks](crates/slicer/src/retraction.rs) also adapt
 |---|---|---|
 | `crates/mesh` | binary + ASCII STL parser, `Aabb`, `Plate` scene (drop to z=0, grid arrange, ray pick), planar slicer (`slice_plate`) | none (wasm-friendly) |
 | `crates/pipeline` | Typed computation graph, content fingerprints, shared work and execution traces | blake3, rayon |
-| `crates/slicer` | FDM stages, per-object options, integer polygon operations, print planning, G-code and procedure previews | mesh, pipeline, clipper2-rust, gcode-template, gcode |
+| `crates/slicer` | FDM stages, per-object options, integer polygon operations, print planning, G-code and procedure previews | mesh, pipeline, clipper2-rust, boostvoronoi, gcode-template, gcode |
 | `crates/profiles` | Local printer, tool, process, material and firmware presets, inheritance, provenance, compatibility and template inputs | mesh, slicer, serde_json, gcode-template |
 | `crates/plate-archive` | Offline X1C sliced-plate inspection, thumbnails and checked local writer | mesh, slicer, profiles, pipeline, zip, png, serde_json, md-5, sha2, tempfile |
 | `crates/gcode` | Typed line parser, modal machine state and motion replay | none |
@@ -255,10 +259,12 @@ per object    mesh + Z + layer heights + plane tie policy → batched contours
 
 per layer     contours → regions
                            ├─ [footprint] → walls → optional simplification → wall paths
-                           │                   └─ interior → optional overlap ──┐
-                           ├─ look above → top mask ────────────────────────────┤
-                           └─ look below → bottom mask ─────────────────────────┤
-                                                           ┌────────────────────┘
+                           │                   ├─ Classic residuals → perimeter gaps → variable width paths
+                           │                   │                       → gap length → gap coverage
+                           │                   └─ interior after coverage → overlap ─┐
+                           ├─ look above → top mask ─────────────────────────────────┤
+                           └─ look below → bottom mask ──────────────────────────────┤
+                                                           ┌─────────────────────────┘
                                                            ↓
                                                       split fill
                                                            ↓
@@ -284,7 +290,8 @@ aligned only  object mesh → visibility
 per layer     walls + preceding regions and unsplit paths + nozzle → optional wall bands
               walls before band splitting → optional wall nesting
               final wall loops + speed bands + targets or fixed seam + gap → wall starts
-              wall starts + loops + nesting + fill paths + routing → baseline order
+              accepted Classic paths + wall starts + seam gap → gap starts
+              wall starts + loops + nesting + gap starts + fill paths + routing → baseline order
               baseline order + local geometry and nesting → optional route candidates
               regions + enabled adjacent faces + outer width → optional internal regions
               current and previous regions + base line width → optional hop areas
@@ -536,12 +543,35 @@ unsupported length. The slicer does not generate supports.
 
 ### Print planning
 
+**Classic walls** are enabled for imported Classic processes, including
+the X1C default. Rust callers select `Planning::classic = Some(ClassicSettings::default())`.
+The generic default keeps simple offsets. Classic reduces the width of
+small narrow loops and removes inner offsets that would squeeze two
+beads into the space for one. With **Detect thin walls** enabled in
+Strength, the generator also finds single tracks where an outer loop
+cannot fit. The X1C preset leaves this switch off.
+
+In **Slices**, inspect **Wall gaps** between walls. With nonzero
+sparse density a trial offset also finds gaps beyond the last wall.
+**Gap axes** shows the medial axis of each region, including its holes.
+**Gap paths** shows the result of applying **Minimum gap path** in
+Strength without rebuilding the axes. Both Strength controls allow
+per-object overrides.
+**Gap coverage** removes only accepted gap beads from the fill area.
+**Gap starts** opens closed paths near wall exits after that subtraction,
+so seam changes reuse the fill geometry. Routing can reverse a complete
+chain with its widths. The downstream flow stage uses the width of
+each edge. Changing **Gap infill** speed between positive values reuses
+the geometry. Zero disables gap fill and leaves thin walls available.
+See the [Benchy comparison](docs/benchy-x1c.md#classic-perimeter-gaps-and-narrow-walls).
+
 **Wall resolution** in Quality enables **Simplify walls** after offsetting.
 Zero keeps the original paths. A positive value bounds the distance from
 each original vertex to its replacement segment. Simplification preserves
 the start, extrema, seam candidates and winding. A crossing, new touch or
-changed loop containment keeps the original layer. Interior, skin and infill
-generation always use the full offsets. A resolution edit can reuse them.
+changed loop containment keeps the original layer. Simple offsets keep
+the full interior independent of wall simplification. Classic also reads
+resolution when preparing the surfaces, gap masks and fill area.
 
 **Connect infill** runs the single-line
 [Studio rectilinear sweep](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L2825-L2949)
@@ -598,8 +628,9 @@ entry points and **Select routes** to see the winning wall-to-wall gaps
 under Shorter travel.
 
 **Order paths** stores references into the local path sets. **Scanlines**
-visits all inner walls first, followed by outer walls, air bridges, internal
-bridges, bottom skin, top skin, internal solids and sparse chains. It
+visits all inner walls first, followed by outer walls, thin walls,
+gap fill, air bridges, internal bridges, bottom skin, top skin, internal
+solids and sparse chains. It
 alternates raster rows around holes and keeps internal solid paths in
 generation order. **Shorter travel** starts with that order and tries the
 nearest remaining path in batches of up to 256 within a wall depth or fill role.
@@ -628,7 +659,9 @@ The planner compares a walls-only regrouping with a route based on
 [Studio's island grouping](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L5333-L5358).
 Each island's walls precede its fill. A path with endpoints on different
 islands or outside the contours disables the grouped fill candidate.
-Bridges, skins and solids retain their relative order. Sparse chains may
+Bridges, skins and solids retain their relative order. A gap path can
+move between other fill paths or finish the island without crossing
+a wall in the order. Sparse chains may
 fit between complete solid passes after their walls. They never split or
 join during ordering. A subset search checks both directions and every
 permutation for up to nine movable sparse chains between fixed neighbours.
@@ -671,15 +704,30 @@ shows direct XY gaps. Route 1 always retains the baseline. Each alternative
 references the same paths by index and orientation. Previewing a different
 route leaves the selected order and G-code unchanged.
 
-The subset search opens either end of a visit, keeping the neighbouring
+**Alternate endpoints** opens either end of a visit, keeping the neighbouring
 path at the other side of the window fixed when present. It searches up to
 nine consecutive walls, sparse chains or open solids in the same pass.
 For an open entry it walks the dependencies and directed costs backwards.
 Wall winding, seams and the order of holes relative to their enclosing
 contours still apply. Missing wall nesting leaves the wall order unchanged.
 Bridges, skins and trimmed solid loops stay fixed. Disjoint windows can
-combine. The shortlist keeps the baseline, the cheapest internal route and
+combine.
+
+**Whole islands** gives the plate planner a choice of where to start
+and finish even when walls and fill alternate. For two through nine
+independent islands, the [local search](crates/slicer/src/planning/islands.rs)
+groups each contour with its holes, insets and fill. It preserves the
+order and direction of every path within each group. It skips this
+alternative when nesting is unavailable, a fill path's endpoints do
+not identify the same island, or the layer includes thin-wall tracks.
+For each possible first island a subset search finds the cheapest
+directed route to each possible last island. The internal gaps within
+each group are counted once. Only shortlisted routes need expanded orders.
+
+The shortlist keeps the baseline, the cheapest internal route and
 a range of endpoints that could shorten links to neighbouring visits.
+Both **Local routes** and **Select routes** show how the order was built.
+Only the endpoint coordinates and costs enter the plate search.
 
 **Schedule** reads just the nonempty object and layer addresses. By layer
 visits objects in plate order at each height. By object exhausts each

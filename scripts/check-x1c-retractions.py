@@ -174,7 +174,7 @@ def verify(text, ours):
         lines = rings + plan["walls_um"][number]
         boundaries = sh.MultiLineString([r + [r[0]] for r in lines])
         masks[int(number)] = material_area(rings), boundaries
-    fill_roles = {"Sparse infill", "Internal solid infill", "Floating vertical shell",
+    fill_roles = {"Gap infill", "Sparse infill", "Internal solid infill", "Floating vertical shell",
                   "Vertical shell", "Bridge", "Internal bridge", "Top surface", "Bottom surface"}
     origin = plan["origin_um"]
     count = layer = pairs = saved = changes = 0

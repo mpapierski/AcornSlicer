@@ -137,13 +137,15 @@ impl Stage for Locate {
         let mut indices = Vec::new();
         let mut found = [0; 2];
         for (i, (from, m)) in print.segments().enumerate() {
-            if !matches!(m.kind, MoveKind::Wall { .. }) {
+            if !m.kind.is_wall() {
                 continue;
             }
             let &([x, y], stack) = objects.get(&m.object).ok_or("Missing wall geometry")?;
             let (free, limits) = &**stack.get(m.layer.0).ok_or("Missing wall layer")?;
             let segment = [[from[0] - x, from[1] - y], [m.to[0] - x, m.to[1] - y]];
-            let unsupported = free.binary_search(&segment).is_ok();
+            let unsupported = free.binary_search(&segment).is_ok()
+                || (m.kind == MoveKind::Line(crate::Fill::ThinWall)
+                    && free.binary_search(&[segment[1], segment[0]]).is_ok());
             let class = limits
                 .binary_search_by_key(&segment, |&(s, _)| s)
                 .ok()
