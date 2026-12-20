@@ -398,6 +398,24 @@ impl<T: Data> LayerPort<T> {
             }),
         }
     }
+    /// Pair each requested layer with the same whole artifact. Schedule
+    /// queries alone never demand the shared input. Only its fingerprint
+    /// and the selected layer's fingerprint enter downstream keys.
+    pub fn zip_shared<U: Data>(&self, shared: &Port<U>) -> LayerPort<(Artifact<T>, Artifact<U>)> {
+        let (left, right) = (self.clone(), shared.clone());
+        LayerPort {
+            node: Node::new(
+                "Shared pair",
+                String::new(),
+                vec![self.node.clone(), shared.node.clone()],
+                Dependency::Shared,
+            ),
+            schedule: self.schedule.clone(),
+            read: Arc::new(move |r, _, s, id| {
+                Ok(Artifact::new((left.get(r, s, id)?, right.get(r)?)))
+            }),
+        }
+    }
     pub fn window(&self, offsets: RangeInclusive<i32>, boundary: Boundary) -> Result<LayerPort<Window<T>>> {
         let spec = WindowSpec::new(offsets, boundary)?;
         let input = self.clone();
