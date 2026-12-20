@@ -7,6 +7,7 @@ use viewport::Feature;
 mod gcode;
 mod graph;
 mod procedures;
+mod walls;
 pub(super) use gcode::CodeInspector;
 pub(crate) use graph::Selection;
 pub(super) use procedures::ProcedureView;
@@ -1518,6 +1519,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         Selection::Order => {
             let paths = r.run.layer_output(&b.order, layer).unwrap();
             info = info.child(prop_row("Ordered paths", group_thousands(paths.len())));
+            info = walls::order(info, &r.machine.print, b.id, layer);
             let solids = r.run.layer_output(&b.solids.seamed, layer).unwrap();
             if solids.paths.len() > 1 {
                 let (before, after) = solid_gaps_mm(solids, paths);
