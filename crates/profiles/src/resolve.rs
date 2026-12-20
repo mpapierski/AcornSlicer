@@ -9,7 +9,9 @@ pub struct JobOverrides {
     pub seam: Option<Seam>,
     pub bead_shape: Option<slicer::BeadShape>,
     pub bridges: Option<bool>,
-    pub vertical_shell: Option<bool>,
+    pub vertical_shell: Option<slicer::VerticalShell>,
+    pub detect_narrow_internal_solid_infill: Option<bool>,
+    pub detect_floating_vertical_shell: Option<bool>,
     pub reduce_infill_retraction: Option<bool>,
     pub retract_on_layer_change: Option<bool>,
     pub hop_strategy: Option<slicer::HopStrategy>,
@@ -35,6 +37,8 @@ impl JobOverrides {
             && self.bead_shape.is_none()
             && self.bridges.is_none()
             && self.vertical_shell.is_none()
+            && self.detect_narrow_internal_solid_infill.is_none()
+            && self.detect_floating_vertical_shell.is_none()
             && self.reduce_infill_retraction.is_none()
             && self.retract_on_layer_change.is_none()
             && self.hop_strategy.is_none()
@@ -341,6 +345,10 @@ impl Registry {
                 widths: p.widths,
                 plane_side: p.plane_side,
                 vertical_shell: p.vertical_shell,
+                detect_narrow_internal_solid_infill: p.detect_narrow_internal_solid_infill,
+                detect_floating_vertical_shell: p.detect_floating_vertical_shell,
+                top_shell_thickness_um: p.top_shell_thickness_um,
+                bottom_shell_thickness_um: p.bottom_shell_thickness_um,
                 reduce_infill_retraction: match p.infill_retraction {
                     InfillRetraction::Disabled => false,
                     InfillRetraction::Enabled => true,
@@ -364,6 +372,7 @@ impl Registry {
                         first_fill_mm_s: v.first_fill_mm_s,
                         infill_mm_s: v.infill_mm_s,
                         skin_mm_s: v.skin_mm_s,
+                        vertical_shell: v.vertical_shell,
                         bridge_mm_s: overhang.bridge_mm_s,
                         overhang_wall_mm_s: overhang.unsupported_mm_s,
                         overhang_bands_mm_s: overhang.bands_mm_s,
@@ -431,6 +440,7 @@ impl Registry {
                 | InnerWallSpeed
                 | FirstLayerSpeed
                 | FirstFillSpeed
+                | VerticalShellSpeed
                 | SkinSpeed
                 | InfillSpeed
                 | TravelSpeed
@@ -484,6 +494,12 @@ impl Registry {
         }
         if let Some(enabled) = job.overrides.retract_on_layer_change {
             options.planning.machine.retraction.on_layer_change = enabled;
+        }
+        if let Some(enabled) = job.overrides.detect_narrow_internal_solid_infill {
+            options.planning.detect_narrow_internal_solid_infill = enabled;
+        }
+        if let Some(enabled) = job.overrides.detect_floating_vertical_shell {
+            options.planning.detect_floating_vertical_shell = enabled;
         }
         if let Some(enabled) = job.overrides.vertical_shell {
             options.planning.vertical_shell = enabled;

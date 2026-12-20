@@ -627,8 +627,28 @@ fn a_change_to_the_mesh_x_center_rephases_only_vertical_scanlines() {
         let id = LayerId(layer);
         assert_eq!(shifted.layer_event(&b.perimeters, id).unwrap().action, Action::Reused);
         let same = layer == 0;
-        assert_eq!(shifted.layer_event(&b.infill, id).unwrap().action == Action::Reused, same);
-        assert_eq!(shifted.layer_event(&b.connected_infill, id).unwrap().action == Action::Reused, same);
+        // An identical vertical layer may win the parallel computation.
+        // Compare the actual keys and require one computation for each new key.
+        let old = &original.plan.branches[0];
+        for (before, after) in [
+            (&old.infill.node, &b.infill.node),
+            (&old.connected_infill.node, &b.connected_infill.node),
+        ] {
+            let key = shifted.run.event(after, Some(id)).unwrap().key;
+            assert_eq!(
+                original.run.event(before, Some(id)).unwrap().key == key,
+                same
+            );
+            assert_eq!(
+                shifted
+                    .run
+                    .events
+                    .values()
+                    .filter(|e| e.key == key && e.action == Action::Computed)
+                    .count(),
+                usize::from(!same)
+            );
+        }
         let paths = |r: &Report| r.plate.objects[0].infill[layer].fingerprint();
         assert_eq!(paths(&original) == paths(&shifted), same);
     }

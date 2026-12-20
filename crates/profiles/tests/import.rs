@@ -59,7 +59,9 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
             "retract_lift_above":["0.2"],"retract_lift_below":["165"],"wipe":["1","0","0"],
             "wipe_distance":["2","4","3"],"retract_before_wipe":["0%","10%","20%"],
             "retraction_length":["1","9","0.55"],"retract_when_changing_layer":["0","0","1"],"unprintable_filament_types":["","PETG,ABS"]})),
-        ("process",json!({"name":"Foundation","instantiation":"false","layer_height":"0.21","resolution":"0.012","elefant_foot_compensation":"0.075","bridge_flow":"0.86","bridge_angle":"135","thick_bridges":"1","infill_wall_overlap":"15%","initial_layer_speed":"50","wall_loops":"3","ensure_vertical_shell_thickness":"enabled","reduce_infill_retraction_mode":"Auto","line_width":"0.45","sparse_infill_density":"27%"})),
+        ("process",json!({"name":"Foundation","instantiation":"false","layer_height":"0.21","resolution":"0.012","elefant_foot_compensation":"0.075","bridge_flow":"0.86","bridge_angle":"135","thick_bridges":"1","infill_wall_overlap":"15%","initial_layer_speed":"50","wall_loops":"3","ensure_vertical_shell_thickness":"enabled",
+            "top_shell_thickness":"1.2","bottom_shell_thickness":"0.4","vertical_shell_speed":"75%",
+            "detect_narrow_internal_solid_infill":"1","detect_floating_vertical_shell":"true","reduce_infill_retraction_mode":"Auto","line_width":"0.45","sparse_infill_density":"27%"})),
         ("process",json!({"name":"Quality","inherits":"Foundation","wall_loops":2,"compatible_printers":["Dual"],
             "initial_layer_line_width":"110%","outer_wall_line_width":"0.42","print_extruder_id":["1","1","2"],
             "enable_overhang_speed":[1,1,0],"overhang_totally_speed":[12,18,24],
@@ -175,7 +177,17 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(bridges.flow_permille, 860);
     assert_eq!(bridges.nozzle_um, 400);
     assert_eq!(&*a.origins[&OptionKey::BridgeFlow], "Foundation");
-    assert!(a.options.planning.vertical_shell);
+    assert_eq!(
+        a.options.planning.vertical_shell,
+        slicer::VerticalShell::Enabled
+    );
+    assert_eq!(a.options.planning.top_shell_thickness_um, 1200);
+    assert_eq!(a.options.planning.bottom_shell_thickness_um, 400);
+    assert!(a.options.planning.detect_narrow_internal_solid_infill);
+    assert!(a.options.planning.detect_floating_vertical_shell);
+    assert_eq!(speed.vertical_shell, slicer::ShellSpeed::Percent(75));
+    assert_eq!(speed.vertical_shell.resolve(120), 90);
+    assert_eq!(&*a.origins[&OptionKey::VerticalShellSpeed], "Foundation");
     assert!(a.options.planning.reduce_infill_retraction);
     assert!(a.options.planning.machine.retraction.on_layer_change);
     let mut travel = job.clone();
@@ -193,11 +205,27 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert!(!off.options.planning.reduce_infill_retraction);
     assert!(!off.options.planning.machine.retraction.on_layer_change);
     let mut shell_job = job.clone();
-    shell_job.overrides.vertical_shell = Some(false);
+    shell_job.overrides.vertical_shell = Some(slicer::VerticalShell::Disabled);
     assert!(!shell_job.overrides.is_empty());
     let off = r.resolve(&shell_job).unwrap();
-    assert!(off.inherited.planning.vertical_shell);
-    assert!(!off.options.planning.vertical_shell);
+    assert_eq!(
+        off.inherited.planning.vertical_shell,
+        slicer::VerticalShell::Enabled
+    );
+    assert_eq!(
+        off.options.planning.vertical_shell,
+        slicer::VerticalShell::Disabled
+    );
+    shell_job.overrides.vertical_shell = Some(slicer::VerticalShell::Partial);
+    shell_job.overrides.detect_narrow_internal_solid_infill = Some(false);
+    shell_job.overrides.detect_floating_vertical_shell = Some(false);
+    let partial = r.resolve(&shell_job).unwrap();
+    assert_eq!(
+        partial.options.planning.vertical_shell,
+        slicer::VerticalShell::Partial
+    );
+    assert!(!partial.options.planning.detect_narrow_internal_solid_infill);
+    assert!(!partial.options.planning.detect_floating_vertical_shell);
     let mut bridged = job.clone();
     bridged.overrides.bridges = Some(true);
     OptionKey::BridgeFlow.set(&mut overrides, 1.15);

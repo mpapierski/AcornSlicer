@@ -139,6 +139,7 @@ impl OptionEditor for OptionKey {
             Self::OverhangHalf => field("Overhang 50% (0 = normal)", "mm/s", 1., 0., 500., 0),
             Self::OverhangThreeQuarters => field("Overhang 75% (0 = normal)", "mm/s", 1., 0., 500., 0),
             Self::OverhangFull => field("Overhang 100% (0 = normal)", "mm/s", 1., 0., 500., 0),
+            Self::VerticalShellSpeed => field("Vertical shell speed", "mm/s", 5., 1., 1000., 0),
             Self::SkinSpeed => field("Top and bottom skins", "mm/s", 5.0, 1.0, 1000.0, 0),
             Self::TravelSpeed => field("Travel", "mm/s", 5.0, 1.0, 1000.0, 0),
             Self::DefaultAccel => field("Default (0 = off)", "mm/s²", 50., 0., 100000., 0),
@@ -262,6 +263,7 @@ impl OptionEditor for OptionKey {
             | Self::OverhangHalf
             | Self::OverhangThreeQuarters
             | Self::OverhangFull
+            | Self::VerticalShellSpeed
             | Self::SkinSpeed
             | Self::TravelSpeed => OptionGroup::Speed,
             Self::RetractDistance

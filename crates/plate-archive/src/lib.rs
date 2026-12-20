@@ -178,8 +178,14 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
                 .into(),
         );
     }
-    if !p.vertical_shell {
+    if p.vertical_shell != slicer::VerticalShell::Enabled {
         return Err("The X1C profile requires vertical shell reinforcement".into());
+    }
+    if !p.detect_narrow_internal_solid_infill || !p.detect_floating_vertical_shell {
+        return Err(
+            "The X1C profile requires narrow solid infill and floating vertical shell detection"
+                .into(),
+        );
     }
     if job.process.family() != "0.20mm Standard"
         || o.slice.layer_height != 0.2

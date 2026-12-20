@@ -136,7 +136,15 @@ fn support_checks(report: &Report) -> Result<Value, String> {
                 .wall_bands
                 .as_ref()
                 .and_then(|port| report.run.layer_output(port, id));
+            let paths = report
+                .run
+                .layer_output(&b.solids.marked, id)
+                .ok_or("Missing solid paths")?;
             layers.push(json!({
+                "solid_chains":paths.paths.len(),
+                "transverse_islands":paths.transverse_islands,
+                "vertical_chains":paths.paths.iter().filter(|p|p.vertical).count(),
+                "floating_edges":paths.paths.iter().flat_map(|p|&p.floating).filter(|v|**v).count(),
                 "vertical_shell":shell,
                 "wall_splits":bands.map_or(0,|v| v.splits),
                 "layer": i+1, "regions": audit.regions, "missing": audit.missing,
@@ -418,6 +426,10 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
                 MoveKind::Line(Fill::InternalBridge) => "Internal bridge",
                 MoveKind::Line(Fill::Bottom) => "Bottom",
                 MoveKind::Line(Fill::Top) => "Top",
+                MoveKind::Line(Fill::Solid) => "Internal solid infill",
+                MoveKind::Line(Fill::VerticalShell | Fill::FloatingShell) => {
+                    "Floating vertical shell"
+                }
                 MoveKind::Line(Fill::Sparse) => "Sparse infill",
             };
             layer = m.layer.0 + 1;
@@ -744,7 +756,16 @@ fn main() -> Result<(), String> {
         o.planning.reduce_infill_retraction = false;
     }
     if env::var_os("SLICER_COMPARE_NO_VERTICAL_SHELL").is_some() {
-        o.planning.vertical_shell = false;
+        o.planning.vertical_shell = slicer::VerticalShell::Disabled;
+    }
+    if env::var_os("SLICER_COMPARE_PARTIAL_VERTICAL_SHELL").is_some() {
+        o.planning.vertical_shell = slicer::VerticalShell::Partial;
+    }
+    if env::var_os("SLICER_COMPARE_NO_NARROW").is_some() {
+        o.planning.detect_narrow_internal_solid_infill = false;
+    }
+    if env::var_os("SLICER_COMPARE_NO_FLOATING").is_some() {
+        o.planning.detect_floating_vertical_shell = false;
     }
     if env::var_os("SLICER_COMPARE_WHOLE_WALLS").is_some() {
         o.planning.machine.speed.overhang_bands_mm_s = [0; 4];
@@ -881,7 +902,10 @@ fn main() -> Result<(), String> {
         "walls": o.strength.walls,
         "bead_shape": format!("{:?}",o.planning.bead_shape),
         "bridges": o.planning.bridges.enabled,
-        "vertical_shell":o.planning.vertical_shell,
+        "vertical_shell":o.planning.vertical_shell.as_str(),
+        "detect_floating_vertical_shell":o.planning.detect_floating_vertical_shell,
+        "detect_narrow_internal_solid_infill":o.planning.detect_narrow_internal_solid_infill,
+        "vertical_shell_speed":o.planning.machine.speed.vertical_shell.to_string(),
         "reduce_infill_retraction":o.planning.reduce_infill_retraction,
         "retract_when_changing_layer":o.planning.machine.retraction.on_layer_change,
         "bridge_angle": o.planning.bridges.angle_degrees,

@@ -386,3 +386,245 @@ fn one_instance_can_disable_connections_and_inherit_the_cached_version_again() {
     assert_eq!(original.gcode.fingerprint(), restored.gcode.fingerprint());
     assert!(restored.run.stage_stats().all(|stat| stat.computed == 0));
 }
+
+fn shell_options() -> Planning {
+    let mut p = settings();
+    p.vertical_shell = slicer::VerticalShell::Enabled;
+    p.detect_narrow_internal_solid_infill = true;
+    p.detect_floating_vertical_shell = true;
+    p.bridges.enabled = true;
+    p.machine.speed.vertical_shell = slicer::ShellSpeed::Percent(80);
+    p
+}
+
+#[test]
+fn studio_bridge_rims_leave_room_for_the_hole_and_the_outer_walls() {
+    let s = Slicer::default();
+    let plate = block(true);
+    for density in [15, 30, 85] {
+        let st = slicer::Strength {
+            top_layers: 5,
+            density: slicer::Density::new(density).unwrap(),
+            ..Default::default()
+        };
+        let r = with_strength(&s, &plate, shell_options(), st);
+        let b = &r.plan.branches[0];
+        let part = &r.plate.objects[0];
+        let layer = LayerId(19);
+        let paths = &part.solid_paths[layer.0].paths;
+        assert_eq!(paths.len(), 2);
+        // Studio 02.09.02.62, same block and transforms as layer 10.
+        // Compare geometry independently of seam vertex and orientation.
+        let mut bounds = vec![];
+        for p in paths {
+            assert!(p.vertical && p.from_loop);
+            assert_eq!(p.width_um, 383);
+            assert_eq!(p.floating, [false; 4]);
+            let (a, b) = (p.points[0], p.points[4]);
+            assert_eq!((a[0] - b[0]).abs() + (a[1] - b[1]).abs(), 60);
+            let mut xs: Vec<_> = p.points[..4].iter().map(|p| p[0]).collect();
+            let mut ys: Vec<_> = p.points[..4].iter().map(|p| p[1]).collect();
+            xs.sort_unstable();
+            ys.sort_unstable();
+            assert_eq!(xs, ys);
+            bounds.push(xs);
+        }
+        bounds.sort_unstable();
+        assert_eq!(
+            bounds,
+            [vec![965, 965, 19035, 19035], vec![6035, 6035, 13965, 13965]]
+        );
+        assert!(
+            r.run
+                .layer_output(&b.solids.rim, LayerId(18))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!r.run.layer_output(&b.solids.rim, layer).unwrap().is_empty());
+        assert!(part.solid_paths[24].paths.is_empty());
+        assert!(part.solid_paths[0].paths.is_empty());
+        let mut moves = 0;
+        for (i, m) in r.machine.print.moves.iter().enumerate() {
+            if m.layer == layer && m.kind == MoveKind::Line(Fill::VerticalShell) {
+                moves += 1;
+                assert_eq!(r.machine.speed[i].requested_mm_s, 28);
+            }
+        }
+        assert_eq!(moves, 8);
+        assert!(r.flow_audit().unwrap().issues.is_empty());
+        if density == 15 {
+            let expected = vec![
+                vec![[1858, 18856], [1858, 1328], [4572, 1328], [4572, 18856]],
+                vec![
+                    [12714, 1144],
+                    [12714, 5673],
+                    [10000, 5673],
+                    [10000, 1328],
+                    [7286, 1328],
+                    [7286, 5673],
+                    [5673, 5673],
+                    [5673, 14328],
+                    [7286, 14328],
+                    [7286, 18673],
+                    [10000, 18673],
+                    [10000, 14328],
+                    [12714, 14328],
+                    [12714, 18673],
+                    [15428, 18673],
+                    [15428, 1328],
+                    [18142, 1328],
+                    [18142, 18856],
+                ],
+            ];
+            let actual = canonical(part.connected_infill[19].chains.clone());
+            assert_eq!(actual.len(), expected.len());
+            for (p, q) in actual.iter().zip(canonical(expected)) {
+                assert_eq!(p.len(), q.len());
+                for (u, v) in p.iter().flatten().zip(q.iter().flatten()) {
+                    assert!((u - v).abs() <= 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn shell_edits_only_invalidate_the_consumers_of_each_stage() {
+    let s = Slicer::default();
+    let plate = block(true);
+    let st = slicer::Strength {
+        top_layers: 5,
+        ..Default::default()
+    };
+    let mut p = shell_options();
+    let on = with_strength(&s, &plate, p, st);
+    p.detect_floating_vertical_shell = false;
+    let off = with_strength(&s, &plate, p, st);
+    let b = &off.plan.branches[0];
+    for node in [
+        &b.solids.paths.node,
+        &b.solids.seamed.node,
+        &b.order.node,
+        &b.connected_infill.node,
+    ] {
+        assert_eq!(off.run.stats(node).computed, 0, "{}", node.name);
+    }
+    assert_eq!(on.gcode.fingerprint(), off.gcode.fingerprint());
+    p.detect_narrow_internal_solid_infill = false;
+    let raster = with_strength(&s, &plate, p, st);
+    let b = &raster.plan.branches[0];
+    assert!(b.solids.areas.is_none());
+    assert!(
+        raster.plate.objects[0].solid_paths[19]
+            .paths
+            .iter()
+            .all(|p| !p.vertical)
+    );
+    for node in [
+        &b.solids.rims.as_ref().unwrap().node,
+        &b.connected_infill.node,
+        &b.perimeters.node,
+    ] {
+        assert_eq!(raster.run.stats(node).computed, 0, "{}", node.name);
+    }
+    let mut faster = shell_options();
+    faster.machine.speed.vertical_shell = slicer::ShellSpeed::Absolute(44);
+    let changed = with_strength(&s, &plate, faster, st);
+    let b = &changed.plan.branches[0];
+    assert_eq!(changed.run.stats(&b.solids.marked.node).computed, 0);
+    assert_eq!(
+        changed.machine.print.fingerprint(),
+        on.machine.print.fingerprint()
+    );
+    assert_ne!(changed.gcode.fingerprint(), on.gcode.fingerprint());
+    assert_eq!(
+        with_strength(&s, &plate, shell_options(), st)
+            .gcode
+            .fingerprint(),
+        on.gcode.fingerprint()
+    );
+}
+
+#[test]
+fn slope_returns_slow_over_sparse_fill_without_reordering_the_object() {
+    // Six sheared blocks from the offline Studio slope fixture.
+    let mut model = Mesh::new();
+    for (i, shear) in [1.2, 2.6, 3.8, 5.2, 7.2, 9.6].into_iter().enumerate() {
+        let x = i as f32 * 25.;
+        let block = Mesh::cuboid([x, 0., 0.], [x + 10., 15., 4.]);
+        for tri in block.positions.as_chunks::<3>().0 {
+            let [a, b, c] = tri.map(|[x, y, z]| [x + z * shear / 4., y, z]);
+            model.push_triangle(a, b, c);
+        }
+    }
+    let mut plate = Plate::default();
+    plate.add("slopes", model).unwrap();
+    let engine = Slicer::default();
+    let mut p = shell_options();
+    p.wall_resolution.max_deviation_um = 12;
+    p.plane_side = mesh::PlaneSide::Solid;
+    p.support_check = Some(Default::default());
+    p.machine.speed.bridge_mm_s = 50;
+    p.machine.speed.skin_mm_s = 250;
+    let st = slicer::Strength {
+        top_layers: 5,
+        ..Default::default()
+    };
+    let on = with_strength(&engine, &plate, p, st);
+    p.detect_floating_vertical_shell = false;
+    let off = with_strength(&engine, &plate, p, st);
+    let b = &off.plan.branches[0];
+    assert_eq!(off.run.stats(&b.order.node).computed, 0);
+    assert_eq!(off.run.stats(&b.solids.seamed.node).computed, 0);
+    assert_eq!(
+        on.plate.objects[0].order.fingerprint(),
+        off.plate.objects[0].order.fingerprint()
+    );
+    let mut spans = 0;
+    for (i, m) in on.machine.print.moves.iter().enumerate() {
+        if m.kind == MoveKind::Line(Fill::FloatingShell) {
+            spans += 1;
+            assert_eq!(m.layer, LayerId(14));
+            assert_eq!(on.machine.speed[i].requested_mm_s, 50);
+        }
+    }
+    assert_eq!(spans, 4);
+    let support = &on.plan.branches[0].support.as_ref().unwrap().islands;
+    let layer = LayerId(14);
+    let deposits = on
+        .machine
+        .print
+        .moves
+        .iter()
+        .filter(|m| m.layer == layer && m.kind != MoveKind::Travel)
+        .count();
+    assert_eq!(
+        on.run.layer_output(support, layer).unwrap().deposits,
+        deposits
+    );
+    assert!(
+        off.machine
+            .print
+            .moves
+            .iter()
+            .all(|m| m.kind != MoveKind::Line(Fill::FloatingShell))
+    );
+    for (i, m) in off.machine.print.moves.iter().enumerate() {
+        if m.kind == MoveKind::Line(Fill::VerticalShell) {
+            assert_eq!(off.machine.speed[i].requested_mm_s, 200);
+        }
+    }
+    assert_ne!(on.gcode.fingerprint(), off.gcode.fingerprint());
+    for (a, b) in on.plate.objects[0]
+        .solid_paths
+        .iter()
+        .zip(off.plate.objects[0].solid_paths.iter())
+    {
+        assert_eq!(a.paths.len(), b.paths.len());
+        for (split, original) in a.paths.iter().zip(&b.paths) {
+            assert_eq!(split.points.first(), original.points.first());
+            assert_eq!(split.points.last(), original.points.last());
+            assert_eq!(split.width_um, original.width_um);
+        }
+    }
+}

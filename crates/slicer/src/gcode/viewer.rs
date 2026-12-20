@@ -90,7 +90,10 @@ impl Stage for Annotate {
                     MoveKind::Line(Fill::Bridge | Fill::InternalBridge) => "Bridge",
                     MoveKind::Line(Fill::Bottom) => "Bottom surface",
                     MoveKind::Line(Fill::Top) if tops.next_if_eq(&i).is_some() => "Top surface",
-                    MoveKind::Line(Fill::Top) => "Internal solid infill",
+                    MoveKind::Line(Fill::Top | Fill::Solid) => "Internal solid infill",
+                    MoveKind::Line(Fill::VerticalShell | Fill::FloatingShell) => {
+                        "Floating vertical shell"
+                    }
                     MoveKind::Line(Fill::Sparse) => "Sparse infill",
                 };
                 if role != last.0 {

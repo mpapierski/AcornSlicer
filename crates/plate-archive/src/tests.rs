@@ -262,7 +262,7 @@ fn installed_archive_refuses_unreviewed_profiles_and_placements() {
     retraction.overrides.reduce_infill_retraction = Some(false);
     assert!(build(&registry, &retraction, &plate).contains("infill reduction"));
     let mut unreinforced = job.clone();
-    unreinforced.overrides.vertical_shell = Some(false);
+    unreinforced.overrides.vertical_shell = Some(slicer::VerticalShell::Disabled);
     assert!(build(&registry, &unreinforced, &plate).contains("vertical shell"));
     OptionKey::AuxiliaryOffLayers.set(&mut opts, 0.);
     invalid.overrides.capture(OptionKey::AuxiliaryOffLayers, &opts);
@@ -517,6 +517,23 @@ fn export_is_a_leaf_of_the_preview_and_local_strength_cannot_be_discarded() {
     assert_eq!(custom.report.plan.branches[0].strength.walls, 3);
     assert!(custom.file.err().unwrap().contains("global strength"));
     assert!(!file.matches_preview(&custom.report));
+    for settings in [
+        slicer::Overrides {
+            vertical_shell: Some(slicer::VerticalShell::Partial),
+            ..Default::default()
+        },
+        slicer::Overrides {
+            detect_narrow_internal_solid_infill: Some(false),
+            ..Default::default()
+        },
+        slicer::Overrides {
+            detect_floating_vertical_shell: Some(false),
+            ..Default::default()
+        },
+    ] {
+        let local = slice(&[(plate.objects()[0].id, settings)].into());
+        assert!(local.file.err().unwrap().contains("global strength"));
+    }
     let restored = slice(&Default::default());
     assert!(restored.file.unwrap().matches_preview(&fresh.report));
     assert!(restored.report.run.stage_stats().all(|stats| stats.computed == 0));

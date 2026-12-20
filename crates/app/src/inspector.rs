@@ -33,6 +33,22 @@ fn timing(event: &Event) -> String {
 /// action can be a cache hit even if another layer did the original work.
 fn node(b: &Branch, f: Feature) -> &slicer::Node {
     match f {
+        Feature::BridgeRim => b
+            .solids
+            .rims
+            .as_ref()
+            .map_or(&b.fill_areas.node, |p| &p.node),
+        Feature::NarrowArea => b
+            .solids
+            .areas
+            .as_ref()
+            .map_or(&b.fill_areas.node, |p| &p.node),
+        Feature::Concentric => &b.solids.paths.node,
+        Feature::SolidPaths => &b.solids.marked.node,
+        Feature::SparseArea if b.solids.rims.is_some() => &b.solids.rims.as_ref().unwrap().node,
+        Feature::TopArea | Feature::BottomArea if b.solids.areas.is_some() => {
+            &b.solids.areas.as_ref().unwrap().node
+        }
         Feature::Contours => &b.cut.node,
         Feature::Regions => &b.regions.node,
         Feature::HopAreas => b.hop_areas.as_ref().map_or(&b.regions.node, |p| &p.node),
@@ -75,13 +91,21 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
 
 fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprint, usize)> {
     let run = &r.run;
-    if (f == Feature::HopAreas && b.hop_areas.is_none())
-        || (f.is_bridge() && b.bridges.is_none())
-        || (f == Feature::VerticalShell && b.vertical_shell.is_none())
-    {
+    if !f.enabled(b) {
         return Some((Fingerprint::of(&()), 0));
     }
     Some(match f {
+        Feature::SolidPaths | Feature::Concentric => {
+            let paths = run.layer_output(
+                if f == Feature::SolidPaths {
+                    &b.solids.marked
+                } else {
+                    &b.solids.paths
+                },
+                id,
+            )?;
+            (paths.fingerprint(), paths.paths.len())
+        }
         Feature::InternalBridge | Feature::ExternalBridge => {
             let bridges = b.bridges.as_ref()?;
             let port = if f == Feature::InternalBridge {
@@ -228,7 +252,13 @@ impl Previous {
             {
                 "Bead shape"
             }
-            Feature::Walls if old.wall_resolution != r.plan.planning.wall_resolution => "Wall resolution",
+            Feature::Walls if old.wall_resolution != r.plan.planning.wall_resolution => {
+                "Wall resolution"
+            }
+            Feature::NarrowArea if changed(f) => "Internal solids or bridge rims",
+            Feature::BridgeRim if changed(f) => "Upper bridge or interior",
+            Feature::SolidPaths if changed(f) => "Shell geometry or lower support",
+            Feature::Concentric if changed(f) => "Narrow solids or bead shape",
             Feature::VerticalShell if changed(f) => "Wall insets or skin depth",
             Feature::TopArea | Feature::SparseArea if changed(Feature::VerticalShell) => "Vertical shell",
             Feature::TopMask if old.strength.top_layers != b.strength.top_layers => "Top layers",
@@ -342,6 +372,14 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     let stage = node(b, f);
     let stats = r.run.stats(stage);
     let batch = f == Feature::Contours;
+    if !f.enabled(b)
+        && matches!(
+            f,
+            Feature::BridgeRim | Feature::NarrowArea | Feature::SolidPaths | Feature::Concentric
+        )
+    {
+        return info.child(hint("This branch has no internal shell paths."));
+    }
     if f == Feature::HopAreas && b.hop_areas.is_none() {
         return info.child(hint("Hop areas are used by Auto lift."));
     }
@@ -369,7 +407,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         | Feature::BottomSkin
         | Feature::InternalBridge
         | Feature::ExternalBridge => "segment",
-        Feature::ConnectedInfill => "chain",
+        Feature::SolidPaths | Feature::Concentric | Feature::ConnectedInfill => "chain",
         Feature::Contours => "contour",
         _ => "loop",
     };
@@ -473,12 +511,48 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 .child(prop_row("Regions", layer_range(spec.inputs(id, layer_count))))
                 .child(hint(note));
         }
+        Feature::SolidPaths | Feature::Concentric => {
+            let paths = r
+                .run
+                .layer_output(
+                    if f == Feature::Concentric {
+                        &b.solids.paths
+                    } else {
+                        &b.solids.marked
+                    },
+                    id,
+                )
+                .unwrap();
+            let free = paths
+                .paths
+                .iter()
+                .flat_map(|p| &p.floating)
+                .filter(|v| **v)
+                .count();
+            info = info
+                .child(prop_row(
+                    "Vertical chains",
+                    paths
+                        .paths
+                        .iter()
+                        .filter(|p| p.vertical)
+                        .count()
+                        .to_string(),
+                ))
+                .child(prop_row(
+                    "Transverse fill islands",
+                    paths.transverse_islands.to_string(),
+                ))
+                .child(prop_row("Bridge speed edges", free.to_string()))
+                .child(hint(
+                    "Orange follows the vertical shell. Pink marks spans at bridge speed.",
+                ));
+        }
         Feature::VerticalShell => {
-            let Dependency::Window(spec) = stage.inputs[0].inputs[0].dependency else {
-                unreachable!()
-            };
+            let shell = b.vertical_shell.as_ref().unwrap();
             let split = r.run.layer_output(&b.fill_areas, id).unwrap();
-            info=info.child(prop_row("Wall insets",layer_range(spec.inputs(id,layer_count))))
+            info=info.child(prop_row("Wall insets",layer_range(shell.wall_window.inputs(id,layer_count))))
+                .child(prop_row("Face layers",layer_range(shell.face_window.inputs(id,layer_count))))
                 .child(prop_row("Sparse input",split.sparse.fingerprint().short()))
                 .child(hint("Highlighted regions become solid to support adjacent walls. Bridge detection runs on the reinforced fill."));
         }
@@ -557,6 +631,11 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::HopAreas => "Auto lift in Transfers",
         Feature::Interior | Feature::TopMask | Feature::BottomMask => "Split fill",
         Feature::VerticalShell => "Reinforce fill",
+        Feature::BridgeRim => "Sparse area and solid fill",
+        Feature::NarrowArea => "Concentric paths and remaining skins",
+        Feature::Concentric => "Shell seams",
+        Feature::SolidPaths if b.solids.detect_floating => "Plate and segment speeds",
+        Feature::SolidPaths => "Order paths and support checks",
         Feature::TopArea => "Top skin",
         Feature::BottomArea => "Bottom skin",
         Feature::SparseArea if b.strength.infill_connections == slicer::InfillConnections::Separate => "Clipped infill",
@@ -922,7 +1001,12 @@ impl Slicer {
                             .child(format!("● {} bottom lines", group_thousands(l.bottom_skin))),
                     ),
             );
-            if l.walls == 0 && l.infill == 0 && l.top_skin == 0 && l.bottom_skin == 0 {
+            if l.solid_paths > 0 {
+                panel = panel.child(prop_row(
+                    "Internal solid paths",
+                    group_thousands(l.solid_paths),
+                ));
+            } else if l.walls == 0 && l.infill == 0 && l.top_skin == 0 && l.bottom_skin == 0 {
                 panel = panel.child(hint("No paths on this layer").text_color(rgb(WARN)));
             }
         }
@@ -983,6 +1067,10 @@ impl Slicer {
                 .child(prop_row(
                     "Total bottom lines",
                     group_thousands(r.layers.iter().map(|l| l.bottom_skin).sum()),
+                ))
+                .child(prop_row(
+                    "Internal solid paths",
+                    group_thousands(r.layers.iter().map(|l| l.solid_paths).sum()),
                 ))
                 .child(prop_row("Total infill lines", group_thousands(infill)));
         }
@@ -1172,12 +1260,41 @@ fn setting_sources(
         }
     }
     if matches!(key, Geometry(VerticalShell) | Reinforce) {
-        let source = if job.overrides.vertical_shell.is_some() {
+        let source = if b.overrides.vertical_shell.is_some() {
+            "Object override"
+        } else if job.overrides.vertical_shell.is_some() {
             "Job override"
         } else {
             &job.process.name
         };
         lines.push(format!("Vertical shell · {source}"));
+    }
+    if matches!(key, Geometry(NarrowArea | Concentric | SolidPaths)) {
+        let origin = |local: Option<bool>, global: Option<bool>| {
+            if local.is_some() {
+                "Object override"
+            } else if global.is_some() {
+                "Job override"
+            } else {
+                job.process.name.as_ref()
+            }
+        };
+        lines.push(format!(
+            "Narrow fill · {}",
+            origin(
+                b.overrides.detect_narrow_internal_solid_infill,
+                job.overrides.detect_narrow_internal_solid_infill
+            )
+        ));
+        if key == Geometry(SolidPaths) && b.solids.areas.is_some() {
+            lines.push(format!(
+                "Floating detection · {}",
+                origin(
+                    b.overrides.detect_floating_vertical_shell,
+                    job.overrides.detect_floating_vertical_shell
+                )
+            ));
+        }
     }
     if key == Validation {
         lines.push(format!("{} · Tool {}", job.printer.name, job.active_tool + 1));
@@ -1258,6 +1375,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         key,
         Selection::Split
             | Selection::Reinforce
+            | Selection::ShellSeams
             | Selection::BridgeAreas
             | Selection::BridgeDraft
             | Selection::Order
@@ -1293,6 +1411,11 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(hint(
                     "The full offsets also define the interior for skins and infill.",
                 ));
+        }
+        Selection::ShellSeams => {
+            let paths = r.run.layer_output(&b.solids.seamed, layer).unwrap();
+            info=info.child(prop_row("Chains",paths.paths.len().to_string()))
+                .child(hint("Choose starts on supported stretches before trimming the seam. Rate changes keep the same path order."));
         }
         Selection::BridgeDraft => {
             if let Some(b) = &b.bridges

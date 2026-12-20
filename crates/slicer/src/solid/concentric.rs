@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Studio's FillConcentricInternal / FillFloatingConcentric use Arachne.
+//! Use the local offset kernel here. Fit the last band to the available
+//! material, particularly the single track between a wall and a bridge.
+use super::{Areas, NARROW_RADIUS_UM, SolidPath, SolidPaths};
+use crate::{
+    Regions, Ring,
+    bead::Line,
+    geometry::{self, Insets},
+};
+use pipeline::{Artifact, Result, Stage, Window};
+
+#[derive(Hash)]
+pub(super) struct Generate {
+    pub line: Line,
+    pub nozzle_um: u32,
+}
+
+impl Stage for Generate {
+    type Input = (Artifact<Areas>, Artifact<Window<Regions>>);
+    type Output = SolidPaths;
+    const NAME: &'static str = "Concentric solids";
+    fn settings(&self) -> String {
+        format!(
+            "{} · {:.2} mm nozzle · transverse fill across long sparse gaps",
+            self.line,
+            self.nozzle_um as f64 / 1000.
+        )
+    }
+    fn run(&self, (layer, below): &Self::Input) -> Result<SolidPaths> {
+        self.line.validate()?;
+        if self.nozzle_um == 0 {
+            return Err("Expected positive nozzle diameter".into());
+        }
+        let mut paths = SolidPaths::default();
+        let mut unsupported = None;
+        for part in geometry::components(&layer.0) {
+            let vertical = if let Some(lower) = below.at(-1) {
+                !geometry::intersection(&geometry::expand(&part, 1)?, lower)?.is_empty()
+            } else {
+                false
+            };
+            // Unlike rectilinear endpoints, a longitudinal bead must not
+            // run in the overlap allowance on top of a printed wall.
+            let material = geometry::intersection(&part, &layer.1)?;
+            for island in geometry::components(&material) {
+                let first = paths.paths.len();
+                self.fill(&island, vertical, &mut paths)?;
+                if vertical && let Some(lower) = below.at(-1) {
+                    if unsupported.is_none() {
+                        unsupported = Some(Insets::new(lower).at(self.line.pitch_um)?);
+                    }
+                    self.cross_long_spans(
+                        &island,
+                        unsupported.as_ref().unwrap(),
+                        first,
+                        &mut paths,
+                    )?;
+                }
+            }
+        }
+        Ok(paths)
+    }
+    fn bytes(out: &SolidPaths) -> usize {
+        out.bytes()
+    }
+}
+
+fn length(r: &Ring) -> f64 {
+    geometry::edges(r)
+        .map(|[a, b]| ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64))
+        .sum()
+}
+// For a constant-width band, 2 * area / total boundary length
+// is its exact spacing, including around the corners of a hole.
+fn spacing(part: &Regions) -> i64 {
+    let area = part.iter().map(|r| geometry::twice_area(r)).sum::<i128>();
+    (area as f64 / part.iter().map(length).sum::<f64>()).round() as i64
+}
+
+impl Generate {
+    fn stroke(&self, out: &mut SolidPaths, points: Ring, vertical: bool, spacing: i64) {
+        if points.len() < 2 {
+            return;
+        }
+        let pitch = self.line.pitch_um;
+        let width_um = spacing
+            .max(i64::from(self.nozzle_um) * 85 / 100)
+            .max(pitch / 2)
+            + self.line.width_um
+            - pitch;
+        out.paths.push(SolidPath {
+            width_um,
+            vertical,
+            from_loop: points.first() == points.last(),
+            floating: vec![false; points.len() - 1],
+            points,
+        });
+    }
+
+    fn fill(&self, part: &Regions, vertical: bool, out: &mut SolidPaths) -> Result<()> {
+        let pitch = self.line.pitch_um;
+        let min_feature = (i64::from(self.nozzle_um) / 4).max(1);
+        let mut pending = std::collections::VecDeque::from([part.clone()]);
+        while let Some(part) = pending.pop_front() {
+            let mut offsets = Insets::new(&part);
+            // Splitting too early places two beads on top of each other.
+            // A band must admit two minimum-width tracks before it splits.
+            let min_bead = (i64::from(self.nozzle_um) * 85 / 100).clamp(1, pitch);
+            let radius = (3 * pitch / 4).max(min_bead);
+            let core = offsets.at(radius)?;
+            if core.is_empty() {
+                let width = spacing(&part);
+                if width < min_feature {
+                    continue;
+                }
+                if part.len() == 2 {
+                    // Verify that the centre contour encloses the void and
+                    // stays within the outer boundary before closing the loop.
+                    let centre = Insets::new(&part[..1]).at((width + 1) / 2)?;
+                    let mut hole = part[1].clone();
+                    hole.reverse();
+                    if centre.len() == 1
+                        && geometry::difference(&centre, &part[..1])?.is_empty()
+                        && geometry::difference(&[hole], &centre)?.is_empty()
+                    {
+                        self.loops(centre, width, vertical, out)?;
+                        continue;
+                    }
+                }
+                // A single centre stroke for each remaining thin strip.
+                self.strip(&part, width, vertical, out)?;
+                continue;
+            }
+
+            // A bridge rim can run into wider shell bands. Offsetting the
+            // entire region by half a pitch would silently erase its narrow
+            // returns. Separate those returns where the offset splits and
+            // trace the outer boundary through the remaining material.
+            let rings = offsets.at((pitch + 1) / 2)?;
+            if part.len() > 1
+                && rings.iter().filter(|r| geometry::twice_area(r) < 0).count() < part.len() - 1
+            {
+                // Keep one continuous outer bead if at most one side
+                // can fit two pitches. Peel only that bead, so a wider
+                // side can receive its own additional centre strokes.
+                if part.len() == 2 && offsets.at(pitch)?.len() <= 1 {
+                    let step = min_bead;
+                    let mut outer = Insets::new(&part[..1]);
+                    let centre = outer.at((step + 1) / 2)?;
+                    let mut hole = part[1].clone();
+                    hole.reverse();
+                    if centre.len() == 1 && geometry::difference(&[hole], &centre)?.is_empty() {
+                        self.loops(centre, step, vertical, out)?;
+                        let rest = geometry::intersection(&part, &outer.at(step)?)?;
+                        if rest == part {
+                            return Err("Shell inset did not advance".into());
+                        }
+                        pending.extend(geometry::components(&rest));
+                        continue;
+                    }
+                }
+                let wide = geometry::intersection(&part, &Insets::new(&core).at(-radius)?)?;
+                for strip in geometry::components(&geometry::difference(&part, &wide)?) {
+                    let width = spacing(&strip);
+                    if width < min_feature {
+                        continue;
+                    }
+                    for edge in Insets::new(&part[..1]).at((width + 1) / 2)? {
+                        for path in geometry::clip_contour(&edge, &strip)? {
+                            let len: f64 = path.array_windows().map(|&[a, b]| distance(a, b)).sum();
+                            if len >= min_feature as f64 {
+                                self.stroke(out, path, vertical, width.min(pitch));
+                            }
+                        }
+                    }
+                }
+                if !wide.is_empty() && wide != part {
+                    // The opened cores already fit a pair of lines.
+                    self.loops(
+                        Insets::new(&wide).at((pitch + 1) / 2)?,
+                        pitch,
+                        vertical,
+                        out,
+                    )?;
+                    pending.extend(geometry::components(&Insets::new(&wide).at(pitch)?));
+                    continue;
+                }
+            }
+            self.loops(rings, pitch, vertical, out)?;
+            let next = offsets.at(pitch)?;
+            if next == part {
+                return Err("Concentric inset did not advance".into());
+            }
+            pending.extend(geometry::components(&next));
+        }
+        Ok(())
+    }
+
+    // A long offset parallel to the sparse strands can run down the
+    // middle of a gap. Prefer transverse solid lines if they shorten
+    // the span across this entire island. Keep the one-pitch landing
+    // band at the perimeter and single-bead rims out of this decision.
+    fn cross_long_spans(
+        &self,
+        island: &Regions,
+        unsupported: &Regions,
+        first: usize,
+        out: &mut SolidPaths,
+    ) -> Result<()> {
+        let mut longest = (2 * NARROW_RADIUS_UM) as f64;
+        let mut across = None;
+        for path in &out.paths[first..] {
+            for &[a, b] in path.points.array_windows() {
+                if distance(a, b) <= longest {
+                    continue;
+                }
+                for [p, q] in geometry::inside(unsupported, [a, b])? {
+                    let span = distance(p, q);
+                    if span > longest {
+                        longest = span;
+                        across = Some((q[1] - p[1]).abs() < (q[0] - p[0]).abs());
+                    }
+                }
+            }
+        }
+        let Some(vertical) = across else {
+            return Ok(());
+        };
+        if Insets::new(island).at(self.line.pitch_um)?.is_empty() {
+            return Ok(());
+        }
+        let lines = geometry::lines(island, vertical, self.line, geometry::Pattern::Solid)?;
+        if lines.is_empty() || lines.iter().any(|&[a, b]| distance(a, b) >= longest) {
+            return Ok(());
+        }
+        out.transverse_islands += 1;
+        out.paths.truncate(first);
+        for (i, mut segment) in lines.into_iter().enumerate() {
+            if i % 2 == 1 {
+                segment.reverse();
+            }
+            self.stroke(out, segment.to_vec(), true, self.line.pitch_um);
+        }
+        Ok(())
+    }
+
+    fn strip(
+        &self,
+        part: &Regions,
+        width: i64,
+        vertical: bool,
+        out: &mut SolidPaths,
+    ) -> Result<()> {
+        let Some([a, b]) =
+            geometry::edges(&part[0]).max_by_key(|&[a, b]| distance(a, b).round() as i64)
+        else {
+            return Ok(());
+        };
+        let angle = (((b[1] - a[1]) as f64)
+            .atan2((b[0] - a[0]) as f64)
+            .to_degrees()
+            .round() as i32)
+            .rem_euclid(180) as u16;
+        let line = Line {
+            width_um: self.line.width_um.max(width),
+            ..self.line
+        };
+        for [a, b] in geometry::angled_lines(part, angle, line)? {
+            if distance(a, b) >= f64::from(self.nozzle_um) * 0.25 {
+                self.stroke(
+                    out,
+                    vec![a, b],
+                    vertical,
+                    width.min(3 * self.line.pitch_um / 2),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn loops(
+        &self,
+        rings: Regions,
+        width: i64,
+        vertical: bool,
+        out: &mut SolidPaths,
+    ) -> Result<()> {
+        // Use the existing winding and intersection guards to suppress
+        // offset tessellation below a tenth of the minimum feature size.
+        let lines = crate::WallPaths {
+            loops: rings
+                .into_iter()
+                .map(|points| crate::Wall {
+                    depth: 0,
+                    width_um: width,
+                    points,
+                })
+                .collect(),
+        };
+        let tolerance = crate::WallResolution {
+            max_deviation_um: self.nozzle_um / 40,
+        };
+        for ring in tolerance.run(&lines)?.loops {
+            let mut points = ring.points;
+            points.push(points[0]);
+            self.stroke(out, points, vertical, width);
+        }
+        Ok(())
+    }
+}
+
+fn distance(a: crate::Point, b: crate::Point) -> f64 {
+    ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_shell_over_a_sparse_gap_can_use_short_transverse_spans() {
+        let g = Generate {
+            line: Line {
+                width_um: 420,
+                pitch_um: 377,
+            },
+            nozzle_um: 400,
+        };
+        let band = vec![vec![[0, 0], [1800, 0], [1800, 21000], [0, 21000]]];
+        let mut out = SolidPaths::default();
+        g.fill(&band, true, &mut out).unwrap();
+        let original = out.clone();
+        let short = vec![vec![[0, 0], [1800, 0], [1800, 4000], [0, 4000]]];
+        g.cross_long_spans(&band, &short, 0, &mut out).unwrap();
+        assert_eq!(out, original);
+        g.cross_long_spans(&band, &band, 0, &mut out).unwrap();
+        assert_eq!(out.transverse_islands, 1);
+        assert!(out.paths.len() > 50);
+        for p in out.paths {
+            assert!(p.vertical && !p.from_loop);
+            assert_eq!(p.points[0][1], p.points[1][1]);
+            assert_eq!((p.points[0][0] - p.points[1][0]).abs(), 1800);
+        }
+    }
+}

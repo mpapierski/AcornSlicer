@@ -87,9 +87,10 @@ fn profile(p: Planning, s: Strength) -> Result<()> {
         v.wall_mm_s,
         v.infill_mm_s,
         v.skin_mm_s,
+        v.vertical_shell.resolve(v.skin_mm_s),
         v.travel_mm_s,
         v.max_flow_hundredths,
-    ] != [200, 270, 250, 500, 2100]
+    ] != [200, 270, 250, 200, 500, 2100]
         || [v.inner_wall_mm_s, v.first_layer_mm_s, v.first_fill_mm_s] != [Some(300), Some(50), Some(105)]
         || [
             a.default,
@@ -446,7 +447,11 @@ fn attach(
     };
     let policy = bound.then(Policy {
         same_settings: options == resolved.options
-            && plan.branches.iter().all(|b| b.strength == options.strength),
+            && plan.branches.iter().all(|b| {
+                let mut effective = options.planning;
+                b.overrides.apply_shells(&mut effective);
+                b.strength == options.strength && effective == options.planning
+            }),
         planning: options.planning,
         strength: options.strength,
     });

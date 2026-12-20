@@ -586,7 +586,21 @@ impl Reader<'_> {
         } else {
             self.number(sparse_key, i, 1.)?.unwrap_or(0)
         };
+        let vertical_shell = match self.text("vertical_shell_speed", i).as_deref() {
+            Some("nil" | "") | None if self.vendor == "Bambulab" => slicer::ShellSpeed::Percent(80),
+            Some("nil" | "") | None => d.vertical_shell,
+            Some(s) if s.ends_with('%') => {
+                slicer::ShellSpeed::Percent(self.positive("vertical_shell_speed", i, 1., 80)?)
+            }
+            Some(_) => slicer::ShellSpeed::Absolute(self.positive(
+                "vertical_shell_speed",
+                i,
+                1.,
+                d.skin_mm_s,
+            )?),
+        };
         Ok(ProcessSpeeds {
+            vertical_shell,
             acceleration: slicer::AccelerationSettings {
                 default,
                 first: rate(&initial_layer_acceleration),
@@ -637,6 +651,7 @@ impl Reader<'_> {
             (BridgeAngle, "bridge_angle"),
             (BridgeFlow, "bridge_flow"),
             (SkinSpeed, "internal_solid_infill_speed"),
+            (VerticalShellSpeed, "vertical_shell_speed"),
             (TravelSpeed, "travel_speed"),
             (DefaultAccel, "default_acceleration"),
             (FirstAccel, "initial_layer_acceleration"),
@@ -687,16 +702,32 @@ impl Reader<'_> {
         // Studio supplies this default in the resolved listing even
         // when the process JSON omits the switch.
         p.vertical_shell = match self.text("ensure_vertical_shell_thickness", 0).as_deref() {
-            Some("enabled" | "1" | "true") => true,
-            Some("disabled" | "0" | "false") => false,
-            None => self.vendor == "Bambulab",
+            Some("enabled" | "1" | "true") => slicer::VerticalShell::Enabled,
+            Some("partial") => slicer::VerticalShell::Partial,
+            Some("disabled" | "0" | "false") => slicer::VerticalShell::Disabled,
+            None if self.vendor == "Bambulab" => slicer::VerticalShell::Enabled,
+            None => slicer::VerticalShell::Disabled,
             Some(mode) => {
                 self.meta
                     .diagnostics
                     .push(format!("Unsupported vertical shell mode · {mode}"));
-                false
+                slicer::VerticalShell::Disabled
             }
         };
+        p.top_shell_thickness_um = self
+            .number("top_shell_thickness", 0, 1000.)?
+            .unwrap_or_default();
+        p.bottom_shell_thickness_um = self
+            .number("bottom_shell_thickness", 0, 1000.)?
+            .unwrap_or_default();
+        let mut switch = |key| match self.text(key, 0).as_deref() {
+            Some("1" | "true") => Ok(true),
+            Some("0" | "false") => Ok(false),
+            None => Ok(self.vendor == "Bambulab"),
+            Some(s) => Err(format!("Invalid {key} · {s}")),
+        };
+        p.detect_narrow_internal_solid_infill = switch("detect_narrow_internal_solid_infill")?;
+        p.detect_floating_vertical_shell = switch("detect_floating_vertical_shell")?;
         p.infill_retraction = match self.text("reduce_infill_retraction_mode", 0).as_deref() {
             Some("Auto") => InfillRetraction::Auto,
             Some("Enabled") => InfillRetraction::Enabled,

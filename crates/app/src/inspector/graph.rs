@@ -15,6 +15,7 @@ pub(crate) enum Selection {
     WallOffsets,
     Split,
     Reinforce,
+    ShellSeams,
     BridgeAreas,
     BridgeDraft,
     Order,
@@ -79,10 +80,12 @@ use Selection::*;
 impl Selection {
     pub(super) fn port<'a>(self, r: &'a Report, b: &'a Branch) -> &'a Node {
         match self {
+            Geometry(f @ (Feature::BridgeRim | Feature::NarrowArea)) => node(b, f),
             Geometry(f) => f.regions(b).map_or_else(|| node(b, f), |p| &p.node),
             Direction => &b.direction.node,
             WallOffsets => &b.perimeters.node,
             Split => &b.fill_areas.node,
+            ShellSeams => &b.solids.seamed.node,
             Reinforce => &b.vertical_shell.as_ref().unwrap().areas.node,
             BridgeDraft => b
                 .bridges
@@ -177,6 +180,7 @@ impl Selection {
             Geometry(Feature::Infill) => format!("{}% infill", b.strength.density.percent()),
             Geometry(Feature::TopMask) => format!("Top mask · {}", b.strength.top_layers),
             Geometry(Feature::BottomMask) => format!("Bottom mask · {}", b.strength.bottom_layers),
+            Geometry(Feature::SolidPaths) if b.solids.detect_floating => "Floating shells".into(),
             Geometry(f) => f.label().into(),
             Other => format!("+{} more", r.plan.branches.len() - 1),
             HookSchedule => "Hook order".into(),
@@ -184,8 +188,12 @@ impl Selection {
         }
     }
 
-    pub(crate) fn available(self, r: &Report, hook: usize) -> bool {
-        layout_for(r, hook).iter().any(|card| card.key == self)
+    pub(crate) fn available(self, r: &Report, object: Option<mesh::ObjectId>, hook: usize) -> bool {
+        r.plan
+            .branches
+            .iter()
+            .find(|b| Some(b.id) == object)
+            .is_some_and(|b| layout_for(r, b, hook).iter().any(|card| card.key == self))
     }
     pub(super) fn failure(self, r: &Report) -> Option<&str> {
         let export = r.plan.export.as_ref()?;
@@ -333,10 +341,10 @@ impl Card {
 
 #[cfg(test)]
 fn layout(r: &Report) -> Vec<Card> {
-    layout_for(r, 0)
+    layout_for(r, &r.plan.branches[0], 0)
 }
 
-fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
+fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
     use Feature::*;
     let shift = usize::from(r.plan.kinematics.node.id != r.plan.nominal.node.id);
     let mut cards = vec![
@@ -492,7 +500,30 @@ fn layout_for(r: &Report, hook: usize) -> Vec<Card> {
         }
     }
     cards.push((Geometry(ConnectedInfill), 0, connect_row));
-    if r.plan.planning.vertical_shell {
+    // Only the active object's policy determines which geometry nodes exist.
+    let mut insert_before = |key, extra| {
+        let start = cards.iter().find(|c| c.0 == key).unwrap().2;
+        for (_, _, row) in &mut cards {
+            if *row >= start {
+                *row += 1;
+            }
+        }
+        cards.push((extra, 1, start));
+    };
+    if b.solids.rims.is_some() {
+        insert_before(Geometry(SparseArea), Geometry(BridgeRim));
+    }
+    if b.solids.areas.is_some() {
+        insert_before(Geometry(TopArea), Geometry(NarrowArea));
+        insert_before(Order, Geometry(Concentric));
+    }
+    if b.solids.detect_floating {
+        insert_before(Order, ShellSeams);
+    }
+    if SolidPaths.enabled(b) {
+        insert_before(Order, Geometry(SolidPaths));
+    }
+    if b.vertical_shell.is_some() {
         for (_, _, row) in &mut cards {
             if *row >= 3 {
                 *row += 2;
@@ -603,7 +634,9 @@ fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
             let Some(from) = card else { return };
             // Assembly retains the same geometry referenced by local order.
             // Bundle those parallel wires into the object branch's exit.
-            if into.key != Plate || matches!(from.key, Order | Other) {
+            if into.key != Plate
+                || matches!(from.key, Order | Other | Geometry(Feature::SolidPaths))
+            {
                 edges.push((from, into));
             }
         } else {
@@ -613,6 +646,9 @@ fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
         }
     }
     let mut visible = HashMap::new();
+    if !Feature::SolidPaths.enabled(b) {
+        visible.insert(b.solids.marked.node.id, None);
+    }
     // Hide the other hook subgraphs at their expansion outputs. Otherwise
     // their print facts would look like a direct input of Compose.
     for h in r.plan.procedures.iter().flat_map(|p| &p.hooks) {
@@ -769,7 +805,7 @@ impl Slicer {
     }
 
     pub(super) fn graph(&self, r: &Report, b: &Branch, cx: &mut Context<Self>) -> Div {
-        let cards = layout_for(r, self.procedure_view.hook);
+        let cards = layout_for(r, b, self.procedure_view.hook);
         let wires = edges(r, b, &cards);
         let selection = self.inspection;
         let height = r.run.output(&b.cut).unwrap().layers.len();
@@ -875,6 +911,7 @@ impl Slicer {
                                     | WallOffsets
                                     | Split
                                     | Reinforce
+                                    | ShellSeams
                                     | BridgeDraft
                                     | BridgeAreas
                                     | Order
@@ -1011,7 +1048,7 @@ mod tests {
         let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
         let b = &r.plan.branches[0];
         for i in 0..2 {
-            let cards = layout_for(&r, i);
+            let cards = layout_for(&r, b, i);
             let wires = edges(&r, b, &cards);
             let inputs = |key| {
                 wires
@@ -1065,7 +1102,7 @@ mod tests {
         let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
         let b = &r.plan.branches[0];
         for i in 0..3 {
-            let cards = layout_for(&r, i);
+            let cards = layout_for(&r, b, i);
             let wires = edges(&r, b, &cards);
             let inputs = |key| {
                 wires
@@ -1106,7 +1143,9 @@ mod tests {
         o.wall_resolution.max_deviation_um = 12;
         o.elephant_foot_um = 150;
         o.bridges.enabled = true;
-        o.vertical_shell = true;
+        o.vertical_shell = slicer::VerticalShell::Enabled;
+        o.detect_narrow_internal_solid_infill = true;
+        o.detect_floating_vertical_shell = true;
         o.reduce_infill_retraction = true;
         o.infill_overlap_percent = 15;
         o.acceleration.default = 9000;
@@ -1191,7 +1230,17 @@ mod tests {
         assert!(linked(Geometry(VerticalShell), Reinforce));
         assert!(linked(Reinforce, BridgeAreas));
         assert!(!linked(Split, BridgeAreas));
-        assert!(linked(BridgeAreas, Geometry(SparseArea)));
+        assert!(linked(BridgeAreas, Geometry(BridgeRim)));
+        assert!(linked(Geometry(BridgeRim), Geometry(SparseArea)));
+        assert!(linked(Geometry(BridgeRim), Geometry(NarrowArea)));
+        assert!(linked(Geometry(NarrowArea), Geometry(Concentric)));
+        assert!(linked(Geometry(Concentric), ShellSeams));
+        assert!(linked(Geometry(ConnectedInfill), ShellSeams));
+        assert!(linked(ShellSeams, Geometry(SolidPaths)));
+        assert!(linked(ShellSeams, Order));
+        assert!(linked(Geometry(SolidPaths), Plate));
+        assert!(linked(Geometry(SolidPaths), Islands));
+        assert!(!linked(Geometry(SolidPaths), Order));
         assert!(linked(Geometry(Regions), BridgeAreas));
         assert!(linked(BridgeAreas, Geometry(InternalSpan)));
         assert!(linked(Geometry(ExternalSpan), Geometry(ExternalBridge)));
@@ -1234,7 +1283,7 @@ mod tests {
         let mut plate = mesh::Plate::default();
         plate.add("a", mesh::Mesh::cuboid([0.; 3], [6., 6., 2.])).unwrap();
         let opts = slicer::Planning {
-            vertical_shell: true,
+            vertical_shell: slicer::VerticalShell::Enabled,
             ..Default::default()
         };
         let plan = s.plan_with(

@@ -75,6 +75,7 @@ pub enum OptionKey {
     OverhangThreeQuarters,
     OverhangFull,
     SkinSpeed,
+    VerticalShellSpeed,
     TravelSpeed,
     DefaultAccel,
     FirstAccel,
@@ -106,7 +107,7 @@ pub enum OptionKey {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 78] = [
+    pub const ALL: [OptionKey; 79] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -157,6 +158,7 @@ impl OptionKey {
         OptionKey::OverhangThreeQuarters,
         OptionKey::OverhangFull,
         OptionKey::SkinSpeed,
+        OptionKey::VerticalShellSpeed,
         OptionKey::TravelSpeed,
         Self::DefaultAccel,
         Self::FirstAccel,
@@ -249,6 +251,7 @@ impl OptionKey {
             Self::OverhangThreeQuarters => m.speed.overhang_bands_mm_s[2] as f32,
             Self::OverhangFull => m.speed.overhang_bands_mm_s[3] as f32,
             Self::SkinSpeed => m.speed.skin_mm_s as f32,
+            Self::VerticalShellSpeed => m.speed.vertical_shell.resolve(m.speed.skin_mm_s) as f32,
             Self::TravelSpeed => m.speed.travel_mm_s as f32,
             Self::DefaultAccel => o.planning.acceleration.default as f32,
             Self::FirstAccel => o.planning.acceleration.first as f32,
@@ -357,6 +360,9 @@ impl OptionKey {
             Self::OverhangThreeQuarters => m.speed.overhang_bands_mm_s[2] = v as u32,
             Self::OverhangFull => m.speed.overhang_bands_mm_s[3] = v as u32,
             Self::SkinSpeed => m.speed.skin_mm_s = v as u32,
+            Self::VerticalShellSpeed => {
+                m.speed.vertical_shell = crate::ShellSpeed::Absolute(v as u32)
+            }
             Self::TravelSpeed => m.speed.travel_mm_s = v as u32,
             Self::DefaultAccel => o.planning.acceleration.default = v as u32,
             Self::FirstAccel => o.planning.acceleration.first = v as u32,

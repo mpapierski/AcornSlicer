@@ -116,9 +116,15 @@ impl SupportSettings {
 
 pub(crate) fn collect(paths: &LayerPaths, out: &mut Vec<Stroke>) -> usize {
     let start = out.len();
-    let (walls, sparse) = &*paths.0;
-    let (top, bottom) = &*paths.1.0;
-    let (internal, external) = &*paths.1.1;
+    let LayerPaths {
+        walls,
+        sparse,
+        top,
+        bottom,
+        solids,
+        internal,
+        external,
+    } = paths;
     for wall in &walls.loops {
         for (&a, &b) in wall.points.iter().zip(wall.points.iter().cycle().skip(1)) {
             if a != b {
@@ -128,6 +134,13 @@ pub(crate) fn collect(paths: &LayerPaths, out: &mut Vec<Stroke>) -> usize {
     }
     let wall_count = out.len() - start;
     out.extend(sparse.segments().map(|s| Stroke::new(s, sparse.width_um)));
+    for path in &solids.paths {
+        out.extend(
+            path.points
+                .array_windows()
+                .map(|&s| Stroke::new(s, path.width_um)),
+        );
+    }
     for lines in [top, bottom, internal, external] {
         for &[a, b] in &lines.segments {
             if a != b {

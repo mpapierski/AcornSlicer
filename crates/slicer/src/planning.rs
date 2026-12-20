@@ -11,7 +11,11 @@ pub struct Planning {
     pub acceleration: crate::AccelerationSettings,
     pub plane_side: mesh::PlaneSide,
     pub bridges: crate::BridgeSettings,
-    pub vertical_shell: bool,
+    pub vertical_shell: crate::VerticalShell,
+    pub detect_narrow_internal_solid_infill: bool,
+    pub detect_floating_vertical_shell: bool,
+    pub top_shell_thickness_um: u32,
+    pub bottom_shell_thickness_um: u32,
     pub reduce_infill_retraction: bool,
     pub support_check: Option<crate::SupportSettings>,
     pub widths: LineWidths,
@@ -85,6 +89,9 @@ pub enum Fill {
     Bridge,
     Bottom,
     Top,
+    Solid,
+    VerticalShell,
+    FloatingShell,
     Sparse,
 }
 
@@ -95,7 +102,7 @@ pub enum LocalPath {
         index: usize,
         seam: usize,
     },
-    /// Sparse indices address whole connected polylines. Other roles index strokes.
+    /// Sparse and solid indices address whole polylines. Other roles index strokes.
     Line {
         fill: Fill,
         index: usize,
@@ -105,11 +112,18 @@ pub enum LocalPath {
 
 pub type LocalOrder = Vec<LocalPath>;
 
-type LinePair = Artifact<(Artifact<InfillPaths>, Artifact<InfillPaths>)>;
-pub(crate) type LayerPaths = (
-    Artifact<(Artifact<WallPaths>, Artifact<crate::ConnectedInfill>)>,
-    Artifact<(LinePair, LinePair)>,
-);
+/// Geometry shared by routing, layer contact checks and wall speed bands.
+/// Floating speed boundaries are annotations applied after these consumers.
+#[derive(Hash)]
+pub(crate) struct LayerPaths {
+    pub walls: Artifact<WallPaths>,
+    pub sparse: Artifact<crate::ConnectedInfill>,
+    pub top: Artifact<InfillPaths>,
+    pub bottom: Artifact<InfillPaths>,
+    pub solids: Artifact<crate::SolidPaths>,
+    pub internal: Artifact<InfillPaths>,
+    pub external: Artifact<InfillPaths>,
+}
 
 /// Object-local path order. Both policies keep wall depth, seam and fill roles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -129,7 +143,7 @@ impl Stage for OrderPaths {
     type Input = LayerPaths;
     type Output = LocalOrder;
     const NAME: &'static str = "Order paths";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         let policy = match self.routing {
             Routing::Scanlines => "alternating scanlines",
@@ -138,9 +152,15 @@ impl Stage for OrderPaths {
         format!("{:?} seam · inner walls first · {policy}", self.seam)
     }
     fn run(&self, input: &LayerPaths) -> Result<LocalOrder> {
-        let (walls, sparse) = &*input.0;
-        let (top, bottom) = &*input.1.0;
-        let (internal, external) = &*input.1.1;
+        let LayerPaths {
+            walls,
+            sparse,
+            top,
+            bottom,
+            solids,
+            internal,
+            external,
+        } = input;
         let mut order = Vec::new();
         let mut indices: Vec<_> = (0..walls.loops.len()).collect();
         indices.sort_by_key(|&i| Reverse(walls.loops[i].depth));
@@ -163,6 +183,13 @@ impl Stage for OrderPaths {
             (Fill::Top, top),
         ] {
             scanlines(&mut order, fill, &lines.segments, |s| *s);
+        }
+        for index in 0..solids.paths.len() {
+            order.push(LocalPath::Line {
+                fill: Fill::Solid,
+                index,
+                reverse: false,
+            });
         }
         scanlines(&mut order, Fill::Sparse, &sparse.chains, |path| {
             [path[0], path[1]]
@@ -219,9 +246,15 @@ struct Candidate {
 
 impl Candidate {
     fn new(path: LocalPath, input: &LayerPaths) -> Self {
-        let (walls, sparse) = &*input.0;
-        let (top, bottom) = &*input.1.0;
-        let (internal, external) = &*input.1.1;
+        let LayerPaths {
+            walls,
+            sparse,
+            top,
+            bottom,
+            solids,
+            internal,
+            external,
+        } = input;
         let [start, end] = match path {
             LocalPath::Wall { index, seam } => [walls.loops[index].points[seam]; 2],
             LocalPath::Line {
@@ -234,6 +267,13 @@ impl Candidate {
                     Fill::Bridge => external.segments[index],
                     Fill::Top => top.segments[index],
                     Fill::Bottom => bottom.segments[index],
+                    Fill::Solid => {
+                        let p = &solids.paths[index].points;
+                        [p[0], *p.last().unwrap()]
+                    }
+                    Fill::VerticalShell | Fill::FloatingShell => {
+                        unreachable!("shell rates are assigned per edge")
+                    }
                     Fill::Sparse => sparse.ends(index),
                 };
                 if reverse { [b, a] } else { [a, b] }
@@ -271,9 +311,21 @@ fn shorten(order: &mut [LocalPath], input: &LayerPaths) {
     let mut paths: Vec<_> = order.iter().map(|&p| Candidate::new(p, input)).collect();
     let before = travel_length(&paths);
     let mut at = paths[0].end;
-    let walls = &input.0.0.loops;
+    let walls = &input.walls.loops;
     let last = paths.len() - 1;
     for group in paths[1..last].chunk_by_mut(|a, b| same_role(a.path, b.path, walls)) {
+        // Keep concentric offsets in generation order and enter loops
+        // at the seam chosen using the previous layer's support.
+        if matches!(
+            group[0].path,
+            LocalPath::Line {
+                fill: Fill::Solid,
+                ..
+            }
+        ) {
+            at = group.last().unwrap().end;
+            continue;
+        }
         // Bound the search on large solid layers. Equal distances keep the
         // earlier candidate, and ties between endpoints retain orientation.
         for batch in group.chunks_mut(256) {
@@ -325,6 +377,15 @@ fn untangle(paths: &mut [Candidate], walls: &[crate::Wall]) {
     for _ in 0..4 {
         let mut improved = false;
         for i in 1..last {
+            if matches!(
+                paths[i].path,
+                LocalPath::Line {
+                    fill: Fill::Solid,
+                    ..
+                }
+            ) {
+                continue;
+            }
             let from = paths[i - 1].end;
             let enter = length(from, paths[i].start);
             let mut best = 1e-6;
@@ -564,8 +625,32 @@ impl Stage for PlaceDeposits {
                             );
                         }
                     }
+                    LocalPath::Line {
+                        fill: Fill::Solid,
+                        index,
+                        reverse,
+                    } => {
+                        let path = &part.solid_paths[layer.0].paths[index];
+                        let n = path.points.len() - 1;
+                        for step in 0..n {
+                            let i = if reverse { n - step - 1 } else { step };
+                            let (a, b) = (path.points[i], path.points[i + 1]);
+                            let role = if path.floating[i] {
+                                Fill::FloatingShell
+                            } else if path.vertical {
+                                Fill::VerticalShell
+                            } else {
+                                Fill::Solid
+                            };
+                            let (a, b) = if reverse { (b, a) } else { (a, b) };
+                            extrude(a, b, MoveKind::Line(role), path.width_um);
+                        }
+                    }
                     LocalPath::Line { fill, index, reverse } => {
                         let (path, width) = match fill {
+                            Fill::VerticalShell | Fill::FloatingShell | Fill::Solid => {
+                                unreachable!("solid paths handled separately")
+                            }
                             Fill::Bottom => part.bottom_skin[layer.0].stroke(index),
                             Fill::InternalBridge => part.internal_bridges[layer.0].stroke(index),
                             Fill::Bridge => part.external_bridges[layer.0].stroke(index),

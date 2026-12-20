@@ -76,12 +76,6 @@ impl Slicer {
                                 .on_layer_change)
                             .then_some(enabled);
                         s.set_job(Ok(job), cx);
-                    } else if value.vertical_shell != s.options.planning.vertical_shell {
-                        let mut job = s.profiles.job.clone();
-                        job.overrides.vertical_shell = (value.vertical_shell
-                            != s.profiles.resolved.inherited.planning.vertical_shell)
-                            .then_some(value.vertical_shell);
-                        s.set_job(Ok(job), cx);
                     } else if value.bridges.enabled != s.options.planning.bridges.enabled {
                         let mut job = s.profiles.job.clone();
                         job.overrides.bridges = (value.bridges.enabled
@@ -160,21 +154,6 @@ impl Slicer {
                             ..options
                         },
                     )),
-            )
-            .child(div().mt_2().child("Vertical shell reinforcement"))
-            .child(
-                row().children([("shell-on", "On", true), ("shell-off", "Off", false)].map(
-                    |(id, label, vertical_shell)| {
-                        option(
-                            id,
-                            label,
-                            Planning {
-                                vertical_shell,
-                                ..options
-                            },
-                        )
-                    },
-                )),
             )
             .child(div().mt_2().child("Reduce sparse infill retraction"))
             .child(
@@ -473,6 +452,9 @@ impl Slicer {
             MoveKind::Line(Fill::Bridge) => "External bridge",
             MoveKind::Line(Fill::Bottom) => "Bottom skin",
             MoveKind::Line(Fill::Top) => "Top skin",
+            MoveKind::Line(Fill::Solid) => "Internal solid infill",
+            MoveKind::Line(Fill::VerticalShell) => "Vertical shell",
+            MoveKind::Line(Fill::FloatingShell) => "Floating shell · bridge speed",
             MoveKind::Line(Fill::Sparse) => "Infill",
             MoveKind::Wall { depth: 0 } => "Outer wall",
             MoveKind::Wall { .. } => "Inner wall",

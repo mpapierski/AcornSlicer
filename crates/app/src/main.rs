@@ -10,10 +10,10 @@ mod presets;
 mod widgets;
 
 use gpui::{
-    App, Bounds, Context, DispatchPhase, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent, Pixels, Point,
-    ScrollDelta, ScrollEvent, SharedString, Task, TouchPhase, Window, WindowBounds, WindowOptions, canvas,
-    div, prelude::*, px, relative, rgb, size,
+    App, Bounds, Context, DispatchPhase, Div, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions, PinchEvent,
+    Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Task, TouchPhase, Window, WindowBounds,
+    WindowOptions, canvas, div, prelude::*, px, relative, rgb, size,
 };
 use gpui_platform::application;
 use mesh::{ObjectId, Plate};
@@ -667,6 +667,7 @@ impl Slicer {
         let mut options = self.options;
         if let Some(local) = object.and_then(|id| self.overrides.get(&id)) {
             options.strength = local.resolve(options.strength);
+            local.apply_shells(&mut options.planning);
         }
         options
     }
@@ -1567,7 +1568,119 @@ impl Slicer {
                     ),
             );
         }
+        if group == OptionGroup::Strength {
+            g = g.child(self.shell_controls(cx));
+        }
         g
+    }
+
+    fn shell_controls(&self, cx: &mut Context<Self>) -> Div {
+        use slicer::VerticalShell;
+        #[derive(Clone, Copy)]
+        enum Choice {
+            Mode(VerticalShell),
+            Narrow(bool),
+            Floating(bool),
+        }
+        let object = self.option_scope(OptionKey::Walls);
+        let current = self.effective_options(object).planning;
+        let inherited = if object.is_some() {
+            self.options.planning
+        } else {
+            self.profiles.resolved.inherited.planning
+        };
+        let option = |id, label, choice: Choice| {
+            let active = match choice {
+                Choice::Mode(v) => current.vertical_shell == v,
+                Choice::Narrow(v) => current.detect_narrow_internal_solid_infill == v,
+                Choice::Floating(v) => current.detect_floating_vertical_shell == v,
+            };
+            scope_pill(id, label, active).on_click(cx.listener(move |s, _, _, cx| {
+                s.commit_edit(cx);
+                let mut job = s.profiles.job.clone();
+                let (mode, narrow, floating) = if let Some(id) = object {
+                    let o = s.overrides.entry(id).or_default();
+                    (
+                        &mut o.vertical_shell,
+                        &mut o.detect_narrow_internal_solid_infill,
+                        &mut o.detect_floating_vertical_shell,
+                    )
+                } else {
+                    let o = &mut job.overrides;
+                    (
+                        &mut o.vertical_shell,
+                        &mut o.detect_narrow_internal_solid_infill,
+                        &mut o.detect_floating_vertical_shell,
+                    )
+                };
+                match choice {
+                    Choice::Mode(v) => *mode = (v != inherited.vertical_shell).then_some(v),
+                    Choice::Narrow(v) => {
+                        *narrow = (v != inherited.detect_narrow_internal_solid_infill).then_some(v)
+                    }
+                    Choice::Floating(v) => {
+                        *floating = (v != inherited.detect_floating_vertical_shell).then_some(v)
+                    }
+                }
+                if let Some(id) = object {
+                    if s.overrides[&id] == Overrides::default() {
+                        s.overrides.remove(&id);
+                    }
+                    s.plate_changed(cx);
+                } else {
+                    s.set_job(Ok(job), cx);
+                }
+            }))
+        };
+        let row = || {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .text_xs()
+                .rounded_md()
+                .bg(rgb(FIELD_BG))
+                .p(px(3.))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .mt_2()
+            .child("Ensure vertical shell thickness")
+            .child(
+                row()
+                    .child(option(
+                        "shell-off",
+                        "Disabled",
+                        Choice::Mode(VerticalShell::Disabled),
+                    ))
+                    .child(option(
+                        "shell-partial",
+                        "Partial",
+                        Choice::Mode(VerticalShell::Partial),
+                    ))
+                    .child(option(
+                        "shell-on",
+                        "Enabled",
+                        Choice::Mode(VerticalShell::Enabled),
+                    )),
+            )
+            .child(div().mt_1().child("Detect narrow internal solid infill"))
+            .child(
+                row()
+                    .child(option("narrow-on", "On", Choice::Narrow(true)))
+                    .child(option("narrow-off", "Off", Choice::Narrow(false))),
+            )
+            .child(div().mt_1().child("Detect floating vertical shells"))
+            .child(
+                row()
+                    .child(option("floating-on", "On", Choice::Floating(true)))
+                    .child(option("floating-off", "Off", Choice::Floating(false))),
+            )
+            .when(!current.detect_narrow_internal_solid_infill, |d| {
+                d.child(hint("Floating detection applies when narrow fill is on."))
+            })
     }
 
     /// The vertical layer slider on the right of the view in Preview: the

@@ -255,6 +255,76 @@ pub(crate) fn intersects(rings: &[Ring], [a, b]: Segment) -> Result<bool> {
     Ok(!clip_lines(rings, &line)?.is_empty())
 }
 
+/// Keep consecutive edges together, including across the canonical start
+/// of a contour. Disconnected fragments stay separate extrusion paths.
+pub(crate) fn clip_contour(ring: &Ring, region: &[Ring]) -> Result<Vec<Ring>> {
+    let mut subject = ring.clone();
+    subject.push(ring[0]);
+    let mut clip = Clipper64::new();
+    clip.add_open_subject(&paths(&[subject]));
+    clip.add_clip(&paths(region));
+    let mut pieces = vec![];
+    if !clip.execute(
+        ClipType::Intersection,
+        FillRule::NonZero,
+        &mut vec![],
+        Some(&mut pieces),
+    ) {
+        return Err("Shell contour intersection failed".into());
+    }
+    let mut pieces: Vec<Ring> = pieces
+        .into_iter()
+        .filter(|p| p.len() >= 2)
+        .map(|p| p.into_iter().map(|p| [p.x, p.y]).collect())
+        .collect();
+    if let Some(i) = pieces.iter().position(|p| p.last() == ring.first())
+        && let Some(j) = pieces.iter().position(|p| p.first() == ring.first())
+        && i != j
+    {
+        let tail = std::mem::take(&mut pieces[j]);
+        pieces[i].extend(tail.into_iter().skip(1));
+        pieces.remove(j);
+    }
+    pieces.sort_unstable();
+    Ok(pieces)
+}
+
+pub(crate) fn inside(rings: &[Ring], [a, b]: Segment) -> Result<Vec<Segment>> {
+    let line = vec![vec![Point64::new(a[0], a[1]), Point64::new(b[0], b[1])]];
+    clip_lines(rings, &line)
+}
+
+/// Group each hole with its innermost containing island. Material islands
+/// inside holes stay independent, including during narrow-fill testing.
+pub(crate) fn components(rings: &[Ring]) -> Vec<Vec<Ring>> {
+    let mut groups: Vec<_> = rings
+        .iter()
+        .filter(|r| twice_area(r) > 0)
+        .map(|r| vec![r.clone()])
+        .collect();
+    groups.sort_by_key(|g| twice_area(&g[0]));
+    for hole in rings.iter().filter(|r| twice_area(r) < 0) {
+        if let Some(group) = groups.iter_mut().find(|g| contains(&g[0], hole[0])) {
+            group.push(hole.clone());
+        }
+    }
+    groups
+}
+
+pub(crate) fn contains(ring: &[Point], p: Point) -> bool {
+    let mut inside = false;
+    for [a, b] in edges(ring) {
+        let c = cross(a, b, p);
+        if c == 0 && (0..2).all(|i| (a[i].min(b[i])..=a[i].max(b[i])).contains(&p[i])) {
+            return true;
+        }
+        if (a[1] > p[1]) != (b[1] > p[1]) && (c > 0) == (b[1] > a[1]) {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
 fn clip_lines(rings: &[Ring], lines: &Paths64) -> Result<Vec<Segment>> {
     let mut clip = Clipper64::new();
     clip.add_open_subject(lines);

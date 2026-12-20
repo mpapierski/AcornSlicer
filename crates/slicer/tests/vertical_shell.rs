@@ -18,7 +18,7 @@ fn stepped(tower: bool) -> Plate {
 
 fn settings() -> Planning {
     let mut p = Planning {
-        vertical_shell: true,
+        vertical_shell: slicer::VerticalShell::Enabled,
         bead_shape: BeadShape::Rounded,
         infill_overlap_percent: 15,
         support_check: Some(Default::default()),
@@ -84,7 +84,9 @@ fn shell_depth_protects_the_correct_side_of_a_step_and_partitions_once() {
     let up = stepped(true);
     let mut p = settings();
     let r = preview(&s, &up, p, strength());
-    assert_eq!(affected(&r), [11, 12, 13, 14]);
+    // The deepest projected face already has skin. Its small overlap
+    // survives regularisation. The next four layers also need wall support.
+    assert_eq!(affected(&r), [10, 11, 12, 13, 14]);
     let b = &r.plan.branches[0];
     let new_walls = r
         .run
@@ -103,20 +105,20 @@ fn shell_depth_protects_the_correct_side_of_a_step_and_partitions_once() {
     assert!(!r.plate.objects[0].internal_bridges[10].segments.is_empty());
     p.bridges.enabled = false;
     let down = preview(&s, &stepped(false), p, strength());
-    assert_eq!(affected(&down), [15, 16]);
-    for config in [
-        Strength {
-            walls: 0,
-            ..strength()
-        },
-        Strength {
-            top_layers: 1,
-            bottom_layers: 1,
-            ..strength()
-        },
-    ] {
-        assert!(affected(&preview(&s, &up, p, config)).is_empty());
-    }
+    assert_eq!(affected(&down), [15, 16, 17]);
+    let without_walls = Strength {
+        walls: 0,
+        ..strength()
+    };
+    assert!(affected(&preview(&s, &up, p, without_walls)).is_empty());
+    let single = Strength {
+        top_layers: 1,
+        bottom_layers: 1,
+        ..strength()
+    };
+    // A one-layer skin has no projected neighbour, only the ledge anchor.
+    assert_eq!(affected(&preview(&s, &up, p, single)), [14]);
+    assert_eq!(affected(&preview(&s, &stepped(false), p, single)), [15]);
 }
 
 #[test]
@@ -125,10 +127,10 @@ fn shell_toggle_reuses_exposure_and_geometry_and_stays_local_to_each_object() {
     let mut p = stepped(true);
     let id = p.objects()[0].id;
     let mut opts = settings();
-    opts.vertical_shell = false;
+    opts.vertical_shell = slicer::VerticalShell::Disabled;
     let base = preview(&s, &p, opts, strength());
     assert!(base.plan.branches[0].vertical_shell.is_none());
-    opts.vertical_shell = true;
+    opts.vertical_shell = slicer::VerticalShell::Enabled;
     let on = preview(&s, &p, opts, strength());
     let branch = &on.plan.branches[0];
     for node in [
@@ -184,8 +186,98 @@ fn constant_insets_need_no_vertical_reinforcement_even_with_overlap() {
     let mut opts = settings();
     let r = preview(&s, &p, opts, strength());
     assert!(affected(&r).is_empty());
-    opts.vertical_shell = false;
+    opts.vertical_shell = slicer::VerticalShell::Disabled;
     let b = preview(&s, &p, opts, strength());
     assert_eq!(r.machine.print.fingerprint(), b.machine.print.fingerprint());
     assert_eq!(r.gcode.fingerprint(), b.gcode.fingerprint());
+}
+
+#[test]
+fn partial_projects_faces_and_minimum_thickness_without_neighbouring_wall_bands() {
+    let s = Slicer::default();
+    let plate = stepped(true);
+    let mut p = settings();
+    p.vertical_shell = slicer::VerticalShell::Partial;
+    let partial = preview(&s, &plate, p, strength());
+    assert_eq!(affected(&partial), [10, 11, 12, 13]);
+    let mask = |r: &Report, i| {
+        area(
+            r.run
+                .layer_output(
+                    &r.plan.branches[0].vertical_shell.as_ref().unwrap().mask,
+                    LayerId(i),
+                )
+                .unwrap(),
+        )
+    };
+    p.vertical_shell = slicer::VerticalShell::Enabled;
+    let full = preview(&s, &plate, p, strength());
+    assert!(mask(&full, 13) > mask(&partial, 13));
+    p.vertical_shell = slicer::VerticalShell::Partial;
+    p.top_shell_thickness_um = 1250;
+    let deeper = preview(&s, &plate, p, strength());
+    // Both the step and the very top gain two layers at 1.25 mm.
+    assert_eq!(affected(&deeper), [8, 9, 10, 11, 12, 13, 23, 24]);
+    assert!(mask(&deeper, 8) > mask(&deeper, 10));
+    let b = &deeper.plan.branches[0];
+    assert_eq!(deeper.run.stats(&b.top_mask.node).computed, 0);
+    assert_eq!(deeper.run.stats(&b.fill_areas.node).computed, 0);
+    let open = preview(
+        &s,
+        &plate,
+        p,
+        Strength {
+            top_layers: 0,
+            ..strength()
+        },
+    );
+    assert!(affected(&open).is_empty());
+}
+
+#[test]
+fn single_object_switches_restore_cached_geometry_independently() {
+    let s = Slicer::default();
+    let mut plate = stepped(true);
+    let id = plate.objects()[0].id;
+    let copy = plate.duplicate(id).unwrap();
+    let mut p = settings();
+    p.detect_narrow_internal_solid_infill = true;
+    p.detect_floating_vertical_shell = true;
+    let run = |overrides| {
+        let plan = s.plan_with(&plate, Default::default(), strength(), &overrides, p);
+        s.slice(plan, &AtomicBool::new(false)).unwrap()
+    };
+    let initial = run(Default::default());
+    let edited = run([(
+        copy,
+        Overrides {
+            vertical_shell: Some(slicer::VerticalShell::Partial),
+            detect_narrow_internal_solid_infill: Some(false),
+            detect_floating_vertical_shell: Some(false),
+            ..Default::default()
+        },
+    )]
+    .into());
+    for b in &edited.plan.branches {
+        let shell = b.vertical_shell.as_ref().unwrap();
+        if b.id == id {
+            assert_eq!(shell.mode, slicer::VerticalShell::Enabled);
+            assert!(b.solids.detect_floating);
+            for node in [
+                &shell.mask.node,
+                &b.solids.paths.node,
+                &b.solids.marked.node,
+                &b.order.node,
+            ] {
+                assert_eq!(edited.run.stats(node).computed, 0);
+            }
+        } else {
+            assert_eq!(shell.mode, slicer::VerticalShell::Partial);
+            assert!(b.solids.areas.is_none());
+            assert!(!b.solids.detect_floating);
+        }
+    }
+    let restored = run(Default::default());
+    assert_eq!(initial.gcode.fingerprint(), restored.gcode.fingerprint());
+    assert!(restored.run.stage_stats().all(|s| s.computed == 0));
 }

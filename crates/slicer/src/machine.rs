@@ -27,7 +27,32 @@ impl Default for ExtrusionSettings {
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum ShellSpeed {
+    Percent(u32),
+    Absolute(u32),
+}
+impl ShellSpeed {
+    pub fn resolve(self, solid: u32) -> u32 {
+        match self {
+            Self::Percent(0) => 0,
+            Self::Percent(n) => {
+                ((u64::from(solid) * u64::from(n) + 50) / 100).clamp(1, u32::MAX.into()) as u32
+            }
+            Self::Absolute(n) => n,
+        }
+    }
+}
+impl std::fmt::Display for ShellSpeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Percent(n) => write!(f, "{n}%"),
+            Self::Absolute(n) => write!(f, "{n}"),
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct SpeedSettings {
+    pub vertical_shell: ShellSpeed,
     pub wall_mm_s: u32,
     pub inner_wall_mm_s: Option<u32>,
     pub first_layer_mm_s: Option<u32>,
@@ -53,6 +78,7 @@ impl Default for SpeedSettings {
             first_fill_mm_s: None,
             infill_mm_s: 80,
             skin_mm_s: 35,
+            vertical_shell: ShellSpeed::Absolute(28),
             bridge_mm_s: 25,
             overhang_wall_mm_s: None,
             overhang_bands_mm_s: [0; 4],
@@ -69,7 +95,9 @@ impl SpeedSettings {
             MoveKind::Wall { .. } => self.inner_wall_mm_s.unwrap_or(self.wall_mm_s),
             MoveKind::Line(Fill::Bridge | Fill::InternalBridge) => self.bridge_mm_s,
             MoveKind::Line(Fill::Sparse) => self.infill_mm_s,
-            MoveKind::Line(Fill::Bottom | Fill::Top) => self.skin_mm_s,
+            MoveKind::Line(Fill::Bottom | Fill::Top | Fill::Solid) => self.skin_mm_s,
+            MoveKind::Line(Fill::VerticalShell) => self.vertical_shell.resolve(self.skin_mm_s),
+            MoveKind::Line(Fill::FloatingShell) => self.bridge_mm_s,
         };
         if !d.first_layer {
             return regular;
@@ -339,13 +367,14 @@ impl Stage for SpeedSettings {
     fn settings(&self) -> String {
         let auto = |speed: Option<u32>| speed.map_or_else(|| "auto".to_owned(), |v| v.to_string());
         format!(
-            "First layer {} · first bottom {} · outer {} · inner {} · infill {} · skins {} · bridges {} · wall bands {:?} · unsupported walls {} · travel {} mm/s · max {} mm³/s",
+            "First layer {} · first bottom {} · outer {} · inner {} · infill {} · skins {} · vertical shells {} · bridges {} · wall bands {:?} · unsupported walls {} · travel {} mm/s · max {} mm³/s",
             auto(self.first_layer_mm_s),
             auto(self.first_fill_mm_s),
             self.wall_mm_s,
             self.inner_wall_mm_s.unwrap_or(self.wall_mm_s),
             self.infill_mm_s,
             self.skin_mm_s,
+            self.vertical_shell,
             self.bridge_mm_s,
             self.overhang_bands_mm_s,
             self.overhang_wall_mm_s
@@ -391,6 +420,7 @@ impl SpeedSettings {
             self.first_fill_mm_s.unwrap_or(self.skin_mm_s),
             self.infill_mm_s,
             self.skin_mm_s,
+            self.vertical_shell.resolve(self.skin_mm_s),
             self.bridge_mm_s,
             self.overhang_wall_mm_s.unwrap_or(self.wall_mm_s),
             self.travel_mm_s,

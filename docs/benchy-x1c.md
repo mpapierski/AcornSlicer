@@ -61,11 +61,45 @@ are 0.020 mm inside the sparse mask and turns are another 0.183 mm inward.
 
 With two inner-first classic walls and five top and three bottom layers,
 the holed block matched Studio's sparse vertices on layers 4–19 at 15%,
-30% and 85% density. On layer 20, immediately under the roof, Studio
-printed an additional floating vertical shell and used a smaller sparse
-mask. That upstream fill partition remains different. The port retains
-the local integer geometry kernel, independent wall simplification check,
-and downstream routing and motion policies.
+30% and 85% density. Layer 20 now reserves bridge rims around the
+outside and the hole. Both shell paths have 0.383 mm beads and a 0.060 mm
+seam gap. Their straight centrelines are 0.965 mm from the outside wall
+and the hole. The sparse chains match Studio's topology at all three
+densities, with at most 0.001 mm deviation in each coordinate on layer 20.
+
+A second fixture shears six 10 × 15 × 4 mm blocks in X by 1.2, 2.6,
+3.8, 5.2, 7.2 and 9.6 mm at their tops. On layer 15 the floating detector
+slows four open returns to bridge speed. Disabling detection keeps their
+entry and exit coordinates, and all four run at vertical shell speed.
+Closed loops on the holed block keep vertical shell speed in both cases.
+
+The Rust port fits a width per path using integer offsets. Studio's
+[concentric generator](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillFloatingConcentric.cpp#L879-L939)
+uses Arachne to vary the width along a path. Tapers, branch transitions,
+seams and the resulting travel and material use can differ.
+
+On 3DBenchy some of the long offsets ran parallel to the preceding
+sparse lines, leaving up to 20.152 mm of uninterrupted unsupported fill
+on layer 73. The local generator now checks edges across the lower
+sparse region, excluding a one-pitch landing margin. If an edge spans
+more than the 6 mm narrow-fill diameter and the island admits several
+beads, it uses transverse solid strokes when every stroke is shorter
+than the offending span. This local fallback leaves single-bead rims
+intact. The independent 14 mm export limit still applies.
+
+With the X1C Standard profile, the fallback applied to one island on
+each of layers 71–90 and 187. The longest unsupported fill run was
+13.006 mm on layer 184. Sampling the emitted moves at 0.04 mm intervals
+gave 13.017 mm. All 624 internal bridge strands had contact at both
+ends. The independent reader agreed with the 108,526 planned deposits
+across 240 layers, and the desktop export matched the CLI file byte
+for byte. The archive comparison checked the shell settings against
+the Studio project. The local Benchy uses rectilinear infill and the
+reference Benchy uses grid. This was an offline check. Replay still
+reports 440 commands with unknown firmware effects.
+
+The measurements below describe earlier revisions unless explicitly
+marked otherwise.
 
 ### X1C progress reporting
 
@@ -234,9 +268,9 @@ four layers above and two below. **Reinforce fill** converts the affected
 part of sparse fill to solid before bridge detection. This follows the
 idea of [intersecting neighboring fill boundaries](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/PrintObject.cpp#L2384-L2474)
 and [filtering narrow features](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/PrintObject.cpp#L2477-L2529).
-We retain our own solid paths and bridge handling. The local project records
-`detect_floating_vertical_shell = 0` because we have no separate path role
-for that operation.
+The current archive includes the actual narrow and floating detection
+flags, minimum thickness values and tool-specific vertical shell speed.
+The controlled comparison below predates the separate shell path roles.
 
 ### Controlled comparison
 

@@ -219,15 +219,19 @@ def main():
     for field in ("print_settings_id", "filament_settings_id", "wall_loops", "sparse_infill_density",
                   "top_shell_layers", "bottom_shell_layers", "additional_cooling_fan_speed",
                   "close_additional_fan_first_x_layers", "ensure_vertical_shell_thickness",
+                  "detect_narrow_internal_solid_infill", "detect_floating_vertical_shell",
+                  "top_shell_thickness", "bottom_shell_thickness",
                   "reduce_infill_retraction_mode"):
         check(profile[field] == studio[field], "Mismatched " + field)
     check(profile["ensure_vertical_shell_thickness"] == "enabled", "Unreinforced vertical shells")
-    check(profile["detect_floating_vertical_shell"] == "0", "Unexpected floating shell role")
+    check(profile["detect_narrow_internal_solid_infill"] == "1", "Narrow solid infill disabled")
+    check(profile["detect_floating_vertical_shell"] == "1", "Floating shell detection disabled")
     slot, = [i for i, v in enumerate(studio["print_extruder_variant"]) if v.endswith("Standard")]
     for field in ("wipe", "wipe_distance", "retract_before_wipe", "z_hop", "z_hop_types",
                   "retract_lift_above", "retract_lift_below", "retract_when_changing_layer", "retraction_minimum_travel", "retraction_length",
                   "retraction_speed", "enable_overhang_speed", "overhang_1_4_speed", "overhang_2_4_speed",
-                  "overhang_3_4_speed", "overhang_4_4_speed", "overhang_totally_speed", "bridge_speed"):
+                  "overhang_3_4_speed", "overhang_4_4_speed", "overhang_totally_speed", "bridge_speed",
+                  "vertical_shell_speed"):
         check(profile[field] == [studio[field][slot]], "Different Standard tool " + field)
     check(layers == planes, "Different layer planes")
     check(procedures == expected, "Different machine procedures including dynamic coordinates")

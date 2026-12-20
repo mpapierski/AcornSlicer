@@ -232,7 +232,7 @@ impl Slicer {
         }
         if self
             .inspection
-            .is_some_and(|key| !key.available(r, self.procedure_view.hook))
+            .is_some_and(|key| !key.available(r, self.graph_object, self.procedure_view.hook))
         {
             self.inspection = None;
         }
