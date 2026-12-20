@@ -219,8 +219,8 @@ fn towards(a: Position, b: Position, t: f64) -> Position {
     std::array::from_fn(|i| a[i] + ((b[i] - a[i]) as f64 * t).round() as i64)
 }
 
-/// Only Auto needs overhang geometry. Compare raw material outlines so
-/// changing density, routing or wall count cannot invalidate this work.
+/// Only Auto needs overhang geometry. Keep both inputs in object space
+/// and use the process width independently of the resolved bead widths.
 pub(crate) fn areas(p: Planning, regions: &LayerPort<Regions>) -> Option<LayerPort<Regions>> {
     (p.travel == Travel::Direct
         && p.hop.height_um > 0
@@ -230,27 +230,57 @@ pub(crate) fn areas(p: Planning, regions: &LayerPort<Regions>) -> Option<LayerPo
             regions
                 .window(-1..=0, Boundary::Empty)
                 .expect("adjacent layers")
-                .map(OverhangArea)
+                .map_first(OverhangArea::Bed, OverhangArea::Compare(p.widths.base_um))
         })
 }
 #[derive(Hash)]
-struct OverhangArea;
+enum OverhangArea {
+    Bed,
+    Compare(u32),
+}
+
+// Adapted from Bambu Studio v02.09.02.62, PrintObject.cpp
+// PrintObject::detect_overhangs_for_lift (AGPL-3.0-only). No rafts or
+// supports. Use Studio's default miter limit and round at polygon output.
+fn overhangs(now: &Regions, prev: &Regions, width_um: u32) -> Result<Regions> {
+    if width_um == 0 {
+        return geometry::difference(now, prev);
+    }
+    let inset = |rings: &Regions, distance| geometry::Insets::with_miter_limit(rings, 3.).at_um(distance);
+    let width = f64::from(width_um);
+    let supported = inset(prev, -0.3 * width)?;
+    let residual = geometry::difference(now, &supported)?;
+    if residual.is_empty() {
+        return Ok(residual);
+    }
+    let core = inset(&residual, 0.1 * width)?;
+    inset(&core, -0.1 * width)
+}
+
 impl Stage for OverhangArea {
     type Input = Window<Regions>;
     type Output = Regions;
     const NAME: &'static str = "Hop areas";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        "Current material beyond the previous layer's footprint".into()
+        match self {
+            Self::Bed => "empty".into(),
+            Self::Compare(width) => format!(
+                "{:.3} mm base width · expand previous layer by 30% · open residual by 10%",
+                f64::from(*width) / 1000.
+            ),
+        }
     }
     fn run(&self, w: &Self::Input) -> Result<Regions> {
-        let Some(prev) = w.at(-1) else {
+        let Self::Compare(width) = self else {
             return Ok(vec![]);
         };
+        let prev = w.at(-1).ok_or("Missing previous layer")?;
         let now = w.at(0).ok_or("Missing current layer")?;
-        if now.fingerprint() == prev.fingerprint() {
+        if now.is_empty() || now.fingerprint() == prev.fingerprint() {
             return Ok(vec![]);
         }
-        geometry::difference(now, prev)
+        overhangs(now, prev, *width)
     }
     fn bytes(out: &Regions) -> usize {
         crate::stages::Normalize::bytes(out)
@@ -262,7 +292,57 @@ pub const SPIRAL_LEGS: usize = 32;
 const PROTECT_UM: i64 = 400;
 type HazardLayers = crate::PlacedLayers<Regions>;
 
-fn at_risk(areas: &HazardLayers, from: Position, to: Position, run: f64) -> Result<bool> {
+/// Auto tests only same-layer retractions. Layer changes have a separate
+/// spiral policy, and the final height and bed limits apply in Route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Crossing {
+    Skipped,
+    Clear,
+    Overhang,
+}
+
+// Adapted from Bambu Studio v02.09.02.62, GCode.cpp GCode::travel_to
+// and GCode::needs_retraction (AGPL-3.0-only). Clip the original straight
+// gap to the single nozzle's climb distance. Wipe geometry isn't an input.
+#[derive(Hash)]
+struct Crossings {
+    height_um: u32,
+}
+type DecidedGaps = Pair<Vec<Gap>, Vec<RetractionDecision>>;
+impl Stage for Crossings {
+    type Input = Pair<DecidedGaps, HazardLayers>;
+    type Output = Vec<Crossing>;
+    const NAME: &'static str = "Crossings";
+    fn settings(&self) -> String {
+        format!(
+            "Before wipe · {:.3} mm rise at 3° · protect last 0.4 mm",
+            f64::from(self.height_um) / 1000.
+        )
+    }
+    fn run(&self, (inputs, areas): &Self::Input) -> Result<Self::Output> {
+        let (gaps, decisions) = &**inputs;
+        if gaps.len() != decisions.len() || areas.0.len() != areas.1.len() {
+            return Err("Inconsistent crossing inputs".into());
+        }
+        let run = f64::from(self.height_um) / SLOPE.tan();
+        gaps.iter()
+            .zip(decisions.iter())
+            .map(|(gap, decision)| {
+                if *decision != RetractionDecision::Retract || gap.from[2] != gap.to[2] {
+                    Ok(Crossing::Skipped)
+                } else {
+                    crossing(areas, *gap, run)
+                }
+            })
+            .collect()
+    }
+    fn bytes(out: &Self::Output) -> usize {
+        out.capacity() * size_of::<Crossing>()
+    }
+}
+
+fn crossing(areas: &HazardLayers, gap: Gap, run: f64) -> Result<Crossing> {
+    let Gap { from, to, .. } = gap;
     let d = xy_um(from, to);
     let end = towards(from, to, (run / d).min(1.));
     for (instance, stack) in areas.0.iter().zip(areas.1.iter()) {
@@ -284,11 +364,11 @@ fn at_risk(areas: &HazardLayers, from: Position, to: Position, run: f64) -> Resu
                 break;
             }
             if geometry::intersects(&stack[i], line)? {
-                return Ok(true);
+                return Ok(Crossing::Overhang);
             }
         }
     }
-    Ok(false)
+    Ok(Crossing::Clear)
 }
 
 fn spiral(from: Position, to: Position, rise: i64, bed: [i64; 2]) -> Option<Vec<Position>> {
@@ -336,8 +416,11 @@ impl Route {
         gap: Gap,
         wipe: &[Position],
         lift: bool,
-        areas: Option<&HazardLayers>,
+        crossing: Option<Crossing>,
     ) -> Result<Transfer> {
+        // A wipe may introduce or remove a crossing. Keep Studio's choice
+        // from the original gap in both cases. Construct the actual climb,
+        // including the spiral fit check, from the end of the wipe.
         let from = wipe.last().copied().unwrap_or(gap.from);
         let to = gap.to;
         let xy = from[..2] != to[..2];
@@ -364,15 +447,12 @@ impl Route {
                     HopStrategy::Normal => LiftKind::Normal,
                     HopStrategy::Slope => LiftKind::Slope,
                     HopStrategy::Spiral => LiftKind::Spiral,
-                    HopStrategy::Auto => {
-                        if from[2] != to[2]
-                            || at_risk(areas.ok_or("Missing lift geometry")?, from, to, run)?
-                        {
-                            LiftKind::Spiral
-                        } else {
-                            LiftKind::Slope
-                        }
-                    }
+                    HopStrategy::Auto if from[2] != to[2] => LiftKind::Spiral,
+                    HopStrategy::Auto => match crossing {
+                        Some(Crossing::Overhang) => LiftKind::Spiral,
+                        Some(Crossing::Clear) => LiftKind::Slope,
+                        _ => return Err("Missing Auto lift crossing".into()),
+                    },
                 }
             };
             match kind {
@@ -455,9 +535,10 @@ pub(super) fn plain(gaps: &[Gap], travel: Travel) -> Result<TransferPlan> {
     })
 }
 impl Stage for Route {
-    type Input = Pair<Pair<Vec<Gap>, Vec<RetractionDecision>>, Pair<WipePaths, HazardLayers>>;
+    type Input = Pair<DecidedGaps, Pair<WipePaths, Vec<Crossing>>>;
     type Output = TransferPlan;
     const NAME: &'static str = "Transfers";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "On retraction · {:?} · {:.3} mm",
@@ -467,10 +548,10 @@ impl Stage for Route {
     }
     fn run(&self, (gaps, inputs): &Self::Input) -> Result<Self::Output> {
         let (gaps, decisions) = &**gaps;
-        let (wipes, areas) = &**inputs;
+        let (wipes, crossings) = &**inputs;
         if gaps.len() != decisions.len()
             || !wipes.is_empty() && wipes.len() != gaps.len()
-            || areas.0.len() != areas.1.len()
+            || self.hop.strategy == HopStrategy::Auto && crossings.len() != gaps.len()
         {
             return Err("Inconsistent transfer inputs".into());
         }
@@ -479,7 +560,7 @@ impl Stage for Route {
                 g,
                 wipes.get(i).map_or(&[], Vec::as_slice),
                 decisions[i] == RetractionDecision::Retract,
-                Some(areas),
+                crossings.get(i).copied(),
             )
         })
     }
@@ -625,6 +706,7 @@ impl Stage for LimitWipe {
 
 pub struct TransferBranch {
     pub decisions: Port<Vec<RetractionDecision>>,
+    pub crossings: Option<Port<Vec<Crossing>>>,
     pub wipes: Option<Port<WipePaths>>,
     pub routes: Port<TransferPlan>,
     pub retraction: Port<RetractionPlan>,
@@ -681,20 +763,26 @@ impl TransferBranch {
         let paths = wipes
             .clone()
             .unwrap_or_else(|| Port::source("No wipe", Artifact::default()));
-        let areas = placed(
-            placements,
-            branches
-                .iter()
-                .filter_map(|b| b.hop_areas.as_ref().map(LayerPort::all))
-                .collect(),
-        );
         let hop = p.hop.effective();
+        let decided = gaps.zip(&decisions);
+        let crossings = (hop.strategy == HopStrategy::Auto).then(|| {
+            let areas = placed(
+                placements,
+                branches
+                    .iter()
+                    .map(|b| b.hop_areas.as_ref().expect("Auto lift requires hop areas").all())
+                    .collect(),
+            );
+            decided.zip(&areas).then(Crossings {
+                height_um: hop.height_um,
+            })
+        });
+        let checks = crossings
+            .clone()
+            .unwrap_or_else(|| Port::source("No crossings", Artifact::default()));
         let bed = matches!(hop.strategy, HopStrategy::Spiral | HopStrategy::Auto)
             .then(|| bed.map(|mm| (f64::from(mm) * 1000.).round() as i64));
-        let routes = gaps
-            .zip(&decisions)
-            .zip(&paths.zip(&areas))
-            .then(Route { hop, bed });
+        let routes = decided.zip(&paths.zip(&checks)).then(Route { hop, bed });
         let retraction = routes.zip(&decisions).then(Bind {
             distance_um: r.distance_um,
             speed_mm_s: r.speed_mm_s,
@@ -703,6 +791,7 @@ impl TransferBranch {
         });
         Some(Self {
             decisions,
+            crossings,
             wipes,
             routes,
             retraction,
@@ -726,6 +815,129 @@ pub(crate) fn speed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{LayerSchedule, LayerStack, Ring};
+
+    fn rect(x: i64, y: i64, right: i64, top: i64) -> Ring {
+        vec![[x, y], [right, y], [right, top], [x, top]]
+    }
+
+    #[test]
+    fn auto_expands_support_then_opens_only_the_residual() {
+        let prev = vec![rect(0, 0, 1000, 2000)];
+        let ledge = |width: i64| vec![rect(0, 0, 1000 + width, 2000)];
+        // 420 µm line: 126 µm overlap plus two 42 µm erosion fronts.
+        for width in [126, 127, 209, 210] {
+            assert!(overhangs(&ledge(width), &prev, 420).unwrap().is_empty());
+        }
+        assert_eq!(
+            overhangs(&ledge(211), &prev, 420).unwrap(),
+            [rect(1126, 0, 1211, 2000)]
+        );
+        assert!(overhangs(&ledge(211), &prev, 450).unwrap().is_empty());
+        assert_eq!(
+            overhangs(&ledge(211), &prev, 0).unwrap(),
+            [rect(1000, 0, 1211, 2000)]
+        );
+        // Expanding the material contracts a hole. A detached thin sliver
+        // is removed even when the previous layer has no nearby material.
+        let mut hole = rect(200, 200, 800, 1800);
+        hole.reverse();
+        let now = vec![prev[0].clone(), rect(2000, 0, 2083, 2000)];
+        assert_eq!(
+            overhangs(&now, &vec![prev[0].clone(), hole], 420).unwrap(),
+            [rect(326, 326, 674, 1674)]
+        );
+        assert_eq!(overhangs(&now, &vec![], 420).unwrap(), prev);
+    }
+
+    fn hazards(ring: Ring, z: u64) -> HazardLayers {
+        let stack = LayerStack::new(
+            LayerSchedule::new(vec![200, z]).unwrap(),
+            vec![Artifact::default(), Artifact::new(vec![ring])],
+        )
+        .unwrap();
+        (
+            Artifact::new(vec![Placement::new(mesh::ObjectId(1), [3., 2.])]),
+            Artifact::new(vec![Artifact::new(stack)]),
+        )
+    }
+
+    const GAP: Gap = Gap {
+        before_deposit: 1,
+        from: [5000, 5000, 800],
+        to: [17000, 5000, 800],
+        sparse_pair: None,
+    };
+
+    #[test]
+    fn auto_checks_only_the_rising_prefix_and_last_400_um_in_plate_space() {
+        let run = 400. / SLOPE.tan();
+        let hit = |x, z| crossing(&hazards(rect(x, 2900, x + 100, 3100), z), GAP, run).unwrap();
+        // At 3° the rise ends 7632 µm from departure (local X = 9632).
+        assert_eq!(hit(9600, 800), Crossing::Overhang);
+        assert_eq!(hit(9640, 800), Crossing::Clear);
+        assert_eq!(hit(5000, 400), Crossing::Overhang);
+        assert_eq!(hit(5000, 399), Crossing::Clear);
+        assert_eq!(hit(5000, 801), Crossing::Clear);
+        let short = Gap {
+            to: [7500, 5000, 800],
+            ..GAP
+        };
+        let areas = hazards(rect(5000, 2900, 6000, 3100), 800);
+        assert_eq!(crossing(&areas, short, run).unwrap(), Crossing::Clear);
+    }
+
+    #[test]
+    fn auto_selects_before_wipe_but_builds_both_kinds_from_the_wipe_endpoint() {
+        let inputs = Artifact::new((
+            Artifact::new(vec![GAP]),
+            Artifact::new(vec![RetractionDecision::Retract]),
+        ));
+        let route = Route {
+            hop: HopSettings {
+                height_um: 400,
+                strategy: HopStrategy::Auto,
+                ..Default::default()
+            },
+            bed: Some([20000; 2]),
+        };
+        let wipe = [5000, 7000, 800];
+        let after = Gap { from: wipe, ..GAP };
+        for (ring, pre, post, kind) in [
+            (
+                rect(5000, 2900, 6000, 3100),
+                Crossing::Overhang,
+                Crossing::Clear,
+                LiftKind::Spiral,
+            ),
+            (
+                rect(5000, 4200, 6000, 4600),
+                Crossing::Clear,
+                Crossing::Overhang,
+                LiftKind::Slope,
+            ),
+        ] {
+            let areas = Artifact::new(hazards(ring, 800));
+            assert_eq!(crossing(&areas, after, 400. / SLOPE.tan()).unwrap(), post);
+            let checks = Crossings { height_um: 400 }
+                .run(&(inputs.clone(), areas))
+                .unwrap();
+            assert_eq!(checks, [pre]);
+            let paths = Artifact::new(vec![vec![wipe]]);
+            let routes = route
+                .run(&(inputs.clone(), Artifact::new((paths, Artifact::new(checks)))))
+                .unwrap();
+            let t = &routes[0];
+            assert_eq!(t.kind, kind);
+            assert_eq!(t.wipe(), &[wipe]);
+            assert_eq!(t.points.last(), Some(&GAP.to));
+            if kind == LiftKind::Spiral {
+                assert_eq!(t.points[SPIRAL_LEGS], [wipe[0], wipe[1], 1200]);
+            } else {
+                assert_eq!(t.points[1], [12529, 5745, 1200]);
+            }
+        }
+    }
 
     #[test]
     fn spiral_stays_on_bed_or_falls_back_to_vertical_clearance() {
@@ -746,6 +958,27 @@ mod tests {
         let edge = route.plan(gap, &[], true, None).unwrap();
         assert_eq!(edge.kind, LiftKind::Normal);
         assert_eq!(edge.points, [[100, 100, 600], [9000, 100, 600], gap.to]);
+
+        let auto = Route {
+            hop: HopSettings {
+                strategy: HopStrategy::Auto,
+                ..route.hop
+            },
+            bed: route.bed,
+        };
+        let before_wipe = Gap {
+            from: [2100, 100, 200],
+            ..gap
+        };
+        let turn = auto
+            .plan(before_wipe, &[], true, Some(Crossing::Overhang))
+            .unwrap();
+        assert_eq!(turn.kind, LiftKind::Spiral);
+        let wiped = auto
+            .plan(before_wipe, &[gap.from], true, Some(Crossing::Overhang))
+            .unwrap();
+        assert_eq!(wiped.kind, LiftKind::Normal);
+        assert_eq!(wiped.points[1..], edge.points);
 
         let near_top = Gap {
             from: [3000, 9900, 200],

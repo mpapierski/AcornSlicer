@@ -152,6 +152,7 @@ fn installed_archive_round_trip_cache_and_no_clobber() {
     assert_eq!(read(CHECKSUM).len(), 32);
     let settings: serde_json::Value =
         serde_json::from_str(&read("Metadata/project_settings.config")).unwrap();
+    assert_eq!(settings["line_width"], "0.42");
     for (field, expected) in [
         ("wipe", "1"),
         ("wipe_distance", "2"),
@@ -252,6 +253,11 @@ fn installed_archive_refuses_unreviewed_profiles_and_placements() {
     let mut lift = job.clone();
     lift.overrides.hop_strategy = Some(slicer::HopStrategy::Normal);
     assert!(build(&registry, &lift, &plate).contains("Auto lift"));
+    let mut width = job.clone();
+    let mut changed = opts;
+    OptionKey::LineWidth.set(&mut changed, 0.45);
+    width.overrides.capture(OptionKey::LineWidth, &changed);
+    assert!(build(&registry, &width, &plate).contains("base line width"));
     let mut wipe = job.clone();
     wipe.overrides.wipe = Some(false);
     assert!(build(&registry, &wipe, &plate).contains("2 mm wipe"));

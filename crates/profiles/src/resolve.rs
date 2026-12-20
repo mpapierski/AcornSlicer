@@ -425,6 +425,7 @@ impl Registry {
                 | InfillOverlap
                 | InfillConnectionLength
                 | WallResolution
+                | LineWidth
                 | FirstWidth
                 | InnerWidth
                 | OuterWidth

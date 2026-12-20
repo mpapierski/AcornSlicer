@@ -639,6 +639,7 @@ impl Reader<'_> {
             (Walls, "wall_loops"),
             (ElephantFoot, "elefant_foot_compensation"),
             (WallResolution, "resolution"),
+            (LineWidth, "line_width"),
             (InfillOverlap, "infill_wall_overlap"),
             (TopLayers, "top_shell_layers"),
             (BottomLayers, "bottom_shell_layers"),
@@ -684,10 +685,10 @@ impl Reader<'_> {
                 .ok_or("Invalid density")?,
             infill_connections: Default::default(),
         };
-        let base = self
-            .number("line_width", 0, 1000.)?
-            .filter(|v| *v != 0)
-            .unwrap_or(450);
+        let line_width = self.number("line_width", 0, 1000.)?;
+        // Studio uses the absolute process value for single-nozzle lift
+        // detection, including an explicit zero. Preserve our role defaults.
+        let base = line_width.filter(|v| *v != 0).unwrap_or(450);
         let first_um = if self.number("initial_layer_line_width", 0, 1000.)?.unwrap_or(0) > 0 {
             Some(self.width(FirstWidth, "initial_layer_line_width", base)?)
         } else {
@@ -771,6 +772,7 @@ impl Reader<'_> {
         p.elephant_foot_um = self.number("elefant_foot_compensation", 0, 1000.)?.unwrap_or(0);
         p.wall_resolution.max_deviation_um = self.number("resolution", 0, 1000.)?.unwrap_or(0);
         p.widths = LineWidths {
+            base_um: line_width.unwrap_or(if self.vendor == "Bambulab" { 400 } else { base }),
             first_um,
             outer_um: self.width(OuterWidth, "outer_wall_line_width", base)?,
             inner_um: self.width(InnerWidth, "inner_wall_line_width", base)?,

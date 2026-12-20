@@ -5,9 +5,10 @@
 # ///
 """Audit X1C retractions, wipes and lift geometry in the local listing against compare_x1c JSON.
 
-Reconstruct each transfer between deposits. Check the signed filament budget
-and its position around the travel, or prove a planned exception against
-the closed sparse area and the wall paths read from the listing.
+Reconstruct each transfer between deposits. Check the original crossing
+against the Auto lift masks and the motion from the end of the wipe.
+Check the signed filament budget and its position around the travel, or
+prove a planned exception against the sparse area and listed wall paths.
 """
 import argparse
 import json
@@ -30,7 +31,7 @@ def check(ok, message):
         raise ValueError(message)
 
 
-def sparse_area(rings):
+def material_area(rings):
     # A Clipper path can touch itself or another path. Node and
     # polygonize all edges first, then select faces by winding just
     # as for the open-line intersection. Never drop an entire loop.
@@ -48,8 +49,19 @@ def sparse_area(rings):
     return sh.union_all([face for face in faces if filled(face)])
 
 
-def check_lift(moves, start, end, history, shape, label):
-    """Use only the original strokes, the target and the selected lift type."""
+def crosses_overhang(start, end, origin, areas):
+    # The matched X1C has 200 µm layers. Test the original gap on the
+    # departure layer and the two preceding layers, before retracing.
+    fraction = min(1, 400 / math.tan(math.radians(3)) / math.dist(start[:2], end[:2]))
+    a = [x - d for x, d in zip(start, origin)]
+    b = [v + round((y - x) * fraction) for v, x, y in zip(a, start, end)]
+    prefix = sh.LineString([a, b])
+    layer = start[2] // 200
+    return any(sh.intersection(prefix, areas[i], grid_size=1).length > 0
+               for i in range(layer, layer - 3, -1) if i in areas)
+
+
+def check_lift(moves, start, end, history, shape, label, origin, areas):
     kind, n = shape
     check(0 <= n <= len(history) and len(moves) >= n + 3 and all(len(m) == 4 for m in moves[:n]),
           f"Truncated wipe at {label}")
@@ -75,9 +87,17 @@ def check_lift(moves, start, end, history, shape, label):
     points = [m[1] for m in legs]
     z = start[2] + 400
     top = (*end[:2], z)
-    if kind == "Direct":
-        check(departure[:2] == end[:2] and points == [end], f"Missing lift at {label}")
-    elif kind == "Spiral":
+    if departure[:2] == end[:2] or z <= end[2] or start[2] > 249000:
+        direct = [end]
+        if departure[:2] != end[:2] and end[2] > start[2]:
+            direct.insert(0, (*departure[:2], end[2]))
+        check(kind == "Direct" and points == direct, f"Unexpected lift at {label}")
+        return
+    spiral = start[2] != end[2] or crosses_overhang(start, end, origin, areas)
+    # A spiral may fall back to a vertical hop at the edge of the bed.
+    check(kind in ("Spiral", "Normal") if spiral else kind == "Slope",
+          f"Wrong Auto lift for original crossing at {label}")
+    if kind == "Spiral":
         check(len(points) == 34 and points[31:] == [(*departure[:2], z), top, end],
               f"Open spiral at {label}")
         radius = 400 / (2 * math.pi * math.tan(math.radians(3)))
@@ -116,6 +136,9 @@ def verify(text, ours):
     check((plan["minimum_um"], plan["distance_um"], plan["speed_mm_s"]) == (1000, 800, 30),
           "Unexpected X1C retraction settings")
     check(settings["retract_when_changing_layer"], "Layer retractions disabled")
+    check(plan["line_width_um"] == 420, "Unexpected Auto lift line width")
+    areas = {int(i): material_area(rings) for i, rings in plan["hop_areas_um"].items()}
+    check(1 not in areas, "Unexpected first-layer overhang")
     skips = {i: (layer, points) for i, layer, points in plan["skipped"]}
     check(len(skips) == len(plan["skipped"]), "Duplicate skip")
     check(not skips or (settings["reduce_infill_retraction"] and settings["walls"] >= 2
@@ -129,7 +152,7 @@ def verify(text, ours):
     history = []
     masks = {}
     for number, rings in plan["sparse_um"].items():
-        masks[int(number)] = sparse_area(rings)
+        masks[int(number)] = material_area(rings)
     origin = plan["origin_um"]
     count = layer = pairs = saved = changes = 0
     longest = 0
@@ -210,7 +233,7 @@ def verify(text, ours):
             if required:
                 pairs += 1
                 shape = lifts.pop(count, ("Direct", 0))
-                check_lift(transfer, start, here, history, shape, label)
+                check_lift(transfer, start, here, history, shape, label, origin, areas)
                 counts["wipes"] += int(shape[1] > 0)
                 if shape[0] != "Direct":
                     counts[dict(Spiral="spirals", Slope="slopes", Normal="normal")[shape[0]]] += 1

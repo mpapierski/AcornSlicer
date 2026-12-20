@@ -218,6 +218,7 @@ impl Previous {
         let reason = match f {
             Feature::Contours if old.cut_key != r.event(&b.cut)?.key => "Mesh or cut settings",
             Feature::Regions if changed(Feature::Contours) => "Contours",
+            Feature::HopAreas if changed(f) && current.base_um != prior.base_um => "Base line width",
             Feature::HopAreas if changed(f) => "Adjacent regions or lift strategy",
             Feature::Footprint if changed(Feature::Regions) => "Regions",
             Feature::Footprint if old.elephant_foot_um != r.plan.planning.elephant_foot_um => {
@@ -506,7 +507,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
             let Dependency::Window(spec) = stage.inputs[0].dependency else {
                 unreachable!()
             };
-            let note = "Auto checks the highlighted overhangs at the start of travel, down to 0.4 mm below departure.";
+            let note = "Auto expands the previous outline by 30% of the base line width. It removes narrow slivers by shrinking and growing the remaining overhangs by 10% of that width.";
             info = info
                 .child(prop_row("Regions", layer_range(spec.inputs(id, layer_count))))
                 .child(hint(note));
@@ -628,7 +629,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::Regions if b.footprint.node.id != b.regions.node.id => "Footprint and skin masks",
         Feature::Regions => "Walls and skin masks",
         Feature::Footprint => "Walls and fill boundary",
-        Feature::HopAreas => "Auto lift in Transfers",
+        Feature::HopAreas => "Crossings for Auto lift",
         Feature::Interior | Feature::TopMask | Feature::BottomMask => "Split fill",
         Feature::VerticalShell => "Reinforce fill",
         Feature::BridgeRim => "Sparse area and solid fill",
@@ -1593,6 +1594,23 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 ));
             }
             info = info.child(hint("Uses the original gap before wiping or lifting."));
+        }
+        Selection::Crossings => {
+            let policy = r.plan.transfer_policy.as_ref().unwrap();
+            let crossings = r.run.output(policy.crossings.as_ref().unwrap()).unwrap();
+            for (name, choice) in [
+                ("Clear", slicer::Crossing::Clear),
+                ("Overhang", slicer::Crossing::Overhang),
+                ("Skipped", slicer::Crossing::Skipped),
+            ] {
+                info = info.child(prop_row(
+                    name,
+                    group_thousands(crossings.iter().filter(|&&c| c == choice).count()),
+                ));
+            }
+            info = info.child(hint(
+                "For same-layer retractions, Auto checks the original gap up to the 3° climb distance and 0.4 mm below departure. The lift starts after wiping.",
+            ));
         }
         Selection::WipePaths => {
             let paths = r

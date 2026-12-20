@@ -216,7 +216,7 @@ def main():
     reference, studio, other, planes, expected = read(args.studio, True)
     if args.listing:
         check(args.listing.read_bytes() == code, "Archive differs from checked listing")
-    for field in ("print_settings_id", "filament_settings_id", "wall_loops", "sparse_infill_density",
+    for field in ("print_settings_id", "filament_settings_id", "wall_loops", "line_width", "sparse_infill_density",
                   "top_shell_layers", "bottom_shell_layers", "additional_cooling_fan_speed",
                   "close_additional_fan_first_x_layers", "ensure_vertical_shell_thickness",
                   "detect_narrow_internal_solid_infill", "detect_floating_vertical_shell",

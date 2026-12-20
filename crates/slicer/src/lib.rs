@@ -59,7 +59,7 @@ pub use planning::{
 };
 mod transfer;
 pub use transfer::{
-    HopSettings, HopStrategy, LiftKind, RetractionDecision, TransferBranch, WipeMove, WipePaths,
+    Crossing, HopSettings, HopStrategy, LiftKind, RetractionDecision, TransferBranch, WipeMove, WipePaths,
     WipeSettings,
 };
 mod retraction;
@@ -562,6 +562,10 @@ impl Slicer {
             let contours = cut.project_layers(|batch| &batch.layers);
             let regions = contours.map(Normalize);
             let hop_areas = transfer::areas(planning, &regions);
+            if let Some(areas) = &hop_areas {
+                reads.bind(&areas.node, [LineWidth]);
+                reads.first(&areas.node, []);
+            }
             let widths = planning.widths;
             let line = |first: bool, width: u32| {
                 let (width, height) = if first {
@@ -1029,6 +1033,9 @@ impl Slicer {
         };
         let retraction = if let Some(t) = &transfer_policy {
             reads.bind(&t.decisions.node, [RetractDistance, MinTravel]);
+            if let Some(crossings) = &t.crossings {
+                reads.bind(&crossings.node, [HopHeight]);
+            }
             if let Some(w) = &t.wipes {
                 reads.bind(&w.node, [WipeDistance]);
             }

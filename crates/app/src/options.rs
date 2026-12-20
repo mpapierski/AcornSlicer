@@ -102,6 +102,7 @@ impl OptionEditor for OptionKey {
             }
             Self::InfillOverlap => field("Infill/wall overlap", "%", 1., 0., 50., 0),
             Self::WallResolution => field("Wall resolution (0 = off)", "mm", 0.001, 0., 0.1, 3),
+            Self::LineWidth => field("Base line width (Auto lift)", "mm", 0.01, 0., 3., 3),
             Self::OuterWidth => field("Outer wall width", "mm", 0.01, 0.05, 3., 3),
             Self::InnerWidth => field("Inner wall width", "mm", 0.01, 0.05, 3., 3),
             Self::SolidWidth => field("Solid width", "mm", 0.01, 0.05, 3., 3),
@@ -230,6 +231,7 @@ impl OptionEditor for OptionKey {
             | Self::BridgeFlow
             | Self::ElephantFoot
             | Self::WallResolution
+            | Self::LineWidth
             | Self::OuterWidth
             | Self::InnerWidth
             | Self::SolidWidth

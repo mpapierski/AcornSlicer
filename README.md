@@ -275,7 +275,7 @@ per layer     walls + preceding regions and unsplit paths + nozzle → optional 
               walls before band splitting → optional wall nesting
               final wall loops + nesting + fill paths + seam + routing → local path order
               local path order + sparse paths and area + walls → optional infill links
-              current and previous regions → optional hop areas
+              current and previous regions + base line width → optional hop areas
               regions + adjacent local paths → optional check islands
               top skin + next regions → optional exposed tops
 plate         local paths + order + instance IDs + XY offsets → plate paths
@@ -283,7 +283,8 @@ plate         local paths + order + instance IDs + XY offsets → plate paths
               plate paths + schedule → deposits and gaps
               gaps + placed infill links + retraction policy → optional retract gaps
               deposits + retract gaps + wipe distance → optional wipe paths
-              gaps + decisions + wipe paths + placed hop areas + lift settings → transfers
+              gaps + decisions + placed hop areas + hop height → optional crossings
+              gaps + decisions + wipe paths + crossings + lift settings → transfers
               deposits + transfers → PrintPlan
 
 machine       PrintPlan + bead shape + extrusion multiplier → extrusion
@@ -606,17 +607,25 @@ With profile lifts or wiping active, the graph adds the following stages.
 - **Wipe paths** walks backward along the last continuous stroke, stopping
   at the configured distance, a gap or a change of object, layer or role.
   A short stroke leaves more filament to retract while stationary.
-- **Hop areas** is local to each object and layer. Auto alone requests
-  the difference between the current outline and the previous one.
-  Placement, wall count, density and speed edits reuse these regions.
+- **Hop areas** follows [Studio's Auto lift mask](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L1171-L1194).
+  The first layer has no mask. Each later layer subtracts the previous
+  outline expanded by 30% of the process `line_width`, then shrinks and
+  regrows the remainder by 10% of that width to remove thin slivers.
+  At 0.42 mm these distances are 126 and 42 µm. Role widths, placement,
+  wall count, density and speed edits reuse these object-local masks.
   Select **Hop areas** in the Slices graph to highlight them on a layer.
+- **Crossings** checks each same-layer retraction against the placed masks
+  from the departure layer down through the preceding 0.4 mm. As in
+  [Studio's travel planner](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L7506-L7555),
+  it tests the original gap before wiping, [clipped to the distance needed
+  to climb at 3°](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L7662-L7783).
+  Wipe edits reuse this decision even if the new path gains or loses a crossing.
 - **Transfers** starts each lift at the actual wipe endpoint. Normal
   lifts vertically. Slope rises along the travel direction, reaching
   clearance at 3° or earlier for a short crossing. Spiral rises through
   one turn, represented by 32 linear XYZ legs. If neither circle fits
   the rectangular bed it lifts vertically. Auto chooses a spiral for
-  layer changes and where the rising part of a crossing intersects
-  overhangs in the preceding 0.4 mm, including the departure layer.
+  layer changes and for original gaps that cross a highlighted overhang.
   All other Auto lifts use a slope. Height limits apply at departure.
   Zero hop height disables lifting. A higher destination consumes part
   or all of the lift. The route lands at the next deposit.
@@ -1479,9 +1488,10 @@ paths. It cannot verify proprietary firmware behavior or printer acceptance.
 
 For the standalone export above, check against the same comparison JSON.
 The span check samples previous-layer contact at intervals up to 0.04 mm.
-The retraction check reconstructs reverse wipe strokes, filament withdrawal
-and recovery, sloped and spiral clearance and axis speeds. It tests each
-skipped pair against the sparse mask and emitted walls.
+The retraction check tests the original gaps against the Auto lift masks
+in the comparison JSON. It reconstructs reverse wipe strokes, filament
+withdrawal and recovery, clearance from the wipe endpoint and axis speeds.
+It tests each skipped pair against the sparse mask and emitted walls.
 
 ```sh
 uv run scripts/check-x1c-islands.py target/boat.gcode --plan target/boat.json --spans
