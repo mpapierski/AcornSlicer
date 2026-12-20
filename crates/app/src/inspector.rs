@@ -645,8 +645,8 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::InternalSpan => "Internal bridge lines",
         Feature::ExternalSpan => "External bridge lines",
         Feature::ExternalBridge | Feature::InternalBridge => "Order paths",
-        Feature::Walls if b.strength.infill_connections == slicer::InfillConnections::Separate => "Order paths",
-        Feature::Walls => "Connect infill and order paths",
+        Feature::Walls if b.strength.infill_connections == slicer::InfillConnections::Separate => "Wall starts and ordering",
+        Feature::Walls => "Wall starts, connections and ordering",
         Feature::ConnectedInfill if b.bridges.is_some() => "Land bridges and order paths",
         Feature::ConnectedInfill | Feature::TopSkin | Feature::BottomSkin => "Order paths",
     };
@@ -1210,12 +1210,7 @@ fn setting_sources(
                 ),
             ];
         }
-        Order => {
-            return vec![
-                format!("Seam · {}", profile.seam_origin),
-                format!("Routing · {:?}", report.plan.planning.routing),
-            ];
-        }
+        Order => return vec![format!("Routing · {:?}", report.plan.planning.routing)],
         Other => return vec![],
         _ => {}
     }
@@ -1226,6 +1221,9 @@ fn setting_sources(
     };
     let inputs = report.plan.setting_inputs(producer, LayerId(layer));
     let mut lines = vec![];
+    if key == WallStarts {
+        lines.push(format!("Seam · {}", profile.seam_origin));
+    }
     if key == Transfers && report.plan.transfer_policy.is_some() && report.plan.planning.hop.height_um > 0 {
         let source = if job.overrides.hop_strategy.is_some() {
             "Job override"
@@ -1418,6 +1416,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             | Selection::Islands
             | Selection::WallOffsets
             | Selection::WallNesting
+            | Selection::WallStarts
     );
     let Some(event) = r.run.event(port, local.then_some(layer)) else {
         return info.child(hint("No object at this layer").text_color(rgb(WARN)));
@@ -1445,6 +1444,15 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(hint(
                     "The full offsets also define the interior for skins and infill.",
                 ));
+        }
+        Selection::WallStarts => {
+            let starts = r.run.layer_output(&b.wall_starts, layer).unwrap();
+            let walls = if let Some(port) = &b.wall_bands {
+                &r.run.layer_output(port, layer).unwrap().walls
+            } else {
+                r.run.layer_output(&b.walls, layer).unwrap()
+            };
+            info = walls::starts(info, walls, starts);
         }
         Selection::WallNesting => {
             let tree = r
@@ -1527,14 +1535,8 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     .child(prop_row("Solid XY gaps", format!("{before:.1} → {after:.1} mm")))
                     .child(hint("Direct XY gaps in the solid path sequence. Excludes intervening features, approach, wipe and lift."));
             }
-            if let Some(slicer::LocalPath::Wall { index, seam }) = paths.first() {
-                // Seams index the final (possibly subdivided) loops.
-                let walls = if let Some(port) = &b.wall_bands {
-                    &r.run.layer_output(port, layer).unwrap().walls
-                } else {
-                    r.run.layer_output(&b.walls, layer).unwrap()
-                };
-                let [x, y] = walls.loops[*index].points[*seam];
+            if let Some(slicer::LocalPath::Wall { index, .. }) = paths.first() {
+                let [x, y] = r.run.layer_output(&b.wall_starts, layer).unwrap().loops[*index].entry;
                 info = info.child(prop_row(
                     "First local seam",
                     format!("{:.3}, {:.3} mm", x as f64 / 1000., y as f64 / 1000.),
@@ -2334,6 +2336,8 @@ mod tests {
         let mut edit = before.options;
         edit.planning.widths.outer_um = 420;
         job.overrides.capture(profiles::OptionKey::OuterWidth, &edit);
+        edit.planning.seam_gap_um = 60;
+        job.overrides.capture(profiles::OptionKey::SeamGap, &edit);
         let after = registry.resolve(&job).unwrap();
         let report = build(&after);
         let b = &report.plan.branches[0];
@@ -2346,6 +2350,11 @@ mod tests {
         assert!(labels[1].contains("Job override"));
         assert!(labels[2].contains("Standard"));
         assert!(labels.last().unwrap().contains("Rectangular bead"));
+        let starts = setting_sources(Selection::WallStarts, b, 2, &job, &after, &report);
+        assert!(starts[0].starts_with("Seam · "));
+        assert!(starts[1].contains("Wall seam gap") && starts[1].contains("Job override"));
+        let order = setting_sources(Selection::Order, b, 2, &job, &after, &report);
+        assert_eq!(order, ["Routing · Shorter"]);
         let labels = setting_sources(
             Selection::Geometry(Feature::ConnectedInfill), b, 2, &job, &after, &report,
         );

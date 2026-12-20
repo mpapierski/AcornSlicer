@@ -273,10 +273,11 @@ per layer     contours → regions
 
 per layer     walls + preceding regions and unsplit paths + nozzle → optional wall bands
               walls before band splitting → optional wall nesting
-              final wall loops + nesting + fill paths + seam + routing → local path order
+              final wall loops + speed bands + seam + gap → wall starts
+              wall starts + loops + nesting + fill paths + routing → local path order
               local path order + sparse paths and area + walls → optional infill links
               current and previous regions → optional hop areas
-              regions + adjacent local paths → optional check islands
+              regions + adjacent deposited paths including trimmed walls → optional check islands
               top skin + next regions → optional exposed tops
 plate         local paths + order + instance IDs + XY offsets → plate paths
               nonempty visits + print sequence → schedule
@@ -527,8 +528,18 @@ untrimmed ends. Each object and layer retains both the clips and the
 resulting polylines. Support checks and bridge landings use the deposited
 segments. Skins and bridge strands retain their own generators.
 
-**Order paths** stores references into the local path sets. Each wall starts
-at its rear or front vertex with the lowest X breaking ties. **Scanlines**
+**Wall starts** chooses an entry on each final wall loop. Rear and Front
+pick the corresponding Y extreme, breaking ties by lowest X. **Wall seam
+gap** in Quality trims the end in millimetres. Zero closes the loop. A gap
+that would remove a whole wall leaves that loop closed. Bambu profiles use
+[Studio's 15% nozzle default](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintConfig.cpp#L5615-L5622)
+when the field is absent, or 0.060 mm on a 0.4 mm nozzle. Explicit zero
+still wins. Built-in profiles keep zero. Changing the gap reuses the
+wall offsets, nesting and fill. Contact checks and overhang speeds follow
+the surviving directed pieces. Select **Wall starts** in Slices to see local
+entry points and **Order paths** to see direct XY gaps between walls.
+
+**Order paths** stores references into the local path sets. **Scanlines**
 visits all inner walls first, followed by outer walls, air bridges, internal
 bridges, bottom skin, top skin, internal solids and sparse chains. It
 alternates raster rows around holes and keeps internal solid paths in
@@ -537,8 +548,9 @@ nearest remaining path in batches of up to 256 within a wall depth or fill role.
 It can reverse whole chains and individual solid lines while preserving
 wall winding. The shorter of the nearest-path candidate and the original
 scanlines then gets up to four passes of bounded 2-opt refinement.
-Reversing up to 128 consecutive paths within
-one role and depth preserves the travel distances inside that run.
+This refinement reverses up to 128 consecutive paths within one role and
+depth, preserving internal travel distances. It skips runs containing
+gapped walls because their entry and exit differ and winding is fixed.
 A reversal must shorten the combined entrance and exit without increasing
 either of their sorted lengths. That rule avoids extra retraction triggers
 during refinement regardless of the configured threshold. The first and last paths are fixed, so XY

@@ -1,5 +1,5 @@
-//! Top view of one object's wall paths. Read an existing visit so that the
-//! endpoints include seam trimming, and omit wipes and lifts from XY gaps.
+//! Top view of one object's wall paths. The starts view shows local
+//! traversals. The order view reads a visit and omits wipes and lifts.
 use crate::widgets::*;
 use gpui::{Div, PathBuilder, canvas, point, prelude::*, px, rgb};
 use slicer::{LayerId, MoveKind, Point, PrintPlan, Segment};
@@ -12,6 +12,29 @@ struct Drawing {
     walls: Vec<Segment>,
     gaps: Vec<Segment>,
     starts: Vec<Point>,
+}
+
+pub(super) fn starts(info: Div, walls: &slicer::WallPaths, starts: &slicer::WallStarts) -> Div {
+    let Some(first) = starts.loops.first() else {
+        return info.child(hint("No walls on this layer."));
+    };
+    let mut drawing = Drawing::default();
+    let mut split = 0;
+    let mut open = 0;
+    for (wall, start) in walls.loops.iter().zip(starts.loops.iter()) {
+        drawing.walls.extend(start.pieces(wall));
+        drawing.starts.push(start.entry);
+        split += usize::from(start.entry != wall.points[start.edge]);
+        open += usize::from(start.entry != start.exit);
+    }
+    let mm = |[x, y]: Point| format!("{:.3}, {:.3} mm", x as f64 / 1000., y as f64 / 1000.);
+    info.child(prop_row("Wall loops", group_thousands(starts.loops.len())))
+        .child(prop_row("Mid-edge starts", group_thousands(split)))
+        .child(prop_row("Open loops", group_thousands(open)))
+        .child(prop_row("Loop 1 entry", mm(first.entry)))
+        .child(prop_row("Loop 1 exit", mm(first.exit)))
+        .child(drawing.plot())
+        .child(hint("Green marks entry points before wall ordering. Coordinates are local to the object."))
 }
 
 fn visit(plan: &PrintPlan, object: mesh::ObjectId, layer: LayerId) -> Option<Drawing> {

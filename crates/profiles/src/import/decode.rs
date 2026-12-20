@@ -1,4 +1,5 @@
 use super::*;
+use crate::SeamGap;
 use OptionKey::*;
 
 fn xy(s: &str) -> Result<[i64; 2], String> {
@@ -638,12 +639,15 @@ impl Reader<'_> {
         let studio = self.vendor == "Bambulab";
         let raw = self.text("seam_gap", 0);
         let Some(value) = raw.as_deref().filter(|v| !matches!(*v, "" | "nil")) else {
+            let source = if studio { "Studio default · 15% of nozzle" } else { "Slicer default" };
+            self.meta.origins.insert(OptionKey::SeamGap, source.into());
             return Ok(if studio {
                 SeamGap::NozzlePercent(15.)
             } else {
                 SeamGap::None
             });
         };
+        self.origin(OptionKey::SeamGap, "seam_gap");
         let percent = value.strip_suffix('%');
         let number = percent
             .unwrap_or(value)

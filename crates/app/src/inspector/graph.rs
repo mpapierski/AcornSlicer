@@ -14,6 +14,7 @@ pub(crate) enum Selection {
     Direction,
     WallOffsets,
     WallNesting,
+    WallStarts,
     Split,
     Reinforce,
     ShellSeams,
@@ -86,6 +87,7 @@ impl Selection {
             Direction => &b.direction.node,
             WallOffsets => &b.perimeters.node,
             WallNesting => &b.wall_nesting.as_ref().unwrap().node,
+            WallStarts => &b.wall_starts.node,
             Split => &b.fill_areas.node,
             ShellSeams => &b.solids.seamed.node,
             Reinforce => &b.vertical_shell.as_ref().unwrap().areas.node,
@@ -571,20 +573,23 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         }
         cards.push((InfillLinks, 2, start));
     }
-    if r.plan.planning.machine.speed.split_overhangs() {
-        let start = cards
-            .iter()
-            .filter(|c| matches!(c.0, Islands | Order))
-            .map(|c| c.2)
-            .min()
-            .unwrap();
-        for (_, _, row) in &mut cards {
-            if *row >= start {
-                *row += 1;
-            }
+    // Both contact checks and ordering consume the actual wall traversals.
+    let start = cards
+        .iter()
+        .filter(|c| matches!(c.0, Islands | Order))
+        .map(|c| c.2)
+        .min()
+        .unwrap();
+    let bands = usize::from(b.wall_bands.is_some());
+    for (_, _, row) in &mut cards {
+        if *row >= start {
+            *row += 1 + bands;
         }
+    }
+    if b.wall_bands.is_some() {
         cards.push((WallBands, 0, start));
     }
+    cards.push((WallStarts, 1, start + bands));
     let travel_row = cards.iter().find(|c| c.0 == Travel).unwrap().2;
     for (key, _, row) in &mut cards {
         if *row >= travel_row && *key != Schedule {
@@ -665,6 +670,7 @@ fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
             for branch in &r.plan.branches {
                 if branch.id != b.id {
                     visible.insert(branch.order.node.id, Some(card));
+                    visible.insert(branch.wall_starts.node.id, Some(card));
                     if let Some(other) = &branch.exposed_tops {
                         visible.insert(other.node.id, Some(card));
                     }
@@ -915,6 +921,7 @@ impl Slicer {
                                     | Direction
                                     | WallOffsets
                                     | WallNesting
+                                    | WallStarts
                                     | Split
                                     | Reinforce
                                     | ShellSeams
@@ -1226,7 +1233,11 @@ mod tests {
         assert!(linked(Overhangs, ViewerTags));
         assert!(linked(Geometry(Walls), WallBands));
         assert!(linked(WallBands, Islands));
-        assert!(linked(WallBands, Overhangs));
+        assert!(linked(WallBands, WallStarts));
+        assert!(linked(WallStarts, Islands));
+        assert!(linked(WallStarts, Order));
+        assert!(linked(WallStarts, Overhangs));
+        assert!(!linked(WallBands, Overhangs));
         assert!(linked(Geometry(InternalBridge), Islands));
         assert!(!linked(Order, Islands));
         assert!(!linked(Islands, Plate));
@@ -1352,7 +1363,9 @@ mod tests {
                 assert!(!inputs(Order).contains(&Geometry(Infill)));
                 assert_eq!(inputs(WallNesting), [Geometry(Walls)]);
                 assert!(inputs(Order).contains(&WallNesting));
-                assert_eq!(inputs(Order).len(), 5);
+                assert_eq!(inputs(WallStarts), [Geometry(Walls)]);
+                assert!(inputs(Order).contains(&WallStarts));
+                assert_eq!(inputs(Order).len(), 6);
                 assert!(inputs(Order).contains(&Geometry(Walls)));
                 assert_eq!(inputs(Plate).len(), if n > 1 { 2 } else { 1 });
                 assert_eq!(inputs(Plate).contains(&Other), n > 1);

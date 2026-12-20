@@ -364,6 +364,7 @@ impl Registry {
                 wall_resolution: p.wall_resolution,
                 support_check: x1c.then(slicer::SupportSettings::default),
                 seam: p.seam,
+                seam_gap_um: p.seam_gap.resolve_um(tool.nozzle_um)?,
                 machine: MachineSettings {
                     speed: SpeedSettings {
                         wall_mm_s: v.wall_mm_s,
@@ -424,6 +425,7 @@ impl Registry {
                 | ElephantFoot
                 | InfillOverlap
                 | InfillConnectionLength
+                | OptionKey::SeamGap
                 | WallResolution
                 | FirstWidth
                 | InnerWidth

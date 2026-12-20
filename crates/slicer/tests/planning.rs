@@ -94,7 +94,8 @@ fn seams_rotate_closed_walls_and_fill_snakes_in_local_space() {
             "Timing",
             "Transfers",
             "Travel",
-            "Validation"
+            "Validation",
+            "Wall starts"
         ])
     );
     assert_eq!(

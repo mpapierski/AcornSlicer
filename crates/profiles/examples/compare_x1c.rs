@@ -869,6 +869,9 @@ fn main() -> Result<(), String> {
     if env::var_os("SLICER_COMPARE_SCANLINES").is_some() {
         o.planning.routing = slicer::Routing::Scanlines;
     }
+    if env::var_os("SLICER_COMPARE_CLOSED_WALLS").is_some() {
+        o.planning.seam_gap_um = 0;
+    }
     eprintln!(
         "{} · {} · {} · {:?} · {:?} · {:?}",
         id.name, job.process.name, job.materials[0].name, resolved.bed_surface, o.slice, o.strength
@@ -981,6 +984,8 @@ fn main() -> Result<(), String> {
         "material": job.materials[0].name.as_ref(),
         "bed": format!("{:?}",resolved.bed_surface),
         "walls": o.strength.walls,
+        "seam_position": format!("{:?}",o.planning.seam),
+        "seam_gap_um": o.planning.seam_gap_um,
         "bead_shape": format!("{:?}",o.planning.bead_shape),
         "bridges": o.planning.bridges.enabled,
         "vertical_shell":o.planning.vertical_shell.as_str(),

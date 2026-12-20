@@ -1,5 +1,5 @@
 //! Compare material islands with the actual local paths. The grouping is
-//! independent of seam, order, travel and speed. Only the immediately
+//! independent of vertex rotation, order, travel and speed. Only the immediately
 //! preceding layer can support a new deposit.
 pub(crate) mod contact;
 use super::{WarningKind, area::contains};
@@ -114,10 +114,14 @@ impl SupportSettings {
     }
 }
 
-pub(crate) fn collect(paths: &LayerPaths, out: &mut Vec<Stroke>) -> usize {
-    let start = out.len();
+pub(crate) fn collect(paths: &LayerPaths, out: &mut Vec<Stroke>) {
+    collect_paths(paths, out, |_| {});
+}
+
+fn collect_paths(paths: &LayerPaths, out: &mut Vec<Stroke>, mut wall_end: impl FnMut(usize)) {
     let LayerPaths {
         walls,
+        wall_cuts,
         sparse,
         top,
         bottom,
@@ -125,14 +129,15 @@ pub(crate) fn collect(paths: &LayerPaths, out: &mut Vec<Stroke>) -> usize {
         internal,
         external,
     } = paths;
-    for wall in &walls.loops {
-        for (&a, &b) in wall.points.iter().zip(wall.points.iter().cycle().skip(1)) {
-            if a != b {
-                out.push(Stroke::new([a, b], wall.width_um));
-            }
+    for (i, wall) in walls.loops.iter().enumerate() {
+        let stroke = |s| Stroke::new(s, wall.width_um);
+        if let Some(starts) = wall_cuts {
+            out.extend(starts[i].pieces(wall).map(stroke));
+        } else {
+            out.extend(crate::geometry::edges(&wall.points).map(stroke));
         }
+        wall_end(out.len());
     }
-    let wall_count = out.len() - start;
     out.extend(sparse.segments().map(|s| Stroke::new(s, sparse.width_um)));
     for path in &solids.paths {
         out.extend(
@@ -148,7 +153,6 @@ pub(crate) fn collect(paths: &LayerPaths, out: &mut Vec<Stroke>) -> usize {
             }
         }
     }
-    wall_count
 }
 
 // Assign a midpoint only to the innermost containing contour. A solid
@@ -188,7 +192,7 @@ impl Stage for CheckIslands {
     type Input = (Artifact<Regions>, Artifact<Window<LayerPaths>>);
     type Output = IslandAudit;
     const NAME: &'static str = "Check islands";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         format!(
             "Previous layer contact · detail ≤ {:.2} mm² within {:.3} mm of adjacent paths",
@@ -198,7 +202,9 @@ impl Stage for CheckIslands {
     }
     fn run(&self, (regions, adjacent): &Self::Input) -> Result<IslandAudit> {
         let mut paths = Vec::new();
-        let walls = collect(adjacent.at(0).expect("current layer"), &mut paths);
+        let mut wall_ends = Vec::new();
+        let current = adjacent.at(0).expect("current layer");
+        collect_paths(current, &mut paths, |end| wall_ends.push(end));
         let mut out = IslandAudit {
             deposits: paths.len(),
             ..Default::default()
@@ -207,7 +213,7 @@ impl Stage for CheckIslands {
         if let Some(previous) = adjacent.at(-1) {
             collect(previous, &mut paths);
         }
-        contact::analyze(&paths, walls, adjacent.at(-1).is_none(), &mut out);
+        contact::analyze(&paths, &wall_ends, adjacent.at(-1).is_none(), &mut out);
         // The next layer is evidence of a rounding loss at a feature
         // boundary only. It never counts as support for a deposited path.
         if !missing.is_empty() {

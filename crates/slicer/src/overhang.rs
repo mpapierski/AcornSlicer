@@ -67,11 +67,7 @@ pub(crate) fn link(
                     .expect("wall contact checks")
                     .islands
                     .derive("Unsupported wall segments", |a| a.overhangs.clone());
-                let limits = if let Some(bands) = &b.wall_bands {
-                    bands.select("Local wall bands", |a| &a.limits)
-                } else {
-                    direct.context("No partial overhangs", |_, _| vec![])
-                };
+                let limits = b.wall_starts.select("Deposited wall bands", |a| &a.limits);
                 direct.zip(&limits).all()
             })
             .collect(),
