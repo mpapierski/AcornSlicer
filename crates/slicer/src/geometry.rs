@@ -2,6 +2,8 @@
 //! Preserve winding, but normalize loop start and collection order so geometry
 //! fingerprints don't depend on Clipper's traversal order.
 mod fine;
+mod median;
+pub(crate) use median::select_median;
 use clipper2_rust::{ClipType, Clipper64, ClipperOffset, EndType, FillRule, JoinType, Paths64, Point64};
 pub(crate) use fine::{FinePolygons, FineRegions};
 use pipeline::Result;

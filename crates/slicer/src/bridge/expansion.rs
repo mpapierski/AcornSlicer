@@ -126,6 +126,7 @@ fn deep_fill(lower: &Window<FillAreas>, history: &History) -> Result<FinePolygon
 type Votes = std::collections::BTreeMap<i32, i64>;
 fn samples(area: &Regions, anchors: &index::Index) -> Votes {
     let mut votes = Votes::new();
+    let scale = FinePolygons::UNITS_PER_UM as f64;
     for ring in area {
         let mut carry = 0.;
         for &[a, b] in ring.array_windows() {
@@ -139,12 +140,11 @@ fn samples(area: &Regions, anchors: &index::Index) -> Votes {
             let n = (d / 2000.).ceil() as usize;
             // Studio takes single-precision steps and truncates each
             // sample to its 10 nm coordinate grid before the lookup.
-            let step = (d * 100. / n as f64) as f32;
+            let step = (d * scale / n as f64) as f32;
             for k in 0..n {
                 let t = f64::from(k as f32 * step) / d;
-                let sample =
-                    std::array::from_fn(|i| (a[i] as f64 * 100. + t * [x, y][i]).trunc() / 100.);
-                if let Some([a, b]) = anchors.nearest(sample) {
+                let sample = std::array::from_fn(|i| (a[i] as f64 * scale + t * [x, y][i]) as i64);
+                if let Some([a, b]) = anchors.nearest_grid(sample) {
                     let mut heading = (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees();
                     if heading < 0. {
                         heading += 180.;
@@ -404,7 +404,7 @@ impl Expansion {
                 .map(|turns| guides::angle_index(&fine_bank, &internal.guides.chains, turns))
                 .transpose()?
                 .flatten();
-            Some(fine.unwrap_or_else(|| index::Index::new(&anchors)))
+            Some(fine.unwrap_or_else(|| index::Index::from_um(&anchors)))
         };
         let mut accepted = Vec::new();
         let mut direction_samples = 0;
@@ -443,7 +443,7 @@ impl Expansion {
                 let reference = match &index {
                     Some(index) => index,
                     None => {
-                        boundary = index::Index::new(&lines);
+                        boundary = index::Index::from_um(&lines);
                         &boundary
                     }
                 };
@@ -492,7 +492,7 @@ impl Stage for Expansion {
     type Input = (Artifact<Inputs>, Artifact<History>);
     type Output = BridgeAreas;
     const NAME: &'static str = "Bridge areas";
-    const VERSION: u32 = 11;
+    const VERSION: u32 = 12;
     fn settings(&self) -> String {
         format!("Per-island anchors · {} lower bridge layers", self.history)
     }
@@ -600,7 +600,7 @@ mod tests {
     use super::*;
     fn votes(area: &Regions, anchors: &[Segment], directed: bool) -> Vec<BridgeDirection> {
         directions(
-            &samples(area, &index::Index::new(anchors)),
+            &samples(area, &index::Index::from_um(anchors)),
             directed,
             area,
             anchors,
@@ -675,7 +675,7 @@ mod tests {
             pitch_um: 450,
         };
         let trace = |guide: Segment| {
-            let headings = samples(&area, &index::Index::new(&[guide]));
+            let headings = samples(&area, &index::Index::from_um(&[guide]));
             let choices = directions(&headings, true, &area, &[guide], line.pitch_um).unwrap();
             let sweep = trace::choose(&area, &[guide], line, &choices).unwrap();
             let mask = trace::construct(&area, &[guide], &Default::default(), line, sweep)
@@ -701,7 +701,7 @@ mod tests {
         // between the two opposing headings must not flip the axis.
         for pair in [guides, [guides[1], guides[0]]] {
             assert_eq!(
-                samples(&area, &index::Index::new(&pair)),
+                samples(&area, &index::Index::from_um(&pair)),
                 [(0, 4), (180_000, 3)].into()
             );
             assert_eq!(votes(&area, &pair, true), [BridgeDirection(90_000)]);

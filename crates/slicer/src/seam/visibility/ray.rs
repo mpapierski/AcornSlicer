@@ -4,8 +4,8 @@
 //! volumes in the classic single-mesh path. Tree traversal and ray
 //! tests follow the same tag's AABBTreeIndirect.hpp (Prusa Research
 //! and libigl contributors, Möller–Trumbore triangle intersection).
-use super::super::index::select_median;
 use super::{Sample, cross, unit};
+use crate::geometry::select_median;
 use glam::{DVec3, Vec3, Vec3A};
 use mesh::{Aabb, Mesh};
 
