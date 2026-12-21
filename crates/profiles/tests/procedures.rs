@@ -357,7 +357,8 @@ fn installed_jobs_inspect_procedures() {
         let a = preview(&s, &r, &j, &p, Sequence::ByLayer);
         assert_eq!(a.plan.planning.bead_shape, slicer::BeadShape::Rounded);
         assert!(a.plan.planning.bridges.enabled);
-        assert_eq!(a.plan.planning.plane_side, mesh::PlaneSide::Solid);
+        assert_eq!(a.plan.planning.section_z, slicer::SectionZ::Centered);
+        assert_eq!(a.plan.planning.plane_side, mesh::PlaneSide::Below);
         if model.contains("X1 Carbon") {
             assert_eq!(a.plan.planning.bridges.nozzle_um, 400);
             assert_eq!(a.plan.planning.machine.speed.bridge_mm_s, 50);

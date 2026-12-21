@@ -1653,6 +1653,7 @@ fn main() -> Result<(), String> {
         "bottom_layers": o.strength.bottom_layers,
         "layer_height": o.slice.layer_height,
     });
+    ours["settings"]["section_z"] = json!(format!("{:?}", o.planning.section_z));
     ours["settings"]["loop_direction"] = json!(format!("{:?}", o.planning.loop_direction));
     ours["settings"]["detect_overhang_wall"] =
         json!(o.planning.classic.map(|s| s.detect_overhang_wall));

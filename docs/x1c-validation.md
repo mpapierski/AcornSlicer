@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#results-on-86-parts) covers 86 parts in
+The [latest comparison](#results-on-90-parts) covers 90 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -2567,3 +2567,93 @@ The independent readers verified 104 listings, including both Benchy
 routes. The 51 accepted candidate parts contain 2,666,056 deposits
 and 30,926 retraction pairs on 4,272 layers. All 16,784 bridge moves
 passed contact checks.
+
+## Centered cuts, hole openings and wall chords
+
+### Which layer owns a horizontal face
+
+Studio [centers the model](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Model.cpp#L3527)
+before [intersecting the mesh](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/TriangleMeshSlicer.cpp#L195-L225).
+The two decisions in [Cut](../crates/slicer/src/stages.rs) are independent.
+`SectionZ::Centered` subtracts the bounding box center in single precision
+and restores the translated center at the [intersection](../crates/mesh/src/slice.rs).
+This preserves the original welded indices for topology and visibility.
+`PlaneSide::Below` resolves a remaining exact tie in favor of the material
+just below the plane. An upper face stays on that layer. A new bottom
+starts on the next one. Imported Bambu profiles use both choices. Both
+participate in the cut key and the X1C export check. Direct coordinates
+remain the default for other callers.
+
+On the perforated part, bases at 1.7, 4.5 and 5.5 mm move from layers 9,
+23 and 28 to 10, 24 and 29. The spurious layer 31 disappears. Choosing
+the side alone left a turn short of support by 13.356 µm. On Benchy,
+the nominal 0.3 mm bottom becomes 0.299999237 mm in the centered frame
+and stays on layer 2. A deck at 8.5 mm stays on layer 43.
+
+### Hole contours and printable curves
+
+The [post-gap opening](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PerimeterGenerator.cpp#L1392-L1418)
+goes through [closed contour simplification](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ExPolygon.cpp#L231-L250).
+On a clockwise hole with a flat minimum, the left endpoint starts the
+split. Restoring that vertex in [the fill interior](../crates/slicer/src/geometry/fine.rs)
+raised exact agreement with a pinned C++ replay from 307 to 516 of 516
+procedural cases and from two to eight of eight captured contours.
+A changed opening can change the nearest-guide votes. One heading moved
+from 172.345° to 6.355°, close to Studio's 6.33°.
+
+Studio can keep circular arcs. Our [Classic wall projection](../crates/slicer/src/classic/arcs.rs)
+must also pass checks on the final linear segments. If rounding fails,
+retry the same fitted circle and endpoints with one, two, four or more
+extra chords. Reserve half a grid diagonal for rounding and respect
+the minimum segment length. Each proposal must still pass circle and
+two-way contour checks. A 5 mm radius test needs 14 chords instead
+of 13. A larger control exhausts the retries and retains its source.
+In an isolated Benchy replay, 96 additional outer and 85 additional
+inner arcs passed on 98 layers. Every previously accepted projection
+was identical. Two changed walls invalidate sparse connections under
+the existing clearance rule. See [the layer measurements](benchy-x1c.md#centered-cuts-hole-openings-and-wall-chords).
+
+### Results on 90 parts
+
+The previous build `75a348d9ed19` reproduced all 86 earlier results.
+Four synthetic controls were frozen under manifest `9920ad672816` before
+generating fixed-axis references. They add geometry and midpoint tests
+without adding a new real-world family.
+
+| Control | Layers | Previous difference, mm² | New difference, mm² | Travel error, mm | Pair error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Open sector | 19 | 37.322 | 37.322 | +3.730 | 0 |
+| Punched link | 13 | 16.143 | 16.143 | −28.836 | +1 |
+| Stepped bushing | 26 | 440.601 | 38.540 | −170.704 | −5 |
+| Twin-pier shelf | 39 | 250.645 | 0.452 | −0.949 | 0 |
+
+Both builds accepted 55 parts. Only the 54 accepted by both enter the
+paired totals below, over 4,271 physical layers. The first two rows sum
+symmetric differences. Remaining rows sum absolute errors per layer.
+
+| Paired error | Previous | New | Parts improved | Parts worse |
+| --- | ---: | ---: | ---: | ---: |
+| Overall footprint, mm² | 5,575.552 | 3,857.869 | 35 | 7 |
+| Bridge footprint, mm² | 3,643.904 | 2,031.876 | 9 | 1 |
+| Extruding path, mm | 7,285.515 | 3,126.058 | 31 | 10 |
+| Filament, mm | 263.699 | 118.591 | 29 | 12 |
+| Travel, mm | 27,066.810 | 26,051.465 | 18 | 21 |
+| Retraction pairs | 1,401 | 1,219 | 13 | 3 |
+
+The perforated part improved from 594.367 to 13.899 mm². The cap
+regressed from 724.929 to 752.422 mm² and the wheel from 371.981
+to 377.205 mm². The enclosure improved from 383.900 to 152.644 mm²
+but traveled 870.651 mm farther than Studio.
+
+Three diagnostics changed. The holder now passes after the hole
+correction resolved an unsupported turn on layer 22. The clamp now
+blocks on layer 9. Both the new geometry and Studio's listing reach
+3.099 mm beyond support there, exceeding our 3 mm cantilever limit.
+The power part remains blocked on layer 16, with eight unsupported
+bridges instead of four after Z centering. The other 33 blocked cases
+have identical diagnostics.
+
+Both independent readers verified 112 listings including the two
+Benchy routes. The 55 accepted parts in build `ff9bcaf6711b` had
+2,926,614 deposits, 31,935 retraction pairs and 18,280 bridge moves
+on 4,346 layers. No bridge contact check failed on those listings.

@@ -212,7 +212,10 @@ impl Arc {
     fn segments(&self, tol: f64) -> usize {
         // Bound chord error by the smaller of one grid unit and a
         // quarter of the requested normal deviation.
-        let error = (tol * 0.25).min(1.0);
+        self.chord_count((tol * 0.25).min(1.0))
+    }
+
+    fn chord_count(&self, error: f64) -> usize {
         let angle = 2. * (1. - error / self.circle.radius).clamp(-1., 1.).acos();
         (self.sweep.abs() / angle).ceil() as usize
     }
@@ -289,26 +292,65 @@ impl WallArc {
         (self.arc.sweep * 1_000_000.).round() as i64
     }
 
+    fn sample(&self, span: &[Point], count: usize) -> Option<Ring> {
+        let path = self.arc.sample(span, count)?;
+        path.array_windows()
+            .all(|[a, b]| length(*a, *b) >= crate::resolution::MIN_SPLIT)
+            .then_some(path)
+    }
+
+    fn length_limit(&self) -> usize {
+        (self.arc.sweep.abs() * self.arc.circle.radius / crate::resolution::MIN_SPLIT) as usize
+    }
+
+    fn checked(&self, span: &[Point], chords: Ring, tolerance: f64) -> Option<Ring> {
+        self.arc.circle.error(&chords, tolerance, Grid::Object)?;
+        follows(span, &chords, tolerance).then_some(chords)
+    }
+
     pub fn chords(&self, closed: &[Point], tolerance: f64) -> Option<Ring> {
         let span = &closed[self.start..=self.end];
         // A tight turn can need many tiny G1s to match a circle within
         // one grid step. Use the same minimum added segment as the wall
         // band splitter. Keep the original edges if this would put any
         // part of the projected path outside the configured tolerance.
-        let minimum = crate::resolution::MIN_SPLIT;
-        let length_limit = (self.arc.sweep.abs() * self.arc.circle.radius / minimum) as usize;
-        let n = self.arc.segments(tolerance).min(length_limit);
+        let n = self.arc.segments(tolerance).min(self.length_limit());
         // Quantization and curvature can make a chord slightly shorter
         // than its share of arc length. Reduce the count before falling
         // back, then audit the actual rounded chords.
-        let chords = (2..=n).rev().find_map(|count| {
-            let path = self.arc.sample(span, count)?;
-            path.array_windows()
-                .all(|[a, b]| length(*a, *b) >= minimum)
-                .then_some(path)
-        })?;
-        self.arc.circle.error(&chords, tolerance, Grid::Object)?;
-        follows(span, &chords, tolerance).then_some(chords)
+        let chords = (2..=n).rev().find_map(|count| self.sample(span, count))?;
+        self.checked(span, chords, tolerance)
+    }
+
+    /// Studio stores the circular move. Our straight wall moves must
+    /// also follow the source after rounding to the micrometre grid.
+    /// Keep the exact fit and endpoints when refining the projection.
+    pub fn wall_chords(&self, closed: &[Point], tolerance: f64) -> Option<Ring> {
+        if let Some(path) = self.chords(closed, tolerance) {
+            return Some(path);
+        }
+        let span = &closed[self.start..=self.end];
+        let n = self.arc.segments(tolerance);
+        // Reserve half a grid diagonal for rounding interior vertices
+        // in the one-micrometre chord budget. Stop there or at the
+        // minimum segment length. Increasing the count is not monotone
+        // after rounding, so test each proposed path in both directions.
+        let limit = self
+            .arc
+            .chord_count(1. - std::f64::consts::FRAC_1_SQRT_2)
+            .min(self.length_limit());
+        let mut count = n;
+        let mut extra = 1;
+        while count < limit {
+            count = (n + extra).min(limit);
+            if let Some(path) = self.sample(span, count)
+                && let Some(path) = self.checked(span, path, tolerance)
+            {
+                return Some(path);
+            }
+            extra *= 2;
+        }
+        None
     }
 
     pub fn allows_chord(&self, a: Point, b: Point, tolerance: f64) -> bool {
@@ -580,6 +622,50 @@ mod tests {
                 assert!(arcs[0].chords(&curve, 40.).is_none());
                 curve.reverse();
             }
+        }
+    }
+
+    fn regular_arc(radius_um: i64, last: usize, direction: f64) -> (Ring, Ring) {
+        let section: Ring = (0..=last)
+            .map(|i| {
+                let (s, c) = (direction * TAU * i as f64 / 96.).sin_cos();
+                [c, s].map(|v| (v * SCALE * radius_um as f64).round() as i64)
+            })
+            .collect();
+        let printed = section
+            .iter()
+            .map(|p| p.map(|x| (x as f64 / SCALE).round() as i64))
+            .collect();
+        (section, printed)
+    }
+
+    #[test]
+    fn wall_projection_refines_a_rejected_chord_sequence_on_the_same_circle() {
+        for direction in [-1., 1.] {
+            let (section, printed) = regular_arc(5000, 8, direction);
+            let arcs = fine_wall_arcs(&section, 12.);
+            let [fit] = &arcs[..] else { panic!() };
+            assert_eq!((fit.start, fit.end), (0, 8));
+            assert_eq!(fit.center_nm(), [-323510, -86680 * direction as i64]);
+            assert_eq!(fit.sweep_urad(), 491035 * direction as i64);
+            let nominal = fit.arc.sample(&printed, 13).unwrap();
+            assert!(!follows(&printed, &nominal, 12.));
+            assert!(fit.chords(&printed, 12.).is_none());
+            let result = fit.wall_chords(&printed, 12.).unwrap();
+            assert_eq!(result, fit.arc.sample(&printed, 14).unwrap());
+            assert!(follows(&printed, &result, 12.));
+            assert!(fit.arc.circle.error(&result, 12., Grid::Object).is_some());
+            assert!(result.array_windows().all(|[a, b]| length(*a, *b) >= 100.));
+        }
+    }
+
+    #[test]
+    fn a_valid_circle_can_still_require_the_original_facets() {
+        for direction in [-1., 1.] {
+            let (section, printed) = regular_arc(22000, 96, direction);
+            let fit = fine_wall_arcs(&section, 12.).remove(0);
+            assert_eq!((fit.start, fit.end), (0, 95));
+            assert!(fit.wall_chords(&printed, 12.).is_none());
         }
     }
 

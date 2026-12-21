@@ -331,7 +331,7 @@ impl Stage for ClassicResolution {
     );
     type Output = WallContours;
     const NAME: &'static str = "Simplify Classic walls";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
 
     fn settings(&self) -> String {
         self.0.settings() + " · fit Classic arcs on section samples and verify printable chords"
@@ -446,7 +446,7 @@ fn project(
             let mut closed = input.loops[wall].points.clone();
             closed.push(closed[0]);
             for fit in arcs {
-                let Some(chords) = fit.chords(&closed, tolerance) else {
+                let Some(chords) = fit.wall_chords(&closed, tolerance) else {
                     continue;
                 };
                 // The endpoints were protected during simplification.

@@ -471,6 +471,26 @@ fn installed_air_span_must_fit_the_checked_envelope_and_follow_the_banks() {
 }
 
 #[test]
+fn installed_export_requires_both_reviewed_section_choices() {
+    let Some((mut registry, job)) = installed() else {
+        return;
+    };
+    let engine = Slicer::default();
+    let cancel = AtomicBool::new(false);
+    let plate = block();
+    for (frame, side) in [
+        (slicer::SectionZ::Direct, mesh::PlaneSide::Below),
+        (slicer::SectionZ::Centered, mesh::PlaneSide::Solid),
+    ] {
+        let process = &mut registry.processes.get_mut(&job.process).unwrap().data;
+        process.section_z = frame;
+        process.plane_side = side;
+        let result = export_x1c(&engine, &registry, &job, &plate, &cancel);
+        assert!(result.err().unwrap().contains("geometry"));
+    }
+}
+
+#[test]
 fn export_rechecks_bounds_even_when_mesh_and_motion_are_cached() {
     let Some((registry, job)) = installed() else {
         return;

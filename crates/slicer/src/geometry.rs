@@ -86,9 +86,9 @@ fn restore_hole_start(contour: &mut [Point]) {
     }
 }
 
-/// PrintObject.cpp 3191, 3539. Studio obtains the bridge vote contours
-/// from union_ex, then skips the implicit closing edge while sampling.
-/// Keep this ordering local to those samples, outside published masks.
+/// Restore the PolyTree opening where Studio reads ExPolygon contours
+/// in order (bridge samples and post-gap infill simplification). Keep
+/// the published masks canonical.
 pub(crate) fn scan_expolygon_contours(input: &[Ring]) -> Result<Vec<Ring>> {
     let mut contours = scan_contours(input)?;
     for contour in &mut contours {
@@ -183,22 +183,6 @@ pub(crate) fn douglas_peucker(r: &[Point], tolerance: f64, closed: bool) -> Ring
         result.push(r[n - 1]);
     }
     result
-}
-
-/// Start closed simplification at the union sweep's opening vertex.
-/// A canonical start is useful for hashing but can change the initial
-/// Douglas-Peucker split. Keep the original material if a ring vanishes.
-pub(crate) fn simplify_regions(source: &[Ring], tolerance: f64) -> Result<Vec<Ring>> {
-    let mut reduced = scan_contours(source)?;
-    for ring in &mut reduced {
-        simplify_contour(ring, tolerance);
-    }
-    let result = normalize(&reduced)?;
-    Ok(if result.len() == source.len() {
-        result
-    } else {
-        source.to_vec()
-    })
 }
 
 /// Both inputs are normalized material with oppositely wound holes.

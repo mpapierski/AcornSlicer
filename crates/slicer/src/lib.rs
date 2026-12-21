@@ -100,8 +100,8 @@ pub use skin::FillAreas;
 use skin::{Side, SolidLines, SplitFill};
 use stages::{Classic, Cut, Normalize, Rectilinear, Source};
 pub use stages::{
-    Contour, Contours, Cuts, Direction, InfillPaths, LINE_WIDTH_UM, Perimeters, Regions, SkinRun,
-    Wall, WallPaths,
+    Contour, Contours, Cuts, Direction, InfillPaths, LINE_WIDTH_UM, Perimeters, Regions, SectionZ,
+    SkinRun, Wall, WallPaths,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
@@ -688,6 +688,7 @@ impl Slicer {
             let mesh = Port::source("Mesh", assets[&id].clone());
             let cut = mesh.then(Cut {
                 side: planning.plane_side,
+                section_z: planning.section_z,
                 heights,
                 z_bits: object.offset[2].to_bits(),
             });

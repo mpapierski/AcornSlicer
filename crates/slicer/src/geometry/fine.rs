@@ -70,10 +70,35 @@ impl FineRegions {
     }
 
     pub(crate) fn simplified(self, tolerance_um: f64) -> Result<Self> {
+        self.simplify_from(tolerance_um, super::scan_contours)
+    }
+
+    /// PerimeterGenerator.cpp:1392–1418. The result of the post-gap
+    /// difference is a collection of ExPolygons. ExPolygon::simplify_p
+    /// repeats each opening point to start the closed Douglas-Peucker split.
+    pub(crate) fn simplified_fill(self, tolerance_um: f64) -> Result<Self> {
+        self.simplify_from(tolerance_um, super::scan_expolygon_contours)
+    }
+
+    fn simplify_from(
+        self,
+        tolerance_um: f64,
+        scan: fn(&[Ring]) -> Result<Vec<Ring>>,
+    ) -> Result<Self> {
         if tolerance_um == 0. {
             return Ok(self);
         }
-        super::simplify_regions(&self.0, tolerance_um * SCALE as f64).map(Self)
+        let mut reduced = scan(&self.0)?;
+        for ring in &mut reduced {
+            super::simplify_contour(ring, tolerance_um * SCALE as f64);
+        }
+        let result = super::normalize(&reduced)?;
+        // Keep the original material if a ring vanishes.
+        Ok(if result.len() == self.0.len() {
+            Self(result)
+        } else {
+            self
+        })
     }
 
     /// Test individual signed contours in squared working units.
@@ -596,6 +621,32 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn post_gap_simplification_starts_at_the_expolygon_hole_opening() {
+        let outer = vec![
+            [-800000, -800000],
+            [800000, -800000],
+            [800000, 800000],
+            [-800000, 800000],
+        ];
+        let mut hole = vec![
+            [0, 1000],
+            [0, 200000],
+            [400000, 200000],
+            [400000, 0],
+            [600, 0],
+        ];
+        // Clipper 6.2.9 BuildResult2, then ExPolygon::simplify_p.
+        let expected = vec![[600, 0], [0, 200000], [400000, 200000], [400000, 0]];
+        let expected = super::super::normalize(&[outer.clone(), expected]).unwrap();
+        for _ in 0..hole.len() {
+            let cut = FineRegions(vec![outer.clone(), hole.clone()]);
+            assert_eq!(cut.clone().simplified_fill(12.5).unwrap().0, expected);
+            assert_eq!(cut.clone().simplified_fill(0.).unwrap().0, cut.0);
+            hole.rotate_left(1);
+        }
     }
 
     #[test]

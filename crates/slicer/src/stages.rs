@@ -251,9 +251,19 @@ fn ring_bytes(r: &Ring) -> usize {
     r.capacity() * size_of::<Point>()
 }
 
+/// How to transform vertex heights before intersecting the layer planes.
+/// The tie policy is a separate choice, applied after this transform.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SectionZ {
+    #[default]
+    Direct,
+    Centered,
+}
+
 #[derive(Hash)]
 pub struct Cut {
     pub side: mesh::PlaneSide,
+    pub section_z: SectionZ,
     pub heights: Heights,
     pub z_bits: u32,
 }
@@ -261,12 +271,13 @@ impl Stage for Cut {
     type Input = Source;
     type Output = Cuts;
     const NAME: &'static str = "Contours";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         format!(
-            "{:.2} mm · first {:.2} mm · {:?} at ties · mesh-centred 10 nm detail",
+            "{:.2} mm · first {:.2} mm · {:?} Z · {:?} at ties · mesh-centred 10 nm detail",
             self.heights.normal_um as f32 / 1000.,
             self.heights.first_um as f32 / 1000.,
+            self.section_z,
             self.side
         )
     }
@@ -298,14 +309,15 @@ impl Stage for Cut {
         // and TriangleMeshSlicer::transform_mesh_vertices_for_slicing. A
         // float endpoint is centred before scaling. Even a one-unit change
         // here can change a later Douglas–Peucker split at the shell edge.
-        let [cx, cy, _] = bounds.center();
-        let mesh::GridSections { sections, rings } = mesh::slice_mesh_with_grid_at(
+        let [cx, cy, cz] = bounds.center();
+        let mesh::GridSections { sections, rings } = mesh::slice_mesh_in_frame(
             &mesh.positions,
             [0., 0., z],
             &planes,
             self.side,
             std::num::NonZeroU32::new((1000 * CutOffset::SCALE) as u32).unwrap(),
             [cx, cy],
+            (self.section_z == SectionZ::Centered).then_some(cz),
         );
         let audit = sections.audit;
         for ((cuts, extras), grid) in sections.layers.into_iter().zip(sections.omitted).zip(rings) {
@@ -619,6 +631,7 @@ mod cut_tests {
         let mesh = Mesh::cuboid([8192.25, -16384.125, 0.], [8194.25, -16383.125, 0.2]);
         let cuts = Cut {
             side: mesh::PlaneSide::default(),
+            section_z: SectionZ::default(),
             heights: mesh::SliceSettings::default().into(),
             z_bits: 0_f32.to_bits(),
         }
@@ -644,6 +657,7 @@ mod cut_tests {
             mesh.normals.extend(bar.normals);
             Cut {
                 side: mesh::PlaneSide::default(),
+                section_z: SectionZ::default(),
                 heights: mesh::SliceSettings::default().into(),
                 z_bits: 0_f32.to_bits(),
             }
@@ -700,6 +714,7 @@ mod cut_tests {
         let source = Source::new(Arc::new(Mesh::cuboid([0.; 3], [8., 4., 1.])));
         let cuts = Cut {
             side: mesh::PlaneSide::default(),
+            section_z: SectionZ::default(),
             heights: mesh::SliceSettings::default().into(),
             z_bits: 0_f32.to_bits(),
         }

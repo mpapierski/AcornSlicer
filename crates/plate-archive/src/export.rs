@@ -58,7 +58,8 @@ fn profile(p: Planning, s: Strength) -> Result<()> {
         || p.infill_overlap_percent != 15
         || p.elephant_foot_um != 150
         || p.wall_resolution.max_deviation_um != 12
-        || p.plane_side != mesh::PlaneSide::Solid
+        || p.section_z != slicer::SectionZ::Centered
+        || p.plane_side != mesh::PlaneSide::Below
         || p.sequence != slicer::Sequence::ByLayer
         || p.bridges.nozzle_um != 400
         || p.bridges.flow_permille != 1000
@@ -228,6 +229,7 @@ impl Stage for Policy {
     type Input = Result<mesh::ObjectId>;
     type Output = Decision;
     const NAME: &'static str = "X1C profile";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Single object · Standard 0.20 mm · PLA Basic · textured PEI".into()
     }

@@ -591,10 +591,10 @@ impl Stage for Interior {
     );
     type Output = FillBoundary;
     const NAME: &'static str = "Fill area";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         format!(
-            "After gap fill · half of last wall spacing · {} µm resolution",
+            "After gap fill · simplify outer and hole contours · half of last wall spacing · {} µm resolution",
             self.0
         )
     }
@@ -605,7 +605,7 @@ impl Stage for Interior {
             .polygons()
             .difference(&FinePolygons::new(covered))?
             .grid()
-            .simplified(f64::from(self.0))?;
+            .simplified_fill(f64::from(self.0))?;
         let mut fill = remainder
             .polygons()
             .grow(-(*pitch as f64) / 2.)?

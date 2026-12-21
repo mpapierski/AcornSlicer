@@ -563,6 +563,57 @@ fn a_coplanar_step_obeys_the_vertex_policy_after_rounding_the_midplane_once() {
 }
 
 #[test]
+fn centered_height_and_face_ties_are_independent_cut_inputs() {
+    use mesh::PlaneSide::{Below, Solid};
+    use slicer::SectionZ::{Centered, Direct};
+
+    // The top at 0.3 becomes 0.29999995 after the two f32 transforms.
+    // The underside at 0.5 remains an exact tie. The third island sets
+    // the mesh center at 1.5 and supplies an unchanged section above it.
+    let mut steps = Mesh::cuboid([0.; 3], [4., 4., 0.3]);
+    for (x, z) in [(6., 0.5), (12., 0.)] {
+        let tower = Mesh::cuboid([x, 0., z], [x + 4., 4., 3.]);
+        for &[a, b, c] in tower.positions.as_chunks::<3>().0 {
+            steps.push_triangle(a, b, c);
+        }
+    }
+    let mut plate = Plate::default();
+    plate.add("steps", steps).unwrap();
+    let s = Slicer::default();
+    let slice = |section_z, plane_side| {
+        let plan = s.plan_with(
+            &plate,
+            SliceSettings::default(),
+            no_skins(),
+            &HashMap::new(),
+            slicer::Planning {
+                plane_side,
+                section_z,
+                ..Default::default()
+            },
+        );
+        s.slice(plan, &AtomicBool::new(false)).unwrap()
+    };
+    for (frame, side, expected, computed) in [
+        (Direct, Below, [2, 1], 1),
+        (Centered, Below, [1, 1], 1),
+        (Centered, Solid, [1, 2], 1),
+        (Centered, Below, [1, 1], 0),
+        (Direct, Below, [2, 1], 0),
+    ] {
+        let r = slice(frame, side);
+        let b = &r.plan.branches[0];
+        assert_eq!(r.run.stats(&b.cut.node).computed, computed);
+        assert_eq!([r.layers[1].contours, r.layers[2].contours], expected);
+        assert_eq!(r.layers[3].contours, 2);
+        if frame == Centered {
+            // Both shapes are already cached from the same object.
+            assert_eq!(r.run.stats(&b.perimeters.node).computed, 0);
+        }
+    }
+}
+
+#[test]
 fn recutting_at_new_heights_preserves_identical_local_paths() {
     let mut p = Plate::default();
     p.add("block", block(20.)).unwrap();

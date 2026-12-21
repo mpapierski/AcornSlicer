@@ -38,6 +38,74 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Centered cuts, hole openings and wall chords
+
+The [source and cross-model checks](x1c-validation.md#centered-cuts-hole-openings-and-wall-chords)
+cover the Z transform, ownership of horizontal faces, the opening used
+to simplify a hole after gap fill and projection of fitted Classic arcs.
+Both readers measured the same Studio listing on 240 physical layers.
+
+| Studio routing | Our listing | Studio | Difference | Sum of absolute layer errors |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,034.365 | 119,052.251 | −17.886 | 99.021 |
+| Filament, mm | 3,859.657462 | 3,861.360010 | −1.702548 | 3.447844 |
+| Travel, mm | 28,805.803 | 28,730.056 | +75.748 | 844.835 |
+| Retraction pairs | 2,221 | 2,199 | +22 | 58 |
+
+Footprint intersection over union is **99.845698%**. The symmetric
+difference of **73.799 mm²** comprises 31.473 mm² only here and
+42.326 mm² only in Studio. Shared material assigned different features
+totals 0.860 mm². Features can overlap. Absolute errors by layer and
+feature total 116.984 mm of path and 4.128680 mm of filament.
+
+| Feature | Intersection over union, % | Difference, mm² | Path error, mm | Filament error, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Bottom surface | 99.0645 | 1.804 | −1.519 | −0.059069 |
+| Bridge | 99.3170 | 13.378 | −18.086 | −1.068885 |
+| Floating vertical shell | 98.9771 | 21.560 | +28.422 | +0.401489 |
+| Gap infill | 99.5240 | 16.324 | −4.789 | −0.166298 |
+| Inner wall | 99.7522 | 33.224 | −1.380 | −0.043865 |
+| Internal solid infill | 99.6851 | 19.752 | +7.494 | +0.144134 |
+| Outer wall | 99.5854 | 56.825 | −6.881 | −0.210829 |
+| Overhang wall | 96.8404 | 3.170 | +5.698 | +0.189213 |
+| Sparse infill | 99.7286 | 20.392 | −27.196 | −0.901825 |
+| Top surface | 99.9361 | 1.376 | +0.350 | +0.013387 |
+
+Compared with [native band clipping and loop openings](#native-band-clipping-and-loop-openings),
+98 layer footprints improved, 23 worsened and 119 stayed unchanged.
+A few lost or changed sparse connections outweigh many smaller wall
+improvements. Travel rose 58.955 mm. The new net error combines
+460.292 mm of extra travel and 384.544 mm less travel on other layers.
+
+| Cumulative changes | Footprint error, mm² | Path error, mm | Travel error, mm | Pair error |
+| --- | ---: | ---: | ---: | ---: |
+| Prior build | 71.121 | −10.236 | +16.793 | +19 |
+| Refine wall chords | 72.542 | −18.178 | +65.705 | +20 |
+| Restore hole openings | 72.542 | −18.178 | +65.705 | +20 |
+| Center Z and sample ties from below | 73.799 | −17.886 | +75.748 | +22 |
+
+The previous turns on layers 28 and 33 cleared the inner walls by
+341.814 and 339.753 µm. On the new printed chords those distances
+are 333.433 and 333.209 µm, below the required 334 µm. Layer 33
+alone gained 41.290 mm of travel and one retraction. On layer 36 a
+different neighboring pair connects. Both alternatives clear the
+wall. This changes where the next layer starts. Travel counts on
+the layer it reaches.
+
+The independent bridge check found no missed contacts on our 1,527
+moves. The same check on Studio's 1,498 moves found seven unsupported
+interior turns affecting 13 moves on layers 20, 39 and 70. All of
+Studio's free chain ends land. Layer 20 accounts for 7.249 mm² of
+the bridge footprint difference and 16.153 mm of the path deficit.
+Reproducing those exact turns against the same support would fail the
+existing check. A contact check alone cannot predict printed quality.
+
+Default **Shorter** routing traveled 27,622.889 mm with 2,159 pairs.
+Both listings deposited the same 137,768 segments with no detached
+or cantilever layers. A shutdown template edit reused all 240 layers
+of Classic wall simplification, bridge rows, narrow strokes, solid
+strokes, solid continuity and shell seams.
+
 ### Native band clipping and loop openings
 
 The [band and loop controls](x1c-validation.md#native-band-clipping-and-loop-openings)

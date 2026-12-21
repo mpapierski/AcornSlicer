@@ -381,11 +381,27 @@ pub fn slice_mesh_with_grid_at(
     units_per_mm: std::num::NonZeroU32,
     origin: [f32; 2],
 ) -> GridSections {
+    slice_mesh_in_frame(positions, offset, planes, side, units_per_mm, origin, None)
+}
+
+/// Cut an object with an optional single-precision Z transform. The
+/// center is in the input mesh's frame. Plane heights stay in plate
+/// coordinates. Unlike the XY grid origin, this affects *both* cuts.
+pub fn slice_mesh_in_frame(
+    positions: &[Vec3],
+    offset: Vec3,
+    planes: &[f32],
+    side: PlaneSide,
+    units_per_mm: std::num::NonZeroU32,
+    origin: [f32; 2],
+    z_center: Option<f32>,
+) -> GridSections {
     let mut rings = vec![vec![]; planes.len()];
     let origin = origin.map(f64::from);
     let grid = Grid {
         scale: units_per_mm.get() as f32,
         origin,
+        z_center,
         shift: origin.map(|x| (x * f64::from(units_per_mm.get())).round() as i64),
         rings: &mut rings,
     };
@@ -396,6 +412,7 @@ pub fn slice_mesh_with_grid_at(
 struct Grid<'a> {
     scale: f32,
     origin: [f64; 2],
+    z_center: Option<f32>,
     shift: [i64; 2],
     rings: &'a mut [Vec<Vec<[i64; 2]>>],
 }
@@ -442,7 +459,21 @@ fn slice_mesh_with(
     mut detail: Option<Details<'_>>,
     cancel: &AtomicBool,
 ) -> Option<Vec<Vec<Polyline>>> {
-    let welded = Welded::new(positions, offset, cancel)?;
+    let z_center = detail.as_ref().and_then(|d| d.grid.as_ref()?.z_center);
+    let mut local = offset;
+    if z_center.is_some() {
+        local[2] = 0.;
+    }
+    let mut welded = Welded::new(positions, local, cancel)?;
+    if let Some(center) = z_center {
+        // ModelVolume::center_geometry_after_creation and
+        // transform_mesh_vertices_for_slicing each round once to float.
+        // Preserve the original topology for welding and shell audits.
+        let translation = center + offset[2];
+        for vertex in &mut welded.vertices {
+            vertex[2] = f64::from((vertex[2] as f32 - center) + translation);
+        }
+    }
     let mut result = vec![Vec::new(); planes.len()];
     let mut sampled = audit.as_ref().map(|_| vec![false; welded.triangles.len()]);
 

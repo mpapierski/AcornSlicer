@@ -14,6 +14,7 @@ pub struct Planning {
     pub job: crate::JobSettings,
     pub acceleration: crate::AccelerationSettings,
     pub plane_side: mesh::PlaneSide,
+    pub section_z: crate::SectionZ,
     /// Per-layer morphological closing after cutting. Zero leaves open cracks.
     pub slice_closing_radius_um: u32,
     pub bridges: crate::BridgeSettings,
