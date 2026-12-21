@@ -1,7 +1,10 @@
-# Experimental slicer
+# AcornSlicer
 
-A 3D-printing slicer UI experiment: Rust, [GPUI](https://gpui.rs) 0.3 for the
-interface, wgpu (Metal) for a hardware-rendered plate viewport.
+An incremental 3D-printing slicer written in Rust, with a
+[GPUI](https://gpui.rs) 0.3 interface and a wgpu (Metal) plate viewport.
+
+**Same inputs, same toolpaths.** AcornSlicer aims to make slicing
+deterministic. It can reuse work down to individual objects and layers.
 
 ![screenshot](docs/screenshot.jpg)
 
@@ -11,6 +14,83 @@ The [local X1 Carbon export](#local-x1-carbon-g-code-export) writes a
 standalone `.gcode` file for a single, checked PLA Basic configuration.
 Bambu Studio opened the [comparison Benchy](docs/benchy-x1c.md).
 Printer acceptance and actual print quality remain unverified.
+
+## Determinism
+
+Move one of two parts across the plate. The best route between them
+may change, but each part still has the same walls and infill. AcornSlicer
+can reuse those paths and choose the route again. The result should
+agree with slicing the edited plate from scratch.
+
+Three design goals guide this work.
+
+- **Deterministic.** Given the same plate, settings and seeds, a cold
+  slice and an incremental slice should produce the same toolpaths.
+- **Incremental.** Reuse cached results wherever the effective inputs
+  still match, including across identical objects and layers.
+- **Reproducible.** Give randomized steps explicit seeds so their
+  choices can be replayed.
+
+The name reflects a goal for future tree supports. With the same inputs
+and seed, you should get the same tree.
+
+### How it works
+
+Slicing is a graph of typed stages in [`crates/pipeline`](crates/pipeline/src/lib.rs).
+A stage's cache key is a BLAKE3 hash of its Rust type, algorithm version,
+effective settings and input fingerprint. Each output gets its own content
+fingerprint. If a stage runs again and returns identical content, that
+input to the next stage is unchanged. The next stage can reuse its result
+if its other inputs still match and the result is still cached.
+
+The slicer cuts each mesh in a batch, then tracks individual sections.
+Some stages read neighbouring layers or carry state forward. Independent
+objects and layers can run in parallel on the Rayon pool. Concurrent
+requests for the same key share work in progress.
+[Reuse and preview budgets](#reuse-and-preview-budgets) and
+[Layer evaluation](#layer-evaluation) cover the details.
+
+### What holds today
+
+These tests check specific edits with a warm cache. The H2C cases require
+the installed Bambu Studio profiles for both printers.
+
+| Edit | What the test verifies | Test |
+|---|---|---|
+| Move one object in XY | Route selection runs again. Both objects reuse walls, connected infill, local ordering and route candidates. | [`routes.rs`](crates/slicer/tests/routes.rs) |
+| Change only the dialect to Klipper | Only the G-code listing runs again. | [`jobs.rs`](crates/profiles/tests/jobs.rs) |
+| Switch the active H2C tool | Only validation runs again. | [`jobs.rs`](crates/profiles/tests/jobs.rs) |
+| Switch from X1 Carbon to H2C, then to PETG | Both edits preserve the placed deposits. The printer change reruns validation. Restoring the original X1 Carbon job recomputes nothing. | [`jobs.rs`](crates/profiles/tests/jobs.rs) |
+| Change wall resolution from 0 to 12 µm, then undo | Wall simplification runs again. Raw perimeters, skin and infill stay cached. Undo restores the original G-code fingerprint with no recomputation. | [`resolution.rs`](crates/slicer/tests/resolution.rs) |
+| Add islands on one layer with skins off and the infill origin fixed | The mesh is cut again. Only the edited layer recomputes regions, perimeters and infill. Plate and print fingerprints match a cold slice. | [`flow.rs`](crates/slicer/tests/flow.rs) |
+| Change the first layer height of a block | All ten XY sections keep their local paths. The new Z heights change the plate and print fingerprints. | [`flow.rs`](crates/slicer/tests/flow.rs) |
+| Repeat a section or duplicate a part | A 500-layer tower with skins off computes one wall set and two infill directions. A duplicate reuses aligned seams and wall starts. | [`flow.rs`](crates/slicer/tests/flow.rs), [`aligned_seams.rs`](crates/slicer/tests/aligned_seams.rs) |
+
+Seam visibility sampling and monotonic region ordering use fixed seeds
+with a Rust port of [`std::mt19937_64`](crates/slicer/src/mt19937.rs).
+G-code templates that call `random` use a separate
+[seeded generator](crates/gcode-template/tests/evaluation.rs).
+
+### Not claimed yet
+
+| Claim | Status |
+|---|---|
+| Same output with any thread count | Evaluation is parallel, but no test yet compares runs with different thread counts. |
+| Same output in a fresh process | The cold-slice tests create a new slicer in the same process. |
+| Same output on every platform | Cross-platform agreement of floating-point calculations is untested. |
+| Cache that survives restarts | The cache is process-local. Fingerprints use Rust's `Hash` encoding, which has no stable on-disk format. |
+| Seeded tree supports, brim and raft | Not implemented |
+
+### Next
+
+- **Determinism test suite.** Compare intermediate fingerprints, ordered
+  deposits and final G-code bytes across cold and warm runs, edits and
+  undo. Repeat with different thread counts. Compare the output bytes
+  across fresh processes.
+- **Seeded tree supports.** Give supports their own cached branch so an
+  unrelated infill, seam or dialect edit can reuse the tree. Derive
+  random choices from a project seed and stable identifiers. Let users
+  change the seed to try a variation or save it to reproduce a tree.
 
 ## License
 
