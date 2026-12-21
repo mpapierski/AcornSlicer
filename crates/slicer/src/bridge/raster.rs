@@ -262,7 +262,7 @@ impl Stage for Air {
     );
     type Output = BridgePaths;
     const NAME: &'static str = "Air bridge turns";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         "Supported turns · path simplification".into()
     }

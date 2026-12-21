@@ -609,6 +609,43 @@ mod tests {
     }
 
     #[test]
+    fn a_boundary_split_requires_contact_with_the_closed_rounding_cell() {
+        // The contour x = y / 1001 passes through (0.5, 500.5).
+        // Of three successive cells centred at x=0, it crosses the
+        // first, just touches the second and misses the third.
+        for (height, shared) in [(500, true), (501, true), (502, false)] {
+            let a = [0, 0];
+            let b = [1, 1001];
+            let p = [0, height];
+            let body = vec![a, p, [-400, 100], [-400, 0]];
+            let bank = vec![a, b, [-1000, 1001], [-1000, 0], [-400, 0], [-400, 100], p];
+            // Reflect and reverse winding to exercise cuts at both ends
+            // of a contour segment away from the origin.
+            for mirror in [false, true] {
+                let sign = if mirror { -1 } else { 1 };
+                let map = |[x, y]: Point| [sign * x - 3000, y + 2000];
+                let shape = |ring: &Ring| {
+                    let mut ring: Ring = ring.iter().copied().map(map).collect();
+                    if mirror {
+                        ring.reverse();
+                    }
+                    vec![ring]
+                };
+                let edge = if mirror { [b, a] } else { [a, b] }.map(map);
+                let body = shape(&body);
+                let bank = shape(&bank);
+                assert_eq!(rounded_cut(edge[0], edge[1], map(p)), shared);
+                let actual = exposed_crossings(&body, bank, &BTreeSet::from([edge])).unwrap();
+                let expected = if shared { 90_000 } else { 0 };
+                assert_eq!(
+                    direction(&body, &actual).unwrap().0,
+                    BridgeDirection(expected)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn adjacent_projected_banks_share_a_rounded_crossing() {
         let interior = vec![rect([-11000, -1000], [1000, 2700])];
         let body = vec![vec![

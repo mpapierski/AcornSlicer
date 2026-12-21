@@ -1,6 +1,6 @@
 //! Geometric endpoint contact, independent of bridge masks and the
 //! direction chooser. Each bead is a swept disk of its commanded width.
-use crate::{Fill, MoveKind, Position, PrintPlan};
+use crate::{Fill, MoveKind, Point, Position, PrintPlan, geometry};
 use mesh::ObjectId;
 use pipeline::{Result, Stage};
 use std::collections::HashMap;
@@ -14,24 +14,20 @@ pub struct LandingAudit {
     pub unsupported_moves: Vec<usize>,
 }
 
-type XY = [f64; 2];
-fn xy(p: Position) -> XY {
-    [p[0] as f64, p[1] as f64]
+fn xy(p: Position) -> Point {
+    [p[0], p[1]]
 }
 
 struct Stroke {
-    a: XY,
-    b: XY,
-    radius: f64,
+    a: Point,
+    b: Point,
+    width: i64,
     wall: bool,
 }
 
 impl Stroke {
-    fn touches(&self, p: XY, radius: f64) -> bool {
-        let reach = self.radius + radius;
-        (0..2).all(|k| {
-            p[k] > self.a[k].min(self.b[k]) - reach && p[k] < self.a[k].max(self.b[k]) + reach
-        }) && crate::geometry::distance2(p, self.a, self.b) < reach * reach
+    fn touches(&self, p: Point, width: i64) -> bool {
+        geometry::point_in_capsule(p, [self.a, self.b], self.width + width)
     }
 }
 
@@ -54,9 +50,9 @@ impl Layers {
         }
         self.index = Some(layer);
     }
-    fn touches(&self, p: XY, radius: f64) -> bool {
-        self.below.iter().any(|s| s.touches(p, radius))
-            || self.here.iter().any(|s| s.wall && s.touches(p, radius))
+    fn touches(&self, p: Point, width: i64) -> bool {
+        self.below.iter().any(|s| s.touches(p, width))
+            || self.here.iter().any(|s| s.wall && s.touches(p, width))
     }
 }
 
@@ -66,6 +62,7 @@ impl Stage for CheckLandings {
     type Input = PrintPlan;
     type Output = LandingAudit;
     const NAME: &'static str = "Check spans";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Endpoint overlap · previous layer or an earlier wall on the same object".into()
     }
@@ -81,12 +78,12 @@ impl Stage for CheckLandings {
             let stroke = Stroke {
                 a: xy(from),
                 b: xy(m.to),
-                radius: m.width_um as f64 / 2.,
+                width: m.width_um,
                 wall: m.kind.is_wall(),
             };
             if matches!(m.kind, MoveKind::Line(Fill::Bridge | Fill::InternalBridge)) {
-                let start = history.touches(stroke.a, stroke.radius);
-                let end = history.touches(stroke.b, stroke.radius);
+                let start = history.touches(stroke.a, stroke.width);
+                let end = history.touches(stroke.b, stroke.width);
                 out.checked += 1;
                 out.unsupported_starts += usize::from(!start);
                 out.unsupported_ends += usize::from(!end);
@@ -100,5 +97,45 @@ impl Stage for CheckLandings {
     }
     fn bytes(out: &LandingAudit) -> usize {
         size_of::<LandingAudit>() + out.unsupported_moves.capacity() * size_of::<usize>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_contact_at_the_open_capsule_boundary() {
+        let bank = Stroke {
+            a: [4000, 4000],
+            b: [0, 1000],
+            width: 240,
+            wall: false,
+        };
+        // At distance 240 µm a floating projection used to accept
+        // tangency when this 3:4 bank was visited in reverse.
+        assert!(!bank.touches([1600, 2500], 240));
+        assert!(bank.touches([1600, 2500], 241));
+
+        // Beyond a finite track the distance to the round end matters,
+        // even if the point is close to its extended centreline.
+        for b in [[0, 0], [1000, 0]] {
+            let segment = [[0, 0], b];
+            assert!(!geometry::point_in_capsule([-3, 4], segment, 10));
+            assert!(geometry::point_in_capsule([-3, 4], segment, 11));
+        }
+    }
+
+    #[test]
+    fn contact_products_can_exceed_a_single_word_at_the_cut_limit() {
+        let a = [-100_000_000_000, -75_000_000_000];
+        let b = [100_000_000_000, 75_000_000_000];
+        // The 3:4 slope gives an exact normal distance of 4 × 10^9 µm.
+        let p = [0, 5_000_000_000];
+        for segment in [[a, b], [b, a]] {
+            assert!(!geometry::point_in_capsule(p, segment, 8_000_000_000));
+            assert!(geometry::point_in_capsule(p, segment, 8_000_000_001));
+            assert!(!geometry::point_in_capsule(p, segment, 800));
+        }
     }
 }

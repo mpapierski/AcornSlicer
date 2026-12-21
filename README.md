@@ -25,6 +25,10 @@ The [Classic wall stages](crates/slicer/src/classic.rs) adapt Studio's
 [perimeter generator](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PerimeterGenerator.cpp),
 [medial axis](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Geometry/MedialAxis.cpp)
 and [variable-width extrusion](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/VariableWidth.cpp).
+The [narrow solid generator](crates/slicer/src/solid/bands.rs) adapts
+[Studio's Arachne implementation](https://github.com/bambulab/BambuStudio/tree/v02.09.02.62/src/libslic3r/Arachne)
+from Bambu Lab, Prusa Research, Ultimaker and contributors. This applies
+to internal fill even when the perimeter generator is Classic.
 
 ## Crates
 
@@ -257,8 +261,9 @@ motion body or `plan.job` for the complete firmware-independent job.
 ```text
 per object    mesh + Z + layer heights + plane tie policy → batched contours
 
-per layer     contours → regions
+per layer     contours + cut detail → optional slice closing → regions
                            ├─ [footprint] → walls → optional simplification → wall paths
+                           │   Classic option   outer loops → adjacent top limits → remaining walls
                            │                   ├─ Classic residuals → perimeter gaps → variable width paths
                            │                   │                       → gap length → gap coverage
                            │                   └─ interior after coverage → overlap ─┐
@@ -266,53 +271,62 @@ per layer     contours → regions
                            └─ look below → bottom mask ──────────────────────────────┤
                                                            ┌─────────────────────────┘
                                                            ↓
-                                                      split fill
+                                              split fill or prepare surfaces
                                                            ↓
-              optional vertical shell ← adjacent faces + optional wall insets + sparse candidate
-              reinforce fill ← split fill + vertical shell
+              optional vertical shell ← adjacent faces + wall windows + optional fine Classic fill + sparse candidate
+              reinforce fill ← fill partition + vertical shell
+              optional external faces ← reinforced fill + interior
               optional bridge seeds ← adjacent regions + current and preceding fill partitions
-              next internal seeds + original sparse area → provisional sparse lines → sparse guides
-              bridge areas ← seeds + preceding guides + fill window + recent bridge footprints
-              next bridge footprint + current interior and sparse → bridge rims and residual sparse
-              residual sparse → sparse lines → connect infill with sparse area and wall paths
+              next internal seeds + original sparse area → provisional sparse lines → optional guide contours → sparse guides
+              bridge areas ← seeds + preceding guides and turn geometry + fill window + recent bridge footprints
+              next bridge footprint + current fill partition and sparse → bridge rims and residual sparse
+              residual sparse → sparse lines → optional sparse contours → connect infill with wall paths
+              connected sparse paths + sparse mask + walls → optional sparse path fitting
               internal fill + rims + adjacent regions → narrow solids, covered fill and remaining skins
-              narrow solids + covered rows + raw interior + preceding sparse mask → solid strokes
-              solid strokes + raw interior + wall paths → solid continuity
+              narrow solids + raw interior + solid line geometry + nozzle → narrow strokes
+              narrow strokes + covered rows + preceding sparse mask and eligible strands → solid strokes
+              covered fill + next layer's top + solid pitch → sub-top solids
+              solid strokes + sub-top solids + raw interior + wall paths → solid continuity
               solid continuity + preceding sparse strands and mask → shell seams
               shell seams + preceding sparse mask → optional floating shell speed boundaries
               remaining skins → top and bottom lines
-              air spans + directions → air rows → air bridge turns on supported banks
+              monotonic top → rows per island → unfilled top → top gap paths
+              monotonic bottom → fitted rows → contour turns
+              air spans + directions → air rows → air turns on banks or wall beads
               internal spans + directions → internal rows
-              internal rows + walls + previous sparse and solid paths + landing masks → land bridges
+              internal rows + walls + previous sparse, solid and bridge tracks → land bridges
 
 aligned only  object mesh → visibility
               simplified walls + nozzle → seam candidates per layer
               candidates + visibility + slice plane + current and previous regions → seam scores
               all layer scores → object seam alignment → external targets per layer
               external targets + candidates + simplified walls → all wall targets per layer
-per layer     walls + preceding regions and unsplit paths + nozzle → optional wall bands
+per layer     raw and simplified walls + preceding regions and unsplit paths + nozzle → optional wall bands
               walls before band splitting → optional wall nesting
-              final wall loops + speed bands + targets or fixed seam + gap → wall starts
+              final wall loops + speed bands + targets or fixed seam + gap + direction → wall starts
+              trimmed wall bands + perimeter flow → optional overhang beads
               accepted Classic paths + wall starts + seam gap → gap starts
-              wall starts + loops + nesting + gap starts + fill paths + routing → baseline order
-              baseline order + local geometry and nesting → optional route candidates
+              regions → optional Studio island order
+              wall starts + loops + nesting + island order + gap starts + fill paths + routing → local order
+              local order + local geometry and nesting → optional route candidates
               regions + enabled adjacent faces + outer width → optional internal regions
               current and previous regions + base line width → optional hop areas
-              regions + adjacent deposited paths including trimmed walls → optional check islands
+              regions + adjacent deposited paths including overhang beads → optional check islands
               top skin + next regions → optional exposed tops
 plate         nonempty baseline orders + print sequence → schedule
               schedule + candidate endpoints and costs + relative XY → optional route selection
 per layer     selected fill gaps + internal regions + walls + nonzero density → infill crossings
               clear gaps + internal regions + walls + inner width + minimum travel → infill links
-plate         local paths + selected orders + instance IDs + XY offsets → plate paths
-              plate paths + schedule → deposits and gaps
+plate         local paths + overhang beads + selected orders + instance IDs + XY offsets → plate paths
+              plate paths + schedule → deposits, extrusion boundaries and gaps
               gaps + placed infill links + retraction policy → optional retract gaps
               deposits + retract gaps + wipe distance → optional wipe paths
               gaps + decisions + placed hop areas + hop height → optional crossings
               gaps + decisions + wipe paths + crossings + lift settings → transfers
               deposits + transfers → PrintPlan
+              round bridge fits + selected orders + schedule → ordered bridge diameters
 
-machine       PrintPlan + bead shape + extrusion multiplier → extrusion
+machine       PrintPlan + ordered bridge diameters + bead shape + extrusion multiplier → extrusion
               total and peak deposited volume + filament diameter → filament
               PrintPlan + wall bands + unsupported segments + placements → overhangs in print order
               cross-sections + roles + first-layer flags + optional overhang indices + speed settings → speed
@@ -342,7 +356,7 @@ X1 Carbon     runs + time-lapse selection → hook schedule
               final kinematics + retractions → progress
               PrintJob + composition + viewer tags + progress + acceleration + controller limits + linear E mapping + flow limit + firmware + style → G-code
 inspection    listing → block ranges → parallel parsing → ordered state replay
-              body replay + PrintPlan + bead shape + material + limits → check flow
+              body replay + PrintPlan + ordered bridge diameters + bead shape + material + limits → check flow
               body replay + deposits + decisions + transfers + policy → optional check travel
               listing + parsed blocks → control words
               control words + acceleration + controller limits → check limits
@@ -365,7 +379,7 @@ both top and bottom faces on separate islands at the same Z. The default
 `slice_mesh` entry point retains its original half-open rule. Call
 `slice_mesh_on` for explicit control. None of these policies moves the plane.
 
-The slicer rounds local XY to integer micrometres, unions closed contours
+Local XY paths use integer micrometres. The slicer unions closed contours
 using positive winding and offsets each region inward. The outer wall is
 half its width from the edge. Adjacent walls are separated by the mean
 of their pitches. In the native rectangular model, pitch equals width.
@@ -382,9 +396,10 @@ keeps walls and skins.
 Imported Bambu Lab profiles select `BeadShape::Rounded` in Planning.
 For supported lines, a rectangle with two semicircular ends gives a pitch
 of `width − height × (1 − π/4)`, following [Studio's flow geometry](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/Flow.cpp#L175-L203).
-Width must be at least the layer height. Wall offsets and solid spacing
-use pitches rounded to micrometres. Sparse scanlines use Studio's 10 nm
-spacing precision until the final coordinate snaps to micrometres. Their
+Width must be at least the layer height. Classic offsets retain the fractional
+part of the pitch through the wall and fill boundary calculations. Sparse
+scanlines use Studio's 10 nm spacing precision until the final coordinate
+snaps to micrometres. Their
 grid is anchored to the source mesh centre in object space. Extrusion
 uses the unrounded area. Geometry depends on the effective line dimensions for
 each layer, so a change isolated to the first layer can reuse later walls.
@@ -402,21 +417,58 @@ zero walls. Changing overlap reuses the walls and the top and bottom masks.
 (`Planning::elephant_foot_um`) before generating walls and the fill boundary.
 As in [Studio's object slicing](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/PrintObjectSlice.cpp#L2184-L2216),
 this is an inward correction on the bed layer. Zero bypasses the stage.
-The X1C Standard profile requests 0.15 mm. Our implementation compares
-possible line centres before and after the inset and locally protects thin
-islands and necks that would otherwise lose those centres. It rejects a
-correction larger than the first line width. This heuristic does not
-recover details already too small for the wall generator.
+The X1C Standard profile requests 0.15 mm. Classic uses
+[Studio’s local clearance rule](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ElephantFootCompensation.cpp#L544-L624).
+The minimum contour width is the first wall width plus its bead spacing.
+We sample each island and its holes at intervals up to 0.5 mm, divide the
+available clearance between opposing sides and smooth the inset over a
+0.4 mm band. If the result would erase or split an island, we retain its
+original contour. The basic wall generator still protects possible line
+centres directly. Both reject corrections larger than the first line width.
 
 Select layer one in the graph to compare **Regions** with **Footprint**.
 The latter uses `LayerPort::map_first_only`. Later layers pass through their
 original artifacts without an extra computation or polygon copy. Both skin
 masks read the original regions, even when compensation is enabled.
 
+**Slice gap closing radius** under Strength acts on each object's closed
+contours independently, before the wall inset and face masks. The Bambu
+default of 0.049 mm closes slots narrower than 0.098 mm. Zero skips the
+repair. With closing active and **Wall resolution** above 1 µm, the
+[Slice closing stage](crates/slicer/src/geometry/fine.rs) reconstructs the
+closed cuts on a 10 nm grid, closes gaps and simplifies at 2.5 µm.
+The [offset kernel](crates/slicer/src/geometry/fine/offset.rs) removes
+short backtracks, then offsets each contour and hole separately.
+For a corner whose normal changes the offset by less than one working
+unit, it keeps the incoming normal. This also applies during shrinkage.
+A hole with a flat minimum starts at the left endpoint of that edge,
+matching the opening vertex used by Studio's polygon sweep. That choice
+affects which corners survive simplification. The mesh cutter evaluates
+the same welded edges on the working grid. It subtracts the
+[mesh centre](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Model.cpp#L3527-L3545)
+before scaling XY endpoints, interpolates and restores the offset on the
+integer grid. Object placement, the original section and the audit are
+unchanged. Only skipped
+vertices that can change the fine contour enter the fine detail key.
+**Slices → Contours** shows the original cuts. **Slice closing** reports the
+fine result's fingerprint and previews its micrometre projection. **Regions**
+keys that projection separately. Classic wall offsets retain the fine outline
+except where first-layer compensation changed the footprint. See [Studio's mesh slicer](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/TriangleMeshSlicer.cpp#L1933-L1967).
+
 ### Top and bottom skins
 
-For a top depth of three, the top mask on layer 5 contains material on
-layer 5 missing from **any** of layers 6–8. The bottom mask looks down
+For Classic walls, **Only one wall on top** can limit the wall count on
+all exposed tops, just the last layer, or neither. There is a separate
+first-layer switch. The [Classic branch](crates/slicer/src/classic/top.rs)
+caches the first loop. **Top wall limits** uses the neighbouring contours
+only on layers that need the comparison. The cut and the remaining inner
+wall offsets use the same fine centres, preserving the precision of other
+islands when a cap is cut. The default 200% threshold
+expands the upper contour by the greater of the outer pitch and inner
+width on each side. See [Studio’s perimeter generator](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PerimeterGenerator.cpp#L1131-L1191).
+
+With native projection and a top depth of three, the mask on layer 5
+contains material missing from **any** of layers 6–8. The bottom mask looks down
 instead. The slicer treats missing layers beyond the object as air. This
 also catches internal cavities, ledges and overhangs. Each mask reads only
 normalized regions from its own object, independently of wall settings.
@@ -430,6 +482,57 @@ Only a change in its geometry or path settings requires new lines. A
 density edit leaves both masks reusable. With bridge detection enabled,
 density can change the landing distance and the remaining solid areas.
 
+Bambu imports enable [explicit surface classification](crates/slicer/src/skin/surfaces.rs)
+through `Planning::surfaces`. **Prepare surfaces** reserves the bottom of
+a thin membrane first and records exposed faces separately from buried
+solid material. Small sparse islands become solid using their net area
+after subtracting holes. A density of zero disables this promotion.
+After reinforcement the external faces grow through connected material
+with separate limits for buried solid and sparse fill. Bridges then claim
+their material before the remaining solid, skin and sparse rows are made.
+Each partition has its own layer fingerprint.
+
+**Monotonic sub-top** uses the imported `sub_top_surface_pattern` and
+can be overridden per object. **Slices → Sub-top solids** shows the
+internal islands supporting a top on the next layer. The top must survive
+a 1.5 mm inset. Overlap with its original footprint must survive a
+half-pitch inset. [Studio's test](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L6002-L6076)
+selects the whole island. **Solid continuity** reuses its fitted strokes,
+joins returns around holes and keeps the monotonic pass directed during
+routing. These paths still print as internal solid infill.
+
+For a **Monotonic line** top with gap fill enabled, the top rows use a
+fixed grid in object coordinates and the wall-free area. **Unfilled top**
+subtracts each row's spacing with flat ends. It keeps both opening
+operations on the 10 nm grid before **Top gap paths** traces the
+thin residuals. The [row scheduler](crates/slicer/src/skin/traversal.rs)
+keeps the split and merge order around holes. The [gap planner](crates/slicer/src/planning/monotonic.rs)
+attaches residual tracks to row ends and scores orientations by folds
+and link distance. With Studio routing, each independently ordered top pass
+keeps its own gap placement decisions. Inner crossings determine precedence
+and the distance between regions. A single region compares the internal
+costs of both directions. Multiple regions use Studio's seeded
+[ant colony search](crates/slicer/src/skin/traversal/ant.rs). More than
+256 regions use the linear-space scheduler to bound memory. The same
+search constructs monotonic bottom and sub-top passes independently
+of top routing. Perimeter gaps remain available for independent routing.
+
+The **Monotonic** bottom branch fits each island separately. **Bottom rows** remains available when a wall edit only changes
+legal turns. Reciprocal links along the same inset can join consecutive
+strokes on one scanline into a run before building the ordering constraints.
+The join follows the contour around the recess, subject to wall clearance.
+If clearance fails between adjacent rows of bottom or internal solid
+fill, [the sweep](crates/slicer/src/connect/sweep.rs) can fit one arc
+on a Classic turn within the wall resolution. The fit keeps both
+crossings. Every chord must stay inside the fill and clear the printed
+walls. Scheduling still uses the original contour costs.
+
+Bridge, bottom and internal solid rows share an integer fit on the 10 nm
+grid. The first row uses half of the sum of the fitted pitch and Studio's
+0.1 µm tolerance. Each position is projected to micrometres independently.
+Connected runs retain fitted widths through contact checks, preview and emission.
+See [Studio’s monotonic passes](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L3255-L3873).
+
 ### Vertical shell reinforcement
 
 **Process → Strength** exposes three controls for the job or the selected
@@ -441,20 +544,38 @@ settings and use the Studio defaults when they are absent.
   **Disabled** keeps the original skin partition. **Partial** projects
   exposed top and bottom faces. **Enabled** also intersects neighbouring
   post-wall interiors to find material needed beneath or above walls.
+  **Classic fill** retains the overlap boundary at 10 nm. **Project fill**
+  publishes the 1 µm outline to skins and infill. The projection applies
+  skin exclusions to the fine interior, then keeps the wall intersection,
+  projected faces and opening on that grid. The final partition shares
+  the object grid with the original sparse and solid masks.
+  Select **Vertical shell** to see the source used on each layer.
   Layer counts and minimum thickness determine the projection window.
   Zero layers disable that side. A single skin can anchor into the
   adjacent slice. **Reinforce fill** moves only the extra mask from sparse
   to solid before bridge detection.
 - **Detect narrow internal solid infill** selects internal components
   that disappear after a 3 mm inset. Exposed skins keep their original
-  paths. **Solid strokes** uses the local integer offset kernel and
-  fits the last bead to narrow bands. The centre lines stay outside
-  the wall overlap allowance. For multi-bead islands the generator
-  checks for long edges over the lower sparse region. It can switch
-  to shorter transverse strokes. The inspector reports the number of
-  affected islands. **Solid continuity** connects eligible strokes
-  before **Shell seams** uses the preceding sparse strands to prefer
-  supported starts.
+  paths. **Narrow strokes** fits the bead count and widths inside the
+  wall boundary. On a centre bead shared between two sides, the first
+  boundary site visited determines the direction of the open chain.
+  A short change in bead count can be absorbed only if the connected
+  branches fit the replacement widths and return to the same threshold.
+  Terminal ends have a separate length check.
+  **Solid strokes** checks long edges against the lower
+  sparse region. For classified surfaces, a strand crossing a long edge
+  splits the unsupported interval at its footprint. Where an unsupported
+  interval still exceeds 6 mm, a multi-bead island can switch to shorter
+  transverse strokes. The inspector reports the number of affected
+  islands. **Solid continuity** connects eligible strokes
+  before **Shell seams** tests the preceding sparse strands. On a
+  partially supported floating loop, the first start in each fitted
+  island uses the longest supported stretch. Later loops use the
+  nearest start of a supported stretch, measured from the preceding
+  exit before seam clipping. The search wraps around the closing
+  vertex. Fully supported loops inside the lower sparse bounds keep
+  the first junction visited by the skeleton traversal. Outside those
+  bounds, later loops can use the nearest vertex.
 - **Detect floating vertical shells** acts on those narrow paths.
   Overlapping the preceding sparse region selects the vertical shell
   speed. Detection additionally marks unsupported runs of open paths
@@ -465,17 +586,38 @@ settings and use the Studio defaults when they are absent.
   Editing the speed in mm/s sets an absolute override.
 
 The **Bridge rims** stage reserves one solid pitch where the next internal bridge
-meets the perimeter. It reads the next bridge footprint before final sparse
-clipping. The landing search consumes the completed sparse and solid chains.
+meets the perimeter. It reads the next bridge footprint and the current fill
+partition before final sparse clipping. The split faces preserve vertices
+where the solid and sparse zones meet a sloping wall. After an internal
+bridge cut, the stage also carries the 10 nm remainder through rim removal.
+**Solid strokes** checks narrow islands against this mask one layer up.
+**Slices → Bridge rims** shows the contact fingerprint separately from
+the printable sparse mask. The landing search consumes the completed
+sparse and solid chains.
 This keeps the graph acyclic. With narrow detection off, the rim uses
 ordinary solid lines. The rim and sparse chains stay cached across
 detector edits. Placement and speed edits reuse all local paths.
 
-With narrow detection enabled, **Slices → Solid strokes** shows the
-original paths. A remaining top raster joins this branch only if the
-layers above and below cover the entire mask. Mixed top surfaces keep
-their original grid phase. Bottom rasters stay on the skin branch.
-Only narrow components need the preceding sparse mask. Only covered
+**Slices → Narrow strokes** shows the untrimmed centre lines, the range
+of extrusion widths and counts of variable-width, offset and filtered
+islands. With explicit surface classification the [segment diagram](crates/slicer/src/solid/bands/skeleton.rs)
+uses local thickness to place paired tracks and odd centre beads.
+A shallow medial edge can start at the tip of a taper. Its first
+printable track starts at the transition to the minimum feature size.
+The nozzle width and the taper angle still constrain the transition.
+[Width distribution](crates/slicer/src/solid/bands/spacing.rs) uses
+the solid line spacing, its physical width and the nozzle diameter.
+[Joining](crates/slicer/src/solid/bands/junctions.rs) stays within an
+inset and checks the material including holes. Ambiguous diagrams
+and native projected masks use concentric offsets. This layer output
+can be reused when the sparse pattern below changes.
+
+**Slices → Solid strokes** combines those tracks with covered rows
+and tests support. Only narrow components read the preceding sparse mask.
+Only long fitted tracks can require the preceding connected infill at
+this stage. Buried material gets a separate raster even on layers with
+an exposed top. With native projection, a top raster joins this branch
+only when the layers above and below cover the entire mask. Only covered
 rasters need the layer's fill direction.
 
 **Slices → Solid continuity** compares the stroke and chain counts per
@@ -484,14 +626,19 @@ half the fitted bead spacing if a single open path covers it. The
 [coverage checks](crates/slicer/src/solid/continuity.rs) bound missing
 material and spill, check wall clearance and reject self-intersections.
 Wider rasters use the [contour walk](crates/slicer/src/connect/sweep.rs)
-to turn between adjacent rows within three pitches. Unpaired ends keep
+to turn between adjacent rows. Native projected rows limit these turns
+to three pitches. Fitted dense passes follow the available inset contour
+with a wall clearance check. Unpaired ends keep
 their original anchors. Ambiguous strips and rows without a valid turn
 keep their strokes. Closed loops keep their seams and winding.
 
 The continuity stage reads wall paths only for eligible passes and the
-post-wall interior only for strip tracing. Ordering can reverse complete
-open chains. Placement, speeds, retraction, lifts and G-code stay
-downstream. See the [Benchy measurements](docs/benchy-x1c.md#solid-infill-continuity).
+post-wall interior only for strip tracing. **Order paths** considers
+[Studio's ordering of path starts](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ShortestPath.hpp#L28-L40)
+within an independent buried island. It can reverse complete open
+chains. Floating tracks keep their inset constraints. Placement, speeds,
+retraction, lifts and G-code stay downstream. See the
+[Benchy measurements](docs/benchy-x1c.md#variable-width-narrow-solids).
 
 The [reference fixtures](docs/benchy-x1c.md#rectilinear-reference-cases)
 cover the hole, ledge and slope cases and describe the remaining differences
@@ -507,40 +654,103 @@ Speed. Bridge speed edits reuse geometry and deposited volumes.
 
 - **Bridge seeds** compares each reinforced fill partition to the layer below.
   Layer one rests on the bed. The external pass finds connected unsupported
-  regions, estimates a direction from their free edges or principal axes,
-  and grows their anchors in steps into the available solid and sparse
-  material. See [Studio’s external surfaces](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/LayerRegion.cpp#L716-L875).
+  regions in the prepared bottom face. Their anchor banks come from the
+  reinforced partition before top expansion and the second minimum-area
+  pass. A small sparse pocket can expose a bridge edge even when a later
+  pass promotes that pocket to solid. [Clipped waves](crates/slicer/src/geometry/fine/waves.rs)
+  grow anchors into adjacent material. The [direction search](crates/slicer/src/bridge/candidates/air.rs)
+  uses unsupported edges or the area's short principal axis, subtracting holes.
+  At a junction shared by two anchor zones the direction test recovers a
+  common bridge edge only when the rounded crossing lies on that edge
+  within the coordinate grid. At the fill boundary, an exposed edge
+  can also retain a rounded split when the bank contains the reverse
+  segment and shares the original interior edge. These corrections
+  affect only the direction search. Landings still require physical
+  bead contact.
+  Spans that reach the same patch of support can share a direction within
+  10°. Other groups divide the contested area in quarter-pitch steps.
+  After anchor allocation, higher directed angles get first claim on
+  residual overlap.
+  See [Studio’s external surfaces](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/LayerRegion.cpp#L716-L875).
   For covered solids over sparse infill, the internal pass filters narrow
   regions near walls and lower solid material, then grows significant
   unsupported patches within the solid.
 - **Sparse guides** clips and connects provisional strands only where
   the next layer has an internal candidate. It uses the same object grid
   and connection policy as final infill. These paths never go to the printer.
+  **Guide contours** exposes both insets and the turn fingerprint. When
+  an automatic direction vote needs a turn, it uses the original 10 nm
+  corner if exactly one corner projects to that interior vertex. Free
+  ends and ambiguous vertices stay on the path grid. This affects the
+  angle calculation alone. The anchor and contact tests still use the
+  actual segments.
 - **Bridge areas** follows [Studio’s bridge-over-infill pass](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L2847-L3705).
   The depth of the round bead determines the lower fill window and how
-  long prior bridge footprints stay in the scan. Each internal patch votes
-  for a direction perpendicular to nearby guides. Where guides are absent,
-  the available boundaries supply the votes. Cross sections reach toward
+  long prior bridge footprints stay in the scan. The stage clips connected
+  sparse guides against the anchor bank, retaining each turn's segments
+  and sweep direction. Each internal patch samples the nearest segment
+  every 2 mm to vote for a perpendicular direction. At shared endpoints
+  the search follows Studio's bounding box traversal. Where guides are
+  absent, the available boundaries supply the votes. Slices shows clipped
+  guide and sample counts alongside the chosen internal angles. A fixed
+  angle skips voting while retaining the anchors. Cross sections reach toward
   the nearest anchors and form a new polygon. Neighbouring patches can
-  share an axis. The result stays inside the previous sparse region and
-  excludes recent round strands, open-air spans and exposed tops.
+  share an axis. When several directions compete without a majority,
+  the local tie-break prefers coverage and then shorter unsupported spans.
+  When averaging opposing headings would run the bridge within 18° of
+  parallel to its guides, the local guard requires an interior guide to
+  cross at least one row pitch. Otherwise it unwraps the headings before
+  averaging. Both choices can change the angle from Studio's.
+  Native projection clips the span to the preceding sparse region. Explicit
+  surface classification retains up to 1.5 pitches of landing material.
+  Earlier round spans are subtracted before growing the bank. This
+  allows a new row to land at an earlier span's edge while the deep
+  part stays clear. Open-air spans and exposed tops stay separate.
   Subtracting both bridge masks leaves a disjoint partition for the
   remaining fill. Zero degrees selects automatic directions. An explicit
   angle applies to both roles, with 180° selecting horizontal rows.
 - **Internal rows** and **Air rows** fit a separate grid to each island,
-  increasing pitch by at most 20%. The fitted width preserves the nominal
+  increasing pitch by at most 20%. The directed scan angle in **Slices**
+  determines the first corner of the contour walk. If the leading direction
+  contains several islands, its 0.1 µm safety offset stays on the 10 nm
+  grid through rotation, row fitting and the two turn offsets. The extra
+  precision can distinguish two inner crossings that coincide at 1 µm.
+  The internal sweep also keeps its limit polygon on this grid when
+  deciding whether an intersection is strictly outside a bridge.
+  Air bridges retain the fine outline through closing, bank partition,
+  rotation and row fitting. Only the coarse mask enters the bridge
+  history for later layers. After testing every original turn for
+  contact, **Air bridge turns** can simplify its polyline at the wall
+  resolution. It preserves both ends, checks every retained landing
+  and rejects a shortcut outside the island.
+  Reversing a finished chain is a separate routing decision.
+  The fitted width preserves the nominal
   gap. Internal strands and thick external strands start with a circular
   cross section of diameter `nozzle × √bridge_flow` and 0.05 mm extra pitch.
+  Fitting preserves the gap between strands. A separate [width projection](crates/slicer/src/bridge/fit.rs)
+  keeps each fitted diameter to 10 nm for volume and independent flow
+  replay. The projection follows selected chains through reversal and
+  both print sequences. Slices shows the flow diameter alongside the
+  micrometre width used for contact, routing and travel.
   Thin external strands start with the solid pitch and scale the bead area
   by the bridge ratio. See [Studio’s scanlines](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L2825-L2905)
   and [flow adjustment](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Flow.cpp#L160-L177).
   The material multiplier applies once. Nozzle Z stays on the layer schedule.
 - **Air bridge turns** and **Land bridges** walk the inset contours.
-  A turn needs supported vertices. Otherwise the rows remain separate.
-  Internal spans can land on walls or on the preceding solid and sparse
-  chains, including their turns. Only optional extensions into the original
-  sparse region can be trimmed to a crossing or omitted. Routing can reverse
-  a whole chain. **Slices** shows axes, fitted widths, chains and adjusted ends.
+  They choose the next row before checking support at each turn vertex.
+  A failed turn splits the chain at the original row anchors. Both ends
+  still need a landing. The next row keeps its traversal direction so
+  an eligible return on the opposite bank can survive.
+  Air turns can touch a wall bead on this layer or the preceding one.
+  Internal spans can land on walls or on the preceding solid, sparse
+  and bridge chains, including their turns. The landing scan carries only
+  the accepted tracks when the next layer also has internal bridges.
+  Only optional extensions into the original sparse region can be
+  trimmed to a crossing or omitted. Where the cap centre stays inside
+  the same supporting bead, the shortened end keeps one fitted width
+  beyond the crossing. Routing can reverse
+  a whole chain. **Slices** shows axes, fitted widths, chains, turns
+  split for support and adjusted ends.
 - **Check spans** independently checks both endpoints of every planned
   bridge against the preceding layer's strokes and earlier walls on the
   same layer. It keeps separate histories per object for both print orders.
@@ -564,57 +774,150 @@ cannot fit. The X1C preset leaves this switch off.
 
 In **Slices**, inspect **Wall gaps** between walls. With nonzero
 sparse density a trial offset also finds gaps beyond the last wall.
+Classic retains 10 nm coordinates through the gap opening and Voronoi
+calculation. Slices shows the corresponding micrometre outlines. A thin
+gap can change bead width even when both preview contours look identical.
 **Gap axes** shows the medial axis of each region, including its holes.
+The [axis walk](crates/slicer/src/classic/axis.rs) follows the single
+remaining unused branch at a junction, as in [Studio’s edge traversal](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Geometry/MedialAxis.cpp#L543-L586).
+With multiple choices the chain stops there. A later chain may pass
+through once the other branches have been used. This determines which
+tips can extend to a boundary before pruning short arms.
+Width grouping follows the seed direction of the axis before each
+reversible chain returns to traversal order. When a new width exceeds
+the allowed range on an unsplit edge, its starting width seeds the next
+range. Narrow solid paths use the same rule. Studio routing presents
+open gap runs in their original seed order to break ties at shared ends.
 **Gap paths** shows the result of applying **Minimum gap path** in
 Strength without rebuilding the axes. Both Strength controls allow
 per-object overrides.
-**Gap coverage** removes only accepted gap beads from the fill area.
-**Gap starts** opens closed paths near wall exits after that subtraction,
-so seam changes reuse the fill geometry. Routing can reverse a complete
-chain with its widths. The downstream flow stage uses the width of
+**Gap coverage** removes the footprint of each accepted width run using
+square joins and flat ends. The physical contact check still uses bead radii.
+**Gap starts** opens closed paths after that subtraction, so seam changes
+reuse the fill geometry. Classic projects the exit of the enclosing
+island's exterior wall onto a closed perimeter gap. The
+[perimeter traversal](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PerimeterGenerator.cpp#L470-L496)
+visits a contour after its children. The shared exit gives all routing
+modes the same opening even when a router inserts other paths in between.
+Thin walls, top residuals and ambiguous islands use the nearest wall exit.
+Layers with only open gaps omit the walls and exits from the cache key.
+For open gaps this stage also
+[fits curves](crates/slicer/src/classic/arcs.rs) one constant-width run
+at a time. The ends and all width changes stay fixed. A run keeps its
+original vertices if the fit reaches 5% length error or exceeds **Wall
+resolution** at corresponding fractions of the two curves. Zero resolution
+disables fitting. The result uses straight segments and stays independent
+of printer arc support. Routing can reverse a complete open chain with
+its widths. Closed loops keep their selected direction.
+The downstream flow stage uses the width of
 each edge. Changing **Gap infill** speed between positive values reuses
 the geometry. Zero disables gap fill and leaves thin walls available.
 See the [Benchy comparison](docs/benchy-x1c.md#classic-perimeter-gaps-and-narrow-walls).
 
 **Wall resolution** in Quality enables **Simplify walls** after offsetting.
 Zero keeps the original paths. A positive value bounds the distance from
-each original vertex to its replacement segment. Simplification preserves
-the start, extrema, seam candidates and winding. A crossing, new touch or
-changed loop containment keeps the original layer. Simple offsets keep
-the full interior independent of wall simplification. Classic also reads
-resolution when preparing the surfaces, gap masks and fill area.
+each original vertex to the simplified path. Simple offsets keep the full
+interior independent of wall simplification. Classic also reads resolution
+when preparing the surfaces, gap masks and fill area.
 
+With Classic overhang detection, **Support cuts** compares the raw walls
+with the preceding layer's outline at the configured nozzle diameter.
+Orange points mark changes in geometric support. Only the local indices of
+these changes enter the two downstream projections. A change to a numeric
+feed rate can reuse both.
+
+- [Simplify walls](crates/slicer/src/resolution.rs) retains the original
+  start, extrema, seam candidates and fitted endpoints in source order.
+  Like [Studio's arc fitter](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ArcFitter.cpp#L97-L148),
+  Classic fits each piece before simplifying it. It keeps the centre,
+  sweep and source interval for each arc used in the printable path.
+- **Slices → Simplify walls** shows the printable chords in orange. The
+  [G1 projection](crates/slicer/src/classic/arcs.rs) targets 1 µm chord
+  error or a quarter of the configured deviation, whichever is smaller.
+  Tight curves can use fewer chords to keep new pieces at least 0.1 mm
+  long. Every accepted fit stays within the configured deviation at
+  corresponding distances along the two paths and within 5% of the
+  original length. Failed fits keep their original simplified segments.
+  A new crossing, touch, winding reversal or change in containment
+  rejects the projection for the layer.
+- **Wall bands** maps reach on the original edges to the same fractions
+  of each fitted span. It intersects that mask with nozzle reach and
+  material contact on the actual chords. **Wall starts** projects an
+  aligned target onto the seam contour first and then onto the printable
+  path. Wipes, extrusion and replay use the final geometry.
+
+**Sparse contours** caches the two insets on the 10 nm grid. Classic
+retains the fractional pitch and uses its original overlap outline when
+that projects to the entire current sparse mask. A skin, shell or bridge
+cut that changes that mask supplies its own boundary. Object-grid walls
+keep their integer pitch offsets. The Slices card draws the free-end
+outline in grey and the turn outline in orange. It also shows which
+boundary was used, ring counts and the turn fingerprint. Changing the link
+length reuses the insets while turning connections off skips both.
 **Connect infill** runs the single-line
 [Studio rectilinear sweep](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L2825-L2949)
-on clipped sparse rows. The sparse area already includes wall overlap.
+on clipped sparse rows. The grid origin uses the source mesh centre at
+the same precision as placement. The pitch stays fractional, so rounding
+one row cannot shift the next. The sparse area already includes wall overlap.
 Free ends lie 5% of a bead pitch inside that area. The contour for turns
 is another 45% of a pitch inward. The sweep skips grazing rows that
 miss the inner contour. The inspector reports actual extruded turns,
 so a skipped clip never counts as a join.
 
 The sweep ranks intersections by edge distance along each contour.
-It takes the shorter available link to either adjacent row first. If
-neither side is available, a return along the same contour can connect
+It takes the shorter available link to either adjacent row first.
+Equally spaced rows on the same straight edge prefer the preceding row,
+even when rounding makes one link look shorter. If neither side is
+available, a return along the same contour can connect
 two pieces of the same row around a hole. Each stroke is used once.
 The local wall check also rejects a return that would run into an
 independently simplified wall.
 
+For Classic with wall simplification and Auto connections, **Fit sparse
+paths** runs after the final contour walk, including above 80% density.
+An explicit local length limit keeps the measured links unchanged.
+Studio uses a separate
+[40 µm sparse tolerance](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/libslic3r.h#L65-L66)
+in [LayerRegion::simplify_path](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/LayerRegion.cpp#L1085-L1101).
+It fits arcs first and simplifies the straight sections between them.
+The [sparse projection](crates/slicer/src/connect/fit.rs) keeps the
+chain ends and checks replacement chords against the printed walls and
+the final sparse mask. A new crossing or touch restores the layer's
+original chains. **Slices** shows the contour walks with their starts
+and highlights the projected segments in orange on the fitted paths.
+Provisional bridge guides retain their original intersections.
+[Shell seams](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/Fill.cpp#L783-L790)
+score openings against the previous layer's contour walk before fitting.
+Long-span support, final bridge landings, routing and travel checks read
+the printable chains. The [validation corpus](docs/x1c-validation.md)
+tracks the effects of curve fitting on both walls and sparse returns.
+
 **Auto** follows [Studio's density rule](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/Fill.cpp#L798-L811).
 There is no arc length cap through 80% density. Above 80%, the limit
-is three bead pitches. A positive override limits the entire arc. Zero
+here is three rounded bead pitches. A positive override limits the entire arc. Zero
 bypasses the sweep and uses the original clipped strokes, including their
 untrimmed ends. Each object and layer retains both the clips and the
 resulting polylines. Support checks and bridge landings use the deposited
 segments. Skins and bridge strands retain their own generators.
 
 **Aligned seams** follow [Studio's seam placer](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/SeamPlacer.cpp)
-for classic, single-region objects. In Slices, **Visibility** shows how
+for classic, single-region objects. With Classic overhang detection and
+wall simplification, [Seam contours](crates/slicer/src/overhang/seams.rs)
+reads the raw wall offsets and **Support cuts**. It preserves
+existing external vertices where adjacent edges change support degree.
+Nozzle diameter and resolution determine the geometry. Speed settings
+and overhang splits within an edge stay on the printable wall branch.
+In Slices, **Visibility** shows how
 exposed each candidate is on the mesh. **Seam points** includes vertices
 and long-edge midpoints on external contours and holes. **Seam scores**
 uses visibility, corner angle and support from below. **Avoid seams near
 overhangs** extends the penalty by 1 mm along the contour above layer one.
 **Align seams** follows compatible points in both directions from each
-seed. Chains of at least six layers use a weighted cubic spline. Sharp
+seed. Reaching the top restarts the search one layer below the seed.
+A failed upward search on a populated layer restarts it two layers below.
+An empty layer always stops the search. Slices identifies a skipped
+layer from actual chain membership. Chains of at least six members use
+a weighted cubic spline. Sharp
 corners stay close to the selected vertex. **Seam targets** also shows
 the inner-wall targets, including the adjustment for recessed corners.
 
@@ -622,9 +925,13 @@ Alignment runs once per object. Only the relevant external positions and
 corner references feed each layer's target calculation. XY placement,
 infill, wall speed bands, seam gap and path ordering reuse the alignment.
 Rear, Front and zero-wall jobs skip these five stages. The visibility
-sampler uses the full positive mesh. Mesh reduction, seam painting and
-multi-region embedding are outside this implementation. Tie breaks and
-spline rounding can differ from Studio.
+stage reduces large closed meshes toward 16,000 faces using
+[short-edge collapse](crates/slicer/src/seam/visibility/collapse.rs).
+Both the 30,000 samples and the rays use this temporary mesh. Ambiguous
+adjacency falls back to the original mesh. Slicing and validation always use
+the original mesh. The shuffle and float operations follow the macOS arm64
+reference. Other Studio builds can make different tie choices. Seam painting
+and multi-region embedding remain outside this implementation.
 
 **Wall starts** chooses an entry on each final wall loop. Rear and Front
 pick the corresponding Y extreme, breaking ties by lowest X. **Wall seam
@@ -637,6 +944,15 @@ wall offsets, nesting and fill. Contact checks and overhang speeds follow
 the surviving directed pieces. Select **Wall starts** in Slices to see local
 entry points and **Select routes** to see the winning wall-to-wall gaps
 under Shorter travel.
+
+**Loop direction** follows the imported process. Bambu Studio's
+[`print_in_clockwise`](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L6571-L6575)
+defaults to counterclockwise, including holes. Rust callers can set
+`Planning::loop_direction` to `LoopDirection::Source` (the native default),
+`CounterClockwise` or `Clockwise`. **Wall starts** and **Gap starts** apply
+the direction at the seam. The source contours retain their winding for
+offsets and nesting. Widths and overhang limits follow their source edges
+even when the seam splits one edge into two.
 
 **Order paths** stores references into the local path sets. **Scanlines**
 visits all inner walls first, followed by outer walls, thin walls,
@@ -657,7 +973,29 @@ during refinement regardless of the configured threshold. This baseline
 keeps the first and last paths fixed. The next local stage can offer
 alternatives with other entries and exits.
 
-**Wall nesting** runs for Shorter travel with walls enabled. Following
+**Studio** uses the [island order](crates/slicer/src/planning/studio.rs)
+of the current object's slice. **Slices → Island order** shows the contour
+points used to chain the islands. The first point is green. The only input
+is the layer's normalized regions, so wall count, seam position, infill,
+plate placement and machine settings can all reuse it. **Order paths**
+assigns each extrusion to the smallest enclosing island, keeping unmatched
+entities last. Within each island it orders nested walls and thin tracks,
+then chains fill from the last wall exit. Monotonic and concentric passes
+keep their direction. If clipping one solid surface against its
+wall-free interior leaves several pieces, **Solid strokes** records
+their shared origin. Only the Studio route uses this grouping. Within
+one island, [ordinary concentric paths](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillConcentricInternal.cpp#L72-L87)
+order the accumulated openings after each piece.
+[Floating paths](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillFloatingConcentric.cpp#L945-L963)
+retain their support order. A sparse or bridge stroke can reverse as a unit.
+On open perimeter gaps the planner can visit separate runs of constant
+width in either direction. Each run references the original edges and
+widths. Wipes, lifts and retractions still belong to transfer planning.
+The policy uses the same [chain search](crates/slicer/src/planning/studio/chain.rs)
+for the slice points, wall siblings and fill collections. It skips
+plate-wide route selection.
+
+**Wall nesting** runs for Shorter travel and Studio with walls enabled. Following
 [Studio's classic perimeter traversal](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PerimeterGenerator.cpp#L470-L504),
 the planner visits inner offsets before their outer walls, accounting for
 holes growing as contours shrink. Disconnected contours, including islands
@@ -666,7 +1004,7 @@ layer's walls before overhang splitting. Seam, infill and placement edits
 reuse it. Missing parents, degenerate loops or more than 1,024 loops on
 a layer leave the original depth-based wall order in place.
 
-The planner compares a walls-only regrouping with a route based on
+Shorter travel compares a walls-only regrouping with a route based on
 [Studio's island grouping](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L5333-L5358).
 Each island's walls precede its fill. A path with endpoints on different
 islands or outside the contours disables the grouped fill candidate.
@@ -721,7 +1059,7 @@ nine consecutive walls, sparse chains or open solids in the same pass.
 For an open entry it walks the dependencies and directed costs backwards.
 Wall winding, seams and the order of holes relative to their enclosing
 contours still apply. Missing wall nesting leaves the wall order unchanged.
-Bridges, skins and trimmed solid loops stay fixed. Disjoint windows can
+Bridges, skins, monotonic sub-top passes and trimmed solid loops stay fixed. Disjoint windows can
 combine.
 
 **Whole islands** gives the plate planner a choice of where to start
@@ -751,8 +1089,8 @@ candidates. On ties it prefers earlier indices, keeping the baseline if it
 costs the same. A visit can have longer internal gaps if the surrounding
 links save more. Inspect the chosen visit to see this trade-off, cumulative
 cost and the plate saving. Wipe, lift and retraction decisions still happen
-downstream. Actual travel and print time can increase. Neither routing
-policy checks travel across open space or implements collision avoidance.
+downstream. Actual travel and print time can increase. None of the routing
+policies check travel across open space or implement collision avoidance.
 
 Changing XY placement or print sequence reuses local candidates. Translating
 all instances together on the micrometre grid also reuses the selection.
@@ -802,9 +1140,19 @@ With profile lifts or wiping active, the graph adds the following stages.
 - **Retract gaps** decides from the original endpoints, the layer change
   rule, the XY threshold and any eligible infill link. A wipe cannot
   change which gaps qualify.
-- **Wipe paths** walks backward along the last continuous stroke, stopping
-  at the configured distance, a gap or a change of object, layer or role.
-  A short stroke leaves more filament to retract while stationary.
+- **Wipe paths** follows [Studio's perimeter direction](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L6728-L6740)
+  on an uninterrupted wall loop. The deposit plan records each loop’s
+  range independently of the retraction decisions. When the actual
+  departure lies inside the first bead’s start cap, the wipe runs from
+  that departure towards the second point and continues along the loop.
+  Open strokes, mixed runs and larger seam gaps use the reverse path.
+  For an open variable-width stroke the wipe stops at the last change of
+  width or role. Two touching paths also keep separate extrusion boundaries,
+  even without a travel move. A short stroke leaves more filament to retract
+  while stationary. On monotonic top rows the wipe can continue across
+  an earlier direct move to the preceding row of the same pass. Both
+  deposits must cover the link between them. A retraction, gap fill,
+  unsupported section or new pass stops the wipe.
 - **Hop areas** follows [Studio's Auto lift mask](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L1171-L1194).
   The first layer has no mask. Each later layer subtracts the previous
   outline expanded by 30% of the process `line_width`, then shrinks and
@@ -866,19 +1214,28 @@ illustrative and have no association with a specific printer.
   override replaces this group, including bridge speed and the enable
   switch. Job values take priority. Band speeds are absolute mm/s with
   zero meaning ordinary wall speed. Setting the unsupported limit to zero
-  disables the policy. With all four bands zero, only whole moves without
-  contact are limited.
+  disables the speed policy. With all four bands zero, basic walls only
+  receive a whole-move contact check. Classic overhang detection can still
+  split walls for geometry.
 - **Wall bands** runs per object and layer. It uses the nozzle diameter,
-  current simplified walls and the preceding layer's regions and nominal
-  bead paths. Intersecting the straight wall with the previous beads finds
-  gaps even between supported endpoints. The distance to the material
-  outline estimates partial support between gaps. The stage preserves
-  existing vertices and adds split points only where needed. Its input
-  uses the preceding paths before subdivision to avoid a serial dependency
-  through the stack. The graph shows the split count on the selected layer.
+  simplified walls and the preceding layer's regions and nominal bead
+  paths. With Classic walls, bridge generation and `detect_overhang_wall`,
+  we also clip the original perimeter against the previous slice expanded
+  by half a nozzle diameter. Projecting the result onto each simplified
+  edge preserves short excursions. Intersecting those intervals with
+  physical bead contact finds additional gaps. The preceding paths enter
+  before subdivision to avoid a serial dependency through the stack.
+- **Overhang beads** selects full overhangs after seam trimming and shows
+  them in orange in Slices. The [bridge strand](crates/slicer/src/overhang/beads.rs)
+  uses inner wall flow for thin bridges or a round strand for thick bridges.
+  The emitted width, inspection and island contact checks share the same
+  directed segments. The flow calculation retains the nominal thin width
+  separately so the multiplier applies once. Feed edits reuse the geometry.
+  See [Studio’s perimeter split](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PerimeterGenerator.cpp#L351-L424).
 - **Overhangs** matches these directed segments and **Check islands**
   results to ordered moves. A straight crossing qualifies for bridge speed
-  only with two continuous landings. **Speed** interpolates partial rates
+  only with no underlying bead contact and two continuous landings of
+  matching width. **Speed** interpolates partial rates
   and caps the result at ordinary wall speed. Rate edits within an enabled
   policy reuse local classification, order, the move mapping and extrusion.
   Placement reuses the local work. The flow limit
@@ -892,12 +1249,15 @@ illustrative and have no association with a specific printer.
   The imported X1C preset uses a 1 mm threshold. **Retract on layer change**
   in **Planning** also covers shorter layer transitions.
 - **Wipe while retracting** splits the withdrawal into a configurable
-  stationary percentage, coordinated negative E along the reverse stroke
+  stationary percentage, coordinated negative E along the wipe path
   and a stationary finish. A full stroke uses 95% of the remaining budget.
   A zero wipe distance or 100% pre-retract omits the wipe. **Wipe limits**
   caps the feed before kinematics and cooling using both retraction speed
   and the controller E limit. Recovery restores exactly the original
   withdrawal. Wipes add no deposited volume or filament consumption.
+  Complete perimeter, gap and thin-wall loops can wipe forward when
+  their starting bead covers the seam. An open stroke wipes backward
+  along its final extrusion run and any supported top links above.
 - **Reduce infill retraction** applies the internal region, crossing and
   proximity checks above. The profile default comes from the process and
   filament. The On/Off override affects transfer planning only.
@@ -1064,10 +1424,11 @@ typed plan. No replay stage feeds the emitter or changes the print job.
   feed of every classified wall against its rate limit. Its input excludes
   shutdown. `report.flow_audit()` exposes peaks and diagnostics.
 - **Check travel** groups replayed moves between positive deposits. It
-  checks the original gap decision, reverse stroke, E velocity, wipe
+  checks the original gap decision, wipe direction, E velocity, wipe
   allocation, clearance, endpoint and exact recovery. Failures reach the
-  preview and export checks. `report.transfer_audit()` exposes counts and
-  issues when profile lifts or wipes are active.
+  preview and export checks. `report.transfer_audit()` exposes counts,
+  including forward loop wipes, and issues when profile lifts or wipes
+  are active.
 - **Check limits** compares the parsed X1C `M201`, `M203`, `M204` and
   `M205` setup with the selected machine, checks E-only feeds and verifies
   the active `M204 S` on every model XYZ move. It counts spatial moves
@@ -1329,7 +1690,7 @@ settings and input content. Infill consumes the remaining area’s fingerprint,
 so changing wall count only invalidates clipping if that area changes.
 A mesh edit that moves the X centre shifts the grid for vertical lines
 only. A placement edit leaves the grid unchanged. Editing the turn limit
-reuses the clips. A wall simplification change can
+reuses the clips and both insets. A wall simplification change can
 invalidate connections independently of clipping. With turns disabled,
 only the clips feed **Connect infill**. XY translation affects assembly and
 travel. Separate instances with identical inputs
@@ -1540,6 +1901,11 @@ in the plate frame. Different physical layer schedules fail the comparison.
   footprint by feature (`roles`). The optional one-based layer numbers select
   which entries also include `polygons_um` for inspection. Rings use integer
   XY pairs in micrometres with clockwise holes.
+- `geometry.sum_absolute_errors` adds the magnitudes of differences on
+  matching physical layers. `by_layer` includes incoming travel and retraction
+  count at the destination layer. `by_layer_and_feature` compares extrusion
+  distance and filament separately for each role before summing, so extra
+  infill cannot cancel missing wall length.
 - `geometry.totals` sums each area over layers. `iou` divides shared area by
   the union of both footprints. `only_ours_mm2` and `only_bambu_mm2` measure
   each side separately. `shared_different_roles_mm2` is the part of the shared
@@ -1551,12 +1917,26 @@ in the plate frame. Different physical layer schedules fail the comparison.
 
 In STL mode the example resolves the installed profiles and writes JSON to stdout.
 Set `SLICER_COMPARE_CACHE=1` for a warm run and a shutdown-only edit.
-With narrow detection enabled this logs reuse for both solid stages.
+With narrow detection enabled this logs the narrow strokes, support
+classification, solid continuity and seam stages. The transfer diagnostics
+include the original retraction decisions, wipe paths and routes.
 For aligned profiles this also logs cache statistics from visibility through
 path ordering. `ours.routing` reports the baseline and selected XY totals,
 the count of changed visits and the alternatives available on each visit.
 `gaps.wall_to_wall_xy_mm_by_layer` and `gaps.incoming_xy_mm_by_layer` record
 the direct wall gaps and approaches from the previous layer in each listing.
+The entries in `gaps` and `transfers_by_feature` also separate the straight
+XY distance, negative-E motion, the change in straight distance after
+wiping, vertical moves and the remaining travel beyond the straight path.
+These add up to the original travel metric. `gaps.by_destination_layer`
+records these components and retraction counts for the layer of the next
+deposit, even if the lift began before the layer marker. Sum the absolute
+differences by layer to see [how much travel cancels in the total](docs/benchy-x1c.md#sub-top-solids-supported-bridge-ends-and-top-wipes).
+Set `SLICER_COMPARE_STUDIO_ROUTING=1` to compare Studio island ordering
+with the same geometry. In this mode `ours.routing.visits` gives the
+contour points in local micrometres in visit order. These points select
+the island sequence. The actual seams and extrusion endpoints determine
+the distances in the listing.
 `ours.aligned_seams` reports candidate and chain counts,
 how often the chain search replaced the initial choice, and the number of
 open wall loops. `SLICER_COMPARE_REAR_SEAM=1` selects Rear and
@@ -1567,6 +1947,8 @@ or together to control the two geometry and routing choices.
 `SLICER_COMPARE_NO_OVERLAP=1` disables the profile overlap.
 `SLICER_COMPARE_SEPARATE_INFILL=1` disables sparse turns for comparison.
 The report includes clipped strokes, chains and turns in `ours.infill_connections`.
+Its optional `fit` section compares original and printable segment counts
+and checks that all free ends, widths and turn counts survive fitting.
 `SLICER_COMPARE_NO_FOOT=1` disables first-layer compensation.
 `SLICER_COMPARE_ABOVE=1` selects the original cutting rule.
 `SLICER_COMPARE_NO_VERTICAL_SHELL=1` bypasses vertical shell reinforcement.
@@ -1732,8 +2114,11 @@ paths. It cannot verify proprietary firmware behavior or printer acceptance.
 For the standalone export above, check against the same comparison JSON.
 The span check samples previous-layer contact at intervals up to 0.04 mm.
 The retraction check tests the original gaps against the Auto lift masks
-in the comparison JSON. It reconstructs reverse wipe strokes, filament
-withdrawal and recovery, clearance from the wipe endpoint and axis speeds.
+in the comparison JSON. It reconstructs forward and reverse wipes,
+filament withdrawal and recovery, clearance from the wipe endpoint and
+axis speeds. Separate ranges identify complete perimeters and variable-width
+loops. The reader checks the printed roles, width, XYZ coordinates and
+winding where the area of the printed loop resolves its direction.
 It checks each skipped pair against its internal mask, closed perimeters
 and emitted walls, including the duration of near-wall travel.
 

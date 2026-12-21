@@ -522,6 +522,47 @@ fn sloped_faces_cut_at_layer_midpoints_and_clip_diagonal_edges() {
 }
 
 #[test]
+fn a_coplanar_step_obeys_the_vertex_policy_after_rounding_the_midplane_once() {
+    // The short island ends one f32 step below, on, or above the cut.
+    // A taller island keeps the cut internal in all three cases.
+    let s = Slicer::default();
+    for (first, index, plane) in [(0.2, 25, 5.1_f32), (0.23, 3, 0.73_f32)] {
+        let settings = SliceSettings {
+            first_layer_height: first,
+            layer_height: 0.2,
+        };
+        for z in [plane.next_down(), plane, plane.next_up()] {
+            let mut mesh = Mesh::cuboid([0.; 3], [4., 4., z]);
+            let tall = Mesh::cuboid([6., 0., 0.], [10., 4., plane + 1.]);
+            for &[a, b, c] in tall.positions.as_chunks::<3>().0 {
+                mesh.push_triangle(a, b, c);
+            }
+            let mut plate = Plate::default();
+            plate.add("steps", mesh).unwrap();
+            for side in [mesh::PlaneSide::Above, mesh::PlaneSide::Solid] {
+                let plan = s.plan_with(
+                    &plate,
+                    settings,
+                    no_skins(),
+                    &HashMap::new(),
+                    slicer::Planning {
+                        plane_side: side,
+                        ..Default::default()
+                    },
+                );
+                let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
+                let section = r
+                    .run
+                    .layer_output(&r.plan.branches[0].regions, LayerId(index))
+                    .unwrap();
+                let include = z > plane || (z == plane && side == mesh::PlaneSide::Solid);
+                assert_eq!(section.len(), 1 + usize::from(include), "{z:?} {side:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn recutting_at_new_heights_preserves_identical_local_paths() {
     let mut p = Plate::default();
     p.add("block", block(20.)).unwrap();

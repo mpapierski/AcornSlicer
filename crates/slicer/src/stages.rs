@@ -260,7 +260,7 @@ impl Stage for Cut {
     type Input = Source;
     type Output = Cuts;
     const NAME: &'static str = "Contours";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         format!(
             "{:.2} mm · first {:.2} mm · {:?} at ties · mesh-centred 10 nm detail",
@@ -276,7 +276,19 @@ impl Stage for Cut {
         let height = bounds.max[2] + z;
         let spans = self.heights.settings().layers(height);
         let truncated = !height.is_finite() || spans.last().is_some_and(|s| s.top < height - 1e-6);
-        let planes: Vec<_> = spans.iter().map(mesh::LayerSpan::slice_z).collect();
+        // Studio v02.09.02.62, PrintObjectSlice.cpp::new_layers. Round the
+        // midpoint once when handing it to the mesh slicer. Averaging two
+        // f32 layer boundaries can put a coplanar face on the wrong side
+        // before the configured vertex tie policy even sees it.
+        let top = |i: usize| {
+            u64::from(self.heights.first_um) + i as u64 * u64::from(self.heights.normal_um)
+        };
+        let planes: Vec<_> = (0..spans.len())
+            .map(|i| {
+                let bottom = i.checked_sub(1).map_or(0, top);
+                ((bottom + top(i)) as f64 / 2000.) as f32
+            })
+            .collect();
         let mut open = 0;
         let mut layers = Vec::with_capacity(spans.len());
         let mut detail = Vec::with_capacity(spans.len());
@@ -344,9 +356,7 @@ impl Stage for Cut {
             layers.pop();
             detail.pop();
         }
-        let tops = (0..layers.len())
-            .map(|i| u64::from(self.heights.first_um) + i as u64 * u64::from(self.heights.normal_um))
-            .collect();
+        let tops = (0..layers.len()).map(top).collect();
         let schedule = LayerSchedule::new(tops)?;
         Ok(Cuts {
             source_bounds: [bounds.min, bounds.max].map(|p| p.map(f32::to_bits)),

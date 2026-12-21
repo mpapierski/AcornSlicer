@@ -73,13 +73,6 @@ fn delta(a: Point, b: Point) -> [f64; 2] {
     [(a[0] - b[0]) as f64, (a[1] - b[1]) as f64]
 }
 
-fn touches(p: Point, [a, b]: Segment, width: i64) -> bool {
-    let [x, y] = delta(p, a);
-    let [u, v] = delta(b, a);
-    let t = ((x * u + y * v) / (u * u + v * v).max(1.)).clamp(0., 1.);
-    (x - t * u).hypot(y - t * v) < width as f64 * 0.5
-}
-
 fn crossing([p, q]: Segment, [a, b]: Segment) -> Option<f64> {
     let [x, y] = delta(q, p);
     let [u, v] = delta(b, a);
@@ -96,10 +89,10 @@ fn crossing([p, q]: Segment, [a, b]: Segment) -> Option<f64> {
 /// A turn may land on the side of a perimeter already printed on this
 /// layer. The independent audit later checks the actual seamed edges.
 pub(super) fn meets_wall(walls: &WallPaths, p: Point, width: i64) -> bool {
-    walls
-        .loops
-        .iter()
-        .any(|wall| geometry::edges(&wall.points).any(|s| touches(p, s, width + wall.width_um)))
+    walls.loops.iter().any(|wall| {
+        geometry::edges(&wall.points)
+            .any(|s| geometry::point_in_capsule(p, s, width + wall.width_um))
+    })
 }
 
 impl Contacts {
@@ -109,16 +102,15 @@ impl Contacts {
             || self
                 .bridges
                 .segments()
-                .any(|(s, w)| touches(p, s, width + w))
-            || self
-                .solid
-                .paths
-                .iter()
-                .any(|path| path.segments().any(|(s, w)| touches(p, s, width + w)))
+                .any(|(s, w)| geometry::point_in_capsule(p, s, width + w))
+            || self.solid.paths.iter().any(|path| {
+                path.segments()
+                    .any(|(s, w)| geometry::point_in_capsule(p, s, width + w))
+            })
             || self
                 .sparse
                 .segments()
-                .any(|s| touches(p, s, width + self.sparse.width_um))
+                .any(|s| geometry::point_in_capsule(p, s, width + self.sparse.width_um))
     }
 
     fn trim(&self, p: Point, q: Point, width: i64) -> Result<Option<Point>> {
@@ -159,7 +151,7 @@ impl Contacts {
         if nearest > overrun {
             let tip = at(nearest - overrun);
             if tip != p
-                && touches(tip, bank, bank_width)
+                && geometry::point_in_capsule(tip, bank, bank_width)
                 && geometry::covers(&self.optional, [p, tip])?
             {
                 return Ok(Some(tip));
@@ -173,7 +165,7 @@ impl Stage for Anchor {
     type Input = (Artifact<Landing>, Artifact<BridgeLines>);
     type Output = BridgePaths;
     const NAME: &'static str = "Land bridges";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         "Land on prior tracks · retain one width over supported crossings".into()
     }
@@ -339,6 +331,31 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_at_tangency_splits_and_both_new_ends_still_land() {
+        // The second row turns at x=224. The 400 µm bridge and 450 µm
+        // support need strictly less than 425 µm between their axes.
+        for (distance, splits) in [(424, 0), (425, 1), (426, 1)] {
+            let (c, out) = four_rows(224 - distance);
+            assert_eq!(out.split_turns, splits);
+            assert_eq!(out.lines.paths.len(), 1 + splits);
+            assert_eq!(out.adjusted_ends, 0);
+            assert_eq!(out.omitted_extensions, 0);
+            // Independent integer check for this fixture's finite,
+            // axis-aligned tracks. Include the intermediate corners.
+            for (segment, width) in out.lines.segments() {
+                assert_eq!(width, 400);
+                for p in segment {
+                    let supported = c.sparse.segments().any(|[a, b]| {
+                        let gap = |i: usize| p[i] - p[i].clamp(a[i].min(b[i]), a[i].max(b[i]));
+                        gap(0).pow(2) + gap(1).pow(2) < 425_i64.pow(2)
+                    });
+                    assert!(supported, "unanchored {p:?} at {distance} µm");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn wall_landings_need_positive_disk_overlap_even_at_a_corner() {
         let walls = WallPaths {
             loops: vec![crate::Wall {
@@ -426,7 +443,11 @@ mod tests {
         // A 3:4 bank puts the cap centre exactly on the 240 µm boundary.
         // Tangency and a perpendicular approach both stop at the crossing.
         let tangent = [[0, 1000], [4000, 4000]];
-        assert_eq!(landing(tangent, 480), Some([2000, 2500]));
+        for bank in [tangent, [tangent[1], tangent[0]]] {
+            assert_eq!(landing(bank, 479), Some([2000, 2500]));
+            assert_eq!(landing(bank, 480), Some([2000, 2500]));
+            assert_eq!(landing(bank, 481), Some([1600, 2500]));
+        }
         let steep = [[2000, 0], [2000, 5000]];
         assert_eq!(landing(steep, 480), Some([2000, 2500]));
     }

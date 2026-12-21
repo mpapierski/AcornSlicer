@@ -77,7 +77,7 @@ fn classic_sparse_fits_preserve_free_ends_and_ignore_plate_and_routing_edits() {
     let engine = Slicer::default();
     let mut plate = Plate::default();
     let id = plate.add("cylinder", cylinder()).unwrap();
-    let slice = |plate: &Plate, routing, connections| {
+    let slice = |plate: &Plate, routing, connections, percent| {
         let options = Planning {
             routing,
             classic: Some(Default::default()),
@@ -89,6 +89,7 @@ fn classic_sparse_fits_preserve_free_ends_and_ignore_plate_and_routing_edits() {
         };
         let strength = Strength {
             infill_connections: connections,
+            density: slicer::Density::new(percent).unwrap(),
             ..Default::default()
         };
         let plan = engine.plan_with(
@@ -104,7 +105,7 @@ fn classic_sparse_fits_preserve_free_ends_and_ignore_plate_and_routing_edits() {
         assert_eq!(report.checks().unwrap().errors(), 0);
         report
     };
-    let initial = slice(&plate, Routing::Shorter, InfillConnections::Studio);
+    let initial = slice(&plate, Routing::Shorter, InfillConnections::Studio, 15);
     let branch = &initial.plan.branches[0];
     let layer = LayerId(4);
     let before = initial
@@ -132,7 +133,24 @@ fn classic_sparse_fits_preserve_free_ends_and_ignore_plate_and_routing_edits() {
         .numeric;
     assert!(keys.contains(&OptionKey::WallResolution));
     assert!(keys.contains(&OptionKey::InfillOverlap));
-    let limited = slice(&plate, Routing::Shorter, InfillConnections::Limited(2000));
+    // The >80% cap in make_fills is evaluated before simplify_path.
+    for density in [80, 81] {
+        let dense = slice(&plate, Routing::Shorter, InfillConnections::Studio, density);
+        let b = &dense.plan.branches[0];
+        let raw = dense
+            .run
+            .layer_output(b.sparse_walks.as_ref().unwrap(), layer)
+            .unwrap();
+        let fitted = dense.run.layer_output(&b.connected_infill, layer).unwrap();
+        assert_eq!(raw.turns, fitted.turns);
+        assert_eq!(raw.chains.len(), fitted.chains.len());
+    }
+    let limited = slice(
+        &plate,
+        Routing::Shorter,
+        InfillConnections::Limited(2000),
+        15,
+    );
     let b = &limited.plan.branches[0];
     assert!(b.sparse_walks.is_none());
     assert_eq!(
@@ -143,7 +161,7 @@ fn classic_sparse_fits_preserve_free_ends_and_ignore_plate_and_routing_edits() {
         0
     );
     plate.get_mut(id).unwrap().offset[0] += 12.;
-    let edited = slice(&plate, Routing::Studio, InfillConnections::Studio);
+    let edited = slice(&plate, Routing::Studio, InfillConnections::Studio, 15);
     let b = &edited.plan.branches[0];
     assert_eq!(
         edited

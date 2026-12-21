@@ -635,6 +635,45 @@ pub(crate) fn distance2(p: XY, a: XY, b: XY) -> f64 {
     let delta = sub(p, along(a, v, t));
     dot(delta, delta)
 }
+
+/// Strict overlap of a disk and a finite track. Pass the sum of their
+/// diameters, or just the track diameter for a point. Preserve odd widths
+/// and reject tangency identically in either traversal direction.
+pub(crate) fn point_in_capsule(p: Point, [a, b]: Segment, diameter: i64) -> bool {
+    if diameter <= 0 {
+        return false;
+    }
+    let reach = (diameter as u64).div_ceil(2);
+    if (0..2).any(|i| p[i].abs_diff(p[i].clamp(a[i].min(b[i]), a[i].max(b[i]))) >= reach) {
+        return false;
+    }
+    let delta = |q: Point| {
+        [
+            i128::from(q[0]) - i128::from(a[0]),
+            i128::from(q[1]) - i128::from(a[1]),
+        ]
+    };
+    let [x, y] = delta(p);
+    let [u, v] = delta(b);
+    let projection = x * u + y * v;
+    let length2 = u * u + v * v;
+    let diameter2 = i128::from(diameter).pow(2);
+    if projection <= 0 {
+        return 4 * (x * x + y * y) < diameter2;
+    }
+    if projection >= length2 {
+        return 4 * ((x - u).pow(2) + (y - v).pow(2)) < diameter2;
+    }
+    // At the cut limit (10^11 µm), a cross product fits in i128 but
+    // squaring it can exceed 128 bits. Compare high words first.
+    let product = |a: u128, b: u128| {
+        let (low, high) = a.carrying_mul(b, 0);
+        (high, low)
+    };
+    let twice_cross = 2 * (x * v - y * u).unsigned_abs();
+    product(twice_cross, twice_cross) < product(diameter2 as u128, length2 as u128)
+}
+
 pub(crate) fn crosses([a, b]: Segment, [c, d]: Segment) -> bool {
     let opposite = |p, q, x, y| cross(p, q, x).signum() * cross(p, q, y).signum() < 0;
     opposite(a, b, c, d) && opposite(c, d, a, b)

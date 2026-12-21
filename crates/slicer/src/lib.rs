@@ -1245,30 +1245,31 @@ impl Slicer {
                 connected: connected_infill,
                 contours: sparse_contours,
             } = sparse_lines(&sparse_area, &mut reads);
-            // The provisional branch above votes on unmodified crossings.
-            // A capped walk must retain the measured contour length.
-            let (sparse_walks, connected_infill) =
-                if wall_contours.is_some() && connect(false).limit().is_none() {
-                    let fits = ConnectInfill::fit(
-                        &connected_infill,
-                        &sparse_area,
-                        &walls,
-                        connect(true),
-                        connect(false),
-                    );
-                    reads.lines(&fits.node, planning.bead_shape, |first| {
-                        let mut keys = overlap_keys(first);
-                        let width = width_key(SparseWidth, first);
-                        if !keys.contains(&width) {
-                            keys.push(width);
-                        }
-                        keys.push(WallResolution);
-                        keys
-                    });
-                    (Some(connected_infill), fits)
-                } else {
-                    (None, connected_infill)
-                };
+            // Studio caps links before simplification, even on dense sparse
+            // fill. Preserve the explicit local length limit on printed links.
+            let (sparse_walks, connected_infill) = if wall_contours.is_some()
+                && strength.infill_connections == InfillConnections::Studio
+            {
+                let fits = ConnectInfill::fit(
+                    &connected_infill,
+                    &sparse_area,
+                    &walls,
+                    connect(true),
+                    connect(false),
+                );
+                reads.lines(&fits.node, planning.bead_shape, |first| {
+                    let mut keys = overlap_keys(first);
+                    let width = width_key(SparseWidth, first);
+                    if !keys.contains(&width) {
+                        keys.push(width);
+                    }
+                    keys.push(WallResolution);
+                    keys
+                });
+                (Some(connected_infill), fits)
+            } else {
+                (None, connected_infill)
+            };
             let covered = surfaces.as_ref().map(|faces| match bridge_areas {
                 Some(areas) => areas.select("Internal solid", |a| &a.solid),
                 None => faces.select("Internal solid", |a| {
@@ -1307,6 +1308,7 @@ impl Slicer {
                 sparse_contact,
                 direction: &direction,
                 connected: &connected_infill,
+                seam_walks: sparse_walks.as_ref(),
             });
             if let Some(sub_top) = &solids.sub_top {
                 reads.lines(&sub_top.node, planning.bead_shape, |first| {

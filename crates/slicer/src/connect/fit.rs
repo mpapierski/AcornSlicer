@@ -180,6 +180,28 @@ mod tests {
     }
 
     #[test]
+    fn sparse_turn_checks_chord_deviation_on_either_side_of_forty_microns() {
+        // For each half of a 1.6 mm turn the maximum radial error is at
+        // the chord midpoint. All three vertices lie on the circle. Raising
+        // the middle point by 1 µm changes the error from 39.878 to 40.135 µm.
+        for (height, accepted) in [(158, true), (159, false)] {
+            let path = vec![[0, -2000], [0, 0], [800, height], [1600, 0], [1600, -2000]];
+            let fitted = fit(vec![path.clone()], vec![], vec![]);
+            assert_eq!(fitted.turns, 1);
+            let [chain] = fitted.chains.as_slice() else {
+                panic!("fitting split a connected walk");
+            };
+            assert_eq!(chain[..2], path[..2]);
+            assert_eq!(chain[chain.len() - 2..], path[3..]);
+            if accepted {
+                assert!(chain.len() > path.len());
+            } else {
+                assert_eq!(chain, &path);
+            }
+        }
+    }
+
+    #[test]
     fn new_chords_must_clear_holes_walls_and_other_strands() {
         // At x = 500 the original is at y = 30 and the arc is at y ≈ 45.
         let original = vec![turn()];

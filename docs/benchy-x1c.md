@@ -38,6 +38,57 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Cross-model validation and midpoint rounding
+
+The [development and held-out comparisons](x1c-validation.md) found a
+flat roof one layer too low on a real part. [Studio's layer construction](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObjectSlice.cpp#L37-L54)
+computes the midpoint before casting to a mesh plane. Our integer
+heights now follow that order. Bridge contact uses exact point-to-track
+distance comparisons, including a reversed diagonal bank at tangency.
+Shell opening scores read the previous layer's contour walk, while
+long-span and bridge contact checks use the fitted paths. The original
+Studio listing and all 240 Benchy layer heights remain unchanged.
+
+| Model body | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: |
+| Extruding path, mm | 119,057.31 | 119,057.31 | 119,052.25 |
+| Filament, mm | 3,860.48 | 3,860.48 | 3,861.36 |
+| Travel, mm | 27,599.14 | 28,668.63 | 28,730.06 |
+| Retraction pairs | 2,164 | 2,213 | 2,199 |
+| Sum of absolute layer travel errors, mm | 4,147.23 | 1,058.93 | 0 |
+| Sum of absolute layer retraction errors | 277 | 64 | 0 |
+
+Footprint disagreement rose from [88.168](#fitted-sparse-paths-pointed-shells-and-bridge-headings)
+to **88.328 mm²**, including 43.427 mm² unique to us and 44.901 mm²
+unique to Studio. IoU was **99.8154%**. Shared material with different
+features measured 0.951 mm². The changes stay because the intermediate
+operations now match the source more closely and resolve a missing
+bridge landing on the development holder. The bracket and gear still
+show [sparse turn regressions](x1c-validation.md#first-differences).
+
+| Feature | Footprint IoU | Extruding path Δ, mm | Filament Δ, mm |
+| --- | ---: | ---: | ---: |
+| Outer wall | 99.553% | −7.079 | −0.217 |
+| Inner wall | 99.712% | −1.451 | −0.046 |
+| Overhang wall | 96.832% | +5.701 | +0.189 |
+| Gap infill | 99.415% | +3.074 | −0.101 |
+| Bridge | 99.295% | −17.616 | −1.042 |
+| Floating vertical shell | 98.261% | +27.641 | +0.301 |
+| Internal solid infill | 99.289% | −3.662 | +0.080 |
+| Sparse infill | 99.771% | −0.429 | −0.014 |
+| Bottom surface | 99.065% | −1.519 | −0.045 |
+| Top surface | 99.935% | +0.401 | +0.015 |
+
+Signed differences above use Studio routing minus Studio. The absolute
+differences summed across physical layers were 99.442 mm of extruding
+path and 3.296 mm of filament. Summing by layer and feature gave
+123.231 and 4.364 mm respectively. Total travel was 61.426 mm shorter,
+with 14 extra retraction pairs. The independent readers matched the
+saved files to the plans and confirmed identical deposits across both
+routes. All 1,530 bridge moves passed contact. A shutdown template edit
+reused all 240 layers of contour walks, fitting, bridge areas, narrow
+strokes and order. The physical printer was not involved.
+
 ### Fitted sparse paths, pointed shells and bridge headings
 
 Both policies used the [same reference](#3dbenchy-on-the-x1-carbon).

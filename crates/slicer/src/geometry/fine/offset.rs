@@ -158,6 +158,41 @@ mod tests {
     use crate::geometry::{canonical, positive_union, twice_area};
 
     #[test]
+    fn a_cleanup_tie_can_survive_all_the_way_to_the_sparse_outline() {
+        // v02.09.02.62, process_classic then ExPolygonWithOffset. Track
+        // the lower left corner after each operation in 10 nm units.
+        let trace = |width, rise| {
+            let ring = vec![[0, 0], [width, rise], [width, width], [0, width]];
+            let mut work = super::super::FinePolygons(positive_union(&[ring]).unwrap());
+            let mut corners = vec![];
+            for delta in [-21000, -51418, 12211, -25785, 11312] {
+                work = work.miter(f64::from(delta) / SCALE as f64).unwrap();
+                corners.push(canonical(work.0.clone())[0][0][1]);
+            }
+            for delta in [-2035, -18318] {
+                work = work.grow(f64::from(delta) / SCALE as f64).unwrap();
+                corners.push(canonical(work.0.clone())[0][0][1]);
+            }
+            corners
+        };
+        // At x=21000 the join crosses y=24994.5. Studio rounds up.
+        // Clipper2 rounds to even. Only this known one-unit translation
+        // of the sequence is accounted for, never a per-offset tolerance.
+        let studio = [24995, 86192, 71658, 102347, 88883, 91306, 113108];
+        let corners = trace(1_000_000, 175_000);
+        assert!(
+            corners == studio || corners == studio.map(|y| y - 1),
+            "{corners:?}"
+        );
+        // The reciprocal slope puts this control just below a tie in
+        // Studio. Globally rounding ties away would move the free end.
+        assert_eq!(
+            trace(2_300_000, 310_000),
+            [24020, 82833, 68866, 98360, 85421, 87749, 108702]
+        );
+    }
+
+    #[test]
     fn classic_miter_keeps_the_hole_and_a_shallow_corner_normal() {
         let panel = vec![
             [0, 0],

@@ -429,6 +429,7 @@ impl SolidOptions {
             sparse_contact,
             direction,
             connected,
+            seam_walks,
         } = input;
         let rim = match &rims {
             Some(port) => port.select("Bridge rim", |r| &r.rim),
@@ -540,7 +541,16 @@ impl SolidOptions {
             self.normal,
             self.allowance,
         );
-        let seamed = floating::seams(&paths, &previous, &strands, self.nozzle_um);
+        // Fill.cpp generates anchoring polylines before simplify_path.
+        // Score loop openings on that walk. The long-span check above
+        // still needs contact with the actual printed sparse chords.
+        let raw = seam_walks.map(|walks| walks.window(-1..=-1, Boundary::Empty).unwrap());
+        let seamed = floating::seams(
+            &paths,
+            &previous,
+            raw.as_ref().unwrap_or(&strands),
+            self.nozzle_um,
+        );
         let detect_floating = self.floating && self.narrow;
         let marked = if detect_floating {
             floating::mark(&seamed, &previous)
@@ -574,6 +584,7 @@ pub(crate) struct SolidInput<'a> {
     pub sparse_contact: Option<LayerPort<Option<Artifact<geometry::FineRegions>>>>,
     pub direction: &'a LayerPort<Direction>,
     pub connected: &'a LayerPort<crate::ConnectedInfill>,
+    pub seam_walks: Option<&'a LayerPort<crate::ConnectedInfill>>,
 }
 
 #[derive(Hash)]
