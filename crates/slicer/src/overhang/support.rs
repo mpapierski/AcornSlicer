@@ -252,17 +252,21 @@ impl Boundary {
         inside
     }
 
-    // The first sampling plane is half a quarter from the fully seated
-    // edge. The positive extreme is one nozzle radius outside material.
-    // Quantise the degree independently of the configured feed values.
-    pub fn degree(&self, p: XY) -> u16 {
+    pub(super) fn signed(&self, p: XY) -> f64 {
         let d = self
             .edges
             .iter()
             .map(|&[a, b]| distance2(p, a, b))
             .fold(f64::INFINITY, f64::min)
             .sqrt();
-        let signed = if self.inside(p) { -d } else { d };
+        if self.inside(p) { -d } else { d }
+    }
+
+    // The first sampling plane is half a quarter from the fully seated
+    // edge. The positive extreme is one nozzle radius outside material.
+    // Quantise the degree independently of the configured feed values.
+    pub fn degree(&self, p: XY) -> u16 {
+        let signed = self.signed(p);
         let fraction = (self.half + signed) / self.range;
         if fraction <= 0.125 {
             return 0;

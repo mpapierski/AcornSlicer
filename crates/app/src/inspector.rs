@@ -626,12 +626,16 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 let contours = r.run.layer_output(port, id).unwrap();
                 info = info
                     .child(prop_row("Printable walls", paths.fingerprint().short()))
-                    .child(prop_row("Seam contours", contours.seams.fingerprint().short()))
+                    .child(prop_row("Base contours", contours.seams.fingerprint().short()))
                     .child(prop_row(
-                        "Seam segments",
+                        "Base segments",
                         group_thousands(count(&contours.seams)),
                     ))
-                    .child(hint("Classic keeps arc endpoints for printing. Seam selection uses the original simplified contours."));
+                    .child(hint(if b.seam_contours.is_some() {
+                        "Classic keeps arc endpoints for printing. Select Seam contours for the openings at overhang transitions."
+                    } else {
+                        "Classic keeps arc endpoints for printing. Seam selection uses the original simplified contours."
+                    }));
             }
         }
         Feature::ConnectedInfill => {
@@ -1815,6 +1819,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             | Selection::ClassicFill
             | Selection::WallNesting
             | Selection::IslandOrder
+            | Selection::SeamContours
             | Selection::SeamCandidates
             | Selection::SeamScores
             | Selection::SeamTargets
@@ -1887,6 +1892,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(hint(
                     "The full offsets also define the interior for skins and infill.",
                 ));
+        }
+        Selection::SeamContours => {
+            let contours = r.run.layer_output(b.seam_contours.as_ref().unwrap(), layer).unwrap();
+            info = walls::seam_contours(info, contours);
         }
         Selection::SeamVisibility
         | Selection::SeamCandidates

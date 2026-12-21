@@ -470,6 +470,8 @@ pub struct Branch {
     pub raw_walls: LayerPort<WallPaths>,
     /// Classic wall resolution and its independent seam contour projection.
     pub wall_contours: Option<LayerPort<WallContours>>,
+    /// External contours retain geometric overhang transitions for aligned seams.
+    pub seam_contours: Option<LayerPort<WallPaths>>,
     pub walls: LayerPort<WallPaths>,
     pub wall_nesting: Option<LayerPort<WallNesting>>,
     pub island_order: Option<LayerPort<IslandOrder>>,
@@ -1426,9 +1428,26 @@ impl Slicer {
             } else {
                 walls.context("No partial overhangs", |_, _| vec![])
             };
-            let seam_walls = wall_contours
-                .as_ref()
-                .map(|c| c.select("Seam contours", |w| &w.seams));
+            // Classic classification affects the available openings, independently
+            // of numeric speeds or the deposited paths used to audit contact.
+            let seam_contours = (detect
+                && wall_contours.is_some()
+                && planning.seam == Seam::Aligned
+                && strength.walls > 0)
+                .then(|| {
+                    let previous = regions.window(-1..=-1, pipeline::Boundary::Empty).unwrap();
+                    let contours = raw_walls.zip(&previous).map(overhang::SeamContours {
+                        resolution: planning.wall_resolution,
+                        nozzle_um: planning.bridges.nozzle_um,
+                    });
+                    reads.bind(&contours.node, [WallResolution]);
+                    contours
+                });
+            let seam_walls = seam_contours.clone().or_else(|| {
+                wall_contours
+                    .as_ref()
+                    .map(|c| c.select("Seam contours", |w| &w.seams))
+            });
             let seams = (planning.seam == Seam::Aligned && strength.walls > 0).then(|| {
                 seam::build(
                     &mesh,
@@ -1564,6 +1583,7 @@ impl Slicer {
                 gap_paths,
                 raw_walls,
                 wall_contours,
+                seam_contours,
                 walls,
                 wall_bands,
                 seams,

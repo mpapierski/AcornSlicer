@@ -3,6 +3,8 @@
 mod beads;
 pub use beads::WallBeads;
 pub(crate) use beads::WallStrand;
+mod seams;
+pub(crate) use seams::SeamContours;
 mod split;
 pub(crate) mod support;
 use crate::{Branch, MoveKind, PrintPlan, Segment, SpeedSettings};

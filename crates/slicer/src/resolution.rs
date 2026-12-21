@@ -40,13 +40,18 @@ fn dot(a: Point, b: Point, p: Point) -> i128 {
 // Iterative Douglas-Peucker between the four extrema. Keep the canonical
 // start and both seam candidates. A fold that doubles back along the chord
 // must be split even when every vertex lies inside the tolerance band.
-fn simplify(ring: &[Point], tolerance: u32, canonical: Option<&Wall>) -> Vec<usize> {
+fn simplify(
+    ring: &[Point],
+    tolerance: u32,
+    canonical: Option<&Wall>,
+    mut anchors: Vec<usize>,
+) -> Vec<usize> {
     let n = ring.len();
     let original = || (0..n).collect::<Vec<_>>();
     if n <= 3 || tolerance == 0 {
         return original();
     }
-    let mut anchors = vec![0, n];
+    anchors.extend([0, n]);
     for axis in 0..2 {
         for sign in [-1, 1] {
             anchors.push(
@@ -212,7 +217,7 @@ impl Stage for WallResolution {
         )
     }
     fn run(&self, input: &WallPaths) -> Result<WallPaths> {
-        self.apply(input, None)
+        self.apply(input, None, |_| Vec::new())
     }
     fn bytes(out: &WallPaths) -> usize {
         path_bytes(out)
@@ -242,7 +247,7 @@ impl Stage for ClassicResolution {
 
     fn run(&self, input: &WallPaths) -> Result<WallContours> {
         let seams = self.0.run(input)?;
-        let paths = self.0.apply(input, Some(&seams))?;
+        let paths = self.0.apply(input, Some(&seams), |_| Vec::new())?;
         Ok(WallContours {
             paths: Artifact::new(paths),
             seams: Artifact::new(seams),
@@ -255,7 +260,12 @@ impl Stage for ClassicResolution {
 }
 
 impl WallResolution {
-    fn apply(&self, input: &WallPaths, canonical: Option<&WallPaths>) -> Result<WallPaths> {
+    pub(crate) fn apply(
+        &self,
+        input: &WallPaths,
+        canonical: Option<&WallPaths>,
+        anchors: impl Fn(&Wall) -> Vec<usize>,
+    ) -> Result<WallPaths> {
         if input.loops.iter().any(|w| w.points.len() < 3) {
             return Err("Wall has fewer than three vertices".into());
         }
@@ -263,7 +273,7 @@ impl WallResolution {
         let mut edges = Vec::new();
         for (wall, w) in input.loops.iter().enumerate() {
             let seams = canonical.map(|c| &c.loops[wall]);
-            let kept = simplify(&w.points, self.max_deviation_um, seams);
+            let kept = simplify(&w.points, self.max_deviation_um, seams, anchors(w));
             let points: Ring = kept.iter().map(|&i| w.points[i]).collect();
             if kept.len() != w.points.len() {
                 if area(&points).signum() != area(&w.points).signum() {

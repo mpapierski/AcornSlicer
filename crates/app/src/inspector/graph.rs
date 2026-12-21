@@ -19,6 +19,7 @@ pub(crate) enum Selection {
     WallNesting,
     IslandOrder,
     SeamVisibility,
+    SeamContours,
     SeamCandidates,
     SeamScores,
     SeamAlignment,
@@ -118,6 +119,7 @@ impl Selection {
             IslandOrder => &b.island_order.as_ref().unwrap().node,
             WallNesting => &b.wall_nesting.as_ref().unwrap().node,
             SeamVisibility => &b.seams.as_ref().unwrap().visibility.node,
+            SeamContours => &b.seam_contours.as_ref().unwrap().node,
             SeamCandidates => &b.seams.as_ref().unwrap().candidates.node,
             SeamScores => &b.seams.as_ref().unwrap().scores.node,
             SeamAlignment => &b.seams.as_ref().unwrap().alignment.node,
@@ -731,10 +733,10 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         .map(|c| c.2)
         .min()
         .unwrap();
-    // Alignment and dynamic speed bands branch independently from
-    // simplified loops. Only the final start selection needs both.
+    // The aligned contour can retain support boundaries independently
+    // of dynamic wall speeds. Final start selection needs both branches.
     let rows = if b.seams.is_some() {
-        4
+        4 + usize::from(b.seam_contours.is_some())
     } else {
         usize::from(b.wall_bands.is_some())
     };
@@ -744,6 +746,12 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         }
     }
     if b.seams.is_some() {
+        let start = if b.seam_contours.is_some() {
+            cards.push((SeamContours, 0, start));
+            start + 1
+        } else {
+            start
+        };
         cards.extend([
             (SeamCandidates, 0, start),
             (SeamVisibility, 2, start),
@@ -1134,6 +1142,7 @@ impl Slicer {
                                     | ClassicFill
                                     | WallNesting
                                     | IslandOrder
+                                    | SeamContours
                                     | SeamCandidates
                                     | SeamVisibility
                                     | SeamScores
@@ -1506,19 +1515,23 @@ mod tests {
         assert!(linked(WallBeads, Islands));
         assert!(linked(WallBeads, Plate));
         assert!(!linked(WallBeads, Order));
-        assert!(linked(Geometry(Walls), SeamCandidates));
+        assert!(linked(WallOffsets, SeamContours));
+        assert!(linked(Geometry(Regions), SeamContours));
+        assert!(!linked(WallBands, SeamContours));
+        assert!(linked(SeamContours, SeamCandidates));
         assert!(linked(Geometry(Regions), SeamScores));
         assert!(linked(SeamVisibility, SeamScores));
         assert!(linked(SeamCandidates, SeamScores));
         assert!(linked(SeamScores, SeamAlignment));
         assert!(linked(SeamAlignment, SeamTargets));
         assert!(linked(SeamCandidates, SeamTargets));
-        assert!(linked(Geometry(Walls), SeamTargets));
+        assert!(linked(SeamContours, SeamTargets));
         assert!(linked(SeamTargets, WallStarts));
         assert!(!linked(WallBands, SeamCandidates));
         assert!(!linked(SeamAlignment, Order));
         for key in [
             SeamVisibility,
+            SeamContours,
             SeamCandidates,
             SeamScores,
             SeamAlignment,
@@ -1737,7 +1750,7 @@ mod tests {
                 assert_eq!(inputs(WallStarts), [Geometry(Walls)]);
                 assert!(!cards.iter().any(|c| matches!(
                     c.key,
-                    SeamVisibility | SeamCandidates | SeamScores | SeamAlignment | SeamTargets
+                    SeamVisibility | SeamContours | SeamCandidates | SeamScores | SeamAlignment | SeamTargets
                 )));
                 assert!(inputs(Order).contains(&WallStarts));
                 assert_eq!(inputs(Order).len(), 6);

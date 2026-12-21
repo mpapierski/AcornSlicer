@@ -247,3 +247,48 @@ fn first_layer_width_realigns_the_object_but_replaces_only_the_changed_start() {
         assert_eq!(start.fingerprint() == previous.fingerprint(), i != 0);
     }
 }
+
+#[test]
+fn classic_seam_contours_reuse_geometry_across_speed_infill_and_placement_edits() {
+    let mut plate = Plate::default();
+    let id = plate
+        .add("block", Mesh::cuboid([0.; 3], [12., 14., 2.]))
+        .unwrap();
+    let s = Slicer::default();
+    let mut o = aligned();
+    o.classic = Some(Default::default());
+    o.bridges.enabled = true;
+    let base = preview(&s, &plate, Strength::default(), o);
+    let port = base.plan.branches[0].seam_contours.as_ref().unwrap();
+    assert!(base.run.stats(&port.node).computed > 0);
+    assert_eq!(
+        base.plan.setting_inputs(&port.node, LayerId(1)).numeric,
+        [slicer::OptionKey::WallResolution]
+    );
+    plate.get_mut(id).unwrap().offset[0] += 2.;
+    o.machine.speed.overhang_wall_mm_s = Some(12);
+    o.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10];
+    let density = Strength {
+        density: Density::new(35).unwrap(),
+        ..Default::default()
+    };
+    let edit = preview(&s, &plate, density, o);
+    let branch = &edit.plan.branches[0];
+    assert_eq!(
+        edit.run
+            .stats(&branch.seam_contours.as_ref().unwrap().node)
+            .computed,
+        0
+    );
+    assert_seams_reused(&edit);
+    o.classic.as_mut().unwrap().detect_overhang_wall = false;
+    let off = preview(&s, &plate, density, o);
+    let branch = &off.plan.branches[0];
+    assert!(branch.seam_contours.is_none());
+    assert_eq!(
+        off.run
+            .stats(&branch.wall_contours.as_ref().unwrap().node)
+            .computed,
+        0
+    );
+}

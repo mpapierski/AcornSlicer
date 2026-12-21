@@ -39,6 +39,22 @@ pub(super) fn island_order(info: Div, islands: &slicer::IslandOrder) -> Div {
         ))
 }
 
+pub(super) fn seam_contours(info: Div, paths: &slicer::WallPaths) -> Div {
+    let mut drawing = Drawing::default();
+    for wall in paths.loops.iter().filter(|w| w.depth == 0) {
+        let ring = &wall.points;
+        for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            drawing.walls.push([a, b]);
+            drawing.samples.push(a);
+        }
+    }
+    info.child(prop_row("External vertices", group_thousands(drawing.samples.len())))
+        .child(drawing.plot())
+        .child(hint(
+            "Classic preserves vertices at changes in support from the previous layer. Blue marks the vertices available for aligned openings.",
+        ))
+}
+
 pub(super) fn beads(
     info: Div,
     walls: &slicer::WallPaths,
