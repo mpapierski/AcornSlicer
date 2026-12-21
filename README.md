@@ -333,7 +333,7 @@ plate         local paths + overhang beads + selected orders + instance IDs + XY
 machine       PrintPlan + ordered extrusion fits + bead shape + extrusion multiplier → extrusion
               total and peak deposited volume + filament diameter → filament
               PrintPlan + wall bands + unsupported segments + placements → overhangs in print order
-              cross-sections + roles + first-layer flags + optional overhang indices + speed settings → speed
+              cross-sections + roles + first-layer flags + optional overhang and top link indices + speed settings → speed
               transfers + gap decisions + filament settings → retraction, wipe amounts and prime
               speed + coordinated wipe amounts + E velocity → optional wipe limits
               PrintPlan + placed exposed tops → top moves
@@ -531,6 +531,15 @@ costs of both directions. Multiple regions use Studio's seeded
 256 regions use the linear-space scheduler to bound memory. The same
 search constructs monotonic bottom and sub-top passes independently
 of top routing. Perimeter gaps remain available for independent routing.
+
+After ordering, **Place deposits** identifies adjacent rows of the same top
+pass. A level gap up to three bead widths can form a
+[zero-flow link](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ExtrusionEntity.hpp#L671-L724).
+Both rows must share the same object, layer, width and height. Inserting a
+gap fill path or starting another pass breaks the sequence. **Transfers**
+keeps each direct link as one travel move with no retraction or lift.
+A forced lift takes precedence. A reverse wipe across the link still needs
+support from the deposited rows.
 
 The **Monotonic** bottom branch fits each island separately. **Bottom rows** remains available when a wall edit only changes
 legal turns. Reciprocal links along the same inset can join consecutive
@@ -1087,7 +1096,7 @@ permutation for up to nine movable sparse chains between fixed neighbours.
 Longer runs use bounded nearest-endpoint and 2-opt searches. A candidate
 must shorten total local XY gaps including changes of feature. Wipes,
 lifts and retractions are planned downstream and can increase on individual
-layers. The retraction reader checks skipped gaps against all walls of the
+layers. The retraction reader checks skipped infill gaps against all walls of the
 layer, including those printed later.
 
 After choosing the island and fill route, **Order paths** makes a final
@@ -1189,7 +1198,8 @@ Inspect the region geometry and rejection counts in **Slices**.
   radius 10% of the outer line width filters thin slivers. The number of
   buried skin layers does not shrink the mask.
 - **Infill crossings** considers directed moves between consecutive fill
-  paths of any role when sparse density is positive. The original straight
+  paths when sparse density is positive. Short links within a top pass
+  have their own rule and stay out of these checks. The original straight
   move must stay in one internal region and avoid all region boundaries and
   wall centerlines. Even a vertex touch or a crossing through a seam gap
   disqualifies it. The check includes walls printed later.
@@ -1208,8 +1218,9 @@ reduction, or forcing a fixed lift, omits the three stages.
 With profile lifts or wiping active, the graph adds the following stages.
 
 - **Retract gaps** decides from the original endpoints, the layer change
-  rule, the XY threshold and any eligible infill link. A wipe cannot
-  change which gaps qualify.
+  rule, the XY threshold and the top and infill links. **Slices** shows
+  both the direct top links and how many would otherwise meet the
+  threshold. A wipe cannot change which gaps qualify.
 - **Wipe paths** follows [Studio's perimeter direction](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L6728-L6740)
   on an uninterrupted wall loop. The deposit plan records each loop’s
   range independently of the retraction decisions. When the actual
@@ -1345,6 +1356,10 @@ illustrative and have no association with a specific printer.
   disables the short approach rule or restores the fallback for a feature.
   An imported sparse percentage follows edits to the default. Zero default
   turns off this branch. The X1C controller profile requires a positive default.
+- **Speed** reads the move indices of direct top links from **Transfers**.
+  Each such move takes the lowest of the travel limit and the adjacent
+  top row feeds, including their flow limits. Slowing top fill reuses
+  transfer decisions. Each link contributes zero deposited volume.
 - **Exposed tops** checks each top fill segment against its object's next
   layer in local coordinates. **Top moves** matches the exposed strokes to
   placed moves in either direction. A change to XY placement, routing or
@@ -1354,7 +1369,8 @@ illustrative and have no association with a specific printer.
   **Acceleration** assigns a request to each XYZ move. A lift, traverse
   and descent share one travel request. Below the XY retraction threshold,
   a short approach to an outer wall can slow down. A short level connector
-  between exposed top strokes keeps the lower of top and travel rates.
+  between exposed top strokes keeps the lower acceleration of top and
+  travel. This includes direct top links above the retraction threshold.
   First-layer rates take precedence. Editing a rate can reuse the paths,
   exposed indices, bead volumes and requested speeds.
 - **Motion limits** projects the machine’s XYZ velocity and acceleration
@@ -2197,8 +2213,11 @@ filament withdrawal and recovery, clearance from the wipe endpoint and
 axis speeds. Separate ranges identify complete perimeters and variable-width
 loops. The reader checks the printed roles, width, XYZ coordinates and
 winding where the area of the printed loop resolves its direction.
-It checks each skipped pair against its internal mask, closed perimeters
-and emitted walls, including the duration of near-wall travel.
+It checks each skipped infill pair against its internal mask, closed
+perimeters and emitted walls, including the duration of near-wall travel.
+For top links it rebuilds adjacency from pass ranges and deposited strokes,
+checks every declared index and verifies a single level move without
+extrusion or retraction. It also checks the feed limit after layer one.
 
 ```sh
 uv run scripts/check-x1c-islands.py target/boat.gcode --plan target/boat.json --spans

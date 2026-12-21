@@ -210,7 +210,7 @@ fn retraction_checks(r: &Report) -> Result<Value, String> {
         .filter(|t| t.wipe_count != 0 || t.lift_um != 0)
         .map(|t| (t.gap.before_deposit, format!("{:?}", t.kind), t.wipe_count))
         .collect::<Vec<_>>();
-    Ok(json!({
+    let mut checks = json!({
         "candidates":totals[0], "outside":totals[1], "crossed":totals[2],
         "short": totals[3], "near_wall":totals[4], "eligible":totals[5],
         "minimum_um":ret.min_travel_um, "distance_um":ret.distance_um, "speed_mm_s":ret.speed_mm_s,
@@ -220,7 +220,17 @@ fn retraction_checks(r: &Report) -> Result<Value, String> {
         "top_passes":top_passes,
         "wall_loops":wall_loops, "variable_loops":variable_loops, "lifts":lifts, "origin_um":origin, "skipped":skipped, "internal_um":masks,
         "wall_proximity_um":p.wall_proximity_um(), "walls_um":walls
-    }))
+    });
+    if p.travel == slicer::Travel::Direct {
+        checks["top_links"] = json!(
+            routes
+                .iter()
+                .filter(|t| t.is_top_link())
+                .map(|t| t.gap.before_deposit)
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(checks)
 }
 
 fn support_checks(report: &Report) -> Result<Value, String> {
@@ -1651,6 +1661,7 @@ fn main() -> Result<(), String> {
         "bottom_layers": o.strength.bottom_layers,
         "layer_height": o.slice.layer_height,
     });
+    ours["settings"]["skin_mm_s"] = json!(o.planning.machine.speed.skin_mm_s);
     ours["settings"]["section_xy"] = json!(format!("{:?}", o.planning.section_xy));
     ours["settings"]["section_z"] = json!(format!("{:?}", o.planning.section_z));
     ours["settings"]["loop_direction"] = json!(format!("{:?}", o.planning.loop_direction));

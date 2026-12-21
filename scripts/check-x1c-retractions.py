@@ -9,6 +9,7 @@ Reconstruct each transfer between deposits. Check the original crossing
 against the Auto lift masks and the motion from the end of the wipe.
 Check the signed filament budget and its position around the travel, or
 prove an exception against internal regions, closed and emitted walls.
+Rebuild short zero-flow links between final monotonic top rows separately.
 """
 import argparse
 import heapq
@@ -196,8 +197,8 @@ def verify(text, ours):
         check(last_end <= first < end <= ours["deposition"]["segments"], "Invalid loop range")
         last_end = end
         loops[end] = first, variable
-    # Pass membership comes from the clips. Reconstruct the individual
-    # row links from ordinary, unretracted motion in the listing.
+    # Pass membership comes from the final row order. Derive link eligibility
+    # from the listing, independently of the reported indices and retractions.
     top_pass = {}
     last_end = 0
     for first, end in plan.get("top_passes", []):
@@ -205,6 +206,14 @@ def verify(text, ours):
         last_end = end
         top_pass.update((i, first) for i in range(first, end))
     counts = dict(wipes=0, loop_wipes=0, linked_wipes=0, slopes=0, spirals=0, normal=0)
+    if "top_links" in plan:
+        indices = plan["top_links"]
+        check(isinstance(indices, list) and all(type(i) is int and 0 < i < ours["deposition"]["segments"]
+                                                for i in indices), "Invalid top link index")
+        top_links = set(indices)
+        check(len(top_links) == len(indices), "Duplicate top link")
+        check(top_links.isdisjoint(skips) and top_links.isdisjoint(lifts), "Conflicting top link")
+        counts["top_links"] = len(top_links)
     top_history = []
     history = []
     widths = []
@@ -283,7 +292,15 @@ def verify(text, ours):
             step = layer != number
             distance = math.dist(start[:2], here[:2])
             changes += int(step)
-            required = (step or distance >= plan["minimum_um"]) and count not in skips
+            # A zero-flow leg within a multipath is not an infill exception.
+            # Older reports lack this policy and retain ordinary gap rules.
+            top_link = False
+            if "top_links" in plan:
+                top_link = (count in top_pass and top_pass[count] < count and not step
+                            and before == role == "Top surface" and width is not None
+                            and width == last_width and 0 < distance <= 3 * width)
+                check(top_link == (count in top_links), f"Wrong top link at {label}")
+            required = (step or distance >= plan["minimum_um"]) and count not in skips and not top_link
             if count in skips:
                 n, expected = skips.pop(count)
                 segment = [[p[0] - origin[0], p[1] - origin[1]] for p in (start, here)]
@@ -317,6 +334,11 @@ def verify(text, ours):
             else:
                 check([m[:3] for m in transfer] == ([(start, here, 0)] if distance else []),
                       f"Unexpected travel or E pair at {label}")
+                # Cooling can lower the feed. A first-layer override can
+                # replace the regular skin speed, so keep the XYZ cap there.
+                if top_link and layer > 1:
+                    check(transfer[0][3] <= 60 * settings["skin_mm_s"],
+                          f"Top link exceeds skin speed at {label}")
             # Overhang classification can split the printed label inside
             # one uninterrupted perimeter. Check continuity by coordinates.
             if transfer or step:
@@ -333,7 +355,7 @@ def verify(text, ours):
                 check(last and not step and before == role, f"Broken top pass at {label}")
                 # The two printed strokes must cover the entire link.
                 # A retraction or an intervening stroke ends the history.
-                if (width == last_width and distance < plan["minimum_um"]
+                if (width == last_width and (top_link or distance < plan["minimum_um"])
                         and [m[:3] for m in transfer] == [(start, here, 0)]
                         and covered_top_link(top_history[-1], (here, to), width)):
                     top_history.append((start, here))

@@ -268,12 +268,14 @@ fn retraction_brackets_a_whole_travel_and_ignores_vertical_distance() {
                 from: [1000, 0, 0],
                 to: [2200, 1600, 0],
                 fill_pair: None,
+                top_link: false,
             },
             Gap {
                 before_deposit: 2,
                 from: [3000, 1600, 0],
                 to: [3000, 1600, 3000],
                 fill_pair: None,
+                top_link: false,
             },
         ])
         .unwrap();

@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#centred-xy-sections-and-seam-contours) covers 100 parts in
+The [latest comparison](#short-links-within-a-top-pass) covers 102 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -3094,3 +3094,56 @@ Both independent readers verified all 124 listings, including the
 two Benchy routes. Across 4,528 accepted control layers the candidate
 `539737b0d4a6` produced 2,999,332 deposits and 32,802 pairs. All 20,083
 bridge moves passed the landing check.
+
+## Short links within a top pass
+
+Studio [groups the ordered top strokes](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ExtrusionEntity.hpp#L671-L724)
+and [runs their links at the feature feed](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L6785-L6811).
+For zero gap compensation the connecting leg is straight. Test the final
+adjacent strokes, since a gap fill inserted during routing can separate
+two neighbours from the original sweep. A same-pass link is independent
+of the infill retraction setting. The centreline remains travel with
+zero deposited volume. A reverse wipe across the link still requires
+the separate bead coverage proof.
+
+**Slices** shows the direct links in **Transfers** and the threshold
+exceptions in **Retract gaps**. Only indices of direct links feed
+**Speed**. Editing the top speed reuses the placements, gap decisions
+and transfers. The tests cover the inclusive distance limit, pass
+boundaries, inserted tracks, forced lifts, the infill toggle, rate edits,
+replay and cache restoration. The [listing tests](../scripts/test_top_links.py)
+also mutate the declared links, motion and feed. Plans from before this
+change retain their original validation.
+
+### Results on 102 parts
+
+The 100 previous input and reference pairs reproduced the previous
+candidate's comparison results as the new baseline. Two further Studio
+references were frozen before comparison, with manifest SHA-256
+`582bbe0c3110d42a972a7a317cf12b37a712b4abb7ba19315cb3ecb7f710a746`.
+Baseline `539737b0d4a6` and candidate `be16ae7879d1` both passed 63
+parts and stopped on the same 39 with identical diagnostics.
+
+| Metric across the 63 accepted parts | Before | After | Improved | Worsened |
+| --- | ---: | ---: | ---: | ---: |
+| Footprint difference, mm² | 4,530.841 | 4,530.841 | 0 | 0 |
+| Bridge footprint difference, mm² | 2,447.722 | 2,447.722 | 0 | 0 |
+| Absolute layer extrusion error, mm | 3,618.936 | 3,618.936 | 0 | 0 |
+| Absolute layer filament error, mm | 135.126 | 135.126 | 0 | 0 |
+| Absolute layer travel error, mm | 23,663.144 | 23,607.767 | 18 | 6 |
+| Absolute layer pair error | 1,337 | 1,291 | 22 | 2 |
+
+The largest increase in absolute layer travel error was 17.621 mm on
+the holder. The posts and tolerance pieces each added one pair of
+absolute error. Both independent readers accepted all 128 listings,
+including both [Benchy routes](benchy-x1c.md#short-links-within-a-top-pass).
+The candidate made 11,988 top links and 32,849 retraction pairs on
+4,563 control layers. The deposit comparison agreed on 3,002,658
+deposited moves, and all 20,342 bridge moves passed the landing check.
+
+The new dogleg shelf has 64 short links on layer 12 and 21 on layer
+19 in both listings. On the rotated notched window both listings have
+96 top strokes on layer 16. Studio has 91 short top links and we have
+90. Two extra gap fills split one short and one long transfer in our
+listing. The difference comes from the order and presence of deposited
+paths before the link test. The gap fills are 0.128 and 0.154 mm wide.

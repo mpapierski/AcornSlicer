@@ -1940,10 +1940,24 @@ impl Slicer {
         reads.deposition(&extrusion.node, planning.bridges, [Multiplier]);
         reads.bind(&filament.node, [Diameter]);
         let demand = extrusion.select("Flow demand", |p| &p.demand);
-        let speed = if planning.machine.speed.overhang_wall_mm_s.is_some() {
+        let monotonic =
+            planning.travel == Travel::Direct && branches.iter().any(|b| b.top_raster.is_some());
+        let speed = if monotonic || planning.machine.speed.overhang_wall_mm_s.is_some() {
+            let links = if monotonic {
+                transfers.derive("Top multipath moves", |routes| {
+                    routes
+                        .iter()
+                        .filter(|t| t.is_top_link())
+                        .map(|t| t.moves.start)
+                        .collect()
+                })
+            } else {
+                Port::source("No top links", Artifact::default())
+            };
             demand
                 .zip(&overhangs)
-                .then(machine::WithOverhangs(planning.machine.speed))
+                .zip(&links)
+                .then(machine::FeatureRates(planning.machine.speed))
         } else {
             demand.then(planning.machine.speed)
         };

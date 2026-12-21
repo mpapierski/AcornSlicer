@@ -318,6 +318,7 @@ impl Stage for Reduce {
     );
     type Output = RetractionPlan;
     const NAME: &'static str = "Retraction";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!("{} · reduce within internal fill", self.settings.settings())
     }

@@ -40,7 +40,7 @@ impl Stage for Audit {
     type Input = Pair<Pair<Body, DepositPlan>, Pair<Vec<RetractionDecision>, TransferPlan>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
@@ -305,7 +305,12 @@ impl Audit {
             (a.kind.is_fill() && b.kind.is_fill() && (a.object, a.layer) == (b.object, b.layer))
                 .then_some((a.object, a.layer))
         };
+        let linked = plan.connects_top_rows(gap);
         if t.gap != *gap
+            || gap.top_link != linked
+            || (linked && gap.fill_pair != fill_pair())
+            || linked != t.is_top_link()
+            || (choice == RetractionDecision::TopLink) != (required && linked)
             || (choice != RetractionDecision::Direct) != required
             || (choice == RetractionDecision::Infill
                 && (changed || gap.fill_pair.is_none() || gap.fill_pair != fill_pair()))

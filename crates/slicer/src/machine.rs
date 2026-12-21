@@ -437,16 +437,49 @@ impl Stage for SpeedSettings {
 }
 
 #[derive(Hash)]
-pub(crate) struct WithOverhangs(pub SpeedSettings);
-impl Stage for WithOverhangs {
-    type Input = (Artifact<Vec<FlowDemand>>, Artifact<Vec<crate::WallChange>>);
+pub(crate) struct FeatureRates(pub SpeedSettings);
+impl Stage for FeatureRates {
+    type Input = (
+        Artifact<(Artifact<Vec<FlowDemand>>, Artifact<Vec<crate::WallChange>>)>,
+        Artifact<Vec<usize>>,
+    );
     type Output = SpeedPlan;
     const NAME: &'static str = SpeedSettings::NAME;
     fn settings(&self) -> String {
         self.0.settings()
     }
-    fn run(&self, (demand, overhangs): &Self::Input) -> Result<SpeedPlan> {
-        self.0.rates(demand, overhangs)
+    fn run(&self, (features, links): &Self::Input) -> Result<SpeedPlan> {
+        let (demand, overhangs) = &**features;
+        let mut rates = self.0.rates(demand, overhangs)?;
+        // GCode::extrude_multi_path keeps the top feed on zero-flow
+        // legs. Honor both neighbouring flow caps and the travel limit.
+        for &i in links.iter() {
+            let Some([a, leg, b]) = i
+                .checked_sub(1)
+                .and_then(|j| demand.get(j..))
+                .and_then(|slice| slice.first_chunk::<3>())
+            else {
+                return Err("Missing row around top link".into());
+            };
+            if a.kind != MoveKind::Line(Fill::Top)
+                || b.kind != a.kind
+                || leg.kind != MoveKind::Travel
+                || leg.area_mm2 != 0.
+            {
+                return Err("Invalid zero-flow top link".into());
+            }
+            let (before, after) = (rates[i - 1], rates[i + 1]);
+            let link = &mut rates[i];
+            link.requested_mm_s = link
+                .requested_mm_s
+                .min(before.requested_mm_s)
+                .min(after.requested_mm_s);
+            link.actual_mm_s = link
+                .actual_mm_s
+                .min(before.actual_mm_s)
+                .min(after.actual_mm_s);
+        }
+        Ok(rates)
     }
     fn bytes(p: &SpeedPlan) -> usize {
         SpeedSettings::bytes(p)
@@ -570,7 +603,7 @@ impl Stage for RetractionSettings {
     type Input = crate::TransferPlan;
     type Output = RetractionPlan;
     const NAME: &'static str = "Retraction";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         format!(
             "{} mm at {} mm/s · min XY {} mm{}",
@@ -609,7 +642,7 @@ impl RetractionSettings {
         let rules = crate::transfer::Rules::from(*self);
         let choices = plan
             .iter()
-            .map(|t| rules.decide(&t.gap, || skip(t)))
+            .map(|t| rules.decide(&t.gap, t.is_top_link(), || skip(t)))
             .collect::<Result<Vec<_>>>()?;
         crate::transfer::materialize(plan, &choices, self.distance_um, self.speed_mm_s, 0, 0)
     }

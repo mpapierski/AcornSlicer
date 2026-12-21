@@ -161,6 +161,19 @@ pub(crate) struct LayerPaths {
     pub external: Artifact<crate::BridgeLines>,
 }
 
+impl LocalPath {
+    fn top_pass(self, top: &InfillPaths) -> Option<usize> {
+        match self {
+            Self::Line {
+                fill: Fill::Top,
+                index,
+                ..
+            } => top.runs.get(index).map(|run| run.pass),
+            _ => None,
+        }
+    }
+}
+
 impl LayerPaths {
     fn line_ends(&self, fill: Fill, index: usize, reverse: bool) -> Segment {
         let LayerPaths {
@@ -224,12 +237,20 @@ impl LayerPaths {
                     continue;
                 }
             };
-            if let Some(from) = previous
+            let pass = path.top_pass(&self.top);
+            if let Some((from, prior)) = previous
                 && from != start
             {
-                gaps.push([from, start]);
+                // In-pass zero-flow moves never enter the ordinary
+                // infill retraction exception or its spatial index.
+                let linked = pass.is_some()
+                    && pass == prior
+                    && crate::skin::monotonic::short_link([from, start], self.top.width_um);
+                if !linked {
+                    gaps.push([from, start]);
+                }
             }
-            previous = Some(end);
+            previous = Some((end, pass));
         }
         gaps
     }
@@ -794,6 +815,9 @@ pub struct Gap {
     pub to: Position,
     /// Only consecutive fill paths of one object on one layer can use a local exception.
     pub fill_pair: Option<(ObjectId, LayerId)>,
+    /// Two adjacent rows of the final monotonic pass form a multipath.
+    /// This describes the geometry before any machine travel policy.
+    pub top_link: bool,
 }
 
 #[derive(Default, Hash)]
@@ -854,6 +878,29 @@ impl DepositPlan {
             .get(i)
             .filter(|r| r.start < end)
             .map(|r| r.start)
+    }
+
+    /// Studio's extrusion_entities_append_paths_with_wipe groups rows
+    /// after ordering. The original top sweep belongs to the spacing
+    /// mask. Gap fill inserted later must break adjacency here.
+    pub(crate) fn connects_top_rows(&self, gap: &Gap) -> bool {
+        let i = gap.before_deposit;
+        let Some([a, b]) = i.checked_sub(1).and_then(|j| self.deposits.get(j..=i)) else {
+            return false;
+        };
+        let [x, y, z] = gap.from;
+        let [u, v, w] = gap.to;
+        a.kind == MoveKind::Line(Fill::Top)
+            && b.kind == a.kind
+            && a.width_um == b.width_um
+            && a.height_um == b.height_um
+            && a.object == b.object
+            && a.layer == b.layer
+            && a.to == gap.from
+            && z == w
+            && b.to[2] == w
+            && self.top_pass_before(i + 1).is_some_and(|start| start < i)
+            && crate::skin::monotonic::short_link([[x, y], [u, v]], a.width_um)
     }
 
     pub(crate) fn loop_ending_at(&self, end: usize) -> Option<usize> {
@@ -1001,7 +1048,7 @@ impl Stage for PlaceDeposits {
     type Input = (Artifact<PlatePaths>, Artifact<Schedule>);
     type Output = DepositPlan;
     const NAME: &'static str = "Deposits";
-    const VERSION: u32 = 11;
+    const VERSION: u32 = 12;
     fn settings(&self) -> String {
         "Ordered deposits and transfer endpoints in plate coordinates".into()
     }
@@ -1045,6 +1092,7 @@ impl Stage for PlaceDeposits {
                             from: prev.to,
                             to: start,
                             fill_pair,
+                            top_link: false,
                         });
                     }
                     plan.deposits.push(m);
@@ -1070,15 +1118,10 @@ impl Stage for PlaceDeposits {
                     _ => false,
                 };
                 plan.record_extrusion(first, looped);
-                let top = match *path {
-                    LocalPath::Line {
-                        fill: Fill::Top,
-                        index,
-                        ..
-                    } if plan.deposits.len() == first + 1 => {
-                        part.top_skin[layer.0].runs.get(index).map(|run| run.pass)
-                    }
-                    _ => None,
+                let top = if plan.deposits.len() == first + 1 {
+                    path.top_pass(&part.top_skin[layer.0])
+                } else {
+                    None
                 };
                 if let Some(pass) = top {
                     if last_top == Some(pass) {
@@ -1089,6 +1132,9 @@ impl Stage for PlaceDeposits {
                 }
                 last_top = top;
             }
+        }
+        for gap in &mut gaps {
+            gap.top_link = plan.connects_top_rows(gap);
         }
         plan.gaps = Artifact::new(gaps);
         Ok(plan)
@@ -1117,6 +1163,16 @@ pub struct Transfer {
     pub(crate) points: Vec<Position>,
 }
 impl Transfer {
+    /// Forced lifts remain ordinary travel even between neighbouring rows.
+    pub fn is_top_link(&self) -> bool {
+        self.gap.top_link
+            && self.kind == crate::LiftKind::Direct
+            && self.wipe_count == 0
+            && self.lift_um == 0
+            && self.moves.len() == 1
+            && self.points.as_slice() == [self.gap.to]
+    }
+
     pub fn waypoints(&self) -> impl Iterator<Item = Position> + '_ {
         self.points.iter().copied()
     }
@@ -1222,6 +1278,66 @@ impl Stage for ExpandMotion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_multipath_link_requires_same_pass_width_and_consecutive_top_rows() {
+        let row = Move {
+            to: [2000, 0, 200],
+            kind: MoveKind::Line(Fill::Top),
+            width_um: 420,
+            height_um: 200,
+            object: mesh::ObjectId(1),
+            layer: LayerId(0),
+        };
+        let mut plan = DepositPlan {
+            deposits: vec![
+                row,
+                Move {
+                    to: [0, 1260, 200],
+                    ..row
+                },
+            ],
+            ..Default::default()
+        };
+        let gap = Gap {
+            before_deposit: 1,
+            from: row.to,
+            to: [2000, 1260, 200],
+            fill_pair: Some((row.object, row.layer)),
+            top_link: false,
+        };
+        plan.top_passes.push(0..2);
+        assert!(plan.connects_top_rows(&gap));
+        assert!(!plan.connects_top_rows(&Gap {
+            to: [2001, 1260, 200],
+            ..gap
+        }));
+        let original = plan.deposits[1];
+        for other in [
+            Move {
+                kind: MoveKind::Line(Fill::Gap),
+                ..original
+            },
+            Move {
+                object: mesh::ObjectId(2),
+                ..original
+            },
+            Move {
+                layer: LayerId(1),
+                ..original
+            },
+            Move {
+                width_um: 500,
+                ..original
+            },
+        ] {
+            plan.deposits[1] = other;
+            assert!(!plan.connects_top_rows(&gap));
+        }
+        plan.deposits[1] = original;
+        plan.top_passes = vec![0..1, 1..2];
+        assert!(!plan.connects_top_rows(&gap));
+    }
 
     #[test]
     fn a_wall_exit_is_neither_a_possible_entry_nor_a_reversible_path() {

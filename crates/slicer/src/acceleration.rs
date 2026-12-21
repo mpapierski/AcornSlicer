@@ -145,6 +145,7 @@ impl Stage for Select {
     );
     type Output = AccelerationPlan;
     const NAME: &'static str = "Acceleration";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         let r = self.rates;
         format!(
@@ -185,7 +186,7 @@ impl Stage for Select {
                 // Keep the surface rate across a short, unretracted XY
                 // connector between two exposed strokes of this object.
                 let on_surface = top
-                    && short
+                    && (short || t.is_top_link())
                     && t.moves.len() == 1
                     && from[2] == to[2]
                     && previous_surface == Some(m.object);

@@ -2521,7 +2521,11 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             let plan = r.run.output(&r.plan.deposits).unwrap();
             info = info
                 .child(prop_row("Deposits", group_thousands(plan.deposits.len())))
-                .child(prop_row("Gaps", group_thousands(plan.gaps.len())));
+                .child(prop_row("Gaps", group_thousands(plan.gaps.len())))
+                .child(prop_row(
+                    "Top row links",
+                    group_thousands(plan.gaps.iter().filter(|g| g.top_link).count()),
+                ));
         }
         Selection::RetractGaps => {
             let choices = r
@@ -2531,6 +2535,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             for (name, decision) in [
                 ("Retract", slicer::RetractionDecision::Retract),
                 ("Within internal fill", slicer::RetractionDecision::Infill),
+                ("Within top pass", slicer::RetractionDecision::TopLink),
                 ("Direct", slicer::RetractionDecision::Direct),
             ] {
                 info = info.child(prop_row(

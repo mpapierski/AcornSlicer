@@ -1527,6 +1527,7 @@ mod tests {
         assert!(linked(Islands, Overhangs));
         assert!(linked(Travel, Overhangs));
         assert!(linked(Overhangs, Speed));
+        assert!(linked(Transfers, Speed));
         assert!(linked(Overhangs, CheckFlow));
         assert!(linked(Overhangs, ViewerTags));
         assert!(linked(WallOffsets, Geometry(GapAreas)));

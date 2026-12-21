@@ -134,6 +134,78 @@ fn original_gaps_own_decisions_even_after_wiping_and_lifting() {
 }
 
 #[test]
+fn direct_top_links_use_the_surface_feed_and_keep_zero_flow_across_policy_edits() {
+    let engine = Slicer::default();
+    let plate = block();
+    let mut p = settings();
+    p.bead_shape = slicer::BeadShape::Rounded;
+    p.machine.speed.gap_mm_s = 120;
+    p.machine.speed.skin_mm_s = 55;
+    p.machine.speed.travel_mm_s = 150;
+    p.machine.retraction.min_travel_um = 200;
+    p.reduce_infill_retraction = false;
+    p.surfaces = Some(slicer::SurfaceSettings {
+        monotonic_lines: true,
+        ..Default::default()
+    });
+    let base = preview(&engine, &plate, p);
+    let policy = base.plan.transfer_policy.as_ref().unwrap();
+    let choices = base.run.output(&policy.decisions).unwrap();
+    let routes = base.run.output(&base.plan.transfers).unwrap();
+    let links: Vec<_> = routes
+        .iter()
+        .zip(choices.iter())
+        .filter(|(t, _)| t.is_top_link())
+        .collect();
+    assert!(!links.is_empty());
+    for &(t, &choice) in &links {
+        let i = t.moves.start;
+        assert_eq!(choice, RetractionDecision::TopLink);
+        assert!(t.wipe().is_empty());
+        assert_eq!(t.waypoints().collect::<Vec<_>>(), [t.gap.to]);
+        assert_eq!(base.machine.print.moves[i].kind, MoveKind::Travel);
+        assert_eq!(base.machine.speed[i].requested_mm_s, 55);
+        assert_eq!(base.machine.speed[i].flow_mm3_s, 0.);
+        assert_eq!(base.machine.extrusion.deposits[i].volume_mm3, 0.);
+        assert!(!base.machine.retraction.skipped.contains(&i));
+    }
+
+    p.machine.speed.skin_mm_s = 40;
+    let edited = preview(&engine, &plate, p);
+    for port in [
+        &edited.plan.deposits.node,
+        &edited.plan.transfers.node,
+        &edited.plan.extrusion.node,
+    ] {
+        assert_eq!(edited.run.stats(port).computed, 0, "{}", port.name);
+    }
+    assert!(
+        links
+            .iter()
+            .all(|(t, _)| edited.machine.speed[t.moves.start].requested_mm_s == 40)
+    );
+
+    // The simple retraction path, with no coordinated lift or wipe,
+    // honors the same links. A diagnostic lift forces real transfers.
+    p.hop.height_um = 0;
+    p.wipe.enabled = false;
+    let simple = preview(&engine, &plate, p);
+    assert!(simple.plan.transfer_policy.is_none());
+    assert_eq!(
+        simple.machine.retraction.pairs(),
+        base.machine.retraction.pairs()
+    );
+    p.travel = Travel::Lift;
+    let lifted = preview(&engine, &plate, p);
+    let routes = lifted.run.output(&lifted.plan.transfers).unwrap();
+    assert!(!routes.iter().any(|t| t.is_top_link()));
+    assert_eq!(
+        lifted.machine.retraction.pairs(),
+        base.machine.retraction.pairs() + links.len()
+    );
+}
+
+#[test]
 fn monotonic_pass_ownership_survives_wipe_edits_and_reuses_clipping() {
     let engine = Slicer::default();
     let plate = block();

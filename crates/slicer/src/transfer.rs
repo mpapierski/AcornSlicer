@@ -68,6 +68,8 @@ pub enum LiftKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RetractionDecision {
     Direct,
+    /// A zero-flow multipath leg beyond the normal retraction threshold.
+    TopLink,
     Infill,
     Retract,
 }
@@ -91,6 +93,7 @@ impl Rules {
     pub(crate) fn decide(
         self,
         gap: &Gap,
+        top_link: bool,
         skip: impl FnOnce() -> Result<bool>,
     ) -> Result<RetractionDecision> {
         if !self.enabled {
@@ -102,6 +105,8 @@ impl Rules {
         let d = xy_um(gap.from, gap.to);
         Ok(if d == 0. || d < f64::from(self.threshold_um) {
             RetractionDecision::Direct
+        } else if top_link && gap.from[2] == gap.to[2] {
+            RetractionDecision::TopLink
         } else if gap.fill_pair.is_some() && skip()? {
             RetractionDecision::Infill
         } else {
@@ -114,9 +119,10 @@ impl Stage for Rules {
     type Input = Pair<Vec<Gap>, crate::PlacedLayers<InfillLinks>>;
     type Output = Vec<RetractionDecision>;
     const NAME: &'static str = "Retract gaps";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
-            "Original endpoints · minimum {:.3} mm · layer change {}",
+            "Original endpoints · minimum {:.3} mm · layer change {} · direct top multipaths",
             self.threshold_um as f64 / 1000.,
             self.layer_change
         )
@@ -124,7 +130,7 @@ impl Stage for Rules {
     fn run(&self, (gaps, local): &Self::Input) -> Result<Self::Output> {
         let lookup = crate::placed_layers(local)?;
         gaps.iter()
-            .map(|g| self.decide(g, || crate::retraction::eligible(g, &lookup)))
+            .map(|g| self.decide(g, g.top_link, || crate::retraction::eligible(g, &lookup)))
             .collect()
     }
     fn bytes(out: &Self::Output) -> usize {
@@ -686,6 +692,7 @@ impl Stage for Bind {
     type Input = Pair<TransferPlan, Vec<RetractionDecision>>;
     type Output = RetractionPlan;
     const NAME: &'static str = "Retraction";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "{:.3} mm at {} mm/s · {}% before wipe",
@@ -734,7 +741,7 @@ pub(crate) fn materialize(
     };
     for (t, choice) in plan.iter().zip(choices) {
         match choice {
-            RetractionDecision::Direct => continue,
+            RetractionDecision::Direct | RetractionDecision::TopLink => continue,
             RetractionDecision::Infill => {
                 skipped.push(t.moves.start);
                 continue;
@@ -963,6 +970,7 @@ mod tests {
                     from: last,
                     to,
                     fill_pair: None,
+                    top_link: false,
                 }]),
                 ..Default::default()
             };
@@ -1010,6 +1018,7 @@ mod tests {
                     from,
                     to,
                     fill_pair: None,
+                    top_link: false,
                 }]),
                 ..Default::default()
             };
@@ -1073,6 +1082,7 @@ mod tests {
                             from: endpoints[i - 1],
                             to: entries[i],
                             fill_pair: None,
+                            top_link: false,
                         })
                         .collect(),
                 ),
@@ -1133,6 +1143,7 @@ mod tests {
             from: [1000, 0, 200],
             to: [1200, 375, 200],
             fill_pair: None,
+            top_link: false,
         };
         assert!(xy_um(link.from, link.to) > 420.);
         // The second row extends over the first end cap. Sending it
@@ -1189,6 +1200,7 @@ mod tests {
         from: [5000, 5000, 800],
         to: [17000, 5000, 800],
         fill_pair: None,
+        top_link: false,
     };
 
     #[test]
@@ -1276,6 +1288,7 @@ mod tests {
             from: [100, 100, 200],
             to: [9000, 100, 200],
             fill_pair: None,
+            top_link: false,
         };
         let edge = route.plan(gap, &[], true, None).unwrap();
         assert_eq!(edge.kind, LiftKind::Normal);

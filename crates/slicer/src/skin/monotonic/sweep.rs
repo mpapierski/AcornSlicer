@@ -80,9 +80,9 @@ impl Stage for Sweep {
     }
 }
 
-fn short_link([p, q]: Segment, width: i64) -> bool {
+pub(crate) fn short_link([p, q]: Segment, width: i64) -> bool {
     let [x, y] = [0, 1].map(|i| i128::from(p[i]) - i128::from(q[i]));
-    p != q && x * x + y * y <= (3 * i128::from(width)).pow(2)
+    width > 0 && p != q && x * x + y * y <= (3 * i128::from(width)).pow(2)
 }
 
 #[cfg(test)]

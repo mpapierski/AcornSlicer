@@ -38,6 +38,51 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Short links within a top pass
+
+The [top pass checks](x1c-validation.md#short-links-within-a-top-pass)
+use the same 240 layers and the same archived Studio listing. A short
+move between adjacent top rows can now keep the top feed without
+retracting. It deposits no material. The [feature breakdown](#centred-xy-sections-and-seam-contours)
+is unchanged, including **99.858961%** footprint overlap and **67.451 mm²**
+of differing area. The bridge role differs by **13.352 mm²**. Feature
+areas can overlap.
+
+| Studio routing | Our listing | Studio | Difference | Sum of absolute layer errors |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,032.607 | 119,052.251 | −19.644 | 101.250 |
+| Filament, mm | 3,859.615141 | 3,861.360010 | −1.744869 | 3.493425 |
+| Travel, mm | 28,737.457 | 28,730.056 | +7.401 | 1,249.995 |
+| Retraction pairs | 2,245 | 2,199 | +46 | 84 |
+
+Of 1,299 links, seven reach the 1 mm retraction threshold. Two already
+qualified for the infill exception. The five others remove two pairs
+on layer 43, one on 78 and two on 103. Travel falls by 15.839 mm.
+The shorter routing policy uses 27,789.526 mm and 2,176 pairs. Its
+absolute layer errors are 3,774.301 mm and 287 pairs.
+
+| Physical layers | Net travel, mm | Absolute travel error, mm | Net pairs | Absolute pair error |
+| --- | ---: | ---: | ---: | ---: |
+| 1–75 | +70.100 | 486.195 | +18 | 36 |
+| 76–116 | −37.125 | 585.560 | +26 | 40 |
+| 117–240 | −25.574 | 178.240 | +2 | 8 |
+
+The signed totals conceal different routes. Comparing consecutive
+extrusion runs on the same pair of physical layers gives 5,656 transfers
+here and 5,625 in Studio. A one-to-one match of directed endpoints within
+0.05 mm pairs 4,479 transfers. Only two disagree on retraction. We
+retract from gap to solid infill on layer 55, and Studio retracts from
+outer wall to gap on layer 144. The effects cancel. The 46 extra pairs
+come from the remaining transfers. On layers 76–97 alone, following one
+unmatched inner-to-outer wall transition per layer and the transfer that
+follows it gives 27 pairs here and three in Studio.
+
+The same-layer count can also be reconstructed directly. We cross the
+threshold 2,342 times and skip 336. Studio crosses it 2,310 times,
+skips 352 and retracts once just below the threshold at listing
+precision. That gives 2,006 against 1,959. The 239 layer changes
+account for another 239 against 240.
+
 ### Centred XY sections and seam contours
 
 The [geometry and cache controls](x1c-validation.md#centred-xy-sections-and-seam-contours)

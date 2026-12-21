@@ -14,6 +14,7 @@ use crate::{
 };
 use links::Neighbors;
 use pipeline::{Artifact, LayerPort, Result, Stage};
+pub(crate) use sweep::short_link;
 pub use sweep::{TopRowVisit, TopSweep};
 
 pub struct TopRaster {
