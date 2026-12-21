@@ -229,3 +229,42 @@ fn overlap_never_creates_material_without_walls_and_rejects_bad_dimensions() {
     );
     assert!(BeadShape::Rounded.area_mm2(100, 200).is_err());
 }
+
+#[test]
+fn classic_contact_width_reads_the_bed_bead_and_reuses_upper_contours() {
+    use slicer::OptionKey::{ElephantFoot, FirstLayerHeight, FirstWidth};
+    let s = Slicer::default();
+    let mut o = rounded();
+    o.classic = Some(Default::default());
+    o.elephant_foot_um = 150;
+    let original = block(&s, o);
+    let b = &original.plan.branches[0];
+    let footprint = &b.footprint.node;
+    let keys = original.plan.setting_inputs(footprint, LayerId(0));
+    assert!(keys.bead);
+    assert_eq!(keys.numeric, [ElephantFoot, FirstWidth, FirstLayerHeight]);
+    assert_eq!(
+        original.plan.setting_inputs(footprint, LayerId(1)),
+        Default::default()
+    );
+    let outer = &original.plate.objects[0].walls[0].loops[0].points;
+    assert!(outer.contains(&[400, 400]));
+    assert!(outer.contains(&[19600, 19600]));
+    o.elephant_foot_um = 100;
+    let changed = block(&s, o);
+    let b = &changed.plan.branches[0];
+    assert_eq!(changed.run.stats(&b.footprint.node).computed, 1);
+    assert_eq!(changed.run.stats(&b.perimeters.node).computed, 1);
+    assert_eq!(changed.run.stats(&b.regions.node).computed, 0);
+    let outer = &changed.plate.objects[0].walls[0].loops[0].points;
+    assert!(outer.contains(&[350, 350]));
+    assert!(outer.contains(&[19650, 19650]));
+    assert_eq!(
+        original.plate.objects[0].walls[1].fingerprint(),
+        changed.plate.objects[0].walls[1].fingerprint()
+    );
+    o.elephant_foot_um = 150;
+    let restored = block(&s, o);
+    assert_eq!(original.gcode.fingerprint(), restored.gcode.fingerprint());
+    assert!(restored.run.stage_stats().all(|stat| stat.computed == 0));
+}

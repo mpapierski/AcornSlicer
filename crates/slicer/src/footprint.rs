@@ -1,5 +1,6 @@
 //! Elephant-foot compensation applies to the contact layer only. Keep
 //! the unmodified model available to the inter-layer exposure tests.
+mod studio;
 use crate::{
     Regions,
     geometry::{self, Insets},
@@ -11,18 +12,23 @@ use pipeline::{Result, Stage};
 pub(crate) struct Compensate {
     pub distance_um: u32,
     pub width_um: u32,
+    pub minimum_10nm: Option<i64>,
 }
 
 impl Stage for Compensate {
     type Input = Regions;
     type Output = Regions;
     const NAME: &'static str = "Footprint";
+    const VERSION: u32 = 2;
 
     fn settings(&self) -> String {
         format!(
-            "First layer · {:.3} mm elephant-foot compensation · {:.3} mm line",
+            "First layer · {:.3} mm elephant-foot compensation · {:.3} mm line{}",
             f64::from(self.distance_um) / 1000.,
-            f64::from(self.width_um) / 1000.
+            f64::from(self.width_um) / 1000.,
+            self.minimum_10nm
+                .map(|d| format!(" · {:.3} mm minimum width", d as f64 / 100000.))
+                .unwrap_or_default()
         )
     }
 
@@ -32,6 +38,9 @@ impl Stage for Compensate {
         }
         if model.is_empty() || self.distance_um == 0 {
             return Ok(model.clone());
+        }
+        if let Some(minimum) = self.minimum_10nm {
+            return studio::apply(model, minimum, self.distance_um);
         }
         let distance = i64::from(self.distance_um);
         let radius = i64::from(self.width_um.div_ceil(2));
@@ -76,6 +85,7 @@ mod tests {
     const CORRECTION: Compensate = Compensate {
         distance_um: 150,
         width_um: 500,
+        minimum_10nm: None,
     };
 
     #[test]

@@ -663,9 +663,18 @@ impl Slicer {
                 } else {
                     widths.outer_um
                 };
+                let width_um = widths.first_um.unwrap_or(role);
+                let minimum_10nm = studio.map(|_| {
+                    let spacing = planning
+                        .bead_shape
+                        .spacing_um(i64::from(width_um), heights.first_um);
+                    ((f64::from(width_um) + spacing) * geometry::FinePolygons::UNITS_PER_UM as f64)
+                        .round() as i64
+                });
                 regions.map_first_only(footprint::Compensate {
                     distance_um: planning.elephant_foot_um,
-                    width_um: widths.first_um.unwrap_or(role),
+                    width_um,
+                    minimum_10nm,
                 })
             };
             let width_key = |role, first| {
@@ -676,20 +685,17 @@ impl Slicer {
                 }
             };
             if planning.elephant_foot_um != 0 {
-                reads.first(
-                    &footprint.node,
-                    [
-                        ElephantFoot,
-                        width_key(
-                            if strength.walls == 0 {
-                                SolidWidth
-                            } else {
-                                OuterWidth
-                            },
-                            true,
-                        ),
-                    ],
-                );
+                let role = if strength.walls == 0 {
+                    SolidWidth
+                } else {
+                    OuterWidth
+                };
+                let keys = [ElephantFoot, width_key(role, true)];
+                if studio.is_some() {
+                    reads.first_line(&footprint.node, planning.bead_shape, keys);
+                } else {
+                    reads.first(&footprint.node, keys);
+                }
             }
             let perimeters = footprint.map_first(classic(true), classic(false));
             if strength.walls == 0 {

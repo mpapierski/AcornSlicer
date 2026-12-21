@@ -36,6 +36,16 @@ impl Reads {
     pub fn first(&mut self, node: &Node, keys: impl Into<Vec<OptionKey>>) {
         self.0.entry(node.id).or_default()[0].numeric = keys.into();
     }
+    pub fn first_line(&mut self, node: &Node, shape: BeadShape, keys: impl Into<Vec<OptionKey>>) {
+        let mut numeric = keys.into();
+        if shape == BeadShape::Rounded {
+            numeric.push(OptionKey::FirstLayerHeight);
+        }
+        self.0.entry(node.id).or_default()[0] = SettingInputs {
+            numeric,
+            bead: true,
+        };
+    }
     pub fn lines(&mut self, node: &Node, shape: BeadShape, keys: impl Fn(bool) -> Vec<OptionKey>) {
         self.0.insert(
             node.id,
