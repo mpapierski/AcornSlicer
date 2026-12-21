@@ -144,7 +144,7 @@ impl Frame {
 
 #[derive(Hash, Clone)]
 pub struct BridgeSurface {
-    /// Optional air mask on the clipping grid. The coarse footprint is
+    /// Optional row mask on the clipping grid. The coarse footprint is
     /// authoritative for classifying material and support on later layers.
     pub detail: Option<Artifact<geometry::FineRegions>>,
     pub area: Artifact<Regions>,

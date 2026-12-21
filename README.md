@@ -262,7 +262,7 @@ can stop at `plan.print` for geometric motion, `plan.commands` for the
 motion body or `plan.job` for the complete firmware-independent job.
 
 ```text
-per object    mesh + Z + layer heights + plane tie policy → batched contours
+per object    mesh + Z placement and transform + layer heights + plane tie policy → batched contours
 
 per layer     contours + cut detail → optional slice closing → regions
                            ├─ [footprint] → walls → optional simplification → wall paths
@@ -287,11 +287,11 @@ per layer     contours + cut detail → optional slice closing → regions
               residual sparse → sparse lines → optional sparse contours → connect infill with wall paths
               connected sparse paths + sparse mask + walls → optional sparse path fitting
               internal fill + rims + adjacent regions → narrow solids, covered fill and remaining skins
-              narrow solids + raw interior + solid line geometry + nozzle → narrow strokes
-              narrow strokes + covered rows + preceding sparse mask and eligible strands → solid strokes
+              narrow solids + raw interior + Classic cut detail + solid line geometry + nozzle → narrow strokes
+              narrow paths and groups + covered rows + preceding sparse mask and eligible strands → solid strokes
               covered fill + next layer's top + solid pitch → sub-top solids
               solid strokes + sub-top solids + raw interior + wall paths → solid continuity
-              solid continuity + preceding sparse strands and mask → shell seams
+              solid continuity + original loop openings + preceding sparse strands and mask → shell seams
               shell seams + preceding sparse mask → optional floating shell speed boundaries
               remaining skins → top and bottom lines
               monotonic top → rows per island → unfilled top → top gap paths
@@ -375,13 +375,16 @@ local archive mesh + placement + display colour → plate thumbnails
               reviewed listing + thumbnails + typed metadata → pack plate
 ```
 
-On a cutting plane exactly coincident with a horizontal surface, imported
-Bambu profiles use `mesh::PlaneSide::Solid`. Vertices belonging to an
-upward-facing cap count as above the plane. Other ties count as below.
-Each welded vertex gets one decision for all adjacent triangles. This keeps
-both top and bottom faces on separate islands at the same Z. The default
-`slice_mesh` entry point retains its original half-open rule. Call
-`slice_mesh_on` for explicit control. None of these policies moves the plane.
+Imported Bambu profiles use `slicer::SectionZ::Centered`. As in Studio,
+the slicer subtracts the volume center from each vertex height, then
+restores its position on the plate in single precision. This rounding
+can put an apparently coincident face on either side of the plane.
+On exact ties, `mesh::PlaneSide::Below` takes the section just below
+the plane. An upper face stays in this layer and a lower face starts
+in the next one. **Contours** shows both choices. Neither moves the
+requested plane or changes the stored mesh. The default `slice_mesh`
+uses direct coordinates and `Above`. Call `slice_mesh_on` for explicit
+control, including `Solid` to keep both kinds of horizontal face.
 
 Local XY paths use integer micrometres. The slicer unions closed contours
 using positive winding and offsets each region inward. The outer wall is
@@ -603,8 +606,11 @@ ordinary solid lines. The rim and sparse chains stay cached across
 detector edits. Placement and speed edits reuse all local paths.
 
 **Slices → Narrow strokes** shows the untrimmed centre lines, the range
-of extrusion widths and counts of variable-width, offset and filtered
-islands. With explicit surface classification the [segment diagram](crates/slicer/src/solid/bands/skeleton.rs)
+of extrusion widths, fitted loop openings and counts of variable-width,
+offset and filtered islands. The Classic branch clips its original
+10 nm boundary before cleanup. It requires a unique match to each
+printed island and its holes, then checks the subdivided tracks in
+both masks. With explicit surface classification the [segment diagram](crates/slicer/src/solid/bands/skeleton.rs)
 uses local thickness to place paired tracks and odd centre beads.
 A shallow medial edge can start at the tip of a taper. Its first
 printable track starts at the transition to the minimum feature size.
@@ -629,8 +635,10 @@ only when the layers above and below cover the entire mask. Only covered
 rasters need the layer's fill direction.
 
 **Shell seams** uses the mesh bounding box centre to open ordinary
-closed variable-width loops. The centre is local to the mesh and
-only enters the stage key on layers that use it. Floating loops use
+closed variable-width loops. The [opening candidates](crates/slicer/src/solid/bands/openings.rs)
+are the original simplified junctions before subdivision for width
+changes. The centre and those candidates only enter the stage key
+on layers that use them. Floating loops use
 the preceding sparse support. When a supported interval wraps across
 the start of the loop, the repeated closing vertex participates in
 tie breaking. Moving an instance on the plate preserves both choices.
@@ -745,6 +753,11 @@ Speed. Bridge speed edits reuse geometry and deposited volumes.
   precision can distinguish two inner crossings that coincide at 1 µm.
   The internal sweep also keeps its limit polygon on this grid when
   deciding whether an intersection is strictly outside a bridge.
+  [Internal rows](docs/x1c-validation.md#internal-bridge-row-precision)
+  use the 10 nm boundary after clipping to printable fill and removing
+  prior groups. If the final ownership, islands or holes disagree with
+  that boundary, the affected direction uses its final 1 µm mask.
+  **Slices** shows how many islands used the finer grid.
   Air bridges retain the fine outline through closing, bank partition,
   rotation and row fitting. Only the coarse mask enters the bridge
   history for later layers. After testing every original turn for
@@ -864,7 +877,9 @@ feed rate can reuse both.
   [G1 projection](crates/slicer/src/classic/arcs.rs) targets 1 µm chord
   error or a quarter of the configured deviation, whichever is smaller.
   Tight curves can use fewer chords to keep new pieces at least 0.1 mm
-  long. Every accepted fit stays within the configured deviation at
+  long. If the rounded path fails, Classic walls can retry with more
+  chords on the same circle, preserving both endpoints. Every accepted
+  fit stays within the configured deviation at
   corresponding distances along the two paths and within 5% of the
   original length. Failed fits keep their original simplified segments.
   A new crossing, touch, winding reversal or change in containment

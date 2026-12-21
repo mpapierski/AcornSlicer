@@ -38,6 +38,66 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Internal bridge row precision
+
+The [row fitting controls](x1c-validation.md#internal-bridge-row-precision)
+keep the 10 nm boundary after clipping a span to printable fill and
+settling ownership. The only paths that changed were internal bridges.
+Printed width, filament and travel below come from the independent
+listing comparison on the original 240 physical layers.
+
+| Studio routing | Our listing | Studio | Difference | Sum of absolute layer errors |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,033.811 | 119,052.251 | −18.440 | 99.021 |
+| Filament, mm | 3,859.629587 | 3,861.360010 | −1.730423 | 3.442941 |
+| Travel, mm | 28,805.815 | 28,730.056 | +75.760 | 844.814 |
+| Retraction pairs | 2,221 | 2,199 | +22 | 58 |
+
+Footprint intersection over union is **99.845652%**. The symmetric
+difference of **73.821 mm²** comprises 31.400 mm² only here and
+42.421 mm² only in Studio. Shared material assigned different features
+totals 0.857 mm². The per-layer, per-feature absolute errors sum to
+116.708 mm of path and 4.109331 mm of filament. Regions of different
+features can overlap, so their footprint errors do not add up to the
+overall difference.
+
+| Feature | Intersection over union, % | Difference, mm² | Path error, mm | Filament error, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Bottom surface | 99.0645 | 1.804 | −1.519 | −0.059069 |
+| Bridge | 99.3187 | 13.344 | −18.640 | −1.096766 |
+| Floating vertical shell | 98.9771 | 21.560 | +28.422 | +0.401483 |
+| Gap infill | 99.5240 | 16.324 | −4.789 | −0.166306 |
+| Inner wall | 99.7522 | 33.224 | −1.380 | −0.043850 |
+| Internal solid infill | 99.6851 | 19.752 | +7.494 | +0.144133 |
+| Outer wall | 99.5854 | 56.825 | −6.881 | −0.210821 |
+| Overhang wall | 96.8404 | 3.170 | +5.698 | +0.189211 |
+| Sparse infill | 99.7286 | 20.392 | −27.196 | −0.901821 |
+| Top surface | 99.9361 | 1.376 | +0.350 | +0.013383 |
+
+Relative to [the previous build](#centered-cuts-hole-openings-and-wall-chords),
+bridge difference fell from 13.378 to 13.344 mm² while the overall
+difference rose by 0.022 mm². Overall footprints improved on six
+layers, worsened on five and stayed identical on 229. On layer 195,
+the right turns moved from X139.031 to X139.030 mm and the left turns
+from X135.541 to X135.542 mm. Studio uses X139.031 and X135.542 mm.
+The path difference went from +0.036 to −0.038 mm over 75 moves.
+
+Layer 20 alone accounts for 7.224 mm² of bridge difference and
+16.191 mm of missing extrusion distance. Replaying the pinned
+rectilinear walk on the ten native rim vertices gives 26 moves over
+129.140 mm before contact checks. Studio has 26 moves over 129.121 mm.
+Our guarded path has 21 moves. Three of Studio's interior turns miss
+the preceding sparse beads by 9.615, 295.615 and 122.615 µm using
+either listing's lower strands. Changing the precision cannot explain
+or remove those gaps. The sparse guides still enter construction on
+the micrometre grid, a separate source of smaller errors.
+
+Both routes deposited the same 137,768 segments. All 1,527 bridge
+moves passed the contact check. No layer was detached or exceeded the
+cantilever limit. Default **Shorter** routing traveled 27,622.883 mm
+with 2,159 pairs. A shutdown template edit reused **Bridge areas**
+and both **Bridge rows** calculations on all 240 layers.
+
 ### Centered cuts, hole openings and wall chords
 
 The [source and cross-model checks](x1c-validation.md#centered-cuts-hole-openings-and-wall-chords)

@@ -168,7 +168,7 @@ fn deep_fill(lower: &Window<FillAreas>, history: &History) -> Result<FinePolygon
 /// A bridge axis alone cannot determine which extreme starts the first
 /// section. A guide heading of PI yields a 270° sweep, the opposite of the
 /// 90° sweep produced by a heading of zero.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Sweep {
     axis: BridgeDirection,
     reverse: bool,
@@ -320,9 +320,46 @@ fn group_surfaces(accepted: Vec<(Sweep, Regions)>) -> Result<Surfaces> {
     Ok(out)
 }
 
+// The bank requested from the lower layer can extend beyond the material
+// this group is allowed to print. Only keep the cuts *after* clipping to
+// printable fill and removing earlier groups. Preserve directed sweeps.
+#[derive(Default)]
+struct RowClips(std::collections::BTreeMap<Sweep, Vec<geometry::FineRegions>>);
+
+impl RowClips {
+    fn attach(mut self, surfaces: Artifact<Surfaces>) -> Result<Artifact<Surfaces>> {
+        if self.0.is_empty() {
+            return Ok(surfaces);
+        }
+        let mut out = (*surfaces).clone();
+        for surface in &mut out {
+            let sweep = Sweep {
+                axis: surface.direction,
+                reverse: surface.reverse_sweep,
+            };
+            let Some(parts) = self.0.remove(&sweep) else {
+                continue;
+            };
+            // Fill.cpp can reassign an air bank after expansion. Require
+            // the same whole islands and holes in the final group. A
+            // collapsed hole or merged component also invalidates the lift.
+            let source = geometry::FineRegions::combine(parts);
+            let detail = source.scan()?.grid();
+            if detail.working_rings().len() == source.working_rings().len()
+                && let Some((kept, rest)) = detail.partition_components(&surface.area)?
+                && rest.is_empty()
+            {
+                surface.detail = Some(Artifact::new(kept));
+            }
+        }
+        Ok(Artifact::new(out))
+    }
+}
+
 #[derive(Default)]
 struct Expanded {
     surfaces: Surfaces,
+    clips: RowClips,
     spans: Vec<(Sweep, geometry::FineRegions)>,
     guide_segments: usize,
     direction_samples: usize,
@@ -419,6 +456,7 @@ impl Expansion {
         };
         let mut accepted = Vec::new();
         let mut spans = Vec::new();
+        let mut clips = RowClips::default();
         let mut direction_samples = 0;
         let boundary = super::grow(&c.interior, 13 * p / 10)?;
         // The outer boundary and clipped infill guides are common to every
@@ -490,12 +528,15 @@ impl Expansion {
                 }
                 None => clean(&limited.intersection(&fill)?, p)?,
             };
-            let mask = span
+            let cut = span
                 .intersection(printable)?
-                .difference(&FinePolygons::new(&taken))?
-                .into_regions()?;
+                .difference(&FinePolygons::new(&taken))?;
+            let mask = cut.projected_regions()?;
             if mask.is_empty() {
                 continue;
+            }
+            if support_domain.is_some() {
+                clips.0.entry(sweep).or_default().push(cut.grid());
             }
             expansion = expansion.difference(&FinePolygons::new(&mask))?;
             taken = union(&taken, &mask)?;
@@ -503,6 +544,7 @@ impl Expansion {
         }
         Ok(Expanded {
             surfaces: group_surfaces(accepted)?,
+            clips,
             spans,
             guide_segments: anchors.len(),
             direction_samples,
@@ -514,7 +556,7 @@ impl Stage for Expansion {
     type Input = (Artifact<Inputs>, Artifact<History>);
     type Output = BridgeAreas;
     const NAME: &'static str = "Bridge areas";
-    const VERSION: u32 = 19;
+    const VERSION: u32 = 20;
     fn settings(&self) -> String {
         format!("Per-island anchors · {} lower bridge layers", self.history)
     }
@@ -618,7 +660,7 @@ impl Stage for Expansion {
             internal_cut,
             internal: groups.internal,
             external: groups.external,
-            internal_surfaces: groups.internal_surfaces,
+            internal_surfaces: expanded.clips.attach(groups.internal_surfaces)?,
             external_surfaces: groups.external_surfaces,
             history: Artifact::new(next),
         })
@@ -657,6 +699,100 @@ impl Stage for Expansion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn span(x: i64) -> Regions {
+        vec![vec![[x, 0], [x + 6000, 0], [x + 6000, 2252], [x, 2252]]]
+    }
+
+    #[test]
+    fn row_masks_require_complete_islands_and_the_original_directed_sweep() {
+        let forward = Sweep::directed(0);
+        let reverse = Sweep::directed(180_000);
+        let left = FinePolygons::new(&span(0));
+        let right = FinePolygons::new(&span(8000));
+        let attach = |parts, sweep, area| {
+            let clips = RowClips([(forward, parts)].into());
+            let groups = group_surfaces(vec![(sweep, area)]).unwrap();
+            clips.attach(Artifact::new(groups)).unwrap()[0]
+                .detail
+                .clone()
+        };
+        let both = || {
+            vec![
+                left.grow(0.1).unwrap().grid(),
+                right.grow(0.1).unwrap().grid(),
+            ]
+        };
+        let area = union(&span(0), &span(8000)).unwrap();
+        let kept = attach(both(), forward, area.clone()).unwrap();
+        assert_eq!(kept.components().count(), 2);
+        assert!(attach(both(), reverse, area).is_none());
+        assert!(attach(both(), forward, span(0)).is_none());
+        // A bank gained from a lower-priority air group changes the mask.
+        let gained = left.grow(50.).unwrap().into_regions().unwrap();
+        assert!(attach(vec![left.grid()], forward, gained).is_none());
+        // This hole disappears on the object grid. Never fit a second
+        // topology to the same printable area.
+        let pin = FinePolygons::new(&[vec![[20, 20], [22, 20], [22, 22], [20, 22]]]);
+        let cut = FinePolygons::new(&span(0))
+            .difference(&pin.grow(-0.75).unwrap())
+            .unwrap()
+            .grid();
+        assert_eq!(cut.working_rings().len(), 2);
+        assert_eq!(cut.polygons().into_regions().unwrap(), span(0));
+        assert!(attach(vec![cut], forward, span(0)).is_none());
+    }
+
+    #[test]
+    fn clipped_span_edits_refit_rows_and_undo_reuses_the_previous_fit() {
+        use super::super::SpanLines;
+        use pipeline::{Engine, Port};
+        use std::sync::atomic::AtomicBool;
+
+        let engine = Engine::new(1 << 20);
+        let axis = Sweep::directed(0);
+        let area = Artifact::new(span(0));
+        let groups = Artifact::new(group_surfaces(vec![(axis, span(0))]).unwrap());
+        for (margin, width_nm, misses) in [(0., 400_390, 1), (0.25, 400_490, 1), (0., 400_390, 0)] {
+            let cut = FinePolygons::new(&area).grow(margin).unwrap().grid();
+            let clips = RowClips([(axis, vec![cut])].into());
+            let surfaces = clips.attach(groups.clone()).unwrap();
+            assert_eq!(surfaces[0].area.fingerprint(), area.fingerprint());
+            let input = Port::source(
+                "Bridge areas",
+                Artifact::new(BridgeAreas {
+                    internal: area.clone(),
+                    internal_surfaces: surfaces,
+                    ..Default::default()
+                }),
+            );
+            let rows = input
+                .select("Internal directions", |a| &a.internal_surfaces)
+                .zip(&input.select("Internal span", |a| &a.internal))
+                .then(SpanLines(Line {
+                    width_um: 400,
+                    pitch_um: 450,
+                }));
+            let run = engine.evaluate(&rows, &AtomicBool::new(false)).unwrap();
+            assert_eq!(run.stats(&rows.node).computed, misses);
+            assert_eq!((run.value.fine_islands(), run.value.lines()), (1, 5));
+            let path = run.value.connect(&area, 0, |_, _| true).unwrap();
+            assert_eq!(path.fits.len(), 1);
+            assert_eq!(path.fits[0].width_nm, width_nm);
+            // Studio's nominal 22.5 + 202.5 µm offsets give x=5775.
+            // The projected inset would be tangent to the lower strand.
+            let support = [[5351, 0], [5351, 2252]];
+            let points = &path.lines.paths[0].points;
+            let turn = *points.iter().find(|p| p[0] == 5775).unwrap();
+            assert!(geometry::point_in_capsule(turn, support, 400 + 450));
+            assert!(!geometry::point_in_capsule(
+                [5776, turn[1]],
+                support,
+                400 + 450
+            ));
+        }
+    }
+
     fn votes(area: &Regions, anchors: &[Segment], directed: bool) -> Vec<BridgeDirection> {
         directions(
             &samples(area, &index::Index::from_um(anchors)),

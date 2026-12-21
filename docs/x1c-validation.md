@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#results-on-90-parts) covers 90 parts in
+The [latest comparison](#internal-bridge-row-precision) covers 93 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -2657,3 +2657,77 @@ Both independent readers verified 112 listings including the two
 Benchy routes. The 55 accepted parts in build `ff9bcaf6711b` had
 2,926,614 deposits, 31,935 retraction pairs and 18,280 bridge moves
 on 4,346 layers. No bridge contact check failed on those listings.
+
+## Internal bridge row precision
+
+Studio [constructs a bridge polygon](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L3525-L3616)
+before [grouping the fill](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/Fill.cpp#L460-L471)
+and fitting the rows. Previously we projected the clipped internal
+polygon to 1 µm before rotation, fitting and turn offsets. The 10 nm
+outline used by the layer below can include extra landing material.
+Using that outline directly would put some rows outside their group.
+
+[Bridge areas](../crates/slicer/src/bridge/expansion.rs) now retains
+the cut after clipping to printable fill and removing earlier groups.
+It collects cuts by directed sweep and checks them against the final
+assignment after shared air banks change hands. Each island must
+project to exactly one complete island including its holes, with no
+extra components. If any match fails the group keeps its final
+micrometre mask. The lower rim, fill residuals and history keep their
+own projections. Only the internal surface input to
+[Bridge rows](../crates/slicer/src/bridge/raster.rs) carries the detail.
+Slices reports how many islands used the working grid.
+
+For a 6 × 2.252 mm rectangle with a 450 µm pitch and 400 µm nominal
+width, five intervals fit at 450.39 µm. The pinned rectilinear offsets
+of 22.5 and 202.5 µm put the return at X5.775 mm. At X5.351 mm a
+450 µm lower strand has 1 µm of overlap. The earlier X5.776 mm return
+is tangent. Adding 0.25 µm around the cut changes fitted width from
+400.39 to 400.49 µm with an identical printable footprint key. The
+row stage recomputes and an undo reuses the original fit. Other tests
+reject an opposite sweep, a missing island, a reassigned bank and a
+collapsed hole.
+
+### Results on 93 parts
+
+The previous build `ff9bcaf6711b` and the candidate `a9ca05bbbcd5`
+accepted the same 55 earlier parts and blocked the same 35 with
+identical diagnostics. These totals use all 4,346 accepted physical
+layers in that set, excluding the three new controls and Benchy.
+
+| Paired error | Previous | New | Parts improved | Parts worse |
+| --- | ---: | ---: | ---: | ---: |
+| Overall footprint, mm² | 3,953.425 | 3,939.168 | 22 | 14 |
+| Bridge footprint, mm² | 2,063.964 | 2,047.040 | 30 | 6 |
+| Extruding path by layer, mm | 3,218.403 | 3,205.072 | 26 | 10 |
+| Filament by layer, mm | 121.077 | 120.456 | 21 | 15 |
+| Travel by layer, mm | 27,651.178 | 27,641.999 | 17 | 17 |
+| Retraction pairs by layer | 1,272 | 1,271 | 1 | 0 |
+
+Most of the gain comes from the lock. Its bridge difference fell from
+12.431 to 0.038 mm² and its overall difference fell from 14.253 to
+2.531 mm². The largest overall regression was the upright panel,
+from 87.762 to 87.802 mm². [Benchy](benchy-x1c.md#internal-bridge-row-precision)
+also had a small regression in overall area.
+
+The three new procedural solids were frozen under manifest
+`b6cf70f8f865` and sliced at fixed axes with the same Studio build
+and presets. All three expose internal roofs over sparse infill.
+
+| Control | Result in both builds | Studio contact check |
+| --- | --- | --- |
+| Offset slots, −18° | 28 layers accepted | All 286 moves pass |
+| Paired risers | 11 unsupported bridge moves on layer 10 | 13 gaps affecting 21 of 238 moves |
+| Skewed terrace, 16° | 3 unsupported bridge moves on layer 22 | 25 gaps affecting 40 of 243 moves |
+
+Offset slots improved from 159.209 to 159.202 mm² overall but its
+bridge difference rose from 157.886 to 157.936 mm². The blocked
+cases produced diagnostics only. Studio's gaps occur on the same
+physical layers. The listings need not share the same contacts.
+
+The independent readers verified 114 listings, including both Benchy
+routes. The 56 accepted candidate parts contain 2,931,104 deposits
+and 32,098 retraction pairs on 4,374 layers. All 18,623 bridge moves
+passed the contact check. The previous binary reproduced all 90
+earlier results. Nineteen of those parts had byte-identical listings
+in both builds.

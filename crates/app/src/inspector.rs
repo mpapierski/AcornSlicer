@@ -2264,7 +2264,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 } else {
                     (
                         &b.proposed,
-                        "Check turns and optional extensions against the final sparse strands and solid paths below.",
+                        "Fit rows to the clipped span. Check turns and extensions against the sparse strands and solid paths below.",
                     )
                 };
                 if let Some(p) = r.run.layer_output(port, layer) {
