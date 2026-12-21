@@ -36,6 +36,7 @@ pub enum Feature {
     VerticalShell,
     BridgeRim,
     NarrowArea,
+    BandInterior,
     SubTop,
     NarrowStrokes,
     Concentric,
@@ -59,7 +60,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 39] = [
+    pub const ALL: [Self; 40] = [
         Self::Contours,
         Self::SliceClosing,
         Self::Regions,
@@ -79,6 +80,7 @@ impl Feature {
         Self::VerticalShell,
         Self::BridgeRim,
         Self::NarrowArea,
+        Self::BandInterior,
         Self::SubTop,
         Self::NarrowStrokes,
         Self::Concentric,
@@ -121,6 +123,7 @@ impl Feature {
             Self::VerticalShell => "Vertical shell",
             Self::BridgeRim => "Bridge rims",
             Self::NarrowArea => "Narrow solids",
+            Self::BandInterior => "Band boundary",
             Self::SubTop => "Sub-top solids",
             Self::NarrowStrokes => "Narrow strokes",
             Self::Concentric => "Solid strokes",
@@ -161,6 +164,7 @@ impl Feature {
             Self::BottomRows => b.bottom_draft.is_some(),
             Self::BridgeRim => b.solids.rims.is_some(),
             Self::NarrowStrokes => b.solids.bands.is_some(),
+            Self::BandInterior => b.solids.band_interior.is_some(),
             Self::NarrowArea | Self::Concentric | Self::SolidContinuity => b.solids.areas.is_some(),
             Self::SolidPaths => {
                 b.solids.rims.is_some() || b.solids.areas.is_some() || b.surfaces.is_some()
@@ -261,6 +265,7 @@ impl Feature {
             Self::VerticalShell => &b.vertical_shell.as_ref()?.mask,
             Self::BridgeRim => &b.solids.rim,
             Self::NarrowArea => b.solids.narrow.as_ref()?,
+            Self::BandInterior => b.solids.band_interior.as_ref()?,
             Self::SubTop => b.solids.sub_top.as_ref()?,
             Self::TopMaterial => &b.top_raster.as_ref()?.material,
             Self::TopArea => &b.top_area,
@@ -282,6 +287,7 @@ impl Feature {
             Self::SolidPaths
             | Self::NarrowStrokes
             | Self::NarrowArea
+            | Self::BandInterior
             | Self::SubTop
             | Self::Concentric
             | Self::SolidContinuity => [231, 149, 235, 255],

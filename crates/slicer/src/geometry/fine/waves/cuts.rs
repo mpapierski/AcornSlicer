@@ -114,6 +114,82 @@ pub(super) fn restore(loops: &[Vec<Point64>], bank: &[Vec<Point64>], pieces: &mu
     }
 }
 
+// RegionExpansion.cpp opens individually shrunken hole contours. Each
+// inward corner contributes a three-point spike, and the final union
+// resolves the crossing of its two offset edges with GetSegmentIntersectPt.
+// Only reconstruct a complete, unchanged sequence of such crossings.
+pub(super) fn holes(input: &[Vec<Point64>], expanded: &mut [Vec<Point64>], tiny: f64) {
+    use clipper2_rust::{
+        cross_product_sign, get_line_intersect_pt, is_positive, segments_intersect,
+    };
+    if input.len() < 2 {
+        return;
+    }
+    let mut targets = BTreeMap::new();
+    for path in expanded.iter_mut().filter(|p| !is_positive(p)) {
+        let Some(p) = path.iter().min_by_key(|p| (p.x, p.y)) else {
+            continue;
+        };
+        targets
+            .entry((p.x, p.y))
+            .and_modify(|v| *v = None)
+            .or_insert(Some(path));
+    }
+    if targets.is_empty() {
+        return;
+    }
+    'hole: for ring in input.iter().filter(|r| !is_positive(r) && r.len() >= 3) {
+        // A strict inward corner emits both normal offsets and the original vertex.
+        let raw = super::super::offset::hole_outline(ring, tiny);
+        let n = raw.len();
+        if n != 3 * ring.len() {
+            continue;
+        }
+        let mut current = Vec::with_capacity(ring.len());
+        let mut proposed = Vec::with_capacity(ring.len());
+        let bottom = |a: Point64, b: Point64| if a.y >= b.y { [a, b] } else { [b, a] };
+        for i in (0..n).step_by(3) {
+            let [a, b] = bottom(raw[(i + n - 1) % n], raw[i]);
+            let [c, d] = bottom(raw[i + 2], raw[(i + 3) % n]);
+            let mut p = a;
+            if !segments_intersect(a, b, c, d, false) || !get_line_intersect_pt(a, b, c, d, &mut p)
+            {
+                continue 'hole;
+            }
+            if [a, b, c, d]
+                .iter()
+                .any(|q| q.x.abs_diff(p.x) <= 1 && q.y.abs_diff(p.y) <= 1)
+            {
+                continue 'hole;
+            }
+            current.push(p);
+            proposed.push(cut([a, b], [c, d], p).unwrap_or(p));
+        }
+        // Lookup by a single vertex is only a shortlist. Require the exact
+        // cyclic sequence and preserve the opening and all clockwise turns.
+        let p = current.iter().min_by_key(|p| (p.x, p.y)).unwrap();
+        let Some(Some(path)) = targets.get_mut(&(p.x, p.y)) else {
+            continue;
+        };
+        if path.len() != current.len() || current == proposed {
+            continue;
+        }
+        let Some(start) = current.iter().position(|q| *q == path[0]) else {
+            continue;
+        };
+        current.rotate_left(start);
+        proposed.rotate_left(start);
+        let m = proposed.len();
+        if **path == current
+            && (0..m).all(|j| {
+                cross_product_sign(proposed[j], proposed[(j + 1) % m], proposed[(j + 2) % m]) < 0
+            })
+        {
+            **path = proposed;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

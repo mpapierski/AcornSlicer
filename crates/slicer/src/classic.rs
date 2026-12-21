@@ -6,9 +6,11 @@
 mod arcs;
 pub(crate) use arcs::{WallArc, fine_wall_arcs, follows, wall_arcs};
 mod axis;
+mod band;
+pub(crate) use band::BandLimit;
 mod detail;
-use detail::WallScan;
 pub(crate) use detail::WallDetail;
+use detail::WallScan;
 mod paths;
 mod trace;
 pub use trace::GapTrace;
@@ -625,7 +627,7 @@ impl Stage for Interior {
 
 /// Remove residual slits that cannot hold solid infill even after overlap.
 /// Keep the unexpanded projection available for shells and connection tests.
-#[derive(Hash)]
+#[derive(Clone, Copy, Hash)]
 pub(crate) struct Finish {
     pub overlap_percent: u8,
     pub solid_pitch_um: i64,
@@ -644,6 +646,20 @@ impl Stage for Finish {
         )
     }
     fn run(&self, input: &Self::Input) -> Result<FineRegions> {
+        Ok(self.outline(input, Limit::Full)?.grid())
+    }
+    fn bytes(out: &FineRegions) -> usize {
+        out.bytes()
+    }
+}
+
+enum Limit {
+    Full,
+    Bands,
+}
+
+impl Finish {
+    fn outline(&self, input: &FillBoundary, limit: Limit) -> Result<FinePolygons> {
         // PerimeterGenerator::process_classic. Truncate both half spacings
         // before taking their percentage, then apply both offsets to the
         // original boundary. Only the result is snapped to the object grid.
@@ -654,19 +670,33 @@ impl Stage for Finish {
             return Err("Infill overlap exceeds the innermost wall centre".into());
         }
         let grid = FinePolygons::UNITS_PER_UM as f64;
-        let radius = (solid * 3 / 5) as f64 / (2. * grid);
-        let mut fill = input
-            .remainder
-            .polygons()
-            .miter((overlap - wall) as f64 / grid - radius)?
-            .miter(radius)?;
+        let minimum = solid * 3 / 5;
+        let radius = minimum as f64 / (2. * grid);
+        let source = input.remainder.polygons();
+        // PerimeterGenerator.cpp 1437–1448. Both masks start at the
+        // same contracted wall. The band return truncates the half
+        // spacing before subtracting overlap, unlike the full return.
+        let mut fill = match limit {
+            Limit::Bands if minimum / 2 <= overlap => source.miter(-(wall as f64) / grid)?,
+            _ => {
+                let restore = match limit {
+                    Limit::Full => radius,
+                    Limit::Bands => (minimum / 2 - overlap) as f64 / grid,
+                };
+                source
+                    .miter((overlap - wall) as f64 / grid - radius)?
+                    .miter(restore)?
+            }
+        };
         if !input.cap.is_empty() {
-            fill = fill.union(&FinePolygons::new(&input.cap).grow(overlap as f64 / grid)?)?;
+            let cap = FinePolygons::new(&input.cap);
+            let extra = match limit {
+                Limit::Full => cap.grow(overlap as f64 / grid)?,
+                Limit::Bands => cap,
+            };
+            fill = fill.union(&extra)?;
         }
-        Ok(fill.grid())
-    }
-    fn bytes(out: &FineRegions) -> usize {
-        out.bytes()
+        Ok(fill)
     }
 }
 

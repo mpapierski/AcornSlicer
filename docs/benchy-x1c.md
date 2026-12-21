@@ -38,6 +38,61 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Native bridge rims and narrow bands
+
+The [geometry controls and 84-part comparison](x1c-validation.md#native-bridge-rims-and-narrow-bands)
+cover the Classic band boundary, bridge rim precision, wave cuts around holes
+and the two insets used to connect fitted rows. All measurements below
+use the two independently parsed model bodies and 240 physical layers.
+
+| Studio routing | Our listing | Studio | Difference | Sum of absolute layer errors |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,041.752 | 119,052.251 | −10.499 | 91.422 |
+| Filament, mm | 3,859.899594 | 3,861.360010 | −1.460416 | 3.186306 |
+| Travel, mm | 28,852.998 | 28,730.056 | +122.943 | 857.072 |
+| Retraction pairs | 2,218 | 2,199 | +19 | 55 |
+
+Footprint intersection over union is **99.849742%**. The symmetric
+difference is **71.865 mm²**, including 31.628 mm² only here and
+40.237 mm² only in Studio. Shared material with different feature
+assignments totals 0.894 mm². Features can overlap.
+
+| Feature | Intersection over union, % | Difference, mm² | Path error, mm | Filament error, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Bottom surface | 99.0647 | 1.804 | −1.519 | −0.059064 |
+| Bridge | 99.3170 | 13.377 | −18.087 | −1.068954 |
+| Floating vertical shell | 98.9424 | 22.294 | +27.977 | +0.388252 |
+| Gap infill | 99.5239 | 16.328 | −4.764 | −0.166046 |
+| Inner wall | 99.7227 | 37.189 | −1.428 | −0.045426 |
+| Internal solid infill | 99.6575 | 21.487 | +7.343 | +0.135284 |
+| Outer wall | 99.5719 | 58.678 | −6.866 | −0.210361 |
+| Overhang wall | 96.8327 | 3.178 | +5.700 | +0.189252 |
+| Sparse infill | 99.8043 | 14.704 | −19.205 | −0.636752 |
+| Top surface | 99.9361 | 1.376 | +0.350 | +0.013399 |
+
+Against [bridge anchors and wave expansion](#bridge-anchors-and-wave-expansion),
+99 layer footprints improved, 60 worsened and 81 stayed the same.
+Absolute errors by layer and feature total 109.802 mm of extrusion and
+3.887636 mm of filament. Travel increased by **53.347 mm**. Three layer
+transitions explain 51.749 mm of that increase.
+
+| Destination layer | Extra travel, mm | First observed change |
+| --- | ---: | --- |
+| 82 | +21.026 | An open floating centerline runs in the opposite direction. |
+| 91 | +10.352 | A 1 µm shift changes which end of a loop is closer to the object center. |
+| 195 | +20.371 | The solids now precede the top surface, as in Studio. |
+
+Layer 195 moved closer to Studio, from 18.552 mm short to 1.819 mm long.
+The tagged C++ chaining code reproduced the observed orders given the
+loop starts. An identical route algorithm can still receive different
+starts after junction generation and simplification.
+
+Default **Shorter** routing traveled 27,663.311 mm with 2,157 pairs.
+Both policies deposited the same 136,449 segments. Neither listing
+had detached or cantilever layers. All 1,527 bridge moves passed
+contact checks. A shutdown template edit reused all 240 layers of
+narrow strokes, solid continuity and shell seams.
+
 ### Bridge anchors and wave expansion
 
 The [geometry controls and 80-part results](x1c-validation.md#bridge-anchors-and-wave-expansion)

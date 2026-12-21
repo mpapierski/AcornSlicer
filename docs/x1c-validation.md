@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#results-on-the-same-80-inputs) covers 80 parts in
+The [latest comparison](#native-bridge-rims-and-narrow-bands) covers 80 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -2368,3 +2368,87 @@ The 35 remaining failures include 11 unsupported bridges, 10 missing
 islands, nine cantilevers, two detached islands, two incomplete contours
 and one unbalanced shell. The baseplate still fails with three missed
 bridge moves, down from four.
+
+## Native bridge rims and narrow bands
+
+The [bridge rim](../crates/slicer/src/solid.rs) carries a 10 nm
+outline alongside the projected material. Solid grouping unions the
+rim with the body before snapping. A screw regression on layer 357
+exposed a false slit less than 0.19 µm wide when the rim was snapped
+first. The fitted shell now measures 27.531 mm against Studio's
+27.524 mm. In a separate sloped bank test rounding 225.60 µm to
+226 µm used to reject a valid crossing. A real 2 µm hole still blocks
+the connection.
+
+The [Classic band boundary](../crates/slicer/src/classic/band.rs)
+follows PerimeterGenerator.cpp 1399–1448. It contracts the same
+remainder as the printable infill and returns only the distance left
+after subtracting overlap. The top cap stays unexpanded. All eight
+captured boundaries matched the tagged vertices. We still intersect
+the projected band mask on the object grid. Studio's finer parent clip
+and the monotonic top-surface case remain separate work. An empty
+narrow selection removes wall geometry and flow from the boundary
+cache key. The Slices graph shows this stage and its consumers.
+
+For [wave cuts around holes](../crates/slicer/src/geometry/fine/waves/cuts.rs),
+the tagged square offset and truncating intersections apply only with
+a unique clockwise contour and a complete matching sequence. All 252
+surrounding-bank cases and 192 additional translated and rotated
+hole controls matched. In the previous seed suite 1,267 of 1,284
+nonempty cases now match, up from 1,257. Four further cases stayed
+empty. The 17 outstanding differences start at the receiving-bank
+Boolean clip.
+
+[Fitted turns](../crates/slicer/src/solid/continuity.rs) use a native
+parent and its holes when the projected island has one unambiguous
+source. A merge, split, collapsed hole or duplicate falls back to the
+projected contour. Monotonic passes do not read this input. A native
+edit that leaves the projected clip identical invalidates only the
+ordinary fitted turn stage. Restoring the previous value reuses it.
+
+On Benchy layer 192 rounding a short edge before the two turn offsets
+moved an inset tip by 18 µm. The tagged sweep on the rounded outline
+also accepted the resulting extra 17.068 mm stroke. Preserving the
+boundary reduced the internal solid path from 352.364 to 335.143 mm
+against 335.140 mm in Studio. In a seven-vertex synthetic control a
+core that should stop at 6,599.83 µm reached 6,600.23 µm after rounding.
+The corrected sweep excludes the center row. Pitch fitting and the
+original raster clips still use the object grid.
+
+### Earlier 80 parts and four unseen controls
+
+Builds `11226b01eb92` and `9464fe7dba22` reproduced every earlier
+baseline. The 35 blocked cases and their diagnostics stayed unchanged.
+Across the 45 accepted parts and 4,080 layers, 28 footprint errors fell,
+12 rose and five listings were byte-identical. The screw improved by
+2.162 mm². The perforated part worsened by 1.454 mm². The wheel added
+235.475 mm of travel and 13 pairs.
+
+| Absolute error, earlier accepted parts | Before | After |
+| --- | ---: | ---: |
+| Overall footprint, mm² | 4,744.601 | 4,743.331 |
+| Bridge footprint, mm² | 3,140.913 | 3,140.913 |
+| Floating vertical shell footprint, mm² | 1,014.131 | 1,006.808 |
+| Internal solid footprint, mm² | 1,611.638 | 1,622.980 |
+| Extruding path by layer, mm | 5,527.541 | 5,464.030 |
+| Filament by layer, mm | 204.726 | 202.837 |
+| Travel by layer, mm | 25,804.103 | 25,841.764 |
+| Retraction pairs by layer | 1,319 | 1,317 |
+
+Four previously unseen procedural solids were evaluated after freezing
+the implementation. The input manifest starts with `cfaf53adf652`.
+These tilted thresholds add no new real-world model families.
+
+| Control | Layers | Previous difference, mm² | Current difference, mm² | Bridge difference, mm² | Travel error, mm | Pair error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Double window, 29° | 37 | 0.599 | 0.592 | 0.293 | −16.574 | +3 |
+| Offset neck, 38° | 30 | 74.780 | 74.776 | 57.195 | −1.726 | 0 |
+| Stepped rib, −21° | 42 | 2.989 | 2.992 | 0.528 | +17.819 | +5 |
+| Seven-sided collar, 17° | 35 | 3.044 | 3.042 | 0.470 | −51.956 | −1 |
+
+Independent readers verified 100 listings including [both Benchy
+policies](benchy-x1c.md#native-bridge-rims-and-narrow-bands). The
+49 accepted candidate parts contain 2,625,794 deposits and 30,717
+retraction pairs on 4,224 physical layers. All 16,784 bridge moves
+passed the separate contact check. The offset neck shows why that
+check and agreement with Studio should be measured independently.

@@ -661,6 +661,9 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
     }
     if b.solids.areas.is_some() {
         insert_before(Geometry(TopArea), Geometry(NarrowArea));
+        if b.solids.band_interior.is_some() {
+            insert_before(Order, Geometry(BandInterior));
+        }
         if b.solids.bands.is_some() {
             insert_before(Order, Geometry(NarrowStrokes));
         }
@@ -1610,11 +1613,15 @@ mod tests {
         assert!(linked(BridgeCandidates, Geometry(NarrowArea)));
         assert!(linked(BridgeAreas, Geometry(NarrowArea)));
         assert!(!linked(AirDraft, Geometry(NarrowArea)));
+        assert!(linked(Geometry(NarrowArea), Geometry(BandInterior)));
+        assert!(linked(Geometry(GapInterior), Geometry(BandInterior)));
+        assert!(linked(Geometry(BandInterior), Geometry(NarrowStrokes)));
         assert!(linked(Geometry(NarrowArea), Geometry(NarrowStrokes)));
         assert!(linked(Geometry(NarrowStrokes), Geometry(Concentric)));
         assert!(!linked(Geometry(ConnectedInfill), Geometry(NarrowStrokes)));
         assert!(linked(Geometry(ConnectedInfill), Geometry(Concentric)));
         assert!(linked(Geometry(Concentric), Geometry(SolidContinuity)));
+        assert!(linked(Geometry(NarrowArea), Geometry(SolidContinuity)));
         assert!(!linked(Geometry(Concentric), Order));
         assert!(linked(Geometry(NarrowArea), Geometry(SubTop)));
         assert!(linked(Geometry(SubTop), Geometry(SolidContinuity)));

@@ -10,7 +10,9 @@
 //! machine policy and G-code are independent downstream stages.
 mod fit;
 mod sweep;
-pub(crate) use sweep::{BridgeGrid, SparseGrid, bridge_turns, fitted_turns, solid_turns};
+pub(crate) use sweep::{
+    BridgeGrid, RowBoundary, SparseGrid, bridge_turns, fitted_turns, solid_turns,
+};
 
 use crate::{
     InfillPaths, Point, Regions, Segment, WallPaths,
@@ -703,6 +705,62 @@ mod tests {
     }
 
     #[test]
+    fn a_submicron_core_cannot_enable_a_long_terminal_stroke() {
+        use crate::geometry;
+
+        let area = vec![vec![
+            [0, 0],
+            [13200, 0],
+            [13200, 300],
+            [6604, 300],
+            [6789, 4000],
+            [6589, 8000],
+            [0, 8000],
+        ]];
+        let native = geometry::FinePolygons::new(&area)
+            .project(|[x, y]| {
+                [
+                    if (650000..680000).contains(&x) {
+                        x - 40
+                    } else {
+                        x
+                    },
+                    y,
+                ]
+            })
+            .grid();
+        assert_eq!(native.polygons().into_regions().unwrap(), area);
+        let nominal = Line {
+            width_um: 420,
+            pitch_um: 377,
+        };
+        let (line, step_nm) = nominal.fit(13200);
+        let clips = InfillPaths {
+            runs: vec![],
+            width_um: line.width_um,
+            segments: geometry::lines(&area, true, line, geometry::Pattern::Fitted { step_nm })
+                .unwrap(),
+        };
+        let crosses = |boundary| {
+            let paths = fitted_turns(
+                &clips,
+                boundary,
+                &WallPaths { loops: vec![] },
+                nominal,
+                line,
+                Default::default(),
+            )
+            .unwrap();
+            assert!(!paths.chains.is_empty());
+            paths.segments().any(|[a, b]| a[0] == 6600 && b[0] == 6600)
+        };
+        // The narrow tip of the core reaches x = 6600.23 µm only
+        // after rounding. Studio's native tip stops at 6599.83 µm.
+        assert!(crosses(RowBoundary::Fitted(&area)));
+        assert!(!crosses(RowBoundary::Native(&native)));
+    }
+
+    #[test]
     fn fitted_rows_test_the_half_micron_before_projecting_the_turn() {
         let line = Line {
             width_um: 420,
@@ -717,12 +775,11 @@ mod tests {
             };
             fitted_turns(
                 &clips,
-                &area,
+                RowBoundary::Fitted(&area),
                 &WallPaths { loops: vec![] },
                 line,
                 line,
                 crate::solid::TurnClearance::default(),
-                false,
             )
             .unwrap()
         };

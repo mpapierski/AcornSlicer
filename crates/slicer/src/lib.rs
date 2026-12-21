@@ -982,20 +982,21 @@ impl Slicer {
                 }
                 keys
             };
+            let finish = |first| classic::Finish {
+                overlap_percent: planning.infill_overlap_percent,
+                solid_pitch_um: line(first, widths.solid_um).pitch_um,
+                correction: correction(first),
+            };
+            let finish_keys = |first| {
+                let mut keys = overlap_keys(first);
+                if planning.infill_overlap_percent == 0 {
+                    keys.push(width_key(SolidWidth, first));
+                }
+                keys
+            };
             let classic_fill = gap_fill.as_ref().map(|gaps| {
-                let finish = |first| classic::Finish {
-                    overlap_percent: planning.infill_overlap_percent,
-                    solid_pitch_um: line(first, widths.solid_um).pitch_um,
-                    correction: correction(first),
-                };
                 let fill = gaps.boundary.map_first(finish(true), finish(false));
-                reads.lines(&fill.node, planning.bead_shape, |first| {
-                    let mut keys = overlap_keys(first);
-                    if planning.infill_overlap_percent == 0 {
-                        keys.push(width_key(SolidWidth, first));
-                    }
-                    keys
-                });
+                reads.lines(&fill.node, planning.bead_shape, finish_keys);
                 fill
             });
             let interior = if let Some(fill) = &classic_fill {
@@ -1392,6 +1393,11 @@ impl Slicer {
                 nozzle_um: planning.bridges.nozzle_um,
             }
             .build(solid::SolidInput {
+                band_limit: gap_fill.as_ref().map(|gaps| classic::BandLimit {
+                    boundary: &gaps.boundary,
+                    first: finish(true),
+                    normal: finish(false),
+                }),
                 regions: &regions,
                 interior: &raw_interior,
                 walls: &walls,
@@ -1406,6 +1412,9 @@ impl Slicer {
                 connected: &connected_infill,
                 seam_walks: sparse_walks.as_ref().map(|_| &contour_paths),
             });
+            if let Some(limit) = &solids.band_interior {
+                reads.lines(&limit.node, planning.bead_shape, finish_keys);
+            }
             if let Some(sub_top) = &solids.sub_top {
                 reads.lines(&sub_top.node, planning.bead_shape, |first| {
                     vec![width_key(SolidWidth, first), MonotonicSubTop]

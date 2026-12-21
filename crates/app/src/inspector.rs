@@ -70,6 +70,7 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
             .sub_top
             .as_ref()
             .map_or(&b.solids.paths.node, |p| &p.node),
+        Feature::BandInterior => f.regions(b).map_or(&b.raw_interior.node, |p| &p.node),
         Feature::NarrowArea => b
             .solids
             .areas
@@ -357,6 +358,7 @@ impl Previous {
                 "Wall resolution"
             }
             Feature::SubTop if changed(f) => "Covered islands, solid pitch or next layer's top",
+            Feature::BandInterior if changed(f) => "Narrow solids, wall opening or overlap",
             Feature::NarrowArea if changed(f) => "Internal solids or bridge rims",
             Feature::BridgeRim if changed(f) => "Upper bridge or interior",
             Feature::SolidPaths if changed(f) => "Shell geometry or lower support",
@@ -502,6 +504,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
             f,
             Feature::BridgeRim
                 | Feature::NarrowArea
+                | Feature::BandInterior
                 | Feature::SubTop
                 | Feature::NarrowStrokes
                 | Feature::SolidPaths
@@ -789,6 +792,12 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 .and_then(|port| r.run.layer_output(port, id))
             {
                 info = info.child(prop_row("Sparse mask", rim.sparse.fingerprint().short()));
+                if !rim.rim.is_empty() {
+                    info = info.child(prop_row(
+                        "Rim · 10 nm",
+                        rim.native_rim.fingerprint().short(),
+                    ));
+                }
                 if let Some(contact) = &rim.sparse_contact {
                     info = info
                         .child(prop_row("Contact · 10 nm", contact.fingerprint().short()))
@@ -796,19 +805,29 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 }
             }
         }
+        Feature::BandInterior => {
+            info = info.child(hint("Classic opens the remaining wall area and excludes overlap for narrow bands. Empty layers skip this calculation."));
+        }
         Feature::NarrowArea => {
             if let Some(areas) = b
                 .solids
                 .areas
                 .as_ref()
                 .and_then(|p| r.run.layer_output(p, id))
-                && areas.grouped_bridges
             {
-                info = info
-                    .child(prop_row("Bridge cut", "10 nm grid · 0.1 µm margin"))
-                    .child(hint(
-                        "Bridge masks take priority before narrow solid islands are identified.",
+                if areas.grouped_bridges {
+                    info = info
+                        .child(prop_row("Bridge cut", "10 nm grid · 0.1 µm margin"))
+                        .child(hint(
+                            "Bridge masks take priority before narrow solid islands are identified.",
+                        ));
+                }
+                if areas.native_row_islands() > 0 {
+                    info = info.child(prop_row(
+                        "Row islands · 10 nm",
+                        areas.native_row_islands().to_string(),
                     ));
+                }
             }
         }
         Feature::NarrowStrokes => {
@@ -1019,6 +1038,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::VerticalShell => "Reinforce fill",
         Feature::BridgeRim => "Sparse area and solid fill",
         Feature::SubTop => "Monotonic turns in solid continuity",
+        Feature::BandInterior => "Narrow strokes",
         Feature::NarrowArea if b.solids.bands.is_some() => "Narrow strokes and remaining skins",
         Feature::NarrowArea => "Solid strokes and remaining skins",
         Feature::NarrowStrokes => "Solid strokes",
@@ -1771,7 +1791,15 @@ fn setting_sources(
     }
     if matches!(
         key,
-        Geometry(NarrowArea | NarrowStrokes | SubTop | Concentric | SolidContinuity | SolidPaths)
+        Geometry(
+            NarrowArea
+                | BandInterior
+                | NarrowStrokes
+                | SubTop
+                | Concentric
+                | SolidContinuity
+                | SolidPaths
+        )
     ) {
         let origin = |local: Option<bool>, global: Option<bool>| {
             if local.is_some() {

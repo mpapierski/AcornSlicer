@@ -271,6 +271,16 @@ impl WaveOffset {
     }
 }
 
+// Raw outline before the union, only used for inward wave seed cuts.
+pub(super) fn hole_outline(ring: &[Point64], tiny: f64) -> Vec<Point64> {
+    outline(
+        ring,
+        f64::from((tiny * SCALE as f64) as f32),
+        Join::Square,
+        None,
+    )
+}
+
 pub(super) fn miter(paths: &Paths64, delta: f64) -> Result<Paths64> {
     // Restore sweep order before removing short edges. Studio passes
     // the scaled delta through a float on entry to ClipperUtils.

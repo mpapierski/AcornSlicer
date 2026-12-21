@@ -5,15 +5,15 @@
 //! rather than cross-linked pointers. Only the walk owns consumption state.
 
 mod lattice;
-pub(crate) use lattice::SparseGrid;
-use super::{ConnectedInfill, Return, Walk};
 #[cfg(test)]
 use super::ConnectInfill;
+use super::{ConnectedInfill, Return, Walk};
 use crate::{
     InfillPaths, Point, Regions, Ring, Segment, WallPaths,
     bead::Line,
     geometry::{self, Insets},
 };
+pub(crate) use lattice::SparseGrid;
 use pipeline::Result;
 
 #[derive(Clone, Copy)]
@@ -220,16 +220,21 @@ fn grid_turns(
     walk_offsets(Rows::Object(clips), walls, rings, inside, core, 1, turns)
 }
 
+pub(crate) enum RowBoundary<'a> {
+    Monotonic(&'a Regions),
+    Fitted(&'a Regions),
+    Native(&'a geometry::FineRegions),
+}
+
 /// Full-density internal rectilinear fill uses the same scan conversion
 /// as a bridge, with a printed-wall veto in place of landing checks.
 pub(crate) fn fitted_turns(
     clips: &InfillPaths,
-    area: &Regions,
+    boundary: RowBoundary<'_>,
     walls: &WallPaths,
     nominal: Line,
     fitted: Line,
     clearance: crate::solid::TurnClearance,
-    monotonic: bool,
 ) -> Result<ConnectedInfill> {
     // Fill.cpp 799–811 reads Fill::spacing before assigning the island's
     // value (871). The default is zero, i.e. no contour length limit.
@@ -243,18 +248,16 @@ pub(crate) fn fitted_turns(
         allowance: clearance.allowance_um + (fitted.pitch_um - nominal.pitch_um) / 2,
         fit_um: clearance.fit_um,
         same_row: true,
-        monotonic,
+        monotonic: matches!(boundary, RowBoundary::Monotonic(_)),
     };
-    if monotonic {
-        return grid_turns(&clips.segments, area, walls, nominal, turns);
-    }
-    fine_turns(
-        Rows::Object(&clips.segments),
-        geometry::FinePolygons::new(area),
-        walls,
-        nominal,
-        turns,
-    )
+    let area = match boundary {
+        RowBoundary::Monotonic(area) => {
+            return grid_turns(&clips.segments, area, walls, nominal, turns);
+        }
+        RowBoundary::Fitted(area) => geometry::FinePolygons::new(area),
+        RowBoundary::Native(area) => area.polygons(),
+    };
+    fine_turns(Rows::Object(&clips.segments), area, walls, nominal, turns)
 }
 
 fn fine_turns(

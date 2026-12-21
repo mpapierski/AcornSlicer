@@ -5,8 +5,8 @@ use super::{SolidPath, SolidPaths, TurnClearance};
 use crate::{
     Direction, Regions, Ring, WallPaths,
     bead::Line,
+    connect::{RowBoundary, fitted_turns, solid_turns},
     fitted::RowFit,
-    connect::{fitted_turns, solid_turns},
     geometry::{self, Insets},
     stages::Normalize,
 };
@@ -26,6 +26,13 @@ struct Pass {
     range: Range<usize>,
     area: Regions,
     strategy: Strategy,
+}
+
+impl Pass {
+    fn monotonic(&self, sub_top: &[Ring]) -> bool {
+        self.strategy == Strategy::Monotonic
+            || (self.strategy == Strategy::Fitted && sub_top.contains(&self.area[0]))
+    }
 }
 
 #[derive(Default, Hash)]
@@ -159,10 +166,10 @@ impl SolidDraft {
 pub(super) fn build(
     draft: &LayerPort<SolidDraft>,
     sub_top: Option<&LayerPort<Regions>>,
+    contours: &LayerPort<super::grouping::RowContours>,
     interior: &LayerPort<Regions>,
     walls: &LayerPort<WallPaths>,
-    first: Line,
-    normal: Line,
+    [first, normal]: [Line; 2],
     allowance: [TurnClearance; 2],
 ) -> LayerPort<SolidPaths> {
     let empty;
@@ -175,9 +182,23 @@ pub(super) fn build(
     };
     draft
         .zip(sub_top)
+        .zip(contours)
         .zip(&interior.zip(walls))
         .derive("Solid passes", |(input, bounds)| {
-            let (draft, sub_top) = &**input;
+            let (draft, sub_top) = &*input.0;
+            // Only fitted turns use native geometry. Keep it out of
+            // the row clip, monotonic and projected raster keys.
+            let mut native = std::collections::BTreeMap::new();
+            if !input.1.is_empty() {
+                for pass in &draft.passes {
+                    if pass.strategy == Strategy::Fitted
+                        && !pass.monotonic(sub_top)
+                        && let Some(source) = input.1.get(&pass.area)
+                    {
+                        native.insert(pass.range.start, source.clone());
+                    }
+                }
+            }
             (
                 draft.clone(),
                 draft
@@ -187,6 +208,7 @@ pub(super) fn build(
                     .then(|| bounds.0.clone()),
                 (!draft.passes.is_empty()).then(|| bounds.1.clone()),
                 (!sub_top.is_empty()).then(|| sub_top.clone()),
+                native,
             )
         })
         .map_first(Connect(first, allowance[0]), Connect(normal, allowance[1]))
@@ -232,7 +254,13 @@ impl Stage for BottomTurns {
         )
     }
     fn run(&self, (draft, walls): &Self::Input) -> Result<crate::InfillPaths> {
-        let paths = Connect(self.0, self.1).run(&(draft.clone(), None, walls.clone(), None))?;
+        let paths = Connect(self.0, self.1).run(&(
+            draft.clone(),
+            None,
+            walls.clone(),
+            None,
+            Default::default(),
+        ))?;
         let mut out = crate::InfillPaths {
             width_um: self.0.width_um,
             runs: vec![],
@@ -287,17 +315,18 @@ impl Stage for Connect {
         Option<Artifact<Regions>>,
         Option<Artifact<WallPaths>>,
         Option<Artifact<Regions>>,
+        std::collections::BTreeMap<usize, Artifact<geometry::FineRegions>>,
     );
     type Output = SolidPaths;
     const NAME: &'static str = "Solid continuity";
-    const VERSION: u32 = 9;
+    const VERSION: u32 = 10;
     fn settings(&self) -> String {
         format!(
             "{} · single-bead strips · inset contour turns · {} µm fit",
             self.0, self.1.fit_um
         )
     }
-    fn run(&self, (draft, interior, walls, sub_top): &Self::Input) -> Result<SolidPaths> {
+    fn run(&self, (draft, interior, walls, sub_top, native): &Self::Input) -> Result<SolidPaths> {
         let Some(walls) = walls else {
             return Ok(draft.raw.clone());
         };
@@ -312,9 +341,7 @@ impl Stage for Connect {
                 width_um: first.width_um,
                 pitch_um: first.width_um - (self.0.width_um - self.0.pitch_um),
             };
-            let monotonic = pass.strategy == Strategy::Monotonic
-                || (pass.strategy == Strategy::Fitted
-                    && sub_top.as_ref().is_some_and(|s| s.contains(&pass.area[0])));
+            let monotonic = pass.monotonic(sub_top.as_deref().map_or(&[], Vec::as_slice));
             let replacement = match pass.strategy {
                 Strategy::Fitted | Strategy::Monotonic => {
                     let clips = crate::InfillPaths {
@@ -322,8 +349,14 @@ impl Stage for Connect {
                         width_um: line.width_um,
                         segments: source.iter().map(|p| [p.points[0], p.points[1]]).collect(),
                     };
-                    let strokes =
-                        fitted_turns(&clips, &pass.area, walls, self.0, line, self.1, monotonic)?;
+                    let boundary = if monotonic {
+                        RowBoundary::Monotonic(&pass.area)
+                    } else if let Some(raw) = native.get(&pass.range.start) {
+                        RowBoundary::Native(raw)
+                    } else {
+                        RowBoundary::Fitted(&pass.area)
+                    };
+                    let strokes = fitted_turns(&clips, boundary, walls, self.0, line, self.1)?;
                     (!strokes.chains.is_empty()).then_some(strokes.chains)
                 }
                 Strategy::Raster => {
@@ -451,6 +484,56 @@ mod tests {
 
     fn rect(x: i64, y: i64, right: i64, top: i64) -> Ring {
         vec![[x, y], [right, y], [right, top], [x, top]]
+    }
+
+    #[test]
+    fn native_contours_only_invalidate_fitted_turns_that_read_them() {
+        use pipeline::{Engine, LayerId, LayerSchedule, LayerStack, Port};
+        use std::{hash::Hash, sync::atomic::AtomicBool};
+
+        fn layer<T: Hash + Send + Sync + 'static>(value: T) -> LayerPort<T> {
+            let schedule = LayerSchedule::new(vec![200]).unwrap();
+            let stack = LayerStack::new(schedule, vec![Artifact::new(value)]).unwrap();
+            Port::source("Stack", Artifact::new(stack)).layers()
+        }
+
+        let engine = Engine::new(1 << 20);
+        let area = vec![rect(0, 0, 8000, 4000)];
+        let mut rows = SolidDraft::default();
+        rows.fitted_rows(&area, Direction::Vertical, LINE).unwrap();
+        let draft = layer(rows);
+        let mask = layer(area.clone());
+        let walls = layer(WallPaths { loops: vec![] });
+
+        // All versions clip the same rows. Only the ordinary fitted
+        // sweep reads the bank before projection to the object grid.
+        for (shift, monotonic, misses) in [
+            (0, false, 1),
+            (10, false, 1),
+            (0, false, 0),
+            (0, true, 1),
+            (10, true, 0),
+        ] {
+            let native = geometry::FinePolygons::new(&area)
+                .project(|[x, y]| [x + shift, y])
+                .grid();
+            assert_eq!(native.polygons().into_regions().unwrap(), area);
+            let contours = [(area.clone(), Artifact::new(native))].into();
+            let paths = build(
+                &draft,
+                monotonic.then_some(&mask),
+                &layer(contours),
+                &mask,
+                &walls,
+                [LINE; 2],
+                [TurnClearance::default(); 2],
+            );
+            let r = engine
+                .evaluate(&paths.at(LayerId(0)), &AtomicBool::new(false))
+                .unwrap();
+            assert!(!r.value.paths.is_empty());
+            assert_eq!(r.stats(&paths.node).computed, misses);
+        }
     }
 
     #[test]
@@ -584,6 +667,7 @@ mod tests {
                 None,
                 Some(Artifact::new(WallPaths { loops: vec![] })),
                 None,
+                Default::default(),
             );
             let connected = Connect(LINE, TurnClearance::default()).run(&input).unwrap();
             assert_eq!(

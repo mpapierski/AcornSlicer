@@ -14,14 +14,14 @@ use pipeline::{Artifact, LayerPort, Result};
 #[derive(Hash)]
 pub(super) struct Covered {
     body: Artifact<Regions>,
-    rim: Artifact<Regions>,
+    rim: Artifact<FineRegions>,
     air: Vec<Artifact<FineRegions>>,
     spans: Artifact<Regions>,
 }
 
 pub(super) fn covered(
     partition: &LayerPort<FillAreas>,
-    rim: &LayerPort<Regions>,
+    rim: &LayerPort<Artifact<FineRegions>>,
     bridges: Option<&Preparation>,
 ) -> LayerPort<Covered> {
     let source = partition
@@ -46,7 +46,7 @@ pub(super) fn covered(
 impl Covered {
     fn new(
         body: &Artifact<Regions>,
-        rim: &Artifact<Regions>,
+        rim: &Artifact<FineRegions>,
         air: &[BridgeSurface],
         spans: &Artifact<Regions>,
     ) -> Self {
@@ -92,7 +92,7 @@ impl Covered {
         // PrintObject adds the new support rim before subtracting the
         // internal spans. A rim must never put material back inside one.
         if !self.rim.is_empty() {
-            solid = solid.union(&FinePolygons::new(&self.rim))?;
+            solid = solid.union(&self.rim.polygons())?;
         }
         if !self.spans.is_empty() {
             let internal = FinePolygons::new(&self.spans);
@@ -111,10 +111,18 @@ impl Covered {
     }
 }
 
-/// Studio tests each parent with its holes, before clipping against the
-/// no-overlap mask. A bridge margin may leave a core smaller than 1 µm.
-/// Keep the published material on the object grid in either case.
-pub(super) fn narrow(all: &Regions, source: Option<FinePolygons>) -> Result<Regions> {
+/// Native contours keyed by the complete printed island, holes included.
+/// A split or a change to any hole makes the lookup miss conservatively.
+pub(super) type RowContours = std::collections::BTreeMap<Regions, Artifact<FineRegions>>;
+
+/// Studio tests each parent with its holes before clipping against the
+/// no-overlap mask. Keep the matching original for the two turn offsets
+/// on wide islands too. Neither use changes the published object grid.
+pub(super) fn classify(
+    all: &Regions,
+    source: Option<FinePolygons>,
+    detect: bool,
+) -> Result<(Regions, RowContours)> {
     let mut originals = std::collections::BTreeMap::new();
     if let Some(source) = source {
         for part in source.grid().components() {
@@ -132,23 +140,34 @@ pub(super) fn narrow(all: &Regions, source: Option<FinePolygons>) -> Result<Regi
         }
     }
     let mut narrow = vec![];
+    let mut contours = RowContours::new();
     for part in geometry::components(all) {
         // Merges, splits, collapsed holes and duplicate projections have
         // no unique owner. Test the actual printed island in that case.
-        let mask = match originals.remove(&part).flatten() {
-            Some(original) => original.polygons(),
-            None => FinePolygons::new(&part),
-        };
-        if mask.miter(-(super::NARROW_RADIUS_UM as f64))?.is_empty() {
-            narrow.extend(part);
+        let native = originals.remove(&part).flatten();
+        if detect {
+            let mask = match &native {
+                Some(original) => original.polygons(),
+                None => FinePolygons::new(&part),
+            };
+            if mask.miter(-(super::NARROW_RADIUS_UM as f64))?.is_empty() {
+                narrow.extend(part);
+                continue;
+            }
+        }
+        if let Some(native) = native {
+            contours.insert(part, Artifact::new(native));
         }
     }
-    geometry::normalize(&narrow)
+    Ok((geometry::normalize(&narrow)?, contours))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn narrow(all: &Regions, source: Option<FinePolygons>) -> Result<Regions> {
+        Ok(classify(all, source, true)?.0)
+    }
     use crate::{BridgeDirection, Ring, solid::Classified};
     use pipeline::{Engine, LayerId, LayerSchedule, LayerStack, Port};
     use std::{hash::Hash, sync::atomic::AtomicBool};
@@ -168,6 +187,31 @@ mod tests {
             direction: BridgeDirection(0),
             reverse_sweep: false,
         }
+    }
+
+    #[test]
+    fn merge_rim_before_projecting_a_shared_sloping_edge() {
+        // At x = 752 µm the shared edge y = 0.3 x meets the bank at
+        // 225.60 µm. Rounding just the bank cut to 226 opens a false slit.
+        let body = Artifact::new(vec![vec![[0, -1000], [3000, -1000], [3000, 900], [0, 0]]]);
+        let bank = FinePolygons::new(&[rect(752, -1000, 3200, 1600)]);
+        let cut = |gap| {
+            let sparse = vec![[0, gap], [3000, 900 + gap], [3000, 1500], [0, 1500]];
+            bank.intersection(&FinePolygons::new(&[sparse]))
+                .unwrap()
+                .grid()
+        };
+        let stroke = [[900, 269], [1300, 393]];
+        let accepts = |rim| {
+            let grouped = Covered::new(&body, &Artifact::new(rim), &[], &Artifact::default());
+            geometry::covers_path(&grouped.group().unwrap().0, &stroke).unwrap()
+        };
+        let exact = cut(0);
+        let rounded = exact.polygons().into_regions().unwrap();
+        assert!(!accepts(FineRegions::from_regions(&rounded)));
+        assert!(accepts(exact));
+        // A real 2 µm separation must still interrupt this path.
+        assert!(!accepts(cut(2)));
     }
 
     #[test]
@@ -194,7 +238,7 @@ mod tests {
         hole[1..].reverse();
         let air = bridge(vec![rect(500, 500, 2500, 3500), hole], 0);
         let span = Artifact::new(vec![rect(4000, 0, 6000, 4000)]);
-        let rim = Artifact::new(vec![rect(5000, 0, 7000, 4000)]);
+        let rim = Artifact::new(FineRegions::from_regions(&[rect(5000, 0, 7000, 4000)]));
         let covered = Covered::new(&body, &rim, &[air], &span);
         let (grouped, _) = covered.group().unwrap();
         assert_eq!(geometry::components(&grouped).len(), 3);
@@ -264,7 +308,10 @@ mod tests {
         assert_eq!(all.len(), 2);
         // Two narrow halves now form one wide square. The unrelated
         // 6.0001 mm island retains its unique source and tiny core.
-        assert!(narrow(&all, Some(source)).unwrap().is_empty());
+        let (narrow, contours) = classify(&all, Some(source), true).unwrap();
+        assert!(narrow.is_empty());
+        assert_eq!(contours.len(), 1);
+        assert!(contours.contains_key(&vec![rect(13000, 0, 19000, 9000)]));
     }
 
     fn layers<T: Hash + Send + Sync + 'static>(a: T, b: T) -> LayerPort<T> {
@@ -290,8 +337,13 @@ mod tests {
             let mut cut = bridge(vec![rect(500, -100, 11000, 2100)], shift);
             cut.reverse_sweep = reverse;
             let source = layers(
-                Covered::new(&empty, &empty, std::slice::from_ref(&cut), &empty),
-                Covered::new(&body, &empty, &[cut], &empty),
+                Covered::new(
+                    &empty,
+                    &Artifact::default(),
+                    std::slice::from_ref(&cut),
+                    &empty,
+                ),
+                Covered::new(&body, &Artifact::default(), &[cut], &empty),
             );
             let groups = masks.zip(&masks).zip(&source).map(Classified {
                 detect_narrow: true,

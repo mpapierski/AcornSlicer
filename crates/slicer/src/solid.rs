@@ -22,6 +22,9 @@ use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window};
 pub struct BridgeRims {
     /// Contact domain for the next physical layer after reserving the rim.
     pub sparse_contact: Option<Artifact<geometry::FineRegions>>,
+    /// The support strip before projection. Join this to the existing
+    /// solid on its clipping grid, preserving the shared sloped edge.
+    pub native_rim: Artifact<geometry::FineRegions>,
     pub rim: Artifact<Regions>,
     pub sparse: Artifact<Regions>,
 }
@@ -46,7 +49,7 @@ impl Stage for Rim {
     type Input = RimInput;
     type Output = BridgeRims;
     const NAME: &'static str = "Bridge rims";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         format!(
             "Next internal span · {:.3} mm near walls",
@@ -57,6 +60,7 @@ impl Stage for Rim {
         let sparse = &input.sparse;
         let mut out = BridgeRims {
             sparse_contact: input.sparse_contact.clone(),
+            native_rim: Artifact::default(),
             rim: Artifact::default(),
             sparse: sparse.clone(),
         };
@@ -87,15 +91,18 @@ impl Stage for Rim {
             out.sparse_contact = Some(Artifact::new(contact.polygons().difference(&edge)?.grid()));
         }
         let material = geometry::FinePolygons::new(sparse);
-        let rim = edge.intersection(&material)?.into_regions()?;
+        let native = edge.intersection(&material)?;
+        let rim = native.projected_regions()?;
         if !rim.is_empty() {
             out.sparse = Artifact::new(material.difference(&edge)?.into_regions()?);
+            out.native_rim = Artifact::new(native.grid());
             out.rim = Artifact::new(rim);
         }
         Ok(out)
     }
     fn bytes(out: &BridgeRims) -> usize {
         Normalize::bytes(&out.rim)
+            + out.native_rim.bytes()
             + Normalize::bytes(&out.sparse)
             + out.sparse_contact.as_ref().map_or(0, |r| r.bytes())
     }
@@ -149,6 +156,13 @@ pub struct SolidAreas {
     pub narrow: Artifact<Regions>,
     /// Covered rows on the original solid grid, separate from exposed skin.
     pub internal: Artifact<Regions>,
+    row_contours: Artifact<grouping::RowContours>,
+}
+
+impl SolidAreas {
+    pub fn native_row_islands(&self) -> usize {
+        self.row_contours.len()
+    }
 }
 
 const NARROW_RADIUS_UM: i64 = 3000;
@@ -182,7 +196,7 @@ impl Stage for Classified {
     type Input = (Artifact<Areas>, Artifact<grouping::Covered>);
     type Output = SolidAreas;
     const NAME: &'static str = "Internal solids";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         if self.detect_narrow {
             "Buried material · bridge cuts and rims · 3 mm inset on 10 nm grid"
@@ -193,11 +207,7 @@ impl Stage for Classified {
     }
     fn run(&self, (skins, covered): &Self::Input) -> Result<SolidAreas> {
         let (all, source) = covered.group()?;
-        let narrow = if self.detect_narrow {
-            grouping::narrow(&all, source)?
-        } else {
-            vec![]
-        };
+        let (narrow, contours) = grouping::classify(&all, source, self.detect_narrow)?;
         let internal = if narrow.is_empty() {
             all
         } else {
@@ -205,6 +215,7 @@ impl Stage for Classified {
         };
         Ok(SolidAreas {
             grouped_bridges: covered.has_cuts(),
+            row_contours: Artifact::new(contours),
             top: skins.0.clone(),
             bottom: skins.1.clone(),
             narrow: Artifact::new(narrow),
@@ -213,6 +224,15 @@ impl Stage for Classified {
     }
     fn bytes(out: &SolidAreas) -> usize {
         Narrow::bytes(out)
+            + out
+                .row_contours
+                .iter()
+                .map(|(mask, rim)| {
+                    size_of::<(Regions, Artifact<geometry::FineRegions>)>()
+                        + Normalize::bytes(mask)
+                        + rim.bytes()
+                })
+                .sum::<usize>()
     }
 }
 
@@ -286,6 +306,7 @@ impl Stage for Narrow {
         }
         Ok(SolidAreas {
             grouped_bridges: false,
+            row_contours: Artifact::default(),
             top,
             bottom: remainder(bottom)?,
             narrow: Artifact::new(narrow),
@@ -397,6 +418,8 @@ pub struct SolidBranch {
     /// Whole solid islands supporting a broad top on the next layer.
     pub sub_top: Option<LayerPort<Regions>>,
     pub narrow: Option<LayerPort<Regions>>,
+    /// Classic wall limit on layers with fitted narrow solids.
+    pub band_interior: Option<LayerPort<Regions>>,
     /// Widths and centrelines before lower-layer support classification.
     pub bands: Option<LayerPort<BandPaths>>,
     /// Generated strokes and the material assigned to each eligible pass.
@@ -429,6 +452,7 @@ pub(crate) struct SolidOptions {
 impl SolidOptions {
     pub fn build(self, input: SolidInput<'_>) -> SolidBranch {
         let SolidInput {
+            band_limit,
             regions,
             interior,
             walls,
@@ -460,6 +484,7 @@ impl SolidOptions {
                 rim,
                 areas: None,
                 narrow: None,
+                band_interior: None,
                 sub_top: None,
                 bands: None,
                 draft: None,
@@ -470,7 +495,21 @@ impl SolidOptions {
             };
         }
         let areas = if let Some(faces) = surfaces {
-            let covered = grouping::covered(faces, &rim, bridges);
+            // The object-grid outline authorizes the transfer from
+            // sparse material. Only that transfer has a native rim.
+            let support = match &rims {
+                Some(rims) => rim
+                    .zip(&rims.select("Rim detail", |r| &r.native_rim))
+                    .derive("Fitted support rim", |(outline, native)| {
+                        if outline.is_empty() {
+                            Artifact::default()
+                        } else {
+                            native.clone()
+                        }
+                    }),
+                None => rim.derive("No support rim", |_| Artifact::default()),
+            };
+            let covered = grouping::covered(faces, &support, bridges);
             top.zip(bottom).zip(&covered).map(Classified {
                 detect_narrow: self.narrow,
             })
@@ -486,9 +525,12 @@ impl SolidOptions {
             nozzle_um: self.nozzle_um,
         };
         let internal = areas.select("Covered fill", |a| &a.internal);
+        let band_interior = band_limit
+            .filter(|_| self.narrow && fitted)
+            .map(|limit| limit.build(&narrow));
         let bands = self.narrow.then(|| {
             narrow
-                .zip(interior)
+                .zip(band_interior.as_ref().unwrap_or(interior))
                 .derive("Narrow material", |(mask, bound)| {
                     (!mask.is_empty()).then(|| (mask.clone(), bound.clone()))
                 })
@@ -548,10 +590,10 @@ impl SolidOptions {
         let paths = continuity::build(
             &draft,
             sub_top.as_ref(),
+            &areas.select("Fitted row contours", |a| &a.row_contours),
             interior,
             walls,
-            self.first,
-            self.normal,
+            [self.first, self.normal],
             self.allowance,
         );
         // Fill.cpp generates anchoring polylines before simplify_path.
@@ -576,6 +618,7 @@ impl SolidOptions {
             rim,
             areas: Some(areas),
             narrow: Some(narrow),
+            band_interior,
             sub_top,
             bands,
             draft: Some(draft),
@@ -587,6 +630,7 @@ impl SolidOptions {
     }
 }
 pub(crate) struct SolidInput<'a> {
+    pub band_limit: Option<crate::classic::BandLimit<'a>>,
     pub regions: &'a LayerPort<Regions>,
     pub interior: &'a LayerPort<Regions>,
     pub walls: &'a LayerPort<crate::WallPaths>,

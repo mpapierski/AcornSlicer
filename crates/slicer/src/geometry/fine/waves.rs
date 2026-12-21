@@ -134,7 +134,8 @@ impl FinePolygons {
         let step = (reach - tiny) / steps;
         let mut offset = ClipperOffset::new(2., 0., false, false);
         offset.add_paths(&self.0, JoinType::Square, EndType::Polygon);
-        let seed = inflate(offset, tiny)?;
+        let mut seed = inflate(offset, tiny)?;
+        cuts::holes(&self.0, &mut seed.0, tiny);
         let paths = paths_open(seed.0, bank, ClipType::Intersection)?;
         if paths.is_empty() {
             return Ok(None);
@@ -324,5 +325,50 @@ mod tests {
             let p = pieces[0][0];
             assert_eq!([p.x, p.y], start);
         }
+    }
+
+    #[test]
+    fn opening_a_shrunken_hole_keeps_the_legacy_cleanup_intersections() {
+        let span = FinePolygons::new(&[
+            vec![[-4000, -4000], [4000, -4000], [4000, 4000], [-4000, 4000]],
+            vec![
+                [-900, 500],
+                [0, 900],
+                [1000, 500],
+                [1000, -500],
+                [500, -1000],
+                [-500, -1000],
+                [-1000, -500],
+            ],
+        ]);
+        let mut offset = ClipperOffset::new(2., 0., false, false);
+        offset.add_paths(&span.0, JoinType::Square, EndType::Polygon);
+        let mut seed = inflate(offset, 20.).unwrap();
+        let mut modified = seed.0.clone();
+        let hole = modified
+            .iter_mut()
+            .find(|r| !clipper2_rust::is_positive(r))
+            .unwrap();
+        hole.pop();
+        let original = modified.clone();
+        cuts::holes(&span.0, &mut modified, 20.);
+        assert_eq!(modified, original);
+        // Tagged Clipper2, 20 µm inward square. The leftmost cleanup
+        // crossing at (-97915.727, -49256.273) is truncated.
+        cuts::holes(&span.0, &mut seed.0, 20.);
+        let rings = seed.into_working_rings();
+        assert_eq!(rings.len(), 2);
+        assert_eq!(
+            rings[1],
+            [
+                [-97915, -49256],
+                [-88125, 48644],
+                [41, 87829],
+                [98000, 48645],
+                [98000, -49172],
+                [49172, -98000],
+                [-49172, -98000]
+            ]
+        );
     }
 }
