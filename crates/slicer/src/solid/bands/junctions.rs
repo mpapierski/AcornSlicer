@@ -345,46 +345,71 @@ fn extrusion_area_error([a, b, c]: [Sample; 3], ac2: i128) -> i128 {
 
 const GRID: i128 = geometry::FinePolygons::UNITS_PER_UM as i128;
 
+// WallToolPaths.hpp:19–21 and Point.hpp:537–541. Converting scaled()
+// to coord_t truncates 0.5 mm and 2.0 mm to 49_999 and 199_999 ticks.
+const MM_PER_UNIT: f64 = 0.001 / GRID as f64;
+const RESOLUTION: i128 = (0.5 / MM_PER_UNIT) as i128;
+const DEVIATION: i128 = (0.025 / MM_PER_UNIT) as i128;
+const AREA_ERROR: i128 = (2. / MM_PER_UNIT) as i128;
+
 fn length_squared(a: Point, b: Point) -> i128 {
     let [dx, dy] = [0, 1].map(|axis| i128::from(a[axis] - b[axis]) * GRID);
     dx * dx + dy * dy
 }
 
-// ExtrusionLine::simplify checks straight spans before the short-edge
-// test. Studio compares a truncated *squared* height to scaled(0.001),
-// and checks the current junction separately to catch cancellation.
-fn straight(samples: [Sample; 3], area2: i128, local: i128) -> bool {
+// ExtrusionLine.cpp:96–172. The short-edge test is directional. Its
+// reference point is the last retained junction, including across skips.
+fn removable(samples: [Sample; 3], area2: i128, local: i128) -> bool {
     let [a, b, c] = samples.map(|s| s.p);
     let base2 = length_squared(a, c);
-    if base2 == 0 {
-        return false;
-    }
-    let native = |area: i128| (area * GRID * GRID) as f64;
-    let height2 = (native(area2).powi(2) / base2 as f64) as i128;
-    if height2 > GRID || native(local).powi(2) > (GRID * GRID * base2) as f64 {
-        return false;
-    }
-    // Preserve a turnaround instead of deleting material beyond the chord.
+    // Keep reversals, including a zero-length chord. Extending the
+    // adjoining edges through a fold can erase a deposited return.
     let projection = (0..2)
         .map(|k| i128::from(b[k] - a[k]) * i128::from(c[k] - a[k]))
         .sum::<i128>();
     if projection <= 0 || projection * GRID * GRID >= base2 {
         return false;
     }
-    // WallToolPaths.hpp:21 and Point.hpp:537–541. Converting scaled(2.)
-    // to coord_t truncates 199999.999... on the 10 nm grid.
-    const MM_PER_UNIT: f64 = 0.001 / GRID as f64;
-    const MAX_ERROR: i128 = (2. / MM_PER_UNIT) as i128;
-    extrusion_area_error(samples, base2) <= MAX_ERROR
+
+    // Studio compares a truncated *squared* height to scaled(0.001).
+    // Check the current junction separately to catch area cancellation.
+    let native = |area: i128| (area * GRID * GRID) as f64;
+    let height2 = (native(area2).powi(2) / base2 as f64) as i128;
+    let local2 = native(local).powi(2);
+    if height2 <= GRID
+        && local2 <= (GRID * GRID * base2) as f64
+        && extrusion_area_error(samples, base2) <= AREA_ERROR
+    {
+        return true;
+    }
+
+    let incoming2 = length_squared(a, b);
+    if incoming2 >= RESOLUTION * RESOLUTION
+        || height2 > DEVIATION * DEVIATION
+        || length_squared(b, c) > 4 * RESOLUTION * RESOLUTION
+    {
+        // Studio may intersect the adjacent infinite lines at a tight
+        // fold before a long edge. Such folds retain both points here.
+        return false;
+    }
+    // Keep the existing local clearance and spacing bounds even when
+    // accumulated signed area cancels or the junction width jumps.
+    let [start, middle, end] = samples.map(|s| s.spacing);
+    let t = (incoming2 as f64 / base2 as f64).sqrt();
+    local2 <= (DEVIATION * DEVIATION * base2) as f64
+        && (start + (end - start) * t - middle).abs() <= DEVIATION as f64 / GRID as f64
 }
 
 // Remove diagram tessellation only where both the geometry and the
 // deposited width remain within the resolution of the generator.
 fn simplify(chain: &[Sample]) -> Vec<Sample> {
+    if chain.len() <= 2 || chain.len() == 3 && closed(chain) {
+        return chain.to_vec();
+    }
     let mut out = Vec::with_capacity(chain.len());
     out.push(chain[0]);
-    // Fan anchored at the last retained junction, including any earlier
-    // removals by the short-edge approximation below.
+    // Keep the fan anchored at the last retained junction through both
+    // straight and short-edge removals.
     let mut area2 = 0;
     for i in 1..chain.len() - 1 {
         let a = out.last().unwrap();
@@ -392,20 +417,8 @@ fn simplify(chain: &[Sample]) -> Vec<Sample> {
         let c = chain[i + 1];
         let local = geometry::cross(a.p, b.p, c.p);
         area2 += local;
-        if straight([*a, b, c], area2, local) {
+        if removable([*a, b, c], area2, local) {
             continue;
-        }
-        let xy = |p: Point| p.map(|x| x as f64);
-        let d = distance(a.p, c.p);
-        if d > 0.
-            && (distance(a.p, b.p) < 500. || distance(b.p, c.p) < 500.)
-            && geometry::distance2(xy(b.p), xy(a.p), xy(c.p)) <= 25. * 25.
-        {
-            let t = distance(a.p, b.p) / d;
-            let w = a.spacing + (c.spacing - a.spacing) * t;
-            if (w - b.spacing).abs() <= 25. {
-                continue;
-            }
         }
         out.push(b);
         area2 = 0;
@@ -676,4 +689,44 @@ fn straight_spans_count_removed_area_and_native_width_error() {
     // Collinearity alone must not erase a turn back on the same line.
     let turn = [[0, 0], [4000, 0], [1000, 0]].map(|p| Sample { p, spacing: 377. });
     assert_eq!(simplify(&turn).len(), 3);
+}
+
+#[test]
+fn short_edges_use_the_incoming_segment_and_accumulated_height() {
+    let keep = |points: [Point; 3]| {
+        let line = points.map(|p| Sample { p, spacing: 350. });
+        simplify(&line).len() == 3
+    };
+    assert!(!keep([[0, 0], [499, 0], [1200, 12]]));
+    assert!(keep([[0, 0], [500, 0], [1200, 12]]));
+    assert!(keep([[1200, 12], [499, 0], [0, 0]]));
+    assert!(!keep([[0, 0], [300, 12], [1299, 12]]));
+    assert!(keep([[0, 0], [300, 12], [1300, 12]]));
+    assert!(!keep([[0, 0], [300, 25], [600, 0]]));
+    assert!(keep([[0, 0], [300, 26], [600, 0]]));
+
+    // Both local heights are below 25 µm. Together the two removals
+    // would cut a fan of height 26.67 µm. Keep the second point.
+    let line = [[0, 0], [200, 20], [400, 20], [600, 0]].map(|p| Sample { p, spacing: 350. });
+    let kept: Vec<_> = simplify(&line).iter().map(|s| s.p).collect();
+    assert_eq!(kept, [[0, 0], [400, 20], [600, 0]]);
+}
+
+#[test]
+fn a_short_edge_does_not_override_a_long_taper_or_erase_a_fold() {
+    // Width variation fails the straight-run area test. In either
+    // direction the adjacent 5 mm span rules out the short-edge shortcut.
+    let mut line =
+        [(0, 350.), (200, 350.), (5200, 352.)].map(|(y, spacing)| Sample { p: [0, y], spacing });
+    assert_eq!(simplify(&line).len(), 3);
+    line.reverse();
+    assert_eq!(simplify(&line).len(), 3);
+
+    // The pinned implementation intersects the end lines at (360, 0).
+    // That would remove the return entirely. Preserve both junctions.
+    let fold = [[-650, 0], [0, 0], [-300, 6], [800, -4]].map(|p| Sample { p, spacing: 350. });
+    assert_eq!(simplify(&fold).len(), 4);
+    let bump = [([0, 0], 350.), ([200, 12], 376.), ([400, 0], 350.)]
+        .map(|(p, spacing)| Sample { p, spacing });
+    assert_eq!(simplify(&bump).len(), 3);
 }

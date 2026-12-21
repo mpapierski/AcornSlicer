@@ -613,8 +613,10 @@ The nozzle width and the taper angle still constrain the transition.
 the solid line spacing, its physical width and the nozzle diameter.
 [Joining](crates/slicer/src/solid/bands/junctions.rs) stays within an
 inset and checks the material including holes. The simplifier tests
-accumulated area error even on long, almost straight runs. It keeps
-reversals. Ambiguous diagrams
+accumulated area error even on long, almost straight runs. Its
+[short-edge rule](docs/x1c-validation.md#short-solid-segments) uses
+the distance from the last retained junction and preserves reversals.
+Ambiguous diagrams
 and native projected masks use concentric offsets. This layer output
 can be reused when the sparse pattern below changes.
 

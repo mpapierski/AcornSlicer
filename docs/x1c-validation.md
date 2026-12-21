@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#results-on-50-parts) covers 50 parts in
+The [latest comparison](#short-solid-segments) covers 50 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -1217,9 +1217,9 @@ Fit failed the cantilever check on layer 46. Power had four unsupported
 bridges before and seven after. Siren had seven in both runs. In the
 previous set, junction changed from ten unsupported bridges to nine.
 The [holder](#additional-holder-controls) still failed. Both builds
-blocked the same 21 of 50 cases. The first failures were eight
-unsupported bridges by part, six cantilevers, four missing islands,
-two detached islands and one incomplete contour. These parts have
+blocked the same 21 of 50 cases. Eight parts failed on unsupported
+bridges, six on cantilevers, four on missing islands, two on detached
+islands and one on incomplete contours. These parts have
 no score. The totals below cover the other 29 parts, excluding Benchy.
 
 | Error across 3,136 physical layers | Fitted extrusion | Current |
@@ -1248,3 +1248,70 @@ Benchy routing policies. The 29 current corpus listings contained
 2,214,968 deposits and 23,588 retraction pairs. All 9,247 bridge
 moves passed the contact test. Neither build produced a detached or
 cantilever layer among the accepted cases. These are offline checks.
+
+## Short solid segments
+
+The [simplifier](../crates/slicer/src/solid/bands/junctions.rs)
+used to drop a junction if either adjacent segment was short enough.
+[Studio's rule](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Arachne/utils/ExtrusionLine.cpp#L96-L177)
+is directional. After testing straight runs, measure the incoming
+segment from the last retained junction. The
+[resolution and deviation](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Arachne/WallToolPaths.hpp#L19-L21)
+are converted to 10 nm units before squaring. The resolution
+truncates to 49,999 ticks. The incoming distance must be smaller,
+and the squared height of the area accumulated across consecutive
+skips must fit the 25 µm limit. An outgoing distance of 1 mm already
+exceeds twice that resolution. In this case Studio can replace a
+pair of junctions at a fold by intersecting the adjacent lines.
+
+We preserve turnarounds and the existing short-edge checks for
+local distance and spacing variation. In one synthetic fold, Studio
+replaces the two middle points of (−650, 0), (0, 0), (−300, 6),
+(800, −4) µm with (360, 0) µm. Adding one more point at (1300, −4)
+and translating the whole path 150 µm vertically changes a subsequent
+removal in the C++ replay. We retain the deposited return. Coverage
+against the clipped island, including holes, is still required.
+Only the **Narrow strokes** version changes. Placement, speed and
+machine settings remain downstream.
+
+The tagged C++ caller and the Rust simplifier produced identical
+ordered points and widths on 6,000 directed, bounded-slope paths,
+176 area controls and seven captured loops in both directions. Of
+11,886 paths representable on our grid, 11,500 matched. The first
+differences were 316 reversals or points beyond the chord, 36 fold
+replacements, 22 local distance checks, six spacing checks, four
+repeated or coincident points and two explicit open paths with
+coincident ends. Rust infers closure from the endpoints. Another
+30 submicrometre controls ran only in C++. The committed fixtures
+include a 0.2 mm segment followed by a 5 mm taper and its reverse,
+the 499 and 500 µm and 999 and 1,000 µm boundaries, an accumulated
+height failure, the fold and a width step.
+
+On the [same 50 parts](#results-on-50-parts) the 21 blocked parts
+reproduced the exact same diagnostics. Of the 29 accepted parts,
+25 improved in footprint agreement, two stayed byte-identical and
+two regressed. Torus added 0.074 mm² and teardrop added 0.008 mm².
+Bridge, wall, skin, brim, gap and sparse footprint errors stayed
+unchanged. The comparison below excludes Benchy.
+
+| Error across 3,136 physical layers | Previous | Directional short segments |
+| --- | ---: | ---: |
+| Overall footprint, mm² | 3,709.627 | 3,646.458 |
+| Floating vertical shell footprint, mm² | 719.174 | 519.517 |
+| Internal solid footprint, mm² | 571.354 | 491.763 |
+| Absolute extrusion distance by layer, mm | 3,724.510 | 3,718.408 |
+| Absolute filament by layer, mm | 125.191 | 122.446 |
+| Absolute travel by layer, mm | 22,296.852 | 22,288.234 |
+| Absolute retraction pairs by layer | 1,146 | 1,140 |
+
+Travel results vary. The wheel's absolute layer travel error fell
+220.902 mm. The tube, cap and cube rose 58.980, 56.560 and 56.392 mm.
+Absolute travel error summed by part rose from 6,293.343 to
+6,391.923 mm. [Benchy](benchy-x1c.md#bridge-candidates-direction-guides-and-solid-openings)
+improved on footprint and layer travel but worsened on total
+extrusion and filament errors.
+
+The independent readers checked 2,238,175 deposits and 23,562
+retraction pairs on the 29 parts. None of their 9,247 bridge moves
+missed contact. Both Benchy routes passed the same checks and had
+identical deposits.
