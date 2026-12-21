@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#results-on-70-parts) covers 70 parts in
+The [latest comparison](#results-on-75-parts) covers 75 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -1894,3 +1894,134 @@ both Benchy policies. The 37 new corpus listings had 2,421,686
 deposits, 26,327 retraction pairs and 11,393 bridge moves. Every
 bridge move passed the contact check. No accepted listing had
 a detached island or a cantilever layer.
+
+## Solid grouping after bridge cuts
+
+We compared the [Benchy listings](benchy-x1c.md#solid-grouping-after-bridge-cuts)
+with the previous binary and replayed three upstream operations on
+the same input polygons. They run in [Internal solids](../crates/slicer/src/solid/grouping.rs)
+before the narrow test.
+
+1. [LayerRegion](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/LayerRegion.cpp#L748-L758)
+   subtracts expanded air bridges from the receiving solid.
+2. [PrintObject](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L3627-L3688)
+   adds the supporting rim for spans above, cuts internal bridges and
+   expands the union by 0.1 µm on affected layers.
+3. [Fill](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/Fill.cpp#L458-L471)
+   gives bridge groups priority. It offsets the earlier groups by
+   0.1 µm before taking their area out of solid fill.
+
+Air contours retain their 10 nm coordinates. The solid source, internal
+spans and supporting rim start on the object grid. The bridge coverage
+audit still measures the unpadded partition. Only the grouping path
+consumes the extra precision. A 10 nm edit to an air edge changes its
+layer's classification while the empty layer, sweep reversal and undo
+reuse cached results. Slices shows the grid and margin on affected layers.
+The geometry checks, bridge history and path sorter are unchanged.
+
+### Two groups on layer 2
+
+The previous object-grid subtraction gave a 12,779-vertex contour
+whose long sloping edge crosses a short vertical edge. That connection
+put 13 and nine strokes in one ordered collection. Subtracting the air
+masks before projection separates the two groups. Studio's Clipper
+6.2.9 on those same masks gave 39 contours on the first cut and our
+kernel gave 40. After the margin, both yielded six contours with
+185.473857 and 185.473860 mm² respectively. Our result has three
+fewer vertices. A 3 µm incline over 10 mm reproduces the split on
+a simple shape. Another fixture checks that a hole in the cutter
+leaves material and a span can cut through a rim.
+
+The layer's travel error still grew from +64.040 to +65.093 mm.
+Both builds finish on the same bridge. The first transfer of layer 3
+then travels 15.565 mm against Studio's 47.568 mm, accounting for
+32.003 of the 32.036 mm shortfall. In a separate endpoint replay the
+tagged sorter recovers Studio's group sequence only after accounting
+for two further input differences. Our layer has a 0.305 mm solid
+stroke at a taper and Studio has a separate 0.546 mm bridge fragment.
+Those endpoint comparisons are diagnostics. We retained the actual
+strokes in the measured listings.
+
+The [taper fixture](../crates/slicer/src/solid/bands/tests.rs)
+narrows from 130 to 70 µm when the wall allowance is clipped away.
+One centreline becomes two. Both short arms on the real part pass
+the minimum thickness test. The tagged rectilinear walk using our
+air mask also keeps one bridge chain at the discrepant row. The
+exact Studio mask upstream of that walk remains unknown.
+
+On layer 187 there is no bridge cut in the current layer. The union
+of the solid and the new supporting rim covers 62.122681 mm².
+Both kernels expand this to 62.134549 mm² with 201 vertices. Five
+vertices differ by at most 20 nm. All 201 positions agree when
+rounded to the object grid. This accounts for a change in floating
+stroke generation unconnected to the air cut on layer 2.
+
+### Clearance and kernel controls
+
+The [four missing returns](#four-returns-at-a-port) also fail before
+the fitted arcs are sampled into straight moves. Using unrounded
+radii from the tagged fitter on the captured points gives circle
+separations of 309.110, 327.616, 333.043 and 333.012 µm on layers
+29, 30, 35 and 37. All four raw native walks clear 334 µm against
+the original wall polygons. They fail against the fitted, printed
+walls. On layer 30 the pinned offsets and walk reproduce all three
+raw chains point for point. These checks support keeping the splits.
+
+The six-vertex offset example described above first differs during
+positive union of an eight-point path. The two kernels agree on
+all eight points. [Clipper 6](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/clipper/clipper.cpp#L2845-L2855)
+orders active edges by their rounded projections in this tie.
+Clipper2 uses the sign of a cross product. In an isolated dependency
+trial, matching just the reciprocal projection tie for closed edges
+in miter cleanup recovered 7,260 of 7,260 first insets and 7,240 of
+7,260 second insets on perturbations of that family. The installed
+library has no per-operation hook for the comparison. Production
+keeps the existing kernel. No global ordering change was made.
+
+### Results on 75 parts
+
+All 70 earlier reference hashes and baseline measurements reproduced.
+We compared `2de40cc1d285` with `6c152b9ef2b5`. The five new inputs
+were frozen in manifest `6242ee36a25e` with Studio references before
+the new comparison. These identifiers are SHA-256 prefixes.
+
+| New holdout | Layers or first failed check | Footprint error, mm² | Travel error, mm | Pair error |
+| --- | --- | ---: | ---: | ---: |
+| Taper | 55 | 1.188 | +211.091 | +8 |
+| Thin rim | 70 | 165.368 | +81.240 | +5 |
+| Upright panel | 165 | 90.982 | +85.280 | −5 |
+| Recessed strip | Ten unsupported bridge moves | — | — | — |
+| Sloped body | Missing island on layer 143 | — | — | — |
+
+The three accepted holdouts were byte-identical across builds.
+Both builds admitted the same **40 parts** with 3,770 physical layers.
+The other 35 hit the same checks, with 12 unsupported bridges, nine
+cantilevers, nine missing islands, two detached islands, two incomplete
+contours and one unbalanced shell. The totals exclude Benchy and the
+35 rejected parts.
+
+| Absolute error across accepted parts | Previous | New |
+| --- | ---: | ---: |
+| Overall footprint, mm² | 3,968.705 | 3,966.519 |
+| Floating vertical shell footprint, mm² | 741.745 | 734.782 |
+| Internal solid footprint, mm² | 746.891 | 746.729 |
+| Bridge footprint, mm² | 2,019.758 | 2,019.758 |
+| Extruding path by layer, mm | 3,899.264 | 3,894.273 |
+| Filament by layer, mm | 144.620 | 144.537 |
+| Travel by layer, mm | 23,907.884 | 23,891.197 |
+| Retraction pairs by layer | 1,170 | 1,170 |
+
+Seven footprints improved, 30 listings were unchanged and the
+bracket, fitting and teardrop each worsened by less than 0.001 mm².
+The screw accounts for 2.130 mm² of the 2.186 mm² improvement.
+On layer 357 alone its disagreement fell from 2.362 to 0.234 mm².
+The screw's total travel error grew in magnitude from −22.122 to
+−48.050 mm. Summing absolute errors in whole-part travel across the
+40 parts gives 7,768.739 → 7,790.557 mm. Whole-part extrusion error
+fell from 2,096.495 to 2,093.392 mm and filament error from 66.422
+to 66.336 mm. Retraction counts stayed unchanged on every part.
+
+The independent readers verified all 80 accepted listings from both
+builds plus both Benchy policies. The 40 current listings have
+2,478,254 deposits and 27,321 retraction pairs. All 12,051 bridge
+moves passed the contact check.

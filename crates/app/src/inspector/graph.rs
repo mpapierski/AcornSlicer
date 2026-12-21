@@ -1607,6 +1607,9 @@ mod tests {
         assert!(linked(BridgeAreas, Geometry(BridgeRim)));
         assert!(linked(Geometry(BridgeRim), Geometry(SparseArea)));
         assert!(linked(Geometry(BridgeRim), Geometry(NarrowArea)));
+        assert!(linked(BridgeCandidates, Geometry(NarrowArea)));
+        assert!(linked(BridgeAreas, Geometry(NarrowArea)));
+        assert!(!linked(AirDraft, Geometry(NarrowArea)));
         assert!(linked(Geometry(NarrowArea), Geometry(NarrowStrokes)));
         assert!(linked(Geometry(NarrowStrokes), Geometry(Concentric)));
         assert!(!linked(Geometry(ConnectedInfill), Geometry(NarrowStrokes)));

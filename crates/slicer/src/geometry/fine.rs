@@ -224,6 +224,19 @@ impl FinePolygons {
         Ok(Self(out))
     }
 
+    pub(crate) fn from_grids<'a>(grids: impl Iterator<Item = &'a FineRegions>) -> Self {
+        Self(scaled_paths(grids.flat_map(FineRegions::working_rings), 1))
+    }
+
+    /// Keep adjacent boundaries separate until the margin has been applied.
+    pub(crate) fn append(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
+    pub(crate) fn group_margin(self) -> Result<Self> {
+        offset::group_margin(self.0).map(Self)
+    }
+
     pub(crate) fn new(rings: &[Ring]) -> Self {
         Self::from_rings(rings)
     }

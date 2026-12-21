@@ -38,6 +38,20 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Solid grouping after bridge cuts
+
+Before the air spacing change the [grouping pass](x1c-validation.md#solid-grouping-after-bridge-cuts)
+gave 72.513 mm² footprint disagreement, 119,042.895 mm extruding,
+3,859.944542 mm of filament, 28,807.588 mm travel and 2,219 pairs.
+
+Only layers 2, 160, 184 and 187 changed their bead footprints. The
+first three reflect the bridge cut. On layer 187 the support rim
+for layer 188 gains 0.927 mm of floating shell. Its path now measures
+138.506 mm against Studio's 139.001 mm. The footprint changes together
+reduce disagreement by 0.035 mm² and add 2.220 mm of travel.
+The [80-part comparison](x1c-validation.md#results-on-80-parts) records
+the regressions and the checks that still prevent generating listings.
+
 ### Wall and sparse fitting on the section grid
 
 We tested the [fitter and clipping operations](x1c-validation.md#arc-fitting-and-bridge-guide-order)

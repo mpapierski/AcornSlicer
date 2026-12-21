@@ -33,6 +33,44 @@ fn fit(material: Regions) -> Vec<SolidPath> {
 }
 
 #[test]
+fn the_wall_clip_can_split_a_taper_into_two_short_centre_strokes() {
+    // At the waist the overlap contributes 60 µm of a 130 µm strip.
+    // The part left after clipping is below the 100 µm beading threshold.
+    let strip = vec![
+        [-2600, -430],
+        [-1200, -430],
+        [-600, -155],
+        [0, -70],
+        [600, -70],
+        [1200, -155],
+        [1800, -430],
+        [3200, -430],
+        [3200, 60],
+        [-2600, 60],
+    ];
+    let body = Artifact::new(vec![strip]);
+    for (margin, count) in [(0, 2), (60, 1)] {
+        let interior = Artifact::new(vec![vec![
+            [-3000, -800],
+            [3600, -800],
+            [3600, margin],
+            [-3000, margin],
+        ]]);
+        let bands = build()
+            .run(&Some((body.clone(), interior.clone())))
+            .unwrap();
+        assert_eq!(bands.variable_islands, 1);
+        assert_eq!(bands.raw.paths.len(), count);
+        for p in &bands.raw.paths {
+            assert!(!p.from_loop && geometry::covers_path(&interior, &p.points).unwrap());
+            if count == 2 {
+                assert!(p.points.iter().all(|v| v[0] < 0) || p.points.iter().all(|v| v[0] > 600));
+            }
+        }
+    }
+}
+
+#[test]
 fn parallel_edges_use_matched_pairs_and_one_odd_middle_line() {
     for (h, expected) in [
         (300, vec![(false, 383)]),

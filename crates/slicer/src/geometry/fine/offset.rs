@@ -161,8 +161,12 @@ pub(super) fn miter(paths: &Paths64, delta: f64) -> Result<Paths64> {
 // PrintObject.cpp 2907, 2932 and ClipperUtils.cpp 591–596. Expand
 // before uniting. Reordering the input changes the inherited normal
 // at a shallow corner. Clipper 6 drops collinear vertices on each pass.
+pub(super) fn group_margin(paths: Paths64) -> Result<Paths64> {
+    offset_with_sites(paths, super::SAFETY, Join::Miter, true)
+}
+
 pub(super) fn miter_close(paths: Paths64) -> Result<Paths64> {
-    let grown = offset_with_sites(paths, super::SAFETY, Join::Miter, true)?;
+    let grown = group_margin(paths)?;
     offset_with_sites(grown, -super::SAFETY, Join::Miter, true)
 }
 

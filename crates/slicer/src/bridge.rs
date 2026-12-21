@@ -194,7 +194,8 @@ pub struct BridgeAreas {
     /// Used for narrow-shell contact only. Printable strokes keep the
     /// same object-grid mask as the other fill roles.
     pub sparse_contact: Option<Artifact<crate::geometry::FineRegions>>,
-    /// Covered dense material left after assigning bridge footprints.
+    /// Projected dense material for the coverage audit. Internal solids
+    /// cut the source partition on the section grid before grouping.
     pub solid: Artifact<Regions>,
     pub top: Artifact<Regions>,
     pub bottom: Artifact<Regions>,

@@ -796,6 +796,21 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 }
             }
         }
+        Feature::NarrowArea => {
+            if let Some(areas) = b
+                .solids
+                .areas
+                .as_ref()
+                .and_then(|p| r.run.layer_output(p, id))
+                && areas.grouped_bridges
+            {
+                info = info
+                    .child(prop_row("Bridge cut", "10 nm grid · 0.1 µm margin"))
+                    .child(hint(
+                        "Bridge masks take priority before narrow solid islands are identified.",
+                    ));
+            }
+        }
         Feature::NarrowStrokes => {
             let bands = r
                 .run

@@ -1371,6 +1371,9 @@ fn main() -> Result<(), String> {
                 &branch.order.node,
             ];
             geometry.extend(branch.slice_closing.iter());
+            if let Some(areas) = &branch.solids.areas {
+                geometry.push(&areas.node);
+            }
             if let Some(walks) = &branch.sparse_walks {
                 geometry.push(&walks.node);
             }

@@ -8,6 +8,7 @@ pub use bands::BandPaths;
 mod concentric;
 mod continuity;
 mod floating;
+mod grouping;
 mod sub_top;
 use crate::{
     BridgeAreas, Direction, FillAreas, Point, Regions, Ring, bead::Line, classic::PitchCorrection,
@@ -134,6 +135,8 @@ pub(crate) fn rims(
 
 #[derive(Hash)]
 pub struct SolidAreas {
+    /// Bridge masks were applied on the 10 nm grid before narrow detection.
+    pub grouped_bridges: bool,
     pub top: Artifact<Regions>,
     pub bottom: Artifact<Regions>,
     pub narrow: Artifact<Regions>,
@@ -169,22 +172,20 @@ struct Classified {
     detect_narrow: bool,
 }
 impl Stage for Classified {
-    type Input = (Artifact<Areas>, Artifact<Areas>);
+    type Input = (Artifact<Areas>, Artifact<grouping::Covered>);
     type Output = SolidAreas;
     const NAME: &'static str = "Internal solids";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         if self.detect_narrow {
-            "Buried material + bridge rims · 3 mm inset"
+            "Buried material · bridge cuts and rims · 3 mm inset"
         } else {
-            "Buried material + bridge rims · rectilinear only"
+            "Buried material · bridge cuts and rims · rectilinear only"
         }
         .into()
     }
     fn run(&self, (skins, covered): &Self::Input) -> Result<SolidAreas> {
-        let (body, rim) = &**covered;
-        let mut all = (**body).clone();
-        all.extend(rim.iter().cloned());
-        let all = geometry::normalize(&all)?;
+        let all = covered.group()?;
         let narrow = if self.detect_narrow {
             narrow_components(&all)?
         } else {
@@ -196,6 +197,7 @@ impl Stage for Classified {
             geometry::difference(&all, &narrow)?
         };
         Ok(SolidAreas {
+            grouped_bridges: covered.has_cuts(),
             top: skins.0.clone(),
             bottom: skins.1.clone(),
             narrow: Artifact::new(narrow),
@@ -276,6 +278,7 @@ impl Stage for Narrow {
             std::mem::swap(&mut top, &mut internal);
         }
         Ok(SolidAreas {
+            grouped_bridges: false,
             top,
             bottom: remainder(bottom)?,
             narrow: Artifact::new(narrow),
@@ -424,7 +427,8 @@ impl SolidOptions {
             walls,
             top,
             bottom,
-            covered,
+            surfaces,
+            bridges,
             rims,
             sparse,
             sparse_contact,
@@ -436,7 +440,7 @@ impl SolidOptions {
             Some(port) => port.select("Bridge rim", |r| &r.rim),
             None => regions.context("No rim", |_, _| vec![]),
         };
-        let fitted = covered.is_some();
+        let fitted = surfaces.is_some();
         if !self.narrow && !fitted {
             let paths = if rims.is_some() {
                 rim.zip(direction)
@@ -458,8 +462,9 @@ impl SolidOptions {
                 detect_floating: false,
             };
         }
-        let areas = if let Some(area) = covered {
-            top.zip(bottom).zip(&area.zip(&rim)).map(Classified {
+        let areas = if let Some(faces) = surfaces {
+            let covered = grouping::covered(faces, &rim, bridges);
+            top.zip(bottom).zip(&covered).map(Classified {
                 detect_narrow: self.narrow,
             })
         } else {
@@ -580,7 +585,8 @@ pub(crate) struct SolidInput<'a> {
     pub walls: &'a LayerPort<crate::WallPaths>,
     pub top: &'a LayerPort<Regions>,
     pub bottom: &'a LayerPort<Regions>,
-    pub covered: Option<LayerPort<Regions>>,
+    pub surfaces: Option<&'a LayerPort<FillAreas>>,
+    pub bridges: Option<&'a crate::bridge::Preparation>,
     pub rims: Option<LayerPort<BridgeRims>>,
     pub sparse: &'a LayerPort<Regions>,
     pub sparse_contact: Option<LayerPort<Option<Artifact<geometry::FineRegions>>>>,

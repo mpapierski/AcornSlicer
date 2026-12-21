@@ -1358,14 +1358,8 @@ impl Slicer {
             } else {
                 contour_paths.clone()
             };
-            let covered = surfaces.as_ref().map(|faces| match bridge_areas {
-                Some(areas) => areas.select("Internal solid", |a| &a.solid),
-                None => faces.select("Internal solid", |a| {
-                    a.internal.as_ref().expect("classified material")
-                }),
-            });
             let allowance = [true, false].map(|first| {
-                if covered.is_some() && strength.walls > 0 {
+                if surfaces.is_some() && strength.walls > 0 {
                     let resolution = planning.wall_resolution.max_deviation_um;
                     solid::TurnClearance {
                         allowance_um: overlap(first).extension() + i64::from(resolution),
@@ -1391,7 +1385,8 @@ impl Slicer {
                 walls: &walls,
                 top: &top_area,
                 bottom: &bottom_area,
-                covered,
+                surfaces: surfaces.as_ref(),
+                bridges: prepared.as_ref(),
                 rims,
                 sparse: &sparse_area,
                 sparse_contact,
