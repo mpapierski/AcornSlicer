@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#results-on-41-parts) covers 41 parts in
+The [latest comparison](#results-on-45-parts) covers 45 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -807,3 +807,195 @@ source operations as the [Benchy comparison](benchy-x1c.md#top-contour-order-and
   0.00393 mm². The subsequent top order change accounts for the
   7.422 mm reduction in travel and two fewer retractions. Bridge
   disagreement remained 300.852 mm² throughout.
+
+## Automatic bridge guide directions
+
+The [Studio vote](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L3177-L3259)
+samples a proposed bridge's open contours. Each sample votes for a
+direction perpendicular to the nearest guide. Reversing a horizontal
+guide can change this vote even when its endpoints occupy exactly the
+same places. The comparison separates clipping, search, sampling,
+voting and the later check against deposited material.
+
+### Clipping open guides
+
+On gear layer 94, one of twelve clipped guide segments pointed left
+where Studio pointed right. It ran from X 48.25478 to 48.50355 mm at
+Y 34.888 mm. Replaying the same sparse chains and bank in
+[Clipper 6](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/clipper/clipper.cpp#L625-L682)
+showed that the skipped edge between the last and first vertices of an
+open path affects how the sweep starts. Correcting three votes changed
+the horizontal counts from 25 and 37 to 28 and 34. The selected angle
+changed from 17.419° to 8.710°. Studio's listing measures 9.000°.
+
+The [guide clipper](../crates/slicer/src/bridge/expansion/guides.rs)
+reverses an affected piece only when it can identify the whole clipped
+run uniquely. Coincident or ambiguous runs keep their original order.
+The extra clip applies only to the automatic vote. Construction still
+uses the original finite segments. Neither the sparse paths nor their
+printed directions are changed by this operation.
+
+* The directed segment multisets agreed with Studio in 76 recorded
+  and transformed cases. This check does not establish traversal order.
+* Of 2,592 terminal horizontal cases, 1,952 had the same undirected
+  segments in both clippers. Direction discrepancies on those fell
+  from 630 to zero. The other 640 already differed in clip coordinates.
+* Of 10,500 generated open paths, 10,213 had the same undirected
+  geometry. Direction discrepancies there fell from 460 to 69.
+  A separate set of 9,000 shelf and cropped-hole cases retained 1,978
+  differences. Interior turns remain an open problem.
+
+### Finding the nearest guide
+
+On identical ordered inputs, 10 of 260 nearest-guide queries returned
+a different segment from Studio. Two were on the cube, eight on the
+holder. The [index](../crates/slicer/src/bridge/expansion/index.rs)
+now truncates each midpoint toward zero and shares the
+[median partition](../crates/slicer/src/geometry/median.rs) used by
+seam placement. This preserves Studio's ordering of equal centroids.
+The nearest segment can legitimately change when input order changes.
+Both implementations agreed on the original queries and on all 1,040
+queries including order and direction permutations.
+
+The [Studio distance calculation](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Line.hpp#L43-L69)
+compares squared distances in the local frame of the strand. In 6,048
+queries on symmetric sloped segments, the original index differed 676
+times. Matching the partition left 458 differences. Keeping the 10 nm
+grid left 174. Using the local projection removed the rest. The Rust
+fixtures include a tie and a sample one tick to either side, with
+positive and negative half-integer midpoint keys.
+
+### Sampling and voting at thresholds
+
+The [sampler](../crates/slicer/src/bridge/expansion/votes.rs) mirrors
+[Point.hpp](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Point.hpp#L534-L541).
+Dividing 2.0 by the double-precision scale and truncating gives 199,999
+ticks. An isolated edge at that length gives no samples. At exactly
+2 mm it gives two. Normalize the edge in working units before applying
+the single-precision advance. Swapping the operations shifted a sample
+by 10 nm on a 4.620 by 11.088 mm diagonal, changing the majority from
+three horizontal and four vertical votes to four and three.
+
+The pinned C++ loop and Rust produced the same 46,434 sample locations
+on 2,014 contours with the default compiler settings on this Mac.
+Allowing fast fused multiply-add in the C++ test shifted 151 positions.
+The direction window uses radians until the weighted mean is complete.
+With two positive X guides, changing the third vector from
+(200000, 64983) to (200000, 64984) in working units changes the sweep
+from 96° to 90°. The projected sweeps matched the C++ loop in 23
+boundary cases and 2,500 generated sets of weighted vectors.
+
+The [expansion stage](../crates/slicer/src/bridge/expansion.rs) owns
+this search. A forced angle bypasses it. Its version changed while the
+typed inputs and projections stayed the same. The direction, sample
+count and resulting regions remain inspectable. The geometric ranking
+and shallow-crossing check use millidegrees. On cube layer 14 both
+implementations voted for 6.923°. We retain 90° because no interior
+guide spans a full pitch across that proposed direction. The second
+seed inherits that choice after collision. This intentional difference
+from Studio remains visible in the listing.
+
+### Results on 45 parts
+
+The same 41 parts and four previously unseen models used the same X1C
+profiles. The new models were selected by input digest among eligible
+mechanical parts before measuring the candidate. Their results were
+unchanged in all builds. Gauge had 74.636 mm² of footprint disagreement
+and 99.695% IoU. Bolt had incomplete contours, tester had a detached
+island on layer 6 and track had five unsupported bridges.
+
+**One new regression blocked the holder.** The initial build passed 28
+of 45 cases. Correcting open-guide directions kept all 28. Correcting
+nearest-guide selection left 27. The 17 earlier failures remained
+blocked, including junction where the unsupported bridge count changed
+from eleven to ten. The sampling and voting changes preserved all 27
+listings byte for byte and all 18 warnings. The two
+[Benchy listings](benchy-x1c.md#automatic-bridge-direction) were
+byte-identical through all three changes.
+
+On the 27 parts with comparable listings in every build, 24 files
+were unchanged. The table shows all three changed parts. Angles are
+length-weighted estimates from the dominant direction of bridge moves
+longer than 1.5 mm. Layer numbers start at one. Bridge differences
+measure the symmetric difference on that physical layer.
+
+| Part and layer | Angle before → after | Studio | Bridge difference, mm² before → after | Whole part difference, mm² before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Gear 94 | 17.420° → 8.710° | 9.000° | 35.339 → 15.923 | 348.266 → 331.972 |
+| Cube 146 | 3.699° → 1.233° | 1.233° | 92.557 → 0.727 | 226.793 → 140.204 |
+| Teardrop 124 | 54.000° → 55.385° | 55.386° | 64.023 → 0.552 | 82.460 → 20.014 |
+
+Only the gear changed in the direction correction. Its whole-part
+travel error grew from +334.523 to +366.226 mm, with five more
+retractions. Its absolute layer travel error fell from 1,449.936 to
+1,423.444 mm. The nearest-guide change accounts for the cube and
+teardrop results. Teardrop was a holdout for the original comparison.
+
+For these same 27 parts the overall footprint difference fell from
+3,805.730 to 3,640.401 mm². The bridge difference fell from 1,957.437
+to 1,782.720 mm². Each sum below takes absolute values at the indicated
+granularity before adding across parts. There is more cancellation
+within parts in the earlier build.
+
+| Sum of absolute errors | By part, before → after | By layer, before → after |
+| --- | ---: | ---: |
+| Extruding path, mm | 1,518.778 → 1,541.178 | 3,190.586 → 3,170.030 |
+| Filament, mm | 57.675 → 58.531 | 121.954 → 119.674 |
+| Travel, mm | 5,220.434 → 5,242.393 | 20,849.720 → 20,813.485 |
+| Retraction pairs | 460 → 465 | 1,048 → 1,047 |
+
+The independent readers checked 2,973 physical layers per build for
+the paired set. Deposits changed from 1,998,479 to 1,998,440, bridge
+moves from 9,020 to 8,981 and retraction pairs from 21,971 to 21,976.
+No accepted listing had a missed bridge contact. The holder is excluded
+from both columns above. Its previous listing passed the readers.
+
+### Holder contact regression
+
+The old holder listing had 98.352 mm² of footprint disagreement.
+The [landing check](../crates/slicer/src/validation/landings.rs) now
+blocks the preview on layer 22 at Z 4.4 mm. One of 1,305 bridge moves
+starts without contact. The centre at (148.624, 103.045) mm is 0.530 mm
+from the nearest sparse strand. Their widths are 0.406 and 0.450 mm,
+so even the outer edges miss by **0.102 mm**. The other end lands.
+
+The provisional and printed sparse strands agree there. The failing
+end belongs to required solid fill. The first sparse crossing in the
+direction of the row is 5.154 mm away. Extending the other way reaches
+the sparse centre after 0.564 mm but exits the assigned bridge region
+after 0.022 mm. The [landing stage](../crates/slicer/src/bridge/anchoring.rs)
+only trims optional extensions and retains required material. The
+independent endpoint check remains strict.
+
+The earlier direction was 65.677°. The corrected search gives 70°.
+Studio's listing measures 67.498°. On the captured inputs the pinned
+C++ search and vote also return 70°, with 67 samples and horizontal
+counts of 5 and 40. Replaying the expansion and intersection with
+Clipper 6 on the same deep-fill region gave the same vote both before
+and after rounding the candidate to micrometres. The vote was also
+unchanged on all four other captured seeds in these controls.
+
+Changing the height of one endpoint by 10 nm can change which edge
+closes a contour. Omitting that edge in the sensitivity test produced
+67.5°. The captured edge is exactly horizontal even before projection.
+There is no evidence for applying that perturbation. Resolving the
+remaining difference requires a comparison of the earlier solid
+surfaces and provisional sparse guides. The final printed infill is
+insufficient to recover the provisional guides that Studio used.
+
+
+### Additional holder controls
+
+Replaying the pinned candidate calculation and the provisional sparse
+guides independently left the 70° result unchanged on layer 22. So did
+all 384 orders and reversals of the four captured sparse chains.
+Rebuilding the earlier Classic edge before projection gave a slope of
+the opposite sign to the perturbation that removes the deciding sample.
+The 67.5° result remains unexplained. The holder stays blocked.
+
+A sloped-edge control also rejected a proposed way to adjust sparse
+guides. Moving just the row coordinate to Studio's grid without
+recomputing the intersection with the edge added a spurious 1.4 µm
+guide. The pinned clip and vote changed from 90° to 30°. Computing both
+coordinates at the same precision retained 90°. The one-coordinate
+adjustment was excluded.

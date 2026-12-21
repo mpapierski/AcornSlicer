@@ -4,6 +4,8 @@
 mod guides;
 mod index;
 mod trace;
+mod votes;
+use votes::{Votes, samples};
 use super::{
     BridgeAreas, BridgeCandidates, BridgeDirection, BridgeSurface, Detection, Surfaces, bounds,
     candidates::dense, footprint, surface_bytes,
@@ -120,43 +122,6 @@ fn deep_fill(lower: &Window<FillAreas>, history: &History) -> Result<FinePolygon
     Ok(free)
 }
 
-// Sample the nearest anchor every 2 mm and vote for a perpendicular
-// direction. Weight the mean in an 18° window on either side of each
-// candidate. Angles differing by a half turn represent the same axis.
-type Votes = std::collections::BTreeMap<i32, i64>;
-fn samples(area: &Regions, anchors: &index::Index) -> Votes {
-    let mut votes = Votes::new();
-    let scale = FinePolygons::UNITS_PER_UM as f64;
-    for ring in area {
-        let mut carry = 0.;
-        for &[a, b] in ring.array_windows() {
-            let (x, y) = ((b[0] - a[0]) as f64, (b[1] - a[1]) as f64);
-            let d = x.hypot(y);
-            carry += d;
-            if carry <= 2000. {
-                continue;
-            }
-            carry = 0.;
-            let n = (d / 2000.).ceil() as usize;
-            // Studio takes single-precision steps and truncates each
-            // sample to its 10 nm coordinate grid before the lookup.
-            let step = (d * scale / n as f64) as f32;
-            for k in 0..n {
-                let t = f64::from(k as f32 * step) / d;
-                let sample = std::array::from_fn(|i| (a[i] as f64 * scale + t * [x, y][i]) as i64);
-                if let Some([a, b]) = anchors.nearest_grid(sample) {
-                    let mut heading = (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees();
-                    if heading < 0. {
-                        heading += 180.;
-                    }
-                    *votes.entry((heading * 1000.).round() as i32).or_default() += 1;
-                }
-            }
-        }
-    }
-    votes
-}
-
 /// A bridge axis alone cannot determine which extreme starts the first
 /// section. A guide heading of PI yields a 270° sweep, the opposite of the
 /// 90° sweep produced by a heading of zero.
@@ -181,40 +146,18 @@ impl Sweep {
     }
 }
 
-// PrintObject.cpp 3177–3259. Studio's Line::orientation retains the
-// distinction between 0 and PI. It counts wrapped headings in the first
-// window and averages the original angles before reducing modulo PI.
-fn studio_sweep(votes: &Votes) -> Sweep {
-    let mut best = 0;
-    let mut sweep = Sweep::from_axis(BridgeDirection(0));
-    for &center in votes.keys() {
-        let mut count = 0;
-        let mut sum = 0;
-        for (&angle, &n) in votes {
-            if (angle - center).abs() <= 18_000 || angle - center >= 162_000 {
-                count += n;
-                sum += i64::from(angle + 90_000) * n;
-            }
-        }
-        if count > best {
-            best = count;
-            sweep = Sweep::directed(((sum + count / 2) / count) as u32);
-        }
-    }
-    sweep
-}
-
 fn directions(
-    votes: &Votes,
+    samples: &Votes,
     directed: bool,
     area: &Regions,
     guides: &[Segment],
     pitch: i64,
 ) -> Result<Vec<Sweep>> {
+    let votes = samples.headings();
     let mut ranked = vec![];
     for &center in votes.keys() {
         let (mut sum, mut score) = (0, 0);
-        for (&angle, &count) in votes {
+        for (&angle, &count) in &votes {
             let delta = (angle - center + 90_000).rem_euclid(180_000) - 90_000;
             if delta.abs() <= 18_000 {
                 score += count;
@@ -229,13 +172,17 @@ fn directions(
     }
     ranked.sort();
     let Some(&(std::cmp::Reverse(best), axis)) = ranked.first() else {
-        return Ok(vec![Sweep::from_axis(BridgeDirection::default())]);
+        return Ok(vec![if directed {
+            samples.sweep()
+        } else {
+            Sweep::from_axis(BridgeDirection::default())
+        }]);
     };
     if best * 2 > votes.values().sum::<i64>() {
         if !directed {
             return Ok(vec![Sweep::from_axis(axis)]);
         }
-        let studio = studio_sweep(votes);
+        let studio = samples.sweep();
         // Studio averages directed headings before reducing modulo PI.
         // For nearly opposing votes the mean can run along the anchors.
         // Accept a shallow crossing only if a real interior strand spans
@@ -453,7 +400,7 @@ impl Expansion {
                 } else {
                     samples(&body, reference)
                 };
-                direction_samples += votes.values().sum::<i64>() as usize;
+                direction_samples += votes.count();
                 directions(&votes, directed, &body, &anchors, p)?
             };
             lines.extend_from_slice(&anchors);
@@ -492,7 +439,7 @@ impl Stage for Expansion {
     type Input = (Artifact<Inputs>, Artifact<History>);
     type Output = BridgeAreas;
     const NAME: &'static str = "Bridge areas";
-    const VERSION: u32 = 12;
+    const VERSION: u32 = 13;
     fn settings(&self) -> String {
         format!("Per-island anchors · {} lower bridge layers", self.history)
     }
@@ -640,9 +587,18 @@ mod tests {
         let anchors = [[[0, 0], [10000, 10000]], [[-40000, 0], [-40000, 10000]]];
         assert_eq!(votes(&area, &anchors, false)[0], BridgeDirection(135000));
         let anchors = [[[0, 0], [10000, 100]], [[10000, 9900], [0, 10000]]];
+        // Six samples on each 10 mm edge include the exact midpoint
+        // between the two guides. Studio's tie follows the input order.
+        let reversed = [anchors[1], anchors[0]];
+        for (pair, counts) in [(anchors, [9, 9]), (reversed, [10, 8])] {
+            let hits = samples(&area, &index::Index::from_um(&pair));
+            assert_eq!(hits.headings().into_values().collect::<Vec<_>>(), counts);
+        }
+        // Move off the tie. Both orders must now give the same axis.
+        let area = vec![vec![[0, 0], [10000, 0], [10000, 9999], [0, 9999]]];
         let axis = votes(&area, &anchors, false)[0];
         assert!(axis.0.abs_diff(90000) < 600);
-        assert_eq!(axis, votes(&area, &[anchors[1], anchors[0]], false)[0]);
+        assert_eq!(axis, votes(&area, &reversed, false)[0]);
     }
 
     #[test]
@@ -658,11 +614,13 @@ mod tests {
         // Both horizontal headings are in the winning window. Average
         // their original angles before taking the perpendicular modulo PI.
         assert_eq!(
-            studio_sweep(&[(0, 2), (180_000, 1)].into()).axis,
+            Votes::from_headings(&[(0, 2), (180_000, 1)]).sweep().axis,
             BridgeDirection(150_000)
         );
         assert_eq!(
-            studio_sweep(&[(90_000, 3), (20_000, 1)].into()).axis,
+            Votes::from_headings(&[(90_000, 3), (20_000, 1)])
+                .sweep()
+                .axis,
             BridgeDirection(0)
         );
     }
@@ -701,8 +659,8 @@ mod tests {
         // between the two opposing headings must not flip the axis.
         for pair in [guides, [guides[1], guides[0]]] {
             assert_eq!(
-                samples(&area, &index::Index::from_um(&pair)),
-                [(0, 4), (180_000, 3)].into()
+                samples(&area, &index::Index::from_um(&pair)).headings(),
+                [(0, 5), (180_000, 4)].into()
             );
             assert_eq!(votes(&area, &pair, true), [BridgeDirection(90_000)]);
         }
@@ -718,7 +676,7 @@ mod tests {
                 .map(|s| s.axis)
                 .collect::<Vec<_>>()
         };
-        let shallow = || [(0, 4), (180_000, 5)].into();
+        let shallow = || Votes::from_headings(&[(0, 4), (180_000, 5)]);
         let interior = [[1000, 1500], [5000, 1500]];
         assert_eq!(axis(shallow(), interior), [BridgeDirection(10_000)]);
         // The same nearest heading on a short strand, a tangent or a
@@ -731,7 +689,7 @@ mod tests {
             assert_eq!(axis(shallow(), segment), [BridgeDirection(90_000)]);
         }
         assert_eq!(
-            axis([(0, 4), (180_000, 4)].into(), interior),
+            axis(Votes::from_headings(&[(0, 4), (180_000, 4)]), interior),
             [BridgeDirection(90_000)]
         );
     }

@@ -38,6 +38,20 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Automatic bridge direction
+
+Changing the orientation of clipped guides, the nearest-guide search,
+sampling and the angle vote left both 240-layer Benchy listings
+byte-identical to the [measurements below](#top-contour-order-and-classic-bead-widths).
+The independent readers again found 134,905 deposits with the same
+positions under both routing policies. All 1,530 bridge moves passed
+the contact check. Editing the shutdown procedure reused all 240
+bridge area and ordering results and re-parsed one of 1,283 blocks.
+
+The [45-part comparison](x1c-validation.md#results-on-45-parts) shows
+where these operations do affect the printed paths. It includes a new
+contact failure on the holder. A match on Benchy alone would miss it.
+
 ### Top contour order and Classic bead widths
 
 This comparison keeps the same 240 physical layers and pinned listing.
