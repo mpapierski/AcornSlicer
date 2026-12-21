@@ -2,7 +2,10 @@
 //! Adapted from Studio v02.09.02.62, FillFloatingConcentric.cpp.
 //! Split an ordered stroke at sparse-area crossings, then merge short
 //! transitions. Sparse strands guide seam choice, not fill ownership.
-use super::{SolidPath, SolidPaths};
+use super::{
+    SolidPath, SolidPaths,
+    bands::{Candidates, Openings},
+};
 use crate::{
     ConnectedInfill, Point, Regions,
     geometry::{self, Insets},
@@ -14,17 +17,21 @@ struct Seams {
     nozzle_um: u32,
 }
 type Support = (Artifact<Regions>, Artifact<ConnectedInfill>);
+type LoopStarts = std::collections::BTreeMap<usize, Artifact<Candidates>>;
 
 pub(super) fn seams(
     paths: &LayerPort<SolidPaths>,
+    originals: &LayerPort<Openings>,
     previous: &LayerPort<Window<Regions>>,
     below: &LayerPort<Window<ConnectedInfill>>,
     nozzle_um: u32,
     center_um: Point,
 ) -> LayerPort<SolidPaths> {
     paths
+        .zip(originals)
         .zip(&previous.zip(below))
-        .derive("Loop support", move |(paths, below)| {
+        .derive("Loop support", move |(source, below)| {
+            let (paths, originals) = &**source;
             let support = if paths.paths.iter().any(|p| p.vertical && p.from_loop) {
                 below.0.at(-1).cloned().zip(below.1.at(-1).cloned())
             } else {
@@ -33,32 +40,33 @@ pub(super) fn seams(
             // Studio places the origin at the transformed mesh's centre
             // before per-instance translation (PrintObject.cpp 84–95).
             // Rows and open paths do not read this coordinate.
-            let origin = if paths
-                .paths
-                .iter()
-                .any(|p| p.from_loop && !p.vertical && !p.widths_um.is_empty())
-            {
-                center_um
-            } else {
-                [0, 0]
-            };
-            (paths.clone(), support, origin)
+            let mut starts = LoopStarts::new();
+            let mut origin = [0, 0];
+            for (index, p) in paths.paths.iter().enumerate() {
+                if p.from_loop && p.component.is_some() && !p.vertical && !p.widths_um.is_empty() {
+                    origin = center_um;
+                    if let Some(candidates) = originals.get(&p.points) {
+                        starts.insert(index, candidates.clone());
+                    }
+                }
+            }
+            (paths.clone(), support, origin, starts)
         })
         .map(Seams { nozzle_um })
 }
 
 impl Stage for Seams {
-    type Input = (Artifact<SolidPaths>, Option<Support>, Point);
+    type Input = (Artifact<SolidPaths>, Option<Support>, Point, LoopStarts);
     type Output = SolidPaths;
     const NAME: &'static str = "Shell seams";
-    const VERSION: u32 = 8;
+    const VERSION: u32 = 9;
     fn settings(&self) -> String {
         format!(
             "Prefer supported starts · {:.3} mm seam gap",
             self.nozzle_um as f64 * 0.00015
         )
     }
-    fn run(&self, (base, support, origin): &Self::Input) -> Result<SolidPaths> {
+    fn run(&self, (base, support, origin, starts): &Self::Input) -> Result<SolidPaths> {
         let mut out = (**base).clone();
         let lower = match support {
             Some((area, _)) => Insets::new(area).at(1)?,
@@ -67,7 +75,7 @@ impl Stage for Seams {
         let floating_bounds = bounds(lower.iter().flatten());
         let mut last = [0, 0];
         let mut component = None;
-        for path in &mut out.paths {
+        for (index, path) in out.paths.iter_mut().enumerate() {
             let first = path.component != component;
             component = path.component;
             // Each floating island starts a fresh traversal. Studio's
@@ -101,7 +109,12 @@ impl Stage for Seams {
                 let start = if path.vertical && component.is_some() {
                     supported_start(&path.points, supported, first, last, floating_bounds)
                 } else if component.is_some() && !path.widths_um.is_empty() {
-                    fitted_start(&path.points, *origin)
+                    if let Some(vertices) = starts.get(&index) {
+                        let center = origin.map(|x| x * geometry::FinePolygons::UNITS_PER_UM);
+                        nearest(vertices.iter().copied(), center)
+                    } else {
+                        fitted_start(&path.points, *origin)
+                    }
                 } else {
                     path.points
                         .iter()
@@ -143,9 +156,13 @@ impl Stage for Seams {
 // FillConcentricInternal calls Point::nearest_point_index, which
 // replaces the incumbent on equal distance and stops at an exact hit.
 fn fitted_start(points: &[Point], last: Point) -> usize {
+    nearest(points.iter().copied().enumerate(), last)
+}
+
+fn nearest(points: impl Iterator<Item = (usize, Point)>, last: Point) -> usize {
     let mut best = 0;
     let mut distance = u128::MAX;
-    for (i, p) in points.iter().enumerate() {
+    for (i, p) in points {
         let d =
             u128::from(last[0].abs_diff(p[0])).pow(2) + u128::from(last[1].abs_diff(p[1])).pow(2);
         if d <= distance {
@@ -387,7 +404,12 @@ mod tests {
                 ..Default::default()
             };
             let mut out = Seams { nozzle_um: 400 }
-                .run(&(Artifact::new(base), None, shift([1100, 700])))
+                .run(&(
+                    Artifact::new(base),
+                    None,
+                    shift([1100, 700]),
+                    LoopStarts::new(),
+                ))
                 .unwrap();
             for point in &mut out.paths[0].points {
                 point[0] -= dx;
@@ -423,7 +445,7 @@ mod tests {
             ..Default::default()
         };
         let result = Seams { nozzle_um: 400 }
-            .run(&(Artifact::new(base), None, [0, 0]))
+            .run(&(Artifact::new(base), None, [0, 0], LoopStarts::new()))
             .unwrap();
         let outer = &result.paths[0];
         let inner = &result.paths[1];
@@ -482,7 +504,7 @@ mod tests {
         };
         let lower = Some((Artifact::new(area), Artifact::new(lines)));
         let result = Seams { nozzle_um: 400 }
-            .run(&(Artifact::new(base), lower, [0, 0]))
+            .run(&(Artifact::new(base), lower, [0, 0], LoopStarts::new()))
             .unwrap();
         // The clipped endpoint would choose the corner at x = 740.
         assert_eq!(result.paths[0].points.last(), Some(&[940, 0]));

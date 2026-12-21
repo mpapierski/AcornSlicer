@@ -18,8 +18,8 @@ pub use bridge::{
 };
 mod classic;
 pub use classic::{
-    ClassicSettings, GapAreas, GapBranch, GapPath, GapPaths, GapTrace, TopOneWall, TopWallAreas,
-    TopWallBranch,
+    BandBoundary, ClassicSettings, GapAreas, GapBranch, GapPath, GapPaths, GapTrace, TopOneWall,
+    TopWallAreas, TopWallBranch,
 };
 pub use skin::{
     SurfaceSettings,
@@ -1412,7 +1412,7 @@ impl Slicer {
                 connected: &connected_infill,
                 seam_walks: sparse_walks.as_ref().map(|_| &contour_paths),
             });
-            if let Some(limit) = &solids.band_interior {
+            if let Some(limit) = &solids.band_boundary {
                 reads.lines(&limit.node, planning.bead_shape, finish_keys);
             }
             if let Some(sub_top) = &solids.sub_top {

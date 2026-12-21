@@ -1627,6 +1627,7 @@ mod tests {
         assert!(linked(Geometry(SubTop), Geometry(SolidContinuity)));
         assert!(linked(Geometry(Walls), Geometry(SolidContinuity)));
         assert!(linked(Geometry(SolidContinuity), ShellSeams));
+        assert!(linked(Geometry(NarrowStrokes), ShellSeams));
         assert!(linked(SparseWalks, ShellSeams));
         assert!(!linked(Geometry(ConnectedInfill), ShellSeams));
         assert!(linked(ShellSeams, Geometry(SolidPaths)));

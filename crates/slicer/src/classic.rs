@@ -7,6 +7,7 @@ mod arcs;
 pub(crate) use arcs::{WallArc, fine_wall_arcs, follows, wall_arcs};
 mod axis;
 mod band;
+pub use band::BandBoundary;
 pub(crate) use band::BandLimit;
 mod detail;
 pub(crate) use detail::WallDetail;

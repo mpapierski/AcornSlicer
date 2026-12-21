@@ -16,10 +16,10 @@ fn rect(w: i64, h: i64) -> Ring {
 
 fn fit(material: Regions) -> Vec<SolidPath> {
     let a = Artifact::new(material);
-    let inputs = Some((a.clone(), a.clone()));
+    let inputs = Material::select(&(a.clone(), a.clone()), None);
     let make = || build().run(&inputs).unwrap();
     let bands = make();
-    assert_eq!(bands.raw, make().raw);
+    assert_eq!(*bands.raw, *make().raw);
     assert_eq!(bands.offset_islands, 0);
     for p in &bands.raw.paths {
         assert!(p.points.len() > 1 && p.points.array_windows().all(|[a, b]| a != b));
@@ -29,7 +29,163 @@ fn fit(material: Regions) -> Vec<SolidPath> {
         assert!(p.widths_um.iter().all(|&w| w > 0));
         assert!(geometry::covers_path(&a, &p.points).unwrap());
     }
-    bands.raw.paths
+    bands.raw.paths.clone()
+}
+
+fn detail_input(mask: &Regions, limit: geometry::FinePolygons) -> Material {
+    let interior = limit.projected_regions().unwrap();
+    Material::select(
+        &(Artifact::new(mask.clone()), Artifact::new(interior)),
+        Some(Artifact::new((
+            Artifact::new(limit.grid()),
+            Artifact::default(),
+        ))),
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_band_limit_retains_a_single_tick_through_clipping_and_cleanup() {
+    // At 782.17 vs 782.18 µm the same printed shoulder falls on
+    // opposite sides of the tagged WallToolPaths 25 µm corner test.
+    let shoulder = vec![vec![
+        [200, 18000],
+        [200, 0],
+        [1400, -500],
+        [2250, 150],
+        [2864, 628],
+        [3051, 782],
+        [3049, 817],
+        [2800, 1000],
+        [2770, 1080],
+        [2880, 1630],
+        [2880, 16350],
+        [2850, 16650],
+    ]];
+    let material = geometry::normalize(&shoulder).unwrap();
+    let ends = [[1540, 15814], [1487, 1193]];
+    for (dy, count, from) in [(17, 11, 0), (18, 9, 1)] {
+        let limit = geometry::FinePolygons::new(&shoulder)
+            .project(|[x, y]| [x, if x == 305100 { y + dy } else { y }]);
+        let input = detail_input(&material, limit);
+        assert_eq!(*input.interior, material);
+        let cut = input
+            .cuts(&material, std::slice::from_ref(&material))
+            .unwrap();
+        let sites = cut[0]
+            .as_ref()
+            .unwrap()
+            .polygons()
+            .narrow_outline()
+            .unwrap()
+            .into_regions()
+            .unwrap();
+        assert_eq!(sites[0].len(), count);
+        let result = build().run(&Some(input)).unwrap();
+        let open = result.raw.paths.iter().find(|p| !p.from_loop).unwrap();
+        assert_eq!(open.points.first(), Some(&ends[from]));
+        assert_eq!(open.points.last(), Some(&ends[1 - from]));
+        assert!(geometry::covers_path(&material, &open.points).unwrap());
+    }
+}
+
+#[test]
+fn native_cuts_cannot_merge_printed_islands_or_erase_a_void() {
+    let mask = vec![rect(5000, 2000)];
+    let input = detail_input(&mask, geometry::FinePolygons::new(&mask));
+    let split = vec![
+        vec![rect(2100, 2000)],
+        vec![vec![[2200, 0], [5000, 0], [5000, 2000], [2200, 2000]]],
+    ];
+    let mut drilled = mask.clone();
+    drilled.push(vec![[1000, 500], [1000, 1500], [2000, 1500], [2000, 500]]);
+    for printed in [split, vec![drilled]] {
+        let matched = input.cuts(&mask, &printed).unwrap();
+        assert_eq!(matched.len(), printed.len());
+        assert!(matched.iter().all(Option::is_none));
+    }
+}
+
+#[test]
+fn a_margin_cannot_reconnect_two_islands_through_a_submicron_neck() {
+    // At 1500.41 µm the printed parent and limit meet only along an
+    // edge. Padding the parent for clipping would create a 1 µm neck.
+    let parent = vec![vec![
+        [0, 0],
+        [12000, 0],
+        [12000, 3000],
+        [7750, 3000],
+        [7750, 1500],
+        [4250, 1500],
+        [4250, 3000],
+        [0, 3000],
+    ]];
+    let limit = vec![vec![
+        [0, 0],
+        [4500, 0],
+        [4500, 1500],
+        [7500, 1500],
+        [7500, 0],
+        [12000, 0],
+        [12000, 3000],
+        [0, 3000],
+    ]];
+    let original = geometry::FinePolygons::new(&parent)
+        .project(|[x, y]| [x, if y == 150000 { 150041 } else { y }])
+        .grid();
+    let mut input = detail_input(&parent, geometry::FinePolygons::new(&limit));
+    let sources = [(parent.clone(), Artifact::new(original))].into();
+    input.detail = Some(Artifact::new((
+        Artifact::new(geometry::FineRegions::from_regions(&limit)),
+        Artifact::new(sources),
+    )));
+    let printed = geometry::components(&geometry::intersection(&parent, &limit).unwrap());
+    assert_eq!(printed.len(), 2);
+    let native = input.cuts(&parent, &printed).unwrap();
+    assert!(native.iter().all(Option::is_none));
+    let result = build().run(&Some(input)).unwrap();
+    assert_eq!(result.groups[0].islands.len(), 2);
+    for path in &result.raw.paths {
+        assert!(
+            path.points.iter().all(|p| p[0] <= 4500) || path.points.iter().all(|p| p[0] >= 7500)
+        );
+    }
+}
+
+#[test]
+fn a_projected_hole_collapse_discards_the_native_cut() {
+    let outer = rect(12000, 3000);
+    let parent = vec![outer.clone()];
+    let limit = geometry::FinePolygons::new(&[
+        outer,
+        vec![[4800, 188], [4800, 190], [7300, 190], [7300, 188]],
+    ])
+    .project(|[x, y]| {
+        [
+            x,
+            match y {
+                18800 => 18885,
+                19000 => 18915,
+                _ => y,
+            },
+        ]
+    });
+    let input = detail_input(&parent, limit);
+    assert_eq!(*input.interior, parent);
+    assert!(input.cuts(&parent, std::slice::from_ref(&parent)).unwrap()[0].is_none());
+}
+
+#[test]
+fn a_closed_center_bead_uses_the_same_simplification_order_as_its_seam() {
+    let annulus = vec![
+        vec![[-5330, 0], [0, -5330], [5330, 0], [0, 5330]],
+        vec![[-4918, 0], [82, 5000], [5082, 0], [82, -5000]],
+    ];
+    let paths = fit(annulus);
+    assert_eq!(paths.len(), 1);
+    assert!(paths[0].from_loop);
+    assert!(paths[0].points.contains(&[133, -5072]));
+    assert!(!paths[0].points.contains(&[0, -5122]));
 }
 
 #[test]
@@ -57,7 +213,7 @@ fn the_wall_clip_can_split_a_taper_into_two_short_centre_strokes() {
             [-3000, margin],
         ]]);
         let bands = build()
-            .run(&Some((body.clone(), interior.clone())))
+            .run(&Material::select(&(body.clone(), interior.clone()), None))
             .unwrap();
         assert_eq!(bands.variable_islands, 1);
         assert_eq!(bands.raw.paths.len(), count);
@@ -154,6 +310,28 @@ fn an_open_middle_line_keeps_its_direction_when_the_contour_origin_changes() {
     assert!(path.points[0][0] < path.points.last().unwrap()[0]);
     strip.rotate_left(2);
     assert_eq!(fit(vec![strip]), base);
+}
+
+#[test]
+fn a_half_micron_peak_cannot_split_a_single_center_bead() {
+    // At the shoulder the shared bisector rounds to y = 175.50 µm.
+    // Testing it against the unrounded diagram after projection
+    // mislabels the neighboring segments as different kinds of bead.
+    let strip = vec![
+        [0, 0],
+        [18000, 0],
+        [18000, 300],
+        [12000, 351],
+        [6000, 300],
+        [0, 301],
+    ];
+    let paths = fit(vec![strip]);
+    assert_eq!(paths.len(), 1);
+    let path = &paths[0];
+    assert!(!path.from_loop);
+    assert_eq!(path.points.first(), Some(&[150, 150]));
+    assert!(path.points.contains(&[12000, 176]));
+    assert_eq!(path.points.last(), Some(&[17849, 151]));
 }
 
 #[test]
@@ -290,7 +468,7 @@ fn floating_arms_start_at_the_first_visited_site_of_a_pinched_strip() {
         [4000, 300],
         [0, 300],
     ];
-    let runs = |ring| build().variable(&vec![ring], 7).unwrap().unwrap();
+    let runs = |ring| build().variable(&vec![ring], 7, None).unwrap().unwrap();
     let paths = runs(strip.clone());
     assert_eq!(paths.strokes.len(), 2);
     // Keep ordinary concentric storage and both original directions.
@@ -320,6 +498,7 @@ fn floating_order_only_blocks_adjacent_supported_insets() {
         depth,
         odd,
         arm_visit: None,
+        native_loop: vec![],
         samples: [start, end]
             .map(|y| bead::Sample {
                 p: [x, y],
@@ -344,6 +523,122 @@ fn floating_order_only_blocks_adjacent_supported_insets() {
         path(1, false, 1400, 0, 500),
     ];
     assert_eq!(ordering::floating(&lines), [0, 1, 2]);
+}
+
+#[test]
+fn taper_subdivision_creates_no_new_loop_openings() {
+    let points = [
+        [-1000, 0],
+        [1000, 0],
+        [1000, 1000],
+        [-1000, 1000],
+        [-1000, 0],
+    ];
+    let mut group = junctions::Pass {
+        depth: 0,
+        odd: false,
+        arm_visit: None,
+        samples: points
+            .into_iter()
+            .zip([300., 500., 500., 300., 300.])
+            .map(|(p, spacing)| bead::Sample { p, spacing })
+            .collect(),
+        native_loop: points.map(|p| p.map(|x| x * 100)).to_vec(),
+    };
+    let (printed, _) = bead::variable(&group.samples, 43).unwrap();
+    // Two steep tapers introduce intermediate points. The midpoint
+    // of the bottom edge is the closest printed point to the origin.
+    assert!(printed.contains(&[0, 0]));
+    let choices = group.candidates(&printed).unwrap();
+    assert_eq!(choices.len(), 4);
+    for ((i, p), original) in choices.into_iter().zip(points.into_iter().rev()) {
+        assert_eq!(printed[printed.len() - 1 - i], original);
+        assert_eq!(p, original.map(|x| x * 100));
+    }
+    group.samples[4].spacing = 300.01;
+    assert_eq!(group.candidates(&printed).unwrap(), [(0, [-100000, 0])]);
+}
+
+#[test]
+fn a_native_loop_edit_only_invalidates_the_seam_that_reads_it() {
+    use pipeline::{Boundary, Engine, LayerId, LayerPort, LayerSchedule, LayerStack, Port};
+    use std::{hash::Hash, sync::atomic::AtomicBool};
+    fn layer<T: Hash + Send + Sync + 'static>(value: T) -> LayerPort<T> {
+        let stack = LayerStack::new(
+            LayerSchedule::new(vec![200]).unwrap(),
+            vec![Artifact::new(value)],
+        )
+        .unwrap();
+        Port::source("Layer", Artifact::new(stack)).layers()
+    }
+
+    let engine = Engine::new(1 << 20);
+    let shape = vec![
+        [-1000, 0],
+        [1000, 0],
+        [1000, 2000],
+        [-1000, 2000],
+        [-1000, 0],
+    ];
+    let previous = layer(Regions::new())
+        .window(-1..=-1, Boundary::Empty)
+        .unwrap();
+    let below = layer(crate::ConnectedInfill {
+        width_um: 420,
+        chains: vec![],
+        turns: 0,
+    })
+    .window(-1..=-1, Boundary::Empty)
+    .unwrap();
+    // The projected loops are identical, including their two equidistant
+    // bottom corners. Only the original coordinates distinguish them.
+    for (delta, vertical, expected, misses) in [
+        (10, false, [-1000, 0], 1),
+        (-10, false, [1000, 0], 1),
+        (10, false, [-1000, 0], 0),
+        (10, true, [-1000, 0], 1),
+        (-10, true, [-1000, 0], 0),
+    ] {
+        let paths = layer(SolidPaths {
+            paths: vec![SolidPath {
+                points: shape.clone(),
+                widths_um: vec![411, 412, 413, 414],
+                width_um: 411,
+                component: Some(0),
+                pass: 0,
+                vertical,
+                monotonic: false,
+                from_loop: true,
+                floating: vec![false; 4],
+            }],
+            ..Default::default()
+        });
+        let mut originals = Openings::default();
+        originals.insert(
+            &shape,
+            vec![
+                (0, [-100000 + delta, 0]),
+                (1, [-100000, 200000]),
+                (2, [100000, 200000]),
+                (3, [100000 + delta, 0]),
+            ],
+        );
+        let port = crate::solid::floating::seams(
+            &paths,
+            &layer(originals),
+            &previous,
+            &below,
+            400,
+            [0, 0],
+        );
+        let r = engine
+            .evaluate(&port.at(LayerId(0)), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(r.stats(&port.node).computed, misses);
+        let path = &r.value.paths[0];
+        assert_eq!(path.points[0], expected);
+        assert_eq!(path.width_um, if expected[0] < 0 { 414 } else { 411 });
+    }
 }
 
 #[test]

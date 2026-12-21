@@ -4,6 +4,8 @@
 //! contributors). Geometry is object-local. The layer below only affects
 //! how we classify, support and open these paths in subsequent stages.
 mod junctions;
+mod openings;
+pub(super) use openings::{Candidates, Openings};
 mod ordering;
 mod skeleton;
 mod spacing;
@@ -15,11 +17,18 @@ use std::ops::Range;
 
 #[derive(Default, Hash)]
 pub struct BandPaths {
-    pub raw: SolidPaths,
+    pub raw: Artifact<SolidPaths>,
     pub variable_islands: usize,
     pub offset_islands: usize,
     pub filtered_islands: usize,
-    pub(super) groups: Vec<Group>,
+    pub(super) groups: Artifact<Vec<Group>>,
+    pub(super) openings: Artifact<Openings>,
+}
+
+impl BandPaths {
+    pub fn fitted_loops(&self) -> usize {
+        self.openings.len()
+    }
 }
 
 #[derive(Hash)]
@@ -51,17 +60,94 @@ impl Island {
 #[derive(Default)]
 struct Variable {
     strokes: Vec<SolidPath>,
+    openings: Vec<(usize, Candidates)>,
     floating: Vec<usize>,
+}
+
+type Detail = (
+    Artifact<geometry::FineRegions>,
+    Artifact<super::grouping::SourceContours>,
+);
+
+#[derive(Hash)]
+pub(super) struct Material {
+    narrow: Artifact<Regions>,
+    interior: Artifact<Regions>,
+    detail: Option<Artifact<Detail>>,
+}
+
+impl Material {
+    pub(super) fn select(
+        (narrow, interior): &(Artifact<Regions>, Artifact<Regions>),
+        detail: Option<Artifact<Detail>>,
+    ) -> Option<Self> {
+        (!narrow.is_empty()).then(|| Self {
+            narrow: narrow.clone(),
+            interior: interior.clone(),
+            detail,
+        })
+    }
+
+    // Fill.cpp:864: intersect the no-overlap limit with the parent
+    // enlarged by the 10-tick clipping margin. Keep the native cut for
+    // WallToolPaths cleanup, but only when each printed island has one
+    // unambiguous counterpart, including the holes.
+    fn cuts(
+        &self,
+        parent: &Regions,
+        printed: &[Regions],
+    ) -> Result<Vec<Option<geometry::FineRegions>>> {
+        let fallback = || vec![None; printed.len()];
+        let Some(detail) = &self.detail else {
+            return Ok(fallback());
+        };
+        if printed.is_empty() {
+            return Ok(vec![]);
+        }
+        let (limit, contours) = &**detail;
+        let mask = match contours.get(parent) {
+            Some(original) => original.scan()?,
+            None => geometry::FineRegions::from_regions(parent).scan()?,
+        };
+        let cut = limit.polygons().intersection(&mask.group_margin()?)?.grid();
+        let mut matched = fallback();
+        for child in cut.components() {
+            let projected = child.polygons().into_regions()?;
+            if projected.len() != child.working_rings().len() {
+                return Ok(fallback());
+            }
+            let mut owner = None;
+            for (i, island) in printed.iter().enumerate() {
+                if !geometry::intersection(island, &projected)?.is_empty() {
+                    if owner.is_some()
+                        || matched[i].is_some()
+                        || !crate::resolution::preserves_contours(island, &projected)
+                    {
+                        return Ok(fallback());
+                    }
+                    owner = Some(i);
+                }
+            }
+            let Some(i) = owner else {
+                return Ok(fallback());
+            };
+            matched[i] = Some(child);
+        }
+        if matched.iter().any(Option::is_none) {
+            return Ok(fallback());
+        }
+        Ok(matched)
+    }
 }
 
 #[derive(Hash)]
 pub(super) struct Build(pub Generate);
 
 impl Stage for Build {
-    type Input = Option<(Artifact<Regions>, Artifact<Regions>)>;
+    type Input = Option<Material>;
     type Output = BandPaths;
     const NAME: &'static str = "Narrow strokes";
-    const VERSION: u32 = 14;
+    const VERSION: u32 = 17;
     fn settings(&self) -> String {
         let mode = if self.0.fitted {
             "Variable width"
@@ -75,51 +161,63 @@ impl Stage for Build {
         )
     }
     fn run(&self, input: &Self::Input) -> Result<BandPaths> {
-        let mut out = BandPaths::default();
-        let Some((narrow, interior)) = input else {
-            return Ok(out);
+        let Some(input) = input else {
+            return Ok(BandPaths::default());
         };
+        let mut out = BandPaths::default();
+        let mut raw = SolidPaths::default();
+        let mut groups = Vec::new();
+        let mut openings = Openings::default();
         self.0.line.validate()?;
         if self.0.nozzle_um == 0 {
             return Err("Expected positive nozzle diameter".into());
         }
-        for part in geometry::components(narrow) {
+        for part in geometry::components(&input.narrow) {
             // A strip cannot run in the overlap allowance on top of a
             // printed wall. Keep its original parent for support tests.
-            let cut = geometry::intersection(&part, interior)?;
+            let cut = geometry::intersection(&part, &input.interior)?;
+            let printed = geometry::components(&cut);
+            let detail = input.cuts(&part, &printed)?;
             let mut islands = vec![];
-            for material in geometry::components(&cut) {
-                let start = out.raw.paths.len();
+            for (material, native) in printed.into_iter().zip(detail) {
+                let start = raw.paths.len();
                 let floating;
                 if self.0.fitted
-                    && let Some(paths) = self.variable(&material, start)?
+                    && let Some(paths) = self.variable(&material, start, native.as_ref())?
                 {
                     if paths.strokes.is_empty() {
                         out.filtered_islands += 1;
                         continue;
                     }
-                    out.raw.paths.extend(paths.strokes);
+                    for (i, candidates) in paths.openings {
+                        openings.insert(&paths.strokes[i].points, candidates);
+                    }
+                    raw.paths.extend(paths.strokes);
                     floating = paths.floating;
                     out.variable_islands += 1;
                 } else {
                     floating = vec![];
-                    self.0.fill(&material, false, &mut out.raw)?;
+                    self.0.fill(&material, false, &mut raw)?;
                     out.offset_islands += 1;
                 }
                 islands.push(Island {
                     material,
-                    range: start..out.raw.paths.len(),
+                    range: start..raw.paths.len(),
                     floating,
                 });
             }
             if !islands.is_empty() {
-                out.groups.push(Group { part, islands });
+                groups.push(Group { part, islands });
             }
         }
+        out.raw = Artifact::new(raw);
+        out.groups = Artifact::new(groups);
+        out.openings = Artifact::new(openings);
         Ok(out)
     }
     fn bytes(out: &BandPaths) -> usize {
         out.raw.bytes()
+            + out.openings.bytes()
             + out.groups.capacity() * size_of::<Group>()
             + out
                 .groups
@@ -140,12 +238,43 @@ impl Stage for Build {
 }
 
 impl Build {
-    fn variable(&self, island: &Regions, start: usize) -> Result<Option<Variable>> {
+    fn variable(
+        &self,
+        island: &Regions,
+        start: usize,
+        native: Option<&geometry::FineRegions>,
+    ) -> Result<Option<Variable>> {
+        if let Some(native) = native
+            && let Some(paths) = self.trace(island, start, native.polygons())?
+        {
+            // The margin is for clipping only. Both masks must contain
+            // the complete strokes after taper subdivision.
+            for path in &paths.strokes {
+                let lifted: Vec<_> = path
+                    .points
+                    .iter()
+                    .map(|p| p.map(|x| x * geometry::FinePolygons::UNITS_PER_UM))
+                    .collect();
+                if !geometry::covers_path(island, &path.points)?
+                    || !geometry::covers_path(native.working_rings(), &lifted)?
+                {
+                    return self.trace(island, start, geometry::FinePolygons::new(island));
+                }
+            }
+            return Ok(Some(paths));
+        }
+        self.trace(island, start, geometry::FinePolygons::new(island))
+    }
+
+    fn trace(
+        &self,
+        island: &Regions,
+        start: usize,
+        source: geometry::FinePolygons,
+    ) -> Result<Option<Variable>> {
         let line = self.0.line;
         let s = spacing::Strategy::new(line, self.0.nozzle_um);
-        let contour = geometry::FinePolygons::new(island)
-            .narrow_outline()?
-            .into_regions()?;
+        let contour = source.narrow_outline()?.into_regions()?;
         // removeSmallAreas compares the outer contour area with half
         // a pitch squared. Holes stay attached even below this threshold.
         let min_area4 = i128::from(line.pitch_um).pow(2);
@@ -184,6 +313,7 @@ impl Build {
             return Ok(None);
         };
         let mut result = vec![];
+        let mut openings = vec![];
         let mut depth = None;
         let mut pass = start;
         let mut ids = Vec::with_capacity(groups.len());
@@ -202,6 +332,9 @@ impl Build {
                 ids.push(None);
                 continue;
             };
+            if let Some(candidates) = group.candidates(&points) {
+                openings.push((result.len(), candidates));
+            }
             ids.push(Some(start + result.len()));
             result.push(SolidPath {
                 monotonic: false,
@@ -225,6 +358,7 @@ impl Build {
         };
         Ok((!result.is_empty()).then_some(Variable {
             strokes: result,
+            openings,
             floating,
         }))
     }

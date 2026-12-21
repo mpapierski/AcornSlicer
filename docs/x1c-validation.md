@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#native-bridge-rims-and-narrow-bands) covers 80 parts in
+The [latest comparison](#results-on-86-parts) covers 86 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -2452,3 +2452,118 @@ policies](benchy-x1c.md#native-bridge-rims-and-narrow-bands). The
 retraction pairs on 4,224 physical layers. All 16,784 bridge moves
 passed the separate contact check. The offset neck shows why that
 check and agreement with Studio should be measured independently.
+
+## Native band clipping and loop openings
+
+The [Benchy measurements](benchy-x1c.md#native-band-clipping-and-loop-openings)
+use the same Studio listing as the preceding comparison. The following
+checks isolate the clipping, simplification and seam decisions before
+looking at the effect of those decisions on motion.
+
+### Keeping the original boundary
+
+Classic supplies the projected no-overlap boundary and the original
+10 nm boundary. Narrow bands and fitted rows keep separate parent maps.
+Following [Fill.cpp](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/Fill.cpp#L864),
+the narrow stage intersects the limit with its parent expanded by 10
+working ticks. This expansion is a clipping allowance. A one-to-one
+match of islands and holes is required. After taper subdivision, each
+stroke must still lie in both the printed island and the original cut.
+An ambiguous match or a failed containment check falls back to the
+projected calculation. The tests include opposing notches that merge
+after rounding and a slit that vanishes on the printed grid.
+
+Two shoulders separated by one working tick have the same projected
+vertices but leave 11 and 9 segment sites after cleanup. Of 44 captured
+groups on eight layers, 35 cuts and 40 final site sets match the tagged
+code, including seven empty sets. Supplying the same expanded parent
+to both clippers makes every cut agree. The first difference is the
+union after offsetting.
+
+An isolated experiment using Clipper 6.2.9 active-edge ordering,
+scanbeam rounding and intersection rules for that union matched all
+44 cuts and site sets. Agreement on symmetric and rotated inlets and
+caps rose from 4,001 to 4,400 of 4,400. Two intermediate outlines still
+differed by a vertex removed during simplification. These results
+apply to the experiment only. We left the shared clipping kernel
+unchanged.
+
+### Junctions and opening a loop
+
+The [junction generator](../crates/slicer/src/solid/bands/junctions.rs)
+uses Studio's strict radial snap threshold of 499 working ticks.
+Comparing a center bead to the same quantized nodes as the other beads
+eliminates a spurious branch on a straight strip. It still requires a
+coincident center where we lack the full transition metadata. When
+multiple native points map to one sample, the printed coordinate is
+the only unambiguous position.
+
+The directional simplifier sees a closed contour in extrusion order,
+including the last center bead. It tests the accumulated signed area,
+local distance to the line and extrusion area before restoring the
+canonical order. The pinned C++ replay agreed on all 132 directional
+threshold cases. In a separate replay on the previous clipped inputs,
+556 captured islands and 689 synthetic shapes yielded 1,237 fitted
+results and eight fallbacks. Of 3,750 fitted paths, 3,239 had identical
+ordered vertices. At the first disagreement on each of the other 511
+paths Rust retained an extra vertex. No winding flips, lost closed
+chains or material escapes were observed.
+
+We also bound the signed area of the fan on the printed grid. For
+example, rounding two vertices from 18.70 to 19 µm changes the
+representative height from 24.93 to 25.33 µm. The printed check keeps
+the second vertex. This 25 µm limit does not bound the distance of
+every omitted point from the final chord. One measured distance was
+35.36 µm.
+
+The [opening map](../crates/slicer/src/solid/bands/openings.rs) keeps
+the original simplified junctions as candidates in printing order.
+Subdivision cannot introduce a new candidate. Different widths at
+the closure keep the seed. Ordinary fitted loops measure distance from
+the object center on the working grid. Floating loops still use
+support below. Taper subdivision and final trimming use the printed
+grid, which can still give different endpoints from Studio.
+
+In the Slices graph, **Narrow strokes** supplies separate artifacts
+for paths, groups and openings. **Solid strokes** reads paths and
+groups. **Shell seams** reads only the openings of ordinary fitted
+loops that survived assembly. A cache test changes a native junction
+without changing any printed point. The ordinary seam recomputes,
+the floating seam reuses its result and restoring the original
+junction hits the previous entry.
+
+### Results on 86 parts
+
+The previous build `9464fe7dba22` reproduced all 84 earlier results
+against identical reference files. Build `75a348d9ed19` preserved all
+35 blocks with identical diagnostics. Across the 49 accepted parts
+and 4,224 physical layers, 36 footprint errors fell and 11 rose.
+Two listings were byte-identical. The largest decrease was 4.905 mm²
+on the cap and the largest increase was 0.052 mm² on the upright panel.
+The enclosure traveled an additional 101.910 mm less than Studio.
+
+| Absolute error, earlier accepted parts | Before | After |
+| --- | ---: | ---: |
+| Overall footprint, mm² | 4,824.733 | 4,811.870 |
+| Bridge footprint, mm² | 3,199.399 | 3,199.399 |
+| Floating vertical shell footprint, mm² | 1,319.285 | 1,288.641 |
+| Internal solid footprint, mm² | 1,932.435 | 1,916.891 |
+| Extruding path by layer, mm | 5,469.960 | 5,468.289 |
+| Filament by layer, mm | 203.123 | 202.891 |
+| Travel by layer, mm | 26,287.452 | 26,067.723 |
+| Retraction pairs by layer | 1,332 | 1,317 |
+
+Two new procedural controls were frozen separately under input manifest
+`8a0830c5605f`. An eccentric tapered sleeve exercises nested bands and
+hole winding. A sinuous rib varies in width and has a curved centerline.
+Neither adds an unseen real-world model family.
+
+| Control | Layers | Previous difference, mm² | Current difference, mm² | Travel error, mm | Pair error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cam sleeve, −13° | 29 | 18.795 | 18.773 | +9.351 | −2 |
+| Sinuous rib, 27° | 19 | 8.308 | 8.305 | −1.034 | −1 |
+
+The independent readers verified 104 listings, including both Benchy
+routes. The 51 accepted candidate parts contain 2,666,056 deposits
+and 30,926 retraction pairs on 4,272 layers. All 16,784 bridge moves
+passed contact checks.

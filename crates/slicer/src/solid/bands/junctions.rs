@@ -11,14 +11,41 @@ use std::collections::{BTreeMap, btree_map::Entry};
 
 type Link = [Sample; 2];
 
+// Preserve the working-grid location without changing the endpoint
+// identity used for stitching and testing against printable material.
+#[derive(Clone, Copy)]
+struct Junction {
+    sample: Sample,
+    native: Point,
+}
+
+impl Junction {
+    fn new(native: Point, spacing: f64) -> Self {
+        let p = native.map(|tick| (tick as f64 / GRID as f64).round() as i64);
+        Self {
+            sample: Sample { p, spacing },
+            native,
+        }
+    }
+
+    fn projected(sample: Sample) -> Self {
+        Self {
+            sample,
+            native: sample.p.map(|x| x * GRID as i64),
+        }
+    }
+}
+
 // generateJunctions snaps by radial distance, even on a shallow
 // bisector where the interpolated point may be much further away.
 fn at_peak(node: &Node, bead: Bead) -> bool {
-    node.radius - bead.offset < 5.
+    // scaled<coord_t>(0.005) truncates to 499 ticks.
+    const SNAP: i64 = (0.005 / MM_PER_UNIT) as i64;
+    NativeVertex::ticks(node.radius) - NativeVertex::ticks(bead.offset) < SNAP
 }
 
 // VoronoiUtils::to_point rounds the vertex to Studio's 10 nm grid.
-// Project the existing radius estimate onto it for interpolation only.
+// Radius and bead offset are still estimates from our local diagram.
 #[derive(Clone, Copy)]
 struct NativeVertex {
     xy: [i64; 2],
@@ -39,33 +66,41 @@ impl NativeVertex {
 
     // SkeletalTrapezoidation::generateJunctions interpolates from high
     // to low, truncating the signed displacement before adding the start.
-    fn junction(self, end: Self, offset: f64, original: glam::DVec2) -> Point {
+    fn junction(self, end: Self, bead: Bead, original: glam::DVec2) -> Junction {
+        let fallback = || {
+            Junction::projected(Sample {
+                p: snap(original),
+                spacing: bead.width,
+            })
+        };
         let span = i128::from(self.radius - end.radius);
-        let from_high = i128::from(self.radius - Self::ticks(offset));
+        let from_high = i128::from(self.radius - Self::ticks(bead.offset));
         if span <= 0 || !(0..=span).contains(&from_high) {
-            return snap(original);
+            return fallback();
         }
-        let p = std::array::from_fn(|i| {
+        let xy = std::array::from_fn(|i| {
             let a = i128::from(self.xy[i]);
             let delta = i128::from(end.xy[i]) - a;
-            let tick = a + delta * from_high / span;
-            (tick as f64 / GRID as f64).round() as i64
+            (a + delta * from_high / span) as i64
         });
+        let result = Junction::new(xy, bead.width);
         // On nearly level bisectors, quantizing the radii can amplify
         // small differences. Never jump outside the original µm cell.
-        if (0..2).all(|i| (original[i].floor()..=original[i].ceil()).contains(&(p[i] as f64))) {
-            p
+        if (0..2).all(|i| {
+            (original[i].floor()..=original[i].ceil()).contains(&(result.sample.p[i] as f64))
+        }) {
+            result
         } else {
-            snap(original)
+            fallback()
         }
     }
 }
 
-fn at(node: &Node, site: Site, bead: Bead) -> Point {
+fn at(node: &Node, site: Site, bead: Bead) -> Junction {
+    let high = NativeVertex::from_node(node);
     if at_peak(node, bead) {
-        snap(node.p)
+        Junction::new(high.xy, bead.width)
     } else {
-        let high = NativeVertex::from_node(node);
         let foot = NativeVertex {
             xy: site.rib_foot(high.xy),
             radius: 0,
@@ -73,28 +108,22 @@ fn at(node: &Node, site: Site, bead: Bead) -> Point {
         let original = site
             .projection(node.p)
             .lerp(node.p, bead.offset / node.radius);
-        high.junction(foot, bead.offset, original)
+        high.junction(foot, bead, original)
     }
 }
 
-fn section(low: &Node, high: &Node, site: Site, index: usize) -> Option<Link> {
+fn section(low: &Node, high: &Node, site: Site, index: usize) -> Option<[Junction; 2]> {
     let &bead = high.beads.get(index)?;
     if bead.offset > high.radius + 1e-6 {
         return None;
     }
-    let to = Sample {
-        p: at(high, site, bead),
-        spacing: bead.width,
-    };
+    let to = at(high, site, bead);
     let from = if let Some(&b) = low
         .beads
         .get(index)
         .filter(|b| b.offset <= low.radius + 1e-6)
     {
-        Sample {
-            p: at(low, site, b),
-            spacing: b.width,
-        }
+        at(low, site, b)
     } else if bead.offset >= low.radius && high.radius > low.radius {
         // This inset ends on the common bisector before reaching the
         // lower rib. The opposite trapezoid sees the same junction.
@@ -104,18 +133,15 @@ fn section(low: &Node, high: &Node, site: Site, index: usize) -> Option<Link> {
             return None;
         }
         let t = (bead.offset - low.radius) / (high.radius - low.radius);
-        Sample {
-            p: NativeVertex::from_node(high).junction(
-                NativeVertex::from_node(low),
-                bead.offset,
-                low.p.lerp(high.p, t),
-            ),
-            spacing: bead.width,
-        }
+        NativeVertex::from_node(high).junction(
+            NativeVertex::from_node(low),
+            bead,
+            low.p.lerp(high.p, t),
+        )
     } else {
         return None;
     };
-    (from.p != to.p).then_some([from, to])
+    (from.sample.p != to.sample.p).then_some([from, to])
 }
 
 // Both trapezoids of an odd bead offer the same segment in opposite
@@ -126,15 +152,37 @@ struct Visit {
     from: Point,
 }
 
+struct Endpoint {
+    arms: Vec<usize>,
+    native: Option<Point>,
+}
+
 #[derive(Default)]
 struct Inset {
     links: Vec<Option<Link>>,
-    adjacent: BTreeMap<Point, Vec<usize>>,
+    adjacent: BTreeMap<Point, Endpoint>,
     visited: BTreeMap<Segment, Option<Visit>>,
 }
 
 impl Inset {
+    #[cfg(test)]
     fn insert(&mut self, link: Link, visit: Option<Visit>) {
+        self.add(link.map(Junction::projected), visit);
+    }
+
+    fn add(&mut self, ends: [Junction; 2], visit: Option<Visit>) {
+        // Several ribs can quantize to the same endpoint. An ambiguous
+        // vertex has no unique preimage, even on a duplicate link.
+        for j in ends {
+            let at = self.adjacent.entry(j.sample.p).or_insert_with(|| Endpoint {
+                arms: Vec::new(),
+                native: Some(j.native),
+            });
+            if at.native != Some(j.native) {
+                at.native = None;
+            }
+        }
+        let link = ends.map(|j| j.sample);
         let mut key = link.map(|s| s.p);
         key.sort_unstable();
         match self.visited.entry(key) {
@@ -148,11 +196,38 @@ impl Inset {
             Entry::Vacant(entry) => {
                 entry.insert(visit);
                 for p in key {
-                    self.adjacent.entry(p).or_default().push(self.links.len());
+                    self.adjacent
+                        .get_mut(&p)
+                        .unwrap()
+                        .arms
+                        .push(self.links.len());
                 }
                 self.links.push(Some(link));
             }
         }
+    }
+
+    fn junction(&self, sample: Sample) -> Junction {
+        match self.adjacent.get(&sample.p).and_then(|at| at.native) {
+            Some(native) => Junction { sample, native },
+            None => Junction::projected(sample),
+        }
+    }
+
+    fn reduce(&self, mut chain: Chain) -> Chain {
+        // SkeletalTrapezoidation::addToolpathSegment supplies clockwise
+        // contours and counterclockwise holes to ExtrusionLine::simplify.
+        // Shell seams reverse every closed path, including center loops.
+        // Test short edges in that direction, then restore storage order.
+        let reverse = closed(&chain);
+        if reverse {
+            chain.reverse();
+        }
+        let mut out = simplify_with(&chain, |s| self.junction(s));
+        if reverse {
+            out.reverse();
+        }
+        out
     }
 
     fn visit(&self, a: Point, b: Point) -> Option<Visit> {
@@ -253,7 +328,7 @@ impl Inset {
             if p == start {
                 break;
             }
-            let arms = &self.adjacent[&p];
+            let arms = &self.adjacent[&p].arms;
             if arms.len() != 2 {
                 break;
             }
@@ -270,8 +345,8 @@ impl Inset {
         let branches: Vec<_> = self
             .adjacent
             .iter()
-            .filter(|(_, arms)| arms.len() != 2)
-            .flat_map(|(&p, arms)| arms.iter().map(move |&i| (p, i)))
+            .filter(|(_, at)| at.arms.len() != 2)
+            .flat_map(|(&p, at)| at.arms.iter().map(move |&i| (p, i)))
             .collect();
         for (start, edge) in branches {
             if self.links[edge].is_some() {
@@ -298,6 +373,8 @@ pub(super) struct Pass {
     /// First contributing site for an open odd arm, before simplification.
     pub arm_visit: Option<usize>,
     pub samples: Chain,
+    /// Retained loop vertices before taper subdivision, in working ticks.
+    pub native_loop: crate::Ring,
 }
 
 fn length(path: &[Sample]) -> f64 {
@@ -405,14 +482,14 @@ fn stitch(
 // Arachne/utils/ExtrusionLine.cpp:194–235. The source multiplies integral
 // lengths by integral spacings in its 10 nm coordinates. Reconstruct the
 // nearest such spacing from our unrounded skeleton samples.
-fn extrusion_area_error([a, b, c]: [Sample; 3], ac2: i128) -> i128 {
-    let [wa, wb, wc] = [a, b, c].map(|s| (s.spacing * GRID as f64).round() as i128);
+fn extrusion_area_error([a, b, c]: [Junction; 3], ac2: i128) -> i128 {
+    let [wa, wb, wc] = [a, b, c].map(|s| (s.sample.spacing * GRID as f64).round() as i128);
     let change = (wb - wa).abs().max((wc - wb).abs());
     if change == 0 {
         return 0;
     }
-    let ab = length_squared(a.p, b.p).isqrt();
-    let bc = length_squared(b.p, c.p).isqrt();
+    let ab = length_squared(a.native, b.native).isqrt();
+    let bc = length_squared(b.native, c.native).isqrt();
     if change == 1 {
         return ab.min(bc);
     }
@@ -432,78 +509,99 @@ const DEVIATION: i128 = (0.025 / MM_PER_UNIT) as i128;
 const AREA_ERROR: i128 = (2. / MM_PER_UNIT) as i128;
 
 fn length_squared(a: Point, b: Point) -> i128 {
-    let [dx, dy] = [0, 1].map(|axis| i128::from(a[axis] - b[axis]) * GRID);
+    let [dx, dy] = [0, 1].map(|axis| i128::from(a[axis] - b[axis]));
     dx * dx + dy * dy
+}
+
+fn forward([a, b, c]: [Point; 3]) -> bool {
+    let projection = (0..2)
+        .map(|k| i128::from(b[k] - a[k]) * i128::from(c[k] - a[k]))
+        .sum::<i128>();
+    projection > 0 && projection < length_squared(a, c)
+}
+
+// Line.hpp:90–111,192–193. Match the projection onto the infinite
+// line in double precision, including near equality at one micron.
+fn near_line(a: Point, b: Point, c: Point) -> bool {
+    let [ux, uy] = [0, 1].map(|i| (b[i] - a[i]) as f64);
+    let [vx, vy] = [0, 1].map(|i| (c[i] - a[i]) as f64);
+    let t = (ux * vx + uy * vy) / (vx * vx + vy * vy);
+    let (dx, dy) = (t * vx - ux, t * vy - uy);
+    (dx * dx + dy * dy).sqrt() <= GRID as f64
 }
 
 // ExtrusionLine.cpp:96–172. The short-edge test is directional. Its
 // reference point is the last retained junction, including across skips.
-fn removable(samples: [Sample; 3], area2: i128, local: i128) -> bool {
-    let [a, b, c] = samples.map(|s| s.p);
-    let base2 = length_squared(a, c);
-    // Keep reversals, including a zero-length chord. Extending the
-    // adjoining edges through a fold can erase a deposited return.
-    let projection = (0..2)
-        .map(|k| i128::from(b[k] - a[k]) * i128::from(c[k] - a[k]))
-        .sum::<i128>();
-    if projection <= 0 || projection * GRID * GRID >= base2 {
+fn removable(triple: [Junction; 3], area2: i128, local: i128) -> bool {
+    let native = triple.map(|j| j.native);
+    let printed = triple.map(|j| j.sample.p);
+    // Keep reversals on both grids, including zero-length chords. An
+    // intersection across a fold could erase a deposited return.
+    if !forward(native) || !forward(printed) {
         return false;
     }
 
-    // Studio compares a truncated *squared* height to scaled(0.001).
-    // Check the current junction separately to catch area cancellation.
-    let native = |area: i128| (area * GRID * GRID) as f64;
-    let height2 = (native(area2).powi(2) / base2 as f64) as i128;
-    let local2 = native(local).powi(2);
-    if height2 <= GRID
-        && local2 <= (GRID * GRID * base2) as f64
-        && extrusion_area_error(samples, base2) <= AREA_ERROR
-    {
+    let [a, b, c] = native;
+    let base2 = length_squared(a, c);
+    // Studio truncates the squared height. The second test prevents
+    // cancelling areas from hiding a deviation of the current point.
+    let height2 = ((area2 as f64).powi(2) / base2 as f64) as i128;
+    if height2 <= GRID && near_line(a, b, c) && extrusion_area_error(triple, base2) <= AREA_ERROR {
         return true;
     }
 
-    let incoming2 = length_squared(a, b);
-    if incoming2 >= RESOLUTION * RESOLUTION
+    if length_squared(a, b) >= RESOLUTION * RESOLUTION
         || height2 > DEVIATION * DEVIATION
         || length_squared(b, c) > 4 * RESOLUTION * RESOLUTION
+        || (local as f64).powi(2) > (DEVIATION * DEVIATION * base2) as f64
     {
-        // Studio may intersect the adjacent infinite lines at a tight
-        // fold before a long edge. Such folds retain both points here.
         return false;
     }
-    // Keep the existing local clearance and spacing bounds even when
-    // accumulated signed area cancels or the junction width jumps.
-    let [start, middle, end] = samples.map(|s| s.spacing);
-    let t = (incoming2 as f64 / base2 as f64).sqrt();
-    local2 <= (DEVIATION * DEVIATION * base2) as f64
-        && (start + (end - start) * t - middle).abs() <= DEVIATION as f64 / GRID as f64
+    // Preserve the local clearance and spacing bounds on the actual
+    // printed segments even when the native chord passes both tests.
+    let [a, b, c] = printed;
+    let [start, middle, end] = triple.map(|j| j.sample.spacing);
+    let t = (length_squared(a, b) as f64 / length_squared(a, c) as f64).sqrt();
+    let max = DEVIATION as f64 / GRID as f64;
+    (geometry::cross(a, b, c) as f64).powi(2) <= max * max * length_squared(a, c) as f64
+        && (start + (end - start) * t - middle).abs() <= max
 }
 
-// Remove diagram tessellation only where both the geometry and the
-// deposited width remain within the resolution of the generator.
-fn simplify(chain: &[Sample]) -> Vec<Sample> {
+fn simplify_with(chain: &[Sample], locate: impl Fn(Sample) -> Junction) -> Vec<Sample> {
     if chain.len() <= 2 || chain.len() == 3 && closed(chain) {
         return chain.to_vec();
     }
     let mut out = Vec::with_capacity(chain.len());
-    out.push(chain[0]);
-    // Keep the fan anchored at the last retained junction through both
-    // straight and short-edge removals.
+    let mut a = locate(chain[0]);
+    let mut b = locate(chain[1]);
+    out.push(a.sample);
+    // Anchor the entire fan at the last retained junction. Resolve each
+    // vertex once, before accumulating any signed areas.
     let mut area2 = 0;
-    for i in 1..chain.len() - 1 {
-        let a = out.last().unwrap();
-        let b = chain[i];
-        let c = chain[i + 1];
-        let local = geometry::cross(a.p, b.p, c.p);
+    let mut printed_area2 = 0;
+    for c in chain[2..].iter().copied().map(locate) {
+        let local = geometry::cross(a.native, b.native, c.native);
         area2 += local;
-        if removable([*a, b, c], area2, local) {
-            continue;
+        // A fan just inside the working-grid tolerance can exceed it
+        // after rounding. Keep the error bound on the printed fan too.
+        printed_area2 += geometry::cross(a.sample.p, b.sample.p, c.sample.p);
+        let limit2 = (DEVIATION as f64 / GRID as f64).powi(2)
+            * length_squared(a.sample.p, c.sample.p) as f64;
+        if (printed_area2 as f64).powi(2) > limit2 || !removable([a, b, c], area2, local) {
+            out.push(b.sample);
+            a = b;
+            area2 = 0;
+            printed_area2 = 0;
         }
-        out.push(b);
-        area2 = 0;
+        b = c;
     }
-    out.push(*chain.last().unwrap());
+    out.push(b.sample);
     out
+}
+
+#[cfg(test)]
+fn simplify(chain: &[Sample]) -> Vec<Sample> {
+    simplify_with(chain, Junction::projected)
 }
 
 pub(super) fn paths(
@@ -518,19 +616,29 @@ pub(super) fn paths(
         for i in 0..high.beads.len() {
             for site in edge.sites {
                 if let Some(mut link) = section(low, high, site, i) {
-                    let odd = edge.central && link.map(|s| s.p) == [snap(low.p), snap(high.p)];
-                    let side = geometry::cross(link[0].p, link[1].p, snap(site.projection(high.p)));
+                    let endpoints = link.map(|j| j.sample.p);
+                    // Both ribs of a single center bead must meet on the
+                    // same native nodes. Comparing a twice-rounded endpoint
+                    // to snap(node.p) can split an arm at a half-micron tie.
+                    let odd = edge.central
+                        && link.map(|j| j.native)
+                            == [
+                                NativeVertex::from_node(low).xy,
+                                NativeVertex::from_node(high).xy,
+                            ];
+                    let side =
+                        geometry::cross(endpoints[0], endpoints[1], snap(site.projection(high.p)));
                     // connectJunctions emits an odd segment only for the first
                     // trapezoid. PolylineStitcher leaves its open chain reversed,
                     // with that boundary site to the right of the stroke.
                     let visit = (side != 0).then(|| Visit {
                         order: site.visit_order(low, odd),
-                        from: link[usize::from(side > 0)].p,
+                        from: endpoints[usize::from(side > 0)],
                     });
                     if !odd && side > 0 {
                         link.reverse();
                     }
-                    layers.entry((i, odd)).or_default().insert(link, visit);
+                    layers.entry((i, odd)).or_default().add(link, visit);
                 }
             }
         }
@@ -549,15 +657,15 @@ pub(super) fn paths(
         for side in 0..6 {
             let angle = std::f64::consts::TAU * f64::from(side) / 6.;
             let p = snap(node.p + glam::DVec2::from_angle(angle) * (bead.width / 8.));
-            let sample = Sample {
+            let sample = Junction::projected(Sample {
                 p,
                 spacing: bead.width,
-            };
+            });
             if let Some(from) = previous {
                 layers
                     .entry((i, true))
                     .or_default()
-                    .insert([from, sample], None);
+                    .add([from, sample], None);
             }
             previous = Some(sample);
         }
@@ -583,7 +691,7 @@ pub(super) fn paths(
             {
                 continue;
             }
-            let reduced = simplify(&chain);
+            let reduced = layer.reduce(chain);
             let line: Vec<_> = reduced.iter().map(|p| p.p).collect();
             if line.len() < 2 || line[0] == *line.last().unwrap() && line.len() < 4 {
                 continue;
@@ -595,6 +703,11 @@ pub(super) fn paths(
                 depth,
                 odd,
                 arm_visit,
+                native_loop: if closed(&reduced) {
+                    reduced.iter().map(|&s| layer.junction(s).native).collect()
+                } else {
+                    vec![]
+                },
                 samples: reduced,
             });
         }
@@ -665,7 +778,19 @@ fn the_same_perpendicular_inset_keeps_a_half_micron_tie_across_ribs() {
                 maximum: false,
             });
             let projected = glam::DVec2::new(sign as f64 * 400. * (188.5 / radius), 0.);
-            assert_eq!(a.junction(b, 188.5, projected), [sign * 189, 0]);
+            assert_eq!(
+                a.junction(
+                    b,
+                    Bead {
+                        offset: 188.5,
+                        width: 377.
+                    },
+                    projected
+                )
+                .sample
+                .p,
+                [sign * 189, 0]
+            );
         }
     }
 }
@@ -683,7 +808,19 @@ fn bisectors_truncate_the_displacement_from_the_high_radius() {
         };
         let projected = glam::DVec2::new(sign as f64 * 116.493, 226.2);
         // 30,900 - trunc(30,900 * 31,150 / 50,000) = 11,650 ticks.
-        assert_eq!(high.junction(low, 188.5, projected), [sign * 117, 226]);
+        assert_eq!(
+            high.junction(
+                low,
+                Bead {
+                    offset: 188.5,
+                    width: 377.
+                },
+                projected
+            )
+            .sample
+            .p,
+            [sign * 117, 226]
+        );
     }
 }
 
@@ -700,7 +837,16 @@ fn nearly_level_bisectors_cannot_amplify_a_rounded_radius() {
     // A native tick would turn 3,504 µm into 3,500 µm on this shallow
     // bisector. Keep the unquantized crossing inside its cell.
     assert_eq!(
-        high.junction(low, 993.504, glam::DVec2::new(3504., 0.)),
+        high.junction(
+            low,
+            Bead {
+                offset: 993.504,
+                width: 377.
+            },
+            glam::DVec2::new(3504., 0.)
+        )
+        .sample
+        .p,
         [3504, 0]
     );
 }
@@ -736,12 +882,18 @@ fn the_bisector_and_both_ribs_snap_to_the_same_junction() {
     for site in edge.sites {
         assert!(section(&graph.nodes[lo], &graph.nodes[hi], site, 0).is_none());
     }
-    // A crossing exactly five microns below the peak stays distinct.
-    graph.nodes[hi].beads[0].offset = 395.;
+    graph.nodes[hi].beads[0].offset = 395.02;
     for site in edge.sites {
-        let [a, b] = section(&graph.nodes[lo], &graph.nodes[hi], site, 0).unwrap();
-        assert_eq!(a.p, [395, 395]);
-        assert_ne!(a.p, b.p);
+        assert!(section(&graph.nodes[lo], &graph.nodes[hi], site, 0).is_none());
+    }
+    for (offset, tick) in [(395.01, 39501), (395., 39500)] {
+        graph.nodes[hi].beads[0].offset = offset;
+        for site in edge.sites {
+            let [a, b] = section(&graph.nodes[lo], &graph.nodes[hi], site, 0).unwrap();
+            assert_eq!(a.native, [tick, tick]);
+            assert_eq!(a.sample.p, [395, 395]);
+            assert_ne!(a.sample.p, b.sample.p);
+        }
     }
 }
 
@@ -820,6 +972,93 @@ fn closing_a_one_micron_break_keeps_the_hole_after_the_outer_contour() {
     let arm = [point([500, 500]), point([500, 5500])];
     joined.insert(1, arm.to_vec());
     assert_eq!(starts(joined), [inner[1].p, arm[0].p, outer[1].p]);
+}
+
+#[test]
+fn closed_contours_are_simplified_in_extrusion_order_and_stored_canonically() {
+    let inset = Inset::default();
+    for (x, keep) in [(250, true), (850, false)] {
+        let points = [[0, 0], [x, 10], [1100, 0], [1100, 900], [0, 900], [0, 0]];
+        let chain = points.map(|p| Sample { p, spacing: 377. }).to_vec();
+        let reduced = inset.reduce(chain);
+        let ring: Vec<_> = reduced.iter().map(|j| j.p).collect();
+        assert_eq!(ring.contains(&points[1]), keep);
+        assert!(geometry::twice_area(&ring) > 0);
+        assert_eq!(ring.first(), ring.last());
+        assert_eq!(ring[0], points[0]);
+    }
+}
+
+#[test]
+fn simplification_uses_the_working_grid_before_output_rounding() {
+    // All coordinates here are 10 nm ticks. The two versions of each
+    // triple round to exactly the same printable vertices.
+    let count = |p: [Point; 3]| {
+        let junctions = p.map(|xy| Junction::new(xy, 377.));
+        let mut layer = Inset::default();
+        for &edge in junctions.array_windows() {
+            layer.add(edge, None);
+        }
+        let chain = layer.chains().pop().unwrap();
+        simplify_with(&chain, |s| layer.junction(s)).len()
+    };
+    for (delta, n) in [(10, 2), (11, 3)] {
+        assert_eq!(count([[0, 0], [100000, delta], [200000, 0]]), n);
+    }
+    // A truly straight diagonal can gain a bend on the printable grid.
+    assert_eq!(count([[0, 0], [100000, 51], [200000, 102]]), 2);
+    for (delta, n) in [(2500, 2), (2501, 3)] {
+        assert_eq!(count([[0, 0], [30000, delta], [60000, 0]]), n);
+    }
+    for (len, n) in [(99998, 2), (99999, 3)] {
+        assert_eq!(count([[0, 0], [30000, 500], [30000 + len, 500]]), n);
+    }
+}
+
+#[test]
+fn cumulative_deviation_still_fits_after_projection() {
+    // Removing both middle points gives a working-grid fan height of
+    // 24.93 µm, but at y = 19 µm the printable fan would reach 25.33.
+    let points = [[0, 0], [20000, 1870], [40000, 1870], [60000, 0]];
+    let mut layer = Inset::default();
+    for &edge in points.array_windows() {
+        layer.add(edge.map(|p| Junction::new(p, 377.)), None);
+    }
+    let chain = layer.chains().pop().unwrap();
+    let reduced = layer.reduce(chain);
+    assert_eq!(reduced.len(), 3);
+    assert_eq!(reduced[1].p, [400, 19]);
+}
+
+#[test]
+fn duplicate_link_cannot_choose_between_two_collapsed_junctions() {
+    let a = Junction::new([0, 0], 377.);
+    let b = Junction::new([100000, 11], 377.);
+    let other = Junction::new([100000, 10], 377.);
+    let c = Junction::new([200000, 0], 377.);
+    for pair in [[b, other], [other, b]] {
+        let mut layer = Inset::default();
+        for end in pair {
+            layer.add([a, end], None);
+        }
+        layer.add([b, c], None);
+        assert_eq!(layer.links.len(), 2);
+        let chain = layer.chains().pop().unwrap();
+        assert_eq!(layer.junction(chain[1]).native, [100000, 0]);
+        assert_eq!(simplify_with(&chain, |s| layer.junction(s)).len(), 2);
+    }
+}
+
+#[test]
+fn a_cancelled_fan_still_tests_the_current_junction_against_the_line() {
+    let kept = |points: [Point; 4]| {
+        let chain = points.map(|p| Sample { p, spacing: 377. });
+        simplify(&chain).len()
+    };
+    // The local projection is just over 100 ticks in the first case
+    // and exactly 100 in the second. Both signed fans sum to zero.
+    assert_eq!(kept([[0, 0], [197, 261], [301, 403], [498, 664]]), 3);
+    assert_eq!(kept([[0, 0], [74, 97], [301, 403], [375, 500]]), 2);
 }
 
 #[test]

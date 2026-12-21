@@ -2,7 +2,7 @@
 //! Bambu Studio v02.09.02.62, PerimeterGenerator.cpp 1399–1448 and
 //! Fill.cpp 864 (Bambu Lab, Prusa Research and contributors).
 use super::{FillBoundary, Finish, Limit};
-use crate::{Regions, stages::Normalize};
+use crate::{Regions, geometry::FineRegions, stages::Normalize};
 use pipeline::{Artifact, LayerPort, Result, Stage};
 
 pub(crate) struct BandLimit<'a> {
@@ -11,8 +11,16 @@ pub(crate) struct BandLimit<'a> {
     pub normal: Finish,
 }
 
+/// Keep the wall limit in its original coordinates for the intersection
+/// with each fill surface. The projected mask still limits emitted paths.
+#[derive(Default, Hash)]
+pub struct BandBoundary {
+    pub projected: Artifact<Regions>,
+    pub native: Artifact<FineRegions>,
+}
+
 impl BandLimit<'_> {
-    pub fn build(self, narrow: &LayerPort<Regions>) -> LayerPort<Regions> {
+    pub fn build(self, narrow: &LayerPort<Regions>) -> LayerPort<BandBoundary> {
         let Self {
             boundary,
             first,
@@ -46,20 +54,25 @@ impl BandLimit<'_> {
 struct WithoutOverlap;
 impl Stage for WithoutOverlap {
     type Input = Option<Artifact<(Artifact<FillBoundary>, Artifact<Finish>)>>;
-    type Output = Regions;
+    type Output = BandBoundary;
+    const VERSION: u32 = 2;
     const NAME: &'static str = "Band boundary";
     fn settings(&self) -> String {
         "Classic · exclude wall overlap on layers with narrow solids".into()
     }
-    fn run(&self, source: &Self::Input) -> Result<Regions> {
+    fn run(&self, source: &Self::Input) -> Result<BandBoundary> {
         let Some(source) = source else {
-            return Ok(vec![]);
+            return Ok(BandBoundary::default());
         };
         let (boundary, finish) = &**source;
-        finish.outline(boundary, Limit::Bands)?.into_regions()
+        let limit = finish.outline(boundary, Limit::Bands)?;
+        Ok(BandBoundary {
+            projected: Artifact::new(limit.projected_regions()?),
+            native: Artifact::new(limit.grid()),
+        })
     }
-    fn bytes(out: &Regions) -> usize {
-        Normalize::bytes(out)
+    fn bytes(out: &BandBoundary) -> usize {
+        Normalize::bytes(&out.projected) + out.native.bytes()
     }
 }
 
@@ -205,7 +218,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(run.stats(&limit.node).computed, miss);
                 assert_eq!(
-                    run.value.len(),
+                    run.value.projected.len(),
                     if i == 0 {
                         0
                     } else if percent == 15 {

@@ -38,6 +38,65 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Native band clipping and loop openings
+
+The [band and loop controls](x1c-validation.md#native-band-clipping-and-loop-openings)
+cover the original clipping boundary, junction positions, simplification
+direction and the choice of seam on a closed solid. Both independent
+listing readers used the same reference and 240 physical layers. Travel
+and retractions belong to the destination layer.
+
+| Studio routing | Our listing | Studio | Difference | Sum of absolute layer errors |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,042.015 | 119,052.251 | −10.236 | 91.467 |
+| Filament, mm | 3,859.908900 | 3,861.360010 | −1.451110 | 3.197846 |
+| Travel, mm | 28,746.849 | 28,730.056 | +16.793 | 780.393 |
+| Retraction pairs | 2,218 | 2,199 | +19 | 55 |
+
+Footprint intersection over union is **99.851297%**. The symmetric
+difference of **71.121 mm²** comprises 31.216 mm² only here and
+39.905 mm² only in Studio. A further 0.895 mm² of shared material
+differs in feature assignment. Features overlap, so their differences
+do not sum to the overall figure.
+
+| Feature | Intersection over union, % | Difference, mm² | Path error, mm | Filament error, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Bottom surface | 99.0647 | 1.804 | −1.519 | −0.059064 |
+| Bridge | 99.3170 | 13.377 | −18.087 | −1.068958 |
+| Floating vertical shell | 98.9674 | 21.765 | +27.937 | +0.385854 |
+| Gap infill | 99.5239 | 16.328 | −4.764 | −0.166027 |
+| Inner wall | 99.7227 | 37.189 | −1.428 | −0.045419 |
+| Internal solid infill | 99.6919 | 19.327 | +7.646 | +0.147005 |
+| Outer wall | 99.5719 | 58.678 | −6.866 | −0.210373 |
+| Overhang wall | 96.8327 | 3.178 | +5.700 | +0.189248 |
+| Sparse infill | 99.8043 | 14.704 | −19.205 | −0.636752 |
+| Top surface | 99.9361 | 1.376 | +0.350 | +0.013376 |
+
+Compared with [native bridge rims and narrow bands](#native-bridge-rims-and-narrow-bands),
+110 layer footprints improved, 42 worsened and 88 were unchanged.
+Absolute extrusion and filament errors by layer rose slightly, even as
+their net errors fell. Splitting each layer by feature gives absolute
+errors of 109.715 mm of path and 3.879792 mm of filament.
+
+Travel fell by 106.150 mm. Across the layers we travel 398.593 mm
+farther on some and 381.800 mm less on others. The largest remaining
+errors are +64.191 mm on layer 2 and −42.142 mm on layer 73. The
+previously divergent openings on layers 82 and 91 now give closer
+routes. Layer 195 went the other way and gained a retraction.
+
+| Destination layer | Previous travel, mm | Current travel, mm | Studio travel, mm |
+| --- | ---: | ---: | ---: |
+| 82 | 178.787 | 157.758 | 157.836 |
+| 91 | 154.145 | 142.483 | 143.817 |
+| 195 | 112.017 | 92.002 | 110.198 |
+| 198 | 87.510 | 64.021 | 64.378 |
+
+Default **Shorter** routing traveled 27,600.578 mm with 2,157 pairs.
+Both listings deposited the same 135,852 segments. Neither had detached
+or cantilever layers, and all 1,527 bridge moves passed contact checks.
+A shutdown template edit reused all 240 layers of narrow strokes, solid
+strokes, solid continuity and shell seams.
+
 ### Native bridge rims and narrow bands
 
 The [geometry controls and 84-part comparison](x1c-validation.md#native-bridge-rims-and-narrow-bands)

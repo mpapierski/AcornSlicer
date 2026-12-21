@@ -19,7 +19,8 @@ pub(super) struct Generate {
 
 #[derive(Hash)]
 pub(super) struct Inputs {
-    pub bands: Artifact<super::BandPaths>,
+    pub bands: Artifact<SolidPaths>,
+    pub groups: Artifact<Vec<super::bands::Group>>,
     /// Only projected rasters need to read the original wall boundary.
     pub interior: Option<Artifact<Regions>>,
     pub lower: Option<Artifact<Regions>>,
@@ -48,6 +49,7 @@ impl Stage for Generate {
         let mut draft = SolidDraft::default();
         let Some(Inputs {
             bands,
+            groups,
             interior,
             lower,
             contact,
@@ -80,7 +82,7 @@ impl Stage for Generate {
                 None => geometry::BandContact::new(mask),
             });
         let mut unsupported = None;
-        for group in &bands.groups {
+        for group in groups.iter() {
             let part = &group.part;
             let vertical = if let Some(contact) = &contact {
                 contact.touches(part)?
@@ -94,7 +96,7 @@ impl Stage for Generate {
                 let paths = &mut draft.raw;
                 let first = paths.paths.len();
                 for index in band.traversal(vertical) {
-                    let original = &bands.raw.paths[index];
+                    let original = &bands.paths[index];
                     let mut path = original.clone();
                     // FillConcentricInternal orders every opening of an
                     // island together. Floating tracks follow the local

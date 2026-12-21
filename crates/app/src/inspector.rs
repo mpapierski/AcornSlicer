@@ -70,7 +70,11 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
             .sub_top
             .as_ref()
             .map_or(&b.solids.paths.node, |p| &p.node),
-        Feature::BandInterior => f.regions(b).map_or(&b.raw_interior.node, |p| &p.node),
+        Feature::BandInterior => b
+            .solids
+            .band_boundary
+            .as_ref()
+            .map_or(&b.raw_interior.node, |p| &p.node),
         Feature::NarrowArea => b
             .solids
             .areas
@@ -806,7 +810,18 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
             }
         }
         Feature::BandInterior => {
-            info = info.child(hint("Classic opens the remaining wall area and excludes overlap for narrow bands. Empty layers skip this calculation."));
+            if let Some(limit) = b
+                .solids
+                .band_boundary
+                .as_ref()
+                .and_then(|p| r.run.layer_output(p, id))
+            {
+                info = info.child(prop_row(
+                    "Limit · 10 nm",
+                    limit.native.fingerprint().short(),
+                ));
+            }
+            info = info.child(hint("Classic clips narrow bands before rounding. The visible mask limits printable paths. Empty layers skip this calculation."));
         }
         Feature::NarrowArea => {
             if let Some(areas) = b
@@ -821,6 +836,12 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                         .child(hint(
                             "Bridge masks take priority before narrow solid islands are identified.",
                         ));
+                }
+                if areas.native_band_islands() > 0 {
+                    info = info.child(prop_row(
+                        "Band contours · 10 nm",
+                        areas.native_band_islands().to_string(),
+                    ));
                 }
                 if areas.native_row_islands() > 0 {
                     info = info.child(prop_row(
@@ -846,6 +867,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
             }
             info = info
                 .child(prop_row("Variable-width islands", bands.variable_islands.to_string()))
+                .child(prop_row("Original loops", bands.fitted_loops().to_string()))
                 .child(prop_row("Offset islands", bands.offset_islands.to_string()))
                 .child(prop_row("Below threshold", bands.filtered_islands.to_string()))
                 .child(hint("The band shape sets the bead count. Changes can merge across a fork only when every arm allows it. Solid strokes checks support on the layer below."));

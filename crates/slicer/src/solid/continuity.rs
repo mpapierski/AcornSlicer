@@ -166,7 +166,7 @@ impl SolidDraft {
 pub(super) fn build(
     draft: &LayerPort<SolidDraft>,
     sub_top: Option<&LayerPort<Regions>>,
-    contours: &LayerPort<super::grouping::RowContours>,
+    contours: &LayerPort<super::grouping::SourceContours>,
     interior: &LayerPort<Regions>,
     walls: &LayerPort<WallPaths>,
     [first, normal]: [Line; 2],

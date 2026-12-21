@@ -156,10 +156,14 @@ pub struct SolidAreas {
     pub narrow: Artifact<Regions>,
     /// Covered rows on the original solid grid, separate from exposed skin.
     pub internal: Artifact<Regions>,
-    row_contours: Artifact<grouping::RowContours>,
+    row_contours: Artifact<grouping::SourceContours>,
+    band_contours: Artifact<grouping::SourceContours>,
 }
 
 impl SolidAreas {
+    pub fn native_band_islands(&self) -> usize {
+        self.band_contours.len()
+    }
     pub fn native_row_islands(&self) -> usize {
         self.row_contours.len()
     }
@@ -196,7 +200,7 @@ impl Stage for Classified {
     type Input = (Artifact<Areas>, Artifact<grouping::Covered>);
     type Output = SolidAreas;
     const NAME: &'static str = "Internal solids";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         if self.detect_narrow {
             "Buried material · bridge cuts and rims · 3 mm inset on 10 nm grid"
@@ -207,7 +211,7 @@ impl Stage for Classified {
     }
     fn run(&self, (skins, covered): &Self::Input) -> Result<SolidAreas> {
         let (all, source) = covered.group()?;
-        let (narrow, contours) = grouping::classify(&all, source, self.detect_narrow)?;
+        let (narrow, contours, bands) = grouping::classify(&all, source, self.detect_narrow)?;
         let internal = if narrow.is_empty() {
             all
         } else {
@@ -216,6 +220,7 @@ impl Stage for Classified {
         Ok(SolidAreas {
             grouped_bridges: covered.has_cuts(),
             row_contours: Artifact::new(contours),
+            band_contours: Artifact::new(bands),
             top: skins.0.clone(),
             bottom: skins.1.clone(),
             narrow: Artifact::new(narrow),
@@ -227,6 +232,7 @@ impl Stage for Classified {
             + out
                 .row_contours
                 .iter()
+                .chain(out.band_contours.iter())
                 .map(|(mask, rim)| {
                     size_of::<(Regions, Artifact<geometry::FineRegions>)>()
                         + Normalize::bytes(mask)
@@ -307,6 +313,7 @@ impl Stage for Narrow {
         Ok(SolidAreas {
             grouped_bridges: false,
             row_contours: Artifact::default(),
+            band_contours: Artifact::default(),
             top,
             bottom: remainder(bottom)?,
             narrow: Artifact::new(narrow),
@@ -419,6 +426,7 @@ pub struct SolidBranch {
     pub sub_top: Option<LayerPort<Regions>>,
     pub narrow: Option<LayerPort<Regions>>,
     /// Classic wall limit on layers with fitted narrow solids.
+    pub band_boundary: Option<LayerPort<crate::BandBoundary>>,
     pub band_interior: Option<LayerPort<Regions>>,
     /// Widths and centrelines before lower-layer support classification.
     pub bands: Option<LayerPort<BandPaths>>,
@@ -484,6 +492,7 @@ impl SolidOptions {
                 rim,
                 areas: None,
                 narrow: None,
+                band_boundary: None,
                 band_interior: None,
                 sub_top: None,
                 bands: None,
@@ -525,19 +534,32 @@ impl SolidOptions {
             nozzle_um: self.nozzle_um,
         };
         let internal = areas.select("Covered fill", |a| &a.internal);
-        let band_interior = band_limit
+        let band_boundary = band_limit
             .filter(|_| self.narrow && fitted)
             .map(|limit| limit.build(&narrow));
+        let band_interior = band_boundary
+            .as_ref()
+            .map(|b| b.select("Band mask", |b| &b.projected));
         let bands = self.narrow.then(|| {
-            narrow
-                .zip(band_interior.as_ref().unwrap_or(interior))
-                .derive("Narrow material", |(mask, bound)| {
-                    (!mask.is_empty()).then(|| (mask.clone(), bound.clone()))
+            let masks = narrow.zip(band_interior.as_ref().unwrap_or(interior));
+            let material = if let Some(boundary) = &band_boundary {
+                let detail = boundary
+                    .select("Band limit detail", |b| &b.native)
+                    .zip(&areas.select("Band contours", |a| &a.band_contours));
+                masks
+                    .zip(&detail)
+                    .derive("Narrow material", |(masks, detail)| {
+                        bands::Material::select(masks, Some(detail.clone()))
+                    })
+            } else {
+                masks.derive("Narrow material", |masks| {
+                    bands::Material::select(masks, None)
                 })
-                .map_first(
-                    bands::Build(contours(self.first)),
-                    bands::Build(contours(self.normal)),
-                )
+            };
+            material.map_first(
+                bands::Build(contours(self.first)),
+                bands::Build(contours(self.normal)),
+            )
         });
         let band_paths = bands
             .clone()
@@ -569,7 +591,8 @@ impl SolidOptions {
                 let lower = below.as_ref().filter(|_| has_bands);
                 let ((area, direction), interior) = (&*raster.0, &raster.1);
                 (has_bands || !area.is_empty()).then(|| concentric::Inputs {
-                    bands: bands.clone(),
+                    bands: bands.raw.clone(),
+                    groups: bands.groups.clone(),
                     interior: (!fitted && !area.is_empty()).then(|| interior.clone()),
                     lower: lower.map(|r| r.0.clone()),
                     contact: lower.and_then(|r| r.1.clone()),
@@ -602,6 +625,7 @@ impl SolidOptions {
         let raw = seam_walks.map(|walks| walks.window(-1..=-1, Boundary::Empty).unwrap());
         let seamed = floating::seams(
             &paths,
+            &band_paths.select("Original loop junctions", |b| &b.openings),
             &previous,
             raw.as_ref().unwrap_or(&strands),
             self.nozzle_um,
@@ -618,6 +642,7 @@ impl SolidOptions {
             rim,
             areas: Some(areas),
             narrow: Some(narrow),
+            band_boundary,
             band_interior,
             sub_top,
             bands,

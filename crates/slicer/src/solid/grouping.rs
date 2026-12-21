@@ -113,7 +113,7 @@ impl Covered {
 
 /// Native contours keyed by the complete printed island, holes included.
 /// A split or a change to any hole makes the lookup miss conservatively.
-pub(super) type RowContours = std::collections::BTreeMap<Regions, Artifact<FineRegions>>;
+pub(super) type SourceContours = std::collections::BTreeMap<Regions, Artifact<FineRegions>>;
 
 /// Studio tests each parent with its holes before clipping against the
 /// no-overlap mask. Keep the matching original for the two turn offsets
@@ -122,7 +122,7 @@ pub(super) fn classify(
     all: &Regions,
     source: Option<FinePolygons>,
     detect: bool,
-) -> Result<(Regions, RowContours)> {
+) -> Result<(Regions, SourceContours, SourceContours)> {
     let mut originals = std::collections::BTreeMap::new();
     if let Some(source) = source {
         for part in source.grid().components() {
@@ -140,7 +140,8 @@ pub(super) fn classify(
         }
     }
     let mut narrow = vec![];
-    let mut contours = RowContours::new();
+    let mut contours = SourceContours::new();
+    let mut bands = SourceContours::new();
     for part in geometry::components(all) {
         // Merges, splits, collapsed holes and duplicate projections have
         // no unique owner. Test the actual printed island in that case.
@@ -151,6 +152,9 @@ pub(super) fn classify(
                 None => FinePolygons::new(&part),
             };
             if mask.miter(-(super::NARROW_RADIUS_UM as f64))?.is_empty() {
+                if let Some(native) = native {
+                    bands.insert(part.clone(), Artifact::new(native));
+                }
                 narrow.extend(part);
                 continue;
             }
@@ -159,7 +163,7 @@ pub(super) fn classify(
             contours.insert(part, Artifact::new(native));
         }
     }
-    Ok((geometry::normalize(&narrow)?, contours))
+    Ok((geometry::normalize(&narrow)?, contours, bands))
 }
 
 #[cfg(test)]
@@ -308,7 +312,8 @@ mod tests {
         assert_eq!(all.len(), 2);
         // Two narrow halves now form one wide square. The unrelated
         // 6.0001 mm island retains its unique source and tiny core.
-        let (narrow, contours) = classify(&all, Some(source), true).unwrap();
+        let (narrow, contours, bands) = classify(&all, Some(source), true).unwrap();
+        assert!(bands.is_empty());
         assert!(narrow.is_empty());
         assert_eq!(contours.len(), 1);
         assert!(contours.contains_key(&vec![rect(13000, 0, 19000, 9000)]));
