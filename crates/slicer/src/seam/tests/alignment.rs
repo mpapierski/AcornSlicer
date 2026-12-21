@@ -17,8 +17,8 @@ fn stages(layers: Vec<Vec<Wall>>) -> SeamStages {
     );
     build(
         &source(Mesh::new()),
-        &walls,
-        &regions,
+        (&walls, None),
+        &on_section_grid(&regions),
         Default::default(),
         0.,
         SETTINGS,
@@ -213,8 +213,8 @@ fn smoothed_midpoints_split_edges_and_preserve_the_tail_gap() {
     let regions = stack(&tops, vec![vec![rect(3000, -1000, 7000, 1000)]; 8]);
     let stages = build(
         &source(Mesh::new()),
-        &walls,
-        &regions,
+        (&walls, None),
+        &on_section_grid(&regions),
         Default::default(),
         0.,
         SETTINGS,

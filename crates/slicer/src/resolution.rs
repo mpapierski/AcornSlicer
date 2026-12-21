@@ -242,16 +242,22 @@ fn contains(ring: &[Point], p: Point) -> bool {
 /// narrow-band pass can remove the initial vertex or move a corner, so
 /// unlike a wall simplification there is no fixed first vertex per ring.
 pub(crate) fn preserves_contours(original: &[Ring], reduced: &[Ring]) -> bool {
+    preserves_loops(original, reduced, |ring| ring)
+}
+
+fn preserves_loops<T>(original: &[T], reduced: &[T], points: impl Fn(&T) -> &[Point]) -> bool {
     if original.len() != reduced.len() {
         return false;
     }
     let mut edges = Vec::new();
     for (wall, (source, ring)) in original.iter().zip(reduced).enumerate() {
+        let (source, ring) = (points(source), points(ring));
         if ring.len() < 3 || area(ring).signum() != area(source).signum() {
             return false;
         }
         if ring != source {
             for (other, hole) in original.iter().enumerate() {
+                let hole = points(hole);
                 if wall != other && contains(ring, hole[0]) != contains(source, hole[0]) {
                     return false;
                 }
@@ -268,7 +274,7 @@ pub(crate) fn preserves_contours(original: &[Ring], reduced: &[Ring]) -> bool {
             });
         }
     }
-    !crosses(&mut edges, |i| reduced[i].len())
+    !crosses(&mut edges, |i| points(&reduced[i]).len())
 }
 
 impl Stage for WallResolution {
@@ -538,54 +544,125 @@ fn project(
     }
 }
 
+fn seam_indices(closed: &[Point], tolerance: f64, mut cuts: Vec<usize>) -> Vec<usize> {
+    let n = closed.len() - 1;
+    cuts.extend([0, n]);
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut kept = Vec::new();
+    for &[a, b] in cuts.array_windows() {
+        crate::geometry::visit_simplified(&closed[a..=b], tolerance, false, |j| {
+            if a + j < b {
+                kept.push(a + j);
+            }
+        });
+    }
+    if kept.len() < 3 {
+        (0..n).collect()
+    } else {
+        kept
+    }
+}
+
+/// Opening candidates and their 10 nm offsets. Only the projected
+/// contours participate in choosing the final printable edge.
+#[derive(Hash)]
+pub struct SeamGeometry {
+    pub paths: Artifact<WallPaths>,
+    pub(crate) detail: Artifact<crate::classic::WallDetail>,
+    /// Projected support intersections on the external contours.
+    pub crossings: Ring,
+}
+
+pub(crate) struct SeamSection {
+    pub points: Ring,
+    pub anchors: Vec<usize>,
+    pub crossings: usize,
+}
+
 impl WallResolution {
-    /// An opening is chosen from the original simplified perimeter. Select
-    /// its vertices before projecting the section samples to micrometres.
-    /// The indices and transition anchors have the same meaning on both
-    /// grids. A split or ambiguous loop has no native correspondence.
+    /// Resolve openings on the source contour. Reuse the fitted arc
+    /// boundaries unless a support intersection changed the samples.
     pub(crate) fn seam_contours(
         &self,
         samples: &WallSamples,
         transitions: &crate::WallTransitions,
         arc_ends: &[Vec<usize>],
-    ) -> Result<WallPaths> {
-        self.select(&samples.paths, |i, wall| {
-            let n = wall.points.len();
-            if wall.depth > 0 || n <= 3 || self.max_deviation_um == 0 {
-                return simplify(&wall.points, self.max_deviation_um, None, Vec::new());
+        mut sections: std::collections::BTreeMap<usize, SeamSection>,
+    ) -> Result<SeamGeometry> {
+        let scale = crate::geometry::FinePolygons::UNITS_PER_UM;
+        let tolerance = f64::from(self.max_deviation_um);
+        let mut loops = Vec::with_capacity(samples.paths.loops.len());
+        let mut detail = crate::classic::WallDetail::default();
+        let mut crossings = Vec::new();
+        for (i, wall) in samples.paths.loops.iter().enumerate() {
+            if wall.points.len() < 3 {
+                return Err("Wall has fewer than three vertices".into());
             }
-            // ArcFitter::do_arc_fitting_and_simplify preserves every
-            // support and arc boundary, even for arcs that later need
-            // a linear fallback on the printable grid.
-            let mut cuts = arc_ends[i].clone();
-            cuts.extend(transitions.for_wall(i));
-            cuts.extend([0, n]);
-            cuts.sort_unstable();
-            cuts.dedup();
-            let tolerance = f64::from(self.max_deviation_um);
-            let (mut ring, tolerance) =
-                match samples.detail.restore(i, &wall.points, samples.origin) {
-                    Some(ring) => (
-                        ring,
-                        tolerance * crate::geometry::FinePolygons::UNITS_PER_UM as f64,
-                    ),
-                    None => (wall.points.clone(), tolerance),
-                };
-            ring.push(ring[0]);
-            let mut kept = Vec::new();
-            for &[a, b] in cuts.array_windows() {
-                crate::geometry::visit_simplified(&ring[a..=b], tolerance, false, |j| {
-                    if a + j < b {
-                        kept.push(a + j);
+            let project = |p: Point| p.map(|x| (x as f64 / scale as f64).round() as i64);
+            let (points, native) = if wall.depth > 0 || tolerance == 0. {
+                let kept = simplify(&wall.points, self.max_deviation_um, None, Vec::new());
+                (kept.into_iter().map(|j| wall.points[j]).collect(), vec![])
+            } else if let Some(section) = sections.remove(&i) {
+                let mut ring = section.points;
+                let mut cuts = section.anchors;
+                crossings.extend(cuts[..section.crossings].iter().map(|&j| project(ring[j])));
+                ring.push(ring[0]);
+                cuts.extend([0, ring.len() - 1]);
+                cuts.sort_unstable();
+                cuts.dedup();
+                if wall.width_um > 2 * i64::from(self.max_deviation_um) {
+                    let mut arcs = Vec::new();
+                    for &[a, b] in cuts.array_windows() {
+                        for fit in crate::classic::fine_wall_arcs(&ring[a..=b], tolerance) {
+                            arcs.extend([a + fit.start, a + fit.end]);
+                        }
                     }
-                });
-            }
-            if kept.len() < 3 {
-                (0..n).collect()
+                    cuts.extend(arcs);
+                }
+                let native: Ring = seam_indices(&ring, tolerance * scale as f64, cuts)
+                    .into_iter()
+                    .map(|j| ring[j])
+                    .collect();
+                let mut projected: Ring = native.iter().copied().map(project).collect();
+                projected.dedup();
+                if projected.first() == projected.last() {
+                    projected.pop();
+                }
+                (projected, native)
             } else {
-                kept
-            }
-        })
+                let mut cuts = arc_ends[i].clone();
+                cuts.extend(transitions.for_wall(i));
+                let (mut ring, units) = match samples.detail.restore(i, &wall.points, [0; 2]) {
+                    Some(ring) => (ring, scale),
+                    None => (wall.points.clone(), 1),
+                };
+                ring.push(ring[0]);
+                let kept = seam_indices(&ring, tolerance * units as f64, cuts);
+                let points = kept.iter().map(|&j| wall.points[j]).collect();
+                let native = if units == scale {
+                    kept.iter().map(|&j| ring[j]).collect()
+                } else {
+                    vec![]
+                };
+                (points, native)
+            };
+            detail.push_retained(&points, &native);
+            loops.push(Wall { points, ..*wall });
+        }
+        if preserves_loops(&samples.paths.loops, &loops, |w| &w.points) {
+            Ok(SeamGeometry {
+                paths: Artifact::new(WallPaths { loops }),
+                detail: Artifact::new(detail),
+                crossings,
+            })
+        } else {
+            Ok(SeamGeometry {
+                paths: samples.paths.clone(),
+                detail: samples.detail.clone(),
+                crossings: vec![],
+            })
+        }
     }
 
     pub(crate) fn apply(
@@ -746,9 +823,9 @@ mod tests {
             .unwrap();
         assert_eq!(&fitted.arc_ends[0][..2], &[1, 11]);
         let contours = resolution
-            .seam_contours(&samples, &cuts, &fitted.arc_ends)
+            .seam_contours(&samples, &cuts, &fitted.arc_ends, Default::default())
             .unwrap();
-        assert_eq!(&contours.loops[0].points[..13], &points[..13]);
+        assert_eq!(&contours.paths.loops[0].points[..13], &points[..13]);
         assert!(!fitted.seams.loops[0].points.contains(&points[1]));
     }
 

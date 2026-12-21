@@ -45,12 +45,23 @@ pub struct SeamStages {
     pub targets: LayerPort<Vec<Point>>,
 }
 
+pub(crate) fn on_section_grid(
+    regions: &LayerPort<Regions>,
+) -> LayerPort<crate::geometry::FineRegions> {
+    regions.derive("Section grid", |r| {
+        crate::geometry::FineRegions::from_regions(r)
+    })
+}
+
 /// Supply the simplified wall loops before any overhang band splits and
 /// the same Z translation as Cut. XY placement never enters this branch.
 pub(crate) fn build(
     mesh: &Port<Source>,
-    walls: &LayerPort<WallPaths>,
-    regions: &LayerPort<Regions>,
+    (walls, contours): (
+        &LayerPort<WallPaths>,
+        Option<&LayerPort<crate::SeamGeometry>>,
+    ),
+    regions: &LayerPort<crate::geometry::FineRegions>,
     frame: crate::stages::SectionFrame,
     z_offset_mm: f32,
     settings: AlignedSettings,
@@ -63,7 +74,11 @@ pub(crate) fn build(
         nozzle_um: settings.nozzle_um,
         outer_um,
     };
-    let candidates = walls.map_first(
+    let detail = match contours {
+        Some(c) => c.select("Opening fractions", |g| &g.detail),
+        None => walls.context("Object-grid openings", |_, _| Default::default()),
+    };
+    let candidates = walls.zip(&detail).map_first(
         generate(widths.first_um.unwrap_or(widths.outer_um)),
         generate(widths.outer_um),
     );

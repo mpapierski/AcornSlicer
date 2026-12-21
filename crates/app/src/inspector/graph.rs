@@ -1570,7 +1570,9 @@ mod tests {
         assert!(!linked(WallBands, WallTransitions));
         assert!(!linked(WallBands, SeamContours));
         assert!(linked(SeamContours, SeamCandidates));
-        assert!(linked(Geometry(Regions), SeamScores));
+        assert!(linked(Geometry(SliceClosing), SeamContours));
+        assert!(linked(Geometry(SliceClosing), SeamScores));
+        assert!(!linked(Geometry(Regions), SeamScores));
         assert!(linked(SeamVisibility, SeamScores));
         assert!(linked(SeamCandidates, SeamScores));
         assert!(linked(SeamScores, SeamAlignment));
@@ -1638,6 +1640,7 @@ mod tests {
         assert!(linked(Geometry(SolidPaths), Islands));
         assert!(!linked(Geometry(SolidPaths), Order));
         assert!(linked(Geometry(Regions), BridgeCandidates));
+        assert!(linked(ClassicFill, BridgeCandidates));
         // Air bridges inspect banks before expansion. Internal bridges
         // and sparse guides still read the post-expansion partition.
         assert!(linked(Reinforce, BridgeCandidates));

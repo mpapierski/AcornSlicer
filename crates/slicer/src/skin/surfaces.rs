@@ -35,6 +35,20 @@ pub(crate) struct Faces {
     pub solid_pitch_um: i64,
 }
 
+/// PrintObject::detect_surfaces_type. Keep the untrimmed face available
+/// to consumers that need to form its complement before the fill clip.
+pub(crate) fn opened_face(
+    section: &FinePolygons,
+    adjacent: &Regions,
+    opening_um: i64,
+) -> Result<FinePolygons> {
+    let radius = opening_um as f64;
+    section
+        .difference(&FinePolygons::new(adjacent).safety()?)?
+        .grow(-radius)?
+        .grow(radius)
+}
+
 impl Stage for Prepare {
     type Input = (
         Artifact<(Artifact<Regions>, Artifact<super::Masks>)>,
@@ -66,11 +80,7 @@ impl Stage for Prepare {
             // the exposed face. Use Studio's safety offset and keep the
             // opening on the working grid through the interior clip.
             let here = FinePolygons::new(slices.at(0).expect("current layer"));
-            let adjacent = FinePolygons::new(other).safety()?;
-            let radius = self.opening_um as f64;
-            here.difference(&adjacent)?
-                .grow(-radius)?
-                .grow(radius)?
+            opened_face(&here, other, self.opening_um)?
                 .intersection(&FinePolygons::new(interior))?
                 .into_regions()
         };

@@ -2,6 +2,7 @@
 //! Adapted from Bambu Studio v02.09.02.62, LayerRegion.cpp 252–758,
 //! BridgeDetector.hpp 77–121 and PrincipalComponents2D.cpp
 //! (Bambu Lab, Prusa Research and contributors).
+mod through;
 use super::{
     BridgeDirection, BridgeSurface, Detection, FillAreas, Regions, SolidPitch, Surfaces, geometry,
 };
@@ -9,6 +10,7 @@ use crate::{Point, bridge::bounds};
 use geometry::FinePolygons;
 use pipeline::{Artifact, Result};
 use std::collections::{BTreeMap, BTreeSet};
+pub(super) use through::Through;
 
 // PrincipalComponents2D.cpp 13–137. Integrate first and second
 // moments over signed triangles. Clockwise holes subtract material.
@@ -159,23 +161,23 @@ fn direction(body: &Regions, banks: &Regions) -> Result<(BridgeDirection, bool)>
             normals.entry(key).or_insert([y / norm, -x / norm]);
         }
     }
+    Ok(best_normal(normals.into_values(), &floating).unwrap_or_else(|| (minor_axis(body), true)))
+}
+
+fn best_normal(
+    normals: impl Iterator<Item = [f64; 2]>,
+    floating: &[[f64; 2]],
+) -> Option<(BridgeDirection, bool)> {
     let score =
         |[nx, ny]: [f64; 2]| -> f64 { floating.iter().map(|[x, y]| (x * nx + y * ny).abs()).sum() };
-    Ok(normals
-        .into_values()
-        .min_by(|&a, &b| score(a).total_cmp(&score(b)))
-        .map_or_else(
-            || (minor_axis(body), true),
-            |[nx, ny]| {
-                // PI + atan2(-nx, ny). Keep the sign for the sweep
-                // separately from the half-turn angle used for grouping.
-                let angle = nx.atan2(-ny);
-                (
-                    BridgeDirection::radians(angle),
-                    angle.rem_euclid(std::f64::consts::TAU) >= std::f64::consts::PI,
-                )
-            },
-        ))
+    let [nx, ny] = normals.min_by(|&a, &b| score(a).total_cmp(&score(b)))?;
+    // PI + atan2(-nx, ny). Keep the sign for the sweep
+    // separately from the half-turn angle used for grouping.
+    let angle = nx.atan2(-ny);
+    Some((
+        BridgeDirection::radians(angle),
+        angle.rem_euclid(std::f64::consts::TAU) >= std::f64::consts::PI,
+    ))
 }
 
 struct Span {
@@ -254,6 +256,7 @@ impl Expansion {
         air: &Regions,
         interior: &Regions,
         fill: &FillAreas,
+        through: &Through,
     ) -> Result<Surfaces> {
         // Surface order matters. Each set of nearly parallel bridges
         // inherits its first member's heading. Keep the polygon sweep
@@ -318,13 +321,18 @@ impl Expansion {
                 .iter()
                 .flat_map(|&i| banks[i].iter().cloned())
                 .collect();
-            let anchors = if fill.internal.is_some() && span.banks.len() > 1 {
-                direction_banks(&span.body, &anchors)?
-            } else {
-                geometry::normalize(&anchors)?
+            (span.direction, span.reverse_sweep) = match through.heading(&span.body, &anchors)? {
+                Some(heading) => heading,
+                None => {
+                    let anchors = if fill.internal.is_some() && span.banks.len() > 1 {
+                        direction_banks(&span.body, &anchors)?
+                    } else {
+                        geometry::normalize(&anchors)?
+                    };
+                    let anchors = exposed_crossings(&span.body, anchors, &boundary)?;
+                    direction(&span.body, &anchors)?
+                }
             };
-            let anchors = exposed_crossings(&span.body, anchors, &boundary)?;
-            (span.direction, span.reverse_sweep) = direction(&span.body, &anchors)?;
             let group = clusters.entry(span.root).or_default();
             if let Some(other) = group.iter_mut().find(|other| {
                 let d = other.direction.0.abs_diff(span.direction.0);
@@ -731,7 +739,9 @@ mod tests {
             twice_shell: 200000,
             inner: SolidPitch(40000),
         };
-        let surfaces = finder.air_surfaces(&body, &interior, &fill).unwrap();
+        let surfaces = finder
+            .air_surfaces(&body, &interior, &fill, &Through::default())
+            .unwrap();
         // Both components receive seeds, so the complete bank selects
         // the minor axis. No exposed diagonal should override it.
         assert_eq!(surfaces.len(), 1);
@@ -761,7 +771,9 @@ mod tests {
             inner: SolidPitch(40000),
         };
         let axis = |fill: &FillAreas| {
-            let faces = finder.air_surfaces(&body, &interior, fill).unwrap();
+            let faces = finder
+                .air_surfaces(&body, &interior, fill, &Through::default())
+                .unwrap();
             assert_eq!(faces.len(), 1);
             faces[0].direction
         };
@@ -848,7 +860,11 @@ mod tests {
             twice_shell: 200000,
             inner: SolidPitch(41000),
         };
-        let run = || finder.air_surfaces(&air, &interior, &fill).unwrap();
+        let run = || {
+            finder
+                .air_surfaces(&air, &interior, &fill, &Through::default())
+                .unwrap()
+        };
         let result = run();
         assert_eq!(result.len(), 2);
         let at = |axis| {

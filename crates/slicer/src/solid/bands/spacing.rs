@@ -66,7 +66,9 @@ impl Strategy {
     }
 
     pub fn layout(self, thickness: f64, count: usize) -> Vec<Bead> {
-        if count == 0 {
+        // WideningBeadingStrategy::compute checks the input thickness
+        // even when a filtered transition has assigned a positive count.
+        if count == 0 || thickness < self.min_feature {
             return vec![];
         }
         if count == 1 {

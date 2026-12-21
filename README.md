@@ -279,7 +279,7 @@ per layer     contours + cut detail → optional slice closing → regions
               optional vertical shell ← adjacent faces + wall windows + optional fine Classic fill + sparse candidate
               reinforce fill ← fill partition + vertical shell
               optional external faces ← reinforced fill + interior
-              optional bridge seeds ← adjacent regions + current and preceding fill partitions
+              optional bridge seeds ← adjacent regions + current and preceding fill partitions + Classic fill for air spans
               next internal seeds + original sparse area → provisional sparse lines → optional guide contours → sparse guides
               sparse guides + guide contours + sparse grid → optional direction guides
               bridge areas ← seeds + preceding guides and direction detail + fill window + recent bridge footprints
@@ -301,8 +301,9 @@ per layer     contours + cut detail → optional slice closing → regions
               internal rows + walls + previous sparse, solid and bridge tracks → land bridges
 
 aligned only  object mesh → visibility
-              simplified walls + nozzle → seam candidates per layer
-              candidates + visibility + slice plane + current and previous regions → seam scores
+              wall samples + support cuts + arc boundaries + preceding slice → optional seam contours
+              seam contours or simplified walls + nozzle + external flow width → seam candidates per layer
+              candidates + visibility + slice plane + current and previous sections → seam scores
               all layer scores → object seam alignment → external targets per layer
               external targets + candidates + simplified walls → all wall targets per layer
 per layer     raw and simplified walls + preceding regions and unsplit paths + nozzle → optional wall bands
@@ -585,7 +586,11 @@ settings and use the Studio defaults when they are absent.
   boundary site visited determines the direction of the open chain.
   A short change in bead count can be absorbed only if the connected
   branches fit the replacement widths and return to the same threshold.
-  Terminal ends have a separate length check.
+  Across a narrow waist, the [central edge walk](crates/slicer/src/solid/bands/skeleton.rs)
+  follows short shoulders and level runs between matching zero-count
+  ends. A paired transition can disappear while the width check still
+  prevents extrusion through the subminimum section. Terminal ends
+  have a separate length check.
   **Solid strokes** checks long edges against the lower
   sparse region. For classified surfaces, a strand crossing a long edge
   splits the unsupported interval at its footprint. Where an unsupported
@@ -704,6 +709,11 @@ Speed. Bridge speed edits reuse geometry and deposited volumes.
   pass promotes that pocket to solid. [Clipped waves](crates/slicer/src/geometry/fine/waves.rs)
   grow anchors into adjacent material. The [direction search](crates/slicer/src/bridge/candidates/air.rs)
   uses unsupported edges or the area's short principal axis, subtracting holes.
+  On an [isolated span between two banks](crates/slicer/src/bridge/candidates/air/through.rs),
+  the direction vote intersects the open bottom face and its complement
+  separately with the 10 nm Classic fill. It requires the projected
+  island, face and both banks to match the classified masks. This keeps
+  rounding along a free edge from creating an apparent third support.
   At a junction shared by two anchor zones the direction test recovers a
   common bridge edge only when the rounded crossing lies on that edge
   within the coordinate grid. At the fill boundary, an exposed edge
@@ -714,7 +724,8 @@ Speed. Bridge speed edits reuse geometry and deposited volumes.
   Spans that reach the same patch of support can share a direction within
   10°. Other groups divide the contested area in quarter-pitch steps.
   After anchor allocation, higher directed angles get first claim on
-  residual overlap.
+  residual overlap. Bridge rows follow the same decreasing angle order
+  before the local route can reorder or reverse whole chains.
   See [Studio’s external surfaces](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/LayerRegion.cpp#L716-L875).
   For covered solids over sparse infill, the [internal pass](crates/slicer/src/bridge/candidates.rs)
   works on the 10 nm grid. It reserves three solid pitches beside
@@ -978,12 +989,15 @@ segments. Skins and bridge strands retain their own generators.
 **Aligned seams** follow [Studio's seam placer](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/SeamPlacer.cpp)
 for classic, single-region objects. With Classic overhang detection and
 wall simplification, [Seam contours](crates/slicer/src/overhang/seams.rs)
-reads the wall samples, **Support cuts** and the external arc boundaries
-from **Simplify walls**. It simplifies each straight or curved piece
-separately, on the 10 nm grid when every sample has a unique match.
-Support changes and arc endpoints remain available for openings.
-Nozzle diameter and resolution determine the geometry. Speed settings
-and overhang splits within an edge stay on the printable wall branch.
+reads the wall samples, **Support cuts**, the external arc boundaries
+from **Simplify walls** and the preceding closed slice. Orange markers
+show [intersections](crates/slicer/src/overhang/seams/sections.rs)
+with the inset and expanded support boundaries. On these loops Classic
+reclassifies the split edges before fitting and simplifying each section.
+Other loops reuse the external arc boundaries. Aligned seams retain
+the 10 nm positions of unambiguous samples for turns and distance
+queries. The selected opening projects onto the printable wall. Speed,
+minimum move length and contact checks stay on the printable branch.
 In Slices, **Visibility** shows how
 exposed each candidate is on the mesh. **Seam points** includes vertices
 and long-edge midpoints on external contours and holes. Midpoint spacing,

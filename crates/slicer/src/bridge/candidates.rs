@@ -127,12 +127,13 @@ struct Find {
 type Neighbours = (Artifact<Window<Regions>>, Artifact<Window<Current>>);
 type Current = (Artifact<Regions>, Artifact<FillAreas>);
 
-#[derive(Hash)]
+#[derive(Clone, Hash)]
 struct Inputs {
     current: Artifact<Current>,
     adjacent: Artifact<Neighbours>,
     air: Option<air::Expansion>,
     banks: Option<Artifact<FillAreas>>,
+    native: Option<(Artifact<FineRegions>, i64)>,
 }
 
 pub(super) fn build(
@@ -151,7 +152,8 @@ pub(super) fn build(
     // before growing the top faces and promoting small sparse remnants.
     // The projected banks matter only for an explicitly classified face
     // off the plate. Keep them out of every other candidate cache key.
-    here.zip(&slices.zip(&lower))
+    let inputs = here
+        .zip(&slices.zip(&lower))
         .zip(projected)
         .derive_with_settings(
             "Bridge inputs",
@@ -168,14 +170,30 @@ pub(super) fn build(
                     current: current.clone(),
                     adjacent: adjacent.clone(),
                     air: air.then_some(expansion),
+                    native: None,
                     banks: (air && projected.internal.is_some() && !projected.bottom.is_empty())
                         .then(|| projected.clone()),
                 }
             },
+        );
+    let inputs = if let Some(classic) = &opts.classic {
+        // Match skin::Prepare. Keep fine edits off every layer without
+        // a classified air face, including the first physical layer.
+        let opening_um = opts.outer.width_um / 10;
+        inputs.zip(classic).derive_with_settings(
+            "Air direction source",
+            format!("Classic fill · {} µm opening", opening_um),
+            move |(inputs, fill)| Inputs {
+                native: inputs.banks.as_ref().map(|_| (fill.clone(), opening_um)),
+                ..(**inputs).clone()
+            },
         )
-        .map(Find {
-            sparse_pitch: opts.over_sparse.then_some(pitch),
-        })
+    } else {
+        inputs
+    };
+    inputs.map(Find {
+        sparse_pitch: opts.over_sparse.then_some(pitch),
+    })
 }
 
 pub(super) fn dense(fill: &FillAreas) -> Result<Regions> {
@@ -191,7 +209,7 @@ impl Stage for Find {
     type Input = Inputs;
     type Output = BridgeCandidates;
     const NAME: &'static str = "Bridge candidates";
-    const VERSION: u32 = 18;
+    const VERSION: u32 = 19;
     fn settings(&self) -> String {
         match self.sparse_pitch {
             Some(p) => format!("air and sparse · {:.2} µm sparse support pitch", p.um()),
@@ -229,7 +247,18 @@ impl Stage for Find {
             // body looks fully anchored and gets the wrong direction.
             let banks = input.banks.as_deref().unwrap_or(fill);
             let expansion = input.air.ok_or("Missing air bridge settings")?;
-            out.external = Artifact::new(expansion.air_surfaces(air, interior, banks)?);
+            let through = if let Some((classic, opening)) = &input.native {
+                air::Through::new(
+                    classic,
+                    slices.at(0).expect("current layer"),
+                    below,
+                    interior,
+                    *opening,
+                )?
+            } else {
+                air::Through::default()
+            };
+            out.external = Artifact::new(expansion.air_surfaces(air, interior, banks, &through)?);
         }
         if let Some(pitch) = self.sparse_pitch
             && !prev.sparse.is_empty()
@@ -339,6 +368,77 @@ mod tests {
         let schedule = LayerSchedule::new(vec![200, 400]).unwrap();
         let layers = LayerStack::new(schedule, vec![Artifact::new(a), Artifact::new(b)]).unwrap();
         Port::source("Stack", Artifact::new(layers)).layers()
+    }
+
+    #[test]
+    fn only_air_directions_read_fine_fill_and_restore_on_undo() {
+        let inside = rect(0, 0, 1000, 8000);
+        let mut below = rect(-500, -500, 2000, 1500);
+        below.extend(rect(-500, 7000, 2000, 1500));
+        let regions = layers(below, rect(-500, -500, 2000, 9000));
+        let interior = layers(inside.clone(), inside.clone());
+        let mut banks = rect(0, 0, 1000, 1000);
+        banks.extend(rect(0, 7000, 1000, 1000));
+        let partition = layers(
+            FillAreas {
+                bottom: Artifact::default(),
+                internal: Some(Artifact::default()),
+                top: Artifact::default(),
+                sparse: Artifact::default(),
+            },
+            FillAreas {
+                bottom: Artifact::new(rect(0, 1000, 1000, 6000)),
+                internal: Some(Artifact::new(banks)),
+                top: Artifact::default(),
+                sparse: Artifact::default(),
+            },
+        );
+        let engine = Engine::new(1 << 20);
+        let shape = BeadShape::Rounded;
+        let mut original = None;
+        for (shift, angle, computed) in [(0, 90_000, 1), (-40, 90_003, 1), (0, 90_000, 0)] {
+            // Moving one corner 0.4 µm changes the native direction,
+            // while every public contour and expansion stays identical.
+            let fine = FinePolygons::new(&inside).project(|[x, y]| {
+                if x > 0 && y > 0 {
+                    [x + shift, y]
+                } else {
+                    [x, y]
+                }
+            });
+            assert_eq!(fine.projected_regions().unwrap(), inside);
+            let fine = fine.grid();
+            let opts = Detection {
+                guide_grid: None,
+                classic: Some(layers(fine.clone(), fine)),
+                settings: Default::default(),
+                solid: shape.line(420, 200),
+                bead_shape: shape,
+                layer_um: 200,
+                over_sparse: false,
+                walls: 2,
+                outer: shape.line(420, 200),
+                inner: shape.line(450, 200),
+            };
+            let candidates = build(&opts, &regions, &interior, &partition, &partition);
+            let evaluate = |layer| {
+                engine
+                    .evaluate(&candidates.at(LayerId(layer)), &AtomicBool::new(false))
+                    .unwrap()
+            };
+            assert_eq!(
+                evaluate(0).stats(&candidates.node).computed,
+                usize::from(original.is_none())
+            );
+            let run = evaluate(1);
+            assert_eq!(run.stats(&candidates.node).computed, computed);
+            let [surface] = run.value.external.as_slice() else {
+                panic!("expected one through-span")
+            };
+            assert_eq!((surface.direction.0, surface.reverse_sweep), (angle, false));
+            let mask = surface.area.fingerprint();
+            assert_eq!(mask, *original.get_or_insert(mask));
+        }
     }
 
     #[test]

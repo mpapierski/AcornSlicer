@@ -349,6 +349,15 @@ impl Skeleton {
     // nearly parallel stretches. Follow it uphill to the next central
     // edge or peak. Studio allows a one-bead change only over short gaps.
     fn restore_central(&mut self, s: Strategy) {
+        // SkeletalTrapezoidation.cpp:750–792, Point.hpp:349. Even a
+        // descending shoulder may continue the walk within a thin waist.
+        // Compare snapped endpoints with scaled<coord_t>(0.01).
+        const GRID: f64 = geometry::FinePolygons::UNITS_PER_UM as f64;
+        const SHORT: i64 = (0.01 / (0.001 / GRID)) as i64;
+        let short = |a: DVec2, b: DVec2| {
+            (a * GRID).round().distance_squared((b * GRID).round()) <= (SHORT * SHORT) as f64
+        };
+        let count = |node: &Node| s.count(node.radius * 2.);
         let mut uphill = vec![Vec::new(); self.nodes.len()];
         let mut incoming = vec![0; self.nodes.len()];
         for (i, e) in self.edges.iter().enumerate() {
@@ -362,30 +371,46 @@ impl Skeleton {
                 continue;
             }
             for (p, q) in [(a, b), (b, a)] {
-                if self.nodes[p].radius < self.nodes[q].radius {
+                let (from, to) = (&self.nodes[p], &self.nodes[q]);
+                if from.radius < to.radius
+                    || (count(from) == 0
+                        && count(to) == 0
+                        && (from.radius == to.radius || short(from.p, to.p)))
+                {
                     uphill[p].push((i, q));
                 }
             }
         }
-        let count = |node: &Node| s.count(node.radius * 2.);
         let mut track = vec![];
+        let mut seen = vec![usize::MAX; self.nodes.len()];
         for (a, degree) in incoming.into_iter().enumerate() {
-            if degree != 1 || count(&self.nodes[a]) == 0 {
+            if degree != 1 {
                 continue;
             }
+            let origin = count(&self.nodes[a]);
             let mut here = a;
             let mut length = 0.;
             track.clear();
-            // The medial graph has at most one rising continuation between
-            // central stretches. Leave ambiguous forks for propagation.
-            while let &[(edge, b)] = uphill[here].as_slice() {
-                if self.edges[edge].central {
+            // Level and short edges may be traversable in both directions.
+            // Exclude the incoming twin and stop at cycles or ambiguous forks.
+            let mut previous = None;
+            loop {
+                seen[here] = a;
+                let mut next = uphill[here].iter().filter(|&&(i, _)| Some(i) != previous);
+                let Some(&(edge, b)) = next.next() else { break };
+                if next.next().is_some()
+                    || self.edges[edge].central
+                    || seen[b] == a
+                    || self.nodes[b].radius == 0.
+                    || (origin == 0 && count(&self.nodes[b]) != 0)
+                {
                     break;
                 }
+                previous = Some(edge);
                 track.push((edge, b));
                 length += self.nodes[here].p.distance(self.nodes[b].p);
                 if self.nodes[b].central || self.nodes[b].maximum {
-                    let change = count(&self.nodes[a]).abs_diff(count(&self.nodes[b]));
+                    let change = origin.abs_diff(count(&self.nodes[b]));
                     if change == 0 || (length < 400. && change == 1) {
                         for &(i, q) in &track {
                             self.edges[i].central = true;
@@ -413,8 +438,8 @@ impl Skeleton {
             let [a, b] = e.ends;
             adjacent[a].push(b);
             adjacent[b].push(a);
-            // Keep multiple thresholds on one edge and subminimum caps.
-            if counts[a].abs_diff(counts[b]) != 1 || counts[a].min(counts[b]) == 0 {
+            // Keep multiple thresholds on one edge.
+            if counts[a].abs_diff(counts[b]) != 1 {
                 continue;
             }
             let reverse = counts[a] > counts[b];
@@ -444,11 +469,16 @@ impl Skeleton {
             for (prev, start, half_length) in [(low, high, after), (high, low, before)] {
                 let from = counts[start];
                 let to = counts[prev];
+                // A zero-count waist must return to one bead on every arm.
+                // Preserve isolated printable peaks and unpaired tip caps.
+                if to == 0 {
+                    continue;
+                }
                 // Only one centre bead, or the innermost pair, can
                 // absorb the difference with wall_distribution_count=1.
                 let allowed = 0.25 * s.nozzle * if to % 2 == 1 { 1. } else { 2. };
                 let mut paired = true;
-                let mut cap = true;
+                let mut cap = from != 0;
                 walk.push((prev, start, distance_to_mid(start, prev)));
                 seen[start] = true;
                 let mut at = 0;
@@ -626,6 +656,94 @@ fn paired_transitions_use_along_edge_distance_and_per_bead_tolerance() {
     // A deviation over the limit on either bead preserves both transitions.
     assert_eq!(counts(3000, 660, 400), [2, 1, 1, 2]);
     assert_eq!(counts(3000, 590, 760), [1, 2, 2, 1]);
+}
+
+#[test]
+fn subminimum_waist_filters_paired_ribs_without_bridging_it() {
+    let strategy = Strategy::new(
+        crate::bead::Line {
+            width_um: 420,
+            pitch_um: 377,
+        },
+        400,
+    );
+    let site = Site {
+        a: DVec2::ZERO,
+        b: xy([5000, 0]),
+        order: SiteOrder::default(),
+        cell: 0,
+    };
+    let waist = |dx: i64| {
+        let mut graph = Skeleton::default();
+        for p in [[0, 70], [1000, 40], [1000 + dx, 38], [2000, 44], [3000, 70]] {
+            let i = graph.add(xy(p), site);
+            if i > 0 {
+                graph.link(i - 1, i, [site, site], strategy);
+            }
+        }
+        graph.restore_central(strategy);
+        graph
+    };
+    // Both central ends have zero beads, so the 400 µm change limit
+    // does not apply. Enter the waist over a short descending shoulder.
+    let mut paired = waist(5);
+    assert!(paired.edges.iter().all(|e| e.central));
+    assert_eq!(paired.counts(strategy), [1; 5]);
+    paired.distribute(strategy);
+    assert_eq!(paired.nodes.len(), 5);
+    assert!(paired.nodes[1..4].iter().all(|n| n.beads.is_empty()));
+    assert_eq!(paired.nodes[0].beads.len(), 1);
+    assert_eq!(paired.nodes[4].beads.len(), 1);
+
+    // A longer descent from either side leaves the two tip caps separate.
+    let mut separate = waist(10);
+    assert_eq!(separate.counts(strategy), [1, 0, 0, 0, 1]);
+    separate.distribute(strategy);
+    assert_eq!(separate.nodes.len(), 9);
+}
+
+#[test]
+fn narrow_strip_only_crosses_a_printable_waist() {
+    let strategy = Strategy::new(
+        crate::bead::Line {
+            width_um: 420,
+            pitch_um: 377,
+        },
+        400,
+    );
+    let strips = |waist: i64| {
+        let island = vec![vec![
+            [0, 0],
+            [3000, 0],
+            [3000, 140],
+            [2500, 140],
+            [1800, waist],
+            [1200, waist],
+            [500, 140],
+            [0, 140],
+        ]];
+        let mut graph = Skeleton::build(&island, strategy).unwrap();
+        graph.distribute(strategy);
+        let lines = super::junctions::paths(&graph, &island, 377)
+            .unwrap()
+            .unwrap();
+        let mut limits = Vec::new();
+        for line in lines {
+            assert!(line.odd);
+            let x = line.samples.iter().map(|s| s.p[0]);
+            limits.push((x.clone().min().unwrap(), x.max().unwrap()));
+        }
+        limits.sort_unstable();
+        limits
+    };
+    // Paired 1 → 0 → 1 changes should stop both arms at the shoulders.
+    let separate = strips(80);
+    assert_eq!(separate.len(), 2);
+    assert!(separate[0].1 <= 500 && separate[1].0 >= 2500);
+    // At the minimum width the same outline supports one continuous line.
+    let continuous = strips(100);
+    assert_eq!(continuous.len(), 1);
+    assert!(continuous[0].0 < 500 && continuous[0].1 > 2500);
 }
 
 #[test]

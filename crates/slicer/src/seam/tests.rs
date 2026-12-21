@@ -153,7 +153,7 @@ fn external_loops_include_holes_ccw_and_midpoints_but_skip_insets() {
         nozzle_um: 400,
         outer_um: 400,
     };
-    let c = generate.run(&paths).unwrap();
+    let c = generate.generate(&paths, &Default::default()).unwrap();
     assert_eq!(c.perimeters.len(), 2);
     assert_eq!(c.perimeters[0].range, 0..8);
     assert_eq!(c.perimeters[1].range, 8..16);
@@ -173,7 +173,9 @@ fn external_loops_include_holes_ccw_and_midpoints_but_skip_insets() {
             },
         );
     }
-    let empty = generate.run(&WallPaths { loops: vec![] }).unwrap();
+    let empty = generate
+        .generate(&WallPaths { loops: vec![] }, &Default::default())
+        .unwrap();
     assert!(empty.perimeters.is_empty() && empty.points.is_empty());
 }
 
@@ -189,7 +191,7 @@ fn midpoint_threshold_uses_the_unscaled_float_endpoints() {
             nozzle_um: 400,
             outer_um: 420,
         }
-        .run(&paths)
+        .generate(&paths, &Default::default())
         .unwrap()
         .points[1]
             .midpoint
@@ -215,7 +217,7 @@ fn turns_reach_across_short_edges_and_prefer_recesses() {
         nozzle_um: 400,
         outer_um: 400,
     }
-    .run(&paths)
+    .generate(&paths, &Default::default())
     .unwrap();
     let at = |xy| c.points.iter().find(|p| p.xy_mm == xy).unwrap();
     let (corner, near, inside) = (at([0., 0.]), at([1., 1.1]), at([1., 1.]));
@@ -227,9 +229,12 @@ fn turns_reach_across_short_edges_and_prefer_recesses() {
         nozzle_um: 400,
         outer_um: 400,
     }
-    .run(&WallPaths {
-        loops: vec![wall(rect(0, 0, 10, 10))],
-    })
+    .generate(
+        &WallPaths {
+            loops: vec![wall(rect(0, 0, 10, 10))],
+        },
+        &Default::default(),
+    )
     .unwrap();
     assert_eq!(tiny.points.len(), 4);
     assert!(tiny.points.iter().all(|p| p.angle_rad.is_finite()));
@@ -271,8 +276,8 @@ fn actual_height_previous_material_holes_and_empty_layers() {
     );
     let stages = build(
         &source(Mesh::cuboid([0.; 3], [10.; 3])),
-        &walls,
-        &regions,
+        (&walls, None),
+        &on_section_grid(&regions),
         Default::default(),
         0.,
         SETTINGS,
@@ -330,8 +335,8 @@ fn occlusion_uses_source_z_and_is_repeatable_across_cold_engines() {
     );
     let stages = build(
         &source,
-        &walls,
-        &regions,
+        (&walls, None),
+        &on_section_grid(&regions),
         Default::default(),
         -100.,
         SETTINGS,
@@ -357,8 +362,8 @@ fn occlusion_uses_source_z_and_is_repeatable_across_cold_engines() {
     close(a.value.points[i].visibility, field.at([0.8, 5., 105.]));
     let moved = build(
         &source,
-        &walls,
-        &regions,
+        (&walls, None),
+        &on_section_grid(&regions),
         Default::default(),
         0.,
         SETTINGS,
@@ -398,8 +403,8 @@ fn narrow_loop_uses_regional_flow_for_candidates_support_and_cache_keys() {
         };
         let stages = build(
             &mesh,
-            &walls,
-            &regions,
+            (&walls, None),
+            &on_section_grid(&regions),
             Default::default(),
             0.,
             SETTINGS,
@@ -432,6 +437,85 @@ fn narrow_loop_uses_regional_flow_for_candidates_support_and_cache_keys() {
 }
 
 #[test]
+fn fractional_support_changes_only_the_openings_above_it_and_undo_hits_cache() {
+    use crate::{
+        WallTransitions, geometry::FinePolygons, overhang::SeamContours, resolution::WallSamples,
+    };
+    let engine = Engine::new(1 << 20);
+    let source = source(Mesh::new());
+    let tops = [200, 400, 600, 800];
+    let path = WallPaths {
+        loops: vec![wall(rect(0, -500, 3000, 500))],
+    };
+    let walls = stack(&tops, vec![path; 4]);
+    let samples = walls.derive("Wall samples", |p| WallSamples {
+        paths: Artifact::new(p.clone()),
+        detail: Artifact::default(),
+        origin: [0; 2],
+    });
+    let changes = walls.context("Support changes", |_, _| WallTransitions::default());
+    let arcs = walls.context("Arc ends", |_, _| vec![vec![]]);
+    let evaluate = |shift| {
+        let sections = stack(
+            &tops,
+            (0..4)
+                .map(|i| {
+                    let offset = if i == 1 { shift } else { 0 };
+                    FinePolygons::new(&[rect(-1000, -1000, 4000, 0)])
+                        .project(|[x, y]| [x, y + offset])
+                        .grid()
+                })
+                .collect(),
+        );
+        let lower = sections.window(-1..=-1, Boundary::Empty).unwrap();
+        let contours = samples
+            .zip(&changes)
+            .zip(&arcs.zip(&lower))
+            .map(SeamContours {
+                resolution: WallResolution {
+                    max_deviation_um: 12,
+                },
+                nozzle_um: 400,
+            });
+        let paths = contours.select("Openings", |c| &c.paths);
+        let stages = build(
+            &source,
+            (&paths, Some(&contours)),
+            &sections,
+            Default::default(),
+            0.,
+            SETTINGS,
+            widths(),
+        );
+        let run = engine.evaluate(&stages.candidates.all(), &ACTIVE).unwrap();
+        let openings = run.layer_output(&contours, LayerId(2)).unwrap();
+        let candidates = &run.value.at(LayerId(2)).unwrap().points;
+        let y = candidates
+            .iter()
+            .find(|p| !p.midpoint && p.xy_mm[1] > 0.1 && p.xy_mm[1] < 0.3)
+            .unwrap()
+            .xy_mm[1];
+        (
+            openings.paths.fingerprint(),
+            run.value.fingerprint(),
+            y,
+            run.stats(&contours.node).computed,
+            run.stats(&stages.candidates.node).computed,
+        )
+    };
+    let a = evaluate(0);
+    let b = evaluate(40);
+    assert_eq!(a.0, b.0);
+    assert_ne!(a.1, b.1);
+    close(a.2, 0.2);
+    close(b.2, 0.2004);
+    assert_eq!((b.3, b.4), (1, 1));
+    let undo = evaluate(0);
+    assert_eq!(a.1, undo.1);
+    assert_eq!((undo.3, undo.4), (0, 0));
+}
+
+#[test]
 fn stage_keys_follow_effective_settings_and_only_two_outlines() {
     let source = source(Mesh::cuboid([0.; 3], [10.; 3]));
     let engine = Engine::new(1 << 23);
@@ -444,8 +528,8 @@ fn stage_keys_follow_effective_settings_and_only_two_outlines() {
         areas[1][0][0][0] += delta;
         build(
             &source,
-            &walls,
-            &stack(tops, areas),
+            (&walls, None),
+            &on_section_grid(&stack(tops, areas)),
             Default::default(),
             0.,
             settings,

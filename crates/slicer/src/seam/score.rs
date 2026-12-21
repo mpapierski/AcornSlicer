@@ -3,7 +3,10 @@
 //! PerimeterDistancer, calculate_overhangs_and_layer_embedding,
 //! SeamComparator and pick_seam_point.
 use super::{Candidate, Candidates, Visibility, candidates::Generate};
-use crate::{Point, Regions, geometry};
+use crate::{
+    Point,
+    geometry::{self, FinePolygons, FineRegions},
+};
 use pipeline::{Artifact, Result, Stage, Window};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
@@ -103,14 +106,14 @@ pub(super) struct Evaluate {
     pub away_from_overhangs: bool,
 }
 
-type Geometry = (Artifact<Candidates>, Artifact<Window<Regions>>);
+type Geometry = (Artifact<Candidates>, Artifact<Window<FineRegions>>);
 type Slice = (Artifact<Geometry>, Artifact<Range<u64>>);
 
 impl Stage for Evaluate {
     type Input = (Artifact<Slice>, Artifact<Visibility>);
     type Output = Scores;
     const NAME: &'static str = "Seam scores";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     fn settings(&self) -> String {
         if self.away_from_overhangs {
@@ -125,7 +128,7 @@ impl Stage for Evaluate {
         let (geometry, span) = &**slice;
         let (candidates, regions) = &**geometry;
         let height_um = span.end - span.start;
-        let height = height_um as f32 / 1000.;
+        let height = height_um as f64 / 1000.;
         let slice_z = (span.start as f64 + height_um as f64 * 0.5) as f32 / 1000.;
         let local_z = slice_z - f32::from_bits(self.z_offset_bits);
         if !local_z.is_finite() {
@@ -151,9 +154,9 @@ impl Stage for Evaluate {
                 if let Some(lower) = &previous {
                     // The 45° overhang threshold permits a lateral shift of
                     // one layer height. An empty lower layer gives no support.
-                    let d = lower.distance(sample.xy_mm) + 0.6 * width;
-                    score.overhang_mm = (d - height).max(0.);
-                    score.overhang_degree = (d / width).clamp(0., f32::MAX);
+                    let d = f64::from(lower.distance(sample.xy_mm)) + f64::from(0.6 * width);
+                    score.overhang_mm = (d - height).max(0.) as f32;
+                    score.overhang_degree = ((d / f64::from(width)) as f32).clamp(0., f32::MAX);
                 }
                 points.push(score);
             }
@@ -223,26 +226,31 @@ fn spread_overhangs(samples: &[Candidate], scores: &mut [Score]) {
 struct Outline(Vec<[[f64; 2]; 2]>);
 
 impl Outline {
-    fn new(rings: &Regions) -> Self {
+    fn new(section: &FineRegions) -> Self {
         let mut edges = Vec::new();
-        for ring in rings.iter().filter(|r| r.len() >= 3) {
+        let units_per_mm = 1000. * FinePolygons::UNITS_PER_UM as f64;
+        for ring in section.working_rings().iter().filter(|r| r.len() >= 3) {
             let clean = clean_ring(ring);
-            edges.extend(geometry::edges(&clean).map(|edge| edge.map(|p| p.map(|x| x as f64 / 1000.))));
+            edges.extend(
+                geometry::edges(&clean)
+                    .map(|edge| edge.map(|p| p.map(|x| x as f64 / units_per_mm))),
+            );
         }
         Self(edges)
     }
 
-    // Normalized rings include holes. Use a parity crossing for the sign
-    // instead of depending on which equally near corner edge wins a tie.
+    // PerimeterDistancer signs the distance using the nearest oriented
+    // segment. The section has CCW exteriors and clockwise holes.
     fn distance(&self, xy: [f32; 2]) -> f32 {
         let p @ [x, y] = xy.map(f64::from);
         let mut best = f64::INFINITY;
         let mut inside = false;
         for &[a, b] in &self.0 {
-            if (a[1] > y) != (b[1] > y) && x < a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]) {
-                inside = !inside;
+            let d = geometry::distance2(p, a, b);
+            if d < best {
+                best = d;
+                inside = (b[0] - a[0]) * (y - a[1]) > (b[1] - a[1]) * (x - a[0]);
             }
-            best = best.min(geometry::distance2(p, a, b));
         }
         let distance = (best.sqrt() as f32).min(f32::MAX);
         if inside { -distance } else { distance }
@@ -255,7 +263,8 @@ fn clean_ring(input: &[Point]) -> Vec<Point> {
     let close = |a: Point, b: Point| {
         let dx = a[0].abs_diff(b[0]);
         let dy = a[1].abs_diff(b[1]);
-        dx + dy <= 1 // equivalent to Euclidean distance <= 1 on this grid
+        let unit = FinePolygons::UNITS_PER_UM as u64;
+        dx <= unit && dy <= unit && dx * dx + dy * dy <= unit * unit
     };
     let mut ring = input.to_vec();
     loop {
@@ -285,7 +294,7 @@ fn spike_cleanup_does_not_change_wall_or_erase_a_tiny_ring() {
         [501, 1000],
         [0, 1000],
     ];
-    let outline = Outline::new(&vec![ring]);
+    let outline = Outline::new(&FineRegions::from_regions(&[ring]));
     assert_eq!(outline.distance([0.5, 0.5]), -0.5);
     let tiny = [[0, 0], [1, 0], [0, 1]];
     assert_eq!(clean_ring(&tiny), tiny);

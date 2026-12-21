@@ -69,7 +69,12 @@ impl Stage for Transitions {
 }
 
 #[derive(Hash)]
-pub(crate) struct SeamContours(pub WallResolution);
+pub(crate) struct SeamContours {
+    pub resolution: WallResolution,
+    pub nozzle_um: u32,
+}
+
+mod sections;
 
 impl Stage for SeamContours {
     type Input = (
@@ -77,25 +82,34 @@ impl Stage for SeamContours {
             Artifact<crate::resolution::WallSamples>,
             Artifact<WallTransitions>,
         )>,
-        Artifact<Vec<Vec<usize>>>,
+        Artifact<(
+            Artifact<Vec<Vec<usize>>>,
+            Artifact<Window<geometry::FineRegions>>,
+        )>,
     );
-    type Output = WallPaths;
+    type Output = crate::SeamGeometry;
     const NAME: &'static str = "Seam contours";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
 
     fn settings(&self) -> String {
         format!(
-            "Classic support and arc boundaries · section samples · {:.3} mm resolution",
-            self.0.max_deviation_um as f64 / 1000.
+            "Classic support crossings and arc boundaries · {:.2} mm nozzle · {:.3} mm resolution",
+            self.nozzle_um as f64 / 1000.,
+            self.resolution.max_deviation_um as f64 / 1000.
         )
     }
 
-    fn run(&self, (samples, arcs): &Self::Input) -> Result<WallPaths> {
-        self.0.seam_contours(&samples.0, &samples.1, arcs)
+    fn run(&self, (samples, context): &Self::Input) -> Result<Self::Output> {
+        let sections = sections::crossings(&samples.0, context.1.at(-1), self.nozzle_um)?;
+        self.resolution
+            .seam_contours(&samples.0, &samples.1, &context.0, sections)
     }
 
-    fn bytes(out: &WallPaths) -> usize {
-        path_bytes(out)
+    fn bytes(out: &Self::Output) -> usize {
+        size_of::<Self::Output>()
+            + path_bytes(&out.paths)
+            + out.detail.bytes()
+            + out.crossings.capacity() * size_of::<crate::Point>()
     }
 }
 
@@ -112,15 +126,19 @@ impl Bands {
         }
         // Six sampling levels. The first is half a step from a completely
         // seated bead and the last is a nozzle radius beyond the outline.
-        let half = width_um as f64 * 0.5;
-        let outer = f64::from(nozzle_um) * 0.5;
-        let inner = -half + (half + outer) * 0.1;
+        let (inner, outer) = Self::offsets(width_um, nozzle_um);
         let mask = geometry::offset_chain_nm(lower, &[(inner * 1000.).round() as i64])?;
         Ok(Self {
             outline: Outline::new(&mask),
             nozzle_um,
             span: outer - inner,
         })
+    }
+
+    fn offsets(width_um: i64, nozzle_um: u32) -> (f64, f64) {
+        let half = width_um as f64 * 0.5;
+        let outer = f64::from(nozzle_um) * 0.5;
+        (-half + (half + outer) * 0.1, outer)
     }
 
     // Classic uses the midpoint of each source edge in a multi-edge
@@ -143,11 +161,14 @@ impl Bands {
     }
 
     fn boundaries(&self, wall: &Wall) -> Vec<usize> {
-        let ring = &wall.points;
-        let mut last = self.degree([ring[ring.len() - 1], ring[0]], wall.width_um);
+        self.changes(&wall.points, wall.width_um)
+    }
+
+    fn changes(&self, ring: &[crate::Point], width: i64) -> Vec<usize> {
+        let mut last = self.degree([ring[ring.len() - 1], ring[0]], width);
         let mut out = Vec::new();
         for (i, edge) in geometry::edges(ring).enumerate() {
-            let degree = self.degree(edge, wall.width_um);
+            let degree = self.degree(edge, width);
             if degree != last {
                 out.push(i);
             }

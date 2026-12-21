@@ -11,7 +11,7 @@ use crate::{
 };
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window};
 pub use surfaces::SurfaceSettings;
-pub(crate) use surfaces::{Faces, Prepare};
+pub(crate) use surfaces::{Faces, Prepare, opened_face};
 
 #[derive(Clone, Copy, Hash)]
 pub(crate) enum Side {

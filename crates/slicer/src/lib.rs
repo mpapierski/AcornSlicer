@@ -45,7 +45,7 @@ mod layout;
 pub use layout::{Contact, PlateLayout};
 mod geometry;
 mod resolution;
-pub use resolution::{WallContours, WallCurve, WallResolution};
+pub use resolution::{SeamGeometry, WallContours, WallCurve, WallResolution};
 mod kinematics;
 pub use kinematics::{
     AxisLimits, KinematicPlan, MachineProfile, Motion, MotionLimits, MotionTotals, SegmentLimits,
@@ -497,7 +497,7 @@ pub struct Branch {
     /// Classic wall resolution and its independent seam contour projection.
     pub wall_contours: Option<LayerPort<WallContours>>,
     /// External contours retain geometric overhang transitions for aligned seams.
-    pub seam_contours: Option<LayerPort<WallPaths>>,
+    pub seam_contours: Option<LayerPort<SeamGeometry>>,
     pub walls: LayerPort<WallPaths>,
     pub wall_nesting: Option<LayerPort<WallNesting>>,
     pub island_order: Option<LayerPort<IslandOrder>>,
@@ -1627,30 +1627,45 @@ impl Slicer {
             };
             // Classic classification affects the available openings, independently
             // of numeric speeds or the deposited paths used to audit contact.
-            let seam_contours = wall_transitions
-                .as_ref()
-                .zip(wall_samples.as_ref())
-                .zip(wall_contours.as_ref())
-                .filter(|_| planning.seam == Seam::Aligned)
-                .map(|((cuts, samples), fitted)| {
-                    let arcs = fitted.select("External arc boundaries", |w| &w.arc_ends);
-                    let contours = samples
-                        .zip(cuts)
-                        .zip(&arcs)
-                        .map(overhang::SeamContours(planning.wall_resolution));
-                    reads.bind(&contours.node, [WallResolution]);
-                    contours
-                });
-            let seam_walls = seam_contours.clone().or_else(|| {
-                wall_contours
+            let seam_outlines = detailed
+                .clone()
+                .unwrap_or_else(|| seam::on_section_grid(&regions));
+            let seam_contours =
+                wall_transitions
                     .as_ref()
-                    .map(|c| c.select("Seam contours", |w| &w.seams))
-            });
+                    .zip(wall_samples.as_ref())
+                    .zip(wall_contours.as_ref())
+                    .filter(|_| planning.seam == Seam::Aligned)
+                    .map(|((cuts, samples), fitted)| {
+                        let arcs = fitted.select("External arc boundaries", |w| &w.arc_ends);
+                        let previous = seam_outlines
+                            .window(-1..=-1, pipeline::Boundary::Empty)
+                            .unwrap();
+                        let contours = samples.zip(cuts).zip(&arcs.zip(&previous)).map(
+                            overhang::SeamContours {
+                                resolution: planning.wall_resolution,
+                                nozzle_um: planning.bridges.nozzle_um,
+                            },
+                        );
+                        reads.bind(&contours.node, [WallResolution]);
+                        contours
+                    });
+            let seam_walls = seam_contours
+                .as_ref()
+                .map(|c| c.select("Opening contours", |w| &w.paths))
+                .or_else(|| {
+                    wall_contours
+                        .as_ref()
+                        .map(|c| c.select("Seam contours", |w| &w.seams))
+                });
             let seams = (planning.seam == Seam::Aligned && strength.walls > 0).then(|| {
                 let stages = seam::build(
                     &mesh,
-                    seam_walls.as_ref().unwrap_or(&walls),
-                    &regions,
+                    (
+                        seam_walls.as_ref().unwrap_or(&walls),
+                        seam_contours.as_ref(),
+                    ),
+                    &seam_outlines,
                     frame,
                     object.offset[2],
                     seam::AlignedSettings {

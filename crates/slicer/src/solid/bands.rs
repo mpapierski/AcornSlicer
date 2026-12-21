@@ -147,7 +147,7 @@ impl Stage for Build {
     type Input = Option<Material>;
     type Output = BandPaths;
     const NAME: &'static str = "Narrow strokes";
-    const VERSION: u32 = 17;
+    const VERSION: u32 = 18;
     fn settings(&self) -> String {
         let mode = if self.0.fitted {
             "Variable width"

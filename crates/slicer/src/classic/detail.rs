@@ -30,6 +30,16 @@ impl WallDetail {
                 .sum::<usize>()
     }
 
+    /// A simplified contour must preserve a bijection with the chosen
+    /// section samples. If projection merged any, keep the grid contour.
+    pub(crate) fn push_retained(&mut self, points: &[Point], source: &[Point]) {
+        let retained = (points.len() == source.len())
+            .then(|| fractions(points, source, 0))
+            .flatten()
+            .unwrap_or_default();
+        self.fractions.push(retained);
+    }
+
     pub(crate) fn restore(&self, index: usize, points: &[Point], origin: Point) -> Option<Ring> {
         let offsets = self.fractions.get(index)?;
         if offsets.is_empty() || offsets.len() != points.len() {

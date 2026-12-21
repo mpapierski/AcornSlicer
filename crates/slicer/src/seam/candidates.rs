@@ -2,7 +2,7 @@
 //! Adapted 2026-12-20 from Bambu Studio v02.09.02.62, SeamPlacer.cpp,
 //! calculate_polygon_angles_at_vertices and process_perimeter_polygon.
 use crate::{Point, WallPaths, geometry};
-use pipeline::{Result, Stage};
+use pipeline::{Artifact, Result, Stage};
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
@@ -55,10 +55,10 @@ pub(super) struct Generate {
 }
 
 impl Stage for Generate {
-    type Input = WallPaths;
+    type Input = (Artifact<WallPaths>, Artifact<crate::classic::WallDetail>);
     type Output = Candidates;
     const NAME: &'static str = "Seam candidates";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
 
     fn settings(&self) -> String {
         format!(
@@ -67,7 +67,23 @@ impl Stage for Generate {
         )
     }
 
-    fn run(&self, walls: &WallPaths) -> Result<Candidates> {
+    fn run(&self, (walls, detail): &Self::Input) -> Result<Candidates> {
+        self.generate(walls, detail)
+    }
+
+    fn bytes(out: &Candidates) -> usize {
+        size_of::<Candidates>()
+            + out.perimeters.capacity() * size_of::<Perimeter>()
+            + out.points.capacity() * size_of::<Candidate>()
+    }
+}
+
+impl Generate {
+    pub(super) fn generate(
+        &self,
+        walls: &WallPaths,
+        detail: &crate::classic::WallDetail,
+    ) -> Result<Candidates> {
         let mut result = Candidates::default();
         for (wall, path) in walls.loops.iter().enumerate().filter(|(_, w)| w.depth == 0) {
             let area = geometry::twice_area(&path.points);
@@ -79,7 +95,10 @@ impl Stage for Generate {
             }
             // Studio makes even holes CCW before measuring turns. Keep the
             // original wall index and winding separately for projection.
-            let mut ring = path.points.clone();
+            let (mut ring, units_per_mm) = match detail.restore(wall, &path.points, [0; 2]) {
+                Some(ring) => (ring, 1000. * geometry::FinePolygons::UNITS_PER_UM as f64),
+                None => (path.points.clone(), 1000.),
+            };
             if area < 0 {
                 ring.reverse();
             }
@@ -87,6 +106,7 @@ impl Stage for Generate {
             append(
                 &mut result,
                 &ring,
+                units_per_mm,
                 self.outer_um as f32 / 1000.,
                 self.nozzle_um as f32 / 1000.,
             );
@@ -100,18 +120,12 @@ impl Stage for Generate {
         result.points.shrink_to_fit();
         Ok(result)
     }
-
-    fn bytes(out: &Candidates) -> usize {
-        size_of::<Candidates>()
-            + out.perimeters.capacity() * size_of::<Perimeter>()
-            + out.points.capacity() * size_of::<Candidate>()
-    }
 }
 
-fn append(out: &mut Candidates, ring: &[Point], width: f32, arm: f32) {
+fn append(out: &mut Candidates, ring: &[Point], units_per_mm: f64, width: f32, arm: f32) {
     let n = ring.len();
     let mut lengths: Vec<_> = geometry::edges(ring)
-        .map(|[a, b]| (((b[0] - a[0]) as f64).hypot((b[1] - a[1]) as f64) / 1000.) as f32)
+        .map(|[a, b]| (((b[0] - a[0]) as f64).hypot((b[1] - a[1]) as f64) / units_per_mm) as f32)
         .collect();
     // Studio floors just the closing length for the angle walk. Bound the
     // arm on tiny features so neither pointer can wind around indefinitely.
@@ -138,7 +152,7 @@ fn append(out: &mut Candidates, ring: &[Point], width: f32, arm: f32) {
         let dot =
             (p[0] - a[0]) as f64 * (b[0] - p[0]) as f64 + (p[1] - a[1]) as f64 * (b[1] - p[1]) as f64;
         let perimeter = out.perimeters.len();
-        let position = |point: Point| point.map(|x| (x as f64 / 1000.) as f32);
+        let position = |point: Point| point.map(|x| (x as f64 / units_per_mm) as f32);
         let xy_mm = position(p);
         out.points.push(Candidate {
             perimeter,

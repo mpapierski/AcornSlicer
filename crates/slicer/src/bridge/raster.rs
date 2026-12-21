@@ -192,7 +192,7 @@ impl Stage for AirLines {
     type Input = (Artifact<AirGroups>, Artifact<Regions>);
     type Output = BridgeDraft;
     const NAME: &'static str = SpanLines::NAME;
-    const VERSION: u32 = 1;
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         SpanLines(self.0).settings()
     }
@@ -209,7 +209,7 @@ impl Stage for SpanLines {
     type Input = (Artifact<Surfaces>, Artifact<Regions>);
     type Output = BridgeDraft;
     const NAME: &'static str = "Bridge rows";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         format!("Per island · {} · up to 120% spacing", self.0)
     }
@@ -224,9 +224,15 @@ impl Stage for SpanLines {
         // its 0.1 µm margin through rotation, row fitting and the two
         // turn offsets. Dropping it can change which inner crossings
         // touch a row even when the rounded endpoints are identical.
+        // SurfaceFillParams::operator< orders groups by decreasing full
+        // bearing. Keep that order through row generation, including for
+        // coincident endpoints at the later chaining stage. Equal keys
+        // preserve the source order within a group.
         let key = |s: &super::BridgeSurface| (s.reverse_sweep, s.direction);
-        let first = surfaces.iter().map(key).max();
-        for surface in surfaces.iter() {
+        let mut ordered: Vec<_> = surfaces.iter().collect();
+        ordered.sort_by_key(|s| std::cmp::Reverse(key(s)));
+        let first = ordered.first().map(|s| key(s));
+        for surface in ordered {
             let frame = surface.direction.frame().reversed(surface.reverse_sweep);
             let islands: Vec<_> = if let Some(detail) = &surface.detail {
                 detail
@@ -569,6 +575,38 @@ mod tests {
         for p in &loose.lines.paths {
             assert!(p.points[0][0].abs_diff(p.points[1][0]) > 9900);
         }
+    }
+
+    #[test]
+    fn rows_follow_decreasing_full_bearing_across_groups() {
+        let surface = |x, angle, reverse_sweep| BridgeSurface {
+            detail: None,
+            area: Artifact::new(vec![vec![
+                [x, 0],
+                [x + 4000, 0],
+                [x + 4000, 3000],
+                [x, 3000],
+            ]]),
+            direction: BridgeDirection(angle),
+            reverse_sweep,
+        };
+        let surfaces = vec![
+            surface(0, 3000, false),
+            surface(5000, 177000, false),
+            surface(10000, 3000, true),
+        ];
+        let footprint = Artifact::new(super::super::footprint(&surfaces).unwrap());
+        let stage = SpanLines(Line {
+            width_um: 400,
+            pitch_um: 450,
+        });
+        let draft = stage.run(&(Artifact::new(surfaces), footprint)).unwrap();
+        let bearings: Vec<_> = draft
+            .passes
+            .iter()
+            .map(|p| (p.direction.0, p.reverse_sweep))
+            .collect();
+        assert_eq!(bearings, [(3000, true), (177000, false), (3000, false)]);
     }
 
     #[test]

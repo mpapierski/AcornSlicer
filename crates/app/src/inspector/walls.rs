@@ -143,7 +143,8 @@ pub(super) fn curves(info: Div, contours: &slicer::WallContours) -> Div {
         .child(hint("Orange shows the straight moves that follow the fitted arcs. Grey shows the rest of each loop."))
 }
 
-pub(super) fn seam_contours(info: Div, paths: &slicer::WallPaths) -> Div {
+pub(super) fn seam_contours(info: Div, contours: &slicer::SeamGeometry) -> Div {
+    let paths = &contours.paths;
     let mut drawing = Drawing::default();
     for wall in paths.loops.iter().filter(|w| w.depth == 0) {
         let ring = &wall.points;
@@ -155,10 +156,15 @@ pub(super) fn seam_contours(info: Div, paths: &slicer::WallPaths) -> Div {
     if drawing.walls.is_empty() {
         return info.child(hint("No external walls on this layer."));
     }
+    drawing.highlights.extend_from_slice(&contours.crossings);
     info.child(prop_row("External vertices", group_thousands(drawing.samples.len())))
+        .child(prop_row(
+            "Support crossings",
+            group_thousands(contours.crossings.len()),
+        ))
         .child(drawing.plot())
         .child(hint(
-            "Classic simplifies each arc and straight segment separately, keeping support changes and arc endpoints. Blue marks vertices available for aligned seams.",
+            "Orange marks where an edge crosses a support boundary on the layer below. Blue marks other vertices available for aligned seams. The chosen opening projects onto the printable wall.",
         ))
 }
 
