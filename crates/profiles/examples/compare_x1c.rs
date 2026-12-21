@@ -34,21 +34,39 @@ impl Totals {
 
 // Measure transfers between moving deposits. This keeps changes in extrusion
 // tessellation and Studio's arc fitting out of the endpoint comparison.
+// Decompose a transfer without assuming a particular wipe direction,
+// hop policy, or path tessellation. A wipe changes the departure XY.
+#[derive(Clone, Copy)]
+struct Crossing {
+    xy: f64,
+    after_wipe: f64,
+    wipe: f64,
+    vertical: f64,
+    travel: f64,
+    spiral: bool,
+}
+
 #[derive(Default)]
 struct Gaps {
     count: usize,
     long: usize,
     xy: f64,
+    after_wipe: f64,
+    wipe: f64,
+    vertical: f64,
     travel: f64,
     spirals: usize,
 }
 impl Gaps {
-    fn add(&mut self, xy: f64, travel: f64, spiral: bool) {
+    fn add(&mut self, gap: Crossing) {
         self.count += 1;
-        self.long += usize::from(xy > 10.);
-        self.xy += xy;
-        self.travel += travel;
-        self.spirals += usize::from(spiral);
+        self.long += usize::from(gap.xy > 10.);
+        self.xy += gap.xy;
+        self.after_wipe += gap.after_wipe;
+        self.wipe += gap.wipe;
+        self.vertical += gap.vertical;
+        self.travel += gap.travel;
+        self.spirals += usize::from(gap.spiral);
     }
 
     fn value(&self) -> Value {
@@ -56,6 +74,10 @@ impl Gaps {
             "count": self.count,
             "over_10_mm": self.long,
             "xy_mm": self.xy,
+            "wipe_mm": self.wipe,
+            "departure_shift_mm": self.after_wipe - self.xy,
+            "vertical_mm": self.vertical,
+            "remaining_detour_mm": self.travel - self.after_wipe - self.wipe - self.vertical,
             "travel_mm": self.travel,
             "spirals": self.spirals,
         })
@@ -598,7 +620,12 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
     let mut travel = Totals::default();
     let mut pending = Totals::default();
     let mut previous_deposit: Option<(usize, bool, [f64; 2])> = None;
+    let mut previous_role = "";
+    let mut transitions = BTreeMap::<String, Gaps>::new();
     let mut rise = Rise::default();
+    let mut wipe = 0.;
+    let mut departure = None;
+    let mut vertical = 0.;
     let mut gaps = Gaps::default();
     let mut short_gaps = Gaps::default();
     let mut runs = BTreeMap::<&str, usize>::new();
@@ -606,6 +633,10 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
     let mut wall_xy = BTreeMap::<usize, f64>::new();
     let mut entering_xy = BTreeMap::<usize, f64>::new();
     let mut layer_gaps = Gaps::default();
+    // Charge the complete transfer to the next deposit, including any
+    // wipe or lift before the layer marker. This lets opposite layer
+    // errors be measured independently of the signed whole-job result.
+    let mut arrivals = BTreeMap::<usize, (Gaps, usize)>::new();
     let mut retracted = false;
     let mut retracts = 0;
     let mut pending_retracts = 0;
@@ -733,6 +764,13 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
         if e <= 0. {
             if total.moves != 0 {
                 rise.observe(step.before.xyz, step.after.xyz, arc);
+                if e < 0. {
+                    wipe += distance;
+                    let [x, y, _] = step.after.xyz;
+                    departure = Some([x.ok_or("Missing wipe X")?, y.ok_or("Missing wipe Y")?]);
+                } else if !arc && step.before.xyz[..2] == step.after.xyz[..2] {
+                    vertical += distance;
+                }
                 pending.short += usize::from(distance < 0.1);
                 pending.moves += 1;
                 pending.arcs += usize::from(arc);
@@ -753,6 +791,8 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
             *range = [range[0].min(speed), range[1].max(speed)];
         }
         // Exclude the approach from the purge line and the final park.
+        let (incoming, pairs) = arrivals.entry(layer).or_default();
+        *pairs += pending_retracts;
         let wall = feature.ends_with(" wall");
         if previous_deposit.is_none() || pending.moves > 0 {
             *runs.entry(feature).or_default() += 1;
@@ -761,22 +801,43 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
             && let Some((prev_layer, prev_wall, [x, y])) = previous_deposit
         {
             let [u, v, _] = step.before.xyz;
-            let xy = (u.ok_or("Missing gap X")? - x).hypot(v.ok_or("Missing gap Y")? - y);
-            gaps.add(xy, pending.path, rise.spiral);
+            let (u, v) = (u.ok_or("Missing gap X")?, v.ok_or("Missing gap Y")?);
+            let xy = (u - x).hypot(v - y);
+            let [a, b] = departure.unwrap_or([x, y]);
+            let gap = Crossing {
+                xy,
+                after_wipe: (u - a).hypot(v - b),
+                wipe,
+                vertical,
+                travel: pending.path,
+                spiral: rise.spiral,
+            };
+            gaps.add(gap);
+            incoming.add(gap);
+            let name = if layer != prev_layer {
+                "Layer change".to_owned()
+            } else {
+                format!("{previous_role} → {feature}")
+            };
+            transitions.entry(name).or_default().add(gap);
             if xy < 1. {
-                short_gaps.add(xy, pending.path, rise.spiral);
+                short_gaps.add(gap);
             }
             if layer != prev_layer {
-                layer_gaps.add(xy, pending.path, rise.spiral);
+                layer_gaps.add(gap);
                 *entering_xy.entry(layer).or_default() += xy;
             } else if wall && prev_wall {
-                wall_gaps.add(xy, pending.path, rise.spiral);
+                wall_gaps.add(gap);
                 *wall_xy.entry(layer).or_default() += xy;
             }
         }
         let [x, y, _] = step.after.xyz;
+        previous_role = feature;
         previous_deposit = Some((layer, wall, [x.ok_or("Missing end X")?, y.ok_or("Missing end Y")?]));
         rise = Rise::default();
+        wipe = 0.;
+        departure = None;
+        vertical = 0.;
         travel.short += pending.short;
         travel.path += pending.path;
         travel.moves += pending.moves;
@@ -830,6 +891,14 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
         );
     }
     let roles: BTreeMap<_, _> = roles.into_iter().map(|(k, v)| (k, v.value())).collect();
+    let arrivals: BTreeMap<_, _> = arrivals
+        .into_iter()
+        .map(|(layer, (gaps, retracts))| {
+            let mut value = gaps.value();
+            value["retractions"] = json!(retracts);
+            (layer, value)
+        })
+        .collect();
     let layers: BTreeMap<_, _> = layers.into_iter().map(|(k, v)| (k, v.value())).collect();
     Ok(json!({
         "controller_setup":setup,
@@ -839,11 +908,13 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
         "deposition": total.value(),
         "runs_by_start_feature": runs,
         "travel": travel.value(),
+        "transfers_by_feature":transitions.into_iter().map(|(k,v)|(k,v.value())).collect::<BTreeMap<_,_>>(),
         "gaps": {
             "all": gaps.value(),
             "under_1_mm": short_gaps.value(),
             "wall_to_wall": wall_gaps.value(),
             "layer_changes": layer_gaps.value(),
+            "by_destination_layer": arrivals,
             "wall_to_wall_xy_mm_by_layer": wall_xy,
             "incoming_xy_mm_by_layer": entering_xy,
         },
@@ -1429,6 +1500,7 @@ fn main() -> Result<(), String> {
         "widths": tags.widths,
         "max_z_mm": tags.max_z_um as f64 / 1000.,
         "by_comments": by_comments["features"],
+        "transfers_by_feature": by_comments["transfers_by_feature"],
         "runs_by_start_feature":by_comments["runs_by_start_feature"],
     });
     let mut result = json!({"ours":ours,"bambu":reference});
@@ -1479,9 +1551,15 @@ fn reference_excludes_procedures_and_combines_split_wipe_retractions() {
     let source = "G1 X0 Y0 Z0\nM83\nG1 X20 E2\n; CHANGE_LAYER\n; FEATURE: Inner wall\nG1 X30\nG1 X31 E1 F3000\nG1 E-0.1\nG1 X32 E-0.2\nG1 X33\nG1 E0.3\nG3 X34 Y1 I0 J1 E0.5\nG1 E-1\n; FEATURE: Custom\nG1 X0 Y0 E4";
     let m = model(source, None, &[1]).unwrap();
     assert_eq!(m["retractions"], 1);
+    let incoming = &m["gaps"]["by_destination_layer"]["1"];
+    assert_eq!(incoming["travel_mm"], 2.);
+    assert_eq!(incoming["retractions"], 1);
     assert_eq!(m["first_layer_feed_range_mm_s"]["Inner wall"], json!([50., 50.]));
     assert_eq!(m["travel"]["path_mm"], 2.);
     assert_eq!(m["gaps"]["wall_to_wall"]["xy_mm"], 2.);
+    assert_eq!(m["gaps"]["all"]["wipe_mm"], 1.);
+    assert_eq!(m["gaps"]["all"]["departure_shift_mm"], -1.);
+    assert_eq!(m["gaps"]["all"]["remaining_detour_mm"], 0.);
     assert_eq!(m["gaps"]["all"]["count"], 1);
     assert_eq!(m["deposition"]["filament_mm"], 1.5);
     assert_eq!(m["deposition"]["arcs"], 1);
@@ -1521,8 +1599,26 @@ G1 X100",
     )
     .unwrap();
     let g = &m["gaps"];
+    let by_feature = &m["transfers_by_feature"];
+    assert_eq!(by_feature["Inner wall → Outer wall"]["xy_mm"], 5.);
+    assert_eq!(by_feature["Layer change"]["xy_mm"], 15.);
+    assert_eq!(by_feature["Outer wall → Sparse infill"]["xy_mm"], 3.);
+    let total: f64 = by_feature
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|g| g["travel_mm"].as_f64().unwrap())
+        .sum();
+    assert!((total - m["travel"]["path_mm"].as_f64().unwrap()).abs() < 1e-8);
     assert_eq!(g["all"]["count"], 3);
     assert_eq!(g["all"]["xy_mm"], 23.);
+    assert_eq!(g["all"]["wipe_mm"], 1.);
+    assert!(
+        (g["all"]["departure_shift_mm"].as_f64().unwrap() - (4_f64.hypot(4.) - 5.)).abs() < 1e-8
+    );
+    assert!((g["all"]["vertical_mm"].as_f64().unwrap() - 1.4).abs() < 1e-8);
+    let overhead = std::f64::consts::TAU.hypot(0.4) + 4. * 1_f64.hypot(0.1);
+    assert!((g["all"]["remaining_detour_mm"].as_f64().unwrap() - overhead).abs() < 1e-8);
     assert_eq!(g["all"]["over_10_mm"], 1);
     assert_eq!(g["all"]["spirals"], 2);
     assert_eq!(g["wall_to_wall"]["xy_mm"], 5.);
@@ -1531,5 +1627,15 @@ G1 X100",
     assert_eq!(g["wall_to_wall_xy_mm_by_layer"], json!({"1": 5.}));
     assert_eq!(g["incoming_xy_mm_by_layer"], json!({"2": 15.}));
     assert_eq!(g["layer_changes"]["spirals"], 1);
+    let arrivals = &g["by_destination_layer"];
+    assert_eq!(arrivals["1"]["count"], 1);
+    assert_eq!(arrivals["1"]["xy_mm"], 5.);
+    assert_eq!(arrivals["1"]["retractions"], 1);
+    assert_eq!(arrivals["2"]["count"], 2);
+    assert_eq!(arrivals["2"]["xy_mm"], 18.);
+    assert_eq!(arrivals["2"]["retractions"], 0);
+    assert_eq!(arrivals["2"]["spirals"], 1);
+    let incoming = 4. * 1_f64.hypot(0.1) + 15. + 0.2 + 3. + 0.8;
+    assert!((arrivals["2"]["travel_mm"].as_f64().unwrap() - incoming).abs() < 1e-8);
     assert_eq!(g["all"]["travel_mm"], m["travel"]["path_mm"]);
 }
