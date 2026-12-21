@@ -160,11 +160,74 @@ impl Stage for Inset {
     }
 }
 
+/// A walk selected on the two offsets before simplification, as used
+/// for bridge direction and shell start scoring. The fallback endpoints
+/// are part of the artifact. Two equal paths can have different anchors.
+#[derive(Hash)]
+pub struct SparseWalk {
+    pub paths: Artifact<ConnectedInfill>,
+    returns: Vec<Return>,
+}
+
+#[derive(Hash, Clone, Copy)]
+struct Return {
+    chain: usize,
+    first: usize,
+    last: usize,
+    anchors: Segment,
+}
+
+impl SparseWalk {
+    /// Ordered pairs of free ends restored if a whole turn is vetoed.
+    pub fn anchors(&self) -> impl Iterator<Item = (usize, Segment)> + '_ {
+        self.returns.iter().map(|r| (r.chain, r.anchors))
+    }
+}
+
+/// No printed walls or guard settings enter this cache key.
+#[derive(Hash)]
+struct Walk {
+    max_step: i64,
+    limit_um: Option<u32>,
+    inset: i64,
+    line: crate::bead::Line,
+}
+
+impl Stage for Walk {
+    type Input = (Artifact<InfillPaths>, Option<Artifact<SparseContours>>);
+    type Output = SparseWalk;
+    const NAME: &'static str = "Sparse walk";
+    fn settings(&self) -> String {
+        let cap = self.limit_um.map_or_else(
+            || "uncapped".into(),
+            |v| format!("≤ {:.3} mm", v as f64 / 1000.),
+        );
+        format!("Contour turns {cap} · before clearance")
+    }
+    fn run(&self, (lines, bounds): &Self::Input) -> Result<Self::Output> {
+        let mut returns = Vec::new();
+        let paths = match bounds {
+            Some(contours) => sweep::walk_sparse(self, lines, contours, None, Some(&mut returns))?,
+            None => SeparateStrokes.run(lines)?,
+        };
+        Ok(SparseWalk {
+            paths: Artifact::new(paths),
+            returns,
+        })
+    }
+    fn bytes(out: &SparseWalk) -> usize {
+        size_of::<SparseWalk>()
+            + ConnectInfill::bytes(&out.paths)
+            + out.returns.capacity() * size_of::<Return>()
+    }
+}
+
 type Bounds = Artifact<(Artifact<SparseContours>, Artifact<WallPaths>)>;
 
 pub(crate) struct SparseLines {
     pub clips: LayerPort<InfillPaths>,
     pub connected: LayerPort<ConnectedInfill>,
+    pub walk: Option<LayerPort<SparseWalk>>,
     pub contours: Option<LayerPort<SparseContours>>,
 }
 
@@ -172,7 +235,7 @@ impl ConnectInfill {
     pub fn build(
         clips: &LayerPort<InfillPaths>,
         area: &LayerPort<Regions>,
-        walls: &LayerPort<WallPaths>,
+        walls: Option<&LayerPort<WallPaths>>,
         classic: Option<&LayerPort<FineRegions>>,
         interior: &LayerPort<Regions>,
         first: Self,
@@ -182,6 +245,7 @@ impl ConnectInfill {
             return SparseLines {
                 clips: clips.clone(),
                 connected: clips.map(SeparateStrokes),
+                walk: None,
                 contours: None,
             };
         }
@@ -212,6 +276,23 @@ impl ConnectInfill {
             demanded.derive("Sparse outline", |mask| Boundary::Object(mask.clone()))
         };
         let contours = boundary.map_first(first.inset(), rest.inset());
+        let Some(walls) = walls else {
+            let walk = clips
+                .zip(&contours)
+                .derive("Walk candidates", |(paths, contours)| {
+                    (
+                        paths.clone(),
+                        (!paths.segments.is_empty()).then(|| contours.clone()),
+                    )
+                })
+                .map_first(first.walk(), rest.walk());
+            return SparseLines {
+                clips: clips.clone(),
+                connected: walk.select("Contour paths", |w| &w.paths),
+                walk: Some(walk),
+                contours: Some(contours),
+            };
+        };
         let connected = clips
             .zip(&contours.zip(walls))
             .derive("Turn candidates", |(paths, bounds)| {
@@ -224,6 +305,7 @@ impl ConnectInfill {
         SparseLines {
             clips: clips.clone(),
             connected,
+            walk: None,
             contours: Some(contours),
         }
     }
@@ -277,6 +359,20 @@ impl ConnectInfill {
         }
     }
 
+    fn walk(&self) -> Walk {
+        let step = if self.grid.density.percent() == 100 {
+            (self.grid.step_nm * 6 + 2) / 5
+        } else {
+            self.grid.step_nm
+        };
+        Walk {
+            max_step: (step + 999) / 1000,
+            limit_um: self.limit().map(|v| v as u32),
+            inset: self.inset().core,
+            line: self.grid.line,
+        }
+    }
+
     fn inset(&self) -> Inset {
         // FillRectilinear.cpp, ExPolygonWithOffset. Convert both absolute
         // distances to scaled coordinates before subtracting them. Wall
@@ -317,7 +413,13 @@ impl Stage for ConnectInfill {
         let Some(bounds) = bounds else {
             return SeparateStrokes.run(lines);
         };
-        sweep::walk_sparse(self, lines, &bounds.0, &bounds.1)
+        sweep::walk_sparse(
+            &self.walk(),
+            lines,
+            &bounds.0,
+            Some((&bounds.1, self.overlap_um + i64::from(self.deviation_um))),
+            None,
+        )
     }
 
     fn bytes(out: &ConnectedInfill) -> usize {
@@ -336,7 +438,7 @@ mod tests {
     use super::*;
     use crate::{Density, Ring, Wall, bead::Line};
 
-    fn stage(density: u8) -> ConnectInfill {
+    pub(super) fn stage(density: u8) -> ConnectInfill {
         ConnectInfill {
             settings: InfillConnections::Studio,
             grid: Rectilinear::new(

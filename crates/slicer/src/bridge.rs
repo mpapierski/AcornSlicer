@@ -280,6 +280,7 @@ pub struct BridgeBranch {
     pub candidates: LayerPort<BridgeCandidates>,
     pub guide_lines: LayerPort<InfillPaths>,
     pub guide_contours: Option<LayerPort<crate::SparseContours>>,
+    pub guide_walks: Option<LayerPort<crate::SparseWalk>>,
     pub guides: LayerPort<ConnectedInfill>,
     pub areas: LayerPort<BridgeAreas>,
     pub internal_area: LayerPort<Regions>,
@@ -290,10 +291,19 @@ pub struct BridgeBranch {
     pub external: LayerPort<BridgePaths>,
 }
 
+impl BridgeBranch {
+    pub fn guide_node(&self) -> &pipeline::Node {
+        self.guide_walks
+            .as_ref()
+            .map_or(&self.guides.node, |walk| &walk.node)
+    }
+}
+
 pub(crate) struct Preparation {
     pub candidates: LayerPort<BridgeCandidates>,
     pub guide_lines: LayerPort<InfillPaths>,
     pub guide_contours: Option<LayerPort<crate::SparseContours>>,
+    pub guide_walks: Option<LayerPort<crate::SparseWalk>>,
     pub guides: LayerPort<ConnectedInfill>,
     pub areas: LayerPort<BridgeAreas>,
     pub round: Line,
@@ -338,11 +348,13 @@ impl Detection {
             clips: guide_lines,
             connected: guides,
             contours: guide_contours,
+            walk: guide_walks,
         } = pass;
         Preparation {
             candidates,
             guide_lines,
             guide_contours,
+            guide_walks,
             guides,
             areas,
             round,
@@ -367,6 +379,7 @@ impl Preparation {
             candidates,
             guide_lines,
             guide_contours,
+            guide_walks,
             guides,
             areas,
             round,
@@ -427,6 +440,7 @@ impl Preparation {
             candidates,
             guide_lines,
             guide_contours,
+            guide_walks,
             guides,
             areas,
             internal_area,

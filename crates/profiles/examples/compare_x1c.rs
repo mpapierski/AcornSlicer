@@ -473,6 +473,7 @@ fn aligned_seams(report: &Report) -> Result<Value, String> {
 
 fn check_sparse_fit(report: &Report) -> Result<Option<Value>, String> {
     let (mut original, mut printed, mut changed, mut count) = (0, 0, 0, 0);
+    let (mut turns, mut splits) = (0, 0);
     for b in &report.plan.branches {
         let Some(port) = &b.sparse_walks else {
             continue;
@@ -492,30 +493,62 @@ fn check_sparse_fit(report: &Report) -> Result<Option<Value>, String> {
                 .run
                 .layer_output(&b.connected_infill, layer)
                 .ok_or("Missing fitted infill")?;
-            if from.width_um != to.width_um
-                || from.turns != to.turns
-                || from.chains.len() != to.chains.len()
-            {
-                return Err("Sparse fit changed the width, turn count or chain count".into());
+            let mut anchors = from.anchors();
+            let from = &from.paths;
+            let lost = from
+                .turns
+                .checked_sub(to.turns)
+                .ok_or("Sparse fit added a turn")?;
+            if from.width_um != to.width_um || from.chains.len() + lost != to.chains.len() {
+                return Err("Sparse fit changed the width or lost a stroke".into());
             }
-            for (p, q) in from.chains.iter().zip(&to.chains) {
-                if p.first() != q.first()
-                    || p.last() != q.last()
-                    || q.len() < 2
-                    || q.array_windows().any(|[a, b]| a == b)
-                {
-                    return Err("Sparse fit moved a free end or emitted an empty segment".into());
-                }
+            turns += from.turns;
+            splits += lost;
+            let mut output = to.chains.iter().peekable();
+            for (index, p) in from.chains.iter().enumerate() {
+                let mut start = p[0];
+                let mut split = false;
                 original += p.len() - 1;
-                printed += q.len() - 1;
                 count += 1;
-                changed += usize::from(p != q);
+                loop {
+                    let q = output.next().ok_or("Sparse fit omitted a chain")?;
+                    if q.first() != Some(&start)
+                        || q.len() < 2
+                        || q.array_windows().any(|[a, b]| a == b)
+                    {
+                        return Err(
+                            "Sparse fit moved a free end or emitted an empty segment".into()
+                        );
+                    }
+                    printed += q.len() - 1;
+                    if q.last() == p.last() {
+                        changed += usize::from(split || p != q);
+                        break;
+                    }
+                    // A veto must expose the exact pair of original outer
+                    // crossings in traversal order. Never accept a cut at
+                    // a fitted vertex or an arbitrary point on the stroke.
+                    let next = output.peek().and_then(|path| path.first());
+                    let found = anchors
+                        .by_ref()
+                        .take_while(|(i, _)| *i <= index)
+                        .any(|(i, [a, b])| i == index && q.last() == Some(&a) && next == Some(&b));
+                    if !found {
+                        return Err("Sparse fit split away from a return's free ends".into());
+                    }
+                    start = *next.unwrap();
+                    split = true;
+                }
+            }
+            if output.next().is_some() {
+                return Err("Sparse fit added an unaccounted chain".into());
             }
         }
     }
     Ok((count > 0).then(|| {
         json!({
             "checked_chains": count, "changed_chains": changed,
+            "selected_turns": turns, "vetoed_turns": splits,
             "original_segments": original, "printable_segments": printed,
         })
     }))
@@ -1395,7 +1428,7 @@ fn main() -> Result<(), String> {
                 for node in [
                     &bridge.candidates.node,
                     &bridge.guide_lines.node,
-                    &bridge.guides.node,
+                    bridge.guide_node(),
                     &bridge.areas.node,
                     &bridge.proposed.node,
                     &bridge.internal.node,

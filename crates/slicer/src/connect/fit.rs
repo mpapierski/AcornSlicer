@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Bambu Studio v02.09.02.62, LayerRegion::simplify_path and
 //! libslic3r.h, SPARSE_INFILL_RESOLUTION (Bambu Lab and contributors).
-use super::{ConnectInfill, ConnectedInfill, clears_walls};
+use super::{ConnectInfill, ConnectedInfill, SparseWalk, clears_walls};
 use crate::{Point, Regions, Ring, WallPaths, bead::Line, classic, geometry, resolution};
 use pipeline::{Artifact, LayerPort, Result, Stage};
 
@@ -15,7 +15,7 @@ struct Clearance {
 
 impl ConnectInfill {
     pub(crate) fn fit(
-        walks: &LayerPort<ConnectedInfill>,
+        walks: &LayerPort<SparseWalk>,
         area: &LayerPort<Regions>,
         walls: &LayerPort<WallPaths>,
         first: Self,
@@ -31,11 +31,11 @@ impl ConnectInfill {
         });
         walks
             .zip(&area.zip(walls).zip(&clearance))
-            .derive("Sparse fit inputs", |(paths, bounds)| {
+            .derive("Sparse fit inputs", |(walk, bounds)| {
                 let (material, limits) = &**bounds;
-                let active =
-                    (paths.turns > 0).then(|| (material.0.clone(), material.1.clone(), **limits));
-                (paths.clone(), active)
+                let active = (walk.paths.turns > 0)
+                    .then(|| (material.0.clone(), material.1.clone(), **limits));
+                (walk.clone(), active)
             })
             .map(Fit)
     }
@@ -45,7 +45,7 @@ impl ConnectInfill {
 struct Fit;
 impl Stage for Fit {
     type Input = (
-        Artifact<ConnectedInfill>,
+        Artifact<SparseWalk>,
         Option<(Artifact<Regions>, Artifact<WallPaths>, Clearance)>,
     );
     type Output = ConnectedInfill;
@@ -54,52 +54,204 @@ impl Stage for Fit {
         format!("Classic · {DEVIATION_UM} µm · wall clearance")
     }
 
-    fn run(&self, (paths, bounds): &Self::Input) -> Result<Self::Output> {
-        let mut chains = Vec::with_capacity(paths.chains.len());
-        for path in &paths.chains {
-            chains.push(match bounds {
-                Some((area, walls, clearance))
-                    if path.len() > 2 && paths.width_um > 2 * i64::from(DEVIATION_UM) =>
-                {
-                    project(path, area, walls, *clearance)?
-                }
-                _ => path.clone(),
+    const VERSION: u32 = 2;
+
+    fn run(&self, (walk, bounds): &Self::Input) -> Result<Self::Output> {
+        let Some((area, walls, clearance)) = bounds else {
+            return Ok(ConnectedInfill {
+                width_um: walk.paths.width_um,
+                turns: 0,
+                chains: walk.paths.chains.clone(),
             });
-        }
-        // Keep the accepted walk as a unit if two fitted chords could
-        // meet across a narrow inlet, including on the same chain.
-        if resolution::crosses_after_fit(&paths.chains, &chains) {
-            chains.clone_from(&paths.chains);
-        }
-        Ok(ConnectedInfill {
-            width_um: paths.width_um,
-            turns: paths.turns,
-            chains,
-        })
+        };
+        fit_walk(walk, area, walls, *clearance)
     }
     fn bytes(out: &ConnectedInfill) -> usize {
         ConnectInfill::bytes(out)
     }
 }
 
-// Keep the original arc endpoints. Unlike a raw contour turn, a
-// replacement must prove both clearance from the printed walls and
-// coverage by the final sparse mask, with every hole and rim removed.
-fn project(path: &[Point], area: &[Ring], walls: &WallPaths, clearance: Clearance) -> Result<Ring> {
+// Choose turns before fitting, like FillRectilinear. Our additional
+// clearance rule applies to deposited edges only. A rejected return
+// restores both free ends without changing the order of the other links.
+fn fit_walk(
+    initial: &SparseWalk,
+    area: &Regions,
+    walls: &WallPaths,
+    clearance: Clearance,
+) -> Result<ConnectedInfill> {
+    let mut walk = initial;
+    let mut retry;
+    loop {
+        let paths = &walk.paths;
+        let mut chains = Vec::with_capacity(paths.chains.len());
+        let mut retained = Vec::with_capacity(paths.chains.len());
+        for path in &paths.chains {
+            let mut kept = vec![true; path.len() - 1];
+            chains.push(
+                if path.len() > 2 && paths.width_um > 2 * i64::from(DEVIATION_UM) {
+                    project(path, &mut kept, area, walls, clearance)?
+                } else {
+                    path.clone()
+                },
+            );
+            retained.push(kept);
+        }
+        // Compare like-for-like chains before splitting. A crossing
+        // rejects the projection, not the subsequent wall check.
+        if resolution::crosses_after_fit(&paths.chains, &chains) {
+            chains.clone_from(&paths.chains);
+            for kept in &mut retained {
+                kept.fill(true);
+            }
+        }
+
+        // Every replacement edge passed both guards in project(). Check
+        // all retained contour edges, including any restored by rollback.
+        // Free scanline ends intentionally extend closer to the wall.
+        let mut rejected = Vec::new();
+        for (index, link) in walk.returns.iter().enumerate() {
+            let path = &paths.chains[link.chain];
+            let kept = &retained[link.chain];
+            let mut edge = link.first;
+            while edge < link.last {
+                if !kept[edge] {
+                    edge += 1;
+                    continue;
+                }
+                let first = edge;
+                while edge < link.last && kept[edge] {
+                    edge += 1;
+                }
+                if !printable(&path[first..=edge], area, walls, clearance)? {
+                    rejected.push(index);
+                    break;
+                }
+            }
+        }
+        if rejected.is_empty() {
+            return Ok(ConnectedInfill {
+                width_um: paths.width_um,
+                turns: paths.turns,
+                chains,
+            });
+        }
+        // Fitting depends on both neighbours. Start again from the raw
+        // fragments after each split. Every retry removes at least one link.
+        retry = walk.split(&rejected)?;
+        walk = &retry;
+    }
+}
+
+impl SparseWalk {
+    fn split(&self, rejected: &[usize]) -> Result<Self> {
+        // A projected stroke can collapse to one point. Cutting just
+        // one of two returns meeting there would move the endpoint of
+        // the other return. Restore the entire touching group together.
+        let mut veto = vec![false; self.returns.len()];
+        for &i in rejected {
+            veto[i] = true;
+        }
+        let mut start = 0;
+        for group in self
+            .returns
+            .chunk_by(|a, b| a.chain == b.chain && a.last == b.first)
+        {
+            let flags = &mut veto[start..start + group.len()];
+            if flags.contains(&true) {
+                flags.fill(true);
+            }
+            start += group.len();
+        }
+        let count = veto.iter().filter(|&&b| b).count();
+        let mut links = self.returns.iter().enumerate().peekable();
+        let mut chains = Vec::with_capacity(self.paths.chains.len() + count);
+        let mut returns = Vec::with_capacity(self.returns.len() - count);
+        for (chain, path) in self.paths.chains.iter().enumerate() {
+            let mut start = path[0];
+            let mut offset = 0;
+            while let Some((index, link)) = links.next_if(|(_, r)| r.chain == chain) {
+                if veto[index] {
+                    let mut fragment = vec![start];
+                    if offset + 1 < link.first {
+                        fragment.extend_from_slice(&path[offset + 1..link.first]);
+                    }
+                    fragment.push(link.anchors[0]);
+                    chains.push(fragment);
+                    start = link.anchors[1];
+                    offset = link.last;
+                } else {
+                    returns.push(super::Return {
+                        chain: chains.len(),
+                        first: link.first - offset,
+                        last: link.last - offset,
+                        anchors: link.anchors,
+                    });
+                }
+            }
+            let mut fragment = vec![start];
+            fragment.extend_from_slice(&path[offset + 1..]);
+            chains.push(fragment);
+        }
+        if returns.len() + count != self.returns.len()
+            || chains
+                .iter()
+                .any(|p| p.len() < 2 || p.array_windows().any(|[a, b]| a == b))
+        {
+            return Err("Invalid sparse return anchors".into());
+        }
+        Ok(Self {
+            paths: Artifact::new(ConnectedInfill {
+                width_um: self.paths.width_um,
+                turns: returns.len(),
+                chains,
+            }),
+            returns,
+        })
+    }
+}
+
+// Use the original sparse mask, including holes below the offset
+// debris filter. Both intersections with a hole corner may round to
+// one point in a clipped result. Test proper crossings exactly as well.
+fn printable(
+    path: &[Point],
+    area: &[Ring],
+    walls: &WallPaths,
+    clearance: Clearance,
+) -> Result<bool> {
+    Ok(path.array_windows().all(|edge| {
+        clears_walls(walls, *edge, clearance.line, clearance.allowance)
+            && area
+                .iter()
+                .all(|r| geometry::edges(r).all(|rim| !geometry::crosses(*edge, rim)))
+    }) && geometry::covers_path(area, path)?)
+}
+
+// Record which original edges survived so clearance can distinguish
+// contour returns from free scanline anchors, even at coincident hits.
+fn project(
+    path: &[Point],
+    retained: &mut [bool],
+    area: &[Ring],
+    walls: &WallPaths,
+    clearance: Clearance,
+) -> Result<Ring> {
     let tolerance = f64::from(DEVIATION_UM);
     let mut out = vec![path[0]];
+    let mut first = 0;
     let mut add = |source: &[Point], candidate: Ring| -> Result<()> {
+        let end = first + source.len() - 1;
         let chosen = if source != candidate
             && classic::follows(source, &candidate, tolerance)
-            && candidate
-                .array_windows()
-                .all(|edge| clears_walls(walls, *edge, clearance.line, clearance.allowance))
-            && geometry::covers_path(area, &candidate)?
+            && printable(&candidate, area, walls, clearance)?
         {
+            retained[first..end].fill(false);
             &candidate
         } else {
             source
         };
+        first = end;
         out.extend_from_slice(&chosen[1..]);
         Ok(())
     };
@@ -120,13 +272,30 @@ fn project(path: &[Point], area: &[Ring], walls: &WallPaths, clearance: Clearanc
         let line = &path[start..];
         add(line, geometry::douglas_peucker(line, tolerance, false))?;
     }
+    debug_assert_eq!(first, retained.len());
     Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Wall;
+    use crate::{InfillPaths, Wall};
+    use super::super::{Boundary, Return, tests::stage};
+
+    fn walk_rows(area: &Regions, rows: &[i64]) -> SparseWalk {
+        let config = stage(20);
+        let clips = InfillPaths {
+            runs: vec![],
+            width_um: 400,
+            segments: rows.iter().map(|&y| [[0, y], [6000, y]]).collect(),
+        };
+        let boundary = Boundary::Object(Artifact::new(area.clone()));
+        let contours = config.inset().run(&boundary).unwrap();
+        config
+            .walk()
+            .run(&(Artifact::new(clips), Some(Artifact::new(contours))))
+            .unwrap()
+    }
 
     fn turn() -> Ring {
         vec![[0, -2000], [0, 0], [1000, 60], [2000, 0], [2000, -2000]]
@@ -152,15 +321,20 @@ mod tests {
             },
             allowance: 78,
         };
-        Fit.run(&(
-            Artifact::new(ConnectedInfill {
+        let walk = SparseWalk {
+            paths: Artifact::new(ConnectedInfill {
                 width_um: 400,
                 turns: 1,
                 chains,
             }),
-            Some((Artifact::new(area), Artifact::new(walls), clearance)),
-        ))
-        .unwrap()
+            returns: vec![Return {
+                chain: 0,
+                first: 1,
+                last: 3,
+                anchors: [[0, 100], [2000, 100]],
+            }],
+        };
+        fit_walk(&walk, &area, &walls, clearance).unwrap()
     }
 
     #[test]
@@ -211,6 +385,177 @@ mod tests {
         assert_eq!(fit(original.clone(), vec![], vec![wall]).chains, original);
         let separate = vec![turn(), vec![[500, 38], [500, 500]]];
         assert_eq!(fit(separate.clone(), vec![], vec![]).chains, separate);
+    }
+
+    #[test]
+    fn complete_sparse_walk_needs_a_clear_fitted_turn() {
+        // Two rows 2 mm apart. Their left return bends around a 60 µm ridge.
+        // The raw link violates the wall guard, but a full 40 µm fit bows
+        // inward far enough to pass. Retain the graph's separate free ends
+        // if any check on the alternative fails.
+        let area = vec![vec![
+            [-60, 0],
+            [6000, 0],
+            [6000, 4000],
+            [-60, 4000],
+            [60, 2000],
+        ]];
+        let selected = ConnectedInfill {
+            width_um: 400,
+            turns: 1,
+            chains: vec![vec![
+                [5980, 1000],
+                [200, 1000],
+                [260, 2000],
+                [200, 3000],
+                [5980, 3000],
+            ]],
+        };
+        let split = ConnectedInfill {
+            width_um: 400,
+            turns: 0,
+            chains: vec![
+                vec![[5980, 1000], [20, 1000]],
+                vec![[20, 3000], [5980, 3000]],
+            ],
+        };
+        let limits = Clearance {
+            line: Line {
+                width_um: 400,
+                pitch_um: 400,
+            },
+            allowance: 78,
+        };
+        let walls = |x| WallPaths {
+            loops: vec![Wall {
+                points: vec![[-800, 1450], [x, 1450], [x, 1510], [-800, 1510]],
+                width_um: 400,
+                depth: 1,
+            }],
+        };
+        let clear = |walk: &ConnectedInfill, x| {
+            walk.segments()
+                .all(|edge| clears_walls(&walls(x), edge, limits.line, limits.allowance))
+        };
+        let walk = walk_rows(&area, &[1000, 3000]);
+        assert_eq!(*walk.paths, selected);
+        assert!(walk.anchors().eq([(0, [[20, 1000], [20, 3000]])]));
+        let selected = &walk.paths;
+        let run = |x, material: &Regions| fit_walk(&walk, material, &walls(x), limits).unwrap();
+
+        let fitted = run(-80, &area);
+        assert!(!clear(selected, -80));
+        assert!(clear(&fitted, -80));
+        assert_eq!((fitted.turns, fitted.chains.len()), (1, 1));
+        let chain = &fitted.chains[0];
+        assert!(chain.len() > selected.chains[0].len());
+        assert_eq!(chain[..2], selected.chains[0][..2]);
+        assert_eq!(chain[chain.len() - 2..], selected.chains[0][3..]);
+
+        // Minimum chord clearance falls from 320.35 to 319.36 µm.
+        assert!(!clear(&fitted, -79));
+        assert_eq!(run(-79, &area), split);
+
+        // This 300 µm² hole lies between samples and below the 400 µm²
+        // contour filter. Only the original mask retains it.
+        let mut cut = area.clone();
+        cut.push(vec![[236, 1435], [236, 1460], [248, 1460], [248, 1435]]);
+        assert!(geometry::covers_path(&cut, &selected.chains[0]).unwrap());
+        assert!(!geometry::covers_path(&cut, chain).unwrap());
+        assert_eq!(run(-80, &cut), split);
+
+        // The fitted edge from [226,1249] to [245,1499] cuts the upper
+        // left corner by less than a micron in X. Rounded clipping alone
+        // can erase both intersections even on this larger hole.
+        let mut corner = area.clone();
+        corner.push(vec![[242, 1435], [242, 1462], [260, 1462], [260, 1435]]);
+        let crosses = |path: &[Point]| {
+            path.array_windows()
+                .any(|&edge| geometry::edges(&corner[1]).any(|rim| geometry::crosses(edge, rim)))
+        };
+        assert!(!crosses(&selected.chains[0]));
+        assert!(crosses(chain));
+        assert_eq!(run(-80, &corner), split);
+
+        // Only the projection crosses this strand. Rolling it back must
+        // not restore the unsafe raw return as a printable segment.
+        let strand = vec![[236, 1450], [1000, 1450]];
+        let mut chains = selected.chains.clone();
+        chains.push(strand.clone());
+        let crossing = SparseWalk {
+            paths: Artifact::new(ConnectedInfill {
+                width_um: 400,
+                turns: 1,
+                chains,
+            }),
+            returns: walk.returns.clone(),
+        };
+        let printed = fit_walk(&crossing, &area, &walls(-80), limits).unwrap();
+        assert_eq!(printed.turns, 0);
+        assert_eq!(printed.chains[..2], split.chains);
+        assert_eq!(printed.chains[2], strand);
+    }
+
+    #[test]
+    fn split_walk_rebases_remaining_returns_on_their_raw_fragment() {
+        let area = vec![vec![[0, 0], [6000, 0], [6000, 8000], [0, 8000]]];
+        let walk = walk_rows(&area, &[1000, 3000, 5000, 7000]);
+        assert_eq!(walk.paths.turns, 3);
+        let split = walk.split(&[0, 2]).unwrap();
+        assert_eq!(split.paths.turns, 1);
+        assert_eq!(
+            split.paths.chains[1],
+            [[20, 3000], [5800, 3000], [5800, 5000], [20, 5000]]
+        );
+        let middle = split.returns[0];
+        assert_eq!((middle.chain, middle.first, middle.last), (1, 1, 2));
+        let all = split.split(&[0]).unwrap();
+        assert_eq!(*all.paths, *walk.split(&[0, 1, 2]).unwrap().paths);
+        assert_eq!(all.paths.chains.len(), 4);
+        assert_eq!(all.paths.turns, 0);
+    }
+
+    #[test]
+    fn rounded_hits_share_a_vertex_without_moving_an_adjacent_turn() {
+        let walk = SparseWalk {
+            paths: Artifact::new(ConnectedInfill {
+                width_um: 400,
+                turns: 2,
+                chains: vec![vec![
+                    [6000, 1000],
+                    [200, 1000],
+                    [500, 3000],
+                    [800, 5000],
+                    [6000, 5000],
+                ]],
+            }),
+            returns: vec![
+                Return {
+                    chain: 0,
+                    first: 1,
+                    last: 2,
+                    anchors: [[20, 1000], [320, 3000]],
+                },
+                Return {
+                    chain: 0,
+                    first: 2,
+                    last: 3,
+                    anchors: [[680, 3000], [620, 5000]],
+                },
+            ],
+        };
+        for cut in [0, 1] {
+            let split = walk.split(&[cut]).unwrap();
+            assert_eq!(split.paths.turns, 0);
+            assert_eq!(
+                split.paths.chains,
+                [
+                    vec![[6000, 1000], [20, 1000]],
+                    vec![[320, 3000], [680, 3000]],
+                    vec![[620, 5000], [6000, 5000]],
+                ]
+            );
+        }
     }
 
     #[test]

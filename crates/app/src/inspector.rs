@@ -655,19 +655,26 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::ConnectedInfill => {
             let clips = r.run.layer_output(&b.infill, id).unwrap();
             let chains = r.run.layer_output(&b.connected_infill, id).unwrap();
-            if let Some(original) = b
+            let walk = b
                 .sparse_walks
                 .as_ref()
-                .and_then(|p| r.run.layer_output(p, id))
-            {
-                info = info.child(prop_row("Original paths", original.fingerprint().short()));
-                info = walls::sparse_paths(info, chains, Some(original));
+                .and_then(|p| r.run.layer_output(p, id));
+            if let Some(original) = walk {
+                info = info.child(prop_row("Original walk", original.fingerprint().short()));
+                info = info.child(prop_row(
+                    "Vetoed turns",
+                    (original.paths.turns - chains.turns).to_string(),
+                ));
+                info = walls::sparse_paths(info, chains, Some(&original.paths));
             }
             info = info.child(prop_row(
                 "Clipped strokes",
                 format!("{} · {}", clips.segments.len(), clips.fingerprint().short()),
             ));
-            if b.strength.infill_connections != slicer::InfillConnections::Separate && !clips.segments.is_empty() {
+            if b.strength.infill_connections != slicer::InfillConnections::Separate
+                && !clips.segments.is_empty()
+                && walk.is_none_or(|raw| raw.paths.turns > 0)
+            {
                 for source in [Feature::SparseArea, Feature::Walls] {
                     info = info.child(prop_row(
                         source.label(),
@@ -2039,10 +2046,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .and_then(|p| r.run.layer_output(p, layer))
             {
                 info = info
-                    .child(prop_row("Contour turns", paths.turns.to_string()))
-                    .child(prop_row("Original segments", paths.segments().count().to_string()))
-                    .child(hint("The sweep chooses whole turns before fitting the printable paths. Bridge direction votes use their own provisional guides."));
-                info = walls::sparse_paths(info, paths, None);
+                    .child(prop_row("Contour turns", paths.paths.turns.to_string()))
+                    .child(prop_row("Original segments", paths.paths.segments().count().to_string()))
+                    .child(hint("The sweep chooses turns before wall clearance. Fit sparse paths restores free ends where a return cannot be printed safely."));
+                info = walls::sparse_paths(info, &paths.paths, None);
             }
         }
         Selection::GuideContours | Selection::InfillContours => {
@@ -2060,8 +2067,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     .child(prop_row("Turns · 10 nm", p.turns_fingerprint().short()))
                     .child(hint(if key == Selection::GuideContours {
                         "Automatic bridge direction uses the turn contours from the layer below. The support checks still use deposited strands."
+                    } else if b.sparse_walks.is_some() {
+                        "Sparse walk selects turns on these contours. Fit sparse paths checks them against the printed walls."
                     } else {
-                        "Both offsets are reusable when the link limit or wall simplification changes. Select Connect infill to see the chosen turns."
+                        "Select Connect infill to see the chosen turns on these contours."
                     }));
                 info = walls::sparse_contours(info, p);
             }

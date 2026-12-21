@@ -4,7 +4,9 @@
 //! See the parent module for provenance. Use indices into immutable rows
 //! rather than cross-linked pointers. Only the walk owns consumption state.
 
-use super::{ConnectInfill, ConnectedInfill};
+use super::{ConnectedInfill, Return, Walk};
+#[cfg(test)]
+use super::ConnectInfill;
 use crate::{
     InfillPaths, Point, Regions, Ring, Segment, WallPaths,
     bead::Line,
@@ -105,27 +107,30 @@ pub(super) fn connect(
 ) -> Result<ConnectedInfill> {
     use pipeline::Stage;
     let boundary = super::Boundary::Object(pipeline::Artifact::new(area.clone()));
-    walk_sparse(stage, clips, &stage.inset().run(&boundary)?, walls)
+    walk_sparse(
+        &stage.walk(),
+        clips,
+        &stage.inset().run(&boundary)?,
+        Some((walls, stage.overlap_um + i64::from(stage.deviation_um))),
+        None,
+    )
 }
 
 pub(super) fn walk_sparse(
-    stage: &ConnectInfill,
+    policy: &Walk,
     clips: &InfillPaths,
     contours: &super::SparseContours,
-    walls: &WallPaths,
+    guard: Option<(&WallPaths, i64)>,
+    returns: Option<&mut Vec<Return>>,
 ) -> Result<ConnectedInfill> {
-    let inset = stage.inset();
-    let step = if stage.grid.density.percent() == 100 {
-        (stage.grid.step_nm * 6 + 2) / 5
-    } else {
-        stage.grid.step_nm
-    };
+    let empty = WallPaths { loops: vec![] };
+    let (walls, allowance) = guard.unwrap_or((&empty, 0));
     let turns = Turns {
         landing: None,
-        line: stage.grid.line,
-        max_step: (step + 999) / 1000,
-        limit: stage.limit(),
-        allowance: stage.overlap_um + i64::from(stage.deviation_um),
+        line: policy.line,
+        max_step: policy.max_step,
+        limit: policy.limit_um.map(f64::from),
+        allowance,
         fit_um: 0,
         same_row: true,
         monotonic: false,
@@ -134,15 +139,15 @@ pub(super) fn walk_sparse(
     // Keep both sparse contours on Studio's grid through the second
     // inset. Rounding the first contour can change a guide for the
     // layer above, even when it leaves the number of turns unchanged.
-    walk_offsets(
+    let (mut graph, sweep) = offset_graph(
         Rows::Object(&clips.segments),
-        walls,
         contours.outer.working_rings().to_vec(),
         contours.inner.working_rings().to_vec(),
-        inset.core,
+        policy.inset,
         geometry::FinePolygons::UNITS_PER_UM,
-        turns,
-    )
+    )?;
+    graph.link(&turns, sweep, walls)?;
+    Ok(graph.walk(sweep, policy.line.width_um, None, returns))
 }
 
 /// The same coordinate system is used for a bridge contour and its clips.
@@ -274,12 +279,28 @@ fn fine_turns(
 fn walk_offsets(
     clips: Rows<'_>,
     walls: &WallPaths,
-    mut rings: Regions,
+    rings: Regions,
     inside: Regions,
     inset: i64,
     scale: i64,
     turns: Turns<'_>,
 ) -> Result<ConnectedInfill> {
+    let (mut graph, sweep) = offset_graph(clips, rings, inside, inset, scale)?;
+    graph.link(&turns, sweep, walls)?;
+    if turns.monotonic {
+        Ok(graph.monotonic(sweep, turns.line.width_um))
+    } else {
+        Ok(graph.walk(sweep, turns.line.width_um, turns.landing, None))
+    }
+}
+
+fn offset_graph(
+    clips: Rows<'_>,
+    mut rings: Regions,
+    inside: Regions,
+    inset: i64,
+    scale: i64,
+) -> Result<(Graph, Sweep)> {
     // ExPolygonWithOffset filters out offset debris smaller than 1% of
     // the squared inset. Area is twice the signed area in our kernel.
     let significant =
@@ -289,12 +310,7 @@ fn walk_offsets(
     rings.extend(inside.into_iter().filter(significant));
     let (mut graph, sweep) = prepare(clips, rings, n_outer, scale);
     graph.sparse_strokes()?;
-    graph.link(&turns, sweep, walls)?;
-    if turns.monotonic {
-        Ok(graph.monotonic(sweep, turns.line.width_um))
-    } else {
-        Ok(graph.walk(sweep, turns.line.width_um, turns.landing))
-    }
+    Ok((graph, sweep))
 }
 
 /// Same contour walk, with the original clips as the outer anchors.
@@ -364,7 +380,7 @@ pub(crate) fn solid_turns(
         sweep,
         walls,
     )?;
-    let mut paths = graph.walk(sweep, line.width_um, None);
+    let mut paths = graph.walk(sweep, line.width_um, None, None);
     paths.chains.extend(untouched);
     Ok(
         (paths.turns > 0 && paths.turns + paths.chains.len() == segments.len())
@@ -674,7 +690,8 @@ impl Graph {
                         .is_some_and(|max| self.length(from, link.to, right) > max)
                     {
                         link.quality = Quality::TooLong;
-                    } else if self.hit(from).stroke.is_some()
+                    } else if !walls.loops.is_empty()
+                        && self.hit(from).stroke.is_some()
                         && self.hit(link.to).stroke.is_some()
                         && !self.clear_walls(from, link.to, right, turns, sweep, walls)?
                     {
@@ -901,6 +918,7 @@ impl Graph {
         sweep: Sweep,
         width_um: i64,
         mut landing: Option<Landing<'_>>,
+        mut returns: Option<&mut Vec<Return>>,
     ) -> ConnectedInfill {
         let mut result = ConnectedInfill {
             width_um,
@@ -985,7 +1003,30 @@ impl Graph {
                     finish(&mut result, path, sweep);
                     path = vec![self.point(to)];
                 } else {
-                    self.append_turn(&mut path, from, to, right);
+                    if let Some(returns) = &mut returns {
+                        // Record the actual chosen links, never infer them
+                        // from the direction of a fitted chord. On the µm
+                        // grid a hit may coincide with a contour vertex.
+                        let first =
+                            path.len() - usize::from(path.last() == Some(&self.point(from)));
+                        for p in std::iter::once(self.point(from)).chain(self.arc(from, to, right))
+                        {
+                            if path.last() != Some(&p) {
+                                path.push(p);
+                            }
+                        }
+                        let dest = self.hit(to);
+                        let next = &self.strokes[dest.stroke.unwrap()];
+                        returns.push(Return {
+                            chain: result.chains.len(),
+                            first,
+                            last: path.len() - 1,
+                            anchors: [run.anchors[end], next.anchors[usize::from(!dest.low)]]
+                                .map(|p| sweep.object(p)),
+                        });
+                    } else {
+                        self.append_turn(&mut path, from, to, right);
+                    }
                     result.turns += 1;
                 }
                 enter = to;

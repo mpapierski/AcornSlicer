@@ -145,7 +145,7 @@ impl Selection {
             }
             InfillContours => &b.sparse_contours.as_ref().unwrap().node,
             SparseWalks => &b.sparse_walks.as_ref().unwrap().node,
-            BridgeGuides => &b.bridges.as_ref().unwrap().guides.node,
+            BridgeGuides => b.bridges.as_ref().unwrap().guide_node(),
             AirDraft => &b.bridges.as_ref().unwrap().air_draft.node,
             BridgeDraft => b
                 .bridges
@@ -1612,7 +1612,8 @@ mod tests {
         assert!(linked(Geometry(Infill), InfillContours));
         assert!(linked(ClassicFill, InfillContours));
         assert!(linked(InfillContours, SparseWalks));
-        assert!(linked(Geometry(Walls), SparseWalks));
+        assert!(!linked(Geometry(Walls), SparseWalks));
+        assert!(!linked(Geometry(Walls), BridgeGuides));
         assert!(linked(SparseWalks, Geometry(ConnectedInfill)));
         assert!(linked(Geometry(Walls), Geometry(ConnectedInfill)));
         assert!(linked(Geometry(SparseArea), Geometry(ConnectedInfill)));

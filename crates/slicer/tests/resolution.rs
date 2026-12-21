@@ -112,6 +112,7 @@ fn classic_sparse_fits_preserve_free_ends_and_ignore_plate_and_routing_edits() {
         .run
         .layer_output(branch.sparse_walks.as_ref().unwrap(), layer)
         .unwrap();
+    let before = &before.paths;
     let after = initial
         .run
         .layer_output(&branch.connected_infill, layer)
@@ -142,6 +143,7 @@ fn classic_sparse_fits_preserve_free_ends_and_ignore_plate_and_routing_edits() {
             .layer_output(b.sparse_walks.as_ref().unwrap(), layer)
             .unwrap();
         let fitted = dense.run.layer_output(&b.connected_infill, layer).unwrap();
+        let raw = &raw.paths;
         assert_eq!(raw.turns, fitted.turns);
         assert_eq!(raw.chains.len(), fitted.chains.len());
     }

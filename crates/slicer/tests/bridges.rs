@@ -245,6 +245,52 @@ fn round_widths_follow_the_print_sequence_without_replanning_bridge_paths() {
 }
 
 #[test]
+fn wall_deviation_rechecks_turns_without_reselecting_guides() {
+    use slicer::OptionKey::{InfillOverlap, WallResolution};
+
+    let s = Slicer::default();
+    let mut p = settings();
+    p.classic = Some(Default::default());
+    p.infill_overlap_percent = 15;
+    p.wall_resolution.max_deviation_um = 6;
+    let original = slice(&s, block(), p, 15);
+    p.wall_resolution.max_deviation_um = 12;
+    let edited = slice(&s, block(), p, 15);
+    let b = &edited.plan.branches[0];
+    let bridge = b.bridges.as_ref().unwrap();
+    let layer = LayerId(19);
+    for walk in [
+        bridge.guide_walks.as_ref().unwrap(),
+        b.sparse_walks.as_ref().unwrap(),
+    ] {
+        let options = edited.plan.setting_inputs(&walk.node, layer).numeric;
+        assert!(!options.contains(&WallResolution));
+        assert!(!options.contains(&InfillOverlap));
+        assert!(edited.run.layer_output(walk, layer).unwrap().paths.turns > 0);
+        assert_eq!(edited.run.stats(&walk.node).computed, 0);
+    }
+    let fit = &b.connected_infill.node;
+    assert!(
+        edited
+            .plan
+            .setting_inputs(fit, layer)
+            .numeric
+            .contains(&WallResolution)
+    );
+    assert!(edited.run.stats(fit).computed > 0);
+    assert_eq!(edited.run.stats(&bridge.areas.node).computed, 0);
+    p.wall_resolution.max_deviation_um = 6;
+    let undo = slice(&s, block(), p, 15);
+    assert_eq!(undo.gcode.fingerprint(), original.gcode.fingerprint());
+    assert_eq!(
+        undo.run
+            .stats(&undo.plan.branches[0].connected_infill.node)
+            .computed,
+        0
+    );
+}
+
+#[test]
 fn speed_angle_density_and_undo_stop_at_their_dependencies() {
     let s = Slicer::default();
     let mut p = settings();
@@ -261,7 +307,7 @@ fn speed_angle_density_and_undo_stop_at_their_dependencies() {
     for node in [
         &bridge.candidates.node,
         &bridge.guide_lines.node,
-        &bridge.guides.node,
+        bridge.guide_node(),
         &bridge.areas.node,
         &bridge.proposed.node,
         &bridge.internal.node,
@@ -284,7 +330,7 @@ fn speed_angle_density_and_undo_stop_at_their_dependencies() {
         assert_eq!(vertical.run.stats(node).computed, 0, "{}", node.name);
     }
     assert_eq!(vertical.run.stats(&b.candidates.node).computed, 0);
-    assert_eq!(vertical.run.stats(&b.guides.node).computed, 0);
+    assert_eq!(vertical.run.stats(b.guide_node()).computed, 0);
     assert_eq!(vertical.run.stats(&b.areas.node).computed, 1);
     let automatic = slower.run.layer_output(&bridge.areas, LayerId(20)).unwrap();
     let forced = vertical.run.layer_output(&b.areas, LayerId(20)).unwrap();
@@ -317,7 +363,7 @@ fn speed_angle_density_and_undo_stop_at_their_dependencies() {
     assert_eq!(denser.run.stats(&bridges.candidates.node).computed, 0);
     // ConnectInfill has one shared empty-grid key in addition to the
     // preceding sparse layer, even when empty layers repeat.
-    assert!(denser.run.stats(&bridges.guides.node).computed <= 2);
+    assert!(denser.run.stats(bridges.guide_node()).computed <= 2);
     for layer in 0..24 {
         let guides = denser
             .run

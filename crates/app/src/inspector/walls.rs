@@ -64,7 +64,7 @@ pub(super) fn sparse_paths(
             .extend(paths.segments().filter(|s| !edges.contains(s)));
         info = info
             .child(prop_row("New segments", group_thousands(drawing.gaps.len())))
-            .child(hint("Orange marks fitted segments. Green marks the original start of each reversible chain."));
+            .child(hint("Orange marks fitted segments and restored free ends. Green marks the start of each printable chain."));
     }
     info.child(drawing.plot())
 }
