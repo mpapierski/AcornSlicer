@@ -693,6 +693,39 @@ impl Slicer {
                 OptionKey::TopLayers => local.top_layers = Some(options.strength.top_layers),
                 OptionKey::BottomLayers => local.bottom_layers = Some(options.strength.bottom_layers),
                 OptionKey::Infill => local.density = Some(options.strength.density),
+                OptionKey::SingleTopWall => {
+                    local.top_one_wall = options.planning.classic.map(|c| c.top_one_wall);
+                }
+                OptionKey::SingleFirstWall => {
+                    local.only_one_wall_first_layer = options
+                        .planning
+                        .classic
+                        .map(|c| c.only_one_wall_first_layer);
+                }
+                OptionKey::MonotonicSubTop => {
+                    local.monotonic_sub_top = options.planning.surfaces.map(|c| c.monotonic_sub_top)
+                }
+                OptionKey::MonotonicBottom => {
+                    local.monotonic_bottom = options.planning.surfaces.map(|c| c.monotonic_bottom)
+                }
+                OptionKey::MonotonicTop => {
+                    local.monotonic_lines = options.planning.surfaces.map(|c| c.monotonic_lines)
+                }
+                OptionKey::SliceClosingRadius => {
+                    local.slice_closing_radius_um = Some(options.planning.slice_closing_radius_um)
+                }
+                OptionKey::MinimumSparseArea => {
+                    local.minimum_sparse_area_milli_mm2 = options
+                        .planning
+                        .surfaces
+                        .map(|c| c.minimum_sparse_area_milli_mm2)
+                }
+                OptionKey::TopAreaThreshold => {
+                    local.top_area_threshold_percent = options
+                        .planning
+                        .classic
+                        .map(|c| c.top_area_threshold_percent);
+                }
                 OptionKey::ThinWalls => {
                     local.detect_thin_wall = options.planning.classic.map(|c| c.detect_thin_wall)
                 }
@@ -719,6 +752,14 @@ impl Slicer {
                 OptionKey::TopLayers => local.top_layers = None,
                 OptionKey::BottomLayers => local.bottom_layers = None,
                 OptionKey::Infill => local.density = None,
+                OptionKey::SingleTopWall => local.top_one_wall = None,
+                OptionKey::SingleFirstWall => local.only_one_wall_first_layer = None,
+                OptionKey::SliceClosingRadius => local.slice_closing_radius_um = None,
+                OptionKey::MinimumSparseArea => local.minimum_sparse_area_milli_mm2 = None,
+                OptionKey::MonotonicSubTop => local.monotonic_sub_top = None,
+                OptionKey::MonotonicBottom => local.monotonic_bottom = None,
+                OptionKey::MonotonicTop => local.monotonic_lines = None,
+                OptionKey::TopAreaThreshold => local.top_area_threshold_percent = None,
                 OptionKey::ThinWalls => local.detect_thin_wall = None,
                 OptionKey::GapFilter => local.filter_out_gap_fill_um = None,
                 OptionKey::InfillConnectionLength => local.infill_connections = None,
@@ -1491,8 +1532,23 @@ impl Slicer {
         for key in group.keys() {
             if matches!(
                 key,
-                OptionKey::ThinWalls | OptionKey::GapFilter | OptionKey::GapSpeed
+                OptionKey::ThinWalls
+                    | OptionKey::GapFilter
+                    | OptionKey::GapSpeed
+                    | OptionKey::SingleTopWall
+                    | OptionKey::SingleFirstWall
+                    | OptionKey::TopAreaThreshold
             ) && self.options.planning.classic.is_none()
+            {
+                continue;
+            }
+            if matches!(
+                key,
+                OptionKey::MinimumSparseArea
+                    | OptionKey::MonotonicTop
+                    | OptionKey::MonotonicBottom
+                    | OptionKey::MonotonicSubTop
+            ) && self.options.planning.surfaces.is_none()
             {
                 continue;
             }
@@ -1515,6 +1571,14 @@ impl Slicer {
                     OptionKey::TopLayers => o.top_layers.is_some(),
                     OptionKey::BottomLayers => o.bottom_layers.is_some(),
                     OptionKey::Infill => o.density.is_some(),
+                    OptionKey::SingleTopWall => o.top_one_wall.is_some(),
+                    OptionKey::SingleFirstWall => o.only_one_wall_first_layer.is_some(),
+                    OptionKey::SliceClosingRadius => o.slice_closing_radius_um.is_some(),
+                    OptionKey::MinimumSparseArea => o.minimum_sparse_area_milli_mm2.is_some(),
+                    OptionKey::MonotonicSubTop => o.monotonic_sub_top.is_some(),
+                    OptionKey::MonotonicBottom => o.monotonic_bottom.is_some(),
+                    OptionKey::MonotonicTop => o.monotonic_lines.is_some(),
+                    OptionKey::TopAreaThreshold => o.top_area_threshold_percent.is_some(),
                     OptionKey::ThinWalls => o.detect_thin_wall.is_some(),
                     OptionKey::GapFilter => o.filter_out_gap_fill_um.is_some(),
                     OptionKey::InfillConnectionLength => o.infill_connections.is_some(),
@@ -1533,6 +1597,9 @@ impl Slicer {
                     .bg(rgb(0x2c5c40))
                     .child(e.text.clone()),
                 Some(e) => div().child(format!("{}|", e.text)),
+                None if matches!(key, OptionKey::SingleTopWall | OptionKey::SingleFirstWall) => {
+                    div().child(key.format(&options))
+                }
                 None => div().child(key.value_text(&options)),
             };
             g = g.child(
