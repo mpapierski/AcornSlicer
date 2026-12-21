@@ -1,19 +1,41 @@
 # AcornSlicer
 
-An incremental 3D-printing slicer written in Rust, with a
-[GPUI](https://gpui.rs) 0.3 interface and a wgpu (Metal) plate viewport.
+AcornSlicer is an experimental 3D-printing slicer written in Rust. It
+reuses work down to individual objects and layers. The desktop app uses
+[GPUI](https://gpui.rs) 0.3 and a wgpu (Metal) plate viewport.
 
-**Same inputs, same toolpaths.** AcornSlicer aims to make slicing
-deterministic. It can reuse work down to individual objects and layers.
+**AcornSlicer generates G-code that a Bambu Lab X1 Carbon (X1C) can execute.**
+In [physical tests](docs/benchy-x1c.md#x1c-progress-reporting), an X1C
+printed a test block and all 240 layers of 3DBenchy. The printer reported
+`FINISH` at 100% for the Benchy. Those runs used earlier revisions.
+[Local X1 Carbon export](#local-x1-carbon-g-code-export) currently supports
+one checked PLA Basic configuration.
 
-![screenshot](docs/screenshot.jpg)
+[![Sliced 3DBenchy beside the complete pipeline in the Slices panel](docs/screenshot.jpg)](docs/screenshot.jpg?raw=1)
 
-(The screenshot shows an earlier layout.)
+*3DBenchy at layer 240 of 240 with the native profile. Changing infill from
+15% to 30% reused the walls on all 240 layers. Green marks cached stages
+and orange marks stages that ran again.
+[View all 47 nodes at full resolution](docs/screenshot.jpg?raw=1).*
 
-The [local X1 Carbon export](#local-x1-carbon-g-code-export) writes a
-standalone `.gcode` file for a single, checked PLA Basic configuration.
-Bambu Studio opened the [comparison Benchy](docs/benchy-x1c.md).
-Printer acceptance and actual print quality remain unverified.
+## Project goals
+
+- **Same inputs, same toolpaths.** Give randomized steps explicit seeds
+  and resolve ties consistently. For a fixed plate, settings and seeds,
+  a fresh slice, a cached slice and an edit followed by undo should agree
+  regardless of thread count. See [what holds today](#what-holds-today).
+- **Port proven slicing algorithms.** Adapt selected algorithms from
+  Bambu Studio, PrusaSlicer and OrcaSlicer to a deterministic directed
+  acyclic graph (DAG) of strongly typed Rust stages. Give each stage
+  explicit inputs and keep geometry, routing, machine policy and G-code
+  generation separate. [Classic walls and rectilinear infill](#license)
+  are two examples already ported from Bambu Studio.
+- **Make every edit explainable.** Recompute only the affected objects,
+  layers and stages. Show the dependencies, settings and intermediate
+  geometry in **Slices** so you can see what changed and what was reused.
+- **Check the generated paths.** Compare bead coverage by layer and feature,
+  filament use, travel and retractions against a
+  [matched Bambu Studio slice](docs/benchy-x1c.md).
 
 ## Determinism
 
@@ -21,15 +43,6 @@ Move one of two parts across the plate. The best route between them
 may change, but each part still has the same walls and infill. AcornSlicer
 can reuse those paths and choose the route again. The result should
 agree with slicing the edited plate from scratch.
-
-Three design goals guide this work.
-
-- **Deterministic.** Given the same plate, settings and seeds, a cold
-  slice and an incremental slice should produce the same toolpaths.
-- **Incremental.** Reuse cached results wherever the effective inputs
-  still match, including across identical objects and layers.
-- **Reproducible.** Give randomized steps explicit seeds so their
-  choices can be replayed.
 
 The name reflects a goal for future tree supports. With the same inputs
 and seed, you should get the same tree.
@@ -330,131 +343,291 @@ Other models use generic machine actions with independent template previews.
 
 ## How slicing works
 
-`slicer::Slicer::plan` builds an immutable graph of typed Rust ports for the
+`slicer::Slicer::plan` builds an immutable DAG of typed Rust ports for the
 visible objects. `Slicer::plan_with` also accepts explicit `Planning` options.
-`Slicer::slice` evaluates the independent leaves `plan.estimate`, `plan.validation`,
-`plan.gcode` and any attached procedures, replay and export checks together. The report retains
-the estimate in `run.value`,
-resolved motion and diagnostics in `machine`, assembled geometry in `plate`,
-the `layer_times`, `thermal` and `cooling` plans, the typed `commands` and
-`job` artifacts, formatted `gcode` and an execution trace. Headless callers
-can stop at `plan.print` for geometric motion, `plan.commands` for the
-motion body or `plan.job` for the complete firmware-independent job.
+Arrows show which results a stage reads. Independent branches can run
+in parallel, and a cached result can satisfy more than one branch.
 
-```text
-per object    mesh + Z placement and transform + layer heights + plane tie policy → batched contours
-
-per layer     contours + cut detail → optional slice closing → regions
-                           ├─ [footprint] → walls → optional simplification → wall paths
-                           │   Classic option   outer loops → adjacent top limits → remaining walls
-                           │                   ├─ Classic residuals → perimeter gaps → variable width paths
-                           │                   │                       → gap length → gap coverage
-                           │                   └─ interior after coverage → overlap ─┐
-                           ├─ look above → top mask ─────────────────────────────────┤
-                           └─ look below → bottom mask ──────────────────────────────┤
-                                                           ┌─────────────────────────┘
-                                                           ↓
-                                              split fill or prepare surfaces
-                                                           ↓
-              optional vertical shell ← adjacent faces + wall windows + optional fine Classic fill + sparse candidate
-              reinforce fill ← fill partition + vertical shell
-              optional external faces ← reinforced fill + interior
-              optional bridge seeds ← adjacent regions + current and preceding fill partitions + Classic fill for air spans
-              next internal seeds + original sparse area → provisional sparse lines → optional guide contours → sparse guides
-              sparse guides + guide contours + sparse grid → optional direction guides
-              bridge areas ← seeds + preceding guides and direction detail + fill window + recent bridge footprints
-              next bridge footprint + current fill partition and sparse → bridge rims and residual sparse
-              residual sparse → sparse lines → optional sparse contours → connect infill with wall paths
-              connected sparse paths + sparse mask + walls → optional sparse path fitting
-              internal fill + rims + adjacent regions → narrow solids, covered fill and remaining skins
-              narrow solids + raw interior + Classic cut detail + solid line geometry + nozzle → narrow strokes
-              narrow paths and groups + covered rows + preceding sparse mask and eligible strands → solid strokes
-              covered fill + next layer's top + solid pitch → sub-top solids
-              solid strokes + sub-top solids + raw interior + wall paths → solid continuity
-              solid continuity + original loop openings + preceding sparse strands and mask → shell seams
-              shell seams + preceding sparse mask → optional floating shell speed boundaries
-              remaining skins → top and bottom lines
-              monotonic top → rows per island → unfilled top → top gap paths
-              monotonic bottom → fitted rows → contour turns
-              air spans + directions → air rows → air turns on banks or wall beads
-              internal spans + directions → internal rows
-              internal rows + walls + previous sparse, solid and bridge tracks → land bridges
-
-aligned only  object mesh → visibility
-              wall samples + support cuts + arc boundaries + preceding slice → optional seam contours
-              seam contours or simplified walls + nozzle + external flow width → seam candidates per layer
-              candidates + visibility + slice plane + current and previous sections → seam scores
-              all layer scores → object seam alignment → external targets per layer
-              external targets + candidates + simplified walls → all wall targets per layer
-per layer     raw and simplified walls + preceding regions and unsplit paths + nozzle → optional wall bands
-              walls before band splitting → optional wall nesting
-              final wall loops + speed bands + targets or fixed seam + gap + direction → wall starts
-              trimmed wall bands + perimeter flow → optional overhang beads
-              accepted Classic paths + wall starts + seam gap → gap starts
-              regions → optional Studio island order
-              wall starts + loops + nesting + island order + gap starts + fill paths + routing → local order
-              local order + local geometry and nesting → optional route candidates
-              regions + enabled adjacent faces + outer width → optional internal regions
-              current and previous regions + base line width → optional hop areas
-              regions + adjacent deposited paths including overhang beads → optional check islands
-              top skin + next regions → optional exposed tops
-plate         nonempty baseline orders + print sequence → schedule
-              schedule + candidate endpoints and costs + relative XY → optional route selection
-per layer     selected fill gaps + internal regions + walls + nonzero density → infill crossings
-              clear gaps + internal regions + walls + inner width + minimum travel → infill links
-plate         local paths + overhang beads + selected orders + instance IDs + XY offsets → plate paths
-              plate paths + schedule → deposits, extrusion boundaries and gaps
-              gaps + placed infill links + retraction policy → optional retract gaps
-              deposits + retract gaps + wipe distance → optional wipe paths
-              gaps + decisions + placed hop areas + hop height → optional crossings
-              gaps + decisions + wipe paths + crossings + lift settings → transfers
-              deposits + transfers → PrintPlan
-              solid, bottom and bridge fits + selected orders + schedule → ordered extrusion fits
-
-machine       PrintPlan + ordered extrusion fits + bead shape + extrusion multiplier → extrusion
-              total and peak deposited volume + filament diameter → filament
-              PrintPlan + wall bands + unsupported segments + placements → overhangs in print order
-              cross-sections + roles + first-layer flags + optional overhang and top link indices + speed settings → speed
-              transfers + gap decisions + filament settings → retraction, wipe amounts and prime
-              speed + coordinated wipe amounts + E velocity → optional wipe limits
-              PrintPlan + placed exposed tops → top moves
-              PrintPlan + transfers + top moves + process rates + machine ceiling + travel threshold → acceleration
-              PrintPlan + XYZ axis limits + optional acceleration → motion limits
-              motion limits + speed + retract stops + corner setting → kinematics
-              nominal kinematics + runs + limits + speed + retraction → optional slowdown
-              extrusion + final kinematics + retraction → timing
-              timing + filament consumption → estimate
-              PrintPlan → optional check spans
-              PrintPlan + shell, island and span checks + bed and motion constraints → validation
-
-job           initial layer flags + temperature targets → thermal
-              endpoints + prime volume + park lift → lifecycle
-              runs + nominal and final kinematics + retraction → layer times
-              layer times + fan policy + minimum time → cooling
-              PrintPlan + extrusion + final feed ceilings + retraction → commands
-              commands + lifecycle + thermal + cooling → PrintJob
-generic       PrintJob + linear E mapping + flow limit + firmware + style → G-code
-X1 Carbon     runs + time-lapse selection → hook schedule
-              first sections + placements + bed origin → plate layout
-              job events + hook schedule + scheduled expansions + approach settings → composition
-              PrintPlan + runs + top moves → viewer tags
-              final kinematics + retractions → progress
-              PrintJob + composition + viewer tags + progress + acceleration + controller limits + linear E mapping + flow limit + firmware + style → G-code
-inspection    listing → block ranges → parallel parsing → ordered state replay
-              body replay + PrintPlan + ordered extrusion fits + bead shape + material + limits → check flow
-              body replay + deposits + decisions + transfers + policy → optional check travel
-              listing + parsed blocks → control words
-              control words + acceleration + controller limits → check limits
-              listing → hook lines
-              hook lines + print facts + X1C profile → check X1C
-              replay + listing source map + PrintJob + linear E mapping + progress + firmware + approach + audits → checks
-local export  fixed hook lines + top Z → vendor policy
-              listing + parsed blocks + opaque command count → instructions
-              listing + profile + preview checks + bed check + coverage + vendor policy + instructions → eligibility
-              approved listing → X1C file
-local archive mesh + placement + display colour → plate thumbnails
-              reviewed listing + thumbnails + typed metadata → pack plate
+```mermaid
+flowchart TD
+    accTitle: From model geometry to a checked G-code listing
+    mesh["Mesh and layers"] --> paths["Object paths"]
+    paths --> plate["Plate routing"]
+    placement["XY and print order"] --> plate
+    limits["Bed and motion limits"] --> validation(["Validation"])
+    plate --> validation
+    plate --> machine["Machine planning"]
+    settings["Printer and filament"] --> machine
+    machine --> estimate(["Estimate"])
+    machine --> job["PrintJob"]
+    job --> code["G-code"]
+    code --> replay(["Replay checks"])
 ```
+
+For example, moving a model in XY changes the inputs to **Plate routing**.
+Its **Object paths** still match the cache. Expand a section to see
+where other settings enter the graph. The diagrams group related stages
+and include optional branches. **Slices → Pipeline** shows the actual
+graph for the selected object and profile.
+
+<details>
+<summary>Object geometry, walls and skin masks</summary>
+
+The slicer cuts the mesh once for the stack of layer planes. Each layer
+then has its own regions, walls and fill partition. The two
+[skin masks](#top-and-bottom-skins) read separate windows of layers.
+
+```mermaid
+flowchart TD
+    accTitle: From batched cuts to per-layer walls and fill
+    mesh["Mesh, transform and Z"] --> cuts["Batched contours"]
+    planes["Layer heights and plane policy"] --> cuts
+    cuts --> regions["Layer regions"]
+    regions --> walls["Wall loops"]
+    regions --> upper["Top mask"]
+    regions --> lower["Bottom mask"]
+    above["Layers above"] --> upper
+    below["Layers below"] --> lower
+    walls --> paths(["Wall paths"])
+    walls --> area["Interior with overlap"]
+    area --> split["Split fill"]
+    upper --> split
+    lower --> split
+    split --> fill(["Sparse and solid areas"])
+```
+
+[Classic walls](#print-planning) can limit the inner loops at exposed tops.
+Accepted variable-width gap paths reserve space before overlap is applied.
+Optional slice closing precedes region construction. Optional path
+simplification leaves the original wall loops available to other stages.
+
+</details>
+
+<details>
+<summary>Shells, infill and bridges</summary>
+
+[Vertical shell reinforcement](#vertical-shell-reinforcement) uses adjacent
+faces and wall sections to protect thin slopes. An internal
+[bridge](#bridges) can depend on infill below it, while the infill needs
+to leave room for the bridge. Provisional guides break that dependency
+cycle. Only the final paths reach the printer.
+
+```mermaid
+flowchart TD
+    accTitle: Planning a bridge over sparse infill on the layer below
+    partition["Fill partition"] --> reinforced["Reinforced fill"]
+    shell["Vertical shell"] --> reinforced
+    reinforced --> seeds["Bridge seeds"]
+    adjacent["Adjacent regions and fill"] --> seeds
+    seeds -->|Internal spans| guides["Provisional guides below"]
+    sparse["Original sparse area below"] --> guides
+    guides --> direction["Direction guides"]
+    direction --> spans["Bridge areas and angles"]
+    seeds --> spans
+    history["Recent bridge footprints"] --> spans
+    spans --> rims(["Fill below"])
+    spans --> air(["Air bridges"])
+    spans --> rows["Internal rows"]
+    rows -->|Land on tracks below| land(["Internal bridges"])
+```
+
+The bridge footprint determines rims and residual sparse fill below it.
+Air bridges turn on their anchor banks. Internal rows land on actual
+tracks below. Sparse connections read wall paths and inset contours.
+Solid continuity uses narrow strokes, covered rows and sub-top solids.
+
+```mermaid
+flowchart TD
+    accTitle: Independent sparse, internal solid and skin paths
+    fill["Remaining fill"] --> sparse["Clip sparse lines"]
+    sparse --> connect["Connect infill"]
+    connect --> fitted(["Fit sparse paths"])
+    fill --> solids["Internal solids"]
+    solids --> continuity["Solid continuity"]
+    continuity --> seams["Shell seams"]
+    seams --> speed(["Floating shell boundaries"])
+    fill --> skin["Remaining skins"]
+    skin --> top["Top rows"]
+    top --> gaps(["Top gap paths"])
+    skin --> bottom["Bottom rows"]
+    bottom --> turns(["Bottom turns"])
+```
+
+</details>
+
+<details>
+<summary>Seam alignment and local path order</summary>
+
+Aligned seams use information from the whole object. Scoring and wall
+starts still have per-layer keys. A fixed seam skips the alignment branch.
+
+```mermaid
+flowchart TD
+    accTitle: Object-wide seam alignment and per-layer route candidates
+    walls["Wall contours"] --> candidates["Seam candidates"]
+    candidates --> scores["Scores per layer"]
+    visibility["Mesh visibility"] --> scores
+    sections["Current and previous cuts"] --> scores
+    scores --> alignment["Align across layers"]
+    alignment --> targets["Wall targets per layer"]
+    candidates --> targets
+    targets --> starts["Wall starts"]
+    bands["Wall loops and speed bands"] --> starts
+    starts --> gaps["Gap starts"]
+    starts --> local["Local order"]
+    gaps --> local
+    fill["Fill paths"] --> local
+    nesting["Nesting and island order"] --> local
+    local --> routes(["Local route candidates"])
+```
+
+The [route candidates](#selecting-routes-across-visits) refer to the same
+geometry by path index and orientation. Plate placement enters later.
+
+</details>
+
+<details>
+<summary>Plate routing, retractions and travel</summary>
+
+The [plate planner](#print-planning) schedules nonempty visits by layer
+or by object. It compares available routes using their endpoints, costs
+and relative XY positions. The chosen orders determine which gaps need
+travel.
+
+```mermaid
+flowchart TD
+    accTitle: Scheduling visits and planning moves between deposits
+    orders["Local orders and print sequence"] --> schedule["Visit schedule"]
+    schedule --> selection["Select routes"]
+    candidates["Candidates and relative XY"] --> selection
+    selection --> placed["Placed paths"]
+    offsets["Instances and XY offsets"] --> placed
+    placed --> deposits["Deposits and gaps"]
+    schedule --> deposits
+    deposits --> decisions["Retraction decisions"]
+    links["Eligible infill links"] --> decisions
+    decisions --> wipes["Wipe paths"]
+    decisions --> hop["Hop crossings"]
+    wipes --> transfers["Transfers"]
+    hop --> transfers
+    decisions --> transfers
+    transfers --> motion(["PrintPlan"])
+    deposits --> motion
+```
+
+Infill links depend on selected gaps, internal regions and walls. Wipes
+follow deposited paths, and hop checks use placed crossing areas. The
+schedule also puts extrusion fits in print order for volume calculations.
+
+</details>
+
+<details>
+<summary>Machine limits, material and time</summary>
+
+[Machine planning](#machine-planning) converts geometry to volume and
+motion. Filament diameter converts deposited volume to filament length.
+The motion branch accounts for retract stops, cornering and optional
+slowdown.
+
+```mermaid
+flowchart TD
+    accTitle: Material and motion inputs to the estimate
+    plan["PrintPlan"] --> extrusion["Extrusion volume"]
+    fits["Ordered fits and bead shape"] --> extrusion
+    extrusion --> filament["Filament length"]
+    diameter["Filament diameter"] --> filament
+    extrusion --> speed["Speed by role and flow"]
+    plan --> limits["Motion limits"]
+    plan --> retract["Retraction, wipe and prime"]
+    limits --> kinematics["Kinematics"]
+    speed --> kinematics
+    retract --> kinematics
+    kinematics --> timing["Timing"]
+    extrusion --> timing
+    retract --> timing
+    timing --> estimate(["Estimate"])
+    filament --> estimate
+```
+
+Overhangs can limit speed. Travel distance and exposed tops can change
+acceleration.
+Validation checks the plan against bed and motion constraints, with
+optional shell, island and span checks. It can run independently of the
+estimate.
+
+</details>
+
+<details>
+<summary>Print jobs, firmware and X1 Carbon procedures</summary>
+
+The [print job](#print-jobs-and-g-code-inspection) brings together the
+motion body and the heating, fan, startup and shutdown plans. The
+firmware policy chooses one output branch.
+
+```mermaid
+flowchart TD
+    accTitle: Building a firmware-independent job and choosing an emitter
+    motion["Motion and extrusion"] --> commands["Commands"]
+    times["Layer times"] --> cooling["Cooling"]
+    commands --> job["PrintJob"]
+    setup["Lifecycle and thermal plans"] --> job
+    cooling --> job
+    job --> generic(["Generic G-code"])
+    job --> composition["X1C composition"]
+    hooks["Scheduled hooks"] --> composition
+    composition --> listing(["X1C G-code"])
+    controls["Tags, progress and limits"] --> listing
+```
+
+[X1 Carbon composition](#x1-carbon-composition) uses the plate layout,
+hook schedule and [vendor procedures](#inspecting-vendor-procedures).
+Final motion times drive progress updates. Both emitters use the linear
+extrusion mapping, flow limit and formatting options.
+
+</details>
+
+<details>
+<summary>Replay, checks and local export</summary>
+
+[Replay](#g-code-replay-and-checks) parses blocks in parallel, then
+propagates machine state in listing order. The checks compare the emitted
+moves with the plan. They never feed back into the emitter.
+
+```mermaid
+flowchart TD
+    accTitle: Checking a listing before local X1 Carbon export
+    listing["G-code listing"] --> blocks["Listing blocks"]
+    blocks --> parse["Parallel parsing"]
+    parse --> replay["Ordered replay"]
+    replay --> flow["Check flow"]
+    replay --> moves["Check moves"]
+    parse --> limits["Check controller limits"]
+    listing --> hooks["Check X1C hooks"]
+    flow --> checks["Preview checks"]
+    moves --> checks
+    limits --> checks
+    hooks --> checks
+    checks --> eligible["Export eligibility"]
+    policy["Profile, bed and coverage"] --> eligible
+    audit["Vendor policy and instructions"] --> eligible
+    eligible --> file(["Approved X1C file"])
+```
+
+[Local export](#local-x1-carbon-g-code-export) writes the X1C file only
+after the listing passes the export checks. The
+[offline plate archive](#offline-x1-carbon-plate-inspection) combines
+the reviewed listing with thumbnails and typed metadata.
+
+</details>
+
+Headless callers can stop at `plan.print` for geometric motion,
+`plan.commands` for the motion body or `plan.job` for the complete
+firmware-independent job. `Slicer::slice` evaluates `plan.estimate`,
+`plan.validation`, `plan.gcode` and any attached procedures, replay and
+export checks together. The report retains the estimate in `run.value`,
+resolved motion and diagnostics in `machine`, assembled geometry in
+`plate`, the `layer_times`, `thermal` and `cooling` plans, the typed
+`commands` and `job` artifacts, formatted `gcode` and an execution trace.
 
 Imported Bambu profiles use `slicer::SectionZ::Centered`. As in Studio,
 the slicer subtracts the volume center from each vertex height, then
@@ -2265,11 +2438,15 @@ immutable file with the displayed preview and checks its generation and
 listing fingerprint before saving. `LocalGcode::save` writes and reopens
 a temporary file before publishing without replacement.
 
-**Experimental, offline validation only.** The [comparison and limits](docs/benchy-x1c.md#local-g-code-export)
+**Experimental export.** The [offline checks](docs/benchy-x1c.md#local-g-code-export)
 cover Studio import, the known viewer timing discrepancy, opaque firmware
-commands and the tested span limits. No hardware was operated. The
-`.preview.gcode` and `.preview.gcode.3mf` outputs are diagnostic artifacts.
-Do not use them for printing.
+commands and the tested span limits. In [earlier physical tests](docs/benchy-x1c.md#x1c-progress-reporting),
+the X1C produced a good 20 × 20 × 5 mm block but reported a failure after
+parking. A subsequent 3DBenchy print finished at 100% with no alerts in
+the final telemetry.
+
+The `.preview.gcode` and `.preview.gcode.3mf` outputs are diagnostic
+artifacts. Do not use them for printing.
 
 ### Independent reader check
 
