@@ -18,7 +18,8 @@ struct Row {
 
 #[derive(Clone, Copy)]
 struct End {
-    row: usize,
+    // Insertion slots just before and after the complete top line.
+    slots: [usize; 2],
     side: usize,
     p: Point,
 }
@@ -142,13 +143,22 @@ pub(super) fn visit(
         let axis = usize::from(rows[0].ends[0][1] == rows[0].ends[1][1]);
         let mut spans = vec![[i64::MAX, i64::MIN]; islands.len()];
         let mut endpoints = Vec::with_capacity(2 * rows.len());
-        for (row, r) in rows.iter().enumerate() {
-            let span = &mut spans[r.island];
-            for (side, p) in r.ends.into_iter().enumerate() {
+        // FillRectilinear.cpp::polylines_from_paths rejoins consecutive
+        // pieces of a pinched row before looking for gap endpoints. Keep
+        // both physical stroke IDs, exposing only the two outside tips.
+        let mut start_of_line = 0;
+        for group in
+            rows.chunk_by(|a, b| independent && a.island == b.island && a.ends[1] == b.ends[0])
+        {
+            let span = &mut spans[group[0].island];
+            let tips = [group[0].ends[0], group.last().unwrap().ends[1]];
+            let slots = [start_of_line, start_of_line + group.len()];
+            for (side, p) in tips.into_iter().enumerate() {
                 span[0] = span[0].min(p[axis]);
                 span[1] = span[1].max(p[axis]);
-                endpoints.push(End { row, side, p });
+                endpoints.push(End { slots, side, p });
             }
+            start_of_line = slots[1];
         }
         endpoints.sort_by_key(|e| e.p[axis]);
         let linked = |i: usize| {
@@ -169,28 +179,26 @@ pub(super) fn visit(
             let (endpoint, mut distance) = nearest(probes, &endpoints, axis);
             let low = probes.iter().map(|p| p[axis]).min().unwrap();
             let high = probes.iter().map(|p| p[axis]).max().unwrap();
-            let row = &rows[endpoint.row];
-            let [a, b] = spans[row.island];
+            let slots = endpoint.slots;
+            let island = rows[slots[0]].island;
+            let [a, b] = spans[island];
             let right = low.midpoint(high) > endpoint.p[axis];
             let boundary = if right { b <= high } else { a >= low };
             let mut side = endpoint.side;
             // Keep a short row-to-row transition intact if the residual
             // lies outside this island and the other insertion is free.
-            if boundary && linked(endpoint.row + side) && !linked(endpoint.row + 1 - side) {
+            if boundary && linked(slots[side]) && !linked(slots[1 - side]) {
                 side = 1 - side;
-                distance = probes
-                    .iter()
-                    .map(|&p| squared(p, row.ends[side]))
-                    .min()
-                    .unwrap();
+                let tip = rows[slots[side] - side].ends[side];
+                distance = probes.iter().map(|&p| squared(p, tip)).min().unwrap();
             }
             // Leaving a row, visit near tracks first. Approaching the next
             // row, reverse that sort so the last track is the nearest.
-            insert[endpoint.row + side].push((
+            insert[slots[side]].push((
                 side == 0,
                 if side == 0 { -distance } else { distance },
                 index,
-                row.island,
+                island,
             ));
         }
         for (i, mut placed) in insert.into_iter().enumerate() {
@@ -396,6 +404,38 @@ mod tests {
         ));
         assert_eq!(route(true, true), alone);
         assert_ne!(route(true, false), alone);
+    }
+
+    #[test]
+    fn gap_attachment_cannot_interrupt_a_rejoined_row() {
+        let route = |reverse: bool, separation, islands: &[usize]| {
+            let top = InfillPaths {
+                width_um: 420,
+                runs: vec![],
+                segments: vec![[[-4000, 0], [0, 0]], [[separation, 0], [4000, 0]]],
+            };
+            let gaps = GapPaths {
+                top_count: 1,
+                paths: vec![gap([[-120, 300], [-80, 600]])],
+            };
+            let sweep = [usize::from(reverse), usize::from(!reverse)]
+                .map(|index| TopRowVisit { index, reverse });
+            let mut roles = vec![];
+            visit([0, 0], &top, islands, &gaps, Some(&sweep), |_, path| {
+                let LocalPath::Line { fill, .. } = path else {
+                    unreachable!()
+                };
+                roles.push(fill);
+            });
+            roles
+        };
+        use Fill::{Gap, Top};
+        // The closer outer tip is the negative end. The midpoint is
+        // eligible only if the two strokes really are independent.
+        assert_eq!(route(false, 0, &[2]), [Gap, Top, Top]);
+        assert_eq!(route(true, 0, &[2]), [Top, Top, Gap]);
+        assert_eq!(route(false, 0, &[1, 2]), [Top, Gap, Top]);
+        assert_eq!(route(false, 1500, &[2]), [Top, Gap, Top]);
     }
 
     #[test]

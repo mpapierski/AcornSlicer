@@ -722,7 +722,8 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 info = info
                     .child(prop_row("Monotonic passes", group_thousands(rows.island_ends.len())))
                     .child(prop_row("Inner spans", group_thousands(rows.crossings.len())))
-                    .child(hint("The Studio route uses the inner crossings to order rows around holes. Each exposed line keeps its full length."));
+                    .child(prop_row("Splits at narrow necks", rows.pinch_splits.to_string()))
+                    .child(hint("The Studio route uses the inner crossings to order rows around holes. The pieces of a split row cover its full length."));
             }
             if f == Feature::BottomSkin && b.bottom_draft.is_some() {
                 let lines = r.run.layer_output(&b.bottom_skin, id).unwrap();

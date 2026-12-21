@@ -105,6 +105,7 @@ mod tests {
             [[0, 800], [3000, 800]],
         ];
         let mut rows = TopRows {
+            pinch_splits: 0,
             lines: Artifact::new(InfillPaths {
                 width_um: 440,
                 runs: vec![],

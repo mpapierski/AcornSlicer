@@ -38,6 +38,80 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Top contour order and Classic bead widths
+
+This comparison keeps the same 240 physical layers and pinned listing.
+The [controls on other parts](x1c-validation.md#top-contours-and-classic-bead-widths)
+separate the contour, search and bead calculations.
+
+| Model body | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: |
+| Extruding path, mm | 119,057.974 | 119,057.974 | 119,052.251 |
+| Filament, mm | 3,860.629 | 3,860.629 | 3,861.360 |
+| Travel, mm | 27,586.768 | 28,739.904 | 28,730.056 |
+| Retraction pairs | 2,161 | 2,221 | 2,199 |
+| Sum of absolute layer travel errors, mm | 4,120.886 | 957.613 | 0 |
+| Sum of absolute layer retraction errors | 278 | 58 | 0 |
+
+The signed Studio routing difference fell from +21.824 to **+9.848 mm**.
+It hides 957.613 mm of absolute layer differences. Retraction pairs
+increased from 21 to 22 above Studio. The signed extruding path difference
+is +5.724 mm. Absolute extruding path errors sum to 74.122 mm by layer
+and 92.799 mm by layer and feature. The corresponding filament numbers
+are −0.731, 3.051 and 3.839 mm.
+
+Footprint disagreement increased by 0.011 mm² to **82.041 mm²** at
+**99.8285%** intersection over union. We cover 39.641 mm² that Studio
+does not, and Studio covers 42.400 mm² that we do not. Another 0.919 mm²
+is covered by both with different feature labels. Feature footprints
+can overlap. The signed columns below are ours minus Studio.
+
+| Feature | Footprint IoU | Difference, mm² | Extruding path Δ, mm | Filament Δ, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Outer wall | 99.559% | 60.474 | −7.058 | −0.216 |
+| Inner wall | 99.712% | 38.606 | −1.449 | −0.046 |
+| Overhang wall | 96.833% | 3.178 | +5.701 | +0.189 |
+| Gap infill | 99.508% | 16.880 | −4.152 | −0.168 |
+| Internal solid infill | 99.444% | 34.892 | +5.844 | +0.235 |
+| Floating vertical shell | 98.469% | 32.341 | +25.998 | +0.360 |
+| Sparse infill | 99.771% | 17.234 | −0.426 | −0.014 |
+| Top surface | 99.935% | 1.401 | +0.401 | +0.015 |
+| Bottom surface | 99.065% | 1.804 | −1.519 | −0.045 |
+| Bridge | 99.295% | 13.818 | −17.616 | −1.042 |
+
+Each row below adds one change to the preceding build. The separate
+search cost and pinched-row changes each left the preceding Benchy
+listing byte-identical.
+
+| Studio routing | Gap difference, mm² | All features, mm² | Signed travel Δ, mm | Absolute layer travel error, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Previous | 17.008 | 82.030 | +21.824 | 1,007.526 |
+| Group and order gaps on the working grid | 17.000 | 82.049 | +11.216 | 956.262 |
+| Order top rows by inner contours | 17.019 | 82.049 | +9.860 | 957.617 |
+| Round bead width once | 16.880 | 82.041 | +9.848 | 957.613 |
+
+On layers 70–73 the first change moved nine visible gap vertices by
+1 µm. Four now agree exactly, two are closer and three moved farther
+from Studio. The new coverage changed the interior and then the floating
+shell on layer 73. Its length went from 269.511 to 269.311 mm against
+265.936 mm in Studio. Of 184 comparable pairs of gap arms sharing
+a start, 16 still ran in the opposite order, down from 25.
+
+Rounding after the height correction preserved XY on all 19,666 gap
+segments. It narrowed 1,160 of them by 1 µm over 658.048 mm. The filament
+change from these segments was −0.053623 mm. Four sparse and 39 solid
+segments accounted for the balance of the −0.053556 mm change in
+the listing. Our deposition stage still uses the rounded width.
+Using Studio's floating-point flow on those same perimeter gap paths
+would add 0.011612 mm in an isolated calculation.
+
+Both saved files matched their plans and contained the same 134,905
+deposits. All 1,530 bridge moves passed the landing reader. The
+[contact and span guards](#narrow-contours-visibility-rays-and-bridge-collisions)
+remain active. A shutdown template edit reused all 240 layers of gap
+geometry, top rows, spacing links and path order. Only one of 1,283
+listing chunks needed fresh parsing and replay.
+
 ### Top spacing and Classic gap paths
 
 The [source controls and cross-model results](x1c-validation.md#top-spacing-and-gap-order)

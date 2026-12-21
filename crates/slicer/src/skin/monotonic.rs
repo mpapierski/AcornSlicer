@@ -56,6 +56,8 @@ pub struct TopRows {
     pub island_ends: Artifact<Vec<usize>>,
     /// First and last inner crossings in the direction of each exposed row.
     pub crossings: Artifact<Vec<crate::Segment>>,
+    /// Number of additional row pieces scheduled at pinches of the inner contour.
+    pub pinch_splits: usize,
     /// Precedence by inner contour, scoped independently to each pass.
     neighbors: Artifact<Vec<Neighbors>>,
 }
@@ -85,7 +87,7 @@ impl Stage for Rows {
     type Input = (Artifact<Regions>, Artifact<(Direction, i64)>);
     type Output = TopRows;
     const NAME: &'static str = "Monotonic lines";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         format!(
             "{} · object grid · inner contour links · no turns",
@@ -101,6 +103,7 @@ impl Stage for Rows {
         let mut segments = vec![];
         let mut crossings = vec![];
         let mut neighbors = vec![];
+        let mut pinch_splits = 0;
         let mut ends = vec![];
         let mut runs = vec![];
         for island in geometry::components(area) {
@@ -128,7 +131,7 @@ impl Stage for Rows {
             core.sort_unstable_by_key(|s| (s[0][across], s[0][along]));
             let mut i = 0;
             let first = crossings.len();
-            let mut events = Vec::with_capacity(rows.len());
+            let mut pairs = Vec::with_capacity(rows.len());
             rows.retain(|[p, q]| {
                 while i < core.len()
                     && (core[i][1][across], core[i][1][along]) <= (p[across], p[along])
@@ -148,11 +151,36 @@ impl Stage for Rows {
                 {
                     last += 1;
                 }
-                events.push(2 * (last + 1 - i));
-                crossings.push([core[i][0], core[last][1]]);
+                pairs.push(i..last + 1);
                 true
             });
             if !rows.is_empty() {
+                if pairs.iter().any(|span| span.len() > 1) {
+                    // Studio skips the first grid column even if clipping removes it.
+                    let sign: i64 = if vertical { -1 } else { 1 };
+                    let min = island
+                        .iter()
+                        .flatten()
+                        .map(|p| sign * p[across])
+                        .min()
+                        .unwrap();
+                    let origin = center_nm * sign;
+                    let first_nm = origin
+                        + (min * 1000 - origin).div_euclid(self.step_nm) * self.step_nm
+                        + self.step_nm / 2;
+                    let first_scan = (sign * first_nm + 500).div_euclid(1000);
+                    let before = rows.len();
+                    links::split_pinches(
+                        &inner, &core, &mut rows, &mut pairs, vertical, first_scan,
+                    );
+                    pinch_splits += rows.len() - before;
+                }
+                crossings.extend(
+                    pairs
+                        .iter()
+                        .map(|span| [core[span.start][0], core[span.end - 1][1]]),
+                );
+                let events = pairs.iter().map(|span| 2 * span.len()).collect();
                 neighbors.push(links::neighbors(
                     &inner,
                     &rows,
@@ -181,6 +209,7 @@ impl Stage for Rows {
             }
         }
         Ok(TopRows {
+            pinch_splits,
             lines: Artifact::new(InfillPaths {
                 runs,
                 width_um: self.line.width_um,
@@ -353,6 +382,74 @@ mod tests {
         step_nm: 400_000,
     };
 
+    #[test]
+    fn only_a_pinched_inner_contour_splits_the_middle_of_a_top_pass() {
+        // With the 400 µm pitch above, the first inset is 20 µm and the
+        // second is 180 µm. A neck below 400 µm closes only the inner ring.
+        for direction in [Direction::Horizontal, Direction::Vertical] {
+            let along = usize::from(direction == Direction::Vertical);
+            let center = |lo: i64, hi: i64, x1: i64, x2: i64| {
+                let mut neck = if lo == -700 {
+                    vec![
+                        [-4000, -700],
+                        [4000, -700],
+                        [4000, 700],
+                        [x2, 700],
+                        [x2, hi],
+                        [x1, hi],
+                        [x1, 700],
+                        [-4000, 700],
+                    ]
+                } else {
+                    vec![
+                        [-4000, -700],
+                        [x1, -700],
+                        [x1, lo],
+                        [x2, lo],
+                        [x2, -700],
+                        [4000, -700],
+                        [4000, 700],
+                        [x2, 700],
+                        [x2, hi],
+                        [x1, hi],
+                        [x1, 700],
+                        [-4000, 700],
+                    ]
+                };
+                if along == 1 {
+                    for p in &mut neck {
+                        *p = [-p[1], p[0]];
+                    }
+                }
+                let rows = ROWS
+                    .run(&(
+                        Artifact::new(vec![neck]),
+                        Artifact::new((direction, -200_000)),
+                    ))
+                    .unwrap();
+                let pass = sweep::Sweep.run(&rows).unwrap();
+                assert_eq!(rows.interval_passes(), 0);
+                assert_eq!(rows.crossings.len(), rows.lines.segments.len());
+                assert_eq!(&**rows.island_ends, &[pass.order.len()]);
+                let mut center: Vec<_> = rows
+                    .lines
+                    .segments
+                    .iter()
+                    .filter(|s| s[0][1 - along] == 0)
+                    .map(|s| [s[0][along], s[1][along]])
+                    .collect();
+                center.sort_unstable();
+                assert_eq!(rows.pinch_splits, center.len() - 1);
+                assert_eq!(center.iter().map(|[a, b]| b - a).sum::<i64>(), 7960);
+                center
+            };
+            // One notch makes two inner intervals on one continuous contour.
+            assert_eq!(center(-700, 100, -1000, 1000), [[-3980, 3980]]);
+            assert_eq!(center(-201, 201, -1000, 1000), [[-3980, 3980]]);
+            assert_eq!(center(-199, 199, -1000, 1000), [[-3980, 0], [0, 3980]]);
+            assert_eq!(center(-100, 100, -1100, 900), [[-3980, -100], [-100, 3980]]);
+        }
+    }
     #[test]
     fn each_row_keeps_its_island_pass_without_adding_connection_edges() {
         let square = |x| vec![[x, 0], [x + 4000, 0], [x + 4000, 2000], [x, 2000]];

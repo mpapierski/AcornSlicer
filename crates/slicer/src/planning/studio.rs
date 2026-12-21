@@ -248,7 +248,7 @@ impl Stage for Order {
     );
     type Output = LocalOrder;
     const NAME: &'static str = "Order paths";
-    const VERSION: u32 = 12;
+    const VERSION: u32 = 13;
     fn settings(&self) -> String {
         format!(
             "Studio · nested walls from mesh centre ({}, {}) µm · monotonic search · solid surface groups · native gap runs · chain per island",

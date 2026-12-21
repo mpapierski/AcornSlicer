@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#results-on-37-parts) covers 37 parts in
+The [latest comparison](#results-on-41-parts) covers 41 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -678,3 +678,132 @@ comparisons explain why aggregate errors can move in opposite directions.
   gap footprint disagreement from 4.525 to 1.873 mm². The whole-layer
   footprint difference fell from 1.283 to 0.925 mm², still above
   0.795 mm² in the original build.
+
+## Top contours and Classic bead widths
+
+### Where the top order first differed
+
+A replay of 172 top passes from the gear, holder, stage and Benchy
+separated the clipped lines, their precedence graph and the route
+search. The C++ probes extracted the relevant functions from the
+pinned source. They used small scalar vector adapters in place of
+Eigen. These are controls on common inputs. Studio's own intermediate
+geometry is unavailable from a listing.
+
+* **Contour links.** The 362 exposed rows on gear layer 45 paired
+  uniquely within 6 µm at both ends. The old graph missed four
+  precedence edges. One sloping inner contour connected rows whose
+  projected spans missed by 49 µm. Following
+  [Studio's contour walk](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L1060-L1285)
+  kept 106 regions and changed the edge count from 102 to 106.
+  Eligible starts fell from 31 to 28. With the same row endpoints,
+  the isolated Studio search and Rust then matched all 362 positions
+  and directions in the reference listing. Previously 48 positions
+  and 163 directions matched. No recorded pass needed the interval
+  fallback. It remains available when crossing counts disagree.
+* **Route cost.** With identical input graphs, both searches agreed
+  on all 1,504 candidate routes in the 29 multi-region passes. A
+  separate set of 5,000 fan-outs, endpoint permutations and disconnected
+  regions exposed 120 different final routes. A 400 µm transfer became
+  0.399999976 mm after Studio's single-precision conversion from 40,000
+  ticks. Converting directly from micrometres gave 0.400000006 mm.
+  The [working-grid calculation](../crates/slicer/src/skin/traversal/ant.rs)
+  matched all 5,000 with the arm64 C++ build. Disabling floating-point
+  contraction changed one C++ result. Rust subtracts outer endpoints
+  before converting to float so a large translation cannot change the
+  route. Studio's absolute-coordinate conversion can change it.
+* **Necks and notches.** At 400 µm pitch a 398 µm neck divided the
+  inner contour into two. Studio's [pinch pass](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L1288-L1375)
+  split the middle stroke, giving six paths. A 402 µm neck gave five.
+  Both covered 19.8 mm. A one-sided notch retained a whole row because
+  the two intersections return along the same contour. The
+  [regression](../crates/slicer/src/skin/monotonic.rs) checks both
+  scan axes and an off-centre neck. An ambiguous crossing leaves the
+  original stroke intact. [Consecutive touching pieces](../crates/slicer/src/planning/monotonic.rs)
+  in a Studio pass expose just the outer ends to gap insertion. The
+  individual stroke IDs remain available for coverage and inspection.
+
+### Native gap runs
+
+[VariableWidth.cpp](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/VariableWidth.cpp#L101-L213)
+groups the taper on the 10 nm grid, then adds the correction for rounded
+ends to the length-weighted spacing. At 200 µm layer height, a spacing
+of 390.55 µm gives 433 µm after rounding. At 201 µm it gives 434 µm.
+Rounding spacing and correction separately gave 434 µm for both.
+
+The [width calculation](../crates/slicer/src/bead.rs) rechecks each
+subdivision in seed order. In a T-slot the fifth of six nominally equal
+pieces exceeded the tolerance by a few floating-point units. The source
+inserted another vertex at (12500, 23749) in 10 nm units. In 5,000
+generated tapers around exact multiples of 50 µm, this calculation
+resolved 768 disagreements. All 61,132 native runs matched in the probe.
+Four collapsed to points on projection and produced no physical moves
+or search keys. The remaining 61,128 matched in endpoints and width.
+
+On identical medial axes, all 3,395 open Benchy runs and 317 runs on
+71 T-slot and cross-shaped controls agreed with the isolated C++ code.
+The single rounding removed 307 errors of 1 µm on the open Benchy
+runs. This leaves upstream axis construction and the existing
+[tip guard](#classic-gap-controls) as separate questions.
+
+[GapTrace](../crates/slicer/src/classic/trace.rs) publishes deposited
+geometry and search anchors separately. Filtering retains their shared
+indices. Only the Studio search reads the original open endpoints.
+Coverage, contact and viewport buffers use projected geometry.
+The inspector reports the complete producer fingerprint, open runs,
+contour dependencies, splits and interval fallbacks. Geometry and
+routing stay independent of filament diameter and the extrusion multiplier.
+
+### Results on 41 parts
+
+The 37 retained parts and four further holdouts were run with the
+same profiles. The four were frozen before the changes to contour
+order and gap runs. Their listings were generated after freezing the
+candidate. The subsequent pinch test used the same set again. Splitting
+pinched rows left all 27 comparable files and both Benchy files
+byte-identical. The threshold fixtures exercise a case absent from
+those listings.
+
+| New part | Footprint difference mm² before → after | Travel Δ mm before → after | Retraction pairs Δ before → after |
+| --- | ---: | ---: | ---: |
+| Clamp | 8.09479 → 8.09475 | +128.037 → +128.037 | 0 → 0 |
+| Fitting | 1.45102 → 1.45102 | +11.315 → +11.315 | −2 → −2 |
+| Sample | 307.65939 → 307.66339 | +68.331 → +60.908 | −6 → −8 |
+| Tire | Detached islands on layer 2 in both builds | — | — |
+
+The same 14 parts stopped with the same geometry warnings. The
+independent readers checked 3,003 layers per build for the other 27.
+Deposits changed from 2,039,663 to 2,039,619, retraction pairs from
+21,923 to 21,906 and bridge moves from 9,301 to 9,297. No emitted
+bridge move missed contact. Footprint disagreement went from
+3,831.263 to 3,829.445 mm². Twelve improved, twelve were unchanged
+and three increased. The increases were sample 0.0040, sensor 0.0002
+and countersink 0.00005 mm².
+
+| Sum of absolute errors | By part, before → after | By layer, before → after |
+| --- | ---: | ---: |
+| Extruding path, mm | 1,573.675 → 1,575.420 | 3,271.357 → 3,266.484 |
+| Filament, mm | 58.774 → 58.827 | 124.019 → 124.035 |
+| Travel, mm | 5,546.808 → 5,354.287 | 22,001.548 → 21,818.986 |
+| Retraction pairs | 486 → 473 | 1,124 → 1,105 |
+
+Four parts also ran against the intermediate builds. These use the same
+source operations as the [Benchy comparison](benchy-x1c.md#top-contour-order-and-classic-bead-widths).
+
+* **Gear.** The top contour changes corrected layer 45's entire row
+  sequence. Gap footprint disagreement on the part fell from 172.005
+  to 168.263 mm² in that step, while the signed travel difference grew
+  from +299.469 to +338.407 mm. The final values were 168.254 mm² and
+  +334.523 mm. Layer 98's top segment sequence remained unchanged.
+* **Wheel.** Working-grid gap paths took the signed travel difference
+  from +288.230 to +123.943 mm. Adding the top order changes took it
+  to +89.001 mm and reduced gap disagreement by 4.276 mm². The final
+  travel difference was +88.999 mm. The absolute extrusion length
+  difference grew from 5.616 to 11.502 mm.
+* **Wing.** Changing the gap geometry affected later bridge coverage.
+  Bridge disagreement went from 2.044 to 1.042 mm² before the top
+  order changes. The final build made one more retraction than Studio.
+* **Sample.** Working-grid gaps increased overall disagreement by
+  0.00393 mm². The subsequent top order change accounts for the
+  7.422 mm reduction in travel and two fewer retractions. Bridge
+  disagreement remained 300.852 mm² throughout.
