@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Bambu Studio v02.09.02.62, VariableWidth::thick_polyline_to_extrusion_paths_2.
 //! Keep joined width runs in one reversible path until motion planning.
-use super::axis::{Chain, Sample, length, xy};
-use crate::{Ring, Segment, WallStart, geometry, wall_starts};
+use super::axis::{Chain, length};
+use crate::{Ring, Segment, WallStart, wall_starts};
 use pipeline::{Artifact, Result, Stage};
 
 #[derive(Default, Hash, Clone, Debug, PartialEq, Eq)]
@@ -49,52 +49,21 @@ impl GapPaths {
     }
 }
 
-pub(super) fn extrusion(chain: Chain, extra: i64, thin_wall: bool) -> Option<GapPath> {
-    const TOLERANCE: f64 = 50.;
-    let mut samples = vec![chain[0]];
-    for [a, b] in chain.array_windows() {
-        let n = ((b.spacing - a.spacing).abs() / TOLERANCE).ceil().max(1.) as usize;
-        let delta = geometry::sub(xy(b.p), xy(a.p));
-        for step in 1..=n {
-            let t = step as f64 / n as f64;
-            let p = geometry::along(xy(a.p), delta, t).map(|x| x.round() as i64);
-            let spacing = a.spacing + t * (b.spacing - a.spacing);
-            if samples.last()?.p != p {
-                samples.push(Sample { p, spacing });
-            }
-        }
-    }
-    let mut path = GapPath {
+pub(super) fn extrusion(mut chain: Chain, extra: i64, thin_wall: bool) -> Option<GapPath> {
+    // MedialAxis::build prepends the backward arm. Graph::grow appends
+    // it after reversing the seed, leaving the points in reverse order.
+    // The 50 µm grouping in VariableWidth is directional. Measure in
+    // Studio's seed direction, then put the widths back on the traversal
+    // already chosen by the local axis, including its loop orientation.
+    chain.reverse();
+    let (mut points, mut widths_um) = crate::bead::variable(&chain, extra)?;
+    points.reverse();
+    widths_um.reverse();
+    Some(GapPath {
+        points,
+        widths_um,
         thin_wall,
-        points: vec![samples[0].p],
-        widths_um: vec![],
-    };
-    let mut start = 0;
-    while start + 1 < samples.len() {
-        let mut low = samples[start].spacing;
-        let mut high = low;
-        let mut sum = 0.;
-        let mut total = 0.;
-        let mut end = start;
-        for [a, b] in samples[start..].array_windows() {
-            low = low.min(b.spacing);
-            high = high.max(b.spacing);
-            if end > start && high - low > TOLERANCE {
-                break;
-            }
-            let d = length(a.p, b.p);
-            total += d;
-            sum += d * (a.spacing + b.spacing) / 2.;
-            end += 1;
-        }
-        let width = (sum / total).round().max(1.) as i64 + extra;
-        for v in &samples[start + 1..=end] {
-            path.points.push(v.p);
-            path.widths_um.push(width);
-        }
-        start = end;
-    }
-    (!path.widths_um.is_empty()).then_some(path)
+    })
 }
 
 /// Closed gap loops use a nearby wall exit. Keep this choice downstream
@@ -141,4 +110,23 @@ impl Stage for StartLoops {
     fn bytes(out: &GapPaths) -> usize {
         out.bytes()
     }
+}
+
+#[test]
+fn the_seed_direction_sets_width_breaks_but_leaves_the_axis_reversible() {
+    // Four spacing samples spanning 75 µm. Either end can start a two-edge
+    // width run, but grouping them from the other end moves the split 1 mm.
+    let chain: Chain = (0..4)
+        .map(|i| crate::bead::Sample {
+            p: [i * 1000, 0],
+            spacing: 500. + 25. * i as f64,
+        })
+        .collect();
+    let path = extrusion(chain, 43, false).unwrap();
+    assert_eq!(path.points, [[0, 0], [1000, 0], [2000, 0], [3000, 0]]);
+    assert_eq!(path.widths_um, [556, 593, 593]);
+    assert_eq!(
+        path.segments().next_back(),
+        Some(([[2000, 0], [3000, 0]], 593))
+    );
 }

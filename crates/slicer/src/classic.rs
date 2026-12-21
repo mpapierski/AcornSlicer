@@ -289,6 +289,7 @@ impl Stage for Trace {
     type Input = GapAreas;
     type Output = GapPaths;
     const NAME: &'static str = "Variable width paths";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         let mut label = format!("Segment Voronoi · {} · 50 µm width tolerance", self.inner);
         if let Some((nozzle, _)) = self.thin {

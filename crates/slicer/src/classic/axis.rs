@@ -2,17 +2,13 @@
 //! Bambu Studio v02.09.02.62, Geometry::MedialAxis and ExPolygon::medial_axis.
 //! The segment sites of a hole have the opposite winding to its contour.
 use crate::{
-    Point, Regions, Segment,
-    geometry::{self, edges, sub},
+    Point, Regions, Ring, Segment,
+    geometry::{self, FinePolygons, FineRegions, edges, sub},
 };
 use boostvoronoi::prelude::{Builder, BvError};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy)]
-pub(super) struct Sample {
-    pub p: Point,
-    pub spacing: f64,
-}
+use crate::bead::Sample;
 pub(super) type Chain = Vec<Sample>;
 type Edge = [Sample; 2];
 
@@ -30,7 +26,13 @@ fn facing([a, b]: Segment, [c, d]: Segment) -> bool {
     x * u + y * v <= -std::f64::consts::FRAC_PI_8.cos() * x.hypot(y) * u.hypot(v)
 }
 
-fn skeleton(region: &Regions, sites: &[Segment], min: f64, max: f64) -> Result<Vec<Edge>, BvError> {
+fn skeleton(
+    region: &[Ring],
+    sites: &[Segment],
+    min: f64,
+    max: f64,
+    epsilon: f64,
+) -> Result<Vec<Edge>, BvError> {
     let diagram = Builder::<i64>::default()
         .with_segments(sites.iter().map(|&[[x, y], [u, v]]| [x, y, u, v]))?
         .build()?;
@@ -69,7 +71,7 @@ fn skeleton(region: &Regions, sites: &[Segment], min: f64, max: f64) -> Result<V
         if a.p == b.p
             || a.spacing.max(b.spacing) < min
             || a.spacing.min(b.spacing) > max
-            || a.spacing.min(b.spacing) < 0.1
+            || a.spacing.min(b.spacing) < epsilon
         {
             continue;
         }
@@ -97,9 +99,9 @@ fn skeleton(region: &Regions, sites: &[Segment], min: f64, max: f64) -> Result<V
     Ok(result)
 }
 
-// Preserve the original degree until pruning. On our integer grid a
-// tiny fold can add a short spur to a ring. Pairing it with half of
-// the ring as soon as the first arm is visited would break the loop.
+// Studio's process_edge_neighbors walks the one remaining active edge.
+// A junction can become unambiguous after an earlier chain consumed
+// another branch. Resolve that before extending and pruning short arms.
 struct Graph {
     edges: Vec<Option<Edge>>,
     adjacent: BTreeMap<Point, Vec<usize>>,
@@ -111,15 +113,16 @@ impl Graph {
             if point == chain[0].p {
                 return false;
             }
-            if self.adjacent[&point].len() > 2 {
-                return false;
-            }
-            let Some(&i) = self.adjacent[&point]
+            let mut active = self.adjacent[&point]
                 .iter()
-                .find(|&&i| self.edges[i].is_some())
-            else {
+                .copied()
+                .filter(|&i| self.edges[i].is_some());
+            let Some(i) = active.next() else {
                 return true;
             };
+            if active.next().is_some() {
+                return false;
+            }
             let [a, b] = self.edges[i].take().unwrap();
             chain.push(if a.p == point { b } else { a });
         }
@@ -152,6 +155,15 @@ fn extend(tip: Point, from: Point, sites: &[Segment], max: f64) -> Point {
 }
 
 pub(super) fn trace(region: &Regions, min: f64, max: f64) -> pipeline::Result<Vec<Chain>> {
+    trace_grid(region, min, max, 1)
+}
+pub(super) fn trace_fine(region: &FineRegions, min: f64, max: f64) -> pipeline::Result<Vec<Chain>> {
+    trace_grid(region.working_rings(), min, max, FinePolygons::UNITS_PER_UM)
+}
+
+fn trace_grid(region: &[Ring], min: f64, max: f64, scale: i64) -> pipeline::Result<Vec<Chain>> {
+    let factor = scale as f64;
+    let (min, max) = (min * factor, max * factor);
     let sites: Vec<_> = region
         .iter()
         .flat_map(|r| edges(r))
@@ -160,8 +172,8 @@ pub(super) fn trace(region: &Regions, min: f64, max: f64) -> pipeline::Result<Ve
     if sites.is_empty() {
         return Ok(vec![]);
     }
-    let edges =
-        skeleton(region, &sites, min, max).map_err(|e| format!("Classic medial axis: {e}"))?;
+    let edges = skeleton(region, &sites, min, max, 0.1 * factor)
+        .map_err(|e| format!("Classic medial axis: {e}"))?;
     let mut graph = Graph {
         edges: Vec::with_capacity(edges.len()),
         adjacent: BTreeMap::new(),
@@ -214,6 +226,18 @@ pub(super) fn trace(region: &Regions, min: f64, max: f64) -> pipeline::Result<Ve
     if removed {
         reconnect(&mut chains);
     }
+    // Width limits and short-branch pruning use the same units as
+    // the Voronoi sites. Only committed centre lines become µm points.
+    if scale != 1 {
+        for chain in &mut chains {
+            for s in chain.iter_mut() {
+                s.p = s.p.map(|x| (x as f64 / factor).round() as i64);
+                s.spacing /= factor;
+            }
+            chain.dedup_by_key(|s| s.p);
+        }
+        chains.retain(|c| c.len() > 1);
+    }
     Ok(chains)
 }
 
@@ -244,5 +268,52 @@ fn reconnect(chains: &mut Vec<Chain>) {
         if !joined {
             i += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn width_is_measured_before_rounding_the_outline() {
+        let area = vec![vec![[0, 0], [4_000, 0], [4_000, 389], [0, 389]]];
+        // Growing both boundaries by 0.35 µm leaves their projections
+        // unchanged but adds 0.7 µm to the medial spacing.
+        let fine = crate::geometry::FinePolygons::new(&area)
+            .grow(0.35)
+            .unwrap()
+            .grid();
+        assert_eq!(fine.polygons().into_regions().unwrap(), area);
+        let chain = trace_fine(&fine, 54., 814.).unwrap();
+        assert_eq!(chain.len(), 1);
+        assert!(chain[0].iter().all(|s| (s.spacing - 389.7).abs() < 0.02));
+    }
+
+    #[test]
+    fn only_a_single_remaining_branch_can_continue_a_chain() {
+        let [left, hub, right, spur] =
+            [[-500, 0], [0, 0], [500, 0], [0, 90]].map(|p| Sample { p, spacing: 180. });
+        let mut graph = Graph {
+            edges: vec![Some([left, hub]), Some([right, hub]), Some([hub, spur])],
+            adjacent: BTreeMap::from([
+                (hub.p, vec![0, 1, 2]),
+                (left.p, vec![0]),
+                (right.p, vec![1]),
+                (spur.p, vec![2]),
+            ]),
+        };
+        let mut first = graph.edges[0].take().unwrap().to_vec();
+        // Two unvisited arms. This is a junction, not a tip to extend.
+        assert!(!graph.grow(&mut first));
+        assert_eq!(first.len(), 2);
+
+        let mut second = graph.edges[1].take().unwrap().to_vec();
+        assert!(graph.grow(&mut second));
+        assert_eq!(
+            second.iter().map(|s| s.p).collect::<Vec<_>>(),
+            [right.p, hub.p, spur.p]
+        );
+        assert!(graph.edges.iter().all(Option::is_none));
     }
 }
