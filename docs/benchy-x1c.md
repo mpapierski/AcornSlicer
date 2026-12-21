@@ -15,6 +15,137 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Wall support, projected shells and fitted bridge flow
+
+The [reference above](#3dbenchy-on-the-x1-carbon) covers the same 240
+physical layers. The previous column is the [earlier Studio routing
+run](#wall-projection-bridge-turns-and-variable-width-gaps). Shorter
+travel is still the default. The other route uses
+`SLICER_COMPARE_STUDIO_ROUTING=1`. All lengths are for the model body.
+
+| Model body | Previous | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,036.09 | 119,054.65 | 119,054.65 | 119,052.25 |
+| Filament, mm | 3,859.95 | 3,860.25 | 3,860.25 | 3,861.36 |
+| Travel, mm | 28,527.94 | 27,602.05 | 28,673.48 | 28,730.06 |
+| Retraction pairs | 2,217 | 2,159 | 2,213 | 2,199 |
+| Sum of absolute layer travel errors, mm | 1,549.80 | 4,091.85 | 1,120.11 | 0 |
+| Sum of absolute layer retraction errors | 82 | 276 | 72 | 0 |
+
+The nominal deposited footprint IoU rose from 99.681% to **99.708%**.
+The area present in only one listing fell from 152.88 to **139.74 mm²**,
+with 63.59 mm² unique to our listing and 76.15 mm² unique to Studio.
+Shared material assigned different features fell from 13.25 to
+**7.39 mm²**. Deltas below use our Studio routing minus Bambu Studio.
+Different features can cover the same area.
+
+| Feature | Footprint IoU | Extruding path Δ, mm | Filament Δ, mm |
+| --- | ---: | ---: | ---: |
+| Outer wall | 99.181% | −5.22 | −0.159 |
+| Inner wall | 99.333% | −1.62 | −0.052 |
+| Overhang wall | 97.125% | +4.16 | +0.138 |
+| Gap infill | 99.419% | +4.15 | −0.090 |
+| Bridge | 98.891% | −18.48 | −1.101 |
+| Floating vertical shell | 97.668% | +2.03 | −0.529 |
+| Internal solid infill | 99.152% | +14.36 | +0.557 |
+| Sparse infill | 99.524% | +0.90 | +0.030 |
+| Bottom surface | 95.817% | +1.73 | +0.080 |
+| Top surface | 99.935% | +0.38 | +0.014 |
+
+Cancellation matters here. The overall path difference is +2.397 mm,
+but bridges alone are 18.484 mm shorter and solid infill is 14.364 mm
+longer. Summing absolute differences over every layer and feature gives
+170.126 mm of extrusion and 5.773 mm of filament, previously 225.745 and
+7.340 mm. The three largest travel differences are on layers 73
+(−42.15 mm), 43 (+41.64 mm) and 3 (−33.17 mm). The largest two almost
+cancel. Layer 73 still uses the local transverse fill fallback for long
+unsupported strands.
+
+* **Contours and shells.** [Mesh intersections](../crates/mesh/src/slice.rs)
+  follow [Studio's scaled interpolation](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/TriangleMeshSlicer.cpp#L257-L285).
+  The original section, winding and mesh audit remain available.
+  [Top wall limits](../crates/slicer/src/classic/top.rs) and
+  [Classic wall offsets](../crates/slicer/src/geometry/fine/offset.rs)
+  retain the 10 nm boundary. [Shell projection](../crates/slicer/src/shell.rs)
+  now transfers skin cuts onto the precise interior before regularizing
+  mixed layers. The shared area with different roles on layers 43 and
+  54 dropped to 0.010 and 0.005 mm². Layer 46 regressed to **5.969 mm²**.
+  Its bow band is 122 µm from the preceding sparse mask here. Studio
+  treats it as floating. Increasing the 0.1 µm contact allowance would
+  hide the difference in upstream boundaries.
+* **Sparse and bridge paths.** [Sparse contours](../crates/slicer/src/connect.rs)
+  caches both insets separately from the contour walk. Full Classic fill
+  can reuse the precise outline. An edited sparse mask keeps its cuts.
+  Automatic [direction voting](../crates/slicer/src/bridge/expansion/guides.rs)
+  recovers unambiguous interior turn vertices on the working grid.
+  A short turn on layer 187 changes the fitted row count on layer 188.
+  Bridge length there is now within 0.013 mm. When an unsupported turn
+  splits a proposed chain, the [sweep](../crates/slicer/src/connect/sweep.rs)
+  consumes the chosen link and preserves the next stroke's direction.
+  A [separate diameter projection](../crates/slicer/src/bridge/fit.rs)
+  follows actual selected chains through placement and scheduling.
+  It preserves [the circular section at the fitted spacing](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Flow.cpp#L160-L177)
+  for volume and replay. In isolation it reduced absolute layer and
+  feature filament error by 0.140 mm, while making the net filament
+  shortfall 0.060 mm larger.
+* **Seams and order.** [External seam contours](../crates/slicer/src/overhang/seams.rs)
+  preserve existing vertices at changes in [support degree](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/OverhangDetector.cpp#L338-L385).
+  They use the preceding object layer and remain independent of speeds.
+  Mid-edge support splits stay with printable wall bands.
+  [Alignment](../crates/slicer/src/seam/align.rs) follows
+  [Studio's search reversal](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/SeamPlacer.cpp#L1413-L1438)
+  on populated layers. Slices shows a skipped predecessor. Empty layers
+  remain hard stops. Narrow solid routing also preserves the untrimmed
+  loop exit and follows the original junction traversal at tied openings.
+
+#### Remaining bridge contact difference
+
+Run the [independent reader](../scripts/check-x1c-islands.py) on each
+listing to compare contacts. This diagnostic uses reported line widths
+and the actual deposited positions. The supporting set contains all
+beads on the previous layer and earlier walls on this layer. Supporting
+arcs are tessellated within a nominal 1 µm. Each bridge move contributes
+two endpoint tests. A shared corner appears once in the gap list.
+
+```sh
+uv run --script scripts/check-x1c-islands.py target/reference/plate_1.gcode --bridge-contacts
+```
+
+Studio has seven unsupported interior turns under this rule. They affect
+13 of its 1,498 bridge moves. The gaps in micrometres are 9.615, 295.615
+and 122.615 on layer 20, 53.746 on layer 39, and 24.785, 53.785 and
+432.785 on layer 70. All of Studio's free chain ends land. Our contact
+guard splits the unsupported turns. It stayed enabled. Layer 20 alone
+has 16.153 mm less bridge extrusion. Reproducing those exact turns
+against the same deposited support conflicts with the current check.
+This geometric test cannot predict whether a strand will sag in a print.
+
+#### Verification
+
+The default export and the Studio-routing inspection listing have the
+same 98,064 deposits by layer, feature, width and path. The file-only
+reader reproduced the geometry totals, travel and retractions for each
+route. The independent island and retraction scripts found no detached
+or cantilever layers, no missed contacts in **2,456 bridge moves** and
+239 layer transitions in each listing. The complete model replay still
+reports 440 opaque firmware effects. Only offline checks were performed.
+
+Editing the shutdown template reused 240 sparse contour layers, 239
+provisional contour layers, 240 seam contour layers and 240 bridge area
+layers. Parsing and replay each recomputed one of 1,131 blocks. The
+workspace, comparison example and cold/warm Benchy run passed 600 test
+executions, including block, hole, multi-object, overhang, stepped shell,
+split-turn and cache edit cases. Clippy passed for all targets with warnings
+denied. The archive and G-code checks do not certify physical behaviour.
+
+A separate wall diagnostic used the intermediate 140.445 mm² run before
+the final inset and seam changes. Of 202.22 mm² combined inner and outer
+wall disagreement, 151.54 mm² was closest to a Studio arc. Refitting
+finished paths locally with the same width, role, feed and acceleration
+boundaries recovered only 6.01 mm². The proximity measurement alone
+cannot assign the error to arc output. Inspecting the fit spans **before**
+simplification should help isolate the remaining wall differences.
+
 ### Wall projection, bridge turns and variable-width gaps
 
 The [same offline X1C project](#directed-sparse-guides) uses aligned

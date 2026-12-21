@@ -7,6 +7,8 @@
 mod anchoring;
 mod candidates;
 mod expansion;
+pub(crate) mod fit;
+pub use fit::BridgeFit;
 mod raster;
 use crate::{
     ConnectedInfill, FillAreas, InfillPaths, Point, Regions, Ring, WallPaths, bead::Line, geometry,
@@ -249,6 +251,7 @@ impl BridgeLines {
 #[derive(Clone, Hash, Default)]
 pub struct BridgePaths {
     pub lines: Artifact<BridgeLines>,
+    pub fits: Artifact<Vec<BridgeFit>>,
     pub directions: Vec<BridgeDirection>,
     /// Geometric estimate only. Sparse strands are deliberately excluded.
     pub without_two_landings: usize,
@@ -265,6 +268,7 @@ impl BridgePaths {
     fn bytes(&self) -> usize {
         size_of::<BridgePaths>()
             + self.lines.bytes()
+            + self.fits.capacity() * size_of::<BridgeFit>()
             + self.directions.capacity() * size_of::<BridgeDirection>()
     }
 }

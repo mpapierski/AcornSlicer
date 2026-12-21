@@ -816,6 +816,20 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                     .child(prop_row("Direction", directions))
                     .child(prop_row("Chains", paths.lines.paths.len().to_string()))
                     .child(prop_row("Fitted width", width))
+                    .when(
+                        f == Feature::InternalBridge || r.plan.planning.bridges.thick_external,
+                        |d| {
+                            let diameters = paths.fits.iter().map(|fit| fit.width_nm);
+                            let lo = diameters.clone().min().unwrap();
+                            let hi = diameters.max().unwrap();
+                            let value = if lo == hi {
+                                format!("{:.2} µm", lo as f64 / 1000.)
+                            } else {
+                                format!("{:.2}–{:.2} µm", lo as f64 / 1000., hi as f64 / 1000.)
+                            };
+                            d.child(prop_row("Flow diameter", value))
+                        },
+                    )
                     .child(prop_row(
                         "Turns split for support",
                         paths.split_turns.to_string(),
@@ -1894,7 +1908,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 ));
         }
         Selection::SeamContours => {
-            let contours = r.run.layer_output(b.seam_contours.as_ref().unwrap(), layer).unwrap();
+            let contours = r
+                .run
+                .layer_output(b.seam_contours.as_ref().unwrap(), layer)
+                .unwrap();
             info = walls::seam_contours(info, contours);
         }
         Selection::SeamVisibility
@@ -1962,15 +1979,17 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             };
             if let Some(p) = contours.and_then(|port| r.run.layer_output(port, layer)) {
                 let (ends, turns) = p.rings();
-                info=info
+                info = info
+                    .child(prop_row("Boundary", if p.classic_boundary { "Classic fill · 10 nm" } else { "Sparse mask · 1 µm" }))
                     .child(prop_row("Free end contours", ends.to_string()))
                     .child(prop_row("Turn contours", turns.to_string()))
                     .child(prop_row("Turns · 10 nm", p.turns_fingerprint().short()))
-                    .child(hint(if key==Selection::GuideContours {
+                    .child(hint(if key == Selection::GuideContours {
                         "Automatic bridge direction uses the turn contours from the layer below. The support checks still use deposited strands."
-                    }else{
+                    } else {
                         "Both offsets are reusable when the link limit or wall simplification changes. Select Connect infill to see the chosen turns."
                     }));
+                info = walls::sparse_contours(info, p);
             }
         }
         Selection::BridgeGuideLines => {

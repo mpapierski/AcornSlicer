@@ -446,7 +446,7 @@ impl Stage for Classic {
     type Input = (Artifact<Regions>, Artifact<geometry::FineRegions>);
     type Output = Perimeters;
     const NAME: &'static str = "Walls";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         if self.count == 0 {
             return "No walls".into();

@@ -233,6 +233,12 @@ impl FinePolygons {
         self.offset(um * SCALE as f64)
     }
 
+    /// Classic wall centres and the fill opening use the same Clipper 6
+    /// miter rule as slice closing, retaining normals on shallow corners.
+    pub(crate) fn miter(&self, um: f64) -> Result<Self> {
+        offset::miter(&self.0, um * SCALE as f64).map(Self)
+    }
+
     /// PrintObject::discover_vertical_shells. Open narrow solid regions,
     /// fill short sparse gaps and retain 20% expansion. Combining the
     /// outward passes avoids snapping the tip of a taper between offsets.

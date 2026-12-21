@@ -124,6 +124,13 @@ fn offset(paths: Paths64, delta: f64, join: Join) -> Result<Paths64> {
     clip_paths(&outlines, &vec![], ClipType::Union)
 }
 
+pub(super) fn miter(paths: &Paths64, delta: f64) -> Result<Paths64> {
+    // Restore sweep order before removing short edges. Studio passes
+    // the scaled delta through a float on entry to ClipperUtils.
+    let boundaries = clip_paths(paths, &vec![], ClipType::Union)?;
+    offset(boundaries, f64::from(delta as f32), Join::Miter)
+}
+
 pub(super) fn close(mut paths: Paths64, radius_um: u32) -> Result<Paths64> {
     let radius = i64::from(radius_um) * SCALE;
     for ring in &mut paths {
@@ -149,6 +156,25 @@ pub(super) fn shell(paths: &Paths64, spacing_um: f64) -> Result<Paths64> {
 mod tests {
     use super::*;
     use crate::geometry::{canonical, positive_union, twice_area};
+
+    #[test]
+    fn classic_miter_keeps_the_hole_and_a_shallow_corner_normal() {
+        let panel = vec![
+            [0, 0],
+            [10000, 5000],
+            [20000, 10100],
+            [20000, 50000],
+            [0, 50000],
+        ];
+        let opening = vec![[5000, 20000], [5000, 35000], [15000, 35000], [15000, 20000]];
+        let region = positive_union(&[panel, opening]).unwrap();
+        let result = canonical(miter(&region, -100.).unwrap());
+        let outer = result.iter().find(|r| twice_area(r) > 0).unwrap();
+        let hole = result.iter().find(|r| twice_area(r) < 0).unwrap();
+        assert!(outer.contains(&[9955, 5089]));
+        assert_eq!(twice_area(hole), -2 * 10200 * 15200);
+        assert_eq!(result.len(), 2);
+    }
 
     #[test]
     fn closing_a_shallow_corner_uses_the_incoming_normal_on_shrink() {

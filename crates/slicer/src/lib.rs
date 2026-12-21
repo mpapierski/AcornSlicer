@@ -12,8 +12,8 @@ mod bead;
 mod bridge;
 pub use bead::BeadShape;
 pub use bridge::{
-    BridgeAreas, BridgeBranch, BridgeCandidates, BridgeDirection, BridgeDraft, BridgeLines,
-    BridgePath, BridgePaths, BridgeSettings, BridgeSurface,
+    BridgeAreas, BridgeBranch, BridgeCandidates, BridgeDirection, BridgeDraft, BridgeFit,
+    BridgeLines, BridgePath, BridgePaths, BridgeSettings, BridgeSurface,
 };
 mod classic;
 pub use classic::{
@@ -538,6 +538,7 @@ pub struct Plan {
     pub transfers: Port<TransferPlan>,
     pub transfer_policy: Option<TransferBranch>,
     pub print: Port<PrintPlan>,
+    flow_geometry: Port<bridge::fit::FlowGeometry>,
     pub extrusion: Port<ExtrusionPlan>,
     pub filament: Port<FilamentPlan>,
     pub overhangs: Port<Vec<WallChange>>,
@@ -1120,6 +1121,7 @@ impl Slicer {
             let connect = |first| ConnectInfill {
                 settings: strength.infill_connections,
                 grid: if first { first_sparse } else { normal_sparse },
+                correction: studio.map(|_| correction(first)),
                 overlap_um: overlap(first).extension(),
                 deviation_um: if strength.walls == 0 { 0 } else { planning.wall_resolution.max_deviation_um },
             };
@@ -1128,8 +1130,15 @@ impl Slicer {
                 reads.lines(&infill.node, planning.bead_shape, |first| {
                     vec![Infill, width_key(SparseWidth, first)]
                 });
-                let pass =
-                    ConnectInfill::build(&infill, area, &walls, connect(true), connect(false));
+                let pass = ConnectInfill::build(
+                    &infill,
+                    area,
+                    &walls,
+                    classic_fill.as_ref(),
+                    &interior,
+                    connect(true),
+                    connect(false),
+                );
                 if let Some(contours) = &pass.contours {
                     reads.lines(&contours.node, planning.bead_shape, |first| {
                         vec![width_key(SparseWidth, first)]
@@ -1627,6 +1636,12 @@ impl Slicer {
         let placements = Port::source("XY placement", Artifact::new(placements));
         let schedule = planning::routes::schedule(&branches, planning.sequence);
         let (route_selection, orders) = planning::routes::build(&branches, &placements, &schedule);
+        let fitted = bridge::fit::build(
+            &branches,
+            &orders,
+            &schedule,
+            planning.bridges.external_flow(),
+        );
         let mut ordered = Vec::with_capacity(parts.len());
         for ((b, (features, paths, final_walls, starts)), order) in
             branches.iter_mut().zip(parts).zip(orders)
@@ -1703,7 +1718,8 @@ impl Slicer {
             plain
         };
         let plate = assembled;
-        let extrusion = print.then(machine::Deposition {
+        let flow_geometry = print.zip(&fitted);
+        let extrusion = flow_geometry.then(machine::Deposition {
             external: planning.bridges.external_flow(),
             shape: planning.bead_shape,
             multiplier_permille: planning.machine.extrusion.multiplier_permille,
@@ -1869,6 +1885,7 @@ impl Slicer {
             feature_speed,
             transfers,
             print,
+            flow_geometry,
             extrusion,
             filament,
             overhangs,

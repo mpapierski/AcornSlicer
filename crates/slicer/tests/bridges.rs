@@ -81,6 +81,19 @@ fn only_the_first_solid_layer_over_sparse_uses_round_strands() {
             assert!(spans.lines.paths.len() < 5);
         }
     }
+    // The single horizontal bridge fits the complete rectangular mask.
+    // Compute its 10 nm pitch independently of the raster stage and
+    // preserve Studio's 50 µm gap when recovering the round diameter.
+    let mask = r
+        .run
+        .layer_output(&bridge.internal_area, LayerId(20))
+        .unwrap();
+    let ys = mask.iter().flatten().map(|p| p[1]);
+    let extent = (ys.clone().max().unwrap() - ys.min().unwrap()) * 100 - 1;
+    let diameter_nm = extent / (extent / 41_000) * 10 - 50_000;
+    assert_ne!(diameter_nm % 1000, 0);
+    let landed = r.run.layer_output(&bridge.internal, LayerId(20)).unwrap();
+    assert!(landed.fits.iter().all(|fit| fit.width_nm == diameter_nm));
     let mut n = 0;
     for (i, m) in r.machine.print.moves.iter().enumerate() {
         if m.kind == MoveKind::Line(Fill::InternalBridge) {
@@ -88,8 +101,10 @@ fn only_the_first_solid_layer_over_sparse_uses_round_strands() {
             assert_eq!(m.height_um, 200);
             assert_eq!(m.width_um, part.internal_bridges[20].paths[0].width_um);
             let d = r.machine.extrusion.deposits[i];
-            let volume =
-                d.length_mm * std::f64::consts::PI * (m.width_um as f64 / 2000.).powi(2) * 0.975;
+            assert_eq!(m.width_um, (diameter_nm + 500) / 1000);
+            let area = std::f64::consts::PI * (diameter_nm as f64 / 2e6).powi(2) * 0.975;
+            let volume = d.length_mm * area;
+            assert!((r.machine.extrusion.demand[i].area_mm2 - area).abs() < 1e-10);
             assert!((d.volume_mm3 - volume).abs() < 1e-10);
             assert_eq!(r.machine.speed[i].requested_mm_s, 50);
             n += 1;
@@ -144,7 +159,9 @@ fn air_span_lands_on_both_piers_and_respects_thin_and_thick_flow() {
                 let d = r.machine.extrusion.deposits[i];
                 let pi = std::f64::consts::PI;
                 let area = if thick {
-                    pi * (m.width_um as f64 / 2000.).powi(2)
+                    let diameter_nm = paths.fits[0].width_nm;
+                    assert_eq!(m.width_um, (diameter_nm + 500) / 1000);
+                    pi * (diameter_nm as f64 / 2e6).powi(2)
                 } else {
                     ((m.width_um as f64 / 1000. - 0.2) * 0.2 + pi * 0.1 * 0.1) * 0.81
                 };
@@ -152,6 +169,78 @@ fn air_span_lands_on_both_piers_and_respects_thin_and_thick_flow() {
             }
         }
         assert_eq!(n, paths.lines.segments().count());
+    }
+}
+
+#[test]
+fn material_edits_reuse_fitted_bridge_geometry() {
+    let slicer = Slicer::default();
+    let mut p = settings();
+    let initial = slice(&slicer, block(), p, 15);
+    p.machine.extrusion.multiplier_permille = 970;
+    let changed = slice(&slicer, block(), p, 15);
+    let bridge = changed.plan.branches[0].bridges.as_ref().unwrap();
+    for node in [
+        &bridge.proposed.node,
+        &bridge.internal.node,
+        &changed.plan.print.node,
+    ] {
+        assert_eq!(changed.run.stats(node).computed, 0, "{}", node.name);
+    }
+    assert_eq!(
+        initial.machine.print.fingerprint(),
+        changed.machine.print.fingerprint()
+    );
+    assert_ne!(
+        initial.machine.extrusion.fingerprint(),
+        changed.machine.extrusion.fingerprint()
+    );
+    p.machine.extrusion.filament_diameter_um = 2850;
+    let wider = slice(&slicer, block(), p, 15);
+    assert_eq!(wider.run.stats(&wider.plan.extrusion.node).computed, 0);
+    assert_eq!(
+        wider.machine.extrusion.fingerprint(),
+        changed.machine.extrusion.fingerprint()
+    );
+    assert_ne!(wider.gcode.fingerprint(), changed.gcode.fingerprint());
+}
+
+#[test]
+fn round_widths_follow_the_print_sequence_without_replanning_bridge_paths() {
+    use slicer::Sequence;
+    let mut plate = Plate::default();
+    let solid = plate.add("block", block()).unwrap();
+    let air = plate.add("beam", beam()).unwrap();
+    let slicer = Slicer::default();
+    for (sequence, first) in [(Sequence::ByLayer, air), (Sequence::ByObject, solid)] {
+        let mut p = settings();
+        p.sequence = sequence;
+        p.bridges.thick_external = true;
+        let strength = Strength {
+            top_layers: 5,
+            density: Density::new(15).unwrap(),
+            ..Default::default()
+        };
+        let plan = slicer
+            .plan_with(&plate, Default::default(), strength, &Default::default(), p)
+            .with_replay();
+        let r = slicer.slice(plan, &AtomicBool::new(false)).unwrap();
+        let bridge_move = r
+            .machine
+            .print
+            .moves
+            .iter()
+            .find(|m| matches!(m.kind, MoveKind::Line(Fill::Bridge | Fill::InternalBridge)))
+            .unwrap();
+        assert_eq!(bridge_move.object, first);
+        assert!(r.flow_audit().unwrap().issues.is_empty());
+        if sequence == Sequence::ByObject {
+            for branch in &r.plan.branches {
+                let b = branch.bridges.as_ref().unwrap();
+                assert_eq!(r.run.stats(&b.internal.node).computed, 0);
+                assert_eq!(r.run.stats(&b.external.node).computed, 0);
+            }
+        }
     }
 }
 

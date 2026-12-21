@@ -39,6 +39,20 @@ pub(super) fn island_order(info: Div, islands: &slicer::IslandOrder) -> Div {
         ))
 }
 
+pub(super) fn sparse_contours(info: Div, contours: &slicer::SparseContours) -> Div {
+    let drawing = Drawing {
+        walls: contours.free_end_edges().collect(),
+        gaps: contours.turn_edges().collect(),
+        ..Drawing::default()
+    };
+    if drawing.walls.is_empty() {
+        return info.child(hint("No sparse contours on this layer."));
+    }
+    info.child(drawing.plot()).child(hint(
+        "Grey marks the free ends. Orange marks the inset for turns.",
+    ))
+}
+
 pub(super) fn seam_contours(info: Div, paths: &slicer::WallPaths) -> Div {
     let mut drawing = Drawing::default();
     for wall in paths.loops.iter().filter(|w| w.depth == 0) {
@@ -47,6 +61,9 @@ pub(super) fn seam_contours(info: Div, paths: &slicer::WallPaths) -> Div {
             drawing.walls.push([a, b]);
             drawing.samples.push(a);
         }
+    }
+    if drawing.walls.is_empty() {
+        return info.child(hint("No external walls on this layer."));
     }
     info.child(prop_row("External vertices", group_thousands(drawing.samples.len())))
         .child(drawing.plot())

@@ -896,7 +896,7 @@ impl Plan {
         let listing = self.gcode.zip(&replay);
         let body = listing.derive("Body replay", flow::body);
         let flow = self
-            .print
+            .flow_geometry
             .zip(&body)
             .zip(&self.overhangs)
             .then(flow::Audit::from(&self.planning));

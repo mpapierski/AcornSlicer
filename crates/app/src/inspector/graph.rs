@@ -1583,7 +1583,9 @@ mod tests {
         assert!(linked(BridgeGuideLines, BridgeGuides));
         assert!(linked(BridgeGuideLines, GuideContours));
         assert!(linked(GuideContours, BridgeGuides));
+        assert!(linked(GuideContours, BridgeAreas));
         assert!(linked(Geometry(Infill), InfillContours));
+        assert!(linked(ClassicFill, InfillContours));
         assert!(linked(InfillContours, Geometry(ConnectedInfill)));
         assert!(linked(BridgeGuides, BridgeAreas));
         assert!(linked(BridgeCandidates, BridgeAreas));
@@ -1591,6 +1593,11 @@ mod tests {
         assert!(linked(BridgeAreas, Geometry(InternalSpan)));
         assert!(linked(Geometry(ExternalSpan), AirDraft));
         assert!(linked(AirDraft, Geometry(ExternalBridge)));
+        // A fitted round diameter reaches deposition and its independent
+        // replay check through separate projections of bridge geometry.
+        assert!(linked(Geometry(InternalBridge), Extrusion));
+        assert!(linked(Geometry(InternalBridge), CheckFlow));
+        assert!(!linked(Extrusion, CheckFlow));
         assert!(linked(ShellSeams, Geometry(InternalBridge)));
         assert!(linked(Geometry(InternalSpan), BridgeDraft));
         assert!(linked(BridgeDraft, Geometry(InternalBridge)));
@@ -1750,7 +1757,12 @@ mod tests {
                 assert_eq!(inputs(WallStarts), [Geometry(Walls)]);
                 assert!(!cards.iter().any(|c| matches!(
                     c.key,
-                    SeamVisibility | SeamContours | SeamCandidates | SeamScores | SeamAlignment | SeamTargets
+                    SeamVisibility
+                        | SeamContours
+                        | SeamCandidates
+                        | SeamScores
+                        | SeamAlignment
+                        | SeamTargets
                 )));
                 assert!(inputs(Order).contains(&WallStarts));
                 assert_eq!(inputs(Order).len(), 6);

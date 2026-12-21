@@ -5,14 +5,15 @@
 //!
 //! The Infill port supplies object-aligned, clipped scanlines. Here we
 //! intersect those rows with two offsets and walk the contour graph.
-//! Coordinates stay in the local micrometre kernel. Whole-chain routing,
+//! Insets and crossings stay on the working grid until the walk.
+//! Extrusion chains use object-local micrometres. Whole-chain routing,
 //! machine policy and G-code are independent downstream stages.
 mod sweep;
 pub(crate) use sweep::{BridgeGrid, bridge_turns, fitted_turns, solid_turns};
 
 use crate::{
     InfillPaths, Point, Regions, Segment, WallPaths,
-    geometry::{FineRegions, FinePolygons},
+    geometry::{FinePolygons, FineRegions},
     stages::Rectilinear,
 };
 use pipeline::{Artifact, LayerPort, Result, Stage};
@@ -62,6 +63,7 @@ impl ConnectedInfill {
 pub(crate) struct ConnectInfill {
     pub settings: InfillConnections,
     pub grid: Rectilinear,
+    pub correction: Option<crate::classic::PitchCorrection>,
     pub overlap_um: i64,
     pub deviation_um: u32,
 }
@@ -71,6 +73,9 @@ pub(crate) struct ConnectInfill {
 /// link length, wall simplification and the order of the finished paths.
 #[derive(Hash)]
 pub struct SparseContours {
+    /// Both contours use the original 10 nm boundary when it projects
+    /// exactly to this layer's sparse mask.
+    pub classic_boundary: bool,
     outer: FineRegions,
     pub(crate) inner: Artifact<FineRegions>,
 }
@@ -86,28 +91,65 @@ impl SparseContours {
     pub fn turns_fingerprint(&self) -> pipeline::Fingerprint {
         self.inner.fingerprint()
     }
+
+    /// Project only the selected layer for inspection. Keep the two
+    /// boundaries distinct even when an island has no viable return.
+    pub fn free_end_edges(&self) -> impl Iterator<Item = Segment> + '_ {
+        Self::project(&self.outer)
+    }
+
+    pub fn turn_edges(&self) -> impl Iterator<Item = Segment> + '_ {
+        Self::project(&self.inner)
+    }
+
+    fn project(boundary: &FineRegions) -> impl Iterator<Item = Segment> + '_ {
+        boundary
+            .working_rings()
+            .iter()
+            .flat_map(|r| crate::geometry::edges(r))
+            .map(|s| s.map(|p| p.map(|x| Inset::um(x).round() as i64)))
+            .filter(|[a, b]| a != b)
+    }
 }
 
 #[derive(Hash)]
 struct Inset {
     outer: i64,
-    inner: i64,
+    core: i64,
 }
+
+impl Inset {
+    fn um(distance: i64) -> f64 {
+        distance as f64 / FinePolygons::UNITS_PER_UM as f64
+    }
+}
+
+#[derive(Hash)]
+enum Boundary {
+    Object(Artifact<Regions>),
+    Classic(Artifact<FineRegions>),
+}
+
 impl Stage for Inset {
-    type Input = Regions;
+    type Input = Boundary;
     type Output = SparseContours;
     const NAME: &'static str = "Sparse contours";
     fn settings(&self) -> String {
         format!(
-            "Free ends {} µm · turns {} µm · 10 nm grid",
-            self.outer,
-            self.outer + self.inner
+            "Free ends {:.2} µm · turns {:.2} µm · 10 nm grid",
+            Self::um(self.outer),
+            Self::um(self.core)
         )
     }
-    fn run(&self, area: &Regions) -> Result<SparseContours> {
-        let outer = FinePolygons::new(area).grow(-self.outer as f64)?;
-        let inner = outer.grow(-self.inner as f64)?;
+    fn run(&self, boundary: &Boundary) -> Result<SparseContours> {
+        let area = match boundary {
+            Boundary::Object(area) => FinePolygons::new(area),
+            Boundary::Classic(area) => area.polygons(),
+        };
+        let outer = area.grow(-Self::um(self.outer))?;
+        let inner = outer.grow(-Self::um(self.core - self.outer))?;
         Ok(SparseContours {
+            classic_boundary: matches!(boundary, Boundary::Classic(_)),
             outer: outer.grid(),
             inner: Artifact::new(inner.grid()),
         })
@@ -130,6 +172,8 @@ impl ConnectInfill {
         clips: &LayerPort<InfillPaths>,
         area: &LayerPort<Regions>,
         walls: &LayerPort<WallPaths>,
+        classic: Option<&LayerPort<FineRegions>>,
+        interior: &LayerPort<Regions>,
         first: Self,
         rest: Self,
     ) -> SparseLines {
@@ -142,17 +186,31 @@ impl ConnectInfill {
         }
         // A single stroke still needs both offsets. Only empty layers
         // can ignore the boundary and simplified walls altogether.
-        let contours = area
-            .zip(clips)
-            .derive("Contour demand", |(area, clips)| {
-                if clips.segments.is_empty() {
-                    Artifact::default()
-                } else {
-                    area.clone()
-                }
-            })
-            .select("Sparse boundary", |r| r)
-            .map_first(first.inset(), rest.inset());
+        let demanded = area.zip(clips).derive("Contour demand", |(area, clips)| {
+            if clips.segments.is_empty() {
+                Artifact::default()
+            } else {
+                area.clone()
+            }
+        });
+        // Keep the original overlap outline only if no subsequent shell,
+        // skin, gap or bridge has changed its micrometre projection. A
+        // clipped mask has its own edges and must never regain a cut.
+        let boundary = if let Some(classic) = classic {
+            demanded
+                .select("Sparse boundary", |r| r)
+                .zip(&interior.zip(classic))
+                .derive("Sparse outline", |(mask, source)| {
+                    if !mask.is_empty() && mask.fingerprint() == source.0.fingerprint() {
+                        Boundary::Classic(source.1.clone())
+                    } else {
+                        Boundary::Object(mask.clone())
+                    }
+                })
+        } else {
+            demanded.derive("Sparse outline", |mask| Boundary::Object(mask.clone()))
+        };
+        let contours = boundary.map_first(first.inset(), rest.inset());
         let connected = clips
             .zip(&contours.zip(walls))
             .derive("Turn candidates", |(paths, bounds)| {
@@ -208,15 +266,25 @@ impl ConnectInfill {
     }
 
     fn inset(&self) -> Inset {
-        let (outer, inner) = self.offsets();
-        Inset { outer, inner }
-    }
-
-    fn offsets(&self) -> (i64, i64) {
-        // The sparse mask already includes wall overlap. The two distances
-        // are successive offsets from that boundary, not absolute insets.
+        // FillRectilinear.cpp, ExPolygonWithOffset. Convert both absolute
+        // distances to scaled coordinates before subtracting them. Wall
+        // overlap has already been included in the input boundary.
         let pitch = self.grid.line.pitch_um;
-        ((pitch + 10) / 20, (9 * pitch + 10) / 20)
+        if let Some(correction) = self.correction {
+            let scaled = correction.scaled(pitch);
+            Inset {
+                outer: scaled / 20,
+                core: scaled / 2,
+            }
+        } else {
+            // The object-grid overlap stage uses integer pitch offsets.
+            let outer = (pitch + 10) / 20;
+            let turn = (9 * pitch + 10) / 20;
+            Inset {
+                outer: outer * FinePolygons::UNITS_PER_UM,
+                core: (outer + turn) * FinePolygons::UNITS_PER_UM,
+            }
+        }
     }
 }
 
@@ -230,12 +298,7 @@ impl Stage for ConnectInfill {
         let cap = self
             .limit()
             .map_or_else(|| "uncapped".into(), |v| format!("≤ {:.3} mm", v / 1000.));
-        let (outer, inner) = self.offsets();
-        format!(
-            "Contour turns {cap} · free ends {} µm · turns {} µm",
-            outer,
-            outer + inner
-        )
+        format!("Contour turns {cap} · {}", self.inset().settings())
     }
 
     fn run(&self, (lines, bounds): &Self::Input) -> Result<Self::Output> {
@@ -272,6 +335,7 @@ mod tests {
                 },
                 400.,
             ),
+            correction: Default::default(),
             overlap_um: 0,
             deviation_um: 0,
         }

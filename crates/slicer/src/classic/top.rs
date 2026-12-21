@@ -257,7 +257,7 @@ impl Stage for Continue {
     );
     type Output = Perimeters;
     const NAME: &'static str = "Inner walls";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         format!("Up to {} inner walls · {}", self.count - 1, self.inner)
     }

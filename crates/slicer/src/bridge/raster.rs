@@ -21,6 +21,7 @@ struct Pass {
     clips: Vec<Segment>,
     nominal: Line,
     line: Line,
+    fitted_width_nm: i64,
 }
 
 #[derive(Hash, Default)]
@@ -50,6 +51,7 @@ impl BridgeDraft {
         landing: impl Fn(crate::Point, i64) -> bool,
     ) -> Result<BridgePaths> {
         let mut lines = BridgeLines::default();
+        let mut fits = Vec::new();
         let mut out = BridgePaths::default();
         for pass in &self.passes {
             let frame = pass.direction.frame().reversed(pass.reverse_sweep);
@@ -76,10 +78,15 @@ impl BridgeDraft {
                 if !supported(points[0], banks) || !supported(*points.last().unwrap(), banks) {
                     out.without_two_landings += 1;
                 }
+                fits.push(super::BridgeFit {
+                    width_nm: pass.fitted_width_nm,
+                    segments: points.len() - 1,
+                });
                 lines.paths.push(BridgePath { points, width_um });
             }
         }
         out.lines = Artifact::new(lines);
+        out.fits = Artifact::new(fits);
         Ok(out)
     }
 }
@@ -88,7 +95,7 @@ impl Stage for SpanLines {
     type Input = (Artifact<Surfaces>, Artifact<Regions>);
     type Output = BridgeDraft;
     const NAME: &'static str = "Bridge rows";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         format!("Per island · {} · up to 120% spacing", self.0)
     }
@@ -120,12 +127,17 @@ impl Stage for SpanLines {
                 } else {
                     BridgeGrid::Object(frame.project_area(&island))
                 };
-                let (rings, line, pattern) = match &area {
+                let (rings, line, step_nm, pattern) = match &area {
                     BridgeGrid::Object(area) => {
                         let ys = area[0].iter().map(|p| p[1]);
                         let span = ys.clone().max().unwrap() - ys.min().unwrap();
                         let (line, step_nm) = self.0.fit(span);
-                        (area.as_slice(), line, geometry::Pattern::Fitted { step_nm })
+                        (
+                            area.as_slice(),
+                            line,
+                            step_nm,
+                            geometry::Pattern::Fitted { step_nm },
+                        )
                     }
                     BridgeGrid::Working(area) => {
                         let rings = area.working_rings();
@@ -136,7 +148,7 @@ impl Stage for SpanLines {
                         let span = ys.clone().max().unwrap() - ys.min().unwrap();
                         let (line, step_nm) = self.0.fit_working(span);
                         let step = step_nm / (1000 / geometry::FinePolygons::UNITS_PER_UM);
-                        (rings, line, geometry::Pattern::FittedGrid { step })
+                        (rings, line, step_nm, geometry::Pattern::FittedGrid { step })
                     }
                 };
                 let clips = geometry::lines(rings, false, line, pattern)?;
@@ -150,6 +162,7 @@ impl Stage for SpanLines {
                     clips,
                     nominal: self.0,
                     line,
+                    fitted_width_nm: step_nm + (self.0.width_um - self.0.pitch_um) * 1000,
                 });
             }
         }
@@ -182,7 +195,7 @@ impl Stage for Air {
     );
     type Output = BridgePaths;
     const NAME: &'static str = "Air bridge turns";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         "Full-density rectilinear · supported turns".into()
     }
@@ -241,6 +254,17 @@ mod tests {
         let positions: Vec<_> = pass.clips.iter().map(|s| s[0][1]).collect();
         assert_eq!(positions, [226, 677, 1128, 1579, 2030, 2480, 2931]);
         assert_eq!(pass.line.width_um, 401);
+        assert_eq!(pass.fitted_width_nm, 400_990);
+        let joined = draft.connect(&Regions::new(), |_, _| true).unwrap();
+        assert_eq!(joined.fits.len(), joined.lines.paths.len());
+        // A 10 nm change can leave every µm-grid endpoint untouched.
+        // Only the independent fit projection should change its key.
+        let mut distinct = draft;
+        distinct.passes[0].fitted_width_nm -= 10;
+        let other = distinct.connect(&Regions::new(), |_, _| true).unwrap();
+        assert_eq!(joined.lines.fingerprint(), other.lines.fingerprint());
+        assert_ne!(joined.fits.fingerprint(), other.fits.fingerprint());
+        assert!(joined.fits.iter().all(|f| f.width_nm == 400_990));
     }
 
     #[test]

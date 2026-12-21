@@ -199,10 +199,10 @@ pub(crate) struct Deposition {
     pub multiplier_permille: u32,
 }
 impl Stage for Deposition {
-    type Input = PrintPlan;
+    type Input = crate::bridge::fit::FlowGeometry;
     type Output = ExtrusionPlan;
     const NAME: &'static str = "Extrusion";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         format!(
             "{:?} bead · ×{}",
@@ -210,7 +210,8 @@ impl Stage for Deposition {
             self.multiplier_permille as f64 / 1000.
         )
     }
-    fn run(&self, plan: &PrintPlan) -> Result<ExtrusionPlan> {
+    fn run(&self, (plan, fits): &Self::Input) -> Result<ExtrusionPlan> {
+        let mut widths = crate::bridge::fit::widths(fits);
         if self.multiplier_permille == 0 {
             return Err("Extrusion multiplier must be positive".into());
         }
@@ -221,6 +222,7 @@ impl Stage for Deposition {
         for (from, m) in plan.segments() {
             let length_mm = xy_um(from, m.to).hypot(from[2].abs_diff(m.to[2]) as f64) / 1000.;
             use crate::bridge::ExternalFlow;
+            let fitted = crate::bridge::fit::diameter_nm(&mut widths, m, self.external)?;
             let strand = match m.kind {
                 MoveKind::Line(Fill::InternalBridge) => ExternalFlow::Round,
                 MoveKind::Line(Fill::Bridge) | MoveKind::OverhangWall { .. } => self.external,
@@ -242,7 +244,9 @@ impl Stage for Deposition {
             } else {
                 let area = match strand {
                     ExternalFlow::Round => {
-                        std::f64::consts::FRAC_PI_4 * (m.width_um as f64 / 1000.).powi(2)
+                        let diameter =
+                            fitted.map_or(m.width_um as f64 / 1000., |nm| nm as f64 / 1e6);
+                        std::f64::consts::FRAC_PI_4 * diameter.powi(2)
                     }
                     ExternalFlow::Thin(ratio) => {
                         let width = match m.kind {
@@ -275,6 +279,9 @@ impl Stage for Deposition {
                 first_layer: m.layer.0 == 0,
                 area_mm2,
             });
+        }
+        if widths.next().is_some() {
+            return Err("Extra fitted bridge width".into());
         }
         volumes.total_mm3 += correction;
         Ok(ExtrusionPlan {

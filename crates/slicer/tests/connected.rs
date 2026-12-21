@@ -126,6 +126,38 @@ fn studio_sparse_extrusion_vertices_match_on_both_axes_including_the_hole_return
 }
 
 #[test]
+fn classic_contours_reuse_only_the_unchanged_boundary() {
+    let s = Slicer::default();
+    let mut p = settings();
+    p.classic = Some(Default::default());
+    for hole in [false, true] {
+        let plate = block(hole);
+        let coarse = preview(&s, &plate, settings());
+        let precise = preview(&s, &plate, p);
+        let branch = &precise.plan.branches[0];
+        let outlines = branch.sparse_contours.as_ref().unwrap();
+        let contours = |i| precise.run.layer_output(outlines, LayerId(i)).unwrap();
+        assert!(contours(9).classic_boundary);
+        assert!(!contours(0).classic_boundary);
+        assert_eq!(contours(0).free_end_edges().count(), 0);
+        assert_eq!(
+            contours(9).free_end_edges().flatten().map(|p| p[0]).min(),
+            Some(767)
+        );
+        assert_eq!(
+            contours(9).turn_edges().flatten().map(|p| p[0]).min(),
+            Some(950)
+        );
+        for i in [8, 9] {
+            assert_eq!(
+                canonical(precise.plate.objects[0].connected_infill[i].chains.clone()),
+                canonical(coarse.plate.objects[0].connected_infill[i].chains.clone())
+            );
+        }
+    }
+}
+
+#[test]
 fn studio_dense_and_sparse_reference_chains_keep_their_endpoints() {
     // Layer 10 of the same model at two more densities. At 85% Studio
     // splits the long same-row return at the two inner intersections.

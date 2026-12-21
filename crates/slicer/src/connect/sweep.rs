@@ -101,7 +101,8 @@ pub(super) fn connect(
     walls: &WallPaths,
 ) -> Result<ConnectedInfill> {
     use pipeline::Stage;
-    walk_sparse(stage, clips, &stage.inset().run(area)?, walls)
+    let boundary = super::Boundary::Object(pipeline::Artifact::new(area.clone()));
+    walk_sparse(stage, clips, &stage.inset().run(&boundary)?, walls)
 }
 
 pub(super) fn walk_sparse(
@@ -110,7 +111,7 @@ pub(super) fn walk_sparse(
     contours: &super::SparseContours,
     walls: &WallPaths,
 ) -> Result<ConnectedInfill> {
-    let (outer, inner) = stage.offsets();
+    let inset = stage.inset();
     let step = if stage.grid.density.percent() == 100 {
         (stage.grid.step_nm * 6 + 2) / 5
     } else {
@@ -132,10 +133,10 @@ pub(super) fn walk_sparse(
     walk_offsets(
         Rows::Object(&clips.segments),
         walls,
-        contours.outer.polygons().into_regions()?,
-        contours.inner.polygons().into_regions()?,
-        outer + inner,
-        1,
+        contours.outer.working_rings().to_vec(),
+        contours.inner.working_rings().to_vec(),
+        inset.core,
+        geometry::FinePolygons::UNITS_PER_UM,
         turns,
     )
 }

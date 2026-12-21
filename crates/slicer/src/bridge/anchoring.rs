@@ -173,7 +173,7 @@ impl Stage for Anchor {
     type Input = (Artifact<Landing>, Artifact<BridgeLines>);
     type Output = BridgePaths;
     const NAME: &'static str = "Land bridges";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         "Land on prior tracks · retain one width over supported crossings".into()
     }
@@ -201,7 +201,8 @@ impl Contacts {
     fn finish(&self, mut out: BridgePaths) -> Result<BridgePaths> {
         let draft = &out.lines;
         let mut paths = Vec::with_capacity(draft.paths.len());
-        for path in &draft.paths {
+        let mut fits = Vec::with_capacity(draft.paths.len());
+        for (index, path) in draft.paths.iter().enumerate() {
             let width_um = path.width_um;
             let points = &path.points;
             let last = points.len() - 1;
@@ -222,9 +223,11 @@ impl Contacts {
             points[0] = p;
             points[last] = q;
             paths.push(BridgePath { points, width_um });
+            fits.push(out.fits[index]);
         }
         if out.adjusted_ends > 0 || out.omitted_extensions > 0 {
             out.lines = Artifact::new(BridgeLines { paths });
+            out.fits = Artifact::new(fits);
         }
         Ok(out)
     }
@@ -480,6 +483,14 @@ mod tests {
                 })
                 .collect(),
             }),
+            fits: Artifact::new(
+                (0..3)
+                    .map(|i| super::super::BridgeFit {
+                        width_nm: 400_000 + i * 10,
+                        segments: 1,
+                    })
+                    .collect(),
+            ),
             directions: vec![],
             without_two_landings: 3,
             split_turns: 0,
@@ -489,6 +500,10 @@ mod tests {
         };
         let result = data().finish(draft).unwrap();
         assert_eq!(result.omitted_extensions, 1);
+        assert_eq!(
+            result.fits.iter().map(|f| f.width_nm).collect::<Vec<_>>(),
+            [400_010, 400_020]
+        );
         assert_eq!(result.adjusted_ends, 2);
         assert_eq!(
             result.lines.segments().map(|(s, _)| s).collect::<Vec<_>>(),

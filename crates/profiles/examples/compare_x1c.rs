@@ -1263,6 +1263,16 @@ fn main() -> Result<(), String> {
                 &branch.order.node,
             ];
             geometry.extend(branch.slice_closing.iter());
+            if let Some(contours) = &branch.sparse_contours {
+                geometry.push(&contours.node);
+            }
+            if let Some(contours) = branch
+                .bridges
+                .as_ref()
+                .and_then(|b| b.guide_contours.as_ref())
+            {
+                geometry.push(&contours.node);
+            }
             if let Some(bands) = &branch.wall_bands {
                 geometry.push(&bands.node);
             }
@@ -1271,6 +1281,9 @@ fn main() -> Result<(), String> {
             }
             if let Some(seams) = &branch.seams {
                 geometry.push(&seams.visibility.node);
+            }
+            if let Some(contours) = &branch.seam_contours {
+                geometry.push(&contours.node);
             }
             if let Some(surfaces) = &branch.surfaces {
                 geometry.push(&surfaces.node);

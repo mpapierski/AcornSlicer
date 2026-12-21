@@ -2,7 +2,7 @@
 //! material settings. This branch deliberately bypasses Commands, Deposition
 //! and FilamentMapping so a shared error in those stages remains visible.
 use super::{Blocks, Checks, Gcode, Issue, Replayed, Severity, xyz};
-use crate::{BeadShape, ExtrusionSettings, MoveKind, Planning, PrintPlan};
+use crate::{BeadShape, ExtrusionSettings, MoveKind, Planning};
 use pipeline::{Artifact, Result, Stage};
 use std::f64::consts::PI;
 
@@ -86,12 +86,12 @@ impl From<&Planning> for Audit {
 
 impl Stage for Audit {
     type Input = (
-        Artifact<(Artifact<PrintPlan>, Artifact<Body>)>,
+        Artifact<(Artifact<crate::bridge::fit::FlowGeometry>, Artifact<Body>)>,
         Artifact<Vec<crate::WallChange>>,
     );
     type Output = FlowAudit;
     const NAME: &'static str = "Check flow";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     fn settings(&self) -> String {
         format!(
@@ -102,7 +102,9 @@ impl Stage for Audit {
     }
 
     fn run(&self, (model, overhangs): &Self::Input) -> Result<FlowAudit> {
-        let (paths, listing) = &**model;
+        let (geometry, listing) = &**model;
+        let (paths, fits) = &**geometry;
+        let mut widths = crate::bridge::fit::widths(fits);
         let mut audit = FlowAudit::default();
         if listing.blocked || paths.moves.is_empty() {
             return Ok(audit);
@@ -130,6 +132,7 @@ impl Stage for Audit {
         let mut last = 0;
         let mut walls = overhangs.iter().copied().peekable();
         for (i, (from, m)) in paths.segments().enumerate() {
+            let fitted = crate::bridge::fit::diameter_nm(&mut widths, m, self.external)?;
             let Some((line, start, sample)) = spatial.next() else {
                 errors.note(last, Severity::Error, "Geometric path missing from replay");
                 break;
@@ -227,7 +230,10 @@ impl Stage for Audit {
                 | (
                     MoveKind::Line(Fill::Bridge) | MoveKind::OverhangWall { .. },
                     ExternalFlow::Round,
-                ) => PI * (w / 2.).powi(2),
+                ) => {
+                    let radius = fitted.map_or(w / 2., |nm| nm as f64 / 2e6);
+                    PI * radius.powi(2)
+                }
                 (
                     MoveKind::Line(Fill::Bridge) | MoveKind::OverhangWall { .. },
                     ExternalFlow::Thin(flow),
@@ -269,6 +275,13 @@ impl Stage for Audit {
                     "Replayed move exceeds the volumetric flow limit",
                 );
             }
+        }
+        if widths.next().is_some() {
+            errors.note(
+                last,
+                Severity::Error,
+                "Geometric bridge fits exceed replayed paths",
+            );
         }
         if let Some((line, _, _)) = spatial.next() {
             errors.note(

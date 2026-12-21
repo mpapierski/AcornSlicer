@@ -89,7 +89,7 @@ impl PitchCorrection {
         Self((pitch * scale as f64).floor() as i64 - pitch.round() as i64 * scale)
     }
 
-    fn scaled(self, pitch_um: i64) -> i64 {
+    pub(crate) fn scaled(self, pitch_um: i64) -> i64 {
         pitch_um * FinePolygons::UNITS_PER_UM + self.0
     }
 
@@ -129,8 +129,8 @@ fn inner_step(
     // use the actual previous centres, including the sub-micrometre part.
     let centres = last
         .polygons()
-        .grow(-distance - radius)?
-        .grow(radius)?
+        .miter(-distance - radius)?
+        .miter(radius)?
         .grid();
     let next = centres.polygons().into_regions()?;
     let half = distance / 2.;
@@ -191,7 +191,7 @@ pub(crate) fn perimeters(
                 c.outer.width_um
             };
             let w = w.max(s.min_width_um);
-            let centres = precise.polygons().grow(-(w as f64) / 2.)?.grid();
+            let centres = precise.polygons().miter(-(w as f64) / 2.)?.grid();
             let outer = centres.polygons().into_regions()?;
             if narrow {
                 loops.extend(
@@ -381,7 +381,7 @@ impl Stage for FindGaps {
     type Input = (Artifact<(Artifact<FineRegions>, i64)>, Artifact<Residual>);
     type Output = GapAreas;
     const NAME: &'static str = "Perimeter gaps";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         if !self.enabled {
             return "Gap fill off · retain detected thin walls".into();
@@ -642,7 +642,7 @@ impl Stage for Finish {
     type Input = FillBoundary;
     type Output = FineRegions;
     const NAME: &'static str = "Classic fill area";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         format!(
             "{}% overlap · collapse below {:.1} µm",
@@ -665,8 +665,8 @@ impl Stage for Finish {
         let mut fill = input
             .remainder
             .polygons()
-            .grow((overlap - wall) as f64 / grid - radius)?
-            .grow(radius)?;
+            .miter((overlap - wall) as f64 / grid - radius)?
+            .miter(radius)?;
         if !input.cap.is_empty() {
             fill = fill.union(&FinePolygons::new(&input.cap).grow(overlap as f64 / grid)?)?;
         }

@@ -184,6 +184,32 @@ mod tests {
     }
 
     #[test]
+    fn only_unique_interior_turns_supply_submicron_tangents() {
+        let inset = |r: Ring| {
+            geometry::FinePolygons::new(&[r])
+                .grow(-0.25)
+                .unwrap()
+                .grid()
+        };
+        let turns = inset(vec![[0, 0], [4000, 0], [3000, 4000], [0, 4000]]);
+        let chain = vec![[0, 4000], [0, 0], [4000, 0], [3000, 4000]];
+        let paths = std::slice::from_ref(&chain);
+        let projected = working_chains(paths, &turns);
+        // The free ends coincide with rounded corners too. Keep them fixed.
+        assert_eq!(
+            projected[0],
+            [[0, 400000], [25, 25], [399968, 25], [300000, 400000]]
+        );
+
+        // Distinct islands can share a rounded vertex without touching.
+        let other = inset(vec![[-4000, -4000], [0, -4000], [0, 0], [-4000, 0]]);
+        let both = geometry::FineRegions::combine(vec![turns, other]);
+        let ambiguous = working_chains(paths, &both);
+        assert_eq!(ambiguous[0][1], [0, 0]);
+        assert_eq!(ambiguous[0][2], projected[0][2]);
+    }
+
+    #[test]
     fn clipping_a_turn_retains_all_its_edges_but_never_crosses_a_hole() {
         let hole = vec![[4000, 500], [4000, 4000], [6000, 4000], [6000, 500]];
         let chain = vec![[1000, 1000], [9000, 1000], [9000, 8000], [1000, 8000]];
