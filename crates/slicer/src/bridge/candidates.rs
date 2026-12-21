@@ -43,8 +43,8 @@ impl BridgeCandidates {
     }
 }
 
-// PrintObject.cpp 2891–2932. Solid spacing on Studio's 10 nm grid.
-// The air detector still uses the nominal, integer solid pitch.
+// PrintObject.cpp 2891–2932 and LayerRegion.cpp 829–871 use the same
+// flow spacing on Studio's 10 nm grid.
 #[derive(Clone, Copy, Hash)]
 struct SolidPitch(i64);
 
@@ -119,14 +119,19 @@ impl SolidPitch {
 
 #[derive(Hash)]
 struct Find {
-    solid: i64,
     sparse_pitch: Option<SolidPitch>,
-    shell_um: i64,
-    wall_pitch_um: i64,
 }
 
 type Neighbours = (Artifact<Window<Regions>>, Artifact<Window<Current>>);
 type Current = (Artifact<Regions>, Artifact<FillAreas>);
+
+#[derive(Hash)]
+struct Inputs {
+    current: Artifact<Current>,
+    adjacent: Artifact<Neighbours>,
+    air: Option<air::Expansion>,
+    banks: Option<Artifact<FillAreas>>,
+}
 
 pub(super) fn build(
     opts: &Detection,
@@ -138,27 +143,36 @@ pub(super) fn build(
     let slices = regions.window(-1..=1, Boundary::Empty).unwrap();
     let here = interior.zip(partition);
     let lower = here.window(-1..=-1, Boundary::Empty).unwrap();
+    let pitch = SolidPitch::new(opts.solid, opts.bead_shape, opts.layer_um);
+    let expansion = air::Expansion::new(opts, pitch);
     // LayerRegion::process_external_surfaces detects bridge directions
     // before growing the top faces and promoting small sparse remnants.
     // The projected banks matter only for an explicitly classified face
     // off the plate. Keep them out of every other candidate cache key.
     here.zip(&slices.zip(&lower))
         .zip(projected)
-        .derive("Bridge inputs", |(layers, projected)| {
-            let (current, adjacent) = &**layers;
-            let banks = (adjacent.1.at(-1).is_some()
-                && projected.internal.is_some()
-                && !projected.bottom.is_empty())
-            .then(|| projected.clone());
-            (current.clone(), adjacent.clone(), banks)
-        })
+        .derive_with_settings(
+            "Bridge inputs",
+            expansion.settings(),
+            move |(layers, projected)| {
+                let (current, adjacent) = &**layers;
+                let fill = &current.1;
+                // Unclassified faces still need a lower-layer subtraction
+                // before we know which part of the dense fill is over air.
+                let air = adjacent.1.at(-1).is_some()
+                    && (!fill.bottom.is_empty()
+                        || (fill.internal.is_none() && !fill.top.is_empty()));
+                Inputs {
+                    current: current.clone(),
+                    adjacent: adjacent.clone(),
+                    air: air.then_some(expansion),
+                    banks: (air && projected.internal.is_some() && !projected.bottom.is_empty())
+                        .then(|| projected.clone()),
+                }
+            },
+        )
         .map(Find {
-            solid: opts.solid.pitch_um,
-            sparse_pitch: opts
-                .over_sparse
-                .then(|| SolidPitch::new(opts.solid, opts.bead_shape, opts.layer_um)),
-            shell_um: opts.shell_um,
-            wall_pitch_um: opts.wall_pitch_um,
+            sparse_pitch: opts.over_sparse.then_some(pitch),
         })
 }
 
@@ -172,28 +186,19 @@ pub(super) fn dense(fill: &FillAreas) -> Result<Regions> {
 }
 
 impl Stage for Find {
-    type Input = (
-        Artifact<Current>,
-        Artifact<Neighbours>,
-        Option<Artifact<FillAreas>>,
-    );
+    type Input = Inputs;
     type Output = BridgeCandidates;
     const NAME: &'static str = "Bridge candidates";
-    const VERSION: u32 = 12;
+    const VERSION: u32 = 13;
     fn settings(&self) -> String {
-        format!(
-            "{} µm solid pitch · {} µm shell · {}",
-            self.solid,
-            self.shell_um,
-            match self.sparse_pitch {
-                Some(p) => format!("air and sparse · {:.2} µm sparse support pitch", p.um()),
-                None => "air only".to_owned(),
-            }
-        )
+        match self.sparse_pitch {
+            Some(p) => format!("air and sparse · {:.2} µm sparse support pitch", p.um()),
+            None => "air only".to_owned(),
+        }
     }
-    fn run(&self, (current, adjacent, projected): &Self::Input) -> Result<Self::Output> {
-        let (interior, fill) = &**current;
-        let (slices, lower) = &**adjacent;
+    fn run(&self, input: &Self::Input) -> Result<Self::Output> {
+        let (interior, fill) = &*input.current;
+        let (slices, lower) = &*input.adjacent;
         let mut out = BridgeCandidates::default();
         let (Some(below), Some(prev)) = (slices.at(-1), lower.at(-1)) else {
             return Ok(out);
@@ -220,8 +225,9 @@ impl Stage for Find {
             // A narrow sparse pocket may admit no wave seed. If it is
             // merged into a larger solid bank first, the surrounding
             // body looks fully anchored and gets the wrong direction.
-            let banks = projected.as_deref().unwrap_or(fill);
-            out.external = Artifact::new(self.air_surfaces(air, interior, banks)?);
+            let banks = input.banks.as_deref().unwrap_or(fill);
+            let expansion = input.air.ok_or("Missing air bridge settings")?;
+            out.external = Artifact::new(expansion.air_surfaces(air, interior, banks)?);
         }
         if let Some(pitch) = self.sparse_pitch
             && !prev.sparse.is_empty()
@@ -334,6 +340,67 @@ mod tests {
     }
 
     #[test]
+    fn only_air_layers_key_the_wall_reach_and_air_pitch() {
+        let body = rect(0, 0, 3000, 6000);
+        let inside = rect(0, 0, 6000, 6000);
+        let bank = rect(3000, 0, 3000, 6000);
+        let regions = layers(bank.clone(), inside);
+        let partition = layers(
+            FillAreas {
+                bottom: Artifact::default(),
+                internal: Some(Artifact::default()),
+                top: Artifact::default(),
+                sparse: Artifact::default(),
+            },
+            FillAreas {
+                bottom: Artifact::new(body),
+                internal: Some(Artifact::new(bank)),
+                top: Artifact::default(),
+                sparse: Artifact::default(),
+            },
+        );
+        let engine = Engine::new(1 << 20);
+        let shape = BeadShape::Rounded;
+        // No sparse detection. All these solid lines round to 377 µm.
+        let mut original = None;
+        for (height, walls, computed) in [(200, 2, 1), (201, 2, 1), (200, 1, 1), (200, 2, 0)] {
+            let opts = Detection {
+                guide_grid: None,
+                settings: Default::default(),
+                solid: shape.line(420, height),
+                bead_shape: shape,
+                layer_um: height,
+                over_sparse: false,
+                walls,
+                outer: shape.line(420, height),
+                inner: shape.line(450, height),
+            };
+            let candidates = build(&opts, &regions, &regions, &partition, &partition);
+            if height == 200 && walls == 2 {
+                let settings = &candidates.node.inputs[0].settings;
+                assert!(settings.contains("377.07 µm solid pitch"));
+                assert!(settings.contains("994.135 µm shell"));
+                assert!(settings.contains("407.07 µm sparse reach"));
+            }
+            let bed = engine
+                .evaluate(&candidates.at(LayerId(0)), &AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(
+                bed.stats(&candidates.node).computed,
+                usize::from(original.is_none())
+            );
+            let run = engine
+                .evaluate(&candidates.at(LayerId(1)), &AtomicBool::new(false))
+                .unwrap();
+            assert_eq!(run.stats(&candidates.node).computed, computed);
+            assert_eq!(run.value.external.len(), 1);
+            let fingerprint = run.value.external.fingerprint();
+            let same = fingerprint == *original.get_or_insert(fingerprint);
+            assert_eq!(same, height == 200 && walls == 2);
+        }
+    }
+
+    #[test]
     fn a_fractional_pitch_edit_rechecks_the_same_geometry_and_undo_hits_cache() {
         // Both heights snap to 377 µm. Their exact margins straddle the area threshold.
         let previous = rect(-531, -931, 3062, 3861);
@@ -369,8 +436,9 @@ mod tests {
                 bead_shape: shape,
                 layer_um: height,
                 over_sparse,
-                shell_um: 0,
-                wall_pitch_um: 0,
+                walls: 0,
+                outer: Line::default(),
+                inner: Line::default(),
             };
             assert_eq!(opts.solid.pitch_um, 377);
             let candidates = build(&opts, &regions, &regions, &partition, &partition);

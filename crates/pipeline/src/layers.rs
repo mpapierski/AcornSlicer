@@ -328,11 +328,22 @@ impl<T: Data> LayerPort<T> {
         label: &'static str,
         project: impl Fn(&T) -> U + Send + Sync + 'static,
     ) -> LayerPort<U> {
+        self.derive_with_settings(label, String::new(), project)
+    }
+
+    /// Show the available settings on a projection. Only the values
+    /// selected by the projection enter the downstream layer key.
+    pub fn derive_with_settings<U: Data + Hash>(
+        &self,
+        label: &'static str,
+        settings: String,
+        project: impl Fn(&T) -> U + Send + Sync + 'static,
+    ) -> LayerPort<U> {
         let input = self.clone();
         LayerPort {
             node: Node::new(
                 label,
-                String::new(),
+                settings,
                 vec![self.node.clone()],
                 Dependency::SameLayer,
             ),

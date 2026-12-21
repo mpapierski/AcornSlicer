@@ -329,8 +329,9 @@ pub(crate) struct Detection {
     pub bead_shape: crate::BeadShape,
     pub layer_um: u32,
     pub over_sparse: bool,
-    pub shell_um: i64,
-    pub wall_pitch_um: i64,
+    pub walls: u8,
+    pub outer: Line,
+    pub inner: Line,
 }
 
 impl Detection {

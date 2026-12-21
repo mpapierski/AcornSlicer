@@ -1266,8 +1266,9 @@ impl Slicer {
                     bead_shape: planning.bead_shape,
                     layer_um: heights.normal_um,
                     over_sparse: strength.density.percent() < 100,
-                    shell_um,
-                    wall_pitch_um,
+                    walls: strength.walls,
+                    outer,
+                    inner,
                 }
                 .build(
                     &regions,

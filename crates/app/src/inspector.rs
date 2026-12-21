@@ -2118,7 +2118,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             if let Some(b) = &b.bridges
                 && let Some(p) = r.run.layer_output(&b.candidates, layer)
             {
+                // The graph folds the per-layer Bridge inputs projection
+                // into Bridge seeds. Show its configured air settings here.
                 info = info
+                    .child(hint(port.inputs[0].settings.clone()))
                     .child(prop_row("Over sparse", p.internal.len().to_string()))
                     .child(prop_row("Over air", p.external.len().to_string()))
                     .child(hint(

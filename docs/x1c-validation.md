@@ -2113,3 +2113,114 @@ Independent readers verified all 84 accepted corpus listings and both
 Benchy policies. The 42 current corpus listings contain 2,509,787
 deposits and 28,177 retraction pairs. All 12,759 bridge moves passed
 the contact check.
+
+## Air bridge spacing
+
+[Studio's surface pass](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/LayerRegion.cpp#L829-L871)
+uses the scaled solid spacing for closing and for dividing the banks
+between bridges with different directions. Our air detector used the
+spacing rounded to a whole micrometre. For a 0.42 × 0.20 mm rounded
+line the two pitches are 377.07 and 377 µm. The difference matters
+before the [row walk](#holes-in-a-rotated-bridge).
+
+The [air detector](../crates/slicer/src/bridge/candidates/air.rs)
+uses the same 10 nm pitch conversion as internal bridges. For two
+walls of 420 and 450 µm, Studio truncates the outer width from float
+millimetres to 41,999 ticks. Half that width plus 37,707 and 40,707
+spacing ticks gives a 994.135 µm shell. The solid wave can travel
+1,405.919 µm and the sparse wave 407.07 µm. The closing radius is
+141.543 µm. A single wall still uses the inner spacing for sparse
+expansion. We leave the wall-free reach at zero. Studio assigns a
+small epsilon in that case. The disconnected-bank guard, contact
+checks and material partition remain in force.
+
+### A shared bank
+
+Two 2 × 6 mm bridge bodies compete for a 1 mm rectangular bank.
+The left one starts at X = 0. We replayed the tagged
+[partition](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/LayerRegion.cpp#L432-L564)
+with Clipper 6. The bodies expand in steps of a quarter pitch.
+Both reach the last strip on step six, so the first group gets it.
+The table gives the dividing X coordinate in µm.
+
+| Solid pitch, µm | Step, µm | Left group first | Right group first |
+| ---: | ---: | ---: | ---: |
+| 377.07 | 94.2675 | 2,528.66 | 2,471.34 |
+| 376.86 | 94.2150 | 2,528.93 | 2,471.08 |
+| 377.00 | 94.2500 | 2,528.75 | 2,471.25 |
+
+The C++ control agreed with rounded front positions across 41
+gap widths, three pitches and both orders. The Rust regression
+checks both sides of the boundary for 999, 1,000 and 1,001 µm gaps
+at all three pitches and both orders. This checks distances and tie
+priority. The bodies are rectangles, so the test cannot establish
+equivalence on curved anchors or orphan reassignment.
+
+The [Bridge inputs projection](../crates/slicer/src/bridge/candidates.rs)
+includes the air parameters only for layers that can contain an
+air bridge. The sparse support pitch is independently enabled.
+**Slices → Bridge seeds** shows the solid pitch, shell and sparse
+reach. With sparse detection off, changing the layer height from
+200 to 201 µm or changing the wall count recomputes the test bridge.
+The bed stays cached, as does a classified layer with no bottom face.
+Undo recovers the first result.
+
+### Repeating the 80 parts
+
+We compared `038b8108310b` and `54ce1bfc1aac` on all
+[80 inputs](#results-on-80-parts). Every reference and baseline
+measurement reproduced. The same 42 parts passed on 3,940 physical
+layers, with 34 byte-identical previews. Of the eight that changed,
+four footprints improved, three worsened and one stayed equal.
+These totals exclude the 38 rejected parts and [Benchy](benchy-x1c.md#air-bridge-spacing).
+
+| Absolute error across accepted parts | Previous | With air spacing |
+| --- | ---: | ---: |
+| Overall footprint, mm² | 3,978.722 | 3,978.450 |
+| Bridge footprint, mm² | 2,021.215 | 2,020.794 |
+| Bottom surface footprint, mm² | 83.985 | 84.401 |
+| Internal solid footprint, mm² | 762.049 | 762.047 |
+| Extruding path by layer, mm | 3,902.692 | 3,902.313 |
+| Filament by layer, mm | 145.097 | 145.084 |
+| Travel by layer, mm | 24,327.909 | 24,350.646 |
+| Retraction pairs by layer | 1,222 | 1,225 |
+
+The cap accounts for 0.271 mm² of the 0.272 mm² overall improvement.
+Its bridge disagreement fell by 0.394 mm² while bottom surface
+disagreement grew by 0.278 mm². Its travel error rose from +359.875
+to +372.338 mm and two more pairs appeared. The knob gained one pair
+and its travel error shifted from −18.509 to −8.243 mm. The largest
+footprint regression was 0.0011 mm² on the wheel.
+
+Across the 37 parts that also passed the [wall fitting baseline](#results-on-70-parts),
+32 footprints improved and five worsened. Their sum fell from
+3,979.541 to 3,708.710 mm². Absolute travel error summed by layer
+fell from 26,139.173 to 23,164.118 mm, while the error in whole-part
+filament grew on 19 of those parts.
+
+The independent readers verified all 84 accepted corpus listings and
+both Benchy policies. The 42 current corpus listings contain 2,509,800
+deposits and 28,180 retraction pairs. All 12,761 bridge moves passed
+the contact check.
+
+### Triple arch contact regression
+
+The rejected triple arch still has 849 bridge moves and four
+unsupported ends. Unsupported starts increased from one to three.
+We inspected the diagnostic paths without exporting a listing.
+The coordinates below are in the same XY frame as Studio G-code,
+2 mm lower in Y than the object's contact report.
+
+| Floating shell tip on layer 70, mm | New tip, mm | New bridge start on layer 71, mm | Contact gap, mm |
+| --- | --- | --- | ---: |
+| (125.580, 121.069) | (124.891, 121.067) | (125.927, 121.240) | 0.214 |
+| (115.228, 121.071) | (114.536, 121.067) | (115.571, 121.240) | 0.217 |
+
+Two short floating paths shifted to the other side of their openings.
+The starts above shifted by +0.081 mm in X and +0.045 mm in Y. The
+nearest supporting centerlines went from 0.294 and 0.290 mm away to
+0.641 and 0.644 mm. The reference has a longer floating shell at
+Y ≈ 121.04 mm and a continuous bridge from X = 125.977 to 114.123 mm
+at Y = 120.985 mm. This isolates a contact difference across two
+layers. The origin of the difference in floating shell extent remains
+open. Both builds block export.

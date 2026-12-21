@@ -2,7 +2,9 @@
 //! Adapted from Bambu Studio v02.09.02.62, LayerRegion.cpp 252–758,
 //! BridgeDetector.hpp 77–121 and PrincipalComponents2D.cpp
 //! (Bambu Lab, Prusa Research and contributors).
-use super::{BridgeDirection, BridgeSurface, FillAreas, Find, Regions, Surfaces, geometry};
+use super::{
+    BridgeDirection, BridgeSurface, Detection, FillAreas, Regions, SolidPitch, Surfaces, geometry,
+};
 use crate::{Point, bridge::bounds};
 use geometry::FinePolygons;
 use pipeline::{Artifact, Result};
@@ -193,7 +195,60 @@ fn close(area: &FinePolygons, radius: f64) -> Result<FinePolygons> {
     area.miter(radius)?.miter(-radius)
 }
 
-impl Find {
+/// LayerRegion::process_external_surfaces computes the wave distances
+/// from the perimeter flows. A scaled width can be odd even for a
+/// whole-micrometre extrusion, so keep the half tick of the outer wall.
+#[derive(Clone, Copy, Hash)]
+pub(super) struct Expansion {
+    solid: SolidPitch,
+    twice_shell: i64,
+    inner: SolidPitch,
+}
+
+impl Expansion {
+    pub(super) fn new(opts: &Detection, solid: SolidPitch) -> Self {
+        if opts.walls == 0 {
+            // No wall bank to expand into in the wall-free pipeline.
+            return Self {
+                solid,
+                twice_shell: 0,
+                inner: SolidPitch(0),
+            };
+        }
+        let spacing = |line| SolidPitch::new(line, opts.bead_shape, opts.layer_um);
+        let outer = spacing(opts.outer);
+        let inner = spacing(opts.inner);
+        let width = if opts.bead_shape == crate::BeadShape::Rounded {
+            let mm_per_unit = 1. / (1000. * SolidPitch::SCALE as f64);
+            (f64::from(opts.outer.width_um as f32 / 1000.) / mm_per_unit) as i64
+        } else {
+            opts.outer.width_um * SolidPitch::SCALE
+        };
+        Self {
+            solid,
+            twice_shell: width + 2 * (outer.0 + i64::from(opts.walls - 1) * inner.0),
+            inner,
+        }
+    }
+
+    fn solid_reach(self) -> f64 {
+        let shell = 0.5 * self.twice_shell as f64;
+        f64::from((shell * std::f64::consts::SQRT_2) as f32) / SolidPitch::SCALE as f64
+    }
+
+    fn closing_radius(self) -> f64 {
+        f64::from(0.55_f32 * 0.65 * 1.05 * self.solid.0 as f32) / SolidPitch::SCALE as f64
+    }
+
+    pub(super) fn settings(self) -> String {
+        format!(
+            "{:.2} µm solid pitch · {:.3} µm shell · {:.2} µm sparse reach",
+            self.solid.um(),
+            self.twice_shell as f64 / (2 * SolidPitch::SCALE) as f64,
+            self.inner.um(),
+        )
+    }
+
     pub(super) fn air_surfaces(
         &self,
         air: &Regions,
@@ -225,18 +280,18 @@ impl Find {
             })
             .collect();
 
-        let reach = self.shell_um as f64 * std::f64::consts::SQRT_2;
+        let reach = self.solid_reach();
         let zones = if let Some(internal) = &fill.internal {
             vec![
                 (&**internal, reach),
-                (&*fill.sparse, self.wall_pitch_um as f64),
+                (&*fill.sparse, self.inner.um()),
                 (&*fill.top, reach),
             ]
         } else {
             vec![
                 (&*fill.top, reach),
                 (&*fill.bottom, reach),
-                (&*fill.sparse, self.wall_pitch_um as f64),
+                (&*fill.sparse, self.inner.um()),
             ]
         };
         let mut banks = vec![];
@@ -281,7 +336,7 @@ impl Find {
                 group.push(span);
             }
         }
-        let radius = 0.55 * 0.65 * 1.05 * self.solid as f64;
+        let radius = self.closing_radius();
         let mut out = vec![];
         let mut taken = FinePolygons::new(&[]);
         let interior = FinePolygons::new(interior);
@@ -365,7 +420,7 @@ fn expand(spans: &mut [Span], bank: &Regions, bank_id: usize, reach: f64) -> Res
 
 // LayerRegion::partition_bridge_anchors. Preserve every body, then
 // award contested bank pieces in quarter-pitch distance bands.
-fn partition(group: &mut [Span], envelope: &FinePolygons, pitch: i64) -> Result<()> {
+fn partition(group: &mut [Span], envelope: &FinePolygons, pitch: SolidPitch) -> Result<()> {
     let empty = || FinePolygons::new(&[]);
     let mut covered = empty();
     for i in 0..group.len() {
@@ -392,12 +447,14 @@ fn partition(group: &mut [Span], envelope: &FinePolygons, pitch: i64) -> Result<
         return Ok(());
     }
 
-    if pitch <= 0 || envelope.is_empty() {
+    if pitch.0 <= 0 || envelope.is_empty() {
         return Err("Invalid shared bridge bank or spacing".into());
     }
-    let step = pitch as f64 * 0.25;
+    // Keep quarter ticks until the offset. Rounding the solid pitch to
+    // whole µm can change which group wins the last contested strip.
+    let step = pitch.0 as f32 * 0.25;
     let significant = |pieces: FinePolygons| {
-        let min_area = 0.01 * (step * FinePolygons::UNITS_PER_UM as f64).powi(2);
+        let min_area = 0.01 * f64::from(step).powi(2);
         geometry::FineRegions::combine(
             pieces
                 .grid()
@@ -423,8 +480,8 @@ fn partition(group: &mut [Span], envelope: &FinePolygons, pitch: i64) -> Result<
         fronts.push((FinePolygons::new(&span.body), candidate));
     }
     let [lo, hi] = bounds(&covered.into_working_rings());
-    let extent = |i: usize| (hi[i] - lo[i]) as f64 / FinePolygons::UNITS_PER_UM as f64;
-    let limit = (extent(0).hypot(extent(1)) / step).ceil() as usize + 1;
+    let extent = |i: usize| (hi[i] - lo[i]) as f64;
+    let limit = (extent(0).hypot(extent(1)) / f64::from(step)).ceil() as usize + 1;
     let mut taken = empty();
     let mut claimed = vec![vec![]; group.len()];
     for k in 1..=limit {
@@ -436,7 +493,7 @@ fn partition(group: &mut [Span], envelope: &FinePolygons, pitch: i64) -> Result<
                 continue;
             }
             let reach = body
-                .round_grow(k as f64 * step, 10.)?
+                .round_grow(f64::from(k as f32 * step) / SolidPitch::SCALE as f64, 10.)?
                 .intersection(candidate)?;
             if !reach.is_empty() {
                 strips.push(reach.difference(&taken)?.grid());
@@ -669,11 +726,10 @@ mod tests {
                 geometry::intersection(&banks, &lower).unwrap(),
             )),
         };
-        let finder = Find {
-            solid: 380,
-            sparse_pitch: None,
-            shell_um: 1000,
-            wall_pitch_um: 400,
+        let finder = Expansion {
+            solid: SolidPitch(38000),
+            twice_shell: 200000,
+            inner: SolidPitch(40000),
         };
         let surfaces = finder.air_surfaces(&body, &interior, &fill).unwrap();
         // Both components receive seeds, so the complete bank selects
@@ -699,11 +755,10 @@ mod tests {
                 geometry::difference(&banks, &pocket).unwrap(),
             )),
         };
-        let finder = Find {
-            solid: 380,
-            sparse_pitch: None,
-            shell_um: 1000,
-            wall_pitch_um: 400,
+        let finder = Expansion {
+            solid: SolidPitch(38000),
+            twice_shell: 200000,
+            inner: SolidPitch(40000),
         };
         let axis = |fill: &FillAreas| {
             let faces = finder.air_surfaces(&body, &interior, fill).unwrap();
@@ -734,6 +789,47 @@ mod tests {
     }
 
     #[test]
+    fn shared_bank_keeps_the_quarter_tick_and_the_group_priority() {
+        // LayerRegion.cpp 432–564 with Clipper 6. Both bodies can reach
+        // the entire rectangular bank. On step six the earlier group
+        // wins the distance tie up to the other group's fifth front.
+        for (pitch, left_first, right_first) in [
+            (37707, 252866, 247134),
+            (37686, 252893, 247108),
+            (37700, 252875, 247125),
+        ] {
+            for gap in [999, 1000, 1001] {
+                let bank = rect([0, 0], [4000 + gap, 6000]);
+                let span = |x| {
+                    let body = vec![rect([x, 0], [x + 2000, 6000])];
+                    Span {
+                        bounds: bounds(&body),
+                        body,
+                        area: FinePolygons::new(std::slice::from_ref(&bank)),
+                        banks: vec![],
+                        direction: BridgeDirection(0),
+                        reverse_sweep: false,
+                        root: 0,
+                    }
+                };
+                for (first, cut) in [(0, left_first + (gap - 1000) * 100), (1, right_first)] {
+                    let mut group = [span(0), span(2000 + gap)];
+                    group.swap(0, first);
+                    let envelope = FinePolygons::new(std::slice::from_ref(&bank));
+                    partition(&mut group, &envelope, SolidPitch(pitch)).unwrap();
+                    group.swap(0, first);
+                    let [left, right] = group.map(|s| bounds(&s.area.into_working_rings()));
+                    assert_eq!(
+                        (left[1][0], right[0][0]),
+                        (cut, cut),
+                        "{pitch} {gap} {first}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn different_directions_share_the_bank_but_never_each_others_body() {
         let left = vec![rect([0, 0], [2000, 6000])];
         let right = vec![rect([3000, 2000], [9000, 4000])];
@@ -747,11 +843,10 @@ mod tests {
                 geometry::difference(&interior, &air).unwrap(),
             )),
         };
-        let finder = Find {
-            solid: 380,
-            sparse_pitch: None,
-            shell_um: 1000,
-            wall_pitch_um: 410,
+        let finder = Expansion {
+            solid: SolidPitch(38000),
+            twice_shell: 200000,
+            inner: SolidPitch(41000),
         };
         let run = || finder.air_surfaces(&air, &interior, &fill).unwrap();
         let result = run();
