@@ -188,6 +188,7 @@ fn surface_bytes(surfaces: &[BridgeSurface]) -> usize {
             .sum::<usize>()
 }
 
+#[cfg_attr(test, derive(Default))]
 #[derive(Hash)]
 pub struct BridgeAreas {
     /// Residual sparse mask before rounding the internal bridge cut.
@@ -200,6 +201,12 @@ pub struct BridgeAreas {
     pub top: Artifact<Regions>,
     pub bottom: Artifact<Regions>,
     pub sparse: Artifact<Regions>,
+    /// Internal spans before assigning overlapping bridge rows. Each
+    /// candidate contributes its own perimeter to the layer below.
+    pub rim_spans: Artifact<Vec<geometry::FineRegions>>,
+    // The full air masks already participate in the solid cut. Do not
+    // subtract the same bank a second time on the projected grid.
+    pub(crate) internal_cut: Artifact<Regions>,
     pub internal: Artifact<Regions>,
     pub external: Artifact<Regions>,
     pub landings: Artifact<Regions>,
@@ -413,38 +420,16 @@ impl Preparation {
         let internal_area = areas.select("Internal span", |a| &a.internal);
         let external_area = areas.select("Air span", |a| &a.external);
         let support = areas.select("Bridge landings", |a| &a.landings);
-        let spans = |surface: &LayerPort<Surfaces>, area: &LayerPort<Regions>, line| {
-            surface.zip(area).map(SpanLines(line))
-        };
-        let proposed = spans(
-            &areas.select("Internal directions", |a| &a.internal_surfaces),
-            &internal_area,
-            round,
-        );
+        let proposed = areas
+            .select("Internal directions", |a| &a.internal_surfaces)
+            .zip(&internal_area)
+            .map(SpanLines(round));
         let internal = anchoring::plan(&proposed, walls, infill, solid, &support, optional);
-        let air_faces = candidates
+        let air_draft = candidates
             .select("Air contours", |c| &c.external)
             .zip(&areas.select("Air directions", |a| &a.external_surfaces))
-            .derive("Air row inputs", |(detected, assigned)| {
-                let mut surfaces = (**assigned).clone();
-                if detected.len() == surfaces.len() {
-                    for (dst, src) in surfaces.iter_mut().zip(detected.iter()) {
-                        dst.detail = src.detail.clone();
-                    }
-                } else if let [merged] = surfaces.as_mut_slice() {
-                    // A forced angle merges the detected groups. The row
-                    // stage unions their touching boundaries before fitting.
-                    let faces = detected
-                        .iter()
-                        .filter_map(|s| s.detail.as_deref().cloned())
-                        .collect::<Vec<_>>();
-                    if faces.len() == detected.len() {
-                        merged.detail = Some(Artifact::new(geometry::FineRegions::combine(faces)));
-                    }
-                }
-                surfaces
-            });
-        let air_draft = spans(&air_faces, &external_area, air);
+            .zip(&external_area)
+            .map(raster::AirLines(air));
         // Test the actual bead footprints of wall tracks when a turn's
         // centre lies beyond the solid bank. Keep the two-layer read
         // local to active air passes, downstream of angle and row fitting.

@@ -38,6 +38,60 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Bridge anchors and wave expansion
+
+The [geometry controls and 80-part results](x1c-validation.md#bridge-anchors-and-wave-expansion)
+cover the changes to bridge rims, competing anchors, wave offsets and
+narrow-solid classification. Both independent readers checked the saved
+listings against the same physical layers and Studio reference.
+**Studio routing** gives the following differences. Travel belongs to
+the layer it reaches.
+
+| Model body | Our listing | Studio | Difference | Sum of absolute layer errors |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,041.704 | 119,052.251 | −10.547 | 90.934 |
+| Filament, mm | 3,859.913213 | 3,861.360010 | −1.446797 | 3.172631 |
+| Travel, mm | 28,799.652 | 28,730.056 | +69.596 | 844.215 |
+| Retraction pairs | 2,219 | 2,199 | +20 | 56 |
+
+The footprint intersection over union is **99.849633%**.
+Disagreement totals **71.917 mm²**, with 31.695 mm² only here and
+40.222 mm² only in Studio. Another 0.895 mm² of shared material differs
+in feature assignment. Feature footprints can overlap.
+
+| Feature | Intersection over union, % | Difference, mm² | Path error, mm | Filament error, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Bottom surface | 99.0647 | 1.804 | −1.519 | −0.059064 |
+| Bridge | 99.3170 | 13.377 | −18.087 | −1.068959 |
+| Floating vertical shell | 98.9385 | 22.377 | +27.635 | +0.381848 |
+| Gap infill | 99.5239 | 16.328 | −4.764 | −0.166066 |
+| Inner wall | 99.7227 | 37.189 | −1.428 | −0.045438 |
+| Internal solid infill | 99.6556 | 21.606 | +7.637 | +0.155335 |
+| Outer wall | 99.5719 | 58.678 | −6.866 | −0.210338 |
+| Overhang wall | 96.8327 | 3.178 | +5.700 | +0.189245 |
+| Sparse infill | 99.8043 | 14.704 | −19.205 | −0.636754 |
+| Top surface | 99.9361 | 1.376 | +0.350 | +0.013394 |
+
+Relative to [air bridge spacing](#air-bridge-spacing), 18 physical
+layers improved their overall footprint, five worsened and 217 stayed
+the same. The largest improvements were on layers 38, 78 and 188.
+Absolute errors by layer and feature total 109.685 mm of extrusion and
+3.882673 mm of filament.
+
+The total travel gap fell by 7.914 mm. Almost all of that comes from
+**more cancellation**. Layer 78 went from 15.209 to 23.171 mm shorter
+than Studio. The sum of absolute layer travel errors grew by 7.614 mm.
+The biggest individual travel errors remain on layers 2 (+65.075 mm),
+73 (−42.138 mm) and 3 (−32.034 mm).
+
+Default **Shorter** routing traveled 27,636.594 mm with 2,157 pairs.
+The two policies made identical deposits over 136,408 moves. Neither
+listing had detached or cantilever layers. All 1,527 bridge moves
+passed the independent contact check. Editing the shutdown template
+reused all 240 layers of **Bridge candidates**, **Bridge areas**, both
+**Bridge rows** stages, **Internal solids**, **Narrow strokes** and
+**Order paths**.
+
 ### Air bridge spacing
 
 The [anchor comparison](x1c-validation.md#air-bridge-spacing)

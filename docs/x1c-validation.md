@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#results-on-80-parts) covers 80 parts in
+The [latest comparison](#results-on-the-same-80-inputs) covers 80 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -2224,3 +2224,147 @@ Y ≈ 121.04 mm and a continuous bridge from X = 125.977 to 114.123 mm
 at Y = 120.985 mm. This isolates a contact difference across two
 layers. The origin of the difference in floating shell extent remains
 open. Both builds block export.
+
+## Bridge anchors and wave expansion
+
+The [triple arch regression](#triple-arch-contact-regression) begins
+before path fitting. Studio
+[cleans each expanded candidate](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L3599-L3607)
+against total fill and top skin. It then
+[requests a rim below each one](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L3640-L3658).
+An air bridge can still win the shared material at printing time.
+
+### Rim support and ownership
+
+We replayed the tagged operations with the same restricted span and
+lower partition. At local X = 15.05 mm the expanded span on layer 71
+starts at Y = 2.956 mm. The near-wall band below ends at 3.12397 mm.
+Their common strip centers at emitted Y = 121.040 mm. Reserving the
+air anchor before cleaning moved the start to 3.406 mm, eliminating
+the entire strip. A second control with an 8 mm square, a 450 µm bank
+and a 377.07 µm pitch has the same failure. The span starts at 2.95 mm
+and the lower band ends at 3.12697 mm.
+
+**Bridge areas** now keeps each [expanded span](../crates/slicer/src/bridge/expansion.rs)
+on the 10 nm grid. **Bridge rim** reads only those outlines one layer
+above, shrinks them separately and intersects their borders with the
+current near-wall area. Touching spans retain both facing borders.
+A cache test moves the edge of one unprinted anchor without changing
+the printed footprint. Only the rim immediately below recomputes.
+Undo reuses its first result. The projected skin fallback still uses
+the printable footprint.
+
+The [assignment](../crates/slicer/src/bridge/expansion/ownership.rs)
+uses Studio's [fill comparator](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/Fill.cpp#L93-L109)
+for same-tool rectilinear bridges. Higher directed angles go first,
+then smaller spacing, width and height. On equal angles a 0.50 mm
+solid line at 0.20 mm height wins over a 0.4 mm round strand at 95%
+bridge flow. The adjusted spacing is 0.434226 mm against 0.439872 mm.
+At 100% the round strand wins, 0.450000 against 0.457080 mm.
+The scan key needs only the comparison outcome on competing layers.
+Air rows recover native contours after this decision and clip away
+transferred material with the 0.1 µm margin. The union used to cut
+ordinary solids, residual fill and bridge history remain independent
+of reassignment.
+
+We transfer only classified internal solid. Bottom faces stay with
+air contact checks. A bank extending into sparse material is reserved
+once. A separate 8 mm wide fixture would otherwise double-count
+2.8 mm². Identical thick fills can merge in Studio. We retain distinct
+contact checks and leave tied anchors with air. Our direction settings
+still force both bridge roles. Studio overrides air separately.
+Angles here have millidegree resolution. A one-tick tilt across
+7.58 mm can change Studio's priority without changing our angle.
+
+The arch now has a floating path from X = 116.242 to 123.895 mm
+at Y ≈ 121.04 mm. The lower thick row runs across X = 114.128–125.972
+at Y = 120.981 mm, within 0.004 mm vertically of the reference. The
+opposite edge remains different. Its equal-angle tie is unresolved.
+
+### Wave and classification controls
+
+[Seed clipping](../crates/slicer/src/geometry/fine/waves.rs) rejoins
+two pieces of a loop at its artificial cut before adding caps.
+[Round offsets](../crates/slicer/src/geometry/fine/offset.rs) use
+Clipper 6 angular step counts and remove collinear vertices at each
+step. At [unambiguous nonhorizontal cuts](../crates/slicer/src/geometry/fine/waves/cuts.rs)
+the tagged Clipper2 truncates the crossing. Horizontal cuts still use
+rounding. The affine expression uses fused arithmetic as in the
+arm64 control. Disabling contraction in the C++ control changed 72
+axis-aligned cases. Duplicate ends, snapped vertices and ambiguous
+edge pairs keep the kernel result.
+
+The tagged [wave implementation](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/RegionExpansion.cpp)
+was run on synthetic shapes. Exact matches require the same vertices
+and winding up to cyclic start and ring enumeration.
+
+| Family | Active | Before | Rejoin | Round offsets | Open cuts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Axis-aligned banks | 648 | 270 | 324 | 516 | 648 |
+| Banks surrounding openings | 252 | 230 | 230 | 242 | 242 |
+| Eight tilted bank directions | 384 | 0 | 0 | 11 | 367 |
+
+Four more openings produced no seed in either implementation.
+Ten differences begin at the offset of a tilted hole. Seventeen begin
+during a Boolean clip against the receiving bank, even when supplied
+identical starting contours in the comparison program.
+
+[Narrow-solid detection](../crates/slicer/src/solid/grouping.rs)
+tests each parent with its holes at the 3 mm inset using miter limit
+3. It uses the native grouped outline when its projected island is
+unique. Merges, splits, collapsed holes and duplicate projections use
+the actual projected material. The classifier matched the tagged
+offset on 192 inputs including a core at the 6 mm threshold, notches,
+hollow parts and small spikes. The eight captured layers retained
+their classifications.
+
+### Results on the same 80 inputs
+
+The builds `54ce1bfc1aac` and `11226b01eb92` used every previous
+reference. All 80 baseline results reproduced. These parts are now
+regression controls. Three more parts pass the unchanged checks. No
+previously accepted part became blocked.
+
+| Newly accepted part | Layers | Missed contacts before | Bridge moves now | Footprint error, mm² | Bridge error, mm² | Travel error, mm | Pair error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cover, eleventh batch | 30 | 456 | 1,597 | 15.545 | 15.152 | −7.440 | −1 |
+| Perforated part | 35 | 1 | 771 | 593.100 | 945.220 | +92.021 | +6 |
+| Triple arch | 75 | 7 | 797 | 159.136 | 159.796 | +139.918 | +15 |
+
+On the cover all 456 misses occurred on layer 26. The rim correction
+alone recovered contact. The diagnostic bridge disagreement was still
+1,151.813 mm². Resolving ownership reduced it to 15.152 mm². On the
+perforated part the final missing contact on layer 28 recovered after
+the round offset and classification changes. Its overall footprint
+agreement remains only 94.992%. Measurements before a failed check use
+diagnostic paths. No failed preview was exported.
+
+Across the **42 common accepted parts** and their 3,940 physical layers,
+21 footprints improved, eight worsened and 13 listings were byte-identical.
+The new parts are excluded from both columns.
+
+| Absolute error | Before | After |
+| --- | ---: | ---: |
+| Overall footprint, mm² | 3,978.450 | 3,976.821 |
+| Bridge footprint, mm² | 2,020.794 | 2,020.745 |
+| Sparse footprint, mm² | 1,173.302 | 1,171.194 |
+| Floating vertical shell footprint, mm² | 737.544 | 741.914 |
+| Internal solid footprint, mm² | 762.047 | 764.497 |
+| Extruding path by layer, mm | 3,902.313 | 3,906.392 |
+| Filament by layer, mm | 145.084 | 145.265 |
+| Travel by layer, mm | 24,350.646 | 24,274.395 |
+| Retraction pairs by layer | 1,225 | 1,229 |
+
+The gear improved by 2.143 mm². The screw worsened by 2.117 mm².
+On screw layer 357 the floating loop changed from a fitted 27.531 mm
+path to a constant-width 33.041 mm path. Studio extrudes 27.524 mm
+there. The first change is in the support rim from layer 358.
+
+Independent readers verified 89 listings including [both Benchy
+policies](benchy-x1c.md#bridge-anchors-and-wave-expansion). The 45
+current parts produced 2,611,624 deposits and 30,169 pairs across
+4,080 layers. All 16,034 bridge moves passed the contact check.
+The 35 remaining failures include 11 unsupported bridges, 10 missing
+islands, nine cantilevers, two detached islands, two incomplete contours
+and one unbalanced shell. The baseplate still fails with three missed
+bridge moves, down from four.

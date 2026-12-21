@@ -105,7 +105,7 @@ impl Stage for Faces {
     type Input = (Artifact<FillAreas>, Artifact<Regions>);
     type Output = FillAreas;
     const NAME: &'static str = "Expand surfaces";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         format!(
             "Shell {} µm · wall pitch {} µm · solid pitch {} µm · minimum sparse {:.3} mm²",

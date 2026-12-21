@@ -32,19 +32,21 @@ struct Rim {
     correction: PitchCorrection,
 }
 
+type RimBank = (Artifact<FillAreas>, Artifact<Vec<geometry::FineRegions>>);
+
 #[derive(Hash)]
 struct RimInput {
     sparse_contact: Option<Artifact<geometry::FineRegions>>,
     sparse: Artifact<Regions>,
     // No adjacent span means that neither the outline nor the
     // partition of the current solids can affect the rim.
-    bank: Option<(Artifact<FillAreas>, Artifact<Regions>)>,
+    bank: Option<RimBank>,
 }
 impl Stage for Rim {
     type Input = RimInput;
     type Output = BridgeRims;
     const NAME: &'static str = "Bridge rims";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         format!(
             "Next internal span · {:.3} mm near walls",
@@ -58,7 +60,7 @@ impl Stage for Rim {
             rim: Artifact::default(),
             sparse: sparse.clone(),
         };
-        let Some((faces, span)) = &input.bank else {
+        let Some((faces, spans)) = &input.bank else {
             return Ok(out);
         };
         // PrintObject.cpp 3640–3658. Offset the partition as a whole.
@@ -73,7 +75,12 @@ impl Stage for Rim {
             .chain(faces.internal.iter().flat_map(|area| area.iter()));
         let pitch = self.correction.spacing(self.pitch_um);
         let border = |area: geometry::FinePolygons| area.difference(&area.grow(-pitch)?);
-        let span_edge = border(geometry::FinePolygons::new(span))?;
+        // PrintObject.cpp 3640–3647 shrinks each expanded span separately.
+        // Unioning first erases the facing edges of touching candidates.
+        let mut span_edge = geometry::FinePolygons::new(&[]);
+        for span in spans.iter() {
+            span_edge.append(border(span.polygons())?);
+        }
         let perimeter = border(geometry::FinePolygons::from_rings(partition).safety()?)?;
         let edge = span_edge.intersection(&perimeter)?;
         if let Some(contact) = &input.sparse_contact {
@@ -103,7 +110,7 @@ pub(crate) fn rims(
     // Look ahead at geometry only. Depending on bridge *paths* here
     // would introduce a cycle through their sparse landing search.
     let above = areas
-        .select("Bridge footprint", |a| &a.internal)
+        .select("Expanded bridge spans", |a| &a.rim_spans)
         .window(1..=1, Boundary::Empty)
         .unwrap();
     areas
@@ -175,19 +182,19 @@ impl Stage for Classified {
     type Input = (Artifact<Areas>, Artifact<grouping::Covered>);
     type Output = SolidAreas;
     const NAME: &'static str = "Internal solids";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         if self.detect_narrow {
-            "Buried material · bridge cuts and rims · 3 mm inset"
+            "Buried material · bridge cuts and rims · 3 mm inset on 10 nm grid"
         } else {
             "Buried material · bridge cuts and rims · rectilinear only"
         }
         .into()
     }
     fn run(&self, (skins, covered): &Self::Input) -> Result<SolidAreas> {
-        let all = covered.group()?;
+        let (all, source) = covered.group()?;
         let narrow = if self.detect_narrow {
-            narrow_components(&all)?
+            grouping::narrow(&all, source)?
         } else {
             vec![]
         };
@@ -618,6 +625,103 @@ mod tests {
     use super::*;
 
     #[test]
+    fn raw_anchor_changes_only_the_rim_one_layer_below() {
+        use pipeline::{Engine, LayerId, LayerSchedule, LayerStack, Port};
+        use std::sync::atomic::AtomicBool;
+        let rect = |lo, hi| vec![vec![[0, lo], [8000, lo], [8000, hi], [0, hi]]];
+        let schedule = LayerSchedule::new(vec![200, 400, 600]).unwrap();
+        let sparse = Artifact::new(rect(2750, 8000));
+        let faces = Artifact::new(FillAreas {
+            sparse: sparse.clone(),
+            internal: Some(Artifact::default()),
+            top: Artifact::default(),
+            bottom: Artifact::default(),
+        });
+        let partition = Port::source(
+            "Faces",
+            Artifact::new(LayerStack::new(schedule.clone(), vec![faces; 3]).unwrap()),
+        )
+        .layers();
+        let engine = Engine::new(1 << 20);
+        for (lo, misses, supported) in [
+            (3400, [1, 1, 1], false),
+            (2950, [0, 1, 0], true),
+            (3400, [0, 0, 0], false),
+        ] {
+            let layer = |i| {
+                let mut area = BridgeAreas::default();
+                area.sparse = sparse.clone();
+                area.internal = Artifact::new(rect(3400, 7000));
+                area.rim_spans = Artifact::new(vec![geometry::FineRegions::from_regions(&rect(
+                    if i == 2 { lo } else { 3200 },
+                    7000,
+                ))]);
+                Artifact::new(area)
+            };
+            let stack = LayerStack::new(schedule.clone(), (0..3).map(layer).collect()).unwrap();
+            let areas = Port::source("Areas", Artifact::new(stack)).layers();
+            let result = rims(
+                &areas,
+                &partition,
+                377,
+                PitchCorrection::new(crate::BeadShape::Rounded, 200),
+            );
+            for (i, misses) in misses.into_iter().enumerate() {
+                let run = engine
+                    .evaluate(&result.at(LayerId(i)), &AtomicBool::new(false))
+                    .unwrap();
+                assert_eq!(run.stats(&result.node).computed, misses);
+                let at = |p| run.value.rim.iter().any(|r| geometry::contains(r, p));
+                assert_eq!(at([4000, 3000]), supported && i == 1);
+                // The native edge at y=3126.97 rounds to 3127 on the
+                // object grid. Boundary points are included.
+                assert_eq!(at([4000, 3127]), supported && i == 1);
+                assert!(!at([4000, 3128]));
+                assert!(
+                    geometry::intersection(&run.value.rim, &run.value.sparse)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn touching_spans_retain_their_shared_edge_near_a_lower_perimeter() {
+        let square = |x| vec![vec![[x, 0], [x + 4000, 0], [x + 4000, 8000], [x, 8000]]];
+        let sparse = Artifact::new(vec![vec![[0, 2500], [8000, 2500], [8000, 8000], [0, 8000]]]);
+        let faces = Artifact::new(FillAreas {
+            sparse: sparse.clone(),
+            internal: Some(Artifact::default()),
+            top: Artifact::default(),
+            bottom: Artifact::default(),
+        });
+        let spans = [0, 4000].map(|x| geometry::FineRegions::from_regions(&square(x)));
+        let result = Rim {
+            pitch_um: 400,
+            correction: PitchCorrection::default(),
+        }
+        .run(&RimInput {
+            bank: Some((faces, Artifact::new(Vec::from(spans)))),
+            sparse,
+            sparse_contact: None,
+        })
+        .unwrap();
+        assert!(
+            result
+                .rim
+                .iter()
+                .any(|r| geometry::contains(r, [3950, 2650]))
+        );
+        assert!(
+            !result
+                .rim
+                .iter()
+                .any(|r| geometry::contains(r, [3950, 3100]))
+        );
+    }
+
+    #[test]
     fn narrow_contact_survives_rounding_but_cannot_extend_through_a_rim() {
         let square = vec![vec![[0, 0], [6000, 0], [6000, 6000], [0, 6000]]];
         let domain = geometry::FinePolygons::new(&square);
@@ -658,7 +762,10 @@ mod tests {
             [4000, 6000],
             [2000, 6000],
         ]]);
-        input.bank = Some((faces, span));
+        input.bank = Some((
+            faces,
+            Artifact::new(vec![geometry::FineRegions::from_regions(&span)]),
+        ));
         let after = rim.run(&input).unwrap();
         assert!(!touches(&after));
         assert_eq!(before.sparse.fingerprint(), after.sparse.fingerprint());
@@ -702,7 +809,10 @@ mod tests {
         let plain = stage.run(&input).unwrap();
         assert_eq!(plain.sparse.fingerprint(), input.sparse.fingerprint());
         assert!(plain.rim.is_empty());
-        input.bank = Some((faces, span));
+        input.bank = Some((
+            faces,
+            Artifact::new(vec![geometry::FineRegions::from_regions(&span)]),
+        ));
         let out = stage.run(&input).unwrap();
         assert!(out.rim.iter().any(|r| geometry::contains(r, [4200, 5750])));
         assert!(

@@ -4,9 +4,9 @@
 mod guides;
 pub use guides::DirectionGuides;
 mod index;
+mod ownership;
 mod trace;
 mod votes;
-use votes::{Votes, samples};
 use super::{
     BridgeAreas, BridgeCandidates, BridgeDirection, BridgeSurface, Detection, Surfaces, bounds,
     candidates::dense, footprint, surface_bytes,
@@ -18,6 +18,7 @@ use crate::{
     stages::Normalize,
 };
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window};
+use votes::{Votes, samples};
 
 #[derive(Hash)]
 struct Expansion {
@@ -33,6 +34,8 @@ struct Inputs {
 #[derive(Hash)]
 struct Internal {
     round: Line,
+    // Only the result of the spacing comparison can affect ownership.
+    wins_equal_angle: bool,
     lower: Artifact<Window<FillAreas>>,
     guides: Artifact<ConnectedInfill>,
     detail: Option<GuideDetail>,
@@ -72,6 +75,7 @@ pub(super) fn build(
     // Studio applies the 90% height factor again when gathering sparse fill.
     let depth = |percent| round.width_um * percent / (100 * i64::from(opts.layer_um));
     let angle = opts.settings.angle_degrees;
+    let wins_equal_angle = ownership::wins_equal_angle(opts);
     let lower = partition
         .window(-(depth(81).max(1) as i32)..=-1, Boundary::Empty)
         .unwrap();
@@ -108,6 +112,9 @@ pub(super) fn build(
                 fill: now.1.clone(),
                 internal: below.1.at(-1).filter(|_| needed).map(|guides| Internal {
                     round,
+                    wins_equal_angle: wins_equal_angle
+                        && now.1.internal.is_some()
+                        && !now.0.external.is_empty(),
                     lower: below.0.clone(),
                     guides: guides.0.clone(),
                     detail: guides
@@ -316,11 +323,12 @@ fn group_surfaces(accepted: Vec<(Sweep, Regions)>) -> Result<Surfaces> {
 #[derive(Default)]
 struct Expanded {
     surfaces: Surfaces,
+    spans: Vec<(Sweep, geometry::FineRegions)>,
     guide_segments: usize,
     direction_samples: usize,
 }
 impl Expansion {
-    fn surfaces(&self, inputs: &Inputs, history: &History) -> Result<Expanded> {
+    fn surfaces(&self, inputs: &Inputs, history: &History, air: &Regions) -> Result<Expanded> {
         let Some(internal) = &inputs.internal else {
             return Ok(Expanded::default());
         };
@@ -345,6 +353,21 @@ impl Expansion {
         }
         let allowed = geometry::difference(&c.interior, &geometry::normalize(&forbidden)?)?;
         let fill = FinePolygons::new(&allowed);
+        // PrintObject.cpp 3522–3526, 3599–3607. The expanded candidate
+        // can reach into an air bridge's bank. Top skin is excluded now.
+        // Resolving all other ownership here would also shorten the rim
+        // that the candidate requests on the layer below.
+        let support_domain = inputs
+            .fill
+            .internal
+            .as_ref()
+            .map(|_| {
+                Ok::<_, String>((
+                    FinePolygons::new(&c.interior).miter_close()?,
+                    FinePolygons::new(&inputs.fill.top),
+                ))
+            })
+            .transpose()?;
         let space = expansion_space(&inputs.fill, &fill, &forbidden, &deep_area)?;
         let fine_bank = space.grow(-(p as f64))?.grid();
         let bank = fine_bank.polygons().into_regions()?;
@@ -354,7 +377,12 @@ impl Expansion {
         // at its unsupported side.
         let projected;
         let printable = if inputs.fill.internal.is_some() {
-            &fill
+            if air.is_empty() || inputs.fill.sparse.is_empty() {
+                &fill
+            } else {
+                projected = ownership::reserve_sparse(&fill, air)?;
+                &projected
+            }
         } else {
             // Projected skins have no separate buried area. An extension
             // there may replace an exposed surface on a stair step.
@@ -390,6 +418,7 @@ impl Expansion {
             Some(fine.unwrap_or_else(|| index::Index::from_um(&anchors)))
         };
         let mut accepted = Vec::new();
+        let mut spans = Vec::new();
         let mut direction_samples = 0;
         let boundary = super::grow(&c.interior, 13 * p / 10)?;
         // The outer boundary and clipped infill guides are common to every
@@ -449,10 +478,19 @@ impl Expansion {
                 sweep = previous;
                 mask = construct(sweep)?;
             }
-            let mask = clean(&mask, p)?
-                .intersection(&limit_mask.polygons())?
-                .intersection(&fill)?;
-            let mask = clean(&mask, p)?
+            let limited = clean(&mask, p)?.intersection(&limit_mask.polygons())?;
+            let span = match &support_domain {
+                Some((total, top)) => {
+                    let span = clean(&limited.intersection(total)?.difference(top)?, p)?.grid();
+                    let area = span.polygons();
+                    if !span.is_empty() {
+                        spans.push((sweep, span));
+                    }
+                    area
+                }
+                None => clean(&limited.intersection(&fill)?, p)?,
+            };
+            let mask = span
                 .intersection(printable)?
                 .difference(&FinePolygons::new(&taken))?
                 .into_regions()?;
@@ -465,6 +503,7 @@ impl Expansion {
         }
         Ok(Expanded {
             surfaces: group_surfaces(accepted)?,
+            spans,
             guide_segments: anchors.len(),
             direction_samples,
         })
@@ -475,7 +514,7 @@ impl Stage for Expansion {
     type Input = (Artifact<Inputs>, Artifact<History>);
     type Output = BridgeAreas;
     const NAME: &'static str = "Bridge areas";
-    const VERSION: u32 = 17;
+    const VERSION: u32 = 19;
     fn settings(&self) -> String {
         format!("Per-island anchors · {} lower bridge layers", self.history)
     }
@@ -491,7 +530,7 @@ impl Stage for Expansion {
             }]),
             _ => air.clone(),
         };
-        let expanded = self.surfaces(inputs, history)?;
+        let expanded = self.surfaces(inputs, history, &external)?;
         let internal_surfaces = Artifact::new(expanded.surfaces);
         let internal = Artifact::new(footprint(&internal_surfaces)?);
         let mut next = vec![];
@@ -537,25 +576,50 @@ impl Stage for Expansion {
             }
             _ => (residual(&inputs.fill.sparse)?, None),
         };
+        // Fill.cpp resolves overlaps after PrintObject has cut the other
+        // roles and established support. Reassigning an anchor within that
+        // union must not alter history, the residual or the next rim.
+        let solid = inputs
+            .fill
+            .internal
+            .as_ref()
+            .map(residual)
+            .transpose()?
+            .unwrap_or_default();
+        let top = residual(&inputs.fill.top)?;
+        let bottom = residual(&inputs.fill.bottom)?;
+        let internal_cut = internal.clone();
+        let mut groups = ownership::Groups {
+            internal,
+            external,
+            internal_surfaces,
+            external_surfaces,
+        };
+        if let (Some(body), Some(job)) = (&inputs.fill.internal, &inputs.internal) {
+            groups.assign(&expanded.spans, body, job.wins_equal_angle)?;
+        }
+        // Projected skins lack a separate bank. Their support edge
+        // continues to follow the clipped printable footprint.
+        let rim_spans = if inputs.fill.internal.is_none() && !groups.internal.is_empty() {
+            vec![geometry::FineRegions::from_regions(&groups.internal)]
+        } else {
+            expanded.spans.into_iter().map(|(_, span)| span).collect()
+        };
         Ok(BridgeAreas {
             sparse_contact,
             guide_segments: expanded.guide_segments,
             direction_samples: expanded.direction_samples,
             sparse,
-            solid: inputs
-                .fill
-                .internal
-                .as_ref()
-                .map(residual)
-                .transpose()?
-                .unwrap_or_default(),
-            top: residual(&inputs.fill.top)?,
-            bottom: residual(&inputs.fill.bottom)?,
+            solid,
+            top,
+            bottom,
             landings: inputs.candidates.landings.clone(),
-            internal,
-            external,
-            internal_surfaces,
-            external_surfaces,
+            rim_spans: Artifact::new(rim_spans),
+            internal_cut,
+            internal: groups.internal,
+            external: groups.external,
+            internal_surfaces: groups.internal_surfaces,
+            external_surfaces: groups.external_surfaces,
             history: Artifact::new(next),
         })
     }
@@ -574,6 +638,18 @@ impl Stage for Expansion {
             .map(|r| Normalize::bytes(r))
             .sum::<usize>()
             + surface_bytes(&out.internal_surfaces)
+            + surface_bytes(&out.external_surfaces)
+            + if out.internal.fingerprint() == out.internal_cut.fingerprint() {
+                0
+            } else {
+                Normalize::bytes(&out.internal_cut)
+            }
+            + out.rim_spans.capacity() * size_of::<geometry::FineRegions>()
+            + out
+                .rim_spans
+                .iter()
+                .map(geometry::FineRegions::bytes)
+                .sum::<usize>()
             + out.history.capacity() * size_of::<Artifact<Regions>>()
     }
 }

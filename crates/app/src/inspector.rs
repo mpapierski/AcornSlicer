@@ -2249,6 +2249,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 && let Some(a) = r.run.layer_output(&b.areas, layer)
             {
                 info = info
+                    .child(prop_row(
+                        "Spans for rims below",
+                        a.rim_spans.len().to_string(),
+                    ))
                     .child(prop_row("Internal loops", a.internal.len().to_string()))
                     .child(prop_row("Over air", a.external.len().to_string()))
                     .child(prop_row("Landing mask", a.landings.fingerprint().short()));

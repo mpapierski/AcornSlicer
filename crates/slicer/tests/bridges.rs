@@ -301,6 +301,29 @@ fn wall_deviation_rechecks_turns_without_reselecting_guides() {
 }
 
 #[test]
+fn air_spacing_is_only_a_direct_input_when_classified_bridges_can_compete() {
+    let s = Slicer::default();
+    for (classified, thick, density, expected) in [
+        (false, false, 15, false),
+        (true, false, 15, true),
+        (true, false, 100, false),
+        (true, true, 15, false),
+    ] {
+        let mut p = settings();
+        p.surfaces = classified.then(Default::default);
+        p.bridges.thick_external = thick;
+        let result = slice(&s, block(), p, density);
+        let bridges = result.plan.branches[0].bridges.as_ref().unwrap();
+        let inputs = result.plan.setting_inputs(&bridges.areas.node, LayerId(20));
+        assert_eq!(
+            inputs.numeric.contains(&slicer::OptionKey::SolidWidth),
+            expected
+        );
+        assert_eq!(inputs.bead, expected);
+    }
+}
+
+#[test]
 fn direction_guides_are_cached_only_for_automatic_sparse_votes() {
     use slicer::OptionKey::{Infill, LayerHeight, SparseWidth, WallResolution};
 

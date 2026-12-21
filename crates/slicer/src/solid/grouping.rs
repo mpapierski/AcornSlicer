@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Adapted from Bambu Studio v02.09.02.62, LayerRegion.cpp 753–758,
-//! PrintObject.cpp 3628–3687 and Fill.cpp 458–471 (Bambu Lab,
+//! PrintObject.cpp 3628–3687 and Fill.cpp 184–192, 458–471, 589–601 (Bambu Lab,
 //! Prusa Research and contributors).
 use crate::{
     BridgeSurface, FillAreas, Regions,
@@ -35,7 +35,7 @@ pub(super) fn covered(
         });
     };
     let air = b.candidates.select("Air masks", |s| &s.external);
-    let spans = b.areas.select("Internal masks", |a| &a.internal);
+    let spans = b.areas.select("Internal masks", |a| &a.internal_cut);
     source
         .zip(&air.zip(&spans))
         .derive("Solid cuts", |(material, masks)| {
@@ -78,9 +78,9 @@ impl Covered {
         !self.air.is_empty() || !self.spans.is_empty()
     }
 
-    pub(super) fn group(&self) -> Result<Regions> {
+    pub(super) fn group(&self) -> Result<(Regions, Option<FinePolygons>)> {
         if !self.has_cuts() && self.rim.is_empty() {
-            return geometry::normalize(&self.body);
+            return Ok((geometry::normalize(&self.body)?, None));
         }
         // LayerRegion takes the expanded air bridge out of the solid first.
         // Rounding here can join two islands along a sloping boundary.
@@ -107,8 +107,43 @@ impl Covered {
         if self.has_cuts() {
             solid = solid.difference(&masks.group_margin()?)?;
         }
-        solid.into_regions()
+        Ok((solid.projected_regions()?, Some(solid)))
     }
+}
+
+/// Studio tests each parent with its holes, before clipping against the
+/// no-overlap mask. A bridge margin may leave a core smaller than 1 µm.
+/// Keep the published material on the object grid in either case.
+pub(super) fn narrow(all: &Regions, source: Option<FinePolygons>) -> Result<Regions> {
+    let mut originals = std::collections::BTreeMap::new();
+    if let Some(source) = source {
+        for part in source.grid().components() {
+            let projected = part.polygons().into_regions()?;
+            if projected.len() != part.working_rings().len() {
+                continue;
+            }
+            let mut groups = geometry::components(&projected);
+            if groups.len() == 1 && groups[0].len() == projected.len() {
+                originals
+                    .entry(groups.remove(0))
+                    .and_modify(|slot| *slot = None)
+                    .or_insert(Some(part));
+            }
+        }
+    }
+    let mut narrow = vec![];
+    for part in geometry::components(all) {
+        // Merges, splits, collapsed holes and duplicate projections have
+        // no unique owner. Test the actual printed island in that case.
+        let mask = match originals.remove(&part).flatten() {
+            Some(original) => original.polygons(),
+            None => FinePolygons::new(&part),
+        };
+        if mask.miter(-(super::NARROW_RADIUS_UM as f64))?.is_empty() {
+            narrow.extend(part);
+        }
+    }
+    geometry::normalize(&narrow)
 }
 
 #[cfg(test)]
@@ -145,7 +180,7 @@ mod tests {
         for end in [3100, 4000] {
             let air = bridge(vec![rect(1, 1850, 10000, end)], 0);
             let covered = Covered::new(&body, &Artifact::default(), &[air], &Artifact::default());
-            let grouped = covered.group().unwrap();
+            let (grouped, _) = covered.group().unwrap();
             assert_eq!(geometry::components(&grouped).len(), 2);
             assert!(grouped.iter().flatten().any(|&p| p == [1, 3000]));
             assert!(grouped.iter().all(|r| geometry::twice_area(r) > 0));
@@ -161,11 +196,75 @@ mod tests {
         let span = Artifact::new(vec![rect(4000, 0, 6000, 4000)]);
         let rim = Artifact::new(vec![rect(5000, 0, 7000, 4000)]);
         let covered = Covered::new(&body, &rim, &[air], &span);
-        let grouped = covered.group().unwrap();
+        let (grouped, _) = covered.group().unwrap();
         assert_eq!(geometry::components(&grouped).len(), 3);
         assert!(grouped.contains(&rect(1000, 1000, 2000, 3000)));
         assert!(grouped.contains(&rect(6000, 0, 7000, 4000)));
         assert!(geometry::intersection(&grouped, &span).unwrap().is_empty());
+    }
+
+    #[test]
+    fn acute_notch_eats_the_last_core_with_studios_miter_limit() {
+        let notch = vec![vec![
+            [0, 0],
+            [8000, 0],
+            [8000, 8800],
+            [5000, 8800],
+            [4000, 6400],
+            [3000, 8800],
+            [0, 8800],
+        ]];
+        // Miter 2 would leave a spurious 2 × 0.4 mm core at the notch.
+        assert_eq!(narrow(&notch, None).unwrap(), notch);
+    }
+
+    #[test]
+    fn offset_each_island_with_only_its_own_holes() {
+        let mut hole = rect(3500, 3500, 20500, 20500);
+        hole.reverse();
+        let ring = geometry::normalize(&[rect(0, 0, 24000, 24000), hole]).unwrap();
+        let mut all = ring.clone();
+        all.push(rect(7000, 7000, 17000, 17000));
+        assert_eq!(narrow(&all, Some(FinePolygons::new(&all))).unwrap(), ring);
+    }
+
+    #[test]
+    fn a_submicron_core_survives_the_bridge_cut() {
+        let body = Artifact::new(vec![rect(0, 0, 12000, 9000)]);
+        // The clip grows by 10 ticks. After it grows, the remaining
+        // width is just below, exactly at or 0.1 µm above 6 mm.
+        for shift in [0, 10, 20] {
+            let air = bridge(vec![rect(6000, -100, 13000, 9100)], shift);
+            let covered = Covered::new(&body, &Artifact::default(), &[air], &Artifact::default());
+            let (all, source) = covered.group().unwrap();
+            assert_eq!(all, vec![rect(0, 0, 6000, 9000)]);
+            assert_eq!(narrow(&all, source).unwrap().is_empty(), shift > 10);
+        }
+    }
+
+    #[test]
+    fn merged_projection_cannot_borrow_a_role_from_either_half() {
+        let source = FinePolygons::new(&[
+            rect(0, 0, 4999, 10000),
+            rect(5001, 0, 10000, 10000),
+            rect(13000, 0, 19000, 9000),
+        ])
+        .project(|[x, y]| {
+            [
+                match x {
+                    499900 => 499990,
+                    500100 => 500010,
+                    1900000 => 1900010,
+                    _ => x,
+                },
+                y,
+            ]
+        });
+        let all = source.projected_regions().unwrap();
+        assert_eq!(all.len(), 2);
+        // Two narrow halves now form one wide square. The unrelated
+        // 6.0001 mm island retains its unique source and tiny core.
+        assert!(narrow(&all, Some(source)).unwrap().is_empty());
     }
 
     fn layers<T: Hash + Send + Sync + 'static>(a: T, b: T) -> LayerPort<T> {

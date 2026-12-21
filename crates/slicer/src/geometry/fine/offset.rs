@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Adapted from TriangleMeshSlicer::remove_short_backtracks and Clipper
-//! 6.2.9 ClipperOffset::OffsetPoint, DoMiter and DoSquare in Bambu Studio
+//! 6.2.9 ClipperOffset::OffsetPoint, DoMiter, DoSquare and DoRound in Bambu Studio
 //! v02.09.02.62 (Bambu Lab, Angus Johnson and contributors).
 //!
 //! Closing a cut and regularizing a shell both compare the distance
@@ -11,6 +11,7 @@
 use super::{ClipType, Paths64, Point64, SCALE, clip_paths, remove_short_edges};
 use clipper2_rust::is_positive;
 use pipeline::Result;
+use std::f64::consts::{PI, TAU};
 
 fn length(a: Point64, b: Point64) -> f64 {
     ((a.x - b.x) as f64).hypot((a.y - b.y) as f64)
@@ -53,6 +54,7 @@ fn remove_backtracks(ring: &mut Vec<Point64>, radius: i64) {
 enum Join {
     Miter,
     Square,
+    Wave(WaveOffset),
 }
 
 fn normal(a: Point64, b: Point64) -> [f64; 2] {
@@ -99,37 +101,7 @@ fn offset_with_sites(
         } else {
             delta
         };
-        let mut outline = Vec::with_capacity(n);
-        let mut previous = normal(ring[n - 1], ring[0]);
-        for (i, &p) in ring.iter().enumerate() {
-            let [a, b] = previous;
-            let [x, y] = normal(p, ring[(i + 1) % n]);
-            let cross = (a * y - b * x).clamp(-1., 1.);
-            let dot = a * x + b * y;
-            let at = |dx: f64, dy: f64| {
-                Point64::new(
-                    (p.x as f64 + dx).round() as i64,
-                    (p.y as f64 + dy).round() as i64,
-                )
-            };
-            // A displacement below a single working unit (10 nm)
-            // inherits the incoming normal at the next vertex too.
-            if (delta * cross).abs() < 1. && dot > 0. {
-                outline.push(at(a * delta, b * delta));
-                continue;
-            }
-            if delta * cross < 0. {
-                outline.extend([at(a * delta, b * delta), p, at(x * delta, y * delta)]);
-            } else if matches!(join, Join::Miter) && 1. + dot >= 2. / 3_f64.powi(2) {
-                let scale = delta / (1. + dot);
-                outline.push(at((a + x) * scale, (b + y) * scale));
-            } else {
-                let t = (cross.atan2(dot) * 0.25).tan();
-                outline.push(at((a - b * t) * delta, (b + a * t) * delta));
-                outline.push(at((x + y * t) * delta, (y - x * t) * delta));
-            }
-            previous = [x, y];
-        }
+        let mut outline = outline(&ring, delta, join, None);
         if trim_collinear {
             outline = clipper2_rust::trim_collinear_64(&outline, false);
         }
@@ -141,7 +113,13 @@ fn offset_with_sites(
         }
         outlines.extend(parts);
     }
-    let mut result = clip_paths(&outlines, &vec![], ClipType::Union)?;
+    // RegionExpansion.cpp wavefront_step clips the separate results
+    // directly against the receiving island, resolving overlap there.
+    let mut result = if matches!(join, Join::Wave(_)) {
+        outlines
+    } else {
+        clip_paths(&outlines, &vec![], ClipType::Union)?
+    };
     if trim_collinear {
         for ring in &mut result {
             *ring = clipper2_rust::trim_collinear_64(ring, false);
@@ -149,6 +127,148 @@ fn offset_with_sites(
         result.retain(|r| r.len() >= 3);
     }
     Ok(result)
+}
+
+fn outline(ring: &[Point64], delta: f64, join: Join, cap: Option<usize>) -> Vec<Point64> {
+    let n = ring.len();
+    let mut outline = Vec::with_capacity(n);
+    let mut previous = normal(ring[n - 1], ring[0]);
+    for (i, &p) in ring.iter().enumerate() {
+        let [x, y] = normal(p, ring[(i + 1) % n]);
+        // Open seeds are walked forward and back. The two end caps
+        // use the actual last normal, even after a shallow bend.
+        let [a, b] = if cap.is_some_and(|end| i == 0 || i == end) {
+            [-x, -y]
+        } else {
+            previous
+        };
+        let cross = (a * y - b * x).clamp(-1., 1.);
+        let dot = a * x + b * y;
+        let at = |dx: f64, dy: f64| {
+            Point64::new(
+                (p.x as f64 + dx).round() as i64,
+                (p.y as f64 + dy).round() as i64,
+            )
+        };
+        // A displacement below a single working unit (10 nm)
+        // inherits the incoming normal at the next vertex too.
+        if (delta * cross).abs() < 1. && dot > 0. {
+            outline.push(at(a * delta, b * delta));
+            continue;
+        }
+        if delta * cross < 0. {
+            outline.extend([at(a * delta, b * delta), p, at(x * delta, y * delta)]);
+        } else if let Join::Wave(arc) = join {
+            let (mut u, mut v) = (a, b);
+            let sin = arc.sin.copysign(delta);
+            let count = (arc.steps_per_radian * cross.atan2(dot).abs())
+                .round()
+                .max(1.) as usize;
+            for _ in 0..count {
+                outline.push(at(u * delta, v * delta));
+                (u, v) = (u * arc.cos - v * sin, u * sin + v * arc.cos);
+            }
+            outline.push(at(x * delta, y * delta));
+        } else if matches!(join, Join::Miter) && 1. + dot >= 2. / 3_f64.powi(2) {
+            let scale = delta / (1. + dot);
+            outline.push(at((a + x) * scale, (b + y) * scale));
+        } else {
+            let t = (cross.atan2(dot) * 0.25).tan();
+            outline.push(at((a - b * t) * delta, (b + a * t) * delta));
+            outline.push(at((x + y * t) * delta, (y - x * t) * delta));
+        }
+        previous = [x, y];
+    }
+
+    outline
+}
+
+// RegionExpansion.cpp, wavefront_initial / wavefront_step. The tagged
+// Clipper 6 DoRound rounds the number of angular steps to the nearest
+// integer, including for round caps. Clipper2 rounds it up.
+#[derive(Clone, Copy)]
+pub(super) struct WaveOffset {
+    delta: f64,
+    steps_per_radian: f64,
+    cos: f64,
+    sin: f64,
+}
+
+impl WaveOffset {
+    pub(super) fn new(distance_um: f64) -> Self {
+        let delta = f64::from((distance_um * SCALE as f64) as f32);
+        let tolerance = (100. * SCALE as f64).min(0.25 * delta);
+        let steps = (PI / (1. - tolerance / delta).acos()).min(delta * PI);
+        let (sin, cos) = (TAU / steps).sin_cos();
+        Self {
+            delta,
+            steps_per_radian: steps / TAU,
+            cos,
+            sin,
+        }
+    }
+
+    fn disk(self, p: Point64) -> Vec<Point64> {
+        let delta = self.delta;
+        let (mut x, mut y) = (1., 0.);
+        (0..(self.steps_per_radian * TAU) as usize)
+            .map(|_| {
+                let q = Point64::new(
+                    (p.x as f64 + x * delta).round() as i64,
+                    (p.y as f64 + y * delta).round() as i64,
+                );
+                (x, y) = (x * self.cos - y * self.sin, x * self.sin + y * self.cos);
+                q
+            })
+            .collect()
+    }
+
+    pub(super) fn seeds(self, paths: Paths64) -> Result<Paths64> {
+        let mut result = Vec::new();
+        for mut path in paths {
+            let open = path.first() != path.last();
+            if open {
+                path.dedup_by(|a, b| super::short_edge(a, b, self.delta));
+            } else {
+                remove_short_edges(&mut path, self.delta);
+            }
+            let mut raw = match path.len() {
+                0 => continue,
+                // ClipperOffset emits a disk when the shortest-edge filter
+                // leaves a polyline with a single vertex.
+                1 => vec![self.disk(path[0])],
+                n if open => {
+                    // etOpenRound traverses both sides and caps the ends.
+                    path.extend_from_within(1..n - 1);
+                    path[n..].reverse();
+                    vec![outline(&path, self.delta, Join::Wave(self), Some(n - 1))]
+                }
+                _ => {
+                    // etClosedLine offsets the two sides independently.
+                    if !is_positive(&path) {
+                        path.reverse();
+                    }
+                    let outside = outline(&path, self.delta, Join::Wave(self), None);
+                    path.reverse();
+                    vec![outside, outline(&path, self.delta, Join::Wave(self), None)]
+                }
+            };
+            for ring in &mut raw {
+                *ring = clipper2_rust::trim_collinear_64(ring, false);
+            }
+            for ring in clip_paths(&raw, &vec![], ClipType::Union)? {
+                let ring = clipper2_rust::trim_collinear_64(&ring, false);
+                if ring.len() >= 3 {
+                    result.push(ring);
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) fn step(self, paths: Paths64) -> Result<Paths64> {
+        offset_with_sites(paths, self.delta, Join::Wave(self), true)
+    }
 }
 
 pub(super) fn miter(paths: &Paths64, delta: f64) -> Result<Paths64> {

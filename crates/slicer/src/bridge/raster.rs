@@ -143,6 +143,68 @@ impl BridgeDraft {
     }
 }
 
+// The expansion scan reads coarse material masks only. Restore native
+// contours here, clipping away any bank awarded to a higher-priority
+// internal span before fitting the first row.
+#[derive(Hash)]
+pub(super) struct AirLines(pub Line);
+
+type AirGroups = (Artifact<Surfaces>, Artifact<Surfaces>);
+
+fn air_groups(detected: &Surfaces, assigned: &Surfaces) -> Result<Surfaces> {
+    let mut groups = assigned.clone();
+    let merged = detected.len() != assigned.len();
+    for (i, dst) in groups.iter_mut().enumerate() {
+        if dst.area.is_empty() {
+            continue;
+        }
+        let (source, detail) = if merged {
+            // A forced angle combines all detected islands.
+            let faces = detected
+                .iter()
+                .filter_map(|s| s.detail.as_deref().cloned())
+                .collect::<Vec<_>>();
+            if faces.len() != detected.len() {
+                continue;
+            }
+            (
+                Artifact::new(super::footprint(detected)?),
+                Artifact::new(geometry::FineRegions::combine(faces)),
+            )
+        } else {
+            let src = &detected[i];
+            let Some(detail) = &src.detail else { continue };
+            (src.area.clone(), detail.clone())
+        };
+        dst.detail = if source.fingerprint() == dst.area.fingerprint() {
+            Some(detail)
+        } else {
+            let cut = geometry::difference(&source, &dst.area)?;
+            let cut = geometry::FinePolygons::new(&cut).group_margin()?;
+            Some(Artifact::new(detail.polygons().difference(&cut)?.grid()))
+        };
+    }
+    groups.retain(|s| !s.area.is_empty());
+    Ok(groups)
+}
+
+impl Stage for AirLines {
+    type Input = (Artifact<AirGroups>, Artifact<Regions>);
+    type Output = BridgeDraft;
+    const NAME: &'static str = SpanLines::NAME;
+    const VERSION: u32 = 1;
+    fn settings(&self) -> String {
+        SpanLines(self.0).settings()
+    }
+    fn run(&self, (groups, footprint): &Self::Input) -> Result<BridgeDraft> {
+        let faces = air_groups(&groups.0, &groups.1)?;
+        SpanLines(self.0).run(&(Artifact::new(faces), footprint.clone()))
+    }
+    fn bytes(o: &BridgeDraft) -> usize {
+        SpanLines::bytes(o)
+    }
+}
+
 impl Stage for SpanLines {
     type Input = (Artifact<Surfaces>, Artifact<Regions>);
     type Output = BridgeDraft;
@@ -289,6 +351,37 @@ impl Stage for Air {
 mod tests {
     use super::*;
     use crate::BridgeSurface;
+
+    #[test]
+    fn restoring_fine_air_contours_cannot_reclaim_a_shared_bank() {
+        let face = |l, r, h| {
+            let area = vec![vec![[l, 0], [r, 0], [r, h], [l, h]]];
+            BridgeSurface {
+                detail: Some(Artifact::new(
+                    geometry::FinePolygons::new(&area)
+                        .project(|[x, y]| [x, y - 20])
+                        .grid(),
+                )),
+                area: Artifact::new(area),
+                direction: BridgeDirection(0),
+                reverse_sweep: false,
+            }
+        };
+        let mut assigned = face(0, 8000, 2950);
+        assigned.detail = None;
+        for input in [
+            vec![face(0, 8000, 3400)],
+            vec![face(0, 4000, 3400), face(4000, 8000, 3400)],
+        ] {
+            let air = air_groups(&input, &vec![assigned.clone()]).unwrap();
+            let native = air[0].detail.as_ref().unwrap();
+            let ys = native.working_rings().iter().flatten().map(|p| p[1]);
+            // The winning edge has Studio's 0.1 µm margin. The untouched
+            // side retains its original submicrometre displacement.
+            assert_eq!(ys.clone().min(), Some(-20));
+            assert_eq!(ys.max(), Some(294990));
+        }
+    }
 
     #[test]
     fn only_air_rows_consume_the_fine_bank() {

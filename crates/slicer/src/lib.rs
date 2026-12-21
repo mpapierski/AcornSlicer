@@ -1292,7 +1292,18 @@ impl Slicer {
                     keys.extend([OuterWidth, InnerWidth]);
                 }
                 reads.pitch(&prep.candidates.node, planning.bead_shape, keys);
-                reads.bind(&prep.areas.node, [BridgeAngle, BridgeFlow, LayerHeight]);
+                if surfaces.is_none()
+                    || planning.bridges.thick_external
+                    || strength.density.percent() == 100
+                {
+                    reads.bind(&prep.areas.node, [BridgeAngle, BridgeFlow, LayerHeight]);
+                } else {
+                    let mut keys = vec![BridgeAngle, BridgeFlow, SolidWidth];
+                    if planning.bead_shape == BeadShape::Rectangular {
+                        keys.push(LayerHeight);
+                    }
+                    reads.pitch(&prep.areas.node, planning.bead_shape, keys);
+                }
                 prep
             });
             let bridge_areas = prepared.as_ref().map(|p| &p.areas);
