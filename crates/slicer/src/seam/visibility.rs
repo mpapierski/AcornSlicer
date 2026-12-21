@@ -2,9 +2,10 @@
 //! Adapted 2026-12-20 from Bambu Studio v02.09.02.62, SeamPlacer.cpp
 //! (compute_global_occlusion, raycast_visibility, calculate_point_visibility)
 //! and src/libslic3r/TriangleSetSampling.cpp (sample_its_uniform_parallel).
-//! Keep the full positive triangle soup instead of collapsing short edges.
+//! Use the same collapsed occlusion mesh for sampling and ray casting.
 //! The ray tree and area CDF are transient. Only the spatially partitioned
 //! samples and search radius survive in the object cache.
+mod collapse;
 mod ray;
 mod sampling;
 
@@ -14,6 +15,7 @@ use pipeline::{Result, Stage};
 use std::hash::{Hash, Hasher};
 
 const COUNT: usize = 30_000;
+const FACE_TARGET: usize = 16_000;
 
 struct Sample {
     position: Vec3,
@@ -99,20 +101,23 @@ impl Stage for SampleMesh {
     type Input = Source;
     type Output = Visibility;
     const NAME: &'static str = "Seam visibility";
+    const VERSION: u32 = 2;
 
     fn settings(&self) -> String {
-        format!("{COUNT} surface samples · 5×5 hemisphere")
+        format!("{COUNT} surface samples · {FACE_TARGET} face target · 5×5 hemisphere")
     }
 
     fn run(&self, source: &Source) -> Result<Visibility> {
-        let (mut samples, area) = sampling::surface(&source.mesh)?;
+        let reduced = collapse::proxy(&source.mesh, FACE_TARGET);
+        let mesh = reduced.as_ref().unwrap_or(&source.mesh);
+        let (mut samples, area) = sampling::surface(mesh)?;
         if samples.is_empty() {
             return Ok(Visibility {
                 samples,
                 radius_mm: 0.,
             });
         }
-        ray::cast(&source.mesh, &mut samples);
+        ray::cast(mesh, &mut samples);
         partition(&mut samples, 0);
         let density = COUNT as f32 / area;
         let radius_mm = (4. / (-0.9_f32.ln() * density * std::f32::consts::PI)).sqrt();
