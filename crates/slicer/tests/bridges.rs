@@ -346,7 +346,6 @@ fn automatic_and_fixed_bridge_angles_share_native_sparse_guides() {
         automatic.fine_direction_samples,
         automatic.direction_samples
     );
-    assert!(automatic.classic_vote_bank);
     let guides = bridge.direction_guides.as_ref().unwrap();
     let keys = original.plan.setting_inputs(&guides.node, at).numeric;
     assert!(
@@ -395,7 +394,6 @@ fn automatic_and_fixed_bridge_angles_share_native_sparse_guides() {
     assert!(forced_area.guide_segments > 0);
     assert_eq!(forced_area.direction_samples, 0);
     assert_eq!(forced_area.fine_direction_samples, 0);
-    assert!(!forced_area.classic_vote_bank);
     assert_eq!(forced.run.stats(forced_bridge.guide_node()).computed, 0);
     p.bridges.angle_degrees = 0;
     for density in [0, 100] {
@@ -469,6 +467,9 @@ fn speed_angle_density_and_undo_stop_at_their_dependencies() {
     let forced = vertical.run.layer_output(&b.areas, LayerId(20)).unwrap();
     assert!(automatic.guide_segments > 0);
     assert!(automatic.direction_samples > 0);
+    // Without a Classic bank, keep both operands on the original
+    // sampling path even when an expanded component can be lifted.
+    assert_eq!(automatic.fine_direction_samples, 0);
     assert_eq!(forced.guide_segments, automatic.guide_segments);
     assert_eq!(forced.direction_samples, 0);
     let lower = slower.run.layer_output(&bridge.areas, LayerId(19)).unwrap();

@@ -40,11 +40,38 @@ roof, chimney and front purge lines, with the layer slider spanning 1 at
 
 ### Sampling the expanded bridge boundary
 
-After [retaining the original sample positions](x1c-validation.md#sampling-the-expanded-bridge-boundary),
+After [checking both inputs to the direction vote](x1c-validation.md#sampling-the-expanded-bridge-boundary),
 the two Benchy listings reproduced the bytes from the [top link comparison](#short-links-within-a-top-pass).
-All 372 direction samples used the expanded outlines on the 10 nm
-grid. None used the separate correction for complete Classic boundaries.
-Its effect appears on other parts, including the stepped rib.
+None of the 372 samples met both conditions for a higher-precision
+vote on this model. The correction takes effect on other parts,
+including the stepped rib.
+
+The net travel difference combines five terms. Our direct XY spans
+are 139.803 mm shorter. Shifts of the departure point after wiping
+add 90.127 mm, wipes add 27.176 mm, vertical motion adds 21.600 mm
+and remaining detours add 8.300 mm. We travel farther on 93 layers
+and less on 147. The largest positive errors occur on layers 2
+(+64.804 mm), 80 (+57.972 mm) and 33 (+51.079 mm).
+
+Every layer has some footprint difference. The following groups
+locate large residuals on layers with known path changes. The areas
+include all differences for that feature on those layers, including
+smaller discrepancies unrelated to the named change.
+
+| Feature and decision | Physical layers | Differing area, mm² | Feature total, mm² | Path difference on these layers, mm |
+| --- | --- | ---: | ---: | ---: |
+| [Bridge turn landing](#remaining-bridge-contact-difference) | 20, 39, 70 | 9.340 | 13.352 | −20.005 |
+| [Sparse return clearance](x1c-validation.md#clearance-and-kernel-controls) | 28, 29, 30, 33, 35, 37 | 14.534 | 20.092 | −27.294 |
+| [Transverse shell replacement](../crates/slicer/src/solid/concentric.rs) | 73, 75, 77, 79, 83, 87 | 10.702 | 21.476 | +24.288 |
+
+A sparse return on layer 33 clears the original wall by 339.887 µm.
+After fitting, the printed paths have 332.468 µm separation against
+the 334 µm minimum. Elsewhere on that layer, a straight simplification
+omits a 37 µm step. Comparing the paths at corresponding fractions
+of length gives 50.917 µm of separation against the 40 µm limit.
+We keep the split return and the original step. On layers 75 and 79 Studio's
+long floating spans exceed the 14 mm export limit even counting any
+positive bead overlap as support.
 
 Three residuals illustrate how small upstream differences persist.
 

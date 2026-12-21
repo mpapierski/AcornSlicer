@@ -755,11 +755,12 @@ Speed. Bridge speed edits reuse geometry and deposited volumes.
   radians before rounding the result to thousandths of a degree. Where
   guides are absent, the available boundaries supply the votes. Slices shows clipped
   guide and sample counts alongside the chosen internal angles. It also
-  shows which votes used the [10 nm expansion](docs/x1c-validation.md#sampling-the-expanded-bridge-boundary)
-  and whether the Classic fill boundary survived classification. Split
-  points stay on the outline. Missing corners, changed holes and ambiguous
-  projections keep the classified boundary. A fixed angle skips voting
-  while retaining the anchors. Cross sections reach toward
+  shows how many samples used the [10 nm expansion](docs/x1c-validation.md#sampling-the-expanded-bridge-boundary)
+  with a verified lattice walk and a complete Classic fill boundary.
+  Split points stay on the outline. Missing corners, changed holes and
+  ambiguous projections keep both the original samples and the original
+  guide index. A fixed angle skips voting while retaining the anchors.
+  Cross sections reach toward
   the nearest anchors and form a new polygon. Neighbouring patches can
   share an axis. When several directions compete without a majority,
   the local tie-break prefers coverage and then shorter unsupported spans.

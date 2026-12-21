@@ -141,10 +141,15 @@ pub(super) fn build(
                     classic: bank
                         .as_ref()
                         .filter(|source| {
-                            guides.1.is_some()
-                                && now.1.internal.as_ref().is_some_and(|solid| {
-                                    source.working_rings().len() == now.1.sparse.len() + solid.len()
+                            matches!(
+                                guides.1.as_ref(),
+                                Some(GuideDetail::Grid {
+                                    on_lattice: true,
+                                    ..
                                 })
+                            ) && now.1.internal.as_ref().is_some_and(|solid| {
+                                source.working_rings().len() == now.1.sparse.len() + solid.len()
+                            })
                         })
                         .cloned(),
                     detail: guides
@@ -394,7 +399,6 @@ struct Expanded {
     guide_segments: usize,
     direction_samples: usize,
     fine_direction_samples: usize,
-    classic_vote_bank: bool,
 }
 impl Expansion {
     fn surfaces(&self, inputs: &Inputs, history: &History, air: &Regions) -> Result<Expanded> {
@@ -473,26 +477,25 @@ impl Expansion {
         }
         // Nearest-guide queries share one local index across the layer.
         // Without sparse guides the limiting contour is island-specific.
-        let mut classic_vote_bank = false;
+        let mut paired = None;
         let index = if forced.is_some() || anchors.is_empty() {
             None
         } else {
-            // The vote consults directed headings. The geometric safeguards
-            // in directions() and choose() still use the finite object paths.
-            let restored = internal
-                .classic
-                .as_ref()
-                .map(|source| bank::for_vote(source, &inputs.fill, &forbidden, &deep_area, p))
-                .transpose()?
-                .flatten();
-            let voting_bank = restored.as_ref().unwrap_or(&fine_bank);
+            // Changing only one operand of a nearest-guide query can
+            // change its winner. Keep the existing index for any island
+            // without a matching working-grid contour, bank and walk.
+            if let (Some(source), Some(detail)) = (&internal.classic, &internal.detail)
+                && let Some(restored) =
+                    bank::for_vote(source, &inputs.fill, &forbidden, &deep_area, p)?
+            {
+                paired = guides::angle_index(&restored, &internal.guides, detail)?;
+            }
             let fine = internal
                 .detail
                 .as_ref()
-                .map(|detail| guides::angle_index(voting_bank, &internal.guides, detail))
+                .map(|detail| guides::angle_index(&fine_bank, &internal.guides, detail))
                 .transpose()?
                 .flatten();
-            classic_vote_bank = restored.is_some() && fine.is_some();
             Some(fine.unwrap_or_else(|| index::Index::from_um(&anchors)))
         };
         let mut accepted = Vec::new();
@@ -545,8 +548,10 @@ impl Expansion {
                 let directed = inputs.fill.internal.is_some();
                 let votes = if !directed {
                     samples(&body, reference)
-                } else if let Some(detail) = expanded.grid().whole_components(&body)? {
-                    let votes = votes::expanded(&detail, reference)?;
+                } else if let Some(paired) = &paired
+                    && let Some(detail) = expanded.grid().whole_components(&body)?
+                {
+                    let votes = votes::expanded(&detail, paired)?;
                     fine_direction_samples += votes.count();
                     votes
                 } else {
@@ -598,7 +603,6 @@ impl Expansion {
             guide_segments,
             direction_samples,
             fine_direction_samples,
-            classic_vote_bank,
         })
     }
 }
@@ -607,7 +611,7 @@ impl Stage for Expansion {
     type Input = (Artifact<Inputs>, Artifact<History>);
     type Output = BridgeAreas;
     const NAME: &'static str = "Bridge areas";
-    const VERSION: u32 = 22;
+    const VERSION: u32 = 23;
     fn settings(&self) -> String {
         format!("Per-island anchors · {} lower bridge layers", self.history)
     }
@@ -703,7 +707,6 @@ impl Stage for Expansion {
             guide_segments: expanded.guide_segments,
             direction_samples: expanded.direction_samples,
             fine_direction_samples: expanded.fine_direction_samples,
-            classic_vote_bank: expanded.classic_vote_bank,
             sparse,
             solid,
             top,

@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#short-links-within-a-top-pass) covers 102 parts in
+The [latest comparison](#sampling-the-expanded-bridge-boundary) covers 104 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -3147,3 +3147,124 @@ The new dogleg shelf has 64 short links on layer 12 and 21 on layer
 90. Two extra gap fills split one short and one long transfer in our
 listing. The difference comes from the order and presence of deposited
 paths before the link test. The gap fills are 0.128 and 0.154 mm wide.
+
+## Sampling the expanded bridge boundary
+
+[PrintObject.cpp](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L3504-L3573)
+clips the sparse guides to the inset of the classified fill. It
+also grows each candidate, intersects it with the deep fill and
+keeps only components over unsupported material. The [angle vote](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L3177-L3259)
+walks the resulting contours at working precision. Our vote rounded
+both the boundary used to clip the guides and the sample contours
+to 1 µm before converting them back to 10 nm units.
+
+**Bridge areas** now pairs the two inputs to the nearest-guide query.
+The expanded component must project exactly onto the selected island
+and its holes. The guides must have a verified lattice walk and a
+complete Classic boundary. If either operand is unavailable, the vote
+keeps the existing object-grid sampling and its original guide index.
+**Classic fill** has a current-layer dependency into automatic direction
+with a sparse lattice. The [boundary check](../crates/slicer/src/bridge/expansion/bank.rs)
+requires unique projected vertices, all rings and all original corners
+in order. A split must stay within the rounding cell of the original
+projected edge and progress along it. Restoring a corner must also
+preserve every boundary under a positive-winding union.
+
+Only the angle search uses those restored vertices. The material
+masks, anchor checks and landing tests still use their own inputs.
+A forced angle skips the vote. The layer inspector reports the number
+of samples paired with a verified 10 nm boundary.
+The block test switches to a fixed angle, changes density and restores
+the original settings. The original guide and area keys both hit on undo.
+
+### Independent controls
+
+- Two opposing horizontal guides meet a stepped bank. The step at
+  1,000.27 µm leaves one endpoint 999.83 µm from the probe, closer
+  than the other guide at 1,000 µm. Rounding just the bank makes the
+  distance 1,000.10 µm. The three-probe vote in the tagged clipper
+  and in Rust changes from 30° to 90°.
+- A square with 199,999 working units per side has one sample before
+  closing the walk. The same coordinates projected to 2 mm give six.
+  The difference follows Studio's strict interval test and omission
+  of the closing edge.
+- On layer 24 of the stepped rib the lower sparse chains agree after
+  translating the two section frames. The clipped endpoint moves by
+  2.10 µm. Just one of the 41 samples switches guides. A separate
+  replay recovered 147.073171° only when it preserved both the
+  boundary and the sample precision. Replacing the complete partition
+  with the unsplit wall polygon changes the count to 45, losing the
+  split points that the walk needs.
+
+### A partial projection changes the nearest guide
+
+The first trial used the expanded contour wherever it survived, even
+with an unmatched guide boundary. On layer 16 of the junction this
+kept all 307 samples and 331 clipped segments, but changed the heading
+from 7.136° to 6.873°. Replaying Studio's sampling and angle calculation
+on those inputs with the same edge order reproduces both angles. With
+Studio's clipper order they become 7.080° and 6.819°. The archived
+listing gives approximately 10.539°. The upstream shape and ordering
+are still unresolved.
+
+The partial change introduced two new unsupported endpoints at an
+opening in the bridge mask. Their contact gaps were 0.242 and
+0.203 mm. The independent layer alignment places the same endpoints
+at essentially the same distances from the Studio support. Requiring
+both sides of the query to qualify prevents these two new misses.
+It preserves the original nine warnings on external bridges, so this
+part still fails. No landing tolerance or direction threshold changed.
+
+### Results on 104 parts
+
+The 102 previous parts use their archived listings. The new
+switchback roof and terraced court were frozen in a separate
+manifest with SHA-256
+`1cfacb4421f8162056e495c24935b5b4534a75599a2ca488aa64213d1822013e`.
+Studio shows bridge moves crossing sparse infill from the preceding
+physical layer on all five bridge layers.
+
+Against baseline `be16ae7879d1`, the paired build `09015d86c98a`
+preserved every outcome and warning count. The 64 accepted previews
+match the intermediate trial `2258c4f68c52` byte for byte. Of those,
+62 also match the baseline. The two changed listings are the stepped
+rib and the offset neck. All 40 blocked inputs remain in the comparison.
+
+| Metric across the 64 accepted parts | Before | After |
+| --- | ---: | ---: |
+| Footprint difference, mm² | 4,677.032 | 4,641.339 |
+| Bridge footprint difference, mm² | 2,539.487 | 2,499.734 |
+| Absolute layer extrusion error, mm | 3,628.447 | 3,619.804 |
+| Absolute layer filament error, mm | 135.671 | 135.270 |
+| Absolute layer travel error, mm | 23,725.926 | 23,712.478 |
+| Absolute layer pair error | 1,300 | 1,298 |
+
+The paired branch handled 2,077 of 6,095 automatic direction samples
+on 42 layers in 36 parts. The stepped rib's differing footprint fell
+from 55.167 to 26.642 mm². The offset neck dropped from 73.034 to
+65.867 mm². Net travel on the rib went from 0.469 mm shorter than
+Studio to 12.951 mm longer, despite lower absolute errors by layer.
+
+The stepped rib's layer 24 now has 71 bridge moves totalling
+321.235 mm against 71 and 321.254 mm in Studio. Its planned
+147.073° heading compares with 147.0736° on the longest Studio
+move. The previous heading was 151.463°. Layer 15 still gives 138
+moves against 125. A small shift in the earlier projected seed
+changes whether an edge survives the opening. The cleanup threshold
+is unchanged.
+
+On the offset neck the longest move on layer 26 changed from
+174.908° to 173.333° against 171.817° in Studio. On the new terraced
+court it remains 7.143° against 2.728° on layer 26. The court's
+footprint differs by 146.192 mm² overall and 91.765 mm² within
+bridges. Both builds rejected the switchback roof with one
+unsupported bridge. [Benchy](benchy-x1c.md#sampling-the-expanded-bridge-boundary)
+retained the same 240 layers and both preview hashes.
+
+Both independent readers verified all 130 listings across both builds
+of the 64 accepted controls and both current Benchy routes. The paired
+build produced 3,006,933 deposits and 32,970 retraction pairs on
+4,593 control layers. All 20,722 bridge moves passed the landing check.
+On both Benchy routes a shutdown template edit reused the bridge areas,
+wall bands, seam contours and ordering on all 240 layers, along with
+the complete transfer plan.
