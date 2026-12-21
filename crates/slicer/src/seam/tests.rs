@@ -111,6 +111,13 @@ fn rect(x0: i64, y0: i64, x1: i64, y1: i64) -> Ring {
     vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
 }
 
+fn widths() -> crate::LineWidths {
+    crate::LineWidths {
+        outer_um: 400,
+        ..Default::default()
+    }
+}
+
 fn wall(points: Ring) -> Wall {
     Wall {
         width_um: 400,
@@ -142,7 +149,10 @@ fn external_loops_include_holes_ccw_and_midpoints_but_skip_insets() {
     let paths = WallPaths {
         loops: vec![wall(rect(200, 200, 9801, 9800)), inner, wall(hole)],
     };
-    let generate = candidates::Generate { nozzle_um: 400 };
+    let generate = candidates::Generate {
+        nozzle_um: 400,
+        outer_um: 400,
+    };
     let c = generate.run(&paths).unwrap();
     assert_eq!(c.perimeters.len(), 2);
     assert_eq!(c.perimeters[0].range, 0..8);
@@ -180,18 +190,26 @@ fn turns_reach_across_short_edges_and_prefer_recesses() {
             [0, 2000],
         ])],
     };
-    let c = candidates::Generate { nozzle_um: 400 }.run(&paths).unwrap();
+    let c = candidates::Generate {
+        nozzle_um: 400,
+        outer_um: 400,
+    }
+    .run(&paths)
+    .unwrap();
     let at = |xy| c.points.iter().find(|p| p.xy_mm == xy).unwrap();
     let (corner, near, inside) = (at([0., 0.]), at([1., 1.1]), at([1., 1.]));
     close(inside.angle_rad, -std::f32::consts::FRAC_PI_2);
     assert!(near.angle_rad < -1.4 && near.angle_rad > inside.angle_rad);
     assert!(inside.angle_penalty() < corner.angle_penalty());
     assert!(corner.angle_penalty() < at([1., 0.]).angle_penalty());
-    let tiny = candidates::Generate { nozzle_um: 400 }
-        .run(&WallPaths {
-            loops: vec![wall(rect(0, 0, 10, 10))],
-        })
-        .unwrap();
+    let tiny = candidates::Generate {
+        nozzle_um: 400,
+        outer_um: 400,
+    }
+    .run(&WallPaths {
+        loops: vec![wall(rect(0, 0, 10, 10))],
+    })
+    .unwrap();
     assert_eq!(tiny.points.len(), 4);
     assert!(tiny.points.iter().all(|p| p.angle_rad.is_finite()));
 }
@@ -236,6 +254,7 @@ fn actual_height_previous_material_holes_and_empty_layers() {
         &regions,
         0.,
         SETTINGS,
+        widths(),
     );
     let all = Engine::new(1 << 22)
         .evaluate(&stages.scores.all(), &ACTIVE)
@@ -287,7 +306,7 @@ fn occlusion_uses_source_z_and_is_repeatable_across_cold_engines() {
         &[10000],
         vec![vec![rect(0, 0, 1000, 10000), rect(2000, 0, 3000, 10000)]],
     );
-    let stages = build(&source, &walls, &regions, -100., SETTINGS);
+    let stages = build(&source, &walls, &regions, -100., SETTINGS, widths());
     let engine = Engine::new(1 << 22);
     let first = stages.scores.at(LayerId(0));
     let a = engine.evaluate(&first, &ACTIVE).unwrap();
@@ -306,12 +325,64 @@ fn occlusion_uses_source_z_and_is_repeatable_across_cold_engines() {
     let i = a.value.winners[0];
     assert_eq!(a.value.position_mm(i), [0.8, 5., 5.]);
     close(a.value.points[i].visibility, field.at([0.8, 5., 105.]));
-    let moved = build(&source, &walls, &regions, 0., SETTINGS);
-    let run = engine.evaluate(&moved.scores.at(LayerId(0)), &ACTIVE).unwrap();
+    let moved = build(&source, &walls, &regions, 0., SETTINGS, widths());
+    let run = engine
+        .evaluate(&moved.scores.at(LayerId(0)), &ACTIVE)
+        .unwrap();
     assert_eq!(run.stats(&moved.visibility.node).reused, 1);
     assert_eq!(run.stats(&moved.candidates.node).reused, 1);
     assert_eq!(run.stats(&moved.scores.node).computed, 1);
     close(run.value.points[i].visibility, 1.);
+}
+
+#[test]
+fn narrow_loop_uses_regional_flow_for_candidates_support_and_cache_keys() {
+    let tops = [200, 400, 600];
+    let mut narrow = wall(rect(40, 40, 640, 640));
+    narrow.width_um = 379;
+    let walls = stack(
+        &tops,
+        vec![
+            WallPaths {
+                loops: vec![narrow]
+            };
+            3
+        ],
+    );
+    let regions = stack(&tops, vec![vec![rect(0, 0, 680, 680)]; 3]);
+    let mesh = source(Mesh::new());
+    let engine = Engine::new(1 << 20);
+    let evaluate = |outer_um, first_um| {
+        let widths = crate::LineWidths {
+            outer_um,
+            first_um: Some(first_um),
+            ..widths()
+        };
+        let stages = build(&mesh, &walls, &regions, 0., SETTINGS, widths);
+        let run = engine.evaluate(&stages.scores.all(), &ACTIVE).unwrap();
+        (stages, run)
+    };
+    // At 420 µm, a 0.6 mm edge does not exceed four times width².
+    // Its overhang is 0.6 × 0.42 − 0.04 − 0.2 mm.
+    let (_, original) = evaluate(420, 500);
+    assert_eq!(original.value[0].candidates.perimeters[0].width_um, 500);
+    assert_eq!(original.value[1].candidates.perimeters[0].width_um, 420);
+    assert_eq!(original.value[1].points.len(), 4);
+    close(original.value[1].points[0].overhang_mm, 0.012);
+
+    let (stages, edit) = evaluate(379, 500);
+    assert_eq!(edit.value[1].points.len(), 8);
+    close(edit.value[1].points[0].overhang_mm, 0.);
+    assert_eq!(edit.stats(&stages.visibility.node).reused, 1);
+    assert_eq!(edit.stats(&stages.candidates.node).computed, 1);
+    assert_eq!(edit.stats(&stages.scores.node).computed, 2);
+    let (stages, first) = evaluate(379, 450);
+    assert_eq!(first.stats(&stages.scores.node).computed, 1);
+    assert_eq!(first.value[0].candidates.perimeters[0].width_um, 450);
+    let (stages, undo) = evaluate(420, 500);
+    assert_eq!(undo.stats(&stages.candidates.node).computed, 0);
+    assert_eq!(undo.stats(&stages.scores.node).computed, 0);
+    assert_eq!(undo.value.fingerprint(), original.value.fingerprint());
 }
 
 #[test]
@@ -325,7 +396,7 @@ fn stage_keys_follow_effective_settings_and_only_two_outlines() {
         let walls = stack(tops, vec![path.clone(); 4]);
         let mut areas = vec![vec![rect(0, 0, 10000, 10000)]; 4];
         areas[1][0][0][0] += delta;
-        build(&source, &walls, &stack(tops, areas), 0., settings)
+        build(&source, &walls, &stack(tops, areas), 0., settings, widths())
     };
     let tops = [200, 400, 600, 800];
     let stages = build_with(&tops, 0, SETTINGS);

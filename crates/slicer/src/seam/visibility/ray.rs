@@ -2,7 +2,7 @@
 //! Adapted 2026-12-20 from Bambu Studio v02.09.02.62, SeamPlacer.cpp,
 //! Frame, sample_hemisphere_uniform and raycast_visibility. No negative
 //! volumes in the classic single-mesh path.
-use super::Sample;
+use super::{Sample, cross, unit};
 use glam::{DVec3, Vec3, Vec3A};
 use mesh::{Aabb, Mesh};
 
@@ -15,23 +15,27 @@ pub(super) fn cast(mesh: &Mesh, samples: &mut [Sample]) {
         .map(|t| t.map(Vec3::from))
         .collect();
     let tree = Node::build(&mut triangles);
-    // Folding the 5×5 sphere grid over the equator gives duplicate
-    // elevations. Cast the 15 unique directions with multiplicities 2,2,1.
-    let directions: [_; 15] = std::array::from_fn(|i| {
-        let azimuth = std::f32::consts::TAU * ((i / 3) as f32 + 0.5) / 5.;
-        let (sin, cos) = azimuth.sin_cos();
-        let z = [0.8_f32, 0.4, 0.][i % 3];
-        let r = (1. - z * z).sqrt();
-        (Vec3::new(cos * r, sin * r, z), if z == 0. { 1 } else { 2 })
+    // At a grazing edge the two sides of the folded hemisphere can
+    // straddle a face. Keep all 25 samples and Studio's operation order.
+    let directions: [_; 25] = std::array::from_fn(|i| {
+        let step = |k: usize| k as f32 * 0.2 + 0.1;
+        let (sin, cos) = (std::f32::consts::TAU * step(i / 5)).sin_cos();
+        let y = step(i % 5);
+        let r = 2. * (y - y * y).sqrt();
+        Vec3::new(cos * r, sin * r, (1. - 2. * y).abs())
     });
     for sample in samples {
-        let z = sample.normal;
+        sample.visibility = 1.;
+        let z = unit(sample.normal);
+        if z == Vec3::ZERO {
+            // Collinear faces have no frame and cannot occlude a ray.
+            continue;
+        }
         let reference = if z.x.abs() > 0.99 { Vec3::Y } else { Vec3::X };
-        let y = z.cross(reference).normalize();
-        let x = y.cross(z);
-        let origin = sample.position + z * 0.01;
-        let mut blocked = 0;
-        for (local, count) in directions {
+        let y = unit(cross(z, reference));
+        let x = cross(y, z);
+        let origin = sample.position + sample.normal * 0.01;
+        for local in directions {
             let direction = x * local.x + y * local.y + z * local.z;
             let mut first = Hit {
                 distance: f64::INFINITY,
@@ -40,11 +44,24 @@ pub(super) fn cast(mesh: &Mesh, samples: &mut [Sample]) {
             let ray = Ray::new(origin, direction);
             tree.trace(&triangles, &ray, &mut first);
             if first.entering {
-                blocked += count;
+                sample.visibility -= 1. / 25.;
             }
         }
-        sample.visibility = (25 - blocked) as f32 / 25.;
+        sample.visibility = sample.visibility.max(0.);
     }
+}
+
+#[test]
+fn grazing_edge_blocks_only_one_of_two_folded_samples() {
+    let mesh = Mesh::cuboid([-4., -1., 3.], [-3., 1., 4.01]);
+    let mut samples = [Sample {
+        position: Vec3::ZERO,
+        normal: Vec3::Z,
+        visibility: 1.,
+    }];
+    cast(&mesh, &mut samples);
+    // At X = −3, rays 10 and 14 cross on opposite sides of the top face.
+    assert_eq!(samples[0].visibility, 0.96);
 }
 
 type Triangle = [Vec3; 3];

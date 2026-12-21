@@ -90,6 +90,7 @@ impl Stage for Place {
     type Input = (Artifact<Geometry>, Artifact<Vec<ExternalTarget>>);
     type Output = Vec<Point>;
     const NAME: &'static str = "Seam targets";
+    const VERSION: u32 = 2;
 
     fn settings(&self) -> String {
         "External seams and inner wall corners".into()

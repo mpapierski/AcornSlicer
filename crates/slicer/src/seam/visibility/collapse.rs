@@ -4,6 +4,7 @@
 //! contributors). This transient mesh is only for visibility queries.
 //! The submitted mesh remains the source for slicing and validation.
 
+use super::{cross, dot, length, unit};
 use glam::Vec3;
 use mesh::Mesh;
 use std::collections::HashMap;
@@ -34,52 +35,56 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-/// Require two opposite half-edges per edge. An open, inconsistently
-/// wound or non-manifold input can still be sampled without decimation.
-fn neighbors(faces: &[Face]) -> Option<Vec<Face>> {
-    const OPEN: usize = usize::MAX;
-    let mut edges = HashMap::new();
-    let mut adjacent = vec![[OPEN; 3]; faces.len()];
+/// Pair edges in file order as in admesh/connect.cpp. Each connected
+/// fan in admesh/shared.cpp owns a separate vertex, even if the same
+/// coordinates occur in another closed shell. Keep the original mesh
+/// for open or inconsistently wound inputs.
+fn split_fans(vertices: &[Vec3], faces: &mut [Face]) -> Option<(Vec<Vec3>, Vec<Face>)> {
+    let mut unmatched = HashMap::new();
+    let mut opposite = vec![[usize::MAX; 3]; faces.len()];
     for (i, face) in faces.iter().enumerate() {
         for j in 0..3 {
             let (a, b) = (face[j], face[(j + 1) % 3]);
             let edge = (a.min(b), a.max(b));
-            if let Some(first) = edges.insert(edge, 3 * i + j) {
-                let (other, side) = (first / 3, first % 3);
-                if faces[other][side] != b || adjacent[other][side] != OPEN {
+            if let Some(first) = unmatched.remove(&edge) {
+                let (other, side): (usize, usize) = (first / 3, first % 3);
+                if faces[other][side] != b {
                     return None;
                 }
-                adjacent[i][j] = other;
-                adjacent[other][side] = i;
+                opposite[i][j] = first;
+                opposite[other][side] = 3 * i + j;
+            } else {
+                unmatched.insert(edge, 3 * i + j);
             }
         }
     }
-    (2 * edges.len() == 3 * faces.len()).then_some(adjacent)
-}
-
-// Eigen reduces the three coefficients as x + (y + z). Close scores
-// can change the retained endpoint, and with it all later collapses.
-fn dot(a: Vec3, b: Vec3) -> f32 {
-    a.x * b.x + (a.y * b.y + a.z * b.z)
-}
-
-fn length(v: Vec3) -> f32 {
-    dot(v, v).sqrt()
-}
-
-fn unit(v: Vec3) -> Vec3 {
-    let n = length(v);
-    if n > 0. { v / n } else { Vec3::ZERO }
-}
-
-// Match the fused multiply-subtract in arm64 Clang's scalar cross
-// product expressions even on targets without native FMA.
-fn cross(a: Vec3, b: Vec3) -> Vec3 {
-    Vec3::new(
-        a.y.mul_add(b.z, -a.z * b.y),
-        a.z.mul_add(b.x, -a.x * b.z),
-        a.x.mul_add(b.y, -a.y * b.x),
-    )
+    if !unmatched.is_empty() {
+        return None;
+    }
+    // Crossing the outgoing edge and stepping to its end in the other
+    // face is a permutation of the corners. Every cycle is one fan.
+    let mut seen = vec![[false; 3]; faces.len()];
+    let mut fans = Vec::with_capacity(vertices.len());
+    for i in 0..faces.len() {
+        for j in 0..3 {
+            if seen[i][j] {
+                continue;
+            }
+            let id = fans.len();
+            fans.push(vertices[faces[i][j]]);
+            let (mut f, mut k) = (i, j);
+            while !seen[f][k] {
+                seen[f][k] = true;
+                faces[f][k] = id;
+                let other = opposite[f][k];
+                (f, k) = (other / 3, (other % 3 + 1) % 3);
+            }
+        }
+    }
+    for corner in opposite.as_flattened_mut() {
+        *corner /= 3;
+    }
+    Some((fans, opposite))
 }
 
 /// Approximate sharpness by the worst alignment between a vertex
@@ -172,11 +177,11 @@ pub(super) fn proxy(mesh: &Mesh, target: usize) -> Option<Mesh> {
     if mesh.triangle_count() <= target || !mesh.positions.len().is_multiple_of(3) {
         return None;
     }
-    let (vertices, faces) = indexed(mesh)?;
+    let (vertices, mut faces) = indexed(mesh)?;
     if faces.len() <= target {
         return None;
     }
-    let mut adjacent = neighbors(&faces)?;
+    let (vertices, mut adjacent) = split_fans(&vertices, &mut faces)?;
     let scores = scores(&vertices, &faces);
     let mut parent: Vec<_> = (0..vertices.len()).collect();
     let mut gone = vec![false; faces.len()];
@@ -263,6 +268,48 @@ mod tests {
         assert_eq!(proxy(&mesh, 8).unwrap().positions, reduced.positions);
         assert_eq!(mesh.triangle_count(), 12);
         assert!(proxy(&mesh, 12).is_none());
+    }
+
+    #[test]
+    fn touching_solids_retain_independent_vertex_fans() {
+        for z in [0., 4.] {
+            let mut mesh = Mesh::cuboid([0.; 3], [2., 3., 4.]);
+            let other = Mesh::cuboid([2., 3., z], [4., 6., z + 4.]);
+            mesh.positions.extend_from_slice(&other.positions);
+            mesh.normals.extend_from_slice(&other.normals);
+            let original = mesh.positions.clone();
+            let (vertices, mut faces) = indexed(&mesh).unwrap();
+            // The shells meet along one edge, then at a single point.
+            assert_eq!(vertices.len(), if z == 0. { 14 } else { 15 });
+            let (fans, adjacent) = split_fans(&vertices, &mut faces).unwrap();
+            assert_eq!(fans.len(), 16);
+            for (i, face) in faces.iter().enumerate() {
+                assert!(face.iter().all(|v| v / 8 == i / 12));
+                assert!(adjacent[i].iter().all(|f| f / 12 == i / 12));
+            }
+            let a = proxy(&mesh, 16).unwrap();
+            assert_eq!(a.triangle_count(), 16);
+            assert_eq!(proxy(&mesh, 16).unwrap().positions, a.positions);
+            if z == 0. {
+                // Pinned shared vertex traversal and short-edge collapse.
+                assert_eq!(
+                    &a.positions[..3],
+                    &[[4., 3., 0.], [4., 6., 4.], [2., 3., 4.]]
+                );
+                assert_eq!(
+                    &a.positions[45..],
+                    &[[2., 3., 4.], [4., 6., 4.], [2., 6., 4.]]
+                );
+            }
+            assert_eq!(mesh.positions, original);
+        }
+    }
+
+    #[test]
+    fn inconsistent_winding_keeps_the_source_mesh() {
+        let mut mesh = Mesh::cuboid([0.; 3], [1.; 3]);
+        mesh.positions.swap(0, 1);
+        assert!(proxy(&mesh, 8).is_none());
     }
 
     #[test]

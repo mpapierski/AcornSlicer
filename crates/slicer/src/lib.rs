@@ -1515,7 +1515,7 @@ impl Slicer {
                     .map(|c| c.select("Seam contours", |w| &w.seams))
             });
             let seams = (planning.seam == Seam::Aligned && strength.walls > 0).then(|| {
-                seam::build(
+                let stages = seam::build(
                     &mesh,
                     seam_walls.as_ref().unwrap_or(&walls),
                     &regions,
@@ -1524,7 +1524,11 @@ impl Slicer {
                         nozzle_um: planning.bridges.nozzle_um,
                         away_from_overhangs: planning.seam_placement_away_from_overhangs,
                     },
-                )
+                    widths,
+                );
+                reads.bind(&stages.candidates.node, [OuterWidth]);
+                reads.first(&stages.candidates.node, [width_key(OuterWidth, true)]);
+                stages
             });
             let classified = final_walls.zip(&limits);
             let gap_um = planning.seam_gap_um;

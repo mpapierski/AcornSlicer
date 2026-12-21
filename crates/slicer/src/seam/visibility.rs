@@ -17,6 +17,31 @@ use std::hash::{Hash, Hasher};
 const COUNT: usize = 30_000;
 const FACE_TARGET: usize = 16_000;
 
+// Eigen reduces the three coefficients as x + (y + z). Close scores
+// can change the retained endpoint, and with it all later collapses.
+fn dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + (a.y * b.y + a.z * b.z)
+}
+
+fn length(v: Vec3) -> f32 {
+    dot(v, v).sqrt()
+}
+
+fn unit(v: Vec3) -> Vec3 {
+    let n = length(v);
+    if n > 0. { v / n } else { Vec3::ZERO }
+}
+
+// Match the fused multiply-subtract in arm64 Clang's scalar cross
+// product expressions even on targets without native FMA.
+fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3::new(
+        a.y.mul_add(b.z, -a.z * b.y),
+        a.z.mul_add(b.x, -a.x * b.z),
+        a.x.mul_add(b.y, -a.y * b.x),
+    )
+}
+
 struct Sample {
     position: Vec3,
     normal: Vec3,
@@ -80,8 +105,8 @@ fn collect(samples: &[Sample], axis: usize, p: Vec3, radius: f32, sum: &mut [f32
     let (left, rest) = samples.split_at(samples.len() / 2);
     let sample = &rest[0];
     let d = p - sample.position;
-    if d.length_squared() < radius * radius {
-        let weight = radius - d.dot(sample.normal).abs() + (radius - d.length());
+    if dot(d, d) < radius * radius {
+        let weight = radius - dot(d, sample.normal).abs() + (radius - length(d));
         sum[0] += weight * sample.visibility;
         sum[1] += weight;
     }
@@ -101,7 +126,7 @@ impl Stage for SampleMesh {
     type Input = Source;
     type Output = Visibility;
     const NAME: &'static str = "Seam visibility";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     fn settings(&self) -> String {
         format!("{COUNT} surface samples · {FACE_TARGET} face target · 5×5 hemisphere")
@@ -120,7 +145,8 @@ impl Stage for SampleMesh {
         ray::cast(mesh, &mut samples);
         partition(&mut samples, 0);
         let density = COUNT as f32 / area;
-        let radius_mm = (4. / (-0.9_f32.ln() * density * std::f32::consts::PI)).sqrt();
+        let area_mm2 = 4. / (-0.9_f32.ln() * density);
+        let radius_mm = (f64::from(area_mm2) / std::f64::consts::PI).sqrt() as f32;
         Ok(Visibility { samples, radius_mm })
     }
 

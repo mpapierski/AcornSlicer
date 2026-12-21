@@ -314,3 +314,80 @@ and retraction checks. Each build covers 1,715 layers, 859,095 deposits
 and 4,084 bridge moves. Retraction pairs rose from 13,100 to 13,125.
 Both Benchy listings were byte-identical before and after the origin
 change.
+
+## Aligned seam controls
+
+The holder has 50,908 triangular faces. Two geometric edges each occur
+four times. The old visibility stage skipped reduction on this mesh.
+Studio's [edge matching](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/admesh/connect.cpp#L179-L225)
+consumes pairs in file order. Its [fan traversal](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/admesh/shared.cpp#L35-L133)
+assigns distinct vertices to disconnected fans. There are 25,434 unique
+positions and 25,438 fans. An independently exported Studio 3MF confirmed
+that vertex count and the order of the input triangles. Its listing had
+different bytes but the same outer wall openings. All measurements below
+use the original frozen listing.
+
+We compiled the pinned C++ methods with small vector and serial execution
+adapters. The controls isolate individual operations. They do not execute
+Studio's complete import, object transform or ray intersection code.
+
+* With the same coordinates before collapse, all 15,932 expanded
+  triangles matched the Rust proxy byte for byte. Two boxes touching
+  along an edge gave the same 16 triangles after reducing 24 faces.
+  The original mesh remains authoritative for slicing and validation.
+  Open or inconsistently wound meshes still bypass reduction.
+* On that reduced mesh, the previous sampler displaced 311 of 30,000
+  points. [Studio's area map](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/TriangleSetSampling.cpp#L24-L62)
+  keeps the last face at a repeated key. Matching that rule and the
+  vector operations reproduced all sampled positions and normals.
+  Collinear faces retain finite zero normals. A grazing box fixture
+  distinguishes two [hemisphere rays](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/SeamPlacer.cpp#L135-L184)
+  previously counted together. Visibility is 0.96 instead of 1.
+* The [seam search](../crates/slicer/src/seam/index.rs) matched
+  [Studio's traversal](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/KDTreeIndirect.hpp#L80-L185)
+  on 1,642 synthetic queries. Alignment keeps the first tied point.
+  The closest-point lookup for an inset replaces an equal distance.
+  Replaying the holder candidates isolated no change from these ties.
+* [Studio reads external flow from the region](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/SeamPlacer.cpp#L534-L626).
+  With a 0.420 mm regional width and 0.379 mm deposited width, a 0.600 mm
+  edge receives no midpoint. A point 0.040 mm inside the lower material
+  has 0.012 mm of overhang at 0.20 mm layer height. The cache regression
+  covers separate bed and normal width edits, a warm visibility field
+  and undo.
+
+### Results on 28 parts
+
+We held back a cap, coupling, cover and screw before comparing the two
+builds. Both admitted 17 of 28 parts. They blocked the same nine previous
+cases and two more cantilevers, the coupling on layer 61 and cover on
+layer 51. The cap and screw yielded identical files before and after the
+change. Their footprint differences measured 783.762 and 98.915 mm²,
+with travel deltas of +1,162.175 and −41.082 mm. Fourteen of 17 file
+pairs were byte-identical. An isolated visibility build reproduced all
+three changed files byte for byte, before the width and tie corrections.
+
+| Part | Footprint difference mm² before → after | Travel Δ mm before → after | Retraction pairs Δ before → after |
+| --- | ---: | ---: | ---: |
+| Gear | 350.030 → 350.018 | −39.869 → +342.648 | +116 → +149 |
+| Holder | 105.955 → 105.948 | +613.407 → +191.144 | +5 → +2 |
+| Teardrop | 82.481 → 82.482 | +196.755 → +195.746 | −3 → −3 |
+
+The smaller holder travel error conceals two misplaced seams. On layer
+13, both outer wall openings are now near Y 155 mm, while Studio places
+both near Y 115 mm. Their distances to Studio are 39.85 and 43.17 mm.
+Previously the second opening differed by just 0.015 mm.
+
+The gear shows the opposite effect. Its 195 outer wall runs have the
+same visit correspondence in the three listings. The sum of distances
+between their start points and Studio's fell from 2,259.157 to
+381.885 mm. On layer 20, the second run now starts 0.097 mm from
+Studio's opening, previously 30.662 mm. Across the 292 transfers between
+walls, travel rose by 338.030 mm. The change in XY departure after wiping
+accounts for 244.138 mm of that increase. This is why the total alone
+cannot tell us which seam is correct.
+
+All 34 saved part listings passed the independent island, span, contact
+and retraction readers. Each build covers 2,272 layers and 5,067 bridge
+moves. The revised build had 1,253,453 deposits and 14,960 retraction
+pairs, against 1,253,466 and 14,930 previously. The two Benchy listings
+were unchanged.

@@ -15,7 +15,14 @@ fn stages(layers: Vec<Vec<Wall>>) -> SeamStages {
         &tops,
         vec![vec![rect(-20000, -20000, 60000, 60000)]; tops.len()],
     );
-    build(&source(Mesh::new()), &walls, &regions, 0., SETTINGS)
+    build(
+        &source(Mesh::new()),
+        &walls,
+        &regions,
+        0.,
+        SETTINGS,
+        widths(),
+    )
 }
 
 fn elbow([x, y]: Point) -> Wall {
@@ -85,13 +92,21 @@ fn alternative_winner_reaches_more_layers_and_bad_midpoint_yields_to_best_nearby
     assert!(a.layers.iter().all(|l| l[0].position_mm[..2] == [0., 0.]));
 
     // The projected point on layer one is exactly its bottom midpoint.
-    // Both corners are equally good, within four widths. Prefer index 0.
+    // Both corners are equally good, within four widths. Studio visits
+    // the left corner first even if the ring starts on the right.
     let mut paths = vec![vec![wall(rect(0, 0, 2400, 5000))]; 6];
     paths[0] = vec![elbow([1200, 0])];
     let a = evaluate(paths);
     assert_eq!(a.chains[0].seed_layer, LayerId(0));
     assert_eq!(a.layers[0][0].position_mm[..2], [1.2, 0.]);
     assert!(a.layers[1..].iter().all(|l| l[0].candidate == 0));
+
+    let mut ring = rect(0, 0, 2400, 5000);
+    ring.rotate_left(1);
+    let mut paths = vec![vec![wall(ring)]; 6];
+    paths[0] = vec![elbow([1200, 0])];
+    let a = evaluate(paths);
+    assert!(a.layers[1..].iter().all(|l| l[0].candidate == 6));
 }
 
 #[test]
@@ -195,7 +210,14 @@ fn smoothed_midpoints_split_edges_and_preserve_the_tail_gap() {
         .collect();
     let walls = stack(&tops, paths.clone());
     let regions = stack(&tops, vec![vec![rect(3000, -1000, 7000, 1000)]; 8]);
-    let stages = build(&source(Mesh::new()), &walls, &regions, 0., SETTINGS);
+    let stages = build(
+        &source(Mesh::new()),
+        &walls,
+        &regions,
+        0.,
+        SETTINGS,
+        widths(),
+    );
     let run = Engine::new(1 << 20)
         .evaluate(&stages.targets.all(), &ACTIVE)
         .unwrap();

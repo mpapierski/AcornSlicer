@@ -11,6 +11,7 @@ pub struct Perimeter {
     /// Index in WallPaths::loops, preserved by simplification and splitting.
     pub wall: usize,
     pub hole: bool,
+    /// Regional external flow, independent of any narrow-loop adjustment.
     pub width_um: i64,
     /// Half-open range in both Candidates::points and Scores::points.
     pub range: Range<usize>,
@@ -50,15 +51,20 @@ pub struct Candidates {
 #[derive(Hash)]
 pub(super) struct Generate {
     pub nozzle_um: u32,
+    pub outer_um: u32,
 }
 
 impl Stage for Generate {
     type Input = WallPaths;
     type Output = Candidates;
     const NAME: &'static str = "Seam candidates";
+    const VERSION: u32 = 2;
 
     fn settings(&self) -> String {
-        format!("External walls · {} µm angle arms", self.nozzle_um)
+        format!(
+            "{} µm external flow · {} µm angle arms",
+            self.outer_um, self.nozzle_um
+        )
     }
 
     fn run(&self, walls: &WallPaths) -> Result<Candidates> {
@@ -68,7 +74,7 @@ impl Stage for Generate {
             if area == 0 {
                 continue;
             }
-            if self.nozzle_um == 0 || path.width_um <= 0 {
+            if self.nozzle_um == 0 || self.outer_um == 0 || path.width_um <= 0 {
                 return Err("Seam candidates require positive nozzle and wall widths".into());
             }
             // Studio makes even holes CCW before measuring turns. Keep the
@@ -81,13 +87,13 @@ impl Stage for Generate {
             append(
                 &mut result,
                 &ring,
-                path.width_um as f32 / 1000.,
+                self.outer_um as f32 / 1000.,
                 self.nozzle_um as f32 / 1000.,
             );
             result.perimeters.push(Perimeter {
                 wall,
                 hole: area < 0,
-                width_um: path.width_um,
+                width_um: i64::from(self.outer_um),
                 range: start..result.points.len(),
             });
         }

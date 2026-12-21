@@ -96,12 +96,8 @@ impl<'a> Layer<'a> {
             if self.seams[self.perimeter(i)].chain.is_some() {
                 return false;
             }
-            if best.is_none_or(|j| {
-                scores.points[i]
-                    .compare(&scores.points[j])
-                    .then(i.cmp(&j))
-                    .is_lt()
-            }) {
+            // Equal scores keep the first point in Studio's tree traversal.
+            if best.is_none_or(|j| scores.points[i].compare(&scores.points[j]).is_lt()) {
                 best = Some(i);
             }
             true
@@ -245,7 +241,7 @@ impl Stage for Align {
     type Input = LayerStack<Scores>;
     type Output = Alignment;
     const NAME: &'static str = "Seam alignment";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     fn settings(&self) -> String {
         format!("≥{MIN_CHAIN} layers · {WIDTHS} wall widths · {MM_PER_SEGMENT} mm spline segments")

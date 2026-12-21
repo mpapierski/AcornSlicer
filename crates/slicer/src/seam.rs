@@ -28,7 +28,7 @@ fn bits(value: f32) -> u32 {
     if value == 0. { 0 } else { value.to_bits() }
 }
 
-/// Width comes from each external wall, height from the layer schedule.
+/// Angle arms use the nozzle diameter. Flow widths and heights are resolved per layer.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct AlignedSettings {
     pub nozzle_um: u32,
@@ -53,13 +53,25 @@ pub(crate) fn build(
     regions: &LayerPort<Regions>,
     z_offset_mm: f32,
     settings: AlignedSettings,
+    widths: crate::LineWidths,
 ) -> SeamStages {
     let visibility = mesh.then(visibility::SampleMesh);
-    let candidates = walls.map(candidates::Generate {
+    // process_perimeter_polygon reads the region's external flow even on
+    // loops whose deposited width Classic reduced for a narrow island.
+    let generate = |outer_um| candidates::Generate {
         nozzle_um: settings.nozzle_um,
+        outer_um,
+    };
+    let candidates = walls.map_first(
+        generate(widths.first_um.unwrap_or(widths.outer_um)),
+        generate(widths.outer_um),
+    );
+    let outlines = regions
+        .window(-1..=0, Boundary::Empty)
+        .expect("fixed window");
+    let span = walls.context("Seam slice plane", |schedule, id| {
+        schedule.span_um(id).unwrap()
     });
-    let outlines = regions.window(-1..=0, Boundary::Empty).expect("fixed window");
-    let span = walls.context("Seam slice plane", |schedule, id| schedule.span_um(id).unwrap());
     let stage = |away_from_overhangs| score::Evaluate {
         z_offset_bits: bits(z_offset_mm),
         away_from_overhangs,
