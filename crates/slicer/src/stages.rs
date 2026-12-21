@@ -241,6 +241,7 @@ pub struct Perimeters {
     /// Unrounded counterpart of the last centres, used by Classic offsets.
     pub(crate) centres: Artifact<geometry::FineRegions>,
     pub walls: Artifact<WallPaths>,
+    pub(crate) wall_detail: Artifact<crate::classic::WallDetail>,
     /// In Studio mode the last wall centres are retained until gap coverage is known.
     pub interior: Artifact<Regions>,
     pub(crate) residual: Artifact<crate::classic::Residual>,
@@ -462,7 +463,7 @@ impl Stage for Classic {
     type Input = (Artifact<Regions>, Artifact<geometry::FineRegions>);
     type Output = Perimeters;
     const NAME: &'static str = "Walls";
-    const VERSION: u32 = 8;
+    const VERSION: u32 = 9;
     fn settings(&self) -> String {
         if self.count == 0 {
             return "No walls".into();
@@ -524,6 +525,7 @@ impl Stage for Classic {
         };
         Ok(Perimeters {
             centres: Artifact::default(),
+            wall_detail: Artifact::default(),
             last_pitch_um: if self.count > 1 {
                 self.inner.pitch_um
             } else {
@@ -540,6 +542,7 @@ impl Stage for Classic {
             + Normalize::bytes(&p.interior)
             + p.residual.bytes()
             + p.centres.bytes()
+            + p.wall_detail.bytes()
     }
 }
 

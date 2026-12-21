@@ -306,6 +306,8 @@ pub struct WallCurve {
 /// can contain additional coordinates, each covered by a curve record.
 #[derive(Hash)]
 pub struct WallContours {
+    /// Number of loops offered to the fitter on the 10 nm section grid.
+    pub section_loops: usize,
     pub paths: Artifact<WallPaths>,
     pub retained: Artifact<WallPaths>,
     pub seams: Artifact<WallPaths>,
@@ -313,23 +315,30 @@ pub struct WallContours {
 }
 
 #[derive(Hash)]
+pub(crate) struct WallSamples {
+    pub paths: Artifact<WallPaths>,
+    pub detail: Artifact<crate::classic::WallDetail>,
+    pub origin: Point,
+}
+
+#[derive(Hash)]
 pub(crate) struct ClassicResolution(pub WallResolution);
 
 impl Stage for ClassicResolution {
     type Input = (
-        Artifact<WallPaths>,
+        Artifact<WallSamples>,
         Artifact<crate::overhang::WallTransitions>,
     );
     type Output = WallContours;
     const NAME: &'static str = "Simplify Classic walls";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
 
     fn settings(&self) -> String {
-        self.0.settings() + " · fit Classic arcs and verify printable chords"
+        self.0.settings() + " · fit Classic arcs on section samples and verify printable chords"
     }
 
     fn run(&self, (input, cuts): &Self::Input) -> Result<WallContours> {
-        self.fit(input, cuts)
+        self.fit_samples(&input.paths, &input.detail, input.origin, cuts)
     }
 
     fn bytes(out: &WallContours) -> usize {
@@ -343,11 +352,23 @@ impl Stage for ClassicResolution {
 }
 
 impl ClassicResolution {
+    #[cfg(test)]
     fn fit(
         &self,
         input: &WallPaths,
         cuts: &crate::overhang::WallTransitions,
     ) -> Result<WallContours> {
+        self.fit_samples(input, &Default::default(), [0; 2], cuts)
+    }
+
+    fn fit_samples(
+        &self,
+        input: &WallPaths,
+        detail: &crate::classic::WallDetail,
+        origin: Point,
+        cuts: &crate::overhang::WallTransitions,
+    ) -> Result<WallContours> {
+        let mut section_loops = 0;
         let seams = self.0.run(input)?;
         let tolerance = self.0.max_deviation_um;
         let fits = input
@@ -358,14 +379,27 @@ impl ClassicResolution {
                 if tolerance == 0 || w.width_um <= 2 * i64::from(tolerance) || w.points.len() <= 3 {
                     return Vec::new();
                 }
-                let mut closed = w.points.clone();
+                // The raw loop and the support cuts stay on the object
+                // grid. Only unambiguous cycles have a matching native
+                // sample for every index, including the closing edge.
+                let restored = detail.restore(i, &w.points, origin);
+                let native = restored.is_some();
+                section_loops += usize::from(native);
+                let mut closed = restored.unwrap_or_else(|| w.points.clone());
                 closed.push(closed[0]);
                 let mut start = 0;
                 let mut fits = Vec::new();
                 for end in cuts.for_wall(i).chain(std::iter::once(w.points.len())) {
-                    for mut fit in
-                        crate::classic::wall_arcs(&closed[start..=end], f64::from(tolerance))
-                    {
+                    let segment = &closed[start..=end];
+                    let arcs = if native {
+                        crate::classic::fine_wall_arcs(segment, f64::from(tolerance))
+                    } else {
+                        crate::classic::wall_arcs(segment, f64::from(tolerance))
+                    };
+                    for mut fit in arcs {
+                        if native {
+                            fit.translate_ticks(origin);
+                        }
                         fit.start += start;
                         fit.end += start;
                         fits.push(fit);
@@ -380,6 +414,7 @@ impl ClassicResolution {
         })?);
         let (paths, curves) = project(input, &retained, &fits, f64::from(tolerance));
         Ok(WallContours {
+            section_loops,
             paths,
             retained,
             seams: Artifact::new(seams),

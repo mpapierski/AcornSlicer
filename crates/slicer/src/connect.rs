@@ -5,7 +5,7 @@
 //!
 //! The Infill port supplies object-aligned, clipped scanlines. Here we
 //! intersect those rows with two offsets and walk the contour graph.
-//! Insets and crossings stay on the working grid until the walk.
+//! Insets and crossings stay on the working grid through fitting.
 //! Extrusion chains use object-local micrometres. Whole-chain routing,
 //! machine policy and G-code are independent downstream stages.
 mod fit;
@@ -280,6 +280,22 @@ pub struct SparseWalk {
     pub on_lattice: bool,
     pub paths: Artifact<ConnectedInfill>,
     returns: Vec<Return>,
+    // The projected paths above remain the independent input for routing
+    // and seams. Only Fit consumes the original crossings and free ends.
+    native: Option<Box<NativeWalk>>,
+}
+
+#[derive(Hash)]
+struct NativeWalk {
+    paths: ConnectedInfill,
+    returns: Vec<Return>,
+    frame: RowFrame,
+}
+
+#[derive(Clone, Copy, Hash)]
+struct RowFrame {
+    across: usize,
+    shift: i64,
 }
 
 #[derive(Hash, Clone, Copy)]
@@ -312,7 +328,7 @@ impl Stage for Walk {
         Option<Artifact<SparseContours>>,
         Option<SparseGrid>,
     );
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     type Output = SparseWalk;
     const NAME: &'static str = "Sparse walk";
     fn settings(&self) -> String {
@@ -335,6 +351,7 @@ impl Stage for Walk {
         };
         Ok(SparseWalk {
             on_lattice: false,
+            native: None,
             paths: Artifact::new(paths),
             returns,
         })
@@ -343,6 +360,11 @@ impl Stage for Walk {
         size_of::<SparseWalk>()
             + ConnectInfill::bytes(&out.paths)
             + out.returns.capacity() * size_of::<Return>()
+            + out.native.as_ref().map_or(0, |raw| {
+                size_of::<NativeWalk>() - size_of::<ConnectedInfill>()
+                    + ConnectInfill::bytes(&raw.paths)
+                    + raw.returns.capacity() * size_of::<Return>()
+            })
     }
 }
 

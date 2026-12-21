@@ -26,8 +26,22 @@ fn clipped(bank: &[Ring], chains: &[Ring], voting: bool) -> Result<Vec<Segment>>
         redirect(&mut pieces, &subset);
     }
     align(&mut pieces, &mut joins);
-    Ok(pieces
-        .iter()
+    let order = if voting && !joins.is_empty() {
+        let continued: Vec<_> = bounds
+            .into_iter()
+            .filter(|b| carries_side(bank, b, &pieces, &joins))
+            .collect();
+        if !continued.is_empty() {
+            // The piece at the turn has already been reversed. Match only
+            // the unchanged, unique pieces farther down the same bound.
+            redirect(&mut pieces, &geometry::clip_guides(bank, &continued)?);
+        }
+        joined_order(&pieces, &joins)
+    } else {
+        None
+    };
+    Ok((0..pieces.len())
+        .map(|i| &pieces[order.as_ref().map_or(i, |indices| indices[i])])
         .flat_map(|run| run.array_windows().copied())
         .filter(|[a, b]| a != b)
         .collect())
@@ -220,6 +234,102 @@ fn sweeps(chains: &[Ring], joins: &mut Joins, mut flips: Option<&mut Vec<Ring>>)
         out.push(orient(chain, start, chain.len() - 1, flips.as_deref_mut()));
     }
     out
+}
+
+// Clipper 6 AppendPolygon transfers the surviving side to the other
+// active edge of the absorbed record. If the descending arm is cut after
+// the turn, IntersectEdges clears its output index but preserves its side
+// for later entries. A cut before the merge leaves no edge to update.
+// Restrict this to a terminal bound, with no second turn to resolve.
+fn carries_side(bank: &[Ring], bound: &[Point], pieces: &[Ring], joins: &Joins) -> bool {
+    let last = bound.len() - 1;
+    let forward = bound[0][1] > bound[last][1];
+    let (turn, next, end) = if forward {
+        (bound[0], bound[1], bound[last])
+    } else {
+        (bound[last], bound[last - 1], bound[0])
+    };
+    let Some(&[a, b]) = joins.get(&turn).map(Vec::as_slice) else {
+        return false;
+    };
+    if a == b || turn[1] == end[1] || joins.contains_key(&end) {
+        return false;
+    }
+    [a, b].into_iter().any(|id| {
+        let part = &pieces[id];
+        if part.len() < 2 {
+            return false;
+        }
+        let last = part.len() - 1;
+        let (p, q, exit, before_exit) = if forward {
+            (part[last], part[last - 1], part[0], part[1])
+        } else {
+            (part[0], part[1], part[last], part[last - 1])
+        };
+        // A reversed edge at the join identifies the absorbed bound.
+        if p != turn || q != next || exit == end {
+            return false;
+        }
+        if exit[1] != p[1] {
+            return exit[1] < p[1];
+        }
+        // Only resolve equal Y for a point maximum followed by a cut
+        // through a horizontal bank edge. A sloped crossing can round
+        // to the same Y, and two horizontal events may interleave.
+        before_exit[1] > p[1]
+            && next[1] > p[1]
+            && bank
+                .iter()
+                .flat_map(|r| geometry::edges(r))
+                .any(|[[x, y], [u, v]]| {
+                    y == p[1] && v == p[1] && x.min(u) < exit[0] && exit[0] < x.max(u)
+                })
+    })
+}
+
+// Clipper 6 AppendPolygon keeps the earlier output slot. BuildResult2
+// enumerates each surviving record as one path, so edges on the far
+// side of a turn precede later records even if the sweep found them
+// afterward. This order resolves equal nearest-guide distances.
+// Only permute complete, already oriented records. Never add a link.
+fn joined_order(pieces: &[Ring], joins: &Joins) -> Option<Vec<usize>> {
+    let neighbor = |i: usize, before: bool| {
+        let path = &pieces[i];
+        let p = if before { path[0] } else { *path.last()? };
+        let &[a, b] = joins.get(&p)?.as_slice() else {
+            return None;
+        };
+        let other = if a == i { b } else { a };
+        let next = &pieces[other];
+        let q = if before { *next.last()? } else { next[0] };
+        (p == q).then_some(other)
+    };
+    let mut seen = vec![false; pieces.len()];
+    let mut order = Vec::with_capacity(pieces.len());
+    for first in 0..pieces.len() {
+        if seen[first] {
+            continue;
+        }
+        let mut i = first;
+        while let Some(prev) = neighbor(i, true) {
+            if prev == first || seen[prev] {
+                return None;
+            }
+            i = prev;
+        }
+        loop {
+            if seen[i] {
+                return None;
+            }
+            seen[i] = true;
+            order.push(i);
+            let Some(next) = neighbor(i, false) else {
+                break;
+            };
+            i = next;
+        }
+    }
+    Some(order)
 }
 
 // Skip ambiguous coincident pieces, including duplicates in the opposite
@@ -484,6 +594,81 @@ mod tests {
                 [[7000, 1000], [10000, 1000]]
             ]
         );
+    }
+
+    fn two_peaks() -> Ring {
+        vec![
+            [4000, 6000],
+            [5000, 6000],
+            [3000, 4000],
+            [2000, 5000],
+            [1000, 5000],
+            [1000, 1000],
+            [6000, 1000],
+        ]
+    }
+
+    #[test]
+    fn only_a_bound_still_active_at_the_turn_inherits_its_side_after_a_hole() {
+        let mut path = two_peaks();
+        for _ in 0..2 {
+            for y in [3999, 4000, 4001] {
+                let hole = vec![[500, y], [1500, y], [1500, 500], [500, 500]];
+                let masks = [bank(0), hole];
+                let paths = std::slice::from_ref(&path);
+                let mut voted = clipped(&masks, paths, true).unwrap();
+                let mut built = clip(&masks, paths).unwrap();
+                let tail = [[1500, 1000], [6000, 1000]];
+                assert!(built.contains(&tail));
+                assert!(voted.contains(&if y > 4000 { tail } else { [tail[1], tail[0]] }));
+                for edges in [&mut voted, &mut built] {
+                    for edge in edges.iter_mut() {
+                        edge.sort_unstable();
+                    }
+                    edges.sort_unstable();
+                }
+                assert_eq!(voted, built);
+            }
+            path.reverse();
+        }
+    }
+
+    #[test]
+    fn a_horizontal_exit_at_the_same_level_as_a_horizontal_turn_can_come_first() {
+        for y in [5999, 6000, 6001] {
+            let path = vec![
+                [4000, 7000],
+                [1000, 7000],
+                [1000, 6000],
+                [4000, 6000],
+                [4500, 6600],
+                [8000, 6600],
+                [8300, y],
+                [11000, y],
+                [11000, 4000],
+                [1000, 4000],
+            ];
+            let result = clipped(&[bank(0)], &[path], true).unwrap();
+            let [a, b] = [[1000, 4000], [10000, 4000]];
+            assert!(result.contains(&if y < 6000 { [b, a] } else { [a, b] }));
+        }
+    }
+
+    #[test]
+    fn clipped_bounds_are_visited_in_the_surviving_record() {
+        let path = two_peaks();
+        let separate = vec![[6500, 5500], [8500, 5500]];
+        let mut expected = path
+            .array_windows()
+            .rev()
+            .map(|&[a, b]| [b, a])
+            .collect::<Vec<_>>();
+        expected.push([[8500, 5500], [6500, 5500]]);
+        let mut input = [path, separate];
+        for _ in 0..2 {
+            assert_eq!(clipped(&[bank(0)], &input, true).unwrap(), expected);
+            input[0].reverse();
+        }
     }
 
     #[test]

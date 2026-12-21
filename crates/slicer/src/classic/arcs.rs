@@ -10,6 +10,22 @@ use std::f64::consts::TAU;
 
 // Circle.hpp: DEFAULT_ARC_LENGTH_PERCENT_TOLERANCE.
 const LENGTH_TOLERANCE: f64 = 0.05;
+const SCALE: f64 = geometry::FinePolygons::UNITS_PER_UM as f64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Grid {
+    Object,
+    Section,
+}
+
+impl Grid {
+    fn units_per_um(self) -> f64 {
+        match self {
+            Self::Object => 1.,
+            Self::Section => SCALE,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Circle {
@@ -18,14 +34,38 @@ struct Circle {
 }
 
 impl Circle {
-    fn through(a: Point, b: [f64; 2], c: Point) -> Option<Self> {
+    fn through(a: Point, b: [f64; 2], c: Point, grid: Grid) -> Option<Self> {
         let [x, y] = xy(a);
         let [u, v] = geometry::sub(b, [x, y]);
         let [r, s] = geometry::sub(xy(c), [x, y]);
         let determinant = u * s - v * r;
         // The parallelism threshold is twice the triangle area, in µm².
-        if determinant.abs() <= 100. {
+        let scale = grid.units_per_um();
+        if determinant.abs() <= 100. * scale * scale {
             return None;
+        }
+        // Circle::try_create_circle evaluates the absolute determinants
+        // in mesh-centred ticks. Replacing them by a relative calculation
+        // can move a half-tick centre to the other side of a rounding tie.
+        if grid == Grid::Section {
+            let [bx, by] = b;
+            let [cx, cy] = xy(c);
+            let area = x * (by - cy) - y * (bx - cx) + bx * cy - cx * by;
+            if area.abs() < 10. {
+                return None;
+            }
+            let a2 = x * x + y * y;
+            let b2 = bx * bx + by * by;
+            let c2 = cx * cx + cy * cy;
+            let px = -(a2 * (cy - by) + b2 * (y - cy) + c2 * (by - y)) / (2. * area);
+            let py = -(a2 * (bx - cx) + b2 * (cx - x) + c2 * (x - bx)) / (2. * area);
+            let dx = px - x;
+            let dy = py - y;
+            let radius = (dx * dx + dy * dy).sqrt();
+            return (radius <= 2_000_000. * scale).then_some(Self {
+                center: [px.round_ties_even(), py.round_ties_even()],
+                radius,
+            });
         }
         let l = u * u + v * v;
         let m = r * r + s * s;
@@ -35,15 +75,14 @@ impl Circle {
         // Point. Point(double, double) uses lrint on Studio's 10 nm grid.
         // Keep the relative calculation stable under object translation.
         let radius = dx.hypot(dy);
-        let scale = geometry::FinePolygons::UNITS_PER_UM as f64;
-        let stored = |v: f64| (v * scale).round_ties_even() / scale;
-        (radius <= 2_000_000.).then_some(Self {
-            center: [x + stored(dx), y + stored(dy)],
+        let stored = |a: f64, d: f64| a + (d * SCALE).round_ties_even() / SCALE;
+        (radius <= 2_000_000. * scale).then_some(Self {
+            center: [stored(x, dx), stored(y, dy)],
             radius,
         })
     }
 
-    fn error(self, points: &[Point], tolerance: f64) -> Option<f64> {
+    fn error(self, points: &[Point], tolerance: f64, grid: Grid) -> Option<f64> {
         let mut sum = 0.;
         let mut check = |d: f64| {
             let e = d - self.radius;
@@ -63,8 +102,22 @@ impl Circle {
                 check(u.hypot(v))?;
             }
             let t = -(u * x + v * y) / (x * x + y * y);
-            if t > 0. && t < 1. {
-                check((u + x * t).hypot(v + y * t))?;
+            match grid {
+                Grid::Section => {
+                    // Circle::get_closest_perpendicular_point excludes
+                    // near-end hits and assigns each projected coordinate
+                    // to coord_t (truncation in the mesh-centred frame).
+                    const ZERO_TOLERANCE: f64 = 0.000005;
+                    if t >= ZERO_TOLERANCE && 1. - t >= ZERO_TOLERANCE {
+                        let dx = (a[0] as f64 + x * t).trunc() - self.center[0];
+                        let dy = (a[1] as f64 + y * t).trunc() - self.center[1];
+                        check(dx.hypot(dy))?;
+                    }
+                }
+                Grid::Object if t > 0. && t < 1. => {
+                    check((u + x * t).hypot(v + y * t))?;
+                }
+                Grid::Object => {}
             }
         }
         Some(sum)
@@ -72,20 +125,26 @@ impl Circle {
 
     // Studio tries a central sample first, then the least squared error
     // among circles through another vertex and the two fixed endpoints.
-    fn fit(points: &[Point], tolerance: f64) -> Option<Self> {
+    fn fit(points: &[Point], tolerance: f64, grid: Grid) -> Option<Self> {
         let n = points.len();
         let k = n / 2;
         let candidate = |q| {
-            let circle = Self::through(points[0], q, points[n - 1])?;
-            Some((circle, circle.error(points, tolerance)?))
+            let circle = Self::through(points[0], q, points[n - 1], grid)?;
+            Some((circle, circle.error(points, tolerance, grid)?))
         };
         if n == 3 {
             return candidate(xy(points[k])).map(|v| v.0);
         }
         let other = if n.is_multiple_of(2) { k } else { k + 1 };
-        // The central estimate is defined on Studio's finer grid.
-        // Keep a midpoint between integer samples at half-micron precision.
-        let m = std::array::from_fn(|i| (points[k - 1][i] + points[other][i]) as f64 * 0.5);
+        // The tagged Point division is integral on the section grid.
+        // Half a micron is representable on that grid without rounding.
+        let m = std::array::from_fn(|i| {
+            let sum = points[k - 1][i] + points[other][i];
+            match grid {
+                Grid::Section => (sum / 2) as f64,
+                Grid::Object => sum as f64 * 0.5,
+            }
+        });
         if let Some((circle, _)) = candidate(m) {
             return Some(circle);
         }
@@ -108,8 +167,8 @@ struct Arc {
     sweep: f64,
 }
 impl Arc {
-    fn fit(points: &[Point], tolerance: f64) -> Option<Self> {
-        let circle = Circle::fit(points, tolerance)?;
+    fn fit(points: &[Point], tolerance: f64, grid: Grid) -> Option<Self> {
+        let circle = Circle::fit(points, tolerance, grid)?;
         let start = circle.angle(points[0]).rem_euclid(TAU);
         let end = circle.angle(*points.last()?).rem_euclid(TAU);
         let mid = circle.angle(points[points.len() / 2]).rem_euclid(TAU);
@@ -196,10 +255,10 @@ impl Arc {
     }
 }
 
-fn longest_arc(points: &[Point], i: usize, tol: f64) -> Option<(usize, Arc)> {
+fn longest_arc(points: &[Point], i: usize, tol: f64, grid: Grid) -> Option<(usize, Arc)> {
     let mut best = None;
     for j in i + 2..points.len() {
-        let Some(arc) = Arc::fit(&points[i..=j], tol) else {
+        let Some(arc) = Arc::fit(&points[i..=j], tol, grid) else {
             break;
         };
         best = Some((j, arc));
@@ -214,6 +273,14 @@ pub(crate) struct WallArc {
 }
 
 impl WallArc {
+    /// Restore the object frame after fitting on the mesh-centred
+    /// section grid. The public curve and chord checks use µm.
+    pub(crate) fn translate_ticks(&mut self, offset: Point) {
+        for (c, x) in self.arc.circle.center.iter_mut().zip(offset) {
+            *c += x as f64 / SCALE;
+        }
+    }
+
     pub fn center_nm(&self) -> [i64; 2] {
         self.arc.circle.center.map(|c| (c * 1000.).round() as i64)
     }
@@ -240,7 +307,7 @@ impl WallArc {
                 .all(|[a, b]| length(*a, *b) >= minimum)
                 .then_some(path)
         })?;
-        self.arc.circle.error(&chords, tolerance)?;
+        self.arc.circle.error(&chords, tolerance, Grid::Object)?;
         follows(span, &chords, tolerance).then_some(chords)
     }
 
@@ -256,10 +323,24 @@ impl WallArc {
 // keep arc endpoints, then apply Douglas–Peucker within each piece of the
 // stored polyline. Preserve those cuts for wall contacts and wipe planning.
 pub(crate) fn wall_arcs(points: &[Point], tolerance: f64) -> Vec<WallArc> {
+    fit_arcs(points, tolerance, Grid::Object)
+}
+
+/// Preserve indices on the 10 nm section lattice until the complete
+/// greedy fit has been chosen. Return circles in the printable units.
+pub(crate) fn fine_wall_arcs(points: &[Point], tolerance_um: f64) -> Vec<WallArc> {
+    fit_arcs(points, tolerance_um * SCALE, Grid::Section)
+}
+
+fn fit_arcs(points: &[Point], tolerance: f64, grid: Grid) -> Vec<WallArc> {
     let mut arcs = Vec::new();
     let mut i = 0;
     while i + 2 < points.len() {
-        if let Some((end, arc)) = longest_arc(points, i, tolerance) {
+        if let Some((end, mut arc)) = longest_arc(points, i, tolerance, grid) {
+            if grid == Grid::Section {
+                arc.circle.center = arc.circle.center.map(|c| c / SCALE);
+                arc.circle.radius /= SCALE;
+            }
             arcs.push(WallArc { start: i, end, arc });
             i = end;
         } else {
@@ -286,7 +367,7 @@ fn smooth(points: &[Point], tol: f64, out: &mut Ring) {
     let mut i = 0;
     let mut linear = 0;
     while i + 1 < points.len() {
-        if let Some((j, arc)) = longest_arc(points, i, tol) {
+        if let Some((j, arc)) = longest_arc(points, i, tol, Grid::Object) {
             straight(&points[linear..=i], tol, out);
             let original = &points[i..=j];
             if let Some(p) = arc.gap_chords(original, tol) {
@@ -414,11 +495,43 @@ pub(super) fn fit(path: &GapPath, tolerance: u32) -> GapPath {
 mod tests {
     use super::*;
     #[test]
+    fn a_single_section_tick_changes_the_arc_before_projection() {
+        // v02.09.02.62 Circle.cpp and ArcFitter.cpp, 12 µm resolution.
+        // Both profiles project to the same three points in µm.
+        let profile = |h| [[-52000, 0], [0, h], [52000, 1]];
+        let before = profile(4788);
+        let after = profile(4789);
+        let rounded = |path: [Point; 3]| path.map(|p| p.map(|x| (x as f64 / SCALE).round() as i64));
+        assert_eq!(rounded(before), rounded(after));
+        let fits = fine_wall_arcs(&before, 12.);
+        assert_eq!(fits.len(), 1);
+        assert_eq!((fits[0].start, fits[0].end), (0, 2));
+        assert_eq!(fits[0].center_nm(), [30, -2800080]);
+        assert_eq!(fits[0].sweep_urad(), -367234);
+        assert!(fine_wall_arcs(&after, 12.).is_empty());
+        assert!(wall_arcs(&rounded(before), 12.).is_empty());
+    }
+
+    #[test]
+    fn mesh_frame_determinant_precedes_the_half_tick_centre_tie() {
+        // The tagged non-contracted expression yields 365000.5000000002.
+        // Computing the relative centre first gives exactly 365000.5.
+        let path = [[1000000, 200000], [1009603, 365000], [1000000, 530001]];
+        let mut fits = fine_wall_arcs(&path, 40.);
+        assert_eq!(fits.len(), 1);
+        assert_eq!(fits[0].center_nm(), [-4127330, 3650010]);
+        assert_eq!(fits[0].sweep_urad(), 232537);
+        fits[0].translate_ticks([-1_000_000, -200_000]);
+        assert_eq!(fits[0].center_nm(), [-14127330, 1650010]);
+        assert_eq!(fits[0].sweep_urad(), 232537);
+    }
+
+    #[test]
     fn fitting_a_half_grid_midpoint_is_invariant_under_translation() {
         let samples = [[-500, 0], [-250, 16], [280, 17], [500, 0]];
         let shifted = samples.map(|[x, y]| [x, y - 100]);
-        let a = Circle::fit(&samples, 12.).unwrap();
-        let b = Circle::fit(&shifted, 12.).unwrap();
+        let a = Circle::fit(&samples, 12., Grid::Object).unwrap();
+        let b = Circle::fit(&shifted, 12., Grid::Object).unwrap();
         // The middle samples average to +16.5 and -83.5 respectively.
         // Truncating toward zero before fitting changes the radius.
         assert!((a.radius - b.radius).abs() < 1e-8);
@@ -453,7 +566,7 @@ mod tests {
                     (39.9962, 40.70, 1176.704225352),
                     (40., 40.70, 1176.704225352),
                 ] {
-                    let circle = Arc::fit(&curve, tol).unwrap().circle;
+                    let circle = Arc::fit(&curve, tol, Grid::Object).unwrap().circle;
                     assert!((circle.center[0] - sign as f64 * center).abs() < 1e-8);
                     assert_eq!(circle.center[1], 0.);
                     assert!((circle.radius - radius).abs() < 1e-8);
@@ -508,7 +621,7 @@ mod tests {
                 [c, s].map(|v| (1000. * v).round() as i64)
             })
             .collect();
-        let arc = Arc::fit(&points, 12.).unwrap();
+        let arc = Arc::fit(&points, 12., Grid::Object).unwrap();
         let fitted = arc.gap_chords(&points, 12.).unwrap();
         assert_eq!(fitted.first(), points.first());
         assert_eq!(fitted.last(), points.last());
@@ -521,7 +634,7 @@ mod tests {
         assert!(arc.sweep > 0.);
         let mut reversed = points;
         reversed.reverse();
-        assert!(Arc::fit(&reversed, 12.).unwrap().sweep < 0.);
+        assert!(Arc::fit(&reversed, 12., Grid::Object).unwrap().sweep < 0.);
     }
 
     #[test]
@@ -573,7 +686,7 @@ mod tests {
     #[test]
     fn a_fold_is_not_a_short_straight_section() {
         let points = [[0, 0], [1000, 0], [0, 1]];
-        assert!(Arc::fit(&points, 12.).is_none());
+        assert!(Arc::fit(&points, 12., Grid::Object).is_none());
         let mut fitted = vec![points[0]];
         smooth(&points, 12., &mut fitted);
         assert_eq!(fitted, points);

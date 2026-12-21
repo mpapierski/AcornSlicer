@@ -59,10 +59,21 @@ pub(super) fn floating(lines: &[Pass]) -> Vec<usize> {
     }
     let before = predecessors(lines);
     let mut seen = vec![false; lines.len()];
-    let mut position = lines[0].samples[0].p;
+    // connectJunctions appends odd arms in quad order. Use the first
+    // contributing site for the floating start and distance ties. Keep
+    // trace order within one site and across loops or unknown visits.
+    let mut sources: Vec<_> = (0..lines.len()).collect();
+    for ranked in sources.split_mut(|&i| lines[i].arm_visit.is_none()) {
+        for siblings in ranked.chunk_by_mut(|&a, &b| lines[a].depth == lines[b].depth) {
+            siblings.sort_by_key(|&i| lines[i].arm_visit);
+        }
+    }
+    let mut position = lines[sources[0]].samples[0].p;
     let mut order = Vec::with_capacity(lines.len());
     while order.len() < lines.len() {
-        let i = (0..lines.len())
+        let i = sources
+            .iter()
+            .copied()
             .filter(|&i| !seen[i] && before[i].iter().all(|&j| seen[j]))
             .min_by_key(|&i| {
                 let samples = &lines[i].samples;

@@ -4,8 +4,11 @@
 //! Prusa Research and contributors). Cache the fine offset boundaries privately.
 //! Paths and inspectable masks use the object’s micrometre grid.
 mod arcs;
-pub(crate) use arcs::{WallArc, follows, wall_arcs};
+pub(crate) use arcs::{WallArc, fine_wall_arcs, follows, wall_arcs};
 mod axis;
+mod detail;
+use detail::WallScan;
+pub(crate) use detail::WallDetail;
 mod paths;
 mod trace;
 pub use trace::GapTrace;
@@ -162,7 +165,7 @@ pub(crate) fn perimeters(
     let width = c.outer.width_um as f64;
     let pitch = c.outer.pitch_um as f64;
     let mut residual = Residual::default();
-    let mut loops = vec![];
+    let mut walls = WallScan::default();
     let mut last = vec![];
     // Small-loop eligibility is per island. A large neighbour must not
     // prevent a detached sliver from receiving a reduced outer width.
@@ -197,37 +200,21 @@ pub(crate) fn perimeters(
             let centres = precise.polygons().miter(-(w as f64) / 2.)?.grid();
             let outer = centres.polygons().into_regions()?;
             if narrow {
-                loops.extend(
-                    geometry::scan_contours(&outer)?
-                        .into_iter()
-                        .map(|points| Wall {
-                            depth: 0,
-                            width_um: w,
-                            points,
-                        }),
-                );
+                walls.append(&outer, &centres, 0, w)?;
                 continue;
             }
             (outer, w, centres)
         };
         // Keep masks canonical. Wall traversal and inner seam ownership
         // use the opening returned by the polygon scan, even for holes.
+        walls.append(&outer, &centres, 0, width_um)?;
         last.push(centres);
-        loops.extend(
-            geometry::scan_contours(&outer)?
-                .into_iter()
-                .map(|points| Wall {
-                    depth: 0,
-                    width_um,
-                    points,
-                }),
-        );
     }
     inner_walls(
         c.outer,
         c.inner,
         c.count,
-        loops,
+        walls,
         FineRegions::combine(last),
         residual,
         s.correction,
@@ -238,7 +225,7 @@ fn inner_walls(
     outer: Line,
     inner: Line,
     count: u8,
-    mut loops: Vec<Wall>,
+    mut walls: WallScan,
     mut centres: FineRegions,
     mut residual: Residual,
     correction: PitchCorrection,
@@ -257,15 +244,7 @@ fn inner_walls(
         if !step.gaps.is_empty() {
             residual.between.push(step.gaps);
         }
-        loops.extend(
-            geometry::scan_contours(&step.paths)?
-                .into_iter()
-                .map(|points| Wall {
-                    depth,
-                    width_um: inner.width_um,
-                    points,
-                }),
-        );
+        walls.append(&step.paths, &centres, depth, inner.width_um)?;
         last = step.paths;
     }
     Ok(Perimeters {
@@ -275,7 +254,8 @@ fn inner_walls(
         } else {
             inner.pitch_um
         },
-        walls: Artifact::new(WallPaths { loops }),
+        walls: Artifact::new(WallPaths { loops: walls.loops }),
+        wall_detail: Artifact::new(walls.detail),
         interior: Artifact::new(last),
         residual: Artifact::new(residual),
     })

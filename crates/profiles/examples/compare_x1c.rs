@@ -558,6 +558,8 @@ fn wall_error(report: &Report) -> Result<Value, String> {
     let mut splits = 0;
     let mut split_error = 0_f64;
     let mut fitted = 0_usize;
+    let mut loops = 0_usize;
+    let mut section_loops = 0_usize;
     let mut sampled = 0_usize;
     let mut curve_error = 0_f64;
     let mut maximum = 0_f64;
@@ -577,6 +579,7 @@ fn wall_error(report: &Report) -> Result<Value, String> {
             let count =
                 |paths: &slicer::WallPaths| paths.loops.iter().map(|w| w.points.len()).sum::<usize>();
             original += count(raw);
+            loops += raw.loops.len();
             sampled += count(out);
             let base = if let Some(port) = &b.wall_contours {
                 let fits = report
@@ -584,6 +587,7 @@ fn wall_error(report: &Report) -> Result<Value, String> {
                     .layer_output(port, layer)
                     .ok_or("Missing Classic contours")?;
                 fitted += fits.curves.len();
+                section_loops += fits.section_loops;
                 curve_error = curve_error.max(curves::check(raw, fits, out)?);
                 &fits.retained
             } else {
@@ -612,9 +616,13 @@ fn wall_error(report: &Report) -> Result<Value, String> {
             "Wall deviation {maximum} µm exceeds configured tolerance"
         ));
     }
-    Ok(
-        json!({"original_segments": original, "retained_segments": kept, "curves": fitted, "max_curve_error_um": curve_error, "printable_segments": sampled, "max_deviation_um": maximum,"splits":splits,"max_split_error_um":split_error}),
-    )
+    Ok(json!({
+        "loops": loops, "section_loops": section_loops,
+        "original_segments": original, "retained_segments": kept,
+        "curves": fitted, "max_curve_error_um": curve_error,
+        "printable_segments": sampled, "max_deviation_um": maximum,
+        "splits": splits, "max_split_error_um": split_error,
+    }))
 }
 
 // Check the deposited paths independently of the polygon-based direction

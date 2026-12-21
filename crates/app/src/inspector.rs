@@ -2121,7 +2121,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     .child(prop_row("Turn selection", if paths.on_lattice { "10 nm grid" } else { "1 µm grid" }))
                     .child(prop_row("Contour turns", paths.paths.turns.to_string()))
                     .child(prop_row("Original segments", paths.paths.segments().count().to_string()))
-                    .child(hint("The sweep chooses turns before wall clearance. Fit sparse paths restores free ends where a return cannot be printed safely."));
+                    .child(hint("Fit sparse paths uses the original crossings when available. It checks the printed chords against the walls and restores both free ends if a turn fails."));
                 info = walls::sparse_paths(info, &paths.paths, None);
             }
         }

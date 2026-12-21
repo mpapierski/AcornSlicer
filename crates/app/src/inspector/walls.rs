@@ -115,7 +115,16 @@ pub(super) fn transitions(
 
 pub(super) fn curves(info: Div, contours: &slicer::WallContours) -> Div {
     let count = contours.curves.len();
-    let info = info.child(prop_row("Fitted arcs", group_thousands(count)));
+    let info = info
+        .child(prop_row(
+            "Loops sampled at 10 nm",
+            format!(
+                "{} / {}",
+                group_thousands(contours.section_loops),
+                group_thousands(contours.paths.loops.len())
+            ),
+        ))
+        .child(prop_row("Fitted arcs", group_thousands(count)));
     if count == 0 {
         return info;
     }

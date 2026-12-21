@@ -61,7 +61,7 @@ impl Stage for Build {
     type Input = Option<(Artifact<Regions>, Artifact<Regions>)>;
     type Output = BandPaths;
     const NAME: &'static str = "Narrow strokes";
-    const VERSION: u32 = 13;
+    const VERSION: u32 = 14;
     fn settings(&self) -> String {
         let mode = if self.0.fitted {
             "Variable width"

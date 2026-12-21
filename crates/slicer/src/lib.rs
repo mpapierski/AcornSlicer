@@ -873,6 +873,12 @@ impl Slicer {
                     keys
                 });
             }
+            let center = assets[&id].bounds.map_or([0.; 3], |b| b.center());
+            // Use the same signed frame as mesh::slice_mesh_with_grid_at
+            // for wall and sparse fits. Plate placement stays downstream.
+            let section_origin = [center[0], center[1]].map(|v| {
+                (f64::from(v) * (1000 * geometry::FinePolygons::UNITS_PER_UM) as f64).round() as i64
+            });
             let raw_walls = perimeters.select("Wall paths", |p| &p.walls);
             let resolve = planning.wall_resolution.max_deviation_um > 0;
             let detect = planning.bridges.enabled && studio.is_some_and(|s| s.detect_overhang_wall);
@@ -886,7 +892,16 @@ impl Slicer {
                 let cuts = wall_transitions.clone().unwrap_or_else(|| {
                     raw_walls.context("Continuous contours", |_, _| WallTransitions::default())
                 });
-                let c = raw_walls
+                let detail = perimeters.select("Wall fractions", |p| &p.wall_detail);
+                let samples = raw_walls.zip(&detail).derive(
+                    "Classic wall samples",
+                    move |(paths, detail)| resolution::WallSamples {
+                        paths: paths.clone(),
+                        detail: detail.clone(),
+                        origin: section_origin,
+                    },
+                );
+                let c = samples
                     .zip(&cuts)
                     .map(resolution::ClassicResolution(planning.wall_resolution));
                 reads.bind(&c.node, [WallResolution]);
@@ -1121,7 +1136,6 @@ impl Slicer {
             };
             // The grid follows the immutable source mesh, independent of placement
             // metadata. Only the coordinate perpendicular to the lines sets phase.
-            let center = assets[&id].bounds.map_or([0.; 3], |b| b.center());
             let center_um = [center[0], center[1]].map(|x| (f64::from(x) * 1000.).round() as i64);
             let grid = direction.derive("Sparse grid", move |&axis| {
                 let origin_um = center_um[usize::from(axis == Direction::Horizontal)];
@@ -1149,16 +1163,12 @@ impl Slicer {
             let fit_sparse =
                 wall_contours.is_some() && strength.infill_connections == InfillConnections::Studio;
             // Fully dense fill fits a different spacing to the fill bounds.
-            let sparse_grid =
-                (fit_sparse && studio.is_some() && (1..100).contains(&strength.density.percent()))
-                    .then(|| {
-                        connect::SparseGrid::build(
-                            &grid,
-                            [center[0], center[1]],
-                            connect(true),
-                            connect(false),
-                        )
-                    });
+            let sparse_grid = (fit_sparse
+                && studio.is_some()
+                && (1..100).contains(&strength.density.percent()))
+            .then(|| {
+                connect::SparseGrid::build(&grid, section_origin, connect(true), connect(false))
+            });
             let shell_source = vertical_shell
                 .as_ref()
                 .filter(|branch| branch.mode == VerticalShell::Enabled && classic_fill.is_some())
@@ -1327,8 +1337,14 @@ impl Slicer {
             } = sparse_lines(&sparse_area, &mut reads, sparse_grid.as_ref());
             // Enforce our dense-fill link limit before simplification.
             let connected_infill = if let Some(walk) = &sparse_walks {
-                let fits =
-                    ConnectInfill::fit(walk, &sparse_area, &walls, connect(true), connect(false));
+                let fits = ConnectInfill::fit(
+                    walk,
+                    &sparse_area,
+                    &walls,
+                    section_origin,
+                    connect(true),
+                    connect(false),
+                );
                 reads.lines(&fits.node, planning.bead_shape, |first| {
                     let mut keys = overlap_keys(first);
                     let width = width_key(SparseWidth, first);

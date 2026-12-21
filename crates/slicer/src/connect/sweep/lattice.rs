@@ -4,7 +4,9 @@
 //! Studio attribution. Keep the scan positions on the working grid through
 //! the contour walk. A shift transverse to a row also moves crossings
 //! along a sloping contour, sometimes across the clip boundary.
-use super::super::{ConnectInfill, ConnectedInfill, InfillPaths, Return, SparseContours, SparseWalk};
+use super::super::{
+    ConnectInfill, ConnectedInfill, InfillPaths, NativeWalk, RowFrame, SparseContours, SparseWalk,
+};
 use super::{Graph, Row, Rows, Sweep, Turns, offset_graph, scan_rows};
 use crate::{Ring, WallPaths, bead::Line, geometry::FinePolygons, stages::Direction};
 
@@ -57,13 +59,12 @@ impl SparsePattern {
 impl SparseGrid {
     pub(crate) fn build(
         grid: &pipeline::LayerPort<(Direction, i64)>,
-        center_mm: [f32; 2],
+        center: crate::Point,
         first: ConnectInfill,
         normal: ConnectInfill,
     ) -> pipeline::LayerPort<Self> {
-        // Same shift as mesh::slice_mesh_with_grid_at. FillBase::infill_direction
-        // anchors the pattern on the centre of the unplaced source object.
-        let center = center_mm.map(|v| (f64::from(v) * (1000 * SCALE) as f64).round() as i64);
+        // FillBase::infill_direction anchors the pattern on the centre of
+        // the unplaced source object.
         let patterns = [first.sparse_pattern(), normal.sparse_pattern()];
         let pattern = grid.context("Sparse pitch", move |_, layer| {
             patterns[usize::from(layer.0 != 0)]
@@ -179,17 +180,9 @@ impl SparseGrid {
         let across = 1 - along;
         let shift = self.clip_origin - self.origin;
         let shift = if self.vertical { -shift } else { shift };
-        let project = |p: crate::Point| {
-            // Keep the entire turn in the same transverse frame as its
-            // two rows. geometry::lines rounds half steps towards +∞.
-            let mut q = [0; 2];
-            q[across] = (p[across] + shift + SCALE / 2).div_euclid(SCALE);
-            let u = p[along];
-            q[along] = (u + u.signum() * (SCALE / 2)) / SCALE;
-            q
-        };
+        let frame = RowFrame { across, shift };
         for stroke in &graph.strokes {
-            let [a, b] = stroke.anchors.map(|p| project(sweep.object(p)));
+            let [a, b] = stroke.anchors.map(|p| frame.project(sweep.object(p)));
             let (lo, hi) = (a[along].min(b[along]), a[along].max(b[along]));
             let end = clips
                 .segments
@@ -201,7 +194,12 @@ impl SparseGrid {
         }
         let mut returns = Vec::new();
         let paths = graph.walk(sweep, clips.width_um, None, Some(&mut returns));
-        project_walk(paths, returns, project)
+        NativeWalk {
+            paths,
+            returns,
+            frame,
+        }
+        .into_walk()
     }
 
     /// Voting detail only. Keep the original paths for bridge construction,
@@ -220,56 +218,87 @@ impl SparseGrid {
     }
 }
 
-// Round the chosen path once. Retain the indices of actual turns (including
-// turns which now touch) so that Fit can undo a rejected link without
-// moving either neighbouring anchor. Fall back if a whole stroke collapses.
-fn project_walk(
-    mut paths: ConnectedInfill,
-    mut returns: Vec<Return>,
-    project: impl Fn(crate::Point) -> crate::Point,
-) -> Option<SparseWalk> {
-    let mut links = returns.iter_mut().peekable();
-    let mut indices = Vec::new();
-    for (chain, path) in paths.chains.iter_mut().enumerate() {
-        indices.clear();
-        let mut len = 0;
-        for i in 0..path.len() {
-            let p = project(path[i]);
-            if len == 0 || path[len - 1] != p {
-                path[len] = p;
-                len += 1;
+impl RowFrame {
+    pub(in crate::connect) fn project(self, p: crate::Point) -> crate::Point {
+        // Keep the entire turn in the same transverse frame as its two
+        // rows. geometry::lines rounds half steps towards +∞.
+        let mut q = [0; 2];
+        q[self.across] = (p[self.across] + self.shift + SCALE / 2).div_euclid(SCALE);
+        let u = p[1 - self.across];
+        q[1 - self.across] = (u + u.signum() * (SCALE / 2)) / SCALE;
+        q
+    }
+
+    /// The same deduplication defines both anchor and fitted-span indices.
+    pub(in crate::connect) fn indexed(
+        self,
+        path: &[crate::Point],
+    ) -> impl Iterator<Item = (usize, crate::Point)> {
+        let mut previous = None;
+        let mut index = 0;
+        path.iter().map(move |&p| {
+            let q = self.project(p);
+            if previous.replace(q).is_some_and(|last| last != q) {
+                index += 1;
             }
-            indices.push(len - 1);
-        }
-        if len < 2 {
-            return None;
-        }
-        path.truncate(len);
-        while let Some(link) = links.next_if(|r| r.chain == chain) {
-            link.first = *indices.get(link.first)?;
-            link.last = *indices.get(link.last)?;
-            link.anchors = link.anchors.map(&project);
-            if link.first == 0 || link.last == len - 1 || link.first == link.last {
+            (index, q)
+        })
+    }
+}
+
+impl NativeWalk {
+    // Restore the projected indices of actual turns (including turns
+    // which now touch). Keep the original chain and return indices for
+    // the arc fitter, including the free anchors needed after a split.
+    pub(in crate::connect) fn into_walk(self) -> Option<SparseWalk> {
+        let mut returns = self.returns.clone();
+        let mut links = returns.iter_mut().peekable();
+        let mut indices = Vec::new();
+        let mut chains = Vec::with_capacity(self.paths.chains.len());
+        for (chain, path) in self.paths.chains.iter().enumerate() {
+            indices.clear();
+            let mut projected = Ring::with_capacity(path.len());
+            for (index, q) in self.frame.indexed(path) {
+                if projected.len() == index {
+                    projected.push(q);
+                }
+                indices.push(index);
+            }
+            if projected.len() < 2 {
                 return None;
             }
+            while let Some(link) = links.next_if(|r| r.chain == chain) {
+                link.first = *indices.get(link.first)?;
+                link.last = *indices.get(link.last)?;
+                link.anchors = link.anchors.map(|p| self.frame.project(p));
+                if link.first == 0 || link.last == projected.len() - 1 || link.first == link.last {
+                    return None;
+                }
+            }
+            chains.push(projected);
         }
+        if links.next().is_some() {
+            return None;
+        }
+        Some(SparseWalk {
+            paths: pipeline::Artifact::new(ConnectedInfill {
+                width_um: self.paths.width_um,
+                turns: returns.len(),
+                chains,
+            }),
+            native: (!returns.is_empty()).then(|| Box::new(self)),
+            returns,
+            on_lattice: true,
+        })
     }
-    if links.next().is_some() {
-        return None;
-    }
-    Some(SparseWalk {
-        paths: pipeline::Artifact::new(paths),
-        returns,
-        on_lattice: true,
-    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connect::{Boundary, Inset};
     use crate::{Point, Regions};
     use pipeline::{Artifact, Stage};
-    use crate::connect::{Boundary, Inset};
 
     fn pattern(step: i64) -> SparsePattern {
         SparsePattern {

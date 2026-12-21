@@ -257,7 +257,7 @@ impl Stage for Continue {
     );
     type Output = Perimeters;
     const NAME: &'static str = "Inner walls";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         format!("Up to {} inner walls · {}", self.count - 1, self.inner)
     }
@@ -266,7 +266,7 @@ impl Stage for Continue {
             self.outer,
             self.inner,
             if inner.1 { 1 } else { self.count },
-            outer.walls.loops.clone(),
+            super::WallScan::from_outer(outer),
             (*inner.0).clone(),
             (*outer.residual).clone(),
             self.correction,

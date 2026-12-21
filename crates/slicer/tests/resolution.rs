@@ -108,6 +108,10 @@ fn classic_sparse_fits_preserve_free_ends_and_ignore_plate_and_routing_edits() {
     let initial = slice(&plate, Routing::Shorter, InfillConnections::Studio, 15);
     let branch = &initial.plan.branches[0];
     let layer = LayerId(4);
+    let wall_contours = branch.wall_contours.as_ref().unwrap();
+    let contours = initial.run.layer_output(wall_contours, layer).unwrap();
+    assert!(contours.section_loops > 0);
+    assert!(!contours.curves.is_empty());
     let before = initial
         .run
         .layer_output(branch.sparse_walks.as_ref().unwrap(), layer)
@@ -175,6 +179,16 @@ fn classic_sparse_fits_preserve_free_ends_and_ignore_plate_and_routing_edits() {
             .stats(&b.sparse_walks.as_ref().unwrap().node)
             .computed,
         0
+    );
+    let wall_contours = b.wall_contours.as_ref().unwrap();
+    assert_eq!(edited.run.stats(&wall_contours.node).computed, 0);
+    assert_eq!(
+        edited
+            .run
+            .layer_output(wall_contours, layer)
+            .unwrap()
+            .fingerprint(),
+        contours.fingerprint()
     );
     assert_eq!(edited.run.stats(&b.connected_infill.node).computed, 0);
     assert_eq!(

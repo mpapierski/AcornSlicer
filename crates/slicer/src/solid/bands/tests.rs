@@ -234,10 +234,54 @@ fn band_contact_includes_a_shared_edge_but_preserves_a_micron_of_clearance() {
 }
 
 #[test]
+fn floating_arms_start_at_the_first_visited_site_of_a_pinched_strip() {
+    // The 80 µm waist leaves two open centre beads in one island.
+    // The right end is last in the Voronoi sweep. Its adjacent bottom
+    // edge reaches the right bead first, despite tracing the left arm first.
+    let mut strip = vec![
+        [0, 0],
+        [4000, 0],
+        [4500, 110],
+        [7500, 110],
+        [8000, 0],
+        [12000, 0],
+        [12000, 300],
+        [8000, 300],
+        [7500, 190],
+        [4500, 190],
+        [4000, 300],
+        [0, 300],
+    ];
+    let runs = |ring| build().variable(&vec![ring], 7).unwrap().unwrap();
+    let paths = runs(strip.clone());
+    assert_eq!(paths.strokes.len(), 2);
+    // Keep ordinary concentric storage and both original directions.
+    assert!(paths.strokes[0].points.last().unwrap()[0] < 4500);
+    assert!(paths.strokes[1].points[0][0] > 7500);
+    for arm in &paths.strokes {
+        assert!(arm.points[0][0] < arm.points.last().unwrap()[0]);
+    }
+    assert_eq!(paths.floating, [8, 7]);
+    let mut flat = strip.clone();
+    flat[2][1] = 0;
+    flat[3][1] = 0;
+    flat[8][1] = 80;
+    flat[9][1] = 80;
+    // Both arms now share the same first site. Preserve the stable order.
+    assert_eq!(runs(flat).floating, [7, 8]);
+
+    strip.rotate_left(5);
+    let rotated = runs(strip);
+    assert_eq!(rotated.strokes, paths.strokes);
+    assert_eq!(rotated.floating, paths.floating);
+}
+
+#[test]
 fn floating_order_only_blocks_adjacent_supported_insets() {
     let path = |depth, odd, x, start, end| junctions::Pass {
         depth,
         odd,
+        arm_visit: None,
         samples: [start, end]
             .map(|y| bead::Sample {
                 p: [x, y],

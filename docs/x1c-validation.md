@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#results-on-65-parts) covers 65 parts in
+The [latest comparison](#results-on-70-parts) covers 70 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -1695,3 +1695,202 @@ that corner preserved 305 undirected guide pieces but flipped 44
 of 306 sampled directions. This is a reason to compare Boolean
 cleanup and directed clipping separately. No global short-edge
 filter or bridge-angle correction was added.
+
+## Arc fitting and bridge guide order
+
+The [Benchy experiment](benchy-x1c.md#wall-and-sparse-fitting-on-the-section-grid)
+uses the same 240 layers and the same Studio 02.09.02.62 listing,
+SHA-256 prefix `f52c732f35d6`. The previous binary reproduced its
+recorded comparison exactly. We froze the new five-part set before
+testing the changes. The implementation uses no reference paths.
+
+### Where rounding changes the fit
+
+Studio's [ArcFitter](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ArcFitter.cpp#L9-L93)
+extends a circular fit on the original samples before simplifying
+straight portions. [Circle.cpp](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Circle.cpp#L15-L188)
+uses integer midpoint division, stores the centre rounded to the
+nearest tick with ties to even, and truncates perpendicular points.
+Its [endpoint tolerance](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Circle.hpp)
+is 0.000005 of the segment length. The order and signed coordinate
+frame of these operations matter.
+
+* On a 1.04 mm span with 12 µm resolution, changing the middle
+  height from 47.88 to 47.89 µm rejects a fit. The two paths are
+  identical on the object grid. The [arc tests](../crates/slicer/src/classic/arcs.rs)
+  also include a centre computed just above a half tick. Translating
+  the determinant calculation to the first point changes which way
+  the centre rounds.
+* On a 1.6 mm return at 40 µm resolution, [two heights](../crates/slicer/src/connect/fit.rs)
+  of 158.45 and 158.46 µm have identical projected paths and different
+  fits. Moving the mesh origin along the rows also changes a fit,
+  even though the row phase is unchanged. Only the active fit needs
+  both coordinates. Moving an object on the plate changes neither.
+* We replayed the tagged methods with floating point contraction
+  disabled. The Rust and C++ arc indices, stored centres and sweeps
+  to the nearest microradian matched across 5,204 synthetic inputs.
+  Projecting first changed the fitted spans on 224. The same replay
+  agreed on 6,564 arcs in 4,357 captured Benchy wall intervals and
+  260 arcs in 46 sparse fits and retries from the gear. Eleven gear
+  comparisons had a one-tick centre error before matching the source
+  determinant calculation. A separate C++ build with contraction
+  enabled changed one centre. These are checks on identical inputs.
+  They do not prove that the installed Studio produced all the same
+  inputs or that the final straight moves coincide with its arcs.
+
+[Classic walls](../crates/slicer/src/classic/detail.rs) store two
+signed bytes per matched vertex, plus the per-loop vector. A full
+cyclic match has to preserve all vertices and winding, including
+the scan start used to index support transitions. A collapsed
+corner, changed topology or ambiguous source falls back to the
+projected contour. The raw wall path remains a separate input for
+support, seams and inspection. The [wall resolution stage](../crates/slicer/src/resolution.rs)
+uses the fractions and mesh origin when identifying arcs, then
+authorizes chords only on the printable paths. Slices and the
+offline comparison show how many loops used section samples.
+
+[Sparse walk](../crates/slicer/src/connect/sweep/lattice.rs) retains
+the original crossings, anchors and return ranges alongside their
+projected indices. The fit translates the arc back to the clipping
+frame and checks the printed chords, occupied area, wall distance
+and crossings. A veto splits the original walk and refits with
+restored anchors. Turns sharing one projected point still split
+together. The existing per-layer keys include the retained samples.
+Sparse routing, placement, machine policy and G-code consume the
+resulting ordinary paths.
+
+### Four returns at a port
+
+The two wall footprints improved on Benchy. Four previously
+accepted returns now violate the **334 µm** centreline clearance
+for these beads. The minima occur between a vertex of the new
+printed inner wall and the interior of a sparse segment. The table
+compares the same former sparse return against the two wall versions.
+The last column instead compares Studio's own return and wall,
+using the start radius and relative IJ centre for circular moves.
+
+| Layer | Previous wall, µm | New wall, µm | Studio pair, µm |
+| ---: | ---: | ---: | ---: |
+| 29 | 340.813 | 333.455 | 309.276 |
+| 30 | 338.905 | 333.330 | 327.589 |
+| 35 | 339.358 | 333.825 | 333.761 |
+| 37 | 338.713 | 333.825 | 333.680 |
+
+Changing which endpoint defines the radius can shift Studio's
+minimum by nearly 1 µm, enough to affect the last two decisions.
+Our own printed moves are unambiguous. The new fitted arcs and
+the straight fallbacks both fail. The four vetoes remove 19.460 mm
+of extrusion after free ends are restored. We kept the clearance,
+the two-way chord deviation bound and the contact checks. Across the
+other 37 accepted models, turn vetoes fell from 192 to 156, including
+40 to 12 on the latch and 86 to 77 on the gear.
+
+### Floating arms and guide fragments
+
+The [floating stroke order](../crates/slicer/src/solid/bands/ordering.rs)
+starts at the first contributing site of eligible open centre beads,
+following [Studio's floating fill](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillFloatingConcentric.cpp#L806-L869).
+Only consecutive ranked arms at the same depth in one island can
+exchange places. A shared site keeps its stable order. This does
+not reconstruct every individual quadrilateral within that site.
+The pinched-strip test checks the first arm, rotation of the input
+ring and the ordering of ordinary concentric paths. On Benchy layer
+38 the tagged sorter reproduced the wrong sequence given the old
+inputs. Restoring the visit order recovered Studio's remaining group
+sequence with unchanged individual strokes. One 0.53 mm arm still
+runs in the opposite direction.
+
+The [bridge guide clip](../crates/slicer/src/bridge/expansion/guides.rs)
+now carries the surviving side of a joined output record to an
+unambiguous terminal edge that was still active at the join.
+Joined pieces are visited together in the earlier record's slot.
+Both rules come from [Clipper 6](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/clipper/clipper.cpp#L1967-L1987).
+They affect the automatic heading vote. Construction still uses its
+original intersection segments. A reversal or permutation cannot
+add material across a gap.
+
+Of 62,384 deterministic synthetic inputs, 12,260 additional sequences
+matched the tagged output exactly. The undirected segment multiset
+remained unchanged. On 21 captured inputs the three reversed segments
+were corrected and the number of segments in different positions
+fell from 934 to 97. None of those 21 votes changed. Among 308
+permutations and isolated chains, six direction mismatches remain,
+down from 18. Equal-height event order, ambiguous joins and rounded
+intersections remain sources of disagreement.
+
+On the shell, we held the input segments and sampled boundary fixed
+and varied the two guide operations independently. Joining fragments
+reduced the number of uninterrupted runs from 23 to 12. It changed
+12 exact ties at shared endpoints. All 82 nearest segment choices
+then matched the tagged replay, although 12 positions in the full
+sequence still differed. The winning direction went from 38 to 43
+votes out of 82. A strict majority bypassed the fallback that had
+selected 54.249°. Carrying the side alone had no effect here.
+Both listings now have 13 bridge strokes longer than 5 mm on layer 5
+and no bridge on layer 6. The long strokes measure 0.021° here and
+0.001° in Studio. The listing cannot tell us Studio's original masks.
+
+### Results on 70 parts
+
+We reproduced all 65 earlier references and baseline measurements
+with binary `8cb9781202b1`. We froze five further holdouts in manifest
+`e7038bc1180a` and compared against binary `2de40cc1d285` using the
+same options. All three identifiers are SHA-256 prefixes. The two
+rightmost columns show signed differences from Studio for the new
+build. Both builds stopped at the same check on rejected parts.
+
+| New holdout | Layers or first failed check | Previous footprint error, mm² | New error, mm² | Travel, mm | Pairs |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Button | 25 | 3.454 | 3.401 | +19.661 | +8 |
+| O-ring | 25 | 23.151 | 21.477 | +57.800 | 0 |
+| Screw tolerance | 15 | 34.967 | 33.838 | −328.037 | 0 |
+| Light mount | Two missing islands on layer 1 | — | — | — | — |
+| Pulley | Two cantilevers on layer 120 | — | — | — | — |
+
+Both builds produced listings for the same **37 parts** with 3,480
+physical layers. The other 33 include 11 with unsupported bridges,
+nine with cantilevers, eight with missing islands, two with detached
+islands, two with incomplete contours and one with an unbalanced
+shell. The totals exclude these 33 cases and Benchy. Feature areas
+can overlap and do not sum to the overall footprint.
+
+| Absolute error across accepted parts | Previous | New |
+| --- | ---: | ---: |
+| Overall footprint, mm² | 3,979.541 | 3,711.167 |
+| Outer wall footprint, mm² | 1,173.900 | 1,111.903 |
+| Inner wall footprint, mm² | 1,311.998 | 1,181.567 |
+| Sparse infill footprint, mm² | 1,298.236 | 1,165.698 |
+| Bridge footprint, mm² | 2,109.413 | 1,933.829 |
+| Floating vertical shell footprint, mm² | 747.093 | 739.026 |
+| Internal solid footprint, mm² | 798.831 | 740.185 |
+| Bottom surface footprint, mm² | 47.637 | 49.310 |
+| Overhang wall footprint, mm² | 209.518 | 210.234 |
+| Gap infill footprint, mm² | 445.22377 | 445.22390 |
+| Extruding path by layer, mm | 4,193.314 | 3,845.534 |
+| Filament by layer, mm | 157.441 | 141.590 |
+| Travel by layer, mm | 26,139.173 | 23,158.069 |
+| Retraction pairs by layer | 1,283 | 1,138 |
+
+Footprint error fell on 31 parts and rose on four. The increases
+were 0.0818 mm² on the pin, 0.0111 on the clamp, 0.0077 on the
+countersink and 0.0024 on the fixture. The teardrop and fitting were
+unchanged. Summing absolute errors in whole-part totals gives
+2,264.828 → 2,047.644 mm of extruding path, 76.137 → 63.790 mm
+of filament, 8,542.875 → 7,391.128 mm of travel and 513 → 480
+retraction pairs. Whole-part filament error increased on 18 parts.
+
+Two parts account for much of the gain. The shell contributed
+158.187 mm² of the overall footprint improvement. Changing only
+the guide order in the final build reduced its bridge disagreement
+from 181.089 to 5.505 mm². On the cap, fitting the walls increased
+absolute travel error by layer from 3,868.477 to 3,914.928 mm.
+Changing the floating stroke order then reduced it to 1,514.876 mm.
+The whole cap's excess retraction count rose from eight to 16.
+The gear gained 12.401 mm² of footprint agreement while its absolute
+travel error by layer grew by 33.439 mm.
+
+Independent readers checked all 74 accepted corpus listings and
+both Benchy policies. The 37 new corpus listings had 2,421,686
+deposits, 26,327 retraction pairs and 11,393 bridge moves. Every
+bridge move passed the contact check. No accepted listing had
+a detached island or a cantilever layer.

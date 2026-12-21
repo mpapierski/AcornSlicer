@@ -38,6 +38,86 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Wall and sparse fitting on the section grid
+
+We tested the [fitter and clipping operations](x1c-validation.md#arc-fitting-and-bridge-guide-order)
+against the tagged C++ code on identical inputs, then [compared 70
+other parts](x1c-validation.md#results-on-70-parts). The table uses
+**Studio routing**. Positive differences mean our total exceeds the
+pinned Studio listing. The last column sums the magnitudes of each
+difference across 240 physical layers, assigning travel to its
+destination layer.
+
+| Model body | Our listing | Studio | Difference | Sum of absolute layer errors |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,041.773 | 119,052.251 | −10.478 | 92.523 |
+| Filament, mm | 3,859.914023 | 3,861.360010 | −1.445987 | 3.230335 |
+| Travel, mm | 28,805.368 | 28,730.056 | +75.312 | 834.418 |
+| Retraction pairs | 2,219 | 2,199 | +20 | 56 |
+
+The footprint intersection over union is **99.848316%**. The
+**72.548 mm²** of disagreement includes 32.106 mm² only here and
+40.442 mm² only in Studio. Another 0.900 mm² of shared material differs
+in feature assignment. Each row compares the footprint of just that
+feature. The areas overlap.
+
+| Feature | Intersection over union, % | Difference, mm² | Path error, mm | Filament error, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Bottom surface | 99.0647 | 1.804 | −1.519 | −0.059064 |
+| Bridge | 99.2975 | 13.762 | −17.609 | −1.043103 |
+| Floating vertical shell | 98.9308 | 22.540 | +26.660 | +0.355115 |
+| Gap infill | 99.5078 | 16.880 | −4.152 | −0.167488 |
+| Inner wall | 99.7227 | 37.189 | −1.428 | −0.045430 |
+| Internal solid infill | 99.6501 | 21.951 | +7.583 | +0.158296 |
+| Outer wall | 99.5719 | 58.678 | −6.866 | −0.210357 |
+| Overhang wall | 96.8327 | 3.178 | +5.700 | +0.189248 |
+| Sparse infill | 99.8014 | 14.918 | −19.247 | −0.638168 |
+| Top surface | 99.9349 | 1.401 | +0.401 | +0.014964 |
+
+Absolute errors by layer and feature total 111.491 mm of extruding
+path and 3.933091 mm of filament. Our default **Shorter** policy
+travels 27,623.912 mm and retracts 2,156 times. The independent
+readers found identical deposits across both routing policies.
+Each listing has 136,428 deposit moves, no detached or cantilever
+layers and 1,533 bridge moves with zero missed contacts. Studio
+uses 50,119 deposit moves and represents curves differently.
+
+#### What changed on Benchy
+
+* **Walls.** Of 1,425 loops, 1,340 reached the fitter with their
+  original 10 nm coordinates. The remaining loops use the existing
+  object-grid path or bypass fitting. The [independent chord
+  check](../crates/profiles/examples/compare_x1c/curves.rs) measured
+  7,039 printable curve intervals and a maximum deviation of 11.996 µm
+  on those intervals, within the 12 µm limit. Inner and outer wall
+  differences fell by 1.417 and 1.796 mm² respectively.
+* **Sparse infill.** We still select 877 turns. The fit stage now
+  splits four at the same port opening. The wall change alone
+  increased the sparse difference from 6.525 to 15.320 mm². Fitting
+  sparse paths on their original coordinates reduced it to 14.918 mm².
+  The four [clearance failures](x1c-validation.md#four-returns-at-a-port)
+  explain 19.460 mm of lost path after extending the free ends. This
+  outweighs the footprint improvement on the walls.
+* **Travel.** On layer 38 the order of two groups of floating
+  shell strokes changed. The error went from −50.319 to +1.581 mm.
+  On layer 26 it went from +24.615 to −4.545 mm and on layer 69
+  from −22.352 to +1.050 mm. The sum of absolute layer errors fell
+  by 105.922 mm, while the signed difference grew by 62.279 mm.
+  On layer 30 alone the sparse split changed the travel error from
+  −4.412 to +18.575 mm.
+* **Bridges.** The guide changes left this listing byte-identical
+  to the build with just the two fitter changes and the floating
+  order correction. The largest remaining footprint discrepancy is
+  still layer 20. The [seven unsupported bridge turns](#remaining-bridge-contact-difference)
+  remain deliberately absent.
+
+The largest remaining travel errors are +64.040 mm on layer 2,
+−42.138 mm on layer 73, −32.036 mm on layer 3 and −28.276 mm on
+layer 75. After editing the shutdown template, all 240 layers of
+wall fitting, sparse walks, fitted sparse paths, bridge areas,
+narrow strokes and path ordering were reused. Only one of 1,287
+G-code parses ran again.
+
 ### Sparse turns and narrow loop order
 
 The following sections record earlier builds against the same reference.

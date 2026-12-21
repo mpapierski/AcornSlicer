@@ -206,9 +206,6 @@ impl Inset {
                 let rank = if closed(&chain) {
                     self.seed_loop(&mut chain)
                 } else {
-                    if odd {
-                        self.orient_odd(&mut chain);
-                    }
                     None
                 };
                 (rank, chain)
@@ -223,20 +220,21 @@ impl Inset {
     }
 
     // Only whole open centre beads can turn around.
-    fn orient_odd(&self, chain: &mut [Sample]) {
+    fn orient_odd(&self, chain: &mut [Sample]) -> Option<usize> {
         if closed(chain) {
-            return;
+            return None;
         }
-        let first = chain
+        let (order, reverse) = chain
             .array_windows()
             .filter_map(|[a, b]| {
                 let visit = self.visit(a.p, b.p)?;
                 Some((visit.order, visit.from != a.p))
             })
-            .min_by_key(|&(order, _)| order);
-        if matches!(first, Some((_, true))) {
+            .min_by_key(|&(order, _)| order)?;
+        if reverse {
             chain.reverse();
         }
+        Some(order)
     }
 
     fn trace(&mut self, start: Point, mut edge: usize) -> Vec<Sample> {
@@ -297,6 +295,8 @@ type Chain = Vec<Sample>;
 pub(super) struct Pass {
     pub depth: usize,
     pub odd: bool,
+    /// First contributing site for an open odd arm, before simplification.
+    pub arm_visit: Option<usize>,
     pub samples: Chain,
 }
 
@@ -566,7 +566,12 @@ pub(super) fn paths(
     for ((depth, odd), mut layer) in layers {
         let chains = stitch(layer.chains(), odd, pitch, island)?;
         // ExtrusionLine::simplify preserves the initial junction.
-        for chain in layer.seeded(chains, odd) {
+        for mut chain in layer.seeded(chains, odd) {
+            let arm_visit = if odd {
+                layer.orient_odd(&mut chain)
+            } else {
+                None
+            };
             let length = length(&chain);
             let width = chain
                 .iter()
@@ -589,6 +594,7 @@ pub(super) fn paths(
             paths.push(Pass {
                 depth,
                 odd,
+                arm_visit,
                 samples: reduced,
             });
         }
