@@ -237,6 +237,9 @@ fn alignment(
             ))
             .child(prop_row("Seed layer", (chain.seed_layer.0 + 1).to_string()))
             .child(prop_row("Spline segments", chain.segments.to_string()));
+        if let Some(skipped) = alignment.skipped_layer(id) {
+            info = info.child(prop_row("Skipped layer", (skipped.0 + 1).to_string()));
+        }
     }
     info.child(drawing.plot())
         .child(hint("Green marks aligned positions. Orange lines start at the initial selections and show how far they moved."))

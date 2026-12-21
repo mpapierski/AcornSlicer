@@ -233,3 +233,43 @@ fn no_candidates_preserves_a_valid_inset_and_empty_schedule() {
     assert!(run.output(&orphan.alignment).unwrap().layers[0].is_empty());
     assert_eq!(run.value[0].as_slice(), &[[-50, 5]]);
 }
+
+#[test]
+fn upward_miss_skips_one_predecessor_while_reaching_the_top_does_not() {
+    // At the recess, project onto the common corner of neighbouring
+    // squares. Their ordinary winners are on opposite, distant corners.
+    let mut paths = vec![vec![wall(rect(0, 0, 5000, 5000))]; 8];
+    let mut upper = rect(5000, 5000, 10000, 10000);
+    upper.rotate_left(2);
+    paths[1] = vec![wall(upper)];
+    paths[2] = vec![elbow([5000, 5000])];
+    let run = |stack| {
+        let s = stages(stack);
+        Engine::new(1 << 20)
+            .evaluate(&s.alignment, &ACTIVE)
+            .unwrap()
+            .value
+    };
+    let top = run(paths.clone());
+    let id = top.layers[2][0].chain.unwrap();
+    assert_eq!(top.chains[id].seed_layer, LayerId(2));
+    assert_eq!(top.skipped_layer(id), None);
+    assert_eq!(top.layers[1][0].chain, Some(id));
+
+    paths.push(vec![wall(rect(30000, 30000, 32000, 32000))]);
+    let miss = run(paths.clone());
+    let id = miss.layers[2][0].chain.unwrap();
+    assert_eq!(miss.chains[id].seed_layer, LayerId(2));
+    assert_eq!(miss.skipped_layer(id), Some(LayerId(1)));
+    assert_eq!(miss.layers[0][0].chain, Some(id));
+    assert_eq!(miss.layers[1][0].chain, None);
+    assert_eq!(miss.layers[1][0].position_mm[..2], [10., 10.]);
+    assert!(miss.layers[2..8].iter().all(|l| l[0].chain == Some(id)));
+
+    // A genuinely empty layer is never bridged by the direction change.
+    paths[1].clear();
+    let empty = run(paths);
+    assert_eq!(empty.layers[0][0].chain, None);
+    let id = empty.layers[2][0].chain.unwrap();
+    assert_eq!(empty.skipped_layer(id), None);
+}

@@ -33,8 +33,8 @@ impl Hash for AlignedSeam {
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct SeamChain {
-    /// Half-open layer indices. Exactly one perimeter per layer belongs
-    /// to this chain, including when a contour splits or merges.
+    /// Half-open span. Each member layer has one perimeter in the chain.
+    /// Alignment::skipped_layer reports a possible gap below the seed.
     pub layers: Range<usize>,
     pub seed_layer: LayerId,
     /// Number of cubic B-spline segments, zero for a degenerate fit.
@@ -49,6 +49,17 @@ pub struct Alignment {
     // Only the rounded XY targets and necessary concave corner indices
     // enter layer keys. Neither Z nor chain diagnostics are dependencies.
     pub(super) external: LayerStack<Vec<ExternalTarget>>,
+}
+
+impl Alignment {
+    /// The downward search can skip the layer immediately below the
+    /// seed. Use the actual assignments, including at a split or merge.
+    pub fn skipped_layer(&self, id: usize) -> Option<LayerId> {
+        let chain = self.chains.get(id)?;
+        let prior = chain.seed_layer.0.checked_sub(1)?;
+        (chain.layers.contains(&prior) && !self.layers[prior].iter().any(|s| s.chain == Some(id)))
+            .then_some(LayerId(prior))
+    }
 }
 
 struct Layer<'a> {
@@ -115,21 +126,33 @@ fn find_string(layers: &[Layer], start: Pick) -> Vec<Pick> {
     let radius =
         WIDTHS * source.scores.candidates.perimeters[source.perimeter(start.point)].width_mm();
     let mut chain = vec![start];
-    // Restart at the seed for the downward pass. In classic mode a missing
-    // neighbour always terminates that direction, even on an empty layer.
-    for step in [1, -1] {
-        let mut prev = start;
-        while let Some(i) = prev
-            .layer
-            .checked_add_signed(step)
-            .filter(|&i| i < layers.len())
-        {
-            let xy = layers[prev.layer].scores.candidates.points[prev.point].xy_mm;
-            let Some(point) = layers[i].next_seam(xy.into(), radius) else {
-                break;
-            };
-            prev = Pick { layer: i, point };
-            chain.push(prev);
+    let mut append = |i: usize, prev: &mut Pick| {
+        let xy = layers[prev.layer].scores.candidates.points[prev.point].xy_mm;
+        let Some(point) = layers[i].next_seam(xy.into(), radius) else {
+            return false;
+        };
+        *prev = Pick { layer: i, point };
+        chain.push(*prev);
+        true
+    };
+    let mut previous = start;
+    let mut down = start.layer;
+    for i in start.layer + 1..layers.len() {
+        if !append(i, &mut previous) {
+            // SeamPlacer.cpp:1413–1438. Reversing at the top restarts
+            // immediately below the seed. A failed search on a populated
+            // layer also advances the cursor before the next lookup.
+            // Treat an empty layer as a hard boundary in both directions.
+            if !layers[i].seams.is_empty() && down > 0 && !layers[down - 1].seams.is_empty() {
+                down -= 1;
+            }
+            break;
+        }
+    }
+    previous = start;
+    for i in (0..down).rev() {
+        if !append(i, &mut previous) {
+            break;
         }
     }
     chain
@@ -222,6 +245,7 @@ impl Stage for Align {
     type Input = LayerStack<Scores>;
     type Output = Alignment;
     const NAME: &'static str = "Seam alignment";
+    const VERSION: u32 = 2;
 
     fn settings(&self) -> String {
         format!("≥{MIN_CHAIN} layers · {WIDTHS} wall widths · {MM_PER_SEGMENT} mm spline segments")
