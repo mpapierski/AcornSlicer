@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#results-on-75-parts) covers 75 parts in
+The [latest comparison](#results-on-80-parts) covers 80 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -1978,6 +1978,34 @@ in miter cleanup recovered 7,260 of 7,260 first insets and 7,240 of
 library has no per-operation hook for the comparison. Production
 keeps the existing kernel. No global ordering change was made.
 
+### Holes in a rotated bridge
+
+[FillRectilinear](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L454-L490)
+rotates a polygon along with its list of holes. When computing an inset,
+[ClipperUtils](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ClipperUtils.cpp#L437-L490)
+expands the holes separately, even if a rounded triangle has changed
+winding. Our [bridge rotation](../crates/slicer/src/geometry/fine.rs)
+keeps track of the clockwise holes through projection. A sign flip
+is corrected only when positive union preserves every resulting ring
+exactly. A collapse or a crossing uses the original projection. This
+is local to **Bridge rows** on the fine grid. The projected object-grid
+fallback and the other clipping operations have not changed.
+
+In 10 nm units the triangle (0, 0), (5, 1000), (1, 170) has signed
+area −75. At 45° rounding changes this to +68. With a 400 µm pitch,
+the earlier walk lost both crossings at the first and second insets.
+On the row Y = 300 the inner cut now excludes X = −28094 to 28724.
+The two full contours match the tagged replay here, on a one-tick
+perturbation of the triangle and on the no-hole control. Separate
+tests exercise the collapse and crossing fallbacks.
+
+The captured air mask at 148.390° on Benchy layer 2 contains no such
+hole. The tagged walk on that input also produces one chain. Including
+the earlier bridge masks changes the pitch by 10 nm and still gives
+one chain. The endpoints of the missing fragment are close to
+competing anchor expansions upstream. Replaying that partition on
+our rounded inputs has not recovered Studio's exact mask.
+
 ### Results on 75 parts
 
 All 70 earlier reference hashes and baseline measurements reproduced.
@@ -2025,3 +2053,63 @@ The independent readers verified all 80 accepted listings from both
 builds plus both Benchy policies. The 40 current listings have
 2,478,254 deposits and 27,321 retraction pairs. All 12,051 bridge
 moves passed the contact check.
+
+### Results on 80 parts
+
+The bridge rotation fix in `038b8108310b` reproduced every outcome
+from `6c152b9ef2b5`. All 40 accepted previews and both Benchy policies
+were byte-identical. The other 35 parts stopped at the same checks.
+The [rotated hole fixture](#holes-in-a-rotated-bridge) exercises the
+change directly.
+
+We froze five more parts in manifest `2e1d7a87e663`. Studio used the
+same orientation and presets. On all five, the first outer wall's
+bounding box center agreed with the independent STL section at
+Z = 0.1 mm to within 0.005 mm. Both builds gave the same results.
+
+| New holdout | Layers or first failed check | Footprint error, mm² | Travel error, mm | Pair error |
+| --- | --- | ---: | ---: | ---: |
+| Cross-drilled part | 140 | 10.000 | −57.160 | +11 |
+| Diagonal port | 30 | 2.203 | +13.875 | −13 |
+| Inclined strut | Two missing islands on layer 174 | — | — | — |
+| Perforated part | One unsupported bridge move | — | — | — |
+| Triple arch | Five unsupported bridge moves | — | — | — |
+
+The inclined strut tapers to a point at 35 mm. Studio ends at 34.6 mm
+with a 0.5 mm wide section. It omits the last 0.3 and 0.1 mm wide
+sections. We kept both sections in the input and counted the failure.
+
+Across all 80 parts we compared `2de40cc1d285` with `038b8108310b`.
+Both accepted **42 parts** with 3,940 physical layers. The other 38
+had 14 unsupported bridge failures, ten missing islands, nine
+cantilevers, two detached islands, two incomplete contours and one
+unbalanced shell. The table excludes those 38 and Benchy.
+
+| Absolute error across accepted parts | Before solid grouping | With grouping and rotation |
+| --- | ---: | ---: |
+| Overall footprint, mm² | 3,980.908 | 3,978.722 |
+| Floating vertical shell footprint, mm² | 744.507 | 737.544 |
+| Internal solid footprint, mm² | 762.211 | 762.049 |
+| Bridge footprint, mm² | 2,021.215 | 2,021.215 |
+| Extruding path by layer, mm | 3,907.683 | 3,902.692 |
+| Filament by layer, mm | 145.179 | 145.097 |
+| Travel by layer, mm | 24,344.597 | 24,327.909 |
+| Retraction pairs by layer | 1,222 | 1,222 |
+
+The 32 unchanged listings include both new accepted holdouts. Seven
+footprints improved and three worsened. Summing absolute errors in
+whole-part travel gives 7,839.775 → 7,861.593 mm. No part changed
+its retraction count.
+
+For the full sequence from the [wall fitting baseline](#results-on-70-parts)
+(`8cb9781202b1`) to `038b8108310b`, 70 parts have a common reference
+and 37 passed both builds. Footprint error fell on 32, rose on five
+and totaled 3,979.541 → 3,708.981 mm². The sum of absolute layer errors
+fell from 4,193.314 to 3,840.543 mm of extrusion, 157.441 to 141.507 mm
+of filament, 26,139.173 to 23,141.381 mm of travel and 1,283 to 1,138
+retraction pairs. Whole-part travel error grew on 16 of the 37 parts.
+
+Independent readers verified all 84 accepted corpus listings and both
+Benchy policies. The 42 current corpus listings contain 2,509,787
+deposits and 28,177 retraction pairs. All 12,759 bridge moves passed
+the contact check.

@@ -164,6 +164,41 @@ impl FinePolygons {
         self
     }
 
+    /// FillRectilinear.cpp 454–490 rotates an ExPolygon. The first inset
+    /// offsets its holes separately even if rounding flipped their winding
+    /// (ClipperUtils::offset_expolygon_inner). Restore only known holes.
+    pub(crate) fn project_bridge(mut self, rotate: impl Fn(Point) -> Point) -> Result<FineRegions> {
+        let xy = |p: Point64| [p.x, p.y];
+        let area = |ring: &[Point64]| {
+            ring.windows(2)
+                .map(|pair| super::cross(xy(ring[0]), xy(pair[0]), xy(pair[1])))
+                .sum::<i128>()
+        };
+        let mut flipped = Vec::new();
+        for (i, ring) in self.0.iter_mut().enumerate() {
+            let hole = area(ring) < 0;
+            for p in ring.iter_mut() {
+                [p.x, p.y] = rotate(xy(*p));
+            }
+            if hole && area(ring) > 0 {
+                ring.reverse();
+                flipped.push(i);
+            }
+        }
+        if !flipped.is_empty() {
+            let fixed = super::canonical(self.0.clone());
+            // If rounding collapsed, merged or crossed boundaries, keep
+            // the original projection and let ordinary clipping resolve it.
+            if normalize(&fixed)? == fixed {
+                return Ok(FineRegions(fixed));
+            }
+            for i in flipped {
+                self.0[i].reverse();
+            }
+        }
+        Ok(self.grid())
+    }
+
     /// TriangleMeshSlicer::make_expolygons closes the positive contours on
     /// the working grid. The final union also chooses the scan origin that
     /// ExPolygon::simplify_p uses for its initial Douglas–Peucker split.
@@ -430,6 +465,80 @@ impl FinePolygons {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rotate_45([x, y]: Point) -> Point {
+        let scale = std::f64::consts::FRAC_1_SQRT_2;
+        [(x + y) as f64, (y - x) as f64].map(|v| (v * scale).round() as i64)
+    }
+
+    fn bridge_square(hole: Ring) -> FinePolygons {
+        let mut rings = vec![vec![
+            [-400_000, -400_000],
+            [400_000, -400_000],
+            [400_000, 400_000],
+            [-400_000, 400_000],
+        ]];
+        if !hole.is_empty() {
+            rings.push(hole);
+        }
+        FinePolygons(paths(&rings))
+    }
+
+    #[test]
+    fn bridge_rotation_keeps_a_thin_hole_through_both_insets() {
+        // Studio 02.09.02.62, 400 µm pitch. Intersections on Y=300 in
+        // working units. Shifting the last vertex by one tick avoids the flip.
+        let crossings = |area: &FinePolygons| {
+            let mut xs: Vec<_> = crate::geometry::clip_segments(
+                &super::super::canonical(area.0.clone()),
+                std::iter::once([[-600_000, 300], [600_000, 300]]),
+                true,
+            )
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .map(|p| p[0])
+            .collect();
+            xs.sort_unstable();
+            xs
+        };
+        let probe = |hole| {
+            let rotated = bridge_square(hole).project_bridge(rotate_45).unwrap();
+            let outer = rotated.polygons().grow(-20.).unwrap();
+            let inner = outer.grow(-180.).unwrap();
+            (crossings(&outer), crossings(&inner))
+        };
+        assert_eq!(
+            probe(vec![]),
+            (vec![-562557, 562557], vec![-537101, 537101])
+        );
+        assert_eq!(
+            probe(vec![[0, 0], [5, 1000], [1, 170]]),
+            (
+                vec![-562557, -2538, 3145, 562557],
+                vec![-537101, -28094, 28724, 537101],
+            )
+        );
+        assert_eq!(
+            probe(vec![[0, 0], [5, 1000], [2, 170]]),
+            (
+                vec![-562557, -2539, 3142, 562557],
+                vec![-537101, -28122, 28687, 537101],
+            )
+        );
+    }
+
+    #[test]
+    fn bridge_rotation_does_not_reverse_ambiguous_holes() {
+        for hole in [
+            vec![[0, 0], [1, 310], [1, 155]],           // collapsed
+            vec![[0, 0], [5, 1000], [1, 170], [1, 30]], // self-crossing after rounding
+        ] {
+            let before = bridge_square(hole.clone()).project(rotate_45).grid();
+            let after = bridge_square(hole).project_bridge(rotate_45).unwrap();
+            assert_eq!(before.working_rings(), after.working_rings());
+        }
+    }
 
     #[test]
     fn lifting_whole_islands_preserves_holes_and_rejects_partial_matches() {

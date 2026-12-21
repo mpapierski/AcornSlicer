@@ -147,7 +147,7 @@ impl Stage for SpanLines {
     type Input = (Artifact<Surfaces>, Artifact<Regions>);
     type Output = BridgeDraft;
     const NAME: &'static str = "Bridge rows";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         format!("Per island · {} · up to 120% spacing", self.0)
     }
@@ -191,7 +191,7 @@ impl Stage for SpanLines {
                             BridgeGrid::Working(detail) => detail.polygons(),
                         };
                         let source = if padded { source.safety()? } else { source };
-                        BridgeGrid::Working(source.project(|p| frame.project(p)).grid())
+                        BridgeGrid::Working(source.project_bridge(|p| frame.project(p))?)
                     }
                 };
                 let (rings, line, step_nm, pattern) = match &area {
