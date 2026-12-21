@@ -24,12 +24,59 @@ struct Pass {
     fitted_width_nm: i64,
 }
 
+impl Pass {
+    // LayerRegion::simplify_path. Reduce a connected air path only after
+    // every original turn passed the contact test. Keep both free ends
+    // and reject a shortcut across a void or an unsupported new endpoint.
+    fn simplify(
+        &self,
+        points: &mut crate::Ring,
+        tolerance: u32,
+        landing: impl Fn(crate::Point) -> bool,
+    ) -> Result<()> {
+        if tolerance == 0 || points.len() <= 2 {
+            return Ok(());
+        }
+        let reduced = geometry::douglas_peucker(points, f64::from(tolerance), false);
+        if reduced.len() < points.len()
+            && reduced.len() >= 2
+            && reduced.first() == points.first()
+            && reduced.last() == points.last()
+            && reduced.array_windows().all(|[a, b]| a != b)
+            && reduced.iter().copied().all(landing)
+            && self.covers(&reduced)?
+        {
+            *points = reduced;
+        }
+        Ok(())
+    }
+
+    fn covers(&self, path: &[crate::Point]) -> Result<bool> {
+        match &self.area {
+            BridgeGrid::Object(area) => geometry::covers_path(area, path),
+            BridgeGrid::Working(grid) => {
+                let path: Vec<_> = path
+                    .iter()
+                    .map(|p| p.map(|x| x * geometry::FinePolygons::UNITS_PER_UM))
+                    .collect();
+                geometry::covers_path(grid.working_rings(), &path)
+            }
+        }
+    }
+}
+
 #[derive(Hash, Default)]
 pub struct BridgeDraft {
     passes: Vec<Pass>,
 }
 
 impl BridgeDraft {
+    pub fn fine_islands(&self) -> usize {
+        self.passes
+            .iter()
+            .filter(|pass| matches!(pass.area, BridgeGrid::Working(_)))
+            .count()
+    }
     pub fn lines(&self) -> usize {
         self.passes.iter().map(|p| p.clips.len()).sum()
     }
@@ -48,6 +95,7 @@ impl BridgeDraft {
     pub(super) fn connect(
         &self,
         banks: &Regions,
+        tolerance: u32,
         landing: impl Fn(crate::Point, i64) -> bool,
     ) -> Result<BridgePaths> {
         let mut lines = BridgeLines::default();
@@ -68,6 +116,9 @@ impl BridgeDraft {
                 out.directions.push(pass.direction);
             }
             for mut points in connected.chains {
+                pass.simplify(&mut points, tolerance, |p| {
+                    landing(frame.restore(p), width_um)
+                })?;
                 for p in &mut points {
                     *p = frame.restore(*p);
                 }
@@ -95,7 +146,7 @@ impl Stage for SpanLines {
     type Input = (Artifact<Surfaces>, Artifact<Regions>);
     type Output = BridgeDraft;
     const NAME: &'static str = "Bridge rows";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         format!("Per island · {} · up to 120% spacing", self.0)
     }
@@ -114,18 +165,33 @@ impl Stage for SpanLines {
         let first = surfaces.iter().map(key).max();
         for surface in surfaces.iter() {
             let frame = surface.direction.frame().reversed(surface.reverse_sweep);
-            let islands = geometry::components(&surface.area);
+            let islands: Vec<_> = if let Some(detail) = &surface.detail {
+                detail
+                    .scan()?
+                    .grid()
+                    .components()
+                    .map(BridgeGrid::Working)
+                    .collect()
+            } else {
+                geometry::components(&surface.area)
+                    .into_iter()
+                    .map(BridgeGrid::Object)
+                    .collect()
+            };
             let padded = Some(key(surface)) == first && islands.len() > 1;
             for island in islands {
-                let area = if padded {
-                    BridgeGrid::Working(
-                        geometry::FinePolygons::new(&island)
-                            .safety()?
-                            .project(|p| frame.project(p))
-                            .grid(),
-                    )
-                } else {
-                    BridgeGrid::Object(frame.project_area(&island))
+                let area = match island {
+                    BridgeGrid::Object(area) if !padded => {
+                        BridgeGrid::Object(frame.project_area(&area))
+                    }
+                    other => {
+                        let source = match other {
+                            BridgeGrid::Object(area) => geometry::FinePolygons::new(&area),
+                            BridgeGrid::Working(detail) => detail.polygons(),
+                        };
+                        let source = if padded { source.safety()? } else { source };
+                        BridgeGrid::Working(source.project(|p| frame.project(p)).grid())
+                    }
                 };
                 let (rings, line, step_nm, pattern) = match &area {
                     BridgeGrid::Object(area) => {
@@ -184,7 +250,7 @@ impl Stage for SpanLines {
 }
 
 #[derive(Hash)]
-pub(super) struct Air;
+pub(super) struct Air(pub u32);
 impl Stage for Air {
     type Input = (
         Artifact<BridgeDraft>,
@@ -195,15 +261,15 @@ impl Stage for Air {
     );
     type Output = BridgePaths;
     const NAME: &'static str = "Air bridge turns";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
-        "Full-density rectilinear · supported turns".into()
+        format!("Supported turns · {} µm resolution", self.0)
     }
     fn run(&self, (draft, support): &Self::Input) -> Result<BridgePaths> {
         let Some((banks, walls)) = support else {
             return Ok(BridgePaths::default());
         };
-        draft.connect(banks, |p, width| {
+        draft.connect(banks, self.0, |p, width| {
             supported(p, banks)
                 || [-1, 0].into_iter().any(|offset| {
                     walls
@@ -221,6 +287,77 @@ impl Stage for Air {
 mod tests {
     use super::*;
     use crate::BridgeSurface;
+
+    #[test]
+    fn only_air_rows_consume_the_fine_bank() {
+        use crate::BridgeCandidates;
+        let area = Artifact::new(vec![vec![[0, 0], [8000, 0], [8000, 4000], [0, 4000]]]);
+        let candidate = |margin| {
+            let grid = geometry::FinePolygons::new(&area)
+                .grow(margin)
+                .unwrap()
+                .grid();
+            // The extra quarter micrometre on each side projects into the
+            // same mask, but admits another fitted interval before clipping.
+            assert_eq!(grid.polygons().into_regions().unwrap(), *area);
+            Artifact::new(BridgeCandidates {
+                external: Artifact::new(vec![BridgeSurface {
+                    detail: Some(Artifact::new(grid)),
+                    area: area.clone(),
+                    direction: BridgeDirection(0),
+                    reverse_sweep: false,
+                }]),
+                ..Default::default()
+            })
+        };
+        let narrow = candidate(0.);
+        let wider = candidate(0.25);
+        assert_ne!(narrow.fingerprint(), wider.fingerprint());
+        assert_eq!(
+            BridgeCandidates::coverage(&narrow).fingerprint(),
+            BridgeCandidates::coverage(&wider).fingerprint()
+        );
+        let rows = SpanLines(Line {
+            width_um: 400,
+            pitch_um: 400,
+        });
+        let draft = |c: &BridgeCandidates| rows.run(&(c.external.clone(), area.clone())).unwrap();
+        let a = draft(&narrow);
+        let b = draft(&wider);
+        assert_eq!((a.lines(), b.lines()), (9, 10));
+        assert_eq!(b.fine_islands(), 1);
+    }
+
+    #[test]
+    fn a_reduced_air_turn_keeps_landings_and_cannot_shortcut_a_hole() {
+        let area = Artifact::new(vec![
+            vec![[0, 0], [5000, 0], [5000, 5000], [0, 5000]],
+            vec![[2000, 2000], [2000, 3000], [3000, 3000], [3000, 2000]],
+        ]);
+        let surface = BridgeSurface {
+            detail: Some(Artifact::new(geometry::FineRegions::from_regions(&area))),
+            area: area.clone(),
+            direction: BridgeDirection(0),
+            reverse_sweep: false,
+        };
+        let draft = SpanLines(Line {
+            width_um: 400,
+            pitch_um: 400,
+        })
+        .run(&(Artifact::new(vec![surface]), area))
+        .unwrap();
+        let pass = &draft.passes[0];
+        let turn = vec![[500, 1500], [2500, 1498], [4500, 1500]];
+        let mut path = turn.clone();
+        pass.simplify(&mut path, 12, |p| p[0] != 4500).unwrap();
+        assert_eq!(path, turn);
+        pass.simplify(&mut path, 12, |_| true).unwrap();
+        assert_eq!(path, [turn[0], turn[2]]);
+        let around = vec![[500, 2500], [1500, 1700], [3500, 1700], [4500, 2500]];
+        let mut path = around.clone();
+        pass.simplify(&mut path, 1000, |_| true).unwrap();
+        assert_eq!(path, around);
+    }
 
     #[test]
     fn fitting_keeps_the_gap_and_limits_the_spacing_in_a_narrow_pass() {
@@ -241,6 +378,7 @@ mod tests {
         // working units, then starts at (45,099 + 10) / 2 = 22,554 units.
         let area = Artifact::new(vec![vec![[0, 0], [8000, 0], [8000, 3157], [0, 3157]]]);
         let surfaces = Artifact::new(vec![BridgeSurface {
+            detail: None,
             area: area.clone(),
             reverse_sweep: false,
             direction: BridgeDirection(0),
@@ -255,13 +393,13 @@ mod tests {
         assert_eq!(positions, [226, 677, 1128, 1579, 2030, 2480, 2931]);
         assert_eq!(pass.line.width_um, 401);
         assert_eq!(pass.fitted_width_nm, 400_990);
-        let joined = draft.connect(&Regions::new(), |_, _| true).unwrap();
+        let joined = draft.connect(&Regions::new(), 0, |_, _| true).unwrap();
         assert_eq!(joined.fits.len(), joined.lines.paths.len());
         // A 10 nm change can leave every µm-grid endpoint untouched.
         // Only the independent fit projection should change its key.
         let mut distinct = draft;
         distinct.passes[0].fitted_width_nm -= 10;
-        let other = distinct.connect(&Regions::new(), |_, _| true).unwrap();
+        let other = distinct.connect(&Regions::new(), 0, |_, _| true).unwrap();
         assert_eq!(joined.lines.fingerprint(), other.lines.fingerprint());
         assert_ne!(joined.fits.fingerprint(), other.fits.fingerprint());
         assert!(joined.fits.iter().all(|f| f.width_nm == 400_990));
@@ -285,6 +423,7 @@ mod tests {
             vec![[9000, 0], [10000, 0], [10000, 1001], [9000, 1001]],
         ]);
         let surfaces = Artifact::new(vec![BridgeSurface {
+            detail: None,
             area: area.clone(),
             reverse_sweep: false,
             direction: BridgeDirection(0),
@@ -299,7 +438,7 @@ mod tests {
         // short reverse slope of the inset as well as both side edges.
         assert!(matches!(pass.area, BridgeGrid::Working(_)));
         assert_eq!(pass.clips[5][0][1], 20055);
-        let connected = draft.connect(&area, |_, _| true).unwrap();
+        let connected = draft.connect(&area, 0, |_, _| true).unwrap();
         let lengths: Vec<_> = connected
             .lines
             .paths
@@ -319,6 +458,7 @@ mod tests {
     fn rounded_offsets_do_not_discard_full_length_boundary_rows() {
         let area = Artifact::new(vec![vec![[0, 0], [10_000, 0], [10_000, 4053], [0, 4053]]]);
         let surfaces = Artifact::new(vec![BridgeSurface {
+            detail: None,
             area: area.clone(),
             reverse_sweep: false,
             direction: BridgeDirection(0),
@@ -329,7 +469,7 @@ mod tests {
         });
         let draft = stage.run(&(surfaces, area.clone())).unwrap();
         assert_eq!(draft.lines(), 9);
-        let loose = draft.connect(&area, |_, _| false).unwrap();
+        let loose = draft.connect(&area, 0, |_, _| false).unwrap();
         assert_eq!(loose.lines.paths.len(), 9);
         for p in &loose.lines.paths {
             assert!(p.points[0][0].abs_diff(p.points[1][0]) > 9900);
@@ -345,6 +485,7 @@ mod tests {
         });
         let walk = |reverse_sweep| {
             let surface = BridgeSurface {
+                detail: None,
                 area: area.clone(),
                 direction: BridgeDirection(0),
                 reverse_sweep,
@@ -352,7 +493,7 @@ mod tests {
             let draft = stage
                 .run(&(Artifact::new(vec![surface]), area.clone()))
                 .unwrap();
-            let paths = draft.connect(&area, |_, _| true).unwrap();
+            let paths = draft.connect(&area, 0, |_, _| true).unwrap();
             assert_eq!(paths.lines.paths.len(), 1);
             assert_eq!(paths.directions, [BridgeDirection(0)]);
             assert_eq!(
@@ -377,6 +518,7 @@ mod tests {
         ]);
         let angle = BridgeDirection(31234);
         let surfaces = Artifact::new(vec![BridgeSurface {
+            detail: None,
             area: area.clone(),
             reverse_sweep: false,
             direction: angle,
@@ -386,15 +528,15 @@ mod tests {
             pitch_um: 450,
         });
         let draft = stage.run(&(surfaces, area.clone())).unwrap();
-        let loose = draft.connect(&area, |_, _| false).unwrap();
-        let joined = draft.connect(&area, |_, _| true).unwrap();
+        let loose = draft.connect(&area, 0, |_, _| false).unwrap();
+        let joined = draft.connect(&area, 0, |_, _| true).unwrap();
         assert_eq!(joined.directions, [angle]);
         assert!(joined.lines.paths.len() < loose.lines.paths.len());
         assert!(loose.lines.paths.iter().all(|p| p.points.len() == 2));
         for (seg, _) in joined.lines.segments() {
             assert!(geometry::covers(&area, seg).unwrap(), "{seg:?}");
         }
-        let repeat = draft.connect(&area, |_, _| true).unwrap();
+        let repeat = draft.connect(&area, 0, |_, _| true).unwrap();
         assert_eq!(joined.lines.fingerprint(), repeat.lines.fingerprint());
     }
 }

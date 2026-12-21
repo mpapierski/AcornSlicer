@@ -132,21 +132,17 @@ struct Span {
     body: Regions,
     bounds: [Point; 2],
     banks: Vec<usize>,
-    area: Regions,
+    area: FinePolygons,
     direction: BridgeDirection,
     reverse_sweep: bool,
     root: usize,
 }
 
-fn unite(a: &Regions, b: &Regions) -> Result<Regions> {
-    geometry::normalize(&a.iter().chain(b).cloned().collect::<Regions>())
-}
-
-fn close(area: &Regions, radius: f64) -> Result<Regions> {
-    FinePolygons::new(&geometry::normalize(area)?)
-        .grow(radius)?
-        .grow(-radius)?
-        .into_regions()
+// LayerRegion::merge_bridges closes the combined bodies and wavefronts
+// on the clipping grid. Rounding them first introduces small teeth that
+// grow into false extrema when offset, changing the first and last rows.
+fn close(area: &FinePolygons, radius: f64) -> Result<FinePolygons> {
+    area.miter(radius)?.miter(-radius)
 }
 
 impl Find {
@@ -172,7 +168,7 @@ impl Find {
             .enumerate()
             .map(|(root, body)| Span {
                 bounds: bounds(&body),
-                area: body.clone(),
+                area: FinePolygons::new(&body),
                 body,
                 banks: vec![],
                 root,
@@ -229,7 +225,7 @@ impl Find {
                 let d = other.direction.0.abs_diff(span.direction.0);
                 d.min(180000 - d) < 10000
             }) {
-                other.area.extend(span.area);
+                other.area = other.area.union(&span.area)?;
                 other.body.extend(span.body);
             } else {
                 group.push(span);
@@ -237,13 +233,14 @@ impl Find {
         }
         let radius = 0.55 * 0.65 * 1.05 * self.solid as f64;
         let mut out = vec![];
-        let mut taken = vec![];
+        let mut taken = FinePolygons::new(&[]);
+        let interior = FinePolygons::new(interior);
         for mut group in clusters.into_values() {
-            let mut all = vec![];
+            let mut all = FinePolygons::new(&[]);
             let split = group.len() > 1;
             for span in &mut group {
                 if split {
-                    all.extend(span.area.iter().cloned());
+                    all = all.union(&span.area)?;
                 }
                 span.area = close(&span.area, radius)?;
             }
@@ -255,11 +252,16 @@ impl Find {
                 group.sort_by_key(|s| std::cmp::Reverse((s.reverse_sweep, s.direction)));
             }
             for span in group {
-                let area =
-                    geometry::difference(&geometry::intersection(&span.area, interior)?, &taken)?;
+                let area = span.area.intersection(&interior)?.difference(&taken)?;
                 if !area.is_empty() {
-                    taken.extend(area.iter().cloned());
+                    taken = taken.union(&area)?;
+                    let detail = area.grid();
+                    let area = detail.polygons().into_regions()?;
+                    if area.is_empty() {
+                        continue;
+                    }
                     out.push(BridgeSurface {
+                        detail: Some(Artifact::new(detail)),
                         area: Artifact::new(area),
                         direction: span.direction,
                         reverse_sweep: span.reverse_sweep,
@@ -288,9 +290,9 @@ fn expand(spans: &mut [Span], bank: &Regions, bank_id: usize, reach: f64) -> Res
         let Some(wave) = FinePolygons::new(&spans[i].body).wave(&boundary, reach)? else {
             continue;
         };
+        spans[i].area = spans[i].area.union(&wave)?;
         let front = wave.into_regions()?;
         spans[i].banks.push(bank_id);
-        spans[i].area.extend(front.iter().cloned());
         let bbox = bounds(&front);
         for (j, other_bounds, other) in &waves {
             if spans[*j].root == spans[i].root
@@ -313,27 +315,29 @@ fn expand(spans: &mut [Span], bank: &Regions, bank_id: usize, reach: f64) -> Res
 
 // LayerRegion::partition_bridge_anchors. Preserve every body, then
 // award contested bank pieces in quarter-pitch distance bands.
-fn partition(group: &mut [Span], envelope: &Regions, pitch: i64) -> Result<()> {
-    let mut covered = vec![];
+fn partition(group: &mut [Span], envelope: &FinePolygons, pitch: i64) -> Result<()> {
+    let empty = || FinePolygons::new(&[]);
+    let mut covered = empty();
     for i in 0..group.len() {
-        let others: Regions = group
-            .iter()
-            .enumerate()
-            .filter(|(j, _)| i != *j)
-            .flat_map(|(_, s)| s.body.iter().cloned())
-            .collect();
-        group[i].area = geometry::difference(&group[i].area, &others)?;
-        covered.extend(group[i].area.iter().cloned());
+        let others = FinePolygons::from_rings(
+            group
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| i != *j)
+                .flat_map(|(_, s)| s.body.iter()),
+        );
+        let area = group[i].area.difference(&others)?;
+        covered = covered.union(&area)?;
+        group[i].area = area;
     }
-    let gaps = geometry::difference(envelope, &covered)?;
-    let mut contest = vec![];
-    covered.clear();
+    let gaps = envelope.difference(&covered)?;
+    let mut contest = empty();
+    covered = empty();
     for span in &mut *group {
-        span.area = unite(&span.area, &gaps)?;
-        contest.extend(geometry::intersection(&span.area, &covered)?);
-        covered.extend(span.area.iter().cloned());
+        span.area = span.area.union(&gaps)?;
+        contest = contest.union(&span.area.intersection(&covered)?)?;
+        covered = covered.union(&span.area)?;
     }
-    let contest = geometry::normalize(&contest)?;
     if contest.is_empty() {
         return Ok(());
     }
@@ -342,50 +346,62 @@ fn partition(group: &mut [Span], envelope: &Regions, pitch: i64) -> Result<()> {
         return Err("Invalid shared bridge bank or spacing".into());
     }
     let step = pitch as f64 * 0.25;
-    let significant = |pieces: &Regions| -> Regions {
-        geometry::components(pieces)
-            .into_iter()
-            .filter(|p| geometry::area_mm2(p) >= 0.01 * (step / 1000.).powi(2))
-            .flatten()
-            .collect()
+    let significant = |pieces: FinePolygons| {
+        let min_area = 0.01 * (step * FinePolygons::UNITS_PER_UM as f64).powi(2);
+        geometry::FineRegions::combine(
+            pieces
+                .grid()
+                .components()
+                .filter(|p| {
+                    let area: i128 = p
+                        .working_rings()
+                        .iter()
+                        .map(|r| geometry::twice_area(r))
+                        .sum();
+                    area as f64 >= 2. * min_area
+                })
+                .collect(),
+        )
+        .polygons()
     };
     let mut fronts = Vec::new();
-    let mut reachable = vec![];
+    let mut reachable = empty();
     for span in &mut *group {
-        let candidate = significant(&geometry::intersection(&span.area, &contest)?);
-        reachable.extend(candidate.iter().cloned());
-        span.area = geometry::difference(&span.area, &contest)?;
-        fronts.push((FinePolygons::new(&span.body), FinePolygons::new(&candidate)));
+        let candidate = significant(span.area.intersection(&contest)?);
+        reachable = reachable.union(&candidate)?;
+        span.area = span.area.difference(&contest)?;
+        fronts.push((FinePolygons::new(&span.body), candidate));
     }
-    let reachable = geometry::normalize(&reachable)?;
-    let [lo, hi] = bounds(envelope);
-    let extent = |i: usize| (hi[i] - lo[i]) as f64;
+    let [lo, hi] = bounds(&covered.into_working_rings());
+    let extent = |i: usize| (hi[i] - lo[i]) as f64 / FinePolygons::UNITS_PER_UM as f64;
     let limit = (extent(0).hypot(extent(1)) / step).ceil() as usize + 1;
-    let mut taken = vec![];
+    let mut taken = empty();
     for k in 1..=limit {
+        // Recompute the reach from each original body on every step,
+        // keeping only the preceding reach and this step's earlier claims.
+        let mut next = empty();
         for (span, (body, candidate)) in group.iter_mut().zip(&fronts) {
             if candidate.is_empty() {
                 continue;
             }
             let reach = body
                 .round_grow(k as f64 * step, 10.)?
-                .intersection(candidate)?
-                .into_regions()?;
+                .intersection(candidate)?;
             if !reach.is_empty() {
-                span.area.extend(geometry::difference(&reach, &taken)?);
-                taken = unite(&taken, &reach)?;
+                span.area = span.area.union(&reach.difference(&taken)?)?;
+                taken = taken.union(&reach)?;
+                next = next.union(&reach)?;
             }
         }
-        if significant(&geometry::difference(&reachable, &taken)?).is_empty() {
+        taken = next;
+        if significant(reachable.difference(&taken)?).is_empty() {
             break;
         }
         if k == limit {
             return Err("Could not partition bridge anchors".into());
         }
     }
-    group[0]
-        .area
-        .extend(geometry::difference(&contest, &taken)?);
+    group[0].area = group[0].area.union(&contest.difference(&taken)?)?;
 
     // Reassign a detached patch only if another group's connected area
     // touches it within Studio's 0.01 mm tolerance.
@@ -393,30 +409,26 @@ fn partition(group: &mut [Span], envelope: &Regions, pitch: i64) -> Result<()> {
     let mut near = vec![];
     for (i, s) in group.iter_mut().enumerate() {
         let body = FinePolygons::new(&s.body).grow(10.)?;
-        let area = geometry::normalize(&s.area)?;
-        s.area.clear();
-        for part in geometry::components(&area) {
-            if FinePolygons::new(&part).intersection(&body)?.is_empty() {
+        let area = std::mem::replace(&mut s.area, empty()).grid();
+        for part in area.components() {
+            let part = part.polygons();
+            if part.intersection(&body)?.is_empty() {
                 orphans.push((i, part));
             } else {
-                s.area.extend(part);
+                s.area = s.area.union(&part)?;
             }
         }
-        near.push(FinePolygons::new(&s.area).grow(10.)?);
+        near.push(s.area.grow(10.)?);
     }
     for (i, part) in orphans {
         let mut owner = i;
-        let island = FinePolygons::new(&part);
         for (j, area) in near.iter().enumerate() {
-            if i != j && !island.intersection(area)?.is_empty() {
+            if i != j && !part.intersection(area)?.is_empty() {
                 owner = j;
                 break;
             }
         }
-        group[owner].area.extend(part);
-    }
-    for span in group {
-        span.area = geometry::normalize(&span.area)?;
+        group[owner].area = group[owner].area.union(&part)?;
     }
     Ok(())
 }
@@ -580,7 +592,7 @@ mod tests {
     fn different_directions_share_the_bank_but_never_each_others_body() {
         let left = vec![rect([0, 0], [2000, 6000])];
         let right = vec![rect([3000, 2000], [9000, 4000])];
-        let air = unite(&left, &right).unwrap();
+        let air = geometry::normalize(&[left[0].clone(), right[0].clone()]).unwrap();
         let interior = vec![rect([-2000, -2000], [11000, 8000])];
         let fill = FillAreas {
             sparse: Artifact::default(),

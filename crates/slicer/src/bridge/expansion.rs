@@ -72,7 +72,7 @@ pub(super) fn build(
                 } else {
                     0
                 },
-                candidates: now.0.clone(),
+                candidates: BridgeCandidates::coverage(&now.0),
                 fill: now.1.clone(),
                 internal: below.1.at(-1).filter(|_| needed).map(|guides| Internal {
                     round,
@@ -459,6 +459,7 @@ impl Expansion {
                 s.area = Artifact::new(union(&s.area, &mask)?);
             } else {
                 out.push(BridgeSurface {
+                    detail: None,
                     area: Artifact::new(mask),
                     direction: sweep.axis,
                     reverse_sweep: sweep.reverse,
@@ -486,6 +487,7 @@ impl Stage for Expansion {
         let external = Artifact::new(footprint(air)?);
         let external_surfaces = match BridgeDirection::override_angle(inputs.angle)? {
             Some(direction) if !external.is_empty() => Artifact::new(vec![BridgeSurface {
+                detail: None,
                 area: external.clone(),
                 direction,
                 reverse_sweep: inputs.angle == 180,
@@ -837,6 +839,7 @@ mod tests {
         let inputs = Inputs {
             candidates: Artifact::new(BridgeCandidates {
                 external: Artifact::new(vec![BridgeSurface {
+                    detail: None,
                     area: area(0, 4000),
                     direction: BridgeDirection(0),
                     reverse_sweep: false,

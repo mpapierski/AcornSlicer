@@ -1604,6 +1604,7 @@ mod tests {
         assert!(!linked(Geometry(ConnectedInfill), BridgeAreas));
         assert!(linked(BridgeAreas, Geometry(InternalSpan)));
         assert!(linked(Geometry(ExternalSpan), AirDraft));
+        assert!(linked(BridgeCandidates, AirDraft));
         assert!(linked(AirDraft, Geometry(ExternalBridge)));
         // A fitted round diameter reaches deposition and its independent
         // replay check through separate projections of bridge geometry.

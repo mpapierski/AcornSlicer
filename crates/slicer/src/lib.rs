@@ -1373,10 +1373,18 @@ impl Slicer {
                     reads.lines(&bottom_skin.node, planning.bead_shape, turn_keys);
                 }
             }
-            let bridges = prepared
-                .map(|prep| prep.finish(&walls, &connected_infill, &solids.seamed, &raw_sparse));
+            let bridges = prepared.map(|prep| {
+                prep.finish(
+                    &walls,
+                    &connected_infill,
+                    &solids.seamed,
+                    &raw_sparse,
+                    planning.wall_resolution.max_deviation_um,
+                )
+            });
             if let Some(b) = &bridges {
                 reads.bind(&b.proposed.node, [BridgeFlow]);
+                reads.bind(&b.external.node, [WallResolution]);
                 if planning.bridges.thick_external {
                     reads.bind(&b.air_draft.node, [BridgeFlow]);
                 } else {

@@ -2043,7 +2043,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 let (port, message) = if key == Selection::AirDraft {
                     (
                         &b.air_draft,
-                        "Join nearby rows on the supported banks of each span.",
+                        "Fit each span on its expanded bank. Check support before simplifying turns and keep the path inside its mask.",
                     )
                 } else {
                     (
@@ -2055,6 +2055,9 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     info = info
                         .child(prop_row("Proposed lines", p.lines().to_string()))
                         .child(prop_row("Bridge islands", p.islands().to_string()));
+                    if p.fine_islands() > 0 {
+                        info = info.child(prop_row("Islands on 10 nm grid", p.fine_islands().to_string()));
+                    }
                     if p.islands() > 0 {
                         let mut sweeps = p
                             .sweep_degrees()

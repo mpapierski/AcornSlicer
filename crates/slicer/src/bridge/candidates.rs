@@ -7,13 +7,35 @@ use super::{BridgeDirection, BridgeSurface, Detection, Surfaces, footprint, surf
 use crate::{FillAreas, Regions, geometry, stages::Normalize};
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window};
 
-#[derive(Hash, Default)]
+#[derive(Clone, Hash, Default)]
 pub struct BridgeCandidates {
     pub internal: Vec<Regions>,
     pub external: Artifact<Surfaces>,
     pub landings: Artifact<Regions>,
     pub(super) protected: Regions,
     pub(super) interior: Artifact<Regions>,
+}
+
+impl BridgeCandidates {
+    // The expansion scan only needs material masks. Never add fine
+    // external contours to the key shared with internal bridge history.
+    pub(super) fn coverage(input: &Artifact<Self>) -> Artifact<Self> {
+        if input.external.is_empty() {
+            return input.clone();
+        }
+        let external = input
+            .external
+            .iter()
+            .map(|s| BridgeSurface {
+                detail: None,
+                ..s.clone()
+            })
+            .collect();
+        Artifact::new(Self {
+            external: Artifact::new(external),
+            ..(**input).clone()
+        })
+    }
 }
 
 #[derive(Hash)]
@@ -76,7 +98,7 @@ impl Stage for Find {
     );
     type Output = BridgeCandidates;
     const NAME: &'static str = "Bridge candidates";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         format!(
             "{} µm solid pitch · {} µm shell · {}",

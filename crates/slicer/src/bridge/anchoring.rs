@@ -185,7 +185,9 @@ impl Stage for Anchor {
             bridges: previous.clone(),
             ..base.clone()
         };
-        let proposed = layer.draft.connect(&c.landings, |p, w| c.anchored(p, w))?;
+        let proposed = layer
+            .draft
+            .connect(&c.landings, 0, |p, w| c.anchored(p, w))?;
         let mut out = c.finish(proposed)?;
         if layer.needed_above {
             out.next_bank = out.lines.clone();
@@ -264,6 +266,7 @@ mod tests {
 
         let area = Artifact::new(vec![vec![[0, 0], [8000, 0], [8000, 1801], [0, 1801]]]);
         let surface = BridgeSurface {
+            detail: None,
             area: area.clone(),
             direction: BridgeDirection(0),
             reverse_sweep: false,

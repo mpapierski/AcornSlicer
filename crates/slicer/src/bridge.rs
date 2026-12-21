@@ -145,6 +145,9 @@ impl Frame {
 
 #[derive(Hash, Clone)]
 pub struct BridgeSurface {
+    /// Optional air mask on the clipping grid. The coarse footprint is
+    /// authoritative for classifying material and support on later layers.
+    pub detail: Option<Artifact<geometry::FineRegions>>,
     pub area: Artifact<Regions>,
     pub direction: BridgeDirection,
     /// The direction is an axis, but the first corner used by Studio's
@@ -187,7 +190,7 @@ fn surface_bytes(surfaces: &[BridgeSurface]) -> usize {
     size_of_val(surfaces)
         + surfaces
             .iter()
-            .map(|s| Normalize::bytes(&s.area))
+            .map(|s| Normalize::bytes(&s.area) + s.detail.as_ref().map_or(0, |p| p.bytes()))
             .sum::<usize>()
 }
 
@@ -358,6 +361,7 @@ impl Preparation {
         infill: &LayerPort<ConnectedInfill>,
         solid: &LayerPort<crate::SolidPaths>,
         optional: &LayerPort<Regions>,
+        resolution: u32,
     ) -> BridgeBranch {
         let Self {
             candidates,
@@ -380,11 +384,29 @@ impl Preparation {
             round,
         );
         let internal = anchoring::plan(&proposed, walls, infill, solid, &support, optional);
-        let air_draft = spans(
-            &areas.select("Air directions", |a| &a.external_surfaces),
-            &external_area,
-            air,
-        );
+        let air_faces = candidates
+            .select("Air contours", |c| &c.external)
+            .zip(&areas.select("Air directions", |a| &a.external_surfaces))
+            .derive("Air row inputs", |(detected, assigned)| {
+                let mut surfaces = (**assigned).clone();
+                if detected.len() == surfaces.len() {
+                    for (dst, src) in surfaces.iter_mut().zip(detected.iter()) {
+                        dst.detail = src.detail.clone();
+                    }
+                } else if let [merged] = surfaces.as_mut_slice() {
+                    // A forced angle merges the detected groups. The row
+                    // stage unions their touching boundaries before fitting.
+                    let faces = detected
+                        .iter()
+                        .filter_map(|s| s.detail.as_deref().cloned())
+                        .collect::<Vec<_>>();
+                    if faces.len() == detected.len() {
+                        merged.detail = Some(Artifact::new(geometry::FineRegions::combine(faces)));
+                    }
+                }
+                surfaces
+            });
+        let air_draft = spans(&air_faces, &external_area, air);
         // Test the actual bead footprints of wall tracks when a turn's
         // centre lies beyond the solid bank. Keep the two-layer read
         // local to active air passes, downstream of angle and row fitting.
@@ -399,7 +421,7 @@ impl Preparation {
                     (draft.islands() > 0).then(|| (banks.clone(), walls.clone())),
                 )
             })
-            .map(raster::Air);
+            .map(raster::Air(resolution));
         BridgeBranch {
             air_draft,
             candidates,
