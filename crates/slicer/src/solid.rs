@@ -3,6 +3,7 @@
 //! Fill.cpp::group_fills and FillFloatingConcentric.cpp (Bambu Lab,
 //! Prusa Research and contributors). Distinguish the region, its centre
 //! lines, and the portions of those lines that need bridge speed.
+mod bands;
 mod concentric;
 mod continuity;
 mod floating;

@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Bambu Studio v02.09.02.62, SkeletalTrapezoidation::generateJunctions,
+//! connectJunctions and WallToolPaths::stitchToolPaths. Only join points
+//! on a common inset. The material check also covers concave corners.
+use super::{
+    skeleton::{Node, Site, Skeleton, snap},
+    spacing::Bead,
+};
+use crate::{Point, Regions, Segment, bead::Sample, geometry};
+use std::collections::{BTreeMap, btree_map::Entry};
+
+type Link = [Sample; 2];
+
+// generateJunctions snaps by radial distance, even on a shallow
+// bisector where the interpolated point may be much further away.
+fn at_peak(node: &Node, bead: Bead) -> bool {
+    node.radius - bead.offset < 5.
+}
+
+fn at(node: &Node, site: Site, bead: Bead) -> Point {
+    if at_peak(node, bead) {
+        snap(node.p)
+    } else {
+        snap(
+            site.projection(node.p)
+                .lerp(node.p, bead.offset / node.radius),
+        )
+    }
+}
+
+fn section(low: &Node, high: &Node, site: Site, index: usize) -> Option<Link> {
+    let &bead = high.beads.get(index)?;
+    if bead.offset > high.radius + 1e-6 {
+        return None;
+    }
+    let to = Sample {
+        p: at(high, site, bead),
+        spacing: bead.width,
+    };
+    let from = if let Some(&b) = low
+        .beads
+        .get(index)
+        .filter(|b| b.offset <= low.radius + 1e-6)
+    {
+        Sample {
+            p: at(low, site, b),
+            spacing: b.width,
+        }
+    } else if bead.offset >= low.radius && high.radius > low.radius {
+        // This inset ends on the common bisector before reaching the
+        // lower rib. The opposite trapezoid sees the same junction.
+        // When the junction on the bisector snaps to its high node,
+        // it coincides with the one on the rib. No spur to stitch.
+        if at_peak(high, bead) {
+            return None;
+        }
+        let t = (bead.offset - low.radius) / (high.radius - low.radius);
+        Sample {
+            p: snap(low.p.lerp(high.p, t)),
+            spacing: bead.width,
+        }
+    } else {
+        return None;
+    };
+    (from.p != to.p).then_some([from, to])
+}
+
+// Both trapezoids of an odd bead offer the same segment in opposite
+// directions. Keep its first visit independently of bisector storage order.
+#[derive(Clone, Copy)]
+struct Visit {
+    order: usize,
+    from: Point,
+}
+
+#[derive(Default)]
+struct Inset {
+    links: Vec<Option<Link>>,
+    adjacent: BTreeMap<Point, Vec<usize>>,
+    visited: BTreeMap<Segment, Option<Visit>>,
+}
+
+impl Inset {
+    fn insert(&mut self, link: Link, visit: Option<Visit>) {
+        let mut key = link.map(|s| s.p);
+        key.sort_unstable();
+        match self.visited.entry(key) {
+            Entry::Occupied(mut entry) => {
+                if let Some(new) = visit
+                    && entry.get().is_none_or(|old| new.order < old.order)
+                {
+                    entry.insert(Some(new));
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(visit);
+                for p in key {
+                    self.adjacent.entry(p).or_default().push(self.links.len());
+                }
+                self.links.push(Some(link));
+            }
+        }
+    }
+
+    fn visit(&self, a: Point, b: Point) -> Option<Visit> {
+        let mut key = [a, b];
+        key.sort_unstable();
+        *self.visited.get(&key)?
+    }
+
+    // connectJunctions visits one boundary site at a time. Recover the
+    // entry to its first run, even if chain tracing began inside that run.
+    // A stitched connector has no source site and cannot own the opening.
+    // Closed rings retain their winding. Only open odd strokes run in the
+    // direction recorded by Visit after PolylineStitcher's reverse search.
+    fn seed_loop(&self, chain: &mut [Sample]) {
+        let n = chain.len() - 1;
+        let seed = chain
+            .array_windows()
+            .enumerate()
+            .filter_map(|(i, [a, b])| {
+                let visit = self.visit(a.p, b.p)?;
+                let (entry, prior) = if visit.from == a.p {
+                    ((i + 1) % n, (i + 1) % n)
+                } else {
+                    (i, (i + n - 1) % n)
+                };
+                if self
+                    .visit(chain[prior].p, chain[prior + 1].p)
+                    .is_some_and(|v| v.order == visit.order)
+                {
+                    return None;
+                }
+                Some((visit.order, entry))
+            })
+            .min();
+        if let Some((_, start)) = seed
+            && start != 0
+        {
+            chain[0].spacing = 0.5 * (chain[0].spacing + chain[n].spacing);
+            chain[..n].rotate_left(start);
+            chain[n] = chain[0];
+        }
+    }
+
+    // Only whole open centre beads can turn around.
+    fn orient_odd(&self, chain: &mut [Sample]) {
+        if closed(chain) {
+            return;
+        }
+        let first = chain
+            .array_windows()
+            .filter_map(|[a, b]| {
+                let visit = self.visit(a.p, b.p)?;
+                Some((visit.order, visit.from != a.p))
+            })
+            .min_by_key(|&(order, _)| order);
+        if matches!(first, Some((_, true))) {
+            chain.reverse();
+        }
+    }
+
+    fn trace(&mut self, start: Point, mut edge: usize) -> Vec<Sample> {
+        let reversed = self.links[edge].unwrap()[0].p != start;
+        let mut p = start;
+        let mut chain: Vec<Sample> = vec![];
+        while let Some([a, b]) = self.links[edge].take() {
+            let (a, b) = if a.p == p { (a, b) } else { (b, a) };
+            if let Some(tip) = chain.last_mut() {
+                tip.spacing = 0.5 * (tip.spacing + a.spacing);
+            } else {
+                chain.push(a);
+            }
+            chain.push(b);
+            p = b.p;
+            if p == start {
+                break;
+            }
+            let arms = &self.adjacent[&p];
+            if arms.len() != 2 {
+                break;
+            }
+            edge = if arms[0] == edge { arms[1] } else { arms[0] };
+        }
+        if reversed {
+            chain.reverse();
+        }
+        chain
+    }
+
+    fn chains(&mut self) -> Vec<Vec<Sample>> {
+        let mut out = vec![];
+        let branches: Vec<_> = self
+            .adjacent
+            .iter()
+            .filter(|(_, arms)| arms.len() != 2)
+            .flat_map(|(&p, arms)| arms.iter().map(move |&i| (p, i)))
+            .collect();
+        for (start, edge) in branches {
+            if self.links[edge].is_some() {
+                out.push(self.trace(start, edge));
+            }
+        }
+        for i in 0..self.links.len() {
+            if let Some([a, _]) = self.links[i] {
+                out.push(self.trace(a.p, i));
+            }
+        }
+        out
+    }
+}
+
+fn distance(a: Point, b: Point) -> f64 {
+    ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64)
+}
+
+type Chain = Vec<Sample>;
+pub(super) struct Pass {
+    pub depth: usize,
+    pub odd: bool,
+    pub samples: Chain,
+}
+
+fn length(path: &[Sample]) -> f64 {
+    path.array_windows().map(|[a, b]| distance(a.p, b.p)).sum()
+}
+
+fn closed(path: &[Sample]) -> bool {
+    path[0].p == path.last().unwrap().p
+}
+
+// Arachne/utils/PolylineStitcher. Join the two ends of the same kind
+// of line on this inset, preferring the closest unvisited endpoint.
+// Even walls keep their contour orientation. A connector has to fit
+// inside this island, including the holes cut from its material.
+fn stitch(
+    mut pieces: Vec<Chain>,
+    odd: bool,
+    pitch: i64,
+    island: &Regions,
+) -> pipeline::Result<Vec<Chain>> {
+    const SNAP: f64 = 10.;
+    let reach = pitch as f64;
+    let mut result = vec![];
+    for i in 0..pieces.len() {
+        let mut path = std::mem::take(&mut pieces[i]);
+        if path.is_empty() {
+            continue;
+        }
+        if !closed(&path) {
+            for backwards in [false, true] {
+                if backwards {
+                    path.reverse();
+                }
+                let mut span = length(&path);
+                loop {
+                    let from = path.last().unwrap().p;
+                    let first = path[0].p;
+                    let gap = distance(from, first);
+                    let can_close = gap < reach
+                        && path.len() > 2
+                        && span + gap >= 3. * reach
+                        && geometry::covers(island, [from, first])?;
+                    let mut closest = if can_close {
+                        gap + if odd { -SNAP } else { SNAP }
+                    } else {
+                        reach
+                    };
+                    let mut best = None;
+                    for (j, other) in pieces.iter().enumerate().skip(i + 1) {
+                        if other.is_empty() || closed(other) {
+                            continue;
+                        }
+                        for reverse in [false, true] {
+                            if !odd && backwards != reverse {
+                                continue;
+                            }
+                            let to = if reverse {
+                                other.last().unwrap().p
+                            } else {
+                                other[0].p
+                            };
+                            let d = distance(from, to);
+                            if d >= reach || d >= closest || distance(to, first) < SNAP {
+                                continue;
+                            }
+                            if d > 0. && !geometry::covers(island, [from, to])? {
+                                continue;
+                            }
+                            closest = d;
+                            best = Some((j, reverse));
+                        }
+                    }
+                    let Some((j, reverse)) = best else {
+                        if can_close {
+                            path.push(path[0]);
+                        }
+                        break;
+                    };
+                    let mut other = std::mem::take(&mut pieces[j]);
+                    if reverse {
+                        other.reverse();
+                    }
+                    span += closest + length(&other);
+                    path.extend(other.into_iter().skip(usize::from(closest < SNAP)));
+                    if closed(&path) {
+                        break;
+                    }
+                }
+                // PolylineStitcher leaves an open odd centreline in
+                // the second search direction. A closed contour or an
+                // oriented wall must recover its original winding.
+                if backwards && (!odd || closed(&path)) {
+                    path.reverse();
+                }
+                if closed(&path) {
+                    break;
+                }
+            }
+        }
+        result.push(path);
+    }
+    Ok(result)
+}
+
+// Remove diagram tessellation only where both the geometry and the
+// deposited width remain within the resolution of the generator.
+fn simplify(chain: &[Sample]) -> Vec<Sample> {
+    let mut out = Vec::with_capacity(chain.len());
+    out.push(chain[0]);
+    for i in 1..chain.len() - 1 {
+        let a = out.last().unwrap();
+        let b = chain[i];
+        let c = chain[i + 1];
+        let xy = |p: Point| p.map(|x| x as f64);
+        let d = distance(a.p, c.p);
+        if d > 0.
+            && (distance(a.p, b.p) < 500. || distance(b.p, c.p) < 500.)
+            && geometry::distance2(xy(b.p), xy(a.p), xy(c.p)) <= 25. * 25.
+        {
+            let t = distance(a.p, b.p) / d;
+            let w = a.spacing + (c.spacing - a.spacing) * t;
+            if (w - b.spacing).abs() <= 25. {
+                continue;
+            }
+        }
+        out.push(b);
+    }
+    out.push(*chain.last().unwrap());
+    out
+}
+
+pub(super) fn paths(
+    graph: &Skeleton,
+    island: &Regions,
+    pitch: i64,
+) -> pipeline::Result<Option<Vec<Pass>>> {
+    let mut layers = BTreeMap::<(usize, bool), Inset>::new();
+    for edge in &graph.edges {
+        let [lo, hi] = edge.ends;
+        let (low, high) = (&graph.nodes[lo], &graph.nodes[hi]);
+        for i in 0..high.beads.len() {
+            for site in edge.sites {
+                if let Some(mut link) = section(low, high, site, i) {
+                    let odd = edge.central && link.map(|s| s.p) == [snap(low.p), snap(high.p)];
+                    let side = geometry::cross(link[0].p, link[1].p, snap(site.projection(high.p)));
+                    // connectJunctions emits an odd segment only for the first
+                    // trapezoid. PolylineStitcher leaves its open chain reversed,
+                    // with that boundary site to the right of the stroke.
+                    let visit = (side != 0).then(|| Visit {
+                        order: site.domain_order,
+                        from: link[usize::from(side > 0)].p,
+                    });
+                    if !odd && side > 0 {
+                        link.reverse();
+                    }
+                    layers.entry((i, odd)).or_default().insert(link, visit);
+                }
+            }
+        }
+    }
+    // generateLocalMaximaSingleBeads. A square pocket can have an odd
+    // innermost bead but no central edge to carry it. Studio draws six
+    // junctions around that isolated peak, leaving the last side open.
+    for node in graph.nodes.iter().filter(|n| n.maximum && !n.central) {
+        let Some((i, bead)) = node.beads.iter().enumerate().next_back() else {
+            continue;
+        };
+        if (bead.offset - node.radius).abs() > 1e-6 {
+            continue;
+        }
+        let mut previous = None;
+        for side in 0..6 {
+            let angle = std::f64::consts::TAU * f64::from(side) / 6.;
+            let p = snap(node.p + glam::DVec2::from_angle(angle) * (bead.width / 8.));
+            let sample = Sample {
+                p,
+                spacing: bead.width,
+            };
+            if let Some(from) = previous {
+                layers
+                    .entry((i, true))
+                    .or_default()
+                    .insert([from, sample], None);
+            }
+            previous = Some(sample);
+        }
+    }
+    let mut paths = vec![];
+    for ((depth, odd), mut layer) in layers {
+        for mut chain in stitch(layer.chains(), odd, pitch, island)? {
+            // ExtrusionLine::simplify preserves the initial junction.
+            if closed(&chain) {
+                layer.seed_loop(&mut chain);
+            } else if odd {
+                layer.orient_odd(&mut chain);
+            }
+            let length = length(&chain);
+            let width = chain
+                .iter()
+                .map(|p| p.spacing)
+                .fold(f64::INFINITY, f64::min);
+            if odd
+                && !closed(&chain)
+                && length + distance(chain[0].p, chain.last().unwrap().p) < width * 0.5
+            {
+                continue;
+            }
+            let reduced = simplify(&chain);
+            let line: Vec<_> = reduced.iter().map(|p| p.p).collect();
+            if line.len() < 2 || line[0] == *line.last().unwrap() && line.len() < 4 {
+                continue;
+            }
+            if !geometry::covers_path(island, &line)? {
+                return Ok(None);
+            }
+            paths.push(Pass {
+                depth,
+                odd,
+                samples: reduced,
+            });
+        }
+    }
+    // WallToolPaths appends the closed polygons to the open strokes
+    // of each inset before choosing the first floating junction.
+    paths.sort_by_key(|p| (p.depth, closed(&p.samples)));
+    Ok((!paths.is_empty()).then_some(paths))
+}
+
+#[test]
+fn earliest_odd_visit_orients_a_complete_stroke_without_rewinding_loops() {
+    let point = |x| Sample {
+        p: [x, 0],
+        spacing: 400. + x as f64,
+    };
+    let [a, b, c] = [0, 10, 20].map(point);
+    let mut inset = Inset::default();
+    inset.insert(
+        [a, b],
+        Some(Visit {
+            order: 4,
+            from: a.p,
+        }),
+    );
+    inset.insert(
+        [b, c],
+        Some(Visit {
+            order: 3,
+            from: b.p,
+        }),
+    );
+    // The earlier incident quadrilateral was stored later.
+    inset.insert(
+        [c, b],
+        Some(Visit {
+            order: 2,
+            from: c.p,
+        }),
+    );
+    assert_eq!(inset.links.len(), 2);
+    let mut chain = [a, b, c];
+    inset.orient_odd(&mut chain);
+    assert_eq!(chain.map(|s| s.p), [c.p, b.p, a.p]);
+    assert_eq!(chain.map(|s| s.spacing), [420., 410., 400.]);
+    inset.orient_odd(&mut chain);
+    assert_eq!(chain.map(|s| s.p), [c.p, b.p, a.p]);
+    let mut ring = [a, b, c, a];
+    inset.orient_odd(&mut ring);
+    assert_eq!(ring.map(|s| s.p), [a.p, b.p, c.p, a.p]);
+}
+
+#[test]
+fn the_bisector_and_both_ribs_snap_to_the_same_junction() {
+    use super::spacing::Strategy;
+    use crate::bead::Line;
+
+    // Along a square corner bisector, four microns radially is more
+    // than five microns of travel. Both trapezoids must agree.
+    let strategy = Strategy::new(
+        Line {
+            width_um: 420,
+            pitch_um: 377,
+        },
+        400,
+    );
+    let island = vec![vec![[0, 0], [4000, 0], [4000, 800], [0, 800]]];
+    let mut graph = Skeleton::build(&island, strategy).unwrap();
+    graph.distribute(strategy);
+    let edge = graph
+        .edges
+        .iter()
+        .find(|e| snap(graph.nodes[e.ends[0]].p) == [0, 0])
+        .unwrap();
+    let [lo, hi] = edge.ends;
+    graph.nodes[lo].beads.clear();
+    graph.nodes[hi].beads = vec![Bead {
+        offset: 396.,
+        width: 377.,
+    }];
+    for site in edge.sites {
+        assert!(section(&graph.nodes[lo], &graph.nodes[hi], site, 0).is_none());
+    }
+    // A crossing exactly five microns below the peak stays distinct.
+    graph.nodes[hi].beads[0].offset = 395.;
+    for site in edge.sites {
+        let [a, b] = section(&graph.nodes[lo], &graph.nodes[hi], site, 0).unwrap();
+        assert_eq!(a.p, [395, 395]);
+        assert_ne!(a.p, b.p);
+    }
+}
+
+#[test]
+fn the_first_boundary_run_seeds_a_closed_loop_across_the_trace_origin() {
+    let point = |i: usize| Sample {
+        p: [[0, 0], [1, 0], [2, 0], [2, 2], [0, 2]][i],
+        spacing: 400. + i as f64,
+    };
+    let [a, b, c, d, e] = [0, 1, 2, 3, 4].map(point);
+    let mut inset = Inset::default();
+    for (from, to, order) in [(c, d, 4), (d, e, 3), (e, a, 2), (a, b, 1), (b, c, 1)] {
+        inset.insert(
+            [from, to],
+            Some(Visit {
+                order,
+                from: from.p,
+            }),
+        );
+    }
+    // b splits the first site. Studio visits c→b→a. Neither storage
+    // direction nor the arbitrary origin of the trace changes that.
+    let mut ring = [b, c, d, e, a, b];
+    inset.seed_loop(&mut ring);
+    assert_eq!(ring.map(|s| s.p), [c.p, d.p, e.p, a.p, b.p, c.p]);
+    assert_eq!(
+        ring.map(|s| s.spacing),
+        [402., 403., 404., 400., 401., 402.]
+    );
+    ring.reverse();
+    inset.seed_loop(&mut ring);
+    assert_eq!(ring.map(|s| s.p), [c.p, b.p, a.p, e.p, d.p, c.p]);
+}
