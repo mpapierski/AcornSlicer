@@ -444,6 +444,52 @@ fn aligned_seams(report: &Report) -> Result<Value, String> {
         .run
         .output(&seams.alignment)
         .ok_or("Missing seam alignment")?;
+    // Opt-in diagnostic: one JSON line per layer with every candidate's
+    // object-local position and score, the initial winners and the
+    // aligned result. Nothing downstream reads this file.
+    if let Some(path) = env::var_os("SLICER_COMPARE_SEAMS") {
+        let mut out = String::new();
+        for (i, layer) in alignment.layers.iter().enumerate() {
+            let scores = report
+                .run
+                .layer_output(&seams.scores, slicer::LayerId(i))
+                .ok_or("Missing seam scores")?;
+            let points: Vec<Value> = scores
+                .candidates
+                .points
+                .iter()
+                .zip(&scores.points)
+                .map(|(c, s)| {
+                    json!([c.perimeter, c.xy_mm[0], c.xy_mm[1], c.angle_rad, s.visibility,
+                        s.overhang_mm, s.penalty])
+                })
+                .collect();
+            let aligned: Vec<Value> = layer
+                .iter()
+                .map(|s| json!([s.candidate, s.position_mm[0], s.position_mm[1], s.chain]))
+                .collect();
+            out += &json!({
+                "layer": i + 1,
+                "z": scores.slice_z_mm(),
+                "perimeters": scores.candidates.perimeters.iter()
+                    .map(|p| json!([p.wall, p.hole, p.width_um, p.range.start, p.range.end]))
+                    .collect::<Vec<_>>(),
+                "points": points,
+                "winners": scores.winners,
+                "aligned": aligned,
+            })
+            .to_string();
+            out.push('\n');
+        }
+        let chains: Vec<Value> = alignment
+            .chains
+            .iter()
+            .map(|c| json!([c.layers.start + 1, c.layers.end, c.seed_layer.0 + 1, c.segments]))
+            .collect();
+        out += &json!({ "chains": chains }).to_string();
+        out.push('\n');
+        fs::write(&path, out).map_err(|e| format!("Seam dump: {e}"))?;
+    }
     let mut candidates = 0;
     let mut external = 0;
     let mut in_chains = 0;
