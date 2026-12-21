@@ -309,7 +309,43 @@ def deposits(strokes):
     return counts
 
 
-def measure(path, plan=None, spans=False, same_deposits=None):
+def bridge_contacts(current, previous):
+    """Test both ends of each deposited move, including interior turns.
+
+    The support set is all deposits below plus already printed walls here.
+    Never count an adjacent segment of the same chain as a landing. The
+    reader tessellates supporting IJ arcs to 1 µm nominal chord error.
+    """
+    available = list(previous)
+    support = None
+    moves = misses = 0
+    gaps = {}
+    for stroke in current:
+        path, width, role, _ = stroke
+        if role.lower().endswith("wall"):
+            available.append(stroke)
+            support = None
+        if role not in ("Bridge", "Internal bridge"):
+            continue
+        if support is None:
+            support = np.array([s[0] for s in available])
+            radii = np.array([s[1] for s in available]) / 2
+        moves += 1
+        missed = False
+        for endpoint in (path.coords[0], path.coords[-1]):
+            clearance = sh.distance(support, sh.Point(endpoint)) - radii - width / 2
+            nearest = int(clearance.argmin())
+            gap = float(clearance[nearest])
+            if gap >= -1e-8:
+                # Count a shared corner once, but retain both affected moves.
+                missed = True
+                gaps[endpoint] = max(gap, gaps.get(endpoint, 0.))
+        misses += missed
+    return dict(moves=moves, missed_moves=misses,
+                gaps=[dict(xy_mm=point, gap_um=round(1000 * gap, 3)) for point, gap in gaps.items()])
+
+
+def measure(path, plan=None, spans=False, same_deposits=None, check_bridges=False):
     text = listing(path)
     reference = layers(listing(same_deposits)) if same_deposits else None
     previous = None
@@ -333,6 +369,8 @@ def measure(path, plan=None, spans=False, same_deposits=None):
                                  f"{(before - after).total()} removed, {(after - before).total()} added")
         result.append(analyze(number, current, previous, settings and settings["overhang_wall_mm_s"]))
         if previous is not None:
+            if check_bridges:
+                result[-1]["bridge_contacts"] = bridge_contacts(current, previous)
             if spans:
                 result[-1]["free_spans_mm"] = free_spans(current, previous)
             free, unbridged, above = check_walls(number, current, previous, offset, limits, settings)
@@ -369,11 +407,13 @@ def main():
     parser.add_argument("--plan", type=Path, help="Local compare_x1c JSON for this exact input")
     parser.add_argument("--layers", action="store_true", help="Include per-layer measurements")
     parser.add_argument("--spans", action="store_true", help="Sample uninterrupted gaps along walls and lines")
+    parser.add_argument("--bridge-contacts", action="store_true",
+                        help="Report unsupported bridge move ends above the bed, including shared turns")
     parser.add_argument("--same-deposits", type=Path,
                         help="Require identical XY strokes per layer, role and width, preserving wall direction")
     args = parser.parse_args()
     ours = json.loads(args.plan.read_text())["ours"] if args.plan else None
-    measured = measure(args.listing, ours, args.spans, args.same_deposits)
+    measured = measure(args.listing, ours, args.spans, args.same_deposits, args.bridge_contacts)
     if args.plan:
         [obj] = ours["support_checks"]
         compare(measured, obj["layers"])
@@ -399,6 +439,13 @@ def main():
         }
     if args.same_deposits:
         summary["same_deposits_as"] = str(args.same_deposits)
+    if args.bridge_contacts:
+        checks = [row["bridge_contacts"] for row in measured[1:]]
+        summary["bridge_contacts"] = dict(
+            moves=sum(c["moves"] for c in checks),
+            missed_moves=sum(c["missed_moves"] for c in checks),
+            gaps=[dict(layer=i, **gap) for i, c in enumerate(checks, 2) for gap in c["gaps"]],
+        )
     if args.layers:
         summary["measurements"] = measured
     print(json.dumps(summary))

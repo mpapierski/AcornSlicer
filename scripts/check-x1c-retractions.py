@@ -11,6 +11,7 @@ Check the signed filament budget and its position around the travel, or
 prove an exception against internal regions, closed and emitted walls.
 """
 import argparse
+import heapq
 import json
 import math
 import zipfile
@@ -61,14 +62,19 @@ def crosses_overhang(start, end, origin, areas):
                for i in range(layer, layer - 3, -1) if i in areas)
 
 
-def check_lift(moves, start, end, history, shape, label, origin, areas):
+def check_lift(moves, start, end, history, shape, label, origin, areas, forward=False):
     kind, n = shape
     check(0 <= n <= len(history) and len(moves) >= n + 3 and all(len(m) == 4 for m in moves[:n]),
           f"Truncated wipe at {label}")
     length = used = 0
     departure = start
     for i, (a, b, e, feed) in enumerate(moves[:n]):
-        previous, tip = history[-1 - i]
+        if forward:
+            tip, previous = history[i]
+            if i == 0:
+                tip = start  # Actual departure after clipping the seam.
+        else:
+            previous, tip = history[-1 - i]
         size = math.dist(a, b)
         full = math.dist(a, previous)
         check(a == tip and a[2] == b[2] and size > 0 and full > 0, f"Off stroke at {label}")
@@ -147,9 +153,22 @@ def check_internal(link, mask, boundaries, minimum, radius, label):
         offset += max(minimum / 2, distance - radius)
 
 
+def covered_top_link(previous, row, width):
+    a, b = previous
+    c, d = row
+    if not 0 < math.dist(b, c) <= 3 * width:
+        return False
+    # Independently test containment in the round-ended footprints of
+    # the two printed strokes. Preserve the actual motion as the link.
+    beads = sh.buffer(sh.MultiLineString([[a[:2], b[:2]], [c[:2], d[:2]]]), width / 2, quad_segs=32)
+    return beads.covers(sh.LineString([b[:2], c[:2]]))
+
+
 def verify(text, ours):
     plan = ours["retraction_checks"]
     settings = ours["settings"]
+    direction = settings.get("loop_direction", "Source")
+    check(direction in ("Source", "CounterClockwise", "Clockwise"), "Unknown loop direction")
     check((plan["minimum_um"], plan["distance_um"], plan["speed_mm_s"]) == (1000, 800, 30),
           "Unexpected X1C retraction settings")
     check(settings["retract_when_changing_layer"], "Layer retractions disabled")
@@ -167,8 +186,30 @@ def verify(text, ours):
           "Unexpected X1C transfer settings")
     lifts = {i: (kind, n) for i, kind, n in plan["lifts"]}
     check(len(lifts) == len(plan["lifts"]), "Duplicate lift")
-    counts = dict(wipes=0, slopes=0, spirals=0, normal=0)
+    # Ranges identify entities even if adjacent paths touch. Check their
+    # printed roles and infer the stroke and start cap from the listing.
+    loops = {}
+    last_end = 0
+    wall_ranges = ((a, b, False) for a, b in plan.get("wall_loops", []))
+    variable_ranges = ((a, b, True) for a, b in plan.get("variable_loops", []))
+    for first, end, variable in heapq.merge(wall_ranges, variable_ranges):
+        check(last_end <= first < end <= ours["deposition"]["segments"], "Invalid loop range")
+        last_end = end
+        loops[end] = first, variable
+    # Pass membership comes from the clips. Reconstruct the individual
+    # row links from ordinary, unretracted motion in the listing.
+    top_pass = {}
+    last_end = 0
+    for first, end in plan.get("top_passes", []):
+        check(last_end <= first < end <= ours["deposition"]["segments"], "Invalid top pass")
+        last_end = end
+        top_pass.update((i, first) for i in range(first, end))
+    counts = dict(wipes=0, loop_wipes=0, linked_wipes=0, slopes=0, spirals=0, normal=0)
+    top_history = []
     history = []
+    widths = []
+    roles = []
+    width = last_width = None
     masks = {}
     for number, rings in plan["internal_um"].items():
         lines = rings + plan["walls_um"][number]
@@ -191,6 +232,8 @@ def verify(text, ours):
             layer += 1
             walls.clear()
             links.clear()
+        if line.startswith("; LINE_WIDTH: "):
+            width = round(float(line.removeprefix("; LINE_WIDTH: ")) * 1000)
         if line.startswith("; FEATURE: "):
             role = line.removeprefix("; FEATURE: ").strip()
             if role == "Custom" and layer:
@@ -254,7 +297,20 @@ def verify(text, ours):
             if required:
                 pairs += 1
                 shape = lifts.pop(count, ("Direct", 0))
-                check_lift(transfer, start, here, history, shape, label, origin, areas)
+                forward = False
+                stroke = history
+                if top_history:
+                    check(count not in loops, f"Top pass overlaps loop at {label}")
+                    stroke = top_history
+                    counts["linked_wipes"] += int(shape[1] > 1)
+                if count in loops:
+                    n = count - loops[count][0]
+                    stroke = history[-n:]
+                    head, second = stroke[0]
+                    forward = (n == len(history) and head[2] == start[2] and start != second
+                               and math.dist(head, start) * 2 < widths[-n])
+                check_lift(transfer, start, here, stroke, shape, label, origin, areas, forward)
+                counts["loop_wipes"] += int(forward and shape[1] > 0)
                 counts["wipes"] += int(shape[1] > 0)
                 if shape[0] != "Direct":
                     counts[dict(Spiral="spirals", Slope="slopes", Normal="normal")[shape[0]]] += 1
@@ -265,20 +321,66 @@ def verify(text, ours):
             # one uninterrupted perimeter. Check continuity by coordinates.
             if transfer or step:
                 history.clear()
+                widths.clear()
+                roles.clear()
         else:
             check(not transfer, "Unexpected move before first deposit")
+        if count in top_pass:
+            check(role == "Top surface" and width, f"Invalid top row at {label}")
+            if count == top_pass[count]:
+                top_history.clear()
+            else:
+                check(last and not step and before == role, f"Broken top pass at {label}")
+                # The two printed strokes must cover the entire link.
+                # A retraction or an intervening stroke ends the history.
+                if (width == last_width and distance < plan["minimum_um"]
+                        and [m[:3] for m in transfer] == [(start, here, 0)]
+                        and covered_top_link(top_history[-1], (here, to), width)):
+                    top_history.append((start, here))
+                else:
+                    top_history.clear()
+            top_history.append((here, to))
+        else:
+            top_history.clear()
+        last_width = width
         if role and role.endswith("wall"):
             walls.append([here[:2], to[:2]])
+        widths.append(width)
+        roles.append(role)
         history.append((here, to))
         last = to, layer, role
         here = to
         count += 1
+        if count in loops:
+            first, variable = loops[count]
+            n = count - first
+            check(0 < n <= len(history) and all(widths[-n:]), f"Broken loop at {label}")
+            head = history[-n][0]
+            # Seam clipping can round by half a micron per axis and
+            # drop the residual edge if it is one grid step or less.
+            cut = settings["seam_gap_um"] + math.hypot(1.5, 1.5)
+            if variable:
+                check(role in ("Gap infill", "Outer wall") and all(r == role for r in roles[-n:])
+                      and head[2] == to[2] and math.dist(head, to) <= cut,
+                      f"Invalid variable-width loop at {label}")
+            else:
+                check(all(r and r.endswith("wall") for r in roles[-n:]), f"Broken wall at {label}")
+            if direction != "Source":
+                # Close the printed stroke by a chord. The omitted seam
+                # can change twice the signed area by at most cut².
+                x, y = head[:2]
+                area = sum((a[0] - x) * (b[1] - y) - (a[1] - y) * (b[0] - x)
+                           for a, b in history[-n:])
+                if abs(area) > cut * cut:
+                    check((area > 0) == (direction == "CounterClockwise"), f"Wrong winding at {label}")
         transfer.clear()
     else:
         raise ValueError("Missing end of model")
     check_clearance(links, walls)
     check(not skips and not lifts and not transfer and changes + 1 == layer, "Incomplete model")
     check(pairs == ours["retractions"] and count == ours["deposition"]["segments"], "Plan count mismatch")
+    if "loop_wipes" in ours.get("travel_checks", {}):
+        check(counts["loop_wipes"] == ours["travel_checks"]["loop_wipes"], "Wrong forward loop wipe count")
     return dict(pairs=pairs, skipped=saved, longest_mm=longest / 1000, changes=changes, deposits=count, **counts)
 
 
