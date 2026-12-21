@@ -38,6 +38,34 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Fitted extrusion
+
+At this checkpoint both routing policies consumed **3,860.602670 mm** of filament
+against **3,861.360010 mm** in the pinned Studio model body. This
+change carries the pitch used to place the rows through to the
+[extrusion calculation](../crates/slicer/src/fitted.rs).
+The [cross-model controls](x1c-validation.md#fitted-extrusion)
+cover widths on both sides of a rounding threshold.
+
+| Filament error in mm, Studio routing | Before | Fitted pitch |
+| --- | ---: | ---: |
+| Signed total | −0.731051 | −0.757340 |
+| Sum of absolute layer errors | 3.050789 | 2.877258 |
+| Sum of absolute layer and feature errors | 3.839229 | 3.638650 |
+
+The change reduces the opposing solid infill errors on layers 41 and
+42. Over the whole model the solid infill difference went from +0.235
+to +0.222 mm, the bottom difference from −0.045 to −0.059 mm and
+the bridge difference from −1.042 to −1.041 mm. More cancellation in
+the previous file made its total look closer.
+
+All 240 layers retain the [previous paths and footprints](#top-contour-order-and-classic-bead-widths).
+The intersection over union is 99.8285% with 82.041 mm² of disagreement.
+The residuals with Studio routing are +5.724 mm of extruding path,
++9.848 mm travel and +22 retraction pairs. The sum of absolute layer
+travel errors remains 957.613 mm. The **−17.616 mm** bridge path
+difference reflects geometry, including the [contact guard](#remaining-bridge-contact-difference).
+
 ### Automatic bridge direction
 
 Changing the orientation of clipped guides, the nearest-guide search,
@@ -624,7 +652,7 @@ unsupported strands.
   Bridge length there is now within 0.013 mm. When an unsupported turn
   splits a proposed chain, the [sweep](../crates/slicer/src/connect/sweep.rs)
   consumes the chosen link and preserves the next stroke's direction.
-  A [separate diameter projection](../crates/slicer/src/bridge/fit.rs)
+  A [separate diameter projection](../crates/slicer/src/fitted.rs)
   follows actual selected chains through placement and scheduling.
   It preserves [the circular section at the fitted spacing](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Flow.cpp#L160-L177)
   for volume and replay. In isolation it reduced absolute layer and

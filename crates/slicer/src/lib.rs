@@ -9,6 +9,7 @@ mod overhang;
 pub use acceleration::{AccelerationBranch, AccelerationPlan, AccelerationSettings, ControllerLimits};
 pub use overhang::{WallBand, WallBands, WallChange, WallTransitions};
 mod bead;
+mod fitted;
 mod bridge;
 pub use bead::BeadShape;
 pub use bridge::{
@@ -550,7 +551,7 @@ pub struct Plan {
     pub transfers: Port<TransferPlan>,
     pub transfer_policy: Option<TransferBranch>,
     pub print: Port<PrintPlan>,
-    flow_geometry: Port<bridge::fit::FlowGeometry>,
+    flow_geometry: Port<fitted::FlowGeometry>,
     pub extrusion: Port<ExtrusionPlan>,
     pub filament: Port<FilamentPlan>,
     pub overhangs: Port<Vec<WallChange>>,
@@ -1723,12 +1724,7 @@ impl Slicer {
         let placements = Port::source("XY placement", Artifact::new(placements));
         let schedule = planning::routes::schedule(&branches, planning.sequence);
         let (route_selection, orders) = planning::routes::build(&branches, &placements, &schedule);
-        let fitted = bridge::fit::build(
-            &branches,
-            &orders,
-            &schedule,
-            planning.bridges.external_flow(),
-        );
+        let fitted = fitted::build(&branches, &orders, &schedule);
         let mut ordered = Vec::with_capacity(parts.len());
         for ((b, (features, paths, final_walls, starts)), order) in
             branches.iter_mut().zip(parts).zip(orders)

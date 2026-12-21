@@ -7,8 +7,6 @@
 mod anchoring;
 mod candidates;
 mod expansion;
-pub(crate) mod fit;
-pub use fit::BridgeFit;
 mod raster;
 use crate::{
     ConnectedInfill, FillAreas, InfillPaths, Point, Regions, Ring, WallPaths, bead::Line, geometry,
@@ -248,6 +246,21 @@ impl BridgeLines {
                 .iter()
                 .map(|p| p.points.capacity() * size_of::<Point>())
                 .sum::<usize>()
+    }
+}
+
+/// One fit per surviving chain in BridgePaths::lines. Trimming a free
+/// end or reversing a chain preserves both width and pitch.
+#[derive(Clone, Copy, Hash, Debug, PartialEq, Eq)]
+pub struct BridgeFit {
+    pub width_nm: i64,
+    pub segments: usize,
+    pub(crate) nominal: Line,
+}
+
+impl BridgeFit {
+    pub fn spacing_nm(&self) -> i64 {
+        self.width_nm - (self.nominal.width_um - self.nominal.pitch_um) * 1000
     }
 }
 

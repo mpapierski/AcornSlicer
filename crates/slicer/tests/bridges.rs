@@ -163,7 +163,17 @@ fn air_span_lands_on_both_piers_and_respects_thin_and_thick_flow() {
                     assert_eq!(m.width_um, (diameter_nm + 500) / 1000);
                     pi * (diameter_nm as f64 / 2e6).powi(2)
                 } else {
-                    ((m.width_um as f64 / 1000. - 0.2) * 0.2 + pi * 0.1 * 0.1) * 0.81
+                    // A thin bridge uses the supported fitted bead first.
+                    // Apply the configured material ratio to that area.
+                    let pitch = paths.fits[0].spacing_nm();
+                    assert!(paths.fits.iter().all(|f| f.spacing_nm() == pitch));
+                    assert_eq!(m.width_um, (pitch + 500) / 1000 + 43);
+                    let h = 0.2_f32;
+                    let nominal = 0.42_f32;
+                    let spacing = nominal - h * (1. - pi / 4.) as f32;
+                    let w = f64::from(nominal + ((pitch as f64 / 1e6) as f32 - spacing));
+                    let h = f64::from(h);
+                    f64::from(((w - h) * h + pi * (h / 2.).powi(2)) as f32) * 0.81
                 };
                 assert!((d.volume_mm3 / d.length_mm - area).abs() < 1e-10);
             }

@@ -466,6 +466,14 @@ fn layer_range(inputs: std::ops::Range<usize>) -> String {
     }
 }
 
+fn flow_range(values: impl Iterator<Item = i64> + Clone) -> String {
+    match (values.clone().min(), values.max()) {
+        (Some(lo), Some(hi)) if lo == hi => format!("{:.2} µm", lo as f64 / 1000.),
+        (Some(lo), Some(hi)) => format!("{:.2}–{:.2} µm", lo as f64 / 1000., hi as f64 / 1000.),
+        _ => "—".into(),
+    }
+}
+
 fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous) -> Div {
     let id = LayerId(layer);
     let mut info = div()
@@ -593,6 +601,20 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
             )));
     }
     info = info.child(div().h_px().bg(rgb(PANEL_BORDER)));
+    let draft = match f {
+        Feature::BottomRows => b.bottom_draft.as_ref(),
+        Feature::Concentric => b.solids.draft.as_ref(),
+        _ => None,
+    };
+    if let Some(rows) = draft.and_then(|port| r.run.layer_output(port, id)) {
+        let pitches = rows.fitted_spacings_nm();
+        let passes = pitches.clone().count();
+        if passes > 0 {
+            info = info
+                .child(prop_row("Fitted passes", passes.to_string()))
+                .child(prop_row("Flow pitch", flow_range(pitches)));
+        }
+    }
     match f {
         Feature::GapAxes | Feature::GapPaths | Feature::TopGaps | Feature::GapStarts => {
             let (p, _) = f.gap_paths(r, b, id).unwrap();
@@ -892,18 +914,17 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                     .child(prop_row("Direction", directions))
                     .child(prop_row("Chains", paths.lines.paths.len().to_string()))
                     .child(prop_row("Fitted width", width))
-                    .when(
-                        f == Feature::InternalBridge || r.plan.planning.bridges.thick_external,
-                        |d| {
-                            let diameters = paths.fits.iter().map(|fit| fit.width_nm);
-                            let lo = diameters.clone().min().unwrap();
-                            let hi = diameters.max().unwrap();
-                            let value = if lo == hi {
-                                format!("{:.2} µm", lo as f64 / 1000.)
-                            } else {
-                                format!("{:.2}–{:.2} µm", lo as f64 / 1000., hi as f64 / 1000.)
-                            };
-                            d.child(prop_row("Flow diameter", value))
+                    .child(
+                        if f == Feature::InternalBridge || r.plan.planning.bridges.thick_external {
+                            prop_row(
+                                "Flow diameter",
+                                flow_range(paths.fits.iter().map(|fit| fit.width_nm)),
+                            )
+                        } else {
+                            prop_row(
+                                "Flow pitch",
+                                flow_range(paths.fits.iter().map(|fit| fit.spacing_nm())),
+                            )
                         },
                     )
                     .child(prop_row(

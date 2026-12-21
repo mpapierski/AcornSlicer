@@ -165,7 +165,7 @@ impl Stage for Anchor {
     type Input = (Artifact<Landing>, Artifact<BridgeLines>);
     type Output = BridgePaths;
     const NAME: &'static str = "Land bridges";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         "Land on prior tracks · retain one width over supported crossings".into()
     }
@@ -511,6 +511,7 @@ mod tests {
                 (0..3)
                     .map(|i| super::super::BridgeFit {
                         width_nm: 400_000 + i * 10,
+                        nominal: Default::default(),
                         segments: 1,
                     })
                     .collect(),

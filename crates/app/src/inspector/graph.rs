@@ -1633,10 +1633,18 @@ mod tests {
         assert!(linked(Geometry(ExternalSpan), AirDraft));
         assert!(linked(BridgeCandidates, AirDraft));
         assert!(linked(AirDraft, Geometry(ExternalBridge)));
-        // A fitted round diameter reaches deposition and its independent
-        // replay check through separate projections of bridge geometry.
-        assert!(linked(Geometry(InternalBridge), Extrusion));
-        assert!(linked(Geometry(InternalBridge), CheckFlow));
+        // Fitted dimensions follow the scheduled rows. The independent
+        // flow check sees their geometry directly.
+        for input in [
+            Concentric,
+            BottomRows,
+            BottomSkin,
+            InternalBridge,
+            ExternalBridge,
+        ] {
+            assert!(linked(Geometry(input), Extrusion), "{input:?}");
+            assert!(linked(Geometry(input), CheckFlow), "{input:?}");
+        }
         assert!(!linked(Extrusion, CheckFlow));
         assert!(linked(ShellSeams, Geometry(InternalBridge)));
         assert!(linked(Geometry(InternalSpan), BridgeDraft));

@@ -5,6 +5,7 @@ use super::{SolidPath, SolidPaths, TurnClearance};
 use crate::{
     Direction, Regions, Ring, WallPaths,
     bead::Line,
+    fitted::RowFit,
     connect::{fitted_turns, solid_turns},
     geometry::{self, Insets},
     stages::Normalize,
@@ -34,6 +35,8 @@ pub struct SolidDraft {
     /// opening preserve those IDs even when the path count changes.
     pub(crate) shared_surfaces: Vec<Range<usize>>,
     passes: Vec<Pass>,
+    // Keyed by the first original path, independent of turn assembly.
+    pub(crate) fits: Vec<(usize, RowFit)>,
 }
 
 /// A polygon union can leave two lobes joined at just one grid vertex.
@@ -66,6 +69,10 @@ pub(super) fn fitted_islands(area: &[Ring]) -> Vec<Regions> {
 }
 
 impl SolidDraft {
+    pub fn fitted_spacings_nm(&self) -> impl Iterator<Item = i64> + Clone + '_ {
+        self.fits.iter().map(|(_, fit)| fit.spacing_nm)
+    }
+
     /// Number of original solid surfaces split into multiple variable-width
     /// parts by clipping. The Studio router reads their component ranges.
     pub fn split_surfaces(&self) -> usize {
@@ -102,7 +109,16 @@ impl SolidDraft {
                 from_loop: false,
                 floating: vec![false],
             }));
-            self.record(start, part, Strategy::Fitted);
+            if start != self.raw.paths.len() {
+                self.fits.push((
+                    start,
+                    RowFit {
+                        nominal,
+                        spacing_nm: step_nm,
+                    },
+                ));
+                self.record(start, part, Strategy::Fitted);
+            }
         }
         Ok(())
     }
@@ -131,6 +147,7 @@ impl SolidDraft {
         self.raw.bytes()
             + self.shared_surfaces.capacity() * size_of::<Range<usize>>()
             + self.passes.capacity() * size_of::<Pass>()
+            + self.fits.capacity() * size_of::<(usize, RowFit)>()
             + self
                 .passes
                 .iter()
@@ -184,7 +201,7 @@ impl Stage for BottomRows {
     type Input = (Artifact<Regions>, Artifact<Direction>);
     type Output = SolidDraft;
     const NAME: &'static str = "Bottom rows";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         format!("Monotonic · fit per island · {}", self.0)
     }

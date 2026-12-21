@@ -32,7 +32,7 @@ impl Stage for Generate {
     type Input = Option<Inputs>;
     type Output = SolidDraft;
     const NAME: &'static str = "Solid strokes";
-    const VERSION: u32 = 10;
+    const VERSION: u32 = 11;
     fn settings(&self) -> String {
         format!(
             "{} · {:.2} mm nozzle · covered rows and concentric shells",

@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#results-on-45-parts) covers 45 parts in
+The [latest comparison](#fitted-extrusion) covers 45 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -999,3 +999,58 @@ recomputing the intersection with the edge added a spurious 1.4 µm
 guide. The pinned clip and vote changed from 90° to 30°. Computing both
 coordinates at the same precision retained 90°. The one-coordinate
 adjustment was excluded.
+
+## Fitted extrusion
+
+The [row fit](../crates/slicer/src/fitted.rs) uses the spacing that
+placed the rows, before the public width snaps to micrometres.
+[Studio's flow adjustment](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Flow.cpp#L142-L177)
+adds the spacing change to the original width. Its
+[area calculation](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Flow.cpp#L217-L246)
+uses the resulting width and layer height. The control below uses
+the tagged C++ calculations for a 0.42 × 0.2 mm rounded line with
+the actual local fitted pitch as input. It isolates flow from the
+choice of raster and the number of rows.
+
+| Span, mm | Pitch, µm | XY width, µm | Flow width, µm | Area, mm² |
+| ---: | ---: | ---: | ---: | ---: |
+| 8.000 | 380.95 | 424 | 423.87038 | 0.076190002 |
+| 8.005 | 381.19 | 424 | 424.11038 | 0.076238006 |
+| 8.012 | 381.52 | 425 | 424.44038 | 0.076304004 |
+
+Three spans exercise both kinds of rounding disagreement. The first
+two share a public width but carry different volumes. In the last row
+rounding the flow width would give 424 µm, while rounding the pitch
+first produces a 425 µm public width. At a fixed pitch, the extracted
+arithmetic matched the C++ float bits on 16,682 controls. The regression
+tests also cover reordered and split passes, reversed bridge chains,
+skipped shell edges, and rejection of missing or extra fits.
+
+The [bottom and internal solid drafts](../crates/slicer/src/solid/continuity.rs)
+record fits only for nonempty passes. Their original pass IDs survive
+turn assembly. Thin air bridges use the same flow calculation. A
+non-unit bridge ratio still multiplies the area after fitting in our
+implementation. Studio can also adjust the input geometry in that case.
+The pinned comparison uses a unit bridge ratio. Round bridges keep
+their existing cylindrical area. Ordinary lines, variable-width paths
+and the geometric contact tests are unchanged.
+
+### Material across the 45 parts
+
+This is a repeat of the [same 45 parts](#results-on-45-parts).
+The same 18 cases failed with the same diagnostics. Of the 27 accepted
+listings, two remained byte-identical. All 27 preserved footprint
+differences by feature, path lengths, travel and retractions.
+Across 2,973 physical layers the overall footprint disagreement remains
+3,640.401 mm². The separate bridge comparison measures 1,782.720 mm². Feature footprints overlap and cannot be summed.
+
+| Sum of absolute filament errors, mm | Previous | Fitted pitch |
+| --- | ---: | ---: |
+| By part | 58.531 | 56.045 |
+| By layer | 119.674 | 115.310 |
+| By layer and feature | 217.258 | 212.762 |
+
+The magnitude of the signed part error fell on 15 parts, rose on
+10 and stayed the same on two. The gauge changed from −1.069 to
+−0.877 mm. The [Benchy result](benchy-x1c.md#fitted-extrusion)
+illustrates why part totals alone are a poor indicator of local flow.

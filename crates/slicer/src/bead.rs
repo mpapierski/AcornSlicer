@@ -44,7 +44,7 @@ impl BeadShape {
 
 /// Projection for integer geometry. Different heights that round to the same
 /// spacing can reuse paths while their actual extrusion still changes.
-#[derive(Clone, Copy, Default, Hash)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub(crate) struct Line {
     pub width_um: i64,
     pub pitch_um: i64,

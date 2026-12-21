@@ -1,6 +1,9 @@
 //! FDM planning in execution order. All dense arrays share PrintPlan's move
 //! indices. Retraction adds sparse E-only commands without renumbering moves.
-use crate::{Fill, KinematicPlan, Motion, MotionLimits, Move, MoveKind, Position, PrintPlan, Validation};
+use crate::{
+    BeadShape, Fill, KinematicPlan, Motion, MotionLimits, Move, MoveKind, Position, PrintPlan,
+    Validation,
+};
 use pipeline::{Artifact, Result, Stage};
 use std::hash::{Hash, Hasher};
 
@@ -195,14 +198,14 @@ pub struct ExtrusionPlan {
 #[derive(Hash)]
 pub(crate) struct Deposition {
     pub external: crate::bridge::ExternalFlow,
-    pub shape: crate::BeadShape,
+    pub shape: BeadShape,
     pub multiplier_permille: u32,
 }
 impl Stage for Deposition {
-    type Input = crate::bridge::fit::FlowGeometry;
+    type Input = crate::fitted::FlowGeometry;
     type Output = ExtrusionPlan;
     const NAME: &'static str = "Extrusion";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         format!(
             "{:?} bead · ×{}",
@@ -211,7 +214,7 @@ impl Stage for Deposition {
         )
     }
     fn run(&self, (plan, fits): &Self::Input) -> Result<ExtrusionPlan> {
-        let mut widths = crate::bridge::fit::widths(fits);
+        let mut rows = fits.as_ref().map(crate::fitted::deposits);
         if self.multiplier_permille == 0 {
             return Err("Extrusion multiplier must be positive".into());
         }
@@ -222,7 +225,7 @@ impl Stage for Deposition {
         for (from, m) in plan.segments() {
             let length_mm = xy_um(from, m.to).hypot(from[2].abs_diff(m.to[2]) as f64) / 1000.;
             use crate::bridge::ExternalFlow;
-            let fitted = crate::bridge::fit::diameter_nm(&mut widths, m, self.external)?;
+            let fitted = crate::fitted::dimensions(&mut rows, m, self.shape, self.external)?;
             let strand = match m.kind {
                 MoveKind::Line(Fill::InternalBridge) => ExternalFlow::Round,
                 MoveKind::Line(Fill::Bridge) | MoveKind::OverhangWall { .. } => self.external,
@@ -244,8 +247,7 @@ impl Stage for Deposition {
             } else {
                 let area = match strand {
                     ExternalFlow::Round => {
-                        let diameter =
-                            fitted.map_or(m.width_um as f64 / 1000., |nm| nm as f64 / 1e6);
+                        let diameter = fitted.map_or(m.width_um as f64 / 1000., |d| d.width);
                         std::f64::consts::FRAC_PI_4 * diameter.powi(2)
                     }
                     ExternalFlow::Thin(ratio) => {
@@ -253,7 +255,16 @@ impl Stage for Deposition {
                             MoveKind::OverhangWall { nominal_um, .. } => i64::from(nominal_um),
                             _ => m.width_um,
                         };
-                        self.shape.area_mm2(width, m.height_um)? * (f64::from(ratio) / 1000.)
+                        let supported = match (self.shape, fitted) {
+                            (_, None) => self.shape.area_mm2(width, m.height_um)?,
+                            (BeadShape::Rectangular, Some(d)) => d.width * d.height,
+                            (BeadShape::Rounded, Some(d)) => {
+                                let area = d.height
+                                    * (d.width - d.height * (1. - std::f64::consts::FRAC_PI_4));
+                                f64::from(area as f32)
+                            }
+                        };
+                        supported * (f64::from(ratio) / 1000.)
                     }
                 };
                 area * f64::from(self.multiplier_permille) / 1000.
@@ -280,8 +291,8 @@ impl Stage for Deposition {
                 area_mm2,
             });
         }
-        if widths.next().is_some() {
-            return Err("Extra fitted bridge width".into());
+        if rows.is_some_and(|mut rows| rows.next().is_some()) {
+            return Err("Extra extrusion fit".into());
         }
         volumes.total_mm3 += correction;
         Ok(ExtrusionPlan {

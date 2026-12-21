@@ -131,6 +131,7 @@ impl BridgeDraft {
                 }
                 fits.push(super::BridgeFit {
                     width_nm: pass.fitted_width_nm,
+                    nominal: pass.nominal,
                     segments: points.len() - 1,
                 });
                 lines.paths.push(BridgePath { points, width_um });
@@ -262,7 +263,7 @@ impl Stage for Air {
     );
     type Output = BridgePaths;
     const NAME: &'static str = "Air bridge turns";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         "Supported turns · path simplification".into()
     }

@@ -86,12 +86,12 @@ impl From<&Planning> for Audit {
 
 impl Stage for Audit {
     type Input = (
-        Artifact<(Artifact<crate::bridge::fit::FlowGeometry>, Artifact<Body>)>,
+        Artifact<(Artifact<crate::fitted::FlowGeometry>, Artifact<Body>)>,
         Artifact<Vec<crate::WallChange>>,
     );
     type Output = FlowAudit;
     const NAME: &'static str = "Check flow";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
 
     fn settings(&self) -> String {
         format!(
@@ -104,7 +104,7 @@ impl Stage for Audit {
     fn run(&self, (model, overhangs): &Self::Input) -> Result<FlowAudit> {
         let (geometry, listing) = &**model;
         let (paths, fits) = &**geometry;
-        let mut widths = crate::bridge::fit::widths(fits);
+        let mut rows = fits.as_ref().map(crate::fitted::deposits);
         let mut audit = FlowAudit::default();
         if listing.blocked || paths.moves.is_empty() {
             return Ok(audit);
@@ -132,7 +132,7 @@ impl Stage for Audit {
         let mut last = 0;
         let mut walls = overhangs.iter().copied().peekable();
         for (i, (from, m)) in paths.segments().enumerate() {
-            let fitted = crate::bridge::fit::diameter_nm(&mut widths, m, self.external)?;
+            let fitted = crate::fitted::dimensions(&mut rows, m, self.shape, self.external)?;
             let Some((line, start, sample)) = spatial.next() else {
                 errors.note(last, Severity::Error, "Geometric path missing from replay");
                 break;
@@ -220,9 +220,17 @@ impl Stage for Audit {
                 _ => m.width_um as f64,
             } / 1000.;
             let h = f64::from(m.height_um) / 1000.;
+            let (w, h) = fitted.map_or((w, h), |d| (d.width, d.height));
             let supported = match self.shape {
                 BeadShape::Rectangular => w * h,
-                BeadShape::Rounded => (w - h) * h + PI * (h / 2.).powi(2),
+                BeadShape::Rounded => {
+                    let area = (w - h) * h + PI * (h / 2.).powi(2);
+                    if fitted.is_some() {
+                        f64::from(area as f32)
+                    } else {
+                        area
+                    }
+                }
             };
             use crate::{Fill, bridge::ExternalFlow};
             let area = match (m.kind, self.external) {
@@ -231,7 +239,7 @@ impl Stage for Audit {
                     MoveKind::Line(Fill::Bridge) | MoveKind::OverhangWall { .. },
                     ExternalFlow::Round,
                 ) => {
-                    let radius = fitted.map_or(w / 2., |nm| nm as f64 / 2e6);
+                    let radius = w / 2.;
                     PI * radius.powi(2)
                 }
                 (
@@ -276,11 +284,11 @@ impl Stage for Audit {
                 );
             }
         }
-        if widths.next().is_some() {
+        if rows.is_some_and(|mut rows| rows.next().is_some()) {
             errors.note(
                 last,
                 Severity::Error,
-                "Geometric bridge fits exceed replayed paths",
+                "Geometric extrusion fits exceed replayed paths",
             );
         }
         if let Some((line, _, _)) = spatial.next() {
