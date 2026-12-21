@@ -23,8 +23,12 @@ pub(crate) enum Selection {
     Split,
     Reinforce,
     ShellSeams,
+    BridgeCandidates,
+    BridgeGuideLines,
+    BridgeGuides,
     BridgeAreas,
     BridgeDraft,
+    AirDraft,
     Order,
     RouteCandidates,
     SelectRoutes,
@@ -105,6 +109,10 @@ impl Selection {
             Split => &b.fill_areas.node,
             ShellSeams => &b.solids.seamed.node,
             Reinforce => &b.vertical_shell.as_ref().unwrap().areas.node,
+            BridgeCandidates => &b.bridges.as_ref().unwrap().candidates.node,
+            BridgeGuideLines => &b.bridges.as_ref().unwrap().guide_lines.node,
+            BridgeGuides => &b.bridges.as_ref().unwrap().guides.node,
+            AirDraft => &b.bridges.as_ref().unwrap().air_draft.node,
             BridgeDraft => b
                 .bridges
                 .as_ref()
@@ -203,6 +211,11 @@ impl Selection {
             WallOffsets | Geometry(Feature::Walls) if b.strength.walls == 1 => "1 wall".into(),
             WallOffsets | Geometry(Feature::Walls) => format!("{} walls", b.strength.walls),
             Geometry(Feature::Infill) => format!("{}% infill", b.strength.density.percent()),
+            BridgeCandidates => "Bridge seeds".into(),
+            BridgeGuideLines => "Guide lines".into(),
+            BridgeGuides => "Sparse guides".into(),
+            BridgeDraft => "Internal rows".into(),
+            AirDraft => "Air rows".into(),
             RouteCandidates => "Local routes".into(),
             SeamVisibility => "Visibility".into(),
             SeamCandidates => "Seam points".into(),
@@ -517,7 +530,6 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
             (BridgeAreas, 1, 3),
             (Geometry(InternalSpan), 1, 6),
             (Geometry(ExternalSpan), 2, 6),
-            (BridgeDraft, 0, 6),
             (Geometry(InternalBridge), 1, 7),
             (Geometry(ExternalBridge), 2, 7),
         ]);
@@ -539,6 +551,12 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         }
         cards.push((extra, 1, start));
     };
+    if b.bridges.is_some() {
+        insert_before(BridgeAreas, BridgeCandidates);
+        insert_before(BridgeAreas, BridgeGuideLines);
+        insert_before(BridgeAreas, BridgeGuides);
+        insert_before(Geometry(InternalBridge), BridgeDraft);
+    }
     if b.solids.rims.is_some() {
         insert_before(Geometry(SparseArea), Geometry(BridgeRim));
     }
@@ -558,6 +576,9 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
     }
     if b.wall_nesting.is_some() {
         insert_before(Order, WallNesting);
+    }
+    if let Some(&(_, _, row)) = cards.iter().find(|c| c.0 == BridgeDraft) {
+        cards.push((AirDraft, 2, row));
     }
     if b.vertical_shell.is_some() {
         for (_, _, row) in &mut cards {
@@ -1018,6 +1039,10 @@ impl Slicer {
                                     | Split
                                     | Reinforce
                                     | ShellSeams
+                                    | BridgeCandidates
+                                    | BridgeGuideLines
+                                    | BridgeGuides
+                                    | AirDraft
                                     | BridgeDraft
                                     | BridgeAreas
                                     | Order
@@ -1392,9 +1417,17 @@ mod tests {
         assert!(linked(Geometry(SolidPaths), Plate));
         assert!(linked(Geometry(SolidPaths), Islands));
         assert!(!linked(Geometry(SolidPaths), Order));
-        assert!(linked(Geometry(Regions), BridgeAreas));
+        assert!(linked(Geometry(Regions), BridgeCandidates));
+        assert!(linked(Reinforce, BridgeCandidates));
+        assert!(linked(BridgeCandidates, BridgeGuideLines));
+        assert!(linked(BridgeGuideLines, BridgeGuides));
+        assert!(linked(BridgeGuides, BridgeAreas));
+        assert!(linked(BridgeCandidates, BridgeAreas));
+        assert!(!linked(Geometry(ConnectedInfill), BridgeAreas));
         assert!(linked(BridgeAreas, Geometry(InternalSpan)));
-        assert!(linked(Geometry(ExternalSpan), Geometry(ExternalBridge)));
+        assert!(linked(Geometry(ExternalSpan), AirDraft));
+        assert!(linked(AirDraft, Geometry(ExternalBridge)));
+        assert!(linked(ShellSeams, Geometry(InternalBridge)));
         assert!(linked(Geometry(InternalSpan), BridgeDraft));
         assert!(linked(BridgeDraft, Geometry(InternalBridge)));
         assert!(linked(Geometry(Infill), Geometry(ConnectedInfill)));

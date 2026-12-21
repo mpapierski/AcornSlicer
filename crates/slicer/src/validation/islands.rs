@@ -155,7 +155,10 @@ fn collect_paths(paths: &LayerPaths, out: &mut Vec<Stroke>, mut wall_end: impl F
                 .map(|&s| Stroke::new(s, path.width_um)),
         );
     }
-    for lines in [top, bottom, internal, external] {
+    for bridges in [internal, external] {
+        out.extend(bridges.segments().map(|(s, width)| Stroke::new(s, width)));
+    }
+    for lines in [top, bottom] {
         for &[a, b] in &lines.segments {
             if a != b {
                 out.push(Stroke::new([a, b], lines.width_um));

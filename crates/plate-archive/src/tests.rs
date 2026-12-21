@@ -414,7 +414,7 @@ fn installed_air_span_must_fit_the_checked_envelope_and_follow_the_banks() {
         .run
         .layer_output(&b.bridges.as_ref().unwrap().external, layer)
         .unwrap();
-    assert_eq!(paths.angle_degrees, 0);
+    assert_eq!(paths.directions, [slicer::BridgeDirection(0)]);
     let audit = checked
         .report
         .run

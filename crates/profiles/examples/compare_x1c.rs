@@ -506,6 +506,7 @@ fn landing_checks(r: &Report) -> Value {
 // Integrate signed polygons independently of the clipping implementation.
 // Report net area error. Equal losses and overlaps could cancel.
 fn bridge_checks(r: &Report) -> Result<Value, String> {
+    let mut candidates = Vec::new();
     let mut rows = vec![];
     let mut max_error = 0_f64;
     let mut uncovered = 0_f64;
@@ -519,6 +520,20 @@ fn bridge_checks(r: &Report) -> Result<Value, String> {
                 .run
                 .layer_output(&bridge.areas, id)
                 .ok_or("Missing bridge areas")?;
+            let seeds = r
+                .run
+                .layer_output(&bridge.candidates, id)
+                .ok_or("Missing bridge candidates")?;
+            if !seeds.internal.is_empty() || !seeds.external.is_empty() {
+                let guides = i
+                    .checked_sub(1)
+                    .and_then(|l| r.run.layer_output(&bridge.guides, slicer::LayerId(l)));
+                candidates.push(json!({
+                    "layer": i+1, "over_air": seeds.external.len(),
+                    "over_sparse_mm2": seeds.internal.iter().map(|seed| area_mm2(seed)).collect::<Vec<_>>(),
+                    "preceding_sparse_chains": guides.map_or(0, |p| p.chains.len()),
+                }));
+            }
             let after = area_mm2(&a.top)
                 + area_mm2(&a.bottom)
                 + area_mm2(&a.sparse)
@@ -533,16 +548,34 @@ fn bridge_checks(r: &Report) -> Result<Value, String> {
                     continue;
                 }
                 let p = r.run.layer_output(port, id).ok_or("Missing bridge paths")?;
-                if p.lines.segments.is_empty() {
+                if p.lines.paths.is_empty() {
                     uncovered += area_mm2(mask);
                 }
-                rows.push(json!({"layer":i+1, "type":name, "area_mm2":area_mm2(mask),
-                    "angle_degrees":p.angle_degrees, "lines":p.lines.segments.len(),
-                    "omitted_extensions":p.omitted_extensions, "adjusted_ends":p.adjusted_ends,"without_two_solid_ends":p.without_two_landings}));
+                let axes: Vec<_> = p.directions.iter().map(|d| d.0 as f64 / 1000.).collect();
+                let widths: std::collections::BTreeSet<_> =
+                    p.lines.paths.iter().map(|path| path.width_um).collect();
+                rows.push(json!({
+                    "layer": i + 1,
+                    "type": name,
+                    "area_mm2": area_mm2(mask),
+                    "angle_degrees": (axes.len() == 1).then(|| axes[0]),
+                    "directions_degrees": axes,
+                    "widths_um": widths,
+                    "chains": p.lines.paths.len(),
+                    "lines": p.lines.segments().count(),
+                    "omitted_extensions": p.omitted_extensions,
+                    "adjusted_ends": p.adjusted_ends,
+                    "without_two_solid_ends": p.without_two_landings,
+                }));
             }
         }
     }
-    Ok(json!({"max_partition_error_mm2": max_error,"mask_without_lines_mm2":uncovered,"spans":rows}))
+    Ok(json!({
+        "max_partition_error_mm2": max_error,
+        "mask_without_lines_mm2": uncovered,
+        "candidates": candidates,
+        "spans": rows,
+    }))
 }
 
 fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, String> {

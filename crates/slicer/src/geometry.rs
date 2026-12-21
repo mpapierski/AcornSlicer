@@ -146,6 +146,8 @@ pub(crate) fn stroke_area(line: &Ring, diameter: i64) -> Result<Vec<Ring>> {
 
 pub enum Pattern {
     Sparse { center_nm: i64, step_nm: i64, full: bool },
+    /// The caller fitted the pitch and adjusted the bead width together.
+    Fitted { step_nm: i64 },
     Solid,
 }
 
@@ -187,6 +189,7 @@ pub fn lines(
             let step = (width / gaps.max(1)).clamp(step_nm, (step_nm * 6 + 2) / 5);
             (step / 2, step, (width + step - 1) / step)
         }
+        Pattern::Fitted { step_nm } => (step_nm / 2, step_nm, (span * 1000 + step_nm - 1) / step_nm),
         Pattern::Solid if span < width => return Ok(vec![]),
         Pattern::Solid => (0, 0, 1 + (span - width + line.pitch_um - 1) / line.pitch_um),
     };
@@ -197,7 +200,7 @@ pub fn lines(
     for i in 0..count {
         let t = min[b]
             + match pattern {
-                Pattern::Sparse { .. } => (start + i * step + 500) / 1000,
+                Pattern::Sparse { .. } | Pattern::Fitted { .. } => (start + i * step + 500) / 1000,
                 // Fit both outside strokes against the boundary and distribute
                 // the remainder so no interior pitch exceeds the nominal spacing.
                 Pattern::Solid if count == 1 => span / 2,
@@ -368,12 +371,27 @@ pub(crate) fn contains(ring: &[Point], p: Point) -> bool {
 }
 
 fn clip_lines(rings: &[Ring], lines: &Paths64) -> Result<Vec<Segment>> {
+    trim_lines(rings, lines, ClipType::Intersection)
+}
+
+/// Clip independent straight edges in one kernel call. Splits at holes
+/// stay separate, including when several pieces belong to the same row.
+pub(crate) fn clip_segments(
+    rings: &[Ring],
+    edges: impl Iterator<Item = Segment>,
+    inside: bool,
+) -> Result<Vec<Segment>> {
+    let lines = edges.map(|edge| edge.map(|[x, y]| Point64::new(x, y)).to_vec()).collect();
+    trim_lines(rings, &lines, if inside { ClipType::Intersection } else { ClipType::Difference })
+}
+
+fn trim_lines(rings: &[Ring], lines: &Paths64, op: ClipType) -> Result<Vec<Segment>> {
     let mut clip = Clipper64::new();
     clip.add_open_subject(lines);
     clip.add_clip(&paths(rings));
     let mut result = vec![];
     if !clip.execute(
-        ClipType::Intersection,
+        op,
         FillRule::NonZero,
         &mut vec![],
         Some(&mut result),

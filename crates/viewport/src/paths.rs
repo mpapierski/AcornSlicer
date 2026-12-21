@@ -408,6 +408,7 @@ enum Geometry<'a> {
     Shells(Vec<&'a slicer::SolidPaths>),
     Walls(&'a LayerStack<WallPaths>),
     Lines(&'a LayerStack<InfillPaths>),
+    Bridges(&'a LayerStack<slicer::BridgeLines>),
     Chains(&'a LayerStack<ConnectedInfill>),
 }
 
@@ -453,11 +454,11 @@ impl<'a> Geometry<'a> {
             }
             Feature::Walls => (Self::Walls(&part.walls), part.walls.fingerprint()),
             Feature::InternalBridge => (
-                Self::Lines(&part.internal_bridges),
+                Self::Bridges(&part.internal_bridges),
                 part.internal_bridges.fingerprint(),
             ),
             Feature::ExternalBridge => (
-                Self::Lines(&part.external_bridges),
+                Self::Bridges(&part.external_bridges),
                 part.external_bridges.fingerprint(),
             ),
             Feature::TopSkin => (Self::Lines(&part.top_skin), part.top_skin.fingerprint()),
@@ -505,6 +506,7 @@ impl<'a> Geometry<'a> {
             Self::Shells(layers) => layers[i].paths.iter().map(|p| p.points.len() - 1).sum(),
             Self::Walls(walls) => walls[i].loops.iter().map(|w| w.points.len()).sum(),
             Self::Lines(lines) => lines[i].segments.len(),
+            Self::Bridges(lines) => lines[i].segments().count(),
             Self::Chains(lines) => lines[i].chains.iter().map(|chain| chain.len() - 1).sum(),
         }
     }
@@ -614,6 +616,11 @@ impl<'a> Geometry<'a> {
                         lines[i].width_um as f32 / 1000.,
                         feature.color(),
                     );
+                }
+            }
+            Self::Bridges(lines) => {
+                for chain in &lines[i].paths {
+                    path(&chain.points, false, chain.width_um as f32 / 1000., feature.color());
                 }
             }
             Self::Lines(lines) => {

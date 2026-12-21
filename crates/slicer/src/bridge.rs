@@ -1,14 +1,21 @@
-//! Partition solid fill according to the support actually present one layer
-//! below. Carry only the remaining sparse area to the next layer so it
-//! cannot lay a second thick strand over an existing bridge.
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Adapted from Bambu Studio v02.09.02.62, PrintObject::bridge_over_infill,
+//! LayerRegion::process_external_surfaces and FillRectilinear.cpp
+//! (Bambu Lab, Prusa Research, Alessandro Ranellucci and contributors).
+//! Sparse guides precede bridge expansion. Final sparse paths follow
+//! expansion and rim placement, so there is no feedback edge.
 mod anchoring;
+mod candidates;
+mod expansion;
+mod raster;
 use crate::{
-    FillAreas, InfillPaths, Point, Regions,
-    bead::Line,
-    geometry,
-    stages::{Normalize, Rectilinear},
+    ConnectedInfill, FillAreas, InfillPaths, Point, Regions, Ring, WallPaths, bead::Line, geometry,
+    stages::Normalize,
 };
-use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window};
+pub use candidates::BridgeCandidates;
+use pipeline::{Artifact, Boundary, LayerPort, Result, Stage};
+pub use raster::BridgeDraft;
+use raster::SpanLines;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BridgeSettings {
@@ -36,8 +43,8 @@ impl Default for BridgeSettings {
 
 impl BridgeSettings {
     pub(crate) fn round_line(self) -> Line {
-        let diameter =
-            (f64::from(self.nozzle_um) * (f64::from(self.flow_permille) / 1000.).sqrt()).round() as i64;
+        let diameter = (f64::from(self.nozzle_um) * (f64::from(self.flow_permille) / 1000.).sqrt())
+            .round() as i64;
         Line {
             width_um: diameter,
             pitch_um: diameter + 50,
@@ -47,7 +54,11 @@ impl BridgeSettings {
         if self.enabled && self.thick_external {
             ExternalFlow::Round
         } else {
-            ExternalFlow::Thin(if self.enabled { self.flow_permille } else { 1000 })
+            ExternalFlow::Thin(if self.enabled {
+                self.flow_permille
+            } else {
+                1000
+            })
         }
     }
 }
@@ -58,155 +69,6 @@ pub(crate) enum ExternalFlow {
     Round,
 }
 
-#[derive(Hash)]
-pub struct BridgeAreas {
-    pub top: Artifact<Regions>,
-    pub bottom: Artifact<Regions>,
-    pub sparse: Artifact<Regions>,
-    pub internal: Artifact<Regions>,
-    pub external: Artifact<Regions>,
-    /// Solid or perimeter material in the preceding layer.
-    pub landings: Artifact<Regions>,
-}
-
-#[derive(Clone, Hash)]
-pub struct BridgePaths {
-    pub lines: Artifact<InfillPaths>,
-    pub angle_degrees: u16,
-    /// Geometric estimate only. Sparse strands are deliberately excluded
-    /// from the landing mask. The export checks must distinguish the two roles.
-    pub without_two_landings: usize,
-    pub adjusted_ends: usize,
-    pub omitted_extensions: usize,
-}
-
-pub struct BridgeBranch {
-    pub areas: LayerPort<BridgeAreas>,
-    pub internal_area: LayerPort<Regions>,
-    pub external_area: LayerPort<Regions>,
-    pub proposed: LayerPort<BridgePaths>,
-    pub internal: LayerPort<BridgePaths>,
-    pub external: LayerPort<BridgePaths>,
-}
-
-type Layer = (Artifact<FillAreas>, Artifact<Window<Regions>>);
-
-#[derive(Hash)]
-struct Detect {
-    over_sparse: bool,
-    solid_pitch_um: i64,
-    landing_um: i64,
-}
-
-impl Stage for Detect {
-    type Input = (Artifact<Layer>, Artifact<Regions>);
-    type Output = BridgeAreas;
-    const NAME: &'static str = "Bridge areas";
-
-    fn settings(&self) -> String {
-        format!(
-            "Previous layer · {} · {:.3} mm landing",
-            if self.over_sparse {
-                "air and sparse fill"
-            } else {
-                "air only"
-            },
-            self.landing_um as f64 / 1000.
-        )
-    }
-
-    fn run(&self, (layer, sparse): &Self::Input) -> Result<BridgeAreas> {
-        let (fill, below) = &**layer;
-        let empty = Artifact::new(vec![]);
-        let mut out = BridgeAreas {
-            top: fill.top.clone(),
-            bottom: fill.bottom.clone(),
-            sparse: fill.sparse.clone(),
-            internal: empty.clone(),
-            external: empty.clone(),
-            landings: empty,
-        };
-        let Some(prev) = below.at(-1) else { return Ok(out) }; // Bed contact
-        if fill.top.is_empty() && fill.bottom.is_empty() {
-            return Ok(out);
-        }
-        let mut solid = (*fill.top).clone();
-        solid.extend(fill.bottom.iter().cloned());
-        let solid = geometry::normalize(&solid)?;
-        let air = geometry::difference(&solid, prev)?;
-        // An edge strip next to a perimeter is supported over a short
-        // distance. Only seed round strands in genuinely exposed areas.
-        let margin = 3 * self.solid_pitch_um;
-        let internal = if self.over_sparse && !sparse.is_empty() {
-            let open = geometry::Insets::new(sparse).at(margin)?;
-            let over_sparse = geometry::intersection(&solid, &open)?;
-            if over_sparse.is_empty() {
-                vec![]
-            } else {
-                geometry::Insets::new(&over_sparse).at(self.solid_pitch_um)?
-            }
-        } else {
-            vec![]
-        };
-        if air.is_empty() && internal.is_empty() {
-            return Ok(out);
-        }
-        let mut interior = solid;
-        interior.extend(fill.sparse.iter().cloned());
-        let interior = geometry::normalize(&interior)?;
-        let air = if air.is_empty() {
-            air
-        } else {
-            geometry::intersection(&interior, &geometry::expand(&air, 2 * self.solid_pitch_um)?)?
-        };
-        // Restore the inset. Allow a bounded extension toward neighbouring
-        // sparse strands, clipped to the original post-wall interior. The
-        // same extended mask is subtracted from all three ordinary fills.
-        let internal = if internal.is_empty() {
-            internal
-        } else {
-            let grown = geometry::expand(&internal, margin + self.solid_pitch_um + self.landing_um)?;
-            // Thick strands sag into the preceding layer. Keep them
-            // inside its actual sparse region, including when a sloped
-            // roof produced a neighbouring bridge on the previous layer.
-            let over_sparse = geometry::intersection(&grown, sparse)?;
-            geometry::difference(&geometry::intersection(&over_sparse, &interior)?, &air)?
-        };
-        let residual = |area: &Regions| -> Result<_> {
-            Ok(Artifact::new(geometry::difference(
-                &geometry::difference(area, &air)?,
-                &internal,
-            )?))
-        };
-        out.sparse = residual(&fill.sparse)?;
-        out.top = residual(&fill.top)?;
-        out.bottom = residual(&fill.bottom)?;
-        out.external = Artifact::new(air);
-        out.internal = Artifact::new(internal);
-        out.landings = if self.over_sparse && !sparse.is_empty() {
-            Artifact::new(geometry::difference(prev, sparse)?)
-        } else {
-            prev.clone()
-        };
-        Ok(out)
-    }
-
-    fn bytes(o: &BridgeAreas) -> usize {
-        size_of::<BridgeAreas>()
-            + [
-                &o.top,
-                &o.bottom,
-                &o.sparse,
-                &o.internal,
-                &o.external,
-                &o.landings,
-            ]
-            .into_iter()
-            .map(|r| Normalize::bytes(r))
-            .sum::<usize>()
-    }
-}
-
 // Use even-odd crossings on canonical rings, including their boundaries.
 fn supported([x, y]: Point, regions: &Regions) -> bool {
     let mut inside = false;
@@ -215,7 +77,8 @@ fn supported([x, y]: Point, regions: &Regions) -> bool {
             if y < ay.min(by) || y > ay.max(by) {
                 continue;
             }
-            let cross = i128::from(bx - ax) * i128::from(y - ay) - i128::from(by - ay) * i128::from(x - ax);
+            let cross =
+                i128::from(bx - ax) * i128::from(y - ay) - i128::from(by - ay) * i128::from(x - ax);
             if cross == 0 && (ax.min(bx)..=ax.max(bx)).contains(&x) {
                 return true;
             }
@@ -227,172 +90,255 @@ fn supported([x, y]: Point, regions: &Regions) -> bool {
     inside
 }
 
+/// An unoriented axis in thousandths of a degree. Preserve the angle through
+/// both the anchor construction and final raster, including rotated objects.
+#[derive(Clone, Copy, Hash, Default, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct BridgeDirection(pub u32);
+
+impl BridgeDirection {
+    fn radians(angle: f64) -> Self {
+        Self((angle.to_degrees() * 1000.).round().rem_euclid(180_000.) as u32)
+    }
+    fn override_angle(deg: u16) -> Result<Option<Self>> {
+        match deg {
+            0 => Ok(None),
+            1..=180 => Ok(Some(Self(u32::from(deg % 180) * 1000))),
+            _ => Err("Bridge angle exceeds 180 degrees".into()),
+        }
+    }
+    fn frame(self) -> Frame {
+        let (sin, cos) = (self.0 as f64 / 1000.).to_radians().sin_cos();
+        Frame { sin, cos }
+    }
+}
+
+struct Frame {
+    sin: f64,
+    cos: f64,
+}
+
+impl Frame {
+    fn project(&self, [x, y]: Point) -> Point {
+        let (x, y) = (x as f64, y as f64);
+        [
+            (self.cos * x + self.sin * y).round() as i64,
+            (self.cos * y - self.sin * x).round() as i64,
+        ]
+    }
+    fn restore(&self, p: Point) -> Point {
+        Self {
+            sin: -self.sin,
+            cos: self.cos,
+        }
+        .project(p)
+    }
+    fn project_area(&self, area: &Regions) -> Regions {
+        area.iter()
+            .map(|r| r.iter().map(|&p| self.project(p)).collect())
+            .collect()
+    }
+}
+
+#[derive(Hash, Clone)]
+pub struct BridgeSurface {
+    pub area: Artifact<Regions>,
+    pub direction: BridgeDirection,
+}
+
+type Surfaces = Vec<BridgeSurface>;
+// Studio's ClipperUtils defaults use mitered polygon offsets, with
+// a miter limit of 3. Round joins leave small artificial corner skins.
+fn grow(area: &[Ring], distance: i64) -> Result<Regions> {
+    geometry::Insets::with_miter_limit(area, 3.).at(-distance)
+}
+fn footprint(surfaces: &[BridgeSurface]) -> Result<Regions> {
+    let area: Regions = surfaces
+        .iter()
+        .flat_map(|s| s.area.iter().cloned())
+        .collect();
+    geometry::normalize(&area)
+}
+fn surface_bytes(surfaces: &[BridgeSurface]) -> usize {
+    size_of_val(surfaces)
+        + surfaces
+            .iter()
+            .map(|s| Normalize::bytes(&s.area))
+            .sum::<usize>()
+}
+
 #[derive(Hash)]
-struct SpanLines {
-    line: Line,
-    internal: bool,
-    angle: u16,
+pub struct BridgeAreas {
+    pub top: Artifact<Regions>,
+    pub bottom: Artifact<Regions>,
+    pub sparse: Artifact<Regions>,
+    pub internal: Artifact<Regions>,
+    pub external: Artifact<Regions>,
+    pub landings: Artifact<Regions>,
+    pub internal_surfaces: Artifact<Surfaces>,
+    pub external_surfaces: Artifact<Surfaces>,
+    // Only the footprints within the round bead depth enter the next key.
+    history: Artifact<Vec<Artifact<Regions>>>,
 }
 
-impl Stage for SpanLines {
-    type Input = (Artifact<Regions>, Artifact<Regions>);
-    type Output = BridgePaths;
-    const NAME: &'static str = "Bridge lines";
-    const VERSION: u32 = 2;
-    fn settings(&self) -> String {
-        format!(
-            "{} · {} · {}",
-            if self.internal { "Internal" } else { "Over air" },
-            self.line,
-            if self.angle == 0 {
-                "auto".into()
-            } else {
-                format!("{}°", self.angle)
-            }
-        )
-    }
+#[derive(Clone, Hash)]
+pub struct BridgePath {
+    pub points: Ring,
+    pub width_um: i64,
+}
 
-    fn run(&self, (area, landings): &Self::Input) -> Result<BridgePaths> {
-        if self.angle > 180 {
-            return Err("Bridge angle exceeds 180 degrees".into());
-        }
-        let line = self.line;
-        let mut output = BridgePaths {
-            lines: Artifact::new(InfillPaths {
-                width_um: line.width_um,
-                segments: vec![],
-            }),
-            angle_degrees: 0,
-            adjusted_ends: 0,
-            omitted_extensions: 0,
-            without_two_landings: 0,
-        };
-        if area.is_empty() {
-            return Ok(output);
-        }
-        line.validate()?;
-        // Cross the alternating sparse lines at an oblique angle. In open
-        // air prefer two solid endpoints, then the shorter free span.
-        let angles: &[u16] = if self.angle != 0 {
-            std::slice::from_ref(&self.angle)
-        } else if self.internal {
-            &[45, 135]
-        } else {
-            &[0, 90, 45, 135]
-        };
-        // Over air the centre of a bridge can finish just past the
-        // solid mask even though its end cap still overlaps a bank.
-        // Prefer fully seated lines, then consider projected bead contact.
-        // A separate audit checks the actual deposited strands.
-        let reach = if self.internal || self.angle != 0 || landings.is_empty() {
-            vec![]
-        } else {
-            geometry::expand(landings, (line.width_um / 2 - 1).max(0))?
-        };
-        let mut best = (true, u64::MAX, u64::MAX, u64::MAX);
-        for &angle in angles {
-            let segments = geometry::angled_lines(area, angle, line)?;
-            if segments.is_empty() {
-                continue;
-            }
-            let mut lost = 0.;
-            let mut free = 0.;
-            let mut total = 0.;
-            let mut longest = 0_f64;
-            let mut unanchored = 0;
-            for &[a, b] in &segments {
-                let length = ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64);
-                total += length;
-                longest = longest.max(length);
-                if !supported(a, landings) || !supported(b, landings) {
-                    unanchored += 1;
-                    lost += length;
-                    if !supported(a, &reach) || !supported(b, &reach) {
-                        free += length;
-                    }
-                }
-            }
-            let score = (
-                unanchored != 0,
-                (free / total * 1e6).round() as u64,
-                (lost / total * 1e6).round() as u64,
-                longest.round() as u64,
-            );
-            if score < best {
-                best = score;
-                output = BridgePaths {
-                    lines: Artifact::new(InfillPaths {
-                        width_um: line.width_um,
-                        segments,
-                    }),
-                    angle_degrees: angle % 180,
-                    adjusted_ends: 0,
-                    omitted_extensions: 0,
-                    without_two_landings: unanchored,
-                };
-            }
-        }
-        Ok(output)
+#[derive(Clone, Default, Hash)]
+pub struct BridgeLines {
+    /// Each chain has one fitted width. Routing may reverse a whole chain.
+    pub paths: Vec<BridgePath>,
+}
+impl BridgeLines {
+    pub fn segments(&self) -> impl Iterator<Item = (crate::Segment, i64)> + '_ {
+        self.paths
+            .iter()
+            .flat_map(|p| p.points.array_windows().map(|&s| (s, p.width_um)))
     }
-    fn bytes(p: &BridgePaths) -> usize {
-        size_of::<BridgePaths>() + Rectilinear::bytes(&p.lines)
+    pub(crate) fn stroke(&self, i: usize) -> (&[Point], i64) {
+        let path = &self.paths[i];
+        (&path.points, path.width_um)
+    }
+    pub(crate) fn bytes(&self) -> usize {
+        self.paths.capacity() * size_of::<BridgePath>()
+            + self
+                .paths
+                .iter()
+                .map(|p| p.points.capacity() * size_of::<Point>())
+                .sum::<usize>()
     }
 }
 
-impl BridgeBranch {
-    pub(crate) fn detect(
-        solid: Line,
-        sparse_line: Line,
+#[derive(Clone, Hash, Default)]
+pub struct BridgePaths {
+    pub lines: Artifact<BridgeLines>,
+    pub directions: Vec<BridgeDirection>,
+    /// Geometric estimate only. Sparse strands are deliberately excluded.
+    pub without_two_landings: usize,
+    pub adjusted_ends: usize,
+    pub omitted_extensions: usize,
+}
+
+impl BridgePaths {
+    fn bytes(&self) -> usize {
+        size_of::<BridgePaths>()
+            + self.lines.bytes()
+            + self.directions.capacity() * size_of::<BridgeDirection>()
+    }
+}
+
+pub struct BridgeBranch {
+    pub candidates: LayerPort<BridgeCandidates>,
+    pub guide_lines: LayerPort<InfillPaths>,
+    pub guides: LayerPort<ConnectedInfill>,
+    pub areas: LayerPort<BridgeAreas>,
+    pub internal_area: LayerPort<Regions>,
+    pub external_area: LayerPort<Regions>,
+    pub proposed: LayerPort<BridgeDraft>,
+    pub air_draft: LayerPort<BridgeDraft>,
+    pub internal: LayerPort<BridgePaths>,
+    pub external: LayerPort<BridgePaths>,
+}
+
+pub(crate) struct Preparation {
+    pub candidates: LayerPort<BridgeCandidates>,
+    pub guide_lines: LayerPort<InfillPaths>,
+    pub guides: LayerPort<ConnectedInfill>,
+    pub areas: LayerPort<BridgeAreas>,
+    pub round: Line,
+    pub external: Line,
+}
+
+pub(crate) struct Detection {
+    pub settings: BridgeSettings,
+    pub solid: Line,
+    pub layer_um: u32,
+    pub over_sparse: bool,
+    pub shell_um: i64,
+    pub wall_pitch_um: i64,
+}
+
+impl Detection {
+    pub fn build(
+        self,
         regions: &LayerPort<Regions>,
-        split: &LayerPort<FillAreas>,
-        density: u8,
-    ) -> LayerPort<BridgeAreas> {
-        let below = regions.window(-1..=-1, Boundary::Empty).expect("previous layer");
-        // A 45° span travels sqrt(2) times the perpendicular pitch to
-        // cross the next sparse line. Bound growth at twelve solid pitches.
-        let landing_um = if (1..100).contains(&density) {
-            (sparse_line.pitch_um * 142 / i64::from(density)).min(12 * solid.pitch_um)
-        } else {
-            0
-        };
-        split.zip(&below).scan(
-            Artifact::new(vec![]),
-            Detect {
-                over_sparse: density < 100,
-                solid_pitch_um: solid.pitch_um,
-                landing_um,
+        interior: &LayerPort<Regions>,
+        partition: &LayerPort<FillAreas>,
+        sparse: &LayerPort<Regions>,
+        provisional: impl FnOnce(
+            &LayerPort<Regions>,
+        ) -> (LayerPort<InfillPaths>, LayerPort<ConnectedInfill>),
+    ) -> Preparation {
+        let round = self.settings.round_line();
+        let candidates = candidates::build(&self, regions, interior, partition);
+        let above = candidates.window(1..=1, Boundary::Empty).unwrap();
+        let needed = sparse
+            .zip(&above)
+            .derive("Sparse anchor demand", |(sparse, above)| {
+                if above.at(1).is_some_and(|c| !c.internal.is_empty()) {
+                    sparse.clone()
+                } else {
+                    Artifact::default()
+                }
+            })
+            .select("Sparse before bridges", |s| s);
+        let (guide_lines, guides) = provisional(&needed);
+        let areas = expansion::build(&self, &candidates, &guides, partition, round);
+        Preparation {
+            candidates,
+            guide_lines,
+            guides,
+            areas,
+            round,
+            external: if self.settings.thick_external {
+                round
+            } else {
+                self.solid
             },
-            |area| &area.sparse,
-        )
+        }
     }
-
-    pub(crate) fn new(
-        settings: BridgeSettings,
-        solid: Line,
-        areas: LayerPort<BridgeAreas>,
-        walls: &LayerPort<crate::WallPaths>,
-        infill: &LayerPort<crate::ConnectedInfill>,
+}
+impl Preparation {
+    pub(crate) fn finish(
+        self,
+        walls: &LayerPort<WallPaths>,
+        infill: &LayerPort<ConnectedInfill>,
+        solid: &LayerPort<crate::SolidPaths>,
         optional: &LayerPort<Regions>,
-    ) -> Self {
+    ) -> BridgeBranch {
+        let Self {
+            candidates,
+            guide_lines,
+            guides,
+            areas,
+            round,
+            external: air,
+        } = self;
         let internal_area = areas.select("Internal span", |a| &a.internal);
         let external_area = areas.select("Air span", |a| &a.external);
         let support = areas.select("Bridge landings", |a| &a.landings);
-        let spans = |area: &LayerPort<Regions>, internal| {
-            let line = if internal || settings.thick_external {
-                settings.round_line()
-            } else {
-                solid
-            };
-            area.zip(&support).map(SpanLines {
-                line,
-                internal,
-                angle: settings.angle_degrees,
-            })
+        let spans = |surface: &LayerPort<Surfaces>, area: &LayerPort<Regions>, line| {
+            surface.zip(area).map(SpanLines(line))
         };
-        let proposed = spans(&internal_area, true);
-        let internal = anchoring::plan(&proposed, walls, infill, &support, optional);
-        let external = spans(&external_area, false);
-        Self {
+        let proposed = spans(
+            &areas.select("Internal directions", |a| &a.internal_surfaces),
+            &internal_area,
+            round,
+        );
+        let internal = anchoring::plan(&proposed, walls, infill, solid, &support, optional);
+        let air_draft = spans(
+            &areas.select("Air directions", |a| &a.external_surfaces),
+            &external_area,
+            air,
+        );
+        let external = air_draft.zip(&support).map(raster::Air);
+        BridgeBranch {
+            air_draft,
+            candidates,
+            guide_lines,
+            guides,
             areas,
             internal_area,
             external_area,

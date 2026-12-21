@@ -141,8 +141,8 @@ pub(crate) struct LayerPaths {
     pub top: Artifact<InfillPaths>,
     pub bottom: Artifact<InfillPaths>,
     pub solids: Artifact<crate::SolidPaths>,
-    pub internal: Artifact<InfillPaths>,
-    pub external: Artifact<InfillPaths>,
+    pub internal: Artifact<crate::BridgeLines>,
+    pub external: Artifact<crate::BridgeLines>,
 }
 
 impl LayerPaths {
@@ -161,8 +161,11 @@ impl LayerPaths {
                 let p = &self.gaps.paths[index].points;
                 [p[0], *p.last().unwrap()]
             }
-            Fill::InternalBridge => internal.segments[index],
-            Fill::Bridge => external.segments[index],
+            Fill::InternalBridge | Fill::Bridge => {
+                let lines = if fill == Fill::Bridge { external } else { internal };
+                let p = &lines.paths[index].points;
+                [p[0], *p.last().unwrap()]
+            }
             Fill::Top => top.segments[index],
             Fill::Bottom => bottom.segments[index],
             Fill::Solid => {
@@ -267,12 +270,10 @@ impl Stage for OrderPaths {
         }
         // Clipping around holes can split a scanline. Reverse the order of
         // its fragments as well as their directions on every other row.
-        for (fill, lines) in [
-            (Fill::Bridge, external),
-            (Fill::InternalBridge, internal),
-            (Fill::Bottom, bottom),
-            (Fill::Top, top),
-        ] {
+        for (fill, lines) in [(Fill::Bridge, external), (Fill::InternalBridge, internal)] {
+            scanlines(&mut order, fill, &lines.paths, |p| [p.points[0], p.points[1]]);
+        }
+        for (fill, lines) in [(Fill::Bottom, bottom), (Fill::Top, top)] {
             scanlines(&mut order, fill, &lines.segments, |s| *s);
         }
         for index in 0..solids.paths.len() {

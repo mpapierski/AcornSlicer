@@ -270,7 +270,9 @@ per layer     contours → regions
                                                            ↓
               optional vertical shell ← adjacent faces + optional wall insets + sparse candidate
               reinforce fill ← split fill + vertical shell
-              optional bridge areas ← current fill partition + preceding regions and residual sparse area
+              optional bridge seeds ← adjacent regions + current and preceding fill partitions
+              next internal seeds + original sparse area → provisional sparse lines → sparse guides
+              bridge areas ← seeds + preceding guides + fill window + recent bridge footprints
               next bridge footprint + current interior and sparse → bridge rims and residual sparse
               residual sparse → sparse lines → connect infill with sparse area and wall paths
               internal fill + rims + adjacent regions → narrow solids, covered fill and remaining skins
@@ -279,8 +281,9 @@ per layer     contours → regions
               solid continuity + preceding sparse strands and mask → shell seams
               shell seams + preceding sparse mask → optional floating shell speed boundaries
               remaining skins → top and bottom lines
-              bridge areas + landing mask → air bridges and proposed internal strands
-              proposals + walls + previous sparse chains + original sparse area → land bridges
+              air spans + directions → air rows → air bridge turns on supported banks
+              internal spans + directions → internal rows
+              internal rows + walls + previous sparse and solid paths + landing masks → land bridges
 
 aligned only  object mesh → visibility
               simplified walls + nozzle → seam candidates per layer
@@ -462,8 +465,8 @@ settings and use the Studio defaults when they are absent.
   Editing the speed in mm/s sets an absolute override.
 
 The **Bridge rims** stage reserves one solid pitch where the next internal bridge
-meets the perimeter. It reads the next bridge footprint before sparse
-clipping. The landing search still consumes the completed sparse chains.
+meets the perimeter. It reads the next bridge footprint before final sparse
+clipping. The landing search consumes the completed sparse and solid chains.
 This keeps the graph acyclic. With narrow detection off, the rim uses
 ordinary solid lines. The rim and sparse chains stay cached across
 detector edits. Placement and speed edits reuse all local paths.
@@ -502,34 +505,42 @@ Native profiles default to off. The process supplies `bridge_flow`,
 the nozzle diameter. Adjust angle and flow under Quality and speed under
 Speed. Bridge speed edits reuse geometry and deposited volumes.
 
-- **Bridge areas** reads the current split, the preceding layer's regions
-  and its remaining sparse area. The plate supports layer one. Solid fill
-  over air gets an external span. At densities below 100%, a solid patch
-  over sparse fill can seed an internal span. Eroding the sparse region
-  by three solid pitches first filters narrow supported strips, following
-  the approach in [Studio's bridge detection](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/PrintObject.cpp#L2678-L2704).
-  The extension toward sparse supports is bounded by twelve solid pitches.
-  The stage removes both bridge masks from the ordinary fill roles.
-  Internal spans stay inside the preceding sparse region so adjacent layers
-  do not stack round strands in the same footprint.
-- **Bridge lines** clips straight rows in the selected direction. At zero
-  degrees the automatic search tries 45° and 135° over sparse lines. It
-  also tries both principal axes over air. It favours a larger proportion
-  of length with solid support at both ends, then a shorter maximum span.
-  Set 180° for horizontal rows. This choice is per role and layer.
-- **Land bridges** uses sparse chains including turns from the preceding layer and
-  the current walls. It can shorten a free end to a crossing or omit a
-  loose row only within the optional extension into the original sparse
-  area. It preserves the part needed for solid coverage. The inspector
-  reports the number of adjusted ends and omitted extensions.
-- Internal strands and thick external strands use a circular cross section
-  with diameter `nozzle × √bridge_flow` rounded to micrometres and a
-  nominal 0.05 mm extra pitch. Thin external strands keep the solid pitch
-  and scale the bead area by the bridge ratio. This follows the distinction
-  in [Studio's fill selection](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/Fill/Fill.cpp#L299-L313)
-  and [flow calculation](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/LayerRegion.cpp#L28-L44).
-  The material multiplier applies once. Nominal layer height and nozzle
-  Z stay on the original schedule.
+- **Bridge seeds** compares each reinforced fill partition to the layer below.
+  Layer one rests on the bed. The external pass finds connected unsupported
+  regions, estimates a direction from their free edges or principal axes,
+  and grows their anchors in steps into the available solid and sparse
+  material. See [Studio’s external surfaces](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/LayerRegion.cpp#L716-L875).
+  For covered solids over sparse infill, the internal pass filters narrow
+  regions near walls and lower solid material, then grows significant
+  unsupported patches within the solid.
+- **Sparse guides** clips and connects provisional strands only where
+  the next layer has an internal candidate. It uses the same object grid
+  and connection policy as final infill. These paths never go to the printer.
+- **Bridge areas** follows [Studio’s bridge-over-infill pass](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L2847-L3705).
+  The depth of the round bead determines the lower fill window and how
+  long prior bridge footprints stay in the scan. Each internal patch votes
+  for a direction perpendicular to nearby guides. Where guides are absent,
+  the available boundaries supply the votes. Cross sections reach toward
+  the nearest anchors and form a new polygon. Neighbouring patches can
+  share an axis. The result stays inside the previous sparse region and
+  excludes recent round strands, open-air spans and exposed tops.
+  Subtracting both bridge masks leaves a disjoint partition for the
+  remaining fill. Zero degrees selects automatic directions. An explicit
+  angle applies to both roles, with 180° selecting horizontal rows.
+- **Internal rows** and **Air rows** fit a separate grid to each island,
+  increasing pitch by at most 20%. The fitted width preserves the nominal
+  gap. Internal strands and thick external strands start with a circular
+  cross section of diameter `nozzle × √bridge_flow` and 0.05 mm extra pitch.
+  Thin external strands start with the solid pitch and scale the bead area
+  by the bridge ratio. See [Studio’s scanlines](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L2825-L2905)
+  and [flow adjustment](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Flow.cpp#L160-L177).
+  The material multiplier applies once. Nozzle Z stays on the layer schedule.
+- **Air bridge turns** and **Land bridges** walk the inset contours.
+  A turn needs supported vertices. Otherwise the rows remain separate.
+  Internal spans can land on walls or on the preceding solid and sparse
+  chains, including their turns. Only optional extensions into the original
+  sparse region can be trimmed to a crossing or omitted. Routing can reverse
+  a whole chain. **Slices** shows axes, fitted widths, chains and adjusted ends.
 - **Check spans** independently checks both endpoints of every planned
   bridge against the preceding layer's strokes and earlier walls on the
   same layer. It keeps separate histories per object for both print orders.
@@ -1381,8 +1392,10 @@ It skips walls, infill, ordering and motion.
   evaluates the preceding states in order, while other objects remain
   independent. Only the current input and incoming state enter each key.
   A change can rejoin a cached suffix when those inputs agree again.
-  Bridge detection carries the residual sparse polygon set. A bridge
-  angle edit does not rerun this scan.
+  Bridge expansion carries internal footprints and air-bridge banks
+  that used sparse material within reach of a round strand. A bridge angle
+  edit reuses the candidates and guides. It can change a footprint and
+  thus the incoming state of nearby layers.
 - The cache key includes only the content and settings a stage consumes.
   `context` makes inputs derived from the schedule explicit. For example,
   infill takes the X or Y direction. A uniform 500-layer block can reuse one

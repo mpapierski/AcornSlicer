@@ -11,7 +11,10 @@ pub use overhang::{WallBand, WallBands, WallChange};
 mod bead;
 mod bridge;
 pub use bead::BeadShape;
-pub use bridge::{BridgeAreas, BridgeBranch, BridgePaths, BridgeSettings};
+pub use bridge::{
+    BridgeAreas, BridgeBranch, BridgeCandidates, BridgeDirection, BridgeDraft, BridgeLines,
+    BridgePath, BridgePaths, BridgeSettings, BridgeSurface,
+};
 mod classic;
 pub use classic::{ClassicSettings, GapAreas, GapBranch, GapPath, GapPaths};
 mod connect;
@@ -204,8 +207,8 @@ pub struct PlacedPaths {
     /// Original clips retained for inspection. Orders index connected_infill.
     pub infill: Artifact<LayerStack<InfillPaths>>,
     pub connected_infill: Artifact<LayerStack<ConnectedInfill>>,
-    pub internal_bridges: Artifact<LayerStack<InfillPaths>>,
-    pub external_bridges: Artifact<LayerStack<InfillPaths>>,
+    pub internal_bridges: Artifact<LayerStack<BridgeLines>>,
+    pub external_bridges: Artifact<LayerStack<BridgeLines>>,
 }
 impl PlacedPaths {
     pub fn offset(&self) -> [f32; 2] {
@@ -219,6 +222,7 @@ pub struct PlatePaths {
     pub objects: Vec<PlacedPaths>,
 }
 
+type Spans = Artifact<LayerStack<BridgeLines>>;
 type Lines = Artifact<LayerStack<InfillPaths>>;
 type LocalPaths = (Artifact<Features>, Artifact<LocalRoute>);
 type LocalRoute = (
@@ -233,7 +237,7 @@ type PerimeterStacks = Artifact<(
 )>;
 type Features = (
     Artifact<(PerimeterStacks, SparsePaths)>,
-    Artifact<(SolidStacks, Artifact<(Lines, Lines)>)>,
+    Artifact<(SolidStacks, Artifact<(Spans, Spans)>)>,
 );
 #[derive(Hash)]
 struct Assemble {
@@ -290,6 +294,7 @@ impl Stage for Assemble {
         // geometry. Count shared allocations once within the plate.
         let mut walls = std::collections::HashSet::new();
         let mut infill = std::collections::HashSet::new();
+        let mut bridges = std::collections::HashSet::new();
         let mut connected = std::collections::HashSet::new();
         let mut solids = std::collections::HashSet::new();
         let mut gaps = std::collections::HashSet::new();
@@ -299,7 +304,8 @@ impl Stage for Assemble {
         for o in &p.objects {
             bytes += o.walls.len()
                 * (size_of::<Artifact<WallPaths>>()
-                    + 5 * size_of::<Artifact<InfillPaths>>()
+                    + 3 * size_of::<Artifact<InfillPaths>>()
+                    + 2 * size_of::<Artifact<BridgeLines>>()
                     + size_of::<Artifact<ConnectedInfill>>()
                     + size_of::<Artifact<SolidPaths>>()
                     + size_of::<Artifact<GapPaths>>()
@@ -336,13 +342,16 @@ impl Stage for Assemble {
                     bytes += stages::path_bytes(w);
                 }
             }
+            for f in o.external_bridges.iter().chain(o.internal_bridges.iter()) {
+                if bridges.insert(f.fingerprint()) {
+                    bytes += f.bytes();
+                }
+            }
             for f in o
                 .infill
                 .iter()
                 .chain(o.top_skin.iter())
                 .chain(o.bottom_skin.iter())
-                .chain(o.external_bridges.iter())
-                .chain(o.internal_bridges.iter())
             {
                 if infill.insert(f.fingerprint()) {
                     bytes += Rectilinear::bytes(f);
@@ -829,46 +838,6 @@ impl Slicer {
             }
             let partition = vertical_shell.as_ref().map_or(&fill_areas, |p| &p.areas);
             let raw_sparse = partition.select("Sparse area", |areas| &areas.sparse);
-            let bridge_areas = planning.bridges.enabled.then(|| {
-                BridgeBranch::detect(
-                    line(false, widths.solid_um),
-                    line(false, widths.sparse_um),
-                    &regions,
-                    partition,
-                    strength.density.percent(),
-                )
-            });
-            if let Some(areas) = &bridge_areas {
-                // Both pitches use normal layers even at the plate boundary.
-                let mut keys = vec![Infill, SolidWidth];
-                if (1..100).contains(&strength.density.percent()) {
-                    keys.push(SparseWidth);
-                }
-                reads.pitch(&areas.node, planning.bead_shape, keys);
-            }
-            let rims = bridge_areas
-                .as_ref()
-                .filter(|_| strength.walls > 0)
-                .map(|areas| solid::rims(areas, &interior, line(false, widths.solid_um).pitch_um));
-            let sparse_area = if let Some(r) = &rims {
-                reads.pitch(&r.node, planning.bead_shape, vec![SolidWidth]);
-                r.select("Sparse after rims", |a| &a.sparse)
-            } else if let Some(areas) = &bridge_areas {
-                areas.select("Residual sparse area", |a| &a.sparse)
-            } else {
-                raw_sparse.clone()
-            };
-            let (top_area, bottom_area) = if let Some(areas) = &bridge_areas {
-                (
-                    areas.select("Top area", |a| &a.top),
-                    areas.select("Bottom area", |a| &a.bottom),
-                )
-            } else {
-                (
-                    partition.select("Top area", |a| &a.top),
-                    partition.select("Bottom area", |a| &a.bottom),
-                )
-            };
             let direction = contours.context("Direction", |_, id| {
                 if id.0.is_multiple_of(2) {
                     Direction::Horizontal
@@ -897,30 +866,86 @@ impl Slicer {
             };
             let first_sparse = sparse(true);
             let normal_sparse = sparse(false);
-            let infill = sparse_area.zip(&grid).map_first(first_sparse, normal_sparse);
-            reads.lines(&infill.node, planning.bead_shape, |first| {
-                vec![Infill, width_key(SparseWidth, first)]
-            });
             let connect = |first| ConnectInfill {
                 settings: strength.infill_connections,
                 grid: if first { first_sparse } else { normal_sparse },
                 overlap_um: overlap(first).extension(),
                 deviation_um: if strength.walls == 0 { 0 } else { planning.wall_resolution.max_deviation_um },
             };
-            let connected_infill =
-                ConnectInfill::build(&infill, &sparse_area, &walls, connect(true), connect(false));
-            if strength.infill_connections == InfillConnections::Separate {
-                reads.bind(&connected_infill.node, [InfillConnectionLength]);
-            } else {
-                reads.lines(&connected_infill.node, planning.bead_shape, |first| {
-                    let mut keys = vec![InfillConnectionLength, Infill, width_key(SparseWidth, first)];
-                    keys.extend(overlap_keys(first).into_iter().filter(|k| *k != FirstWidth));
-                    if strength.walls > 0 {
-                        keys.push(WallResolution);
-                    }
-                    keys
+            let sparse_lines = |area: &LayerPort<Regions>, reads: &mut reads::Reads| {
+                let infill = area.zip(&grid).map_first(first_sparse, normal_sparse);
+                reads.lines(&infill.node, planning.bead_shape, |first| {
+                    vec![Infill, width_key(SparseWidth, first)]
                 });
-            }
+                let connected_infill =
+                    ConnectInfill::build(&infill, area, &walls, connect(true), connect(false));
+                if strength.infill_connections == InfillConnections::Separate {
+                    reads.bind(&connected_infill.node, [InfillConnectionLength]);
+                } else {
+                    reads.lines(&connected_infill.node, planning.bead_shape, |first| {
+                        let mut keys =
+                            vec![InfillConnectionLength, Infill, width_key(SparseWidth, first)];
+                        keys.extend(overlap_keys(first).into_iter().filter(|k| *k != FirstWidth));
+                        if strength.walls > 0 {
+                            keys.push(WallResolution);
+                        }
+                        keys
+                    });
+                }
+                (infill, connected_infill)
+            };
+            let prepared = planning.bridges.enabled.then(|| {
+                let outer = line(false, widths.outer_um);
+                let inner = line(false, widths.inner_um);
+                let shell_um = if strength.walls == 0 {
+                    0
+                } else {
+                    outer.width_um / 2 + outer.pitch_um
+                        + i64::from(strength.walls - 1) * inner.pitch_um
+                };
+                let prep = bridge::Detection {
+                    settings: planning.bridges,
+                    solid: line(false, widths.solid_um),
+                    layer_um: heights.normal_um,
+                    over_sparse: strength.density.percent() < 100,
+                    shell_um,
+                    wall_pitch_um: if strength.walls > 0 { inner.pitch_um } else { 0 },
+                }
+                .build(&regions, &interior, partition, &raw_sparse, |area| {
+                    sparse_lines(area, &mut reads)
+                });
+                let mut keys = vec![Infill, SolidWidth, Walls];
+                if strength.walls > 0 {
+                    keys.extend([OuterWidth, InnerWidth]);
+                }
+                reads.pitch(&prep.candidates.node, planning.bead_shape, keys);
+                reads.bind(&prep.areas.node, [BridgeAngle, BridgeFlow, LayerHeight]);
+                prep
+            });
+            let bridge_areas = prepared.as_ref().map(|p| &p.areas);
+            let rims = bridge_areas
+                .filter(|_| strength.walls > 0)
+                .map(|areas| solid::rims(areas, &interior, line(false, widths.solid_um).pitch_um));
+            let sparse_area = if let Some(r) = &rims {
+                reads.pitch(&r.node, planning.bead_shape, vec![SolidWidth]);
+                r.select("Sparse after rims", |a| &a.sparse)
+            } else if let Some(areas) = bridge_areas {
+                areas.select("Residual sparse area", |a| &a.sparse)
+            } else {
+                raw_sparse.clone()
+            };
+            let (top_area, bottom_area) = if let Some(areas) = bridge_areas {
+                (
+                    areas.select("Top area", |a| &a.top),
+                    areas.select("Bottom area", |a| &a.bottom),
+                )
+            } else {
+                (
+                    partition.select("Top area", |a| &a.top),
+                    partition.select("Bottom area", |a| &a.bottom),
+                )
+            };
+            let (infill, connected_infill) = sparse_lines(&sparse_area, &mut reads);
             let solids = solid::SolidOptions {
                 narrow: planning.detect_narrow_internal_solid_infill,
                 floating: planning.detect_floating_vertical_shell,
@@ -958,26 +983,15 @@ impl Slicer {
                     vec![width_key(SolidWidth, first)]
                 });
             }
-            let bridges = bridge_areas.map(|areas| {
-                BridgeBranch::new(
-                    planning.bridges,
-                    line(false, widths.solid_um),
-                    areas,
-                    &walls,
-                    &connected_infill,
-                    &raw_sparse,
-                )
+            let bridges = prepared.map(|prep| {
+                prep.finish(&walls, &connected_infill, &solids.seamed, &raw_sparse)
             });
             if let Some(b) = &bridges {
-                reads.bind(&b.proposed.node, [BridgeAngle, BridgeFlow]);
+                reads.bind(&b.proposed.node, [BridgeFlow]);
                 if planning.bridges.thick_external {
-                    reads.bind(&b.external.node, [BridgeAngle, BridgeFlow]);
+                    reads.bind(&b.air_draft.node, [BridgeFlow]);
                 } else {
-                    reads.pitch(
-                        &b.external.node,
-                        planning.bead_shape,
-                        vec![BridgeAngle, SolidWidth],
-                    );
+                    reads.pitch(&b.air_draft.node, planning.bead_shape, vec![SolidWidth]);
                 }
             }
             let (internal, external) = if let Some(b) = &bridges {
@@ -986,10 +1000,7 @@ impl Slicer {
                     b.external.select("External bridge lines", |p| &p.lines),
                 )
             } else {
-                let empty = top_skin.context("No bridges", |_, _| InfillPaths {
-                    width_um: 0,
-                    segments: vec![],
-                });
+                let empty = top_skin.context("No bridges", |_, _| BridgeLines::default());
                 (empty.clone(), empty)
             };
             let skins = top_skin.zip(&bottom_skin);

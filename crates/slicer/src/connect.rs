@@ -8,7 +8,7 @@
 //! Coordinates stay in the local micrometre kernel. Whole-chain routing,
 //! machine policy and G-code are independent downstream stages.
 mod sweep;
-pub(crate) use sweep::solid_turns;
+pub(crate) use sweep::{bridge_turns, solid_turns};
 
 use crate::{InfillPaths, Point, Regions, Segment, WallPaths, stages::Rectilinear};
 use pipeline::{Artifact, LayerPort, Result, Stage};

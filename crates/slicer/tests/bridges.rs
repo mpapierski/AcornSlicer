@@ -1,6 +1,7 @@
 use mesh::{Mesh, Plate};
 use slicer::{
-    BeadShape, BridgeSettings, Density, Fill, LayerId, MoveKind, Planning, Report, Slicer, Strength,
+    BeadShape, BridgeDirection, BridgeSettings, Density, Fill, LayerId, MoveKind, Planning, Report,
+    Slicer, Strength,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -63,35 +64,44 @@ fn only_the_first_solid_layer_over_sparse_uses_round_strands() {
     let part = &r.plate.objects[0];
     for i in 0..25 {
         let spans = r.run.layer_output(&bridge.internal, LayerId(i)).unwrap();
-        assert_eq!(spans.lines.segments.is_empty(), i != 20);
-        assert!(part.external_bridges[i].segments.is_empty());
+        assert_eq!(spans.lines.paths.is_empty(), i != 20);
+        assert!(part.external_bridges[i].paths.is_empty());
         assert_eq!(part.top_skin[i].segments.is_empty(), i <= 20);
         assert_eq!(part.bottom_skin[i].segments.is_empty(), i >= 3);
         if i == 20 {
-            assert_eq!(spans.lines.width_um, 360);
-            assert!(matches!(spans.angle_degrees, 45 | 135));
-            assert!(spans.lines.segments.len() > 45);
+            assert_eq!(spans.directions, [BridgeDirection(0)]);
+            assert!(
+                spans
+                    .lines
+                    .paths
+                    .iter()
+                    .all(|p| (360..=442).contains(&p.width_um))
+            );
+            assert!(spans.lines.segments().count() > 45);
+            assert!(spans.lines.paths.len() < 5);
         }
     }
     let mut n = 0;
     for (i, m) in r.machine.print.moves.iter().enumerate() {
         if m.kind == MoveKind::Line(Fill::InternalBridge) {
             assert_eq!(m.layer, LayerId(20));
-            assert_eq!((m.width_um, m.height_um), (360, 200));
+            assert_eq!(m.height_um, 200);
+            assert_eq!(m.width_um, part.internal_bridges[20].paths[0].width_um);
             let d = r.machine.extrusion.deposits[i];
-            let volume = d.length_mm * std::f64::consts::PI * 0.18_f64.powi(2) * 0.975;
+            let volume =
+                d.length_mm * std::f64::consts::PI * (m.width_um as f64 / 2000.).powi(2) * 0.975;
             assert!((d.volume_mm3 - volume).abs() < 1e-10);
             assert_eq!(r.machine.speed[i].requested_mm_s, 50);
             n += 1;
         }
     }
-    assert_eq!(n, part.internal_bridges[20].segments.len());
+    assert_eq!(n, part.internal_bridges[20].segments().count());
     let solid = slice(&s, block(), p, 100);
     assert!(
         solid.plate.objects[0]
             .internal_bridges
             .iter()
-            .all(|l| l.segments.is_empty())
+            .all(|l| l.paths.is_empty())
     );
 }
 
@@ -105,13 +115,27 @@ fn air_span_lands_on_both_piers_and_respects_thin_and_thick_flow() {
         let r = slice(&s, beam(), p, 15);
         let b = r.plan.branches[0].bridges.as_ref().unwrap();
         let paths = r.run.layer_output(&b.external, LayerId(10)).unwrap();
-        assert_eq!(paths.angle_degrees, 0);
+        assert_eq!(paths.directions, [BridgeDirection(0)]);
         assert_eq!(paths.without_two_landings, 0);
-        assert!(paths.lines.segments.len() > 12);
-        for &[a, b] in &paths.lines.segments {
-            assert_eq!(a[1], b[1]);
-            assert!(a[0] < 5000 && b[0] > 15000);
+        let mut spans = 0;
+        for ([a, b], _) in paths.lines.segments() {
+            if a[0].abs_diff(b[0]) > 5000 {
+                spans += 1;
+                assert_eq!(a[1], b[1]);
+                assert!(a[0].min(b[0]) < 5000 && a[0].max(b[0]) > 15000);
+            } else {
+                assert!(a[0].max(b[0]) < 5000 || a[0].min(b[0]) > 15000);
+            }
         }
+        assert!(spans > 12);
+        assert!(paths.lines.paths.len() < spans);
+        assert!(
+            r.run
+                .output(&r.plan.landings)
+                .unwrap()
+                .unsupported_moves
+                .is_empty()
+        );
         let mut n = 0;
         for (i, m) in r.machine.print.moves.iter().enumerate() {
             if m.kind == MoveKind::Line(Fill::Bridge) {
@@ -120,14 +144,14 @@ fn air_span_lands_on_both_piers_and_respects_thin_and_thick_flow() {
                 let d = r.machine.extrusion.deposits[i];
                 let pi = std::f64::consts::PI;
                 let area = if thick {
-                    pi * 0.18 * 0.18
+                    pi * (m.width_um as f64 / 2000.).powi(2)
                 } else {
-                    ((0.42 - 0.2) * 0.2 + pi * 0.1 * 0.1) * 0.81
+                    ((m.width_um as f64 / 1000. - 0.2) * 0.2 + pi * 0.1 * 0.1) * 0.81
                 };
                 assert!((d.volume_mm3 / d.length_mm - area).abs() < 1e-10);
             }
         }
-        assert_eq!(n, paths.lines.segments.len());
+        assert_eq!(n, paths.lines.segments().count());
     }
 }
 
@@ -144,36 +168,68 @@ fn speed_angle_density_and_undo_stop_at_their_dependencies() {
     );
     assert_eq!(slower.run.stats(&slower.plan.extrusion.node).computed, 0);
     assert_ne!(original.gcode.fingerprint(), slower.gcode.fingerprint());
-    p.bridges.angle_degrees = 180;
-    let horizontal = slice(&s, block(), p, 15);
-    let branch = &horizontal.plan.branches[0];
+    let bridge = slower.plan.branches[0].bridges.as_ref().unwrap();
+    for node in [
+        &bridge.candidates.node,
+        &bridge.guide_lines.node,
+        &bridge.guides.node,
+        &bridge.areas.node,
+        &bridge.proposed.node,
+        &bridge.internal.node,
+        &bridge.air_draft.node,
+        &bridge.external.node,
+    ] {
+        assert_eq!(slower.run.stats(node).computed, 0, "{}", node.name);
+    }
+    p.bridges.angle_degrees = 90;
+    let vertical = slice(&s, block(), p, 15);
+    let branch = &vertical.plan.branches[0];
     let b = branch.bridges.as_ref().unwrap();
     for node in [
         &branch.cut.node,
         &branch.perimeters.node,
         &branch.fill_areas.node,
-        &b.areas.node,
         &branch.infill.node,
         &branch.top_skin.node,
     ] {
-        assert_eq!(horizontal.run.stats(node).computed, 0, "{}", node.name);
+        assert_eq!(vertical.run.stats(node).computed, 0, "{}", node.name);
     }
-    assert!(horizontal.run.stats(&b.internal.node).computed > 0);
+    assert_eq!(vertical.run.stats(&b.candidates.node).computed, 0);
+    assert_eq!(vertical.run.stats(&b.guides.node).computed, 0);
+    assert_eq!(vertical.run.stats(&b.areas.node).computed, 1);
+    assert!(vertical.run.stats(&b.internal.node).computed > 0);
+    assert_eq!(
+        vertical
+            .run
+            .layer_output(&b.internal, LayerId(20))
+            .unwrap()
+            .directions,
+        [BridgeDirection(90_000)]
+    );
     assert_ne!(
-        horizontal.machine.print.fingerprint(),
+        vertical.machine.print.fingerprint(),
         original.machine.print.fingerprint()
     );
     let denser = slice(&s, block(), p, 30);
     let b = &denser.plan.branches[0];
     assert_eq!(denser.run.stats(&b.fill_areas.node).computed, 0);
     assert_eq!(denser.run.stats(&b.perimeters.node).computed, 0);
-    assert_eq!(
-        denser
+    let bridges = b.bridges.as_ref().unwrap();
+    // The override fixes the direction on this rectangular roof, but its
+    // support lines changed. Only the roof needs to check the turns again.
+    assert_eq!(denser.run.stats(&bridges.candidates.node).computed, 0);
+    // ConnectInfill has one shared empty-grid key in addition to the
+    // preceding sparse layer, even when empty layers repeat.
+    assert!(denser.run.stats(&bridges.guides.node).computed <= 2);
+    for layer in 0..24 {
+        let guides = denser
             .run
-            .stats(&b.bridges.as_ref().unwrap().internal.node)
-            .computed,
-        0
-    );
+            .layer_output(&bridges.guides, LayerId(layer))
+            .unwrap();
+        assert_eq!(!guides.chains.is_empty(), layer == 19);
+    }
+    assert_eq!(denser.run.stats(&bridges.proposed.node).computed, 0);
+    assert_eq!(denser.run.stats(&bridges.internal.node).computed, 1);
     let undo = slice(&s, block(), settings(), 15);
     assert!(undo.run.stage_stats().all(|s| s.computed == 0));
     assert_eq!(original.gcode.fingerprint(), undo.gcode.fingerprint());
@@ -202,7 +258,9 @@ fn successive_steps_do_not_stack_thick_strands_or_lose_the_skin_partition() {
             regions
                 .iter()
                 .flat_map(|r| r.iter().zip(r.iter().cycle().skip(1)))
-                .map(|(p, q)| i128::from(p[0]) * i128::from(q[1]) - i128::from(q[0]) * i128::from(p[1]))
+                .map(|(p, q)| {
+                    i128::from(p[0]) * i128::from(q[1]) - i128::from(q[0]) * i128::from(p[1])
+                })
                 .sum()
         };
         let sum = [
@@ -255,7 +313,13 @@ fn validation_links_unanchored_rows_to_the_correct_object_in_either_sequence() {
             sequence,
             ..settings()
         };
-        let plan = s.plan_with(&plate, Default::default(), Strength::default(), &overrides, p);
+        let plan = s.plan_with(
+            &plate,
+            Default::default(),
+            Strength::default(),
+            &overrides,
+            p,
+        );
         let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
         let audit = r.run.output(&r.plan.landings).unwrap();
         assert!(!audit.unsupported_moves.is_empty());
@@ -278,4 +342,59 @@ fn validation_links_unanchored_rows_to_the_correct_object_in_either_sequence() {
             assert_eq!(m.kind, MoveKind::Line(Fill::InternalBridge));
         }
     }
+}
+
+#[test]
+fn separate_air_spans_keep_their_own_direction_width_and_turns() {
+    // The second lintel crosses the Y axis and has a different raster span.
+    let mut model = beam();
+    for part in [
+        Mesh::cuboid([30., 0., 0.], [39.2, 5., 2.]),
+        Mesh::cuboid([30., 15., 0.], [39.2, 20., 2.]),
+        Mesh::cuboid([30., 0., 2.], [39.2, 20., 4.]),
+    ] {
+        model.positions.extend(part.positions);
+        model.normals.extend(part.normals);
+    }
+    let s = Slicer::default();
+    let mut p = settings();
+    let r = slice(&s, model.clone(), p, 15);
+    let b = r.plan.branches[0].bridges.as_ref().unwrap();
+    let id = LayerId(10);
+    let air = r.run.layer_output(&b.external, id).unwrap();
+    let mut axes = air.directions.clone();
+    axes.sort();
+    assert_eq!(axes, [BridgeDirection(0), BridgeDirection(90_000)]);
+    assert_eq!(r.run.layer_output(&b.air_draft, id).unwrap().islands(), 2);
+    let mut widths = [None; 2];
+    for chain in &air.lines.paths {
+        let vertical = chain.points[0][0] > 25_000;
+        assert!(chain.points.iter().all(|p| (p[0] > 25_000) == vertical));
+        let axis = usize::from(vertical);
+        let width = widths[axis].get_or_insert(chain.width_um);
+        assert_eq!(*width, chain.width_um);
+        assert!(
+            chain
+                .points
+                .array_windows()
+                .any(|[a, b]| a[axis].abs_diff(b[axis]) > 10_000)
+        );
+    }
+    assert!(widths.iter().all(Option::is_some));
+    assert_ne!(widths[0], widths[1]);
+    assert!(
+        r.run
+            .output(&r.plan.landings)
+            .unwrap()
+            .unsupported_moves
+            .is_empty()
+    );
+    p.bridges.angle_degrees = 180;
+    let forced = slice(&s, model, p, 15);
+    let b = forced.plan.branches[0].bridges.as_ref().unwrap();
+    assert_eq!(forced.run.stats(&b.candidates.node).computed, 0);
+    assert_eq!(
+        forced.run.layer_output(&b.external, id).unwrap().directions,
+        [BridgeDirection(0)]
+    );
 }

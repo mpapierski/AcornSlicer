@@ -1,13 +1,17 @@
 //! Avoid starting or finishing in free space when a landing extends past
 //! a sparse strand. Only the optional extension is eligible for trimming.
-use super::{BridgePaths, SpanLines, supported};
-use crate::{ConnectedInfill, InfillPaths, Point, Regions, Segment, WallPaths, geometry};
+use super::{BridgeDraft, BridgePaths, supported};
+use crate::{
+    BridgeLines, BridgePath, ConnectedInfill, Point, Regions, Segment, SolidPaths, WallPaths,
+    geometry,
+};
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage};
 
 #[derive(Hash)]
 struct Contacts {
     walls: Artifact<WallPaths>,
     sparse: Artifact<ConnectedInfill>,
+    solid: Artifact<SolidPaths>,
     landings: Artifact<Regions>,
     optional: Artifact<Regions>,
 }
@@ -16,13 +20,17 @@ struct Contacts {
 struct Anchor;
 
 pub(super) fn plan(
-    proposed: &LayerPort<BridgePaths>,
+    proposed: &LayerPort<BridgeDraft>,
     walls: &LayerPort<WallPaths>,
     infill: &LayerPort<ConnectedInfill>,
+    solid: &LayerPort<SolidPaths>,
     landings: &LayerPort<Regions>,
     optional: &LayerPort<Regions>,
 ) -> LayerPort<BridgePaths> {
-    let below = infill.window(-1..=-1, Boundary::Empty).expect("previous layer");
+    let below = infill
+        .zip(solid)
+        .window(-1..=-1, Boundary::Empty)
+        .expect("previous layer");
     proposed
         .zip(&walls.zip(&below))
         .zip(&landings.zip(optional))
@@ -31,12 +39,11 @@ pub(super) fn plan(
             let inputs = local
                 .1
                 .at(-1)
-                .filter(|s| {
-                    draft.without_two_landings > 0 && !s.chains.is_empty() && !areas.1.is_empty()
-                })
+                .filter(|_| draft.islands() > 0)
                 .map(|s| Contacts {
                     walls: local.0.clone(),
-                    sparse: s.clone(),
+                    sparse: s.0.clone(),
+                    solid: s.1.clone(),
                     landings: areas.0.clone(),
                     optional: areas.1.clone(),
                 });
@@ -78,6 +85,11 @@ impl Contacts {
                     .zip(w.points.iter().cycle().skip(1))
                     .any(|(&a, &b)| touches(p, [a, b], width + w.width_um))
             })
+            || self.solid.paths.iter().any(|path| {
+                path.points
+                    .array_windows()
+                    .any(|&s| touches(p, s, width + path.width_um))
+            })
             || self
                 .sparse
                 .segments()
@@ -113,41 +125,54 @@ impl Contacts {
 }
 
 impl Stage for Anchor {
-    type Input = (Artifact<BridgePaths>, Option<Contacts>);
+    type Input = (Artifact<BridgeDraft>, Option<Contacts>);
     type Output = BridgePaths;
     const NAME: &'static str = "Land bridges";
     fn settings(&self) -> String {
         "End optional extensions on preceding sparse strands".into()
     }
     fn run(&self, (draft, contacts): &Self::Input) -> Result<BridgePaths> {
-        let mut out = (**draft).clone();
         let Some(c) = contacts else {
-            return Ok(out);
+            return Ok(BridgePaths::default());
         };
-        let width_um = draft.lines.width_um;
-        let mut segments = Vec::with_capacity(draft.lines.segments.len());
-        for &[a, b] in &draft.lines.segments {
-            let p = c.trim(a, b, width_um)?.unwrap_or(a);
-            let q = c.trim(b, p, width_um)?.unwrap_or(b);
-            // At a convex corner a whole short row may fall outside the
-            // required skin. Never leave a loose, single-ended extension
-            // there. Preserve any row crossing even a sliver of solid fill.
-            if (!c.anchored(p, width_um) || !c.anchored(q, width_um))
-                && geometry::covers(&c.optional, [a, b])?
+        let proposed = draft.connect(&c.landings, |p, w| c.anchored(p, w))?;
+        c.finish(proposed)
+    }
+    fn bytes(o: &BridgePaths) -> usize {
+        o.bytes()
+    }
+}
+
+impl Contacts {
+    fn finish(&self, mut out: BridgePaths) -> Result<BridgePaths> {
+        let draft = &out.lines;
+        let mut paths = Vec::with_capacity(draft.paths.len());
+        for path in &draft.paths {
+            let width_um = path.width_um;
+            let points = &path.points;
+            let last = points.len() - 1;
+            let (a, b) = (points[0], points[last]);
+            let p = self.trim(a, points[1], width_um)?.unwrap_or(a);
+            let q = self
+                .trim(b, if last == 1 { p } else { points[last - 1] }, width_um)?
+                .unwrap_or(b);
+            // Never omit a chain containing any required solid fill.
+            if (!self.anchored(p, width_um) || !self.anchored(q, width_um))
+                && geometry::covers_path(&self.optional, points)?
             {
                 out.omitted_extensions += 1;
                 continue;
             }
             out.adjusted_ends += usize::from(p != a) + usize::from(q != b);
-            segments.push([p, q]);
+            let mut points = points.clone();
+            points[0] = p;
+            points[last] = q;
+            paths.push(BridgePath { points, width_um });
         }
         if out.adjusted_ends > 0 || out.omitted_extensions > 0 {
-            out.lines = Artifact::new(InfillPaths { width_um, segments });
+            out.lines = Artifact::new(BridgeLines { paths });
         }
         Ok(out)
-    }
-    fn bytes(o: &BridgePaths) -> usize {
-        SpanLines::bytes(o)
     }
 }
 
@@ -160,6 +185,7 @@ mod tests {
     }
     fn data() -> Contacts {
         Contacts {
+            solid: Artifact::default(),
             walls: Artifact::new(WallPaths { loops: vec![] }),
             sparse: Artifact::new(ConnectedInfill {
                 turns: 0,
@@ -189,30 +215,40 @@ mod tests {
             ..c
         };
         assert_eq!(protected.trim(a, b, 400).unwrap(), None);
-        assert!(protected.trim([500, 3700], [9500, 3700], 400).unwrap().is_some());
+        assert!(
+            protected
+                .trim([500, 3700], [9500, 3700], 400)
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
     fn a_loose_row_can_only_be_omitted_in_the_optional_extension() {
         let draft = BridgePaths {
-            lines: Artifact::new(InfillPaths {
-                width_um: 400,
-                segments: vec![
+            lines: Artifact::new(BridgeLines {
+                paths: vec![
                     [[100, 1000], [1300, 1000]],
                     [[2600, 1500], [4200, 1500]],
                     [[500, 2500], [9500, 2500]],
-                ],
+                ]
+                .into_iter()
+                .map(|s| BridgePath {
+                    points: s.to_vec(),
+                    width_um: 400,
+                })
+                .collect(),
             }),
-            angle_degrees: 0,
+            directions: vec![],
             without_two_landings: 3,
             adjusted_ends: 0,
             omitted_extensions: 0,
         };
-        let result = Anchor.run(&(Artifact::new(draft), Some(data()))).unwrap();
+        let result = data().finish(draft).unwrap();
         assert_eq!(result.omitted_extensions, 1);
         assert_eq!(result.adjusted_ends, 2);
         assert_eq!(
-            result.lines.segments,
+            result.lines.segments().map(|(s, _)| s).collect::<Vec<_>>(),
             vec![[[2600, 1500], [4200, 1500]], [[2000, 2500], [8000, 2500]]]
         );
     }

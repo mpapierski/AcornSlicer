@@ -138,7 +138,7 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
                 &bridges.external
             };
             let paths = run.layer_output(port, id)?;
-            (paths.lines.fingerprint(), paths.lines.segments.len())
+            (paths.lines.fingerprint(), paths.lines.segments().count())
         }
         Feature::ConnectedInfill => {
             let paths = run.layer_output(&b.connected_infill, id)?;
@@ -655,9 +655,18 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 &bridge.external
             };
             let paths = r.run.layer_output(port, id).unwrap();
-            if !paths.lines.segments.is_empty() {
+            if !paths.lines.paths.is_empty() {
+                let widths = paths.lines.paths.iter().map(|p| p.width_um);
+                let min = widths.clone().min().unwrap();
+                let max = widths.max().unwrap();
+                let width = if min == max { format!("{min} µm") } else { format!("{min}–{max} µm") };
+                let directions = paths.directions.iter()
+                    .map(|d| format!("{}°", d.0 as f64 / 1000.))
+                    .collect::<Vec<_>>().join(", ");
                 info = info
-                    .child(prop_row("Direction", format!("{}°", paths.angle_degrees)))
+                    .child(prop_row("Direction", directions))
+                    .child(prop_row("Chains", paths.lines.paths.len().to_string()))
+                    .child(prop_row("Fitted width", width))
                     .when(f == Feature::InternalBridge, |d| {
                         d.child(prop_row("Ends on sparse lines", paths.adjusted_ends.to_string()))
                             .child(prop_row(
@@ -1605,6 +1614,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         Selection::Split
             | Selection::Reinforce
             | Selection::ShellSeams
+            | Selection::BridgeCandidates
+            | Selection::BridgeGuideLines
+            | Selection::BridgeGuides
+            | Selection::AirDraft
             | Selection::BridgeAreas
             | Selection::BridgeDraft
             | Selection::Order
@@ -1686,13 +1699,48 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             info=info.child(prop_row("Chains",paths.paths.len().to_string()))
                 .child(hint("Choose starts on supported stretches before trimming the seam. Rate changes keep the same path order."));
         }
-        Selection::BridgeDraft => {
+        Selection::BridgeCandidates => {
             if let Some(b) = &b.bridges
-                && let Some(p) = r.run.layer_output(&b.proposed, layer)
+                && let Some(p) = r.run.layer_output(&b.candidates, layer)
             {
-                info=info.child(prop_row("Proposed lines",p.lines.segments.len().to_string()))
-                    .child(prop_row("Without two solid ends",p.without_two_landings.to_string()))
-                    .child(hint("The next stage uses sparse strands from the preceding layer to adjust optional extensions."));
+                info = info
+                    .child(prop_row("Over sparse", p.internal.len().to_string()))
+                    .child(prop_row("Over air", p.external.len().to_string()))
+                    .child(hint("Find unsupported solid regions before changing the infill boundaries."));
+            }
+        }
+        Selection::BridgeGuideLines => {
+            if let Some(b) = &b.bridges
+                && let Some(p) = r.run.layer_output(&b.guide_lines, layer)
+            {
+                info = info
+                    .child(prop_row("Clipped lines", p.segments.len().to_string()))
+                    .child(hint("The next layer requests these lines before bridge expansion changes the sparse area."));
+            }
+        }
+        Selection::BridgeGuides => {
+            if let Some(b) = &b.bridges
+                && let Some(p) = r.run.layer_output(&b.guides, layer)
+            {
+                info = info
+                    .child(prop_row("Guide chains", p.chains.len().to_string()))
+                    .child(prop_row("Turns", p.turns.to_string()))
+                    .child(hint("These provisional strands guide bridges one layer above. Final infill follows bridge and rim placement."));
+            }
+        }
+        Selection::BridgeDraft | Selection::AirDraft => {
+            if let Some(b) = &b.bridges {
+                let (port, message) = if key == Selection::AirDraft {
+                    (&b.air_draft, "Join nearby rows on the supported banks of each span.")
+                } else {
+                    (&b.proposed, "Check turns and optional extensions against the final sparse strands and solid paths below.")
+                };
+                if let Some(p) = r.run.layer_output(port, layer) {
+                    info = info
+                        .child(prop_row("Proposed lines", p.lines().to_string()))
+                        .child(prop_row("Bridge islands", p.islands().to_string()))
+                        .child(hint(message));
+                }
             }
         }
         Selection::BridgeAreas => {

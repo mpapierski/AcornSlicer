@@ -78,7 +78,8 @@ struct Graph {
     strokes: Vec<Stroke>,
 }
 
-struct Turns {
+struct Turns<'a> {
+    landing: Option<&'a dyn Fn(Point) -> bool>,
     line: Line,
     max_step: i64,
     limit: Option<f64>,
@@ -93,6 +94,57 @@ pub(super) fn connect(
     walls: &WallPaths,
 ) -> Result<ConnectedInfill> {
     let (outer, inner) = stage.offsets();
+    let step = if stage.grid.density.percent() == 100 {
+        (stage.grid.step_nm * 6 + 2) / 5
+    } else {
+        stage.grid.step_nm
+    };
+    let turns = Turns {
+        landing: None,
+        line: stage.grid.line,
+        max_step: (step + 999) / 1000,
+        limit: stage.limit(),
+        allowance: stage.overlap_um + i64::from(stage.deviation_um),
+        same_row: true,
+    };
+    offset_walk(clips, area, walls, outer, inner, turns)
+}
+
+/// Bridges use the full-density rectilinear walk with no link length cap.
+/// The two offsets use nominal spacing, before fitting the last row.
+pub(crate) fn bridge_turns(
+    clips: &InfillPaths,
+    area: &Regions,
+    nominal: Line,
+    fitted: Line,
+    landing: &dyn Fn(Point) -> bool,
+) -> Result<ConnectedInfill> {
+    let turns = Turns {
+        landing: Some(landing),
+        line: fitted,
+        max_step: fitted.pitch_um + 1,
+        limit: None,
+        allowance: 0,
+        same_row: true,
+    };
+    offset_walk(
+        clips,
+        area,
+        &WallPaths { loops: vec![] },
+        (nominal.pitch_um + 10) / 20,
+        (9 * nominal.pitch_um + 10) / 20,
+        turns,
+    )
+}
+
+fn offset_walk(
+    clips: &InfillPaths,
+    area: &Regions,
+    walls: &WallPaths,
+    outer: i64,
+    inner: i64,
+    turns: Turns,
+) -> Result<ConnectedInfill> {
     let mut rings = Insets::new(area).at(outer)?;
     let inside = Insets::new(&rings).at(inner)?;
     // ExPolygonWithOffset filters out offset debris smaller than 1% of
@@ -104,22 +156,7 @@ pub(super) fn connect(
     rings.extend(inside.into_iter().filter(significant));
     let (mut graph, sweep) = prepare(&clips.segments, rings, n_outer);
     graph.sparse_strokes()?;
-    let step = if stage.grid.density.percent() == 100 {
-        (stage.grid.step_nm * 6 + 2) / 5
-    } else {
-        stage.grid.step_nm
-    };
-    graph.link(
-        &Turns {
-            line: stage.grid.line,
-            max_step: (step + 999) / 1000,
-            limit: stage.limit(),
-            allowance: stage.overlap_um + i64::from(stage.deviation_um),
-            same_row: true,
-        },
-        sweep,
-        walls,
-    );
+    graph.link(&turns, sweep, walls);
     Ok(graph.walk(sweep, clips.width_um))
 }
 
@@ -178,6 +215,7 @@ pub(crate) fn solid_turns(
     }
     graph.link(
         &Turns {
+            landing: None,
             line,
             max_step: line.pitch_um,
             limit: Some(3. * line.pitch_um as f64),
@@ -468,7 +506,12 @@ impl Graph {
                         link.quality = Quality::TooLong;
                     } else if self.hit(from).stroke.is_some()
                         && self.hit(link.to).stroke.is_some()
-                        && !self.clear_walls(from, link.to, right, turns, sweep, walls)
+                        && (!self.clear_walls(from, link.to, right, turns, sweep, walls)
+                            || turns.landing.is_some_and(|supported| {
+                                std::iter::once(self.point(from))
+                                    .chain(self.arc(from, link.to, right))
+                                    .any(|p| !supported(sweep.object(p)))
+                            }))
                     {
                         link.quality = Quality::Invalid;
                     }

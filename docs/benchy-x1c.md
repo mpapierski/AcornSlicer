@@ -15,6 +15,69 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Studio bridge generation
+
+The baseline is `cd782d1`. Both slicer revisions used the same STL and
+the matched Studio listing with aligned seams, 15% Rectilinear at 0°,
+15% overlap and Auto lift. The comparison uses the [deposited geometry
+metric](#deposited-geometry) on all 240 layers. Each area is summed over
+physical layers. The bridge role combines internal and open-air spans.
+
+| Model body | Before | Bridge port | Studio 02.09.02.62 |
+| --- | ---: | ---: | ---: |
+| Bridge footprint overlap with Studio | 47.91% | 68.86% | 100% |
+| Bridge area in one listing only | 1,366.83 mm² | 682.22 mm² | 0 mm² |
+| All-role overlap with Studio | 95.77% | 96.33% | 100% |
+| All-role area in one listing only | 2,055.16 mm² | 1,774.09 mm² | 0 mm² |
+| Bridge filament | 213.32 mm | 196.44 mm | 226.35 mm |
+| Bridge extrusion distance | 4,697.37 mm | 4,351.20 mm | 4,923.82 mm |
+| Bridge extrusion moves | 624 | 2,618 | 1,498 |
+| Model filament | 3,821.93 mm | 3,794.43 mm | 3,861.36 mm |
+| Travel | 28,086.06 mm | 28,154.48 mm | 28,730.06 mm |
+| Retraction pairs | 1,972 | 1,973 | 2,199 |
+
+Shared bridge area increased from 1,257.38 to 1,508.84 mm². The new
+listing covers 236.42 mm² of bridge area absent from Studio and misses
+445.80 mm² that Studio marks as bridges. Some of these locations have
+ordinary infill or a shell in the other file. This explains why the
+bridge mismatch can shrink more than the total mismatch.
+
+- On layer 39, the lower infill guides favour horizontal rows, matching
+  Studio’s main direction. The footprint overlap increased from 71.20%
+  to 75.25%. Different row spacing and boundaries still account for
+  173.68 mm² of one-sided bridge area on this layer. Layer 71 increased
+  from zero overlap to 70.72%.
+- Layers 20, 30, 70 and 89 have Studio bridge paths and no corresponding
+  local candidates. Together they account for 168.46 mm² of the missing
+  bridge area. Layers 190 and 194 have bridge paths only here. Compare
+  the reinforced solid regions and the unsupported-area filter first.
+  Changing the row angle cannot create a missing candidate.
+- Layer 2 accounts for 1,803 local bridge extrusion moves versus 459 in
+  Studio over similar distances (749.11 and 743.66 mm). The turn vertices
+  count as moves. The footprint overlap there is 94.93%.
+
+The [bridge stages](../README.md#bridges) port the anchor search, surface
+expansion and fitted rectilinear paths to the local micrometre kernel.
+The external expansion uses connected growth fronts. Internal masks
+stay over preceding sparse fill, and unsupported contour turns split
+into separate strokes. These choices and the upstream shell partitions
+can give different boundaries and path order from Studio.
+
+To inspect the candidate and path counts, run the
+[reference comparison](../README.md#comparing-a-reference-slice) with
+`SLICER_COMPARE_GEOMETRY=1` and layer numbers such as `20 29 30 39 70 71 89
+184 189 190 193 194`. The output includes `ours.bridge_checks.candidates`
+and `ours.bridge_checks.spans`. Directions are in degrees and fitted widths
+are in micrometres. The candidate list shows the preceding guide chain count.
+
+The offline X1C export passed the existing gates. Comparing the saved
+listing again reproduced the area, filament, travel and retraction totals.
+All 2,618 bridge moves passed the landing check. The independent island
+reader found no detached layers and a maximum reach of 1.456 mm.
+The retraction audit matched 1,973 wipes, 1,658 sloped lifts and 315
+spiral lifts. Replay still has 440 opaque vendor command effects. This
+revision has not been printed.
+
 ### Deposited geometry
 
 The [footprint comparison](../crates/slicer/src/replay/coverage.rs) uses

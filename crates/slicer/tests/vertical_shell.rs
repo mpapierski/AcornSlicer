@@ -102,7 +102,7 @@ fn shell_depth_protects_the_correct_side_of_a_step_and_partitions_once() {
     );
     // The bridge partition must run *after* reinforcement. A step
     // above sparse fill must still have a supported first solid layer.
-    assert!(!r.plate.objects[0].internal_bridges[10].segments.is_empty());
+    assert!(!r.plate.objects[0].internal_bridges[10].paths.is_empty());
     p.bridges.enabled = false;
     let down = preview(&s, &stepped(false), p, strength());
     assert_eq!(affected(&down), [15, 16, 17]);
