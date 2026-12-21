@@ -9,41 +9,70 @@ use crate::{Regions, Segment, Wall, WallPaths, WallResolution, geometry, stages:
 use pipeline::{Artifact, Result, Stage, Window};
 use std::collections::{BTreeMap, btree_map::Entry};
 
+/// Source vertices separating different geometric degrees of support.
+/// Indices are in loop order, before either simplification or arc fitting.
+#[derive(Default, Hash)]
+pub struct WallTransitions {
+    pub vertices: Vec<(usize, usize)>,
+}
+
+impl WallTransitions {
+    pub(crate) fn for_wall(&self, id: usize) -> impl Iterator<Item = usize> + '_ {
+        let start = self.vertices.partition_point(|(w, _)| *w < id);
+        self.vertices[start..].iter().take_while(move |(w,_)| *w == id).map(|&(_, i)| i)
+    }
+}
+
 #[derive(Hash)]
-pub(crate) struct SeamContours {
-    pub resolution: WallResolution,
+pub(crate) struct Transitions {
     pub nozzle_um: u32,
 }
 
-impl Stage for SeamContours {
+impl Stage for Transitions {
     type Input = (Artifact<WallPaths>, Artifact<Window<Regions>>);
-    type Output = WallPaths;
-    const NAME: &'static str = "Seam contours";
+    type Output = WallTransitions;
+    const NAME: &'static str = "Wall support transitions";
 
     fn settings(&self) -> String {
-        format!(
-            "Classic overhang boundaries · {:.3} mm resolution · {:.2} mm nozzle",
-            self.resolution.max_deviation_um as f64 / 1000.,
-            self.nozzle_um as f64 / 1000.
-        )
+        format!("Classic overhang boundaries , {:.2} mm nozzle", self.nozzle_um as f64 / 1000.)
     }
 
-    fn run(&self, (walls, previous): &Self::Input) -> Result<WallPaths> {
+    fn run(&self, (walls, previous): &Self::Input) -> Result<WallTransitions> {
+        let mut out = WallTransitions::default();
         let Some(lower) = previous.at(-1) else {
-            return self.resolution.run(walls);
+            return Ok(out);
         };
         let mut bands = BTreeMap::new();
-        for wall in walls.loops.iter().filter(|w| w.depth == 0) {
+        for (i, wall) in walls.loops.iter().enumerate() {
             if let Entry::Vacant(slot) = bands.entry(wall.width_um) {
                 slot.insert(Bands::new(lower, wall.width_um, self.nozzle_um)?);
             }
+            out.vertices.extend(bands[&wall.width_um].boundaries(wall).into_iter().map(|j| (i,j)));
         }
-        self.resolution.apply(walls, None, |w| {
-            if w.depth == 0 {
-                bands[&w.width_um].boundaries(w)
-            } else {
-                Vec::new()
-            }
+        Ok(out)
+    }
+
+    fn bytes(out: &WallTransitions) -> usize {
+        size_of::<WallTransitions>() + out.vertices.capacity() * size_of::<(usize, usize)>()
+    }
+}
+
+#[derive(Hash)]
+pub(crate) struct SeamContours(pub WallResolution);
+
+impl Stage for SeamContours {
+    type Input = (Artifact<WallPaths>, Artifact<WallTransitions>);
+    type Output = WallPaths;
+    const NAME: &'static str = "Seam contours";
+    const VERSION: u32 = 2;
+
+    fn settings(&self) -> String {
+        format!("Classic overhang boundaries , {:.3} mm resolution", self.0.max_deviation_um as f64 / 1000.)
+    }
+
+    fn run(&self, (walls, cuts): &Self::Input) -> Result<WallPaths> {
+        self.0.apply(walls, None, |i,w| {
+            if w.depth == 0 { cuts.for_wall(i).collect() } else { Vec::new() }
         })
     }
 
@@ -141,7 +170,7 @@ mod tests {
             let plain = resolution.run(&walls).unwrap();
             assert!(!plain.loops[0].points.contains(&[4000, 4905]));
             let detailed = resolution
-                .apply(&walls, None, |w| bands.boundaries(w))
+                .apply(&walls, None, |_, w| bands.boundaries(w))
                 .unwrap();
             assert_eq!(detailed.loops[0].points, points);
             points.reverse();

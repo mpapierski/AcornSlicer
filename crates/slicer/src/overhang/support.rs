@@ -133,6 +133,66 @@ impl Reach {
         })
     }
 
+    // Each accepted fit was checked at equal fractions of arclength in
+    // both directions. Use that same monotone correspondence for the
+    // nozzle mask. A chord must also touch actual material, and its own
+    // centreline must stay inside reach wherever coverage is claimed.
+    pub fn restrict_curve(
+        &self,
+        source: &mut impl Iterator<Item = Segment>,
+        raw: &[Point],
+        curve: &crate::WallCurve,
+        output: &[Point],
+        axes: &[Axis],
+        contact: &mut [Vec<Range<f64>>],
+    ) -> pipeline::Result<()> {
+        let mut intervals = Vec::new();
+        let mut length = 0.;
+        for i in curve.source.clone() {
+            let edge = [raw[i], raw[(i + 1) % raw.len()]];
+            let axis = Axis::new(edge);
+            let all = 0.0..axis.length;
+            for r in self.supported(edge, &axis, source, std::slice::from_ref(&all))? {
+                intervals.push(length + r.start..length + r.end);
+            }
+            length += axis.length;
+        }
+        let total: f64 = axes.iter().map(|a| a.length).sum();
+        if length <= 0. || total <= 0. {
+            return Err("Degenerate wall curve".into());
+        }
+        let scale = total / length;
+        union(&mut intervals);
+        // Keep shared endpoints exact. The band classifier deliberately
+        // treats even a very short unsupported tail as an overhang.
+        for r in &mut intervals {
+            r.start *= scale;
+            r.end = if r.end == length { total } else { r.end * scale };
+        }
+        let mut start = 0.;
+        let mut mask = intervals.as_slice();
+        for ((i, axis), bands) in curve.output.clone().zip(axes).zip(contact) {
+            let end = start + axis.length;
+            while mask.first().is_some_and(|r| r.end <= start) {
+                mask = &mask[1..];
+            }
+            let edge = [output[i], output[(i + 1) % output.len()]];
+            let actual = self.supported(edge, axis, &mut std::iter::once(edge), bands)?;
+            bands.clear();
+            for r in mask.iter().take_while(|r| r.start < end) {
+                let hi = if r.end >= end { axis.length } else { r.end - start };
+                for b in &actual {
+                    let part = b.start.max(r.start - start)..b.end.min(hi);
+                    if !part.is_empty() {
+                        bands.push(part);
+                    }
+                }
+            }
+            start = end;
+        }
+        Ok(())
+    }
+
     pub fn supported(
         &self,
         edge: Segment,
@@ -278,6 +338,32 @@ impl Boundary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn chords_intersect_source_reach_actual_reach_and_contact() {
+        let lower = vec![vec![[-100, -500], [4100, -500], [4100, 0], [-100, 0]]];
+        let reach = Reach::new(&lower, 400).unwrap();
+        let a = [[0, 195], [2000, 205], [4000, 195]];
+        let b = [[0, 195], [650, 195], [4000, 195]];
+        for (raw, sampled) in [(a, b), (b, a)] {
+            let curve = crate::WallCurve {
+                wall: 0, source: 0..2, output: 0..2, center_nm: [0; 2], sweep_urad: 0,
+            };
+            let mut source = crate::geometry::edges(&raw).take(2);
+            let axes = [Axis::new([sampled[0],sampled[1]]), Axis::new([sampled[1],sampled[2]])];
+            let mut contact = vec![vec![500.0..axes[0].length], vec![0.0..axes[1].length]];
+            reach.restrict_curve(&mut source, &raw, &curve, &sampled, &axes, &mut contact).unwrap();
+            assert!(source.next().is_none());
+            let mut ranges: Vec<_> = contact[0].clone();
+            ranges.extend(contact[1].iter().map(|r| r.start + axes[0].length..r.end + axes[0].length));
+            union(&mut ranges);
+            assert_eq!(ranges.len(), 2);
+            assert_eq!(ranges[0].start, 500.);
+            assert!((ranges[0].end - 1000.).abs() < 0.1);
+            assert!((ranges[1].start - 3000.).abs() < 0.1);
+            assert_eq!(contact[1].last().unwrap().end, axes[1].length);
+        }
+    }
+
     #[test]
     fn reach_preserves_a_shallow_excursion_removed_by_simplification() {
         let lower = vec![vec![[-100, -500], [4100, -500], [4100, 0], [-100, 0]]];

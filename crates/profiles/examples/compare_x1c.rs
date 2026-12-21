@@ -9,6 +9,8 @@ use slicer::{
 };
 use std::{collections::BTreeMap, env, fs, path::PathBuf, sync::atomic::AtomicBool};
 
+#[path = "compare_x1c/curves.rs"]
+mod curves;
 #[path = "compare_x1c/geometry.rs"]
 mod geometry;
 
@@ -472,6 +474,9 @@ fn aligned_seams(report: &Report) -> Result<Value, String> {
 fn wall_error(report: &Report) -> Result<Value, String> {
     let mut splits = 0;
     let mut split_error = 0_f64;
+    let mut fitted = 0_usize;
+    let mut sampled = 0_usize;
+    let mut curve_error = 0_f64;
     let mut maximum = 0_f64;
     let mut original = 0_usize;
     let mut kept = 0_usize;
@@ -489,8 +494,17 @@ fn wall_error(report: &Report) -> Result<Value, String> {
             let count =
                 |paths: &slicer::WallPaths| paths.loops.iter().map(|w| w.points.len()).sum::<usize>();
             original += count(raw);
-            kept += count(out);
-            maximum = maximum.max(deviation(raw, out, false)?);
+            sampled += count(out);
+            let base = if let Some(port) = &b.wall_contours {
+                let fits = report.run.layer_output(port, layer).ok_or("Missing Classic contours")?;
+                fitted += fits.curves.len();
+                curve_error = curve_error.max(curves::check(raw, fits, out)?);
+                &fits.retained
+            } else {
+                out
+            };
+            kept += count(base);
+            maximum = maximum.max(deviation(raw, base, false)?).max(curve_error);
             if let Some(port) = &b.wall_bands {
                 let bands = report
                     .run
@@ -513,7 +527,7 @@ fn wall_error(report: &Report) -> Result<Value, String> {
         ));
     }
     Ok(
-        json!({"original_segments": original, "retained_segments": kept, "max_deviation_um": maximum,"splits":splits,"max_split_error_um":split_error}),
+        json!({"original_segments": original, "retained_segments": kept, "curves": fitted, "max_curve_error_um": curve_error, "printable_segments": sampled, "max_deviation_um": maximum,"splits":splits,"max_split_error_um":split_error}),
     )
 }
 
@@ -1281,6 +1295,9 @@ fn main() -> Result<(), String> {
             }
             if let Some(seams) = &branch.seams {
                 geometry.push(&seams.visibility.node);
+            }
+            if let Some(contours) = &branch.wall_contours {
+                geometry.push(&contours.node);
             }
             if let Some(contours) = &branch.seam_contours {
                 geometry.push(&contours.node);

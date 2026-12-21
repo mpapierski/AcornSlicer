@@ -33,6 +33,7 @@ struct Split {
 pub(crate) fn build(
     walls: &LayerPort<WallPaths>,
     raw: Option<&LayerPort<WallPaths>>,
+    contours: Option<&LayerPort<crate::WallContours>>,
     paths: &LayerPort<LayerPaths>,
     regions: &LayerPort<Regions>,
     nozzle_um: u32,
@@ -41,22 +42,27 @@ pub(crate) fn build(
         .zip(regions)
         .window(-1..=-1, Padding::Empty)
         .expect("previous layer");
-    walls.zip(raw.unwrap_or(walls)).zip(&below).map(Split {
+    let curves = match (raw, contours) {
+        (Some(_), Some(c)) => c.select("Wall curve intervals", |v| &v.curves),
+        _ => walls.context("No curved support spans", |_, _| Vec::new()),
+    };
+    walls.zip(&raw.unwrap_or(walls).zip(&curves)).zip(&below).map(Split {
         nozzle_um,
         detect: raw.is_some(),
     })
 }
 
+type Source = (Artifact<WallPaths>, Artifact<Vec<crate::WallCurve>>);
 type Prior = (Artifact<LayerPaths>, Artifact<Regions>);
 
 impl Stage for Split {
     type Input = (
-        Artifact<(Artifact<WallPaths>, Artifact<WallPaths>)>,
+        Artifact<(Artifact<WallPaths>, Artifact<Source>)>,
         Artifact<Window<Prior>>,
     );
     type Output = WallBands;
     const NAME: &'static str = "Wall bands";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         format!(
             "{}bead contact · {:.2} mm nozzle",
@@ -69,7 +75,9 @@ impl Stage for Split {
         )
     }
     fn run(&self, (pair, previous): &Self::Input) -> Result<WallBands> {
-        let (walls, raw) = &**pair;
+        let (walls, inputs) = &**pair;
+        let (raw, curves) = &**inputs;
+        let mut curves = curves.iter().peekable();
         let Some(prior) = previous.at(-1) else {
             return Ok(WallBands {
                 walls: walls.clone(),
@@ -114,16 +122,32 @@ impl Stage for Split {
         let mut limits = Vec::new();
         let mut index = 0;
         let mut splits = 0;
-        for (wall, original) in walls.loops.iter().zip(&raw.loops) {
+        for (id, (wall, original)) in walls.loops.iter().zip(&raw.loops).enumerate() {
             let mut source = crate::geometry::edges(&original.points);
             let mut points = Vec::with_capacity(wall.points.len());
-            for _ in &wall.points {
+            let mut curve_end = 0;
+            for local in 0..wall.points.len() {
+                if let Some(reach) = &reach
+                    && let Some(curve) = curves.next_if(|c| c.wall == id && c.output.start == local)
+                {
+                    curve_end = curve.output.end;
+                    let range = index..index + curve.output.len();
+                    reach.restrict_curve(
+                        &mut source,
+                        &original.points,
+                        curve,
+                        &wall.points,
+                        &axes[range.clone()],
+                        &mut supported[range],
+                    )?;
+                }
                 let edge = strokes[index].ends;
                 let axis = &axes[index];
                 let contact = &mut supported[index];
                 union(contact);
                 let covered = reach
                     .as_ref()
+                    .filter(|_| local >= curve_end)
                     .map(|r| r.supported(edge, axis, &mut source, contact))
                     .transpose()?;
                 let boundary = outline.local(edge, wall.width_um, self.nozzle_um);
@@ -160,6 +184,9 @@ impl Stage for Split {
                 width_um: wall.width_um,
                 depth: wall.depth,
             });
+        }
+        if curves.next().is_some() {
+            return Err("Unused wall curve after overhang classification".into());
         }
         limits.sort_unstable_by_key(|&(seg, _)| seg);
         let walls = if splits == 0 {

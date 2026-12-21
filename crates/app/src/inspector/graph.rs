@@ -15,6 +15,7 @@ pub(crate) enum Selection {
     OuterLoops,
     TopWallLimits,
     WallOffsets,
+    WallTransitions,
     ClassicFill,
     WallNesting,
     IslandOrder,
@@ -115,6 +116,7 @@ impl Selection {
             OuterLoops => &b.top_walls.as_ref().unwrap().outer.node,
             TopWallLimits => &b.top_walls.as_ref().unwrap().zones.node,
             WallOffsets => &b.perimeters.node,
+            WallTransitions => &b.wall_transitions.as_ref().unwrap().node,
             ClassicFill => &b.classic_fill.as_ref().unwrap().node,
             IslandOrder => &b.island_order.as_ref().unwrap().node,
             WallNesting => &b.wall_nesting.as_ref().unwrap().node,
@@ -242,6 +244,7 @@ impl Selection {
             }
             Geometry(Feature::Walls) if b.raw_walls.node.id != b.walls.node.id => "Simplify walls".into(),
             OuterLoops => "Outer loops".into(),
+            WallTransitions => "Support cuts".into(),
             TopWallLimits => "Top limits".into(),
             WallOffsets if b.top_walls.is_some() => "Inner walls".into(),
             Geometry(Feature::Walls) if b.top_walls.is_some() => "Wall paths".into(),
@@ -592,6 +595,9 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
     };
     if b.sparse_contours.is_some() {
         insert_before(Geometry(ConnectedInfill), InfillContours);
+    }
+    if b.wall_transitions.is_some() {
+        insert_before(Geometry(Walls), WallTransitions);
     }
     if b.top_walls.is_some() {
         let walls = if b.raw_walls.node.id != b.walls.node.id {
@@ -1139,6 +1145,7 @@ impl Slicer {
                                     | OuterLoops
                                     | TopWallLimits
                                     | WallOffsets
+                                    | WallTransitions
                                     | ClassicFill
                                     | WallNesting
                                     | IslandOrder
@@ -1516,7 +1523,11 @@ mod tests {
         assert!(linked(WallBeads, Plate));
         assert!(!linked(WallBeads, Order));
         assert!(linked(WallOffsets, SeamContours));
-        assert!(linked(Geometry(Regions), SeamContours));
+        assert!(linked(Geometry(Regions), WallTransitions));
+        assert!(linked(WallOffsets, WallTransitions));
+        assert!(linked(WallTransitions, Geometry(Walls)));
+        assert!(linked(WallTransitions, SeamContours));
+        assert!(!linked(WallBands, WallTransitions));
         assert!(!linked(WallBands, SeamContours));
         assert!(linked(SeamContours, SeamCandidates));
         assert!(linked(Geometry(Regions), SeamScores));
@@ -1531,6 +1542,7 @@ mod tests {
         assert!(!linked(SeamAlignment, Order));
         for key in [
             SeamVisibility,
+            WallTransitions,
             SeamContours,
             SeamCandidates,
             SeamScores,

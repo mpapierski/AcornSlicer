@@ -4,7 +4,7 @@
 //! Prusa Research and contributors). Cache the fine offset boundaries privately.
 //! Paths and inspectable masks use the object’s micrometre grid.
 mod arcs;
-pub(crate) use arcs::arc_anchors;
+pub(crate) use arcs::{wall_arcs, WallArc};
 mod axis;
 mod paths;
 mod top;

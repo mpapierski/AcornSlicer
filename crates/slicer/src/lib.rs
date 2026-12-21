@@ -7,7 +7,7 @@ pub use reads::SettingInputs;
 mod acceleration;
 mod overhang;
 pub use acceleration::{AccelerationBranch, AccelerationPlan, AccelerationSettings, ControllerLimits};
-pub use overhang::{WallBand, WallBands, WallChange};
+pub use overhang::{WallBand, WallBands, WallChange, WallTransitions};
 mod bead;
 mod bridge;
 pub use bead::BeadShape;
@@ -41,7 +41,7 @@ mod layout;
 pub use layout::{Contact, PlateLayout};
 mod geometry;
 mod resolution;
-pub use resolution::{WallContours, WallResolution};
+pub use resolution::{WallContours, WallCurve, WallResolution};
 mod kinematics;
 pub use kinematics::{
     AxisLimits, KinematicPlan, MachineProfile, Motion, MotionLimits, MotionTotals, SegmentLimits,
@@ -469,6 +469,7 @@ pub struct Branch {
     pub gap_fill: Option<GapBranch>,
     pub gap_paths: LayerPort<GapPaths>,
     pub raw_walls: LayerPort<WallPaths>,
+    pub wall_transitions: Option<LayerPort<WallTransitions>>,
     /// Classic wall resolution and its independent seam contour projection.
     pub wall_contours: Option<LayerPort<WallContours>>,
     /// External contours retain geometric overhang transitions for aligned seams.
@@ -870,8 +871,18 @@ impl Slicer {
             }
             let raw_walls = perimeters.select("Wall paths", |p| &p.walls);
             let resolve = planning.wall_resolution.max_deviation_um > 0;
+            let detect = planning.bridges.enabled && studio.is_some_and(|s| s.detect_overhang_wall);
+            let wall_transitions = (resolve && detect && strength.walls > 0).then(|| {
+                let previous = regions.window(-1..=-1, pipeline::Boundary::Empty).unwrap();
+                raw_walls.zip(&previous).map(overhang::Transitions {
+                    nozzle_um: planning.bridges.nozzle_um,
+                })
+            });
             let wall_contours = (resolve && studio.is_some()).then(|| {
-                let c = raw_walls.map(resolution::ClassicResolution(planning.wall_resolution));
+                let cuts = wall_transitions.clone().unwrap_or_else(|| {
+                    raw_walls.context("Continuous contours", |_,_| WallTransitions::default())
+                });
+                let c = raw_walls.zip(&cuts).map(resolution::ClassicResolution(planning.wall_resolution));
                 reads.bind(&c.node, [WallResolution]);
                 c
             });
@@ -1418,11 +1429,11 @@ impl Slicer {
             let original = bundle(&walls, &solids.seamed, &raw_gaps);
             // Classic bridge flow is geometric. Disabling the optional rate
             // policy must not change the strand or the seam-cut geometry.
-            let detect = planning.bridges.enabled && studio.is_some_and(|s| s.detect_overhang_wall);
             let wall_bands = (detect || planning.machine.speed.split_overhangs()).then(|| {
                 overhang::build(
                     &walls,
                     detect.then_some(&raw_walls),
+                    wall_contours.as_ref(),
                     &original,
                     &regions,
                     planning.bridges.nozzle_um,
@@ -1440,16 +1451,9 @@ impl Slicer {
             };
             // Classic classification affects the available openings, independently
             // of numeric speeds or the deposited paths used to audit contact.
-            let seam_contours = (detect
-                && wall_contours.is_some()
-                && planning.seam == Seam::Aligned
-                && strength.walls > 0)
-                .then(|| {
-                    let previous = regions.window(-1..=-1, pipeline::Boundary::Empty).unwrap();
-                    let contours = raw_walls.zip(&previous).map(overhang::SeamContours {
-                        resolution: planning.wall_resolution,
-                        nozzle_um: planning.bridges.nozzle_um,
-                    });
+            let seam_contours = wall_transitions.as_ref().filter(|_| planning.seam == Seam::Aligned)
+                .map(|cuts| {
+                    let contours = raw_walls.zip(cuts).map(overhang::SeamContours(planning.wall_resolution));
                     reads.bind(&contours.node, [WallResolution]);
                     contours
                 });
@@ -1596,6 +1600,7 @@ impl Slicer {
                 gap_fill,
                 gap_paths,
                 raw_walls,
+                wall_transitions,
                 wall_contours,
                 seam_contours,
                 walls,

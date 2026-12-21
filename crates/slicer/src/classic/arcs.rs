@@ -133,14 +133,15 @@ impl Arc {
         })
     }
 
-    fn sample(&self, points: &[Point], tol: f64) -> Option<Ring> {
+    fn sample(&self, points: &[Point], tol: f64, max_segments: usize) -> Option<Ring> {
         // Bound chord error by the smaller of one grid unit and a
         // quarter of the requested normal deviation.
         let error = (tol * 0.25).min(1.0);
         let angle = 2. * (1. - error / self.circle.radius).clamp(-1., 1.).acos();
         let n = (self.sweep.abs() / angle).ceil() as usize;
-        // Retain original chords if fitting would need more moves.
-        if n == 0 || n >= points.len() {
+        // Gap paths cannot grow their width runs. Wall chords carry an
+        // explicit source interval and may outnumber the original edges.
+        if n == 0 || n > max_segments {
             return None;
         }
         let mut out = vec![points[0]];
@@ -180,35 +181,44 @@ fn longest_arc(points: &[Point], i: usize, tol: f64) -> Option<(usize, Arc)> {
 pub(crate) struct WallArc {
     pub start: usize,
     pub end: usize,
-    circle: Circle,
+    arc: Arc,
 }
 
 impl WallArc {
+    pub fn center_nm(&self) -> [i64; 2] {
+        self.arc.circle.center.map(|c| (c * 1000.).round() as i64)
+    }
+
+    pub fn sweep_urad(&self) -> i64 {
+        (self.arc.sweep * 1_000_000.).round() as i64
+    }
+
+    pub fn chords(&self, closed: &[Point], tolerance: f64) -> Option<Ring> {
+        let span = &closed[self.start..=self.end];
+        let chords = self.arc.sample(span, tolerance, usize::MAX)?;
+        follows(span, &chords, tolerance).then_some(chords)
+    }
+
     pub fn allows_chord(&self, a: Point, b: Point, tolerance: f64) -> bool {
         // Both vertices already passed Circle::fit. On a replacement chord
         // only its interior can approach the centre too closely (Circle.cpp).
-        let lower = (self.circle.radius - tolerance).max(0.);
-        geometry::distance2(self.circle.center, xy(a), xy(b)) >= lower * lower
+        let lower = (self.arc.circle.radius - tolerance).max(0.);
+        geometry::distance2(self.arc.circle.center, xy(a), xy(b)) >= lower * lower
     }
 }
 
 // Studio's LayerRegion::simplify_loop and ArcFitter::do_arc_fitting_and_simplify
 // keep arc endpoints, then apply Douglas–Peucker within each piece of the
 // stored polyline. Preserve those cuts for wall contacts and wipe planning.
-pub(crate) fn arc_anchors(
-    points: &[Point],
-    tolerance: f64,
-    anchors: &mut Vec<usize>,
-) -> Vec<WallArc> {
+pub(crate) fn wall_arcs(points: &[Point], tolerance: f64) -> Vec<WallArc> {
     let mut arcs = Vec::new();
     let mut i = 0;
     while i + 2 < points.len() {
         if let Some((end, arc)) = longest_arc(points, i, tolerance) {
-            anchors.extend([i, end]);
             arcs.push(WallArc {
                 start: i,
                 end,
-                circle: arc.circle,
+                arc,
             });
             i = end;
         } else {
@@ -238,7 +248,7 @@ fn smooth(points: &[Point], tol: f64, out: &mut Ring) {
         if let Some((j, arc)) = longest_arc(points, i, tol) {
             straight(&points[linear..=i], tol, out);
             let original = &points[i..=j];
-            if let Some(p) = arc.sample(original, tol) {
+            if let Some(p) = arc.sample(original, tol, original.len() - 1) {
                 out.extend_from_slice(&p[1..]);
             } else {
                 out.extend_from_slice(&original[1..]);
@@ -378,7 +388,7 @@ mod tests {
             })
             .collect();
         let arc = Arc::fit(&points, 12.).unwrap();
-        let fitted = arc.sample(&points, 12.).unwrap();
+        let fitted = arc.sample(&points, 12., points.len() - 1).unwrap();
         assert_eq!(fitted.first(), points.first());
         assert_eq!(fitted.last(), points.last());
         assert!(fitted.len() < points.len());

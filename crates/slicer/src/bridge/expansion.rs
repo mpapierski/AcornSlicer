@@ -372,6 +372,9 @@ impl Expansion {
         let mut out: Surfaces = vec![];
         let mut direction_samples = 0;
         let boundary = super::grow(&c.interior, 13 * p / 10)?;
+        // The outer boundary and clipped infill guides are common to every
+        // seed. Each island contributes a separate fine limiting contour.
+        let supports: Vec<_> = edges(&boundary).chain(anchors.iter().copied()).collect();
         let mut taken = vec![];
         for (_, seed) in order {
             let mut body = vec![];
@@ -387,8 +390,8 @@ impl Expansion {
             if body.is_empty() {
                 continue;
             }
-            // Only project the limit contours for line intersections. The
-            // clipped bridge and subsequent banks still use the fine mask.
+            // Direction ranking uses the projected edges. The strict exterior
+            // test in construct must retain the original limit vertices.
             let limit_mask = FinePolygons::new(&body).union(&expansion)?.grid();
             let limits = limit_mask.polygons().into_regions()?;
             let mut lines: Vec<_> = edges(&boundary).chain(edges(&limits)).collect();
@@ -418,7 +421,8 @@ impl Expansion {
             };
             lines.extend_from_slice(&anchors);
             let mut sweep = trace::choose(&body, &lines, round, &choices)?;
-            let mut mask = trace::construct(&body, &lines, round, sweep)?;
+            let construct = |sweep| trace::construct(&body, &supports, &limit_mask, round, sweep);
+            let mut mask = construct(sweep)?;
             let near = mask.grow(3. * p as f64)?;
             for prev in &out {
                 if !near
@@ -431,7 +435,7 @@ impl Expansion {
                     };
                     if previous != sweep {
                         sweep = previous;
-                        mask = trace::construct(&body, &lines, round, sweep)?;
+                        mask = construct(sweep)?;
                     }
                     break;
                 }
@@ -473,7 +477,7 @@ impl Stage for Expansion {
     type Input = (Artifact<Inputs>, Artifact<History>);
     type Output = BridgeAreas;
     const NAME: &'static str = "Bridge areas";
-    const VERSION: u32 = 8;
+    const VERSION: u32 = 9;
     fn settings(&self) -> String {
         format!("Per-island anchors · {} lower bridge layers", self.history)
     }
@@ -636,7 +640,7 @@ mod tests {
             let headings = samples(&area, &index::Index::new(&[guide]));
             let choices = directions(&headings, true, &area, &[guide], line.pitch_um).unwrap();
             let sweep = trace::choose(&area, &[guide], line, &choices).unwrap();
-            let mask = trace::construct(&area, &[guide], line, sweep)
+            let mask = trace::construct(&area, &[guide], &Default::default(), line, sweep)
                 .unwrap()
                 .into_regions()
                 .unwrap();
@@ -735,12 +739,48 @@ mod tests {
             width_um: 400,
             pitch_um: 450,
         };
-        let mask = trace::construct(&area, &anchors, line, Sweep::from_axis(BridgeDirection(0)))
-            .unwrap()
-            .into_regions()
-            .unwrap();
+        let mask = trace::construct(
+            &area,
+            &anchors,
+            &Default::default(),
+            line,
+            Sweep::from_axis(BridgeDirection(0)),
+        )
+        .unwrap()
+        .into_regions()
+        .unwrap();
         let [[left, _], [right, _]] = bounds(&mask);
         assert_eq!((left, right), (599, 6900));
+    }
+
+    #[test]
+    fn a_split_on_a_shared_slope_is_not_an_exterior_anchor() {
+        let area = vec![vec![[0, 0], [1000, 0], [1001, 1000], [0, 1000]]];
+        let bank = vec![vec![[900, 0], [1500, 0], [1500, 800], [900, 800]]];
+        let limits = FinePolygons::new(&area)
+            .union(&FinePolygons::new(&bank))
+            .unwrap()
+            .grid();
+        let wall = [[[2000, 0], [2000, 1000]]];
+        let line = Line {
+            width_um: 400,
+            pitch_um: 450,
+        };
+        // At y=450 the bank extends to x=1500. At y=900 the split
+        // (1000.8, 800) lies on the same slope as the original body.
+        // Rounding it to x=1001 would introduce a false exterior stop
+        // 0.1 µm beyond the section, hiding the real wall at x=2000.
+        let mask = trace::construct(
+            &area,
+            &wall,
+            &limits,
+            line,
+            Sweep::from_axis(BridgeDirection(0)),
+        )
+        .unwrap()
+        .into_regions()
+        .unwrap();
+        assert_eq!(bounds(&mask)[1], [2400, 900]);
     }
 
     #[test]
@@ -751,8 +791,14 @@ mod tests {
             width_um: 400,
             pitch_um: 450,
         };
-        let out =
-            trace::construct(&area, &anchors, line, Sweep::from_axis(BridgeDirection(0))).unwrap();
+        let out = trace::construct(
+            &area,
+            &anchors,
+            &Default::default(),
+            line,
+            Sweep::from_axis(BridgeDirection(0)),
+        )
+        .unwrap();
         let [[lo, low], [hi, _]] = bounds(&out.into_regions().unwrap());
         assert_eq!((lo, hi), (100, 6900));
         assert_eq!(low, 225, "a boundary tangent is not an interior section");

@@ -58,6 +58,7 @@ fn crossings(lines: &[Segment], y: i64) -> Vec<i64> {
 pub(super) fn construct(
     area: &Regions,
     anchors: &[Segment],
+    limits: &crate::geometry::FineRegions,
     line: Line,
     sweep: Sweep,
 ) -> Result<FinePolygons> {
@@ -74,7 +75,20 @@ pub(super) fn construct(
         .collect();
     let [[_, lo], [_, hi]] = bounds(&area);
     let edges: Vec<_> = super::edges(&area).collect();
-    let anchors: Vec<_> = anchors.iter().map(|s| s.map(project)).collect();
+    // PrintObject.cpp 3545–3577. Unioning a seed with the expansion
+    // area may split a sloped edge. A rounded split vertex can move
+    // that edge across the section and masquerade as an exterior bank.
+    let anchors: Vec<_> = anchors
+        .iter()
+        .map(|s| s.map(project))
+        .chain(
+            limits
+                .working_rings()
+                .iter()
+                .flat_map(|r| crate::geometry::edges(r))
+                .map(|s| s.map(|p| frame.project(p))),
+        )
+        .collect();
     let p = line.pitch_um * scale;
     let width = line.width_um * scale;
     if (hi - lo) / p >= 100_000 {

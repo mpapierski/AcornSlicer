@@ -626,16 +626,18 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 let contours = r.run.layer_output(port, id).unwrap();
                 info = info
                     .child(prop_row("Printable walls", paths.fingerprint().short()))
+                    .child(prop_row("Retained vertices", group_thousands(count(&contours.retained))))
                     .child(prop_row("Base contours", contours.seams.fingerprint().short()))
                     .child(prop_row(
                         "Base segments",
                         group_thousands(count(&contours.seams)),
                     ))
                     .child(hint(if b.seam_contours.is_some() {
-                        "Classic keeps arc endpoints for printing. Select Seam contours for the openings at overhang transitions."
+                        "Select Seam contours to see the openings at overhang transitions."
                     } else {
-                        "Classic keeps arc endpoints for printing. Seam selection uses the original simplified contours."
+                        "Seam selection uses the original simplified contours."
                     }));
+                info = walls::curves(info, contours);
             }
         }
         Feature::ConnectedInfill => {
@@ -1840,6 +1842,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             | Selection::OuterLoops
             | Selection::TopWallLimits
             | Selection::WallOffsets
+            | Selection::WallTransitions
             | Selection::ClassicFill
             | Selection::WallNesting
             | Selection::IslandOrder
@@ -1916,6 +1919,11 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(hint(
                     "The full offsets also define the interior for skins and infill.",
                 ));
+        }
+        Selection::WallTransitions => {
+            let cuts = r.run.layer_output(b.wall_transitions.as_ref().unwrap(), layer).unwrap();
+            let raw = r.run.layer_output(&b.raw_walls, layer).unwrap();
+            info = walls::transitions(info, raw, cuts);
         }
         Selection::SeamContours => {
             let contours = r
