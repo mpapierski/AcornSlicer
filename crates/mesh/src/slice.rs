@@ -366,9 +366,27 @@ pub fn slice_mesh_with_grid(
     side: PlaneSide,
     units_per_mm: std::num::NonZeroU32,
 ) -> GridSections {
+    slice_mesh_with_grid_at(positions, offset, planes, side, units_per_mm, [0.; 2])
+}
+
+/// Scale grid endpoints relative to an XY origin in the section's frame.
+/// The origin is restored on the integer lattice after interpolation.
+/// Only the companion grid uses this frame. Native cuts, mesh validation
+/// and plane selection have exactly the same inputs as `slice_mesh_with_detail`.
+pub fn slice_mesh_with_grid_at(
+    positions: &[Vec3],
+    offset: Vec3,
+    planes: &[f32],
+    side: PlaneSide,
+    units_per_mm: std::num::NonZeroU32,
+    origin: [f32; 2],
+) -> GridSections {
     let mut rings = vec![vec![]; planes.len()];
+    let origin = origin.map(f64::from);
     let grid = Grid {
         scale: units_per_mm.get() as f32,
+        origin,
+        shift: origin.map(|x| (x * f64::from(units_per_mm.get())).round() as i64),
         rings: &mut rings,
     };
     let sections = detailed_sections(positions, offset, planes, side, Some(grid));
@@ -377,6 +395,8 @@ pub fn slice_mesh_with_grid(
 
 struct Grid<'a> {
     scale: f32,
+    origin: [f64; 2],
+    shift: [i64; 2],
     rings: &'a mut [Vec<Vec<[i64; 2]>>],
 }
 struct Details<'a> {
@@ -484,7 +504,7 @@ fn slice_mesh_with(
                 .into_iter()
                 .map(|ring| {
                     ring.into_iter()
-                        .map(|k| welded.grid_point(k, z, grid.scale))
+                        .map(|k| welded.grid_point(k, z, grid))
                         .collect()
                 })
                 .collect();
@@ -1253,18 +1273,20 @@ impl Welded {
     // Bambu Studio v02.09.02.62, TriangleMeshSlicer.cpp. Its transformed
     // endpoints are scaled floats. Interpolate between them in double
     // precision. A vertex lying on the plane uses integer truncation.
-    fn grid_point(&self, key: u64, z: f64, scale: f32) -> [i64; 2] {
+    fn grid_point(&self, key: u64, z: f64, grid: &Grid<'_>) -> [i64; 2] {
         let (a, b, t) = self.edge_fraction(key, z);
         [0, 1].map(|i| {
-            let a = f64::from(a[i] as f32 * scale);
-            let b = f64::from(b[i] as f32 * scale);
-            if t == 0. {
+            let project = |x: f64| f64::from((x - grid.origin[i]) as f32 * grid.scale);
+            let a = project(a[i]);
+            let b = project(b[i]);
+            let local = if t == 0. {
                 a as i64
             } else if t == 1. {
                 b as i64
             } else {
                 (a + (b - a) * t + 0.5).floor() as i64
-            }
+            };
+            grid.shift[i].saturating_add(local)
         })
     }
 
@@ -3227,6 +3249,38 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn local_grid_preserves_slanted_cuts_across_large_offsets() {
+        let mut mesh = Mesh::cuboid([-2., -1., 0.], [2., 1., 1.]);
+        for p in &mut mesh.positions {
+            if p[2] == 1. {
+                p[0] += 0.125;
+            }
+        }
+        let planes = [0., 0.5, 1.];
+        let scale = std::num::NonZeroU32::new(100_000).unwrap();
+        let side = PlaneSide::Above;
+        let base = slice_mesh_with_grid(&mesh.positions, [0.; 3], &planes, side, scale);
+        let offset = [32_768. + 0.375, -131_072. - 0.125, 0.];
+        let mut shifted = slice_mesh_with_grid_at(
+            &mesh.positions,
+            offset,
+            &planes,
+            side,
+            scale,
+            [offset[0], offset[1]],
+        );
+        let native = slice_mesh_with_detail(&mesh.positions, offset, &planes, side);
+        assert_eq!(shifted.sections.layers, native.layers);
+        assert_eq!(shifted.sections.omitted, native.omitted);
+        assert_eq!(shifted.sections.audit, native.audit);
+        for p in shifted.rings.iter_mut().flatten().flatten() {
+            p[0] -= 3_276_837_500;
+            p[1] += 13_107_212_500;
+        }
+        assert_eq!(shifted.rings, base.rings);
     }
 
     #[test]

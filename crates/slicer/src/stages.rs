@@ -260,10 +260,10 @@ impl Stage for Cut {
     type Input = Source;
     type Output = Cuts;
     const NAME: &'static str = "Contours";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         format!(
-            "{:.2} mm · first {:.2} mm · {:?} at ties",
+            "{:.2} mm · first {:.2} mm · {:?} at ties · mesh-centred 10 nm detail",
             self.heights.normal_um as f32 / 1000.,
             self.heights.first_um as f32 / 1000.,
             self.side
@@ -281,12 +281,18 @@ impl Stage for Cut {
         let mut layers = Vec::with_capacity(spans.len());
         let mut detail = Vec::with_capacity(spans.len());
         // Keep the plate's Z registration, but all paths use object-local XY.
-        let mesh::GridSections { sections, rings } = mesh::slice_mesh_with_grid(
+        // Bambu Studio v02.09.02.62, ModelVolume::center_geometry_after_creation
+        // and TriangleMeshSlicer::transform_mesh_vertices_for_slicing. A
+        // float endpoint is centred before scaling. Even a one-unit change
+        // here can change a later Douglas–Peucker split at the shell edge.
+        let [cx, cy, _] = bounds.center();
+        let mesh::GridSections { sections, rings } = mesh::slice_mesh_with_grid_at(
             &mesh.positions,
             [0., 0., z],
             &planes,
             self.side,
             std::num::NonZeroU32::new((1000 * CutOffset::SCALE) as u32).unwrap(),
+            [cx, cy],
         );
         let audit = sections.audit;
         for ((cuts, extras), grid) in sections.layers.into_iter().zip(sections.omitted).zip(rings) {
@@ -594,6 +600,27 @@ pub fn path_bytes(p: &WallPaths) -> usize {
 #[cfg(test)]
 mod cut_tests {
     use super::*;
+
+    #[test]
+    fn fine_cut_restores_the_original_frame_of_an_off_centre_mesh() {
+        let mesh = Mesh::cuboid([8192.25, -16384.125, 0.], [8194.25, -16383.125, 0.2]);
+        let cuts = Cut {
+            side: mesh::PlaneSide::default(),
+            heights: mesh::SliceSettings::default().into(),
+            z_bits: 0_f32.to_bits(),
+        }
+        .run(&Source::new(Arc::new(mesh)))
+        .unwrap();
+        let rings = cuts.detail[0].rings(&cuts.layers[0]);
+        assert_eq!(rings.len(), 1);
+        // Scaling before centring loses several 10 nm units here.
+        for x in [819_225_000, 819_425_000] {
+            for y in [-1_638_412_500, -1_638_312_500] {
+                assert!(rings[0].contains(&[x, y]));
+                assert!(cuts.layers[0][0].points.contains(&[x / 100, y / 100]));
+            }
+        }
+    }
 
     #[test]
     fn closing_distinguishes_slots_that_round_to_the_same_contour() {
