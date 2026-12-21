@@ -2118,6 +2118,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .and_then(|p| r.run.layer_output(p, layer))
             {
                 info = info
+                    .child(prop_row("Turn selection", if paths.on_lattice { "10 nm grid" } else { "1 µm grid" }))
                     .child(prop_row("Contour turns", paths.paths.turns.to_string()))
                     .child(prop_row("Original segments", paths.paths.segments().count().to_string()))
                     .child(hint("The sweep chooses turns before wall clearance. Fit sparse paths restores free ends where a return cannot be printed safely."));
@@ -2133,7 +2134,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             if let Some(p) = contours.and_then(|port| r.run.layer_output(port, layer)) {
                 let (ends, turns) = p.rings();
                 info = info
-                    .child(prop_row("Boundary", if p.classic_boundary { "Classic fill · 10 nm" } else { "Sparse mask · 1 µm" }))
+                    .child(prop_row("Boundary", if p.solid_first == Some(true) { "Classic · solid first · 10 nm" } else if p.solid_first.is_some() { "Classic minus shell · 10 nm" } else if p.classic_boundary { "Classic fill · 10 nm" } else { "Sparse mask · 1 µm" }))
                     .child(prop_row("Free end contours", ends.to_string()))
                     .child(prop_row("Turn contours", turns.to_string()))
                     .child(prop_row("Turns · 10 nm", p.turns_fingerprint().short()))

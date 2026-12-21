@@ -85,6 +85,41 @@ impl FineRegions {
         super::components(&self.0).into_iter().map(Self)
     }
 
+    /// Lift only complete, unmodified islands of an object-grid selection.
+    /// Require a unique match for the outer ring and every hole together.
+    /// A trimmed island, a new hole or a component split invalidates it.
+    pub(crate) fn whole_components(&self, selection: &[Ring]) -> Result<Option<Self>> {
+        let mut matches: std::collections::BTreeMap<_, _> = super::components(selection)
+            .into_iter()
+            .map(|component| (component, None))
+            .collect();
+        if matches.keys().map(Vec::len).sum::<usize>() != selection.len() {
+            return Ok(None);
+        }
+        for part in self.components() {
+            let projected = part.polygons().into_regions()?;
+            if projected.len() != part.working_rings().len() {
+                // In particular a sub-µm hole can vanish during projection.
+                continue;
+            }
+            let groups = super::components(&projected);
+            if let [group] = groups.as_slice()
+                && let Some(slot) = matches.get_mut(group)
+                && slot.replace(part).is_some()
+            {
+                return Ok(None);
+            }
+        }
+        let Some(parts) = matches.into_values().collect::<Option<Vec<_>>>() else {
+            return Ok(None);
+        };
+        let result = Self::combine(parts);
+        // Verify the assembly too. Adjacent projected islands can merge.
+        let mut expected = selection.to_vec();
+        expected.sort_unstable();
+        Ok((result.polygons().into_regions()? == expected).then_some(result))
+    }
+
     /// Merge disjoint islands without a new polygon operation.
     pub(crate) fn combine(parts: Vec<Self>) -> Self {
         let mut rings: Vec<_> = parts.into_iter().flat_map(|part| part.0).collect();
@@ -186,11 +221,15 @@ impl FinePolygons {
     }
 
     pub(crate) fn into_regions(self) -> Result<Vec<Ring>> {
+        self.projected_regions()
+    }
+
+    pub(crate) fn projected_regions(&self) -> Result<Vec<Ring>> {
         let rings: Vec<_> = self
             .0
-            .into_iter()
+            .iter()
             .map(|path| {
-                path.into_iter()
+                path.iter()
                     .map(|p| [p.x, p.y].map(|v| (v as f64 / SCALE as f64).round() as i64))
                     .collect()
             })
@@ -366,6 +405,64 @@ impl FinePolygons {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lifting_whole_islands_preserves_holes_and_rejects_partial_matches() {
+        let outer = vec![[0, 0], [4000, 0], [4000, 4000], [0, 4000]];
+        let hole = vec![[500, 500], [500, 3500], [3500, 3500], [3500, 500]];
+        let island = vec![[1000, 1000], [2000, 1000], [2000, 2000], [1000, 2000]];
+        let shifted = FinePolygons::new(&[outer.clone(), hole.clone(), island])
+            .project(|[x, y]| [x + 37, y - 21])
+            .grid();
+        let wanted = vec![outer.clone(), hole.clone()];
+        let part = shifted.whole_components(&wanted).unwrap().unwrap();
+        assert_eq!(part.polygons().into_regions().unwrap(), wanted);
+        assert!(
+            part.working_rings()
+                .iter()
+                .flatten()
+                .all(|p| p[0].rem_euclid(SCALE) == 37)
+        );
+        assert!(
+            shifted
+                .whole_components(std::slice::from_ref(&outer))
+                .unwrap()
+                .is_none()
+        );
+        // A 0.4 µm slit disappears in projection. An outer-only subset
+        // does not prove that the original slit is still part of the mask.
+        let slit = vec![[500, 500], [500, 3500], [501, 3500], [501, 500]];
+        let narrow = FinePolygons::new(&[outer.clone(), slit])
+            .project(|[x, y]| {
+                [
+                    match x {
+                        50_000 => 49_980,
+                        50_100 => 50_020,
+                        _ => x,
+                    },
+                    y,
+                ]
+            })
+            .grid();
+        assert_eq!(
+            narrow.polygons().into_regions().unwrap(),
+            std::slice::from_ref(&outer)
+        );
+        assert!(
+            narrow
+                .whole_components(std::slice::from_ref(&outer))
+                .unwrap()
+                .is_none()
+        );
+        let mut trimmed = hole;
+        trimmed[0][0] += 1;
+        assert!(
+            shifted
+                .whole_components(&[outer, trimmed])
+                .unwrap()
+                .is_none()
+        );
+    }
 
     #[test]
     fn horizontal_hole_minimum_opens_at_the_left_end_before_simplification() {

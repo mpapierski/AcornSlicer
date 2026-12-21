@@ -322,7 +322,7 @@ pub(crate) struct Preparation {
 }
 
 pub(crate) struct Detection {
-    pub guide_grid: Option<LayerPort<crate::connect::GuideGrid>>,
+    pub guide_grid: Option<LayerPort<crate::connect::SparseGrid>>,
     pub settings: BridgeSettings,
     pub solid: Line,
     pub bead_shape: crate::BeadShape,

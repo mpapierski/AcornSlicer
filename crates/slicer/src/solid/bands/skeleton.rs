@@ -21,48 +21,61 @@ pub(super) fn snap(p: DVec2) -> Point {
 
 #[derive(Clone, Copy)]
 pub(super) struct Site {
-    pub domain_order: usize,
+    order: SiteOrder,
     cell: usize,
     a: DVec2,
     b: DVec2,
 }
 
-// SkeletalTrapezoidation::transferEdge prepends each Voronoi half-edge.
-// connectJunctions starts at the last segment cell in that sweep, then
-// getNextUnconnected walks the boundary opposite our material-left rings.
-// The last quadrilateral of the seed cell ends on the boundary. It cannot
-// carry an odd central bead, so visit the preceding site first.
+#[derive(Clone, Copy, Debug, Default)]
+struct SiteOrder {
+    body: usize,
+    end: usize,
+}
+
+// SkeletalTrapezoidation::transferEdge and makeRib prepend each
+// half-edge. The last inward rib of the final segment cell is the first
+// quad start in connectJunctions. Its quad ends on the boundary and can
+// carry even insets, but never an odd centre bead. getNextUnconnected
+// then walks the preceding sites before returning to the rest of that
+// seed cell. Reserve one rank for its terminal quad on each boundary.
 fn domain_order(
     domains: &[std::ops::Range<usize>],
     seeds: impl Iterator<Item = usize>,
-) -> Vec<usize> {
+) -> Vec<SiteOrder> {
     let count = domains.last().map_or(0, |r| r.end);
-    let mut order = vec![usize::MAX; count];
+    let mut order = vec![SiteOrder::default(); count];
     let mut rank = 0;
     for seed in seeds {
-        if order[seed] != usize::MAX {
+        if order[seed].body != 0 {
             continue;
         }
         let ring = &domains[domains.partition_point(|r| r.end <= seed)];
+        let first = rank;
         for j in (ring.start..seed).rev().chain((seed..ring.end).rev()) {
-            order[j] = rank;
             rank += 1;
+            order[j] = SiteOrder {
+                body: rank,
+                end: rank,
+            };
         }
+        order[seed].end = first;
+        rank += 1;
     }
     order
 }
 
 impl Site {
-    fn new(cell: &Cell, sites: &[Segment], order: &[usize]) -> Self {
+    fn new(cell: &Cell, sites: &[Segment], order: &[SiteOrder]) -> Self {
         let index = cell.source_index().usize();
-        let domain_order = order[index];
+        let order = order[index];
         let sweep = cell.id().usize();
         let [a, b] = sites[index].map(xy);
         if cell.contains_segment() {
             Self {
                 a,
                 b,
-                domain_order,
+                order,
                 cell: sweep,
             }
         } else {
@@ -74,10 +87,33 @@ impl Site {
             Self {
                 a: p,
                 b: p,
-                domain_order,
+                order,
                 cell: sweep,
             }
         }
+    }
+
+    // Studio walks opposite our material-left rings. Only a section
+    // reaching this segment's first endpoint belongs to the last quad.
+    // If that quad ends before this inset, the normal site order wins.
+    pub fn visit_order(self, low: &Node, odd: bool) -> usize {
+        if !odd && self.a != self.b && low.p == self.a {
+            self.order.end
+        } else {
+            self.order.body
+        }
+    }
+
+    // makeRib projects the rounded Voronoi vertex on the native grid.
+    // The projected foot is truncated (Line.hpp:102), not rounded.
+    pub fn rib_foot(self, vertex: [i64; 2]) -> [i64; 2] {
+        let scale = geometry::FinePolygons::UNITS_PER_UM as f64;
+        let native = Self {
+            a: self.a * scale,
+            b: self.b * scale,
+            ..self
+        };
+        native.projection(xy(vertex)).to_array().map(|x| x as i64)
     }
 
     pub fn projection(self, p: DVec2) -> DVec2 {
@@ -543,11 +579,13 @@ impl Skeleton {
 }
 
 #[test]
-fn terminal_cell_finishes_each_boundary_walk() {
+fn terminal_quad_starts_each_boundary_but_its_cell_finishes_the_walk() {
     // The second contour appears first in the reverse cell sweep.
     // Its closing site cannot lead the first central edge.
     let seeds = [6, 1, 3, 2, 4, 0, 5].into_iter();
-    assert_eq!(domain_order(&[0..4, 4..7], seeds), [3, 6, 5, 4, 1, 0, 2]);
+    let order: [SiteOrder; 7] = domain_order(&[0..4, 4..7], seeds).try_into().unwrap();
+    assert_eq!(order.map(|s| s.body), [5, 8, 7, 6, 2, 1, 3]);
+    assert_eq!(order.map(|s| s.end), [5, 4, 7, 6, 2, 1, 0]);
 }
 
 #[test]
@@ -563,7 +601,7 @@ fn paired_transitions_use_along_edge_distance_and_per_bead_tolerance() {
         let site = Site {
             a: DVec2::ZERO,
             b: xy([span + 4000, 0]),
-            domain_order: 0,
+            order: SiteOrder::default(),
             cell: 0,
         };
         let mut graph = Skeleton::default();
@@ -602,7 +640,7 @@ fn branch_dissolution_requires_a_return_on_each_arm() {
     let site = Site {
         a: DVec2::ZERO,
         b: xy([0, 0]),
-        domain_order: 0,
+        order: SiteOrder::default(),
         cell: 0,
     };
     let fork = |length: i64, last: i64, middle: i64| {
@@ -639,13 +677,13 @@ fn one_step_shoulders_do_not_gain_an_entering_marker() {
     let point = Site {
         a: xy([0, 3000]),
         b: xy([0, 3000]),
-        domain_order: 0,
+        order: SiteOrder::default(),
         cell: 0,
     };
     let line = Site {
         a: xy([-2000, 0]),
         b: xy([2000, 0]),
-        domain_order: 1,
+        order: SiteOrder { body: 1, end: 1 },
         cell: 1,
     };
     let apex = xy([0, 1500]);
@@ -668,7 +706,7 @@ fn the_incoming_edge_is_not_a_continuation_across_a_waist() {
     let site = Site {
         a: DVec2::ZERO,
         b: xy([5000, 0]),
-        domain_order: 0,
+        order: SiteOrder::default(),
         cell: 0,
     };
     let restored = |height| {
@@ -702,7 +740,7 @@ fn a_central_cycle_without_a_return_cannot_dissolve() {
     let site = Site {
         a: DVec2::ZERO,
         b: DVec2::ZERO,
-        domain_order: 0,
+        order: SiteOrder::default(),
         cell: 0,
     };
     let mut graph = Skeleton::default();

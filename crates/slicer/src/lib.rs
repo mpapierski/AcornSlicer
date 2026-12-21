@@ -1133,10 +1133,10 @@ impl Slicer {
                 let line = line(first, widths.sparse_um);
                 let height = if first { heights.first_um } else { heights.normal_um };
                 let pitch = planning.bead_shape.spacing_um(line.width_um, height);
-                Rectilinear::new(strength.density, line, pitch)
+                (Rectilinear::new(strength.density, line, pitch), pitch)
             };
-            let first_sparse = sparse(true);
-            let normal_sparse = sparse(false);
+            let (first_sparse, _) = sparse(true);
+            let (normal_sparse, normal_pitch) = sparse(false);
             let connect = |first| ConnectInfill {
                 settings: strength.infill_connections,
                 grid: if first { first_sparse } else { normal_sparse },
@@ -1148,59 +1148,107 @@ impl Slicer {
             // printable approximation against the actual wall paths.
             let fit_sparse =
                 wall_contours.is_some() && strength.infill_connections == InfillConnections::Studio;
-            let sparse_lines = |area: &LayerPort<Regions>, reads: &mut reads::Reads| {
-                let infill = area.zip(&grid).map_first(first_sparse, normal_sparse);
-                reads.lines(&infill.node, planning.bead_shape, |first| {
-                    vec![Infill, width_key(SparseWidth, first)]
+            // Fully dense fill fits a different spacing to the fill bounds.
+            let sparse_grid =
+                (fit_sparse && studio.is_some() && (1..100).contains(&strength.density.percent()))
+                    .then(|| {
+                        connect::SparseGrid::build(
+                            &grid,
+                            [center[0], center[1]],
+                            connect(true),
+                            connect(false),
+                        )
+                    });
+            let shell_source = vertical_shell
+                .as_ref()
+                .filter(|branch| {
+                    branch.mode == VerticalShell::Enabled
+                        && classic_fill.is_some()
+                        && surfaces.is_some()
+                })
+                .map(|branch| &branch.partition);
+            let sparse_outline = classic_fill.as_ref().map(|detail| {
+                let priority = shell_source.map(|_| {
+                    // Fill.cpp, SurfaceFillParams::operator<. In our single
+                    // extruder rectilinear pair, smaller spacing goes first.
+                    // On ties sparse sorts first by its lower density.
+                    let precedes = [true, false].map(|first| {
+                        let solid = line(first, widths.solid_um);
+                        let height = heights.height_um(first);
+                        planning.bead_shape.spacing_um(solid.width_um, height) < normal_pitch
+                    });
+                    grid.context("Solid precedes sparse", move |_, layer| {
+                        precedes[usize::from(layer.0 != 0)]
+                    })
                 });
-                let pass = ConnectInfill::build(
-                    &infill,
-                    area,
-                    (!fit_sparse).then_some(&walls),
-                    classic_fill.as_ref(),
-                    &interior,
-                    connect(true),
-                    connect(false),
-                );
-                if let Some(contours) = &pass.contours {
-                    reads.lines(&contours.node, planning.bead_shape, |first| {
-                        vec![width_key(SparseWidth, first)]
+                connect::Outline::build(&interior, detail, shell_source.zip(priority.as_ref()))
+            });
+            let sparse_lines =
+                |area: &LayerPort<Regions>,
+                 reads: &mut reads::Reads,
+                 lattice: Option<&LayerPort<connect::SparseGrid>>| {
+                    let infill = area.zip(&grid).map_first(first_sparse, normal_sparse);
+                    reads.lines(&infill.node, planning.bead_shape, |first| {
+                        vec![Infill, width_key(SparseWidth, first)]
                     });
-                }
-                let connected_infill = &pass.connected;
-                if let Some(walk) = &pass.walk {
-                    reads.lines(&walk.node, planning.bead_shape, |first| {
-                        vec![
-                            InfillConnectionLength,
-                            Infill,
-                            width_key(SparseWidth, first),
-                        ]
-                    });
-                } else if strength.infill_connections == InfillConnections::Separate {
-                    reads.bind(&connected_infill.node, [InfillConnectionLength]);
-                } else {
-                    reads.lines(&connected_infill.node, planning.bead_shape, |first| {
-                        let mut keys = vec![
-                            InfillConnectionLength,
-                            Infill,
-                            width_key(SparseWidth, first),
-                        ];
-                        keys.extend(overlap_keys(first).into_iter().filter(|k| *k != FirstWidth));
-                        if strength.walls > 0 {
-                            keys.push(WallResolution);
-                        }
-                        keys
-                    });
-                }
-                pass
-            };
+                    let pass = ConnectInfill::build(
+                        &infill,
+                        area,
+                        (!fit_sparse).then_some(&walls),
+                        sparse_outline.as_ref(),
+                        lattice,
+                        [connect(true), connect(false)],
+                    );
+                    if let Some(contours) = &pass.contours {
+                        reads.lines(&contours.node, planning.bead_shape, |first| {
+                            let mut keys = vec![width_key(SparseWidth, first)];
+                            if shell_source.is_some() {
+                                for key in [width_key(SolidWidth, first), SparseWidth] {
+                                    if !keys.contains(&key) {
+                                        keys.push(key);
+                                    }
+                                }
+                                if first && planning.bead_shape == BeadShape::Rounded {
+                                    keys.push(LayerHeight);
+                                }
+                            }
+                            keys
+                        });
+                    }
+                    let connected_infill = &pass.connected;
+                    if let Some(walk) = &pass.walk {
+                        reads.lines(&walk.node, planning.bead_shape, |first| {
+                            vec![
+                                InfillConnectionLength,
+                                Infill,
+                                width_key(SparseWidth, first),
+                            ]
+                        });
+                    } else if strength.infill_connections == InfillConnections::Separate {
+                        reads.bind(&connected_infill.node, [InfillConnectionLength]);
+                    } else {
+                        reads.lines(&connected_infill.node, planning.bead_shape, |first| {
+                            let mut keys = vec![
+                                InfillConnectionLength,
+                                Infill,
+                                width_key(SparseWidth, first),
+                            ];
+                            keys.extend(
+                                overlap_keys(first).into_iter().filter(|k| *k != FirstWidth),
+                            );
+                            if strength.walls > 0 {
+                                keys.push(WallResolution);
+                            }
+                            keys
+                        });
+                    }
+                    pass
+                };
             let prepared = planning.bridges.enabled.then(|| {
-                let guide_grid = (fit_sparse
-                    && studio.is_some()
-                    && surfaces.is_some()
-                    && planning.bridges.angle_degrees == 0
-                    && (1..100).contains(&strength.density.percent()))
-                .then(|| connect::GuideGrid::build(&grid, connect(true), connect(false)));
+                let guide_grid = sparse_grid
+                    .as_ref()
+                    .filter(|_| surfaces.is_some() && planning.bridges.angle_degrees == 0)
+                    .cloned();
                 let prep = bridge::Detection {
                     guide_grid,
                     settings: planning.bridges,
@@ -1217,7 +1265,7 @@ impl Slicer {
                     partition,
                     projected,
                     &raw_sparse,
-                    |area| sparse_lines(area, &mut reads),
+                    |area| sparse_lines(area, &mut reads, None),
                 );
                 if let Some(guides) = &prep.direction_guides {
                     reads.lines(&guides.node, planning.bead_shape, |first| {
@@ -1276,9 +1324,8 @@ impl Slicer {
                 connected: contour_paths,
                 walk: sparse_walks,
                 contours: sparse_contours,
-            } = sparse_lines(&sparse_area, &mut reads);
-            // Studio caps links before simplification, even on dense sparse
-            // fill. Preserve the explicit local length limit on printed links.
+            } = sparse_lines(&sparse_area, &mut reads, sparse_grid.as_ref());
+            // Enforce our dense-fill link limit before simplification.
             let connected_infill = if let Some(walk) = &sparse_walks {
                 let fits =
                     ConnectInfill::fit(walk, &sparse_area, &walls, connect(true), connect(false));

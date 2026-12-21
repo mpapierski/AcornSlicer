@@ -17,14 +17,63 @@ fn at_peak(node: &Node, bead: Bead) -> bool {
     node.radius - bead.offset < 5.
 }
 
+// VoronoiUtils::to_point rounds the vertex to Studio's 10 nm grid.
+// Project the existing radius estimate onto it for interpolation only.
+#[derive(Clone, Copy)]
+struct NativeVertex {
+    xy: [i64; 2],
+    radius: i64,
+}
+
+impl NativeVertex {
+    fn ticks(v: f64) -> i64 {
+        (v * GRID as f64).round() as i64
+    }
+
+    fn from_node(node: &Node) -> Self {
+        Self {
+            xy: node.p.to_array().map(Self::ticks),
+            radius: Self::ticks(node.radius),
+        }
+    }
+
+    // SkeletalTrapezoidation::generateJunctions interpolates from high
+    // to low, truncating the signed displacement before adding the start.
+    fn junction(self, end: Self, offset: f64, original: glam::DVec2) -> Point {
+        let span = i128::from(self.radius - end.radius);
+        let from_high = i128::from(self.radius - Self::ticks(offset));
+        if span <= 0 || !(0..=span).contains(&from_high) {
+            return snap(original);
+        }
+        let p = std::array::from_fn(|i| {
+            let a = i128::from(self.xy[i]);
+            let delta = i128::from(end.xy[i]) - a;
+            let tick = a + delta * from_high / span;
+            (tick as f64 / GRID as f64).round() as i64
+        });
+        // On nearly level bisectors, quantizing the radii can amplify
+        // small differences. Never jump outside the original µm cell.
+        if (0..2).all(|i| (original[i].floor()..=original[i].ceil()).contains(&(p[i] as f64))) {
+            p
+        } else {
+            snap(original)
+        }
+    }
+}
+
 fn at(node: &Node, site: Site, bead: Bead) -> Point {
     if at_peak(node, bead) {
         snap(node.p)
     } else {
-        snap(
-            site.projection(node.p)
-                .lerp(node.p, bead.offset / node.radius),
-        )
+        let high = NativeVertex::from_node(node);
+        let foot = NativeVertex {
+            xy: site.rib_foot(high.xy),
+            radius: 0,
+        };
+        let original = site
+            .projection(node.p)
+            .lerp(node.p, bead.offset / node.radius);
+        high.junction(foot, bead.offset, original)
     }
 }
 
@@ -56,7 +105,11 @@ fn section(low: &Node, high: &Node, site: Site, index: usize) -> Option<Link> {
         }
         let t = (bead.offset - low.radius) / (high.radius - low.radius);
         Sample {
-            p: snap(low.p.lerp(high.p, t)),
+            p: NativeVertex::from_node(high).junction(
+                NativeVertex::from_node(low),
+                bead.offset,
+                low.p.lerp(high.p, t),
+            ),
             spacing: bead.width,
         }
     } else {
@@ -445,7 +498,7 @@ pub(super) fn paths(
                     // trapezoid. PolylineStitcher leaves its open chain reversed,
                     // with that boundary site to the right of the stroke.
                     let visit = (side != 0).then(|| Visit {
-                        order: site.domain_order,
+                        order: site.visit_order(low, odd),
                         from: link[usize::from(side > 0)].p,
                     });
                     if !odd && side > 0 {
@@ -564,6 +617,64 @@ fn earliest_odd_visit_orients_a_complete_stroke_without_rewinding_loops() {
     let mut ring = [a, b, c, a];
     inset.orient_odd(&mut ring);
     assert_eq!(ring.map(|s| s.p), [a.p, b.p, c.p, a.p]);
+}
+
+#[test]
+fn the_same_perpendicular_inset_keeps_a_half_micron_tie_across_ribs() {
+    // At 188.5 µm from x=0, one ULP in the radius can put a floating
+    // lerp on opposite sides of the rounding boundary at adjacent ribs.
+    for sign in [-1, 1] {
+        let b = NativeVertex {
+            xy: [0, 0],
+            radius: 0,
+        };
+        for radius in [400., 400_f64.next_up()] {
+            let a = NativeVertex::from_node(&Node {
+                p: glam::DVec2::new(sign as f64 * 400., 0.),
+                radius,
+                beads: vec![],
+                central: false,
+                maximum: false,
+            });
+            let projected = glam::DVec2::new(sign as f64 * 400. * (188.5 / radius), 0.);
+            assert_eq!(a.junction(b, 188.5, projected), [sign * 189, 0]);
+        }
+    }
+}
+
+#[test]
+fn bisectors_truncate_the_displacement_from_the_high_radius() {
+    for sign in [-1, 1] {
+        let high = NativeVertex {
+            xy: [sign * 30900, 60000],
+            radius: 50000,
+        };
+        let low = NativeVertex {
+            xy: [0, 0],
+            radius: 0,
+        };
+        let projected = glam::DVec2::new(sign as f64 * 116.493, 226.2);
+        // 30,900 - trunc(30,900 * 31,150 / 50,000) = 11,650 ticks.
+        assert_eq!(high.junction(low, 188.5, projected), [sign * 117, 226]);
+    }
+}
+
+#[test]
+fn nearly_level_bisectors_cannot_amplify_a_rounded_radius() {
+    let high = NativeVertex {
+        xy: [1000000, 0],
+        radius: 100000,
+    };
+    let low = NativeVertex {
+        xy: [0, 0],
+        radius: 99000,
+    };
+    // A native tick would turn 3,504 µm into 3,500 µm on this shallow
+    // bisector. Keep the unquantized crossing inside its cell.
+    assert_eq!(
+        high.junction(low, 993.504, glam::DVec2::new(3504., 0.)),
+        [3504, 0]
+    );
 }
 
 #[test]

@@ -46,7 +46,7 @@ type History = Vec<Artifact<Regions>>;
 
 pub(super) fn direction_guides(
     pass: &crate::connect::SparseLines,
-    grid: Option<&LayerPort<crate::connect::GuideGrid>>,
+    grid: Option<&LayerPort<crate::connect::SparseGrid>>,
 ) -> Option<LayerPort<DirectionGuides>> {
     let contours = pass.contours.as_ref()?;
     let inputs = contours.zip(&pass.connected).zip(grid?);

@@ -27,13 +27,23 @@ impl VerticalShell {
 pub struct ShellPartition {
     /// Whether this layer projected the unrounded Classic fill boundaries.
     pub fine_walls: bool,
+    pub(crate) sparse_cut: Option<Artifact<ShellCut>>,
     pub added: Artifact<Regions>,
     pub sparse: Artifact<Regions>,
 }
+/// Retain the inputs to both boolean operations. The two results have
+/// different roles when the solid fill group precedes sparse infill.
+#[derive(Hash)]
+pub(crate) struct ShellCut {
+    pub domain: Artifact<geometry::FineRegions>,
+    pub stencil: geometry::FineRegions,
+}
+
 impl ShellPartition {
     fn unchanged(sparse: &Artifact<Regions>) -> Self {
         Self {
             fine_walls: false,
+            sparse_cut: None,
             added: Artifact::default(),
             sparse: sparse.clone(),
         }
@@ -49,6 +59,7 @@ impl ShellPartition {
         }
         Ok(Self {
             fine_walls: false,
+            sparse_cut: None,
             added: Artifact::new(added),
             sparse: Artifact::new(geometry::difference(sparse, shell)?),
         })
@@ -260,7 +271,7 @@ impl Stage for Project {
     type Input = ProjectInput;
     type Output = ShellPartition;
     const NAME: &'static str = "Vertical shell";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         format!(
             "{:?} · {} above · {} below · {:.3} mm pitch",
@@ -365,6 +376,7 @@ impl Stage for Project {
         };
         let spacing = (self.pitch_um * 105 + 50) / 100;
         let pitch = self.correction.spacing(self.pitch_um) * 1.05;
+        let mut stencil = None;
         let solid = if let Some(walls) = &input.walls {
             let current = walls.at(0).expect("current layer");
             let others = projected
@@ -396,7 +408,10 @@ impl Stage for Project {
             {
                 projected = projected.union(&geometry::FinePolygons::new(existing))?;
             }
-            projected.shell(pitch)?.into_regions()?
+            let shell = projected.shell(pitch)?;
+            let solid = shell.projected_regions()?;
+            stencil = Some((current, shell.grid()));
+            solid
         } else {
             shell.extend(projected_walls(stack, &projected)?);
             let mut extra = geometry::intersection(seed_area, &geometry::normalize(&shell)?)?;
@@ -451,10 +466,32 @@ impl Stage for Project {
         }
         let mut partition = ShellPartition::split(sparse, &kept)?;
         partition.fine_walls = input.walls.is_some();
+        if let Some((current, stencil)) = stencil
+            && !partition.added.is_empty()
+            && !partition.sparse.is_empty()
+        {
+            // Both filters operate on complete components. Replaying a cut
+            // on a partly skinned island could restore discarded material.
+            let domain = if sparse.fingerprint() == here.fingerprint() {
+                Some(current.clone())
+            } else {
+                current.whole_components(sparse)?.map(Artifact::new)
+            };
+            if let Some(domain) = domain
+                && let Some(stencil) = stencil.whole_components(&kept)?
+            {
+                partition.sparse_cut = Some(Artifact::new(ShellCut { domain, stencil }));
+            }
+        }
         Ok(partition)
     }
     fn bytes(out: &ShellPartition) -> usize {
-        Normalize::bytes(&out.added) + Normalize::bytes(&out.sparse)
+        Normalize::bytes(&out.added)
+            + Normalize::bytes(&out.sparse)
+            + out
+                .sparse_cut
+                .as_deref()
+                .map_or(0, |cut| cut.domain.bytes() + cut.stencil.bytes())
     }
 }
 

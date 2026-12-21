@@ -201,6 +201,7 @@ impl SparseWalk {
             return Err("Invalid sparse return anchors".into());
         }
         Ok(Self {
+            on_lattice: self.on_lattice,
             paths: Artifact::new(ConnectedInfill {
                 width_um: self.paths.width_um,
                 turns: returns.len(),
@@ -293,7 +294,7 @@ mod tests {
         let contours = config.inset().run(&boundary).unwrap();
         config
             .walk()
-            .run(&(Artifact::new(clips), Some(Artifact::new(contours))))
+            .run(&(Artifact::new(clips), Some(Artifact::new(contours)), None))
             .unwrap()
     }
 
@@ -322,6 +323,7 @@ mod tests {
             allowance: 78,
         };
         let walk = SparseWalk {
+            on_lattice: false,
             paths: Artifact::new(ConnectedInfill {
                 width_um: 400,
                 turns: 1,
@@ -490,6 +492,7 @@ mod tests {
         let mut chains = selected.chains.clone();
         chains.push(strand.clone());
         let crossing = SparseWalk {
+            on_lattice: false,
             paths: Artifact::new(ConnectedInfill {
                 width_um: 400,
                 turns: 1,
@@ -525,6 +528,7 @@ mod tests {
     #[test]
     fn rounded_hits_share_a_vertex_without_moving_an_adjacent_turn() {
         let walk = SparseWalk {
+            on_lattice: false,
             paths: Artifact::new(ConnectedInfill {
                 width_um: 400,
                 turns: 2,

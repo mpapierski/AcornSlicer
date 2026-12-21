@@ -5,7 +5,7 @@
 //! rather than cross-linked pointers. Only the walk owns consumption state.
 
 mod lattice;
-pub(crate) use lattice::GuideGrid;
+pub(crate) use lattice::SparseGrid;
 use super::{ConnectedInfill, Return, Walk};
 #[cfg(test)]
 use super::ConnectInfill;
@@ -76,6 +76,9 @@ struct Stroke {
 }
 
 struct Graph {
+    // On the native lattice the rows and all contour coordinates are
+    // still in 10 nm units when the walk chooses between two returns.
+    lattice: bool,
     rows: Vec<Row>,
     rings: Vec<Ring>,
     n_outer: usize,
@@ -418,11 +421,13 @@ fn scan_rows(rows: Rows<'_>, scale: i64) -> (Sweep, Vec<Row>) {
 }
 
 fn prepare(rows: Rows<'_>, mut rings: Regions, n_outer: usize, scale: i64) -> (Graph, Sweep) {
+    let lattice = matches!(rows, Rows::Lattice(..));
     let (sweep, rows) = scan_rows(rows, scale);
     for point in rings.iter_mut().flatten() {
         *point = sweep.local(*point);
     }
     let mut graph = Graph {
+        lattice,
         rows,
         rings,
         n_outer,
@@ -599,10 +604,22 @@ impl Graph {
     }
 
     fn length(&self, from: Id, to: Id, right: bool) -> f64 {
+        // FillRectilinear.cpp:47–79, 626–649. Studio sums in polygon
+        // winding order even when the extrusion walks the other way.
+        let (from, to, right) = if self.lattice && self.hit(from).low != right {
+            (to, from, self.hit(to).low)
+        } else {
+            (from, to, right)
+        };
         let mut p = self.point(from);
         self.arc(from, to, right)
             .map(|q| {
-                let d = ((p[0] - q[0]) as f64).hypot((p[1] - q[1]) as f64);
+                let [x, y] = [0, 1].map(|i| (p[i] - q[i]) as f64);
+                let d = if self.lattice {
+                    (x * x + y * y).sqrt()
+                } else {
+                    x.hypot(y)
+                };
                 p = q;
                 d
             })
@@ -908,7 +925,8 @@ impl Graph {
         // arc length. Projecting each row and crossing independently to µm
         // can manufacture a shorter link. One grid unit is the maximum
         // difference between adjacent rounded steps of a uniform pitch.
-        if self.hit(prev).edge == edge
+        if !self.lattice
+            && self.hit(prev).edge == edge
             && self.hit(next).edge == edge
             && (self.rows[from.row].x - self.rows[prev.row].x)
                 .abs_diff(self.rows[next.row].x - self.rows[from.row].x)
@@ -1069,6 +1087,7 @@ fn straight_turns_on_either_bank_of_a_sloping_hole_break_ties_before_projection(
     let hole = vec![[-3000, -900], [-3000, 100], [3000, 900], [3000, -100]];
     let compare = |last| {
         let mut graph = Graph {
+            lattice: false,
             rows: [-1001, 0, last].map(|x| Row { x, hits: vec![] }).into(),
             rings: vec![hole.clone()],
             n_outer: 0,
@@ -1099,6 +1118,7 @@ fn fitted_solid_return_rechecks_printed_chords_and_can_be_reversed() {
             rings.push(vec![[75, 6], [75, 15], [125, 15], [125, 6]]);
         }
         let mut graph = Graph {
+            lattice: false,
             rows: [0, 400].map(|x| Row { x, hits: vec![] }).into(),
             n_outer: rings.len(),
             rings: {

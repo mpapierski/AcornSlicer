@@ -58,10 +58,11 @@ impl pipeline::Stage for Project {
     type Input = Option<(
         pipeline::Artifact<crate::SparseContours>,
         pipeline::Artifact<crate::ConnectedInfill>,
-        crate::connect::GuideGrid,
+        crate::connect::SparseGrid,
     )>;
     type Output = DirectionGuides;
     const NAME: &'static str = "Direction guides";
+    const VERSION: u32 = 2;
 
     fn settings(&self) -> String {
         "Automatic bridge direction · 10 nm intersections and returns".into()

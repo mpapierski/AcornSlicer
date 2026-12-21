@@ -10,7 +10,7 @@
 //! machine policy and G-code are independent downstream stages.
 mod fit;
 mod sweep;
-pub(crate) use sweep::{BridgeGrid, GuideGrid, bridge_turns, fitted_turns, solid_turns};
+pub(crate) use sweep::{BridgeGrid, SparseGrid, bridge_turns, fitted_turns, solid_turns};
 
 use crate::{
     InfillPaths, Point, Regions, Segment, WallPaths,
@@ -21,7 +21,7 @@ use pipeline::{Artifact, LayerPort, Result, Stage};
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub enum InfillConnections {
-    /// Studio's sparse policy. See Fill.cpp, make_fills.
+    /// Studio contour walk with our additional dense-fill link limit.
     #[default]
     Studio,
     /// Preserve the original clipped strokes without constructing a graph.
@@ -74,9 +74,11 @@ pub(crate) struct ConnectInfill {
 /// link length, wall simplification and the order of the finished paths.
 #[derive(Hash)]
 pub struct SparseContours {
-    /// Both contours use the original 10 nm boundary when it projects
-    /// exactly to this layer's sparse mask.
+    /// Both contours use Classic detail, possibly with the retained shell cut.
     pub classic_boundary: bool,
+    /// Some when we can replay the shell cut. The flag denotes priority
+    /// clipping by the preceding internal solid group.
+    pub solid_first: Option<bool>,
     outer: FineRegions,
     pub(crate) inner: Artifact<FineRegions>,
 }
@@ -125,16 +127,67 @@ impl Inset {
     }
 }
 
-#[derive(Hash)]
+#[derive(Clone, Hash)]
 enum Boundary {
     Object(Artifact<Regions>),
     Classic(Artifact<FineRegions>),
+    Shell(Artifact<crate::shell::ShellCut>, bool),
+}
+
+/// A fine outline is valid only for the precise output of the stage that
+/// produced its object-grid mask. A later skin, pocket or bridge cut wins.
+#[derive(Hash)]
+pub(super) struct Outline {
+    mask: Artifact<Regions>,
+    boundary: Boundary,
+}
+
+impl Outline {
+    pub(super) fn build(
+        interior: &LayerPort<Regions>,
+        classic: &LayerPort<FineRegions>,
+        shell: Option<(&LayerPort<crate::ShellPartition>, &LayerPort<bool>)>,
+    ) -> LayerPort<Self> {
+        let source = interior.zip(classic);
+        if let Some((shell, priority)) = shell {
+            source
+                .zip(&shell.zip(priority))
+                .derive("Classic sparse source", |(source, detail)| {
+                    let (cut, solid_first) = &**detail;
+                    match &cut.sparse_cut {
+                        Some(cutter) => Self {
+                            mask: cut.sparse.clone(),
+                            boundary: Boundary::Shell(cutter.clone(), **solid_first),
+                        },
+                        None => Self::uncut(source),
+                    }
+                })
+        } else {
+            source.derive("Classic sparse source", Self::uncut)
+        }
+    }
+
+    fn uncut((mask, detail): &(Artifact<Regions>, Artifact<FineRegions>)) -> Self {
+        Self {
+            mask: mask.clone(),
+            boundary: Boundary::Classic(detail.clone()),
+        }
+    }
+
+    fn for_mask(&self, mask: &Artifact<Regions>) -> Boundary {
+        if !mask.is_empty() && mask.fingerprint() == self.mask.fingerprint() {
+            self.boundary.clone()
+        } else {
+            Boundary::Object(mask.clone())
+        }
+    }
 }
 
 impl Stage for Inset {
     type Input = Boundary;
     type Output = SparseContours;
     const NAME: &'static str = "Sparse contours";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "Free ends {:.2} µm · turns {:.2} µm · 10 nm grid",
@@ -146,11 +199,30 @@ impl Stage for Inset {
         let area = match boundary {
             Boundary::Object(area) => FinePolygons::new(area),
             Boundary::Classic(area) => area.polygons(),
+            Boundary::Shell(cut, solid_first) => {
+                let domain = cut.domain.polygons();
+                let stencil = cut.stencil.polygons();
+                let sparse = domain.difference(&stencil)?;
+                // Fill.cpp, group_fills. Earlier groups clip later ones
+                // with a safety offset on the *assigned* material only.
+                if *solid_first {
+                    let solid = domain.intersection(&stencil)?;
+                    sparse.difference(&solid.safety_scan()?)?
+                } else {
+                    sparse
+                }
+            }
         };
-        let outer = area.grow(-Self::um(self.outer))?;
-        let inner = outer.grow(-Self::um(self.core - self.outer))?;
+        // ExPolygonWithOffset uses Clipper 6 miter joins for both insets.
+        // On a shallow edge even a single tick can break a contour tie.
+        let outer = area.miter(-Self::um(self.outer))?;
+        let inner = outer.miter(-Self::um(self.core - self.outer))?;
         Ok(SparseContours {
-            classic_boundary: matches!(boundary, Boundary::Classic(_)),
+            classic_boundary: !matches!(boundary, Boundary::Object(_)),
+            solid_first: match boundary {
+                Boundary::Shell(_, first) => Some(*first),
+                _ => None,
+            },
             outer: outer.grid(),
             inner: Artifact::new(inner.grid()),
         })
@@ -165,6 +237,8 @@ impl Stage for Inset {
 /// are part of the artifact. Two equal paths can have different anchors.
 #[derive(Hash)]
 pub struct SparseWalk {
+    /// True if turns were selected before projection to the object grid.
+    pub on_lattice: bool,
     pub paths: Artifact<ConnectedInfill>,
     returns: Vec<Return>,
 }
@@ -194,7 +268,12 @@ struct Walk {
 }
 
 impl Stage for Walk {
-    type Input = (Artifact<InfillPaths>, Option<Artifact<SparseContours>>);
+    type Input = (
+        Artifact<InfillPaths>,
+        Option<Artifact<SparseContours>>,
+        Option<SparseGrid>,
+    );
+    const VERSION: u32 = 2;
     type Output = SparseWalk;
     const NAME: &'static str = "Sparse walk";
     fn settings(&self) -> String {
@@ -204,13 +283,19 @@ impl Stage for Walk {
         );
         format!("Contour turns {cap} · before clearance")
     }
-    fn run(&self, (lines, bounds): &Self::Input) -> Result<Self::Output> {
+    fn run(&self, (lines, bounds, grid): &Self::Input) -> Result<Self::Output> {
+        if let (Some(contours), Some(grid)) = (bounds, grid)
+            && let Some(walk) = grid.printed(contours, lines)
+        {
+            return Ok(walk);
+        }
         let mut returns = Vec::new();
         let paths = match bounds {
             Some(contours) => sweep::walk_sparse(self, lines, contours, None, Some(&mut returns))?,
             None => SeparateStrokes.run(lines)?,
         };
         Ok(SparseWalk {
+            on_lattice: false,
             paths: Artifact::new(paths),
             returns,
         })
@@ -236,10 +321,9 @@ impl ConnectInfill {
         clips: &LayerPort<InfillPaths>,
         area: &LayerPort<Regions>,
         walls: Option<&LayerPort<WallPaths>>,
-        classic: Option<&LayerPort<FineRegions>>,
-        interior: &LayerPort<Regions>,
-        first: Self,
-        rest: Self,
+        outline: Option<&LayerPort<Outline>>,
+        lattice: Option<&LayerPort<SparseGrid>>,
+        [first, rest]: [Self; 2],
     ) -> SparseLines {
         if rest.settings == InfillConnections::Separate {
             return SparseLines {
@@ -258,34 +342,38 @@ impl ConnectInfill {
                 area.clone()
             }
         });
-        // Keep the original overlap outline only if no subsequent shell,
-        // skin, gap or bridge has changed its micrometre projection. A
-        // clipped mask has its own edges and must never regain a cut.
-        let boundary = if let Some(classic) = classic {
+        let boundary = if let Some(outline) = outline {
             demanded
                 .select("Sparse boundary", |r| r)
-                .zip(&interior.zip(classic))
-                .derive("Sparse outline", |(mask, source)| {
-                    if !mask.is_empty() && mask.fingerprint() == source.0.fingerprint() {
-                        Boundary::Classic(source.1.clone())
-                    } else {
-                        Boundary::Object(mask.clone())
-                    }
-                })
+                .zip(outline)
+                .derive("Sparse outline", |(mask, source)| source.for_mask(mask))
         } else {
             demanded.derive("Sparse outline", |mask| Boundary::Object(mask.clone()))
         };
         let contours = boundary.map_first(first.inset(), rest.inset());
         let Some(walls) = walls else {
-            let walk = clips
+            let active = clips
                 .zip(&contours)
                 .derive("Walk candidates", |(paths, contours)| {
                     (
                         paths.clone(),
                         (!paths.segments.is_empty()).then(|| contours.clone()),
                     )
+                });
+            let work = if let Some(grid) = lattice {
+                active.zip(grid).derive("Walk lattice", |(input, grid)| {
+                    (
+                        input.0.clone(),
+                        input.1.clone(),
+                        input.1.is_some().then_some(**grid),
+                    )
                 })
-                .map_first(first.walk(), rest.walk());
+            } else {
+                active.derive("Walk grid", |input| {
+                    (input.0.clone(), input.1.clone(), None)
+                })
+            };
+            let walk = work.map_first(first.walk(), rest.walk());
             return SparseLines {
                 clips: clips.clone(),
                 connected: walk.select("Contour paths", |w| &w.paths),
@@ -352,6 +440,8 @@ fn clears_walls(walls: &WallPaths, edge: Segment, line: crate::bead::Line, allow
 impl ConnectInfill {
     pub(crate) fn limit(&self) -> Option<f64> {
         match self.settings {
+            // Retain our three-pitch limit. In v02.09.02.62, make_fills
+            // computes the cap before assigning the new filler's spacing.
             InfillConnections::Studio if self.grid.density.percent() > 80 => {
                 Some(3. * self.grid.line.pitch_um as f64)
             }
@@ -459,6 +549,34 @@ mod tests {
         vec![lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]]
     }
 
+    #[test]
+    fn solid_priority_clips_only_the_assigned_shell_and_only_on_its_own_mask() {
+        let material = rect([0, 0], [10_000, 6000]);
+        let domain = Artifact::new(FineRegions::from_regions(&[material]));
+        let stencil = FineRegions::from_regions(&[rect([5000, -1000], [11_000, 7000])]);
+        let cut = Artifact::new(crate::shell::ShellCut { domain, stencil });
+        let mask = Artifact::new(vec![rect([0, 0], [5000, 6000])]);
+        for (first, limit) in [(true, 497_990), (false, 498_000)] {
+            let source = Outline {
+                mask: mask.clone(),
+                boundary: Boundary::Shell(cut.clone(), first),
+            };
+            let contours = stage(15).inset().run(&source.for_mask(&mask)).unwrap();
+            assert_eq!(contours.solid_first, Some(first));
+            let x = contours.outer.working_rings()[0].iter().map(|p| p[0]);
+            assert_eq!(x.clone().min(), Some(2000));
+            assert_eq!(x.max(), Some(limit));
+            let later = Artifact::new(vec![rect([0, 0], [4900, 6000])]);
+            let changed = stage(15).inset().run(&source.for_mask(&later)).unwrap();
+            assert!(!changed.classic_boundary);
+            assert_eq!(changed.solid_first, None);
+            assert_eq!(
+                changed.free_end_edges().flatten().map(|p| p[0]).max(),
+                Some(4880)
+            );
+        }
+    }
+
     fn rows(area: Regions, walls: Vec<Wall>) -> ConnectedInfill {
         let clips = InfillPaths {
             runs: Vec::new(),
@@ -502,7 +620,7 @@ mod tests {
     }
 
     #[test]
-    fn studio_limit_is_only_active_above_eighty_percent() {
+    fn dense_link_limit_is_only_active_above_eighty_percent() {
         assert_eq!(stage(80).limit(), None);
         assert_eq!(stage(81).limit(), Some(1200.));
         assert_eq!(stage(100).limit(), Some(1200.));

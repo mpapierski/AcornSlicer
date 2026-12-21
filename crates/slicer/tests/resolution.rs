@@ -112,6 +112,8 @@ fn classic_sparse_fits_preserve_free_ends_and_ignore_plate_and_routing_edits() {
         .run
         .layer_output(branch.sparse_walks.as_ref().unwrap(), layer)
         .unwrap();
+    assert!(before.on_lattice);
+    let walk_key = before.fingerprint();
     let before = &before.paths;
     let after = initial
         .run
@@ -134,8 +136,8 @@ fn classic_sparse_fits_preserve_free_ends_and_ignore_plate_and_routing_edits() {
         .numeric;
     assert!(keys.contains(&OptionKey::WallResolution));
     assert!(keys.contains(&OptionKey::InfillOverlap));
-    // The >80% cap in make_fills is evaluated before simplify_path.
-    for density in [80, 81] {
+    // Our >80% cap is evaluated before simplification.
+    for density in [0, 80, 81, 100] {
         let dense = slice(&plate, Routing::Shorter, InfillConnections::Studio, density);
         let b = &dense.plan.branches[0];
         let raw = dense
@@ -143,6 +145,8 @@ fn classic_sparse_fits_preserve_free_ends_and_ignore_plate_and_routing_edits() {
             .layer_output(b.sparse_walks.as_ref().unwrap(), layer)
             .unwrap();
         let fitted = dense.run.layer_output(&b.connected_infill, layer).unwrap();
+        assert_eq!(raw.on_lattice, (1..100).contains(&density));
+        assert_ne!(raw.fingerprint(), walk_key);
         let raw = &raw.paths;
         assert_eq!(raw.turns, fitted.turns);
         assert_eq!(raw.chains.len(), fitted.chains.len());

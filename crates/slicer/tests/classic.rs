@@ -226,6 +226,104 @@ fn classic_fill_has_independent_projection_and_shell_cache_keys() {
 }
 
 #[test]
+fn sparse_spacing_changes_shell_priority_without_reprojecting_the_neighbours() {
+    // Smooth taper. Neighbouring top projections add material at the
+    // sloping wall while the middle of the object stays sparse.
+    let mut mesh = Mesh::new();
+    let cube = Mesh::cuboid([0.; 3], [24., 16., 6.]);
+    for tri in cube.positions.as_chunks::<3>().0 {
+        let [a, b, c] = tri.map(|[x, y, z]| [if x == 0. { z * 0.8 } else { x }, y, z]);
+        mesh.push_triangle(a, b, c);
+    }
+    let engine = Slicer::default();
+    let mut plate = Plate::default();
+    plate.add("taper", mesh).unwrap();
+    let make = |width, resolution, links| {
+        let mut options = settings();
+        options.widths.sparse_um = width;
+        options.surfaces = Some(Default::default());
+        options.vertical_shell = slicer::VerticalShell::Enabled;
+        options.wall_resolution.max_deviation_um = resolution;
+        let strength = Strength {
+            infill_connections: links,
+            ..Default::default()
+        };
+        let plan = engine.plan_with(
+            &plate,
+            Default::default(),
+            strength,
+            &Default::default(),
+            options,
+        );
+        let report = engine
+            .slice(plan.with_replay(), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(report.checks().unwrap().errors(), 0);
+        report
+    };
+    let layer = LayerId(12);
+    let inspect = |report: &Report| {
+        let b = &report.plan.branches[0];
+        let contours = report
+            .run
+            .layer_output(b.sparse_contours.as_ref().unwrap(), layer)
+            .unwrap();
+        let walk = report
+            .run
+            .layer_output(b.sparse_walks.as_ref().unwrap(), layer)
+            .unwrap();
+        assert!(walk.on_lattice);
+        (contours.solid_first, walk.fingerprint())
+    };
+    use slicer::InfillConnections::{Limited, Studio};
+    let normal = make(450, 12, Studio);
+    let (priority, original) = inspect(&normal);
+    let inputs = normal.plan.setting_inputs(
+        &normal.plan.branches[0]
+            .sparse_contours
+            .as_ref()
+            .unwrap()
+            .node,
+        layer,
+    );
+    assert!(inputs.numeric.contains(&OptionKey::SolidWidth));
+    assert!(inputs.numeric.contains(&OptionKey::SparseWidth));
+    assert_eq!(priority, Some(true));
+    let original_contours = normal
+        .run
+        .layer_output(
+            normal.plan.branches[0].sparse_contours.as_ref().unwrap(),
+            layer,
+        )
+        .unwrap()
+        .fingerprint();
+    for (resolution, links) in [(0, Studio), (12, Limited(2_000))] {
+        let run = make(450, resolution, links);
+        let port = run.plan.branches[0].sparse_contours.as_ref().unwrap();
+        assert_eq!(
+            run.run.layer_output(port, layer).unwrap().fingerprint(),
+            original_contours
+        );
+        assert_eq!(run.run.stats(&port.node).computed, 0);
+    }
+    let equal = make(420, 12, Studio);
+    let (priority, edited) = inspect(&equal);
+    assert_eq!(priority, Some(false));
+    assert_ne!(original, edited);
+    let b = &equal.plan.branches[0];
+    assert_eq!(
+        equal
+            .run
+            .stats(&b.vertical_shell.as_ref().unwrap().partition.node)
+            .computed,
+        0
+    );
+    let undo = make(450, 12, Studio);
+    assert_eq!(inspect(&undo).1, original);
+    assert!(undo.run.stage_stats().all(|s| s.computed == 0));
+}
+
+#[test]
 fn opposing_wall_pairs_collapse_and_the_trial_only_finds_residual_space() {
     for (width, loops, gaps) in [(1.4, 2, 1), (1.6, 4, 0), (2., 4, 1)] {
         let r = slice(&Slicer::default(), &chimney(width), settings(), 15);

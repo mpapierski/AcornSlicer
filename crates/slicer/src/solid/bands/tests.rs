@@ -51,6 +51,60 @@ fn parallel_edges_use_matched_pairs_and_one_odd_middle_line() {
 }
 
 #[test]
+fn the_last_rib_of_the_seed_site_protects_only_insets_that_reach_it() {
+    // Exercise the supplied contour, without the closing and opening
+    // offsets applied before building the Voronoi diagram.
+    let starts = |ring| {
+        let config = build().0;
+        let strategy = spacing::Strategy::new(config.line, config.nozzle_um);
+        let island = vec![ring];
+        let mut graph = skeleton::Skeleton::build(&island, strategy).unwrap();
+        graph.distribute(strategy);
+        let paths = junctions::paths(&graph, &island, config.line.pitch_um)
+            .unwrap()
+            .unwrap();
+        paths
+            .iter()
+            .map(|p| {
+                let from = p.samples[0].p;
+                let to = p.samples.last().unwrap().p;
+                assert_eq!(from == to, !p.odd);
+                (from, to)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // The right side is last in the Voronoi sweep. Its bottom quad
+    // starts on a rib one half of the short dimension above the corner.
+    for (w, h) in [(2400, 8000), (8000, 2400)] {
+        let mut ring = rect(w, h);
+        let base = starts(ring.clone());
+        assert_eq!(base.len(), 3);
+        assert!(base.iter().all(|([x, y], _)| *x > w / 2 && *y == 1200));
+        ring.rotate_left(2);
+        assert_eq!(starts(ring), base);
+    }
+
+    // The lower chamfer ends at y=800. The last rib now reaches
+    // 977 µm into the material. The next two insets cannot reach it
+    // and use the first contributing site of the remaining walk.
+    let paths = starts(vec![
+        [0, 0],
+        [4000, 0],
+        [4300, 800],
+        [4300, 6800],
+        [0, 6800],
+    ]);
+    assert_eq!(paths.len(), 6);
+    assert!(paths[..3].iter().all(|([_, y], _)| *y == 977));
+    for ([x, y], _) in &paths[3..5] {
+        assert!(*y > 977 && (x + y - 4300).abs() <= 1);
+    }
+    // The open odd centre bead retains the preceding site's direction.
+    assert_eq!(paths[5], ([2150, 4650], [2150, 2150]));
+}
+
+#[test]
 fn an_open_middle_line_keeps_its_direction_when_the_contour_origin_changes() {
     let mut strip = rect(10000, 300);
     let base = fit(vec![strip.clone()]);
