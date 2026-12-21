@@ -176,7 +176,7 @@ impl Stage for SampleMesh {
     type Input = Source;
     type Output = Visibility;
     const NAME: &'static str = "Seam visibility";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
 
     fn settings(&self) -> String {
         format!("{COUNT} surface samples · {FACE_TARGET} face target · 5×5 hemisphere")

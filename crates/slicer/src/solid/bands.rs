@@ -61,7 +61,7 @@ impl Stage for Build {
     type Input = Option<(Artifact<Regions>, Artifact<Regions>)>;
     type Output = BandPaths;
     const NAME: &'static str = "Narrow strokes";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         let mode = if self.0.fitted {
             "Variable width"
@@ -143,30 +143,9 @@ impl Build {
     fn variable(&self, island: &Regions, start: usize) -> Result<Option<Variable>> {
         let line = self.0.line;
         let s = spacing::Strategy::new(line, self.0.nozzle_um);
-        // WallToolPaths uses half of its 25 µm maximum deviation for a
-        // small opening and closing before segment-site construction.
-        let delta = 12_499;
-        let contour = geometry::offset_chain_nm(island, &[-delta, 2 * delta, -delta])?;
-        let mut contour = crate::resolution::simplify_contours(contour, line.pitch_um, 25)?;
-        for ring in &mut contour {
-            while ring.len() > 3 {
-                let n = ring.len();
-                let Some(i) = (0..n).find(|&i| {
-                    let a = ring[(i + n - 1) % n];
-                    let b = ring[i];
-                    let c = ring[(i + 1) % n];
-                    let length = |p: crate::Point, q: crate::Point| {
-                        ((p[0] - q[0]) as f64).hypot((p[1] - q[1]) as f64)
-                    };
-                    (geometry::cross(a, b, c).abs() as f64)
-                        <= length(a, b) * length(b, c) * 0.005_f64.sin()
-                }) else {
-                    break;
-                };
-                ring.remove(i);
-            }
-        }
-        let contour = geometry::normalize(&contour)?;
+        let contour = geometry::FinePolygons::new(island)
+            .narrow_outline()?
+            .into_regions()?;
         // removeSmallAreas compares the outer contour area with half
         // a pitch squared. Holes stay attached even below this threshold.
         let min_area4 = i128::from(line.pitch_um).pow(2);

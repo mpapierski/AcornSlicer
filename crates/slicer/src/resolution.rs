@@ -238,6 +238,39 @@ fn contains(ring: &[Point], p: Point) -> bool {
     inside
 }
 
+/// Check a complete set of closed contours after simplification. A
+/// narrow-band pass can remove the initial vertex or move a corner, so
+/// unlike a wall simplification there is no fixed first vertex per ring.
+pub(crate) fn preserves_contours(original: &[Ring], reduced: &[Ring]) -> bool {
+    if original.len() != reduced.len() {
+        return false;
+    }
+    let mut edges = Vec::new();
+    for (wall, (source, ring)) in original.iter().zip(reduced).enumerate() {
+        if ring.len() < 3 || area(ring).signum() != area(source).signum() {
+            return false;
+        }
+        if ring != source {
+            for (other, hole) in original.iter().enumerate() {
+                if wall != other && contains(ring, hole[0]) != contains(source, hole[0]) {
+                    return false;
+                }
+            }
+        }
+        let shortened = ring != source;
+        for (index, [a, b]) in crate::geometry::edges(ring).enumerate() {
+            edges.push(Edge {
+                a,
+                b,
+                wall,
+                index,
+                shortened,
+            });
+        }
+    }
+    !crosses(&mut edges, |i| reduced[i].len())
+}
+
 impl Stage for WallResolution {
     type Input = WallPaths;
     type Output = WallPaths;

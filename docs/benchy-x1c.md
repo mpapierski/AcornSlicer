@@ -38,6 +38,73 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Narrow contours, visibility rays and bridge collisions
+
+The [intermediate controls and cross-model comparison](x1c-validation.md#preparing-narrow-contours)
+use the same 240-layer reference. [Narrow contours](../crates/slicer/src/geometry/fine/outline.rs)
+now accumulate the area of successive shortcuts before placing variable
+width lines. The visibility search resolves tied hits in Studio's order.
+Nearby internal bridges inherit the direction of the first colliding
+island before grouping by direction.
+
+| Model body | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: |
+| Extruding path, mm | 119,065.323 | 119,065.323 | 119,052.251 |
+| Filament, mm | 3,860.701 | 3,860.701 | 3,861.360 |
+| Travel, mm | 27,580.753 | 28,667.167 | 28,730.056 |
+| Retraction pairs | 2,161 | 2,211 | 2,199 |
+| Sum of absolute layer travel errors, mm | 4,120.557 | 1,037.005 | 0 |
+| Sum of absolute layer retraction errors | 276 | 58 | 0 |
+
+Nominal footprint disagreement fell from 87.889 to **82.508 mm²**,
+with 39.952 mm² unique to us and 42.557 mm² unique to Studio. The
+intersection over union is **99.8275%**. Shared coverage with different
+roles measured 0.930 mm². The changed fill features were as follows.
+
+| Feature | Footprint IoU | Difference, mm² | Extruding path Δ, mm | Filament Δ, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Floating vertical shell | 98.469% | 32.331 | +26.198 | +0.366 |
+| Internal solid infill | 99.444% | 34.887 | +5.769 | +0.234 |
+
+With Studio routing, signed extrusion error grew from +5.084 to
++13.072 mm. The sum of absolute errors fell from 99.417 to 86.465 mm
+across layers and from 123.188 to 105.522 mm across layer and feature.
+The filament delta was −0.659 mm, with absolute errors of 3.134 and
+3.967 mm respectively. The floating shell on layer 46 moved from
++4.909 to −0.149 mm and internal solid on layer 191 from +1.784 to
+−0.061 mm. Layer 180 went from −1.323 to +1.777 mm of internal solid
+even as its footprint disagreement dropped from 0.739 to 0.552 mm².
+
+The six layers with a [transverse replacement](../crates/slicer/src/solid/concentric.rs)
+account for +24.007 mm of the +26.198 mm floating shell difference.
+The independent reader sampled each Studio floating-shell move at
+intervals of at most 0.04 mm. A centre counts as supported when over
+a previous bead. The wider contact test allows any positive overlap
+of the two nominal bead widths. Values are maximum gaps in mm.
+
+| Layer | Studio centre | Studio positive overlap | Our positive overlap |
+| ---: | ---: | ---: | ---: |
+| 73 | 20.405 | 0.000 | 0.040 |
+| 75 | 19.660 | 19.660 | 0.396 |
+| 77 | 18.439 | 0.000 | 0.000 |
+| 79 | 17.115 | 17.115 | 0.374 |
+| 83 | 13.624 | 13.624 | 0.389 |
+| 87 | 9.221 | 9.221 | 0.371 |
+
+The generator keeps its centre support check and the independent 14 mm
+line-span export limit. Layers 75 and 79 exceed that limit even with the
+wider contact test in Studio's listing. Bridge disagreement remains
+13.818 mm² and −17.616 mm. On layer 20, following a shallow bank to its
+far edge would add about 0.87 mm to each of two shortened rows. The
+fraction of each end cap supported by the bank would fall from 91.7%
+to 50.3%. We kept the existing landing policy.
+
+Both routing policies produced the same 134,921 deposits. All 1,530
+bridge moves passed the landing reader. The saved files matched their
+plans and all 240 layers of narrow strokes, bridge areas and ordering
+were reused after a shutdown template edit, along with the visibility
+field.
+
 ### Arc selection, sibling order and aligned seams
 
 The [source and threshold checks](x1c-validation.md#arc-selection-before-clearance)

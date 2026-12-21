@@ -63,6 +63,23 @@ fn normal(a: Point64, b: Point64) -> [f64; 2] {
 }
 
 fn offset(paths: Paths64, delta: f64, join: Join) -> Result<Paths64> {
+    offset_with_sites(paths, delta, join, false)
+}
+
+// Clipper 6 drops collinear vertices on input to the union and again
+// on output. Narrow bands consume the vertices as consecutive segment
+// sites. Other offsets preserve their existing subdivision boundaries.
+pub(super) fn site_miter(paths: &Paths64, delta: f64) -> Result<Paths64> {
+    let boundaries = clip_paths(paths, &vec![], ClipType::Union)?;
+    offset_with_sites(boundaries, delta, Join::Miter, true)
+}
+
+fn offset_with_sites(
+    paths: Paths64,
+    delta: f64,
+    join: Join,
+    trim_collinear: bool,
+) -> Result<Paths64> {
     if delta == 0. {
         return Ok(paths);
     }
@@ -113,6 +130,9 @@ fn offset(paths: Paths64, delta: f64, join: Join) -> Result<Paths64> {
             }
             previous = [x, y];
         }
+        if trim_collinear {
+            outline = clipper2_rust::trim_collinear_64(&outline, false);
+        }
         let mut parts = clip_paths(&vec![outline], &vec![], ClipType::Union)?;
         if hole {
             for part in &mut parts {
@@ -121,7 +141,14 @@ fn offset(paths: Paths64, delta: f64, join: Join) -> Result<Paths64> {
         }
         outlines.extend(parts);
     }
-    clip_paths(&outlines, &vec![], ClipType::Union)
+    let mut result = clip_paths(&outlines, &vec![], ClipType::Union)?;
+    if trim_collinear {
+        for ring in &mut result {
+            *ring = clipper2_rust::trim_collinear_64(ring, false);
+        }
+        result.retain(|r| r.len() >= 3);
+    }
+    Ok(result)
 }
 
 pub(super) fn miter(paths: &Paths64, delta: f64) -> Result<Paths64> {

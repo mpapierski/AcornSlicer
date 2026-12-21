@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#results-on-31-parts) covers 31 parts in
+The [latest comparison](#results-on-34-parts) covers 34 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -456,3 +456,98 @@ and retraction checks. Each build covered 2,497 layers and 7,955 bridge
 moves. The revised build had 1,802,302 deposits and 18,235 retraction
 pairs, against 1,802,328 and 18,219 previously. Both Benchy routing
 policies produced the same bytes as before the coordinate change.
+
+## Preparing narrow contours
+
+We replayed 573 narrow-island inputs captured before the variable-width
+diagram on Benchy. An isolated control compiled the pinned
+[Clipper offsets](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ClipperUtils.cpp#L273-L300)
+and [Arachne simplification](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Arachne/WallToolPaths.cpp#L49-L160)
+with small point, line and polygon adapters. The comparison used the
+same input polygons on both sides. It does not prove Studio generated
+identical masks from the mesh. The control includes collinear removal
+and union. It omits the upstream displacement of near intersections
+and the subsequent area filter.
+
+The [Rust pass](../crates/slicer/src/geometry/fine/outline.rs) retains
+10 nm units through the offsets, preserving their scan order for the
+first simplification. It sums the signed area of successive shortcuts
+and checks its equivalent triangle height. The [scaled constants](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Arachne/WallToolPaths.hpp#L19-L21)
+truncate to 49,999 and 2,500 units. The first and last offsets are
+−1,249 units. The intermediate offset is +2,498 units. On a shelf
+0.60 mm long with two interior points 20 µm high, retaining the second
+point avoids cutting off a representative height of 26.67 µm. Both
+points may be removed at 17 µm. The regression fixtures include both
+sides of the flatness, length and deviation thresholds.
+
+* With identical offset vertices, the two simplifiers agreed on all
+  573 inputs. Using our offsets, 81 inputs differed on the working grid
+  before simplification. Clipper 6 and Clipper2 can choose different
+  intersection coordinates.
+* On the public micrometre grid, the earlier wall simplifier disagreed
+  with the control on 349 inputs. The revised pass disagreed on 18
+  before removing collinear sites, three after removing them on union
+  output and one after also removing them on union input. The outstanding
+  example has 4,045 vertices in the offset control and two differing
+  positions among the final 101 sites.
+* We retain the offset contour if a proposed reduction changes winding,
+  crosses another edge or cuts off a hole. Each generated chain still
+  has to fit in the original material. Only the version of the existing
+  Narrow strokes stage changes for this operation. The two-object
+  [cache fixture](../crates/slicer/tests/vertical_shell.rs) checks
+  reuse across density, floating-shell and routing changes.
+
+## Ray traversal and bridge priority
+
+We [partition the visibility mesh](../crates/slicer/src/seam/visibility/ray.rs)
+in the same order as the pinned
+[AABB tree](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/AABBTreeIndirect.hpp#L308-L439).
+The KD tree and bounding boxes share the lower-median selector.
+Coincident triangles on the reduced mesh can have opposite normals.
+The first triangle at a tied single-precision distance determines
+whether the ray is blocked. On the holder, order alone left 31 wrong
+blocked states. Changing the intersection test and distance alone left
+19. Together the changes matched all 750,000 rays on each of the
+holder, gear and torus by direction, first-hit index, float distance
+and occlusion. The isolated C++ control used identical reduced meshes
+and samples, including Rust-generated inputs for the gear and torus.
+It also checked both signs of the strict determinant threshold.
+
+On the fixed holder candidates, 155 visibility values changed for
+the right hole without changing an initial winner there. One exterior
+choice changed on layer 74. The earlier alignment discrepancy remains.
+
+The [bridge expansion](../crates/slicer/src/bridge/expansion.rs) now
+retains separate accepted masks until all the seeds have been processed.
+[Studio](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L3583-L3616)
+inherits the direction of the first colliding seed. In the regression
+fixture, A1, B and A2 are three separate islands. X is 7 mm from A1
+and 1 mm from both B and A2. At 0.45 mm pitch B wins. Grouping by angle
+too early would let A2 inherit A1's priority. At 0.30 mm pitch neither
+collides. This correction leaves the Benchy bridges unchanged.
+
+### Results on 34 parts
+
+The 31 existing parts were joined by a held-out junction box, wheel and
+wing nut. The same 21 of 34 parts passed before and after the changes.
+Both builds blocked the same 12 previous cases and the junction box
+with 11 unsupported bridges. Seventeen comparable parts had smaller
+footprint differences. The knob and lock increased by 0.197 and
+0.013 mm². The rounded part and disc produced byte-identical files.
+
+| Part | Footprint difference mm² before → after | Travel Δ mm before → after | Retraction pairs Δ before → after |
+| --- | ---: | ---: | ---: |
+| Wheel | 387.114 → 385.899 | +216.865 → +232.372 | +39 → +41 |
+| Wing nut | 6.157 → 5.866 | +8.601 → −7.364 | 0 → 0 |
+| Holder | 105.994 → 98.688 | +218.620 → +252.454 | +18 → +18 |
+| Enclosure | 407.742 → 398.441 | −45.689 → −147.228 | +77 → +74 |
+| Gear | 350.018 → 348.488 | +342.648 → +303.831 | +149 → +152 |
+
+Across the 21 parts the sum of footprint differences fell from
+3,397.338 to 3,343.796 mm². Summing absolute per-part differences,
+extruding path fell from 1,527.787 to 1,509.165 mm and retraction pairs
+from 441 to 435. Filament increased from 53.201 to 53.831 mm and travel
+from 4,814.521 to 5,051.040 mm. The independent readers verified all
+42 part listings. Each build covered 2,597 layers and 8,257 bridge
+moves. The revised build had 1,929,846 deposits and 20,212 pairs against
+1,927,496 and 20,202 previously.

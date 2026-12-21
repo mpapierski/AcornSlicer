@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Adapted 2026-12-20 from Bambu Studio v02.09.02.62, SeamPlacer.cpp,
 //! Frame, sample_hemisphere_uniform and raycast_visibility. No negative
-//! volumes in the classic single-mesh path.
+//! volumes in the classic single-mesh path. Tree traversal and ray
+//! tests follow the same tag's AABBTreeIndirect.hpp (Prusa Research
+//! and libigl contributors, Möller–Trumbore triangle intersection).
+use super::super::index::select_median;
 use super::{Sample, cross, unit};
 use glam::{DVec3, Vec3, Vec3A};
 use mesh::{Aabb, Mesh};
@@ -38,7 +41,7 @@ pub(super) fn cast(mesh: &Mesh, samples: &mut [Sample]) {
         for local in directions {
             let direction = x * local.x + y * local.y + z * local.z;
             let mut first = Hit {
-                distance: f64::INFINITY,
+                distance: f32::INFINITY,
                 entering: false,
             };
             let ray = Ray::new(origin, direction);
@@ -93,20 +96,49 @@ struct Node {
     children: Option<Box<[Node; 2]>>,
 }
 
+// AABBTreeIndirect.hpp, Tree::build_recursive and partition_input.
+// A collapsed proxy can contain coincident, opposite-facing triangles.
+// Studio keeps the first hit at a tied float distance, so retain its
+// left-first partition order even inside a batched leaf.
+fn partition(triangles: &mut [Triangle], bounds: Aabb) -> usize {
+    let size = bounds.size();
+    let mut axis = 0;
+    for i in 1..3 {
+        if size[i] > size[axis] {
+            axis = i;
+        }
+    }
+    let centroid = |[a, b, c]: &Triangle| (a[axis] + b[axis] + c[axis]) * (1. / 3.);
+    select_median(triangles, centroid) + 1
+}
+
+fn order_leaf(triangles: &mut [Triangle], bounds: Aabb) {
+    if triangles.len() <= 1 {
+        return;
+    }
+    let mid = partition(triangles, bounds);
+    let (left, right) = triangles.split_at_mut(mid);
+    for part in [left, right] {
+        if part.len() > 1 {
+            let bounds = Aabb::from_points(part.iter().flatten().map(|p| p.to_array())).unwrap();
+            order_leaf(part, bounds);
+        }
+    }
+}
+
 impl Node {
     // Median split by centroid on the longest axis. Every subtree
     // addresses a contiguous part of the same triangle array.
     fn build(triangles: &mut [Triangle]) -> Self {
         let bounds = Aabb::from_points(triangles.iter().flatten().map(|p| p.to_array())).unwrap();
-        let children = (triangles.len() > 6).then(|| {
-            let size = bounds.size();
-            let axis = (0..3).max_by(|&a, &b| size[a].total_cmp(&size[b])).unwrap();
-            let center = |t: &Triangle| t[0][axis] + t[1][axis] + t[2][axis];
-            let mid = triangles.len() / 2;
-            triangles.select_nth_unstable_by(mid, |a, b| center(a).total_cmp(&center(b)));
+        let children = if triangles.len() > 6 {
+            let mid = partition(triangles, bounds);
             let (left, right) = triangles.split_at_mut(mid);
-            Box::new([Node::build(left), Node::build(right)])
-        });
+            Some(Box::new([Node::build(left), Node::build(right)]))
+        } else {
+            order_leaf(triangles, bounds);
+            None
+        };
         // Be conservative at a shared edge. A ray parallel to a slab
         // can start exactly on it, including on zero-thickness boxes.
         let min = Vec3A::from(bounds.min);
@@ -124,11 +156,11 @@ impl Node {
         let b = (self.max - ray.origin) * ray.inverse;
         let near = a.min(b).max_element().max(0.);
         let far = a.max(b).min_element();
-        if near > far || f64::from(near) > first.distance {
+        if near > far || near > first.distance {
             return;
         }
         if let Some(children) = &self.children {
-            let (left, right) = triangles.split_at(triangles.len() / 2);
+            let (left, right) = triangles.split_at(triangles.len().div_ceil(2));
             children[0].trace(left, ray, first);
             children[1].trace(right, ray, first);
         } else {
@@ -140,7 +172,7 @@ impl Node {
 }
 
 struct Hit {
-    distance: f64,
+    distance: f32,
     entering: bool,
 }
 
@@ -152,22 +184,26 @@ impl Hit {
         let (ab, ac) = (b - a, c - a);
         let p = direction.cross(ac);
         let det = ab.dot(p);
-        if det == 0. {
+        // AABBTreeIndirect::intersect_ray_first_hit uses this fixed
+        // determinant cutoff for both sides, before dividing by det.
+        if det.abs() <= 1e-6 {
             return;
         }
         let offset = origin - a;
-        let u = offset.dot(p) / det;
-        if !(0.0..=1.0).contains(&u) {
+        let u = offset.dot(p) * det.signum();
+        if !(0.0..=det.abs()).contains(&u) {
             return;
         }
         let q = offset.cross(ab);
-        let v = direction.dot(q) / det;
-        if v < 0. || u + v > 1. {
+        let v = direction.dot(q) * det.signum();
+        if v < 0. || u + v > det.abs() {
             return;
         }
-        let t = ac.dot(q) / det;
-        if t > 0. && t < self.distance {
-            self.distance = t;
+        // igl::Hit stores t as a float. Resolve equal distances in
+        // traversal order after this conversion.
+        let t = ac.dot(q) * det.recip();
+        if t > 0. && (t as f32) < self.distance {
+            self.distance = t as f32;
             self.entering = det > 0.;
         }
     }
@@ -182,10 +218,58 @@ fn parallel_ray_on_box_boundary_keeps_the_nearest_back_face() {
     let tree = Node::build(&mut triangles);
     let ray = Ray::new(Vec3::new(0.5, 0., -1.), Vec3::Z);
     let mut first = Hit {
-        distance: f64::INFINITY,
+        distance: f32::INFINITY,
         entering: false,
     };
     tree.trace(&triangles, &ray, &mut first);
     assert_eq!(first.distance, 1.);
     assert!(!first.entering);
+}
+
+#[test]
+fn nearly_parallel_hits_use_the_same_strict_cutoff_from_both_sides() {
+    let cutoff = 1e-6_f64;
+    for z in [cutoff.next_down(), cutoff, cutoff.next_up()] {
+        for (a, b) in [(Vec3::X, Vec3::Y), (Vec3::Y, Vec3::X)] {
+            let mut first = Hit {
+                distance: f32::INFINITY,
+                entering: false,
+            };
+            first.intersect(
+                [Vec3::ZERO, a, b],
+                DVec3::new(-0.75, 0.25, -z),
+                DVec3::new(1., 0., z),
+            );
+            assert_eq!(first.distance.is_finite(), z > cutoff);
+            assert_eq!(first.entering, z > cutoff && a == Vec3::Y);
+        }
+    }
+}
+
+#[test]
+fn tied_float_hits_keep_the_first_centroid_before_testing_facing() {
+    // At t=1 the back face is slightly farther, but its centroid
+    // puts it in the left subtree. Only a distinct f32 hit can win.
+    for dz in [0., f32::EPSILON / 4., f32::EPSILON] {
+        let back = [
+            Vec3::new(-2., -1., dz),
+            Vec3::new(1., -1., dz),
+            Vec3::new(0., 1., dz),
+        ];
+        let front = [
+            Vec3::new(-1., -1., 0.),
+            Vec3::new(0., 1., 0.),
+            Vec3::new(2., -1., 0.),
+        ];
+        for mut triangles in [[front, back], [back, front]] {
+            let tree = Node::build(&mut triangles);
+            let mut first = Hit {
+                distance: f32::INFINITY,
+                entering: false,
+            };
+            tree.trace(&triangles, &Ray::new(-Vec3::Z, Vec3::Z), &mut first);
+            assert_eq!(first.distance, 1.);
+            assert_eq!(first.entering, dz == f32::EPSILON);
+        }
+    }
 }

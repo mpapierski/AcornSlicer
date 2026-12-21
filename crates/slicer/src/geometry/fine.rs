@@ -4,6 +4,7 @@
 //! ClipperUtils.hpp/.cpp and ClipperOffset::AddPath (Bambu Lab,
 //! Prusa Research, Angus Johnson and contributors).
 mod offset;
+mod outline;
 mod waves;
 use super::{
     ClipType, ClipperOffset, EndType, JoinType, Paths64, Point, Point64, Ring, clip_paths,

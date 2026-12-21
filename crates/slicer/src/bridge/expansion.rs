@@ -293,6 +293,43 @@ fn clean(area: &FinePolygons, pitch: i64) -> Result<FinePolygons> {
     area.grow(-d)?.grow(d)?.grow(d)?.grow(-d)
 }
 
+// PrintObject.cpp 3583–3597, 3615. Test expanded candidates in
+// encounter order. Grouping by angle here could give a later neighbour
+// the priority of a distant island with the same direction.
+fn first_collision(
+    accepted: &[(Sweep, Regions)],
+    mask: &FinePolygons,
+    pitch: i64,
+) -> Result<Option<Sweep>> {
+    let near = mask.grow(3. * pitch as f64)?;
+    for (sweep, area) in accepted {
+        if !near.intersection(&FinePolygons::new(area))?.is_empty() {
+            return Ok(Some(*sweep));
+        }
+    }
+    Ok(None)
+}
+
+fn group_surfaces(accepted: Vec<(Sweep, Regions)>) -> Result<Surfaces> {
+    let mut out: Surfaces = vec![];
+    for (sweep, mask) in accepted {
+        if let Some(s) = out
+            .iter_mut()
+            .find(|s| s.direction == sweep.axis && s.reverse_sweep == sweep.reverse)
+        {
+            s.area = Artifact::new(union(&s.area, &mask)?);
+        } else {
+            out.push(BridgeSurface {
+                detail: None,
+                area: Artifact::new(mask),
+                direction: sweep.axis,
+                reverse_sweep: sweep.reverse,
+            });
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Default)]
 struct Expanded {
     surfaces: Surfaces,
@@ -369,7 +406,7 @@ impl Expansion {
                 .flatten();
             Some(fine.unwrap_or_else(|| index::Index::new(&anchors)))
         };
-        let mut out: Surfaces = vec![];
+        let mut accepted = Vec::new();
         let mut direction_samples = 0;
         let boundary = super::grow(&c.interior, 13 * p / 10)?;
         // The outer boundary and clipped infill guides are common to every
@@ -423,22 +460,11 @@ impl Expansion {
             let mut sweep = trace::choose(&body, &lines, round, &choices)?;
             let construct = |sweep| trace::construct(&body, &supports, &limit_mask, round, sweep);
             let mut mask = construct(sweep)?;
-            let near = mask.grow(3. * p as f64)?;
-            for prev in &out {
-                if !near
-                    .intersection(&FinePolygons::new(&prev.area))?
-                    .is_empty()
-                {
-                    let previous = Sweep {
-                        axis: prev.direction,
-                        reverse: prev.reverse_sweep,
-                    };
-                    if previous != sweep {
-                        sweep = previous;
-                        mask = construct(sweep)?;
-                    }
-                    break;
-                }
+            if let Some(previous) = first_collision(&accepted, &mask, p)?
+                && previous != sweep
+            {
+                sweep = previous;
+                mask = construct(sweep)?;
             }
             let mask = clean(&mask, p)?
                 .intersection(&limit_mask.polygons())?
@@ -452,22 +478,10 @@ impl Expansion {
             }
             expansion = expansion.difference(&FinePolygons::new(&mask))?;
             taken = union(&taken, &mask)?;
-            if let Some(s) = out
-                .iter_mut()
-                .find(|s| s.direction == sweep.axis && s.reverse_sweep == sweep.reverse)
-            {
-                s.area = Artifact::new(union(&s.area, &mask)?);
-            } else {
-                out.push(BridgeSurface {
-                    detail: None,
-                    area: Artifact::new(mask),
-                    direction: sweep.axis,
-                    reverse_sweep: sweep.reverse,
-                });
-            }
+            accepted.push((sweep, mask));
         }
         Ok(Expanded {
-            surfaces: out,
+            surfaces: group_surfaces(accepted)?,
             guide_segments: anchors.len(),
             direction_samples,
         })
@@ -478,7 +492,7 @@ impl Stage for Expansion {
     type Input = (Artifact<Inputs>, Artifact<History>);
     type Output = BridgeAreas;
     const NAME: &'static str = "Bridge areas";
-    const VERSION: u32 = 9;
+    const VERSION: u32 = 10;
     fn settings(&self) -> String {
         format!("Per-island anchors · {} lower bridge layers", self.history)
     }
@@ -596,6 +610,28 @@ mod tests {
         .into_iter()
         .map(|s| s.axis)
         .collect()
+    }
+
+    #[test]
+    fn first_colliding_seed_wins_before_equal_directions_are_grouped() {
+        let rect = |x, y, h| vec![vec![[x, y], [x + 2000, y], [x + 2000, y + h], [x, y + h]]];
+        let a = Sweep::directed(0);
+        let b = Sweep::directed(90_000);
+        // A1, B and A2 are mutually outside the three-pitch search.
+        // X is 1 mm from B and A2 but 7 mm from A1.
+        let mut seeds = vec![
+            (a, rect(0, 0, 2000)),
+            (b, rect(6000, 0, 2000)),
+            (a, rect(6000, 4000, 2000)),
+        ];
+        let x = FinePolygons::new(&rect(9000, 1100, 3800));
+        assert_eq!(first_collision(&seeds, &x, 300).unwrap(), None);
+        assert_eq!(first_collision(&seeds, &x, 450).unwrap(), Some(b));
+        seeds.swap(1, 2);
+        assert_eq!(first_collision(&seeds, &x, 450).unwrap(), Some(a));
+        let grouped = group_surfaces(seeds).unwrap();
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].area.len(), 2);
     }
 
     #[test]
