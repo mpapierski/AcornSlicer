@@ -1,0 +1,247 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Directional sparse guides for PrintObject::bridge_over_infill.
+//! Adapted from Studio v02.09.02.62, ClipperUtils::_clipper_pl_open
+//! and ClipperBase::AddPathInternal (Bambu Lab, Prusa Research,
+//! Angus Johnson and contributors).
+use crate::{Point, Ring, Segment, geometry};
+use pipeline::Result;
+use std::collections::BTreeMap;
+
+pub(super) fn clip(bank: &[Ring], chains: &[Ring]) -> Result<Vec<Segment>> {
+    let mut joins = BTreeMap::new();
+    let bounds = sweeps(chains, &mut joins);
+    let mut pieces = geometry::clip_guides(bank, &bounds)?;
+    align(&mut pieces, &mut joins);
+    Ok(pieces
+        .iter()
+        .flat_map(|run| run.array_windows().copied())
+        .filter(|[a, b]| a != b)
+        .collect())
+}
+
+// Angle voting reads turn tangents before clipping on the working grid.
+// Keep the row anchors and all endpoints on their original trajectories.
+// Multiple corners may round to one point. In that case the printed
+// coordinate is the only unambiguous input to the direction vote.
+pub(super) fn angle_index(
+    bank: &geometry::FineRegions,
+    chains: &[Ring],
+    turns: &geometry::FineRegions,
+) -> Result<Option<super::index::Index>> {
+    let projected = working_chains(chains, turns);
+    let edges = clip(bank.working_rings(), &projected)?;
+    Ok((!edges.is_empty()).then(|| super::index::Index::from_grid(&edges)))
+}
+
+fn working_chains(chains: &[Ring], turns: &geometry::FineRegions) -> Vec<Ring> {
+    let scale = geometry::FinePolygons::UNITS_PER_UM;
+    let mut corners = BTreeMap::new();
+    for &p in turns.working_rings().iter().flatten() {
+        let um = p.map(|x| (x as f64 / scale as f64).round() as i64);
+        corners
+            .entry(um)
+            .and_modify(|candidate| {
+                if *candidate != Some(p) {
+                    *candidate = None
+                }
+            })
+            .or_insert(Some(p));
+    }
+    chains
+        .iter()
+        .map(|chain| {
+            chain
+                .iter()
+                .enumerate()
+                .map(|(i, &point)| {
+                    if i > 0
+                        && i + 1 < chain.len()
+                        && let Some(&Some(p)) = corners.get(&point)
+                    {
+                        return p;
+                    }
+                    point.map(|x| x * scale)
+                })
+                .collect()
+        })
+        .collect()
+}
+
+type Joins = BTreeMap<Point, Vec<usize>>;
+
+// When two bounds meet inside the bank, Clipper's AppendPolygon
+// keeps the earlier output record. The sweep encounters higher Y
+// coordinates first. Change only the traversal of an existing piece.
+// A cropped or ambiguous junction must not create a new guide.
+fn align(pieces: &mut [Ring], joins: &mut Joins) {
+    if joins.is_empty() {
+        return;
+    }
+    let mut order = vec![];
+    for (i, piece) in pieces.iter().enumerate() {
+        let mut linked = false;
+        for end in [&piece[0], piece.last().unwrap()] {
+            if let Some(ids) = joins.get_mut(end) {
+                ids.push(i);
+                linked = true;
+            }
+        }
+        if linked {
+            order.push((
+                std::cmp::Reverse(piece.iter().map(|p| p[1]).max().unwrap()),
+                i,
+            ));
+        }
+    }
+    order.sort_unstable();
+    let mut seen = vec![false; pieces.len()];
+    let mut stack = Vec::new();
+    for (_, root) in order {
+        if seen[root] {
+            continue;
+        }
+        seen[root] = true;
+        stack.push(root);
+        while let Some(i) = stack.pop() {
+            for (p, start) in [(pieces[i][0], true), (*pieces[i].last().unwrap(), false)] {
+                let Some(&[a, b]) = joins.get(&p).map(Vec::as_slice) else {
+                    continue;
+                };
+                let other = if a == i { b } else { a };
+                if !seen[other] {
+                    if (pieces[other][0] == p) == start {
+                        pieces[other].reverse();
+                    }
+                    seen[other] = true;
+                    stack.push(other);
+                }
+            }
+        }
+    }
+}
+
+// Clipper 6 walks open paths from each local maximum in Y. The left
+// bound is prepended and the right bound appended, then BuildResult2
+// visits the output backwards. This can reverse only part of a chain.
+// Split at Y minima so the clipper sees complete turns, while keeping
+// the extrusion chains used for printing untouched.
+fn sweeps(chains: &[Ring], joins: &mut Joins) -> Vec<Ring> {
+    let mut out = vec![];
+    for chain in chains.iter().filter(|c| c.len() > 1) {
+        let mut start = 0;
+        let mut descending = false;
+        for i in 1..chain.len() {
+            if chain[i][1] == chain[i - 1][1] {
+                continue;
+            }
+            if descending && chain[i][1] > chain[i - 1][1] {
+                out.push(orient(chain, start, i - 1));
+                start = i - 1;
+                joins.entry(chain[start]).or_default();
+            }
+            descending = chain[i][1] < chain[i - 1][1];
+        }
+        out.push(orient(chain, start, chain.len() - 1));
+    }
+    out
+}
+
+fn orient(chain: &[Point], start: usize, end: usize) -> Ring {
+    let mut run = chain[start..=end].to_vec();
+    let n = run.len();
+    let peak = run.iter().map(|p| p[1]).max().unwrap();
+    let first = run.iter().position(|p| p[1] == peak).unwrap();
+    let last = run.iter().rposition(|p| p[1] == peak).unwrap();
+    let reverse = if first == 0 && last == n - 1 {
+        true
+    } else if first != last {
+        run[first][0] < run[last][0]
+    } else {
+        let prev = if first > 0 {
+            run[first - 1]
+        } else {
+            *chain.last().unwrap()
+        };
+        let next = if last + 1 < n {
+            run[last + 1]
+        } else {
+            chain[0]
+        };
+        geometry::cross(prev, run[first], next) < 0
+    };
+    if reverse {
+        run.reverse();
+    }
+    run
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bank(y: i64) -> Ring {
+        vec![[0, y], [10000, y], [10000, 10000], [0, 10000]]
+    }
+
+    #[test]
+    fn clipping_a_turn_retains_all_its_edges_but_never_crosses_a_hole() {
+        let hole = vec![[4000, 500], [4000, 4000], [6000, 4000], [6000, 500]];
+        let chain = vec![[1000, 1000], [9000, 1000], [9000, 8000], [1000, 8000]];
+        let mut edges = clip(&[bank(0), hole], std::slice::from_ref(&chain)).unwrap();
+        edges.sort_unstable();
+        assert_eq!(
+            edges,
+            [
+                [[1000, 1000], [4000, 1000]],
+                [[6000, 1000], [9000, 1000]],
+                [[9000, 1000], [9000, 8000]],
+                [[9000, 8000], [1000, 8000]]
+            ]
+        );
+    }
+
+    #[test]
+    fn open_bounds_share_the_first_sweep_direction_only_through_a_surviving_turn() {
+        let path = vec![
+            [9000, 6000],
+            [9000, 2000],
+            [4000, 2000],
+            [4000, 9000],
+            [1000, 9000],
+            [1000, 0],
+        ];
+        let chains = std::slice::from_ref(&path);
+        let mut whole = clip(&[bank(-1000)], chains).unwrap();
+        let mut expected = path.array_windows().copied().collect::<Vec<_>>();
+        expected.sort_unstable();
+        whole.sort_unstable();
+        assert_eq!(whole, expected);
+
+        let mut pieces = clip(&[bank(3000)], chains).unwrap();
+        pieces.sort_unstable();
+        assert_eq!(
+            pieces,
+            [
+                [[1000, 9000], [1000, 3000]],
+                [[4000, 3000], [4000, 9000]],
+                [[4000, 9000], [1000, 9000]],
+                [[9000, 3000], [9000, 6000]]
+            ]
+        );
+    }
+
+    #[test]
+    fn horizontal_open_paths_reverse_without_changing_the_printable_strokes() {
+        let input = vec![
+            vec![[1000, 1000], [9000, 1000]],
+            vec![[9000, 2000], [1000, 2000]],
+        ];
+        let mut edges = clip(&[bank(0)], &input).unwrap();
+        edges.sort_unstable_by_key(|s| s[0][1]);
+        assert_eq!(
+            edges,
+            [[[9000, 1000], [1000, 1000]], [[1000, 2000], [9000, 2000]]]
+        );
+        assert_eq!(input[0][0], [1000, 1000]);
+    }
+}

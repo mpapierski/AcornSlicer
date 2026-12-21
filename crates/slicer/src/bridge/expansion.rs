@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Adapted from Bambu Studio v02.09.02.62, PrintObject::bridge_over_infill
 //! (PrintObject.cpp 3146–3705). See the parent module for attribution.
+mod guides;
+mod index;
 mod trace;
 use super::{
     BridgeAreas, BridgeCandidates, BridgeDirection, BridgeSurface, Detection, Surfaces,
