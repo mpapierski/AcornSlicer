@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Adapted from Bambu Studio v02.09.02.62, PrintObject::bridge_over_infill
 //! (PrintObject.cpp 3146–3705). See the parent module for attribution.
+mod bank;
 mod guides;
 pub use guides::DirectionGuides;
 mod index;
@@ -39,6 +40,7 @@ struct Internal {
     lower: Artifact<Window<FillAreas>>,
     guides: Artifact<ConnectedInfill>,
     detail: Option<GuideDetail>,
+    classic: Option<Artifact<geometry::FineRegions>>,
 }
 #[derive(Clone, Hash)]
 enum GuideDetail {
@@ -105,10 +107,21 @@ pub(super) fn build(
         .zip(&detail)
         .window(-1..=-1, Boundary::Empty)
         .unwrap();
+    let bank = if let Some(classic) = opts.classic.as_ref().filter(|_| angle == 0) {
+        candidates
+            .zip(classic)
+            .derive("Bridge vote boundary", |(c, outline)| {
+                (!c.internal.is_empty()).then(|| outline.clone())
+            })
+    } else {
+        candidates.derive("No vote boundary", |_| None)
+    };
     candidates
         .zip(partition)
         .zip(&lower.zip(&guides))
-        .derive("Bridge expansion inputs", move |(now, below)| {
+        .zip(&bank)
+        .derive("Bridge expansion inputs", move |(layers, bank)| {
+            let (now, below) = &**layers;
             let needed = !now.0.internal.is_empty();
             Inputs {
                 angle: if needed || !now.0.external.is_empty() {
@@ -125,6 +138,15 @@ pub(super) fn build(
                         && !now.0.external.is_empty(),
                     lower: below.0.clone(),
                     guides: guides.0.clone(),
+                    classic: bank
+                        .as_ref()
+                        .filter(|source| {
+                            guides.1.is_some()
+                                && now.1.internal.as_ref().is_some_and(|solid| {
+                                    source.working_rings().len() == now.1.sparse.len() + solid.len()
+                                })
+                        })
+                        .cloned(),
                     detail: guides
                         .1
                         .as_ref()
@@ -371,6 +393,8 @@ struct Expanded {
     spans: Vec<(Sweep, geometry::FineRegions)>,
     guide_segments: usize,
     direction_samples: usize,
+    fine_direction_samples: usize,
+    classic_vote_bank: bool,
 }
 impl Expansion {
     fn surfaces(&self, inputs: &Inputs, history: &History, air: &Regions) -> Result<Expanded> {
@@ -449,23 +473,33 @@ impl Expansion {
         }
         // Nearest-guide queries share one local index across the layer.
         // Without sparse guides the limiting contour is island-specific.
+        let mut classic_vote_bank = false;
         let index = if forced.is_some() || anchors.is_empty() {
             None
         } else {
             // The vote consults directed headings. The geometric safeguards
             // in directions() and choose() still use the finite object paths.
+            let restored = internal
+                .classic
+                .as_ref()
+                .map(|source| bank::for_vote(source, &inputs.fill, &forbidden, &deep_area, p))
+                .transpose()?
+                .flatten();
+            let voting_bank = restored.as_ref().unwrap_or(&fine_bank);
             let fine = internal
                 .detail
                 .as_ref()
-                .map(|detail| guides::angle_index(&fine_bank, &internal.guides, detail))
+                .map(|detail| guides::angle_index(voting_bank, &internal.guides, detail))
                 .transpose()?
                 .flatten();
+            classic_vote_bank = restored.is_some() && fine.is_some();
             Some(fine.unwrap_or_else(|| index::Index::from_um(&anchors)))
         };
         let mut accepted = Vec::new();
         let mut spans = Vec::new();
         let mut clips = RowClips::default();
         let mut direction_samples = 0;
+        let mut fine_direction_samples = 0;
         let boundary = super::grow(&c.interior, 13 * p / 10)?;
         // The outer boundary and clipped infill guides are common to every
         // seed. Each island contributes a separate fine limiting contour.
@@ -476,10 +510,10 @@ impl Expansion {
         let mut taken = vec![];
         for (_, seed) in order {
             let mut body = vec![];
-            let expanded_seed = FinePolygons::new(seed)
+            let expanded = FinePolygons::new(seed)
                 .grow(p as f64)?
-                .intersection(&deep_area)?
-                .into_regions()?;
+                .intersection(&deep_area)?;
+            let expanded_seed = expanded.projected_regions()?;
             for island in geometry::components(&expanded_seed) {
                 if !geometry::intersection(&island, &unsupported)?.is_empty() {
                     body.extend(island)
@@ -488,8 +522,8 @@ impl Expansion {
             if body.is_empty() {
                 continue;
             }
-            // Direction ranking uses the projected edges. The strict exterior
-            // test in construct must retain the original limit vertices.
+            // The strict exterior test in construct retains the original
+            // limit vertices, independent of automatic direction sampling.
             let limit_mask = FinePolygons::new(&body).union(&expansion)?.grid();
             let limits = limit_mask.polygons().into_regions()?;
             let mut lines: Vec<_> = edges(&boundary).chain(edges(&limits)).collect();
@@ -509,10 +543,14 @@ impl Expansion {
                     }
                 };
                 let directed = inputs.fill.internal.is_some();
-                let votes = if directed {
-                    samples(&geometry::scan_expolygon_contours(&body)?, reference)
-                } else {
+                let votes = if !directed {
                     samples(&body, reference)
+                } else if let Some(detail) = expanded.grid().whole_components(&body)? {
+                    let votes = votes::expanded(&detail, reference)?;
+                    fine_direction_samples += votes.count();
+                    votes
+                } else {
+                    samples(&geometry::scan_expolygon_contours(&body)?, reference)
                 };
                 direction_samples += votes.count();
                 directions(&votes, directed, &body, &anchors, p)?
@@ -559,6 +597,8 @@ impl Expansion {
             spans,
             guide_segments,
             direction_samples,
+            fine_direction_samples,
+            classic_vote_bank,
         })
     }
 }
@@ -567,7 +607,7 @@ impl Stage for Expansion {
     type Input = (Artifact<Inputs>, Artifact<History>);
     type Output = BridgeAreas;
     const NAME: &'static str = "Bridge areas";
-    const VERSION: u32 = 21;
+    const VERSION: u32 = 22;
     fn settings(&self) -> String {
         format!("Per-island anchors · {} lower bridge layers", self.history)
     }
@@ -662,6 +702,8 @@ impl Stage for Expansion {
             sparse_contact,
             guide_segments: expanded.guide_segments,
             direction_samples: expanded.direction_samples,
+            fine_direction_samples: expanded.fine_direction_samples,
+            classic_vote_bank: expanded.classic_vote_bank,
             sparse,
             solid,
             top,

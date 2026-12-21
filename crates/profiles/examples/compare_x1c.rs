@@ -723,6 +723,8 @@ fn bridge_checks(r: &Report) -> Result<Value, String> {
                     "preceding_sparse_chains": guides.map_or(0, |p| p.chains.len()),
                     "clipped_guide_segments": a.guide_segments,
                     "direction_samples": a.direction_samples,
+                    "fine_direction_samples": a.fine_direction_samples,
+                    "classic_vote_bank": a.classic_vote_bank,
                 }));
             }
             let after = area_mm2(&a.top)

@@ -1649,6 +1649,7 @@ mod tests {
         assert!(linked(GuideContours, DirectionGuides));
         assert!(linked(BridgeGuides, DirectionGuides));
         assert!(linked(DirectionGuides, BridgeAreas));
+        assert!(linked(ClassicFill, BridgeAreas));
         assert!(!linked(DirectionGuides, Geometry(ConnectedInfill)));
         assert!(!linked(Geometry(Walls), DirectionGuides));
         assert!(linked(Geometry(Infill), InfillContours));

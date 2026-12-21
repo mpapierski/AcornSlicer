@@ -2333,6 +2333,21 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                             "Direction samples",
                             a.direction_samples.to_string(),
                         ));
+                    if a.direction_samples > 0 {
+                        info = info
+                            .child(prop_row(
+                                "10 nm samples",
+                                a.fine_direction_samples.to_string(),
+                            ))
+                            .child(prop_row(
+                                "Classic guide boundary",
+                                if a.classic_vote_bank {
+                                    "Retained"
+                                } else {
+                                    "Projected"
+                                },
+                            ));
+                    }
                     if !directions.is_empty() {
                         info = info.child(prop_row("Internal angles", directions));
                     }

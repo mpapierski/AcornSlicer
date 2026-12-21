@@ -1285,6 +1285,10 @@ impl Slicer {
             let prepared = planning.bridges.enabled.then(|| {
                 let guide_grid = sparse_grid.as_ref().filter(|_| surfaces.is_some()).cloned();
                 let prep = bridge::Detection {
+                    classic: classic_fill
+                        .as_ref()
+                        .filter(|_| guide_grid.is_some())
+                        .cloned(),
                     guide_grid,
                     settings: planning.bridges,
                     solid: line(false, widths.solid_um),

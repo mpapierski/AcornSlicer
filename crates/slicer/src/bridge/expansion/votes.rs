@@ -114,9 +114,21 @@ impl Votes {
 }
 
 pub(super) fn samples(area: &Regions, anchors: &Index) -> Votes {
+    sample_at_scale(area, anchors, FinePolygons::UNITS_PER_UM)
+}
+
+pub(super) fn expanded(
+    area: &crate::geometry::FineRegions,
+    anchors: &Index,
+) -> pipeline::Result<Votes> {
+    let contours = crate::geometry::scan_expolygon_contours(area.working_rings())?;
+    Ok(sample_at_scale(&contours, anchors, 1))
+}
+
+fn sample_at_scale(area: &Regions, anchors: &Index, scale: i64) -> Votes {
     let mut votes = Votes::default();
     for ring in area {
-        sample_ring(ring, FinePolygons::UNITS_PER_UM, |point| {
+        sample_ring(ring, scale, |point| {
             if let Some([a, b]) = anchors.nearest_grid(point) {
                 votes.record(b[0] - a[0], b[1] - a[1]);
             }
@@ -142,6 +154,63 @@ mod tests {
             points(&[[0, 0], [100000, 0], [100000, 100000]]),
             [[100000, 0]]
         );
+    }
+
+    #[test]
+    fn native_step_keeps_the_nearest_directed_guide() {
+        use super::super::{GuideDetail, guides};
+        // Compare with the tagged clipper and determine_bridging_angle.
+        // On the horizontal guides a negative X heading survives the
+        // strict angle > pi fold. The nearer endpoint wins by 0.17 µm.
+        let outline = vec![vec![
+            [0, 0],
+            [3000, 0],
+            [3000, 2500],
+            [1000, 2500],
+            [1000, 4000],
+            [0, 4000],
+        ]];
+        let chains = vec![
+            vec![[-20000, 200000], [400000, 200000]],
+            vec![[400000, 300000], [-20000, 300000]],
+        ];
+        let detail = GuideDetail::Grid {
+            chains: pipeline::Artifact::new(chains),
+            on_lattice: true,
+        };
+        let paths = crate::ConnectedInfill {
+            width_um: 450,
+            chains: vec![],
+            turns: 0,
+        };
+        let sweep = |shift| {
+            let bank = FinePolygons::new(&outline)
+                .project(|[x, y]| [if x == 100000 { x + shift } else { x }, y])
+                .grid();
+            let index = guides::angle_index(&bank, &paths, &detail)
+                .unwrap()
+                .unwrap();
+            let mut votes = Votes::default();
+            for point in [[200010, 300000], [200000, 210000], [190000, 220000]] {
+                let [a, b] = index.nearest_grid(point).unwrap();
+                votes.record(b[0] - a[0], b[1] - a[1]);
+            }
+            votes.sweep().axis.0
+        };
+        assert_eq!(sweep(27), 30000);
+        assert_eq!(sweep(0), 90000);
+    }
+
+    #[test]
+    fn sampling_an_expanded_component_keeps_the_strict_grid_interval() {
+        let body = vec![vec![[0, 0], [2000, 0], [2000, 2000], [0, 2000]]];
+        let native = FinePolygons::new(&body)
+            .project(|p| p.map(|x| x.min(199999)))
+            .grid();
+        assert_eq!(native.polygons().into_regions().unwrap(), body);
+        let index = Index::from_um(&[[[-100, 0], [2100, 0]]]);
+        assert_eq!(expanded(&native, &index).unwrap().count(), 1);
+        assert_eq!(samples(&body, &index).count(), 6);
     }
 
     #[test]

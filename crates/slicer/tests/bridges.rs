@@ -337,6 +337,16 @@ fn automatic_and_fixed_bridge_angles_share_native_sparse_guides() {
     let original = slice(&s, block(), p, 15);
     let at = LayerId(19);
     let bridge = original.plan.branches[0].bridges.as_ref().unwrap();
+    let automatic = original
+        .run
+        .layer_output(&bridge.areas, LayerId(20))
+        .unwrap();
+    assert!(automatic.fine_direction_samples > 0);
+    assert_eq!(
+        automatic.fine_direction_samples,
+        automatic.direction_samples
+    );
+    assert!(automatic.classic_vote_bank);
     let guides = bridge.direction_guides.as_ref().unwrap();
     let keys = original.plan.setting_inputs(&guides.node, at).numeric;
     assert!(
@@ -384,6 +394,8 @@ fn automatic_and_fixed_bridge_angles_share_native_sparse_guides() {
         .unwrap();
     assert!(forced_area.guide_segments > 0);
     assert_eq!(forced_area.direction_samples, 0);
+    assert_eq!(forced_area.fine_direction_samples, 0);
+    assert!(!forced_area.classic_vote_bank);
     assert_eq!(forced.run.stats(forced_bridge.guide_node()).computed, 0);
     p.bridges.angle_degrees = 0;
     for density in [0, 100] {
@@ -406,6 +418,8 @@ fn automatic_and_fixed_bridge_angles_share_native_sparse_guides() {
         .as_ref()
         .unwrap();
     assert_eq!(undo.run.stats(&restored.node).computed, 0);
+    let areas = &undo.plan.branches[0].bridges.as_ref().unwrap().areas;
+    assert_eq!(undo.run.stats(&areas.node).computed, 0);
     assert_eq!(undo.gcode.fingerprint(), edited.gcode.fingerprint());
 }
 

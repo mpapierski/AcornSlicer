@@ -252,6 +252,13 @@ impl FinePolygons {
         super::canonical(self.0)
     }
 
+    /// Keep the original order for offsetting but reject intersecting
+    /// outlines or holes that would change under the positive winding rule.
+    pub(crate) fn preserves_boundaries(&self) -> Result<bool> {
+        let rings = super::canonical(self.0.clone());
+        Ok(normalize(&rings)? == rings)
+    }
+
     pub(crate) fn grid(self) -> FineRegions {
         FineRegions(self.into_working_rings())
     }

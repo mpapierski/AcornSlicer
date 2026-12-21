@@ -38,6 +38,30 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Sampling the expanded bridge boundary
+
+After [retaining the original sample positions](x1c-validation.md#sampling-the-expanded-bridge-boundary),
+the two Benchy listings reproduced the bytes from the [top link comparison](#short-links-within-a-top-pass).
+All 372 direction samples used the expanded outlines on the 10 nm
+grid. None used the separate correction for complete Classic boundaries.
+Its effect appears on other parts, including the stepped rib.
+
+Three residuals illustrate how small upstream differences persist.
+
+- On layer 36 a sparse turn changes direction when one intersection
+  shifts by 10 nm during Z centering. With the same centred input a
+  separate replay of Studio's offsets and contour walk takes our turn.
+  The listing omits the original mesh cut. This evidence does not
+  establish a different tie rule.
+- On layer 55 a 2 mm sample along a gap-to-solid transfer is 442.94 µm
+  from our printable wall. A reconstruction of the retained native
+  chord puts it about 450.12 µm away, across the 450 µm proximity
+  threshold. Studio [uses the retained paths](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/RetractWhenCrossingPerimeters.cpp#L32-L39).
+- On layer 144 the printed wall-to-gap distance is 999.865 µm. A
+  plausible reconstruction of the unrounded endpoints gives 1,000.093 µm.
+  The G-code alone cannot resolve those endpoints. The 1 mm threshold
+  and all collision checks remain in force.
+
 ### Short links within a top pass
 
 The [top pass checks](x1c-validation.md#short-links-within-a-top-pass)

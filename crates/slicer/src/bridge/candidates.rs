@@ -368,6 +368,7 @@ mod tests {
         for (height, walls, computed) in [(200, 2, 1), (201, 2, 1), (200, 1, 1), (200, 2, 0)] {
             let opts = Detection {
                 guide_grid: None,
+                classic: None,
                 settings: Default::default(),
                 solid: shape.line(420, height),
                 bead_shape: shape,
@@ -433,6 +434,7 @@ mod tests {
             let shape = BeadShape::Rounded;
             let opts = Detection {
                 guide_grid: None,
+                classic: None,
                 settings: Default::default(),
                 solid: shape.line(420, height),
                 bead_shape: shape,

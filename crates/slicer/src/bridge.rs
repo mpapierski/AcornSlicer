@@ -216,6 +216,10 @@ pub struct BridgeAreas {
     /// Nearest-anchor votes before adjacent spans share an angle.
     /// A fixed direction bypasses the vote, but still uses the guides.
     pub direction_samples: usize,
+    /// Automatic samples taken on intact 10 nm components.
+    pub fine_direction_samples: usize,
+    /// Clipping the voting guides used the retained Classic boundary.
+    pub classic_vote_bank: bool,
     pub internal_surfaces: Artifact<Surfaces>,
     pub external_surfaces: Artifact<Surfaces>,
     // Only the footprints within the round bead depth enter the next key.
@@ -331,6 +335,7 @@ pub(crate) struct Preparation {
 
 pub(crate) struct Detection {
     pub guide_grid: Option<LayerPort<crate::connect::SparseGrid>>,
+    pub classic: Option<LayerPort<geometry::FineRegions>>,
     pub settings: BridgeSettings,
     pub solid: Line,
     pub bead_shape: crate::BeadShape,
