@@ -11,8 +11,9 @@ mod stl;
 pub use bounds::Aabb;
 pub use plate::{ObjectId, Plate, PlateObject};
 pub use slice::{
-    Contour, Layer, LayerSpan, MeshAudit, PlaneSide, Polyline, SliceSettings, SlicedPlate, slice_mesh,
-    slice_mesh_checked, slice_mesh_on, slice_plate, slice_plate_with,
+    CheckedSections, Contour, GridSections, Layer, LayerSpan, MeshAudit, OmittedPoint, PlaneSide,
+    Polyline, SliceSettings, SlicedPlate, slice_mesh, slice_mesh_checked, slice_mesh_on,
+    slice_mesh_with_detail, slice_mesh_with_grid, slice_plate, slice_plate_with,
 };
 pub use stl::{StlError, parse_stl, write_binary_stl};
 

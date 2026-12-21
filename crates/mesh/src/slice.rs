@@ -194,6 +194,7 @@ pub fn slice_plate_with(plate: &Plate, settings: &SliceSettings, cancel: &Atomic
             &planes,
             PlaneSide::Above,
             None,
+            None,
             cancel,
         )?;
         for (layer, polylines) in layers.iter_mut().zip(per_plane) {
@@ -277,8 +278,16 @@ pub fn slice_mesh_on(
     planes: &[f32],
     side: PlaneSide,
 ) -> Vec<Vec<Polyline>> {
-    slice_mesh_with(positions, offset, planes, side, None, &AtomicBool::new(false))
-        .expect("never cancelled")
+    slice_mesh_with(
+        positions,
+        offset,
+        planes,
+        side,
+        None,
+        None,
+        &AtomicBool::new(false),
+    )
+    .expect("never cancelled")
 }
 
 /// Connectivity of the welded, oriented surface used for sectioning.
@@ -306,10 +315,102 @@ pub fn slice_mesh_checked(
         planes,
         side,
         Some(&mut audit),
+        None,
         &AtomicBool::new(false),
     )
     .expect("never cancelled");
     (slices, audit)
+}
+
+/// A point omitted by the mesh contour simplifier. Insert it before this
+/// index in the simplified polyline (the length denotes the closing edge).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OmittedPoint {
+    pub before: usize,
+    pub point: [f32; 2],
+}
+
+/// Per-plane sections with the original intersections of each closed loop.
+/// The optional detail is separate so native contours remain unchanged.
+pub struct CheckedSections {
+    pub layers: Vec<Vec<Polyline>>,
+    pub omitted: Vec<Vec<Vec<OmittedPoint>>>,
+    pub audit: MeshAudit,
+}
+
+/// Like `slice_mesh_checked`, also retain the vertices skipped by the
+/// one-nanometre simplification pass. Rounding a nearly straight edge on
+/// a different grid can turn one of these points into a corner.
+pub fn slice_mesh_with_detail(
+    positions: &[Vec3],
+    offset: Vec3,
+    planes: &[f32],
+    side: PlaneSide,
+) -> CheckedSections {
+    detailed_sections(positions, offset, planes, side, None)
+}
+
+/// Evaluate the same welded edges on an integer XY grid. Native polylines,
+/// simplification and the mesh audit still use the original intersections.
+/// The companion contains the grid coordinates of the kept and omitted
+/// vertices, interleaved in the original loop order. Open chains have none.
+pub struct GridSections {
+    pub sections: CheckedSections,
+    pub rings: Vec<Vec<Vec<[i64; 2]>>>,
+}
+
+pub fn slice_mesh_with_grid(
+    positions: &[Vec3],
+    offset: Vec3,
+    planes: &[f32],
+    side: PlaneSide,
+    units_per_mm: std::num::NonZeroU32,
+) -> GridSections {
+    let mut rings = vec![vec![]; planes.len()];
+    let grid = Grid {
+        scale: units_per_mm.get() as f32,
+        rings: &mut rings,
+    };
+    let sections = detailed_sections(positions, offset, planes, side, Some(grid));
+    GridSections { sections, rings }
+}
+
+struct Grid<'a> {
+    scale: f32,
+    rings: &'a mut [Vec<Vec<[i64; 2]>>],
+}
+struct Details<'a> {
+    omitted: &'a mut [Vec<Vec<OmittedPoint>>],
+    grid: Option<Grid<'a>>,
+}
+
+fn detailed_sections(
+    positions: &[Vec3],
+    offset: Vec3,
+    planes: &[f32],
+    side: PlaneSide,
+    grid: Option<Grid<'_>>,
+) -> CheckedSections {
+    let mut audit = MeshAudit::default();
+    let mut omitted = vec![vec![]; planes.len()];
+    let layers = slice_mesh_with(
+        positions,
+        offset,
+        planes,
+        side,
+        Some(&mut audit),
+        Some(Details {
+            omitted: &mut omitted,
+            grid,
+        }),
+        &AtomicBool::new(false),
+    )
+    .expect("never cancelled");
+    CheckedSections {
+        layers,
+        omitted,
+        audit,
+    }
 }
 
 fn slice_mesh_with(
@@ -318,6 +419,7 @@ fn slice_mesh_with(
     planes: &[f32],
     side: PlaneSide,
     audit: Option<&mut MeshAudit>,
+    mut detail: Option<Details<'_>>,
     cancel: &AtomicBool,
 ) -> Option<Vec<Vec<Polyline>>> {
     let welded = Welded::new(positions, offset, cancel)?;
@@ -369,7 +471,24 @@ fn slice_mesh_with(
                 segments.push(seg);
             }
         }
-        result[pi] = chain(&segments, |key| welded.edge_point(key, z));
+        let mut keys = Vec::new();
+        let grid = detail.as_ref().is_some_and(|d| d.grid.is_some());
+        result[pi] = chain(
+            &segments,
+            |key| welded.edge_point(key, z),
+            detail.as_mut().map(|d| &mut d.omitted[pi]),
+            grid.then_some(&mut keys),
+        );
+        if let Some(grid) = detail.as_mut().and_then(|d| d.grid.as_mut()) {
+            grid.rings[pi] = keys
+                .into_iter()
+                .map(|ring| {
+                    ring.into_iter()
+                        .map(|k| welded.grid_point(k, z, grid.scale))
+                        .collect()
+                })
+                .collect();
+        }
     }
     if let (Some(audit), Some(sampled)) = (audit, sampled) {
         audit.invalid_faces = positions
@@ -1127,11 +1246,34 @@ impl Welded {
     /// Where the edge `key` crosses height `z`, computed from the edge's
     /// endpoints in a fixed order so both neighbouring triangles agree.
     fn edge_point(&self, key: u64, z: f64) -> [f64; 2] {
+        let (a, b, t) = self.edge_fraction(key, z);
+        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+    }
+
+    // Bambu Studio v02.09.02.62, TriangleMeshSlicer.cpp. Its transformed
+    // endpoints are scaled floats. Interpolate between them in double
+    // precision. A vertex lying on the plane uses integer truncation.
+    fn grid_point(&self, key: u64, z: f64, scale: f32) -> [i64; 2] {
+        let (a, b, t) = self.edge_fraction(key, z);
+        [0, 1].map(|i| {
+            let a = f64::from(a[i] as f32 * scale);
+            let b = f64::from(b[i] as f32 * scale);
+            if t == 0. {
+                a as i64
+            } else if t == 1. {
+                b as i64
+            } else {
+                (a + (b - a) * t + 0.5).floor() as i64
+            }
+        })
+    }
+
+    fn edge_fraction(&self, key: u64, z: f64) -> ([f64; 3], [f64; 3], f64) {
         let (lo, hi) = ((key >> 32) as usize, (key & 0xffff_ffff) as usize);
         let (a, b) = (self.vertices[lo], self.vertices[hi]);
         let dz = b[2] - a[2];
         let t = if dz.abs() < 1e-30 { 0.0 } else { ((z - a[2]) / dz).clamp(0.0, 1.0) };
-        [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
+        (a, b, t)
     }
 }
 
@@ -1565,7 +1707,12 @@ impl ByKey {
 }
 
 /// Joins directed segments that share edges into polylines.
-fn chain(segments: &[(u64, u64)], point: impl Fn(u64) -> [f64; 2]) -> Vec<Polyline> {
+fn chain(
+    segments: &[(u64, u64)],
+    point: impl Fn(u64) -> [f64; 2],
+    mut detail: Option<&mut Vec<Vec<OmittedPoint>>>,
+    mut grid: Option<&mut Vec<Vec<u64>>>,
+) -> Vec<Polyline> {
     let by_start = ByKey::new(segments.iter().map(|s| s.0));
     let by_end = ByKey::new(segments.iter().map(|s| s.1));
     let mut used = vec![false; segments.len()];
@@ -1644,11 +1791,44 @@ fn chain(segments: &[(u64, u64)], point: impl Fn(u64) -> [f64; 2]) -> Vec<Polyli
     }
 
     let to_points = |keys: &[u64]| keys.iter().map(|&k| point(k)).collect::<Vec<[f64; 2]>>();
-    // Closed loops, and whether their direction is settled.
-    let mut closed: Vec<(Vec<[f64; 2]>, bool)> = Vec::with_capacity(loops.len() + joined.len());
+    struct Loop {
+        points: Vec<[f64; 2]>,
+        omitted: Vec<OmittedPoint>,
+        keys: Vec<u64>,
+        settled: bool,
+    }
+
+    impl Loop {
+        fn reverse(&mut self) {
+            self.points.reverse();
+            self.omitted.reverse();
+            self.keys.reverse();
+            for point in &mut self.omitted {
+                point.before = self.points.len() - point.before;
+            }
+        }
+    }
+
+    let simplify_loop = |points, mut keys: Vec<u64>, settled| {
+        let mut omitted = Vec::new();
+        let points = reduce(
+            points,
+            true,
+            detail.is_some().then_some(&mut omitted),
+            grid.is_some().then_some(&mut keys),
+        )?;
+        let keys = if grid.is_some() { keys } else { Vec::new() };
+        Some(Loop {
+            points,
+            omitted,
+            keys,
+            settled,
+        })
+    };
+    let mut closed = Vec::with_capacity(loops.len() + joined.len());
     for keys in loops {
-        if let Some(points) = simplify(to_points(&keys), true) {
-            closed.push((points, true));
+        if let Some(ring) = simplify_loop(to_points(&keys), keys, true) {
+            closed.push(ring);
         }
     }
     for keys in joined.into_iter().flat_map(split_at_repeats) {
@@ -1668,25 +1848,27 @@ fn chain(segments: &[(u64, u64)], point: impl Fn(u64) -> [f64; 2]) -> Vec<Polyli
         }
         let clear = 2.0 * (with + against) / 3.0;
         let settled = with >= clear || against >= clear;
-        if let Some(mut points) = simplify(points, true) {
+        if let Some(mut ring) = simplify_loop(points, keys, settled) {
             if against >= clear && against > 0.0 {
-                points.reverse();
+                ring.reverse();
             }
-            closed.push((points, settled));
+            closed.push(ring);
         }
     }
     // Loops whose own segments are split about evenly (badly wound meshes)
     // get their direction from how deeply they nest inside the others:
     // outer loops counter-clockwise, holes clockwise.
-    if closed.iter().any(|(_, settled)| !settled) {
-        let rows = EdgeRows::new(closed.iter().map(|(p, _)| p.as_slice()));
-        for (i, (points, settled)) in closed.iter_mut().enumerate() {
-            if *settled {
+    if closed.iter().any(|ring| !ring.settled) {
+        let rows = EdgeRows::new(closed.iter().map(|ring| ring.points.as_slice()));
+        for (i, ring) in closed.iter_mut().enumerate() {
+            if ring.settled {
                 continue;
             }
-            let Some(odd) = rows.depth_is_odd(points, i) else { continue };
-            if (signed_area(points) > 0.0) == odd {
-                points.reverse();
+            let Some(odd) = rows.depth_is_odd(&ring.points, i) else {
+                continue;
+            };
+            if (signed_area(&ring.points) > 0.0) == odd {
+                ring.reverse();
             }
         }
     }
@@ -1694,13 +1876,27 @@ fn chain(segments: &[(u64, u64)], point: impl Fn(u64) -> [f64; 2]) -> Vec<Polyli
     let narrow = |points: Vec<[f64; 2]>| points.into_iter().map(|p| [p[0] as f32, p[1] as f32]).collect();
     let mut out: Vec<Polyline> = closed
         .into_iter()
-        .map(|(points, _)| Polyline {
-            points: narrow(points),
-            closed: true,
+        .map(|ring| {
+            if let Some(layers) = detail.as_deref_mut() {
+                layers.push(ring.omitted);
+            }
+            if let Some(keys) = grid.as_deref_mut() {
+                keys.push(ring.keys);
+            }
+            Polyline {
+                points: narrow(ring.points),
+                closed: true,
+            }
         })
         .collect();
     for keys in open {
         if let Some(points) = simplify(to_points(&keys), false) {
+            if let Some(layers) = detail.as_deref_mut() {
+                layers.push(Vec::new());
+            }
+            if let Some(keys) = grid.as_deref_mut() {
+                keys.push(Vec::new());
+            }
             out.push(Polyline {
                 points: narrow(points),
                 closed: false,
@@ -1935,16 +2131,28 @@ fn join_open(mut chains: Vec<Vec<u64>>, loops: &mut Vec<Vec<u64>>) -> Vec<Vec<u6
     still_open
 }
 
-/// Drops repeated points and points within a micron of the outline through
+/// Drops repeated points and points within a nanometre of the outline through
 /// their neighbours (Douglas-Peucker), so the result is never more than that
 /// away from the input. Returns `None` for degenerate results.
 fn simplify(points: Vec<[f64; 2]>, closed: bool) -> Option<Vec<[f64; 2]>> {
+    reduce(points, closed, None, None)
+}
+
+fn reduce(
+    points: Vec<[f64; 2]>,
+    closed: bool,
+    omitted: Option<&mut Vec<OmittedPoint>>,
+    mut keys: Option<&mut Vec<u64>>,
+) -> Option<Vec<[f64; 2]>> {
     const SAME: f64 = 1e-9;
     let dist2 = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2);
 
     let mut pts: Vec<[f64; 2]> = Vec::with_capacity(points.len());
-    for p in points {
+    for (i, p) in points.into_iter().enumerate() {
         if pts.last().is_none_or(|&q| dist2(p, q) > SAME * SAME) {
+            if let Some(k) = keys.as_deref_mut() {
+                k[pts.len()] = k[i];
+            }
             pts.push(p);
         }
     }
@@ -1968,6 +2176,12 @@ fn simplify(points: Vec<[f64; 2]>, closed: bool) -> Option<Vec<[f64; 2]>> {
             .min_by(|&i, &j| pts[i][0].total_cmp(&pts[j][0]).then(pts[i][1].total_cmp(&pts[j][1])))
             .unwrap();
         pts.rotate_left(lowest);
+        // Keep all simplification candidates, including the vertices
+        // later recorded in omitted, in the same cyclic order.
+        if let Some(k) = keys {
+            k.truncate(n);
+            k.rotate_left(lowest);
+        }
         let far = (1..n).max_by(|&i, &j| dist2(pts[0], pts[i]).total_cmp(&dist2(pts[0], pts[j]))).unwrap();
         keep[0] = true;
         keep[far] = true;
@@ -1977,6 +2191,16 @@ fn simplify(points: Vec<[f64; 2]>, closed: bool) -> Option<Vec<[f64; 2]>> {
         keep[0] = true;
         keep[n - 1] = true;
         douglas_peucker(&pts, 0, n - 1, &mut keep);
+    }
+    if let Some(omitted) = omitted {
+        for (i, (&kept, &point)) in keep.iter().zip(&pts).enumerate() {
+            if !kept {
+                omitted.push(OmittedPoint {
+                    before: i - omitted.len(),
+                    point: point.map(|v| v as f32),
+                });
+            }
+        }
     }
     let pts: Vec<[f64; 2]> = pts.into_iter().zip(keep).filter_map(|(p, k)| k.then_some(p)).collect();
     (pts.len() >= enough && (!closed || signed_area(&pts).abs() > 1e-12)).then_some(pts)
@@ -2934,6 +3158,75 @@ mod tests {
         assert_eq!(cuts[0].len(), 1);
         assert!(!cuts[0][0].closed);
         assert!(cuts[0][0].points.len() >= 2);
+    }
+
+    #[test]
+    fn retaining_intersections_preserves_public_sections_and_audit() {
+        let mesh = Mesh::cuboid([0.; 3], [3., 4., 1.]);
+        let planes = [0.1, 0.9, 1.5];
+        let (native, audit) =
+            slice_mesh_checked(&mesh.positions, [0.; 3], &planes, PlaneSide::Above);
+        let full = slice_mesh_with_detail(&mesh.positions, [0.; 3], &planes, PlaneSide::Above);
+        assert_eq!(native, full.layers);
+        assert_eq!(audit, full.audit);
+        assert_eq!(full.omitted.len(), planes.len());
+        assert!(full.omitted[2].is_empty());
+        for (rings, omitted) in full.layers.iter().zip(full.omitted).take(2) {
+            assert_eq!(rings.len(), 1);
+            let points = &rings[0].points;
+            assert_eq!(points.len(), 4);
+            assert_eq!(omitted[0].len(), 4);
+            for (i, p) in omitted[0].iter().enumerate() {
+                assert_eq!(p.before, i + 1);
+                // Each original triangulation diagonal crosses one side.
+                let a = points[i];
+                let b = points[(i + 1) % points.len()];
+                assert!(p.point != a && p.point != b);
+                assert!(
+                    (0..2).all(|d| p.point[d] >= a[d].min(b[d]) && p.point[d] <= a[d].max(b[d]))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scaled_edges_keep_native_sections_and_omitted_vertices_aligned() {
+        let mut mesh = Mesh::cuboid([0.; 3], [3., 4., 1.]);
+        for p in &mut mesh.positions {
+            if p[2] == 1. {
+                p[0] += 0.11001;
+            }
+        }
+        let planes = [0., 0.5, 1.];
+        let raw = slice_mesh_with_detail(&mesh.positions, [0.; 3], &planes, PlaneSide::Above);
+        let grid = slice_mesh_with_grid(
+            &mesh.positions,
+            [0.; 3],
+            &planes,
+            PlaneSide::Above,
+            std::num::NonZeroU32::new(100_000).unwrap(),
+        );
+        assert_eq!(grid.sections.layers, raw.layers);
+        assert_eq!(grid.sections.omitted, raw.omitted);
+        assert_eq!(grid.sections.audit, raw.audit);
+        assert!(grid.rings[2].is_empty());
+        // The shifted endpoint scales to 11001. Halfway along this
+        // edge, rounding only the interpolated float would give 5500.
+        assert!(grid.rings[1][0].contains(&[5501, 0]));
+        for (i, rings) in grid.rings.iter().enumerate() {
+            for (j, ring) in rings.iter().enumerate() {
+                let mut native = raw.layers[i][j].points.clone();
+                for (n, p) in raw.omitted[i][j].iter().enumerate() {
+                    native.insert(p.before + n, p.point);
+                }
+                assert_eq!(ring.len(), native.len());
+                for (p, q) in native.iter().zip(ring) {
+                    for d in 0..2 {
+                        assert!((f64::from(p[d]) * 100_000. - q[d] as f64).abs() <= 1.);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
