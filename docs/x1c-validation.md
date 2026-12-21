@@ -128,11 +128,9 @@ first-layer heights and for two coplanar policies.
 by 331.27, 333.25 and 333.42 µm. All three are below the 334 µm
 clearance derived for these beads. The corresponding *arc portions* of
 Studio's listing clear those walls by about 337.90, 338.73 and 341.73 µm.
-One other Studio shortcut on layer 52 violates clearance. Our sweep
-checks the raw polygonal connector before the whole-chain fit can test
-those arcs. Retaining the veto here is conservative. A future change
-should compare a fitted proposal and its fallback against the same
-walls, mask and crossing checks. On the gear, inner plus outer wall
+One other Studio shortcut on layer 52 violates clearance. In that run
+the sweep checked the raw polygonal connector before the whole-chain
+fit could test those arcs. On the gear, inner plus outer wall
 disagreement fell from 312.0 to 144.4 mm² while sparse disagreement
 grew from 173.7 to 618.5 mm². The final walk lost 201 turns. This
 observation alone does not establish a common cause for every lost turn.
@@ -166,3 +164,70 @@ straddles Studio's 40 µm chord tolerance with a 1 µm change in height.
 The [exposed-edge test](../crates/slicer/src/bridge/candidates/air.rs)
 accepts a rounding-cell boundary for an angle vote. Actual bridge
 contact requires strictly positive overlap. Both policies are deliberate.
+
+## Clearance after fitting
+
+The [pinned sweep](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L1426-L1658)
+selects turns before [layer simplification](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/LayerRegion.cpp#L1085-L1099).
+For Classic with wall simplification and Studio connections,
+[Sparse walk](../crates/slicer/src/connect.rs) now records each chosen
+return and both free ends. Bridge direction uses the provisional walk.
+Shell start scoring uses the walk after bridge and rim placement.
+Neither stage reads printable wall paths directly. Masks still carry
+changes in wall shape, overlap and material boundaries by value.
+
+[Fit sparse paths](../crates/slicer/src/connect/fit.rs) keeps our extra
+clearance rule. Both fitted chords and retained turn segments must clear
+the actual walls and stay in the original sparse mask. A crossing rolls
+back the fit before clearance is checked again. A failed return exposes
+its two outer anchors in traversal order. The stage refits the remaining
+raw fragments, removing at least one link per retry. A shared point from
+rounding two hits to the same micrometre requires both adjacent turns to
+be split together. Free ends retain their intended wall overlap.
+Landing and span checks use the deposited paths. Separate strokes,
+explicit link limits and profiles without Classic fitting retain their
+previous behaviour.
+
+The regression tests cover a 320 µm guard with the wall shifted by 1 µm,
+a 300 µm² hole smaller than the offset debris filter, a submicrometre
+corner crossing hidden by integer clipping, and a crossing that would
+restore an unsafe raw turn. On a straight block the [cache test](../crates/slicer/tests/bridges.rs)
+changes wall deviation from 6 to 12 µm and back. The two walks and
+bridge expansion stay cached while active clearance checks rerun.
+
+### Results on 17 parts
+
+The previous build is the candidate in the first table. All 14 original
+parts are now regression cases. A bit adapter, box latch and locking
+bracket were held back from this change. Both builds produced listings
+for 12 parts. The five blocked cases above were unchanged. Eight of the
+12 candidate listings were byte-identical to their previous versions,
+including the adapter and locking bracket. The following four changed.
+
+| Part | Turns before → after | Vetoed | All features, mm² before → after | Sparse only, mm² before → after | Path Δ mm | Filament Δ mm | Travel Δ mm | Retractions Δ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bracket | 621 → 624 | 0 | 41.609 → 9.633 | 46.505 → 5.609 | +2.08 | +0.034 | +114.01 | +2 |
+| Gear | 1,146 → 1,262 | 85 | 601.165 → 350.013 | 618.506 → 277.430 | −345.01 | −11.228 | −39.88 | +116 |
+| Holder | 1,573 → 1,576 | 5 | 203.388 → 105.948 | 163.550 → 43.498 | −90.36 | −1.599 | −136.05 | +2 |
+| Box latch, held out | 957 → 1,003 | 41 | 524.456 → 113.986 | 679.244 → 129.881 | −202.72 | −6.778 | +276.76 | +34 |
+
+We matched the 1,608 gear strokes by scanline and axial overlap, then
+compared the pairs of stroke ends joined in each listing, independent of
+traversal direction. The number of Studio links reproduced rose from
+1,089 to 1,248 of 1,347. The new walk recovered 167 and lost eight.
+There are still 99 missing links and 14 extra. Of the 99, 78 had a
+matching earlier polygonal return that missed the 334 µm wall guard.
+Substituting the reference arc **in the distance calculation only** left
+68 below the limit against the same fitted walls. On layer 41 a different
+choice was already visible in the expanded bridge mask. The lower guide
+lay at X 133.428 mm, the sparse boundary at 133.028 mm and the return
+at 132.824 mm. Studio has a shoulder at 132.927 mm near Y 128.714 mm.
+Changing only the arc fitter cannot recover that missing contour.
+
+All 24 listings passed the independent island, span, bridge contact and
+retraction checks. The 12 new files cover 1,598 layers, 819,372 deposits,
+3,879 bridge moves and 12,571 retraction pairs. The earlier files contain
+812,233 deposits, 3,847 bridge moves and 12,725 pairs. Both Benchy routes
+gave byte-identical files to their previous versions. The 875 selected
+Benchy returns all passed clearance, so Benchy alone would have missed
+this failure mode.

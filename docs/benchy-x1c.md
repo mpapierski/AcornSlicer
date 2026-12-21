@@ -63,8 +63,10 @@ to **88.328 mm²**, including 43.427 mm² unique to us and 44.901 mm²
 unique to Studio. IoU was **99.8154%**. Shared material with different
 features measured 0.951 mm². The changes stay because the intermediate
 operations now match the source more closely and resolve a missing
-bridge landing on the development holder. The bracket and gear still
-show [sparse turn regressions](x1c-validation.md#first-differences).
+bridge landing on the development holder. Moving clearance after sparse
+path fitting subsequently [recovered turns on four other parts](x1c-validation.md#clearance-after-fitting).
+All 875 Benchy returns passed both versions of the guard. Both Benchy
+listings remained byte-identical to this run.
 
 | Feature | Footprint IoU | Extruding path Δ, mm | Filament Δ, mm |
 | --- | ---: | ---: | ---: |

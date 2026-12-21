@@ -31,9 +31,14 @@ impl Circle {
         let m = r * r + s * s;
         let dx = (s * l - v * m) / (2. * determinant);
         let dy = (u * m - r * l) / (2. * determinant);
+        // Circle.cpp computes the radius before storing the centre as a
+        // Point. Point(double, double) uses lrint on Studio's 10 nm grid.
+        // Keep the relative calculation stable under object translation.
         let radius = dx.hypot(dy);
+        let scale = geometry::FinePolygons::UNITS_PER_UM as f64;
+        let stored = |v: f64| (v * scale).round_ties_even() / scale;
         (radius <= 2_000_000.).then_some(Self {
-            center: [x + dx, y + dy],
+            center: [x + stored(dx), y + stored(dy)],
             radius,
         })
     }
@@ -50,10 +55,13 @@ impl Circle {
         };
         // Include interior projections. Vertices alone can conceal a chord
         // far from the circle when the tessellation is coarse.
-        for [a, b] in points.array_windows() {
+        for (index, [a, b]) in points.array_windows().enumerate() {
             let [u, v] = geometry::sub(xy(*a), self.center);
             let [x, y] = geometry::sub(xy(*b), xy(*a));
-            check(u.hypot(v))?;
+            // Both fixed endpoints defined the circle before rounding.
+            if index != 0 {
+                check(u.hypot(v))?;
+            }
             let t = -(u * x + v * y) / (x * x + y * y);
             if t > 0. && t < 1. {
                 check((u + x * t).hypot(v + y * t))?;
@@ -102,12 +110,21 @@ struct Arc {
 impl Arc {
     fn fit(points: &[Point], tolerance: f64) -> Option<Self> {
         let circle = Circle::fit(points, tolerance)?;
-        let start = circle.angle(points[0]);
-        let end = circle.angle(*points.last()?);
-        let mid = circle.angle(points[points.len() / 2]);
+        let start = circle.angle(points[0]).rem_euclid(TAU);
+        let end = circle.angle(*points.last()?).rem_euclid(TAU);
+        let mid = circle.angle(points[points.len() / 2]).rem_euclid(TAU);
+        // ArcSegment::try_create_arc uses a strict lower bound on
+        // the wrapped CCW interval, inclusive for CW. A midpoint on
+        // the positive X axis can therefore end the greedy fit early.
+        if start > end && mid == 0. {
+            return None;
+        }
         let mut sweep = (end - start).rem_euclid(TAU);
         if (mid - start).rem_euclid(TAU) > sweep {
             sweep -= TAU;
+        }
+        if sweep.abs() < 1e-4 {
+            return None;
         }
         let length = points
             .array_windows()
@@ -401,6 +418,81 @@ mod tests {
         // Truncating toward zero before fitting changes the radius.
         assert!((a.radius - b.radius).abs() < 1e-8);
         assert!((a.center[1] - b.center[1] - 100.).abs() < 1e-8);
+    }
+
+    #[test]
+    fn stored_circle_center_controls_the_deviation_test_before_chord_generation() {
+        // Circle.cpp, v02.09.02.62. Unrounded, the central estimate
+        // exceeds 40 µm by 0.000411 µm. Storing the centre first lowers
+        // the maximum error to 39.996186 µm. The radius stays unrounded.
+        let points = [
+            [0, 1176],
+            [-304, 1136],
+            [-588, 1018],
+            [-832, 832],
+            [-1018, 588],
+            [-1136, 304],
+            [-1176, 1],
+            [-1136, -304],
+            [-1018, -588],
+            [-832, -832],
+            [-588, -1018],
+            [-304, -1136],
+            [0, -1176],
+        ];
+        for sign in [-1, 1] {
+            let mut curve = points.map(|p| p.map(|x| sign * x));
+            for _ in 0..2 {
+                for (tol, center, radius) in [
+                    (39.9961, 0.77, 1176.000253466),
+                    (39.9962, 40.70, 1176.704225352),
+                    (40., 40.70, 1176.704225352),
+                ] {
+                    let circle = Arc::fit(&curve, tol).unwrap().circle;
+                    assert!((circle.center[0] - sign as f64 * center).abs() < 1e-8);
+                    assert_eq!(circle.center[1], 0.);
+                    assert!((circle.radius - radius).abs() < 1e-8);
+                }
+                // The Studio arc is valid, but the rounded G1 sequence
+                // exceeds our two-way path tolerance by about 0.039 µm.
+                // Keep the original edges when the printable fit fails.
+                let arcs = wall_arcs(&curve, 40.);
+                assert_eq!(arcs.len(), 1);
+                assert_eq!((arcs[0].start, arcs[0].end), (0, 12));
+                assert!(arcs[0].chords(&curve, 40.).is_none());
+                curve.reverse();
+            }
+        }
+    }
+
+    #[test]
+    fn greedy_arc_prefix_observes_the_zero_midpoint_rule_in_both_directions() {
+        // A right semicircle with straight leads. Even counts put
+        // the central vertex exactly on the positive X axis.
+        for n in 9..=14 {
+            for sign in [-1, 1] {
+                let mut path = vec![[0, -4000 * sign]];
+                path.extend((0..=n).map(|i| {
+                    let angle = std::f64::consts::PI * (i as f64 / n as f64 - 0.5);
+                    [angle.cos(), angle.sin()].map(|v| sign * (1000. * v).round() as i64)
+                }));
+                path.push([0, 4000 * sign]);
+                for reverse in [false, true] {
+                    if reverse {
+                        path.reverse();
+                    }
+                    let arcs = wall_arcs(&path, 40.);
+                    let [arc] = arcs.as_slice() else {
+                        panic!("expected one arc for {path:?}");
+                    };
+                    let truncated = sign > 0 && !reverse && n % 2 == 0;
+                    assert_eq!((arc.start, arc.end), (1, 1 + n - usize::from(truncated)));
+                    if n == 12 && truncated {
+                        assert_eq!(arc.center_nm(), [-9820, 1350]);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

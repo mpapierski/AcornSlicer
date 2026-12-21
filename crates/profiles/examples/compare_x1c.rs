@@ -1767,6 +1767,12 @@ fn main() -> Result<(), String> {
             .collect::<Vec<_>>()
     );
     let tags = report.x1c_viewer_tags().ok_or("Missing X1C layer metadata")?;
+    // A missing physical layer can shift every subsequent viewer
+    // ordinal. Report the failed preview gate before comparing those
+    // ordinals. Keep both checks ahead of any write.
+    let inspection = env::var_os("SLICER_COMPARE_PREVIEW")
+        .map(|name| report.checked_x1c_preview().map(|text| (name, text)))
+        .transpose()?;
     let by_comments = model(report.gcode.as_str(), None, &[])?;
     for key in [
         "deposition",
@@ -1796,8 +1802,8 @@ fn main() -> Result<(), String> {
             &s, report.gcode.as_str().to_owned(), external, &draw, &by_comments, &reference,
         )?;
     }
-    if let Some(name) = env::var_os("SLICER_COMPARE_PREVIEW") {
-        let file = preview(report.checked_x1c_preview()?, &name.to_string_lossy())?;
+    if let Some((name, text)) = inspection {
+        let file = preview(text, &name.to_string_lossy())?;
         eprintln!("Inspection only · {} · do not print", file.display());
     }
     println!("{result}");

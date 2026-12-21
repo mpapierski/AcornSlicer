@@ -207,7 +207,7 @@ impl Stage for BottomTurns {
     type Input = (Artifact<SolidDraft>, Option<Artifact<WallPaths>>);
     type Output = crate::InfillPaths;
     const NAME: &'static str = "Bottom turns";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         format!(
             "Monotonic · {} · inset contour turns · {} µm fit",
@@ -273,7 +273,7 @@ impl Stage for Connect {
     );
     type Output = SolidPaths;
     const NAME: &'static str = "Solid continuity";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         format!(
             "{} · single-bead strips · inset contour turns · {} µm fit",

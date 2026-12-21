@@ -139,7 +139,7 @@ impl Stage for StartLoops {
     type Input = (Artifact<GapPaths>, GapExits);
     type Output = GapPaths;
     const NAME: &'static str = "Gap starts";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         format!(
             "Island wall exits · {} µm loop gap · {:?} winding · {} µm open path fit",

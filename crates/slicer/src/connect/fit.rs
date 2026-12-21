@@ -54,7 +54,7 @@ impl Stage for Fit {
         format!("Classic · {DEVIATION_UM} µm · wall clearance")
     }
 
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     fn run(&self, (walk, bounds): &Self::Input) -> Result<Self::Output> {
         let Some((area, walls, clearance)) = bounds else {
@@ -390,17 +390,16 @@ mod tests {
     #[test]
     fn complete_sparse_walk_needs_a_clear_fitted_turn() {
         // Two rows 2 mm apart. Their left return bends around a 60 µm ridge.
-        // The raw link violates the wall guard, but a full 40 µm fit bows
-        // inward far enough to pass. Retain the graph's separate free ends
-        // if any check on the alternative fails.
-        let area = vec![vec![
+        // The raw link violates the wall guard. Test the Studio angular
+        // boundary first, then move one vertex 1 µm off that boundary.
+        let mut area = vec![vec![
             [-60, 0],
             [6000, 0],
             [6000, 4000],
             [-60, 4000],
             [60, 2000],
         ]];
-        let selected = ConnectedInfill {
+        let mut selected = ConnectedInfill {
             width_um: 400,
             turns: 1,
             chains: vec![vec![
@@ -440,6 +439,14 @@ mod tests {
         let walk = walk_rows(&area, &[1000, 3000]);
         assert_eq!(*walk.paths, selected);
         assert!(walk.anchors().eq([(0, [[20, 1000], [20, 3000]])]));
+        // Exactly on +X, Studio declines the CCW arc. The original
+        // turn cannot clear the wall even at x = -80.
+        assert_eq!(fit_walk(&walk, &area, &walls(-80), limits).unwrap(), split);
+
+        area[0][4][1] += 1;
+        selected.chains[0][2][1] += 1;
+        let walk = walk_rows(&area, &[1000, 3000]);
+        assert_eq!(*walk.paths, selected);
         let selected = &walk.paths;
         let run = |x, material: &Regions| fit_walk(&walk, material, &walls(x), limits).unwrap();
 

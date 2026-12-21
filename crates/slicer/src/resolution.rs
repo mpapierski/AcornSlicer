@@ -289,7 +289,7 @@ impl Stage for ClassicResolution {
     );
     type Output = WallContours;
     const NAME: &'static str = "Simplify Classic walls";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
 
     fn settings(&self) -> String {
         self.0.settings() + " · fit Classic arcs and verify printable chords"
