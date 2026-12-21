@@ -496,7 +496,10 @@ fn wall_error(report: &Report) -> Result<Value, String> {
             original += count(raw);
             sampled += count(out);
             let base = if let Some(port) = &b.wall_contours {
-                let fits = report.run.layer_output(port, layer).ok_or("Missing Classic contours")?;
+                let fits = report
+                    .run
+                    .layer_output(port, layer)
+                    .ok_or("Missing Classic contours")?;
                 fitted += fits.curves.len();
                 curve_error = curve_error.max(curves::check(raw, fits, out)?);
                 &fits.retained
@@ -1295,6 +1298,9 @@ fn main() -> Result<(), String> {
             }
             if let Some(seams) = &branch.seams {
                 geometry.push(&seams.visibility.node);
+            }
+            if let Some(cuts) = &branch.wall_transitions {
+                geometry.push(&cuts.node);
             }
             if let Some(contours) = &branch.wall_contours {
                 geometry.push(&contours.node);

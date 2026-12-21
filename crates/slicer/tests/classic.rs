@@ -460,6 +460,8 @@ fn classic_contour_projections_reuse_placement_and_undo_resolution_edits() {
             .contains(&OptionKey::WallResolution)
     );
     let pair = original.run.layer_output(contours, layer).unwrap();
+    assert!(!pair.curves.is_empty());
+    assert_ne!(pair.paths.fingerprint(), pair.retained.fingerprint());
     assert_eq!(
         pair.paths.fingerprint(),
         original
@@ -479,6 +481,8 @@ fn classic_contour_projections_reuse_placement_and_undo_resolution_edits() {
         let c = b.wall_contours.as_ref().unwrap();
         let result = report.run.layer_output(c, layer).unwrap();
         assert_eq!(pair.paths.fingerprint(), result.paths.fingerprint());
+        assert_eq!(pair.curves.fingerprint(), result.curves.fingerprint());
+        assert_eq!(pair.retained.fingerprint(), result.retained.fingerprint());
         assert_eq!(pair.seams.fingerprint(), result.seams.fingerprint());
         let seams = b.seams.as_ref().unwrap();
         for node in [

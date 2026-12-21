@@ -57,17 +57,27 @@ fn wall_outlines(paths: &slicer::WallPaths) -> Drawing {
     let mut drawing = Drawing::default();
     for wall in &paths.loops {
         let ring = &wall.points;
-        drawing.walls.extend(ring.iter().zip(ring.iter().cycle().skip(1)).map(|(&a, &b)| [a,b]));
+        drawing.walls.extend(
+            ring.iter()
+                .zip(ring.iter().cycle().skip(1))
+                .map(|(&a, &b)| [a, b]),
+        );
     }
     drawing
 }
 
-pub(super) fn transitions(info: Div, raw: &slicer::WallPaths, cuts: &slicer::WallTransitions) -> Div {
+pub(super) fn transitions(
+    info: Div,
+    raw: &slicer::WallPaths,
+    cuts: &slicer::WallTransitions,
+) -> Div {
     if cuts.vertices.is_empty() {
         return info.child(hint("No changes in wall support on this layer."));
     }
     let mut drawing = wall_outlines(raw);
-    drawing.highlights.extend(cuts.vertices.iter().map(|&(i,j)| raw.loops[i].points[j]));
+    drawing
+        .highlights
+        .extend(cuts.vertices.iter().map(|&(i, j)| raw.loops[i].points[j]));
     info.child(prop_row("Support changes", group_thousands(cuts.vertices.len())))
         .child(drawing.plot())
         .child(hint("Orange marks where support from the previous layer changes. Classic fits separate arcs between these points."))
@@ -83,7 +93,9 @@ pub(super) fn curves(info: Div, contours: &slicer::WallContours) -> Div {
     for curve in contours.curves.iter() {
         let points = &contours.paths.loops[curve.wall].points;
         for i in curve.output.clone() {
-            drawing.gaps.push([points[i], points[(i+1) % points.len()]]);
+            drawing
+                .gaps
+                .push([points[i], points[(i + 1) % points.len()]]);
         }
     }
     info.child(prop_row("Arc chords", group_thousands(drawing.gaps.len())))

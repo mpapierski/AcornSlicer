@@ -261,6 +261,8 @@ fn classic_seam_contours_reuse_geometry_across_speed_infill_and_placement_edits(
     let base = preview(&s, &plate, Strength::default(), o);
     let port = base.plan.branches[0].seam_contours.as_ref().unwrap();
     assert!(base.run.stats(&port.node).computed > 0);
+    let transitions = base.plan.branches[0].wall_transitions.as_ref().unwrap();
+    assert!(base.run.stats(&transitions.node).computed > 0);
     assert_eq!(
         base.plan.setting_inputs(&port.node, LayerId(1)).numeric,
         [slicer::OptionKey::WallResolution]
@@ -280,11 +282,18 @@ fn classic_seam_contours_reuse_geometry_across_speed_infill_and_placement_edits(
             .computed,
         0
     );
+    for node in [
+        &branch.wall_transitions.as_ref().unwrap().node,
+        &branch.wall_contours.as_ref().unwrap().node,
+    ] {
+        assert_eq!(edit.run.stats(node).computed, 0, "{}", node.name);
+    }
     assert_seams_reused(&edit);
     o.classic.as_mut().unwrap().detect_overhang_wall = false;
     let off = preview(&s, &plate, density, o);
     let branch = &off.plan.branches[0];
     assert!(branch.seam_contours.is_none());
+    assert!(branch.wall_transitions.is_none());
     assert_eq!(
         off.run
             .stats(&branch.wall_contours.as_ref().unwrap().node)

@@ -133,18 +133,20 @@ impl Arc {
         })
     }
 
-    fn sample(&self, points: &[Point], tol: f64, max_segments: usize) -> Option<Ring> {
+    fn segments(&self, tol: f64) -> usize {
         // Bound chord error by the smaller of one grid unit and a
         // quarter of the requested normal deviation.
         let error = (tol * 0.25).min(1.0);
         let angle = 2. * (1. - error / self.circle.radius).clamp(-1., 1.).acos();
-        let n = (self.sweep.abs() / angle).ceil() as usize;
-        // Gap paths cannot grow their width runs. Wall chords carry an
-        // explicit source interval and may outnumber the original edges.
-        if n == 0 || n > max_segments {
+        (self.sweep.abs() / angle).ceil() as usize
+    }
+
+    fn sample(&self, points: &[Point], n: usize) -> Option<Ring> {
+        if n == 0 {
             return None;
         }
-        let mut out = vec![points[0]];
+        let mut out = Vec::with_capacity(n + 1);
+        out.push(points[0]);
         for i in 1..n {
             let a = self.start + self.sweep * i as f64 / n as f64;
             let (s, c) = a.sin_cos();
@@ -157,6 +159,16 @@ impl Arc {
         if out.array_windows().any(|[a, b]| a == b) {
             return None;
         }
+        Some(out)
+    }
+
+    fn gap_chords(&self, points: &[Point], tol: f64) -> Option<Ring> {
+        // Preserve the limit on the number of moves in a width run.
+        let n = self.segments(tol);
+        if n >= points.len() {
+            return None;
+        }
+        let out = self.sample(points, n)?;
         let within = |p: &Point, track: &[Point]| {
             track
                 .array_windows()
@@ -195,7 +207,23 @@ impl WallArc {
 
     pub fn chords(&self, closed: &[Point], tolerance: f64) -> Option<Ring> {
         let span = &closed[self.start..=self.end];
-        let chords = self.arc.sample(span, tolerance, usize::MAX)?;
+        // A tight turn can need many tiny G1s to match a circle within
+        // one grid step. Use the same minimum added segment as the wall
+        // band splitter. Keep the original edges if this would put any
+        // part of the projected path outside the configured tolerance.
+        let minimum = crate::resolution::MIN_SPLIT;
+        let length_limit = (self.arc.sweep.abs() * self.arc.circle.radius / minimum) as usize;
+        let n = self.arc.segments(tolerance).min(length_limit);
+        // Quantization and curvature can make a chord slightly shorter
+        // than its share of arc length. Reduce the count before falling
+        // back, then audit the actual rounded chords.
+        let chords = (2..=n).rev().find_map(|count| {
+            let path = self.arc.sample(span, count)?;
+            path.array_windows()
+                .all(|[a, b]| length(*a, *b) >= minimum)
+                .then_some(path)
+        })?;
+        self.arc.circle.error(&chords, tolerance)?;
         follows(span, &chords, tolerance).then_some(chords)
     }
 
@@ -215,11 +243,7 @@ pub(crate) fn wall_arcs(points: &[Point], tolerance: f64) -> Vec<WallArc> {
     let mut i = 0;
     while i + 2 < points.len() {
         if let Some((end, arc)) = longest_arc(points, i, tolerance) {
-            arcs.push(WallArc {
-                start: i,
-                end,
-                arc,
-            });
+            arcs.push(WallArc { start: i, end, arc });
             i = end;
         } else {
             i += 1;
@@ -248,7 +272,7 @@ fn smooth(points: &[Point], tol: f64, out: &mut Ring) {
         if let Some((j, arc)) = longest_arc(points, i, tol) {
             straight(&points[linear..=i], tol, out);
             let original = &points[i..=j];
-            if let Some(p) = arc.sample(original, tol, original.len() - 1) {
+            if let Some(p) = arc.gap_chords(original, tol) {
                 out.extend_from_slice(&p[1..]);
             } else {
                 out.extend_from_slice(&original[1..]);
@@ -388,7 +412,7 @@ mod tests {
             })
             .collect();
         let arc = Arc::fit(&points, 12.).unwrap();
-        let fitted = arc.sample(&points, 12., points.len() - 1).unwrap();
+        let fitted = arc.gap_chords(&points, 12.).unwrap();
         assert_eq!(fitted.first(), points.first());
         assert_eq!(fitted.last(), points.last());
         assert!(fitted.len() < points.len());

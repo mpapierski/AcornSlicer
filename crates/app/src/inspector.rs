@@ -626,8 +626,14 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 let contours = r.run.layer_output(port, id).unwrap();
                 info = info
                     .child(prop_row("Printable walls", paths.fingerprint().short()))
-                    .child(prop_row("Retained vertices", group_thousands(count(&contours.retained))))
-                    .child(prop_row("Base contours", contours.seams.fingerprint().short()))
+                    .child(prop_row(
+                        "Retained vertices",
+                        group_thousands(count(&contours.retained)),
+                    ))
+                    .child(prop_row(
+                        "Base contours",
+                        contours.seams.fingerprint().short(),
+                    ))
                     .child(prop_row(
                         "Base segments",
                         group_thousands(count(&contours.seams)),
@@ -1921,7 +1927,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 ));
         }
         Selection::WallTransitions => {
-            let cuts = r.run.layer_output(b.wall_transitions.as_ref().unwrap(), layer).unwrap();
+            let cuts = r
+                .run
+                .layer_output(b.wall_transitions.as_ref().unwrap(), layer)
+                .unwrap();
             let raw = r.run.layer_output(&b.raw_walls, layer).unwrap();
             info = walls::transitions(info, raw, cuts);
         }

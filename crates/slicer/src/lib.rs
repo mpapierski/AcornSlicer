@@ -469,6 +469,7 @@ pub struct Branch {
     pub gap_fill: Option<GapBranch>,
     pub gap_paths: LayerPort<GapPaths>,
     pub raw_walls: LayerPort<WallPaths>,
+    /// Cuts at changes in support. Numeric speeds are downstream of fitting.
     pub wall_transitions: Option<LayerPort<WallTransitions>>,
     /// Classic wall resolution and its independent seam contour projection.
     pub wall_contours: Option<LayerPort<WallContours>>,
@@ -880,9 +881,11 @@ impl Slicer {
             });
             let wall_contours = (resolve && studio.is_some()).then(|| {
                 let cuts = wall_transitions.clone().unwrap_or_else(|| {
-                    raw_walls.context("Continuous contours", |_,_| WallTransitions::default())
+                    raw_walls.context("Continuous contours", |_, _| WallTransitions::default())
                 });
-                let c = raw_walls.zip(&cuts).map(resolution::ClassicResolution(planning.wall_resolution));
+                let c = raw_walls
+                    .zip(&cuts)
+                    .map(resolution::ClassicResolution(planning.wall_resolution));
                 reads.bind(&c.node, [WallResolution]);
                 c
             });
@@ -1451,9 +1454,13 @@ impl Slicer {
             };
             // Classic classification affects the available openings, independently
             // of numeric speeds or the deposited paths used to audit contact.
-            let seam_contours = wall_transitions.as_ref().filter(|_| planning.seam == Seam::Aligned)
+            let seam_contours = wall_transitions
+                .as_ref()
+                .filter(|_| planning.seam == Seam::Aligned)
                 .map(|cuts| {
-                    let contours = raw_walls.zip(cuts).map(overhang::SeamContours(planning.wall_resolution));
+                    let contours = raw_walls
+                        .zip(cuts)
+                        .map(overhang::SeamContours(planning.wall_resolution));
                     reads.bind(&contours.node, [WallResolution]);
                     contours
                 });

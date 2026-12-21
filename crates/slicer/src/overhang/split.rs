@@ -6,6 +6,7 @@ use super::{
 use crate::{
     LayerPort, Regions, Segment, Wall, WallPaths,
     planning::LayerPaths,
+    resolution::MIN_SPLIT,
     stages::path_bytes,
     validation::islands::{
         collect,
@@ -46,10 +47,13 @@ pub(crate) fn build(
         (Some(_), Some(c)) => c.select("Wall curve intervals", |v| &v.curves),
         _ => walls.context("No curved support spans", |_, _| Vec::new()),
     };
-    walls.zip(&raw.unwrap_or(walls).zip(&curves)).zip(&below).map(Split {
-        nozzle_um,
-        detect: raw.is_some(),
-    })
+    walls
+        .zip(&raw.unwrap_or(walls).zip(&curves))
+        .zip(&below)
+        .map(Split {
+            nozzle_um,
+            detect: raw.is_some(),
+        })
 }
 
 type Source = (Artifact<WallPaths>, Artifact<Vec<crate::WallCurve>>);
@@ -212,9 +216,7 @@ struct Piece {
     band: Option<WallBand>,
 }
 
-// This floor applies only to added subdivisions. Original short facets
-// retain both endpoints. Tiny gaps borrow length from their neighbours.
-const MIN_SPLIT: f64 = 100.;
+// Tiny unsupported gaps borrow length from their neighbours.
 fn append(pieces: &mut Vec<Piece>, end: f64, band: Option<WallBand>) {
     if let Some(last) = pieces.last_mut()
         && last.band == band

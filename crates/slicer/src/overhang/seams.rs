@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Bambu Studio v02.09.02.62, PerimeterGenerator::generate_lower_polygons_series
 //! and OverhangDetector::check_degree, get_mapped_degree, merged_with_degree.
-//! Preserve existing vertices at changes of Classic overhang degree before
-//! simplifying the external loops used for seam selection. The printable
-//! wall, its contact test and its feed classification remain independent.
+//! Retain source cuts before fitting printable curves or simplifying the
+//! external loops for aligned seams. Only later stages use deposited
+//! material and choose feed rates.
 use super::support::Outline;
 use crate::{Regions, Segment, Wall, WallPaths, WallResolution, geometry, stages::path_bytes};
 use pipeline::{Artifact, Result, Stage, Window};
@@ -19,7 +19,10 @@ pub struct WallTransitions {
 impl WallTransitions {
     pub(crate) fn for_wall(&self, id: usize) -> impl Iterator<Item = usize> + '_ {
         let start = self.vertices.partition_point(|(w, _)| *w < id);
-        self.vertices[start..].iter().take_while(move |(w,_)| *w == id).map(|&(_, i)| i)
+        self.vertices[start..]
+            .iter()
+            .take_while(move |(w, _)| *w == id)
+            .map(|&(_, i)| i)
     }
 }
 
@@ -34,7 +37,10 @@ impl Stage for Transitions {
     const NAME: &'static str = "Wall support transitions";
 
     fn settings(&self) -> String {
-        format!("Classic overhang boundaries , {:.2} mm nozzle", self.nozzle_um as f64 / 1000.)
+        format!(
+            "Classic overhang boundaries · {:.2} mm nozzle",
+            self.nozzle_um as f64 / 1000.
+        )
     }
 
     fn run(&self, (walls, previous): &Self::Input) -> Result<WallTransitions> {
@@ -47,7 +53,12 @@ impl Stage for Transitions {
             if let Entry::Vacant(slot) = bands.entry(wall.width_um) {
                 slot.insert(Bands::new(lower, wall.width_um, self.nozzle_um)?);
             }
-            out.vertices.extend(bands[&wall.width_um].boundaries(wall).into_iter().map(|j| (i,j)));
+            out.vertices.extend(
+                bands[&wall.width_um]
+                    .boundaries(wall)
+                    .into_iter()
+                    .map(|j| (i, j)),
+            );
         }
         Ok(out)
     }
@@ -67,12 +78,19 @@ impl Stage for SeamContours {
     const VERSION: u32 = 2;
 
     fn settings(&self) -> String {
-        format!("Classic overhang boundaries , {:.3} mm resolution", self.0.max_deviation_um as f64 / 1000.)
+        format!(
+            "Classic overhang boundaries · {:.3} mm resolution",
+            self.0.max_deviation_um as f64 / 1000.
+        )
     }
 
     fn run(&self, (walls, cuts): &Self::Input) -> Result<WallPaths> {
-        self.0.apply(walls, None, |i,w| {
-            if w.depth == 0 { cuts.for_wall(i).collect() } else { Vec::new() }
+        self.0.apply(walls, None, |i, w| {
+            if w.depth == 0 {
+                cuts.for_wall(i).collect()
+            } else {
+                Vec::new()
+            }
         })
     }
 

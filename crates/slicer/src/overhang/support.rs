@@ -167,7 +167,11 @@ impl Reach {
         // treats even a very short unsupported tail as an overhang.
         for r in &mut intervals {
             r.start *= scale;
-            r.end = if r.end == length { total } else { r.end * scale };
+            r.end = if r.end == length {
+                total
+            } else {
+                r.end * scale
+            };
         }
         let mut start = 0.;
         let mut mask = intervals.as_slice();
@@ -180,7 +184,11 @@ impl Reach {
             let actual = self.supported(edge, axis, &mut std::iter::once(edge), bands)?;
             bands.clear();
             for r in mask.iter().take_while(|r| r.start < end) {
-                let hi = if r.end >= end { axis.length } else { r.end - start };
+                let hi = if r.end >= end {
+                    axis.length
+                } else {
+                    r.end - start
+                };
                 for b in &actual {
                     let part = b.start.max(r.start - start)..b.end.min(hi);
                     if !part.is_empty() {
@@ -346,15 +354,28 @@ mod tests {
         let b = [[0, 195], [650, 195], [4000, 195]];
         for (raw, sampled) in [(a, b), (b, a)] {
             let curve = crate::WallCurve {
-                wall: 0, source: 0..2, output: 0..2, center_nm: [0; 2], sweep_urad: 0,
+                wall: 0,
+                source: 0..2,
+                output: 0..2,
+                center_nm: [0; 2],
+                sweep_urad: 0,
             };
             let mut source = crate::geometry::edges(&raw).take(2);
-            let axes = [Axis::new([sampled[0],sampled[1]]), Axis::new([sampled[1],sampled[2]])];
+            let axes = [
+                Axis::new([sampled[0], sampled[1]]),
+                Axis::new([sampled[1], sampled[2]]),
+            ];
             let mut contact = vec![vec![500.0..axes[0].length], vec![0.0..axes[1].length]];
-            reach.restrict_curve(&mut source, &raw, &curve, &sampled, &axes, &mut contact).unwrap();
+            reach
+                .restrict_curve(&mut source, &raw, &curve, &sampled, &axes, &mut contact)
+                .unwrap();
             assert!(source.next().is_none());
             let mut ranges: Vec<_> = contact[0].clone();
-            ranges.extend(contact[1].iter().map(|r| r.start + axes[0].length..r.end + axes[0].length));
+            ranges.extend(
+                contact[1]
+                    .iter()
+                    .map(|r| r.start + axes[0].length..r.end + axes[0].length),
+            );
             union(&mut ranges);
             assert_eq!(ranges.len(), 2);
             assert_eq!(ranges[0].start, 500.);

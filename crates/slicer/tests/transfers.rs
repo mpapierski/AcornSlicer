@@ -599,15 +599,30 @@ fn studio_schedules_reused_top_clips_without_changing_the_default_route() {
         ..Default::default()
     });
     let base = preview(&s, &plate, options);
-    for routing in [slicer::Routing::Studio, slicer::Routing::Scanlines, slicer::Routing::Shorter] {
+    for routing in [
+        slicer::Routing::Studio,
+        slicer::Routing::Scanlines,
+        slicer::Routing::Shorter,
+    ] {
         let report = preview(&s, &plate, Planning { routing, ..options });
         let b = &report.plan.branches[0];
         let top = b.top_raster.as_ref().unwrap();
-        for port in [&top.rows.node, &top.residual.node, &top.gaps.node, &b.walls.node] {
+        for port in [
+            &top.rows.node,
+            &top.residual.node,
+            &top.gaps.node,
+            &b.walls.node,
+        ] {
             assert_eq!(report.run.stats(port).computed, 0, "{}", port.name);
         }
     }
     let restored = preview(&s, &plate, options);
     assert_eq!(restored.gcode.fingerprint(), base.gcode.fingerprint());
-    assert_eq!(restored.run.stats(&restored.plan.branches[0].order.node).computed, 0);
+    assert_eq!(
+        restored
+            .run
+            .stats(&restored.plan.branches[0].order.node)
+            .computed,
+        0
+    );
 }

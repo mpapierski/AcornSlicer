@@ -27,8 +27,10 @@ fn track(ring: &[Point], edges: Range<usize>) -> Result<Vec<(f64, [f64; 2])>, St
 fn deviation(a: &[(f64, [f64; 2])], b: &[(f64, [f64; 2])]) -> Result<f64, String> {
     let len = a.last().unwrap().0;
     let new = b.last().unwrap().0;
-    if a[0].1 != b[0].1 || a.last().unwrap().1 != b.last().unwrap().1
-        || (new - len).abs() >= len * 0.05 {
+    if a[0].1 != b[0].1
+        || a.last().unwrap().1 != b.last().unwrap().1
+        || (new - len).abs() >= len * 0.05
+    {
         return Err("Wall fit changed endpoints or length".into());
     }
     // Between consecutive knots of either normalized distance table
@@ -48,9 +50,11 @@ fn deviation(a: &[(f64, [f64; 2])], b: &[(f64, [f64; 2])]) -> Result<f64, String
 }
 
 fn winding(ring: &[Point]) -> i128 {
-    ring.iter().zip(ring.iter().cycle().skip(1)).map(|(p, q)| {
-        i128::from(p[0])*i128::from(q[1]) - i128::from(p[1])*i128::from(q[0])
-    }).sum::<i128>().signum()
+    ring.iter()
+        .zip(ring.iter().cycle().skip(1))
+        .map(|(p, q)| i128::from(p[0]) * i128::from(q[1]) - i128::from(p[1]) * i128::from(q[0]))
+        .sum::<i128>()
+        .signum()
 }
 
 pub(super) fn check(raw: &WallPaths, fits: &WallContours, out: &WallPaths) -> Result<f64, String> {
@@ -60,8 +64,11 @@ pub(super) fn check(raw: &WallPaths, fits: &WallContours, out: &WallPaths) -> Re
     }
     let mut worst = 0.0_f64;
     for (id, (wall, path)) in raw.loops.iter().zip(&out.loops).enumerate() {
-        if wall.depth != path.depth || wall.width_um != path.width_um || path.points.len() < 3
-            || winding(&wall.points) != winding(&path.points) {
+        if wall.depth != path.depth
+            || wall.width_um != path.width_um
+            || path.points.len() < 3
+            || winding(&wall.points) != winding(&path.points)
+        {
             return Err("Wall fit changed loop attributes".into());
         }
         let base = &fits.retained.loops[id].points;
@@ -71,13 +78,19 @@ pub(super) fn check(raw: &WallPaths, fits: &WallContours, out: &WallPaths) -> Re
         while let Some(c) = curves.next_if(|c| c.wall == id) {
             let a = track(&wall.points, c.source.clone())?;
             let b = track(&path.points, c.output.clone())?;
+            // Original short facets may survive. No newly added chord
+            // should be shorter than the minimum wall subdivision.
+            if b.array_windows().any(|[a, b]| b.0 - a.0 < 100. - 1e-8) {
+                return Err("New wall chord shorter than 0.1 mm".into());
+            }
             if c.source.start < source || c.output.start < printed {
                 return Err("Overlapping fit intervals".into());
             }
             worst = worst.max(deviation(&a, &b)?);
             let before = c.output.start - printed;
             if base.get(cursor..cursor + before) != Some(&path.points[printed..c.output.start])
-                || base.get(cursor + before) != Some(&wall.points[c.source.start]) {
+                || base.get(cursor + before) != Some(&wall.points[c.source.start])
+            {
                 return Err("Wall changed outside a fitted interval".into());
             }
             cursor += before + 1;
@@ -98,4 +111,21 @@ pub(super) fn check(raw: &WallPaths, fits: &WallContours, out: &WallPaths) -> Re
         return Err("Unaccounted curve".into());
     }
     Ok(worst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_both_distance_tables_including_the_closing_edge() {
+        let arc = [[0, 0], [1000, 0], [1000, 1000], [0, 1000], [12, 500]];
+        let baseline = track(&arc[..4], 3..4).unwrap();
+        let bowed = track(&arc, 3..5).unwrap();
+        assert_eq!(deviation(&baseline, &bowed).unwrap(), 12.);
+        assert_eq!(deviation(&bowed, &baseline).unwrap(), 12.);
+        assert!(deviation(&track(&arc, 3..4).unwrap(), &baseline).is_err());
+        assert!(track(&arc, 0..6).is_err());
+        assert!(track(&[[1, 25]; 2], 0..2).is_err());
+    }
 }
