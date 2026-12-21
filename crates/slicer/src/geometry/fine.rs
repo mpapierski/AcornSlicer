@@ -3,6 +3,7 @@
 //! affect the next offset. Adapted from Bambu Studio v02.09.02.62,
 //! ClipperUtils.hpp/.cpp and ClipperOffset::AddPath (Bambu Lab,
 //! Prusa Research, Angus Johnson and contributors).
+mod candidate;
 mod offset;
 mod outline;
 mod waves;
@@ -14,6 +15,10 @@ use pipeline::Result;
 
 const SCALE: i64 = 100;
 const SAFETY: f64 = 10.;
+
+fn object_grid(p: Point) -> Point {
+    p.map(|x| (x as f64 / SCALE as f64).round() as i64)
+}
 
 fn short_edge(a: &Point64, b: &Point64, delta: f64) -> bool {
     ((a.x - b.x) as f64).powi(2) + ((a.y - b.y) as f64).powi(2) < (delta * 0.005).powi(2)
@@ -313,11 +318,7 @@ impl FinePolygons {
         let rings: Vec<_> = self
             .0
             .iter()
-            .map(|path| {
-                path.iter()
-                    .map(|p| [p.x, p.y].map(|v| (v as f64 / SCALE as f64).round() as i64))
-                    .collect()
-            })
+            .map(|path| path.iter().map(|p| object_grid([p.x, p.y])).collect())
             .collect();
         normalize(&rings)
     }
@@ -328,6 +329,14 @@ impl FinePolygons {
 
     pub(crate) fn intersection(&self, clip: &Self) -> Result<Self> {
         clip_paths(&self.0, &clip.0, ClipType::Intersection).map(Self)
+    }
+
+    /// The bridge direction vote samples every vertex of this intersection.
+    /// Resolve shared-edge scan events while both operands are still available.
+    pub(crate) fn candidate_intersection(&self, source: &Self) -> Result<Self> {
+        let mut clipped = self.intersection(source)?;
+        candidate::restore(&self.0, &source.0, &mut clipped.0);
+        Ok(clipped)
     }
 
     pub(crate) fn difference(&self, clip: &Self) -> Result<Self> {

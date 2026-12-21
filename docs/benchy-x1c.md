@@ -38,6 +38,15 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Shared edges in bridge candidates
+
+The [candidate intersection](x1c-validation.md#shared-edges-in-bridge-candidates)
+changes the placement of direction samples on some slotted and inclined
+parts. Both Benchy listings are byte-identical to their respective
+previous builds. The [full measurements below](#constructing-bridges-from-the-sparse-lattice)
+still apply, including the 13.350 mm² of bridge disagreement and 22
+extra retraction pairs with Studio routing.
+
 ### Constructing bridges from the sparse lattice
 
 The [source and control replays](x1c-validation.md#constructing-bridges-from-the-sparse-lattice)

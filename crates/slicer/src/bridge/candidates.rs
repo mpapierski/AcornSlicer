@@ -113,7 +113,9 @@ impl SolidPitch {
         };
         // Closing and clipping may create extra vertices at which the
         // direction stage samples guides. Project once at the stage boundary.
-        seed.miter_close()?.intersection(&source)?.into_regions()
+        seed.miter_close()?
+            .candidate_intersection(&source)?
+            .into_regions()
     }
 }
 
@@ -189,7 +191,7 @@ impl Stage for Find {
     type Input = Inputs;
     type Output = BridgeCandidates;
     const NAME: &'static str = "Bridge candidates";
-    const VERSION: u32 = 17;
+    const VERSION: u32 = 18;
     fn settings(&self) -> String {
         match self.sparse_pitch {
             Some(p) => format!("air and sparse · {:.2} µm sparse support pitch", p.um()),

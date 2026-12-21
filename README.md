@@ -700,7 +700,11 @@ Speed. Bridge speed edits reuse geometry and deposited volumes.
   walls and lower dense material. A whole unsupported island qualifies
   at any size. A partially supported island needs more than nine
   squared pitches of unsupported area. Growth, remnant filtering and
-  the final close use the same unrounded solid spacing.
+  the final close use the same unrounded solid spacing. The final
+  [intersection](crates/slicer/src/geometry/fine/candidate.rs) checks
+  both incident edges before resolving a shared top or a horizontal
+  rounding tie. A remote hole can otherwise add a vertex and change
+  where the direction vote takes its next sample.
 - **Sparse guides** clips and connects provisional strands only where
   the next layer has an internal candidate. It uses the same object grid
   and connection policy as final infill. These paths never go to the printer.

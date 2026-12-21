@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#constructing-bridges-from-the-sparse-lattice) covers 95 parts in
+The [latest comparison](#shared-edges-in-bridge-candidates) covers 98 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -2770,8 +2770,9 @@ read actual paths and walls.
 ### Why the slotted plate still differs
 
 The offset slots control isolates a separate direction error. On layer
-23 both listings have one 48-move sparse chain, 13 horizontal rows and
-identical endpoints. On layer 24 our measured bridge direction is
+23 both listings have one 48-move sparse chain on 13 horizontal rows.
+Corresponding endpoints differ by up to 1.414 µm. On layer 24 the
+measured bridge direction before the [intersection change](#shared-edges-in-bridge-candidates) was
 4.639° and Studio's is 12.062°. Both listings have three chains.
 
 | Layer 24 | Our listing | Studio |
@@ -2890,3 +2891,57 @@ The [matched Benchy](benchy-x1c.md#constructing-bridges-from-the-sparse-lattice)
 regressed over these same edits. Overall difference rose from 71.121 to
 73.820 mm² and the net travel gap from +16.793 to +75.757 mm. Its
 bridge difference fell from 13.377 to 13.350 mm².
+
+## Shared edges in bridge candidates
+
+The final [intersection of a closed seed with its original component](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L2932)
+can change the direction vote without changing which islands it covers.
+The [offset slots](#why-the-slotted-plate-still-differs) isolate one
+such case. A hole introduces a scan level where two edges first sort
+at different integer X positions. The edges meet only at their common
+top. Clipper2 clamps the intersection to the current scan band.
+[Studio's Clipper 6.2.9](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/clipper/clipper.cpp#L354-L427)
+allows it to reach the actual top of both edges.
+
+The [working-grid intersection](../crates/slicer/src/geometry/fine/candidate.rs)
+replays the rounded order of the two incident edges. It requires the
+clamped point to coincide with the first separation, verifies the
+computed intersection and preserves any vertex found in the inputs.
+It then checks horizontal cuts, including those exposed by the first
+pass. Studio rounds the signed displacement from the higher-Y endpoint
+away from zero on a half tick. Rounding the absolute X coordinate can
+give the wrong answer after a translation or reflection.
+
+Both operations check the affected triangle for other boundaries before
+changing a vertex. The candidate stage still returns the normalized
+object-grid mask. Only its stage version changed. Source masks, clipped
+guides, printed contact checks, routing and the emitter keep their
+existing interfaces. A shutdown change reused all 240 layers of **Bridge
+candidates**, **Bridge areas** and both **Bridge rows** calculations.
+
+### Intersection controls
+
+The [regressions](../crates/slicer/src/geometry/fine/candidate/tests.rs)
+include a real corner inserted exactly at the apparent split. Both
+inputs give the same uncorrected intersection. Only the case without
+the original corner loses the extra vertex.
+
+The table compares complete rings with the pinned C++ kernel up to
+cyclic rotation and ring order, preserving winding. These groups
+overlap. They are separate from the model comparisons.
+
+| Intersection cases | Count | Different before | Different after |
+| --- | ---: | ---: | ---: |
+| Trapezoids with varied slopes and slot heights | 338 | 83 | 0 |
+| Same cases with reflections and operand swaps | 2,704 | 389 | 57 |
+| Varied widths, slots, endpoint gaps and orientations | 5,720 | 370 | 14 |
+| Deliberate corners and crossings | 24 | 1 | 1 |
+| Crossing two nonhorizontal edges | 8,976 | 1,040 | 1,040 |
+| Randomized translations, slopes, heights and offsets | 22,000 | 923 | 146 |
+
+The original 83 differences comprised 57 extra splits and 26 rounding
+ties. Every changed output in these comparisons matched the pinned
+kernel. The remaining 57 and 14 in the two transformed sets share
+bottom endpoints. Their order in Studio can depend on which operand
+enters the sweep first. The correction leaves these, genuine interior
+crossings and numerically uncertain intersections alone.
