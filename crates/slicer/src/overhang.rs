@@ -1,5 +1,8 @@
 //! Split in object space, then link directed local segments to their
 //! execution indices. Numeric speed edits only affect downstream rates.
+mod beads;
+pub use beads::WallBeads;
+pub(crate) use beads::WallStrand;
 mod split;
 pub(crate) mod support;
 use crate::{Branch, MoveKind, PrintPlan, Segment, SpeedSettings};
@@ -93,7 +96,7 @@ fn continuous_landing(print: &PrintPlan, i: usize, from: crate::Position) -> boo
             let Some(m) = print.moves.get(k) else {
                 return false;
             };
-            if m.kind != wall.kind
+            if m.kind.wall_depth() != wall.kind.wall_depth()
                 || m.layer != wall.layer
                 || m.object != wall.object
                 || m.width_um != wall.width_um
@@ -129,6 +132,7 @@ impl Stage for Locate {
     type Input = (Artifact<PrintPlan>, Artifact<crate::PlacedLayers<LayerBands>>);
     type Output = Vec<WallChange>;
     const NAME: &'static str = "Overhangs";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Partial walls, straight spans and unsupported moves in print order".into()
     }
@@ -153,9 +157,12 @@ impl Stage for Locate {
             found[0] += usize::from(unsupported);
             found[1] += usize::from(class.is_some());
             // Recheck actual footprints after integer rounding and splitting.
-            // A classified straight span keeps its separate landing policy.
+            // A nozzle overhang may still touch a landing along part of
+            // its length. Require a clear gap and both executed shoulders.
             let band = match (class, unsupported) {
-                (Some(WallBand::Span), _) if continuous_landing(print, i, from) => WallBand::Span,
+                (Some(WallBand::Span), true) if continuous_landing(print, i, from) => {
+                    WallBand::Span
+                }
                 (Some(WallBand::Span), _) => WallBand::Unsupported,
                 (_, true) => WallBand::Unsupported,
                 (Some(band), false) => band,

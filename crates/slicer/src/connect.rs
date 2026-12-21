@@ -8,9 +8,13 @@
 //! Coordinates stay in the local micrometre kernel. Whole-chain routing,
 //! machine policy and G-code are independent downstream stages.
 mod sweep;
-pub(crate) use sweep::{bridge_turns, solid_turns};
+pub(crate) use sweep::{BridgeGrid, bridge_turns, fitted_turns, solid_turns};
 
-use crate::{InfillPaths, Point, Regions, Segment, WallPaths, stages::Rectilinear};
+use crate::{
+    InfillPaths, Point, Regions, Segment, WallPaths,
+    geometry::{FineRegions, FinePolygons},
+    stages::Rectilinear,
+};
 use pipeline::{Artifact, LayerPort, Result, Stage};
 
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
@@ -62,7 +66,64 @@ pub(crate) struct ConnectInfill {
     pub deviation_um: u32,
 }
 
-type Bounds = Artifact<(Artifact<Regions>, Artifact<WallPaths>)>;
+/// Reused by the contour walk and the next layer's bridge angle vote.
+/// The two insets depend on pitch and fill area, independent of direction,
+/// link length, wall simplification and the order of the finished paths.
+#[derive(Hash)]
+pub struct SparseContours {
+    outer: FineRegions,
+    pub(crate) inner: Artifact<FineRegions>,
+}
+
+impl SparseContours {
+    /// Counts for the Slices inspector, before projection to paths.
+    pub fn rings(&self) -> (usize, usize) {
+        (
+            self.outer.working_rings().len(),
+            self.inner.working_rings().len(),
+        )
+    }
+    pub fn turns_fingerprint(&self) -> pipeline::Fingerprint {
+        self.inner.fingerprint()
+    }
+}
+
+#[derive(Hash)]
+struct Inset {
+    outer: i64,
+    inner: i64,
+}
+impl Stage for Inset {
+    type Input = Regions;
+    type Output = SparseContours;
+    const NAME: &'static str = "Sparse contours";
+    fn settings(&self) -> String {
+        format!(
+            "Free ends {} µm · turns {} µm · 10 nm grid",
+            self.outer,
+            self.outer + self.inner
+        )
+    }
+    fn run(&self, area: &Regions) -> Result<SparseContours> {
+        let outer = FinePolygons::new(area).grow(-self.outer as f64)?;
+        let inner = outer.grow(-self.inner as f64)?;
+        Ok(SparseContours {
+            outer: outer.grid(),
+            inner: Artifact::new(inner.grid()),
+        })
+    }
+    fn bytes(out: &SparseContours) -> usize {
+        size_of::<SparseContours>() + out.outer.bytes() + out.inner.bytes()
+    }
+}
+
+type Bounds = Artifact<(Artifact<SparseContours>, Artifact<WallPaths>)>;
+
+pub(crate) struct SparseLines {
+    pub clips: LayerPort<InfillPaths>,
+    pub connected: LayerPort<ConnectedInfill>,
+    pub contours: Option<LayerPort<SparseContours>>,
+}
 
 impl ConnectInfill {
     pub fn build(
@@ -71,21 +132,41 @@ impl ConnectInfill {
         walls: &LayerPort<WallPaths>,
         first: Self,
         rest: Self,
-    ) -> LayerPort<ConnectedInfill> {
+    ) -> SparseLines {
         if rest.settings == InfillConnections::Separate {
-            return clips.map(SeparateStrokes);
+            return SparseLines {
+                clips: clips.clone(),
+                connected: clips.map(SeparateStrokes),
+                contours: None,
+            };
         }
         // A single stroke still needs both offsets. Only empty layers
         // can ignore the boundary and simplified walls altogether.
-        clips
-            .zip(&area.zip(walls))
+        let contours = area
+            .zip(clips)
+            .derive("Contour demand", |(area, clips)| {
+                if clips.segments.is_empty() {
+                    Artifact::default()
+                } else {
+                    area.clone()
+                }
+            })
+            .select("Sparse boundary", |r| r)
+            .map_first(first.inset(), rest.inset());
+        let connected = clips
+            .zip(&contours.zip(walls))
             .derive("Turn candidates", |(paths, bounds)| {
                 (
                     paths.clone(),
                     (!paths.segments.is_empty()).then(|| bounds.clone()),
                 )
             })
-            .map_first(first, rest)
+            .map_first(first, rest);
+        SparseLines {
+            clips: clips.clone(),
+            connected,
+            contours: Some(contours),
+        }
     }
 }
 
@@ -126,6 +207,11 @@ impl ConnectInfill {
         }
     }
 
+    fn inset(&self) -> Inset {
+        let (outer, inner) = self.offsets();
+        Inset { outer, inner }
+    }
+
     fn offsets(&self) -> (i64, i64) {
         // The sparse mask already includes wall overlap. The two distances
         // are successive offsets from that boundary, not absolute insets.
@@ -138,7 +224,7 @@ impl Stage for ConnectInfill {
     type Input = (Artifact<InfillPaths>, Option<Bounds>);
     type Output = ConnectedInfill;
     const NAME: &'static str = "Connect infill";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 5;
 
     fn settings(&self) -> String {
         let cap = self
@@ -156,7 +242,7 @@ impl Stage for ConnectInfill {
         let Some(bounds) = bounds else {
             return SeparateStrokes.run(lines);
         };
-        sweep::connect(self, lines, &bounds.0, &bounds.1)
+        sweep::walk_sparse(self, lines, &bounds.0, &bounds.1)
     }
 
     fn bytes(out: &ConnectedInfill) -> usize {
@@ -205,6 +291,39 @@ mod tests {
     }
 
     #[test]
+    fn fitted_rows_test_the_half_micron_before_projecting_the_turn() {
+        let line = Line {
+            width_um: 420,
+            pitch_um: 377,
+        };
+        let area = vec![rect([0, 0], [1000, 4000])];
+        let walks = |x| {
+            let clips = InfillPaths {
+                runs: vec![],
+                width_um: line.width_um,
+                segments: vec![[[434, 0], [434, 4000]], [[x, 0], [x, 4000]]],
+            };
+            fitted_turns(
+                &clips,
+                &area,
+                &WallPaths { loops: vec![] },
+                line,
+                line,
+                0,
+                false,
+            )
+            .unwrap()
+        };
+        // The contour at x = 811.5 µm lies between the two possible rows.
+        let inside = walks(811);
+        assert_eq!(inside.turns, 1);
+        assert!(inside.segments().any(|[a, b]| a[0] == 811 && b[0] == 811));
+        let outside = walks(812);
+        assert_eq!(outside.turns, 0);
+        assert!(outside.segments().all(|[a, b]| a[0] == 434 && b[0] == 434));
+    }
+
+    #[test]
     fn studio_limit_is_only_active_above_eighty_percent() {
         assert_eq!(stage(80).limit(), None);
         assert_eq!(stage(81).limit(), Some(1200.));
@@ -234,6 +353,28 @@ mod tests {
             assert_eq!(paths.turns, 0);
             assert_eq!(paths.chains.len(), 2);
         }
+    }
+
+    #[test]
+    fn keeps_an_acute_sparse_return_between_the_two_miter_limits() {
+        // The narrow end of this pocket has a miter ratio of sqrt(5).
+        // A limit of two would bevel it into a pair of different guides.
+        let area = vec![vec![
+            [0, 2000],
+            [4000, 0],
+            [6000, 0],
+            [6000, 4000],
+            [4000, 4000],
+        ]];
+        let clips = InfillPaths {
+            runs: Vec::new(),
+            width_um: 400,
+            segments: vec![[[2000, 1000], [6000, 1000]], [[2000, 3000], [6000, 3000]]],
+        };
+        let paths =
+            sweep::connect(&stage(20), &clips, &area, &WallPaths { loops: vec![] }).unwrap();
+        assert_eq!(paths.turns, 1);
+        assert!(paths.chains[0].contains(&[447, 2000]));
     }
 
     #[test]

@@ -70,6 +70,7 @@ fn original_gaps_own_decisions_even_after_wiping_and_lifting() {
     let decisions = r.run.output(&t.decisions).unwrap();
     let audit = r.transfer_audit().unwrap();
     assert!(audit.wipes > 0 && audit.slopes > 0 && audit.spirals > 0);
+    assert!(audit.loop_wipes > 0 && audit.loop_wipes < audit.wipes);
     assert_eq!(audit.gaps, routes.len());
     assert_eq!(audit.pairs, r.machine.retraction.pairs());
     assert_eq!(audit.pairs, audit.wipes);
@@ -130,6 +131,55 @@ fn original_gaps_own_decisions_even_after_wiping_and_lifting() {
     );
     assert_eq!(direct.run.value.volume_mm3, r.run.value.volume_mm3);
     assert_eq!(direct.machine.retraction.pairs(), audit.pairs);
+}
+
+#[test]
+fn monotonic_pass_ownership_survives_wipe_edits_and_reuses_clipping() {
+    let engine = Slicer::default();
+    let plate = block();
+    let mut p = settings();
+    p.bead_shape = slicer::BeadShape::Rounded;
+    p.machine.speed.gap_mm_s = 120;
+    p.surfaces = Some(slicer::SurfaceSettings {
+        monotonic_lines: true,
+        ..Default::default()
+    });
+    let base = preview(&engine, &plate, p);
+    let plan = base.run.output(&base.plan.deposits).unwrap();
+    assert!(plan.top_passes.iter().any(|r| r.len() > 1));
+    for range in &plan.top_passes {
+        let rows = &plan.deposits[range.clone()];
+        assert!(
+            rows.iter()
+                .all(|m| m.kind == MoveKind::Line(slicer::Fill::Top)
+                    && m.layer == rows[0].layer
+                    && m.object == rows[0].object)
+        );
+    }
+    p.wipe.distance_um = 500;
+    let revised = preview(&engine, &plate, p);
+    let b = &revised.plan.branches[0];
+    let t = revised.plan.transfer_policy.as_ref().unwrap();
+    for port in [
+        &b.top_raster.as_ref().unwrap().rows.node,
+        &b.order.node,
+        &revised.plan.deposits.node,
+        &t.decisions.node,
+    ] {
+        assert_eq!(revised.run.stats(port).computed, 0, "{}", port.name);
+    }
+    assert_eq!(
+        revised.run.stats(&t.wipes.as_ref().unwrap().node).computed,
+        1
+    );
+    assert_eq!(
+        revised
+            .run
+            .output(&revised.plan.deposits)
+            .unwrap()
+            .fingerprint(),
+        plan.fingerprint()
+    );
 }
 
 #[test]
@@ -328,6 +378,24 @@ fn base_width_only_drives_non_bed_masks_and_wipe_edits_reuse_crossings() {
     let t = shorter.plan.transfer_policy.as_ref().unwrap();
     assert_eq!(shorter.run.stats(&t.crossings.as_ref().unwrap().node).computed, 0);
     assert_eq!(shorter.run.stats(&t.routes.node).computed, 1);
+    assert_eq!(
+        shorter.run.stats(&t.wipes.as_ref().unwrap().node).computed,
+        1
+    );
+    assert_eq!(shorter.run.stats(&t.decisions.node).computed, 0);
+    assert_eq!(shorter.run.stats(&shorter.plan.deposits.node).computed, 0);
+    assert_eq!(
+        shorter
+            .run
+            .output(&shorter.plan.deposits)
+            .unwrap()
+            .fingerprint(),
+        edited
+            .run
+            .output(&edited.plan.deposits)
+            .unwrap()
+            .fingerprint()
+    );
 
     p.widths.outer_um = 430;
     p.widths.first_um = Some(500);

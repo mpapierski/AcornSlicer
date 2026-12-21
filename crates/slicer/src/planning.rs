@@ -1,6 +1,7 @@
 //! FDM motion planning. The local stage refers to immutable geometry by
 //! index. Place deposits, plan transfers, then expand the agreed XYZ routes.
 mod islands;
+mod monotonic;
 pub(crate) mod studio;
 pub(crate) mod routes;
 use crate::{InfillPaths, LayerId, PlatePaths, Point, Segment, WallPaths, WallStart};
@@ -13,9 +14,12 @@ pub struct Planning {
     pub job: crate::JobSettings,
     pub acceleration: crate::AccelerationSettings,
     pub plane_side: mesh::PlaneSide,
+    /// Per-layer morphological closing after cutting. Zero leaves open cracks.
+    pub slice_closing_radius_um: u32,
     pub bridges: crate::BridgeSettings,
     /// Studio Classic offsets and variable-width residual paths.
     pub classic: Option<crate::ClassicSettings>,
+    pub surfaces: Option<crate::SurfaceSettings>,
     pub vertical_shell: crate::VerticalShell,
     pub detect_narrow_internal_solid_infill: bool,
     pub detect_floating_vertical_shell: bool,
@@ -35,6 +39,8 @@ pub struct Planning {
     pub seam_placement_away_from_overhangs: bool,
     /// Resolved length to trim from the end of each wall. Zero keeps loops closed.
     pub seam_gap_um: u32,
+    /// Deposited winding, independent of routing and contour orientation.
+    pub loop_direction: crate::LoopDirection,
     pub routing: Routing,
     pub sequence: Sequence,
     pub travel: Travel,
@@ -111,7 +117,7 @@ pub enum Fill {
     Sparse,
 }
 
-/// One continuous path. Walls always follow their original winding.
+/// One continuous path. Walls follow the selected traversal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LocalPath {
     Wall {
@@ -119,7 +125,13 @@ pub enum LocalPath {
         /// First directed source edge. See PlacedPaths::wall_starts for the exact endpoints.
         seam: usize,
     },
-    /// Sparse, solid, gap and thin wall indices address whole polylines.
+    /// Directed vertex indices on one open gap centreline.
+    GapRun {
+        index: usize,
+        from: usize,
+        to: usize,
+    },
+    /// Address a whole stroke or polyline, including unsplit gap and thin wall paths.
     Line {
         fill: Fill,
         index: usize,
@@ -137,6 +149,7 @@ pub(crate) struct LayerPaths {
     /// Only contact checks need this projection, and only if a split or gap
     /// changed the deposited pieces. Pure rotations share the original audit.
     pub wall_cuts: Option<Artifact<Vec<WallStart>>>,
+    pub wall_beads: Artifact<crate::WallBeads>,
     pub gaps: Artifact<crate::GapPaths>,
     pub sparse: Artifact<crate::ConnectedInfill>,
     pub top: Artifact<InfillPaths>,
@@ -163,12 +176,19 @@ impl LayerPaths {
                 [p[0], *p.last().unwrap()]
             }
             Fill::InternalBridge | Fill::Bridge => {
-                let lines = if fill == Fill::Bridge { external } else { internal };
+                let lines = if fill == Fill::Bridge {
+                    external
+                } else {
+                    internal
+                };
                 let p = &lines.paths[index].points;
                 [p[0], *p.last().unwrap()]
             }
             Fill::Top => top.segments[index],
-            Fill::Bottom => bottom.segments[index],
+            Fill::Bottom => {
+                let (edges, _) = bottom.run(index);
+                [edges[0][0], edges.last().unwrap()[1]]
+            }
             Fill::Solid => {
                 let p = &solids.paths[index].points;
                 [p[0], *p.last().unwrap()]
@@ -187,20 +207,21 @@ impl LayerPaths {
         let mut gaps = Vec::new();
         let mut previous = None;
         for &path in order {
-            let LocalPath::Line {
-                fill,
-                index,
-                reverse,
-            } = path
-            else {
-                previous = None;
-                continue;
+            let [start, end] = match path {
+                LocalPath::GapRun { index, from, to } => {
+                    let p = &self.gaps.paths[index].points;
+                    [p[from], p[to]]
+                }
+                LocalPath::Line {
+                    fill,
+                    index,
+                    reverse,
+                } if fill != Fill::ThinWall => self.line_ends(fill, index, reverse),
+                _ => {
+                    previous = None;
+                    continue;
+                }
             };
-            if fill == Fill::ThinWall {
-                previous = None;
-                continue;
-            }
-            let [start, end] = self.line_ends(fill, index, reverse);
             if let Some(from) = previous
                 && from != start
             {
@@ -212,36 +233,41 @@ impl LayerPaths {
     }
 }
 
-/// Both policies keep wall seams and whole chains. Shorter also selects
+/// All policies keep wall seams and whole chains. Shorter also selects
 /// among local alternatives in scheduled plate order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Routing {
     Scanlines,
     #[default]
     Shorter,
+    /// Chain slice contours, then route the walls and fill of each island locally.
+    Studio,
 }
 
 #[derive(Hash)]
 pub(crate) struct OrderPaths {
-    pub routing: Routing,
+    pub shorter: bool,
 }
 
+pub(crate) type RoutingInput = (
+    Artifact<LayerPaths>,
+    Artifact<(Artifact<crate::WallNesting>, Artifact<Vec<WallStart>>)>,
+);
 impl Stage for OrderPaths {
-    type Input = (
-        Artifact<LayerPaths>,
-        Artifact<(Artifact<crate::WallNesting>, Artifact<Vec<WallStart>>)>,
-    );
+    type Input = (Artifact<RoutingInput>, Artifact<Vec<usize>>);
     type Output = LocalOrder;
     const NAME: &'static str = "Order paths";
-    const VERSION: u32 = 9;
+    const VERSION: u32 = 15;
     fn settings(&self) -> String {
-        let policy = match self.routing {
-            Routing::Scanlines => "alternating scanlines",
-            Routing::Shorter => "directed nested walls · island infill · open solids by pass",
+        let policy = if self.shorter {
+            "directed nested walls · island infill · open solids by pass"
+        } else {
+            "alternating scanlines"
         };
         format!("Inner walls first · {policy}")
     }
-    fn run(&self, (input, layout): &Self::Input) -> Result<LocalOrder> {
+    fn run(&self, (base, islands): &Self::Input) -> Result<LocalOrder> {
+        let (input, layout) = &**base;
         let (nesting, starts) = &**layout;
         let LayerPaths {
             walls,
@@ -262,7 +288,8 @@ impl Stage for OrderPaths {
                 seam: starts[index].edge,
             });
         }
-        for (index, path) in input.gaps.paths.iter().enumerate() {
+        let attached = input.gaps.paths.len() - input.gaps.top_count;
+        for (index, path) in input.gaps.paths[..attached].iter().enumerate() {
             order.push(LocalPath::Line {
                 fill: path.fill(),
                 index,
@@ -272,10 +299,26 @@ impl Stage for OrderPaths {
         // Clipping around holes can split a scanline. Reverse the order of
         // its fragments as well as their directions on every other row.
         for (fill, lines) in [(Fill::Bridge, external), (Fill::InternalBridge, internal)] {
-            scanlines(&mut order, fill, &lines.paths, |p| [p.points[0], p.points[1]]);
+            scanlines(&mut order, fill, &lines.paths, |p| {
+                [p.points[0], p.points[1]]
+            });
         }
-        for (fill, lines) in [(Fill::Bottom, bottom), (Fill::Top, top)] {
-            scanlines(&mut order, fill, &lines.segments, |s| *s);
+        if bottom.runs.is_empty() {
+            scanlines(&mut order, Fill::Bottom, &bottom.segments, |s| *s);
+        } else {
+            order.extend((0..bottom.runs.len()).map(|index| LocalPath::Line {
+                fill: Fill::Bottom,
+                index,
+                reverse: false,
+            }));
+        }
+        if !islands.is_empty() || input.gaps.top_count > 0 {
+            let at = order
+                .last()
+                .map_or([0, 0], |&path| Candidate::new(path, input, starts).end);
+            monotonic::append(&mut order, at, top, islands, &input.gaps);
+        } else {
+            scanlines(&mut order, Fill::Top, &top.segments, |s| *s);
         }
         for index in 0..solids.paths.len() {
             order.push(LocalPath::Line {
@@ -287,8 +330,8 @@ impl Stage for OrderPaths {
         scanlines(&mut order, Fill::Sparse, &sparse.chains, |path| {
             [path[0], path[1]]
         });
-        if self.routing == Routing::Shorter {
-            shorten(&mut order, input, nesting, starts);
+        if self.shorter {
+            shorten(&mut order, input, nesting, starts, !islands.is_empty());
         }
         Ok(order)
     }
@@ -332,6 +375,8 @@ fn scanlines<T>(
 /// An open fill line can be printed in either direction.
 #[derive(Clone, Copy)]
 struct Candidate {
+    /// Monotonic residuals and directed loops cannot enter the reversible gap pool.
+    fixed_gap: bool,
     path: LocalPath,
     start: Point,
     end: Point,
@@ -341,13 +386,26 @@ impl Candidate {
     fn new(path: LocalPath, input: &LayerPaths, starts: &[WallStart]) -> Self {
         let [start, end] = match path {
             LocalPath::Wall { index, .. } => [starts[index].entry, starts[index].exit],
+            LocalPath::GapRun { index, from, to } => {
+                let p = &input.gaps.paths[index].points;
+                [p[from], p[to]]
+            }
             LocalPath::Line {
                 fill,
                 index,
                 reverse,
             } => input.line_ends(fill, index, reverse),
         };
-        Self { path, start, end }
+        let fixed_gap = matches!(path,
+            LocalPath::Line { fill: Fill::Gap | Fill::ThinWall, index, .. }
+            if input.gaps.paths[index].from_loop || index >= input.gaps.paths.len() - input.gaps.top_count
+        );
+        Self {
+            path,
+            start,
+            end,
+            fixed_gap,
+        }
     }
     fn solid_index(&self) -> Option<usize> {
         match self.path {
@@ -361,10 +419,12 @@ impl Candidate {
     }
 
     fn reverse(&mut self) {
-        if let LocalPath::Line { reverse, .. } = &mut self.path {
-            *reverse = !*reverse;
-            std::mem::swap(&mut self.start, &mut self.end);
+        match &mut self.path {
+            LocalPath::Wall { .. } => return,
+            LocalPath::Line { reverse, .. } => *reverse = !*reverse,
+            LocalPath::GapRun { from, to, .. } => std::mem::swap(from, to),
         }
+        std::mem::swap(&mut self.start, &mut self.end);
     }
 }
 
@@ -390,7 +450,7 @@ fn nearest(paths: &mut [Candidate], mut at: Point) {
             for (j, p) in batch.iter().enumerate().skip(i) {
                 let forward = squared(at, p.start);
                 let back = match p.path {
-                    LocalPath::Line { .. } => squared(at, p.end),
+                    LocalPath::Line { .. } | LocalPath::GapRun { .. } => squared(at, p.end),
                     LocalPath::Wall { .. } => forward,
                 };
                 best = best.min((forward.min(back), j, back < forward));
@@ -409,6 +469,7 @@ fn shorten(
     input: &LayerPaths,
     nesting: &crate::WallNesting,
     starts: &[WallStart],
+    monotonic: bool,
 ) {
     // Preserve both visit endpoints, including orientation. This makes the
     // comparison independent of placement, adjacent layers and print order.
@@ -423,8 +484,22 @@ fn shorten(
     let mut at = paths[0].end;
     let walls = &input.walls.loops;
     let last = paths.len() - 1;
-    for group in paths[1..last].chunk_by_mut(|a, b| same_role(a.path, b.path, walls)) {
-        if group[0].solid_index().is_none() {
+    let free = |p: &Candidate| {
+        !p.fixed_gap
+            && match p.path {
+                LocalPath::Line {
+                    fill: Fill::Top, ..
+                } => !monotonic,
+                LocalPath::Line {
+                    fill: Fill::Bottom, ..
+                } => input.bottom.runs.is_empty(),
+                _ => p.solid_index().is_none(),
+            }
+    };
+    for group in
+        paths[1..last].chunk_by_mut(|a, b| free(a) && free(b) && same_role(a.path, b.path, walls))
+    {
+        if free(&group[0]) {
             nearest(group, at);
         }
         at = group.last().unwrap().end;
@@ -436,9 +511,11 @@ fn shorten(
         }
     }
     untangle(&mut paths, |a, b| {
-        a.solid_index().is_none() && same_role(a.path, b.path, walls)
+        free(a) && free(b) && same_role(a.path, b.path, walls)
     });
+    islands::chain_openings(&mut paths, &input.solids);
     shorten_solids(&mut paths, &input.solids);
+    islands::order_solids(&mut paths, &input.solids);
     islands::improve(&mut paths, input, nesting);
     if before - travel_length(&paths) > 1e-6 {
         for (original, p) in order.iter_mut().zip(paths) {
@@ -449,7 +526,7 @@ fn shorten(
 
 // Adapted from Bambu Studio v02.09.02.62, FillFloatingConcentric.cpp
 // (toplogic_sort_extruisons). Studio chooses the nearest available path
-// subject to inset dependencies. Our offset kernel emits those passes in
+// subject to inset dependencies. The shell generator emits those passes in
 // order, so only open fragments of the current pass are available. A loop
 // stays fixed even though seam clipping left distinct endpoints.
 fn shorten_solids(paths: &mut [Candidate], solids: &crate::SolidPaths) {
@@ -458,7 +535,7 @@ fn shorten_solids(paths: &mut [Candidate], solids: &crate::SolidPaths) {
     }
     let pass = |p: &Candidate| {
         let s = &solids.paths[p.solid_index()?];
-        (!s.from_loop).then_some(s.pass)
+        s.reversible().then_some(s.pass)
     };
     let mut trial = Vec::new();
     let last = paths.len() - 1;
@@ -621,13 +698,27 @@ impl Stage for Sequence {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MoveKind {
     Travel,
-    Wall { depth: u8 },
+    Wall {
+        depth: u8,
+    },
+    /// A Classic perimeter printed with the external bridge cross section.
+    /// Keep the nominal inner width for volume before footprint rounding.
+    OverhangWall {
+        depth: u8,
+        nominal_um: u32,
+    },
     Line(Fill),
 }
 
 impl MoveKind {
+    pub fn wall_depth(self) -> Option<u8> {
+        match self {
+            Self::Wall { depth } | Self::OverhangWall { depth, .. } => Some(depth),
+            _ => None,
+        }
+    }
     pub fn is_wall(self) -> bool {
-        matches!(self, Self::Wall { .. } | Self::Line(Fill::ThinWall))
+        self.wall_depth().is_some() || self == Self::Line(Fill::ThinWall)
     }
     pub fn is_fill(self) -> bool {
         matches!(self, Self::Line(fill) if fill != Fill::ThinWall)
@@ -708,6 +799,70 @@ pub struct DepositPlan {
     pub start: Option<Position>,
     pub deposits: Vec<Move>,
     pub gaps: Artifact<Vec<Gap>>,
+    /// Half-open deposit ranges, one per printed perimeter, in visit order.
+    /// Two touching paths can have no intervening gap. Keep actual loop
+    /// identity independent of the transfer policy and gap fingerprint.
+    pub wall_loops: Vec<std::ops::Range<usize>>,
+    /// VariableWidth.cpp promotes a closed gap or thin wall to an
+    /// ExtrusionLoop before seam clipping. Preserve that provenance
+    /// separately from perimeters and from nearby open endpoints.
+    pub variable_loops: Vec<std::ops::Range<usize>>,
+    /// Contiguous ranges of single-segment monotonic top rows, split
+    /// at pass boundaries and intervening features, including gap fill.
+    pub top_passes: Vec<std::ops::Range<usize>>,
+    /// Sorted deposit indices of extrusion entities, including touching
+    /// paths. Separate from gaps so a split never implies a transfer.
+    pub extrusion_starts: Vec<usize>,
+}
+
+impl DepositPlan {
+    /// Studio's VariableWidth.cpp groups complete loops, but gives each
+    /// constant-width run of an open line its own ExtrusionPath. Preserve
+    /// those boundaries even when the next path starts at the same XY.
+    pub(crate) fn record_extrusion(&mut self, start: usize, looped: bool) {
+        let path = &self.deposits[start..];
+        if path.is_empty() {
+            return;
+        }
+        self.extrusion_starts.push(start);
+        if looped {
+            let range = start..self.deposits.len();
+            match path[0].kind {
+                MoveKind::Line(Fill::Gap | Fill::ThinWall) => self.variable_loops.push(range),
+                kind if kind.wall_depth().is_some() => self.wall_loops.push(range),
+                _ => {}
+            }
+        } else {
+            for (i, [a, b]) in path.array_windows().enumerate() {
+                if a.width_um != b.width_um || a.kind != b.kind {
+                    self.extrusion_starts.push(start + i + 1);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn extrusion_before(&self, end: usize) -> Option<usize> {
+        let n = self.extrusion_starts.partition_point(|&i| i < end);
+        n.checked_sub(1).map(|i| self.extrusion_starts[i])
+    }
+
+    pub(crate) fn top_pass_before(&self, end: usize) -> Option<usize> {
+        let i = self.top_passes.partition_point(|r| r.end < end);
+        self.top_passes
+            .get(i)
+            .filter(|r| r.start < end)
+            .map(|r| r.start)
+    }
+
+    pub(crate) fn loop_ending_at(&self, end: usize) -> Option<usize> {
+        let loops = match self.deposits.get(end.checked_sub(1)?)?.kind {
+            MoveKind::Line(Fill::Gap | Fill::ThinWall) => &self.variable_loops,
+            kind if kind.wall_depth().is_some() => &self.wall_loops,
+            _ => return None,
+        };
+        let i = loops.binary_search_by_key(&end, |r| r.end).ok()?;
+        Some(loops[i].start)
+    }
 }
 
 impl crate::PlacedPaths {
@@ -726,7 +881,30 @@ impl crate::PlacedPaths {
                     let wall = &self.walls[layer.0].loops[index];
                     let start = self.wall_starts[layer.0][index];
                     for [a, b] in start.pieces(wall) {
-                        extrude(a, b, MoveKind::Wall { depth: wall.depth }, wall.width_um);
+                        let (kind, width) = self.wall_beads[layer.0].strand(wall, [a, b]);
+                        extrude(a, b, kind, width);
+                    }
+                }
+                LocalPath::GapRun { index, from, to } => {
+                    let p = &self.gap_paths[layer.0].paths[index];
+                    if from < to {
+                        for i in from..to {
+                            extrude(
+                                p.points[i],
+                                p.points[i + 1],
+                                MoveKind::Line(Fill::Gap),
+                                p.widths_um[i],
+                            );
+                        }
+                    } else {
+                        for i in (to..from).rev() {
+                            extrude(
+                                p.points[i + 1],
+                                p.points[i],
+                                MoveKind::Line(Fill::Gap),
+                                p.widths_um[i],
+                            );
+                        }
                     }
                 }
                 LocalPath::Line {
@@ -763,7 +941,7 @@ impl crate::PlacedPaths {
                             Fill::Solid
                         };
                         let (a, b) = if reverse { (b, a) } else { (a, b) };
-                        extrude(a, b, MoveKind::Line(role), path.width_um);
+                        extrude(a, b, MoveKind::Line(role), path.edge_width_um(i));
                     }
                 }
                 LocalPath::Line {
@@ -771,6 +949,19 @@ impl crate::PlacedPaths {
                     index,
                     reverse,
                 } => {
+                    if fill == Fill::Bottom {
+                        let (edges, width) = self.bottom_skin[layer.0].run(index);
+                        if reverse {
+                            for &[a, b] in edges.iter().rev() {
+                                extrude(b, a, MoveKind::Line(fill), width);
+                            }
+                        } else {
+                            for &[a, b] in edges {
+                                extrude(a, b, MoveKind::Line(fill), width);
+                            }
+                        }
+                        continue;
+                    }
                     let (path, width) = match fill {
                         Fill::VerticalShell | Fill::FloatingShell | Fill::Solid => {
                             unreachable!("solid paths handled separately")
@@ -778,7 +969,7 @@ impl crate::PlacedPaths {
                         Fill::Gap | Fill::ThinWall => {
                             unreachable!("variable paths handled separately")
                         }
-                        Fill::Bottom => self.bottom_skin[layer.0].stroke(index),
+                        Fill::Bottom => unreachable!("bottom runs handled above"),
                         Fill::InternalBridge => self.internal_bridges[layer.0].stroke(index),
                         Fill::Bridge => self.external_bridges[layer.0].stroke(index),
                         Fill::Top => self.top_skin[layer.0].stroke(index),
@@ -808,7 +999,7 @@ impl Stage for PlaceDeposits {
     type Input = (Artifact<PlatePaths>, Artifact<Schedule>);
     type Output = DepositPlan;
     const NAME: &'static str = "Deposits";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 10;
     fn settings(&self) -> String {
         "Ordered deposits and transfer endpoints in plate coordinates".into()
     }
@@ -821,45 +1012,92 @@ impl Stage for PlaceDeposits {
             let z = span.end as i64;
             let [dx, dy] = part.offset().map(|mm| (mm as f64 * 1000.).round() as i64);
             let world = |[x, y]: Point| [x + dx, y + dy, z];
-            let extrude = |a: Point, b: Point, kind, width_um| {
-                let m = Move {
-                    to: world(b),
-                    kind,
-                    width_um,
-                    height_um: (span.end - span.start) as u32,
-                    object: part.id,
-                    layer,
+            let mut last_top = None;
+            for path in part.order[layer.0].iter() {
+                let first = plan.deposits.len();
+                let extrude = |a: Point, b: Point, kind, width_um| {
+                    let m = Move {
+                        to: world(b),
+                        kind,
+                        width_um,
+                        height_um: (span.end - span.start) as u32,
+                        object: part.id,
+                        layer,
+                    };
+                    let start = world(a);
+                    if start == m.to {
+                        return;
+                    }
+                    plan.start.get_or_insert(start);
+                    if let Some(prev) = plan.deposits.last()
+                        && prev.to != start
+                    {
+                        let fill_pair = (prev.kind.is_fill()
+                            && m.kind.is_fill()
+                            && prev.object == m.object
+                            && prev.layer == layer
+                            && prev.to[2] == start[2])
+                            .then_some((m.object, layer));
+                        gaps.push(Gap {
+                            before_deposit: plan.deposits.len(),
+                            from: prev.to,
+                            to: start,
+                            fill_pair,
+                        });
+                    }
+                    plan.deposits.push(m);
                 };
-                let start = world(a);
-                if start == m.to {
-                    return;
+                part.for_each_segment(layer, std::slice::from_ref(path), extrude);
+                let looped = match *path {
+                    LocalPath::Wall { .. } => true,
+                    LocalPath::Line {
+                        fill: Fill::Gap | Fill::ThinWall,
+                        index,
+                        ..
+                    } => part.gap_paths[layer.0].paths[index].from_loop,
+                    // Concentric fills clip the seam before variable-width
+                    // conversion. A clipped loop is an open extrusion here.
+                    LocalPath::Line {
+                        fill: Fill::Solid,
+                        index,
+                        ..
+                    } => {
+                        let p = &part.solid_paths[layer.0].paths[index].points;
+                        p.first() == p.last()
+                    }
+                    _ => false,
+                };
+                plan.record_extrusion(first, looped);
+                let top = match *path {
+                    LocalPath::Line {
+                        fill: Fill::Top,
+                        index,
+                        ..
+                    } if plan.deposits.len() == first + 1 => {
+                        part.top_skin[layer.0].runs.get(index).map(|run| run.pass)
+                    }
+                    _ => None,
+                };
+                if let Some(pass) = top {
+                    if last_top == Some(pass) {
+                        plan.top_passes.last_mut().unwrap().end = first + 1;
+                    } else {
+                        plan.top_passes.push(first..first + 1);
+                    }
                 }
-                plan.start.get_or_insert(start);
-                if let Some(prev) = plan.deposits.last()
-                    && prev.to != start
-                {
-                    let fill_pair = (prev.kind.is_fill()
-                        && m.kind.is_fill()
-                        && prev.object == m.object
-                        && prev.layer == layer
-                        && prev.to[2] == start[2])
-                        .then_some((m.object, layer));
-                    gaps.push(Gap {
-                        before_deposit: plan.deposits.len(),
-                        from: prev.to,
-                        to: start,
-                        fill_pair,
-                    });
-                }
-                plan.deposits.push(m);
-            };
-            part.for_each_segment(layer, &part.order[layer.0], extrude);
+                last_top = top;
+            }
         }
         plan.gaps = Artifact::new(gaps);
         Ok(plan)
     }
     fn bytes(out: &DepositPlan) -> usize {
-        out.deposits.capacity() * size_of::<Move>() + out.gaps.capacity() * size_of::<Gap>()
+        out.deposits.capacity() * size_of::<Move>()
+            + out.gaps.capacity() * size_of::<Gap>()
+            + out.wall_loops.capacity() * size_of::<std::ops::Range<usize>>()
+            + out.variable_loops.capacity() * size_of::<std::ops::Range<usize>>()
+            + out.top_passes.capacity() * size_of::<std::ops::Range<usize>>()
+            + out.extrusion_starts.capacity() * size_of::<usize>()
     }
 }
 
@@ -986,6 +1224,7 @@ mod tests {
     #[test]
     fn a_wall_exit_is_neither_a_possible_entry_nor_a_reversible_path() {
         let wall = |index, start, end| Candidate {
+            fixed_gap: false,
             path: LocalPath::Wall { index, seam: 0 },
             start: [start, 0],
             end: [end, 0],
@@ -1013,14 +1252,18 @@ mod tests {
         let mut add = |pass, from_loop, start, end| {
             let index = solids.paths.len();
             solids.paths.push(crate::SolidPath {
+                component: None,
+                widths_um: Vec::new(),
                 points: vec![start, end],
                 width_um: 420,
                 pass,
                 vertical: true,
+                monotonic: false,
                 from_loop,
                 floating: vec![false],
             });
             paths.push(Candidate {
+                fixed_gap: false,
                 path: LocalPath::Line {
                     fill: Fill::Solid,
                     index,
@@ -1069,21 +1312,26 @@ mod tests {
     fn a_nearer_solid_entry_cannot_buy_a_longer_overall_route() {
         let solids = crate::SolidPaths {
             paths: vec![crate::SolidPath {
+                component: None,
+                widths_um: Vec::new(),
                 points: vec![[100, 0], [0, 0]],
                 width_um: 420,
                 pass: 0,
                 vertical: false,
+                monotonic: false,
                 from_loop: false,
                 floating: vec![false],
             }],
             ..Default::default()
         };
         let anchor = |x| Candidate {
+            fixed_gap: false,
             path: LocalPath::Wall { index: 0, seam: 0 },
             start: [x, 0],
             end: [x, 0],
         };
         let stroke = Candidate {
+            fixed_gap: false,
             path: LocalPath::Line {
                 fill: Fill::Solid,
                 index: 0,
@@ -1100,6 +1348,7 @@ mod tests {
     #[test]
     fn refine_crossing_lines_preserves_each_role_and_all_retraction_thresholds() {
         let path = |index, x, y, u, v| Candidate {
+            fixed_gap: false,
             path: LocalPath::Line {
                 fill: Fill::Top,
                 index,

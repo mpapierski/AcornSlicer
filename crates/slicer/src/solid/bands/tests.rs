@@ -1,0 +1,238 @@
+use super::*;
+use crate::{Ring, bead::Line};
+fn build() -> Build {
+    Build(Generate {
+        line: Line {
+            width_um: 420,
+            pitch_um: 377,
+        },
+        nozzle_um: 400,
+        fitted: true,
+    })
+}
+fn rect(w: i64, h: i64) -> Ring {
+    vec![[0, 0], [w, 0], [w, h], [0, h]]
+}
+
+fn fit(material: Regions) -> Vec<SolidPath> {
+    let a = Artifact::new(material);
+    let inputs = Some((a.clone(), a.clone()));
+    let make = || build().run(&inputs).unwrap();
+    let bands = make();
+    assert_eq!(bands.raw, make().raw);
+    assert_eq!(bands.offset_islands, 0);
+    for p in &bands.raw.paths {
+        assert!(p.points.len() > 1 && p.points.array_windows().all(|[a, b]| a != b));
+        assert_eq!(p.from_loop, p.points.first() == p.points.last());
+        assert_eq!(p.widths_um.len() + 1, p.points.len());
+        assert_eq!(p.widths_um.len(), p.floating.len());
+        assert!(p.widths_um.iter().all(|&w| w > 0));
+        assert!(geometry::covers_path(&a, &p.points).unwrap());
+    }
+    bands.raw.paths
+}
+
+#[test]
+fn parallel_edges_use_matched_pairs_and_one_odd_middle_line() {
+    for (h, expected) in [
+        (300, vec![(false, 383)]),
+        (820, vec![(true, 453)]),
+        (1170, vec![(true, 420), (false, 459)]),
+        (1600, vec![(true, 420), (true, 466)]),
+    ] {
+        let paths = fit(vec![rect(10000, h)]);
+        assert_eq!(paths.len(), expected.len(), "{h}: {paths:?}");
+        for (i, (p, (closed, w))) in paths.iter().zip(expected).enumerate() {
+            assert_eq!(p.from_loop, closed, "{h}: {p:?}");
+            assert!(p.widths_um.iter().all(|&v| v == w), "{h}: {p:?}");
+            assert_eq!((p.component, p.pass), (Some(0), i));
+        }
+    }
+}
+
+#[test]
+fn an_open_middle_line_keeps_its_direction_when_the_contour_origin_changes() {
+    let mut strip = rect(10000, 300);
+    let base = fit(vec![strip.clone()]);
+    assert_eq!(base.len(), 1);
+    let path = &base[0];
+    assert!(!path.from_loop);
+    // The vertical right end is last in the Voronoi sweep. Its preceding
+    // bottom edge owns the centre bead, traversed with that edge on the right.
+    assert!(path.points[0][0] < path.points.last().unwrap()[0]);
+    strip.rotate_left(2);
+    assert_eq!(fit(vec![strip]), base);
+}
+
+#[test]
+fn taper_is_one_reversible_track_with_locally_widened_ends() {
+    let paths = fit(vec![vec![[0, 0], [10000, 0], [10000, 570], [0, 250]]]);
+    assert_eq!(paths.len(), 1);
+    let path = &paths[0];
+    assert!(!path.from_loop);
+    assert!(path.widths_um.iter().all(|w| (383..=613).contains(w)));
+    assert!(
+        path.widths_um.iter().max().unwrap() - path.widths_um.iter().min().unwrap() > 100,
+        "{path:?}"
+    );
+}
+
+#[test]
+fn tapered_strip_changes_from_one_to_two_without_a_duplicate_middle() {
+    let paths = fit(vec![vec![[0, 0], [10000, 0], [10000, 860], [0, 480]]]);
+    let crossings = |x: i64| {
+        paths
+            .iter()
+            .flat_map(|p| p.segments())
+            .filter(|([[a, _], [b, _]], _)| (*a < x) != (*b < x))
+            .count()
+    };
+    assert_eq!(crossings(1000), 1, "{paths:?}");
+    assert_eq!(crossings(9000), 2, "{paths:?}");
+}
+
+#[test]
+fn holes_and_disconnected_material_constrain_every_link() {
+    let mut hole = rect(8000, 4000);
+    for p in &mut hole {
+        p[0] += 1000;
+        p[1] += 1000;
+    }
+    hole.reverse();
+    let other = vec![[10100, 0], [10550, 0], [10550, 6000], [10100, 6000]];
+    let paths = fit(vec![rect(10000, 6000), hole, other]);
+    assert!(paths.iter().any(|p| p.from_loop));
+    assert_ne!(
+        paths.first().unwrap().component,
+        paths.last().unwrap().component
+    );
+}
+
+#[test]
+fn isolated_maximum_and_subminimum_features() {
+    let paths = fit(vec![rect(1170, 1170)]);
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    assert_eq!(paths[1].points.len(), 6);
+    assert!(fit(vec![rect(10000, 90)]).is_empty());
+    assert!(fit(vec![rect(150, 150)]).is_empty());
+}
+
+#[test]
+fn straight_runs_and_reentrant_corners_keep_their_coverage() {
+    let mut edge = vec![
+        [0, 0],
+        [5000, 0],
+        [10000, 0],
+        [10000, 400],
+        [400, 400],
+        [400, 5500],
+        [400, 10000],
+        [0, 10000],
+    ];
+    let paths = fit(vec![edge.clone()]);
+    edge.remove(5);
+    edge.remove(1);
+    assert_eq!(paths, fit(vec![edge]));
+    assert_eq!(paths.len(), 1);
+    assert!(paths[0].points.iter().any(|p| p[0] > 9000));
+    assert!(paths[0].points.iter().any(|p| p[1] > 9000));
+}
+
+#[test]
+fn band_contact_includes_a_shared_edge_but_preserves_a_micron_of_clearance() {
+    let square = |x, y, d| {
+        rect(d, d)
+            .into_iter()
+            .map(|[a, b]| [x + a, y + b])
+            .collect::<Ring>()
+    };
+    let mut hole = square(100, 100, 800);
+    hole.reverse();
+    let lower = geometry::BandContact::new(&[square(0, 0, 1000), hole]);
+    assert!(lower.touches(&[square(1000, 100, 200)]).unwrap());
+    assert!(!lower.touches(&[square(1001, 100, 200)]).unwrap());
+    assert!(!lower.touches(&[square(101, 101, 300)]).unwrap());
+    assert!(lower.touches(&[square(100, 101, 300)]).unwrap());
+    assert!(!lower.touches(&[]).unwrap());
+}
+
+#[test]
+fn floating_order_only_blocks_adjacent_supported_insets() {
+    let path = |depth, odd, x, start, end| junctions::Pass {
+        depth,
+        odd,
+        samples: [start, end]
+            .map(|y| bead::Sample {
+                p: [x, y],
+                spacing: 400.,
+            })
+            .to_vec(),
+    };
+    let lines = [
+        path(0, false, -3000, 0, 500),
+        path(0, false, 5000, 0, 500),
+        path(1, true, -2600, 500, 0),
+        path(1, true, 4600, 0, 500),
+        // Far from the regular contours and one inset deeper than the
+        // odd lines. Neither odd line may impose an ordering constraint.
+        path(2, true, 4200, 500, 0),
+    ];
+    assert_eq!(ordering::floating(&lines), [0, 2, 4, 1, 3]);
+    // The second stroke is nearest, but depends on the third.
+    let lines = [
+        path(0, false, 0, 0, 500),
+        path(0, false, 1800, 0, 500),
+        path(1, false, 1400, 0, 500),
+    ];
+    assert_eq!(ordering::floating(&lines), [0, 1, 2]);
+}
+
+#[test]
+fn taper_subdivision_cannot_consume_the_preceding_constant_bead() {
+    let samples = [300., 300., 390.]
+        .into_iter()
+        .enumerate()
+        .map(|(i, spacing)| bead::Sample {
+            p: [i as i64 * 1000, 0],
+            spacing,
+        })
+        .collect::<Vec<_>>();
+    let (points, widths) = bead::variable(&samples, 43).unwrap();
+    assert_eq!(points, [[0, 0], [1000, 0], [1500, 0], [2000, 0]]);
+    assert_eq!(widths, [343, 366, 411]);
+}
+
+#[test]
+fn shallow_waists_and_bulges_merge_only_within_the_width_and_distance_limits() {
+    for (outer, middle, span, expected) in [
+        (660, 580, 6000, [2, 2, 2]),
+        (580, 660, 6000, [1, 1, 1]),
+        (660, 380, 6000, [2, 1, 2]),
+        (580, 800, 6000, [1, 2, 1]),
+        (660, 580, 105000, [2, 1, 2]),
+    ] {
+        let w = span + 10000;
+        let ring = vec![
+            [0, 0],
+            [w, 0],
+            [w, outer],
+            [w - 3000, outer],
+            [w - 5000, middle],
+            [5000, middle],
+            [3000, outer],
+            [0, outer],
+        ];
+        let paths = fit(vec![ring]);
+        let cuts = [1000, w / 2, w - 1000].map(|x| {
+            paths
+                .iter()
+                .flat_map(|p| p.segments())
+                .filter(|([[a, _], [b, _]], _)| (*a < x) != (*b < x))
+                .count()
+        });
+        assert_eq!(
+            cuts, expected,
+            "outer {outer}, middle {middle}, span {span}"
+        );
+    }
+}

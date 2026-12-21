@@ -42,6 +42,7 @@ pub enum OptionKey {
     ParkLift,
 
     ElephantFoot,
+    SliceClosingRadius,
     WallResolution,
     SeamGap,
     InfillOverlap,
@@ -71,6 +72,13 @@ pub enum OptionKey {
     GapSpeed,
     GapFilter,
     ThinWalls,
+    SingleTopWall,
+    TopAreaThreshold,
+    MinimumSparseArea,
+    MonotonicBottom,
+    MonotonicTop,
+    MonotonicSubTop,
+    SingleFirstWall,
     BridgeAngle,
     BridgeFlow,
     BridgeSpeed,
@@ -112,7 +120,7 @@ pub enum OptionKey {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 84] = [
+    pub const ALL: [OptionKey; 92] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -132,6 +140,7 @@ impl OptionKey {
         OptionKey::LayerHeight,
         OptionKey::FirstLayerHeight,
         Self::FirstWidth,
+        Self::SliceClosingRadius,
         Self::WallResolution,
         Self::SeamGap,
         Self::ElephantFoot,
@@ -159,6 +168,13 @@ impl OptionKey {
         Self::GapSpeed,
         Self::GapFilter,
         Self::ThinWalls,
+        Self::SingleTopWall,
+        Self::TopAreaThreshold,
+        Self::MinimumSparseArea,
+        Self::MonotonicBottom,
+        Self::MonotonicTop,
+        Self::MonotonicSubTop,
+        Self::SingleFirstWall,
         OptionKey::BridgeAngle,
         OptionKey::BridgeFlow,
         OptionKey::BridgeSpeed,
@@ -228,6 +244,7 @@ impl OptionKey {
             },
             Self::InfillOverlap => o.planning.infill_overlap_percent as f32,
             Self::SeamGap => o.planning.seam_gap_um as f32 / 1000.,
+            Self::SliceClosingRadius => o.planning.slice_closing_radius_um as f32 / 1000.,
             Self::WallResolution => o.planning.wall_resolution.max_deviation_um as f32 / 1000.,
             Self::LineWidth => w.base_um as f32 / 1000.,
             Self::OuterWidth => w.outer_um as f32 / 1000.,
@@ -265,6 +282,38 @@ impl OptionKey {
             Self::ThinWalls => {
                 u8::from(o.planning.classic.is_some_and(|s| s.detect_thin_wall)) as f32
             }
+            Self::SingleTopWall => match o.planning.classic.unwrap_or_default().top_one_wall {
+                crate::TopOneWall::Off => 0.,
+                crate::TopOneWall::All => 1.,
+                crate::TopOneWall::Topmost => 2.,
+            },
+            Self::MonotonicSubTop => {
+                u8::from(o.planning.surfaces.is_some_and(|s| s.monotonic_sub_top)) as f32
+            }
+            Self::MonotonicBottom => {
+                u8::from(o.planning.surfaces.is_some_and(|s| s.monotonic_bottom)) as f32
+            }
+            Self::MonotonicTop => {
+                u8::from(o.planning.surfaces.is_some_and(|s| s.monotonic_lines)) as f32
+            }
+            Self::MinimumSparseArea => {
+                o.planning
+                    .surfaces
+                    .unwrap_or_default()
+                    .minimum_sparse_area_milli_mm2 as f32
+                    / 1000.
+            }
+            Self::TopAreaThreshold => {
+                o.planning
+                    .classic
+                    .unwrap_or_default()
+                    .top_area_threshold_percent as f32
+            }
+            Self::SingleFirstWall => u8::from(
+                o.planning
+                    .classic
+                    .is_some_and(|s| s.only_one_wall_first_layer),
+            ) as f32,
             Self::BridgeAngle => o.planning.bridges.angle_degrees as f32,
             Self::BridgeFlow => o.planning.bridges.flow_permille as f32 / 1000.,
             Self::BridgeSpeed => m.speed.bridge_mm_s as f32,
@@ -346,6 +395,9 @@ impl OptionKey {
             Self::InfillOverlap => o.planning.infill_overlap_percent = v.round() as u8,
             Self::ElephantFoot => o.planning.elephant_foot_um = (v * 1000.).round() as u32,
             Self::SeamGap => o.planning.seam_gap_um = (v * 1000.).round() as u32,
+            Self::SliceClosingRadius => {
+                o.planning.slice_closing_radius_um = (v * 1000.).round() as u32
+            }
             Self::WallResolution => {
                 o.planning.wall_resolution.max_deviation_um = (v * 1000.).round() as u32
             }
@@ -385,6 +437,43 @@ impl OptionKey {
             }
             Self::ThinWalls => {
                 o.planning.classic.get_or_insert_default().detect_thin_wall = v != 0.
+            }
+            Self::SingleTopWall => {
+                o.planning.classic.get_or_insert_default().top_one_wall = match v.round() as u8 {
+                    1 => crate::TopOneWall::All,
+                    2 => crate::TopOneWall::Topmost,
+                    _ => crate::TopOneWall::Off,
+                }
+            }
+            Self::MonotonicSubTop => {
+                o.planning
+                    .surfaces
+                    .get_or_insert_default()
+                    .monotonic_sub_top = v >= 0.5
+            }
+            Self::MonotonicBottom => {
+                o.planning.surfaces.get_or_insert_default().monotonic_bottom = v >= 0.5
+            }
+            Self::MonotonicTop => {
+                o.planning.surfaces.get_or_insert_default().monotonic_lines = v >= 0.5
+            }
+            Self::MinimumSparseArea => {
+                o.planning
+                    .surfaces
+                    .get_or_insert_default()
+                    .minimum_sparse_area_milli_mm2 = (v * 1000.).round() as u32
+            }
+            Self::TopAreaThreshold => {
+                o.planning
+                    .classic
+                    .get_or_insert_default()
+                    .top_area_threshold_percent = v.clamp(0., 500.).round() as u16
+            }
+            Self::SingleFirstWall => {
+                o.planning
+                    .classic
+                    .get_or_insert_default()
+                    .only_one_wall_first_layer = v != 0.
             }
             Self::BridgeAngle => o.planning.bridges.angle_degrees = v.round() as u16,
             Self::BridgeFlow => o.planning.bridges.flow_permille = (v * 1000.).round() as u32,

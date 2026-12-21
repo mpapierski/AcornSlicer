@@ -673,6 +673,7 @@ impl Reader<'_> {
             (FirstLayerHeight, "initial_layer_print_height"),
             (Walls, "wall_loops"),
             (ElephantFoot, "elefant_foot_compensation"),
+            (SliceClosingRadius, "slice_closing_radius"),
             (WallResolution, "resolution"),
             (LineWidth, "line_width"),
             (InfillOverlap, "infill_wall_overlap"),
@@ -687,6 +688,13 @@ impl Reader<'_> {
             (GapSpeed, "gap_infill_speed"),
             (GapFilter, "filter_out_gap_fill"),
             (ThinWalls, "detect_thin_wall"),
+            (SingleTopWall, "top_one_wall_type"),
+            (TopAreaThreshold, "top_area_threshold"),
+            (MonotonicBottom, "bottom_surface_pattern"),
+            (MonotonicSubTop, "sub_top_surface_pattern"),
+            (MonotonicTop, "top_surface_pattern"),
+            (MinimumSparseArea, "minimum_sparse_infill_area"),
+            (SingleFirstWall, "only_one_wall_first_layer"),
             (BridgeAngle, "bridge_angle"),
             (BridgeFlow, "bridge_flow"),
             (SkinSpeed, "internal_solid_infill_speed"),
@@ -770,10 +778,55 @@ impl Reader<'_> {
         p.detect_floating_vertical_shell = switch("detect_floating_vertical_shell", studio)?;
         p.seam_placement_away_from_overhangs = switch("seam_placement_away_from_overhangs", false)?;
         let thin = switch("detect_thin_wall", false)?;
+        let first = switch("only_one_wall_first_layer", false)?;
+        p.loop_direction = match self.text("print_in_clockwise", 0).as_deref() {
+            Some("1" | "true") => slicer::LoopDirection::Clockwise,
+            Some("0" | "false") => slicer::LoopDirection::CounterClockwise,
+            None if studio => slicer::LoopDirection::CounterClockwise,
+            None => slicer::LoopDirection::Source,
+            Some(s) => return Err(format!("Invalid print_in_clockwise · {s}")),
+        };
+        let minimum = self.number("minimum_sparse_infill_area", 0, 1000.)?;
+        let monotonic_lines = matches!(
+            self.text("top_surface_pattern", 0).as_deref(),
+            Some("monotonicline")
+        );
+        let monotonic_bottom = matches!(
+            self.text("bottom_surface_pattern", 0).as_deref(),
+            Some("monotonic")
+        );
+        // PrintConfig defaults the supporting solid layer to ipMonotonic.
+        let monotonic_sub_top = self
+            .text("sub_top_surface_pattern", 0)
+            .map_or(studio, |pattern| pattern == "monotonic");
+        if studio || minimum.is_some() || monotonic_lines || monotonic_bottom || monotonic_sub_top {
+            p.surfaces = Some(slicer::SurfaceSettings {
+                minimum_sparse_area_milli_mm2: minimum.unwrap_or(15_000),
+                monotonic_lines,
+                monotonic_bottom,
+                monotonic_sub_top,
+            });
+        }
         let generator = self.text("wall_generator", 0);
         if matches!(generator.as_deref(), Some("classic")) || (studio && generator.is_none()) {
+            let top_one_wall = match self.text("top_one_wall_type", 0).as_deref() {
+                Some("not apply") => slicer::TopOneWall::Off,
+                Some("topmost") => slicer::TopOneWall::Topmost,
+                Some("all top") => slicer::TopOneWall::All,
+                None if studio => slicer::TopOneWall::All,
+                None => slicer::TopOneWall::Off,
+                Some(other) => return Err(format!("Invalid top_one_wall_type · {other}")),
+            };
+            let threshold = self.number("top_area_threshold", 0, 1.)?.unwrap_or(200);
+            if threshold > 500 {
+                return Err("Top area threshold exceeds 500%".into());
+            }
             p.classic = Some(slicer::ClassicSettings {
+                top_one_wall,
+                top_area_threshold_percent: threshold as u16,
+                only_one_wall_first_layer: first,
                 detect_thin_wall: thin,
+                detect_overhang_wall: self.flag("detect_overhang_wall").unwrap_or(studio),
                 filter_out_gap_fill_um: self.number("filter_out_gap_fill", 0, 1000.)?.unwrap_or(0),
             });
         }
@@ -818,6 +871,9 @@ impl Reader<'_> {
         }
         p.bridges.thick_external = self.flag("thick_bridges").unwrap_or(false);
         p.elephant_foot_um = self.number("elefant_foot_compensation", 0, 1000.)?.unwrap_or(0);
+        p.slice_closing_radius_um = self
+            .number("slice_closing_radius", 0, 1000.)?
+            .unwrap_or(if studio { 49 } else { 0 });
         p.wall_resolution.max_deviation_um = self.number("resolution", 0, 1000.)?.unwrap_or(0);
         p.widths = LineWidths {
             base_um: line_width.unwrap_or(if self.vendor == "Bambulab" { 400 } else { base }),

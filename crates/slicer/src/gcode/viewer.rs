@@ -49,6 +49,7 @@ impl Stage for Annotate {
     );
     type Output = ViewerTags;
     const NAME: &'static str = "Viewer tags";
+    const VERSION: u32 = 2;
 
     fn settings(&self) -> String {
         "X1C · layer planes, feature changes and line widths".into()
@@ -85,6 +86,7 @@ impl Stage for Annotate {
                 let role = match m.kind {
                     MoveKind::Travel => continue,
                     kind if kind.is_wall() && walls.next_if_eq(&i).is_some() => "Overhang wall",
+                    MoveKind::OverhangWall { .. } => "Overhang wall",
                     MoveKind::Wall { depth: 0 } => "Outer wall",
                     MoveKind::Wall { .. } => "Inner wall",
                     MoveKind::Line(Fill::Bridge | Fill::InternalBridge) => "Bridge",

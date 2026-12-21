@@ -1,69 +1,71 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Adapted from Bambu Studio v02.09.02.62, PerimeterGenerator::process_classic,
 //! Geometry/MedialAxis.cpp, ExPolygon.cpp and VariableWidth.cpp (Bambu Lab,
-//! Prusa Research and contributors). Distances are on our micrometre grid.
+//! Prusa Research and contributors). Cache the fine offset boundaries privately.
+//! Paths and inspectable masks use the object’s micrometre grid.
+mod arcs;
+pub(crate) use arcs::arc_anchors;
 mod axis;
 mod paths;
+mod top;
 use crate::{
     Perimeters, Regions, Wall, WallPaths,
     bead::Line,
-    geometry,
+    geometry::{self, FinePolygons, FineRegions},
     stages::{Classic, Normalize},
 };
 pub(crate) use paths::StartLoops;
 pub use paths::{GapPath, GapPaths};
 use pipeline::{Artifact, LayerPort, Result, Stage};
+pub use top::{TopOneWall, TopWallAreas, TopWallBranch};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClassicSettings {
+    pub top_one_wall: TopOneWall,
+    pub top_area_threshold_percent: u16,
+    pub only_one_wall_first_layer: bool,
     /// Optional single tracks where even the outer loop cannot fit.
     pub detect_thin_wall: bool,
+    /// Apply the bridge strand to full overhangs independently of feed settings.
+    pub detect_overhang_wall: bool,
     /// Minimum gap path length after extending and pruning the skeleton.
     pub filter_out_gap_fill_um: u32,
 }
 
+impl Default for ClassicSettings {
+    fn default() -> Self {
+        Self {
+            detect_thin_wall: false,
+            detect_overhang_wall: true,
+            filter_out_gap_fill_um: 0,
+            top_one_wall: TopOneWall::Off,
+            top_area_threshold_percent: 200,
+            only_one_wall_first_layer: false,
+        }
+    }
+}
+
 #[derive(Hash, Clone, Copy)]
 pub(crate) struct OffsetSettings {
+    pub correction: PitchCorrection,
     pub thin_nozzle_um: Option<u32>,
     pub resolution: u32,
     pub min_width_um: i64,
 }
 
-#[derive(Hash, Default)]
+#[derive(Clone, Hash, Default)]
 pub(crate) struct Residual {
-    between: Regions,
+    // Residuals are still needed after the last wall is chosen. Delay
+    // rounding to the object grid until the medial axis is measured.
+    between: Vec<FineRegions>,
     thin: Regions,
 }
 impl Residual {
     pub fn bytes(&self) -> usize {
-        Normalize::bytes(&self.between) + Normalize::bytes(&self.thin)
+        self.between.capacity() * size_of::<FineRegions>()
+            + self.between.iter().map(FineRegions::bytes).sum::<usize>()
+            + Normalize::bytes(&self.thin)
     }
-}
-
-// Studio uses 20% of the process resolution for Classic surfaces
-// when fitting arcs. Unlike seam-bearing wall paths, polygon boundaries
-// may discard sub-resolution reversals introduced by repeated offsets.
-fn surface(source: &Regions, resolution: u32) -> Result<Regions> {
-    if resolution == 0 {
-        return Ok(source.clone());
-    }
-    simplify(source, f64::from(resolution) / 5.)
-}
-fn simplify(source: &Regions, tolerance: f64) -> Result<Regions> {
-    let mut reduced = vec![];
-    for ring in source {
-        let r = geometry::simplify_open(ring, tolerance);
-        if r.len() < 3 || geometry::twice_area(&r).signum() != geometry::twice_area(ring).signum() {
-            reduced.push(ring.clone());
-        } else {
-            reduced.push(r);
-        }
-    }
-    let result = geometry::normalize(&reduced)?;
-    if result.len() != source.len() {
-        return Ok(source.clone());
-    }
-    Ok(result)
 }
 
 fn inset(region: &Regions, um: f64) -> Result<Regions> {
@@ -74,18 +76,82 @@ fn collapse(region: &Regions, distance: f64, radius: f64) -> Result<Regions> {
     inset(&inset(region, distance + radius)?, -radius)
 }
 
-/// The opening is also required with thin wall detection off. Otherwise
-/// two inner tracks can occupy the space intended for a single bead.
-fn inner_step(last: &Regions, distance: f64, pitch: i64) -> Result<(Regions, Regions)> {
-    let next = collapse(last, distance, 0.3 * pitch as f64)?;
-    let left = geometry::difference(
-        &inset(last, distance / 2.)?,
-        &inset(&next, -distance / 2. - 1.)?,
-    )?;
-    Ok((next, left))
+/// Studio's Flow::scaled_spacing truncates at 10 nm. For integral widths
+/// the fractional part is shared by every supported line on the layer.
+/// Only precise offsets need this correction. Other stages reuse integer lines.
+#[derive(Clone, Copy, Hash, Default)]
+pub(crate) struct PitchCorrection(i64);
+
+impl PitchCorrection {
+    pub fn new(shape: crate::BeadShape, height_um: u32) -> Self {
+        let pitch = shape.spacing_um(i64::from(height_um), height_um);
+        let scale = FinePolygons::UNITS_PER_UM;
+        Self((pitch * scale as f64).floor() as i64 - pitch.round() as i64 * scale)
+    }
+
+    fn scaled(self, pitch_um: i64) -> i64 {
+        pitch_um * FinePolygons::UNITS_PER_UM + self.0
+    }
+
+    pub(crate) fn spacing(self, pitch_um: i64) -> f64 {
+        self.scaled(pitch_um) as f64 / FinePolygons::UNITS_PER_UM as f64
+    }
+
+    fn offsets_um(self, previous: i64, inner: i64) -> (f64, f64) {
+        let scale = FinePolygons::UNITS_PER_UM as f64;
+        let distance = (self.scaled(previous) + self.scaled(inner)) / 2;
+        // PerimeterGenerator::process_classic. The opening admits 40%
+        // overlap. Remove one Studio grid unit from the half spacing.
+        let min_spacing = self.scaled(inner) * 3 / 5;
+        (
+            distance as f64 / scale,
+            (min_spacing as f64 * 0.5 - 1.) / scale,
+        )
+    }
 }
 
-pub(crate) fn perimeters(c: &Classic, s: OffsetSettings, layer: &Regions) -> Result<Perimeters> {
+struct InnerStep {
+    centres: FineRegions,
+    paths: Regions,
+    gaps: FineRegions,
+}
+
+/// Apply the same opening to actual walls and the virtual wall used to
+/// find gaps. Retain the fine grid through Studio's 0.1 µm clipping guard.
+fn inner_step(
+    last: &FineRegions,
+    previous: i64,
+    pitch: i64,
+    correction: PitchCorrection,
+) -> Result<InnerStep> {
+    let (distance, radius) = correction.offsets_um(previous, pitch);
+    // Keep the entire sequence on Studio's grid. The next offset must
+    // use the actual previous centres, including the sub-micrometre part.
+    let centres = last
+        .polygons()
+        .grow(-distance - radius)?
+        .grow(radius)?
+        .grid();
+    let next = centres.polygons().into_regions()?;
+    let half = distance / 2.;
+    let gaps = last
+        .polygons()
+        .grow(-half)?
+        .difference(&centres.polygons().grow(half + 0.1)?)?
+        .grid();
+    Ok(InnerStep {
+        centres,
+        paths: next,
+        gaps,
+    })
+}
+
+pub(crate) fn perimeters(
+    c: &Classic,
+    s: OffsetSettings,
+    layer: &Regions,
+    detail: &FineRegions,
+) -> Result<Perimeters> {
     c.outer.validate()?;
     if c.count > 1 {
         c.inner.validate()?;
@@ -97,8 +163,14 @@ pub(crate) fn perimeters(c: &Classic, s: OffsetSettings, layer: &Regions) -> Res
     let mut last = vec![];
     // Small-loop eligibility is per island. A large neighbour must not
     // prevent a detached sliver from receiving a reduced outer width.
-    for island in geometry::components(&surface(layer, s.resolution)?) {
-        let (outer, width_um) = if let Some(nozzle) = s.thin_nozzle_um {
+    let base = if detail.is_empty() {
+        FineRegions::from_regions(layer)
+    } else {
+        detail.clone()
+    };
+    for precise in base.simplified(f64::from(s.resolution) / 5.)?.components() {
+        let island = precise.polygons().into_regions()?;
+        let (outer, width_um, centres) = if let Some(nozzle) = s.thin_nozzle_um {
             if nozzle == 0 {
                 return Err("Thin walls require a positive nozzle diameter".into());
             }
@@ -107,7 +179,8 @@ pub(crate) fn perimeters(c: &Classic, s: OffsetSettings, layer: &Regions) -> Res
             residual
                 .thin
                 .extend(collapse(&remainder, 0., f64::from(nozzle) / 6.)?);
-            (outer, c.outer.width_um)
+            let centres = FineRegions::from_regions(&outer);
+            (outer, c.outer.width_um, centres)
         } else {
             let area = island.iter().map(|r| geometry::twice_area(r)).sum::<i128>() as f64 / 2.;
             let narrow = area < (width + 0.78 * pitch) * 10_000.
@@ -118,40 +191,87 @@ pub(crate) fn perimeters(c: &Classic, s: OffsetSettings, layer: &Regions) -> Res
                 c.outer.width_um
             };
             let w = w.max(s.min_width_um);
-            let outer = inset(&island, w as f64 / 2.)?;
+            let centres = precise.polygons().grow(-(w as f64) / 2.)?.grid();
+            let outer = centres.polygons().into_regions()?;
             if narrow {
-                loops.extend(outer.into_iter().map(|points| Wall {
-                    depth: 0,
-                    width_um: w,
-                    points,
-                }));
+                loops.extend(
+                    geometry::scan_contours(&outer)?
+                        .into_iter()
+                        .map(|points| Wall {
+                            depth: 0,
+                            width_um: w,
+                            points,
+                        }),
+                );
                 continue;
             }
-            (outer, w)
+            (outer, w, centres)
         };
-        last.extend(outer.iter().cloned());
-        loops.extend(outer.into_iter().map(|points| Wall {
-            depth: 0,
-            width_um,
-            points,
-        }));
+        // Keep masks canonical. Wall traversal and inner seam ownership
+        // use the opening returned by the polygon scan, even for holes.
+        last.push(centres);
+        loops.extend(
+            geometry::scan_contours(&outer)?
+                .into_iter()
+                .map(|points| Wall {
+                    depth: 0,
+                    width_um,
+                    points,
+                }),
+        );
     }
-    for depth in 1..c.count {
+    inner_walls(
+        c.outer,
+        c.inner,
+        c.count,
+        loops,
+        FineRegions::combine(last),
+        residual,
+        s.correction,
+    )
+}
+
+fn inner_walls(
+    outer: Line,
+    inner: Line,
+    count: u8,
+    mut loops: Vec<Wall>,
+    mut centres: FineRegions,
+    mut residual: Residual,
+    correction: PitchCorrection,
+) -> Result<Perimeters> {
+    if count > 1 {
+        inner.validate()?;
+    }
+    let mut last = centres.polygons().into_regions()?;
+    for depth in 1..count {
         if last.is_empty() {
             break;
         }
-        let prev = if depth == 1 { c.outer } else { c.inner };
-        let distance = (prev.pitch_um + c.inner.pitch_um) as f64 / 2.;
-        let (next, gaps) = inner_step(&last, distance, c.inner.pitch_um)?;
-        residual.between.extend(gaps);
-        loops.extend(next.iter().cloned().map(|points| Wall {
-            depth,
-            width_um: c.inner.width_um,
-            points,
-        }));
-        last = next;
+        let prev = if depth == 1 { outer } else { inner };
+        let step = inner_step(&centres, prev.pitch_um, inner.pitch_um, correction)?;
+        centres = step.centres;
+        if !step.gaps.is_empty() {
+            residual.between.push(step.gaps);
+        }
+        loops.extend(
+            geometry::scan_contours(&step.paths)?
+                .into_iter()
+                .map(|points| Wall {
+                    depth,
+                    width_um: inner.width_um,
+                    points,
+                }),
+        );
+        last = step.paths;
     }
     Ok(Perimeters {
+        centres: Artifact::new(centres),
+        last_pitch_um: if count == 1 {
+            outer.pitch_um
+        } else {
+            inner.pitch_um
+        },
         walls: Artifact::new(WallPaths { loops }),
         interior: Artifact::new(last),
         residual: Artifact::new(residual),
@@ -163,29 +283,47 @@ pub struct GapBranch {
     pub axes: LayerPort<GapPaths>,
     pub paths: LayerPort<GapPaths>,
     pub coverage: LayerPort<Regions>,
+    pub(crate) boundary: LayerPort<FillBoundary>,
 }
 
 impl GapBranch {
+    /// Producer of the unexpanded fill mask and its precise offset boundary.
+    pub fn boundary_node(&self) -> &crate::Node {
+        &self.boundary.node
+    }
+
     pub(crate) fn build(
         perimeters: &LayerPort<Perimeters>,
         settings: ClassicSettings,
         planning: &crate::Planning,
         density: crate::Density,
-        lines: impl Fn(bool) -> (Line, Line, i64),
+        tops: Option<&TopWallBranch>,
+        lines: impl Fn(bool) -> (Line, Line, PitchCorrection),
     ) -> (Self, LayerPort<Regions>) {
-        let last = perimeters.select("Last wall centres", |p| &p.interior);
+        let last = perimeters.derive("Last wall centres", |p| {
+            (p.centres.clone(), p.last_pitch_um)
+        });
+        let cap = match tops {
+            Some(tops) => tops.zones.select("Single wall top fill", |z| &z.fill),
+            None => perimeters.context("No single wall fill", |_, _| Regions::new()),
+        };
         let residual = perimeters.select("Wall residuals", |p| &p.residual);
         let resolution = planning.wall_resolution.max_deviation_um;
         // Only the two zero crossings affect geometry. The actual density
         // belongs to sparse fill and the positive rate belongs to Speed.
         let enabled = planning.machine.speed.gap_mm_s > 0;
         let stages = |first| {
-            let (outer, inner, last_pitch) = lines(first);
+            let (outer, inner, correction) = lines(first);
+            let trial = enabled && density.percent() > 0;
             let find = FindGaps {
+                correction: if enabled {
+                    correction
+                } else {
+                    PitchCorrection::default()
+                },
                 enabled,
-                trial: enabled && density.percent() > 0,
+                trial,
                 inner,
-                last_pitch,
                 resolution,
             };
             let thin = settings
@@ -193,8 +331,12 @@ impl GapBranch {
                 .then_some((planning.bridges.nozzle_um, outer));
             (
                 find,
-                Trace { inner, thin },
-                Interior(last_pitch, resolution),
+                Trace {
+                    inner,
+                    thin,
+                    correction,
+                },
+                Interior(resolution),
             )
         };
         let (first, first_axis, first_inset) = stages(true);
@@ -203,13 +345,15 @@ impl GapBranch {
         let axes = areas.map_first(first_axis, axis);
         let paths = axes.map(Filter(settings.filter_out_gap_fill_um));
         let coverage = paths.map(Coverage);
-        let interior = last.zip(&coverage).map_first(first_inset, inset);
+        let boundary = last.zip(&coverage.zip(&cap)).map_first(first_inset, inset);
+        let interior = boundary.select("Unexpanded fill", |b| &b.raw);
         (
             Self {
                 areas,
                 axes,
                 paths,
                 coverage,
+                boundary,
             },
             interior,
         )
@@ -218,70 +362,82 @@ impl GapBranch {
 
 #[derive(Hash)]
 pub struct GapAreas {
+    /// Object-grid preview of the same regions used by the tracing stage.
     pub gaps: Regions,
+    detail: FineRegions,
     pub thin: Regions,
 }
 
 #[derive(Hash)]
 struct FindGaps {
+    correction: PitchCorrection,
     enabled: bool,
     trial: bool,
     inner: Line,
-    last_pitch: i64,
     resolution: u32,
 }
 
 impl Stage for FindGaps {
-    type Input = (Artifact<Regions>, Artifact<Residual>);
+    type Input = (Artifact<(Artifact<FineRegions>, i64)>, Artifact<Residual>);
     type Output = GapAreas;
     const NAME: &'static str = "Perimeter gaps";
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         if !self.enabled {
             return "Gap fill off · retain detected thin walls".into();
         }
         format!(
-            "{} · {:.0}–{} µm · simplify {:.1} µm",
+            "{} · {:.0}–{:.2} µm · simplify {:.1} µm",
             if self.trial {
                 "Between and after walls"
             } else {
                 "Between walls only"
             },
             self.inner.width_um as f64 * 0.12,
-            self.inner.pitch_um * 2,
+            self.correction.spacing(self.inner.pitch_um) * 2.,
             self.resolution as f64 / 5.
         )
     }
-    fn run(&self, (last, residual): &Self::Input) -> Result<GapAreas> {
-        let mut gaps = vec![];
+    fn run(&self, (boundary, residual): &Self::Input) -> Result<GapAreas> {
+        let (last, last_pitch) = &**boundary;
+        let mut detail = FineRegions::default();
         if self.enabled || !residual.thin.is_empty() {
             self.inner.validate()?;
         }
         if self.enabled {
-            gaps.clone_from(&residual.between);
+            let mut parts = residual.between.clone();
             if self.trial && !last.is_empty() {
-                let d = (self.last_pitch + self.inner.pitch_um) as f64 / 2.;
-                gaps.extend(inner_step(last, d, self.inner.pitch_um)?.1);
+                let step = inner_step(last, *last_pitch, self.inner.pitch_um, self.correction)?;
+                if !step.gaps.is_empty() {
+                    parts.push(step.gaps);
+                }
             }
-            if !gaps.is_empty() {
-                let all = geometry::normalize(&gaps)?;
-                let low = collapse(&all, 0., self.inner.width_um as f64 * 0.06)?;
-                let high = collapse(&all, 0., self.inner.pitch_um as f64)?;
-                gaps = geometry::difference(&low, &high)?;
-                gaps = surface(&gaps, self.resolution)?;
+            if !parts.is_empty() {
+                let all = FineRegions::combine(parts).polygons();
+                let minimum = self.inner.width_um as f64 * 0.06;
+                let maximum = self.correction.spacing(self.inner.pitch_um);
+                let low = all.grow(-minimum)?.grow(minimum)?;
+                let high = all.grow(-maximum)?.grow(maximum + 0.1)?;
+                detail = low
+                    .difference(&high)?
+                    .grid()
+                    .simplified(f64::from(self.resolution) / 5.)?;
             }
         }
         Ok(GapAreas {
-            gaps,
+            gaps: detail.polygons().into_regions()?,
+            detail,
             thin: residual.thin.clone(),
         })
     }
     fn bytes(out: &GapAreas) -> usize {
-        Normalize::bytes(&out.gaps) + Normalize::bytes(&out.thin)
+        Normalize::bytes(&out.gaps) + Normalize::bytes(&out.thin) + out.detail.bytes()
     }
 }
 
 #[derive(Hash)]
 struct Trace {
+    correction: PitchCorrection,
     inner: Line,
     thin: Option<(u32, Line)>,
 }
@@ -289,7 +445,7 @@ impl Stage for Trace {
     type Input = GapAreas;
     type Output = GapPaths;
     const NAME: &'static str = "Variable width paths";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         let mut label = format!("Segment Voronoi · {} · 50 µm width tolerance", self.inner);
         if let Some((nozzle, _)) = self.thin {
@@ -299,32 +455,48 @@ impl Stage for Trace {
     }
     fn run(&self, areas: &GapAreas) -> Result<GapPaths> {
         let mut out = GapPaths::default();
-        let mut add = |regions: &Regions, low, high, thin| -> Result<()> {
-            for component in geometry::components(regions) {
-                for chain in axis::trace(&component, low, high)? {
-                    let extra = self.inner.width_um - self.inner.pitch_um;
-                    if let Some(path) = paths::extrusion(chain, extra, thin) {
-                        out.paths.push(path);
-                    }
-                }
-            }
-            Ok(())
+        let extra = self.inner.width_um - self.inner.pitch_um;
+        let mut append = |chains: Vec<axis::Chain>, thin| {
+            out.paths.extend(
+                chains
+                    .into_iter()
+                    .filter_map(|chain| paths::extrusion(chain, extra, thin)),
+            );
         };
         if let Some((nozzle, outer)) = self.thin {
             let high = outer.width_um as f64 + (outer.pitch_um + self.inner.pitch_um) as f64 / 2.;
-            add(&areas.thin, nozzle as f64 / 3., high, true)?;
+            for component in geometry::components(&areas.thin) {
+                append(axis::trace(&component, nozzle as f64 / 3., high)?, true);
+            }
         }
-        add(
-            &areas.gaps,
-            self.inner.width_um as f64 * 0.12,
-            self.inner.pitch_um as f64 * 2.,
-            false,
-        )?;
+        let low = self.inner.width_um as f64 * 0.12;
+        let high = self.correction.spacing(self.inner.pitch_um) * 2.;
+        for component in areas.detail.components() {
+            append(axis::trace_fine(&component, low, high)?, false);
+        }
         Ok(out)
     }
     fn bytes(out: &GapPaths) -> usize {
         out.bytes()
     }
+}
+
+/// Monotonic line residuals use the solid pitch for both bounds.
+/// Their medial axes use the same physical width conversion as wall gaps.
+pub(crate) fn surface_gaps(area: &Regions, line: Line, minimum_um: u32) -> Result<GapPaths> {
+    let mut result = GapPaths::default();
+    let pitch = line.pitch_um as f64;
+    let simplified = geometry::simplify_regions(area, 1.25)?;
+    for island in geometry::components(&simplified) {
+        for chain in axis::trace(&island, 0.12 * pitch, 2. * pitch)? {
+            if let Some(path) = paths::extrusion(chain, line.width_um - line.pitch_um, false)
+                && path.length_um() >= f64::from(minimum_um)
+            {
+                result.paths.push(path);
+            }
+        }
+    }
+    Ok(result)
 }
 
 #[derive(Hash)]
@@ -341,6 +513,7 @@ impl Stage for Filter {
     }
     fn run(&self, input: &GapPaths) -> Result<GapPaths> {
         Ok(GapPaths {
+            top_count: 0,
             paths: input
                 .paths
                 .iter()
@@ -360,8 +533,9 @@ impl Stage for Coverage {
     type Input = GapPaths;
     type Output = Regions;
     const NAME: &'static str = "Gap coverage";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        "Footprints of accepted gap beads before seam trimming".into()
+        "Gap width runs · flat ends · before seam trimming".into()
     }
     fn run(&self, input: &GapPaths) -> Result<Regions> {
         let mut covered = vec![];
@@ -369,8 +543,8 @@ impl Stage for Coverage {
             let mut first = 0;
             for run in path.widths_um.chunk_by(|a, b| a == b) {
                 let end = first + run.len();
-                covered.extend(geometry::stroke_area(
-                    &path.points[first..=end].to_vec(),
+                covered.extend(FinePolygons::gap_footprint(
+                    &path.points[first..=end],
                     run[0],
                 )?);
                 first = end;
@@ -386,55 +560,195 @@ impl Stage for Coverage {
 /// Subtract deposited material before taking the half-pitch inset. A
 /// rejected skeleton must not cut a hole in a neighbouring solid surface.
 #[derive(Hash)]
-struct Interior(i64, u32);
+struct Interior(u32);
+
+#[derive(Hash)]
+pub(crate) struct FillBoundary {
+    /// Public mask for inspection, connection tests and vertical projection.
+    raw: Artifact<Regions>,
+    /// Retain the pre-inset boundary. Offsetting a snapped half-pitch inset
+    /// outwards again would change corners and discard narrow regions.
+    remainder: FineRegions,
+    cap: Artifact<Regions>,
+    pitch_um: i64,
+}
+
+impl crate::Report {
+    /// Read the unexpanded mask from its producer even if no downstream
+    /// shell, band or skin requested the micrometre projection by itself.
+    pub fn raw_interior(
+        &self,
+        branch: &crate::Branch,
+        id: crate::LayerId,
+    ) -> Option<&Artifact<Regions>> {
+        match &branch.gap_fill {
+            Some(gaps) => Some(&self.run.layer_output(&gaps.boundary, id)?.raw),
+            None => self.run.layer_output(&branch.raw_interior, id),
+        }
+    }
+}
+
 impl Stage for Interior {
-    type Input = (Artifact<Regions>, Artifact<Regions>);
-    type Output = Regions;
+    type Input = (
+        Artifact<(Artifact<FineRegions>, i64)>,
+        Artifact<(Artifact<Regions>, Artifact<Regions>)>,
+    );
+    type Output = FillBoundary;
     const NAME: &'static str = "Fill area";
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
-        format!("After gap fill · {:.1} µm inset", self.0 as f64 / 2.)
+        format!(
+            "After gap fill · half of last wall spacing · {} µm resolution",
+            self.0
+        )
     }
-    fn run(&self, (last, covered): &Self::Input) -> Result<Regions> {
-        let remainder = geometry::difference(last, covered)?;
-        let remainder = if self.1 > 0 {
-            simplify(&remainder, f64::from(self.1))?
-        } else {
-            remainder
-        };
-        inset(&remainder, self.0 as f64 / 2.)
+    fn run(&self, (boundary, masks): &Self::Input) -> Result<FillBoundary> {
+        let (last, pitch) = &**boundary;
+        let (covered, cap) = &**masks;
+        let remainder = last
+            .polygons()
+            .difference(&FinePolygons::new(covered))?
+            .grid()
+            .simplified(f64::from(self.0))?;
+        let mut fill = remainder
+            .polygons()
+            .grow(-(*pitch as f64) / 2.)?
+            .into_regions()?;
+        if !cap.is_empty() {
+            fill.extend(cap.iter().cloned());
+            fill = geometry::normalize(&fill)?;
+        }
+        Ok(FillBoundary {
+            raw: Artifact::new(fill),
+            remainder,
+            cap: cap.clone(),
+            pitch_um: *pitch,
+        })
     }
-    fn bytes(out: &Regions) -> usize {
-        Normalize::bytes(out)
+    fn bytes(out: &FillBoundary) -> usize {
+        size_of::<FillBoundary>() + Normalize::bytes(&out.raw) + out.remainder.bytes()
     }
 }
 
 /// Remove residual slits that cannot hold solid infill even after overlap.
 /// Keep the unexpanded projection available for shells and connection tests.
 #[derive(Hash)]
-pub(crate) struct Finish(pub crate::bead::Overlap);
+pub(crate) struct Finish {
+    pub overlap_percent: u8,
+    pub solid_pitch_um: i64,
+    pub correction: PitchCorrection,
+}
 impl Stage for Finish {
-    type Input = Regions;
-    type Output = Regions;
+    type Input = FillBoundary;
+    type Output = FineRegions;
     const NAME: &'static str = "Classic fill area";
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         format!(
-            "{} · collapse below {:.1} µm",
-            self.0.settings(),
-            self.0.solid_pitch_um as f64 * 0.6
+            "{}% overlap · collapse below {:.1} µm",
+            self.overlap_percent,
+            self.correction.spacing(self.solid_pitch_um) * 0.6
         )
     }
-    fn run(&self, input: &Regions) -> Result<Regions> {
-        let extension = self.0.extension();
-        if extension > (self.0.wall_pitch_um + 1) / 2 {
+    fn run(&self, input: &Self::Input) -> Result<FineRegions> {
+        // PerimeterGenerator::process_classic. Truncate both half spacings
+        // before taking their percentage, then apply both offsets to the
+        // original boundary. Only the result is snapped to the object grid.
+        let solid = self.correction.scaled(self.solid_pitch_um);
+        let wall = self.correction.scaled(input.pitch_um) / 2;
+        let overlap = (wall + solid / 2) * i64::from(self.overlap_percent) / 100;
+        if overlap > wall {
             return Err("Infill overlap exceeds the innermost wall centre".into());
         }
-        collapse(
-            input,
-            -(extension as f64),
-            self.0.solid_pitch_um as f64 * 0.3,
-        )
+        let grid = FinePolygons::UNITS_PER_UM as f64;
+        let radius = (solid * 3 / 5) as f64 / (2. * grid);
+        let mut fill = input
+            .remainder
+            .polygons()
+            .grow((overlap - wall) as f64 / grid - radius)?
+            .grow(radius)?;
+        if !input.cap.is_empty() {
+            fill = fill.union(&FinePolygons::new(&input.cap).grow(overlap as f64 / grid)?)?;
+        }
+        Ok(fill.grid())
+    }
+    fn bytes(out: &FineRegions) -> usize {
+        out.bytes()
+    }
+}
+
+/// Keep sub-micrometre wall changes out of the keys of object-grid consumers.
+#[derive(Hash)]
+pub(crate) struct ProjectFill;
+impl Stage for ProjectFill {
+    type Input = FineRegions;
+    type Output = Regions;
+    const NAME: &'static str = "Interior";
+    fn settings(&self) -> String {
+        "Project the Classic fill boundary to 1 µm".into()
+    }
+    fn run(&self, input: &Self::Input) -> Result<Regions> {
+        input.polygons().into_regions()
     }
     fn bytes(out: &Regions) -> usize {
         Normalize::bytes(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PitchCorrection;
+    use crate::BeadShape;
+
+    #[test]
+    fn classic_opening_uses_scaled_spacing_for_real_and_trial_walls() {
+        let round = PitchCorrection::new(BeadShape::Rounded, 200);
+        assert_eq!(round.offsets_um(377, 407), (392.07, 122.11));
+        assert_eq!(round.offsets_um(407, 407), (407.07, 122.11));
+        // Two layer heights can give the same integer line pitch.
+        let taller = PitchCorrection::new(BeadShape::Rounded, 201);
+        assert_eq!(taller.offsets_um(377, 407), (391.86, 122.045));
+        let flat = PitchCorrection::new(BeadShape::Rectangular, 200);
+        assert_eq!(flat.offsets_um(420, 450), (435., 134.99));
+    }
+}
+
+#[cfg(test)]
+mod gap_coverage_tests {
+    use super::{Coverage, GapPath, GapPaths};
+    use pipeline::Stage;
+
+    #[test]
+    fn coverage_stops_at_each_width_change_and_ignores_thin_walls() {
+        let path = GapPath {
+            points: vec![[0, 0], [2000, 0], [3000, 0]],
+            widths_um: vec![400, 600],
+            thin_wall: false,
+            from_loop: false,
+        };
+        let thin = GapPath {
+            points: vec![[4000, 0], [5000, 0]],
+            widths_um: vec![400],
+            thin_wall: true,
+            from_loop: false,
+        };
+        let mut paths = GapPaths {
+            paths: vec![path, thin],
+            top_count: 0,
+        };
+        let expected = vec![vec![
+            [0, -200],
+            [2000, -200],
+            [2000, -300],
+            [3000, -300],
+            [3000, 300],
+            [2000, 300],
+            [2000, 200],
+            [0, 200],
+        ]];
+        assert_eq!(Coverage.run(&paths).unwrap(), expected);
+        paths.paths[0].points.reverse();
+        paths.paths[0].widths_um.reverse();
+        assert_eq!(Coverage.run(&paths).unwrap(), expected);
     }
 }

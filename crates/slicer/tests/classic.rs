@@ -78,6 +78,154 @@ fn chimney(width: f32) -> Plate {
 }
 
 #[test]
+fn precise_wall_keys_do_not_invalidate_coarse_masks_or_compensated_footprints() {
+    // At 0.2 mm layer height the nominal centre of the second wall is
+    // 210.00 + 392.07 µm. A 0.45 µm displacement leaves the public outline
+    // (and the first wall) unchanged but moves the second centre across a
+    // rounding boundary. They must not share a Classic result.
+    let engine = Slicer::default();
+    let mut options = settings();
+    options.slice_closing_radius_um = 49;
+    options.wall_resolution.max_deviation_um = 12;
+    options.elephant_foot_um = 100;
+    options.vertical_shell = slicer::VerticalShell::Enabled;
+    let plate = |left| {
+        let mut p = Plate::default();
+        p.add("box", Mesh::cuboid([left, 0., 0.], [20., 20., 2.]))
+            .unwrap();
+        p
+    };
+    let aligned = plate(0.);
+    let shifted = plate(0.00045);
+    let initial = slice(&engine, &aligned, options, 15);
+    let other = slice(&engine, &shifted, options, 15);
+    let min_x = |r: &Report, layer, depth| {
+        r.run
+            .layer_output(&r.plan.branches[0].raw_walls, LayerId(layer))
+            .unwrap()
+            .loops
+            .iter()
+            .find(|w| w.depth == depth)
+            .unwrap()
+            .points
+            .iter()
+            .map(|p| p[0])
+            .min()
+            .unwrap()
+    };
+    let a = &initial.plan.branches[0];
+    let b = &other.plan.branches[0];
+    let id = LayerId(3);
+    assert_eq!(
+        initial
+            .run
+            .layer_output(&a.regions, id)
+            .unwrap()
+            .fingerprint(),
+        other
+            .run
+            .layer_output(&b.regions, id)
+            .unwrap()
+            .fingerprint()
+    );
+    assert_eq!((min_x(&initial, 3, 0), min_x(&other, 3, 0)), (210, 210));
+    assert_eq!((min_x(&initial, 3, 1), min_x(&other, 3, 1)), (602, 603));
+    // Compensation replaced both first-layer outlines with the same inset.
+    assert_eq!(min_x(&initial, 0, 1), min_x(&other, 0, 1));
+    assert_eq!(other.run.stats(&b.top_mask.node).computed, 0);
+    assert!(other.run.stats(&b.perimeters.node).computed > 0);
+
+    let mut edited = options;
+    edited.infill_overlap_percent = 10;
+    let revised = slice(&engine, &shifted, edited, 15);
+    let branch = &revised.plan.branches[0];
+    let boundary = branch.gap_fill.as_ref().unwrap().boundary_node();
+    let settings = revised.plan.setting_inputs(boundary, id);
+    assert!(settings.numeric.contains(&OptionKey::WallResolution));
+    assert!(!settings.numeric.contains(&OptionKey::InfillOverlap));
+    assert_eq!(revised.run.stats(boundary).computed, 0);
+    assert!(revised.run.stats(boundary).reused > 0);
+    assert!(revised.run.layer_output(&branch.raw_interior, id).is_some());
+    assert!(revised.run.stats(&branch.interior.node).computed > 0);
+    let restored = slice(&engine, &aligned, options, 15);
+    assert_eq!(
+        restored
+            .run
+            .stats(&restored.plan.branches[0].perimeters.node)
+            .computed,
+        0
+    );
+    assert_eq!(restored.gcode.fingerprint(), initial.gcode.fingerprint());
+}
+
+#[test]
+fn classic_fill_has_independent_projection_and_shell_cache_keys() {
+    let slicer = Slicer::default();
+    let mut plate = Plate::default();
+    let object = plate
+        .add("prism", Mesh::cuboid([0.; 3], [18., 16., 3.]))
+        .unwrap();
+    let mut options = settings();
+    options.slice_closing_radius_um = 49;
+    options.vertical_shell = slicer::VerticalShell::Enabled;
+    options.surfaces = Some(Default::default());
+    let first = slice(&slicer, &plate, options, 15);
+    let id = LayerId(6);
+    let initial = &first.plan.branches[0];
+    let detail = initial.classic_fill.as_ref().unwrap();
+    let partition = &initial.vertical_shell.as_ref().unwrap().partition;
+    assert!(first.run.layer_output(partition, id).unwrap().fine_walls);
+    assert!(
+        !first
+            .run
+            .layer_output(partition, LayerId(0))
+            .unwrap()
+            .fine_walls
+    );
+    let inputs = first.plan.setting_inputs(&detail.node, id);
+    assert!(inputs.numeric.contains(&OptionKey::InfillOverlap));
+    assert_eq!(initial.interior.node.inputs[0].id, detail.node.id);
+    let hash = first.run.layer_output(detail, id).unwrap().fingerprint();
+    let verify_reuse = |report: &Report| {
+        let branch = &report.plan.branches[0];
+        let fill = branch.classic_fill.as_ref().unwrap();
+        assert_eq!(
+            report.run.layer_output(fill, id).unwrap().fingerprint(),
+            hash
+        );
+        for node in [
+            &fill.node,
+            &branch.interior.node,
+            &branch.vertical_shell.as_ref().unwrap().partition.node,
+        ] {
+            let stats = report.run.stats(node);
+            assert_eq!(stats.computed, 0, "{}", node.name);
+            assert!(stats.reused > 0, "{}", node.name);
+        }
+    };
+    plate.get_mut(object).unwrap().offset[0] += 5.;
+    verify_reuse(&slice(&slicer, &plate, options, 19));
+    options.infill_overlap_percent = 10;
+    let changed = slice(&slicer, &plate, options, 19);
+    let b = &changed.plan.branches[0];
+    let fill = b.classic_fill.as_ref().unwrap();
+    assert_ne!(
+        changed.run.layer_output(fill, id).unwrap().fingerprint(),
+        hash
+    );
+    assert!(
+        changed
+            .run
+            .stats(&b.vertical_shell.as_ref().unwrap().partition.node)
+            .computed
+            > 0
+    );
+    assert_eq!(changed.run.stats(&b.perimeters.node).computed, 0);
+    options.infill_overlap_percent = 15;
+    verify_reuse(&slice(&slicer, &plate, options, 19));
+}
+
+#[test]
 fn opposing_wall_pairs_collapse_and_the_trial_only_finds_residual_space() {
     for (width, loops, gaps) in [(1.4, 2, 1), (1.6, 4, 0), (2., 4, 1)] {
         let r = slice(&Slicer::default(), &chimney(width), settings(), 15);
@@ -86,6 +234,9 @@ fn opposing_wall_pairs_collapse_and_the_trial_only_finds_residual_space() {
         let id = LayerId(4);
         let part = &r.plate.objects[0];
         assert_eq!(part.walls[4].loops.len(), loops, "{width}");
+        // With no projected shells the raw mask still belongs to the
+        // evaluated boundary and must remain inspectable.
+        assert!(r.raw_interior(b, id).is_some());
         let raw = r.run.layer_output(&g.paths, id).unwrap();
         assert_eq!(raw.paths.len(), gaps, "{width}");
         assert_eq!(part.gap_paths[4].paths.len(), gaps);
@@ -128,6 +279,59 @@ fn opposing_wall_pairs_collapse_and_the_trial_only_finds_residual_space() {
 }
 
 #[test]
+fn loop_direction_changes_deposits_but_reuses_contours_and_gap_coverage() {
+    use slicer::{LoopDirection, Routing};
+
+    let s = Slicer::default();
+    let plate = chimney(1.4);
+    let mut options = settings();
+    let original = slice(&s, &plate, options, 15);
+    let id = LayerId(4);
+    for (direction, sign) in [
+        (LoopDirection::CounterClockwise, 1),
+        (LoopDirection::Clockwise, -1),
+    ] {
+        options.loop_direction = direction;
+        for routing in [Routing::Shorter, Routing::Studio] {
+            options.routing = routing;
+            let report = slice(&s, &plate, options, 15);
+            let branch = &report.plan.branches[0];
+            for node in [
+                &branch.walls.node,
+                &branch.gap_fill.as_ref().unwrap().paths.node,
+                &branch.interior.node,
+            ] {
+                assert_eq!(report.run.stats(node).computed, 0, "{}", node.name);
+            }
+            if routing == Routing::Studio {
+                assert_eq!(report.run.stats(&branch.wall_starts.node).computed, 0);
+                assert_eq!(report.run.stats(&branch.gap_paths.node).computed, 0);
+            }
+            let part = &report.plate.objects[0];
+            let mut visits = 0;
+            for path in part.order[id.0].iter() {
+                let mut area = 0_i64;
+                part.for_each_segment(id, std::slice::from_ref(path), |a, b, _, _| {
+                    area += a[0] * b[1] - a[1] * b[0];
+                });
+                assert_eq!(area.signum(), sign);
+                visits += 1;
+            }
+            assert_eq!(visits, 3);
+        }
+    }
+    let restored = slice(&s, &plate, settings(), 15);
+    assert_eq!(original.gcode.fingerprint(), restored.gcode.fingerprint());
+    assert_eq!(
+        restored
+            .run
+            .stats(&restored.plan.branches[0].wall_starts.node)
+            .computed,
+        0
+    );
+}
+
+#[test]
 fn small_loops_and_optional_single_tracks_are_distinct_from_gap_fill() {
     let s = Slicer::default();
     let mut options = settings();
@@ -146,6 +350,7 @@ fn small_loops_and_optional_single_tracks_are_distinct_from_gap_fill() {
     options.classic = Some(ClassicSettings {
         detect_thin_wall: true,
         filter_out_gap_fill_um: 9000,
+        ..Default::default()
     });
     let on = slice(&s, &thin, options, 15);
     let p = &on.plate.objects[0];
@@ -230,6 +435,104 @@ fn studio_ribs_keep_narrow_loops_thin_lines_and_perimeter_gaps_distinct() {
             assert!(a[1].abs_diff(y) <= 1 && b[1].abs_diff(y) <= 1);
         }
     }
+}
+
+#[test]
+fn classic_contour_projections_reuse_placement_and_undo_resolution_edits() {
+    let slicer = Slicer::default();
+    let mut plate = chimney(2.);
+    let id = plate.objects()[0].id;
+    let run = |bed: &Plate, tolerance| {
+        let mut options = settings();
+        options.seam = slicer::Seam::Aligned;
+        options.wall_resolution.max_deviation_um = tolerance;
+        slice(&slicer, bed, options, 15)
+    };
+    let original = run(&plate, 12);
+    let branch = &original.plan.branches[0];
+    let contours = branch.wall_contours.as_ref().unwrap();
+    let layer = LayerId(1);
+    assert!(
+        original
+            .plan
+            .setting_inputs(&contours.node, layer)
+            .numeric
+            .contains(&OptionKey::WallResolution)
+    );
+    let pair = original.run.layer_output(contours, layer).unwrap();
+    assert_eq!(
+        pair.paths.fingerprint(),
+        original
+            .run
+            .layer_output(&branch.walls, layer)
+            .unwrap()
+            .fingerprint()
+    );
+    plate.get_mut(id).unwrap().offset[0] += 1.25;
+    let moved = run(&plate, 12);
+    let edited = run(&plate, 8);
+    let changed = edited.plan.branches[0].wall_contours.as_ref().unwrap();
+    assert!(edited.run.stats(&changed.node).computed > 0);
+    let undo = run(&plate, 12);
+    for report in [&moved, &undo] {
+        let b = &report.plan.branches[0];
+        let c = b.wall_contours.as_ref().unwrap();
+        let result = report.run.layer_output(c, layer).unwrap();
+        assert_eq!(pair.paths.fingerprint(), result.paths.fingerprint());
+        assert_eq!(pair.seams.fingerprint(), result.seams.fingerprint());
+        let seams = b.seams.as_ref().unwrap();
+        for node in [
+            &c.node,
+            &seams.candidates.node,
+            &seams.targets.node,
+            &b.wall_starts.node,
+        ] {
+            assert_eq!(report.run.stats(node).computed, 0, "{}", node.name);
+        }
+    }
+    assert_eq!(moved.gcode.fingerprint(), undo.gcode.fingerprint());
+    assert!(run(&plate, 0).plan.branches[0].wall_contours.is_none());
+}
+
+#[test]
+fn open_gap_fitting_reads_resolution_and_recovers_cached_geometry_on_undo() {
+    let slicer = Slicer::default();
+    let plate = block(2., 20.);
+    let run = |tolerance| {
+        let mut options = settings();
+        options.wall_resolution.max_deviation_um = tolerance;
+        slice(&slicer, &plate, options, 15)
+    };
+    let original = run(0);
+    let fitted = run(12);
+    let branch = &fitted.plan.branches[0];
+    let gaps = branch.gap_fill.as_ref().unwrap();
+    let layer = LayerId(1);
+    let starts = &branch.gap_paths.node;
+    assert!(
+        fitted
+            .plan
+            .setting_inputs(starts, layer)
+            .numeric
+            .contains(&OptionKey::WallResolution)
+    );
+    assert!(fitted.run.stats(starts).computed > 0);
+    // Straight ribbons retain the same axes, widths and deposited coverage.
+    for node in [&gaps.axes.node, &gaps.paths.node, &gaps.coverage.node] {
+        assert_eq!(fitted.run.stats(node).computed, 0, "{}", node.name);
+    }
+    assert_eq!(
+        original.plate.objects[0].gap_paths[1].fingerprint(),
+        fitted.plate.objects[0].gap_paths[1].fingerprint()
+    );
+    let undo = run(0);
+    assert_eq!(original.gcode.fingerprint(), undo.gcode.fingerprint());
+    assert_eq!(
+        undo.run
+            .stats(&undo.plan.branches[0].gap_paths.node)
+            .computed,
+        0
+    );
 }
 
 #[test]
@@ -524,4 +827,142 @@ fn first_layer_and_final_wall_count_affect_only_their_own_offsets() {
             .computed,
         1
     );
+}
+
+#[test]
+fn slice_closing_operates_inside_one_object_and_reuses_all_mesh_cuts() {
+    // At 49 µm only the 80 µm slot disappears. The 120 µm slot is a
+    // real void, and the translated copy must keep both slots on edit.
+    let mut mesh = Mesh::new();
+    for x in [0., 5.08, 10.20] {
+        let bar = Mesh::cuboid([x, 0., 0.], [x + 5., 8., 1.]);
+        mesh.positions.extend(bar.positions);
+        mesh.normals.extend(bar.normals);
+    }
+    let mut plate = Plate::default();
+    let a = plate.add("slots", mesh).unwrap();
+    let b = plate.duplicate(a).unwrap();
+    plate.get_mut(b).unwrap().offset[0] += 25.;
+    let slicer = Slicer::default();
+    let run = |edits| {
+        let plan = slicer.plan_with(
+            &plate,
+            Default::default(),
+            Strength::default(),
+            &edits,
+            settings(),
+        );
+        slicer.slice(plan, &AtomicBool::new(false)).unwrap()
+    };
+    let before = run(Default::default());
+    let edit = run([(
+        a,
+        slicer::Overrides {
+            slice_closing_radius_um: Some(49),
+            ..Default::default()
+        },
+    )]
+    .into());
+    for branch in &edit.plan.branches {
+        assert_eq!(edit.run.stats(&branch.cut.node).computed, 0);
+        let id = LayerId(2);
+        let regions = edit.run.layer_output(&branch.regions, id).unwrap();
+        assert_eq!(regions.len(), if branch.id == a { 2 } else { 3 });
+        if branch.id == b {
+            assert_eq!(edit.run.stats(&branch.perimeters.node).computed, 0);
+            assert_eq!(edit.run.stats(&branch.order.node).computed, 0);
+        }
+    }
+    let restored = run(Default::default());
+    assert_eq!(before.gcode.fingerprint(), restored.gcode.fingerprint());
+    for branch in &restored.plan.branches {
+        assert_eq!(restored.run.stats(&branch.regions.node).computed, 0);
+    }
+}
+
+#[test]
+fn studio_routes_tapered_runs_once_without_changing_beads_or_loop_winding() {
+    let mut model = Mesh::cuboid([0.; 3], [24., 1.15, 2.]);
+    for p in &mut model.positions {
+        if p[0] > 0. && p[1] > 0. {
+            p[1] += 0.34;
+        }
+    }
+    for (y, width) in [(6., 0.3), (14., 8.)] {
+        let bar = Mesh::cuboid([0., y, 0.], [20., y + width, 2.]);
+        model.positions.extend(bar.positions);
+        model.normals.extend(bar.normals);
+    }
+    let mut plate = Plate::default();
+    plate.add("taper, thin wall and block", model).unwrap();
+    let mut options = settings();
+    options.classic.as_mut().unwrap().detect_thin_wall = true;
+    let s = Slicer::default();
+    let native = slice(&s, &plate, options, 15);
+    options.routing = slicer::Routing::Studio;
+    let studio = slice(&s, &plate, options, 15);
+    let branch = &studio.plan.branches[0];
+    for port in [
+        &branch.gap_paths.node,
+        &branch.walls.node,
+        &branch.wall_starts.node,
+    ] {
+        assert_eq!(studio.run.stats(port).computed, 0);
+    }
+    let part = &studio.plate.objects[0];
+    let layer = LayerId(4);
+    let order = &part.order[layer.0];
+    let mut split = false;
+    let mut thin = false;
+    for (index, path) in part.gap_paths[layer.0].paths.iter().enumerate() {
+        let mut edges = vec![0; path.widths_um.len()];
+        let mut runs = 0;
+        for &piece in order.iter() {
+            match piece {
+                LocalPath::GapRun { index: i, from, to } if i == index => {
+                    assert!(!path.from_loop && !path.thin_wall);
+                    assert_ne!(from, to);
+                    let range = from.min(to)..from.max(to);
+                    assert!(
+                        path.widths_um[range.clone()]
+                            .iter()
+                            .all(|w| *w == path.widths_um[range.start])
+                    );
+                    for n in &mut edges[range] {
+                        *n += 1;
+                    }
+                    runs += 1;
+                }
+                LocalPath::Line {
+                    fill: Fill::ThinWall,
+                    index: i,
+                    ..
+                } if i == index => {
+                    assert!(path.thin_wall);
+                    thin = true;
+                    for n in &mut edges {
+                        *n += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(edges.iter().all(|&n| n == 1));
+        split |= runs > 1;
+    }
+    assert!(split && thin);
+    let pieces = |r: &Report, layer: LayerId| {
+        let p = &r.plate.objects[0];
+        let mut pieces = std::collections::HashMap::new();
+        p.for_each_segment(layer, &p.order[layer.0], |mut a, mut b, kind, width| {
+            if matches!(kind, MoveKind::Line(_)) && a > b {
+                std::mem::swap(&mut a, &mut b);
+            }
+            *pieces.entry((a, b, kind, width)).or_insert(0) += 1;
+        });
+        pieces
+    };
+    for i in 0..part.order.len() {
+        assert_eq!(pieces(&native, LayerId(i)), pieces(&studio, LayerId(i)));
+    }
 }

@@ -44,10 +44,10 @@ pub enum RouteKind {
 pub(crate) struct BuildRoutes;
 
 impl Stage for BuildRoutes {
-    type Input = (Artifact<LocalOrder>, Artifact<<OrderPaths as Stage>::Input>);
+    type Input = (Artifact<LocalOrder>, Artifact<super::RoutingInput>);
     type Output = RouteCandidates;
     const NAME: &'static str = "Route candidates";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         format!("Up to {LIMIT} local orders · endpoints and whole islands")
     }
@@ -128,34 +128,39 @@ fn edge(
             base[base.len() - 1 - i]
         }
     };
-    let eligible = |p: Candidate| match (edge(0).path, p.path) {
-        (LocalPath::Wall { .. }, LocalPath::Wall { .. }) => !tree.roots.is_empty(),
-        (
-            LocalPath::Line {
-                fill: Fill::Sparse | Fill::Gap,
-                ..
-            },
-            LocalPath::Line {
-                fill: Fill::Sparse | Fill::Gap,
-                ..
-            },
-        ) => true,
-        (
-            LocalPath::Line {
-                fill: Fill::Solid,
-                index: a,
-                ..
-            },
-            LocalPath::Line {
-                fill: Fill::Solid,
-                index: b,
-                ..
-            },
-        ) => {
-            let solids = &solids.paths;
-            !solids[a].from_loop && !solids[b].from_loop && solids[a].pass == solids[b].pass
-        }
-        _ => false,
+    let eligible = |p: Candidate| {
+        !p.fixed_gap
+            && match (edge(0).path, p.path) {
+                (LocalPath::Wall { .. }, LocalPath::Wall { .. }) => !tree.roots.is_empty(),
+                (
+                    LocalPath::Line {
+                        fill: Fill::Sparse | Fill::Gap,
+                        ..
+                    },
+                    LocalPath::Line {
+                        fill: Fill::Sparse | Fill::Gap,
+                        ..
+                    },
+                ) => true,
+                (
+                    LocalPath::Line {
+                        fill: Fill::Solid,
+                        index: a,
+                        ..
+                    },
+                    LocalPath::Line {
+                        fill: Fill::Solid,
+                        index: b,
+                        ..
+                    },
+                ) => {
+                    let solids = &solids.paths;
+                    solids[a].reversible()
+                        && solids[b].reversible()
+                        && solids[a].pass == solids[b].pass
+                }
+                _ => false,
+            }
     };
     let n = (0..base.len().min(islands::EXACT_LIMIT))
         .take_while(|&i| eligible(edge(i)))
@@ -185,7 +190,7 @@ fn gap_exits(base: &[Candidate], tails: &mut Vec<Vec<Candidate>>) {
         if fill == Fill::ThinWall {
             break;
         }
-        if fill != Fill::Gap {
+        if fill != Fill::Gap || base[i].fixed_gap {
             in_run &= fill == Fill::Sparse;
             continue;
         }
@@ -575,14 +580,18 @@ mod tests {
             let start = [index as i64 * 100, 0];
             let end = [start[0], 500];
             solids.paths.push(crate::SolidPath {
+                component: None,
+                widths_um: Vec::new(),
                 points: vec![start, end],
                 width_um: 420,
                 pass,
                 vertical: true,
+                monotonic: false,
                 from_loop,
                 floating: vec![false],
             });
             paths.push(Candidate {
+                fixed_gap: false,
                 path: LocalPath::Line {
                     fill: Fill::Solid,
                     index,
@@ -605,6 +614,9 @@ mod tests {
         }
         assert!(edge(&paths[..2], &solids, &tree, false).is_empty());
         solids.paths[1].from_loop = false;
+        solids.paths[1].monotonic = true;
+        assert!(edge(&paths[..2], &solids, &tree, false).is_empty());
+        solids.paths[1].monotonic = false;
         assert!(
             edge(&paths, &solids, &tree, false)
                 .iter()
@@ -626,6 +638,7 @@ mod tests {
         let tree = WallNesting::default();
         let base: Vec<_> = (0..20)
             .map(|i| Candidate {
+                fixed_gap: false,
                 path: LocalPath::Line {
                     fill: Fill::Sparse,
                     index: i,

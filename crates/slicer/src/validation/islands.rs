@@ -122,6 +122,7 @@ fn collect_paths(paths: &LayerPaths, out: &mut Vec<Stroke>, mut wall_end: impl F
     let LayerPaths {
         walls,
         wall_cuts,
+        wall_beads,
         gaps,
         sparse,
         top,
@@ -131,7 +132,7 @@ fn collect_paths(paths: &LayerPaths, out: &mut Vec<Stroke>, mut wall_end: impl F
         external,
     } = paths;
     for (i, wall) in walls.loops.iter().enumerate() {
-        let stroke = |s| Stroke::new(s, wall.width_um);
+        let stroke = |s| Stroke::new(s, wall_beads.strand(wall, s).1);
         if let Some(starts) = wall_cuts {
             out.extend(starts[i].pieces(wall).map(stroke));
         } else {
@@ -149,19 +150,15 @@ fn collect_paths(paths: &LayerPaths, out: &mut Vec<Stroke>, mut wall_end: impl F
     }
     out.extend(sparse.segments().map(|s| Stroke::new(s, sparse.width_um)));
     for path in &solids.paths {
-        out.extend(
-            path.points
-                .array_windows()
-                .map(|&s| Stroke::new(s, path.width_um)),
-        );
+        out.extend(path.segments().map(|(s, w)| Stroke::new(s, w)));
     }
     for bridges in [internal, external] {
         out.extend(bridges.segments().map(|(s, width)| Stroke::new(s, width)));
     }
     for lines in [top, bottom] {
-        for &[a, b] in &lines.segments {
+        for ([a, b], width) in lines.edges() {
             if a != b {
-                out.push(Stroke::new([a, b], lines.width_um));
+                out.push(Stroke::new([a, b], width));
             }
         }
     }
@@ -204,7 +201,7 @@ impl Stage for CheckIslands {
     type Input = (Artifact<Regions>, Artifact<Window<LayerPaths>>);
     type Output = IslandAudit;
     const NAME: &'static str = "Check islands";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         format!(
             "Previous layer contact · detail ≤ {:.2} mm² within {:.3} mm of adjacent paths",

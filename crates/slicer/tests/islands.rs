@@ -415,3 +415,125 @@ fn slope_changes_only_the_advancing_long_wall_rate() {
         previous = advance;
     }
 }
+
+#[test]
+fn classic_overhangs_use_nozzle_reach_before_speed_and_actual_beads_after_seams() {
+    use slicer::{BeadShape, MoveKind, OptionKey};
+
+    let s = Slicer::default();
+    // At 415 µm of shift the 420 µm outer tracks still touch by 5 µm,
+    // but their centre is 205 µm outside the previous slice.
+    let mut p = plate(combined([
+        Mesh::cuboid([0.; 3], [12., 15., 2.]),
+        Mesh::cuboid([0.415, 0., 2.], [12.415, 15., 4.]),
+    ]));
+    let preview = |p: &Plate, o| {
+        let plan = s
+            .plan_with(
+                p,
+                Default::default(),
+                Default::default(),
+                &Default::default(),
+                o,
+            )
+            .with_replay();
+        let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
+        assert!(r.flow_audit().unwrap().issues.is_empty());
+        r
+    };
+    let mut o = settings();
+    o.classic = Some(Default::default());
+    o.bridges.enabled = true;
+    o.widths.outer_um = 420;
+    o.widths.inner_um = 450;
+    o.seam_gap_um = 60;
+    let base = preview(&p, o);
+    let b = &base.plan.branches[0];
+    let layer = LayerId(10);
+    let node = &b.wall_beads.as_ref().unwrap().node;
+    let keys = base.plan.setting_inputs(node, layer);
+    assert!(keys.bead);
+    assert_eq!(
+        keys.numeric,
+        [
+            OptionKey::InnerWidth,
+            OptionKey::LayerHeight,
+            OptionKey::BridgeFlow
+        ]
+    );
+    let paths = &base.plate.objects[0].wall_beads;
+    assert!(!paths[layer.0].segments.is_empty());
+    assert_eq!(paths[layer.0].width_um, 450);
+    assert!(
+        paths
+            .iter()
+            .enumerate()
+            .all(|(i, w)| i == 10 || w.segments.is_empty())
+    );
+    let verify = |r: &Report, width, area: f64| {
+        let mut length = 0.;
+        let mut count = 0;
+        for (m, d) in r
+            .machine
+            .print
+            .moves
+            .iter()
+            .zip(&r.machine.extrusion.deposits)
+        {
+            if let MoveKind::OverhangWall { depth, .. } = m.kind {
+                assert_eq!((m.layer, depth, m.width_um), (layer, 0, width));
+                assert!((d.volume_mm3 - area * d.length_mm).abs() < 1e-10);
+                count += 1;
+                length += d.length_mm;
+            }
+        }
+        assert_eq!(count, r.plate.objects[0].wall_beads[layer.0].segments.len());
+        assert!((14.5..14.8).contains(&length), "{length}");
+    };
+    let area = BeadShape::Rounded.area_mm2(450, 200).unwrap();
+    verify(&base, 450, area);
+    // Feed controls and placement have no effect on local bead identity.
+    o.machine.speed.overhang_wall_mm_s = Some(10);
+    o.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10];
+    let id = p.objects()[0].id;
+    p.get_mut(id).unwrap().offset[0] += 2.;
+    let slowed = preview(&p, o);
+    let b = &slowed.plan.branches[0];
+    for node in [
+        &b.wall_bands.as_ref().unwrap().node,
+        &b.wall_starts.node,
+        &b.wall_beads.as_ref().unwrap().node,
+        &b.order.node,
+        &b.support.as_ref().unwrap().islands.node,
+    ] {
+        assert_eq!(slowed.run.stats(node).computed, 0, "{}", node.name);
+    }
+    verify(&slowed, 450, area);
+    o.bridges.flow_permille = 900;
+    let thin = preview(&p, o);
+    verify(&thin, 409, area * 0.9);
+    let b = &thin.plan.branches[0];
+    assert_eq!(thin.run.stats(&b.wall_starts.node).computed, 0);
+    assert!(
+        thin.run
+            .stats(&b.wall_beads.as_ref().unwrap().node)
+            .computed
+            > 0
+    );
+    o.bridges.thick_external = true;
+    o.bridges.flow_permille = 810;
+    verify(
+        &preview(&p, o),
+        360,
+        std::f64::consts::FRAC_PI_4 * 0.36 * 0.36,
+    );
+    o.classic.as_mut().unwrap().detect_overhang_wall = false;
+    let plain = preview(&p, o);
+    assert!(plain.plan.branches[0].wall_beads.is_none());
+    assert!(
+        plain.plate.objects[0]
+            .wall_beads
+            .iter()
+            .all(|w| w.segments.is_empty())
+    );
+}

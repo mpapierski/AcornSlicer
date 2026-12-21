@@ -43,8 +43,8 @@ impl Default for BridgeSettings {
 
 impl BridgeSettings {
     pub(crate) fn round_line(self) -> Line {
-        let diameter = (f64::from(self.nozzle_um) * (f64::from(self.flow_permille) / 1000.).sqrt())
-            .round() as i64;
+        let diameter =
+            (f64::from(self.nozzle_um) * (f64::from(self.flow_permille) / 1000.).sqrt()).round() as i64;
         Line {
             width_um: diameter,
             pitch_um: diameter + 50,
@@ -54,11 +54,7 @@ impl BridgeSettings {
         if self.enabled && self.thick_external {
             ExternalFlow::Round
         } else {
-            ExternalFlow::Thin(if self.enabled {
-                self.flow_permille
-            } else {
-                1000
-            })
+            ExternalFlow::Thin(if self.enabled { self.flow_permille } else { 1000 })
         }
     }
 }
@@ -77,8 +73,7 @@ fn supported([x, y]: Point, regions: &Regions) -> bool {
             if y < ay.min(by) || y > ay.max(by) {
                 continue;
             }
-            let cross =
-                i128::from(bx - ax) * i128::from(y - ay) - i128::from(by - ay) * i128::from(x - ax);
+            let cross = i128::from(bx - ax) * i128::from(y - ay) - i128::from(by - ay) * i128::from(x - ax);
             if cross == 0 && (ax.min(bx)..=ax.max(bx)).contains(&x) {
                 return true;
             }
@@ -125,6 +120,13 @@ impl Frame {
             (self.cos * y - self.sin * x).round() as i64,
         ]
     }
+    fn reversed(mut self, reverse: bool) -> Self {
+        if reverse {
+            self.sin = -self.sin;
+            self.cos = -self.cos;
+        }
+        self
+    }
     fn restore(&self, p: Point) -> Point {
         Self {
             sin: -self.sin,
@@ -143,13 +145,34 @@ impl Frame {
 pub struct BridgeSurface {
     pub area: Artifact<Regions>,
     pub direction: BridgeDirection,
+    /// The direction is an axis, but the first corner used by Studio's
+    /// rectilinear walk depends on the full turn of the original angle.
+    pub reverse_sweep: bool,
 }
 
 type Surfaces = Vec<BridgeSurface>;
+
+fn bounds(area: &Regions) -> [Point; 2] {
+    let mut lo = [i64::MAX; 2];
+    let mut hi = [i64::MIN; 2];
+    for p in area.iter().flatten() {
+        for j in 0..2 {
+            lo[j] = lo[j].min(p[j]);
+            hi[j] = hi[j].max(p[j]);
+        }
+    }
+    [lo, hi]
+}
+
 // Studio's ClipperUtils defaults use mitered polygon offsets, with
 // a miter limit of 3. Round joins leave small artificial corner skins.
 fn grow(area: &[Ring], distance: i64) -> Result<Regions> {
     geometry::Insets::with_miter_limit(area, 3.).at(-distance)
+}
+// Studio's SCALED_EPSILON is 0.1 µm. Preserve it through both halves of
+// the closing so a narrow opening is not sealed at the full object grid.
+fn seal(area: &[Ring]) -> Result<Regions> {
+    geometry::offset_chain_nm(area, &[100, -100])
 }
 fn footprint(surfaces: &[BridgeSurface]) -> Result<Regions> {
     let area: Regions = surfaces
@@ -168,12 +191,24 @@ fn surface_bytes(surfaces: &[BridgeSurface]) -> usize {
 
 #[derive(Hash)]
 pub struct BridgeAreas {
+    /// Residual sparse mask before rounding the internal bridge cut.
+    /// Used for narrow-shell contact only. Printable strokes keep the
+    /// same object-grid mask as the other fill roles.
+    pub sparse_contact: Option<Artifact<crate::geometry::FineRegions>>,
+    /// Covered dense material left after assigning bridge footprints.
+    pub solid: Artifact<Regions>,
     pub top: Artifact<Regions>,
     pub bottom: Artifact<Regions>,
     pub sparse: Artifact<Regions>,
     pub internal: Artifact<Regions>,
     pub external: Artifact<Regions>,
     pub landings: Artifact<Regions>,
+    /// Segments remaining after clipping the provisional sparse guides
+    /// on the preceding physical layer to this layer's anchor bank.
+    pub guide_segments: usize,
+    /// Nearest-anchor votes before adjacent spans share an angle.
+    /// A fixed direction bypasses the vote, but still uses the guides.
+    pub direction_samples: usize,
     pub internal_surfaces: Artifact<Surfaces>,
     pub external_surfaces: Artifact<Surfaces>,
     // Only the footprints within the round bead depth enter the next key.
@@ -217,8 +252,13 @@ pub struct BridgePaths {
     pub directions: Vec<BridgeDirection>,
     /// Geometric estimate only. Sparse strands are deliberately excluded.
     pub without_two_landings: usize,
+    /// Chosen contour links removed because a corner lacked support.
+    pub split_turns: usize,
     pub adjusted_ends: usize,
     pub omitted_extensions: usize,
+    /// Only accepted tracks followed by another internal pass leave this
+    /// layer. A gap between passes breaks the landing scan.
+    next_bank: Artifact<BridgeLines>,
 }
 
 impl BridgePaths {
@@ -232,6 +272,7 @@ impl BridgePaths {
 pub struct BridgeBranch {
     pub candidates: LayerPort<BridgeCandidates>,
     pub guide_lines: LayerPort<InfillPaths>,
+    pub guide_contours: Option<LayerPort<crate::SparseContours>>,
     pub guides: LayerPort<ConnectedInfill>,
     pub areas: LayerPort<BridgeAreas>,
     pub internal_area: LayerPort<Regions>,
@@ -245,6 +286,7 @@ pub struct BridgeBranch {
 pub(crate) struct Preparation {
     pub candidates: LayerPort<BridgeCandidates>,
     pub guide_lines: LayerPort<InfillPaths>,
+    pub guide_contours: Option<LayerPort<crate::SparseContours>>,
     pub guides: LayerPort<ConnectedInfill>,
     pub areas: LayerPort<BridgeAreas>,
     pub round: Line,
@@ -266,13 +308,12 @@ impl Detection {
         regions: &LayerPort<Regions>,
         interior: &LayerPort<Regions>,
         partition: &LayerPort<FillAreas>,
+        projected: &LayerPort<FillAreas>,
         sparse: &LayerPort<Regions>,
-        provisional: impl FnOnce(
-            &LayerPort<Regions>,
-        ) -> (LayerPort<InfillPaths>, LayerPort<ConnectedInfill>),
+        provisional: impl FnOnce(&LayerPort<Regions>) -> crate::connect::SparseLines,
     ) -> Preparation {
         let round = self.settings.round_line();
-        let candidates = candidates::build(&self, regions, interior, partition);
+        let candidates = candidates::build(&self, regions, interior, partition, projected);
         let above = candidates.window(1..=1, Boundary::Empty).unwrap();
         let needed = sparse
             .zip(&above)
@@ -284,11 +325,17 @@ impl Detection {
                 }
             })
             .select("Sparse before bridges", |s| s);
-        let (guide_lines, guides) = provisional(&needed);
-        let areas = expansion::build(&self, &candidates, &guides, partition, round);
+        let pass = provisional(&needed);
+        let areas = expansion::build(&self, &candidates, &pass, partition, round);
+        let crate::connect::SparseLines {
+            clips: guide_lines,
+            connected: guides,
+            contours: guide_contours,
+        } = pass;
         Preparation {
             candidates,
             guide_lines,
+            guide_contours,
             guides,
             areas,
             round,
@@ -311,6 +358,7 @@ impl Preparation {
         let Self {
             candidates,
             guide_lines,
+            guide_contours,
             guides,
             areas,
             round,
@@ -333,11 +381,26 @@ impl Preparation {
             &external_area,
             air,
         );
-        let external = air_draft.zip(&support).map(raster::Air);
+        // Test the actual bead footprints of wall tracks when a turn's
+        // centre lies beyond the solid bank. Keep the two-layer read
+        // local to active air passes, downstream of angle and row fitting.
+        let wall_banks = walls.window(-1..=0, Boundary::Empty).unwrap();
+        let external = air_draft
+            .zip(&support)
+            .zip(&wall_banks)
+            .derive("Air turn contacts", |(spans, walls)| {
+                let (draft, banks) = &**spans;
+                (
+                    draft.clone(),
+                    (draft.islands() > 0).then(|| (banks.clone(), walls.clone())),
+                )
+            })
+            .map(raster::Air);
         BridgeBranch {
             air_draft,
             candidates,
             guide_lines,
+            guide_contours,
             guides,
             areas,
             internal_area,

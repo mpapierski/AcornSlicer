@@ -181,8 +181,23 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
                 .into(),
         );
     }
-    if p.classic != Some(slicer::ClassicSettings::default()) || p.machine.speed.gap_mm_s != 250 {
-        return Err("The X1C profile requires Classic walls with gap infill at 250 mm/s and thin wall detection off".into());
+    let classic = slicer::ClassicSettings {
+        top_one_wall: slicer::TopOneWall::All,
+        ..Default::default()
+    };
+    if p.classic != Some(classic) || p.machine.speed.gap_mm_s != 250 {
+        return Err("The X1C profile requires Classic walls with gap infill at 250 mm/s, overhang detection on, thin wall detection off and one wall on all tops at 200%".into());
+    }
+    if p.slice_closing_radius_um != 49 {
+        return Err("The X1C profile requires a slice gap closing radius of 0.049 mm".into());
+    }
+    if p.surfaces.is_none_or(|s| {
+        s.minimum_sparse_area_milli_mm2 != 15_000
+            || !s.monotonic_lines
+            || !s.monotonic_bottom
+            || !s.monotonic_sub_top
+    }) {
+        return Err("The X1C profile requires monotonic bottom and sub-top fill, monotonic top lines and a minimum sparse infill area of 15 mm²".into());
     }
     if p.vertical_shell != slicer::VerticalShell::Enabled {
         return Err("The X1C profile requires vertical shell reinforcement".into());

@@ -206,7 +206,8 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
                     MoveKind::Wall { .. } => (1, 45),
                     MoveKind::Line(Fill::Bottom) => (2, 35),
                     MoveKind::Line(Fill::Top) => (3, 35),
-                    MoveKind::Line(Fill::Bridge | Fill::InternalBridge) => {
+                    MoveKind::Line(Fill::Bridge | Fill::InternalBridge)
+                    | MoveKind::OverhangWall { .. } => {
                         panic!("Bridges disabled in this fixture")
                     }
                     MoveKind::Line(Fill::Sparse) => (4, 80),
@@ -386,6 +387,9 @@ fn bed_contact_and_inner_wall_speeds_follow_each_object_and_reuse_geometry() {
                         105
                     }
                     (0, _) => 50,
+                    (_, MoveKind::OverhangWall { .. }) => {
+                        panic!("Bridges disabled in this fixture")
+                    }
                     (_, MoveKind::Wall { depth: 0 }) => 45,
                     (_, MoveKind::Wall { .. }) => {
                         inner.insert(m.object);

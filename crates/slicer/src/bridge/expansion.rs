@@ -5,13 +5,13 @@ mod guides;
 mod index;
 mod trace;
 use super::{
-    BridgeAreas, BridgeCandidates, BridgeDirection, BridgeSurface, Detection, Surfaces,
+    BridgeAreas, BridgeCandidates, BridgeDirection, BridgeSurface, Detection, Surfaces, bounds,
     candidates::dense, footprint, surface_bytes,
 };
 use crate::{
-    ConnectedInfill, FillAreas, Point, Regions, Segment,
+    ConnectedInfill, FillAreas, Regions, Segment,
     bead::Line,
-    geometry::{self, Insets},
+    geometry::{self, FinePolygons},
     stages::Normalize,
 };
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window};
@@ -32,13 +32,14 @@ struct Internal {
     round: Line,
     lower: Artifact<Window<FillAreas>>,
     guides: Artifact<ConnectedInfill>,
+    turns: Option<Artifact<geometry::FineRegions>>,
 }
 type History = Vec<Artifact<Regions>>;
 
 pub(super) fn build(
     opts: &Detection,
     candidates: &LayerPort<BridgeCandidates>,
-    guides: &LayerPort<ConnectedInfill>,
+    pass: &crate::connect::SparseLines,
     partition: &LayerPort<FillAreas>,
     round: Line,
 ) -> LayerPort<BridgeAreas> {
@@ -49,7 +50,17 @@ pub(super) fn build(
     let lower = partition
         .window(-(depth(81).max(1) as i32)..=-1, Boundary::Empty)
         .unwrap();
-    let guides = guides.window(-1..=-1, Boundary::Empty).unwrap();
+    // Only automatic direction reads sub-µm turn detail. Keep that
+    // dependency out of the scan key on empty and straight layers.
+    let turns = match pass.contours.as_ref().filter(|_| angle == 0) {
+        Some(contours) => contours.derive("Guide turns", |c| Some(c.inner.clone())),
+        None => pass.connected.derive("Straight guides", |_| None),
+    };
+    let guides = pass
+        .connected
+        .zip(&turns)
+        .window(-1..=-1, Boundary::Empty)
+        .unwrap();
     candidates
         .zip(partition)
         .zip(&lower.zip(&guides))
@@ -66,7 +77,12 @@ pub(super) fn build(
                 internal: below.1.at(-1).filter(|_| needed).map(|guides| Internal {
                     round,
                     lower: below.0.clone(),
-                    guides: guides.clone(),
+                    guides: guides.0.clone(),
+                    turns: if now.1.internal.is_some() && guides.0.turns > 0 {
+                        (*guides.1).clone()
+                    } else {
+                        None
+                    },
                 }),
             }
         })
@@ -86,46 +102,33 @@ fn edges(area: &Regions) -> impl Iterator<Item = Segment> + '_ {
     area.iter().flat_map(|r| geometry::edges(r))
 }
 
-fn deep_fill(lower: &Window<FillAreas>, history: &History) -> Result<Regions> {
+fn deep_fill(lower: &Window<FillAreas>, history: &History) -> Result<FinePolygons> {
     let mut sparse = vec![];
     let mut solid = vec![];
     for f in lower.present() {
         sparse.extend(f.sparse.iter().cloned());
         solid.extend(dense(f)?);
     }
+    // PrintObject.cpp 3169–3173 and 3499. Only the original surfaces
+    // are closed. Subtract the accepted bridge outlines afterwards.
+    let sparse = FinePolygons::new(&geometry::normalize(&sparse)?).close()?;
+    let solid = FinePolygons::new(&geometry::normalize(&solid)?).close()?;
+    let mut free = sparse.difference(&solid)?;
     for mask in history {
-        solid.extend(mask.iter().cloned());
+        free = free.difference(&FinePolygons::new(mask))?;
     }
-    geometry::difference(
-        &geometry::normalize(&sparse)?,
-        &geometry::normalize(&solid)?,
-    )
-}
-
-fn bounds(area: &Regions) -> [Point; 2] {
-    let mut lo = [i64::MAX; 2];
-    let mut hi = [i64::MIN; 2];
-    for p in area.iter().flatten() {
-        for j in 0..2 {
-            lo[j] = lo[j].min(p[j]);
-            hi[j] = hi[j].max(p[j]);
-        }
-    }
-    [lo, hi]
+    Ok(free)
 }
 
 // Sample the nearest anchor every 2 mm and vote for a perpendicular
 // direction. Weight the mean in an 18° window on either side of each
 // candidate. Angles differing by a half turn represent the same axis.
-fn vote(area: &Regions, anchors: &[Segment]) -> BridgeDirection {
-    let mut votes = std::collections::BTreeMap::<i32, i64>::new();
-    let anchors: Vec<_> = anchors
-        .iter()
-        .map(|edge| edge.map(|p| p.map(|v| v as f64)))
-        .collect();
+type Votes = std::collections::BTreeMap<i32, i64>;
+fn samples(area: &Regions, anchors: &index::Index) -> Votes {
+    let mut votes = Votes::new();
     for ring in area {
         let mut carry = 0.;
-        for [a, b] in geometry::edges(ring) {
+        for &[a, b] in ring.array_windows() {
             let (x, y) = ((b[0] - a[0]) as f64, (b[1] - a[1]) as f64);
             let d = x.hypot(y);
             carry += d;
@@ -134,71 +137,214 @@ fn vote(area: &Regions, anchors: &[Segment]) -> BridgeDirection {
             }
             carry = 0.;
             let n = (d / 2000.).ceil() as usize;
+            // Studio takes single-precision steps and truncates each
+            // sample to its 10 nm coordinate grid before the lookup.
+            let step = (d * 100. / n as f64) as f32;
             for k in 0..n {
-                let t = k as f64 / n as f64;
-                let sample = [a[0] as f64 + t * x, a[1] as f64 + t * y];
-                let nearest = anchors.iter().min_by(|[a, b], [c, d]| {
-                    geometry::distance2(sample, *a, *b)
-                        .total_cmp(&geometry::distance2(sample, *c, *d))
-                });
-                if let Some([a, b]) = nearest {
-                    let dir = BridgeDirection::radians((b[1] - a[1]).atan2(b[0] - a[0]));
-                    *votes.entry(dir.0 as i32).or_default() += 1;
+                let t = f64::from(k as f32 * step) / d;
+                let sample =
+                    std::array::from_fn(|i| (a[i] as f64 * 100. + t * [x, y][i]).trunc() / 100.);
+                if let Some([a, b]) = anchors.nearest(sample) {
+                    let mut heading = (b[1] - a[1]).atan2(b[0] - a[0]).to_degrees();
+                    if heading < 0. {
+                        heading += 180.;
+                    }
+                    *votes.entry((heading * 1000.).round() as i32).or_default() += 1;
                 }
             }
         }
     }
+    votes
+}
+
+/// A bridge axis alone cannot determine which extreme starts the first
+/// section. A guide heading of PI yields a 270° sweep, the opposite of the
+/// 90° sweep produced by a heading of zero.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Sweep {
+    axis: BridgeDirection,
+    reverse: bool,
+}
+impl Sweep {
+    fn directed(angle: u32) -> Self {
+        Self {
+            axis: BridgeDirection(angle % 180_000),
+            reverse: angle >= 180_000,
+        }
+    }
+
+    fn from_axis(axis: BridgeDirection) -> Self {
+        Self {
+            axis,
+            reverse: axis.0 < 90_000,
+        }
+    }
+}
+
+// PrintObject.cpp 3177–3259. Studio's Line::orientation retains the
+// distinction between 0 and PI. It counts wrapped headings in the first
+// window and averages the original angles before reducing modulo PI.
+fn studio_sweep(votes: &Votes) -> Sweep {
     let mut best = 0;
-    let mut axis = BridgeDirection::default();
+    let mut sweep = Sweep::from_axis(BridgeDirection(0));
+    for &center in votes.keys() {
+        let mut count = 0;
+        let mut sum = 0;
+        for (&angle, &n) in votes {
+            if (angle - center).abs() <= 18_000 || angle - center >= 162_000 {
+                count += n;
+                sum += i64::from(angle + 90_000) * n;
+            }
+        }
+        if count > best {
+            best = count;
+            sweep = Sweep::directed(((sum + count / 2) / count) as u32);
+        }
+    }
+    sweep
+}
+
+fn directions(
+    votes: &Votes,
+    directed: bool,
+    area: &Regions,
+    guides: &[Segment],
+    pitch: i64,
+) -> Result<Vec<Sweep>> {
+    let mut ranked = vec![];
     for &center in votes.keys() {
         let (mut sum, mut score) = (0, 0);
-        for (&angle, &count) in &votes {
+        for (&angle, &count) in votes {
             let delta = (angle - center + 90_000).rem_euclid(180_000) - 90_000;
             if delta.abs() <= 18_000 {
                 score += count;
                 sum += i64::from(center + delta) * count;
             }
         }
-        if score > best {
-            best = score;
-            axis = BridgeDirection((sum / score + 90_000).rem_euclid(180_000) as u32);
+
+        ranked.push((
+            std::cmp::Reverse(score),
+            BridgeDirection((sum / score + 90_000).rem_euclid(180_000) as u32),
+        ));
+    }
+    ranked.sort();
+    let Some(&(std::cmp::Reverse(best), axis)) = ranked.first() else {
+        return Ok(vec![Sweep::from_axis(BridgeDirection::default())]);
+    };
+    if best * 2 > votes.values().sum::<i64>() {
+        if !directed {
+            return Ok(vec![Sweep::from_axis(axis)]);
+        }
+        let studio = studio_sweep(votes);
+        // Studio averages directed headings before reducing modulo PI.
+        // For nearly opposing votes the mean can run along the anchors.
+        // Accept a shallow crossing only if a real interior strand spans
+        // at least one full row pitch in the scan direction. A strand
+        // coincident with an outside edge provides no such evidence.
+        let delta = studio.axis.0.abs_diff(axis.0);
+        if delta.min(180_000 - delta) > 90_000 - 18_000 {
+            let frame = studio.axis.frame();
+            let inside = super::grow(area, -1)?;
+            let crosses = geometry::clip_segments(&inside, guides.iter().copied(), true)?
+                .iter()
+                .any(|&[a, b]| (frame.project(a)[1] - frame.project(b)[1]).abs() >= pitch);
+            if !crosses {
+                return Ok(vec![Sweep::from_axis(axis)]);
+            }
+        }
+        return Ok(vec![studio]);
+    }
+    // A turn near a perimeter can collect more votes than any one strand.
+    // Keep distinct candidate windows for a geometric tie-break.
+    let mut result = vec![axis];
+    for (_, dir) in ranked {
+        if result.iter().all(|other| {
+            let d = dir.0.abs_diff(other.0);
+            d.min(180_000 - d) > 18_000
+        }) {
+            result.push(dir);
         }
     }
-    axis
+    Ok(result.into_iter().map(Sweep::from_axis).collect())
 }
 
-fn clean(area: &Regions, pitch: i64) -> Result<Regions> {
-    // Opening followed by closing at the same radius.
-    let eroded = Insets::new(area).at(pitch)?;
-    Insets::new(&super::grow(&eroded, 2 * pitch)?).at(pitch)
+// PrintObject.cpp 3504–3526. A split between internal and sparse material
+// can add a vertex along a sloped wall, even if the partition covers the
+// entire interior. Keep that split through closing and the deep-area clip.
+fn expansion_space(
+    partition: &FillAreas,
+    allowed: &FinePolygons,
+    protected: &[crate::Ring],
+    deep: &FinePolygons,
+) -> Result<FinePolygons> {
+    let Some(internal) = &partition.internal else {
+        return allowed.intersection(deep);
+    };
+    FinePolygons::from_rings(partition.sparse.iter().chain(internal.iter()))
+        .close()?
+        .difference(&FinePolygons::new(protected))?
+        .intersection(deep)
 }
 
+// PrintObject.cpp 3599–3607. Each expansion filters short edges
+// and constructs corner joins from its own input.
+fn clean(area: &FinePolygons, pitch: i64) -> Result<FinePolygons> {
+    let d = pitch as f64;
+    area.grow(-d)?.grow(d)?.grow(d)?.grow(-d)
+}
+
+#[derive(Default)]
+struct Expanded {
+    surfaces: Surfaces,
+    guide_segments: usize,
+    direction_samples: usize,
+}
 impl Expansion {
-    fn surfaces(&self, inputs: &Inputs, history: &History) -> Result<Surfaces> {
+    fn surfaces(&self, inputs: &Inputs, history: &History) -> Result<Expanded> {
         let Some(internal) = &inputs.internal else {
-            return Ok(vec![]);
+            return Ok(Expanded::default());
         };
         let round = internal.round;
         let lower = &internal.lower;
         round.validate()?;
         let p = round.pitch_um;
         let c = &inputs.candidates;
-        let deep = super::grow(&deep_fill(lower, history)?, 3 * p / 2)?;
-        let unsupported = Insets::new(&deep).at(9 * p / 2)?;
+        let deep_area = deep_fill(lower, history)?.grow(1.5 * p as f64)?;
+        let unsupported = deep_area.grow(-4.5 * p as f64)?.into_regions()?;
         if unsupported.is_empty() {
-            return Ok(vec![]);
+            return Ok(Expanded::default());
         }
         let mut forbidden = c.protected.clone();
-        for mask in history {
-            forbidden.extend(mask.iter().cloned())
+        // Studio removes earlier round spans from the deep core before
+        // growing its banks. The overlap at the edge provides a landing
+        // on the preceding span. Projected skins lack a separate bank.
+        if inputs.fill.internal.is_none() {
+            for mask in history {
+                forbidden.extend(mask.iter().cloned())
+            }
         }
         let allowed = geometry::difference(&c.interior, &geometry::normalize(&forbidden)?)?;
-        let mut expansion = geometry::intersection(&allowed, &deep)?;
-        // Keep full-diameter beads off the preceding solid skin. The
-        // expanded bank still participates in direction and anchor finding.
-        let printable = geometry::intersection(&allowed, &lower.at(-1).unwrap().sparse)?;
-        let bank = Insets::new(&expansion).at(p)?;
-        let anchors = geometry::clip_segments(&bank, internal.guides.segments(), true)?;
+        let fill = FinePolygons::new(&allowed);
+        let space = expansion_space(&inputs.fill, &fill, &forbidden, &deep_area)?;
+        let fine_bank = space.grow(-(p as f64))?.grid();
+        let bank = fine_bank.polygons().into_regions()?;
+        let mut expansion = space;
+        // Studio keeps the 1.5-pitch expansion through the final clip.
+        // Clipping back to the previous sparse mask would cut off the bank
+        // at its unsupported side.
+        let projected;
+        let printable = if inputs.fill.internal.is_some() {
+            &fill
+        } else {
+            // Projected skins have no separate buried area. An extension
+            // there may replace an exposed surface on a stair step.
+            projected = FinePolygons::new(&geometry::intersection(
+                &allowed,
+                &lower.at(-1).unwrap().sparse,
+            )?);
+            &projected
+        };
+        let anchors = guides::clip(&bank, &internal.guides.chains)?;
         let forced = BridgeDirection::override_angle(inputs.angle)?;
         let mut order: Vec<_> = c.internal.iter().map(|s| (bounds(s), s)).collect();
         order.sort_by_key(|(bb, _)| bb[0]);
@@ -208,14 +354,32 @@ impl Expansion {
                 (bb[0][0] - origin[0]).pow(2) + (bb[0][1] - origin[1]).pow(2)
             });
         }
+        // Nearest-guide queries share one local index across the layer.
+        // Without sparse guides the limiting contour is island-specific.
+        let index = if forced.is_some() || anchors.is_empty() {
+            None
+        } else {
+            // The higher precision index changes votes only. The original
+            // finite lines still constrain expansion and actual landings.
+            let fine = internal
+                .turns
+                .as_ref()
+                .map(|turns| guides::angle_index(&fine_bank, &internal.guides.chains, turns))
+                .transpose()?
+                .flatten();
+            Some(fine.unwrap_or_else(|| index::Index::new(&anchors)))
+        };
         let mut out: Surfaces = vec![];
+        let mut direction_samples = 0;
         let boundary = super::grow(&c.interior, 13 * p / 10)?;
         let mut taken = vec![];
         for (_, seed) in order {
             let mut body = vec![];
-            for island in
-                geometry::components(&geometry::intersection(&super::grow(seed, p)?, &deep)?)
-            {
+            let expanded_seed = FinePolygons::new(seed)
+                .grow(p as f64)?
+                .intersection(&deep_area)?
+                .into_regions()?;
+            for island in geometry::components(&expanded_seed) {
                 if !geometry::intersection(&island, &unsupported)?.is_empty() {
                     body.extend(island)
                 }
@@ -223,40 +387,85 @@ impl Expansion {
             if body.is_empty() {
                 continue;
             }
-            let limits = union(&body, &expansion)?;
+            // Only project the limit contours for line intersections. The
+            // clipped bridge and subsequent banks still use the fine mask.
+            let limit_mask = FinePolygons::new(&body).union(&expansion)?.grid();
+            let limits = limit_mask.polygons().into_regions()?;
             let mut lines: Vec<_> = edges(&boundary).chain(edges(&limits)).collect();
-            let mut axis = forced
-                .unwrap_or_else(|| vote(&body, if anchors.is_empty() { &lines } else { &anchors }));
+
+            let choices = if let Some(axis) = forced {
+                vec![Sweep {
+                    axis,
+                    reverse: inputs.angle == 180,
+                }]
+            } else {
+                let boundary;
+                let reference = match &index {
+                    Some(index) => index,
+                    None => {
+                        boundary = index::Index::new(&lines);
+                        &boundary
+                    }
+                };
+                let directed = inputs.fill.internal.is_some();
+                let votes = if directed {
+                    samples(&geometry::scan_contours(&body)?, reference)
+                } else {
+                    samples(&body, reference)
+                };
+                direction_samples += votes.values().sum::<i64>() as usize;
+                directions(&votes, directed, &body, &anchors, p)?
+            };
             lines.extend_from_slice(&anchors);
-            let mut mask = trace::construct(&body, &lines, round, axis)?;
-            let near = super::grow(&mask, 3 * p)?;
+            let mut sweep = trace::choose(&body, &lines, round, &choices)?;
+            let mut mask = trace::construct(&body, &lines, round, sweep)?;
+            let near = mask.grow(3. * p as f64)?;
             for prev in &out {
-                if !geometry::intersection(&prev.area, &near)?.is_empty() {
-                    if prev.direction != axis {
-                        axis = prev.direction;
-                        mask = trace::construct(&body, &lines, round, axis)?;
+                if !near
+                    .intersection(&FinePolygons::new(&prev.area))?
+                    .is_empty()
+                {
+                    let previous = Sweep {
+                        axis: prev.direction,
+                        reverse: prev.reverse_sweep,
+                    };
+                    if previous != sweep {
+                        sweep = previous;
+                        mask = trace::construct(&body, &lines, round, sweep)?;
                     }
                     break;
                 }
             }
-            let mask = geometry::intersection(&clean(&mask, p)?, &limits)?;
-            let mask = clean(&geometry::intersection(&mask, &allowed)?, p)?;
-            let mask = geometry::difference(&geometry::intersection(&mask, &printable)?, &taken)?;
+            let mask = clean(&mask, p)?
+                .intersection(&limit_mask.polygons())?
+                .intersection(&fill)?;
+            let mask = clean(&mask, p)?
+                .intersection(printable)?
+                .difference(&FinePolygons::new(&taken))?
+                .into_regions()?;
             if mask.is_empty() {
                 continue;
             }
-            expansion = geometry::difference(&expansion, &mask)?;
+            expansion = expansion.difference(&FinePolygons::new(&mask))?;
             taken = union(&taken, &mask)?;
-            if let Some(s) = out.iter_mut().find(|s| s.direction == axis) {
+            if let Some(s) = out
+                .iter_mut()
+                .find(|s| s.direction == sweep.axis && s.reverse_sweep == sweep.reverse)
+            {
                 s.area = Artifact::new(union(&s.area, &mask)?);
             } else {
                 out.push(BridgeSurface {
                     area: Artifact::new(mask),
-                    direction: axis,
+                    direction: sweep.axis,
+                    reverse_sweep: sweep.reverse,
                 });
             }
         }
-        Ok(out)
+        Ok(Expanded {
+            surfaces: out,
+            guide_segments: anchors.len(),
+            direction_samples,
+        })
     }
 }
 
@@ -264,6 +473,7 @@ impl Stage for Expansion {
     type Input = (Artifact<Inputs>, Artifact<History>);
     type Output = BridgeAreas;
     const NAME: &'static str = "Bridge areas";
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         format!("Per-island anchors · {} lower bridge layers", self.history)
     }
@@ -274,10 +484,12 @@ impl Stage for Expansion {
             Some(direction) if !external.is_empty() => Artifact::new(vec![BridgeSurface {
                 area: external.clone(),
                 direction,
+                reverse_sweep: inputs.angle == 180,
             }]),
             _ => air.clone(),
         };
-        let internal_surfaces = Artifact::new(self.surfaces(inputs, history)?);
+        let expanded = self.surfaces(inputs, history)?;
+        let internal_surfaces = Artifact::new(expanded.surfaces);
         let internal = Artifact::new(footprint(&internal_surfaces)?);
         let mut next = vec![];
         if self.history > 0 {
@@ -295,17 +507,45 @@ impl Stage for Expansion {
                 next.pop();
             }
         }
+        let cutters = (!internal.is_empty())
+            .then(|| (FinePolygons::new(&external), FinePolygons::new(&internal)));
+        let subtract = |area: &Regions, air: &FinePolygons, span: &FinePolygons| {
+            FinePolygons::new(area).difference(air)?.difference(span)
+        };
         let residual = |area: &Artifact<Regions>| {
             if (internal.is_empty() && external.is_empty()) || area.is_empty() {
                 return Ok(area.clone());
             }
-            Ok::<_, String>(Artifact::new(geometry::difference(
-                &geometry::difference(area, &external)?,
-                &internal,
-            )?))
+            let Some((air, span)) = &cutters else {
+                return Ok(Artifact::new(geometry::difference(area, &external)?));
+            };
+            let rest = subtract(area, air, span)?;
+            Ok::<_, String>(Artifact::new(rest.into_regions()?))
+        };
+        // Fill.cpp tests 0.1 µm of overlap. A triangular remnant of
+        // this difference can disappear from the 1 µm raster mask.
+        let (sparse, sparse_contact) = match &cutters {
+            Some((air, span)) if !inputs.fill.sparse.is_empty() => {
+                let left = subtract(&inputs.fill.sparse, air, span)?.grid();
+                (
+                    Artifact::new(left.polygons().into_regions()?),
+                    Some(Artifact::new(left)),
+                )
+            }
+            _ => (residual(&inputs.fill.sparse)?, None),
         };
         Ok(BridgeAreas {
-            sparse: residual(&inputs.fill.sparse)?,
+            sparse_contact,
+            guide_segments: expanded.guide_segments,
+            direction_samples: expanded.direction_samples,
+            sparse,
+            solid: inputs
+                .fill
+                .internal
+                .as_ref()
+                .map(residual)
+                .transpose()?
+                .unwrap_or_default(),
             top: residual(&inputs.fill.top)?,
             bottom: residual(&inputs.fill.bottom)?,
             landings: inputs.candidates.landings.clone(),
@@ -318,10 +558,12 @@ impl Stage for Expansion {
     }
     fn bytes(out: &BridgeAreas) -> usize {
         size_of::<BridgeAreas>()
+            + out.sparse_contact.as_ref().map_or(0, |r| r.bytes())
             + [
                 &out.sparse,
                 &out.top,
                 &out.bottom,
+                &out.solid,
                 &out.internal,
                 &out.external,
             ]
@@ -336,15 +578,169 @@ impl Stage for Expansion {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn votes(area: &Regions, anchors: &[Segment], directed: bool) -> Vec<BridgeDirection> {
+        directions(
+            &samples(area, &index::Index::new(anchors)),
+            directed,
+            area,
+            anchors,
+            450,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|s| s.axis)
+        .collect()
+    }
+
     #[test]
     fn vote_follows_strands_across_axis_wrap_and_ignores_distant_lines() {
         let area = vec![vec![[0, 0], [10000, 0], [10000, 10000], [0, 10000]]];
         let anchors = [[[0, 0], [10000, 10000]], [[-40000, 0], [-40000, 10000]]];
-        assert_eq!(vote(&area, &anchors), BridgeDirection(135000));
+        assert_eq!(votes(&area, &anchors, false)[0], BridgeDirection(135000));
         let anchors = [[[0, 0], [10000, 100]], [[10000, 9900], [0, 10000]]];
-        let axis = vote(&area, &anchors);
+        let axis = votes(&area, &anchors, false)[0];
         assert!(axis.0.abs_diff(90000) < 600);
-        assert_eq!(axis, vote(&area, &[anchors[1], anchors[0]]));
+        assert_eq!(axis, votes(&area, &[anchors[1], anchors[0]], false)[0]);
+    }
+
+    #[test]
+    fn clipped_guides_keep_the_heading_used_for_studio_direction_votes() {
+        let bank = vec![vec![[0, 0], [5000, 0], [5000, 4000], [0, 4000]]];
+        let edges = [[[-100, 1000], [6000, 1000]], [[6000, 3000], [-100, 3000]]];
+        let mut guides = geometry::clip_guides(&bank, &edges.map(|e| e.to_vec())).unwrap();
+        guides.sort_unstable_by_key(|s| s[0][1]);
+        assert_eq!(
+            guides,
+            [[[0, 1000], [5000, 1000]], [[5000, 3000], [0, 3000]]]
+        );
+        // Both horizontal headings are in the winning window. Average
+        // their original angles before taking the perpendicular modulo PI.
+        assert_eq!(
+            studio_sweep(&[(0, 2), (180_000, 1)].into()).axis,
+            BridgeDirection(150_000)
+        );
+        assert_eq!(
+            studio_sweep(&[(90_000, 3), (20_000, 1)].into()).axis,
+            BridgeDirection(0)
+        );
+    }
+
+    #[test]
+    fn opposite_horizontal_guides_start_the_trace_at_opposite_extremes() {
+        let area = vec![vec![[0, 0], [4000, 0], [4000, 3000], [0, 3000]]];
+        let line = Line {
+            width_um: 400,
+            pitch_um: 450,
+        };
+        let trace = |guide: Segment| {
+            let headings = samples(&area, &index::Index::new(&[guide]));
+            let choices = directions(&headings, true, &area, &[guide], line.pitch_um).unwrap();
+            let sweep = trace::choose(&area, &[guide], line, &choices).unwrap();
+            let mask = trace::construct(&area, &[guide], line, sweep)
+                .unwrap()
+                .into_regions()
+                .unwrap();
+            let [[left, _], [right, _]] = bounds(&mask);
+            (sweep, left, right)
+        };
+        let a = [0, 1500];
+        let b = [4000, 1500];
+        // The last section has no trailing half-pitch. A directed vote
+        // changes both ends of a non-integral span, even on the same axis.
+        assert_eq!(trace([a, b]), (Sweep::directed(90_000), 225, 3600));
+        assert_eq!(trace([b, a]), (Sweep::directed(270_000), 400, 3775));
+    }
+
+    #[test]
+    fn opposing_guides_cannot_turn_the_bridge_parallel_to_its_anchors() {
+        let area = vec![vec![[0, 0], [4000, 0], [4000, 5000], [0, 5000]]];
+        let guides = [[[0, 0], [4000, 0]], [[4000, 5000], [0, 5000]]];
+        // The last edge isn't sampled. Even a one-sample imbalance
+        // between the two opposing headings must not flip the axis.
+        for pair in [guides, [guides[1], guides[0]]] {
+            assert_eq!(
+                samples(&area, &index::Index::new(&pair)),
+                [(0, 4), (180_000, 3)].into()
+            );
+            assert_eq!(votes(&area, &pair, true), [BridgeDirection(90_000)]);
+        }
+    }
+
+    #[test]
+    fn a_shallow_vote_must_cross_a_full_pitch_on_an_interior_guide() {
+        let area = vec![vec![[0, 0], [6000, 0], [6000, 3000], [0, 3000]]];
+        let axis = |votes, segment| {
+            directions(&votes, true, &area, &[segment], 450)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.axis)
+                .collect::<Vec<_>>()
+        };
+        let shallow = || [(0, 4), (180_000, 5)].into();
+        let interior = [[1000, 1500], [5000, 1500]];
+        assert_eq!(axis(shallow(), interior), [BridgeDirection(10_000)]);
+        // The same nearest heading on a short strand, a tangent or a
+        // line in a void does not establish a viable crossing.
+        for segment in [
+            [[1000, 1500], [3000, 1500]],
+            [[0, 3000], [6000, 3000]],
+            [[0, 3200], [6000, 3200]],
+        ] {
+            assert_eq!(axis(shallow(), segment), [BridgeDirection(90_000)]);
+        }
+        assert_eq!(
+            axis([(0, 4), (180_000, 4)].into(), interior),
+            [BridgeDirection(90_000)]
+        );
+    }
+
+    #[test]
+    fn competing_anchor_directions_prefer_a_shorter_fully_supported_span() {
+        let area = vec![vec![[0, 0], [12000, 0], [12000, 3000], [0, 3000]]];
+        let boundaries = vec![vec![
+            [-500, -500],
+            [12500, -500],
+            [12500, 3500],
+            [-500, 3500],
+        ]];
+        let anchors: Vec<_> = edges(&boundaries).collect();
+        let line = Line {
+            width_um: 400,
+            pitch_um: 450,
+        };
+        let axes = [BridgeDirection(0), BridgeDirection(90_000)].map(Sweep::from_axis);
+        assert_eq!(
+            trace::choose(&area, &anchors, line, &axes).unwrap(),
+            axes[1]
+        );
+        assert_eq!(
+            trace::choose(&area, &anchors, line, &axes[..1]).unwrap(),
+            axes[0]
+        );
+        let ends = [anchors[1], anchors[3]];
+        assert_eq!(trace::choose(&area, &ends, line, &axes).unwrap(), axes[0]);
+    }
+
+    #[test]
+    fn trace_uses_the_nearest_strictly_exterior_anchor_before_rounding() {
+        let area = vec![vec![[1000, 0], [6000, 0], [6000, 4500], [1000, 4500]]];
+        // At the first scan the sloped strand is just 0.1 µm outside.
+        // On a whole-µm grid it would be skipped in favour of x=500.
+        let anchors = [
+            [[500, 0], [500, 4500]],
+            [[1000, 0], [999, 4500]],
+            [[6500, 0], [6500, 4500]],
+        ];
+        let line = Line {
+            width_um: 400,
+            pitch_um: 450,
+        };
+        let mask = trace::construct(&area, &anchors, line, Sweep::from_axis(BridgeDirection(0)))
+            .unwrap()
+            .into_regions()
+            .unwrap();
+        let [[left, _], [right, _]] = bounds(&mask);
+        assert_eq!((left, right), (599, 6900));
     }
 
     #[test]
@@ -355,9 +751,37 @@ mod tests {
             width_um: 400,
             pitch_um: 450,
         };
-        let out = trace::construct(&area, &anchors, line, BridgeDirection(0)).unwrap();
-        let [[lo, _], [hi, _]] = bounds(&out);
+        let out =
+            trace::construct(&area, &anchors, line, Sweep::from_axis(BridgeDirection(0))).unwrap();
+        let [[lo, low], [hi, _]] = bounds(&out.into_regions().unwrap());
         assert_eq!((lo, hi), (100, 6900));
+        assert_eq!(low, 225, "a boundary tangent is not an interior section");
+    }
+
+    #[test]
+    fn a_sloped_bank_keeps_the_vertex_where_solid_meets_sparse() {
+        let interior = vec![vec![[0, 0], [5000, 0], [5001, 5000], [0, 5000]]];
+        let whole = FinePolygons::new(&interior);
+        let mut partition = FillAreas {
+            sparse: Artifact::new(vec![vec![[0, 0], [5000, 0], [5000, 2500], [0, 2500]]]),
+            internal: Some(Artifact::new(vec![vec![
+                [0, 2500],
+                [5000, 2500],
+                [5001, 5000],
+                [0, 5000],
+            ]])),
+            top: Artifact::default(),
+            bottom: Artifact::default(),
+        };
+        // At the split the edge is half a micrometre inside the original
+        // bank. Its loss can change contact with the next layer's shell.
+        let space = expansion_space(&partition, &whole, &[], &whole).unwrap();
+        assert!(!whole.difference(&space).unwrap().is_empty());
+        assert!(space.difference(&whole).unwrap().is_empty());
+
+        partition.internal = None;
+        let projected = expansion_space(&partition, &whole, &[], &whole).unwrap();
+        assert!(whole.difference(&projected).unwrap().is_empty());
     }
 
     #[test]
@@ -369,6 +793,7 @@ mod tests {
                 external: Artifact::new(vec![BridgeSurface {
                     area: area(0, 4000),
                     direction: BridgeDirection(0),
+                    reverse_sweep: false,
                 }]),
                 ..Default::default()
             }),

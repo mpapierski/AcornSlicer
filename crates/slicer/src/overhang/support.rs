@@ -37,6 +37,10 @@ impl Axis {
         }
     }
 
+    fn project(&self, p: Point) -> f64 {
+        dot(self.unit, sub(xy(p), self.from)).clamp(0., self.length)
+    }
+
     pub fn at(&self, distance: f64) -> XY {
         std::array::from_fn(|i| self.from[i] + self.unit[i] * distance)
     }
@@ -105,6 +109,83 @@ pub(crate) fn union(intervals: &mut Vec<Range<f64>>) {
         }
     }
     intervals.truncate(count);
+}
+
+// Studio v02.09.02.62, PerimeterGenerator::generate_lower_polygons_series
+// and traverse_loops: clip *before* simplifying the perimeter. The stored
+// contour is a subsequence of source vertices, so original edges can be
+// consumed once, in order, even around the closure. Project the covered
+// intervals onto each final chord. A change to this mask never moves a
+// seam candidate or feeds the next layer's support calculation.
+pub(super) struct Reach {
+    regions: Regions,
+    outline: Outline,
+}
+
+impl Reach {
+    pub fn new(lower: &Regions, nozzle_um: u32) -> pipeline::Result<Self> {
+        let regions = crate::geometry::FinePolygons::new(lower)
+            .grow(f64::from(nozzle_um) / 2.)?
+            .into_regions()?;
+        Ok(Self {
+            outline: Outline::new(&regions),
+            regions,
+        })
+    }
+
+    pub fn supported(
+        &self,
+        edge: Segment,
+        axis: &Axis,
+        source: &mut impl Iterator<Item = Segment>,
+        contact: &[Range<f64>],
+    ) -> pipeline::Result<Vec<Range<f64>>> {
+        let project = |p| {
+            if p == edge[0] {
+                0.
+            } else if p == edge[1] {
+                axis.length
+            } else {
+                axis.project(p)
+            }
+        };
+        let mut covered = Vec::new();
+        let mut from = edge[0];
+        while from != edge[1] {
+            let Some([a, b]) = source.next() else {
+                return Err("Missing wall vertex after simplification".into());
+            };
+            if a != from {
+                return Err("Wall traversal changed during simplification".into());
+            }
+            from = b;
+            if contact.is_empty() {
+                continue;
+            }
+            let mut add = |[p, q]: Segment| {
+                let (lo, hi) = (project(p), project(q));
+                for r in contact {
+                    let part = r.start.max(lo.min(hi))..r.end.min(lo.max(hi));
+                    if !part.is_empty() {
+                        covered.push(part);
+                    }
+                }
+            };
+            // Only clip when the raw edge can touch a mask boundary.
+            let boundary = self.outline.local([a, b], 0, 0);
+            if boundary.edges.is_empty() {
+                if boundary.inside(xy(a)) {
+                    add([a, b]);
+                }
+            } else {
+                for piece in crate::geometry::inside(&self.regions, [a, b])? {
+                    add(piece);
+                }
+            }
+        }
+        union(&mut covered);
+        Ok(covered)
+    }
 }
 
 pub(super) struct Outline {
@@ -193,6 +274,25 @@ impl Boundary {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reach_preserves_a_shallow_excursion_removed_by_simplification() {
+        let lower = vec![vec![[-100, -500], [4100, -500], [4100, 0], [-100, 0]]];
+        let reach = Reach::new(&lower, 400).unwrap();
+        let edge = [[0, 195], [4000, 195]];
+        let axis = Axis::new(edge);
+        let raw = [edge[0], [2000, 205], edge[1]];
+        let mut source = crate::geometry::edges(&raw).take(2);
+        let covered = reach
+            .supported(edge, &axis, &mut source, &[500.0..3500., 3600.0..4000.])
+            .unwrap();
+        assert_eq!(covered, [500.0..1000., 3000.0..3500., 3600.0..4000.]);
+        assert!(
+            reach
+                .supported(edge, &axis, &mut std::iter::empty(), &[])
+                .is_err()
+        );
+    }
+
     #[test]
     fn intersect_both_round_caps_parallel_sides_and_crossings() {
         let x = Axis::new([[0, 0], [9000, 0]]);

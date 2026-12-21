@@ -2,12 +2,9 @@
 //! Bambu Studio v02.09.02.62, PrintObject.cpp 2887–2934 and
 //! LayerRegion.cpp 324–405, 716–871, BridgeDetector.hpp 77–121.
 //! See the parent module for attribution.
+mod air;
 use super::{BridgeDirection, BridgeSurface, Detection, Surfaces, footprint, surface_bytes};
-use crate::{
-    FillAreas, Regions, Segment,
-    geometry::{self, Insets},
-    stages::Normalize,
-};
+use crate::{FillAreas, Regions, geometry, stages::Normalize};
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window};
 
 #[derive(Hash, Default)]
@@ -27,7 +24,7 @@ struct Find {
     wall_pitch_um: i64,
 }
 
-type Neighbours = (Artifact<Window<Regions>>, Artifact<Window<FillAreas>>);
+type Neighbours = (Artifact<Window<Regions>>, Artifact<Window<Current>>);
 type Current = (Artifact<Regions>, Artifact<FillAreas>);
 
 pub(super) fn build(
@@ -35,27 +32,51 @@ pub(super) fn build(
     regions: &LayerPort<Regions>,
     interior: &LayerPort<Regions>,
     partition: &LayerPort<FillAreas>,
+    projected: &LayerPort<FillAreas>,
 ) -> LayerPort<BridgeCandidates> {
     let slices = regions.window(-1..=1, Boundary::Empty).unwrap();
-    let lower = partition.window(-1..=-1, Boundary::Empty).unwrap();
-    interior.zip(partition).zip(&slices.zip(&lower)).map(Find {
-        solid: opts.solid.pitch_um,
-        over_sparse: opts.over_sparse,
-        shell_um: opts.shell_um,
-        wall_pitch_um: opts.wall_pitch_um,
-    })
+    let here = interior.zip(partition);
+    let lower = here.window(-1..=-1, Boundary::Empty).unwrap();
+    // LayerRegion::process_external_surfaces detects bridge directions
+    // before growing the top faces and promoting small sparse remnants.
+    // The projected banks matter only for an explicitly classified face
+    // off the plate. Keep them out of every other candidate cache key.
+    here.zip(&slices.zip(&lower))
+        .zip(projected)
+        .derive("Bridge inputs", |(layers, projected)| {
+            let (current, adjacent) = &**layers;
+            let banks = (adjacent.1.at(-1).is_some()
+                && projected.internal.is_some()
+                && !projected.bottom.is_empty())
+            .then(|| projected.clone());
+            (current.clone(), adjacent.clone(), banks)
+        })
+        .map(Find {
+            solid: opts.solid.pitch_um,
+            over_sparse: opts.over_sparse,
+            shell_um: opts.shell_um,
+            wall_pitch_um: opts.wall_pitch_um,
+        })
 }
 
 pub(super) fn dense(fill: &FillAreas) -> Result<Regions> {
     let mut area = (*fill.top).clone();
     area.extend(fill.bottom.iter().cloned());
+    if let Some(internal) = &fill.internal {
+        area.extend(internal.iter().cloned());
+    }
     geometry::normalize(&area)
 }
 
 impl Stage for Find {
-    type Input = (Artifact<Current>, Artifact<Neighbours>);
+    type Input = (
+        Artifact<Current>,
+        Artifact<Neighbours>,
+        Option<Artifact<FillAreas>>,
+    );
     type Output = BridgeCandidates;
     const NAME: &'static str = "Bridge candidates";
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         format!(
             "{} µm solid pitch · {} µm shell · {}",
@@ -68,35 +89,51 @@ impl Stage for Find {
             }
         )
     }
-    fn run(&self, (current, adjacent): &Self::Input) -> Result<Self::Output> {
+    fn run(&self, (current, adjacent, projected): &Self::Input) -> Result<Self::Output> {
         let (interior, fill) = &**current;
         let (slices, lower) = &**adjacent;
         let mut out = BridgeCandidates::default();
         let (Some(below), Some(prev)) = (slices.at(-1), lower.at(-1)) else {
             return Ok(out);
         };
-        if fill.top.is_empty() && fill.bottom.is_empty() {
+        let (previous_area, prev) = &**prev;
+        if fill.top.is_empty()
+            && fill.bottom.is_empty()
+            && fill.internal.as_ref().is_none_or(|a| a.is_empty())
+        {
             return Ok(out);
         }
         let solid = dense(fill)?;
-        let air = geometry::difference(&solid, below)?;
+        // Explicit surfaces already contain the opened, clipped bottom
+        // face. Recomputing a raw slice difference here would introduce
+        // false unsupported edges along the prepared internal boundary.
+        let raw;
+        let air = if fill.internal.is_some() {
+            &*fill.bottom
+        } else {
+            raw = geometry::difference(&solid, below)?;
+            &raw
+        };
         if !air.is_empty() {
-            out.external =
-                Artifact::new(self.air_surfaces(&air, interior, &solid, &fill.sparse)?);
+            // A narrow sparse pocket may admit no wave seed. If it is
+            // merged into a larger solid bank first, the surrounding
+            // body looks fully anchored and gets the wrong direction.
+            let banks = projected.as_deref().unwrap_or(fill);
+            out.external = Artifact::new(self.air_surfaces(air, interior, banks)?);
         }
         let p = self.solid;
         if self.over_sparse && !prev.sparse.is_empty() {
             // Remove thin slivers of lower solid before giving supported
             // material a three-pitch margin. Wall bands get the same margin.
-            let mut lower = dense(prev)?;
-            let support = Insets::new(&lower).at(p)?;
-            lower.extend(prev.sparse.iter().cloned());
-            let lower = geometry::normalize(&lower)?;
+            let support = super::grow(&dense(prev)?, -p)?;
+            let lower = super::seal(previous_area)?;
             let unsupported = geometry::difference(
-                &Insets::new(&lower).at(3 * p)?,
+                &super::grow(&lower, -3 * p)?,
                 &super::grow(&support, 4 * p)?,
             )?;
-            let covered = if let Some(above) = slices.at(1) {
+            let covered = if let Some(area) = &fill.internal {
+                (**area).clone()
+            } else if let Some(above) = slices.at(1) {
                 geometry::intersection(&solid, above)?
             } else {
                 vec![]
@@ -119,7 +156,15 @@ impl Stage for Find {
                         seed.push(part)
                     }
                 }
-                out.internal.push(geometry::normalize(&seed)?);
+                // PrintObject.cpp 2932. Intersections of the closed
+                // edges with the original surface are additional sample
+                // vertices, even when closing moves an edge by < 1 µm.
+                let closed = geometry::FinePolygons::new(&geometry::normalize(&seed)?).close()?;
+                let clipped = closed.intersection(&geometry::FinePolygons::new(&component))?;
+                let candidate = clipped.into_regions()?;
+                if !candidate.is_empty() {
+                    out.internal.push(candidate);
+                }
             }
             if !out.internal.is_empty() {
                 out.protected = geometry::difference(&solid, &inner)?;
@@ -141,144 +186,5 @@ impl Stage for Find {
             + Normalize::bytes(&out.protected)
             + Normalize::bytes(&out.landings)
             + out.internal.iter().map(Normalize::bytes).sum::<usize>()
-    }
-}
-
-fn edges(area: &Regions) -> impl Iterator<Item = Segment> + '_ {
-    area.iter().flat_map(|r| geometry::edges(r))
-}
-
-// Pick the tangent with the smallest total projection onto its normal.
-// Fully surrounded holes use the minor principal axis instead.
-fn air_direction(body: &Regions, banks: &Regions) -> Result<BridgeDirection> {
-    let floating = geometry::clip_segments(banks, edges(body), false)?;
-    if floating.is_empty() {
-        let n = body.iter().map(Vec::len).sum::<usize>() as f64;
-        let (x, y) = body
-            .iter()
-            .flatten()
-            .fold((0., 0.), |(x, y), p| (x + p[0] as f64, y + p[1] as f64));
-        let (mut xx, mut xy, mut yy) = (0., 0., 0.);
-        for p in body.iter().flatten() {
-            let (a, b) = (p[0] as f64 - x / n, p[1] as f64 - y / n);
-            xx += a * a;
-            xy += a * b;
-            yy += b * b;
-        }
-        return Ok(BridgeDirection::radians(0.5 * (-2. * xy).atan2(yy - xx)));
-    }
-    let mut directions = std::collections::BTreeMap::new();
-    for [a, b] in &floating {
-        let (x, y) = ((b[0] - a[0]) as f64, (b[1] - a[1]) as f64);
-        let angle = y.atan2(x);
-        directions
-            .entry((angle * 1000.).ceil() as i32)
-            .or_insert(angle);
-    }
-    let score = |dir: f64| {
-        let (s, c) = dir.sin_cos();
-        floating
-            .iter()
-            .map(|[a, b]| ((b[1] - a[1]) as f64 * c - (b[0] - a[0]) as f64 * s).abs())
-            .sum::<f64>()
-    };
-    Ok(BridgeDirection::radians(
-        directions
-            .into_values()
-            .min_by(|&a, &b| score(a).total_cmp(&score(b)))
-            .unwrap(),
-    ))
-}
-
-// Advance all bridge bodies together inside the eligible bank material.
-// Shared anchors between distinct directions go to the first wave to
-// reach them. No wave may take another bridge's original body.
-impl Find {
-    fn air_surfaces(
-        &self,
-        air: &Regions,
-        interior: &Regions,
-        solid: &Regions,
-        sparse: &Regions,
-    ) -> Result<Surfaces> {
-        let banks = super::grow(&geometry::difference(interior, air)?, 1)?;
-        let mut groups = Vec::new();
-        for body in geometry::components(air) {
-            let axis = air_direction(&body, &banks)?;
-            groups.push((body, axis));
-        }
-        let reach = (self.shell_um as f64 * std::f64::consts::SQRT_2).round() as i64;
-        let mut used = air.clone();
-        let steps = ((reach + 99) / 100).clamp(1, 5);
-        for i in 1..=steps {
-            for (body, _) in &mut groups {
-                let mut extra = vec![];
-                for (area, distance) in [(solid, reach), (sparse, self.wall_pitch_um)] {
-                    if area.is_empty() || distance <= 0 {
-                        continue;
-                    }
-                    let step = i * distance / steps - (i - 1) * distance / steps;
-                    let grown = geometry::expand(body, step)?;
-                    extra.extend(geometry::intersection(&grown, area)?);
-                }
-                let extra = geometry::difference(&geometry::normalize(&extra)?, &used)?;
-                if extra.is_empty() {
-                    continue;
-                }
-                // A step can span a narrow slit. Admit only growth connected
-                // to this front, even when another island is within reach.
-                let grown =
-                    geometry::normalize(&body.iter().chain(&extra).cloned().collect::<Regions>())?;
-                let mut connected = vec![];
-                for part in geometry::components(&grown) {
-                    if !geometry::intersection(&part, body)?.is_empty() {
-                        connected.extend(part);
-                    }
-                }
-                *body = connected;
-                used.extend(body.iter().cloned());
-                used = geometry::normalize(&used)?;
-            }
-        }
-        let mut merged: Vec<(Regions, BridgeDirection)> = vec![];
-        for (area, dir) in groups {
-            let close = super::grow(&area, 1)?;
-            let mut group = None;
-            for (i, (other, d)) in merged.iter().enumerate() {
-                let delta = d.0.abs_diff(dir.0);
-                if delta.min(180000 - delta) < 10_000
-                    && !geometry::intersection(other, &close)?.is_empty()
-                {
-                    group = Some(i);
-                    break;
-                }
-            }
-            if let Some(i) = group {
-                merged[i].0.extend(area)
-            } else {
-                merged.push((area, dir))
-            }
-        }
-        let radius = (0.55 * 0.65 * 1.05 * self.solid as f64).round() as i64;
-        let mut out = vec![];
-        let mut taken = vec![];
-        for (area, direction) in merged {
-            let area = geometry::normalize(&area)?;
-            let closed = Insets::new(&super::grow(&area, radius)?).at(radius)?;
-            let mut material = area;
-            material.extend(geometry::difference(&closed, &used)?);
-            let area = geometry::difference(
-                &geometry::intersection(&geometry::normalize(&material)?, interior)?,
-                &taken,
-            )?;
-            if !area.is_empty() {
-                taken.extend(area.iter().cloned());
-                out.push(BridgeSurface {
-                    area: Artifact::new(area),
-                    direction,
-                });
-            }
-        }
-        Ok(out)
     }
 }

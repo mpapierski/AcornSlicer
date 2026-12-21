@@ -4,4 +4,262 @@
 //! GCode::extrude_infill (Bambu Lab, Prusa Research and contributors).
 //! Resolve slice order before looking at seams or deposited geometry.
 mod chain;
+mod fills;
 mod index;
+use super::{Candidate, LocalOrder, LocalPath, RoutingInput, squared};
+use crate::{Point, Regions, WallNesting, WallPaths, WallStart, geometry, stages::Normalize};
+use chain::Ends;
+use pipeline::{Artifact, Result, Stage};
+
+#[derive(Hash)]
+pub struct IslandOrder {
+    /// Slice contours in visit order. The first vertex is the ordering point.
+    pub contours: Regions,
+    tests: Vec<Bounds>,
+}
+
+#[derive(Hash)]
+struct Bounds {
+    index: usize,
+    min: Point,
+    max: Point,
+}
+
+impl IslandOrder {
+    fn owner(&self, p: Point) -> usize {
+        // Test the smallest containing box first. This finds a separate
+        // island inside a hole before the contour surrounding the hole.
+        for b in &self.tests {
+            if (0..2).all(|a| b.min[a] <= p[a] && p[a] < b.max[a])
+                && geometry::contains(&self.contours[b.index], p)
+            {
+                return b.index;
+            }
+        }
+        // Like Studio, keep unassigned entities together at the end.
+        self.contours.len()
+    }
+}
+
+#[derive(Hash)]
+pub(crate) struct ChainIslands;
+impl Stage for ChainIslands {
+    type Input = Regions;
+    type Output = IslandOrder;
+    const NAME: &'static str = "Island order";
+    fn settings(&self) -> String {
+        "Chain slice contours before walls and fill".into()
+    }
+    fn run(&self, regions: &Regions) -> Result<IslandOrder> {
+        let mut rings = geometry::scan_contours(regions)?;
+        rings.retain(|r| geometry::twice_area(r) > 0);
+        let anchors: Vec<_> = rings.iter().map(|r| Ends::point(r[0])).collect();
+        let contours: Regions = chain::order(&anchors, None)
+            .into_iter()
+            .map(|(i, _)| std::mem::take(&mut rings[i]))
+            .collect();
+        let mut tests = Vec::with_capacity(contours.len());
+        for (index, ring) in contours.iter().enumerate() {
+            let mut min = ring[0];
+            let mut max = min;
+            for p in ring {
+                for a in 0..2 {
+                    min[a] = min[a].min(p[a]);
+                    max[a] = max[a].max(p[a]);
+                }
+            }
+            tests.push(Bounds { index, min, max });
+        }
+        tests.sort_by_key(|b| i128::from(b.max[0] - b.min[0]) * i128::from(b.max[1] - b.min[1]));
+        Ok(IslandOrder { contours, tests })
+    }
+    fn bytes(out: &IslandOrder) -> usize {
+        Normalize::bytes(&out.contours) + out.tests.capacity() * size_of::<Bounds>()
+    }
+}
+
+enum Perimeter {
+    Loop(usize),
+    Thin(Candidate),
+}
+
+struct Thin {
+    path: Candidate,
+    from_loop: bool,
+}
+
+#[derive(Default)]
+struct Island {
+    roots: Vec<usize>,
+    thin: Vec<Thin>,
+    fills: Vec<fills::Entity>,
+}
+
+impl Island {
+    // Thin walls join the outermost sibling list. Studio seeds this
+    // search at the more distant corner from the last thin wall.
+    fn origin(&self, walls: &WallPaths) -> Point {
+        let Some(last) = self.thin.last() else {
+            return [0, 0];
+        };
+        let mut points = self.roots.iter().flat_map(|&i| &walls.loops[i].points);
+        let Some(&first) = points.next() else {
+            return [0, 0];
+        };
+        let (mut lo, mut hi) = (first, first);
+        for p in points {
+            for axis in 0..2 {
+                lo[axis] = lo[axis].min(p[axis]);
+                hi[axis] = hi[axis].max(p[axis]);
+            }
+        }
+        if squared(lo, last.path.start) < squared(hi, last.path.start) {
+            hi
+        } else {
+            lo
+        }
+    }
+
+    fn emit(
+        self,
+        tree: &WallNesting,
+        walls: &WallPaths,
+        starts: &[WallStart],
+        order: &mut LocalOrder,
+        mut last: Option<Point>,
+    ) -> Option<Point> {
+        let mut perimeter = vec![];
+        if tree.nodes.is_empty() {
+            // Fragmentation or incomplete containment. Keep every loop.
+            let mut ids = self.roots;
+            ids.sort_by_key(|&i| std::cmp::Reverse(walls.loops[i].depth));
+            perimeter.extend(ids.into_iter().map(Perimeter::Loop));
+            perimeter.extend(self.thin.into_iter().map(|t| Perimeter::Thin(t.path)));
+        } else {
+            visit(
+                tree,
+                walls,
+                &self.roots,
+                &self.thin,
+                self.origin(walls),
+                &mut perimeter,
+            );
+        }
+        for item in perimeter {
+            let (path, exit) = match item {
+                Perimeter::Loop(index) => (
+                    LocalPath::Wall {
+                        index,
+                        seam: starts[index].edge,
+                    },
+                    starts[index].exit,
+                ),
+                Perimeter::Thin(c) => (c.path, c.end),
+            };
+            order.push(path);
+            last = Some(exit);
+        }
+        let ends: Vec<_> = self.fills.iter().map(fills::Entity::ends).collect();
+        for (index, reverse) in chain::order(&ends, last) {
+            self.fills[index].append(reverse, order);
+            last = Some(if reverse {
+                ends[index].start
+            } else {
+                ends[index].end
+            });
+        }
+        last
+    }
+}
+
+// Price siblings at the original loop openings. A seam edit changes their
+// deposited endpoints but never their winding or nesting.
+fn visit(
+    tree: &WallNesting,
+    walls: &WallPaths,
+    siblings: &[usize],
+    thin: &[Thin],
+    origin: Point,
+    out: &mut Vec<Perimeter>,
+) {
+    let ends: Vec<_> = siblings
+        .iter()
+        .map(|&i| Ends::point(walls.loops[i].points[0]))
+        .chain(thin.iter().map(|t| Ends {
+            reversible: !t.from_loop,
+            ..Ends::stroke(t.path)
+        }))
+        .collect();
+    for (slot, reverse) in chain::order(&ends, Some(origin)) {
+        let Some(&i) = siblings.get(slot) else {
+            let mut c = thin[slot - siblings.len()].path;
+            if reverse {
+                c.reverse();
+            }
+            out.push(Perimeter::Thin(c));
+            continue;
+        };
+        let node = &tree.nodes[i];
+        if node.hole {
+            out.push(Perimeter::Loop(i));
+        }
+        visit(tree, walls, &node.children, &[], [0, 0], out);
+        if !node.hole {
+            out.push(Perimeter::Loop(i));
+        }
+    }
+}
+
+impl Ends {
+    fn stroke(c: Candidate) -> Self {
+        Self {
+            start: c.start,
+            end: c.end,
+            reversible: true,
+        }
+    }
+}
+
+#[derive(Hash)]
+pub(crate) struct Order;
+impl Stage for Order {
+    type Input = (
+        Artifact<RoutingInput>,
+        Artifact<(Artifact<Vec<usize>>, Artifact<IslandOrder>)>,
+    );
+    type Output = LocalOrder;
+    const NAME: &'static str = "Order paths";
+    const VERSION: u32 = 6;
+    fn settings(&self) -> String {
+        "Studio · nested walls then chained extrusion collections per island".into()
+    }
+    fn run(&self, (base, layout): &Self::Input) -> Result<LocalOrder> {
+        let (input, positions) = &**base;
+        let (tree, starts) = &**positions;
+        let (top_ends, slices) = &**layout;
+        let mut islands: Vec<Island> = (0..=slices.contours.len())
+            .map(|_| Island::default())
+            .collect();
+        let walls = &input.walls;
+        let add_root = |i: usize| {
+            islands[slices.owner(walls.loops[i].points[0])]
+                .roots
+                .push(i)
+        };
+        if tree.nodes.is_empty() {
+            (0..walls.loops.len()).for_each(add_root);
+        } else {
+            tree.roots.iter().copied().for_each(add_root);
+        }
+        fills::assign(input, starts, top_ends, slices, &mut islands);
+        let mut order = vec![];
+        let mut last = None;
+        for island in islands {
+            last = island.emit(tree, walls, starts, &mut order, last);
+        }
+        Ok(order)
+    }
+    fn bytes(order: &LocalOrder) -> usize {
+        super::OrderPaths::bytes(order)
+    }
+}

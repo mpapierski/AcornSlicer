@@ -94,8 +94,10 @@ impl SpeedSettings {
     fn requested(self, d: &FlowDemand) -> u32 {
         let regular = match d.kind {
             MoveKind::Travel => return self.travel_mm_s,
-            MoveKind::Wall { depth: 0 } => self.wall_mm_s,
-            MoveKind::Wall { .. } => self.inner_wall_mm_s.unwrap_or(self.wall_mm_s),
+            MoveKind::Wall { depth: 0 } | MoveKind::OverhangWall { depth: 0, .. } => self.wall_mm_s,
+            MoveKind::Wall { .. } | MoveKind::OverhangWall { .. } => {
+                self.inner_wall_mm_s.unwrap_or(self.wall_mm_s)
+            }
             MoveKind::Line(Fill::Bridge | Fill::InternalBridge) => self.bridge_mm_s,
             MoveKind::Line(Fill::Gap) => self.gap_mm_s,
             MoveKind::Line(Fill::ThinWall) => self.wall_mm_s,
@@ -200,6 +202,7 @@ impl Stage for Deposition {
     type Input = PrintPlan;
     type Output = ExtrusionPlan;
     const NAME: &'static str = "Extrusion";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "{:?} bead · ×{}",
@@ -220,7 +223,7 @@ impl Stage for Deposition {
             use crate::bridge::ExternalFlow;
             let strand = match m.kind {
                 MoveKind::Line(Fill::InternalBridge) => ExternalFlow::Round,
-                MoveKind::Line(Fill::Bridge) => self.external,
+                MoveKind::Line(Fill::Bridge) | MoveKind::OverhangWall { .. } => self.external,
                 _ => ExternalFlow::Thin(1000),
             };
             let area_mm2 = if m.kind == MoveKind::Travel {
@@ -242,7 +245,11 @@ impl Stage for Deposition {
                         std::f64::consts::FRAC_PI_4 * (m.width_um as f64 / 1000.).powi(2)
                     }
                     ExternalFlow::Thin(ratio) => {
-                        self.shape.area_mm2(m.width_um, m.height_um)? * (f64::from(ratio) / 1000.)
+                        let width = match m.kind {
+                            MoveKind::OverhangWall { nominal_um, .. } => i64::from(nominal_um),
+                            _ => m.width_um,
+                        };
+                        self.shape.area_mm2(width, m.height_um)? * (f64::from(ratio) / 1000.)
                     }
                 };
                 area * f64::from(self.multiplier_permille) / 1000.

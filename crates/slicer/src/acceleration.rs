@@ -55,6 +55,13 @@ pub(crate) fn classify(
     regions: &LayerPort<Regions>,
 ) -> Option<LayerPort<Vec<Segment>>> {
     needs_exposure(p).then(|| {
+        if p.surfaces.is_some() {
+            return top.derive("Exposed tops", |paths| {
+                let mut out: Vec<_> = paths.segments.iter().copied().map(canonical).collect();
+                out.sort_unstable();
+                out
+            });
+        }
         let above = regions.window(1..=1, Boundary::Empty).expect("next layer");
         top.zip(&above).map(Exposed)
     })
@@ -184,7 +191,7 @@ impl Stage for Select {
                     && previous_surface == Some(m.object);
                 let travel = if m.layer.0 == 0 {
                     first_travel
-                } else if r.short_travel > 0 && m.kind == (MoveKind::Wall { depth: 0 }) && short {
+                } else if r.short_travel > 0 && m.kind.wall_depth() == Some(0) && short {
                     rate(r.short_travel)
                 } else if on_surface {
                     rate(r.top).min(rate(r.travel))
@@ -195,8 +202,10 @@ impl Stage for Select {
             }
             let a = match m.kind {
                 _ if m.layer.0 == 0 && r.first > 0 => r.first,
-                MoveKind::Wall { depth: 0 } | MoveKind::Line(Fill::ThinWall) => r.outer,
-                MoveKind::Wall { .. } => r.inner,
+                MoveKind::Wall { depth: 0 }
+                | MoveKind::OverhangWall { depth: 0, .. }
+                | MoveKind::Line(Fill::ThinWall) => r.outer,
+                MoveKind::Wall { .. } | MoveKind::OverhangWall { .. } => r.inner,
                 MoveKind::Line(Fill::Top) if top => r.top,
                 MoveKind::Line(Fill::Sparse) => r.sparse,
                 _ => r.default,

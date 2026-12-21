@@ -144,13 +144,13 @@ fn shell_toggle_reuses_exposure_and_geometry_and_stays_local_to_each_object() {
     }
     assert!(
         on.run
-            .stats(&branch.vertical_shell.as_ref().unwrap().mask.node)
+            .stats(&branch.vertical_shell.as_ref().unwrap().partition.node)
             .computed
             > 0
     );
     let reuse = |r: &Report, i: usize| {
         let shell = r.plan.branches[i].vertical_shell.as_ref().unwrap();
-        assert_eq!(r.run.stats(&shell.mask.node).computed, 0);
+        assert_eq!(r.run.stats(&shell.partition.node).computed, 0);
         assert_eq!(r.run.stats(&shell.areas.node).computed, 0);
     };
     opts.machine.speed.skin_mm_s += 5;
@@ -174,7 +174,7 @@ fn shell_toggle_reuses_exposure_and_geometry_and_stays_local_to_each_object() {
     let changed = s.slice(plan, &AtomicBool::new(false)).unwrap();
     reuse(&changed, 1);
     let v = changed.plan.branches[0].vertical_shell.as_ref().unwrap();
-    assert!(changed.run.stats(&v.mask.node).computed > 0);
+    assert!(changed.run.stats(&v.partition.node).computed > 0);
     reuse(&preview(&s, &p, opts, st), 0);
 }
 
@@ -264,7 +264,7 @@ fn single_object_switches_restore_cached_geometry_independently() {
             assert_eq!(shell.mode, slicer::VerticalShell::Enabled);
             assert!(b.solids.detect_floating);
             for node in [
-                &shell.mask.node,
+                &shell.partition.node,
                 &b.solids.draft.as_ref().unwrap().node,
                 &b.solids.paths.node,
                 &b.solids.marked.node,
@@ -282,4 +282,455 @@ fn single_object_switches_restore_cached_geometry_independently() {
     let restored = run(Default::default());
     assert_eq!(initial.gcode.fingerprint(), restored.gcode.fingerprint());
     assert!(restored.run.stage_stats().all(|s| s.computed == 0));
+}
+
+fn surface_options() -> Planning {
+    let mut p = settings();
+    p.classic = Some(slicer::ClassicSettings {
+        top_one_wall: slicer::TopOneWall::All,
+        ..Default::default()
+    });
+    p.surfaces = Some(slicer::SurfaceSettings {
+        minimum_sparse_area_milli_mm2: 15_000,
+        monotonic_lines: true,
+        monotonic_bottom: true,
+        monotonic_sub_top: true,
+    });
+    p.machine.speed.gap_mm_s = 250;
+    p.detect_narrow_internal_solid_infill = true;
+    p
+}
+
+#[test]
+fn top_wall_modes_keep_the_outer_loop_and_only_limit_exposed_regions() {
+    let plate = stepped(true);
+    let s = Slicer::default();
+    let mut p = surface_options();
+    let all = preview(&s, &plate, p, strength());
+    let part = &all.plate.objects[0];
+    let b = &all.plan.branches[0];
+    let tops = b.top_walls.as_ref().unwrap();
+    let id = LayerId(14);
+    let ledge = all.run.layer_output(&tops.zones, id).unwrap();
+    assert!(area(&ledge.fill) > 0 && area(&ledge.inner) > 0);
+    assert!(!ledge.single);
+    assert_eq!(part.walls[13].loops.len(), 2);
+    assert_eq!(part.walls[14].loops.len(), 2);
+    let span = |i: usize| {
+        let points = &part.walls[i]
+            .loops
+            .iter()
+            .find(|w| w.depth == 1)
+            .unwrap()
+            .points;
+        points.iter().map(|p| p[0]).max().unwrap() - points.iter().map(|p| p[0]).min().unwrap()
+    };
+    assert!(span(14) < span(13) / 2);
+    assert_eq!(part.walls[29].loops.len(), 1);
+    assert!(
+        all.plan
+            .setting_inputs(&tops.zones.node, id)
+            .numeric
+            .contains(&slicer::OptionKey::TopAreaThreshold)
+    );
+    p.classic.as_mut().unwrap().top_one_wall = slicer::TopOneWall::Topmost;
+    let last = preview(&s, &plate, p, strength());
+    let topmost = &last.plate.objects[0];
+    assert_eq!(topmost.walls[29].loops.len(), 1);
+    assert_eq!(
+        topmost.walls[14].fingerprint(),
+        topmost.walls[13].fingerprint()
+    );
+    let branch = &last.plan.branches[0];
+    assert_eq!(
+        last.run
+            .stats(&branch.top_walls.as_ref().unwrap().outer.node)
+            .computed,
+        0
+    );
+    p.classic.as_mut().unwrap().top_one_wall = slicer::TopOneWall::Off;
+    p.classic.as_mut().unwrap().only_one_wall_first_layer = true;
+    let first = preview(&s, &plate, p, strength());
+    assert_eq!(first.plate.objects[0].walls[0].loops.len(), 1);
+    assert_eq!(first.plate.objects[0].walls[29].loops.len(), 2);
+    let restored = preview(&s, &plate, surface_options(), strength());
+    assert_eq!(restored.gcode.fingerprint(), all.gcode.fingerprint());
+    assert_eq!(
+        restored
+            .run
+            .stats(&restored.plan.branches[0].perimeters.node)
+            .computed,
+        0
+    );
+}
+
+#[test]
+fn covered_skin_depth_is_internal_even_with_narrow_detection_off() {
+    let s = Slicer::default();
+    let mut plate = Plate::default();
+    plate
+        .add("block", Mesh::cuboid([0.; 3], [18., 12., 4.]))
+        .unwrap();
+    let mut p = surface_options();
+    p.bridges.enabled = false;
+    for narrow in [false, true] {
+        p.detect_narrow_internal_solid_infill = narrow;
+        let r = preview(&s, &plate, p, strength());
+        let b = &r.plan.branches[0];
+        let part = &r.plate.objects[0];
+        for i in 0..20 {
+            let id = LayerId(i);
+            let faces = r
+                .run
+                .layer_output(b.surfaces.as_ref().unwrap(), id)
+                .unwrap();
+            let inner = faces.internal.as_ref().unwrap();
+            let buried = (1..3).contains(&i) || (15..19).contains(&i);
+            assert_eq!(!inner.is_empty(), buried, "layer {i}");
+            let sub_top = b.solids.sub_top.as_ref().unwrap();
+            let mask = r.run.layer_output(sub_top, id).unwrap();
+            assert_eq!(!mask.is_empty(), i == 18, "layer {i}");
+            if i == 18 {
+                assert!(
+                    r.plan
+                        .setting_inputs(&sub_top.node, id)
+                        .numeric
+                        .contains(&slicer::OptionKey::MonotonicSubTop)
+                );
+            }
+            assert_eq!(!part.solid_paths[i].paths.is_empty(), buried, "layer {i}");
+            for path in &part.solid_paths[i].paths {
+                assert_eq!(path.monotonic, i == 18);
+            }
+            assert_eq!(!part.bottom_skin[i].segments.is_empty(), i == 0);
+            assert_eq!(!part.top_skin[i].segments.is_empty(), i == 19);
+            assert_eq!(!faces.sparse.is_empty(), (3..15).contains(&i));
+            let total = area(&faces.bottom) + area(&faces.top) + area(inner) + area(&faces.sparse);
+            // Clipper rounds the corners of closed offsets to whole micrometres.
+            assert!(total.abs_diff(area(r.run.layer_output(&b.interior, id).unwrap())) < 1000);
+        }
+    }
+}
+
+#[test]
+fn small_sparse_pockets_are_solid_only_on_the_edited_object() {
+    let s = Slicer::default();
+    let mut plate = Plate::default();
+    let original = plate
+        .add("block", Mesh::cuboid([0.; 3], [5., 5., 4.]))
+        .unwrap();
+    let copy = plate.duplicate(original).unwrap();
+    plate.get_mut(copy).unwrap().offset[0] += 15.;
+    let mut p = surface_options();
+    p.bridges.enabled = false;
+    let run = |overrides| {
+        let plan = s.plan_with(&plate, Default::default(), strength(), &overrides, p);
+        s.slice(plan, &AtomicBool::new(false)).unwrap()
+    };
+    let initial = run(Default::default());
+    let edited = run([(
+        copy,
+        Overrides {
+            minimum_sparse_area_milli_mm2: Some(0),
+            ..Default::default()
+        },
+    )]
+    .into());
+    for b in &edited.plan.branches {
+        let id = LayerId(8);
+        let faces = edited
+            .run
+            .layer_output(b.surfaces.as_ref().unwrap(), id)
+            .unwrap();
+        let shell = b.vertical_shell.as_ref().unwrap();
+        let split = edited.run.layer_output(&shell.partition, id).unwrap();
+        let mask = edited.run.layer_output(&shell.mask, id).unwrap();
+        let reinforced = edited.run.layer_output(&shell.areas, id).unwrap();
+        assert_eq!(split.added.fingerprint(), mask.fingerprint());
+        assert_eq!(split.sparse.fingerprint(), reinforced.sparse.fingerprint());
+        assert_eq!(
+            edited.run.stats(&shell.partition.node).computed > 0,
+            b.id == copy
+        );
+        assert_eq!(faces.sparse.is_empty(), b.id == original);
+        assert_eq!(faces.internal.as_ref().unwrap().is_empty(), b.id == copy);
+        assert_eq!(edited.run.stats(&b.perimeters.node).computed, 0);
+        assert_eq!(
+            edited.run.stats(&b.fill_areas.node).computed > 0,
+            b.id == copy
+        );
+        assert_eq!(edited.run.stats(&b.top_skin.node).computed, 0);
+        assert_eq!(
+            edited
+                .run
+                .stats(&b.top_raster.as_ref().unwrap().gaps.node)
+                .computed,
+            0
+        );
+    }
+    let restored = run(Default::default());
+    assert_eq!(initial.gcode.fingerprint(), restored.gcode.fingerprint());
+    for b in &restored.plan.branches {
+        assert_eq!(restored.run.stats(&b.fill_areas.node).computed, 0);
+        let shell = b.vertical_shell.as_ref().unwrap();
+        assert_eq!(restored.run.stats(&shell.partition.node).computed, 0);
+        assert_eq!(restored.run.stats(&shell.areas.node).computed, 0);
+        assert_eq!(
+            restored
+                .run
+                .stats(&b.surfaces.as_ref().unwrap().node)
+                .computed,
+            0
+        );
+    }
+}
+
+#[test]
+fn top_pattern_edit_reuses_faces_and_only_reorders_the_exposed_layers() {
+    let slicer = Slicer::default();
+    let mut plate = Plate::default();
+    let original = plate
+        .add("block", Mesh::cuboid([0.; 3], [16., 12., 4.]))
+        .unwrap();
+    let copy = plate.duplicate(original).unwrap();
+    plate.get_mut(copy).unwrap().offset[0] += 30.;
+    let mut p = surface_options();
+    p.bridges.enabled = false;
+    let run = |overrides| {
+        let plan = slicer.plan_with(&plate, Default::default(), strength(), &overrides, p);
+        slicer.slice(plan, &AtomicBool::new(false)).unwrap()
+    };
+    let before = run(Default::default());
+    let edit = run([(
+        copy,
+        Overrides {
+            monotonic_lines: Some(false),
+            ..Default::default()
+        },
+    )]
+    .into());
+    for branch in &edit.plan.branches {
+        assert_eq!(branch.top_raster.is_some(), branch.id == original);
+        for node in [
+            &branch.perimeters.node,
+            &branch.surfaces.as_ref().unwrap().node,
+            &branch.solids.paths.node,
+            &branch.connected_infill.node,
+        ] {
+            assert_eq!(edit.run.stats(node).computed, 0, "{}", node.name);
+        }
+        assert_eq!(
+            edit.run.stats(&branch.order.node).computed,
+            usize::from(branch.id == copy)
+        );
+    }
+    let bottom = run([(
+        copy,
+        Overrides {
+            monotonic_bottom: Some(false),
+            ..Default::default()
+        },
+    )]
+    .into());
+    for branch in &bottom.plan.branches {
+        assert_eq!(branch.bottom_draft.is_some(), branch.id == original);
+        for node in [
+            &branch.perimeters.node,
+            &branch.surfaces.as_ref().unwrap().node,
+            &branch.solids.paths.node,
+            &branch.top_skin.node,
+        ] {
+            assert_eq!(bottom.run.stats(node).computed, 0, "{}", node.name);
+        }
+        assert_eq!(
+            bottom.run.stats(&branch.order.node).computed,
+            usize::from(branch.id == copy)
+        );
+    }
+    let support = run([(
+        copy,
+        Overrides {
+            monotonic_sub_top: Some(false),
+            ..Default::default()
+        },
+    )]
+    .into());
+    for branch in &support.plan.branches {
+        assert_eq!(branch.solids.sub_top.is_some(), branch.id == original);
+        for node in [
+            &branch.perimeters.node,
+            &branch.surfaces.as_ref().unwrap().node,
+            &branch.solids.draft.as_ref().unwrap().node,
+            &branch.top_skin.node,
+            &branch.connected_infill.node,
+        ] {
+            assert_eq!(support.run.stats(node).computed, 0, "{}", node.name);
+        }
+        // Only the edited supporting island can require fresh turns.
+        // On this block an equal ordinary layer can already be cached.
+        assert!(
+            support.run.stats(&branch.solids.paths.node).computed <= usize::from(branch.id == copy)
+        );
+    }
+    let restored = run(Default::default());
+    assert_eq!(restored.gcode.fingerprint(), before.gcode.fingerprint());
+    for b in &restored.plan.branches {
+        assert_eq!(
+            restored
+                .run
+                .stats(&b.solids.sub_top.as_ref().unwrap().node)
+                .computed,
+            0
+        );
+        assert_eq!(restored.run.stats(&b.solids.paths.node).computed, 0);
+        let raster = b.top_raster.as_ref().unwrap();
+        for node in [
+            &b.order.node,
+            &b.top_skin.node,
+            &raster.gaps.node,
+            &raster.residual.node,
+        ] {
+            assert_eq!(restored.run.stats(node).computed, 0);
+        }
+    }
+}
+
+#[test]
+fn narrow_strokes_reuse_geometry_across_routing_and_previous_sparse_edits() {
+    let slicer = Slicer::default();
+    let mut plate = Plate::default();
+    let original = plate
+        .add("strip", Mesh::cuboid([0.; 3], [7., 5.2, 4.]))
+        .unwrap();
+    let copy = plate.duplicate(original).unwrap();
+    plate.get_mut(copy).unwrap().offset[1] += 10.;
+    let mut options = surface_options();
+    options
+        .surfaces
+        .as_mut()
+        .unwrap()
+        .minimum_sparse_area_milli_mm2 = 0;
+    options.detect_floating_vertical_shell = true;
+    options.bridges.enabled = false;
+    let run = |p, overrides| {
+        let plan = slicer
+            .plan_with(&plate, Default::default(), strength(), &overrides, p)
+            .with_replay();
+        let r = slicer.slice(plan, &AtomicBool::new(false)).unwrap();
+        assert_eq!(r.checks().unwrap().errors(), 0);
+        assert!(r.flow_audit().unwrap().issues.is_empty());
+        r
+    };
+    let before = run(options, Default::default());
+    let id = LayerId(15);
+    let branch = &before.plan.branches[0];
+    let port = branch.solids.bands.as_ref().unwrap();
+    let bands = before.run.layer_output(port, id).unwrap();
+    assert_eq!(bands.variable_islands, 1);
+    assert!(!bands.raw.paths.is_empty());
+    assert!(
+        bands
+            .raw
+            .paths
+            .iter()
+            .all(|p| !p.vertical && !p.widths_um.is_empty())
+    );
+    let final_paths = &before.plate.objects[0].solid_paths[15].paths;
+    assert!(!final_paths.is_empty());
+    assert!(
+        final_paths
+            .iter()
+            .all(|p| p.vertical && p.points.len() == 1 + p.widths_um.len())
+    );
+    let inputs = before.plan.setting_inputs(&port.node, id);
+    assert!(inputs.numeric.contains(&slicer::OptionKey::SolidWidth));
+    assert!(!inputs.numeric.contains(&slicer::OptionKey::Infill));
+
+    let edited = run(
+        options,
+        [(
+            copy,
+            Overrides {
+                density: Some(Density::new(25).unwrap()),
+                detect_floating_vertical_shell: Some(false),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    );
+    for b in &edited.plan.branches {
+        let port = b.solids.bands.as_ref().unwrap();
+        assert_eq!(edited.run.stats(&port.node).computed, 0);
+        assert_eq!(
+            edited.run.layer_output(port, id).unwrap().fingerprint(),
+            bands.fingerprint()
+        );
+        assert_eq!(
+            edited
+                .run
+                .stats(&b.solids.draft.as_ref().unwrap().node)
+                .computed,
+            0
+        );
+        assert_eq!(
+            edited.run.stats(&b.connected_infill.node).computed > 0,
+            b.id == copy
+        );
+        assert_eq!(b.solids.detect_floating, b.id == original);
+    }
+    let mut changed = options;
+    changed.widths.solid_um = 460;
+    let wider = run(changed, Default::default());
+    let b = &wider.plan.branches[0];
+    let wider_paths = wider
+        .run
+        .layer_output(b.solids.bands.as_ref().unwrap(), id)
+        .unwrap();
+    assert_ne!(wider_paths.fingerprint(), bands.fingerprint());
+    assert_eq!(wider.run.stats(&b.perimeters.node).computed, 0);
+    let restored = run(options, Default::default());
+    assert_eq!(before.gcode.fingerprint(), restored.gcode.fingerprint());
+    assert!(restored.run.stage_stats().all(|s| s.computed == 0));
+}
+
+#[test]
+fn the_router_cannot_reverse_or_reorder_a_monotonic_sub_top_pass() {
+    use slicer::{Fill, LocalPath, Routing};
+    let mut frame = Mesh::cuboid([0.; 3], [26., 22., 4.]);
+    let hole = Mesh::cuboid([9., 7., 0.], [17., 15., 4.]);
+    for t in hole.positions.as_chunks::<3>().0 {
+        frame.push_triangle(t[2], t[1], t[0]);
+    }
+    let s = Slicer::default();
+    let mut plate = Plate::default();
+    plate.add("frame", frame).unwrap();
+    let mut p = surface_options();
+    p.bridges.enabled = false;
+    for routing in [Routing::Studio, Routing::Shorter] {
+        p.routing = routing;
+        let r = preview(&s, &plate, p, strength());
+        let part = &r.plate.objects[0];
+        let chains = &part.solid_paths[18].paths;
+        assert!(chains.len() > 1);
+        assert!(
+            chains
+                .iter()
+                .all(|c| c.monotonic && c.pass == chains[0].pass)
+        );
+        let order: Vec<_> = part.order[18]
+            .iter()
+            .filter_map(|path| match *path {
+                LocalPath::Line {
+                    fill: Fill::Solid,
+                    index,
+                    reverse,
+                } => {
+                    assert!(!reverse);
+                    Some(index)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, (0..chains.len()).collect::<Vec<_>>());
+    }
 }

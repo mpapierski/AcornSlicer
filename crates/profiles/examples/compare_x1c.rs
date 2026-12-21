@@ -186,6 +186,25 @@ fn retraction_checks(r: &Report) -> Result<Value, String> {
     let ret = r.plan.planning.machine.retraction;
     let p = r.plan.planning;
     let routes = r.run.output(&r.plan.transfers).ok_or("Missing transfer routes")?;
+    let deposits = r
+        .run
+        .output(&r.plan.deposits)
+        .ok_or("Missing deposit plan")?;
+    let wall_loops = deposits
+        .wall_loops
+        .iter()
+        .map(|r| [r.start, r.end])
+        .collect::<Vec<_>>();
+    let variable_loops = deposits
+        .variable_loops
+        .iter()
+        .map(|r| [r.start, r.end])
+        .collect::<Vec<_>>();
+    let top_passes = deposits
+        .top_passes
+        .iter()
+        .map(|r| [r.start, r.end])
+        .collect::<Vec<_>>();
     let lifts = routes
         .iter()
         .filter(|t| t.wipe_count != 0 || t.lift_um != 0)
@@ -198,7 +217,8 @@ fn retraction_checks(r: &Report) -> Result<Value, String> {
         "line_width_um":p.widths.base_um, "hop_areas_um":hop_areas,
         "hop_um":p.hop.height_um,"hop_strategy":format!("{:?}",p.hop.strategy),"above_um":p.hop.above_um,"below_um":p.hop.below_um,
         "wipe_um":if p.wipe.enabled{p.wipe.distance_um}else{0},"before_percent":p.wipe.before_percent,
-        "lifts":lifts, "origin_um":origin, "skipped":skipped, "internal_um":masks,
+        "top_passes":top_passes,
+        "wall_loops":wall_loops, "variable_loops":variable_loops, "lifts":lifts, "origin_um":origin, "skipped":skipped, "internal_um":masks,
         "wall_proximity_um":p.wall_proximity_um(), "walls_um":walls
     }))
 }
@@ -228,7 +248,8 @@ fn support_checks(report: &Report) -> Result<Value, String> {
                     .run
                     .layer_output(&v.areas, id)
                     .ok_or("Missing reinforced partition")?;
-                let gained = area_mm2(&after.top) - area_mm2(&before.top);
+                let gained = area_mm2(after.internal.as_ref().unwrap_or(&after.top))
+                    - area_mm2(before.internal.as_ref().unwrap_or(&before.top));
                 let removed = area_mm2(&before.sparse) - area_mm2(&after.sparse);
                 if before.bottom.fingerprint() != after.bottom.fingerprint() {
                     return Err("Shell changed bottom skin".into());
@@ -249,6 +270,11 @@ fn support_checks(report: &Report) -> Result<Value, String> {
                 .run
                 .layer_output(&b.solids.paths, id)
                 .ok_or("Missing solid chains")?;
+            let narrow = b
+                .solids
+                .bands
+                .as_ref()
+                .and_then(|port| report.run.layer_output(port, id));
             let generated = if let Some(port) = &b.solids.draft {
                 &report
                     .run
@@ -259,6 +285,9 @@ fn support_checks(report: &Report) -> Result<Value, String> {
                 &**continuous
             };
             layers.push(json!({
+                "variable_islands":narrow.map_or(0, |v| v.variable_islands),
+                "offset_islands":narrow.map_or(0, |v| v.offset_islands),
+                "filtered_islands":narrow.map_or(0, |v| v.filtered_islands),
                 "solid_before_connections":generated.paths.len(),
                 "solid_after_connections":continuous.paths.len(),
                 "solid_chains":paths.paths.len(),
@@ -336,6 +365,28 @@ fn deviation(raw: &slicer::WallPaths, out: &slicer::WallPaths, split: bool) -> R
 }
 
 fn routing(report: &Report) -> Result<Value, String> {
+    if report.plan.planning.routing == slicer::Routing::Studio {
+        let schedule = report
+            .run
+            .output(&report.plan.schedule)
+            .ok_or("Missing schedule")?;
+        let mut visits = Vec::new();
+        for visit in schedule.iter() {
+            let b = &report.plan.branches[visit.slot];
+            let order = b
+                .island_order
+                .as_ref()
+                .and_then(|port| report.run.layer_output(port, visit.layer))
+                .ok_or("Missing island order")?;
+            let anchors: Vec<_> = order.contours.iter().map(|r| r[0]).collect();
+            visits.push(json!({
+                "layer": visit.layer.0 + 1,
+                "slot": visit.slot,
+                "contour_anchors_um": anchors,
+            }));
+        }
+        return Ok(json!({"policy":"Studio", "visits":visits}));
+    }
     let Some(selection) = &report.plan.route_selection else {
         return Ok(Value::Null);
     };
@@ -554,10 +605,13 @@ fn bridge_checks(r: &Report) -> Result<Value, String> {
                     "layer": i+1, "over_air": seeds.external.len(),
                     "over_sparse_mm2": seeds.internal.iter().map(|seed| area_mm2(seed)).collect::<Vec<_>>(),
                     "preceding_sparse_chains": guides.map_or(0, |p| p.chains.len()),
+                    "clipped_guide_segments": a.guide_segments,
+                    "direction_samples": a.direction_samples,
                 }));
             }
             let after = area_mm2(&a.top)
                 + area_mm2(&a.bottom)
+                + area_mm2(&a.solid)
                 + area_mm2(&a.sparse)
                 + area_mm2(&a.internal)
                 + area_mm2(&a.external);
@@ -585,6 +639,7 @@ fn bridge_checks(r: &Report) -> Result<Value, String> {
                     "widths_um": widths,
                     "chains": p.lines.paths.len(),
                     "lines": p.lines.segments().count(),
+                    "split_turns": p.split_turns,
                     "omitted_extensions": p.omitted_extensions,
                     "adjusted_ends": p.adjusted_ends,
                     "without_two_solid_ends": p.without_two_landings,
@@ -678,6 +733,7 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
             let m = &r.machine.print.moves[i];
             feature = match m.kind {
                 MoveKind::Travel => "Travel",
+                MoveKind::OverhangWall { .. } => "Overhang wall",
                 MoveKind::Wall { depth: 0 } => "Outer wall",
                 MoveKind::Wall { .. } => "Inner wall",
                 MoveKind::Line(Fill::Bridge) => "External bridge",
@@ -1143,6 +1199,9 @@ fn main() -> Result<(), String> {
     if env::var_os("SLICER_COMPARE_ABOVE").is_some() {
         o.planning.plane_side = mesh::PlaneSide::Above;
     }
+    if env::var_os("SLICER_COMPARE_STUDIO_ROUTING").is_some() {
+        o.planning.routing = slicer::Routing::Studio;
+    }
     if env::var_os("SLICER_COMPARE_SCANLINES").is_some() {
         o.planning.routing = slicer::Routing::Scanlines;
     }
@@ -1193,6 +1252,43 @@ fn main() -> Result<(), String> {
             let next = slice(procedures.clone())?;
             let replay = next.plan.replay.as_ref().unwrap();
             let branch = &next.plan.branches[0];
+            let mut geometry = vec![
+                &branch.regions.node,
+                &branch.footprint.node,
+                &branch.perimeters.node,
+                &branch.fill_areas.node,
+                &branch.bottom_skin.node,
+                &branch.connected_infill.node,
+                &branch.wall_starts.node,
+                &branch.order.node,
+            ];
+            geometry.extend(branch.slice_closing.iter());
+            if let Some(bands) = &branch.wall_bands {
+                geometry.push(&bands.node);
+            }
+            if let Some(beads) = &branch.wall_beads {
+                geometry.push(&beads.node);
+            }
+            if let Some(seams) = &branch.seams {
+                geometry.push(&seams.visibility.node);
+            }
+            if let Some(surfaces) = &branch.surfaces {
+                geometry.push(&surfaces.node);
+            }
+            if let Some(gaps) = &branch.gap_fill {
+                geometry.push(&gaps.areas.node);
+                geometry.push(&gaps.coverage.node);
+            }
+            if let Some(shell) = &branch.vertical_shell {
+                geometry.extend([&shell.partition.node, &shell.areas.node]);
+            }
+            for node in geometry {
+                eprintln!(
+                    "Shutdown edit {edit} · {} {:?}",
+                    node.name,
+                    next.run.stats(node)
+                );
+            }
             if let (Some(regions), Some(crossings), Some(links)) = (
                 &branch.internal_regions,
                 &branch.infill_crossings,
@@ -1206,8 +1302,44 @@ fn main() -> Result<(), String> {
                     );
                 }
             }
+            if let Some(bridge) = &branch.bridges {
+                for node in [
+                    &bridge.candidates.node,
+                    &bridge.guide_lines.node,
+                    &bridge.guides.node,
+                    &bridge.areas.node,
+                    &bridge.proposed.node,
+                    &bridge.internal.node,
+                    &bridge.air_draft.node,
+                    &bridge.external.node,
+                ] {
+                    eprintln!(
+                        "Shutdown edit {edit} · {} {:?}",
+                        node.name,
+                        next.run.stats(node)
+                    );
+                }
+            }
             if let Some(draft) = &branch.solids.draft {
-                for node in [&draft.node, &branch.solids.paths.node] {
+                for node in branch.solids.bands.iter().map(|p| &p.node).chain([
+                    &draft.node,
+                    &branch.solids.paths.node,
+                    &branch.solids.seamed.node,
+                ]) {
+                    eprintln!(
+                        "Shutdown edit {edit} · {} {:?}",
+                        node.name,
+                        next.run.stats(node)
+                    );
+                }
+            }
+            if let Some(policy) = &next.plan.transfer_policy {
+                for node in policy
+                    .wipes
+                    .iter()
+                    .map(|p| &p.node)
+                    .chain([&policy.decisions.node, &policy.routes.node])
+                {
                     eprintln!(
                         "Shutdown edit {edit} · {} {:?}",
                         node.name,
@@ -1225,6 +1357,14 @@ fn main() -> Result<(), String> {
                         next.run.stats(node)
                     );
                 }
+            }
+            if let Some(islands) = &branch.island_order {
+                let node = &islands.node;
+                eprintln!(
+                    "Shutdown edit {edit} · {} {:?}",
+                    node.name,
+                    next.run.stats(node)
+                );
             }
             if let Some(seams) = &branch.seams {
                 for node in [
@@ -1368,6 +1508,28 @@ fn main() -> Result<(), String> {
         "bottom_layers": o.strength.bottom_layers,
         "layer_height": o.slice.layer_height,
     });
+    ours["settings"]["loop_direction"] = json!(format!("{:?}", o.planning.loop_direction));
+    ours["settings"]["detect_overhang_wall"] =
+        json!(o.planning.classic.map(|s| s.detect_overhang_wall));
+    ours["settings"]["slice_closing_radius_um"] = json!(o.planning.slice_closing_radius_um);
+    ours["settings"]["monotonic_sub_top"] =
+        json!(o.planning.surfaces.is_some_and(|p| p.monotonic_sub_top));
+    ours["settings"]["monotonic_bottom"] =
+        json!(o.planning.surfaces.is_some_and(|p| p.monotonic_bottom));
+    ours["settings"]["monotonic_top_lines"] =
+        json!(o.planning.surfaces.is_some_and(|p| p.monotonic_lines));
+    ours["settings"]["minimum_sparse_infill_area_mm2"] = json!(
+        o.planning
+            .surfaces
+            .map(|p| p.minimum_sparse_area_milli_mm2 as f64 / 1000.)
+    );
+    if let Some(classic) = o.planning.classic {
+        let settings = &mut ours["settings"];
+        settings["top_one_wall_type"] = json!(classic.top_one_wall.as_str());
+        settings["top_area_threshold_percent"] = json!(classic.top_area_threshold_percent);
+        settings["only_one_wall_first_layer"] = json!(classic.only_one_wall_first_layer);
+    }
+
     ours["estimated_seconds"] = json!(report.run.value.seconds());
     ours["cooling"] = json!({
         "floor_policy":format!("{:?}",o.planning.job.slowdown.at_floor),
@@ -1421,7 +1583,7 @@ fn main() -> Result<(), String> {
     ours["replay_errors"] = json!(checks.errors());
     if let Some(t) = report.transfer_audit() {
         ours["travel_checks"] = json!({
-            "gaps":t.gaps, "pairs":t.pairs, "wipes":t.wipes,
+            "gaps":t.gaps, "pairs":t.pairs, "wipes":t.wipes, "loop_wipes":t.loop_wipes,
             "normal":t.normal, "slopes":t.slopes, "spirals":t.spirals,
             "errors": t.issues.iter().map(|i|i.count).sum::<usize>(),
         });

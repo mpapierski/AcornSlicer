@@ -18,6 +18,7 @@ use std::sync::{
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Feature {
     Contours,
+    SliceClosing,
     Regions,
     HopAreas,
     InternalRegions,
@@ -35,6 +36,8 @@ pub enum Feature {
     VerticalShell,
     BridgeRim,
     NarrowArea,
+    SubTop,
+    NarrowStrokes,
     Concentric,
     SolidContinuity,
     SolidPaths,
@@ -45,15 +48,20 @@ pub enum Feature {
     ExternalSpan,
     InternalBridge,
     ExternalBridge,
+    TopMaterial,
+    TopResidual,
+    TopGaps,
     TopSkin,
+    BottomRows,
     BottomSkin,
     Infill,
     ConnectedInfill,
 }
 
 impl Feature {
-    pub const ALL: [Self; 32] = [
+    pub const ALL: [Self; 39] = [
         Self::Contours,
+        Self::SliceClosing,
         Self::Regions,
         Self::HopAreas,
         Self::InternalRegions,
@@ -71,6 +79,8 @@ impl Feature {
         Self::VerticalShell,
         Self::BridgeRim,
         Self::NarrowArea,
+        Self::SubTop,
+        Self::NarrowStrokes,
         Self::Concentric,
         Self::SolidContinuity,
         Self::SolidPaths,
@@ -81,7 +91,11 @@ impl Feature {
         Self::ExternalSpan,
         Self::InternalBridge,
         Self::ExternalBridge,
+        Self::TopMaterial,
+        Self::TopResidual,
+        Self::TopGaps,
         Self::TopSkin,
+        Self::BottomRows,
         Self::BottomSkin,
         Self::Infill,
         Self::ConnectedInfill,
@@ -89,6 +103,7 @@ impl Feature {
     pub fn label(self) -> &'static str {
         match self {
             Self::Contours => "Contours",
+            Self::SliceClosing => "Slice closing",
             Self::Regions => "Regions",
             Self::HopAreas => "Hop areas",
             Self::InternalRegions => "Internal regions",
@@ -106,6 +121,8 @@ impl Feature {
             Self::VerticalShell => "Vertical shell",
             Self::BridgeRim => "Bridge rims",
             Self::NarrowArea => "Narrow solids",
+            Self::SubTop => "Sub-top solids",
+            Self::NarrowStrokes => "Narrow strokes",
             Self::Concentric => "Solid strokes",
             Self::SolidContinuity => "Solid continuity",
             Self::SolidPaths => "Shell paths",
@@ -116,7 +133,11 @@ impl Feature {
             Self::ExternalSpan => "Over air",
             Self::InternalBridge => "Inner bridge",
             Self::ExternalBridge => "Air bridge",
+            Self::TopMaterial => "Top without overlap",
+            Self::TopResidual => "Unfilled top",
+            Self::TopGaps => "Top gap paths",
             Self::TopSkin => "Top skin",
+            Self::BottomRows => "Bottom rows",
             Self::BottomSkin => "Bottom skin",
             Self::Infill => "Clipped infill",
             Self::ConnectedInfill => "Connect infill",
@@ -125,27 +146,34 @@ impl Feature {
 
     pub fn enabled(self, b: &Branch) -> bool {
         match self {
+            Self::SliceClosing => b.slice_closing.is_some(),
             Self::GapAreas
             | Self::GapAxes
             | Self::GapPaths
             | Self::GapCoverage
-            | Self::GapInterior
-            | Self::GapStarts => b.gap_fill.is_some(),
+            | Self::GapInterior => b.gap_fill.is_some(),
+            Self::GapStarts => b.gap_fill.is_some() || b.top_raster.is_some(),
+            Self::TopMaterial | Self::TopResidual | Self::TopGaps => b.top_raster.is_some(),
             Self::VerticalShell => b.vertical_shell.is_some(),
             Self::HopAreas => b.hop_areas.is_some(),
             Self::InternalRegions => b.internal_regions.is_some(),
+            Self::SubTop => b.solids.sub_top.is_some(),
+            Self::BottomRows => b.bottom_draft.is_some(),
             Self::BridgeRim => b.solids.rims.is_some(),
+            Self::NarrowStrokes => b.solids.bands.is_some(),
             Self::NarrowArea | Self::Concentric | Self::SolidContinuity => b.solids.areas.is_some(),
-            Self::SolidPaths => b.solids.rims.is_some() || b.solids.areas.is_some(),
+            Self::SolidPaths => {
+                b.solids.rims.is_some() || b.solids.areas.is_some() || b.surfaces.is_some()
+            }
             _ => !self.is_bridge() || b.bridges.is_some(),
         }
     }
 
     pub fn gap_paths(self, b: &Branch) -> Option<&LayerPort<slicer::GapPaths>> {
-        let g = b.gap_fill.as_ref()?;
         match self {
-            Self::GapAxes => Some(&g.axes),
-            Self::GapPaths => Some(&g.paths),
+            Self::TopGaps => Some(&b.top_raster.as_ref()?.gaps),
+            Self::GapAxes => Some(&b.gap_fill.as_ref()?.axes),
+            Self::GapPaths => Some(&b.gap_fill.as_ref()?.paths),
             Self::GapStarts => Some(&b.gap_paths),
             _ => None,
         }
@@ -158,6 +186,14 @@ impl Feature {
         id: LayerId,
     ) -> Option<(&'a slicer::SolidPaths, Fingerprint)> {
         let port = match self {
+            Self::BottomRows => {
+                let draft = r.run.layer_output(b.bottom_draft.as_ref()?, id)?;
+                return Some((&draft.raw, draft.fingerprint()));
+            }
+            Self::NarrowStrokes => {
+                let bands = r.run.layer_output(b.solids.bands.as_ref()?, id)?;
+                return Some((&bands.raw, bands.fingerprint()));
+            }
             Self::Concentric => {
                 let draft = r.run.layer_output(b.solids.draft.as_ref()?, id)?;
                 return Some((&draft.raw, draft.fingerprint()));
@@ -196,7 +232,7 @@ impl Feature {
         Some(match self {
             Self::InternalSpan => &b.bridges.as_ref()?.internal_area,
             Self::ExternalSpan => &b.bridges.as_ref()?.external_area,
-            Self::Regions => &b.regions,
+            Self::SliceClosing | Self::Regions => &b.regions,
             Self::HopAreas => b.hop_areas.as_ref()?,
             Self::InternalRegions => b.internal_regions.as_ref()?,
             Self::Footprint => &b.footprint,
@@ -208,6 +244,9 @@ impl Feature {
             Self::VerticalShell => &b.vertical_shell.as_ref()?.mask,
             Self::BridgeRim => &b.solids.rim,
             Self::NarrowArea => b.solids.narrow.as_ref()?,
+            Self::SubTop => b.solids.sub_top.as_ref()?,
+            Self::TopMaterial => &b.top_raster.as_ref()?.material,
+            Self::TopResidual => &b.top_raster.as_ref()?.residual,
             Self::TopArea => &b.top_area,
             Self::BottomArea => &b.bottom_area,
             Self::SparseArea => &b.sparse_area,
@@ -217,18 +256,27 @@ impl Feature {
 
     fn color(self) -> [u8; 4] {
         match self {
-            Self::TopSkin | Self::TopMask | Self::TopArea => [80, 222, 164, 255],
-            Self::BottomSkin | Self::BottomMask | Self::BottomArea => [195, 146, 255, 255],
-            Self::VerticalShell | Self::BridgeRim => [255, 164, 86, 255],
-            Self::SolidPaths | Self::NarrowArea | Self::Concentric | Self::SolidContinuity => {
-                [231, 149, 235, 255]
+            Self::TopSkin | Self::TopMask | Self::TopMaterial | Self::TopArea => {
+                [80, 222, 164, 255]
             }
+            Self::BottomRows | Self::BottomSkin | Self::BottomMask | Self::BottomArea => {
+                [195, 146, 255, 255]
+            }
+            Self::VerticalShell | Self::BridgeRim => [255, 164, 86, 255],
+            Self::SolidPaths
+            | Self::NarrowStrokes
+            | Self::NarrowArea
+            | Self::SubTop
+            | Self::Concentric
+            | Self::SolidContinuity => [231, 149, 235, 255],
             Self::HopAreas => [255, 108, 146, 255],
             Self::InternalRegions => [65, 201, 188, 255],
             Self::GapAreas
             | Self::GapAxes
             | Self::GapPaths
             | Self::GapStarts
+            | Self::TopResidual
+            | Self::TopGaps
             | Self::GapCoverage => [255, 207, 100, 255],
             Self::InternalSpan | Self::InternalBridge => [245, 196, 74, 255],
             Self::ExternalSpan | Self::ExternalBridge => [255, 134, 85, 255],
@@ -311,7 +359,9 @@ impl Motion {
             let [x, y, z] = from.map(|v| v as f32 / 1000.);
             let [u, v, w] = m.to.map(|v| v as f32 / 1000.);
             let (mut color, profile) = match m.kind {
-                MoveKind::Wall { depth } => (wall_color(depth), 255),
+                MoveKind::Wall { depth } | MoveKind::OverhangWall { depth, .. } => {
+                    (wall_color(depth), 255)
+                }
                 MoveKind::Line(Fill::InternalBridge) => (Feature::InternalBridge.color(), 128),
                 MoveKind::Line(Fill::Bridge) => (Feature::ExternalBridge.color(), 128),
                 MoveKind::Line(Fill::Bottom) => (Feature::BottomSkin.color(), 128),
@@ -436,7 +486,7 @@ impl<'a> Geometry<'a> {
                     .unzip();
                 (Self::GapAreas(layers), Fingerprint::of(&hashes))
             }
-            Feature::GapAxes | Feature::GapPaths | Feature::GapStarts => {
+            Feature::GapAxes | Feature::GapPaths | Feature::TopGaps | Feature::GapStarts => {
                 let port = feature.gap_paths(branch).unwrap();
                 let (layers, hashes): (Vec<_>, Vec<_>) = (0..part.walls.len())
                     .map(|i| {
@@ -446,7 +496,11 @@ impl<'a> Geometry<'a> {
                     .unzip();
                 (Self::Gaps(layers), Fingerprint::of(&hashes))
             }
-            Feature::Concentric | Feature::SolidContinuity | Feature::SolidPaths => {
+            Feature::BottomRows
+            | Feature::NarrowStrokes
+            | Feature::Concentric
+            | Feature::SolidContinuity
+            | Feature::SolidPaths => {
                 let (layers, hashes): (Vec<_>, Vec<_>) = (0..part.walls.len())
                     .map(|i| feature.shell_paths(r, branch, LayerId(i)).unwrap())
                     .unzip();
@@ -481,7 +535,12 @@ impl<'a> Geometry<'a> {
                 };
                 let (layers, hashes): (Vec<_>, Vec<_>) = (0..n)
                     .map(|i| {
-                        let layer = r.run.layer_output(port, LayerId(i)).unwrap();
+                        let layer = if feature == Feature::GapInterior {
+                            r.raw_interior(branch, LayerId(i))
+                        } else {
+                            r.run.layer_output(port, LayerId(i))
+                        }
+                        .unwrap();
                         (&**layer, layer.fingerprint())
                     })
                     .unzip();
@@ -518,6 +577,8 @@ impl<'a> Geometry<'a> {
             } else if matches!(
                 feature,
                 Feature::SolidPaths
+                    | Feature::BottomRows
+                    | Feature::NarrowStrokes
                     | Feature::Concentric
                     | Feature::SolidContinuity
                     | Feature::TopSkin
@@ -586,7 +647,7 @@ impl<'a> Geometry<'a> {
             }
             Self::Shells(layers) => {
                 for p in &layers[i].paths {
-                    for (edge, &free) in p.points.windows(2).zip(&p.floating) {
+                    for (i, (edge, &free)) in p.points.windows(2).zip(&p.floating).enumerate() {
                         let color = if free {
                             Feature::HopAreas.color()
                         } else if p.vertical {
@@ -594,7 +655,7 @@ impl<'a> Geometry<'a> {
                         } else {
                             feature.color()
                         };
-                        path(edge, false, p.width_um as f32 / 1000., color);
+                        path(edge, false, p.edge_width_um(i) as f32 / 1000., color);
                     }
                 }
             }
@@ -620,12 +681,17 @@ impl<'a> Geometry<'a> {
             }
             Self::Bridges(lines) => {
                 for chain in &lines[i].paths {
-                    path(&chain.points, false, chain.width_um as f32 / 1000., feature.color());
+                    path(
+                        &chain.points,
+                        false,
+                        chain.width_um as f32 / 1000.,
+                        feature.color(),
+                    );
                 }
             }
             Self::Lines(lines) => {
-                for line in &lines[i].segments {
-                    path(line, false, lines[i].width_um as f32 / 1000., feature.color());
+                for (line, width) in lines[i].edges() {
+                    path(&line, false, width as f32 / 1000., feature.color());
                 }
             }
         }
@@ -660,7 +726,9 @@ impl PathCache {
         for (branch, part) in report.plan.branches.iter().zip(&report.plate.objects) {
             let mut features = Vec::with_capacity(Feature::ALL.len());
             for feature in Feature::ALL {
-                if !feature.enabled(branch) {
+                // Slice closing previews the public projection. Reuse its
+                // buffers instead of counting and uploading the same edges twice.
+                if feature == Feature::SliceClosing || !feature.enabled(branch) {
                     continue;
                 }
                 if cancel.load(Ordering::Relaxed) {
@@ -672,7 +740,7 @@ impl PathCache {
                 }
                 features.push((feature, geometry, digest));
             }
-            objects.push((part, features));
+            objects.push((part, features, branch.slice_closing.is_some()));
         }
         let mut remaining = budget / size_of::<Stroke>();
         let layers = counts
@@ -691,7 +759,7 @@ impl PathCache {
             cache.features.retain(|_, entry| entry.strong_count() > 0);
             cache.motion.retain(|_, entry| entry.strong_count() > 0);
         }
-        for (part, outputs) in objects {
+        for (part, outputs, has_closing) in objects {
             let kept = layers.min(part.walls.len());
             let mut features = vec![];
             for (feature, geometry, digest) in outputs {
@@ -721,6 +789,9 @@ impl PathCache {
                         .insert(key, Arc::downgrade(&buffers));
                     buffers
                 };
+                if feature == Feature::Regions && has_closing {
+                    features.push((Feature::SliceClosing, buffers.clone()));
+                }
                 features.push((feature, buffers));
             }
             parts.push(PathPart {

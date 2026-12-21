@@ -85,6 +85,8 @@ fn three_instances_two_slices_and_undo() {
             "Skin mask",
             "Solid lines",
             "Solid lines",
+            "Sparse contours",
+            "Sparse contours",
             "Speed",
             "Split fill",
             "Split fill",
@@ -218,6 +220,7 @@ fn three_instances_two_slices_and_undo() {
             "Route candidates",
             "Route candidates",
             "Select routes",
+            "Sparse contours",
             "Speed",
             "Split fill",
             "Timing",
@@ -315,6 +318,7 @@ fn zero_and_full_density_and_inheritance() {
             "Route candidates",
             "Schedule",
             "Select routes",
+            "Sparse contours",
             "Speed",
             "Thermal",
             "Timing",
@@ -429,6 +433,7 @@ fn independent_imports_share_content_but_z_changes_recut() {
             "Skin mask",
             "Solid lines",
             "Solid lines",
+            "Sparse contours",
             "Speed",
             "Split fill",
             "Thermal",
@@ -678,6 +683,49 @@ fn a_change_to_the_mesh_x_center_rephases_only_vertical_scanlines() {
         }
         let paths = |r: &Report| r.plate.objects[0].infill[layer].fingerprint();
         assert_eq!(paths(&original) == paths(&shifted), same);
+    }
+}
+
+#[test]
+fn sparse_phase_reuses_the_placement_grid_but_preserves_fractional_pitch() {
+    // Move the far edge in a different section. On the layer under test
+    // only the mesh centre can change, by half the edge displacement.
+    let slicer = Slicer::default();
+    let slice = |max| {
+        let mut mesh = block(20.);
+        mesh.positions
+            .extend(Mesh::cuboid([25., 0., 0.82], [max, 10., 0.98]).positions);
+        let mut plate = Plate::default();
+        plate.add("model", mesh).unwrap();
+        let strength = Strength {
+            density: Density::new(19).unwrap(),
+            ..no_skins()
+        };
+        run(&slicer, &plate, strength, &HashMap::new())
+    };
+    let original = slice(35.);
+    let within = slice(35.0008);
+    let next = slice(35.0012);
+    let segments = |r: &Report| r.plate.objects[0].infill[1].segments.clone();
+    let rows = segments(&original);
+    let mut x: Vec<_> = rows.iter().map(|s| s[0][0]).collect();
+    x.sort_unstable();
+    // 450 µm at 19% density gives a 2368.42 µm pitch. Rounding
+    // individual increments would give identical steps throughout.
+    let steps: Vec<_> = x.array_windows().map(|[a, b]| b - a).collect();
+    assert!(steps.contains(&2368) && steps.contains(&2369));
+    assert_eq!(rows, segments(&within));
+    let branch = &within.plan.branches[0];
+    for node in [&branch.infill.node, &branch.connected_infill.node] {
+        assert_eq!(
+            within.run.event(node, Some(LayerId(1))).unwrap().action,
+            Action::Reused
+        );
+    }
+    let shifted = segments(&next);
+    assert_eq!(rows.len(), shifted.len());
+    for (a, b) in rows.iter().zip(shifted) {
+        assert_eq!(a.map(|[x, y]| [x + 1, y]), b);
     }
 }
 

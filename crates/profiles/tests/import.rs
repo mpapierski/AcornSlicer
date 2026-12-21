@@ -81,6 +81,38 @@ fn seam_overhang_avoidance_inherits_and_defaults_off_in_studio() {
 }
 
 #[test]
+fn studio_loop_direction_follows_the_process_and_preserves_a_native_default() {
+    use slicer::LoopDirection::*;
+    let native = Bundle::new().load(vec![("process", json!({"name":"Default"}))]);
+    assert_eq!(native.processes[&id("Default")].data.loop_direction, Source);
+    let r = Bundle::new().load_vendor(
+        "Bambulab",
+        vec![
+            ("process", json!({"name":"Default"})),
+            (
+                "process",
+                json!({"name":"Reverse","print_in_clockwise":"1"}),
+            ),
+            ("process", json!({"name":"Child","inherits":"Reverse"})),
+            (
+                "process",
+                json!({"name":"Local","inherits":"Reverse","print_in_clockwise":false}),
+            ),
+            (
+                "process",
+                json!({"name":"Invalid","print_in_clockwise":"sometimes"}),
+            ),
+        ],
+    );
+    assert_eq!(r.diagnostics.len(), 1);
+    let direction = |name| r.processes[&Id::new("Bambulab", name)].data.loop_direction;
+    assert_eq!(direction("Default"), CounterClockwise);
+    assert_eq!(direction("Reverse"), Clockwise);
+    assert_eq!(direction("Child"), Clockwise);
+    assert_eq!(direction("Local"), CounterClockwise);
+}
+
+#[test]
 fn other_bundles_distinguish_absolute_gaps_from_percentages() {
     let r = Bundle::new().load(vec![
         ("process", json!({"name":"Default"})),
@@ -111,7 +143,9 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
             "wipe_distance":["2","4","3"],"retract_before_wipe":["0%","10%","20%"],
             "retraction_length":["1","9","0.55"],"retract_when_changing_layer":["0","0","1"],"unprintable_filament_types":["","PETG,ABS"]})),
         ("process",json!({"name":"Foundation","instantiation":"false","layer_height":"0.21","resolution":"0.012","elefant_foot_compensation":"0.075","bridge_flow":"0.86","bridge_angle":"135","thick_bridges":"1","infill_wall_overlap":"15%","initial_layer_speed":"50","wall_loops":"3","ensure_vertical_shell_thickness":"enabled",
-            "wall_generator":"classic","detect_thin_wall":"1","gap_infill_speed":["77","110","0"],"filter_out_gap_fill":"0.32",
+            "top_one_wall_type":"topmost","top_area_threshold":"175%","only_one_wall_first_layer":"1","print_in_clockwise":"1",
+            "slice_closing_radius":"0.032","minimum_sparse_infill_area":"9.25","top_surface_pattern":"monotonicline","bottom_surface_pattern":"monotonic","sub_top_surface_pattern":"monotonic",
+            "wall_generator":"classic","detect_thin_wall":"1","detect_overhang_wall":"0","gap_infill_speed":["77","110","0"],"filter_out_gap_fill":"0.32",
             "top_shell_thickness":"1.2","bottom_shell_thickness":"0.4","vertical_shell_speed":"75%","seam_gap":"15%",
             "seam_position":"aligned","seam_placement_away_from_overhangs":"true",
             "detect_narrow_internal_solid_infill":"1","detect_floating_vertical_shell":"true","reduce_infill_retraction_mode":"Auto","line_width":"0.45","sparse_infill_density":"27%"})),
@@ -180,12 +214,35 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(&*a.origins[&OptionKey::LineWidth], "Foundation");
     assert_eq!(a.options.planning.wall_resolution.max_deviation_um, 12);
     assert_eq!(
+        a.options.planning.loop_direction,
+        slicer::LoopDirection::Clockwise
+    );
+    assert_eq!(a.options.planning.slice_closing_radius_um, 32);
+    assert_eq!(&*a.origins[&OptionKey::SliceClosingRadius], "Foundation");
+    assert_eq!(
         a.options.planning.classic,
         Some(slicer::ClassicSettings {
             detect_thin_wall: true,
-            filter_out_gap_fill_um: 320
+            detect_overhang_wall: false,
+            filter_out_gap_fill_um: 320,
+            top_one_wall: slicer::TopOneWall::Topmost,
+            top_area_threshold_percent: 175,
+            only_one_wall_first_layer: true,
         })
     );
+    assert_eq!(
+        a.options.planning.surfaces,
+        Some(slicer::SurfaceSettings {
+            minimum_sparse_area_milli_mm2: 9_250,
+            monotonic_lines: true,
+            monotonic_bottom: true,
+            monotonic_sub_top: true,
+        })
+    );
+    assert_eq!(&*a.origins[&OptionKey::MonotonicTop], "Foundation");
+    assert_eq!(&*a.origins[&OptionKey::MonotonicSubTop], "Foundation");
+    assert_eq!(&*a.origins[&OptionKey::MinimumSparseArea], "Foundation");
+    assert_eq!(&*a.origins[&OptionKey::SingleTopWall], "Foundation");
     assert_eq!(a.options.planning.machine.speed.gap_mm_s, 77);
     assert_eq!(&*a.origins[&OptionKey::GapSpeed], "Foundation");
     assert_eq!(a.options.planning.seam, slicer::Seam::Aligned);

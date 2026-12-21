@@ -8,11 +8,16 @@ use pipeline::{Artifact, Result, Stage};
 #[derive(Default, Hash, Clone, Debug, PartialEq, Eq)]
 pub struct GapPaths {
     pub paths: Vec<GapPath>,
+    /// Trailing tracks owned by monotonic top fill. They share the gap
+    /// extrusion role, but stay attached to their rows through routing.
+    pub top_count: usize,
 }
 
 #[derive(Hash, Clone, Debug, PartialEq, Eq)]
 pub struct GapPath {
     pub thin_wall: bool,
+    /// Capture closure before the seam gap opens a loop.
+    pub from_loop: bool,
     pub points: Ring,
     /// One physical extrusion width per edge in forward order.
     pub widths_um: Vec<i64>,
@@ -60,28 +65,40 @@ pub(super) fn extrusion(mut chain: Chain, extra: i64, thin_wall: bool) -> Option
     points.reverse();
     widths_um.reverse();
     Some(GapPath {
+        from_loop: points.first() == points.last(),
         points,
         widths_um,
         thin_wall,
     })
 }
 
-/// Closed gap loops use a nearby wall exit. Keep this choice downstream
-/// of coverage and contact classification so seam edits cannot reslice fill.
+/// Finalize the object-space geometry after coverage. Closed loops use
+/// nearby wall exits. Open gaps keep their ends and every width transition.
 #[derive(Hash)]
-pub(crate) struct StartLoops(pub u32);
+pub(crate) struct StartLoops {
+    pub gap_um: u32,
+    pub resolution_um: u32,
+    pub direction: crate::LoopDirection,
+}
 impl Stage for StartLoops {
     type Input = (Artifact<GapPaths>, Artifact<Vec<WallStart>>);
     type Output = GapPaths;
     const NAME: &'static str = "Gap starts";
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
-        format!("Project wall exits · {} µm loop gap", self.0)
+        format!(
+            "Project wall exits · {} µm loop gap · {:?} winding · {} µm open path fit",
+            self.gap_um, self.direction, self.resolution_um
+        )
     }
     fn run(&self, (paths, starts): &Self::Input) -> Result<GapPaths> {
-        let mut result = GapPaths::default();
+        let mut result = GapPaths {
+            top_count: paths.top_count,
+            ..Default::default()
+        };
         for p in &paths.paths {
             if p.points.first() != p.points.last() || p.widths_um.len() < 3 {
-                result.paths.push(p.clone());
+                result.paths.push(super::arcs::fit(p, self.resolution_um));
                 continue;
             }
             let ring = &p.points[..p.widths_um.len()];
@@ -93,15 +110,16 @@ impl Stage for StartLoops {
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0))
                 .map_or((0, ring[0]), |(_, i, q)| (i, q));
-            let start = WallStart::new(ring, edge, entry, self.0);
+            let start = WallStart::new(ring, edge, entry, self.gap_um, self.direction);
             let mut out = GapPath {
                 thin_wall: p.thin_wall,
+                from_loop: true,
                 points: vec![entry],
                 widths_um: vec![],
             };
             for i in 0..start.segments {
                 out.points.push(start.piece(ring, i)[1]);
-                out.widths_um.push(p.widths_um[(i + edge) % ring.len()]);
+                out.widths_um.push(p.widths_um[start.source_edge(ring, i)]);
             }
             result.paths.push(out);
         }
@@ -110,6 +128,50 @@ impl Stage for StartLoops {
     fn bytes(out: &GapPaths) -> usize {
         out.bytes()
     }
+}
+
+#[test]
+fn reversed_gap_retains_each_source_width_across_the_clipped_seam() {
+    let path = GapPath {
+        thin_wall: false,
+        from_loop: true,
+        points: vec![[0, 0], [2000, 0], [2000, 1000], [0, 1000], [0, 0]],
+        widths_um: vec![410, 420, 430, 440],
+    };
+    let inputs = (
+        Artifact::new(GapPaths {
+            paths: vec![path],
+            top_count: 0,
+        }),
+        Artifact::new(vec![WallStart {
+            edge: 0,
+            entry: [1000, -100],
+            exit: [1000, -100],
+            segments: 4,
+            reversed: false,
+        }]),
+    );
+    let result = StartLoops {
+        gap_um: 60,
+        resolution_um: 0,
+        direction: crate::LoopDirection::Clockwise,
+    }
+    .run(&inputs)
+    .unwrap();
+    let gap = &result.paths[0];
+    assert!(gap.from_loop);
+    assert_eq!(
+        gap.points,
+        [
+            [1000, 0],
+            [0, 0],
+            [0, 1000],
+            [2000, 1000],
+            [2000, 0],
+            [1060, 0]
+        ]
+    );
+    assert_eq!(gap.widths_um, [410, 440, 430, 420, 410]);
 }
 
 #[test]

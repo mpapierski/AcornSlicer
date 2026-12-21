@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Studio's FillConcentricInternal / FillFloatingConcentric use Arachne.
-//! Use the local offset kernel here. Fit the last band to the available
-//! material, particularly the single track between a wall and a bridge.
+//! Classify generated bands by their support and assemble the raster.
+//! Retain the offset generator for projected masks and ambiguous diagrams.
 use super::{NARROW_RADIUS_UM, SolidDraft, SolidPath, SolidPaths, continuity::Strategy};
 use crate::{
-    Direction, Regions, Ring,
+    ConnectedInfill, Direction, Regions, Ring,
     bead::Line,
     geometry::{self, Insets},
 };
@@ -12,15 +12,19 @@ use pipeline::{Artifact, Result, Stage};
 
 #[derive(Hash)]
 pub(super) struct Generate {
+    pub fitted: bool,
     pub line: Line,
     pub nozzle_um: u32,
 }
 
 #[derive(Hash)]
 pub(super) struct Inputs {
-    pub narrow: Artifact<Regions>,
-    pub interior: Artifact<Regions>,
+    pub bands: Artifact<super::BandPaths>,
+    /// Only projected rasters need to read the original wall boundary.
+    pub interior: Option<Artifact<Regions>>,
     pub lower: Option<Artifact<Regions>>,
+    pub contact: Option<Artifact<geometry::FineRegions>>,
+    pub strands: Option<Artifact<ConnectedInfill>>,
     pub rows: Option<(Artifact<Regions>, Direction)>,
 }
 
@@ -28,7 +32,7 @@ impl Stage for Generate {
     type Input = Option<Inputs>;
     type Output = SolidDraft;
     const NAME: &'static str = "Solid strokes";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 9;
     fn settings(&self) -> String {
         format!(
             "{} · {:.2} mm nozzle · covered rows and concentric shells",
@@ -43,43 +47,85 @@ impl Stage for Generate {
         }
         let mut draft = SolidDraft::default();
         let Some(Inputs {
-            narrow,
+            bands,
             interior,
             lower,
+            contact,
+            strands,
             rows,
         }) = inputs
         else {
             return Ok(draft);
         };
+        let interior = || interior.as_deref().ok_or("Missing solid interior");
         if let Some((area, direction)) = rows {
             // Endpoints retain overlap. Only the return turns need to fit
             // the unexpanded, wall-free interior.
-            draft.raw = SolidPaths::raster(area, *direction, self.line)?;
-            draft.record(0, geometry::intersection(area, interior)?, Strategy::Raster);
+            if self.fitted {
+                draft.fitted_rows(area, *direction, self.line)?;
+            } else {
+                draft.raw = SolidPaths::raster(area, *direction, self.line)?;
+                draft.record(
+                    0,
+                    geometry::intersection(area, interior()?)?,
+                    Strategy::Raster,
+                );
+            }
         }
+        let contact = lower
+            .as_ref()
+            .filter(|_| self.fitted)
+            .map(|mask| match contact {
+                Some(fine) => geometry::BandContact::from_grid(fine),
+                None => geometry::BandContact::new(mask),
+            });
         let mut unsupported = None;
-        for part in geometry::components(narrow) {
-            let vertical = if let Some(lower) = lower {
-                !geometry::intersection(&geometry::expand(&part, 1)?, lower)?.is_empty()
+        for group in &bands.groups {
+            let part = &group.part;
+            let vertical = if let Some(contact) = &contact {
+                contact.touches(part)?
+            } else if let Some(lower) = lower {
+                !geometry::intersection(&geometry::expand(part, 1)?, lower)?.is_empty()
             } else {
                 false
             };
-            // Unlike rectilinear endpoints, a longitudinal bead must not
-            // run in the overlap allowance on top of a printed wall.
-            let material = geometry::intersection(&part, interior)?;
-            for island in geometry::components(&material) {
+            for band in &group.islands {
                 let paths = &mut draft.raw;
                 let first = paths.paths.len();
-                self.fill(&island, vertical, paths)?;
+                for index in band.traversal(vertical) {
+                    let original = &bands.raw.paths[index];
+                    let mut path = original.clone();
+                    // FillConcentricInternal orders every opening of an
+                    // island together. Floating tracks follow the local
+                    // dependencies between neighbouring insets.
+                    path.pass = if !vertical && !path.widths_um.is_empty() {
+                        first
+                    } else {
+                        first + (original.pass - band.range.start)
+                    };
+                    path.vertical = vertical;
+                    paths.paths.push(path);
+                }
                 let strategy = if vertical && let Some(lower) = lower {
                     if unsupported.is_none() {
                         unsupported = Some(Insets::new(lower).at(self.line.pitch_um)?);
                     }
-                    self.cross_long_spans(&island, unsupported.as_ref().unwrap(), first, paths)?
+                    self.cross_long_spans(
+                        &band.material,
+                        unsupported.as_ref().unwrap(),
+                        strands.as_deref(),
+                        first,
+                        paths,
+                    )?
                 } else {
                     Strategy::Strip
                 };
-                draft.record(first, island, strategy);
+                if self.fitted {
+                    for path in &mut paths.paths[first..] {
+                        path.component = Some(first);
+                    }
+                }
+                draft.record(first, band.material.clone(), strategy);
             }
         }
         Ok(draft)
@@ -122,16 +168,19 @@ impl Generate {
             + self.line.width_um
             - pitch;
         out.paths.push(SolidPath {
+            component: None,
+            widths_um: Vec::new(),
             width_um,
             pass,
             vertical,
+            monotonic: false,
             from_loop: points.first() == points.last(),
             floating: vec![false; points.len() - 1],
             points,
         });
     }
 
-    fn fill(&self, part: &Regions, vertical: bool, out: &mut SolidPaths) -> Result<()> {
+    pub(super) fn fill(&self, part: &Regions, vertical: bool, out: &mut SolidPaths) -> Result<()> {
         let pitch = self.line.pitch_um;
         let min_feature = (i64::from(self.nozzle_um) / 4).max(1);
         let mut pending = std::collections::VecDeque::from([part.clone()]);
@@ -239,6 +288,7 @@ impl Generate {
         &self,
         island: &Regions,
         unsupported: &Regions,
+        strands: Option<&ConnectedInfill>,
         first: usize,
         out: &mut SolidPaths,
     ) -> Result<Strategy> {
@@ -250,7 +300,10 @@ impl Generate {
                     continue;
                 }
                 for [p, q] in geometry::inside(unsupported, [a, b])? {
-                    let span = distance(p, q);
+                    if distance(p, q) <= longest {
+                        continue;
+                    }
+                    let span = free_span([p, q], strands);
                     if span > longest {
                         longest = span;
                         across = Some((q[1] - p[1]).abs() < (q[0] - p[0]).abs());
@@ -332,6 +385,41 @@ impl Generate {
     }
 }
 
+// FillFloatingConcentric also excludes the actual sparse strands from
+// the unsupported area. Intersect the centreline with their round-ended
+// footprints, so a strand under the span need not force transverse fill.
+fn free_span(segment: crate::Segment, strands: Option<&ConnectedInfill>) -> f64 {
+    use crate::overhang::support::{Axis, union};
+    let axis = Axis::new(segment);
+    let Some(strands) = strands else {
+        return axis.length;
+    };
+    let radius = strands.width_um as f64 * 0.5;
+    let mut spans: Vec<_> = strands
+        .segments()
+        .filter_map(|s| axis.interval(s, radius))
+        .collect();
+    union(&mut spans);
+    let mut previous = 0.;
+    let mut longest = 0_f64;
+    for interval in spans {
+        longest = longest.max(interval.start - previous);
+        previous = interval.end;
+    }
+    longest.max(axis.length - previous)
+}
+
+impl SolidPaths {
+    /// Only a segment longer than the narrow diameter can trigger
+    /// transverse fill. Short tracks do not read previous sparse paths.
+    pub(super) fn may_span_sparse(&self) -> bool {
+        self.paths.iter().any(|p| {
+            p.points
+                .array_windows()
+                .any(|&[a, b]| distance(a, b) > (2 * NARROW_RADIUS_UM) as f64)
+        })
+    }
+}
 fn distance(a: crate::Point, b: crate::Point) -> f64 {
     ((a[0] - b[0]) as f64).hypot((a[1] - b[1]) as f64)
 }
@@ -347,6 +435,7 @@ mod tests {
                 width_um: 420,
                 pitch_um: 377,
             },
+            fitted: false,
             nozzle_um: 400,
         };
         let mut out = SolidPaths::default();
@@ -381,6 +470,7 @@ mod tests {
                 width_um: 420,
                 pitch_um: 377,
             },
+            fitted: false,
             nozzle_um: 400,
         };
         let band = vec![vec![[0, 0], [1800, 0], [1800, 21000], [0, 21000]]];
@@ -388,9 +478,20 @@ mod tests {
         g.fill(&band, true, &mut out).unwrap();
         let original = out.clone();
         let short = vec![vec![[0, 0], [1800, 0], [1800, 4000], [0, 4000]]];
-        g.cross_long_spans(&band, &short, 0, &mut out).unwrap();
+        g.cross_long_spans(&band, &short, None, 0, &mut out)
+            .unwrap();
         assert_eq!(out, original);
-        g.cross_long_spans(&band, &band, 0, &mut out).unwrap();
+        let crossings = ConnectedInfill {
+            width_um: 400,
+            chains: (1..=4)
+                .map(|i| vec![[0, 4500 * i], [1800, 4500 * i]])
+                .collect(),
+            turns: 0,
+        };
+        g.cross_long_spans(&band, &band, Some(&crossings), 0, &mut out)
+            .unwrap();
+        assert_eq!(out, original);
+        g.cross_long_spans(&band, &band, None, 0, &mut out).unwrap();
         assert_eq!(out.transverse_islands, 1);
         assert!(out.paths.len() > 50);
         let pass = out.paths[0].pass;

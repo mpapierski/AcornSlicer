@@ -78,19 +78,36 @@ struct Graph {
     strokes: Vec<Stroke>,
 }
 
+struct Landing<'a> {
+    supported: &'a dyn Fn(Point) -> bool,
+    splits: &'a mut usize,
+}
+
 struct Turns<'a> {
-    landing: Option<&'a dyn Fn(Point) -> bool>,
+    landing: Option<Landing<'a>>,
     line: Line,
     max_step: i64,
     limit: Option<f64>,
     allowance: i64,
     same_row: bool,
+    monotonic: bool,
 }
 
+#[cfg(test)]
 pub(super) fn connect(
     stage: &ConnectInfill,
     clips: &InfillPaths,
     area: &Regions,
+    walls: &WallPaths,
+) -> Result<ConnectedInfill> {
+    use pipeline::Stage;
+    walk_sparse(stage, clips, &stage.inset().run(area)?, walls)
+}
+
+pub(super) fn walk_sparse(
+    stage: &ConnectInfill,
+    clips: &InfillPaths,
+    contours: &super::SparseContours,
     walls: &WallPaths,
 ) -> Result<ConnectedInfill> {
     let (outer, inner) = stage.offsets();
@@ -106,58 +123,171 @@ pub(super) fn connect(
         limit: stage.limit(),
         allowance: stage.overlap_um + i64::from(stage.deviation_um),
         same_row: true,
+        monotonic: false,
     };
-    offset_walk(clips, area, walls, outer, inner, turns)
+    // ExPolygonWithOffset uses miter limit 3 and filters short edges.
+    // Keep both sparse contours on Studio's grid through the second
+    // inset. Rounding the first contour can change a guide for the
+    // layer above, even when it leaves the number of turns unchanged.
+    walk_offsets(
+        Rows::Object(&clips.segments),
+        walls,
+        contours.outer.polygons().into_regions()?,
+        contours.inner.polygons().into_regions()?,
+        outer + inner,
+        1,
+        turns,
+    )
+}
+
+/// The same coordinate system is used for a bridge contour and its clips.
+#[derive(Hash)]
+pub(crate) enum BridgeGrid {
+    Object(Regions),
+    Working(geometry::FineRegions),
+}
+
+enum Rows<'a> {
+    Object(&'a [Segment]),
+    Working(&'a [Segment]),
 }
 
 /// Bridges use the full-density rectilinear walk with no link length cap.
 /// The two offsets use nominal spacing, before fitting the last row.
 pub(crate) fn bridge_turns(
-    clips: &InfillPaths,
-    area: &Regions,
+    clips: &[Segment],
+    area: &BridgeGrid,
     nominal: Line,
     fitted: Line,
-    landing: &dyn Fn(Point) -> bool,
+    supported: &dyn Fn(Point) -> bool,
+    splits: &mut usize,
 ) -> Result<ConnectedInfill> {
     let turns = Turns {
-        landing: Some(landing),
+        landing: Some(Landing { supported, splits }),
         line: fitted,
         max_step: fitted.pitch_um + 1,
         limit: None,
         allowance: 0,
         same_row: true,
+        monotonic: false,
     };
-    offset_walk(
-        clips,
-        area,
-        &WallPaths { loops: vec![] },
-        (nominal.pitch_um + 10) / 20,
-        (9 * nominal.pitch_um + 10) / 20,
+    let walls = WallPaths { loops: vec![] };
+    match area {
+        BridgeGrid::Object(area) => grid_turns(clips, area, &walls, nominal, turns),
+        BridgeGrid::Working(area) => fine_turns(
+            Rows::Working(clips),
+            area.polygons(),
+            &walls,
+            nominal,
+            turns,
+        ),
+    }
+}
+
+fn grid_turns(
+    clips: &[Segment],
+    area: &Regions,
+    walls: &WallPaths,
+    nominal: Line,
+    turns: Turns<'_>,
+) -> Result<ConnectedInfill> {
+    // Bridge landing tests and monotonic bottom turns already use the
+    // object grid. Round the cumulative offset once. For example, the
+    // 22.5 + 202.5 µm offsets of a 450 µm pitch otherwise become 226
+    // and swallow the first and last row of an exact multiple. Studio's
+    // half-pitch plus epsilon needs one interior grid point here.
+    let outer = (nominal.pitch_um + 10) / 20;
+    let core = ((nominal.pitch_um - 1) / 2).max(outer);
+    let rings = Insets::new(area).at(outer)?;
+    let inside = Insets::new(&rings).at(core - outer)?;
+    walk_offsets(Rows::Object(clips), walls, rings, inside, core, 1, turns)
+}
+
+/// Full-density internal rectilinear fill uses the same scan conversion
+/// as a bridge, with a printed-wall veto in place of landing checks.
+pub(crate) fn fitted_turns(
+    clips: &InfillPaths,
+    area: &Regions,
+    walls: &WallPaths,
+    nominal: Line,
+    fitted: Line,
+    allowance: i64,
+    monotonic: bool,
+) -> Result<ConnectedInfill> {
+    // Fill.cpp 799–811 reads Fill::spacing before assigning the island's
+    // value (871). The default is zero, i.e. no contour length limit.
+    // The turn was inset using nominal spacing, before the fitted bead
+    // grew by half the pitch difference on the wall side.
+    let turns = Turns {
+        landing: None,
+        line: fitted,
+        max_step: fitted.pitch_um + 1,
+        limit: None,
+        allowance: allowance + (fitted.pitch_um - nominal.pitch_um) / 2,
+        same_row: true,
+        monotonic,
+    };
+    if monotonic {
+        return grid_turns(&clips.segments, area, walls, nominal, turns);
+    }
+    fine_turns(
+        Rows::Object(&clips.segments),
+        geometry::FinePolygons::new(area),
+        walls,
+        nominal,
         turns,
     )
 }
 
-fn offset_walk(
-    clips: &InfillPaths,
-    area: &Regions,
+fn fine_turns(
+    clips: Rows<'_>,
+    area: geometry::FinePolygons,
     walls: &WallPaths,
-    outer: i64,
-    inner: i64,
-    turns: Turns,
+    nominal: Line,
+    turns: Turns<'_>,
 ) -> Result<ConnectedInfill> {
-    let mut rings = Insets::new(area).at(outer)?;
-    let inside = Insets::new(&rings).at(inner)?;
+    // ExPolygonWithOffset uses miter limit 3 and filters short edges.
+    // Keep fitted solid contours and crossings on the same working grid.
+    // Rounding the inner boundary early can admit a whole extra row.
+    let pitch = nominal.pitch_um as f64;
+    let edge = area.grow(-0.05 * pitch)?;
+    let core = edge.grow(-0.45 * pitch)?;
+    let scale = geometry::FinePolygons::UNITS_PER_UM;
+    walk_offsets(
+        clips,
+        walls,
+        edge.into_working_rings(),
+        core.into_working_rings(),
+        nominal.pitch_um * scale / 2,
+        scale,
+        turns,
+    )
+}
+
+fn walk_offsets(
+    clips: Rows<'_>,
+    walls: &WallPaths,
+    mut rings: Regions,
+    inside: Regions,
+    inset: i64,
+    scale: i64,
+    turns: Turns<'_>,
+) -> Result<ConnectedInfill> {
     // ExPolygonWithOffset filters out offset debris smaller than 1% of
     // the squared inset. Area is twice the signed area in our kernel.
     let significant =
-        |ring: &Ring| geometry::twice_area(ring).abs() * 50 >= i128::from(outer + inner).pow(2);
+        |ring: &Ring| geometry::twice_area(ring).abs() * 50 >= i128::from(inset).pow(2);
     rings.retain(significant);
     let n_outer = rings.len();
     rings.extend(inside.into_iter().filter(significant));
-    let (mut graph, sweep) = prepare(&clips.segments, rings, n_outer);
+    let (mut graph, sweep) = prepare(clips, rings, n_outer, scale);
     graph.sparse_strokes()?;
     graph.link(&turns, sweep, walls);
-    Ok(graph.walk(sweep, clips.width_um))
+    if turns.monotonic {
+        Ok(graph.monotonic(sweep, turns.line.width_um))
+    } else {
+        Ok(graph.walk(sweep, turns.line.width_um, turns.landing))
+    }
 }
 
 /// Same contour walk, with the original clips as the outer anchors.
@@ -175,7 +305,7 @@ pub(crate) fn solid_turns(
     let rings = Insets::new(area).at((line.pitch_um + 1) / 2)?;
     let tolerance = line.pitch_um / 40;
     let rings = crate::resolution::simplify_contours(rings, line.width_um, tolerance as u32)?;
-    let (mut graph, sweep) = prepare(segments, rings, 0);
+    let (mut graph, sweep) = prepare(Rows::Object(segments), rings, 0, 1);
     let mut untouched = Vec::new();
     for &segment in segments {
         let [a, b] = segment.map(|p| sweep.local(p));
@@ -217,15 +347,16 @@ pub(crate) fn solid_turns(
         &Turns {
             landing: None,
             line,
-            max_step: line.pitch_um,
+            max_step: line.pitch_um + 1,
             limit: Some(3. * line.pitch_um as f64),
             allowance: tolerance,
             same_row: false,
+            monotonic: false,
         },
         sweep,
         walls,
     );
-    let mut paths = graph.walk(sweep, line.width_um);
+    let mut paths = graph.walk(sweep, line.width_um, None);
     paths.chains.extend(untouched);
     Ok(
         (paths.turns > 0 && paths.turns + paths.chains.len() == segments.len())
@@ -233,7 +364,11 @@ pub(crate) fn solid_turns(
     )
 }
 
-fn prepare(segments: &[Segment], mut rings: Regions, n_outer: usize) -> (Graph, Sweep) {
+fn prepare(rows: Rows<'_>, mut rings: Regions, n_outer: usize, scale: i64) -> (Graph, Sweep) {
+    let (segments, row_scale) = match rows {
+        Rows::Object(s) => (s, scale),
+        Rows::Working(s) => (s, 1),
+    };
     let first = segments[0];
     let sweep = Sweep {
         vertical: first[0][0] == first[1][0],
@@ -243,7 +378,7 @@ fn prepare(segments: &[Segment], mut rings: Regions, n_outer: usize) -> (Graph, 
     }
     let mut rows = Vec::new();
     for &[a, _] in segments {
-        let x = sweep.local(a)[0];
+        let x = sweep.local(a)[0] * row_scale;
         if rows.last().is_none_or(|r: &Row| r.x != x) {
             rows.push(Row {
                 x,
@@ -261,6 +396,20 @@ fn prepare(segments: &[Segment], mut rings: Regions, n_outer: usize) -> (Graph, 
         strokes: Vec::new(),
     };
     graph.crossings();
+    if scale != 1 {
+        // Keep ring indices intact. A hit can refer to either edge of a
+        // short corner even when its endpoints share the same µm cell.
+        let um = |x: i64| (x as f64 / scale as f64).round() as i64;
+        for row in &mut graph.rows {
+            row.x = um(row.x);
+            for hit in &mut row.hits {
+                hit.y = um(hit.y);
+            }
+        }
+        for p in graph.rings.iter_mut().flatten() {
+            *p = p.map(um);
+        }
+    }
     (graph, sweep)
 }
 
@@ -452,7 +601,7 @@ impl Graph {
         // A solid turn must stay in the strip between the two adjacent
         // rows. A detour around a re-entrant corner could overlap a row
         // which still has its original free end.
-        if !turns.same_row {
+        if !turns.same_row || (turns.monotonic && from.row != to.row) {
             let (a, b) = (self.point(from)[0], self.point(to)[0]);
             if self
                 .arc(from, to, right)
@@ -506,12 +655,7 @@ impl Graph {
                         link.quality = Quality::TooLong;
                     } else if self.hit(from).stroke.is_some()
                         && self.hit(link.to).stroke.is_some()
-                        && (!self.clear_walls(from, link.to, right, turns, sweep, walls)
-                            || turns.landing.is_some_and(|supported| {
-                                std::iter::once(self.point(from))
-                                    .chain(self.arc(from, link.to, right))
-                                    .any(|p| !supported(sweep.object(p)))
-                            }))
+                        && !self.clear_walls(from, link.to, right, turns, sweep, walls)
                     {
                         link.quality = Quality::Invalid;
                     }
@@ -563,10 +707,136 @@ impl Graph {
         })
     }
 
+    // Use the very same arc for region costing and deposition.
+    fn turn_side(&self, from: Id, to: Id) -> Option<bool> {
+        self.hit(from)
+            .links
+            .iter()
+            .enumerate()
+            .find_map(|(side, link)| {
+                let link = link.as_ref()?;
+                (link.to == to && link.quality == Quality::Valid).then_some(side == 1)
+            })
+    }
+
+    // FillMonotonic uses the same inset graph but consumes rows in region
+    // order. A turn must lead directly to the chosen entry of the next row.
+    fn monotonic(&self, sweep: Sweep, width_um: i64) -> ConnectedInfill {
+        let mut result = ConnectedInfill {
+            width_um,
+            chains: vec![],
+            turns: 0,
+        };
+        let Some(first) = self.strokes.first() else {
+            return result;
+        };
+        // FillRectilinear::vertical_run_bottom / vertical_run_top. Follow
+        // reciprocal contour links across successive strokes on the same
+        // scanline before finding the row overlaps that constrain ordering.
+        let mut groups = Vec::new();
+        let mut start = 0;
+        for (i, [a, b]) in self.strokes.array_windows().enumerate() {
+            let from = a.ends[1];
+            let to = b.ends[0];
+            if from.row != to.row
+                || self.turn_side(from, to).is_none()
+                || self.turn_side(to, from).is_none()
+            {
+                groups.push(start..i + 1);
+                start = i + 1;
+            }
+        }
+        groups.push(start..self.strokes.len());
+        let rows: Vec<_> = groups
+            .iter()
+            .map(|g| {
+                [
+                    self.strokes[g.start].anchors[0],
+                    self.strokes[g.end - 1].anchors[1],
+                ]
+                .map(|p| sweep.object(p))
+            })
+            .collect();
+        let endpoint = |g: usize, high: bool| {
+            if high {
+                self.strokes[groups[g].end - 1].ends[1]
+            } else {
+                self.strokes[groups[g].start].ends[0]
+            }
+        };
+        let ordered = crate::skin::traversal::schedule(
+            &rows,
+            width_um,
+            sweep.object(first.anchors[0]),
+            crate::skin::traversal::Opening::Studio,
+            |a, back, b, next| {
+                let from = endpoint(a, !back);
+                let to = endpoint(b, next);
+                self.turn_side(from, to)
+                    .map(|side| self.length(from, to, side) as f32)
+            },
+        );
+        let mut order = Vec::with_capacity(self.strokes.len());
+        for (id, reverse) in ordered {
+            let group = groups[id].clone();
+            if reverse {
+                order.extend(group.rev().map(|i| (i, true)));
+            } else {
+                order.extend(group.map(|i| (i, false)));
+            }
+        }
+        let mut path = vec![];
+        for (i, &(id, reverse)) in order.iter().enumerate() {
+            let row = &self.strokes[id];
+            let entry = usize::from(reverse);
+            let from = row.ends[1 - entry];
+            if path.is_empty() {
+                path.push(row.anchors[entry]);
+            }
+            let next = order
+                .get(i + 1)
+                .map(|&(j, back)| self.strokes[j].ends[usize::from(back)]);
+            let turn = next.and_then(|to| self.turn_side(from, to).map(|right| (right, to)));
+            if let Some((right, to)) = turn {
+                path.push(self.point(from));
+                path.extend(self.arc(from, to, right));
+                result.turns += 1;
+            } else {
+                path.push(row.anchors[1 - entry]);
+                finish(&mut result, std::mem::take(&mut path), sweep);
+            }
+        }
+        result
+    }
+
+    // FillRectilinear.cpp, traverse_graph_generate_polylines. Once
+    // both adjacent rows are usable, a tie goes to the preceding row.
+    fn prefer_next(&self, from: Id, prev: Id, next: Id) -> bool {
+        let edge = self.hit(from).edge;
+        // On one straight contour edge, consecutive rows have the same
+        // arc length. Projecting each row and crossing independently to µm
+        // can manufacture a shorter link. One grid unit is the maximum
+        // difference between adjacent rounded steps of a uniform pitch.
+        if self.hit(prev).edge == edge
+            && self.hit(next).edge == edge
+            && (self.rows[from.row].x - self.rows[prev.row].x)
+                .abs_diff(self.rows[next.row].x - self.rows[from.row].x)
+                <= 1
+        {
+            return false;
+        }
+        self.length(from, next, true) < self.length(from, prev, false)
+    }
+
     // traverse_graph_generate_polylines. A stroke consumes the whole
     // interval between its outer crossings. Only its first and last
     // inner crossings can be entered from another row.
-    fn walk(&self, sweep: Sweep, width_um: i64) -> ConnectedInfill {
+    fn walk(
+        &self,
+        sweep: Sweep,
+        width_um: i64,
+        mut landing: Option<Landing<'_>>,
+    ) -> ConnectedInfill {
         let mut result = ConnectedInfill {
             width_um,
             chains: Vec::new(),
@@ -591,7 +861,6 @@ impl Graph {
                 let end = usize::from(self.hit(enter).low);
                 let from = run.ends[end];
                 let mut choice = None;
-                let mut shortest = f64::INFINITY;
                 let mut outside = None;
                 for (side, link) in self.hit(from).links.iter().enumerate() {
                     let Some(Link { to, quality }) = *link else {
@@ -616,9 +885,7 @@ impl Graph {
                     {
                         continue;
                     }
-                    let length = self.length(from, to, right);
-                    if length < shortest {
-                        shortest = length;
+                    if choice.is_none_or(|(prev, _, _)| self.prefer_next(from, prev, to)) {
                         choice = Some((to, right, quality));
                     }
                 }
@@ -629,6 +896,25 @@ impl Graph {
                     finish(&mut result, path, sweep);
                     break;
                 };
+                // Select and consume the same contour link as Studio before
+                // applying the landing test. Restarting from the low end
+                // of the next row would also discard its supported return.
+                // A failed link exposes both original outer anchors to
+                // landing and trimming. Never emit any part of that turn.
+                if let Some(check) = &mut landing
+                    && std::iter::once(self.point(from))
+                        .chain(self.arc(from, to, right))
+                        .any(|p| !(check.supported)(sweep.object(p)))
+                {
+                    *check.splits += 1;
+                    path.push(run.anchors[end]);
+                    finish(&mut result, path, sweep);
+                    let dest = self.hit(to);
+                    let next = &self.strokes[dest.stroke.unwrap()];
+                    path = vec![next.anchors[usize::from(!dest.low)]];
+                    enter = to;
+                    continue;
+                }
                 path.push(self.point(from));
                 if quality == Quality::TooLong {
                     finish(&mut result, path, sweep);
@@ -660,4 +946,27 @@ fn finish(result: &mut ConnectedInfill, mut path: Vec<Point>, sweep: Sweep) {
         }
         result.chains.push(path);
     }
+}
+
+#[test]
+fn straight_turns_on_either_bank_of_a_sloping_hole_break_ties_before_projection() {
+    // Clockwise in the scan frame, with two parallel sloping edges.
+    let hole = vec![[-3000, -900], [-3000, 100], [3000, 900], [3000, -100]];
+    let compare = |last| {
+        let mut graph = Graph {
+            rows: [-1001, 0, last].map(|x| Row { x, hits: vec![] }).into(),
+            rings: vec![hole.clone()],
+            n_outer: 0,
+            strokes: vec![],
+        };
+        graph.crossings();
+        [0, 1].map(|index| {
+            let [prev, from, next] = [0, 1, 2].map(|row| Id { row, index });
+            assert!(graph.length(from, next, true) < graph.length(from, prev, false));
+            graph.prefer_next(from, prev, next)
+        })
+    };
+    assert_eq!(compare(1000), [false, false]);
+    // A genuinely shorter turn still wins.
+    assert_eq!(compare(900), [true, true]);
 }

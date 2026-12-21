@@ -700,15 +700,30 @@ fn settings_and_cached_replay_projections_are_visible_to_headless_callers() {
     let first = build(p);
     let b = &first.plan.branches[0];
     let bridges = b.bridges.as_ref().unwrap();
-    let settings = first.plan.setting_inputs(&bridges.candidates.node, LayerId(0));
+    let settings = first
+        .plan
+        .setting_inputs(&bridges.candidates.node, LayerId(0));
     assert_eq!(
         settings.numeric,
-        [Infill, SolidWidth, Walls, OuterWidth, InnerWidth, LayerHeight]
+        [
+            Infill,
+            SolidWidth,
+            Walls,
+            OuterWidth,
+            InnerWidth,
+            LayerHeight
+        ]
     );
     assert!(settings.bead);
     let inputs = |node| first.plan.setting_inputs(node, LayerId(1)).numeric;
-    assert_eq!(inputs(&bridges.guide_lines.node), [Infill, SparseWidth, LayerHeight]);
-    assert_eq!(inputs(&bridges.areas.node), [BridgeAngle, BridgeFlow, LayerHeight]);
+    assert_eq!(
+        inputs(&bridges.guide_lines.node),
+        [Infill, SparseWidth, LayerHeight]
+    );
+    assert_eq!(
+        inputs(&bridges.areas.node),
+        [BridgeAngle, BridgeFlow, LayerHeight]
+    );
     assert_eq!(inputs(&bridges.proposed.node), [BridgeFlow]);
     assert_eq!(inputs(&bridges.air_draft.node), [SolidWidth, LayerHeight]);
     assert_eq!(
@@ -749,7 +764,10 @@ fn settings_and_cached_replay_projections_are_visible_to_headless_callers() {
     let next = wider.plan.branches[0].bridges.as_ref().unwrap();
     // This thin block has no internal bridge candidates. A different
     // sparse pitch changes the grid, but never reaches bridge expansion.
-    assert_ne!(bridges.guide_lines.node.settings, next.guide_lines.node.settings);
+    assert_ne!(
+        bridges.guide_lines.node.settings,
+        next.guide_lines.node.settings
+    );
     assert!(wider.run.stats(&next.guide_lines.node).computed > 0);
     assert_eq!(wider.run.stats(&next.candidates.node).computed, 0);
     assert_eq!(wider.run.stats(&next.areas.node).computed, 0);

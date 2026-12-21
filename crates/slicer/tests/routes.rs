@@ -346,3 +346,164 @@ fn placement_sequence_and_machine_edits_reuse_the_local_search() {
     assert_eq!(action(&edited), Action::Computed);
     check_all(&edited);
 }
+
+#[test]
+fn studio_keeps_whole_islands_and_reuses_their_order_across_edits() {
+    use slicer::Routing;
+    let mut model = Mesh::cuboid([0.; 3], [22., 22., 2.]);
+    let hole = Mesh::cuboid([4., 4., 0.], [18., 18., 2.]);
+    for &[a, b, c] in hole.positions.as_chunks::<3>().0 {
+        model.push_triangle(c, b, a);
+    }
+    // A disconnected pillar inside the hole and two separate towers.
+    for (x, y) in [(7., 7.), (40., 0.), (40., 20.)] {
+        let tower = Mesh::cuboid([x, y, 0.], [x + 8., y + 8., 2.]);
+        model.positions.extend(tower.positions);
+        model.normals.extend(tower.normals);
+    }
+    let mut plate = Plate::default();
+    let a = plate.add("frame and towers", model).unwrap();
+    let b = plate.duplicate(a).unwrap();
+    plate.get_mut(a).unwrap().offset = [55., 50., 0.];
+    plate.get_mut(b).unwrap().offset = [155., 70., 0.];
+    let engine = Slicer::default();
+    let run = |s: &Slicer, plate: &Plate, planning: Planning, overrides: &_| {
+        let plan = s.plan_with(
+            plate,
+            Default::default(),
+            Strength::default(),
+            overrides,
+            planning,
+        );
+        let r = s
+            .slice(plan.with_replay(), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(r.checks().unwrap().errors(), 0);
+        r
+    };
+    let options = Planning {
+        classic: Some(Default::default()),
+        seam_gap_um: 60,
+        routing: Routing::Studio,
+        ..Default::default()
+    };
+    let no_edits = Default::default();
+    let first = run(&engine, &plate, options, &no_edits);
+    let branch = &first.plan.branches[0];
+    assert!(branch.route_candidates.is_none() && first.plan.route_selection.is_none());
+    let islands = branch.island_order.as_ref().unwrap();
+    let layer = LayerId(4);
+    let visits = first.run.layer_output(islands, layer).unwrap();
+    assert_eq!(visits.contours.len(), 4);
+    // Compare the wall ownership with the island containing each
+    // opening. Each connected component gets one uninterrupted visit.
+    let part = &first.plate.objects[0];
+    let mut visited = vec![];
+    let mut filling = false;
+    part.for_each_segment(layer, &part.order[layer.0], |p, _, kind, _| {
+        let owner = visits
+            .contours
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| {
+                let lo = r
+                    .iter()
+                    .fold([i64::MAX; 2], |q, p| [q[0].min(p[0]), q[1].min(p[1])]);
+                let hi = r
+                    .iter()
+                    .fold([i64::MIN; 2], |q, p| [q[0].max(p[0]), q[1].max(p[1])]);
+                (p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1])
+                    .then_some((hi[0] - lo[0], i))
+            })
+            .min()
+            .unwrap()
+            .1;
+        if visited.last() != Some(&owner) {
+            assert!(matches!(kind, MoveKind::Wall { .. }));
+            visited.push(owner);
+            filling = false;
+        }
+        if matches!(kind, MoveKind::Wall { .. }) {
+            assert!(!filling);
+        } else {
+            filling = true;
+        }
+    });
+    assert_eq!(visited, [0, 1, 2, 3]);
+    assert_eq!(
+        first.gcode.fingerprint(),
+        run(&Slicer::default(), &plate, options, &no_edits)
+            .gcode
+            .fingerprint()
+    );
+    let native = run(
+        &engine,
+        &plate,
+        Planning {
+            routing: Routing::Shorter,
+            ..options
+        },
+        &no_edits,
+    );
+    for b in &native.plan.branches {
+        assert!(b.island_order.is_none());
+        for port in [
+            &b.walls.node,
+            &b.wall_starts.node,
+            &b.connected_infill.node,
+            &b.gap_paths.node,
+        ] {
+            assert_eq!(native.run.stats(port).computed, 0, "{}", port.name);
+        }
+    }
+    let undo = run(&engine, &plate, options, &no_edits);
+    assert_eq!(first.gcode.fingerprint(), undo.gcode.fingerprint());
+    plate.get_mut(b).unwrap().offset[0] += 9.;
+    let moved = run(
+        &engine,
+        &plate,
+        Planning {
+            sequence: Sequence::ByObject,
+            travel: Travel::Lift,
+            ..options
+        },
+        &no_edits,
+    );
+    let edits = [(
+        b,
+        Overrides {
+            density: Density::new(31),
+            ..Default::default()
+        },
+    )]
+    .into();
+    let edited = run(&engine, &plate, options, &edits);
+    for r in [&undo, &moved, &edited] {
+        for branch in &r.plan.branches {
+            assert_eq!(
+                r.run
+                    .stats(&branch.island_order.as_ref().unwrap().node)
+                    .computed,
+                0
+            );
+            assert_eq!(
+                r.run
+                    .stats(&branch.wall_nesting.as_ref().unwrap().node)
+                    .computed,
+                0
+            );
+        }
+        assert_eq!(r.run.stats(&r.plan.branches[0].order.node).computed, 0);
+    }
+    assert_eq!(
+        moved.run.stats(&moved.plan.branches[1].order.node).computed,
+        0
+    );
+    assert!(
+        edited
+            .run
+            .stats(&edited.plan.branches[1].order.node)
+            .computed
+            > 0
+    );
+}

@@ -4,62 +4,100 @@
 //! Prusa Research and contributors). Distinguish the region, its centre
 //! lines, and the portions of those lines that need bridge speed.
 mod bands;
+pub use bands::BandPaths;
 mod concentric;
 mod continuity;
 mod floating;
+mod sub_top;
 use crate::{
-    BridgeAreas, Direction, Point, Regions, Ring, bead::Line, geometry, stages::Normalize,
+    BridgeAreas, Direction, FillAreas, Point, Regions, Ring, bead::Line, classic::PitchCorrection,
+    geometry, stages::Normalize,
 };
 pub use continuity::SolidDraft;
+pub(crate) use continuity::bottom;
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window};
 
 #[derive(Hash)]
 pub struct BridgeRims {
+    /// Contact domain for the next physical layer after reserving the rim.
+    pub sparse_contact: Option<Artifact<geometry::FineRegions>>,
     pub rim: Artifact<Regions>,
     pub sparse: Artifact<Regions>,
 }
 
 #[derive(Hash)]
-pub(crate) struct Rim(pub i64);
-type RimInput = (Artifact<Regions>, Artifact<Regions>);
+struct Rim {
+    pitch_um: i64,
+    correction: PitchCorrection,
+}
+
+#[derive(Hash)]
+struct RimInput {
+    sparse_contact: Option<Artifact<geometry::FineRegions>>,
+    sparse: Artifact<Regions>,
+    // No adjacent span means that neither the outline nor the
+    // partition of the current solids can affect the rim.
+    bank: Option<(Artifact<FillAreas>, Artifact<Regions>)>,
+}
 impl Stage for Rim {
-    type Input = (Artifact<RimInput>, Artifact<Window<Regions>>);
+    type Input = RimInput;
     type Output = BridgeRims;
     const NAME: &'static str = "Bridge rims";
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         format!(
             "Next internal span · {:.3} mm near walls",
-            self.0 as f64 / 1000.
+            self.correction.spacing(self.pitch_um) / 1000.
         )
     }
-    fn run(&self, (layer, above): &Self::Input) -> Result<BridgeRims> {
-        let (sparse, interior) = &**layer;
+    fn run(&self, input: &Self::Input) -> Result<BridgeRims> {
+        let sparse = &input.sparse;
         let mut out = BridgeRims {
+            sparse_contact: input.sparse_contact.clone(),
             rim: Artifact::default(),
             sparse: sparse.clone(),
         };
-        let Some(span) = above.at(1).filter(|s| !s.is_empty() && !sparse.is_empty()) else {
+        let Some((faces, span)) = &input.bank else {
             return Ok(out);
         };
-        let border =
-            |area: &Regions| geometry::difference(area, &geometry::Insets::new(area).at(self.0)?);
-        let edge = geometry::intersection(&border(span)?, &border(interior)?)?;
-        let rim = geometry::intersection(&edge, sparse)?;
+        // PrintObject.cpp 3640–3658. Offset the partition as a whole.
+        // A split on a sloping edge can introduce a vertex absent from
+        // the original outline. Losing it may leave a sliver of sparse
+        // material between the rim and the wall.
+        let partition = faces
+            .sparse
+            .iter()
+            .chain(faces.top.iter())
+            .chain(faces.bottom.iter())
+            .chain(faces.internal.iter().flat_map(|area| area.iter()));
+        let pitch = self.correction.spacing(self.pitch_um);
+        let border = |area: geometry::FinePolygons| area.difference(&area.grow(-pitch)?);
+        let span_edge = border(geometry::FinePolygons::new(span))?;
+        let perimeter = border(geometry::FinePolygons::from_rings(partition).safety()?)?;
+        let edge = span_edge.intersection(&perimeter)?;
+        if let Some(contact) = &input.sparse_contact {
+            out.sparse_contact = Some(Artifact::new(contact.polygons().difference(&edge)?.grid()));
+        }
+        let material = geometry::FinePolygons::new(sparse);
+        let rim = edge.intersection(&material)?.into_regions()?;
         if !rim.is_empty() {
-            out.sparse = Artifact::new(geometry::difference(sparse, &rim)?);
+            out.sparse = Artifact::new(material.difference(&edge)?.into_regions()?);
             out.rim = Artifact::new(rim);
         }
         Ok(out)
     }
     fn bytes(out: &BridgeRims) -> usize {
-        Normalize::bytes(&out.rim) + Normalize::bytes(&out.sparse)
+        Normalize::bytes(&out.rim)
+            + Normalize::bytes(&out.sparse)
+            + out.sparse_contact.as_ref().map_or(0, |r| r.bytes())
     }
 }
 
 pub(crate) fn rims(
     areas: &LayerPort<BridgeAreas>,
-    interior: &LayerPort<Regions>,
-    pitch: i64,
+    partition: &LayerPort<FillAreas>,
+    pitch_um: i64,
+    correction: PitchCorrection,
 ) -> LayerPort<BridgeRims> {
     // Look ahead at geometry only. Depending on bridge *paths* here
     // would introduce a cycle through their sparse landing search.
@@ -68,10 +106,30 @@ pub(crate) fn rims(
         .window(1..=1, Boundary::Empty)
         .unwrap();
     areas
-        .select("Residual sparse area", |a| &a.sparse)
-        .zip(interior)
-        .zip(&above)
-        .map(Rim(pitch))
+        .derive("Residual sparse area", |a| {
+            (a.sparse.clone(), a.sparse_contact.clone())
+        })
+        .zip(&partition.zip(&above))
+        .derive("Bridge rim inputs", |(sparse, context)| {
+            let (sparse, contact) = &**sparse;
+            let (faces, above) = &**context;
+            let bank = above
+                .at(1)
+                .filter(|span| {
+                    !span.is_empty()
+                        && (!sparse.is_empty() || contact.as_ref().is_some_and(|p| !p.is_empty()))
+                })
+                .map(|span| (faces.clone(), span.clone()));
+            RimInput {
+                sparse_contact: contact.clone(),
+                sparse: sparse.clone(),
+                bank,
+            }
+        })
+        .map(Rim {
+            pitch_um,
+            correction,
+        })
 }
 
 #[derive(Hash)]
@@ -104,6 +162,64 @@ fn trim_end(points: &mut Ring, mut amount: f64) {
     }
 }
 
+// With explicit surface roles only the buried material participates in
+// narrow detection. Keep the same neighbour-based pass for projected masks.
+#[derive(Hash)]
+struct Classified {
+    detect_narrow: bool,
+}
+impl Stage for Classified {
+    type Input = (Artifact<Areas>, Artifact<Areas>);
+    type Output = SolidAreas;
+    const NAME: &'static str = "Internal solids";
+    fn settings(&self) -> String {
+        if self.detect_narrow {
+            "Buried material + bridge rims · 3 mm inset"
+        } else {
+            "Buried material + bridge rims · rectilinear only"
+        }
+        .into()
+    }
+    fn run(&self, (skins, covered): &Self::Input) -> Result<SolidAreas> {
+        let (body, rim) = &**covered;
+        let mut all = (**body).clone();
+        all.extend(rim.iter().cloned());
+        let all = geometry::normalize(&all)?;
+        let narrow = if self.detect_narrow {
+            narrow_components(&all)?
+        } else {
+            vec![]
+        };
+        let internal = if narrow.is_empty() {
+            all
+        } else {
+            geometry::difference(&all, &narrow)?
+        };
+        Ok(SolidAreas {
+            top: skins.0.clone(),
+            bottom: skins.1.clone(),
+            narrow: Artifact::new(narrow),
+            internal: Artifact::new(internal),
+        })
+    }
+    fn bytes(out: &SolidAreas) -> usize {
+        Narrow::bytes(out)
+    }
+}
+
+fn narrow_components(area: &Regions) -> Result<Regions> {
+    let mut narrow = vec![];
+    for part in geometry::components(area) {
+        if geometry::Insets::new(&part)
+            .at(NARROW_RADIUS_UM)?
+            .is_empty()
+        {
+            narrow.extend(part);
+        }
+    }
+    geometry::normalize(&narrow)
+}
+
 #[derive(Hash)]
 struct Narrow;
 type Areas = (Artifact<Regions>, Artifact<Regions>);
@@ -134,16 +250,7 @@ impl Stage for Narrow {
                 below,
             )?);
         }
-        let mut narrow = vec![];
-        for part in geometry::components(&geometry::normalize(&candidate)?) {
-            if geometry::Insets::new(&part)
-                .at(NARROW_RADIUS_UM)?
-                .is_empty()
-            {
-                narrow.extend(part);
-            }
-        }
-        let narrow = geometry::normalize(&narrow)?;
+        let narrow = narrow_components(&geometry::normalize(&candidate)?)?;
         let mut full_top = top.clone();
         if !rim.is_empty() {
             let mut all = (**top).clone();
@@ -186,16 +293,45 @@ impl Stage for Narrow {
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct SolidPath {
     pub points: Ring,
+    /// Empty for a uniform line. Otherwise indexed like `floating`, one
+    /// value per original edge even when traversed in reverse.
+    pub widths_um: Vec<i64>,
     pub width_um: i64,
+    /// An independent fill component. Its passes move as an ordered unit.
+    /// A projected skin without component information keeps its fixed order.
+    pub component: Option<usize>,
     /// Opaque layer-local ID for the strip, transverse fill or raster
     /// that produced these strokes. Ordering cannot cross a pass boundary.
     pub pass: usize,
     /// An internal component overlapping lower sparse fill has its own rate.
     pub vertical: bool,
+    /// A monotonic pass has fixed stroke order and direction, including
+    /// the first and last fragments when routing adjacent islands.
+    pub monotonic: bool,
     /// The source contour was closed before leaving the nozzle-sized seam gap.
     pub from_loop: bool,
     /// Edge indices for bridge speed. A speed change never breaks a chain.
     pub floating: Vec<bool>,
+}
+impl SolidPath {
+    pub(crate) fn reversible(&self) -> bool {
+        !self.from_loop && !self.monotonic
+    }
+
+    pub fn edge_width_um(&self, edge: usize) -> i64 {
+        if self.widths_um.is_empty() {
+            self.width_um
+        } else {
+            self.widths_um[edge]
+        }
+    }
+
+    pub(crate) fn segments(&self) -> impl Iterator<Item = (crate::Segment, i64)> + '_ {
+        self.points
+            .array_windows()
+            .enumerate()
+            .map(|(i, &s)| (s, self.edge_width_um(i)))
+    }
 }
 #[derive(Default, Clone, Debug, Hash, PartialEq, Eq)]
 pub struct SolidPaths {
@@ -216,10 +352,13 @@ impl SolidPaths {
             paths: segments
                 .into_iter()
                 .map(|s| SolidPath {
+                    component: None,
+                    widths_um: Vec::new(),
                     points: s.to_vec(),
                     width_um: line.width_um,
                     pass: 0,
                     vertical: false,
+                    monotonic: false,
                     from_loop: false,
                     floating: vec![false],
                 })
@@ -232,7 +371,11 @@ impl SolidPaths {
             + self
                 .paths
                 .iter()
-                .map(|p| p.points.capacity() * size_of::<Point>() + p.floating.capacity())
+                .map(|p| {
+                    p.points.capacity() * size_of::<Point>()
+                        + p.floating.capacity()
+                        + p.widths_um.capacity() * size_of::<i64>()
+                })
                 .sum::<usize>()
     }
 }
@@ -241,7 +384,11 @@ pub struct SolidBranch {
     pub rims: Option<LayerPort<BridgeRims>>,
     pub rim: LayerPort<Regions>,
     pub areas: Option<LayerPort<SolidAreas>>,
+    /// Whole solid islands supporting a broad top on the next layer.
+    pub sub_top: Option<LayerPort<Regions>>,
     pub narrow: Option<LayerPort<Regions>>,
+    /// Widths and centrelines before lower-layer support classification.
+    pub bands: Option<LayerPort<BandPaths>>,
     /// Generated strokes and the material assigned to each eligible pass.
     pub draft: Option<LayerPort<SolidDraft>>,
     /// Continuous, reversible chains, before seams or floating speed splits.
@@ -252,6 +399,8 @@ pub struct SolidBranch {
 }
 
 pub(crate) struct SolidOptions {
+    pub monotonic_sub_top: bool,
+    pub allowance: [i64; 2],
     pub narrow: bool,
     pub floating: bool,
     pub nozzle_um: u32,
@@ -266,8 +415,10 @@ impl SolidOptions {
             walls,
             top,
             bottom,
+            covered,
             rims,
             sparse,
+            sparse_contact,
             direction,
             connected,
         } = input;
@@ -275,7 +426,8 @@ impl SolidOptions {
             Some(port) => port.select("Bridge rim", |r| &r.rim),
             None => regions.context("No rim", |_, _| vec![]),
         };
-        if !self.narrow {
+        let fitted = covered.is_some();
+        if !self.narrow && !fitted {
             let paths = if rims.is_some() {
                 rim.zip(direction)
                     .map_first(Raster(self.first), Raster(self.normal))
@@ -287,6 +439,8 @@ impl SolidOptions {
                 rim,
                 areas: None,
                 narrow: None,
+                sub_top: None,
+                bands: None,
                 draft: None,
                 seamed: paths.clone(),
                 marked: paths.clone(),
@@ -294,37 +448,93 @@ impl SolidOptions {
                 detect_floating: false,
             };
         }
-        let adjacent = regions.window(-1..=1, Boundary::Empty).unwrap();
-        let areas = top.zip(bottom).zip(&rim.zip(&adjacent)).map(Narrow);
+        let areas = if let Some(area) = covered {
+            top.zip(bottom).zip(&area.zip(&rim)).map(Classified {
+                detect_narrow: self.narrow,
+            })
+        } else {
+            let adjacent = regions.window(-1..=1, Boundary::Empty).unwrap();
+            top.zip(bottom).zip(&rim.zip(&adjacent)).map(Narrow)
+        };
         let narrow = areas.select("Narrow area", |a| &a.narrow);
         let previous = sparse.window(-1..=-1, Boundary::Empty).unwrap();
         let contours = |line| concentric::Generate {
+            fitted,
             line,
             nozzle_um: self.nozzle_um,
         };
         let internal = areas.select("Covered fill", |a| &a.internal);
-        let draft = narrow
-            .zip(interior)
-            .zip(&previous)
-            .zip(&internal.zip(direction))
-            .derive("Solid inputs", |(bands, raster)| {
-                let ((narrow, interior), below) = (&*bands.0, &bands.1);
-                let (area, direction) = &**raster;
-                (!narrow.is_empty() || !area.is_empty()).then(|| concentric::Inputs {
-                    narrow: narrow.clone(),
-                    interior: interior.clone(),
-                    lower: if narrow.is_empty() {
-                        None
+        let bands = self.narrow.then(|| {
+            narrow
+                .zip(interior)
+                .derive("Narrow material", |(mask, bound)| {
+                    (!mask.is_empty()).then(|| (mask.clone(), bound.clone()))
+                })
+                .map_first(
+                    bands::Build(contours(self.first)),
+                    bands::Build(contours(self.normal)),
+                )
+        });
+        let band_paths = bands
+            .clone()
+            .unwrap_or_else(|| regions.context("No narrow infill", |_, _| BandPaths::default()));
+        let strands = connected.window(-1..=-1, Boundary::Empty).unwrap();
+        // A contact can be smaller than one object-grid cell. Only fitted
+        // bands need it. Keep the rounded mask for strand and seam tests.
+        let below = if let Some(port) = sparse_contact.filter(|_| fitted && self.narrow) {
+            let contact = port.window(-1..=-1, Boundary::Empty).unwrap();
+            previous
+                .zip(&contact)
+                .derive("Lower fill", |(below, fine)| {
+                    below
+                        .at(-1)
+                        .map(|mask| (mask.clone(), fine.at(-1).and_then(|f| (**f).clone())))
+                })
+        } else {
+            previous.derive("Lower fill", |below| {
+                below.at(-1).map(|mask| (mask.clone(), None))
+            })
+        };
+        let draft = band_paths
+            .zip(&below.zip(&strands))
+            .zip(&internal.zip(direction).zip(interior))
+            .derive("Solid inputs", move |(context, raster)| {
+                let (bands, support) = &**context;
+                let (below, strands) = &**support;
+                let has_bands = !bands.groups.is_empty();
+                let lower = below.as_ref().filter(|_| has_bands);
+                let ((area, direction), interior) = (&*raster.0, &raster.1);
+                (has_bands || !area.is_empty()).then(|| concentric::Inputs {
+                    bands: bands.clone(),
+                    interior: (!fitted && !area.is_empty()).then(|| interior.clone()),
+                    lower: lower.map(|r| r.0.clone()),
+                    contact: lower.and_then(|r| r.1.clone()),
+                    strands: if fitted
+                        && lower.is_some_and(|r| !r.0.is_empty())
+                        && bands.raw.may_span_sparse()
+                    {
+                        strands.at(-1).cloned()
                     } else {
-                        below.at(-1).cloned()
+                        None
                     },
                     rows: (!area.is_empty()).then(|| (area.clone(), **direction)),
                 })
             })
             .map_first(contours(self.first), contours(self.normal));
-        let paths = continuity::build(&draft, interior, walls, self.first, self.normal);
-        let seamed = floating::seams(&paths, &previous, connected, self.nozzle_um);
-        let marked = if self.floating {
+        let sub_top = (fitted && self.monotonic_sub_top)
+            .then(|| sub_top::build(&internal, top, [self.first.pitch_um, self.normal.pitch_um]));
+        let paths = continuity::build(
+            &draft,
+            sub_top.as_ref(),
+            interior,
+            walls,
+            self.first,
+            self.normal,
+            self.allowance,
+        );
+        let seamed = floating::seams(&paths, &previous, &strands, self.nozzle_um);
+        let detect_floating = self.floating && self.narrow;
+        let marked = if detect_floating {
             floating::mark(&seamed, &previous)
         } else {
             seamed.clone()
@@ -334,11 +544,13 @@ impl SolidOptions {
             rim,
             areas: Some(areas),
             narrow: Some(narrow),
+            sub_top,
+            bands,
             draft: Some(draft),
             paths,
             seamed,
             marked,
-            detect_floating: self.floating,
+            detect_floating,
         }
     }
 }
@@ -348,8 +560,10 @@ pub(crate) struct SolidInput<'a> {
     pub walls: &'a LayerPort<crate::WallPaths>,
     pub top: &'a LayerPort<Regions>,
     pub bottom: &'a LayerPort<Regions>,
+    pub covered: Option<LayerPort<Regions>>,
     pub rims: Option<LayerPort<BridgeRims>>,
     pub sparse: &'a LayerPort<Regions>,
+    pub sparse_contact: Option<LayerPort<Option<Artifact<geometry::FineRegions>>>>,
     pub direction: &'a LayerPort<Direction>,
     pub connected: &'a LayerPort<crate::ConnectedInfill>,
 }
@@ -359,7 +573,7 @@ struct Raster(Line);
 impl Stage for Raster {
     type Input = (Artifact<Regions>, Artifact<Direction>);
     type Output = SolidPaths;
-    const NAME: &'static str = "Solid rim lines";
+    const NAME: &'static str = "Internal solid lines";
     const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!("Narrow detection off · {}", self.0)
@@ -369,5 +583,114 @@ impl Stage for Raster {
     }
     fn bytes(out: &SolidPaths) -> usize {
         out.bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn narrow_contact_survives_rounding_but_cannot_extend_through_a_rim() {
+        let square = vec![vec![[0, 0], [6000, 0], [6000, 6000], [0, 6000]]];
+        let domain = geometry::FinePolygons::new(&square);
+        // A sparse remnant 0.2 µm wide survives a bridge cut on the
+        // physical layer below. It has no printable 1 µm raster.
+        let sliver = domain
+            .difference(&domain.grow(-0.2).unwrap())
+            .unwrap()
+            .grid();
+        let sparse = Artifact::new(sliver.polygons().into_regions().unwrap());
+        assert!(sparse.is_empty());
+        let probe = vec![vec![[2500, 5700], [3500, 5700], [3500, 6000], [2500, 6000]]];
+        let touches = |r: &BridgeRims| {
+            geometry::BandContact::from_grid(r.sparse_contact.as_ref().unwrap())
+                .touches(&probe)
+                .unwrap()
+        };
+        let rim = Rim {
+            pitch_um: 400,
+            correction: PitchCorrection::default(),
+        };
+        let mut input = RimInput {
+            sparse,
+            sparse_contact: Some(Artifact::new(sliver)),
+            bank: None,
+        };
+        let before = rim.run(&input).unwrap();
+        assert!(touches(&before));
+        let faces = Artifact::new(FillAreas {
+            sparse: Artifact::new(square),
+            internal: None,
+            top: Artifact::default(),
+            bottom: Artifact::default(),
+        });
+        let span = Artifact::new(vec![vec![
+            [2000, 4000],
+            [4000, 4000],
+            [4000, 6000],
+            [2000, 6000],
+        ]]);
+        input.bank = Some((faces, span));
+        let after = rim.run(&input).unwrap();
+        assert!(!touches(&after));
+        assert_eq!(before.sparse.fingerprint(), after.sparse.fingerprint());
+        assert_ne!(
+            before.sparse_contact.unwrap().fingerprint(),
+            after.sparse_contact.unwrap().fingerprint()
+        );
+    }
+
+    #[test]
+    fn rim_uses_the_exterior_of_all_faces_without_following_internal_splits() {
+        // The sparse island and the solid share an edge. A bridge above
+        // follows this edge up to the sloping outside of the part.
+        let sparse = Artifact::new(vec![vec![[4000, 0], [8000, 0], [8000, 6000], [4000, 5800]]]);
+        let faces = Artifact::new(FillAreas {
+            sparse: sparse.clone(),
+            top: Artifact::default(),
+            bottom: Artifact::default(),
+            internal: Some(Artifact::new(vec![vec![
+                [0, 0],
+                [4000, 0],
+                [4000, 5800],
+                [0, 5600],
+            ]])),
+        });
+        let span = Artifact::new(vec![vec![
+            [4000, 2000],
+            [6000, 2000],
+            [6000, 6100],
+            [4000, 6100],
+        ]]);
+        let stage = Rim {
+            pitch_um: 400,
+            correction: PitchCorrection::default(),
+        };
+        let mut input = RimInput {
+            sparse,
+            sparse_contact: None,
+            bank: None,
+        };
+        let plain = stage.run(&input).unwrap();
+        assert_eq!(plain.sparse.fingerprint(), input.sparse.fingerprint());
+        assert!(plain.rim.is_empty());
+        input.bank = Some((faces, span));
+        let out = stage.run(&input).unwrap();
+        assert!(out.rim.iter().any(|r| geometry::contains(r, [4200, 5750])));
+        assert!(
+            out.sparse
+                .iter()
+                .any(|r| geometry::contains(r, [4200, 3500]))
+        );
+        assert!(
+            geometry::intersection(&out.rim, &out.sparse)
+                .unwrap()
+                .is_empty()
+        );
+        let delta = geometry::area_mm2(&input.sparse)
+            - geometry::area_mm2(&out.rim)
+            - geometry::area_mm2(&out.sparse);
+        assert!(delta.abs() < 0.001);
     }
 }

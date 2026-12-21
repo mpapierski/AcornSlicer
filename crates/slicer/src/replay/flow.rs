@@ -91,6 +91,7 @@ impl Stage for Audit {
     );
     type Output = FlowAudit;
     const NAME: &'static str = "Check flow";
+    const VERSION: u32 = 2;
 
     fn settings(&self) -> String {
         format!(
@@ -159,12 +160,16 @@ impl Stage for Audit {
             if let Some(wall) = walls.next_if(|w| w.index == i) {
                 audit.overhang_walls += 1;
                 let limit = match (m.kind, &self.wall_limits) {
-                    (MoveKind::Wall { depth }, Some(v)) if m.layer.0 > 0 => wall.band.request(
-                        v.normal[usize::from(depth > 0)],
-                        v.bands,
-                        v.unsupported,
-                        v.bridge,
-                    ),
+                    (MoveKind::Wall { depth } | MoveKind::OverhangWall { depth, .. }, Some(v))
+                        if m.layer.0 > 0 =>
+                    {
+                        wall.band.request(
+                            v.normal[usize::from(depth > 0)],
+                            v.bands,
+                            v.unsupported,
+                            v.bridge,
+                        )
+                    }
                     _ => 0,
                 };
                 if speed > f64::from(limit) + 1e-8 {
@@ -204,7 +209,13 @@ impl Stage for Audit {
             if e_nm <= 0 {
                 errors.note(line, Severity::Error, "Geometric deposit has no positive E");
             }
-            let w = m.width_um as f64 / 1000.;
+            let w = match (m.kind, self.external) {
+                (
+                    MoveKind::OverhangWall { nominal_um, .. },
+                    crate::bridge::ExternalFlow::Thin(_),
+                ) => f64::from(nominal_um),
+                _ => m.width_um as f64,
+            } / 1000.;
             let h = f64::from(m.height_um) / 1000.;
             let supported = match self.shape {
                 BeadShape::Rectangular => w * h,
@@ -213,10 +224,14 @@ impl Stage for Audit {
             use crate::{Fill, bridge::ExternalFlow};
             let area = match (m.kind, self.external) {
                 (MoveKind::Line(Fill::InternalBridge), _)
-                | (MoveKind::Line(Fill::Bridge), ExternalFlow::Round) => PI * (w / 2.).powi(2),
-                (MoveKind::Line(Fill::Bridge), ExternalFlow::Thin(flow)) => {
-                    supported * f64::from(flow) / 1000.
-                }
+                | (
+                    MoveKind::Line(Fill::Bridge) | MoveKind::OverhangWall { .. },
+                    ExternalFlow::Round,
+                ) => PI * (w / 2.).powi(2),
+                (
+                    MoveKind::Line(Fill::Bridge) | MoveKind::OverhangWall { .. },
+                    ExternalFlow::Thin(flow),
+                ) => supported * f64::from(flow) / 1000.,
                 _ => supported,
             } * multiplier;
             // Each deposited E is rounded with a carried residual. Even

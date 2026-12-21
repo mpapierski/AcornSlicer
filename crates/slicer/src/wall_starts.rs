@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Adapted from Bambu Studio v02.09.02.62, GCode/SeamPlacer.cpp:1608-1664
 //! (split at a vertex or projected point) and GCode.cpp:6082-6110 (clip
-//! the tail after choosing the start). Keep the original loop and winding.
+//! the tail after choosing the start). Keep the source loop unmodified.
 //! A traversal references its source edges even after micron rounding.
 use crate::{Point, Seam, Segment, Wall, WallBand, WallPaths, geometry};
 use pipeline::{Artifact, Result, Stage};
+
+/// Studio's print_in_clockwise controls the final extrusion direction.
+/// Original contour winding stays available to offsets and nesting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LoopDirection {
+    #[default]
+    Source,
+    CounterClockwise,
+    Clockwise,
+}
 
 /// Indexed exactly like the final, possibly subdivided, WallPaths.
 #[derive(Hash)]
@@ -16,7 +26,7 @@ pub struct WallStarts {
     pub changed: bool,
 }
 
-/// A forward traversal, starting partway along `edge` or at its first vertex.
+/// A directed traversal, starting partway along `edge` or at its first vertex.
 /// An interior start may visit that source edge twice.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct WallStart {
@@ -24,17 +34,37 @@ pub struct WallStart {
     pub entry: Point,
     pub exit: Point,
     pub segments: usize,
+    /// Walk source edges backwards, keeping the projected seam on `edge`.
+    pub reversed: bool,
 }
 
 impl WallStart {
+    fn first_edge(self, ring: &[Point]) -> usize {
+        if self.reversed && self.entry == ring[self.edge] {
+            (self.edge + ring.len() - 1) % ring.len()
+        } else {
+            self.edge
+        }
+    }
+
+    pub(crate) fn source_edge(self, ring: &[Point], step: usize) -> usize {
+        if self.reversed {
+            (self.first_edge(ring) + ring.len() - step) % ring.len()
+        } else {
+            (self.edge + step) % ring.len()
+        }
+    }
+
     pub(crate) fn piece(self, ring: &[Point], step: usize) -> Segment {
-        let i = (self.edge + step) % ring.len();
+        let i = self.source_edge(ring, step);
+        let j = (i + 1) % ring.len();
+        let [a, b] = if self.reversed { [j, i] } else { [i, j] };
         [
-            if step == 0 { self.entry } else { ring[i] },
+            if step == 0 { self.entry } else { ring[a] },
             if step + 1 == self.segments {
                 self.exit
             } else {
-                ring[(i + 1) % ring.len()]
+                ring[b]
             },
         ]
     }
@@ -44,8 +74,22 @@ impl WallStart {
         (0..self.segments).map(move |step| self.piece(&wall.points, step))
     }
 
-    pub(crate) fn new(ring: &[Point], edge: usize, entry: Point, gap_um: u32) -> Self {
+    pub(crate) fn new(
+        ring: &[Point],
+        edge: usize,
+        entry: Point,
+        gap_um: u32,
+        direction: LoopDirection,
+    ) -> Self {
+        // GCode::extrude_loop normalizes winding on a copy before
+        // clipping. Preserve the source indices of overhangs and widths.
+        let reversed = match direction {
+            LoopDirection::Source => false,
+            LoopDirection::CounterClockwise => geometry::twice_area(ring) < 0,
+            LoopDirection::Clockwise => geometry::twice_area(ring) > 0,
+        };
         let closed = Self {
+            reversed,
             edge,
             entry,
             exit: entry,
@@ -121,19 +165,32 @@ impl WallStarts {
         targets: &[Point],
         gap_um: u32,
     ) -> Result<Self> {
+        Self::projected(walls, limits, targets, gap_um, LoopDirection::Source)
+    }
+
+    fn projected(
+        walls: &WallPaths,
+        limits: &Artifact<Vec<(Segment, WallBand)>>,
+        targets: &[Point],
+        gap_um: u32,
+        direction: LoopDirection,
+    ) -> Result<Self> {
         if targets.len() != walls.loops.len() {
             return Err("Wall target and loop counts differ".into());
         }
         if !limits.is_sorted_by_key(|&(s, _)| s) {
             return Err("Wall limits must be sorted by directed segment".into());
         }
-        Self::build(walls, limits, gap_um, |i, ring| project(ring, targets[i]))
+        Self::build(walls, limits, gap_um, direction, |i, ring| {
+            project(ring, targets[i])
+        })
     }
 
     fn build(
         walls: &WallPaths,
         limits: &Artifact<Vec<(Segment, WallBand)>>,
         gap_um: u32,
+        direction: LoopDirection,
         choose: impl Fn(usize, &[Point]) -> (usize, Point),
     ) -> Result<Self> {
         let mut loops = Vec::with_capacity(walls.loops.len());
@@ -144,8 +201,11 @@ impl WallStarts {
                 return Err("Invalid wall loop at seam selection".into());
             }
             let (edge, entry) = choose(i, ring);
-            let start = WallStart::new(ring, edge, entry, gap_um);
-            changed |= entry != ring[edge] || start.exit != entry || start.segments != ring.len();
+            let start = WallStart::new(ring, edge, entry, gap_um, direction);
+            changed |= start.reversed
+                || entry != ring[edge]
+                || start.exit != entry
+                || start.segments != ring.len();
             loops.push(start);
         }
         let limits = if changed && !limits.is_empty() {
@@ -163,7 +223,11 @@ impl WallStarts {
                     found += 1;
                     // The first edge may occur again at the end. Count a
                     // source even if the gap consumed every piece of it.
-                    let first = (i + ring.len() - start.edge) % ring.len();
+                    let first = if start.reversed {
+                        (start.first_edge(ring) + ring.len() - i) % ring.len()
+                    } else {
+                        (i + ring.len() - start.edge) % ring.len()
+                    };
                     for step in (first..start.segments).step_by(ring.len()) {
                         mapped.push((start.piece(ring, step), limits[k].1));
                     }
@@ -191,20 +255,23 @@ type ClassifiedWalls = (Artifact<WallPaths>, Artifact<Vec<(Segment, WallBand)>>)
 pub(crate) struct SelectStarts {
     pub seam: Seam,
     pub gap_um: u32,
+    pub direction: LoopDirection,
 }
 impl Stage for SelectStarts {
     type Input = ClassifiedWalls;
     type Output = WallStarts;
     const NAME: &'static str = "Wall starts";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
-            "{:?} seam · {:.3} mm gap",
+            "{:?} seam · {:.3} mm gap · {:?} winding",
             self.seam,
-            self.gap_um as f64 / 1000.
+            self.gap_um as f64 / 1000.,
+            self.direction
         )
     }
     fn run(&self, (walls, limits): &Self::Input) -> Result<WallStarts> {
-        WallStarts::build(walls, limits, self.gap_um, |_, ring| {
+        WallStarts::build(walls, limits, self.gap_um, self.direction, |_, ring| {
             let edge = (0..ring.len())
                 .min_by_key(|&i| {
                     let [x, y] = ring[i];
@@ -224,16 +291,19 @@ impl Stage for SelectStarts {
 #[derive(Hash)]
 pub(crate) struct AlignedStarts {
     pub gap_um: u32,
+    pub direction: LoopDirection,
 }
 
 impl Stage for AlignedStarts {
     type Input = (Artifact<ClassifiedWalls>, Artifact<Vec<Point>>);
     type Output = WallStarts;
     const NAME: &'static str = SelectStarts::NAME;
+    const VERSION: u32 = 2;
 
     fn settings(&self) -> String {
         SelectStarts {
             seam: Seam::Aligned,
+            direction: self.direction,
             gap_um: self.gap_um,
         }
         .settings()
@@ -241,11 +311,52 @@ impl Stage for AlignedStarts {
 
     fn run(&self, (classified, targets): &Self::Input) -> Result<WallStarts> {
         let (walls, limits) = &**classified;
-        WallStarts::from_targets(walls, limits, targets, self.gap_um)
+        WallStarts::projected(walls, limits, targets, self.gap_um, self.direction)
     }
 
     fn bytes(out: &WallStarts) -> usize {
         SelectStarts::bytes(out)
+    }
+}
+
+/// Resolve the seam on the canonical contour before projecting it onto
+/// the refined path. A distant outer-wall target projected directly onto
+/// a different inset chord could slide a long way along a shallow curve.
+#[derive(Hash)]
+pub(crate) struct ContourStarts(pub AlignedStarts);
+
+impl Stage for ContourStarts {
+    type Input = (
+        Artifact<ClassifiedWalls>,
+        Artifact<(Artifact<Vec<Point>>, Artifact<WallPaths>)>,
+    );
+    type Output = WallStarts;
+    const NAME: &'static str = AlignedStarts::NAME;
+
+    fn settings(&self) -> String {
+        self.0.settings() + " · canonical contours"
+    }
+
+    fn run(&self, (classified, source): &Self::Input) -> Result<WallStarts> {
+        let (walls, limits) = &**classified;
+        let (targets, contours) = &**source;
+        if targets.len() != contours.loops.len() {
+            return Err("Seam target and contour counts differ".into());
+        }
+        if contours.loops.iter().any(|w| w.points.len() < 3) {
+            return Err("Invalid seam contour".into());
+        }
+        let projected: Vec<_> = contours
+            .loops
+            .iter()
+            .zip(targets.iter())
+            .map(|(w, &target)| project(&w.points, target).1)
+            .collect();
+        WallStarts::projected(walls, limits, &projected, self.0.gap_um, self.0.direction)
+    }
+
+    fn bytes(out: &Self::Output) -> usize {
+        AlignedStarts::bytes(out)
     }
 }
 
@@ -259,6 +370,32 @@ mod tests {
             depth: 0,
             width_um: 420,
         }
+    }
+
+    #[test]
+    fn canonical_projection_limits_lateral_drift_on_a_refined_chord() {
+        let contour = wall(&[[0, 0], [1000, 0], [1000, 1000], [0, 1000]]);
+        let path = wall(&[[0, 0], [500, 10], [1000, 0], [1000, 1000], [0, 1000]]);
+        let target = [200, -2000];
+        let direct = project(&path.points, target).1;
+        assert!(direct[0].abs_diff(200) > 10);
+        let source = Artifact::new((
+            Artifact::new(vec![target]),
+            Artifact::new(WallPaths {
+                loops: vec![contour],
+            }),
+        ));
+        let classified = Artifact::new((
+            Artifact::new(WallPaths { loops: vec![path] }),
+            Artifact::default(),
+        ));
+        let starts = ContourStarts(AlignedStarts {
+            gap_um: 0,
+            direction: LoopDirection::Source,
+        })
+        .run(&(classified, source))
+        .unwrap();
+        assert_eq!(starts.loops[0].entry, [200, 4]);
     }
 
     #[test]
@@ -306,6 +443,55 @@ mod tests {
             assert_eq!(tail[1], start.exit);
             assert_ne!(start.entry, start.exit);
         }
+    }
+
+    #[test]
+    fn reversing_a_hole_keeps_its_seam_and_maps_bands_on_both_sides_of_a_split() {
+        let hole = wall(&[[0, 0], [0, 2000], [1000, 2000], [1000, 0]]);
+        let walls = WallPaths { loops: vec![hole] };
+        let limits = Artifact::new(vec![
+            ([[0, 0], [0, 2000]], WallBand::Span),
+            ([[1000, 0], [0, 0]], WallBand::Partial(1750)),
+        ]);
+        let project = |target| {
+            WallStarts::projected(
+                &walls,
+                &limits,
+                &[target],
+                60,
+                LoopDirection::CounterClockwise,
+            )
+            .unwrap()
+        };
+        let split = project([500, -30]);
+        let s = split.loops[0];
+        assert!(s.reversed && split.changed);
+        assert_eq!(
+            (s.edge, s.entry, s.exit, s.segments),
+            (3, [500, 0], [440, 0], 5)
+        );
+        assert_eq!(
+            &**split.limits,
+            &[
+                ([[0, 0], [440, 0]], WallBand::Partial(1750)),
+                ([[0, 2000], [0, 0]], WallBand::Span),
+                ([[500, 0], [1000, 0]], WallBand::Partial(1750)),
+            ]
+        );
+        let vertex = project([0, 0]);
+        let s = vertex.loops[0];
+        assert_eq!(
+            (s.edge, s.entry, s.exit, s.segments),
+            (0, [0, 0], [0, 60], 4)
+        );
+        assert_eq!(
+            &**vertex.limits,
+            &[
+                ([[0, 0], [1000, 0]], WallBand::Partial(1750)),
+                ([[0, 2000], [0, 60]], WallBand::Span),
+            ]
+        );
+        assert!(geometry::twice_area(&walls.loops[0].points) < 0);
     }
 
     #[test]

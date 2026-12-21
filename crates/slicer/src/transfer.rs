@@ -132,8 +132,35 @@ impl Stage for Rules {
     }
 }
 
-/// Backtrack over a contiguous suffix of the last printed stroke. Never
-/// cross the previous gap, a change of object, layer or extrusion role.
+/// Certify that the link lies inside the union of the two deposited
+/// beads. Either the end caps overlap, or one cap reaches the adjacent
+/// stroke before it ends. Each bead is convex, so a shared point on the
+/// link suffices. Reserve a micron for rounding the final wipe position.
+pub(crate) fn covered_top_link(entry: Position, link: &Gap, exit: Position, width_um: i64) -> bool {
+    let length = xy_um(link.from, link.to);
+    let r = width_um as f64 / 2. - 1.;
+    if length == 0.
+        || length > 3. * width_um as f64
+        || r <= 0.
+        || entry[2] != link.from[2]
+        || link.from[2] != link.to[2]
+        || link.to[2] != exit[2]
+    {
+        return false;
+    }
+    if length < 2. * r {
+        return true;
+    }
+    let [a, b, c, d] = [entry, link.from, link.to, exit].map(|[x, y, _]| [x as f64, y as f64]);
+    let reaches = |p, q, end| {
+        let cap = geometry::along(p, geometry::sub(q, p), r / length);
+        geometry::distance2(cap, q, end) < r * r
+    };
+    reaches(b, c, d) || reaches(c, b, a)
+}
+
+/// Follow the start of a supported loop or retrace the last path, including
+/// supported zero-flow links within one monotonic top pass.
 pub type WipePaths = Vec<Vec<Position>>;
 #[derive(Hash)]
 struct Wipe {
@@ -143,9 +170,10 @@ impl Stage for Wipe {
     type Input = Pair<DepositPlan, Vec<RetractionDecision>>;
     type Output = WipePaths;
     const NAME: &'static str = "Wipe paths";
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         format!(
-            "Retrace up to {:.3} mm of fresh material",
+            "Loops · reverse paths and supported top links · up to {:.3} mm",
             self.distance_um as f64 / 1000.
         )
     }
@@ -158,26 +186,17 @@ impl Stage for Wipe {
         if choices.is_empty() {
             return Ok(paths);
         }
-        let mut origin = plan.start.ok_or("Missing initial deposit")?;
-        for (g, decision) in plan.gaps.iter().zip(choices.iter()) {
+        let start_position = plan.start.ok_or("Missing initial deposit")?;
+        let mut origin = start_position;
+        for (k, (g, decision)) in plan.gaps.iter().zip(choices.iter()).enumerate() {
             let mut path = vec![];
             if *decision == RetractionDecision::Retract {
                 let mut left = f64::from(self.distance_um);
                 let mut from = g.from;
-                let last = plan.deposits[g.before_deposit - 1];
-                for i in (first..g.before_deposit).rev() {
-                    let m = plan.deposits[i];
-                    if (m.object, m.layer, m.kind) != (last.object, last.layer, last.kind) || m.to != from {
-                        break;
-                    }
-                    let to = if i == first {
-                        origin
-                    } else {
-                        plan.deposits[i - 1].to
-                    };
+                let mut follow = |from: Position, to: Position| {
                     let len = xy_um(from, to);
                     if len == 0. || to[2] != from[2] {
-                        break;
+                        return false;
                     }
                     let end = if len <= left {
                         to
@@ -185,14 +204,91 @@ impl Stage for Wipe {
                         towards(from, to, left / len)
                     };
                     if end == from {
-                        break;
+                        return false;
                     }
                     path.push(end);
                     left -= len;
-                    if left < 1. {
+                    left >= 1.
+                };
+                let last = plan.deposits[g.before_deposit - 1];
+                // Studio v02.09.02.62, GCode::extrude_loop and Wipe::wipe.
+                // Start at the real departure after seam clipping. The
+                // chord to the second point stays within the first bead's
+                // radius if the departure lies in its round start cap.
+                let loop_start = plan.loop_ending_at(g.before_deposit);
+                let begin = plan
+                    .extrusion_before(g.before_deposit)
+                    .ok_or("Missing extrusion before wipe")?
+                    .max(loop_start.unwrap_or(first))
+                    .max(first);
+                let head = plan.deposits[begin];
+                let forward = loop_start == Some(first)
+                    && begin == first
+                    && origin[2] == from[2]
+                    && head.to != from
+                    && xy_um(origin, from) * 2. < head.width_um as f64;
+                for leg in 0..g.before_deposit - begin {
+                    let i = if forward {
+                        begin + leg
+                    } else {
+                        g.before_deposit - 1 - leg
+                    };
+                    let m = plan.deposits[i];
+                    if (m.object, m.layer, m.kind) != (last.object, last.layer, last.kind)
+                        || (!forward && m.to != from)
+                    {
+                        break;
+                    }
+                    let to = if forward {
+                        m.to
+                    } else if i == first {
+                        origin
+                    } else {
+                        plan.deposits[i - 1].to
+                    };
+                    if !follow(from, to) {
                         break;
                     }
                     from = to;
+                }
+                // Studio v02.09.02.62, ExtrusionEntity.hpp:631–680 and
+                // GCode::extrude_multi_path. The return goes along the
+                // same zero-flow links, but only where earlier direct
+                // moves are covered by the two deposited strokes.
+                if last.kind == crate::MoveKind::Line(crate::Fill::Top)
+                    && first + 1 == g.before_deposit
+                    && from == origin
+                    && let Some(start) = plan.top_pass_before(g.before_deposit)
+                {
+                    let mut row = first;
+                    for i in (0..k).rev() {
+                        if row <= start {
+                            break;
+                        }
+                        let link = &plan.gaps[i];
+                        let prev = plan.deposits[row - 1];
+                        let entry = if row == 1 {
+                            start_position
+                        } else if i > 0 && plan.gaps[i - 1].before_deposit == row - 1 {
+                            plan.gaps[i - 1].to
+                        } else {
+                            break;
+                        };
+                        if choices[i] != RetractionDecision::Direct
+                            || link.before_deposit != row
+                            || link.to != from
+                            || link.from != prev.to
+                            || (prev.object, prev.layer, prev.kind, prev.width_um)
+                                != (last.object, last.layer, last.kind, last.width_um)
+                            || !covered_top_link(entry, link, plan.deposits[row].to, last.width_um)
+                            || !follow(from, link.from)
+                            || !follow(link.from, entry)
+                        {
+                            break;
+                        }
+                        row -= 1;
+                        from = entry;
+                    }
                 }
                 // Do not collapse the gap and put two E-only events at the
                 // same address. An ordinary retract is always a valid fallback.
@@ -831,6 +927,220 @@ mod tests {
         assert!(geometry::intersects(&hazard, [end, start]).unwrap());
         assert!(!geometry::intersects(&hazard, [start, [1, 999]]).unwrap());
         assert!(!geometry::intersects(&hazard, [start, [0, 1000]]).unwrap());
+    }
+
+    #[test]
+    fn only_a_complete_loop_with_a_supported_seam_can_wipe_forward() {
+        use crate::{Fill, MoveKind};
+        let run = |kind, seam, first, looped| {
+            let last = [0, seam, 200];
+            let to = [7000, 4000, 200];
+            let mut deposits = [
+                [1000, 0, 200],
+                [1000, 4000, 200],
+                [0, 4000, 200],
+                last,
+                [7200, 4000, 200],
+            ]
+            .map(|to| crate::Move {
+                to,
+                kind,
+                width_um: 420,
+                height_um: 200,
+                object: mesh::ObjectId(1),
+                layer: LayerId(0),
+            })
+            .to_vec();
+            let next = deposits.pop().unwrap();
+            if matches!(kind, MoveKind::Line(_)) {
+                deposits[3].width_um = 460;
+            }
+            let mut plan = DepositPlan {
+                start: Some([0, 0, 200]),
+                deposits,
+                gaps: Artifact::new(vec![Gap {
+                    before_deposit: 4,
+                    from: last,
+                    to,
+                    fill_pair: None,
+                }]),
+                ..Default::default()
+            };
+            plan.record_extrusion(first, looped);
+            plan.deposits.push(next);
+            plan.record_extrusion(4, false);
+            let paths = Wipe { distance_um: 2000 }
+                .run(&(
+                    Artifact::new(plan),
+                    Artifact::new(vec![RetractionDecision::Retract]),
+                ))
+                .unwrap();
+            paths.into_iter().next().unwrap()
+        };
+        for kind in [
+            MoveKind::Wall { depth: 0 },
+            MoveKind::Line(Fill::Gap),
+            MoveKind::Line(Fill::ThinWall),
+        ] {
+            // The clipped opening leads directly from the tip to the
+            // second point, even when the tail has a different width.
+            assert_eq!(run(kind, 60, 0, true), [[1000, 0, 200], [1000, 998, 200]]);
+            assert_eq!(run(kind, 0, 0, true), [[1000, 0, 200], [1000, 1000, 200]]);
+            // At the cap boundary use the reverse path. Same for an
+            // open stroke or a second loop with no intermediate gap.
+            assert_eq!(run(kind, 210, 0, true), [[0, 2210, 200]]);
+            assert_eq!(run(kind, 60, 0, false), [[0, 2060, 200]]);
+            assert_eq!(run(kind, 60, 1, true), [[0, 2060, 200]]);
+        }
+        assert_eq!(
+            run(MoveKind::Line(Fill::Solid), 60, 0, false),
+            [[0, 2060, 200]]
+        );
+    }
+
+    #[test]
+    fn wipe_stops_at_the_latest_extrusion_boundary_even_when_paths_touch() {
+        let run = |fill, split_at, width, looped| {
+            let from = [2000, 0, 200];
+            let to = [6000, 0, 200];
+            let mut plan = DepositPlan {
+                start: Some([0, 0, 200]),
+                gaps: Artifact::new(vec![Gap {
+                    before_deposit: 3,
+                    from,
+                    to,
+                    fill_pair: None,
+                }]),
+                ..Default::default()
+            };
+            let edge = |x, width_um| crate::Move {
+                to: [x, 0, 200],
+                kind: crate::MoveKind::Line(fill),
+                width_um,
+                height_um: 200,
+                object: mesh::ObjectId(1),
+                layer: LayerId(0),
+            };
+            let edges = [edge(1000, 420), edge(1550, width), edge(2000, width)];
+            if split_at > 0 {
+                plan.deposits.extend_from_slice(&edges[..split_at]);
+                plan.record_extrusion(0, false);
+            }
+            plan.deposits.extend_from_slice(&edges[split_at..]);
+            plan.record_extrusion(split_at, looped);
+            plan.deposits.push(edge(7000, 420));
+            plan.record_extrusion(3, false);
+            let mut paths = Wipe { distance_um: 2000 }
+                .run(&(
+                    Artifact::new(plan),
+                    Artifact::new(vec![RetractionDecision::Retract]),
+                ))
+                .unwrap();
+            paths.pop().unwrap()
+        };
+        use crate::Fill;
+        let suffix = [[1550, 0, 200], [1000, 0, 200]];
+        let full = [[1550, 0, 200], [1000, 0, 200], [0, 0, 200]];
+        for fill in [Fill::Gap, Fill::ThinWall, Fill::Solid, Fill::FloatingShell] {
+            assert_eq!(run(fill, 0, 350, false), suffix);
+        }
+        // Adjacent independent paths can share both the role and width.
+        assert_eq!(run(Fill::Gap, 1, 420, false), suffix);
+        assert_eq!(run(Fill::Gap, 0, 420, false), full);
+        // Original loops stay a single entity across width changes.
+        assert_eq!(run(Fill::Gap, 0, 350, true), full);
+    }
+
+    #[test]
+    fn top_wipe_reverses_only_supported_links_in_one_uninterrupted_pass() {
+        use crate::{Fill, Move, MoveKind};
+        use RetractionDecision::{Direct, Retract};
+        let run = |first, prior, spacing, width, distance_um| {
+            let at = |x, y| [x, y, 200];
+            let endpoints = [
+                at(1000, 0),
+                at(0, spacing),
+                at(1000, 2 * spacing),
+                at(7100, 0),
+            ];
+            let entries = [at(0, 0), at(1000, spacing), at(0, 2 * spacing), at(7000, 0)];
+            let mut plan = DepositPlan {
+                start: Some(entries[0]),
+                gaps: Artifact::new(
+                    (1..4)
+                        .map(|i| Gap {
+                            before_deposit: i,
+                            from: endpoints[i - 1],
+                            to: entries[i],
+                            fill_pair: None,
+                        })
+                        .collect(),
+                ),
+                ..Default::default()
+            };
+            for (i, to) in endpoints.into_iter().enumerate() {
+                plan.deposits.push(Move {
+                    to,
+                    kind: MoveKind::Line(Fill::Top),
+                    width_um: if i == 1 { width } else { 420 },
+                    height_um: 200,
+                    object: mesh::ObjectId(1),
+                    layer: LayerId(0),
+                });
+                plan.record_extrusion(i, false);
+            }
+            if let Some(start) = first {
+                plan.top_passes.push(start..3);
+            }
+            Wipe { distance_um }
+                .run(&(
+                    Artifact::new(plan),
+                    Artifact::new(vec![Direct, prior, Retract]),
+                ))
+                .unwrap()
+                .pop()
+                .unwrap()
+        };
+        let points = [
+            [0, 760, 200],
+            [0, 380, 200],
+            [1000, 380, 200],
+            [1000, 0, 200],
+            [560, 0, 200],
+        ];
+        assert_eq!(run(Some(0), Direct, 380, 420, 3200), points);
+        assert_eq!(run(Some(1), Direct, 380, 420, 3200), points[..3]);
+        assert_eq!(
+            run(Some(0), Direct, 380, 420, 1200),
+            [[0, 760, 200], [0, 560, 200]]
+        );
+        for (start, prior, width) in [
+            (None, Direct, 420),
+            (Some(2), Direct, 420),
+            (Some(0), Retract, 420),
+            (Some(0), Direct, 430),
+        ] {
+            assert_eq!(run(start, prior, 380, width, 3200), points[..1]);
+        }
+        // A short, direct transfer can still cross exposed air.
+        assert_eq!(run(Some(0), Direct, 550, 420, 3200), [[0, 1100, 200]]);
+    }
+
+    #[test]
+    fn staggered_rows_must_overlap_along_the_actual_zero_flow_link() {
+        let link = Gap {
+            before_deposit: 1,
+            from: [1000, 0, 200],
+            to: [1200, 375, 200],
+            fill_pair: None,
+        };
+        assert!(xy_um(link.from, link.to) > 420.);
+        // The second row extends over the first end cap. Sending it
+        // away from the cap would leave the middle of the link bare.
+        let entry = [0, 0, 200];
+        assert!(covered_top_link(entry, &link, [0, 375, 200], 420));
+        assert!(!covered_top_link(entry, &link, [2200, 375, 200], 420));
+        assert!(!covered_top_link(entry, &link, [0, 375, 400], 420));
     }
 
     #[test]

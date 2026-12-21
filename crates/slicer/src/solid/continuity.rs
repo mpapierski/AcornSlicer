@@ -3,9 +3,9 @@
 //! pass can be replaced. No links between passes, islands or closed loops.
 use super::{SolidPath, SolidPaths};
 use crate::{
-    Regions, Ring, WallPaths,
+    Direction, Regions, Ring, WallPaths,
     bead::Line,
-    connect::solid_turns,
+    connect::{fitted_turns, solid_turns},
     geometry::{self, Insets},
     stages::Normalize,
 };
@@ -16,6 +16,8 @@ use std::ops::Range;
 pub(super) enum Strategy {
     Strip,
     Raster,
+    Fitted,
+    Monotonic,
 }
 
 #[derive(Hash)]
@@ -31,12 +33,77 @@ pub struct SolidDraft {
     passes: Vec<Pass>,
 }
 
+/// A polygon union can leave two lobes joined at just one grid vertex.
+/// Studio fits the pitch to a single expolygon. No finite-width turn can
+/// pass through that vertex, so each lobe needs its own row bounds. Keep
+/// the signed cycles intact so holes follow their enclosing component.
+pub(super) fn fitted_islands(area: &[Ring]) -> Vec<Regions> {
+    let mut cycles = Vec::with_capacity(area.len());
+    for outline in area {
+        let mut positions = std::collections::BTreeMap::new();
+        let mut open = Ring::with_capacity(outline.len());
+        for &p in outline {
+            if let Some(&start) = positions.get(&p) {
+                let cycle = open.split_off(start);
+                for vertex in &cycle {
+                    positions.remove(vertex);
+                }
+                if cycle.len() >= 3 {
+                    cycles.push(cycle);
+                }
+            }
+            positions.insert(p, open.len());
+            open.push(p);
+        }
+        if open.len() >= 3 {
+            cycles.push(open);
+        }
+    }
+    geometry::components(&cycles)
+}
+
 impl SolidDraft {
+    // Studio's FillRectilinear resets the nominal spacing for every
+    // expolygon. A hole participates in its parent grid. A neighbouring
+    // island has its own pitch, extrusion width and set of legal turns.
+    pub(super) fn fitted_rows(
+        &mut self,
+        area: &Regions,
+        direction: Direction,
+        nominal: Line,
+    ) -> Result<()> {
+        nominal.validate()?;
+        let vertical = direction == Direction::Vertical;
+        let axis = usize::from(!vertical);
+        for part in fitted_islands(area) {
+            let positions = part[0].iter().map(|p| p[axis]);
+            let (line, step_nm) =
+                nominal.fit(positions.clone().max().unwrap() - positions.min().unwrap());
+            let rows =
+                geometry::lines(&part, vertical, line, geometry::Pattern::Fitted { step_nm })?;
+            let start = self.raw.paths.len();
+            self.raw.paths.extend(rows.into_iter().map(|row| SolidPath {
+                component: Some(start),
+                widths_um: Vec::new(),
+                points: row.to_vec(),
+                width_um: line.width_um,
+                pass: start,
+                vertical: false,
+                monotonic: false,
+                from_loop: false,
+                floating: vec![false],
+            }));
+            self.record(start, part, Strategy::Fitted);
+        }
+        Ok(())
+    }
+
     pub(super) fn record(&mut self, start: usize, area: Regions, strategy: Strategy) {
         let paths = &self.raw.paths[start..];
-        if paths.len() > 1
+        if paths.len() > usize::from(!matches!(strategy, Strategy::Fitted | Strategy::Monotonic))
             && paths.iter().all(|p| {
                 p.pass == start
+                    && p.widths_um.is_empty()
                     && p.points.len() == 2
                     && !p.from_loop
                     && p.width_um == paths[0].width_um
@@ -64,14 +131,26 @@ impl SolidDraft {
 
 pub(super) fn build(
     draft: &LayerPort<SolidDraft>,
+    sub_top: Option<&LayerPort<Regions>>,
     interior: &LayerPort<Regions>,
     walls: &LayerPort<WallPaths>,
     first: Line,
     normal: Line,
+    allowance: [i64; 2],
 ) -> LayerPort<SolidPaths> {
+    let empty;
+    let sub_top = match sub_top {
+        Some(mask) => mask,
+        None => {
+            empty = draft.context("No sub-top pattern", |_, _| Vec::new());
+            &empty
+        }
+    };
     draft
+        .zip(sub_top)
         .zip(&interior.zip(walls))
-        .derive("Solid passes", |(draft, bounds)| {
+        .derive("Solid passes", |(input, bounds)| {
+            let (draft, sub_top) = &**input;
             (
                 draft.clone(),
                 draft
@@ -80,29 +159,112 @@ pub(super) fn build(
                     .any(|p| p.strategy == Strategy::Strip)
                     .then(|| bounds.0.clone()),
                 (!draft.passes.is_empty()).then(|| bounds.1.clone()),
+                (!sub_top.is_empty()).then(|| sub_top.clone()),
             )
         })
-        .map_first(Connect(first), Connect(normal))
+        .map_first(Connect(first, allowance[0]), Connect(normal, allowance[1]))
+}
+
+/// Fit the bottom independently from buried solids. A wall-deviation edit
+/// can change legal turns without regenerating the clips.
+#[derive(Hash)]
+struct BottomRows(Line);
+
+impl Stage for BottomRows {
+    type Input = (Artifact<Regions>, Artifact<Direction>);
+    type Output = SolidDraft;
+    const NAME: &'static str = "Bottom rows";
+    const VERSION: u32 = 3;
+    fn settings(&self) -> String {
+        format!("Monotonic · fit per island · {}", self.0)
+    }
+    fn run(&self, (area, axis): &Self::Input) -> Result<SolidDraft> {
+        let mut draft = SolidDraft::default();
+        draft.fitted_rows(area, **axis, self.0)?;
+        for pass in &mut draft.passes {
+            pass.strategy = Strategy::Monotonic;
+        }
+        Ok(draft)
+    }
+    fn bytes(out: &SolidDraft) -> usize {
+        out.bytes()
+    }
 }
 
 #[derive(Hash)]
-struct Connect(Line);
+struct BottomTurns(Line, i64);
+impl Stage for BottomTurns {
+    type Input = (Artifact<SolidDraft>, Option<Artifact<WallPaths>>);
+    type Output = crate::InfillPaths;
+    const NAME: &'static str = "Bottom turns";
+    const VERSION: u32 = 3;
+    fn settings(&self) -> String {
+        format!("Monotonic · {} · inset contour turns", self.0)
+    }
+    fn run(&self, (draft, walls): &Self::Input) -> Result<crate::InfillPaths> {
+        let paths = Connect(self.0, self.1).run(&(draft.clone(), None, walls.clone(), None))?;
+        let mut out = crate::InfillPaths {
+            width_um: self.0.width_um,
+            runs: vec![],
+            segments: vec![],
+        };
+        for path in paths.paths {
+            out.segments.extend(path.points.array_windows().copied());
+            out.runs.push(crate::SkinRun {
+                pass: path.pass,
+                end: out.segments.len(),
+                width_um: path.width_um,
+            });
+        }
+        Ok(out)
+    }
+    fn bytes(out: &crate::InfillPaths) -> usize {
+        crate::stages::Rectilinear::bytes(out)
+    }
+}
+
+pub(crate) fn bottom(
+    area: &LayerPort<Regions>,
+    axis: &LayerPort<Direction>,
+    walls: &LayerPort<WallPaths>,
+    lines: [Line; 2],
+    allowance: [i64; 2],
+) -> (LayerPort<SolidDraft>, LayerPort<crate::InfillPaths>) {
+    let draft = area
+        .zip(axis)
+        .map_first(BottomRows(lines[0]), BottomRows(lines[1]));
+    let paths = draft
+        .zip(walls)
+        .derive("Bottom boundaries", |(draft, walls)| {
+            (
+                draft.clone(),
+                (!draft.passes.is_empty()).then(|| walls.clone()),
+            )
+        })
+        .map_first(
+            BottomTurns(lines[0], allowance[0]),
+            BottomTurns(lines[1], allowance[1]),
+        );
+    (draft, paths)
+}
+
+#[derive(Hash)]
+struct Connect(Line, i64);
 
 impl Stage for Connect {
     type Input = (
         Artifact<SolidDraft>,
         Option<Artifact<Regions>>,
         Option<Artifact<WallPaths>>,
+        Option<Artifact<Regions>>,
     );
     type Output = SolidPaths;
     const NAME: &'static str = "Solid continuity";
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
-        format!(
-            "{} · single-bead strips · contour turns ≤ 3 pitches",
-            self.0
-        )
+        format!("{} · single-bead strips · inset contour turns", self.0)
     }
-    fn run(&self, (draft, interior, walls): &Self::Input) -> Result<SolidPaths> {
+    fn run(&self, (draft, interior, walls, sub_top): &Self::Input) -> Result<SolidPaths> {
         let Some(walls) = walls else {
             return Ok(draft.raw.clone());
         };
@@ -117,7 +279,20 @@ impl Stage for Connect {
                 width_um: first.width_um,
                 pitch_um: first.width_um - (self.0.width_um - self.0.pitch_um),
             };
+            let monotonic = pass.strategy == Strategy::Monotonic
+                || (pass.strategy == Strategy::Fitted
+                    && sub_top.as_ref().is_some_and(|s| s.contains(&pass.area[0])));
             let replacement = match pass.strategy {
+                Strategy::Fitted | Strategy::Monotonic => {
+                    let clips = crate::InfillPaths {
+                        runs: Vec::new(),
+                        width_um: line.width_um,
+                        segments: source.iter().map(|p| [p.points[0], p.points[1]]).collect(),
+                    };
+                    let strokes =
+                        fitted_turns(&clips, &pass.area, walls, self.0, line, self.1, monotonic)?;
+                    (!strokes.chains.is_empty()).then_some(strokes.chains)
+                }
                 Strategy::Raster => {
                     let rows: Vec<_> = source.iter().map(|p| [p.points[0], p.points[1]]).collect();
                     solid_turns(line, &rows, &pass.area, walls)?
@@ -129,15 +304,21 @@ impl Stage for Connect {
             };
             if let Some(chains) = replacement {
                 paths.extend(chains.into_iter().map(|points| SolidPath {
+                    component: first.component,
+                    widths_um: Vec::new(),
                     floating: vec![false; points.len() - 1],
                     points,
                     pass: first.pass,
                     width_um: first.width_um,
                     vertical: first.vertical,
+                    monotonic,
                     from_loop: false,
                 }));
             } else {
-                paths.extend_from_slice(source);
+                paths.extend(source.iter().cloned().map(|mut path| {
+                    path.monotonic = monotonic;
+                    path
+                }));
             }
             start = pass.range.end;
         }
@@ -237,6 +418,151 @@ mod tests {
 
     fn rect(x: i64, y: i64, right: i64, top: i64) -> Ring {
         vec![[x, y], [right, y], [right, top], [x, top]]
+    }
+
+    #[test]
+    fn a_point_contact_cannot_change_row_spacing_or_connect_two_islands() {
+        let mut hole = rect(1200, 1000, 2200, 1800);
+        hole.reverse();
+        let joined = vec![
+            vec![
+                [0, 0],
+                [4150, 0],
+                [4150, 3000],
+                [5850, 3000],
+                [5850, 5600],
+                [4150, 5600],
+                [4150, 3000],
+                [0, 3000],
+            ],
+            hole.clone(),
+        ];
+        let separate = vec![rect(0, 0, 4150, 3000), rect(4150, 3000, 5850, 5600), hole];
+        let components = fitted_islands(&joined);
+        assert_eq!(components.len(), 2);
+        assert_eq!(components[1].len(), 2);
+        assert_eq!(geometry::area_mm2(&joined), geometry::area_mm2(&separate));
+        let rows = |area| {
+            let mut draft = SolidDraft::default();
+            draft.fitted_rows(area, Direction::Vertical, LINE).unwrap();
+            draft
+                .raw
+                .paths
+                .into_iter()
+                .map(|p| (p.points, p.width_um))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(rows(&joined), rows(&separate));
+    }
+
+    #[test]
+    fn monotonic_bottom_rounds_a_notch_on_the_same_scanline() {
+        let area = Artifact::new(vec![vec![
+            [0, 0],
+            [5000, 0],
+            [5000, 250],
+            [7000, 250],
+            [7000, 0],
+            [12000, 0],
+            [12000, 4250],
+            [0, 4250],
+        ]]);
+        let draft = Artifact::new(
+            BottomRows(LINE)
+                .run(&(area.clone(), Artifact::new(Direction::Horizontal)))
+                .unwrap(),
+        );
+        let build = |loops| {
+            BottomTurns(LINE, 0)
+                .run(&(draft.clone(), Some(Artifact::new(WallPaths { loops }))))
+                .unwrap()
+        };
+        let paths = build(vec![]);
+        // The clipped row starts on each side of the notch. The inner
+        // contour can join the two by going around its end.
+        let around = |paths: &crate::InfillPaths| {
+            paths.edges().any(|([p, q], _)| {
+                p[1] == 449 && q[1] == 449 && p[0].min(q[0]) < 5000 && p[0].max(q[0]) > 7000
+            })
+        };
+        assert!(around(&paths));
+        for (edge, _) in paths.edges() {
+            assert!(geometry::covers(&area, edge).unwrap());
+        }
+        let blocked = build(vec![crate::Wall {
+            points: rect(5800, 0, 6200, 300),
+            width_um: 440,
+            depth: 1,
+        }]);
+        assert!(!around(&blocked));
+        assert!(blocked.runs.len() > paths.runs.len());
+    }
+
+    #[test]
+    fn monotonic_bottom_keeps_turns_and_fitted_widths_on_their_own_island() {
+        let area = Artifact::new(vec![rect(0, 0, 8390, 8390), rect(12000, 0, 16260, 4260)]);
+        for axis in [Direction::Horizontal, Direction::Vertical] {
+            let draft = BottomRows(LINE)
+                .run(&(area.clone(), Artifact::new(axis)))
+                .unwrap();
+            let generated = draft.raw.paths.len();
+            let walls = Artifact::new(WallPaths { loops: vec![] });
+            let paths = BottomTurns(LINE, 0)
+                .run(&(Artifact::new(draft), Some(walls)))
+                .unwrap();
+            assert_eq!(paths.runs.len(), 2);
+            assert_ne!(paths.run(0).1, paths.run(1).1);
+            let across = usize::from(axis == Direction::Horizontal);
+            let mut rows = 0;
+            let mut edges = paths.edges();
+            for index in 0..paths.runs.len() {
+                let (chain, width) = paths.run(index);
+                let mut last = None;
+                let mut prior = None;
+                for &edge @ [a, b] in chain {
+                    assert!(last.is_none_or(|p| p == a));
+                    assert_eq!(edges.next(), Some((edge, width)));
+                    assert!(geometry::covers(&area, edge).unwrap());
+                    if a[across] == b[across] {
+                        let position = if across == 0 { -a[0] } else { a[1] };
+                        assert!(prior.is_none_or(|p| p < position));
+                        prior = Some(position);
+                        rows += 1;
+                    }
+                    last = Some(b);
+                }
+            }
+            assert_eq!(rows, generated);
+            assert_eq!(edges.next(), None);
+        }
+    }
+
+    #[test]
+    fn fitted_grid_is_local_to_each_island_and_never_joins_across_a_hole() {
+        let mut hole = rect(2600, 2600, 5200, 5200);
+        hole.reverse();
+        let area = vec![rect(0, 0, 8390, 8390), hole, rect(12000, 0, 16260, 4260)];
+        for direction in [Direction::Horizontal, Direction::Vertical] {
+            let mut rows = SolidDraft::default();
+            rows.fitted_rows(&area, direction, LINE).unwrap();
+            assert_eq!(rows.passes.len(), 2);
+            let input = (
+                Artifact::new(rows),
+                None,
+                Some(Artifact::new(WallPaths { loops: vec![] })),
+                None,
+            );
+            let connected = Connect(LINE, 0).run(&input).unwrap();
+            assert_eq!(connected, Connect(LINE, 0).run(&input).unwrap());
+            assert!(connected.paths.len() < input.0.raw.paths.len() / 2);
+            let mut widths = std::collections::BTreeSet::new();
+            for path in &connected.paths {
+                assert!(geometry::covers_path(&area, &path.points).unwrap());
+                assert_eq!(path.points.len(), path.floating.len() + 1);
+                widths.insert(path.width_um);
+            }
+            assert_eq!(widths.len(), 2);
+        }
     }
 
     #[test]

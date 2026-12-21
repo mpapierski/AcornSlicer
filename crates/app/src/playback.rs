@@ -258,6 +258,14 @@ impl Slicer {
                             routing: Routing::Shorter,
                             ..options
                         },
+                    ))
+                    .child(option(
+                        "studio-order",
+                        "Studio",
+                        Planning {
+                            routing: Routing::Studio,
+                            ..options
+                        },
                     )),
             )
             .child(div().mt_2().child("Travel"))
@@ -488,6 +496,7 @@ impl Slicer {
             MoveKind::Line(Fill::Gap) => "Gap infill",
             MoveKind::Line(Fill::ThinWall) => "Outer wall",
             MoveKind::Line(Fill::Sparse) => "Infill",
+            MoveKind::OverhangWall { .. } => "Overhang wall",
             MoveKind::Wall { depth: 0 } => "Outer wall",
             MoveKind::Wall { .. } => "Inner wall",
         };

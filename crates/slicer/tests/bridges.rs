@@ -197,6 +197,14 @@ fn speed_angle_density_and_undo_stop_at_their_dependencies() {
     assert_eq!(vertical.run.stats(&b.candidates.node).computed, 0);
     assert_eq!(vertical.run.stats(&b.guides.node).computed, 0);
     assert_eq!(vertical.run.stats(&b.areas.node).computed, 1);
+    let automatic = slower.run.layer_output(&bridge.areas, LayerId(20)).unwrap();
+    let forced = vertical.run.layer_output(&b.areas, LayerId(20)).unwrap();
+    assert!(automatic.guide_segments > 0);
+    assert!(automatic.direction_samples > 0);
+    assert_eq!(forced.guide_segments, automatic.guide_segments);
+    assert_eq!(forced.direction_samples, 0);
+    let lower = slower.run.layer_output(&bridge.areas, LayerId(19)).unwrap();
+    assert_eq!((lower.guide_segments, lower.direction_samples), (0, 0));
     assert!(vertical.run.stats(&b.internal.node).computed > 0);
     assert_eq!(
         vertical
@@ -258,9 +266,7 @@ fn successive_steps_do_not_stack_thick_strands_or_lose_the_skin_partition() {
             regions
                 .iter()
                 .flat_map(|r| r.iter().zip(r.iter().cycle().skip(1)))
-                .map(|(p, q)| {
-                    i128::from(p[0]) * i128::from(q[1]) - i128::from(q[0]) * i128::from(p[1])
-                })
+                .map(|(p, q)| i128::from(p[0]) * i128::from(q[1]) - i128::from(q[0]) * i128::from(p[1]))
                 .sum()
         };
         let sum = [
@@ -313,13 +319,7 @@ fn validation_links_unanchored_rows_to_the_correct_object_in_either_sequence() {
             sequence,
             ..settings()
         };
-        let plan = s.plan_with(
-            &plate,
-            Default::default(),
-            Strength::default(),
-            &overrides,
-            p,
-        );
+        let plan = s.plan_with(&plate, Default::default(), Strength::default(), &overrides, p);
         let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
         let audit = r.run.output(&r.plan.landings).unwrap();
         assert!(!audit.unsupported_moves.is_empty());

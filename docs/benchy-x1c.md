@@ -15,6 +15,1054 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Wall projection, bridge turns and variable-width gaps
+
+The [same offline X1C project](#directed-sparse-guides) uses aligned
+Classic walls, rectilinear infill and 240 physical layers. The previous
+column is the [preceding Studio routing result](#wall-contours-supported-turns-and-narrow-solid-paths).
+**Shorter travel** is the default. **Studio routing** uses
+`SLICER_COMPARE_STUDIO_ROUTING=1`. Both files were reread against
+the same 02.09.02.62 listing. All motion here lies between the first
+and last model deposits.
+
+| Model body | Previous | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,037.16 | 119,036.09 | 119,036.09 | 119,052.25 |
+| Filament, mm | 3,860.01 | 3,859.95 | 3,859.95 | 3,861.36 |
+| Travel, mm | 28,890.17 | 27,620.35 | 28,527.94 | 28,730.06 |
+| Retraction pairs | 2,210 | 2,147 | 2,217 | 2,199 |
+| Sum of absolute layer travel errors, mm | 1,763.90 | 3,985.35 | 1,549.80 | 0 |
+| Sum of absolute layer retraction errors | 87 | 280 | 82 | 0 |
+
+[Footprint overlap](#deposited-geometry) increased from 99.676% to
+**99.681%**. The area covered by only one listing went from 154.88 to
+**152.88 mm²**, with 67.17 mm² only here and 85.72 mm² only in Studio.
+The shared area carrying different feature labels fell from 23.13 to
+**13.25 mm²**. The following deltas use local Studio routing minus
+Bambu Studio. Feature footprints can overlap.
+
+| Feature | Footprint IoU | Extruding path Δ, mm | Filament Δ, mm |
+| --- | ---: | ---: | ---: |
+| Outer wall | 99.134% | −5.41 | −0.165 |
+| Inner wall | 99.271% | −1.87 | −0.060 |
+| Overhang wall | 97.067% | +3.85 | +0.128 |
+| Gap infill | 99.255% | +7.56 | +0.053 |
+| Bridge | 98.691% | −18.66 | −1.065 |
+| Floating vertical shell | 97.378% | −1.72 | −0.513 |
+| Internal solid infill | 99.012% | −1.91 | +0.123 |
+| Sparse infill | 99.450% | −0.28 | −0.009 |
+| Bottom surface | 95.825% | +1.70 | +0.079 |
+| Top surface | 99.915% | +0.57 | +0.020 |
+
+* [Slice closing and shell offsets](../crates/slicer/src/geometry/fine/offset.rs)
+  follow [Studio's backtrack filter](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/TriangleMeshSlicer.cpp#L1816-L1874)
+  and its Clipper 6.2.9 joins. The Boolean operations still use Clipper2.
+  [Wall projection](../crates/slicer/src/shell.rs) keeps the 10 nm
+  Classic fill boundary through the common intersection and opening
+  where walls alone define the solid. Mixed surfaces use their common
+  object grid. This changed layer 34 from 10.03 to 0.003 mm² of shared
+  material with different roles. The floating shell on that layer now
+  agrees in length to 0.002 mm. Layers 43 and 54 still account for
+  7.12 and 2.59 mm² of conflicting roles.
+* [Air bridge directions](../crates/slicer/src/bridge/candidates/air.rs)
+  use the common body edge when a shared cut between adjacent anchor
+  zones rounds into that edge's grid cell. This removed a spurious 28 µm
+  exposed segment on layer 2. Expansion, landing and physical contact
+  keep the original geometry. [Bridge rows](../crates/slicer/src/bridge/raster.rs)
+  follow [Studio's direction priority and first fill group](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/Fill.cpp#L460-L471)
+  through the two turn offsets. The 22 long strokes now form 10-row
+  and 12-row chains. Their transfer ends 0.001 mm from Studio's.
+  Layer 2 bridge disagreement fell from 4.63 to 4.25 mm². The entire
+  bridge feature still differs by 25.71 mm². On layer 20 the
+  [landing constraint](#sub-top-solids-supported-bridge-ends-and-top-wipes)
+  still accounts for 16.35 mm of missing extrusion.
+* [Width runs](../crates/slicer/src/bead.rs) restart with the near
+  endpoint on an unsplit edge, following [VariableWidth.cpp](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/VariableWidth.cpp#L101-L184).
+  [Studio routing](../crates/slicer/src/planning/studio/fills.rs)
+  recovers the open gap's original seed order at a shared entry.
+  In the isolated routing trial the two arms on layers 79–107 followed
+  Studio's order on all 29 layers, up from one. The final gap footprint
+  disagreement fell from 27.85 to 25.59 mm².
+
+The sum of absolute extrusion differences by physical layer and feature
+fell from 288.0 to 225.7 mm, and the corresponding filament difference
+from 9.07 to 7.34 mm. Net differences increased slightly to −16.17 mm
+of path and −1.41 mm of filament. Travel moved from +160.12 to −202.12 mm.
+Its signed components are −212.30 mm of direct XY, −1.08 mm of wiping,
+−40.62 mm of departure shift after wiping, +10.40 mm of vertical motion
+and +41.49 mm of other detours. The largest destination-layer differences
+are 45 (+48.73 mm), 73 (−42.20 mm) and 48 (−35.86 mm).
+
+A separate overhang trial against the previous geometry attributed about
+3.69 mm of extra overhang to the 100 µm minimum split and 0.17 mm to
+actual lower-bead contact. Changing those roles allowed a wipe to cross
+a contact gap. The existing split, speed and wipe protections were retained.
+
+Both saved files passed the independent island, span and retraction
+checks. They contain the same **95,106 deposits**, with all 2,463
+planned bridge contacts. No sampled free span exceeded 10 mm/s.
+A shutdown edit reused slice closing, vertical shells, bridge candidates,
+row fitting and ordering on all 240 layers. A separate prism test
+checks that placement and positive density edits reuse Classic fill and
+shell projection, changing overlap invalidates them, and undo restores
+both. These checks are offline. There are 440 vendor commands with
+opaque effects and no physical verification of these files.
+
+### Wall contours, supported turns and narrow solid paths
+
+This comparison uses the [same 240 physical layers](#directed-sparse-guides)
+and the [previous Studio routing result](#sub-top-solids-supported-bridge-ends-and-top-wipes).
+**Shorter travel** is the default. **Studio routing** uses
+`SLICER_COMPARE_STUDIO_ROUTING=1`. The two independent readers measure
+the model between the first and last deposits. Layer travel includes the
+transfer to the first deposit on that layer.
+
+| Model body | Previous | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,064.65 | 119,037.16 | 119,037.16 | 119,052.25 |
+| Filament, mm | 3,860.70 | 3,860.01 | 3,860.01 | 3,861.36 |
+| Travel, mm | 28,761.41 | 27,607.69 | 28,890.17 | 28,730.06 |
+| Retraction pairs | 2,213 | 2,142 | 2,210 | 2,199 |
+| Sum of absolute layer travel errors, mm | 2,036.37 | 3,951.97 | 1,763.90 | 0 |
+| Sum of absolute layer retraction errors | 114 | 273 | 87 | 0 |
+
+[Nominal footprint overlap](#deposited-geometry) rose from **99.603% to
+99.676%**. The area covered by just one file fell from 190.05 to
+**154.88 mm²**, comprising 68.31 mm² only here and 86.57 mm² only in
+Studio. A further 23.13 mm² is covered by both with different feature
+assignments. Each feature is measured separately and may overlap others.
+Signed deltas use local Studio routing minus Bambu Studio.
+
+| Feature | Footprint IoU | Extruding path Δ, mm | Filament Δ, mm |
+| --- | ---: | ---: | ---: |
+| Outer wall | 99.135% | −5.41 | −0.166 |
+| Inner wall | 99.272% | −1.71 | −0.055 |
+| Overhang wall | 97.065% | +3.87 | +0.128 |
+| Gap infill | 99.190% | +5.57 | +0.024 |
+| Bridge | 98.642% | −18.93 | −1.074 |
+| Floating vertical shell | 96.808% | −31.83 | −1.396 |
+| Internal solid infill | 98.816% | +31.48 | +1.103 |
+| Sparse infill | 99.446% | −0.26 | −0.008 |
+| Bottom surface | 95.824% | +1.57 | +0.074 |
+| Top surface | 99.915% | +0.56 | +0.020 |
+
+* [Wall simplification](../crates/slicer/src/resolution.rs) retains separate
+  contours for aligned seam selection and for printing. The printable
+  contour keeps the original order of vertices, adding detail at the
+  ends of [fitted arcs](../crates/slicer/src/classic/arcs.rs).
+  Constant-width open gaps also use the curve fit within the selected
+  resolution. Depositing moves remain straight segments. Slices exposes
+  both contours. Endpoints, winding and topology checks remain in force.
+* The [sparse sweep](../crates/slicer/src/connect/sweep.rs) follows
+  [Studio's tie order](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L1576-L1582)
+  on straight boundaries. Snapping the grid origin before stepping
+  improved exact X matches from 266 to 462 of 466 nearby vertical
+  scanline positions in the emitted files. The check pairs positions
+  within 20 µm on the same layer for strokes over 2 mm. Sparse disagreement
+  fell from 13.13 to 1.83 mm² on layer 32 but grew from 0.58 to 3.79 mm²
+  on layer 54.
+* [Slice closing](../crates/slicer/src/geometry/fine.rs) opens holes at
+  the flat minimum before contour simplification. This changes which
+  shell supports the next bridge. Layer 39 bridge disagreement fell
+  from 6.70 to 1.41 mm². The [bridge direction finder](../crates/slicer/src/bridge/candidates/air.rs)
+  now reads the projected internal zones before surface expansion, as
+  in [Studio](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/LayerRegion.cpp#L851-L861).
+  It preserves the common edge of adjacent zones. One layer 2 bridge
+  switched from 23.21° to 148.39° against 148.40° in Studio.
+  [Solid and bridge row fitting](../crates/slicer/src/bead.rs) truncates
+  the step on the 10 nm grid before positioning the first stroke.
+* [Narrow strokes](../crates/slicer/src/solid/bands/junctions.rs) follow
+  [Studio's skeleton traversal](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Arachne/SkeletalTrapezoidation.cpp#L913-L1086)
+  to choose the first end of an open centreline and retain shallow
+  changes in width through a fork. Ambiguous forks and cycles keep the
+  conservative split. The recovered centre stroke on layer 72 measures
+  13.49 mm against 13.19 mm in Studio.
+
+Total path error moved from +12.40 to −15.09 mm and filament error from
+−0.66 to −1.35 mm. Summing absolute errors by layer and feature instead
+shows improvements from 338.4 to 288.0 mm of path and 9.66 to 9.07 mm
+of filament. Net travel error grew to +160.12 mm, even as the sum of
+absolute layer differences fell by 272.47 mm. The three largest
+differences are layers 45 (+47.06 mm), 73 (−42.15 mm) and 86 (+37.52 mm).
+
+Layers 34 and 43 account for 17.15 mm² of shared material assigned to
+different roles. A trial carrying more precision through wall projection
+put total travel within 0.09 mm but increased conflicting roles to
+118.20 mm². That trial was excluded. Layer 20 still lacks 16.35 mm of
+bridge path under the [existing landing checks](#sub-top-solids-supported-bridge-ends-and-top-wipes).
+
+Both saved files passed island, span and retraction checks with the same
+**95,656 deposits** and 2,415 of 2,415 planned bridge contacts.
+A shutdown edit reused slice closing, bridge candidates, row fitting,
+narrow strokes and wall starts on all 240 layers. Separate tests check
+placement, undo, infill pitch and wall resolution. These are offline
+checks. The exporter reports 440 vendor commands with opaque effects.
+
+### Sub-top solids, supported bridge ends and top wipes
+
+The [same 240-layer project](#directed-sparse-guides) uses Bambu Studio
+02.09.02.62, an X1 Carbon with a 0.4 mm nozzle and 0.20 mm layers. The
+previous column is the [preceding Studio routing result](#fitted-solids-closed-loops-and-gap-infill).
+**Shorter travel** remains the default. **Studio routing** uses
+`SLICER_COMPARE_STUDIO_ROUTING=1`. All distances cover the model body
+between the first and last deposits. The independent readers measure both
+local files against the same Studio listing.
+
+| Model body | Previous | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,043.73 | 119,064.65 | 119,064.65 | 119,052.25 |
+| Filament, mm | 3,860.02 | 3,860.70 | 3,860.70 | 3,861.36 |
+| Travel, mm | 28,660.29 | 27,562.67 | 28,761.41 | 28,730.06 |
+| Retraction pairs | 2,212 | 2,135 | 2,213 | 2,199 |
+| Sum of absolute layer travel errors, mm | 2,072.51 | 3,923.87 | 2,036.37 | 0 |
+| Sum of absolute layer retraction errors | 115 | 266 | 114 | 0 |
+
+Nominal footprint intersection over union rose from **99.598% to 99.603%**.
+The area only one listing covers fell from 192.43 to **190.05 mm²**,
+with 86.70 mm² only here and 103.35 mm² only in Studio. Shared area with
+different roles fell from 23.40 to 23.35 mm². The [coverage comparison](#deposited-geometry)
+uses the same physical layer and role for each comparison. Different
+roles can overlap. Signed differences below use local Studio routing
+minus Bambu Studio.
+
+| Feature | Footprint IoU | Extruding path Δ, mm | Filament Δ, mm |
+| --- | ---: | ---: | ---: |
+| Outer wall | 99.039% | −5.93 | −0.182 |
+| Inner wall | 99.197% | −1.89 | −0.061 |
+| Overhang wall | 97.006% | +3.89 | +0.129 |
+| Gap infill | 98.801% | +11.13 | +0.047 |
+| Bridge | 98.307% | −19.62 | −1.015 |
+| Floating vertical shell | 96.618% | −23.84 | −1.040 |
+| Internal solid infill | 98.673% | +46.44 | +1.363 |
+| Sparse infill | 99.265% | +0.15 | +0.005 |
+| Bottom surface | 95.802% | +1.55 | +0.073 |
+| Top surface | 99.900% | +0.52 | +0.019 |
+
+* [Sub-top solids](../crates/slicer/src/solid/sub_top.rs) follows
+  [Studio's island test](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L6002-L6076).
+  On layer 42 this restores both returns around a hole under the exposed
+  deck. The solid path difference went from −19.52 to +0.13 mm. Whole-layer
+  footprint difference fell from 1.97 to 0.61 mm². Preserving the pass
+  through [routing](../crates/slicer/src/planning/studio/fills.rs)
+  brought travel on this layer from −52.34 to −2.16 mm.
+* [Bridge landing](../crates/slicer/src/bridge/anchoring.rs) follows
+  [Studio's anchor extension](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L3312-L3332)
+  when an optional end must be moved to a new crossing. Three supported
+  extensions recovered 1.27 mm on layers 20 and 70. Layer 20 remains
+  16.35 mm short. Three turns in the reference have no overlap under the
+  endpoint check. Their closest lower sparse lines are 0.444, 0.730
+  and 0.557 mm away for a combined bead radius of 0.4345 mm. Following
+  the longest row to the next support would leave its bridge mask.
+* [Wipe planning](../crates/slicer/src/transfer.rs) follows
+  [Studio's grouped top rows](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ExtrusionEntity.hpp#L631-L680)
+  where the two deposited strokes together cover the intervening movement. It extended 32 wipes
+  in Studio routing and 30 in Shorter travel. Before this change, the new
+  geometry and order alone put total travel within +1.64 mm, with
+  2,042.75 mm of absolute layer errors. Including the supported wipes
+  moved total travel to +31.35 mm and reduced absolute layer errors to
+  2,036.37 mm. The independent [retraction reader](../scripts/check-x1c-retractions.py)
+  reconstructs the earlier no-extrusion moves and checks their coverage.
+
+The net extrusion error grew from −8.52 to +12.40 mm. Summing absolute
+errors by physical layer and feature shows a decrease from 359.1 to
+338.4 mm, with filament errors falling from 10.33 to 9.66 mm. A matched
+total can hide large local errors. Travel still differs most at layers
+48 (−61.57 mm), 31 (+46.00 mm) and 73 (−42.16 mm). The signed components
+are +95.66 mm direct XY, −34.27 mm wiping, −113.10 mm change in departure
+after wiping, +8.80 mm vertical and +74.26 mm other detours.
+
+Layer 32 still differs by 10.37 mm² around sparse turns. Layers 34 and 43
+account for 17.15 mm² of shared material assigned to different features.
+Carrying more precision through shell projection fixed layer 34 in an
+isolated trial but changed bridge and shell classification elsewhere.
+The production pipeline retains the existing projection. A separate
+trial changing XY interpolation and slice closing increased shared area
+with conflicting roles to 58.86 mm².
+
+The two local files had the same **100,870 deposits**. Both passed
+island, span and retraction checks, with all 2,422 planned bridge contacts.
+A shutdown edit reused solid strokes and continuity across all 240 layers.
+A frame test checks pass order under both routing policies. Separate
+object edits check sub-top and wipe cache reuse. These checks are offline.
+The exporter reports 440 vendor commands with opaque effects.
+
+### Fitted solids, closed loops and gap infill
+
+This pass continues the [same offline comparison](#directed-sparse-guides).
+The previous column is the [preceding Studio routing result](#wall-support-first-layer-clearance-and-directed-fills).
+Both local routes use identical process settings. **Shorter travel** is
+still the default. **Studio routing** uses the comparison switch
+`SLICER_COMPARE_STUDIO_ROUTING=1`. The two independent listings include
+the same 240 physical layers and measure the body from the first deposit
+to the last.
+
+| Model body | Previous | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,002.66 | 119,043.73 | 119,043.73 | 119,052.25 |
+| Filament, mm | 3,859.73 | 3,860.02 | 3,860.02 | 3,861.36 |
+| Travel, mm | 28,622.41 | 27,494.54 | 28,660.29 | 28,730.06 |
+| Between layers, mm | 6,284.44 | 3,974.75 | 6,348.17 | 6,365.83 |
+| Within layers, mm | 22,337.97 | 23,519.79 | 22,312.12 | 22,364.23 |
+| Transfers | 5,644 | 5,499 | 5,730 | 5,625 |
+| Retraction pairs | 2,193 | 2,134 | 2,212 | 2,199 |
+| Sum of absolute layer travel errors, mm | 2,149.83 | 3,972.30 | 2,072.51 | 0 |
+| Sum of absolute layer retraction errors | 124 | 267 | 115 | 0 |
+
+Studio routing is **69.76 mm shorter** overall. The largest destination
+layer differences are 48 (−61.57 mm), 42 (−52.34 mm) and 31 (+46.00 mm).
+Across all layers the signed components are +23.20 mm direct XY, −62.02 mm
+wiping, −114.56 mm shift in departure after wiping, +8.40 mm vertical and
++75.21 mm other detours. There are 300 spiral lifts versus 289 in Studio.
+The signed retraction difference went from six fewer to **13 more** pairs.
+Layer-level errors still decreased, since opposite differences cancel in
+the signed total.
+
+| Nominal footprint | Previous | Both routes |
+| --- | ---: | ---: |
+| Overall intersection over union | 99.577% | 99.598% |
+| Only one listing covers this area | 202.52 mm² | 192.43 mm² |
+| Common area assigned to different features | 23.05 mm² | 23.40 mm² |
+
+The [footprint comparison](#deposited-geometry) found 87.07 mm² covered
+only locally and 105.36 mm² only in Studio. Per-feature areas overlap.
+Signed distances below use local Studio routing minus Bambu Studio.
+
+| Feature | Previous IoU | Current IoU | Path Δ, mm | Filament Δ, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Outer wall | 99.039% | 99.039% | −5.93 | −0.182 |
+| Inner wall | 99.195% | 99.197% | −1.89 | −0.061 |
+| Overhang wall | 97.021% | 97.006% | +3.89 | +0.129 |
+| Gap infill | 98.537% | 98.801% | +11.13 | +0.047 |
+| Bridge | 97.801% | 98.280% | −20.89 | −1.088 |
+| Floating vertical shell | 96.543% | 96.618% | −23.84 | −1.040 |
+| Internal solid infill | 98.625% | 98.594% | +26.79 | +0.757 |
+| Sparse infill | 99.265% | 99.265% | +0.15 | +0.005 |
+| Bottom surface | 95.790% | 95.802% | +1.55 | +0.073 |
+| Top surface | 99.877% | 99.900% | +0.52 | +0.019 |
+
+The **8.52 mm** total extrusion deficit hides 359.1 mm of absolute
+differences by layer and feature, down from 368.4 mm. The corresponding
+absolute filament error increased from 10.25 to 10.33 mm. Two layers
+account for 17.15 mm² of shared material with different labels. On layers
+34 and 43, Studio assigns more of the same paths to floating shells.
+On layer 42, its solid fill returns around both ends of a hole. Our
+different connections leave 19.52 mm less solid extrusion. Layer 32 has
+10.86 mm² of overall footprint difference, mostly from sparse turns.
+Layer 20 still has 17.19 mm less bridge path with the landing checks on.
+
+#### What the independent trials changed
+
+* [Classic gaps](../crates/slicer/src/classic.rs) retain fine coordinates
+  through the clearance test, opening and [medial-axis calculation](../crates/slicer/src/classic/axis.rs).
+  [Top gap detection](../crates/slicer/src/skin/monotonic.rs) follows
+  [Studio's row coverage](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp)
+  with flat ends. This recovers short paths alongside the ends of rows.
+  Simplifying every constant-width run reduced command count but increased
+  gap footprint error, so the existing path detail remains.
+* [Classic top-wall limits](../crates/slicer/src/classic/top.rs) read
+  precise neighboring sections from the existing adjacent-layer window.
+  The change propagates through the shell projection to bridge anchors.
+  A 3–5 µm offset repeated along almost 1.5 m of parallel rows explained
+  most of layer 39's bridge difference. It fell from 12.59 to 6.70 mm².
+* [Solid rows](../crates/slicer/src/solid/continuity.rs) fit separate grids
+  to lobes that touch at only one point. The [turn calculation](../crates/slicer/src/connect/sweep.rs)
+  determines crossings on the fine grid before projecting coordinates.
+  On layer 194 these rules removed an extra row caused by the new
+  neighboring sections. The intermediate trial differed by 6.44 mm² on
+  that layer and the integrated version differs by 0.44 mm². The same
+  trial on sparse fill missed the measured block's connector coordinates
+  and length cutoff. Sparse, bottom and bridge turns retain their original
+  grid conventions.
+* [Loop direction](../crates/slicer/src/wall_starts.rs) follows
+  [Studio's extrusion convention](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L6571-L6575).
+  The wall and gap starts own this decision. Closed variable-width loops
+  stay intact through routing. Their deposit ranges let wiping and replay
+  distinguish a supported forward wipe from an open stroke with close
+  endpoints. The [independent reader](../scripts/check-x1c-retractions.py)
+  checks the emitted feature labels, winding and wipe direction.
+
+Both exports passed the island, span and retraction readers. They agree on
+all 100,861 local deposits, with at most 0.000004 mm difference in filament
+for any feature on one layer from E rounding. All 2,422 planned bridge
+contacts passed. A shutdown change reused all 240 layers of perimeter
+gaps, wall starts, ordering and bridge landing checks. A separate tube
+test changes loop direction under both routing policies and restores the
+cached original. These are offline checks. The exporter reports 440
+vendor commands with opaque effects.
+
+### Wall support, first-layer clearance and directed fills
+
+The same [matched project](#directed-sparse-guides) and Bambu Studio
+02.09.02.62 listing are used throughout. The previous run is the
+[Studio routing result below](#slice-precision-bridge-anchors-and-wipes).
+**Shorter travel** is the default. **Studio routing** selects the local
+ordering policy with `SLICER_COMPARE_STUDIO_ROUTING=1`. All 240 physical
+layers are included. Distances exclude startup, the purge approach and
+shutdown.
+
+| Model body | Previous | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 118,971.54 | 119,002.66 | 119,002.66 | 119,052.25 |
+| Filament, mm | 3,857.98 | 3,859.73 | 3,859.73 | 3,861.36 |
+| Travel, mm | 28,755.26 | 27,667.74 | 28,622.41 | 28,730.06 |
+| Between layers, mm | 6,341.56 | 3,958.41 | 6,284.44 | 6,365.83 |
+| Within layers, mm | 22,413.70 | 23,709.33 | 22,337.97 | 22,364.23 |
+| Transfers | 5,631 | 5,416 | 5,644 | 5,625 |
+| Retraction pairs | 2,211 | 2,137 | 2,193 | 2,199 |
+| Sum of absolute layer travel errors, mm | 2,328.31 | 3,937.33 | 2,149.83 | 0 |
+| Sum of absolute layer retraction errors | 150 | 282 | 124 | 0 |
+
+The signed total travel difference **worsened from +25.21 to −107.64 mm**
+with Studio routing. Summing absolute errors per destination layer gives
+a 178.48 mm improvement because less error cancels between layers. The
+largest remaining layer differences are 48 (−61.84 mm), 42 (−49.48 mm)
+and 31 (+48.39 mm). Direct XY accounts for −29.45 mm, wipes −45.43 mm,
+the shift after wiping −89.52 mm, vertical motion +0.80 mm and remaining
+detours +55.96 mm. There are 298 spiral lifts versus 289 in Studio.
+
+| Nominal footprint | Previous | Both routes |
+| --- | ---: | ---: |
+| Overall intersection over union | 99.512% | 99.577% |
+| Only one listing covers this area | 233.72 mm² | 202.52 mm² |
+| Common area assigned to different features | 90.31 mm² | 23.05 mm² |
+
+Feature overlap uses the same [reader](#deposited-geometry). Deltas are
+local Studio routing minus Bambu Studio. Each feature is compared
+independently, so overlapping beads can contribute to multiple rows.
+
+| Feature | Previous IoU | Current IoU | Path Δ, mm | Filament Δ, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Overhang wall | 78.504% | 97.021% | +3.85 | +0.128 |
+| Outer wall | 98.903% | 99.039% | −5.90 | −0.181 |
+| Inner wall | 99.095% | 99.195% | −2.10 | −0.068 |
+| Bottom surface | 92.445% | 95.790% | +1.45 | +0.070 |
+| Bridge | 96.706% | 97.801% | −21.24 | −1.114 |
+| Floating vertical shell | 94.174% | 96.543% | −26.44 | −1.073 |
+| Internal solid infill | 97.650% | 98.625% | +29.62 | +0.985 |
+| Gap infill | 98.323% | 98.537% | −30.13 | −0.415 |
+| Sparse infill | 99.237% | 99.265% | −0.01 | 0.000 |
+| Top surface | 99.877% | 99.877% | +1.32 | +0.043 |
+
+Absolute differences summed over feature and layer pairs fell from
+791.67 to 368.4 mm of path and from 23.88 to 10.25 mm of filament.
+Layer 39 alone still accounts for 12.59 mm² of bridge disagreement.
+On layer 20 the local bridge paths are 17.37 mm shorter. The executed
+support checks remain active.
+
+* Classic wall detection clips the raw contour against the previous
+  layer expanded by nozzle radius, then projects support onto simplified
+  chords. The new **Overhang beads** node uses those bands and the
+  configured thin or round bridge flow. Ordering, speed and emission
+  consume its results. The [perimeter generator](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PerimeterGenerator.cpp)
+  also informed per-island clipping for top surfaces.
+* The [first-layer correction](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ElephantFootCompensation.cpp)
+  varies the inset with opposing-wall clearance and bed bead spacing.
+  Fine cut vertices survive through contour closing. Shell fitting
+  preserves the winding of the contour and holes.
+* Bridge sweeps retain the direction of their guides. The
+  [expansion mask](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L3504-L3526)
+  distinguishes internal and sparse regions. Reciprocal turns along a
+  scanline stay together in the [bottom fill traversal](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp).
+  Studio routing compares both directions for a single monotonic region
+  and keeps ordering within each top pass. Multiple regions still use
+  a deterministic nearest-ready choice.
+* Auto lift checks clip the pre-wipe travel on the fine grid. This
+  preserves a short crossing into a sloped boundary on layer 226 with
+  the default route. A point touch alone does not count.
+
+The two exported listings passed the independent island, span and
+retraction readers. Both deposited the same 100,357 strokes, with all
+2,424 planned bridge contacts present. Per-feature filament totals on
+a layer can differ by up to 0.000004 mm between routes from rounding E.
+A shutdown edit reused all 240 layers of **Wall bands** and **Overhang
+beads**. These checks are offline. There are 440 vendor commands with
+opaque effects and no physical print for this comparison.
+
+### Slice precision, bridge anchors and wipes
+
+These results compare the same [matched project](#directed-sparse-guides)
+against the same Bambu Studio 02.09.02.62 listing on macOS. The reference
+has 240 physical layers at 0.20 mm, Classic walls and 15% rectilinear
+infill. The previous column uses the Studio routing pass described
+[below](#island-ordering-and-floating-shell-paths). **Shorter travel**
+remains the local default. Set `SLICER_COMPARE_STUDIO_ROUTING=1` for the
+closest comparison of traversal with Studio.
+
+| Model body | Previous | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 118,841.13 | 118,971.54 | 118,971.54 | 119,052.25 |
+| Filament, mm | 3,852.67 | 3,857.98 | 3,857.98 | 3,861.36 |
+| Travel, mm | 29,502.36 | 27,761.02 | 28,755.26 | 28,730.06 |
+| Between layers, mm | 6,180.30 | 3,894.89 | 6,341.56 | 6,365.83 |
+| Within layers, mm | 23,322.06 | 23,866.12 | 22,413.70 | 22,364.23 |
+| Transfers | 5,645 | 5,401 | 5,631 | 5,625 |
+| Retraction pairs | 2,259 | 2,141 | 2,211 | 2,199 |
+| Sum of absolute layer travel errors, mm | 2,716.61 | 4,007.99 | 2,328.31 | 0 |
+| Sum of absolute layer retraction errors | 178 | 290 | 150 | 0 |
+
+The **25.21 mm** excess travel with Studio routing combines **49.48 mm**
+more within layers and **24.27 mm** less between them. The components
+of the signed total are +96.63 mm direct XY, +3.45 mm wiping, −155.71 mm
+change in departure distance after wiping, +8.00 mm vertical motion and
++72.84 mm remaining detour. The local policy chose 300 spiral lifts and
+Studio chose 289. The largest travel differences are on layers 42
+(−63.16 mm), 48 (−59.58 mm) and 45 (+56.68 mm). Individually matched
+layer changes also merit attention. The sum of absolute straight XY
+approach errors increased from 645.35 to 712.06 mm.
+
+To reproduce the last two rows, use the [comparison reader](../crates/profiles/examples/compare_x1c.rs)
+with `--listings <candidate.gcode> <studio.gcode>`. In each listing,
+`gaps.by_destination_layer` assigns a transfer to the next deposit's
+layer, including any wipe and lift before the layer marker. Subtract
+the corresponding `travel_mm` or `retractions` entries, take absolute
+values and sum over all 240 layers. This avoids cancellation between
+layers. The reader excludes the purge approach and final park.
+
+| Nominal deposited footprint | Previous | Both current routes |
+| --- | ---: | ---: |
+| Overall intersection over union | 99.165% | 99.512% |
+| Area covered by only one listing | 400.67 mm² | 233.72 mm² |
+| Common area assigned to different features | 362.33 mm² | 90.31 mm² |
+| Floating vertical shell | 80.63% | 94.17% |
+| Internal solid infill | 91.97% | 97.65% |
+| Bridge | 93.45% | 96.71% |
+| Gap infill | 97.67% | 98.32% |
+| Sparse infill | 98.45% | 99.24% |
+| Top surface | 99.30% | 99.88% |
+| Bottom surface | 92.04% | 92.45% |
+| Inner wall | 98.94% | 99.10% |
+| Outer wall | 98.87% | 98.90% |
+| Overhang wall | 79.43% | 78.50% |
+
+Areas are summed over physical layers. The [footprint reader](#deposited-geometry)
+uses the nominal bead widths. Absolute path differences summed over
+feature and layer pairs fell from 2,589.96 to 791.67 mm. The corresponding
+filament differences fell from 76.08 to 23.88 mm. Overhang wall overlap
+regressed. Layers 34–36 and 71 still assign some of the same tracks to
+different solid roles. On layer 39 the two bridge paths are within 0.02 mm
+in total length, yet their footprints differ by about 12.6 mm².
+
+#### What changed in the pipeline
+
+- [Cutting and closing](../crates/slicer/src/stages.rs) store fractional
+  offsets for closed contours. Classic wall offsets consume the 10 nm
+  result when compensation leaves the outline intact. Consumers that read
+  **Regions** can reuse a matching micrometre projection. [Gap coverage](../crates/slicer/src/classic.rs)
+  follows [Studio's Classic fill boundary](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PerimeterGenerator.cpp#L1392)
+  with flat ends at width transitions. The vertical shell opening uses
+  the fractional pitch.
+- The [surface pass](../crates/slicer/src/skin/surfaces.rs) opens exposed
+  faces after applying the adjacent slice's safety offset. Top surfaces
+  and external bridge anchors use [clipped expansion waves](../crates/slicer/src/geometry/fine/waves.rs).
+  [External spans](../crates/slicer/src/bridge/candidates/air.rs) share
+  support according to [Studio's grouping and partition rules](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/LayerRegion.cpp#L252-L758).
+  For enclosed spans, signed area moments account for holes.
+  [Internal bridge seeds](../crates/slicer/src/bridge/candidates.rs)
+  retain short edges through closing and clipping. The row stage preserves
+  the directed angle until the scan has chosen a starting corner.
+- [Bridge rims](../crates/slicer/src/solid.rs) use the current partition
+  and next bridge footprint, following [the support strips in PrintObject](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L3640-L3658).
+  Using a pre-split outline can leave a sliver of sparse material on a
+  sloping edge. In the combined trial that sliver changed the classification
+  of 193.88 mm of layer 191. The corrected rim leaves 0.003 mm² of shared
+  area with different roles there.
+- [Seam visibility](../crates/slicer/src/seam/visibility/collapse.rs)
+  uses a deterministic, temporary reduced mesh for both sampling and rays.
+  The source mesh still determines cuts and model validation. The reduction
+  follows macOS arm64 shuffle and arithmetic conventions. Rounding may vary
+  in other Studio builds.
+- The [deposit plan](../crates/slicer/src/planning.rs) records extrusion
+  boundaries independently of transfer decisions. [Wiping](../crates/slicer/src/transfer.rs)
+  back along an open path stops at its terminal run. This removed 440.66 mm
+  of travel in the isolated comparison with identical deposits and
+  retraction count. Travel replay verifies the same boundary.
+
+On layer 20 the internal bridge direction now agrees at 10°. The local
+landing rule still rejects a turn that Studio takes at X115.382 Y125.443.
+The nearest lower sparse line at Y126 is 0.557 mm away. The nominal radii
+of the two beads sum to about 0.434 mm. We retain the endpoint contact
+check and trim the optional extension. Bridge overlap on this layer rose
+from 46.90% to 82.04%. Matching the direction alone leaves different paths.
+
+The independent listing checks confirmed 100,362 matching deposits across
+the two local policies. Rounding E in a different order changes the reported
+filament for an individual feature on one layer by at most 0.000005 mm.
+Both policies passed the island, span and retraction checks. All 2,453
+planned bridge segments had contact at both ends. Editing only the shutdown
+template reused slice closing, wall offsets, visibility, surfaces, bridge
+rows, ordering and transfers. These are offline checks. No printer was used
+for this comparison.
+
+### Island ordering and floating shell paths
+
+We sliced the same [matched X1C project](#directed-sparse-guides) with
+both routing policies and compared the model moves against Bambu Studio
+02.09.02.62. All three listings cover 240 physical layers ending at
+48.00 mm. **Shorter travel** remains the default. Choose **Studio** in
+**Path order** to inspect the new traversal. For the offline comparison,
+use `SLICER_COMPARE_STUDIO_ROUTING=1` with `SLICER_COMPARE_GEOMETRY=1`.
+
+| Model travel | Previous | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: | ---: |
+| Between layers | 4,062.33 mm | 4,007.84 mm | 6,180.30 mm | 6,365.83 mm |
+| Within layers | 24,546.80 mm | 24,283.05 mm | 23,322.06 mm | 22,364.23 mm |
+| Total travel | 28,609.14 mm | 28,290.89 mm | 29,502.36 mm | 28,730.06 mm |
+| Transfers | 5,796 | 5,406 | 5,645 | 5,625 |
+| Retraction pairs | 2,194 | 2,140 | 2,259 | 2,199 |
+| Sum of absolute layer-change XY errors | 2,664.02 mm | 2,621.13 mm | 645.35 mm | 0 mm |
+| Layer changes within 1 mm | 51 | 52 | 151 | 239 |
+
+The last two rows compare the straight XY distance from the last extrusion
+on one layer to the first extrusion on the next. For each of the 239
+transitions, subtract Studio's distance and take the absolute value before
+summing. The other distance rows include wipes and lifts. On layer 144
+the new policy matches Studio's four pillar visits and 14.26 mm incoming
+XY move. Layer 125 still visits the bow at a different point in the sequence.
+
+The new policy leaves 772.30 mm extra model travel. It travels 957.83 mm
+more within layers and 185.53 mm less between them. The destination alone
+can hide a switch in the last feature printed on an island. Internal solid
+to inner wall travel is about 344 mm higher, while gap fill to inner wall
+travel is about 297 mm lower. Internal solid and gap fill remain important
+for both ordering and geometry.
+
+| Deposits | Previous | Both current routes | Bambu Studio |
+| --- | ---: | ---: | ---: |
+| Footprint overlap | 99.12% | 99.16% | 100% |
+| Area covered by only one listing | 422.80 mm² | 400.67 mm² | 0 mm² |
+| Common area assigned different roles | 490.10 mm² | 362.33 mm² | 0 mm² |
+| Floating vertical shell overlap | 75.32% | 80.63% | 100% |
+| Internal solid overlap | 89.94% | 91.97% | 100% |
+| Gap fill overlap | 96.85% | 97.67% | 100% |
+| Bridge overlap | 93.27% | 93.45% | 100% |
+| Bottom surface overlap | 92.32% | 92.04% | 100% |
+| Extruding path | 118,991.51 mm | 118,841.13 mm | 119,052.25 mm |
+| Filament | 3,855.91 mm | 3,852.67 mm | 3,861.36 mm |
+
+Net extrusion and filament errors grew. Summing absolute differences over
+individual feature and layer pairs gives a different picture. Path error
+fell from 3,214.97 to 2,589.96 mm and filament error from 96.45 to 76.08 mm.
+On layer 189 we now classify 168.45 mm of floating shell against Studio's
+168.34 mm. On layer 12 we classify 61.5 mm as floating where Studio reports
+none. Layer 20 remains the largest footprint mismatch at 36.14 mm².
+Its main bridge runs at 18° here and approximately 10° in Studio.
+
+#### How the order is derived
+
+* [Island order](../crates/slicer/src/planning/studio.rs) applies
+  [Layer::make_slices](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Layer.cpp#L47-L74)
+  to normalized slice contours. [Order paths](../crates/slicer/src/planning/studio/fills.rs)
+  visits nested walls and groups fill using the smallest containing island
+  first. The [endpoint search](../crates/slicer/src/planning/studio/chain.rs)
+  follows [ShortestPath.cpp](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ShortestPath.cpp#L67-L394).
+  A standalone comparison of that routine against its C++ counterpart
+  matched all 6,000 generated cases, including ties, coincident endpoints,
+  locked collections and optional starting points.
+* [Classic](../crates/slicer/src/classic.rs) snaps the inner wall after
+  both offsets, keeping the scan opening for seam ownership. A steep
+  [taper](../crates/slicer/src/bead.rs) starts a separate width run before
+  subdivision. Only open perimeter gaps expose their width runs individually.
+* A [0.1 µm contact test](../crates/slicer/src/geometry.rs) follows
+  [Fill.cpp](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/Fill.cpp#L558-L603).
+  Within floating bands, [adjacent insets](../crates/slicer/src/solid/bands/ordering.rs)
+  follow [WallToolPaths::getRegionOrder](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Arachne/WallToolPaths.cpp#L815-L899)
+  and [the floating traversal](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillFloatingConcentric.cpp#L806-L878).
+  The five transverse replacements still protect long spans. Their open
+  strokes can be ordered independently within a single pass even though
+  they use the vertical shell speed. This removed 331 mm of travel versus
+  locking those strokes in generation order.
+
+The independent listing reader reproduced each comparison on all 240
+layers. The separate `--same-deposits` check matched all 100,278 deposited
+segments between our default export and the Studio routing preview,
+including width, role, multiplicity and directed walls. Per-layer feature
+filament sums differ by at most 0.000003 mm from carrying E rounding
+between moves. Both local routes have the same total filament. All 2,595
+bridge moves had contact at both ends, with no detached or cantilever
+layers. The longest independently sampled free line span was 12.99 mm.
+Editing the shutdown procedure reused all 240 island orders, wall layers,
+narrow strokes, shell seams and path orders. All checks were offline.
+
+### Shell partition and Classic wall spacing
+
+This pass uses the same [matched reference](#directed-sparse-guides),
+model and 240 physical layers. The [footprint comparison](#deposited-geometry)
+measures the union of deposited beads on each layer. Travel and filament
+are measured separately from the model body.
+
+| Model body | Directed guides | Revised shell and walls | Studio |
+| --- | ---: | ---: | ---: |
+| Footprint overlap | 99.07% | 99.12% | 100% |
+| Area covered by only one listing | 447.41 mm² | 422.80 mm² | 0 mm² |
+| Common area assigned different roles | 583.80 mm² | 490.10 mm² | 0 mm² |
+| Bridge footprint overlap | 90.80% | 93.27% | 100% |
+| Sparse infill overlap | 98.31% | 98.38% | 100% |
+| Floating vertical shell overlap | 72.22% | 75.32% | 100% |
+| Internal solid overlap | 88.44% | 89.94% | 100% |
+| Bridge path | 4,903.38 mm | 4,902.36 mm | 4,923.82 mm |
+| Bridge filament | 224.48 mm | 223.72 mm | 226.35 mm |
+| Extruding path | 118,897.90 mm | 118,991.51 mm | 119,052.25 mm |
+| Filament | 3,853.90 mm | 3,855.91 mm | 3,861.36 mm |
+| Travel | 28,844.24 mm | 28,609.14 mm | 28,730.06 mm |
+| Retraction pairs | 2,200 | 2,194 | 2,199 |
+
+[Studio's vertical shell pass](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L2729-L2762)
+uses one regularized outline for the intersection and the difference.
+Subtracting the already clipped and rounded intersection can join two
+pockets along a sloping edge. The minimum sparse area check then sees
+a single large island. The [shell stage](../crates/slicer/src/shell.rs)
+now returns both the added solid and the sparse remainder from the
+original outline. The reinforcement stage retains existing solids.
+Slices shows only the added material and reports both areas.
+
+On layer 188 the extra solid changes the candidates and guides for the
+roof bridge. Its direction moves from 85.42° to 106.44° against about
+106.88° in Studio. Bridge overlap there rises from 43.79% to 81.27%,
+on layer 189 from 68.09% to 92.73% and on layer 191 from 82.18% to
+99.82%. Layer 20 remains the largest overall footprint difference at
+37.05 mm². Its main bridge is at 18° against Studio's 10°.
+
+[Classic wall placement](../crates/slicer/src/classic.rs) carries
+[Studio's scaled spacing](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Flow.hpp#L62-L68)
+through the [opening for inner walls](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PerimeterGenerator.cpp#L1029-L1058),
+including the trial wall used to find gaps. At 0.20 mm layer height,
+0.42 and 0.45 mm rounded beads give a centre distance of 392.07 µm.
+Vertices still snap to our micrometre grid. Gap boundaries bisect the
+grid pitches and retain a one-unit clipping guard. The [six-rib
+fixture](#narrow-wall-comparison) keeps its 0.432 mm centre bead.
+
+The 120.92 mm net travel shortfall hides opposing route differences.
+Across the 239 layer changes the local file travels 2,303.49 mm less.
+Within layers it travels 2,182.58 mm more. It has 5,796 transfers against
+5,625 in Studio, including 721 gap-to-gap transfers against 552.
+The bridge footprint improves even as its filament shortfall grows from
+1.86 to 2.63 mm. Comparing just travel or just coverage misses these
+differences.
+
+The oblique-cut test isolates a 7.049 mm² pocket. A second test projects
+a stripe across a through-hole. An object-specific minimum area edit
+reuses the unedited object's partition, and undo reuses both partitions.
+The shutdown procedure edit reused all 240 results for each of inner
+walls, perimeter gaps, shell partition and reinforcement.
+
+The standalone export and comparison run agreed on all 240 layers by
+feature, travel and retraction totals. Independent readers found 103,602
+deposits, no detached or cantilever layers, 1,883 slopes and 311 spirals.
+The longest sampled free line span was 12.99 mm. All 2,583 bridge moves
+had contact at both ends. Replay left 440 vendor commands opaque. These
+are offline checks only.
+
+### Directed sparse guides
+
+We compared another local export with the same Studio 02.09.02.62
+listing, settings and 240 physical layers used for [the wipe
+comparison](#wall-loop-wipes). The [footprint metric](#deposited-geometry)
+uses deposited bead area. Angle agreement alone does not establish a
+match in bead width, extent, routing or material.
+
+| Model body | Previous | Directed guides | Studio |
+| --- | ---: | ---: | ---: |
+| Footprint overlap | 99.03% | 99.07% | 100% |
+| Area covered by only one listing | 464.90 mm² | 447.41 mm² | 0 mm² |
+| Common area assigned different roles | 575.65 mm² | 583.80 mm² | 0 mm² |
+| Bridge footprint overlap | 89.91% | 90.80% | 100% |
+| Sparse infill overlap | 98.18% | 98.31% | 100% |
+| Floating vertical shell overlap | 72.63% | 72.22% | 100% |
+| Internal solid overlap | 88.67% | 88.44% | 100% |
+| Bridge path | 4,876.62 mm | 4,903.38 mm | 4,923.82 mm |
+| Bridge filament | 223.38 mm | 224.48 mm | 226.35 mm |
+| Extruding path | 118,876.64 mm | 118,897.90 mm | 119,052.25 mm |
+| Filament | 3,852.90 mm | 3,853.90 mm | 3,861.36 mm |
+| Travel | 28,819.08 mm | 28,844.24 mm | 28,730.06 mm |
+| Retraction pairs | 2,199 | 2,200 | 2,199 |
+
+On layer 70, two provisional chains from layer 69 produced 16 clipped
+guide segments and 22 direction samples. The two angles changed from
+64.29° and 54.29° to 112.50° and 18.29°. Studio's long deposited
+segments measure about 115.7° and 18.3°. Bridge overlap rose from
+54.73% to 72.78% there and from 86.17% to 92.88% on layer 71.
+The new bridge footprints also affect which lower areas need solid
+rims. Travel increased by 25.17 mm and the area with conflicting roles
+grew by 8.15 mm². The same 5,770 gaps between extrusion runs now
+span 13.37 mm more in straight XY distance. The change in departure
+position after wiping accounts for a further 10.29 mm. Wiping,
+vertical motion and other detours account for the remainder.
+
+The largest remaining footprint difference is layer 20
+at 37.04 mm². The dominant bridge there is still 18° versus Studio's
+10°. Layer 188 is about 85.4° versus 106.9°.
+
+[Studio's direction vote](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L3177-L3259)
+distinguishes horizontal headings of 0° and 180°. The
+[guide clipper](../crates/slicer/src/bridge/expansion/guides.rs) follows
+the [open path sweep](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/clipper/clipper.cpp#L860-L962)
+on provisional chains. The [nearest segment index](../crates/slicer/src/bridge/expansion/index.rs)
+uses [Studio's traversal order](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/AABBTreeIndirect.hpp#L585-L650)
+to settle equal distances at a turn. Both live inside the per-layer
+bridge expansion stage. Only its bounded footprint history feeds the
+next layer. The object grid remains in micrometres, and local span
+guards still apply. The inspection counts describe available anchors
+and votes, including candidates filtered out later.
+
+A shutdown template edit reused all 240 results at each of the
+candidate, area, row and landing stages, and all 239 requested lower
+guide layers. A fixed angle bypassed the vote and reused the provisional
+chains in the block test. Undo restored the original G-code.
+
+The standalone export and the comparison run agreed on every layer's
+geometry, total travel and retraction count. All 2,576 bridge moves
+had contact at both ends. The independent scripts found 103,387 deposits,
+no detached or cantilever layers, 1,892 slopes and 308 spirals.
+The longest sampled free line span was 12.99 mm. Replay leaves
+440 vendor commands opaque. These are offline checks only.
+
+### Wall loop wipes
+
+This pass keeps every extrusion and route choice from the [variable-width
+comparison](#variable-width-narrow-solids). It changes only how the
+nozzle leaves a completed perimeter during retraction. The result is
+**28,819.08 mm of model travel**, 156.24 mm less than the preceding
+pass and 89.02 mm more than Studio. All three listings contain 2,199
+retraction pairs. The two local runs have identical geometry reports
+for all 240 layers, including per-feature footprints, extruding distance
+and filament.
+
+[Studio's loop extrusion](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L6728-L6740)
+keeps the contour in print order, while its open strokes reverse.
+[Wipe::wipe](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L475-L519)
+starts at the actual tip after clipping the seam. The Rust [deposit
+plan](../crates/slicer/src/planning.rs) records ranges for individual
+perimeters. The [wipe stage](../crates/slicer/src/transfer.rs) follows
+the loop only if it occupies the entire preceding stroke and its end
+lies inside the start cap of the first deposited bead. This bounds
+the initial chord to the deposited footprint. An open stroke, ambiguous
+join or wider seam keeps the reverse wipe. The existing proportional
+withdrawal and stationary finish remain in effect on short strokes.
+
+The independent [listing comparison](../crates/profiles/examples/compare_x1c.rs)
+now breaks down the distance between successive extrusions. The signed
+change after wiping is the straight XY distance from the new departure
+to the destination minus the original straight distance. Vertical motion
+excludes helical arcs. The last component includes the extra length of
+slopes, spirals and any other detours. The five rows add to the measured
+travel before rounding.
+
+| Model travel in mm | Local | Studio | Local minus Studio |
+| --- | ---: | ---: | ---: |
+| Original XY gaps | 21,453.27 | 21,721.90 | −268.63 |
+| Wipe motion with negative E | 3,822.11 | 3,405.08 | +417.04 |
+| Change in XY distance after wiping | 305.84 | 500.69 | −194.85 |
+| Vertical legs | 831.80 | 828.60 | +3.20 |
+| Remaining detour | 2,406.05 | 2,273.79 | +132.26 |
+| Total travel | 28,819.08 | 28,730.06 | +89.02 |
+
+The direction change shortened the distance *after* a wipe. It barely
+changed the length wiped. Retractions follow different extrusion roles
+in the two files, so they have different amounts of material available
+for wiping. There are also 5,770 gaps between extrusion runs here and
+5,625 in Studio.
+
+The [independent audit](../scripts/check-x1c-retractions.py) confirmed
+720 forward wall wipes, 1,479 reverse wipes, 1,891 slopes and 308
+spirals. It rejected a test copy whose first forward move was directed
+backwards. Both listing reads agreed on travel, retractions and geometry.
+All 2,585 bridge lines had contact at both ends. The X1C export passed
+the offline checks, including 103,411 deposits and no detached or
+cantilever layers. Replay leaves 440 vendor commands opaque. No print
+was sent.
+
+With `SLICER_COMPARE_CACHE=1`, changing only the shutdown template
+reused all 240 narrow stroke, solid stroke, continuity and seam outputs,
+as well as the wipe paths, retraction decisions and transfers. A wipe
+distance edit reuses deposits, decisions and Auto crossing tests.
+
+### Variable-width narrow solids
+
+We re-sliced the same STL against the same matched Studio listing and
+settings as [the preceding comparison](#matched-surfaces-bridges-and-gap-fill).
+All geometry totals cover the same 240 physical layers. The [footprint
+metric](#deposited-geometry) combines the areas before dividing.
+
+| Model body | Previous | Variable-width solids | Studio 02.09.02.62 |
+| --- | ---: | ---: | ---: |
+| Footprint overlap | 98.96% | 99.03% | 100% |
+| Area covered by only one listing | 499.22 mm² | 464.90 mm² | 0 mm² |
+| Common area assigned different roles | 574.71 mm² | 575.65 mm² | 0 mm² |
+| Extruding path | 119,215.11 mm | 118,876.64 mm | 119,052.25 mm |
+| Filament | 3,860.51 mm | 3,852.90 mm | 3,861.36 mm |
+| Travel | 28,715.15 mm | 28,975.32 mm | 28,730.06 mm |
+| Retraction pairs | 2,202 | 2,199 | 2,199 |
+
+| Footprint | Previous overlap | Current overlap | Extrusion distance minus Studio | Filament minus Studio |
+| --- | ---: | ---: | ---: | ---: |
+| Internal solid infill | 88.25% | 88.67% | −410.57 mm | −11.58 mm |
+| Floating vertical shell | 71.59% | 72.63% | +267.54 mm | +6.93 mm |
+| Bridge | 89.94% | 89.91% | −47.20 mm | −2.97 mm |
+| Outer wall | 98.86% | 98.86% | +30.11 mm | +0.96 mm |
+| Overhang wall | 79.34% | 79.34% | −27.69 mm | −1.25 mm |
+| Inner wall | 98.91% | 98.91% | +20.52 mm | +0.67 mm |
+| Bottom surface | 92.31% | 92.31% | −18.62 mm | −0.74 mm |
+| Gap infill | 96.85% | 96.85% | +15.30 mm | −0.31 mm |
+| Sparse infill | 98.18% | 98.18% | −8.23 mm | −0.27 mm |
+| Top surface | 99.30% | 99.30% | +3.22 mm | +0.10 mm |
+
+The readings show a tradeoff. The mismatch fell by 34.32 mm² and
+retraction counts agree. The absolute errors in extrusion distance,
+filament use and travel grew. Of the 47,516.36 mm² deposited by both
+listings, 575.65 mm² carries different roles. Some entire hull strips
+change roles when the lower sparse boundary touches them. Layer 35 has
+about 69 mm of buried solid here and 70 mm of floating shell in Studio.
+The largest total footprint differences are still on bridge layers
+20 (37.0 mm²) and 70 (28.7 mm²).
+
+#### How to inspect this pass
+
+1. **Narrow strokes** exposes the [bead generator](../crates/slicer/src/solid/bands.rs)
+   shared by [buried solids](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillConcentricInternal.cpp#L12-L94)
+   and [floating shells](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillFloatingConcentric.cpp#L879-L939).
+   The [outline](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Arachne/WallToolPaths.cpp#L440-L540)
+   is opened and closed before constructing segment bisectors. The
+   Rust implementation pairs outer beads, fits the centre, follows
+   short bends and stitches paths by inset. It uses a reduced transition
+   model and a micrometre output grid. Of 568 islands, 529 used variable
+   widths, 9 took the offset fallback and 30 fell below the feature or
+   area threshold. No layer below, placement or travel setting enters
+   this stage.
+2. **Solid strokes** assigns support roles. For long edges the generator
+   checks the footprint of actual sparse strands below before substituting
+   transverse strokes. On this run five islands needed that fallback
+   (layers 73, 75, 79, 83 and 87), down from 18 with the sparse mask
+   alone. The export span limit is unchanged.
+3. **Shell seams** clips the ends of the thick polylines. **Order paths**
+   tests [Studio's greedy traversal of openings](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ShortestPath.hpp#L28-L40)
+   inside each independent buried island. It keeps both visit endpoints,
+   checks the links to its neighbours and preserves floating inset order.
+   The supported start policy and the choice to keep the nearest local
+   seam differ from Studio in some cases.
+
+Travel includes the wipe and lift paths. The endpoint gaps alone total
+21,453.27 mm here and 21,721.90 mm in Studio. The additional distance
+beyond those gaps differs by +513.89 mm. The independent reader sees
+308 spiral lifts here and 289 in Studio. It attributes 2,291 mm less
+travel to layer changes, 1,316 mm less from gap infill to inner walls,
+937 mm more from outer to inner walls and 850 mm more from outer walls
+to gap infill. Matching retraction counts does not establish that the
+retractions occur at the same locations.
+
+The same [comparison commands](../README.md#comparing-a-reference-slice)
+and layer selection as below reproduce this measurement. The saved
+X1C export and the comparison run agreed on footprint totals, travel
+and retraction counts. All 2,585 bridge lines had both landings.
+Independent checks counted 103,411 deposits and 2,199 wipes, including
+1,891 sloped and 308 spiral lifts. There were no detached or cantilever
+layers. The longest sampled unsupported fill span was 12.993 mm and
+the plan reported 13.001 mm. The export passed its offline gates.
+Firmware effects for 440 vendor commands remain opaque. No print was sent.
+
+### Matched surfaces, bridges and gap fill
+
+This iteration uses the [bridge port](#studio-bridge-generation) below as
+its baseline. We kept Studio's matched listing, aligned seams, 15% sparse
+Rectilinear at 0°, 15% infill overlap and Auto lift. The independent
+reader measures the model body at the same 240 physical layer heights.
+Each footprint percentage is the sum of intersection areas divided by
+the sum of union areas, using the [same bead reconstruction](#deposited-geometry)
+for both listings. The Studio column compares the reference to itself.
+
+| Model body | Bridge port | This iteration | Studio 02.09.02.62 |
+| --- | ---: | ---: | ---: |
+| Footprint overlap | 96.33% | 98.96% | 100% |
+| Area covered by only one listing | 1,774.09 mm² | 499.22 mm² | 0 mm² |
+| Common area assigned different roles | 4,282.95 mm² | 574.71 mm² | 0 mm² |
+| Extruding path | 116,916.30 mm | 119,215.11 mm | 119,052.25 mm |
+| Filament | 3,794.43 mm | 3,860.51 mm | 3,861.36 mm |
+| Travel | 28,154.48 mm | 28,715.15 mm | 28,730.06 mm |
+| Retraction pairs | 1,973 | 2,202 | 2,199 |
+| Bridge path | 4,351.20 mm | 4,876.70 mm | 4,923.82 mm |
+| Bridge filament | 196.44 mm | 223.38 mm | 226.35 mm |
+
+| Footprint overlap with Studio | Bridge port | This iteration | Area in only one footprint for this role |
+| --- | ---: | ---: | ---: |
+| Outer wall | 98.75% | 98.86% | 156.35 mm² |
+| Inner wall | 92.16% | 98.91% | 146.99 mm² |
+| Overhang wall | 78.87% | 79.34% | 20.39 mm² |
+| Gap infill | 88.03% | 96.85% | 109.08 mm² |
+| Sparse infill | 91.31% | 98.18% | 137.88 mm² |
+| Internal solid infill | 50.63% | 88.25% | 772.02 mm² |
+| Floating vertical shell | 31.16% | 71.59% | 712.07 mm² |
+| Bridge | 68.86% | 89.94% | 206.28 mm² |
+| Top surface | 37.73% | 99.30% | 15.02 mm² |
+| Bottom surface | 16.59% | 92.31% | 15.26 mm² |
+
+Role differences can include material covered by another role in the
+other listing. Summing that column double counts some changes. Across
+all features we cover 47,494.64 mm² together, 197.71 mm² only here and
+301.52 mm² only in Studio.
+
+#### How the stages changed
+
+- [Contour closing](../crates/slicer/src/geometry.rs) precedes wall offsets.
+  [Top wall limits](../crates/slicer/src/classic/top.rs) read the first
+  loop and neighbouring contours. The [surface stages](../crates/slicer/src/skin/surfaces.rs)
+  keep exposed top and bottom faces separate from covered solid, even
+  where reinforcement and small infill regions make the layer solid.
+  This accounts for a large part of the change in feature labels.
+- [Top lines](../crates/slicer/src/skin/monotonic.rs) retain residual
+  gap tracks. [Bottom and solid rows](../crates/slicer/src/solid/continuity.rs)
+  fit a grid to each island. Their fitted widths and continuous chains
+  survive routing. The [monotonic order](../crates/slicer/src/skin/traversal.rs)
+  resolves splits and merges deterministically. Vertical strips that fit
+  one bead can use a variable width centreline. Wider strips still use
+  concentric offsets, so this covers only part of Studio's variable
+  width behaviour.
+- [Bridge generation](../README.md#bridges) uses directed lower guides,
+  preceding solid and sparse masks, and prior bridge footprints. Landing
+  checks can read actual accepted tracks on the layer below. The local
+  tie-break for ambiguous directions and the guard against turning
+  parallel to the guides can choose different angles from Studio.
+- [Gap axes](../crates/slicer/src/classic/axis.rs) now follow the sole
+  unvisited branch at a junction, matching [Studio's traversal](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Geometry/MedialAxis.cpp#L543-L586).
+  Changing that traversal alone moved gap infill from
+  1,294 to 1,641 runs (Studio 1,579). Which branches survive changes
+  the footprint subtracted from the remaining fill and the guides on
+  later layers. Routing, retraction and G-code consume the new paths
+  through their existing inputs.
+- [Shell seams](../crates/slicer/src/solid/floating.rs) use [Studio's supported runs](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillFloatingConcentric.cpp#L505-L602)
+  for partially supported floating loops. The first loop starts at the
+  longest run, later loops at a nearby run. We keep the nearest local
+  start for fully supported loops. This removed three more retractions
+  and 6.62 mm of travel. The total travel difference grew from 8.29 mm
+  to 14.91 mm while the number of excess retractions fell from six to three.
+
+#### Remaining differences
+
+Layer 39 now has 97.74% bridge overlap. The largest areas covered by
+only one slicer are on layers 20 (37.0 mm²) and 70 (28.7 mm²).
+On layer 20 the dominant bridge angles are 18° here and 10° in Studio.
+On layer 188 they are 84° and 107°. The differing paths on layer 188
+also change the supports for 189. Floating shells and internal solids
+remain the largest feature disagreements.
+
+Travel is 14.91 mm shorter in total. The listing reader assigns 2,254 mm
+less to layer changes and 1,253 mm less to gap-to-inner-wall transfers.
+It finds 971 mm more from outer to inner walls and 862 mm more from outer
+walls to gap infill. These and other changes offset one another. Inspect
+`transfers_by_feature` in the [comparison](../README.md#comparing-a-reference-slice)
+to distinguish the routes. The two files also have different segmentation
+and arc use, with 107,867 and 50,119 deposition moves respectively.
+
+To reproduce, use the same matched reference and run the comparison with
+`SLICER_COMPARE_GEOMETRY=1` and layers `1 2 3 4 20 29 30 39 40 43 70 71 75
+78 89 99 184 187 188 189 190 191 192 193 194 195 240`. The selection
+limits polygon details only. Compare the saved export again with
+`--listings`. Both reads agreed on the geometry totals, travel and
+retraction counts. All 2,588 bridge moves passed the landing check.
+The independent island reader found no detached or cantilever layers
+and a maximum reach of 0.868 mm. The independent retraction reader
+matched 2,202 wipes, 1,900 sloped lifts and 302 spiral lifts.
+The X1C export passed the offline gates. Replay leaves 440 vendor
+command effects opaque. This revision has not been printed.
+
 ### Studio bridge generation
 
 The baseline is `cd782d1`. Both slicer revisions used the same STL and

@@ -133,7 +133,15 @@ impl OptionEditor for OptionKey {
             Self::FirstFillSpeed => field("First bottom fill (0 = auto)", "mm/s", 5.0, 0.0, 1000.0, 0),
             Self::WallSpeed => field("Outer walls", "mm/s", 5.0, 1.0, 1000.0, 0),
             Self::GapSpeed => field("Gap infill (0 = off)", "mm/s", 5., 0., 1000., 0),
+            Self::SliceClosingRadius => field("Slice gap closing radius", "mm", 0.001, 0., 1., 3),
             Self::GapFilter => field("Minimum gap path", "mm", 0.1, 0., 100., 2),
+            Self::SingleTopWall => field("One wall on top", "", 1., 0., 2., 0),
+            Self::SingleFirstWall => field("One wall on layer one", "", 1., 0., 1., 0),
+            Self::MonotonicSubTop => field("Monotonic sub-top", "", 1., 0., 1., 0),
+            Self::MonotonicBottom => field("Monotonic bottom", "", 1., 0., 1., 0),
+            Self::MonotonicTop => field("Monotonic top lines", "", 1., 0., 1., 0),
+            Self::MinimumSparseArea => field("Minimum sparse area", "mm²", 1., 0., 1000., 3),
+            Self::TopAreaThreshold => field("Top area threshold", "%", 10., 0., 500., 0),
             Self::ThinWalls => field("Detect thin walls (0 = off)", "", 1., 0., 1., 0),
             Self::InfillSpeed => field("Sparse infill", "mm/s", 5.0, 1.0, 1000.0, 0),
             Self::BridgeAngle => field("Bridge angle (0 = auto)", "°", 1., 0., 180., 0),
@@ -227,6 +235,14 @@ impl OptionEditor for OptionKey {
             Self::ApproachLift | Self::StartupPrime | Self::ParkLift => OptionGroup::Lifecycle,
             Self::InfillConnectionLength
             | Self::ThinWalls
+            | Self::SingleTopWall
+            | Self::SingleFirstWall
+            | Self::TopAreaThreshold
+            | Self::SliceClosingRadius
+            | Self::MinimumSparseArea
+            | Self::MonotonicBottom
+            | Self::MonotonicSubTop
+            | Self::MonotonicTop
             | Self::GapFilter
             | OptionKey::Walls
             | OptionKey::Infill
@@ -302,6 +318,23 @@ impl OptionEditor for OptionKey {
     }
 
     fn format(self, o: &PrintOptions) -> String {
+        if self == Self::SingleTopWall {
+            return match o.planning.classic.unwrap_or_default().top_one_wall {
+                slicer::TopOneWall::Off => "Off",
+                slicer::TopOneWall::All => "All tops",
+                slicer::TopOneWall::Topmost => "Topmost",
+            }
+            .to_owned();
+        }
+        if matches!(
+            self,
+            Self::SingleFirstWall
+                | Self::MonotonicTop
+                | Self::MonotonicBottom
+                | Self::MonotonicSubTop
+        ) {
+            return if self.get(o) > 0. { "On" } else { "Off" }.to_owned();
+        }
         format!("{} {}", self.value_text(o), self.unit(o)).trim_end().to_owned()
     }
 

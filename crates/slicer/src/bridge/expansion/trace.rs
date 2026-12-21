@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Bambu Studio v02.09.02.62, construct_anchored_polygon, PrintObject.cpp
 //! 3264–3431. Use horizontal sections in the local bridge frame.
-use super::{BridgeDirection, Line, Regions, Segment, bounds, geometry};
-use crate::Ring;
+use super::{Line, Regions, Segment, Sweep, bounds};
+use crate::{Point, Ring, geometry::FinePolygons};
 use pipeline::Result;
 
 struct Trace {
@@ -23,7 +23,7 @@ impl Trace {
     fn push(&mut self, section: Segment, p: i64) {
         for (side, next) in [&mut self.left, &mut self.right].into_iter().zip(section) {
             let prev = *side.last().unwrap();
-            if (next[0] - prev[0]).pow(2) + p * p >= 36 * p * p {
+            if i128::from(next[0] - prev[0]).pow(2) >= 35 * i128::from(p).pow(2) {
                 side.push([prev[0], prev[1] + p / 2]);
                 side.push([next[0], next[1] - p / 2]);
             }
@@ -59,23 +59,33 @@ pub(super) fn construct(
     area: &Regions,
     anchors: &[Segment],
     line: Line,
-    axis: BridgeDirection,
-) -> Result<Regions> {
-    let frame = axis.frame();
-    let area = frame.project_area(area);
+    sweep: Sweep,
+) -> Result<FinePolygons> {
+    // Studio traces increasing X after rotation by PI/2 − bearing.
+    // Our horizontal sections therefore advance opposite the raster normal.
+    let frame = sweep.axis.frame().reversed(!sweep.reverse);
+    // Quantizing either set of edges to whole micrometres before the
+    // strict exterior comparison can select a different anchor.
+    let scale = FinePolygons::UNITS_PER_UM;
+    let project = |point: Point| frame.project(point.map(|v| v * scale));
+    let area: Regions = area
+        .iter()
+        .map(|r| r.iter().copied().map(project).collect())
+        .collect();
     let [[_, lo], [_, hi]] = bounds(&area);
     let edges: Vec<_> = super::edges(&area).collect();
-    let anchors: Vec<_> = anchors
-        .iter()
-        .map(|s| s.map(|p| frame.project(p)))
-        .collect();
-    let p = line.pitch_um;
+    let anchors: Vec<_> = anchors.iter().map(|s| s.map(project)).collect();
+    let p = line.pitch_um * scale;
+    let width = line.width_um * scale;
     if (hi - lo) / p >= 100_000 {
         return Err("Too many bridge sections".into());
     }
     let mut traces: Vec<Trace> = vec![];
     let mut polygons = vec![];
-    for y in (lo..hi).step_by(p as usize) {
+    // Studio keeps only intervals whose midpoint is strictly inside.
+    // The sample on the minimum extent is tangent (or lies exactly on a
+    // horizontal edge). Counting it adds a full pitch on flat banks.
+    for y in (lo + p..hi).step_by(p as usize) {
         let stops = crossings(&anchors, y);
         let mut sections: Vec<Segment> = vec![];
         for &[mut a, mut b] in crossings(&edges, y).as_chunks::<2>().0 {
@@ -86,10 +96,10 @@ pub(super) fn construct(
             // bead width. Overlapping extensions form a single section.
             let low = stops.partition_point(|&x| x < a);
             if low > 0 {
-                a = stops[low - 1] - line.width_um;
+                a = stops[low - 1] - width;
             }
             if let Some(x) = stops.get(stops.partition_point(|&x| x <= b)) {
-                b = x + line.width_um;
+                b = x + width;
             }
             if let Some([left, right]) = sections.last_mut()
                 && right[0] >= a
@@ -113,9 +123,71 @@ pub(super) fn construct(
         traces = next;
     }
     polygons.extend(traces.into_iter().map(|t| t.finish(0)));
-    let mut out = geometry::normalize(&polygons)?;
-    for point in out.iter_mut().flatten() {
-        *point = frame.restore(*point)
+    FinePolygons::from_sections(&polygons, |p| frame.restore(p))
+}
+
+// Adapt the coverage and longest-span ranking of Studio's
+// BridgeDetector::detect_angle to the sparse contact lines. Only used if
+// no angular window won a majority. Measure coverage of the original
+// sections, excluding extra length travelled to reach either bank.
+pub(super) fn choose(
+    area: &Regions,
+    anchors: &[Segment],
+    line: Line,
+    candidates: &[Sweep],
+) -> Result<Sweep> {
+    if candidates.len() == 1 {
+        return Ok(candidates[0]);
     }
-    geometry::normalize(&out)
+    let mut scores = Vec::new();
+    let pitch = line.pitch_um;
+    for &sweep in candidates {
+        let frame = sweep.axis.frame();
+        let body = frame.project_area(area);
+        let [[_, lo], [_, hi]] = bounds(&body);
+        if (hi - lo) / pitch >= 100_000 {
+            return Err("Too many bridge sections".into());
+        }
+        let edges: Vec<_> = super::edges(&body).collect();
+        let stops: Vec<_> = anchors
+            .iter()
+            .map(|s| s.map(|p| frame.project(p)))
+            .collect();
+        // Subtract unsupported length from the same material for every
+        // direction. A finite raster has a different number of rows at
+        // each angle even when both directions span the whole region.
+        let mut missing = 0i128;
+        let mut observed = false;
+        let mut longest = 0;
+        for y in (lo + pitch / 2..hi).step_by(pitch as usize) {
+            let contacts = crossings(&stops, y);
+            for &[a, b] in crossings(&edges, y).as_chunks::<2>().0 {
+                let left = contacts.partition_point(|&x| x < a);
+                let right = contacts.partition_point(|&x| x <= b);
+                if a >= b {
+                    continue;
+                }
+                if left == 0 || right == contacts.len() {
+                    missing += i128::from(b - a);
+                } else {
+                    observed = true;
+                    for pair in contacts[left - 1..=right].array_windows::<2>() {
+                        longest = longest.max(pair[1] - pair[0]);
+                    }
+                }
+            }
+        }
+        if observed {
+            scores.push((missing, longest, sweep));
+        }
+    }
+    let Some(least) = scores.iter().map(|s| s.0).min() else {
+        return Ok(candidates[0]);
+    };
+    Ok(scores
+        .into_iter()
+        .filter(|s| s.0 - least < i128::from(pitch))
+        .min_by_key(|s| s.1)
+        .unwrap()
+        .2)
 }

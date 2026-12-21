@@ -12,8 +12,12 @@ use viewport::Feature;
 pub(crate) enum Selection {
     Geometry(Feature),
     Direction,
+    OuterLoops,
+    TopWallLimits,
     WallOffsets,
+    ClassicFill,
     WallNesting,
+    IslandOrder,
     SeamVisibility,
     SeamCandidates,
     SeamScores,
@@ -22,9 +26,12 @@ pub(crate) enum Selection {
     WallStarts,
     Split,
     Reinforce,
+    SurfaceTypes,
     ShellSeams,
     BridgeCandidates,
     BridgeGuideLines,
+    GuideContours,
+    InfillContours,
     BridgeGuides,
     BridgeAreas,
     BridgeDraft,
@@ -62,6 +69,7 @@ pub(crate) enum Selection {
     Job,
     Shells,
     WallBands,
+    WallBeads,
     Islands,
     Landings,
     Validation,
@@ -95,10 +103,19 @@ use Selection::*;
 impl Selection {
     pub(super) fn port<'a>(self, r: &'a Report, b: &'a Branch) -> &'a Node {
         match self {
-            Geometry(f @ (Feature::BridgeRim | Feature::NarrowArea)) => node(b, f),
+            Geometry(
+                f @ (Feature::SliceClosing
+                | Feature::GapInterior
+                | Feature::BridgeRim
+                | Feature::NarrowArea),
+            ) => node(b, f),
             Geometry(f) => f.regions(b).map_or_else(|| node(b, f), |p| &p.node),
             Direction => &b.direction.node,
+            OuterLoops => &b.top_walls.as_ref().unwrap().outer.node,
+            TopWallLimits => &b.top_walls.as_ref().unwrap().zones.node,
             WallOffsets => &b.perimeters.node,
+            ClassicFill => &b.classic_fill.as_ref().unwrap().node,
+            IslandOrder => &b.island_order.as_ref().unwrap().node,
             WallNesting => &b.wall_nesting.as_ref().unwrap().node,
             SeamVisibility => &b.seams.as_ref().unwrap().visibility.node,
             SeamCandidates => &b.seams.as_ref().unwrap().candidates.node,
@@ -109,8 +126,19 @@ impl Selection {
             Split => &b.fill_areas.node,
             ShellSeams => &b.solids.seamed.node,
             Reinforce => &b.vertical_shell.as_ref().unwrap().areas.node,
+            SurfaceTypes => &b.surfaces.as_ref().unwrap().node,
             BridgeCandidates => &b.bridges.as_ref().unwrap().candidates.node,
             BridgeGuideLines => &b.bridges.as_ref().unwrap().guide_lines.node,
+            GuideContours => {
+                &b.bridges
+                    .as_ref()
+                    .unwrap()
+                    .guide_contours
+                    .as_ref()
+                    .unwrap()
+                    .node
+            }
+            InfillContours => &b.sparse_contours.as_ref().unwrap().node,
             BridgeGuides => &b.bridges.as_ref().unwrap().guides.node,
             AirDraft => &b.bridges.as_ref().unwrap().air_draft.node,
             BridgeDraft => b
@@ -163,6 +191,7 @@ impl Selection {
             Job => &r.plan.job.node,
             Shells => &b.support.as_ref().unwrap().mesh.node,
             WallBands => &b.wall_bands.as_ref().unwrap().node,
+            WallBeads => &b.wall_beads.as_ref().unwrap().node,
             Islands => &b.support.as_ref().unwrap().islands.node,
             Landings => &r.plan.landings.node,
             Validation => &r.plan.validation.node,
@@ -204,15 +233,23 @@ impl Selection {
 
     fn label(self, r: &Report, b: &Branch) -> String {
         match self {
+            Geometry(Feature::Interior) if b.classic_fill.is_some() => "Project fill".into(),
+            ClassicFill => "Classic fill".into(),
             Geometry(Feature::Interior) if b.raw_interior.node.id != b.interior.node.id => {
                 "Infill overlap".into()
             }
             Geometry(Feature::Walls) if b.raw_walls.node.id != b.walls.node.id => "Simplify walls".into(),
+            OuterLoops => "Outer loops".into(),
+            TopWallLimits => "Top limits".into(),
+            WallOffsets if b.top_walls.is_some() => "Inner walls".into(),
+            Geometry(Feature::Walls) if b.top_walls.is_some() => "Wall paths".into(),
             WallOffsets | Geometry(Feature::Walls) if b.strength.walls == 1 => "1 wall".into(),
             WallOffsets | Geometry(Feature::Walls) => format!("{} walls", b.strength.walls),
             Geometry(Feature::Infill) => format!("{}% infill", b.strength.density.percent()),
             BridgeCandidates => "Bridge seeds".into(),
             BridgeGuideLines => "Guide lines".into(),
+            GuideContours => "Guide contours".into(),
+            InfillContours => "Sparse contours".into(),
             BridgeGuides => "Sparse guides".into(),
             BridgeDraft => "Internal rows".into(),
             AirDraft => "Air rows".into(),
@@ -551,18 +588,50 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         }
         cards.push((extra, 1, start));
     };
+    if b.sparse_contours.is_some() {
+        insert_before(Geometry(ConnectedInfill), InfillContours);
+    }
+    if b.top_walls.is_some() {
+        let walls = if b.raw_walls.node.id != b.walls.node.id {
+            WallOffsets
+        } else {
+            Geometry(Walls)
+        };
+        insert_before(walls, OuterLoops);
+        insert_before(walls, TopWallLimits);
+    }
     if b.bridges.is_some() {
         insert_before(BridgeAreas, BridgeCandidates);
         insert_before(BridgeAreas, BridgeGuideLines);
+        if b.bridges
+            .as_ref()
+            .is_some_and(|p| p.guide_contours.is_some())
+        {
+            insert_before(BridgeAreas, GuideContours);
+        }
         insert_before(BridgeAreas, BridgeGuides);
         insert_before(Geometry(InternalBridge), BridgeDraft);
+    }
+    if b.bottom_draft.is_some() {
+        insert_before(Geometry(BottomSkin), Geometry(BottomRows));
+    }
+    if b.top_raster.is_some() {
+        insert_before(Geometry(TopSkin), Geometry(TopMaterial));
+        insert_before(Order, Geometry(TopResidual));
+        insert_before(Order, Geometry(TopGaps));
     }
     if b.solids.rims.is_some() {
         insert_before(Geometry(SparseArea), Geometry(BridgeRim));
     }
     if b.solids.areas.is_some() {
         insert_before(Geometry(TopArea), Geometry(NarrowArea));
+        if b.solids.bands.is_some() {
+            insert_before(Order, Geometry(NarrowStrokes));
+        }
         insert_before(Order, Geometry(Concentric));
+        if b.solids.sub_top.is_some() {
+            insert_before(Order, Geometry(SubTop));
+        }
         insert_before(Order, Geometry(SolidContinuity));
     }
     if b.solids.detect_floating {
@@ -574,19 +643,28 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
     if b.internal_regions.is_some() {
         insert_before(Order, Geometry(InternalRegions));
     }
+    if b.island_order.is_some() {
+        insert_before(Order, IslandOrder);
+    }
     if b.wall_nesting.is_some() {
         insert_before(Order, WallNesting);
     }
     if let Some(&(_, _, row)) = cards.iter().find(|c| c.0 == BridgeDraft) {
         cards.push((AirDraft, 2, row));
     }
-    if b.vertical_shell.is_some() {
-        for (_, _, row) in &mut cards {
-            if *row >= 3 {
-                *row += 2;
-            }
+    let mut at = cards.iter().find(|c| c.0 == Split).unwrap().2 + 1;
+    let extra = usize::from(b.vertical_shell.is_some()) * 2 + usize::from(b.surfaces.is_some());
+    for (_, _, row) in &mut cards {
+        if *row >= at {
+            *row += extra;
         }
-        cards.extend([(Geometry(VerticalShell), 0, 3), (Reinforce, 1, 4)]);
+    }
+    if b.vertical_shell.is_some() {
+        cards.extend([(Geometry(VerticalShell), 0, at), (Reinforce, 1, at + 1)]);
+        at += 2;
+    }
+    if b.surfaces.is_some() {
+        cards.push((SurfaceTypes, 1, at));
     }
     if r.plan.planning.elephant_foot_um != 0 {
         for (_, _, row) in &mut cards {
@@ -595,6 +673,14 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
             }
         }
         cards.push((Geometry(Footprint), 0, 1));
+    }
+    if b.slice_closing.is_some() {
+        for (key, _, row) in &mut cards {
+            if *row > 0 || *key == Geometry(Regions) {
+                *row += 1;
+            }
+        }
+        cards.push((Geometry(SliceClosing), 1, 0));
     }
     if r.plan.planning.machine.speed.overhang_wall_mm_s.is_some() {
         let start = cards.iter().find(|c| c.0 == Speed).unwrap().2;
@@ -654,7 +740,7 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
     };
     for (_, _, row) in &mut cards {
         if *row >= start {
-            *row += 1 + rows;
+            *row += 1 + rows + usize::from(b.wall_beads.is_some());
         }
     }
     if b.seams.is_some() {
@@ -670,15 +756,21 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         cards.push((WallBands, 0, start + rows - 1));
     }
     cards.push((WallStarts, 1, start + rows));
-    if b.gap_fill.is_some() {
+    if b.wall_beads.is_some() {
+        cards.push((WallBeads, 1, start + rows + 1));
+    }
+    if GapStarts.enabled(b) {
         cards.push((Geometry(GapStarts), 2, start + rows));
+    }
+    if b.gap_fill.is_some() {
         let at = cards.iter().find(|c| c.0 == Geometry(Interior)).unwrap().2;
         for (_, _, row) in &mut cards {
             if *row >= at {
-                *row += 2;
+                *row += 3;
             }
         }
         cards.extend([
+            (ClassicFill, 1, at + 2),
             (Geometry(GapAreas), 0, at),
             (Geometry(GapAxes), 1, at),
             (Geometry(GapPaths), 0, at + 1),
@@ -747,7 +839,12 @@ fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
             match (into.key, from.key) {
                 (
                     Plate,
-                    Order | Other | RouteCandidates | SelectRoutes | Geometry(Feature::SolidPaths),
+                    Order
+                    | Other
+                    | RouteCandidates
+                    | SelectRoutes
+                    | WallBeads
+                    | Geometry(Feature::SolidPaths),
                 )
                 | (RouteCandidates, Order) => {}
                 (Plate | RouteCandidates, _) => return,
@@ -787,6 +884,9 @@ fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
                         visible.insert(other.node.id, Some(card));
                     }
                     if let Some(other) = &branch.infill_links {
+                        visible.insert(other.node.id, Some(card));
+                    }
+                    if let Some(other) = &branch.wall_beads {
                         visible.insert(other.node.id, Some(card));
                     }
                     if let Some(other) = &branch.wall_bands {
@@ -1028,8 +1128,12 @@ impl Slicer {
                                 key,
                                 Geometry(_)
                                     | Direction
+                                    | OuterLoops
+                                    | TopWallLimits
                                     | WallOffsets
+                                    | ClassicFill
                                     | WallNesting
+                                    | IslandOrder
                                     | SeamCandidates
                                     | SeamVisibility
                                     | SeamScores
@@ -1038,9 +1142,12 @@ impl Slicer {
                                     | WallStarts
                                     | Split
                                     | Reinforce
+                                    | SurfaceTypes
                                     | ShellSeams
                                     | BridgeCandidates
                                     | BridgeGuideLines
+                                    | GuideContours
+                                    | InfillContours
                                     | BridgeGuides
                                     | AirDraft
                                     | BridgeDraft
@@ -1052,6 +1159,7 @@ impl Slicer {
                                     | InfillCrossings
                                     | InfillLinks
                                     | WallBands
+                                    | WallBeads
                                     | Islands
                                     | Schedule
                             )
@@ -1276,10 +1384,21 @@ mod tests {
         o.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10];
         o.seam = slicer::Seam::Aligned;
         o.wall_resolution.max_deviation_um = 12;
+        o.slice_closing_radius_um = 49;
         o.elephant_foot_um = 150;
         o.bridges.enabled = true;
         o.vertical_shell = slicer::VerticalShell::Enabled;
-        o.classic = Some(Default::default());
+        o.classic = Some(slicer::ClassicSettings {
+            top_one_wall: slicer::TopOneWall::All,
+            ..Default::default()
+        });
+        o.surfaces = Some(slicer::SurfaceSettings {
+            monotonic_lines: true,
+            monotonic_bottom: true,
+            monotonic_sub_top: true,
+            ..Default::default()
+        });
+        o.machine.speed.gap_mm_s = 250;
         o.detect_narrow_internal_solid_infill = true;
         o.detect_floating_vertical_shell = true;
         o.reduce_infill_retraction = true;
@@ -1333,12 +1452,18 @@ mod tests {
         let wires = edges(&r, &r.plan.branches[0], &cards);
         let linked = |a, b| wires.iter().any(|(from, to)| from.key == a && to.key == b);
         assert!(!linked(Plate, PlateLayout));
+        assert!(linked(Geometry(Contours), Geometry(SliceClosing)));
+        assert!(linked(Geometry(SliceClosing), Geometry(Regions)));
         assert!(linked(Geometry(Regions), PlateLayout));
         assert!(!linked(Geometry(Footprint), PlateLayout));
         assert!(!linked(PlateLayout, Gcode));
         assert!(linked(Travel, Landings));
         assert!(linked(Travel, ExposedTops));
-        assert!(linked(Geometry(Regions), LocalTops));
+        assert!(!linked(Geometry(Regions), LocalTops));
+        assert!(linked(Geometry(Regions), Split));
+        assert!(linked(Geometry(Interior), SurfaceTypes));
+        assert!(linked(OuterLoops, TopWallLimits));
+        assert!(linked(TopWallLimits, WallOffsets));
         assert!(linked(Geometry(TopSkin), LocalTops));
         assert!(linked(LocalTops, ExposedTops));
         assert!(!linked(Travel, LocalTops));
@@ -1359,8 +1484,17 @@ mod tests {
         assert!(linked(Geometry(GapAxes), Geometry(GapPaths)));
         assert!(linked(Geometry(GapPaths), Geometry(GapCoverage)));
         assert!(linked(Geometry(GapCoverage), Geometry(GapInterior)));
-        assert!(linked(Geometry(GapInterior), Geometry(Interior)));
+        assert!(linked(Geometry(GapInterior), ClassicFill));
+        assert!(linked(ClassicFill, Geometry(Interior)));
+        assert!(linked(ClassicFill, Geometry(VerticalShell)));
         assert!(linked(Geometry(GapPaths), Geometry(GapStarts)));
+        assert!(linked(Geometry(BottomArea), Geometry(BottomRows)));
+        assert!(linked(Geometry(BottomRows), Geometry(BottomSkin)));
+        assert!(linked(Geometry(TopArea), Geometry(TopMaterial)));
+        assert!(linked(Geometry(TopMaterial), Geometry(TopSkin)));
+        assert!(linked(Geometry(TopSkin), Geometry(TopResidual)));
+        assert!(linked(Geometry(TopResidual), Geometry(TopGaps)));
+        assert!(linked(Geometry(TopGaps), Geometry(GapStarts)));
         assert!(linked(WallStarts, Geometry(GapStarts)));
         assert!(linked(Geometry(GapStarts), Order));
         assert!(linked(Geometry(GapStarts), Islands));
@@ -1368,6 +1502,10 @@ mod tests {
         assert!(linked(Geometry(Walls), WallBands));
         assert!(linked(WallBands, Islands));
         assert!(linked(WallBands, WallStarts));
+        assert!(linked(WallStarts, WallBeads));
+        assert!(linked(WallBeads, Islands));
+        assert!(linked(WallBeads, Plate));
+        assert!(!linked(WallBeads, Order));
         assert!(linked(Geometry(Walls), SeamCandidates));
         assert!(linked(Geometry(Regions), SeamScores));
         assert!(linked(SeamVisibility, SeamScores));
@@ -1399,16 +1537,22 @@ mod tests {
         assert!(!linked(Order, Islands));
         assert!(!linked(Islands, Plate));
         assert!(linked(Split, Geometry(VerticalShell)));
-        assert!(linked(Geometry(GapInterior), Geometry(VerticalShell)));
+        assert!(linked(Geometry(Interior), Geometry(VerticalShell)));
         assert!(linked(Split, Reinforce));
         assert!(linked(Geometry(VerticalShell), Reinforce));
-        assert!(linked(Reinforce, BridgeAreas));
+        assert!(linked(Reinforce, SurfaceTypes));
+        assert!(linked(SurfaceTypes, BridgeAreas));
         assert!(!linked(Split, BridgeAreas));
         assert!(linked(BridgeAreas, Geometry(BridgeRim)));
         assert!(linked(Geometry(BridgeRim), Geometry(SparseArea)));
         assert!(linked(Geometry(BridgeRim), Geometry(NarrowArea)));
-        assert!(linked(Geometry(NarrowArea), Geometry(Concentric)));
+        assert!(linked(Geometry(NarrowArea), Geometry(NarrowStrokes)));
+        assert!(linked(Geometry(NarrowStrokes), Geometry(Concentric)));
+        assert!(!linked(Geometry(ConnectedInfill), Geometry(NarrowStrokes)));
+        assert!(linked(Geometry(ConnectedInfill), Geometry(Concentric)));
         assert!(linked(Geometry(Concentric), Geometry(SolidContinuity)));
+        assert!(linked(Geometry(NarrowArea), Geometry(SubTop)));
+        assert!(linked(Geometry(SubTop), Geometry(SolidContinuity)));
         assert!(linked(Geometry(Walls), Geometry(SolidContinuity)));
         assert!(linked(Geometry(SolidContinuity), ShellSeams));
         assert!(linked(Geometry(ConnectedInfill), ShellSeams));
@@ -1418,9 +1562,16 @@ mod tests {
         assert!(linked(Geometry(SolidPaths), Islands));
         assert!(!linked(Geometry(SolidPaths), Order));
         assert!(linked(Geometry(Regions), BridgeCandidates));
+        // Air bridges inspect banks before expansion. Internal bridges
+        // and sparse guides still read the post-expansion partition.
         assert!(linked(Reinforce, BridgeCandidates));
+        assert!(linked(SurfaceTypes, BridgeCandidates));
         assert!(linked(BridgeCandidates, BridgeGuideLines));
         assert!(linked(BridgeGuideLines, BridgeGuides));
+        assert!(linked(BridgeGuideLines, GuideContours));
+        assert!(linked(GuideContours, BridgeGuides));
+        assert!(linked(Geometry(Infill), InfillContours));
+        assert!(linked(InfillContours, Geometry(ConnectedInfill)));
         assert!(linked(BridgeGuides, BridgeAreas));
         assert!(linked(BridgeCandidates, BridgeAreas));
         assert!(!linked(Geometry(ConnectedInfill), BridgeAreas));
@@ -1435,7 +1586,8 @@ mod tests {
         assert!(linked(Geometry(ConnectedInfill), Islands));
         assert!(linked(Geometry(InternalBridge), Order));
         assert!(linked(Geometry(Regions), Geometry(Footprint)));
-        assert!(linked(Geometry(Footprint), WallOffsets));
+        assert!(linked(Geometry(Footprint), OuterLoops));
+        assert!(linked(OuterLoops, WallOffsets));
         assert!(linked(Geometry(Regions), Geometry(BottomMask)));
         assert!(!linked(Geometry(Footprint), Geometry(BottomMask)));
         assert!(linked(WallOffsets, Geometry(Walls)));
@@ -1505,6 +1657,40 @@ mod tests {
     }
 
     #[test]
+    fn studio_island_order_is_local_to_slice_contours() {
+        let s = slicer::Slicer::default();
+        let mut plate = mesh::Plate::default();
+        plate
+            .add("a", mesh::Mesh::cuboid([0.; 3], [10., 10., 2.]))
+            .unwrap();
+        let opts = slicer::Planning {
+            routing: slicer::Routing::Studio,
+            ..Default::default()
+        };
+        let plan = s.plan_with(
+            &plate,
+            Default::default(),
+            Default::default(),
+            &Default::default(),
+            opts,
+        );
+        let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
+        let cards = layout(&r);
+        let b = &r.plan.branches[0];
+        let wires = edges(&r, b, &cards);
+        let linked = |a, b| wires.iter().any(|(from, to)| from.key == a && to.key == b);
+        assert!(linked(Geometry(Feature::Regions), IslandOrder));
+        assert!(linked(IslandOrder, Order));
+        assert!(!linked(WallStarts, IslandOrder));
+        assert!(
+            !cards
+                .iter()
+                .any(|c| matches!(c.key, RouteCandidates | SelectRoutes))
+        );
+        let _ = super::super::stage_detail(&r, b, IslandOrder, LayerId(0));
+    }
+
+    #[test]
     fn graph_connects_every_visible_port_and_both_print_inputs() {
         use Feature::*;
         let s = slicer::Slicer::default();
@@ -1537,8 +1723,12 @@ mod tests {
                 assert!(inputs(Split).contains(&Geometry(Interior)));
                 assert_eq!(inputs(Geometry(Infill)), [Geometry(SparseArea), Direction]);
                 assert_eq!(
+                    inputs(InfillContours),
+                    [Geometry(SparseArea), Geometry(Infill)]
+                );
+                assert_eq!(
                     inputs(Geometry(ConnectedInfill)),
-                    [Geometry(Infill), Geometry(SparseArea), Geometry(Walls)]
+                    [Geometry(Infill), InfillContours, Geometry(Walls)]
                 );
                 assert!(inputs(Order).contains(&Geometry(ConnectedInfill)));
                 assert!(!inputs(Order).contains(&Geometry(Infill)));

@@ -38,10 +38,16 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
             .gap_fill
             .as_ref()
             .map_or(&b.perimeters.node, |g| &g.areas.node),
-        Feature::GapAxes | Feature::GapPaths | Feature::GapStarts => {
+        Feature::GapAxes | Feature::GapPaths | Feature::TopGaps | Feature::GapStarts => {
             f.gap_paths(b).map_or(&b.perimeters.node, |p| &p.node)
         }
-        Feature::GapInterior => &b.raw_interior.node,
+        Feature::TopMaterial | Feature::TopResidual => {
+            f.regions(b).map_or(&b.top_skin.node, |p| &p.node)
+        }
+        Feature::GapInterior => b
+            .gap_fill
+            .as_ref()
+            .map_or(&b.raw_interior.node, |g| g.boundary_node()),
         Feature::GapCoverage => b
             .gap_fill
             .as_ref()
@@ -52,11 +58,25 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
             .rims
             .as_ref()
             .map_or(&b.fill_areas.node, |p| &p.node),
+        Feature::SubTop => b
+            .solids
+            .sub_top
+            .as_ref()
+            .map_or(&b.solids.paths.node, |p| &p.node),
         Feature::NarrowArea => b
             .solids
             .areas
             .as_ref()
             .map_or(&b.fill_areas.node, |p| &p.node),
+        Feature::BottomRows => b
+            .bottom_draft
+            .as_ref()
+            .map_or(&b.bottom_skin.node, |d| &d.node),
+        Feature::NarrowStrokes => b
+            .solids
+            .bands
+            .as_ref()
+            .map_or(&b.solids.paths.node, |p| &p.node),
         Feature::Concentric => b
             .solids
             .draft
@@ -69,6 +89,7 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
             &b.solids.areas.as_ref().unwrap().node
         }
         Feature::Contours => &b.cut.node,
+        Feature::SliceClosing => b.slice_closing.as_deref().unwrap_or(&b.regions.node),
         Feature::Regions => &b.regions.node,
         Feature::InternalRegions => b
             .internal_regions
@@ -76,7 +97,9 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
             .map_or(&b.regions.node, |p| &p.node),
         Feature::HopAreas => b.hop_areas.as_ref().map_or(&b.regions.node, |p| &p.node),
         Feature::Footprint => &b.footprint.node,
-        Feature::Walls if b.raw_walls.node.id != b.walls.node.id => &b.walls.node,
+        Feature::Walls if b.raw_walls.node.id != b.walls.node.id => {
+            b.wall_contours.as_ref().map_or(&b.walls.node, |p| &p.node)
+        }
         Feature::Interior if b.raw_interior.node.id != b.interior.node.id => &b.interior.node,
         Feature::Walls | Feature::Interior => &b.perimeters.node,
         Feature::TopMask => &b.top_mask.node,
@@ -84,7 +107,7 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
         Feature::VerticalShell => b
             .vertical_shell
             .as_ref()
-            .map_or(&b.fill_areas.node, |p| &p.mask.node),
+            .map_or(&b.fill_areas.node, |p| &p.partition.node),
         Feature::InternalBridge => b
             .bridges
             .as_ref()
@@ -99,13 +122,19 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
         | Feature::InternalSpan
         | Feature::ExternalSpan => b.bridges.as_ref().map_or_else(
             || {
+                if let Some(faces) = &b.surfaces {
+                    return &faces.node;
+                }
                 b.vertical_shell
                     .as_ref()
                     .map_or(&b.fill_areas.node, |p| &p.areas.node)
             },
             |p| &p.areas.node,
         ),
-        Feature::TopSkin => &b.top_skin.node,
+        Feature::TopSkin => b
+            .top_raster
+            .as_ref()
+            .map_or(&b.top_skin.node, |r| &r.rows.node),
         Feature::BottomSkin => &b.bottom_skin.node,
         Feature::Infill => &b.infill.node,
         Feature::ConnectedInfill => &b.connected_infill.node,
@@ -118,15 +147,23 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
         return Some((Fingerprint::of(&()), 0));
     }
     Some(match f {
+        Feature::GapInterior => {
+            let value = r.raw_interior(b, id)?;
+            (value.fingerprint(), value.len())
+        }
         Feature::GapAreas => {
             let g = run.layer_output(&b.gap_fill.as_ref()?.areas, id)?;
             (g.fingerprint(), g.gaps.len() + g.thin.len())
         }
-        Feature::GapAxes | Feature::GapPaths | Feature::GapStarts => {
+        Feature::GapAxes | Feature::GapPaths | Feature::TopGaps | Feature::GapStarts => {
             let p = run.layer_output(f.gap_paths(b)?, id)?;
             (p.fingerprint(), p.paths.len())
         }
-        Feature::SolidPaths | Feature::SolidContinuity | Feature::Concentric => {
+        Feature::BottomRows
+        | Feature::SolidPaths
+        | Feature::SolidContinuity
+        | Feature::NarrowStrokes
+        | Feature::Concentric => {
             let (paths, hash) = f.shell_paths(r, b, id)?;
             (hash, paths.paths.len())
         }
@@ -143,6 +180,10 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
         Feature::ConnectedInfill => {
             let paths = run.layer_output(&b.connected_infill, id)?;
             (paths.fingerprint(), paths.chains.len())
+        }
+        Feature::SliceClosing => {
+            let event = run.event(b.slice_closing.as_deref()?, Some(id))?;
+            (event.output, run.layer_output(&b.regions, id)?.len())
         }
         Feature::Contours => {
             let value = run.layer_output(&b.contours, id)?;
@@ -241,12 +282,15 @@ impl Previous {
         let prior = old.widths;
         let reason = match f {
             Feature::Contours if old.cut_key != r.event(&b.cut)?.key => "Mesh or cut settings",
+            Feature::SliceClosing if old.cut_key != r.event(&b.cut)?.key => "Mesh or cut settings",
+            Feature::SliceClosing if changed(f) => "Closing radius or wall resolution",
+            Feature::Regions if changed(Feature::SliceClosing) => "Slice closing",
             Feature::Regions if changed(Feature::Contours) => "Contours",
             Feature::GapAreas if changed(f) => "Remaining space between walls",
             Feature::GapAxes if changed(f) => "Medial axes or extrusion widths",
             Feature::GapPaths if changed(f) => "Gap axes or minimum length",
             Feature::GapCoverage if changed(f) => "Accepted paths",
-            Feature::GapStarts if changed(f) => "Gap paths or wall exits",
+            Feature::GapStarts if changed(f) => "Gap paths, wall exits or resolution",
             Feature::GapInterior | Feature::Interior if changed(Feature::GapCoverage) => {
                 "Gap coverage"
             }
@@ -293,10 +337,12 @@ impl Previous {
             Feature::Walls if old.wall_resolution != r.plan.planning.wall_resolution => {
                 "Wall resolution"
             }
+            Feature::SubTop if changed(f) => "Covered islands, solid pitch or next layer's top",
             Feature::NarrowArea if changed(f) => "Internal solids or bridge rims",
             Feature::BridgeRim if changed(f) => "Upper bridge or interior",
             Feature::SolidPaths if changed(f) => "Shell geometry or lower support",
-            Feature::Concentric if changed(f) => "Covered rows, narrow solids or bead shape",
+            Feature::NarrowStrokes if changed(f) => "Narrow material, wall boundary or bead width",
+            Feature::Concentric if changed(f) => "Covered rows, narrow strokes or lower support",
             Feature::SolidContinuity if changed(f) => "Solid passes or wall clearance",
             Feature::VerticalShell if changed(f) => "Wall insets or skin depth",
             Feature::TopArea | Feature::SparseArea if changed(Feature::VerticalShell) => "Vertical shell",
@@ -410,12 +456,24 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         .bg(rgb(FIELD_BG));
     let stage = node(b, f);
     let stats = r.run.stats(stage);
+    if f == Feature::BottomRows && b.bottom_draft.is_none() {
+        return info.child(hint("Monotonic bottom fill is off."));
+    }
+    if matches!(
+        f,
+        Feature::TopGaps | Feature::TopMaterial | Feature::TopResidual
+    ) && b.top_raster.is_none()
+    {
+        return info.child(hint("Monotonic top lines are off."));
+    }
     let batch = f == Feature::Contours;
     if !f.enabled(b)
         && matches!(
             f,
             Feature::BridgeRim
                 | Feature::NarrowArea
+                | Feature::SubTop
+                | Feature::NarrowStrokes
                 | Feature::SolidPaths
                 | Feature::Concentric
                 | Feature::SolidContinuity
@@ -431,9 +489,12 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
             | Feature::GapCoverage
             | Feature::GapInterior
             | Feature::GapStarts
-    ) && b.gap_fill.is_none()
+    ) && !f.enabled(b)
     {
         return info.child(hint("Classic perimeter gap handling is off."));
+    }
+    if f == Feature::SliceClosing && b.slice_closing.is_none() {
+        return info.child(hint("These regions use the object grid directly."));
     }
     if f == Feature::InternalRegions && b.internal_regions.is_none() {
         return info.child(hint(
@@ -464,10 +525,12 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     let units = match f {
         Feature::Infill
         | Feature::TopSkin
+        | Feature::BottomRows
         | Feature::BottomSkin
         | Feature::InternalBridge
         | Feature::ExternalBridge => "segment",
         Feature::SolidPaths
+        | Feature::NarrowStrokes
         | Feature::Concentric
         | Feature::SolidContinuity
         | Feature::GapAxes
@@ -507,7 +570,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     }
     info = info.child(div().h_px().bg(rgb(PANEL_BORDER)));
     match f {
-        Feature::GapAxes | Feature::GapPaths | Feature::GapStarts => {
+        Feature::GapAxes | Feature::GapPaths | Feature::TopGaps | Feature::GapStarts => {
             let p = r.run.layer_output(f.gap_paths(b).unwrap(), id).unwrap();
             let thin = p.paths.iter().filter(|p| p.thin_wall).count();
             let widths = p.paths.iter().flat_map(|p| p.widths_um.iter());
@@ -518,9 +581,27 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
             if let (Some(a), Some(b)) = (widths.clone().min(), widths.max()) {
                 info = info.child(prop_row("Bead widths", format!("{a}–{b} µm")));
             }
+            if f == Feature::GapStarts {
+                let segments = p.paths.iter().map(|p| p.widths_um.len()).sum::<usize>();
+                let fit = if r.plan.planning.wall_resolution.max_deviation_um == 0 {
+                    "Open gap fitting is off at zero resolution."
+                } else {
+                    "Open gaps fit one width at a time and keep the endpoints. Fitted curves use straight segments, independent of printer arc support."
+                };
+                info = info
+                    .child(prop_row("Final segments", segments.to_string()))
+                    .child(hint(fit));
+            }
+        }
+        Feature::SliceClosing => {
+            let regions = r.run.layer_output(&b.regions, id).unwrap();
+            info = info
+                .child(prop_row("Cut inputs", e.input.short()))
+                .child(prop_row("Regions", regions.fingerprint().short()))
+                .child(hint("Closing and simplification retain cut detail on a 10 nm grid. The viewport shows the projection to 1 µm."));
         }
         Feature::Interior if b.raw_interior.node.id != b.interior.node.id => {
-            let raw = r.run.layer_output(&b.raw_interior, id).unwrap();
+            let raw = r.raw_interior(b, id).unwrap();
             info = info
                 .child(prop_row("Before overlap", raw.fingerprint().short()))
                 .child(hint(
@@ -541,6 +622,17 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                         group_thousands(count(paths))
                     ),
                 ));
+            if let Some(port) = &b.wall_contours {
+                let contours = r.run.layer_output(port, id).unwrap();
+                info = info
+                    .child(prop_row("Printable walls", paths.fingerprint().short()))
+                    .child(prop_row("Seam contours", contours.seams.fingerprint().short()))
+                    .child(prop_row(
+                        "Seam segments",
+                        group_thousands(count(&contours.seams)),
+                    ))
+                    .child(hint("Classic keeps arc endpoints for printing. Seam selection uses the original simplified contours."));
+            }
         }
         Feature::ConnectedInfill => {
             let clips = r.run.layer_output(&b.infill, id).unwrap();
@@ -565,7 +657,13 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 ));
         }
         Feature::TopSkin | Feature::BottomSkin | Feature::Infill => {
+            if f == Feature::BottomSkin && b.bottom_draft.is_some() {
+                let lines = r.run.layer_output(&b.bottom_skin, id).unwrap();
+                info = info.child(prop_row("Continuous runs", lines.runs.len().to_string()));
+            }
             let source = match f {
+                Feature::BottomSkin if b.bottom_draft.is_some() => Feature::BottomRows,
+                Feature::TopSkin if b.top_raster.is_some() => Feature::TopMaterial,
                 Feature::TopSkin => Feature::TopArea,
                 Feature::BottomSkin => Feature::BottomArea,
                 _ => Feature::SparseArea,
@@ -592,6 +690,41 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
             info = info
                 .child(prop_row("Regions", layer_range(spec.inputs(id, layer_count))))
                 .child(hint(note));
+        }
+        Feature::BridgeRim => {
+            if let Some(rim) = b
+                .solids
+                .rims
+                .as_ref()
+                .and_then(|port| r.run.layer_output(port, id))
+            {
+                info = info.child(prop_row("Sparse mask", rim.sparse.fingerprint().short()));
+                if let Some(contact) = &rim.sparse_contact {
+                    info = info
+                        .child(prop_row("Contact · 10 nm", contact.fingerprint().short()))
+                        .child(hint("The next layer checks narrow shell contact before rounding. Sparse paths use the 1 µm mask."));
+                }
+            }
+        }
+        Feature::NarrowStrokes => {
+            let bands = r
+                .run
+                .layer_output(b.solids.bands.as_ref().unwrap(), id)
+                .unwrap();
+            let widths = bands.raw.paths.iter().flat_map(|p| {
+                (0..p.points.len().saturating_sub(1)).map(move |i| p.edge_width_um(i))
+            });
+            if let Some((lo, hi)) = widths
+                .map(|w| (w, w))
+                .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+            {
+                info = info.child(prop_row("Bead widths", format!("{lo}–{hi} µm")));
+            }
+            info = info
+                .child(prop_row("Variable-width islands", bands.variable_islands.to_string()))
+                .child(prop_row("Offset islands", bands.offset_islands.to_string()))
+                .child(prop_row("Below threshold", bands.filtered_islands.to_string()))
+                .child(hint("The band shape sets the bead count. Changes can merge across a fork only when every arm allows it. Solid strokes checks support on the layer below."));
         }
         Feature::SolidPaths | Feature::SolidContinuity | Feature::Concentric => {
             let (paths, _) = f.shell_paths(r, b, id).unwrap();
@@ -629,9 +762,14 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::VerticalShell => {
             let shell = b.vertical_shell.as_ref().unwrap();
             let split = r.run.layer_output(&b.fill_areas, id).unwrap();
-            info=info.child(prop_row("Wall insets",layer_range(shell.wall_window.inputs(id,layer_count))))
-                .child(prop_row("Face layers",layer_range(shell.face_window.inputs(id,layer_count))))
-                .child(prop_row("Sparse input",split.sparse.fingerprint().short()))
+            let cut = r.run.layer_output(&shell.partition, id).unwrap();
+            info = info
+                .child(prop_row("Wall insets", layer_range(shell.wall_window.inputs(id, layer_count))))
+                .child(prop_row("Face layers", layer_range(shell.face_window.inputs(id, layer_count))))
+                .child(prop_row("Wall source", if cut.fine_walls { "Classic fill · 10 nm" } else { "Interior · 1 µm" }))
+                .child(prop_row("Sparse input", split.sparse.fingerprint().short()))
+                .child(prop_row("Added solid", format!("{:.3} mm²", slicer::area_mm2(&cut.added))))
+                .child(prop_row("Remaining sparse", format!("{:.3} mm²", slicer::area_mm2(&cut.sparse))))
                 .child(hint("Highlighted regions become solid to support adjacent walls. Bridge detection runs on the reinforced fill."));
         }
         Feature::TopMask | Feature::BottomMask => {
@@ -659,14 +797,25 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 let widths = paths.lines.paths.iter().map(|p| p.width_um);
                 let min = widths.clone().min().unwrap();
                 let max = widths.max().unwrap();
-                let width = if min == max { format!("{min} µm") } else { format!("{min}–{max} µm") };
-                let directions = paths.directions.iter()
+                let width = if min == max {
+                    format!("{min} µm")
+                } else {
+                    format!("{min}–{max} µm")
+                };
+                let directions = paths
+                    .directions
+                    .iter()
                     .map(|d| format!("{}°", d.0 as f64 / 1000.))
-                    .collect::<Vec<_>>().join(", ");
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 info = info
                     .child(prop_row("Direction", directions))
                     .child(prop_row("Chains", paths.lines.paths.len().to_string()))
                     .child(prop_row("Fitted width", width))
+                    .child(prop_row(
+                        "Turns split for support",
+                        paths.split_turns.to_string(),
+                    ))
                     .when(f == Feature::InternalBridge, |d| {
                         d.child(prop_row("Ends on sparse lines", paths.adjusted_ends.to_string()))
                             .child(prop_row(
@@ -711,12 +860,18 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         }
     }
     let feeds = match f {
+        Feature::Contours if b.slice_closing.is_some() => "Slice closing",
         Feature::Contours => "Regions",
+        Feature::SliceClosing if b.gap_fill.is_some() => "Regions and Classic walls",
+        Feature::SliceClosing => "Regions",
         Feature::Regions if b.footprint.node.id != b.regions.node.id => "Footprint and skin masks",
         Feature::Regions => "Walls and skin masks",
         Feature::Footprint => "Walls and fill boundary",
         Feature::InternalRegions => "Infill crossings and infill links",
         Feature::HopAreas => "Crossings for Auto lift",
+        Feature::TopMaterial => "Monotonic rows and residual coverage",
+        Feature::TopResidual => "Top gap axes",
+        Feature::TopGaps => "Gap starts and path ordering",
         Feature::GapAreas => "Variable width paths",
         Feature::GapAxes => "Gap length filter",
         Feature::GapPaths => "Gap coverage, wall contact and loop starts",
@@ -726,7 +881,11 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::Interior | Feature::TopMask | Feature::BottomMask => "Split fill",
         Feature::VerticalShell => "Reinforce fill",
         Feature::BridgeRim => "Sparse area and solid fill",
+        Feature::SubTop => "Monotonic turns in solid continuity",
+        Feature::NarrowArea if b.solids.bands.is_some() => "Narrow strokes and remaining skins",
         Feature::NarrowArea => "Solid strokes and remaining skins",
+        Feature::NarrowStrokes => "Solid strokes",
+        Feature::BottomRows => "Monotonic bottom turns",
         Feature::Concentric => "Solid continuity",
         Feature::SolidContinuity => "Shell seams",
         Feature::SolidPaths if b.solids.detect_floating => "Plate and segment speeds",
@@ -1471,7 +1630,7 @@ fn setting_sources(
     }
     if matches!(
         key,
-        Geometry(NarrowArea | Concentric | SolidContinuity | SolidPaths)
+        Geometry(NarrowArea | NarrowStrokes | SubTop | Concentric | SolidContinuity | SolidPaths)
     ) {
         let origin = |local: Option<bool>, global: Option<bool>| {
             if local.is_some() {
@@ -1520,6 +1679,17 @@ fn setting_sources(
         let local = match field {
             profiles::OptionKey::Walls => b.overrides.walls.is_some(),
             profiles::OptionKey::Infill => b.overrides.density.is_some(),
+            profiles::OptionKey::SingleTopWall => b.overrides.top_one_wall.is_some(),
+            profiles::OptionKey::SingleFirstWall => b.overrides.only_one_wall_first_layer.is_some(),
+            profiles::OptionKey::MonotonicSubTop => b.overrides.monotonic_sub_top.is_some(),
+            profiles::OptionKey::MonotonicBottom => b.overrides.monotonic_bottom.is_some(),
+            profiles::OptionKey::MonotonicTop => b.overrides.monotonic_lines.is_some(),
+            profiles::OptionKey::MinimumSparseArea => {
+                b.overrides.minimum_sparse_area_milli_mm2.is_some()
+            }
+            profiles::OptionKey::TopAreaThreshold => {
+                b.overrides.top_area_threshold_percent.is_some()
+            }
             profiles::OptionKey::ThinWalls => b.overrides.detect_thin_wall.is_some(),
             profiles::OptionKey::GapFilter => b.overrides.filter_out_gap_fill_um.is_some(),
             profiles::OptionKey::InfillConnectionLength => b.overrides.infill_connections.is_some(),
@@ -1534,6 +1704,14 @@ fn setting_sources(
         };
         let spec = field.spec();
         lines.push(format!("{} {} · {source}", spec.label, field.format(&options)));
+    }
+    if matches!(key, WallStarts | Geometry(Feature::GapStarts)) {
+        let direction = match report.plan.planning.loop_direction {
+            slicer::LoopDirection::Source => "Original winding",
+            slicer::LoopDirection::Clockwise => "Clockwise",
+            slicer::LoopDirection::CounterClockwise => "Counterclockwise",
+        };
+        lines.push(format!("Closed loops · {direction} · {}", job.process.name));
     }
     lines.extend(bead_source);
     lines
@@ -1613,9 +1791,12 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         key,
         Selection::Split
             | Selection::Reinforce
+            | Selection::SurfaceTypes
             | Selection::ShellSeams
             | Selection::BridgeCandidates
             | Selection::BridgeGuideLines
+            | Selection::GuideContours
+            | Selection::InfillContours
             | Selection::BridgeGuides
             | Selection::AirDraft
             | Selection::BridgeAreas
@@ -1626,9 +1807,14 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             | Selection::InfillCrossings
             | Selection::InfillLinks
             | Selection::WallBands
+            | Selection::WallBeads
             | Selection::Islands
+            | Selection::OuterLoops
+            | Selection::TopWallLimits
             | Selection::WallOffsets
+            | Selection::ClassicFill
             | Selection::WallNesting
+            | Selection::IslandOrder
             | Selection::SeamCandidates
             | Selection::SeamScores
             | Selection::SeamTargets
@@ -1648,6 +1834,47 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         .child(hint(port.settings.clone()));
     let visits = r.run.output(&r.plan.schedule).unwrap();
     match key {
+        Selection::OuterLoops => {
+            let outer = r
+                .run
+                .layer_output(&b.top_walls.as_ref().unwrap().outer, layer)
+                .unwrap();
+            info = info
+                .child(prop_row("Outer loops", outer.walls.loops.len().to_string()))
+                .child(hint(
+                    "The outer centre lines are independent of exposed top areas.",
+                ));
+        }
+        Selection::TopWallLimits => {
+            let zones = r
+                .run
+                .layer_output(&b.top_walls.as_ref().unwrap().zones, layer)
+                .unwrap();
+            info = info
+                .child(prop_row(
+                    "Whole layer",
+                    if zones.single { "One wall" } else { "Normal" },
+                ))
+                .child(prop_row("Top fill loops", zones.fill.len().to_string()))
+                .child(prop_row(
+                    "Inner boundary",
+                    zones.inner.fingerprint().short(),
+                ))
+                .child(hint(
+                    "Reserve exposed top fill while keeping bridge banks and narrow gaps.",
+                ));
+        }
+        Selection::ClassicFill => {
+            let fill = r
+                .run
+                .layer_output(b.classic_fill.as_ref().unwrap(), layer)
+                .unwrap();
+            let projected = r.run.layer_output(&b.interior, layer).unwrap();
+            info = info
+                .child(prop_row("10 nm boundary", fill.fingerprint().short()))
+                .child(prop_row("1 µm projection", projected.fingerprint().short()))
+                .child(hint("Classic walls retain the overlap boundary for vertical shell projection. Select Project fill to inspect the shared skin and infill outline."));
+        }
         Selection::WallOffsets => {
             let raw = r.run.layer_output(&b.raw_walls, layer).unwrap();
             info = info
@@ -1680,6 +1907,13 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             };
             info = walls::starts(info, walls, starts);
         }
+        Selection::IslandOrder => {
+            let islands = r
+                .run
+                .layer_output(b.island_order.as_ref().unwrap(), layer)
+                .unwrap();
+            info = walls::island_order(info, islands);
+        }
         Selection::WallNesting => {
             let tree = r
                 .run
@@ -1706,7 +1940,28 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 info = info
                     .child(prop_row("Over sparse", p.internal.len().to_string()))
                     .child(prop_row("Over air", p.external.len().to_string()))
-                    .child(hint("Find unsupported solid regions before changing the infill boundaries."));
+                    .child(hint(
+                        "Air bridges use the banks before top expansion and sparse pocket promotion. Internal bridges use the resulting fill areas.",
+                    ));
+            }
+        }
+        Selection::GuideContours | Selection::InfillContours => {
+            let contours = if key == Selection::GuideContours {
+                b.bridges.as_ref().and_then(|b| b.guide_contours.as_ref())
+            } else {
+                b.sparse_contours.as_ref()
+            };
+            if let Some(p) = contours.and_then(|port| r.run.layer_output(port, layer)) {
+                let (ends, turns) = p.rings();
+                info=info
+                    .child(prop_row("Free end contours", ends.to_string()))
+                    .child(prop_row("Turn contours", turns.to_string()))
+                    .child(prop_row("Turns · 10 nm", p.turns_fingerprint().short()))
+                    .child(hint(if key==Selection::GuideContours {
+                        "Automatic bridge direction uses the turn contours from the layer below. The support checks still use deposited strands."
+                    }else{
+                        "Both offsets are reusable when the link limit or wall simplification changes. Select Connect infill to see the chosen turns."
+                    }));
             }
         }
         Selection::BridgeGuideLines => {
@@ -1731,15 +1986,33 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         Selection::BridgeDraft | Selection::AirDraft => {
             if let Some(b) = &b.bridges {
                 let (port, message) = if key == Selection::AirDraft {
-                    (&b.air_draft, "Join nearby rows on the supported banks of each span.")
+                    (
+                        &b.air_draft,
+                        "Join nearby rows on the supported banks of each span.",
+                    )
                 } else {
-                    (&b.proposed, "Check turns and optional extensions against the final sparse strands and solid paths below.")
+                    (
+                        &b.proposed,
+                        "Check turns and optional extensions against the final sparse strands and solid paths below.",
+                    )
                 };
                 if let Some(p) = r.run.layer_output(port, layer) {
                     info = info
                         .child(prop_row("Proposed lines", p.lines().to_string()))
-                        .child(prop_row("Bridge islands", p.islands().to_string()))
-                        .child(hint(message));
+                        .child(prop_row("Bridge islands", p.islands().to_string()));
+                    if p.islands() > 0 {
+                        let mut sweeps = p
+                            .sweep_degrees()
+                            .take(3)
+                            .map(|deg| format!("{deg}°"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        if p.islands() > 3 {
+                            sweeps.push_str(" …");
+                        }
+                        info = info.child(prop_row("Scan angles", sweeps));
+                    }
+                    info = info.child(hint(message));
                 }
             }
         }
@@ -1752,15 +2025,40 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     .child(prop_row("Internal loops", a.internal.len().to_string()))
                     .child(prop_row("Over air", a.external.len().to_string()))
                     .child(prop_row("Landing mask", a.landings.fingerprint().short()));
+                if a.guide_segments > 0 || !a.internal_surfaces.is_empty() {
+                    let directions = a
+                        .internal_surfaces
+                        .iter()
+                        .map(|s| format!("{}°", s.direction.0 as f64 / 1000.))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    info = info
+                        .child(prop_row("Clipped guides", a.guide_segments.to_string()))
+                        .child(prop_row(
+                            "Direction samples",
+                            a.direction_samples.to_string(),
+                        ));
+                    if !directions.is_empty() {
+                        info = info.child(prop_row("Internal angles", directions));
+                    }
+                }
             }
         }
-        Selection::Split | Selection::Reinforce => {
-            let port = if key == Selection::Reinforce {
+        Selection::Split | Selection::Reinforce | Selection::SurfaceTypes => {
+            let port = if key == Selection::SurfaceTypes {
+                b.surfaces.as_ref().unwrap()
+            } else if key == Selection::Reinforce {
                 &b.vertical_shell.as_ref().unwrap().areas
             } else {
                 &b.fill_areas
             };
             let split = r.run.layer_output(port, layer).unwrap();
+            if let Some(area) = &split.internal {
+                info = info.child(prop_row(
+                    "Internal solid",
+                    format!("{} loops · {}", area.len(), area.fingerprint().short()),
+                ));
+            }
             for (f, area) in [
                 (Feature::SparseArea, &split.sparse),
                 (Feature::TopArea, &split.top),
@@ -1971,7 +2269,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     group_thousands(paths.iter().filter(|p| !p.is_empty()).count()),
                 ))
                 .child(hint(
-                    "Retraces the end of the last continuous stroke before lifting.",
+                    "Follows the wall from its seam when the first bead supports the departure. Other strokes wipe backward.",
                 ));
         }
         Selection::WipeLimits => {
@@ -1995,6 +2293,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(prop_row("Checked gaps", group_thousands(audit.gaps)))
                 .child(prop_row("Pairs", group_thousands(audit.pairs)))
                 .child(prop_row("Wipes", group_thousands(audit.wipes)))
+                .child(prop_row(
+                    "Forward wall wipes",
+                    group_thousands(audit.loop_wipes),
+                ))
                 .child(prop_row("Issues", group_thousands(audit.issues.len())));
             for issue in &audit.issues {
                 info = info.child(hint(issue.message.clone()).text_color(rgb(WARN)));
@@ -2298,13 +2600,25 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     "Browse startup, layer changes and shutdown in the G-code inspector."
                 }));
         }
+        Selection::WallBeads => {
+            let beads = r
+                .run
+                .layer_output(b.wall_beads.as_ref().unwrap(), layer)
+                .unwrap();
+            let bands = r
+                .run
+                .layer_output(b.wall_bands.as_ref().unwrap(), layer)
+                .unwrap();
+            let starts = r.run.layer_output(&b.wall_starts, layer).unwrap();
+            info = walls::beads(info, &bands.walls, starts, beads);
+        }
         Selection::WallBands => {
             let a = r.run.layer_output(b.wall_bands.as_ref().unwrap(), layer).unwrap();
             let total: usize = a.walls.loops.iter().map(|w| w.points.len()).sum();
             info=info.child(prop_row("Original segments",group_thousands(total-a.splits)))
                 .child(prop_row("New split points",group_thousands(a.splits)))
                 .child(prop_row("Classified segments",group_thousands(a.limits.len())))
-                .child(hint("The previous layer’s outline sets the partial support estimate. Gaps follow the deposited bead widths. Rates apply after ordering."));
+                .child(hint("The previous outline sets the nozzle reach and partial support estimate. Bead contact identifies additional gaps. Rates apply after ordering."));
         }
         Selection::Islands => {
             let a = r
@@ -2630,10 +2944,13 @@ mod tests {
         let solids = slicer::SolidPaths {
             paths: [0, 4000, 2000]
                 .map(|x| slicer::SolidPath {
+                    component: None,
+                    widths_um: Vec::new(),
                     points: vec![[x, 0], [x + 1000, 0], [x + 2000, 0]],
                     width_um: 420,
                     pass: 0,
                     vertical: true,
+                    monotonic: false,
                     from_loop: false,
                     floating: vec![false, true],
                 })
@@ -2715,6 +3032,10 @@ mod tests {
         let starts = setting_sources(Selection::WallStarts, b, 2, &job, &after, &report);
         assert!(starts[0].starts_with("Seam · "));
         assert!(starts[1].contains("Wall seam gap") && starts[1].contains("Job override"));
+        assert_eq!(
+            starts[2],
+            format!("Closed loops · Original winding · {}", job.process.name)
+        );
         let order = setting_sources(Selection::Order, b, 2, &job, &after, &report);
         assert_eq!(order, ["Routing · Shorter"]);
         let labels = setting_sources(

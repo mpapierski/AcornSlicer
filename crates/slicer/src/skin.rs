@@ -1,6 +1,7 @@
 //! A point needs solid fill if the column of material above or below it
 //! ends within the requested depth. Classify material before applying the
 //! current layer's wall inset so a wall edit never changes neighbouring masks.
+pub(crate) mod monotonic;
 mod surfaces;
 pub(crate) mod traversal;
 use crate::{

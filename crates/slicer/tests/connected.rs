@@ -247,6 +247,7 @@ fn connection_edits_reuse_clips_and_only_change_order_and_deposits_as_needed() {
     for node in [
         &b.cut.node,
         &b.infill.node,
+        &b.sparse_contours.as_ref().unwrap().node,
         &b.top_skin.node,
         &b.bottom_skin.node,
         &b.perimeters.node,

@@ -12,6 +12,7 @@ pub struct TransferAudit {
     pub gaps: usize,
     pub pairs: usize,
     pub wipes: usize,
+    pub loop_wipes: usize,
     pub normal: usize,
     pub slopes: usize,
     pub spirals: usize,
@@ -39,8 +40,9 @@ impl Stage for Audit {
     type Input = Pair<Pair<Body, DepositPlan>, Pair<Vec<RetractionDecision>, TransferPlan>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
-        "Replayed gaps · reverse strokes · lift clearance · signed E balance".into()
+        "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
     fn bytes(out: &TransferAudit) -> usize {
         size_of::<TransferAudit>() + out.issues.capacity() * size_of::<Issue>()
@@ -93,6 +95,7 @@ impl Stage for Audit {
                 };
                 let observed = ObservedGap {
                     plan,
+                    choices,
                     k,
                     start,
                     line,
@@ -114,44 +117,159 @@ impl Stage for Audit {
     }
 }
 
-/// Reconstruct the reversed segment from the original deposits, so a
-/// wrong suffix in the planner cannot validate itself during replay.
-fn on_stroke(plan: &DepositPlan, k: usize, leg: usize, from: crate::Position, to: crate::Position) -> bool {
-    let index = plan.gaps[k].before_deposit;
-    let first = if k == 0 {
-        0
-    } else {
-        plan.gaps[k - 1].before_deposit
-    };
-    let Some(j) = index.checked_sub(leg + 1).filter(|&j| j >= first) else {
-        return false;
-    };
-    let m = plan.deposits[j];
-    let last = plan.deposits[index - 1];
-    let end = if j != first {
-        plan.deposits[j - 1].to
-    } else if k > 0 {
-        plan.gaps[k - 1].to
-    } else {
-        plan.start.unwrap_or(from)
-    };
-    let original = xy_um(from, end);
-    let len = xy_um(from, to);
-    if m.to != from
-        || (m.kind, m.layer, m.object) != (last.kind, last.layer, last.object)
-        || len == 0.
-        || original == 0.
-        || len > original + 1.
-        || from[2] != to[2]
-        || from[2] != end[2]
-    {
-        return false;
+/// Rebuild the eligible stroke from deposits, independently of the
+/// planner's wipe path. A small end-to-start distance alone never makes
+/// a stroke a loop. Opening a seam can only skip within the start cap.
+struct Stroke<'a> {
+    moves: &'a [crate::Move],
+    origin: crate::Position,
+    forward: bool,
+    /// Reverse legs before the last row, derived from prior direct moves.
+    links: Vec<[crate::Position; 2]>,
+}
+impl<'a> Stroke<'a> {
+    fn before(
+        plan: &'a DepositPlan,
+        k: usize,
+        choices: &[RetractionDecision],
+        count: usize,
+    ) -> Option<Self> {
+        let gap = plan.gaps.get(k)?;
+        let end = gap.before_deposit;
+        let (first, start) = if k == 0 {
+            (0, plan.start?)
+        } else {
+            let prev = plan.gaps.get(k - 1)?;
+            (prev.before_deposit, prev.to)
+        };
+        let loop_start = plan.loop_ending_at(end);
+        let begin = first
+            .max(loop_start.unwrap_or(first))
+            .max(plan.extrusion_before(end)?);
+        let origin = if begin == first {
+            start
+        } else {
+            plan.deposits.get(begin - 1)?.to
+        };
+        let moves = plan.deposits.get(begin..end)?;
+        let head = moves.first()?;
+        let delta2 = (0..2)
+            .map(|i| i128::from(origin[i] - gap.from[i]).pow(2))
+            .sum::<i128>();
+        let forward = loop_start == Some(first)
+            && begin == first
+            && (head.kind.is_wall() || head.kind == crate::MoveKind::Line(crate::Fill::Gap))
+            && origin[2] == gap.from[2]
+            && head.to != gap.from
+            && delta2 * 4 < i128::from(head.width_um).pow(2);
+        let mut links = Vec::new();
+        if count > moves.len() {
+            let start = plan.top_pass_before(end)?;
+            if head.kind != crate::MoveKind::Line(crate::Fill::Top)
+                || moves.len() != 1
+                || begin != first
+                || forward
+            {
+                return None;
+            }
+            // Verify each earlier row individually. An interrupted or
+            // unsupported transition ends the permissible history.
+            for offset in 1..=count / 2 {
+                let row = first.checked_sub(offset)?;
+                let k = k.checked_sub(offset)?;
+                let prior = plan.deposits.get(row)?;
+                let link = plan.gaps.get(k)?;
+                let entry = if row == 0 {
+                    plan.start?
+                } else {
+                    plan.gaps
+                        .get(k.checked_sub(1)?)
+                        .filter(|g| g.before_deposit == row)?
+                        .to
+                };
+                if row < start
+                    || link.before_deposit != row + 1
+                    || link.from != prior.to
+                    || choices.get(k) != Some(&RetractionDecision::Direct)
+                    || (prior.kind, prior.object, prior.layer, prior.width_um)
+                        != (head.kind, head.object, head.layer, head.width_um)
+                    || !crate::transfer::covered_top_link(
+                        entry,
+                        link,
+                        plan.deposits.get(row + 1)?.to,
+                        head.width_um,
+                    )
+                {
+                    return None;
+                }
+                links.push([link.to, link.from]);
+                if links.len() + 1 == count {
+                    break;
+                }
+                links.push([prior.to, entry]);
+            }
+        }
+        Some(Self {
+            moves,
+            origin,
+            forward,
+            links,
+        })
     }
-    (0..2).all(|a| ((to[a] - from[a]) as f64 - (end[a] - from[a]) as f64 * len / original).abs() <= 1.)
+    fn contains(&self, leg: usize, from: crate::Position, to: crate::Position) -> bool {
+        if leg >= self.moves.len() {
+            return self
+                .links
+                .get(leg - self.moves.len())
+                .is_some_and(|&[start, end]| Self::follows(start, end, from, to));
+        }
+        let last = self.moves.last().unwrap();
+        let j = if self.forward {
+            leg
+        } else {
+            self.moves.len() - 1 - leg
+        };
+        let m = self.moves[j];
+        let prior = if j == 0 {
+            self.origin
+        } else {
+            self.moves[j - 1].to
+        };
+        let (start, end) = if self.forward {
+            (if leg == 0 { last.to } else { prior }, m.to)
+        } else {
+            (m.to, prior)
+        };
+        (m.kind, m.layer, m.object) == (last.kind, last.layer, last.object)
+            && Self::follows(start, end, from, to)
+    }
+
+    fn follows(
+        start: crate::Position,
+        end: crate::Position,
+        from: crate::Position,
+        to: crate::Position,
+    ) -> bool {
+        let original = xy_um(from, end);
+        let len = xy_um(from, to);
+        if start != from
+            || len == 0.
+            || original == 0.
+            || len > original + 1.
+            || from[2] != to[2]
+            || from[2] != end[2]
+        {
+            return false;
+        }
+        (0..2).all(|a| {
+            ((to[a] - from[a]) as f64 - (end[a] - from[a]) as f64 * len / original).abs() <= 1.
+        })
+    }
 }
 
 struct ObservedGap<'a> {
     plan: &'a DepositPlan,
+    choices: &'a [RetractionDecision],
     k: usize,
     start: [i64; 3],
     line: usize,
@@ -168,6 +286,7 @@ impl Audit {
     ) {
         let ObservedGap {
             plan,
+            choices,
             k,
             start,
             line,
@@ -209,6 +328,9 @@ impl Audit {
         let mut from = gap.from;
         let mut departure = from;
         let mut wiped = 0.;
+        let stroke = (t.wipe_count > 0)
+            .then(|| Stroke::before(plan, k, choices, t.wipe_count))
+            .flatten();
         let mut pre = 0;
         for &(line, item) in motion {
             let (Some(e), Some(f)) = (item.delta_nm, item.feed_milli) else {
@@ -266,7 +388,7 @@ impl Audit {
                         && ((available - remaining) as f64 - expected).abs() <= 500.0001
                 });
                 if !valid
-                    || !on_stroke(plan, k, legs, from, to)
+                    || !stroke.as_ref().is_some_and(|s| s.contains(legs, from, to))
                     || e > 0
                     || !retract
                     || rate * e.unsigned_abs() as f64
@@ -295,6 +417,7 @@ impl Audit {
         }
         if t.wipe_count > 0 {
             audit.wipes += 1;
+            audit.loop_wipes += usize::from(stroke.is_some_and(|s| s.forward));
             if self
                 .wipe
                 .is_none_or(|w| pre != budget / 1000 * i64::from(w.before_percent) / 100 * 1000)

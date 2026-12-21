@@ -12,13 +12,14 @@ use crate::{Point, WallNesting};
 pub(super) const EXACT_LIMIT: usize = 9;
 
 fn gap(p: &Candidate) -> bool {
-    matches!(
-        p.path,
-        LocalPath::Line {
-            fill: Fill::Gap,
-            ..
-        }
-    )
+    !p.fixed_gap
+        && matches!(
+            p.path,
+            LocalPath::Line {
+                fill: Fill::Gap,
+                ..
+            }
+        )
 }
 
 fn sparse(p: &Candidate) -> bool {
@@ -256,7 +257,7 @@ pub(super) fn groups(
                 fill: Fill::ThinWall,
                 ..
             } => return None,
-            LocalPath::Line { .. } => fill_island(&path, walls, tree)?,
+            LocalPath::Line { .. } | LocalPath::GapRun { .. } => fill_island(&path, walls, tree)?,
         };
         groups[island].push(path);
     }
@@ -288,6 +289,179 @@ pub(super) fn tours<'a>(
             let mut visit = slices.clone();
             search.trace(last, &mut visit);
             emit(visit, fixed + links);
+        }
+    }
+}
+
+// FillConcentricInternal::reorder_by_shortest_traverse calls chain_points
+// on the openings. The two endpoints of each point have identical XY, so
+// ShortestPath.cpp's greedy segment merge reduces to joining free ends of
+// distinct chains by increasing distance. Preserve each extrusion direction.
+fn chain_points(paths: &[Candidate]) -> Vec<Candidate> {
+    let n = paths.len();
+    let mut links = Vec::with_capacity(n * (n - 1) / 2);
+    for (a, path) in paths.iter().enumerate() {
+        for (b, other) in paths[..a].iter().enumerate() {
+            links.push((squared(path.start, other.start), b, a));
+        }
+    }
+    links.sort_unstable();
+    let mut mate: Vec<_> = (0..n).collect();
+    let mut next = vec![[None, None]; n];
+    let mut remaining = n - 1;
+    for (_, a, b) in links {
+        if mate[a] == b || next[a][1].is_some() || next[b][1].is_some() {
+            continue;
+        }
+        let (left, right) = (mate[a], mate[b]);
+        mate[left] = right;
+        mate[right] = left;
+        for (i, j) in [(a, b), (b, a)] {
+            let slot = usize::from(next[i][0].is_some());
+            next[i][slot] = Some(j);
+        }
+        remaining -= 1;
+        if remaining == 0 {
+            break;
+        }
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut i = next.iter().position(|p| p[1].is_none()).unwrap();
+    let mut prev = None;
+    loop {
+        order.push(paths[i]);
+        let Some(j) = next[i].into_iter().flatten().find(|&j| Some(j) != prev) else {
+            break;
+        };
+        prev = Some(i);
+        i = j;
+    }
+    debug_assert_eq!(order.len(), n);
+    order
+}
+
+pub(super) fn chain_openings(paths: &mut [Candidate], solids: &crate::SolidPaths) {
+    let pass = |p: &Candidate| {
+        let s = &solids.paths[p.solid_index()?];
+        (!s.vertical && !s.widths_um.is_empty()).then_some(s.pass)
+    };
+    let mut i = 1;
+    while i + 1 < paths.len() {
+        let Some(id) = pass(&paths[i]) else {
+            i += 1;
+            continue;
+        };
+        let start = i;
+        // Bound pair storage for very fragmented material, keeping both
+        // neighbours of each run (and hence the visit endpoints) fixed.
+        while i + 1 < paths.len() && pass(&paths[i]) == Some(id) && i - start < 256 {
+            i += 1;
+        }
+        if i - start < 2 {
+            continue;
+        }
+        let mut trial = chain_points(&paths[start..i]);
+        let mut best = travel_length(&paths[start - 1..=i]);
+        for _ in 0..2 {
+            let cost = distance(paths[start - 1].end, trial[0].start)
+                + travel_length(&trial)
+                + distance(trial.last().unwrap().end, paths[i].start);
+            if best - cost > 1e-6 {
+                paths[start..i].copy_from_slice(&trial);
+                best = cost;
+            }
+            trial.reverse();
+        }
+    }
+}
+
+// FillFloatingConcentric::toplogic_sort_extruisons only constrains paths
+// within the same inset tree. Carry that independence into our directed
+// visit search. No rotation or reversal of a clipped loop is legal here.
+pub(super) fn order_solids(paths: &mut [Candidate], solids: &crate::SolidPaths) {
+    let component = |p: &Candidate| solids.paths[p.solid_index()?].component;
+    let mut i = 1;
+    while i + 1 < paths.len() {
+        // Keep both neighbours fixed, including a partially visible component
+        // if the layer starts or finishes with solid fill.
+        if component(&paths[i]).is_none() || component(&paths[i]) == component(&paths[i - 1]) {
+            i += 1;
+            continue;
+        }
+        let first = i;
+        let mut choices = vec![];
+        while i < paths.len() && choices.len() < 2 * EXACT_LIMIT {
+            let Some(id) = component(&paths[i]) else {
+                break;
+            };
+            let start = i;
+            while i < paths.len() && component(&paths[i]) == Some(id) {
+                i += 1;
+            }
+            if i == paths.len() {
+                i = start;
+                break;
+            }
+            let pass = solids.paths[paths[start].solid_index().unwrap()].pass;
+            let reversible = paths[start..i].iter().all(|p| {
+                let s = &solids.paths[p.solid_index().unwrap()];
+                s.reversible() && s.pass == pass
+            });
+            choices.extend([(start, i, false), (start, i, reversible)]);
+        }
+        if choices.len() < 4 {
+            i = i.max(first + 1);
+            continue;
+        }
+        let enter = |&(a, b, back): &(usize, usize, bool)| {
+            if back {
+                paths[b - 1].end
+            } else {
+                paths[a].start
+            }
+        };
+        let leave = |&(a, b, back): &(usize, usize, bool)| {
+            if back {
+                paths[a].start
+            } else {
+                paths[b - 1].end
+            }
+        };
+        let mut order = choices.iter().step_by(2).copied().collect::<Vec<_>>();
+        let mut best = 0.;
+        let mut last = paths[first - 1].end;
+        for block in &order {
+            best += distance(last, enter(block));
+            last = leave(block);
+        }
+        best += distance(last, paths[i].start);
+        let search = directed(
+            choices,
+            2,
+            &[0; EXACT_LIMIT],
+            Some(paths[first - 1].end),
+            enter,
+            leave,
+        );
+        let mut which = None;
+        for (end, links) in search.endings() {
+            let cost = links + distance(leave(&search.choices[end]), paths[i].start);
+            if best - cost > 1e-6 {
+                best = cost;
+                which = Some(end);
+            }
+        }
+        if let Some(end) = which {
+            search.trace(end, &mut order);
+            let mut result = Vec::with_capacity(i - first);
+            for (a, b, back) in order {
+                let begin = result.len();
+                result.extend_from_slice(&paths[a..b]);
+                if back {
+                    super::reverse_run(&mut result[begin..]);
+                }
+            }
+            paths[first..i].copy_from_slice(&result);
         }
     }
 }
@@ -558,6 +732,7 @@ mod tests {
 
     fn line(fill: Fill, index: usize, start: Point, end: Point) -> Candidate {
         Candidate {
+            fixed_gap: false,
             path: LocalPath::Line {
                 fill,
                 index,
@@ -566,6 +741,24 @@ mod tests {
             start,
             end,
         }
+    }
+
+    #[test]
+    fn attached_top_residuals_are_fixed_even_next_to_free_perimeter_gaps() {
+        let mut fixed = line(Fill::Gap, 1, [5000, 5000], [7000, 5000]);
+        fixed.fixed_gap = true;
+        let mut paths = [
+            line(Fill::Top, 0, [0, 0], [1000, 0]),
+            fixed,
+            line(Fill::Gap, 0, [7200, 5200], [100, 100]),
+            line(Fill::Top, 1, [1000, 400], [0, 400]),
+            line(Fill::Top, 2, [0, 800], [1000, 800]),
+        ];
+        shorten_chains(&mut paths);
+        place_gaps(&mut paths);
+        let after: Vec<_> = paths.iter().filter(|p| !gap(p)).map(|p| p.path).collect();
+        assert_eq!(after[1], fixed.path);
+        assert_eq!(after.len(), 4);
     }
 
     #[test]
@@ -593,6 +786,7 @@ mod tests {
         };
         let tree = NestWalls.run(&walls).unwrap();
         let wall = |index: usize| Candidate {
+            fixed_gap: false,
             path: LocalPath::Wall { index, seam: 0 },
             start: walls.loops[index].points[0],
             end: walls.loops[index].points[0],
@@ -675,6 +869,7 @@ mod tests {
     #[test]
     fn gap_routing_can_interleave_whole_tracks_without_crossing_walls_or_reversing_rasters() {
         let wall = Candidate {
+            fixed_gap: false,
             path: LocalPath::Wall { index: 0, seam: 0 },
             start: [0, 0],
             end: [0, 0],
@@ -743,10 +938,98 @@ mod tests {
     }
 
     #[test]
+    fn internal_openings_chain_only_inside_an_independent_pass() {
+        let paths = [
+            line(Fill::Bottom, 0, [-10, 0], [0, 0]),
+            line(Fill::Solid, 0, [100, 0], [101, 0]),
+            line(Fill::Solid, 1, [300, 0], [301, 0]),
+            line(Fill::Solid, 2, [200, 0], [201, 0]),
+            line(Fill::Solid, 3, [400, 0], [401, 0]),
+            line(Fill::Top, 0, [500, 0], [510, 0]),
+        ];
+        let mut solids = crate::SolidPaths {
+            paths: paths[1..5]
+                .iter()
+                .map(|p| crate::SolidPath {
+                    points: vec![p.start, p.end],
+                    width_um: 420,
+                    widths_um: vec![420],
+                    pass: 0,
+                    component: Some(0),
+                    vertical: false,
+                    monotonic: false,
+                    from_loop: true,
+                    floating: vec![false],
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut reordered = paths;
+        chain_openings(&mut reordered, &solids);
+        assert!(travel_length(&reordered) < travel_length(&paths));
+        assert_eq!(
+            reordered.map(|p| p.path),
+            [0, 1, 3, 2, 4, 5].map(|i| paths[i].path)
+        );
+        for s in &mut solids.paths {
+            s.vertical = true;
+        }
+        let mut pinned = paths;
+        chain_openings(&mut pinned, &solids);
+        assert_eq!(pinned.map(|p| p.path), paths.map(|p| p.path));
+        for (i, s) in solids.paths.iter_mut().enumerate() {
+            s.vertical = false;
+            s.pass = i / 2;
+        }
+        chain_openings(&mut pinned, &solids);
+        assert_eq!(pinned.map(|p| p.path), paths.map(|p| p.path));
+    }
+
+    #[test]
+    fn disjoint_solids_can_trade_places_without_reversing_loops_or_crossing_passes() {
+        let mut paths = [
+            line(Fill::Top, 0, [0, 1], [0, 0]),
+            line(Fill::Solid, 0, [9000, 0], [9100, 0]),
+            line(Fill::Solid, 1, [9300, 0], [9400, 0]),
+            line(Fill::Solid, 2, [3000, 0], [1000, 0]),
+            line(Fill::Sparse, 0, [10000, 0], [11000, 0]),
+        ];
+        let before = paths;
+        let mut solids = crate::SolidPaths::default();
+        for (i, p) in paths[1..4].iter().enumerate() {
+            solids.paths.push(crate::SolidPath {
+                points: vec![p.start, p.end],
+                width_um: 420,
+                widths_um: vec![],
+                pass: i,
+                component: Some(usize::from(i == 2)),
+                vertical: false,
+                monotonic: false,
+                from_loop: i == 0,
+                floating: vec![false],
+            });
+        }
+        order_solids(&mut paths, &solids);
+        assert!(travel_length(&paths) < travel_length(&before));
+        let mut first = before[3];
+        first.reverse();
+        assert_eq!(
+            paths.map(|p| p.path),
+            [before[0], first, before[1], before[2], before[4]].map(|p| p.path)
+        );
+        // Even a cheaper route must not take just one path out of a
+        // component if its neighbour is pinned at a layer endpoint.
+        let mut fixed = before;
+        order_solids(&mut fixed[1..], &solids);
+        assert_eq!(fixed.map(|p| p.path), before.map(|p| p.path));
+    }
+
+    #[test]
     fn sparse_insertion_respects_the_wall_and_the_complete_solid_pass() {
         let mut paths = [
             line(Fill::Top, 0, [0, 1], [0, 0]),
             Candidate {
+                fixed_gap: false,
                 path: LocalPath::Wall { index: 0, seam: 0 },
                 start: [1, 0],
                 end: [1, 0],
@@ -760,10 +1043,13 @@ mod tests {
             paths: paths[2..4]
                 .iter()
                 .map(|p| crate::SolidPath {
+                    component: None,
+                    widths_um: Vec::new(),
                     points: vec![p.start, p.end],
                     width_um: 420,
                     pass: 0,
                     vertical: true,
+                    monotonic: false,
                     from_loop: false,
                     floating: vec![false],
                 })

@@ -346,8 +346,10 @@ impl Registry {
                 profile: machine.motion,
                 widths: p.widths,
                 plane_side: p.plane_side,
+                slice_closing_radius_um: p.slice_closing_radius_um,
                 vertical_shell: p.vertical_shell,
                 classic: p.classic,
+                surfaces: p.surfaces,
                 detect_narrow_internal_solid_infill: p.detect_narrow_internal_solid_infill,
                 detect_floating_vertical_shell: p.detect_floating_vertical_shell,
                 top_shell_thickness_um: p.top_shell_thickness_um,
@@ -367,6 +369,7 @@ impl Registry {
                 wall_resolution: p.wall_resolution,
                 support_check: x1c.then(slicer::SupportSettings::default),
                 seam: p.seam,
+                loop_direction: p.loop_direction,
                 seam_placement_away_from_overhangs: p.seam_placement_away_from_overhangs,
                 seam_gap_um: p.seam_gap.resolve_um(tool.nozzle_um)?,
                 machine: MachineSettings {
@@ -431,6 +434,7 @@ impl Registry {
                 | InfillOverlap
                 | InfillConnectionLength
                 | OptionKey::SeamGap
+                | SliceClosingRadius
                 | WallResolution
                 | LineWidth
                 | FirstWidth
@@ -454,6 +458,13 @@ impl Registry {
                 | GapSpeed
                 | GapFilter
                 | ThinWalls
+                | SingleTopWall
+                | TopAreaThreshold
+                | MinimumSparseArea
+                | MonotonicBottom
+                | MonotonicSubTop
+                | MonotonicTop
+                | SingleFirstWall
                 | TravelSpeed
                 | DefaultAccel
                 | FirstAccel

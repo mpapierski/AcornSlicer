@@ -17,6 +17,53 @@ struct Drawing {
     starts: Vec<Point>,
 }
 
+pub(super) fn island_order(info: Div, islands: &slicer::IslandOrder) -> Div {
+    let Some(first) = islands.contours.first() else {
+        return info.child(hint("No slice contours on this layer."));
+    };
+    let mut drawing = Drawing::default();
+    for ring in &islands.contours {
+        for (&a, &b) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+            drawing.walls.push([a, b]);
+        }
+        drawing.samples.push(ring[0]);
+    }
+    drawing
+        .gaps
+        .extend(drawing.samples.array_windows().copied());
+    drawing.starts.push(first[0]);
+    info.child(prop_row("Slice islands", group_thousands(islands.contours.len())))
+        .child(drawing.plot())
+        .child(hint(
+            "Green marks the first island. Orange joins the contour points used to choose the order. Wall seams and travel are calculated separately.",
+        ))
+}
+
+pub(super) fn beads(
+    info: Div,
+    walls: &slicer::WallPaths,
+    starts: &slicer::WallStarts,
+    beads: &slicer::WallBeads,
+) -> Div {
+    if beads.segments.is_empty() {
+        return info.child(hint("All wall segments use their ordinary width."));
+    }
+    let mut drawing = Drawing::default();
+    for (wall, start) in walls.loops.iter().zip(starts.loops.iter()) {
+        drawing.walls.extend(start.pieces(wall));
+    }
+    drawing.gaps.clone_from(&beads.segments);
+    info.child(prop_row(
+        "Overhang segments",
+        group_thousands(beads.segments.len()),
+    ))
+    .child(prop_row("Bead width", format!("{} µm", beads.width_um)))
+    .child(drawing.plot())
+    .child(hint(
+        "Orange marks the wall segments that use bridge flow after seam trimming.",
+    ))
+}
+
 pub(super) fn starts(info: Div, walls: &slicer::WallPaths, starts: &slicer::WallStarts) -> Div {
     let Some(first) = starts.loops.first() else {
         return info.child(hint("No walls on this layer."));
@@ -260,7 +307,7 @@ fn visit(plan: &PrintPlan, object: mesh::ObjectId, layer: LayerId) -> Option<Dra
         match m.kind {
             MoveKind::Travel => continue,
             MoveKind::Line(_) => wall_end = None,
-            MoveKind::Wall { .. } => {
+            MoveKind::Wall { .. } | MoveKind::OverhangWall { .. } => {
                 let [x, y, _] = plan.start_of(i)?;
                 let [u, v, _] = m.to;
                 let start = [x, y];

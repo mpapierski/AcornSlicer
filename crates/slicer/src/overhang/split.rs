@@ -1,6 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 use super::{
     WallBand,
-    support::{Axis, Boundary, Outline, union},
+    support::{Axis, Boundary, Outline, Reach, union},
 };
 use crate::{
     LayerPort, Regions, Segment, Wall, WallPaths,
@@ -26,10 +27,12 @@ pub struct WallBands {
 #[derive(Hash)]
 struct Split {
     nozzle_um: u32,
+    detect: bool,
 }
 
 pub(crate) fn build(
     walls: &LayerPort<WallPaths>,
+    raw: Option<&LayerPort<WallPaths>>,
     paths: &LayerPort<LayerPaths>,
     regions: &LayerPort<Regions>,
     nozzle_um: u32,
@@ -38,23 +41,35 @@ pub(crate) fn build(
         .zip(regions)
         .window(-1..=-1, Padding::Empty)
         .expect("previous layer");
-    walls.zip(&below).map(Split { nozzle_um })
+    walls.zip(raw.unwrap_or(walls)).zip(&below).map(Split {
+        nozzle_um,
+        detect: raw.is_some(),
+    })
 }
 
 type Prior = (Artifact<LayerPaths>, Artifact<Regions>);
 
 impl Stage for Split {
-    type Input = (Artifact<WallPaths>, Artifact<Window<Prior>>);
+    type Input = (
+        Artifact<(Artifact<WallPaths>, Artifact<WallPaths>)>,
+        Artifact<Window<Prior>>,
+    );
     type Output = WallBands;
     const NAME: &'static str = "Wall bands";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         format!(
-            "Previous footprint and bead contact · {:.2} mm nozzle",
+            "{}bead contact · {:.2} mm nozzle",
+            if self.detect {
+                "Original contour · nozzle reach and "
+            } else {
+                "Previous footprint and "
+            },
             self.nozzle_um as f64 / 1000.
         )
     }
-    fn run(&self, (walls, previous): &Self::Input) -> Result<WallBands> {
+    fn run(&self, (pair, previous): &Self::Input) -> Result<WallBands> {
+        let (walls, raw) = &**pair;
         let Some(prior) = previous.at(-1) else {
             return Ok(WallBands {
                 walls: walls.clone(),
@@ -87,20 +102,37 @@ impl Stage for Split {
                 supported[i].push(interval);
             }
         });
+        if raw.loops.len() != walls.loops.len() {
+            return Err("Wall loop count changed during simplification".into());
+        }
+        let reach = self
+            .detect
+            .then(|| Reach::new(&prior.1, self.nozzle_um))
+            .transpose()?;
         let outline = Outline::new(&prior.1);
         let mut loops = Vec::with_capacity(walls.loops.len());
         let mut limits = Vec::new();
         let mut index = 0;
         let mut splits = 0;
-        for wall in &walls.loops {
+        for (wall, original) in walls.loops.iter().zip(&raw.loops) {
+            let mut source = crate::geometry::edges(&original.points);
             let mut points = Vec::with_capacity(wall.points.len());
             for _ in &wall.points {
                 let edge = strokes[index].ends;
                 let axis = &axes[index];
                 let contact = &mut supported[index];
                 union(contact);
+                let covered = reach
+                    .as_ref()
+                    .map(|r| r.supported(edge, axis, &mut source, contact))
+                    .transpose()?;
                 let boundary = outline.local(edge, wall.width_um, self.nozzle_um);
-                let pieces = divide(axis, contact, &boundary, wall.width_um as f64);
+                let pieces = divide(
+                    axis,
+                    covered.as_deref().unwrap_or(contact),
+                    &boundary,
+                    wall.width_um as f64,
+                );
                 let mut from = edge[0];
                 for (i, piece) in pieces.iter().enumerate() {
                     let end = if i + 1 == pieces.len() {
@@ -118,6 +150,9 @@ impl Stage for Split {
                     from = end;
                 }
                 index += 1;
+            }
+            if reach.is_some() && source.next().is_some() {
+                return Err("Unused original wall edges after simplification".into());
             }
             splits += points.len() - wall.points.len();
             loops.push(Wall {

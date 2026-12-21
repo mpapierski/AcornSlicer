@@ -143,6 +143,7 @@ mod tests {
             .map(|(index, start)| {
                 assert_ne!(start.entry, start.exit);
                 Candidate {
+                    fixed_gap: false,
                     path: LocalPath::Wall {
                         index,
                         seam: start.edge,
@@ -157,6 +158,7 @@ mod tests {
 
     fn fill(x: i64) -> Candidate {
         Candidate {
+            fixed_gap: false,
             path: LocalPath::Line {
                 fill: Fill::Sparse,
                 index: 0,
@@ -211,6 +213,7 @@ mod tests {
     #[test]
     fn internal_link_can_outweigh_a_saving_at_the_boundaries() {
         let wall = |index, start, end| Candidate {
+            fixed_gap: false,
             path: LocalPath::Wall { index, seam: 2 },
             start: [start, 5000],
             end: [end, 5000],

@@ -16,10 +16,14 @@ pub use bridge::{
     BridgePath, BridgePaths, BridgeSettings, BridgeSurface,
 };
 mod classic;
-pub use classic::{ClassicSettings, GapAreas, GapBranch, GapPath, GapPaths};
+pub use classic::{
+    ClassicSettings, GapAreas, GapBranch, GapPath, GapPaths, TopOneWall, TopWallAreas,
+    TopWallBranch,
+};
+pub use skin::{SurfaceSettings, monotonic::TopRaster};
 mod connect;
 use connect::ConnectInfill;
-pub use connect::{ConnectedInfill, InfillConnections};
+pub use connect::{ConnectedInfill, InfillConnections, SparseContours};
 mod commands;
 pub use commands::{Command, CommandStream};
 mod job;
@@ -37,7 +41,7 @@ mod layout;
 pub use layout::{Contact, PlateLayout};
 mod geometry;
 mod resolution;
-pub use resolution::WallResolution;
+pub use resolution::{WallContours, WallResolution};
 mod kinematics;
 pub use kinematics::{
     AxisLimits, KinematicPlan, MachineProfile, Motion, MotionLimits, MotionTotals, SegmentLimits,
@@ -57,9 +61,11 @@ pub use machine::{
 mod nesting;
 pub mod seam;
 mod wall_starts;
-pub use wall_starts::{WallStart, WallStarts};
+pub use overhang::WallBeads;
+pub use wall_starts::{LoopDirection, WallStart, WallStarts};
 mod planning;
 pub use nesting::WallNesting;
+pub use planning::studio::IslandOrder;
 pub mod procedures;
 pub use planning::routes::{RouteCandidates, RouteCost, RouteDecision, RouteKind, RouteSelection};
 pub use planning::{
@@ -75,9 +81,9 @@ mod retraction;
 pub use retraction::{InfillCrossings, InfillLinks};
 mod shell;
 mod skin;
-pub use shell::{ShellBranch, VerticalShell};
+pub use shell::{ShellBranch, ShellPartition, VerticalShell};
 mod solid;
-pub use solid::{BridgeRims, SolidAreas, SolidBranch, SolidDraft, SolidPath, SolidPaths};
+pub use solid::{BandPaths, BridgeRims, SolidAreas, SolidBranch, SolidDraft, SolidPath, SolidPaths};
 mod stages;
 pub use geometry::{Point, Ring, Segment, area_mm2};
 use mesh::{LayerSpan, ObjectId, Plate, SliceSettings};
@@ -89,7 +95,8 @@ pub use skin::FillAreas;
 use skin::{Side, SolidLines, SplitFill};
 use stages::{Classic, Cut, Normalize, Rectilinear, Source};
 pub use stages::{
-    Contour, Contours, Cuts, Direction, InfillPaths, LINE_WIDTH_UM, Perimeters, Regions, Wall, WallPaths,
+    Contour, Contours, Cuts, Direction, InfillPaths, LINE_WIDTH_UM, Perimeters, Regions, SkinRun,
+    Wall, WallPaths,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
@@ -135,19 +142,54 @@ pub struct Overrides {
     pub vertical_shell: Option<VerticalShell>,
     pub detect_narrow_internal_solid_infill: Option<bool>,
     pub detect_floating_vertical_shell: Option<bool>,
+    pub top_one_wall: Option<TopOneWall>,
+    pub top_area_threshold_percent: Option<u16>,
+    pub minimum_sparse_area_milli_mm2: Option<u32>,
+    pub slice_closing_radius_um: Option<u32>,
+    pub monotonic_lines: Option<bool>,
+    pub monotonic_bottom: Option<bool>,
+    pub monotonic_sub_top: Option<bool>,
+    pub only_one_wall_first_layer: Option<bool>,
     pub detect_thin_wall: Option<bool>,
     pub filter_out_gap_fill_um: Option<u32>,
 }
 impl Overrides {
     /// Apply object-local Classic and shell geometry before building this branch.
     pub fn apply_shells(self, planning: &mut Planning) {
+        if let Some(radius) = self.slice_closing_radius_um {
+            planning.slice_closing_radius_um = radius;
+        }
         if let Some(classic) = planning.classic.as_mut() {
+            if let Some(mode) = self.top_one_wall {
+                classic.top_one_wall = mode;
+            }
+            if let Some(percent) = self.top_area_threshold_percent {
+                classic.top_area_threshold_percent = percent;
+            }
+            if let Some(first) = self.only_one_wall_first_layer {
+                classic.only_one_wall_first_layer = first;
+            }
             if let Some(thin) = self.detect_thin_wall {
                 classic.detect_thin_wall = thin;
             }
             if let Some(min) = self.filter_out_gap_fill_um {
                 classic.filter_out_gap_fill_um = min;
             }
+        }
+        if let Some(enabled) = self.monotonic_bottom {
+            planning.surfaces.get_or_insert_default().monotonic_bottom = enabled;
+        }
+        if let Some(enabled) = self.monotonic_sub_top {
+            planning.surfaces.get_or_insert_default().monotonic_sub_top = enabled;
+        }
+        if let Some(enabled) = self.monotonic_lines {
+            planning.surfaces.get_or_insert_default().monotonic_lines = enabled;
+        }
+        if let Some(value) = self.minimum_sparse_area_milli_mm2 {
+            planning
+                .surfaces
+                .get_or_insert_default()
+                .minimum_sparse_area_milli_mm2 = value;
         }
         if let Some(mode) = self.vertical_shell {
             planning.vertical_shell = mode;
@@ -201,6 +243,7 @@ pub struct PlacedPaths {
     pub walls: Artifact<LayerStack<WallPaths>>,
     pub gap_paths: Artifact<LayerStack<GapPaths>>,
     pub wall_starts: Artifact<LayerStack<Vec<WallStart>>>,
+    pub wall_beads: Artifact<LayerStack<WallBeads>>,
     pub top_skin: Artifact<LayerStack<InfillPaths>>,
     pub solid_paths: Artifact<LayerStack<SolidPaths>>,
     pub bottom_skin: Artifact<LayerStack<InfillPaths>>,
@@ -225,10 +268,11 @@ pub struct PlatePaths {
 type Spans = Artifact<LayerStack<BridgeLines>>;
 type Lines = Artifact<LayerStack<InfillPaths>>;
 type LocalPaths = (Artifact<Features>, Artifact<LocalRoute>);
-type LocalRoute = (
-    Artifact<LayerStack<LocalOrder>>,
+type WallRuns = Artifact<(
     Artifact<LayerStack<Vec<WallStart>>>,
-);
+    Artifact<LayerStack<WallBeads>>,
+)>;
+type LocalRoute = (Artifact<LayerStack<LocalOrder>>, WallRuns);
 type SparsePaths = Artifact<(Lines, Artifact<LayerStack<ConnectedInfill>>)>;
 type SolidStacks = Artifact<(Artifact<(Lines, Lines)>, Artifact<LayerStack<SolidPaths>>)>;
 type PerimeterStacks = Artifact<(
@@ -248,7 +292,7 @@ impl Stage for Assemble {
     type Input = (Artifact<Vec<Artifact<LocalPaths>>>, Artifact<Vec<Placement>>);
     type Output = PlatePaths;
     const NAME: &'static str = "Plate";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         format!("{} visible", self.count)
     }
@@ -268,7 +312,8 @@ impl Stage for Assemble {
                     id,
                     xy,
                     order: p.1.0.clone(),
-                    wall_starts: p.1.1.clone(),
+                    wall_starts: p.1.1.0.clone(),
+                    wall_beads: p.1.1.1.clone(),
                     walls: walls.0.clone(),
                     gap_paths: walls.1.clone(),
                     infill: infill.0.clone(),
@@ -300,6 +345,7 @@ impl Stage for Assemble {
         let mut gaps = std::collections::HashSet::new();
         let mut orders = std::collections::HashSet::new();
         let mut starts = std::collections::HashSet::new();
+        let mut beads = std::collections::HashSet::new();
         let mut bytes = p.objects.capacity() * size_of::<PlacedPaths>();
         for o in &p.objects {
             bytes += o.walls.len()
@@ -311,6 +357,7 @@ impl Stage for Assemble {
                     + size_of::<Artifact<GapPaths>>()
                     + size_of::<Artifact<LocalOrder>>()
                     + size_of::<Artifact<Vec<WallStart>>>()
+                    + size_of::<Artifact<WallBeads>>()
                     + size_of::<u64>());
             for paths in o.gap_paths.iter() {
                 if gaps.insert(paths.fingerprint()) {
@@ -335,6 +382,11 @@ impl Stage for Assemble {
             for layer in o.wall_starts.iter() {
                 if starts.insert(layer.fingerprint()) {
                     bytes += layer.capacity() * size_of::<WallStart>();
+                }
+            }
+            for layer in o.wall_beads.iter() {
+                if beads.insert(layer.fingerprint()) {
+                    bytes += layer.bytes();
                 }
             }
             for w in o.walls.iter() {
@@ -405,24 +457,36 @@ pub struct Branch {
     pub overrides: Overrides,
     pub cut: Port<Cuts>,
     pub contours: LayerPort<Contours>,
+    /// Optional producer of the fine outline. The geometry viewport uses
+    /// its public µm projection in `regions`.
+    pub slice_closing: Option<Arc<Node>>,
     pub regions: LayerPort<Regions>,
     /// Contact-layer correction, with untouched regions on later layers.
     pub footprint: LayerPort<Regions>,
     pub perimeters: LayerPort<Perimeters>,
+    pub top_walls: Option<TopWallBranch>,
     pub gap_fill: Option<GapBranch>,
     pub gap_paths: LayerPort<GapPaths>,
     pub raw_walls: LayerPort<WallPaths>,
+    /// Classic wall resolution and its independent seam contour projection.
+    pub wall_contours: Option<LayerPort<WallContours>>,
     pub walls: LayerPort<WallPaths>,
     pub wall_nesting: Option<LayerPort<WallNesting>>,
+    pub island_order: Option<LayerPort<IslandOrder>>,
     pub wall_bands: Option<LayerPort<WallBands>>,
     pub seams: Option<seam::SeamStages>,
     pub wall_starts: LayerPort<WallStarts>,
+    pub wall_beads: Option<LayerPort<WallBeads>>,
     pub raw_interior: LayerPort<Regions>,
+    /// Classic fill before projection to the public object grid.
+    pub classic_fill: Option<LayerPort<geometry::FineRegions>>,
     pub interior: LayerPort<Regions>,
     pub top_mask: LayerPort<Regions>,
     pub bottom_mask: LayerPort<Regions>,
     pub fill_areas: LayerPort<FillAreas>,
     pub vertical_shell: Option<ShellBranch>,
+    pub surfaces: Option<LayerPort<FillAreas>>,
+    pub top_raster: Option<TopRaster>,
     pub solids: SolidBranch,
     pub bridges: Option<BridgeBranch>,
     pub top_area: LayerPort<Regions>,
@@ -431,8 +495,10 @@ pub struct Branch {
     pub direction: LayerPort<Direction>,
     pub exposed_tops: Option<LayerPort<Vec<Segment>>>,
     pub top_skin: LayerPort<InfillPaths>,
+    pub bottom_draft: Option<LayerPort<SolidDraft>>,
     pub bottom_skin: LayerPort<InfillPaths>,
     pub infill: LayerPort<InfillPaths>,
+    pub sparse_contours: Option<LayerPort<SparseContours>>,
     pub connected_infill: LayerPort<ConnectedInfill>,
     pub support: Option<SupportBranch>,
     /// The placement-independent baseline. PlacedPaths::order is the chosen order.
@@ -611,7 +677,25 @@ impl Slicer {
             });
             reads.bind(&cut.node, [FirstLayerHeight, LayerHeight]);
             let contours = cut.project_layers(|batch| &batch.layers);
-            let regions = contours.map(Normalize);
+            let closing_radius_um = planning.slice_closing_radius_um;
+            let (regions, detailed) =
+                if closing_radius_um > 0 && planning.wall_resolution.max_deviation_um > 1 {
+                    let detail = cut.project_layers(|batch| &batch.detail);
+                    let closed = contours
+                        .zip(&detail)
+                        .map(stages::CloseCuts(closing_radius_um));
+                    reads.bind(&closed.node, [SliceClosingRadius, WallResolution]);
+                    (closed.map(stages::Quantize), Some(closed))
+                } else {
+                    let regions = contours.map(Normalize { closing_radius_um });
+                    if closing_radius_um > 0 {
+                        reads.bind(&regions.node, [SliceClosingRadius, WallResolution]);
+                    } else {
+                        reads.bind(&regions.node, [SliceClosingRadius]);
+                    }
+                    (regions, None)
+                };
+            let slice_closing = detailed.as_ref().map(|p| p.node.clone());
             let hop_areas = transfer::areas(planning, &regions);
             if let Some(areas) = &hop_areas {
                 reads.bind(&areas.node, [LineWidth]);
@@ -627,8 +711,19 @@ impl Slicer {
                 planning.bead_shape.line(width, height)
             };
             let studio = planning.classic.filter(|_| strength.walls > 0);
+            let correction = |first| {
+                classic::PitchCorrection::new(
+                    planning.bead_shape,
+                    if first {
+                        heights.first_um
+                    } else {
+                        heights.normal_um
+                    },
+                )
+            };
             let mode = |first| {
                 studio.map(|s| classic::OffsetSettings {
+                    correction: correction(first),
                     resolution: planning.wall_resolution.max_deviation_um,
                     thin_nozzle_um: s.detect_thin_wall.then_some(planning.bridges.nozzle_um),
                     min_width_um: match planning.bead_shape {
@@ -697,14 +792,71 @@ impl Slicer {
                     reads.first(&footprint.node, keys);
                 }
             }
-            let perimeters = footprint.map_first(classic(true), classic(false));
+            // Compensation owns the first layer when its footprint changed.
+            // Never restore obsolete sub-micrometre detail on a clipped mask.
+            let wall_layer = if let Some(detail) = detailed.as_ref().filter(|_| studio.is_some()) {
+                footprint
+                    .zip(&detail.zip(&regions))
+                    .derive("Wall outline", |(foot, source)| {
+                        let detail = if foot.fingerprint() == source.1.fingerprint() {
+                            source.0.clone()
+                        } else {
+                            Artifact::default()
+                        };
+                        (foot.clone(), detail)
+                    })
+            } else {
+                let coarse =
+                    footprint.context("Object-grid walls", |_, _| geometry::FineRegions::default());
+                footprint.zip(&coarse)
+            };
+            let (top_walls, perimeters) = if let Some(settings) = studio.filter(|s| {
+                strength.walls > 1
+                    && (s.top_one_wall != TopOneWall::Off || s.only_one_wall_first_layer)
+            }) {
+                let (tops, paths) = TopWallBranch::build(
+                    &wall_layer,
+                    &regions,
+                    detailed.as_ref(),
+                    settings,
+                    planning.machine.speed.gap_mm_s > 0,
+                    |first| (classic(first), line(first, widths.sparse_um).width_um),
+                );
+                reads.lines(&tops.outer.node, planning.bead_shape, |first| {
+                    vec![width_key(OuterWidth, first), ThinWalls, WallResolution]
+                });
+                reads.lines(&tops.zones.node, planning.bead_shape, |first| {
+                    let mut keys = vec![SingleTopWall];
+                    if first {
+                        keys.push(SingleFirstWall);
+                    }
+                    if settings.top_one_wall == TopOneWall::All {
+                        keys.extend([
+                            TopAreaThreshold,
+                            Walls,
+                            GapSpeed,
+                            width_key(OuterWidth, first),
+                        ]);
+                        if width_key(InnerWidth, first) != FirstWidth {
+                            keys.extend([InnerWidth, SparseWidth]);
+                        }
+                    }
+                    keys
+                });
+                (Some(tops), paths)
+            } else {
+                (None, wall_layer.map_first(classic(true), classic(false)))
+            };
             if strength.walls == 0 {
                 reads.bind(&perimeters.node, [Walls]);
             } else {
                 reads.lines(&perimeters.node, planning.bead_shape, |first| {
                     let mut keys = vec![Walls, width_key(OuterWidth, first)];
-                    if studio.is_some() {
-                        keys.extend([ThinWalls, WallResolution]);
+                    if studio.is_some() && top_walls.is_none() {
+                        keys.extend([ThinWalls, WallResolution, SingleTopWall]);
+                        if first {
+                            keys.push(SingleFirstWall);
+                        }
                     }
                     if strength.walls > 1 && width_key(InnerWidth, first) != FirstWidth {
                         keys.push(InnerWidth);
@@ -713,14 +865,21 @@ impl Slicer {
                 });
             }
             let raw_walls = perimeters.select("Wall paths", |p| &p.walls);
-            let walls = if planning.wall_resolution.max_deviation_um > 0 {
-                raw_walls.map(planning.wall_resolution)
+            let resolve = planning.wall_resolution.max_deviation_um > 0;
+            let wall_contours = (resolve && studio.is_some()).then(|| {
+                let c = raw_walls.map(resolution::ClassicResolution(planning.wall_resolution));
+                reads.bind(&c.node, [WallResolution]);
+                c
+            });
+            let walls = if let Some(c) = &wall_contours {
+                c.select("Printable walls", |w| &w.paths)
+            } else if resolve {
+                let paths = raw_walls.map(planning.wall_resolution);
+                reads.bind(&paths.node, [WallResolution]);
+                paths
             } else {
                 raw_walls.clone()
             };
-            if walls.node.id != raw_walls.node.id {
-                reads.bind(&walls.node, [WallResolution]);
-            }
             let (last_wall, last_key) = if strength.walls > 1 {
                 (widths.inner_um, InnerWidth)
             } else {
@@ -732,11 +891,12 @@ impl Slicer {
                     settings,
                     &planning,
                     strength.density,
+                    top_walls.as_ref(),
                     |first| {
                         (
                             line(first, widths.outer_um),
                             line(first, widths.inner_um),
-                            line(first, last_wall).pitch_um,
+                            correction(first),
                         )
                     },
                 );
@@ -760,7 +920,7 @@ impl Slicer {
                     keys
                 });
                 reads.bind(&gaps.paths.node, [GapFilter]);
-                reads.lines(&interior.node, planning.bead_shape, |first| {
+                reads.lines(gaps.boundary_node(), planning.bead_shape, |first| {
                     vec![width_key(last_key, first), WallResolution]
                 });
                 (Some(gaps), interior)
@@ -785,11 +945,13 @@ impl Slicer {
                 }
                 keys
             };
-            let interior = if studio.is_some() {
-                let fill = raw_interior.map_first(
-                    classic::Finish(overlap(true)),
-                    classic::Finish(overlap(false)),
-                );
+            let classic_fill = gap_fill.as_ref().map(|gaps| {
+                let finish = |first| classic::Finish {
+                    overlap_percent: planning.infill_overlap_percent,
+                    solid_pitch_um: line(first, widths.solid_um).pitch_um,
+                    correction: correction(first),
+                };
+                let fill = gaps.boundary.map_first(finish(true), finish(false));
                 reads.lines(&fill.node, planning.bead_shape, |first| {
                     let mut keys = overlap_keys(first);
                     if planning.infill_overlap_percent == 0 {
@@ -798,6 +960,9 @@ impl Slicer {
                     keys
                 });
                 fill
+            });
+            let interior = if let Some(fill) = &classic_fill {
+                fill.map(classic::ProjectFill)
             } else if strength.walls > 0 && planning.infill_overlap_percent > 0 {
                 let interior = raw_interior.map_first(overlap(true), overlap(false));
                 reads.lines(&interior.node, planning.bead_shape, overlap_keys);
@@ -805,14 +970,62 @@ impl Slicer {
             } else {
                 raw_interior.clone()
             };
-            let top_mask = Side::Top.mask(&regions, strength.top_layers);
-            let bottom_mask = Side::Bottom.mask(&regions, strength.bottom_layers);
+            let outer = line(false, widths.outer_um);
+            let project = planning.vertical_shell == VerticalShell::Disabled;
+            let depth = |n: u8| {
+                if planning.surfaces.is_some() && !project {
+                    n.min(1)
+                } else {
+                    n
+                }
+            };
+            let minimum = planning.surfaces.map(|c| {
+                if strength.density.percent() == 0 {
+                    0
+                } else {
+                    c.minimum_sparse_area_milli_mm2
+                }
+            });
+            let top_mask = Side::Top.mask(&regions, depth(strength.top_layers));
+            let bottom_mask = Side::Bottom.mask(&regions, depth(strength.bottom_layers));
             reads.bind(&top_mask.node, [TopLayers]);
             reads.bind(&bottom_mask.node, [BottomLayers]);
-            let fill_areas = interior.zip(&top_mask.zip(&bottom_mask)).map(SplitFill);
+            let split = interior.zip(&top_mask.zip(&bottom_mask));
+            let fill_areas = if let Some(minimum_sparse_area_milli_mm2) = minimum {
+                let neighbours = regions.window(-1..=1, pipeline::Boundary::Empty).unwrap();
+                let prepared = split.zip(&neighbours).map(skin::Prepare {
+                    minimum_sparse_area_milli_mm2,
+                    projected: project,
+                    top: strength.top_layers > 0,
+                    bottom: strength.bottom_layers > 0,
+                    opening_um: outer.width_um / 10,
+                });
+                reads.bind(
+                    &prepared.node,
+                    [
+                        OuterWidth,
+                        Infill,
+                        MinimumSparseArea,
+                        TopLayers,
+                        BottomLayers,
+                    ],
+                );
+                prepared
+            } else {
+                split.map(SplitFill)
+            };
             let vertical_shell = (planning.vertical_shell != VerticalShell::Disabled).then(|| {
                 ShellBranch::build(
-                    &raw_interior,
+                    if planning.surfaces.is_some() {
+                        &interior
+                    } else {
+                        &raw_interior
+                    },
+                    classic_fill.as_ref().filter(|_| {
+                        planning.surfaces.is_some()
+                            && planning.vertical_shell == VerticalShell::Enabled
+                            && strength.walls > 0
+                    }),
                     &regions,
                     &fill_areas,
                     strength,
@@ -821,11 +1034,12 @@ impl Slicer {
                 )
             });
             if let Some(shell) = &vertical_shell {
-                reads.lines(&shell.mask.node, planning.bead_shape, |first| {
+                reads.lines(&shell.partition.node, planning.bead_shape, |first| {
                     let mut keys =
                         vec![TopLayers, BottomLayers, Walls, width_key(SolidWidth, first)];
-                    if (strength.top_layers == 1 || strength.bottom_layers == 1)
-                        && width_key(OuterWidth, first) != FirstWidth
+                    if planning.surfaces.is_some()
+                        || ((strength.top_layers == 1 || strength.bottom_layers == 1)
+                            && width_key(OuterWidth, first) != FirstWidth)
                     {
                         keys.push(OuterWidth);
                     }
@@ -842,7 +1056,33 @@ impl Slicer {
                     keys
                 });
             }
-            let partition = vertical_shell.as_ref().map_or(&fill_areas, |p| &p.areas);
+            let projected = vertical_shell.as_ref().map_or(&fill_areas, |p| &p.areas);
+            let inner = line(false, widths.inner_um);
+            let shell_um = if strength.walls == 0 {
+                0
+            } else {
+                outer.width_um / 2 + outer.pitch_um + i64::from(strength.walls - 1) * inner.pitch_um
+            };
+            let wall_pitch_um = if strength.walls > 0 {
+                inner.pitch_um
+            } else {
+                0
+            };
+            let surfaces = minimum.map(|minimum_sparse_area_milli_mm2| {
+                let faces = projected.zip(&interior).map(skin::Faces {
+                    minimum_sparse_area_milli_mm2,
+                    shell_um,
+                    wall_pitch_um,
+                    solid_pitch_um: line(false, widths.solid_um).pitch_um,
+                });
+                let mut keys = vec![Walls, OuterWidth, SolidWidth, Infill, MinimumSparseArea];
+                if strength.walls > 0 {
+                    keys.push(InnerWidth);
+                }
+                reads.pitch(&faces.node, planning.bead_shape, keys);
+                faces
+            });
+            let partition = surfaces.as_ref().unwrap_or(projected);
             let raw_sparse = partition.select("Sparse area", |areas| &areas.sparse);
             let direction = contours.context("Direction", |_, id| {
                 if id.0.is_multiple_of(2) {
@@ -862,7 +1102,10 @@ impl Slicer {
             let center = assets[&id].bounds.map_or([0.; 3], |b| b.center());
             let grid = direction.derive("Sparse grid", move |&axis| {
                 let origin = center[usize::from(axis == Direction::Horizontal)];
-                (axis, (f64::from(origin) * 1e6).round() as i64)
+                // Match the source origin to the object/placement grid once.
+                // Keep the pitch fractional when stepping away from this row.
+                let origin_um = (f64::from(origin) * 1000.).round() as i64;
+                (axis, origin_um * 1000)
             });
             let sparse = |first| {
                 let line = line(first, widths.sparse_um);
@@ -883,14 +1126,23 @@ impl Slicer {
                 reads.lines(&infill.node, planning.bead_shape, |first| {
                     vec![Infill, width_key(SparseWidth, first)]
                 });
-                let connected_infill =
+                let pass =
                     ConnectInfill::build(&infill, area, &walls, connect(true), connect(false));
+                if let Some(contours) = &pass.contours {
+                    reads.lines(&contours.node, planning.bead_shape, |first| {
+                        vec![width_key(SparseWidth, first)]
+                    });
+                }
+                let connected_infill = &pass.connected;
                 if strength.infill_connections == InfillConnections::Separate {
                     reads.bind(&connected_infill.node, [InfillConnectionLength]);
                 } else {
                     reads.lines(&connected_infill.node, planning.bead_shape, |first| {
-                        let mut keys =
-                            vec![InfillConnectionLength, Infill, width_key(SparseWidth, first)];
+                        let mut keys = vec![
+                            InfillConnectionLength,
+                            Infill,
+                            width_key(SparseWidth, first),
+                        ];
                         keys.extend(overlap_keys(first).into_iter().filter(|k| *k != FirstWidth));
                         if strength.walls > 0 {
                             keys.push(WallResolution);
@@ -898,28 +1150,25 @@ impl Slicer {
                         keys
                     });
                 }
-                (infill, connected_infill)
+                pass
             };
             let prepared = planning.bridges.enabled.then(|| {
-                let outer = line(false, widths.outer_um);
-                let inner = line(false, widths.inner_um);
-                let shell_um = if strength.walls == 0 {
-                    0
-                } else {
-                    outer.width_um / 2 + outer.pitch_um
-                        + i64::from(strength.walls - 1) * inner.pitch_um
-                };
                 let prep = bridge::Detection {
                     settings: planning.bridges,
                     solid: line(false, widths.solid_um),
                     layer_um: heights.normal_um,
                     over_sparse: strength.density.percent() < 100,
                     shell_um,
-                    wall_pitch_um: if strength.walls > 0 { inner.pitch_um } else { 0 },
+                    wall_pitch_um,
                 }
-                .build(&regions, &interior, partition, &raw_sparse, |area| {
-                    sparse_lines(area, &mut reads)
-                });
+                .build(
+                    &regions,
+                    &interior,
+                    partition,
+                    projected,
+                    &raw_sparse,
+                    |area| sparse_lines(area, &mut reads),
+                );
                 let mut keys = vec![Infill, SolidWidth, Walls];
                 if strength.walls > 0 {
                     keys.extend([OuterWidth, InnerWidth]);
@@ -929,9 +1178,14 @@ impl Slicer {
                 prep
             });
             let bridge_areas = prepared.as_ref().map(|p| &p.areas);
-            let rims = bridge_areas
-                .filter(|_| strength.walls > 0)
-                .map(|areas| solid::rims(areas, &interior, line(false, widths.solid_um).pitch_um));
+            let rims = bridge_areas.filter(|_| strength.walls > 0).map(|areas| {
+                solid::rims(
+                    areas,
+                    partition,
+                    line(false, widths.solid_um).pitch_um,
+                    correction(false),
+                )
+            });
             let sparse_area = if let Some(r) = &rims {
                 reads.pitch(&r.node, planning.bead_shape, vec![SolidWidth]);
                 r.select("Sparse after rims", |a| &a.sparse)
@@ -939,6 +1193,13 @@ impl Slicer {
                 areas.select("Residual sparse area", |a| &a.sparse)
             } else {
                 raw_sparse.clone()
+            };
+            // A wall-free object has no rims. Its sparse remainder still
+            // supplies the next layer's narrow-shell contact test.
+            let sparse_contact = if let Some(r) = &rims {
+                Some(r.derive("Sparse contact", |r| r.sparse_contact.clone()))
+            } else {
+                bridge_areas.map(|a| a.derive("Sparse contact", |a| a.sparse_contact.clone()))
             };
             let (top_area, bottom_area) = if let Some(areas) = bridge_areas {
                 (
@@ -951,8 +1212,28 @@ impl Slicer {
                     partition.select("Bottom area", |a| &a.bottom),
                 )
             };
-            let (infill, connected_infill) = sparse_lines(&sparse_area, &mut reads);
+            let connect::SparseLines {
+                clips: infill,
+                connected: connected_infill,
+                contours: sparse_contours,
+            } = sparse_lines(&sparse_area, &mut reads);
+            let covered = surfaces.as_ref().map(|faces| match bridge_areas {
+                Some(areas) => areas.select("Internal solid", |a| &a.solid),
+                None => faces.select("Internal solid", |a| {
+                    a.internal.as_ref().expect("classified material")
+                }),
+            });
+            let allowance = [true, false].map(|first| {
+                if covered.is_some() && strength.walls > 0 {
+                    overlap(first).extension()
+                        + i64::from(planning.wall_resolution.max_deviation_um)
+                } else {
+                    0
+                }
+            });
             let solids = solid::SolidOptions {
+                monotonic_sub_top: planning.surfaces.is_some_and(|s| s.monotonic_sub_top),
+                allowance,
                 narrow: planning.detect_narrow_internal_solid_infill,
                 floating: planning.detect_floating_vertical_shell,
                 first: line(true, widths.solid_um),
@@ -965,11 +1246,18 @@ impl Slicer {
                 walls: &walls,
                 top: &top_area,
                 bottom: &bottom_area,
+                covered,
                 rims,
                 sparse: &sparse_area,
+                sparse_contact,
                 direction: &direction,
                 connected: &connected_infill,
             });
+            if let Some(sub_top) = &solids.sub_top {
+                reads.lines(&sub_top.node, planning.bead_shape, |first| {
+                    vec![width_key(SolidWidth, first), MonotonicSubTop]
+                });
+            }
             let (top_area, bottom_area) = if let Some(areas) = &solids.areas {
                 (
                     areas.select("Top after narrow fill", |a| &a.top),
@@ -978,20 +1266,89 @@ impl Slicer {
             } else {
                 (top_area, bottom_area)
             };
-            let top_skin = solid(&top_area);
-            let bottom_skin = solid(&bottom_area);
+            let (top_raster, top_skin) = if planning.surfaces.is_some_and(|s| s.monotonic_lines)
+                && planning.machine.speed.gap_mm_s > 0
+            {
+                let rows = |first| {
+                    let line = line(first, widths.solid_um);
+                    let height = if first {
+                        heights.first_um
+                    } else {
+                        heights.normal_um
+                    };
+                    let pitch = planning.bead_shape.spacing_um(line.width_um, height);
+                    skin::monotonic::Rows {
+                        line,
+                        step_nm: (pitch * 100.) as i64 * 10,
+                    }
+                };
+                let (raster, lines) = TopRaster::build(
+                    &top_area,
+                    &raw_interior,
+                    &grid,
+                    rows(true),
+                    rows(false),
+                    studio.map_or(0, |s| s.filter_out_gap_fill_um),
+                );
+                reads.lines(&raster.residual.node, planning.bead_shape, |first| {
+                    vec![width_key(SolidWidth, first)]
+                });
+                reads.lines(&raster.gaps.node, planning.bead_shape, |first| {
+                    vec![width_key(SolidWidth, first), GapFilter, GapSpeed]
+                });
+                (Some(raster), lines)
+            } else {
+                (None, solid(&top_area))
+            };
+            let (bottom_draft, bottom_skin) =
+                if planning.surfaces.is_some_and(|s| s.monotonic_bottom) {
+                    let (draft, paths) = solid::bottom(
+                        &bottom_area,
+                        &direction,
+                        &walls,
+                        [true, false].map(|first| line(first, widths.solid_um)),
+                        allowance,
+                    );
+                    reads.lines(&draft.node, planning.bead_shape, |first| {
+                        vec![width_key(SolidWidth, first), MonotonicBottom]
+                    });
+                    (Some(draft), paths)
+                } else {
+                    (None, solid(&bottom_area))
+                };
             let exposed_tops = acceleration::classify(&planning, &top_skin, &regions);
             for node in [&top_skin.node, &bottom_skin.node, &solids.paths.node]
                 .into_iter()
                 .chain(solids.draft.as_ref().map(|d| &d.node))
+                .chain(solids.bands.as_ref().map(|d| &d.node))
             {
                 reads.lines(node, planning.bead_shape, |first| {
                     vec![width_key(SolidWidth, first)]
                 });
             }
-            let bridges = prepared.map(|prep| {
-                prep.finish(&walls, &connected_infill, &solids.seamed, &raw_sparse)
-            });
+            if surfaces.is_some() {
+                reads.lines(
+                    top_raster.as_ref().map_or(&top_skin.node, |t| &t.rows.node),
+                    planning.bead_shape,
+                    |first| vec![width_key(SolidWidth, first), MonotonicTop, GapSpeed],
+                );
+            }
+            if surfaces.is_some() && strength.walls > 0 {
+                let turn_keys = |first| {
+                    let mut keys = overlap_keys(first);
+                    if !keys.contains(&width_key(SolidWidth, first)) {
+                        keys.push(width_key(SolidWidth, first));
+                    }
+                    keys.push(WallResolution);
+                    keys
+                };
+                reads.lines(&solids.paths.node, planning.bead_shape, turn_keys);
+                if bottom_draft.is_some() {
+                    reads.lines(&bottom_skin.node, planning.bead_shape, turn_keys);
+                }
+            }
+            let bridges = prepared
+                .map(|prep| prep.finish(&walls, &connected_infill, &solids.seamed, &raw_sparse));
             if let Some(b) = &bridges {
                 reads.bind(&b.proposed.node, [BridgeFlow]);
                 if planning.bridges.thick_external {
@@ -1015,6 +1372,10 @@ impl Slicer {
                 .as_ref()
                 .map(|g| g.paths.clone())
                 .unwrap_or_else(|| walls.context("No variable paths", |_, _| GapPaths::default()));
+            let raw_gaps = match &top_raster {
+                Some(t) => t.with_perimeter_gaps(&raw_gaps),
+                None => raw_gaps,
+            };
             let bundle = |walls: &LayerPort<WallPaths>,
                           solid: &LayerPort<SolidPaths>,
                           gaps: &LayerPort<GapPaths>| {
@@ -1031,6 +1392,7 @@ impl Slicer {
                             walls: walls.0.clone(),
                             gaps: walls.1.clone(),
                             wall_cuts: None,
+                            wall_beads: Artifact::default(),
                             sparse: sparse.clone(),
                             top: skins.0.clone(),
                             bottom: skins.1.clone(),
@@ -1042,10 +1404,18 @@ impl Slicer {
                 )
             };
             let original = bundle(&walls, &solids.seamed, &raw_gaps);
-            let wall_bands =
-                planning.machine.speed.split_overhangs().then(|| {
-                    overhang::build(&walls, &original, &regions, planning.bridges.nozzle_um)
-                });
+            // Classic bridge flow is geometric. Disabling the optional rate
+            // policy must not change the strand or the seam-cut geometry.
+            let detect = planning.bridges.enabled && studio.is_some_and(|s| s.detect_overhang_wall);
+            let wall_bands = (detect || planning.machine.speed.split_overhangs()).then(|| {
+                overhang::build(
+                    &walls,
+                    detect.then_some(&raw_walls),
+                    &original,
+                    &regions,
+                    planning.bridges.nozzle_um,
+                )
+            });
             let final_walls = if let Some(bands) = &wall_bands {
                 bands.select("Split walls", |b| &b.walls)
             } else {
@@ -1056,10 +1426,13 @@ impl Slicer {
             } else {
                 walls.context("No partial overhangs", |_, _| vec![])
             };
+            let seam_walls = wall_contours
+                .as_ref()
+                .map(|c| c.select("Seam contours", |w| &w.seams));
             let seams = (planning.seam == Seam::Aligned && strength.walls > 0).then(|| {
                 seam::build(
                     &mesh,
-                    &walls,
+                    seam_walls.as_ref().unwrap_or(&walls),
                     &regions,
                     object.offset[2],
                     seam::AlignedSettings {
@@ -1071,20 +1444,47 @@ impl Slicer {
             let classified = final_walls.zip(&limits);
             let gap_um = planning.seam_gap_um;
             let wall_starts = if let Some(stages) = &seams {
-                classified
-                    .zip(&stages.targets)
-                    .map(wall_starts::AlignedStarts { gap_um })
+                let starts = wall_starts::AlignedStarts {
+                    gap_um,
+                    direction: planning.loop_direction,
+                };
+                if let Some(source) = &seam_walls {
+                    classified
+                        .zip(&stages.targets.zip(source))
+                        .map(wall_starts::ContourStarts(starts))
+                } else {
+                    classified.zip(&stages.targets).map(starts)
+                }
             } else {
                 classified.map(wall_starts::SelectStarts {
                     seam: planning.seam,
                     gap_um,
+                    direction: planning.loop_direction,
                 })
             };
             reads.bind(&wall_starts.node, [SeamGap]);
             let starts = wall_starts.select("Wall traversals", |a| &a.loops);
-            let gap_paths = if gap_fill.is_some() {
-                let port = raw_gaps.zip(&starts).map(classic::StartLoops(gap_um));
-                reads.bind(&port.node, [SeamGap]);
+            let wall_beads = detect.then(|| {
+                let beads = wall_starts
+                    .select("Deposited wall bands", |a| &a.limits)
+                    .map(overhang::WallStrand::new(planning, heights.normal_um));
+                if planning.bridges.thick_external {
+                    reads.bind(&beads.node, [BridgeFlow]);
+                } else {
+                    reads.deposition(&beads.node, planning.bridges, [InnerWidth, LayerHeight]);
+                }
+                beads
+            });
+            let beads = wall_beads
+                .clone()
+                .unwrap_or_else(|| starts.context("Regular walls", |_, _| WallBeads::default()));
+            let gap_paths = if gap_fill.is_some() || top_raster.is_some() {
+                let port = raw_gaps.zip(&starts).map(classic::StartLoops {
+                    resolution_um: planning.wall_resolution.max_deviation_um,
+                    gap_um,
+                    direction: planning.loop_direction,
+                });
+                reads.bind(&port.node, [SeamGap, WallResolution]);
                 port
             } else {
                 raw_gaps
@@ -1098,25 +1498,42 @@ impl Slicer {
                 } else {
                     paths.clone()
                 };
-                let checked = checked
-                    .zip(&wall_starts)
-                    .derive("Deposited paths", |(p, starts)| planning::LayerPaths {
-                        wall_cuts: starts.changed.then(|| starts.loops.clone()),
-                        ..(**p).clone()
-                    });
+                let checked =
+                    checked
+                        .zip(&wall_starts.zip(&beads))
+                        .derive("Deposited paths", |(p, wall)| planning::LayerPaths {
+                            wall_cuts: wall.0.changed.then(|| wall.0.loops.clone()),
+                            wall_beads: wall.1.clone(),
+                            ..(**p).clone()
+                        });
                 SupportBranch::build(settings, &cut, &regions, &checked)
             });
             // Simplification and overhang splits preserve loop indices. Nest
             // before splitting so lower-layer support cannot invalidate it.
-            let wall_nesting = (planning.routing == Routing::Shorter && strength.walls > 0)
+            let wall_nesting = (planning.routing != Routing::Scanlines && strength.walls > 0)
                 .then(|| walls.map(nesting::NestWalls));
             let nesting = wall_nesting
                 .clone()
                 .unwrap_or_else(|| paths.context("No wall nesting", |_, _| WallNesting::default()));
             let routing_input = paths.zip(&nesting.zip(&starts));
-            let order = routing_input.map(planning::OrderPaths {
-                routing: planning.routing,
-            });
+            let top_order = match &top_raster {
+                Some(t) => t.rows.select("Monotonic islands", |r| &r.island_ends),
+                None => top_skin.context("No monotonic islands", |_, _| Vec::new()),
+            };
+            let island_order = (planning.routing == Routing::Studio)
+                .then(|| regions.map(planning::studio::ChainIslands));
+            let order = if let Some(islands) = &island_order {
+                routing_input
+                    .zip(&top_order.zip(islands))
+                    .map(planning::studio::Order)
+            } else {
+                routing_input.zip(&top_order).map(planning::OrderPaths {
+                    shorter: planning.routing == Routing::Shorter,
+                })
+            };
+            if surfaces.is_some() {
+                reads.bind(&order.node, [MonotonicTop]);
+            }
             let route_candidates = (planning.routing == Routing::Shorter)
                 .then(|| order.zip(&routing_input).map(planning::routes::BuildRoutes));
             let skins = top_skin
@@ -1129,7 +1546,7 @@ impl Slicer {
                 .zip(&gap_paths.all())
                 .zip(&infill.all().zip(&connected_infill.all()))
                 .zip(&skins);
-            parts.push((features, paths, final_walls, starts.all()));
+            parts.push((features, paths, final_walls, starts.all().zip(&beads.all())));
             placements.push(Placement::new(id, [object.offset[0], object.offset[1]]));
             branches.push(Branch {
                 id,
@@ -1138,22 +1555,29 @@ impl Slicer {
                 overrides,
                 cut,
                 contours,
+                slice_closing,
                 regions,
                 footprint,
                 perimeters,
+                top_walls,
                 gap_fill,
                 gap_paths,
                 raw_walls,
+                wall_contours,
                 walls,
                 wall_bands,
                 seams,
                 wall_starts,
+                wall_beads,
                 raw_interior,
+                classic_fill,
                 interior,
                 top_mask,
                 bottom_mask,
                 fill_areas,
                 vertical_shell,
+                surfaces,
+                top_raster,
                 solids,
                 bridges,
                 top_area,
@@ -1162,8 +1586,10 @@ impl Slicer {
                 direction,
                 exposed_tops,
                 top_skin,
+                bottom_draft,
                 bottom_skin,
                 infill,
+                sparse_contours,
                 connected_infill,
                 support,
                 internal_regions: None,
@@ -1172,6 +1598,7 @@ impl Slicer {
                 route_candidates,
                 hop_areas,
                 wall_nesting,
+                island_order,
                 order,
             });
         }

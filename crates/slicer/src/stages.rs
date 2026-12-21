@@ -237,6 +237,9 @@ impl InfillPaths {
 }
 #[derive(Hash)]
 pub struct Perimeters {
+    pub(crate) last_pitch_um: i64,
+    /// Unrounded counterpart of the last centres, used by Classic offsets.
+    pub(crate) centres: Artifact<geometry::FineRegions>,
     pub walls: Artifact<WallPaths>,
     /// In Studio mode the last wall centres are retained until gap coverage is known.
     pub interior: Artifact<Regions>,
@@ -408,17 +411,24 @@ impl Stage for Quantize {
 }
 
 #[derive(Hash)]
-pub struct Normalize;
+pub struct Normalize {
+    pub closing_radius_um: u32,
+}
 impl Stage for Normalize {
     type Input = Contours;
     type Output = Regions;
     const NAME: &'static str = "Regions";
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
-        "Closed loops · positive winding".into()
+        format!(
+            "Positive winding · {} µm gap closing radius",
+            self.closing_radius_um
+        )
     }
     fn run(&self, c: &Contours) -> Result<Regions> {
         let rings: Vec<_> = c.iter().filter(|c| c.closed).map(|c| c.points.clone()).collect();
-        geometry::normalize(&rings)
+        let material = geometry::normalize(&rings)?;
+        geometry::close_slices(material, i64::from(self.closing_radius_um))
     }
     fn bytes(r: &Regions) -> usize {
         r.capacity() * size_of::<Ring>() + r.iter().map(ring_bytes).sum::<usize>()
@@ -433,10 +443,10 @@ pub struct Classic {
     pub studio: Option<crate::classic::OffsetSettings>,
 }
 impl Stage for Classic {
-    type Input = Regions;
+    type Input = (Artifact<Regions>, Artifact<geometry::FineRegions>);
     type Output = Perimeters;
     const NAME: &'static str = "Walls";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         if self.count == 0 {
             return "No walls".into();
@@ -466,9 +476,10 @@ impl Stage for Classic {
             self.count, self.outer, self.inner
         )
     }
-    fn run(&self, layer: &Regions) -> Result<Perimeters> {
+    fn run(&self, (layer, detail): &Self::Input) -> Result<Perimeters> {
+        let layer = &**layer;
         if let Some(s) = self.studio {
-            return crate::classic::perimeters(self, s, layer);
+            return crate::classic::perimeters(self, s, layer, detail);
         }
         let mut walls = vec![];
         let interior = if self.count == 0 || layer.is_empty() {
@@ -496,6 +507,12 @@ impl Stage for Classic {
             offsets.at((inset2 + 1) / 2)?
         };
         Ok(Perimeters {
+            centres: Artifact::default(),
+            last_pitch_um: if self.count > 1 {
+                self.inner.pitch_um
+            } else {
+                self.outer.pitch_um
+            },
             walls: Artifact::new(WallPaths { loops: walls }),
             interior: Artifact::new(interior),
             residual: Artifact::new(Default::default()),
@@ -506,6 +523,7 @@ impl Stage for Classic {
             + path_bytes(&p.walls)
             + Normalize::bytes(&p.interior)
             + p.residual.bytes()
+            + p.centres.bytes()
     }
 }
 
@@ -561,7 +579,9 @@ impl Stage for Rectilinear {
         })
     }
     fn bytes(p: &InfillPaths) -> usize {
-        size_of::<InfillPaths>() + p.segments.capacity() * size_of::<Segment>()
+        size_of::<InfillPaths>()
+            + p.runs.capacity() * size_of::<SkinRun>()
+            + p.segments.capacity() * size_of::<Segment>()
     }
 }
 

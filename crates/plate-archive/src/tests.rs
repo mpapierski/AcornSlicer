@@ -156,6 +156,7 @@ fn installed_archive_round_trip_cache_and_no_clobber() {
     assert_eq!(settings["seam_gap"], "15%");
     assert_eq!(settings["seam_position"], "aligned");
     assert_eq!(settings["seam_placement_away_from_overhangs"], "0");
+    assert_eq!(settings["print_in_clockwise"], "0");
     for (field, expected) in [
         ("wipe", "1"),
         ("wipe_distance", "2"),
@@ -237,6 +238,18 @@ fn installed_archive_refuses_unreviewed_profiles_and_placements() {
     let mut plate = block();
     let mut invalid = job.clone();
     let mut opts = registry.resolve(&job).unwrap().options;
+    for key in [
+        OptionKey::MonotonicTop,
+        OptionKey::MonotonicBottom,
+        OptionKey::MonotonicSubTop,
+        OptionKey::MinimumSparseArea,
+    ] {
+        let mut modified = job.clone();
+        let mut changed = opts;
+        key.set(&mut changed, 0.);
+        modified.overrides.capture(key, &changed);
+        assert!(build(&registry, &modified, &plate).contains("monotonic bottom"));
+    }
     for speed in [0., 11.] {
         let mut unsafe_job = job.clone();
         let mut unsafe_opts = opts;
@@ -527,6 +540,26 @@ fn export_is_a_leaf_of_the_preview_and_local_strength_cannot_be_discarded() {
     assert!(custom.file.err().unwrap().contains("global strength"));
     assert!(!file.matches_preview(&custom.report));
     for settings in [
+        slicer::Overrides {
+            slice_closing_radius_um: Some(0),
+            ..Default::default()
+        },
+        slicer::Overrides {
+            monotonic_sub_top: Some(false),
+            ..Default::default()
+        },
+        slicer::Overrides {
+            monotonic_bottom: Some(false),
+            ..Default::default()
+        },
+        slicer::Overrides {
+            monotonic_lines: Some(false),
+            ..Default::default()
+        },
+        slicer::Overrides {
+            minimum_sparse_area_milli_mm2: Some(0),
+            ..Default::default()
+        },
         slicer::Overrides {
             vertical_shell: Some(slicer::VerticalShell::Partial),
             ..Default::default()
