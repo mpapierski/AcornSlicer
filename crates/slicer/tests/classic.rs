@@ -540,6 +540,52 @@ fn open_gap_fitting_reads_resolution_and_recovers_cached_geometry_on_undo() {
 }
 
 #[test]
+fn variable_gap_beads_read_only_the_applicable_layer_height() {
+    use slicer::OptionKey::{FirstLayerHeight, LayerHeight};
+    let s = Slicer::default();
+    let plate = block(2., 20.);
+    let run = |shape, first_layer_height| {
+        let plan = s.plan_with(
+            &plate,
+            mesh::SliceSettings {
+                first_layer_height,
+                layer_height: 0.2,
+            },
+            Strength::default(),
+            &Default::default(),
+            Planning {
+                bead_shape: shape,
+                ..settings()
+            },
+        );
+        s.slice(plan.with_replay(), &AtomicBool::new(false))
+            .unwrap()
+    };
+    for shape in [BeadShape::Rounded, BeadShape::Rectangular] {
+        let original = run(shape, 0.2);
+        // Both rounded heights give a nominal width minus pitch of 43 µm.
+        let edit = run(shape, 0.201);
+        let gaps = edit.plan.branches[0].gap_fill.as_ref().unwrap();
+        let node = &gaps.axes.node;
+        let rounded = shape == BeadShape::Rounded;
+        for (i, own, other) in [
+            (0, FirstLayerHeight, LayerHeight),
+            (1, LayerHeight, FirstLayerHeight),
+        ] {
+            let inputs = edit.plan.setting_inputs(node, LayerId(i));
+            assert!(inputs.bead);
+            assert_eq!(inputs.numeric.contains(&own), rounded);
+            assert!(!inputs.numeric.contains(&other));
+        }
+        assert_eq!(edit.run.stats(node).computed, usize::from(rounded));
+        let undo = run(shape, 0.2);
+        let restored = &undo.plan.branches[0].gap_fill.as_ref().unwrap().axes.node;
+        assert_eq!(undo.run.stats(restored).computed, 0);
+        assert_eq!(undo.gcode.fingerprint(), original.gcode.fingerprint());
+    }
+}
+
+#[test]
 fn density_filters_and_rates_read_only_the_required_artifacts() {
     let s = Slicer::default();
     let mut plate = block(2., 20.);

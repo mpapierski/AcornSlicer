@@ -8,9 +8,23 @@ use pipeline::Result;
 use std::collections::BTreeMap;
 
 pub(super) fn clip(bank: &[Ring], chains: &[Ring]) -> Result<Vec<Segment>> {
+    clipped(bank, chains, false)
+}
+
+// The orientation of a finite segment can affect rounded intersections in
+// bridge construction. Only the automatic heading vote uses the skip edge.
+fn clipped(bank: &[Ring], chains: &[Ring], voting: bool) -> Result<Vec<Segment>> {
     let mut joins = BTreeMap::new();
-    let bounds = sweeps(chains, &mut joins);
+    let mut flips = vec![];
+    let bounds = sweeps(chains, &mut joins, voting.then_some(&mut flips));
     let mut pieces = geometry::clip_guides(bank, &bounds)?;
+    if !flips.is_empty() {
+        // Keep the original open paths, clipping and output order. Reversing
+        // a bound before clipping can change a rounded intersection. Only
+        // identify unique, unchanged pieces of the affected bounds.
+        let subset = geometry::clip_guides(bank, &flips)?;
+        redirect(&mut pieces, &subset);
+    }
     align(&mut pieces, &mut joins);
     Ok(pieces
         .iter()
@@ -29,7 +43,7 @@ pub(super) fn angle_index(
     turns: &geometry::FineRegions,
 ) -> Result<Option<super::index::Index>> {
     let projected = working_chains(chains, turns);
-    let edges = clip(bank.working_rings(), &projected)?;
+    let edges = clipped(bank.working_rings(), &projected, true)?;
     Ok((!edges.is_empty()).then(|| super::index::Index::from_grid(&edges)))
 }
 
@@ -125,7 +139,7 @@ fn align(pieces: &mut [Ring], joins: &mut Joins) {
 // visits the output backwards. This can reverse only part of a chain.
 // Split at Y minima so the clipper sees complete turns, while keeping
 // the extrusion chains used for printing untouched.
-fn sweeps(chains: &[Ring], joins: &mut Joins) -> Vec<Ring> {
+fn sweeps(chains: &[Ring], joins: &mut Joins, mut flips: Option<&mut Vec<Ring>>) -> Vec<Ring> {
     let mut out = vec![];
     for chain in chains.iter().filter(|c| c.len() > 1) {
         let mut start = 0;
@@ -135,18 +149,79 @@ fn sweeps(chains: &[Ring], joins: &mut Joins) -> Vec<Ring> {
                 continue;
             }
             if descending && chain[i][1] > chain[i - 1][1] {
-                out.push(orient(chain, start, i - 1));
+                out.push(orient(chain, start, i - 1, flips.as_deref_mut()));
                 start = i - 1;
                 joins.entry(chain[start]).or_default();
             }
             descending = chain[i][1] < chain[i - 1][1];
         }
-        out.push(orient(chain, start, chain.len() - 1));
+        out.push(orient(chain, start, chain.len() - 1, flips.as_deref_mut()));
     }
     out
 }
 
-fn orient(chain: &[Point], start: usize, end: usize) -> Ring {
+// Skip ambiguous coincident pieces, including duplicates in the opposite
+// direction. The only possible operation is reversing a whole existing run.
+fn redirect(pieces: &mut [Ring], subset: &[Ring]) {
+    let mut unique = BTreeMap::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        unique
+            .entry(piece)
+            .and_modify(|id| *id = None)
+            .or_insert(Some(i));
+    }
+    let mut reverse = vec![];
+    for part in subset {
+        if let Some(&Some(id)) = unique.get(part) {
+            let other: Ring = part.iter().rev().copied().collect();
+            if !unique.contains_key(&other) {
+                reverse.push(id);
+            }
+        }
+    }
+    reverse.sort_unstable();
+    reverse.dedup();
+    for i in reverse {
+        pieces[i].reverse();
+    }
+}
+
+// Clipper 6 FindNextLocMin / ProcessBound, clipper.cpp:625–682.
+// An open path has a skipped edge from its last vertex to its first.
+// When a bound continues below that edge, it restarts as a right
+// bound. If both ends form one horizontal maximum through the skip,
+// the two descending edges determine its left side together.
+fn skip_reversal(
+    chain: &[Point],
+    start: usize,
+    end: usize,
+    left: usize,
+    right: usize,
+) -> Option<bool> {
+    let a = chain[0];
+    let b = *chain.last()?;
+    let head = start == 0 && left == start && right < end;
+    let tail = end + 1 == chain.len() && right == end && left > start;
+    if a == b || !(head || tail) {
+        return None;
+    }
+    if a[1] == b[1] {
+        let i = chain.iter().position(|p| p[1] != a[1])?;
+        let j = chain.iter().rposition(|p| p[1] != b[1])?;
+        let head_x = chain[i - 1][0];
+        let tail_x = chain[j + 1][0];
+        return (chain[i][1] < a[1] && chain[j][1] < b[1] && head_x != tail_x)
+            .then_some(head_x > tail_x);
+    }
+    if tail && b[1] < a[1] {
+        return Some(false);
+    }
+    // With a leading horizontal after a nonhorizontal skip, ProcessBound
+    // can reverse that edge alone. This is ambiguous for an intact path.
+    (head && a[1] < b[1] && right == 0).then_some(true)
+}
+
+fn orient(chain: &[Point], start: usize, end: usize, flips: Option<&mut Vec<Ring>>) -> Ring {
     let mut run = chain[start..=end].to_vec();
     let n = run.len();
     let peak = run.iter().map(|p| p[1]).max().unwrap();
@@ -171,6 +246,12 @@ fn orient(chain: &[Point], start: usize, end: usize) -> Ring {
     };
     if reverse {
         run.reverse();
+    }
+    if let Some(flips) = flips
+        && skip_reversal(chain, start, end, start + first, start + last)
+            .is_some_and(|new| new != reverse)
+    {
+        flips.push(run.clone());
     }
     run
 }
@@ -254,6 +335,77 @@ mod tests {
                 [[9000, 3000], [9000, 6000]]
             ]
         );
+    }
+
+    #[test]
+    fn a_skipped_horizontal_joins_both_end_peaks_for_the_vote_only() {
+        // Clipper 6 intersection_pl. The open ends share a maximum
+        // through the skipped edge, even if the bank crops their tips.
+        let path = vec![
+            [0, 3000],
+            [2800, 3000],
+            [4200, 1000],
+            [5800, 1000],
+            [7200, 3000],
+            [10000, 3000],
+        ];
+        for chain in [path.clone(), path.into_iter().rev().collect()] {
+            for y in [0, 2000] {
+                let area = vec![vec![[500, y], [9500, y], [9500, 6000], [500, 6000]]];
+                let paths = std::slice::from_ref(&chain);
+                let mut votes = clipped(&area, paths, true).unwrap();
+                let mut finite = clip(&area, paths).unwrap();
+                votes.sort_unstable();
+                assert!(votes.iter().all(|[a, b]| a[0] < b[0]));
+                assert_eq!(votes.first().unwrap()[0], [500, 3000]);
+                assert_eq!(votes.last().unwrap()[1], [9500, 3000]);
+                assert_eq!(votes.len(), if y == 0 { 5 } else { 4 });
+                // Construction still sees its original directed clips.
+                for segment in &mut finite {
+                    segment.reverse();
+                }
+                finite.sort_unstable();
+                assert_eq!(finite, votes);
+            }
+        }
+    }
+
+    #[test]
+    fn a_terminal_right_bound_keeps_its_direction_when_the_return_is_cut() {
+        let path = vec![
+            [0, 3000],
+            [3000, 3000],
+            [4000, 0],
+            [6000, 0],
+            [7000, 1000],
+            [10000, 1000],
+        ];
+        let mut edges = clipped(&[bank(200)], &[path], true).unwrap();
+        edges.sort_unstable();
+        assert_eq!(
+            edges,
+            [
+                [[3000, 3000], [0, 3000]],
+                [[3933, 200], [3000, 3000]],
+                [[6200, 200], [7000, 1000]],
+                [[7000, 1000], [10000, 1000]]
+            ]
+        );
+    }
+
+    #[test]
+    fn coincident_pieces_have_no_unique_vote_direction() {
+        let a = vec![[0, 0], [2000, 0]];
+        let b = vec![[0, 1000], [3000, 1000]];
+        let mut pieces = vec![
+            a.clone(),
+            a.clone(),
+            b.clone(),
+            b.iter().rev().copied().collect(),
+        ];
+        let original = pieces.clone();
+        redirect(&mut pieces, &[a, b]);
+        assert_eq!(pieces, original);
     }
 
     #[test]
