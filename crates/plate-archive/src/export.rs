@@ -58,6 +58,7 @@ fn profile(p: Planning, s: Strength) -> Result<()> {
         || p.infill_overlap_percent != 15
         || p.elephant_foot_um != 150
         || p.wall_resolution.max_deviation_um != 12
+        || p.section_xy != slicer::SectionXY::Centered
         || p.section_z != slicer::SectionZ::Centered
         || p.plane_side != mesh::PlaneSide::Below
         || p.sequence != slicer::Sequence::ByLayer

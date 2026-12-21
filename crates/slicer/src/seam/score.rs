@@ -98,6 +98,7 @@ impl Scores {
 
 #[derive(Hash)]
 pub(super) struct Evaluate {
+    pub frame: crate::stages::SectionFrame,
     pub z_offset_bits: u32,
     pub away_from_overhangs: bool,
 }
@@ -109,6 +110,7 @@ impl Stage for Evaluate {
     type Input = (Artifact<Slice>, Artifact<Visibility>);
     type Output = Scores;
     const NAME: &'static str = "Seam scores";
+    const VERSION: u32 = 2;
 
     fn settings(&self) -> String {
         if self.away_from_overhangs {
@@ -138,9 +140,11 @@ impl Stage for Evaluate {
             let range = perimeter.range.clone();
             let samples = &candidates.points[range.clone()];
             for sample in samples {
-                let [x, y] = sample.xy_mm;
+                // The ray samples live in source space. Support outlines and
+                // targets stay on the same local grid as the candidates.
+                let [x, y] = self.frame.source_mm(sample.xy_mm);
                 let mut score = Score {
-                    visibility: visibility.at([x, y, local_z]),
+                    visibility: visibility.at_source([x, y, f64::from(local_z)]),
                     outline_distance_mm: current.distance(sample.xy_mm),
                     ..Score::default()
                 };

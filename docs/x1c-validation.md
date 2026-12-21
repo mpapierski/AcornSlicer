@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#shared-edges-in-bridge-candidates) covers 98 parts in
+The [latest comparison](#centred-xy-sections-and-seam-contours) covers 100 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -2945,3 +2945,152 @@ kernel. The remaining 57 and 14 in the two transformed sets share
 bottom endpoints. Their order in Studio can depend on which operand
 enters the sweep first. The correction leaves these, genuine interior
 crossings and numerically uncertain intersections alone.
+
+### Results on 98 parts
+
+The previous build `5d1edc100524` reproduced every earlier reference
+and result. Both builds accepted the same 59 parts and blocked the
+same 39 with identical diagnostics. The candidate `f3bda724cf32`
+changed four accepted listings. The other 55 were byte-identical.
+
+| Sum of paired errors | Previous | Candidate | Parts improved | Parts worse |
+| --- | ---: | ---: | ---: | ---: |
+| Footprint, mm² | 4,435.769 | 4,426.794 | 3 | 1 |
+| Bridge footprint, mm² | 2,402.296 | 2,392.957 | 3 | 1 |
+| Extruding path by layer, mm | 3,382.114 | 3,360.798 | 2 | 2 |
+| Filament by layer, mm | 127.811 | 126.828 | 3 | 1 |
+| Travel by layer, mm | 28,967.867 | 28,917.296 | 3 | 1 |
+| Retraction pairs by layer | 1,331 | 1,334 | 0 | 1 |
+
+These totals include one newly accepted test geometry. On just the 58
+previously accepted parts the footprint difference **increased** by
+12.409 mm² and bridge difference increased by 14.435 mm². The new
+blind pockets account for the overall improvement. The table below
+shows the principal heading of long straight bridge moves and the
+bridge footprint difference on the affected layers.
+
+| Part and physical layer | Previous | Candidate | Studio | Previous mm² | Candidate mm² |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Offset slots, 24 | 4.6° | 8.4° | 12.1° | 157.936 | 157.271 |
+| Stepped bushing, 12 | 168° | 162° | 156° | 25.294 | 23.078 |
+| Gear, 94 | 8.7° | 4.4° | 9.0° | 15.931 | 33.247 |
+| Blind pockets, 32 | 156.3° | 160° | 160° | 16.056 | 0.262 |
+
+On the blind pockets the difference on layer 33 also fell from 8.028
+to 0.053 mm². The three new controls used the frozen manifest
+`09460c337516` and fixed axes. The through-port wedge failed bridge
+contact on seven moves, the tiered roof on two. Neither contributed
+to the accepted totals.
+
+Both independent readers verified all 120 listings, including the
+two Benchy routes. The accepted candidate set covers 4,481 layers,
+2,952,940 deposits, 32,540 retraction pairs and 19,847 bridge moves.
+Every bridge move passed the contact check. Both Benchy routes kept
+[their earlier output](benchy-x1c.md#shared-edges-in-bridge-candidates).
+
+## Centred XY sections and seam contours
+
+### Coordinate frames
+
+The first projection after [slice closing](../crates/slicer/src/stages.rs)
+used the mesh authoring origin. A box spanning ±1.0005 mm exposes the
+issue. Rounding ties away from zero gave it a different width after
+moving the vertices 2 mm in X and compensating in the instance offset.
+`SectionXY::Centered` removes the entire mesh centre, in integer 10 nm
+units, before closing and projecting. Subtracting only the fractional
+micrometre still lets the sign of a tie change. This choice follows
+the [centred XY transform](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/TriangleMeshSlicer.cpp#L195-L225)
+on the detailed branch of imported Bambu profiles. Direct XY remains
+the default elsewhere. The plane-side choice and Z transform stay
+independent.
+
+A [placement](../crates/slicer/src/lib.rs) carries the original translation
+and the section frame. Mesh cuts and the original STL use the former.
+The assembly, layout, transfer tests and independent reader use one
+rounded translation after adding the origin back. Only visibility
+queries convert seam candidates to mesh coordinates. The [translation
+tests](../crates/slicer/tests/classic.rs) check half-micrometre ties,
+a sub-micrometre instance edit, moved deposits, and cache restoration
+when switching the frame back. Changing frames reuses raw mesh cuts.
+Moving a part reuses its local geometry and alignment.
+
+### What changes the aligned seams
+
+The [fitter](../crates/slicer/src/resolution.rs) exposes the ends of the
+fitted external arcs as a separate projection. [Seam contours](../crates/slicer/src/overhang/seams.rs)
+also reads the transitions in support. It applies [Studio's segment
+simplification](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ArcFitter.cpp#L97-L148)
+between those boundaries. A complete one-to-one loop uses the native
+samples. A merged vertex or ambiguous loop uses the object grid.
+Winding, containment and crossing checks still apply to the selected
+vertices. Printable chords are checked independently. This matters at
+a 1 mm concave quarter circle between tangent lines. At 12 µm resolution
+the undivided simplifier removes both endpoints of the fitted arc.
+The split retains them and changes which vertices define the angle
+over a 0.4 mm arm.
+
+The [seam candidates](../crates/slicer/src/seam/candidates.rs) also
+measure long edges for midpoint insertion after converting each end
+to single precision. At 0.42 mm width the edge from (−30, −30) to
+(−29.884, −29.304) mm falls just below the limit. Measuring its
+integer delta first gave the opposite decision.
+
+On the matched Benchy, a separate local adapter using the tagged
+visibility routines agreed with Rust on 15,982 reduced triangles,
+30,000 sample positions and normals, and all 30,000 occlusion counts.
+An independent replay with four sets of input contours agreed on
+2,996 local winners and all 82 chain seeds. These checks cover
+the supplied inputs. The Studio listing does not expose its internal
+scores. Repeating closing and shared path endpoints in that replay
+did not change the winners on layers 76–116. The final candidate
+produced 41,700 seam candidates and 20 chains. The [layer comparison](benchy-x1c.md#centred-xy-sections-and-seam-contours)
+shows where the openings still differ.
+
+### Floating classification before projection
+
+One intermediate build lost the floating classification on layer
+189. Two patches of the preceding sparse region survived the internal
+bridge cut and rim subtraction in a 10 nm replay. They measured
+14.247 and 16.913 µm². Both had vanished after first rounding that
+boundary. [Sparse contact](../crates/slicer/src/solid/contact.rs)
+reconstructs the selected shell components and checks their projected
+outlines including holes against the pre-bridge selection. It falls
+back to the ordered subtraction for partial components, air groups
+and changed ownership. No printed paths or bridge history use the
+reconstructed mask. On that layer the shell difference dropped from
+64.42 mm² in the intermediate build to 0.047 mm². The two-layer
+regression flips contact with a 0.4 µm edit and checks that printed
+sparse and rim fingerprints survive the edit and undo.
+
+### Results on 100 parts
+
+The previous build `f3bda724cf32` reproduced all 98 earlier reference
+hashes and results. The two new controls used frozen manifest
+`0a749598f220`. Both builds accepted the same 61 parts and blocked the
+same 39. The junction reported nine unsupported bridge moves instead
+of eleven. The other 38 diagnostics matched. Every blocked case is
+excluded from both columns.
+
+| Sum of paired errors | Previous | Candidate | Parts improved | Parts worse |
+| --- | ---: | ---: | ---: | ---: |
+| Footprint, mm² | 4,467.235 | 4,529.233 | 34 | 20 |
+| Bridge footprint, mm² | 2,394.488 | 2,446.864 | 14 | 14 |
+| Extruding path by layer, mm | 3,421.284 | 3,617.551 | 24 | 30 |
+| Filament by layer, mm | 128.846 | 135.086 | 23 | 31 |
+| Travel by layer, mm | 29,223.424 | 23,622.990 | 32 | 22 |
+| Retraction pairs by layer | 1,360 | 1,332 | 16 | 13 |
+
+On the rounded part the alternating short and long transfers now
+fall on the same physical layers as Studio. Absolute layer travel
+error fell from 4,118.110 to 26.994 mm. Net travel error changed
+from −8.218 to −17.603 mm. The stepped rib's footprint error
+increased from 2.805 to 55.167 mm², mostly on bridge layers 15 and
+24. The latter changed heading from 147.073° to 151.463°. The latch
+grew from 61.265 to 97.313 mm², including changed sparse returns on
+layers 38 and 100. The unseen leaning bezel improved from 9.822 to
+8.404 mm². The lobed seal worsened from 30.619 to 30.853 mm².
+
+Both independent readers verified all 124 listings, including the
+two Benchy routes. Across 4,528 accepted control layers the candidate
+`539737b0d4a6` produced 2,999,332 deposits and 32,802 pairs. All 20,083
+bridge moves passed the landing check.

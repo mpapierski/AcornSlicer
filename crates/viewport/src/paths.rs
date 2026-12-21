@@ -787,7 +787,9 @@ impl PathCache {
             cache.features.retain(|_, entry| entry.strong_count() > 0);
             cache.motion.retain(|_, entry| entry.strong_count() > 0);
         }
-        for (part, outputs, has_closing) in objects {
+        let placements = report.run.output(&report.plan.placements)?;
+        for ((part, outputs, has_closing), placement) in objects.into_iter().zip(placements.iter())
+        {
             let kept = layers.min(part.walls.len());
             let mut features = vec![];
             for (feature, geometry, digest) in outputs {
@@ -820,7 +822,17 @@ impl PathCache {
                 if feature == Feature::Regions && has_closing {
                     features.push((Feature::SliceClosing, buffers.clone()));
                 }
-                features.push((feature, buffers));
+                // Original mesh cuts precede the local section transform.
+                // Keep their GPU buffers shareable across both XY frames.
+                if feature == Feature::Contours && placement.source_offset() != part.offset() {
+                    parts.push(PathPart {
+                        id: part.id,
+                        xy: placement.source_offset(),
+                        features: vec![(feature, buffers)],
+                    });
+                } else {
+                    features.push((feature, buffers));
+                }
             }
             parts.push(PathPart {
                 id: part.id,

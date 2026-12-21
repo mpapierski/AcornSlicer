@@ -454,9 +454,17 @@ affects which corners survive simplification. The mesh cutter evaluates
 the same welded edges on the working grid. It subtracts the
 [mesh centre](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Model.cpp#L3527-L3545)
 before scaling XY endpoints, interpolates and restores the offset on the
-integer grid. Object placement, the original section and the audit are
-unchanged. Only skipped
-vertices that can change the fine contour enter the fine detail key.
+integer grid. Only skipped vertices that can change the fine contour
+enter the fine detail key.
+
+On this branch imported Bambu profiles use [centred XY sections](docs/x1c-validation.md#centred-xy-sections-and-seam-contours).
+`SectionXY::Centered` subtracts the full mesh centre before closing and
+rounding the material outline. Otherwise even the sign of a rounding tie
+could depend on the authoring origin. `Placement` combines the centre
+with the instance translation before rounding it once for all paths and
+support masks. The raw cuts, mesh audit and visibility samples retain
+their source coordinates. **Slices → Plate** shows the mesh and path
+translations separately. Direct sections keep the original origin.
 **Slices → Contours** shows the original cuts. **Slice closing** reports the
 fine result's fingerprint and previews its micrometre projection. **Regions**
 keys that projection separately. Classic wall offsets retain the fine outline
@@ -597,6 +605,10 @@ meets the perimeter. It reads the next bridge footprint and the current fill
 partition before final sparse clipping. The split faces preserve vertices
 where the solid and sparse zones meet a sloping wall. After an internal
 bridge cut, the stage also carries the 10 nm remainder through rim removal.
+[Sparse contact](crates/slicer/src/solid/contact.rs) can recover a
+sub-micrometre strip from the original shell cut when every selected
+component and its holes still match the public mask. A trim, air bridge
+or reassignment keeps the existing ordered subtraction.
 **Solid strokes** checks narrow islands against this mask one layer up.
 **Slices → Bridge rims** shows the contact fingerprint separately from
 the printable sparse mask. The landing search consumes the completed
@@ -952,8 +964,10 @@ segments. Skins and bridge strands retain their own generators.
 **Aligned seams** follow [Studio's seam placer](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/SeamPlacer.cpp)
 for classic, single-region objects. With Classic overhang detection and
 wall simplification, [Seam contours](crates/slicer/src/overhang/seams.rs)
-reads the raw wall offsets and **Support cuts**. It preserves
-existing external vertices where adjacent edges change support degree.
+reads the wall samples, **Support cuts** and the external arc boundaries
+from **Simplify walls**. It simplifies each straight or curved piece
+separately, on the 10 nm grid when every sample has a unique match.
+Support changes and arc endpoints remain available for openings.
 Nozzle diameter and resolution determine the geometry. Speed settings
 and overhang splits within an edge stay on the printable wall branch.
 In Slices, **Visibility** shows how
@@ -983,8 +997,8 @@ Closed shells touching at a point or an edge can retain independent
 vertex fans. Open edges and inconsistent winding bypass reduction.
 Both the 30,000 samples and their 5 × 5 ray grids use this temporary mesh.
 The [visibility transform](docs/x1c-validation.md#coordinates-of-the-visibility-mesh)
-centres the reduced mesh in XY. Queries and inspection still use the
-original coordinate system. Slicing and validation always use the
+centres the reduced mesh in XY. Seam scores convert points back to
+the source frame for visibility queries only. Slicing and validation use the
 original mesh. The shuffle and float operations follow the macOS arm64
 reference. Other Studio builds can make different tie choices. Seam painting
 and multi-region embedding remain outside this implementation.

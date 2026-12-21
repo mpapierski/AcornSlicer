@@ -159,7 +159,7 @@ fn external_loops_include_holes_ccw_and_midpoints_but_skip_insets() {
     assert_eq!(c.perimeters[1].range, 8..16);
     assert!(c.perimeters[1].hole);
     assert_eq!(c.perimeters[1].wall, 2);
-    assert_eq!(c.points[1].xy_mm, [5.0005, 0.2]);
+    assert_eq!(c.points[1].xy_mm, [(0.2 + 9.801) * 0.5, 0.2]);
     assert_eq!(c.points[8].xy_mm, [2., 2.]);
     for (i, p) in c.points.iter().enumerate() {
         assert_eq!(p.perimeter, i / 8);
@@ -175,6 +175,27 @@ fn external_loops_include_holes_ccw_and_midpoints_but_skip_insets() {
     }
     let empty = generate.run(&WallPaths { loops: vec![] }).unwrap();
     assert!(empty.perimeters.is_empty() && empty.points.is_empty());
+}
+
+#[test]
+fn midpoint_threshold_uses_the_unscaled_float_endpoints() {
+    // At 0.42 mm width the cutoff is 0.7056 mm. Rounding just the
+    // integer delta would place both edges on the long side.
+    let first_midpoint = |x: i64| {
+        let paths = WallPaths {
+            loops: vec![wall(vec![[x, x], [x + 116, x + 696], [x - 2000, x + 2000]])],
+        };
+        candidates::Generate {
+            nozzle_um: 400,
+            outer_um: 420,
+        }
+        .run(&paths)
+        .unwrap()
+        .points[1]
+            .midpoint
+    };
+    assert!(!first_midpoint(-30000));
+    assert!(first_midpoint(0));
 }
 
 #[test]
@@ -252,6 +273,7 @@ fn actual_height_previous_material_holes_and_empty_layers() {
         &source(Mesh::cuboid([0.; 3], [10.; 3])),
         &walls,
         &regions,
+        Default::default(),
         0.,
         SETTINGS,
         widths(),
@@ -306,7 +328,15 @@ fn occlusion_uses_source_z_and_is_repeatable_across_cold_engines() {
         &[10000],
         vec![vec![rect(0, 0, 1000, 10000), rect(2000, 0, 3000, 10000)]],
     );
-    let stages = build(&source, &walls, &regions, -100., SETTINGS, widths());
+    let stages = build(
+        &source,
+        &walls,
+        &regions,
+        Default::default(),
+        -100.,
+        SETTINGS,
+        widths(),
+    );
     let engine = Engine::new(1 << 22);
     let first = stages.scores.at(LayerId(0));
     let a = engine.evaluate(&first, &ACTIVE).unwrap();
@@ -325,7 +355,15 @@ fn occlusion_uses_source_z_and_is_repeatable_across_cold_engines() {
     let i = a.value.winners[0];
     assert_eq!(a.value.position_mm(i), [0.8, 5., 5.]);
     close(a.value.points[i].visibility, field.at([0.8, 5., 105.]));
-    let moved = build(&source, &walls, &regions, 0., SETTINGS, widths());
+    let moved = build(
+        &source,
+        &walls,
+        &regions,
+        Default::default(),
+        0.,
+        SETTINGS,
+        widths(),
+    );
     let run = engine
         .evaluate(&moved.scores.at(LayerId(0)), &ACTIVE)
         .unwrap();
@@ -358,7 +396,15 @@ fn narrow_loop_uses_regional_flow_for_candidates_support_and_cache_keys() {
             first_um: Some(first_um),
             ..widths()
         };
-        let stages = build(&mesh, &walls, &regions, 0., SETTINGS, widths);
+        let stages = build(
+            &mesh,
+            &walls,
+            &regions,
+            Default::default(),
+            0.,
+            SETTINGS,
+            widths,
+        );
         let run = engine.evaluate(&stages.scores.all(), &ACTIVE).unwrap();
         (stages, run)
     };
@@ -396,7 +442,15 @@ fn stage_keys_follow_effective_settings_and_only_two_outlines() {
         let walls = stack(tops, vec![path.clone(); 4]);
         let mut areas = vec![vec![rect(0, 0, 10000, 10000)]; 4];
         areas[1][0][0][0] += delta;
-        build(&source, &walls, &stack(tops, areas), 0., settings, widths())
+        build(
+            &source,
+            &walls,
+            &stack(tops, areas),
+            Default::default(),
+            0.,
+            settings,
+            widths(),
+        )
     };
     let tops = [200, 400, 600, 800];
     let stages = build_with(&tops, 0, SETTINGS);

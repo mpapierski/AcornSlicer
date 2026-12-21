@@ -100,8 +100,8 @@ pub use skin::FillAreas;
 use skin::{Side, SolidLines, SplitFill};
 use stages::{Classic, Cut, Normalize, Rectilinear, Source};
 pub use stages::{
-    Contour, Contours, Cuts, Direction, InfillPaths, LINE_WIDTH_UM, Perimeters, Regions, SectionZ,
-    SkinRun, Wall, WallPaths,
+    Contour, Contours, Cuts, Direction, InfillPaths, LINE_WIDTH_UM, Perimeters, Regions, SectionXY,
+    SectionZ, SkinRun, Wall, WallPaths,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
@@ -247,7 +247,7 @@ impl From<SliceSettings> for Heights {
 #[derive(Hash)]
 pub struct PlacedPaths {
     pub id: ObjectId,
-    xy: [u32; 2],
+    xy_um: Point,
     pub order: Artifact<LayerStack<LocalOrder>>,
     pub walls: Artifact<LayerStack<WallPaths>>,
     pub gap_paths: Artifact<LayerStack<GapPaths>>,
@@ -263,8 +263,13 @@ pub struct PlacedPaths {
     pub external_bridges: Artifact<LayerStack<BridgeLines>>,
 }
 impl PlacedPaths {
+    /// Authoritative translation of every local deposit and support mask.
+    pub fn offset_um(&self) -> Point {
+        self.xy_um
+    }
+
     pub fn offset(&self) -> [f32; 2] {
-        self.xy.map(f32::from_bits)
+        self.xy_um.map(|v| v as f32 / 1000.)
     }
 }
 
@@ -301,7 +306,7 @@ impl Stage for Assemble {
     type Input = (Artifact<Vec<Artifact<LocalPaths>>>, Artifact<Vec<Placement>>);
     type Output = PlatePaths;
     const NAME: &'static str = "Plate";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         format!("{} visible", self.count)
     }
@@ -312,14 +317,14 @@ impl Stage for Assemble {
         let objects: Vec<_> = placements
             .iter()
             .zip(local.iter())
-            .map(|(&Placement { id, xy }, p)| {
+            .map(|(placement, p)| {
                 let (walls, infill) = &*p.0.0;
                 let (skins, solid_paths) = &*p.0.1.0;
                 let (top_skin, bottom_skin) = &**skins;
                 let (internal_bridges, external_bridges) = &*p.0.1.1;
-                PlacedPaths {
-                    id,
-                    xy,
+                Ok(PlacedPaths {
+                    id: placement.id,
+                    xy_um: placement.offset_um()?,
                     order: p.1.0.clone(),
                     wall_starts: p.1.1.0.clone(),
                     wall_beads: p.1.1.1.clone(),
@@ -332,12 +337,9 @@ impl Stage for Assemble {
                     top_skin: top_skin.clone(),
                     solid_paths: solid_paths.clone(),
                     bottom_skin: bottom_skin.clone(),
-                }
+                })
             })
-            .collect();
-        for placement in placements.iter() {
-            placement.offset_um()?;
-        }
+            .collect::<Result<_>>()?;
         Ok(PlatePaths {
             heights: self.heights,
             objects,
@@ -424,25 +426,38 @@ impl Stage for Assemble {
 }
 
 /// One source for plate assembly, bed contact and mapping local observations
-/// to machine moves. Retain the original floats for the viewport.
+/// to machine moves. Apply the local grid correction before rounding XY.
 #[derive(Clone, Copy, Hash)]
 pub struct Placement {
     pub id: ObjectId,
     xy: [u32; 2],
+    frame: stages::SectionFrame,
 }
 impl Placement {
     fn new(id: ObjectId, xy: [f32; 2]) -> Self {
         Self {
             id,
             xy: xy.map(f32::to_bits),
+            frame: stages::SectionFrame::default(),
         }
     }
+
+    fn in_frame(mut self, frame: stages::SectionFrame) -> Self {
+        self.frame = frame;
+        self
+    }
+
+    /// Raw mesh sections precede the local XY frame change.
+    pub fn source_offset(&self) -> [f32; 2] {
+        self.xy.map(f32::from_bits)
+    }
+
     pub fn offset_um(&self) -> Result<Point> {
-        let xy = self.xy.map(f32::from_bits);
+        let xy = self.source_offset();
         if xy.iter().any(|mm| !mm.is_finite() || mm.abs() > 1e8) {
             return Err("Object placement exceeds the path coordinate range".into());
         }
-        Ok(xy.map(|mm| (f64::from(mm) * 1000.).round() as i64))
+        Ok(self.frame.placement(xy))
     }
 }
 type PlacedLayers<T> = (Artifact<Vec<Placement>>, Artifact<Vec<Artifact<LayerStack<T>>>>);
@@ -695,23 +710,38 @@ impl Slicer {
             reads.bind(&cut.node, [FirstLayerHeight, LayerHeight]);
             let contours = cut.project_layers(|batch| &batch.layers);
             let closing_radius_um = planning.slice_closing_radius_um;
-            let (regions, detailed) =
-                if closing_radius_um > 0 && planning.wall_resolution.max_deviation_um > 1 {
-                    let detail = cut.project_layers(|batch| &batch.detail);
-                    let closed = contours
-                        .zip(&detail)
-                        .map(stages::CloseCuts(closing_radius_um));
-                    reads.bind(&closed.node, [SliceClosingRadius, WallResolution]);
-                    (closed.map(stages::Quantize), Some(closed))
+            let center = assets[&id].bounds.map_or([0.; 3], |b| b.center());
+            let section = [center[0], center[1]].map(|v| {
+                (f64::from(v) * (1000 * geometry::FinePolygons::UNITS_PER_UM) as f64).round() as i64
+            });
+            // Fine cuts and the native fitters share the same local datum.
+            // Neither the grid nor the sparse lattice reads plate placement.
+            let native = closing_radius_um > 0 && planning.wall_resolution.max_deviation_um > 1;
+            let (frame, center_um) = if native && planning.section_xy == SectionXY::Centered {
+                (stages::SectionFrame::centered(section), [0; 2])
+            } else {
+                let center_um =
+                    [center[0], center[1]].map(|x| (f64::from(x) * 1000.).round() as i64);
+                (stages::SectionFrame::default(), center_um)
+            };
+            let section_origin = frame.local(section);
+            let (regions, detailed) = if native {
+                let detail = cut.project_layers(|batch| &batch.detail);
+                let closed = contours.zip(&detail).map(stages::CloseCuts {
+                    radius_um: closing_radius_um,
+                    frame,
+                });
+                reads.bind(&closed.node, [SliceClosingRadius, WallResolution]);
+                (closed.map(stages::Quantize), Some(closed))
+            } else {
+                let regions = contours.map(Normalize { closing_radius_um });
+                if closing_radius_um > 0 {
+                    reads.bind(&regions.node, [SliceClosingRadius, WallResolution]);
                 } else {
-                    let regions = contours.map(Normalize { closing_radius_um });
-                    if closing_radius_um > 0 {
-                        reads.bind(&regions.node, [SliceClosingRadius, WallResolution]);
-                    } else {
-                        reads.bind(&regions.node, [SliceClosingRadius]);
-                    }
-                    (regions, None)
-                };
+                    reads.bind(&regions.node, [SliceClosingRadius]);
+                }
+                (regions, None)
+            };
             let slice_closing = detailed.as_ref().map(|p| p.node.clone());
             let hop_areas = transfer::areas(planning, &regions);
             if let Some(areas) = &hop_areas {
@@ -874,12 +904,6 @@ impl Slicer {
                     keys
                 });
             }
-            let center = assets[&id].bounds.map_or([0.; 3], |b| b.center());
-            // Use the same signed frame as mesh::slice_mesh_with_grid_at
-            // for wall and sparse fits. Plate placement stays downstream.
-            let section_origin = [center[0], center[1]].map(|v| {
-                (f64::from(v) * (1000 * geometry::FinePolygons::UNITS_PER_UM) as f64).round() as i64
-            });
             let raw_walls = perimeters.select("Wall paths", |p| &p.walls);
             let resolve = planning.wall_resolution.max_deviation_um > 0;
             let detect = planning.bridges.enabled && studio.is_some_and(|s| s.detect_overhang_wall);
@@ -889,19 +913,22 @@ impl Slicer {
                     nozzle_um: planning.bridges.nozzle_um,
                 })
             });
-            let wall_contours = (resolve && studio.is_some()).then(|| {
+            let wall_samples = (resolve && studio.is_some()).then(|| {
+                let detail = perimeters.select("Wall fractions", |p| &p.wall_detail);
+                raw_walls
+                    .zip(&detail)
+                    .derive("Classic wall samples", move |(paths, detail)| {
+                        resolution::WallSamples {
+                            paths: paths.clone(),
+                            detail: detail.clone(),
+                            origin: section_origin,
+                        }
+                    })
+            });
+            let wall_contours = wall_samples.as_ref().map(|samples| {
                 let cuts = wall_transitions.clone().unwrap_or_else(|| {
                     raw_walls.context("Continuous contours", |_, _| WallTransitions::default())
                 });
-                let detail = perimeters.select("Wall fractions", |p| &p.wall_detail);
-                let samples = raw_walls.zip(&detail).derive(
-                    "Classic wall samples",
-                    move |(paths, detail)| resolution::WallSamples {
-                        paths: paths.clone(),
-                        detail: detail.clone(),
-                        origin: section_origin,
-                    },
-                );
                 let c = samples
                     .zip(&cuts)
                     .map(resolution::ClassicResolution(planning.wall_resolution));
@@ -1138,7 +1165,6 @@ impl Slicer {
             };
             // The grid follows the immutable source mesh, independent of placement
             // metadata. Only the coordinate perpendicular to the lines sets phase.
-            let center_um = [center[0], center[1]].map(|x| (f64::from(x) * 1000.).round() as i64);
             let grid = direction.derive("Sparse grid", move |&axis| {
                 let origin_um = center_um[usize::from(axis == Direction::Horizontal)];
                 // Match the source origin to the object/placement grid once.
@@ -1310,6 +1336,7 @@ impl Slicer {
                 solid::rims(
                     areas,
                     partition,
+                    shell_source.map(|(branch, _)| &branch.partition),
                     line(false, widths.solid_um).pitch_um,
                     correction(false),
                 )
@@ -1598,10 +1625,14 @@ impl Slicer {
             // of numeric speeds or the deposited paths used to audit contact.
             let seam_contours = wall_transitions
                 .as_ref()
+                .zip(wall_samples.as_ref())
+                .zip(wall_contours.as_ref())
                 .filter(|_| planning.seam == Seam::Aligned)
-                .map(|cuts| {
-                    let contours = raw_walls
+                .map(|((cuts, samples), fitted)| {
+                    let arcs = fitted.select("External arc boundaries", |w| &w.arc_ends);
+                    let contours = samples
                         .zip(cuts)
+                        .zip(&arcs)
                         .map(overhang::SeamContours(planning.wall_resolution));
                     reads.bind(&contours.node, [WallResolution]);
                     contours
@@ -1616,6 +1647,7 @@ impl Slicer {
                     &mesh,
                     seam_walls.as_ref().unwrap_or(&walls),
                     &regions,
+                    frame,
                     object.offset[2],
                     seam::AlignedSettings {
                         nozzle_um: planning.bridges.nozzle_um,
@@ -1753,7 +1785,8 @@ impl Slicer {
                 .zip(&infill.all().zip(&connected_infill.all()))
                 .zip(&skins);
             parts.push((features, paths, final_walls, starts.all().zip(&beads.all())));
-            placements.push(Placement::new(id, [object.offset[0], object.offset[1]]));
+            placements
+                .push(Placement::new(id, [object.offset[0], object.offset[1]]).in_frame(frame));
             branches.push(Branch {
                 id,
                 name: object.name.clone(),

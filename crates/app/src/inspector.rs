@@ -307,7 +307,7 @@ impl Previous {
         let reason = match f {
             Feature::Contours if old.cut_key != r.event(&b.cut)?.key => "Mesh or cut settings",
             Feature::SliceClosing if old.cut_key != r.event(&b.cut)?.key => "Mesh or cut settings",
-            Feature::SliceClosing if changed(f) => "Closing radius or wall resolution",
+            Feature::SliceClosing if changed(f) => "XY frame, closing radius or wall resolution",
             Feature::Regions if changed(Feature::SliceClosing) => "Slice closing",
             Feature::Regions if changed(Feature::Contours) => "Contours",
             Feature::GapAreas if changed(f) => "Remaining space between walls",
@@ -654,7 +654,12 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         }
         Feature::SliceClosing => {
             let regions = r.run.layer_output(&b.regions, id).unwrap();
+            let frame = match r.plan.planning.section_xy {
+                slicer::SectionXY::Direct => "Mesh origin",
+                slicer::SectionXY::Centered => "Mesh center",
+            };
             info = info
+                .child(prop_row("XY origin", frame))
                 .child(prop_row("Cut inputs", e.input.short()))
                 .child(prop_row("Regions", regions.fingerprint().short()))
                 .child(hint("Closing and simplification retain cut detail on a 10 nm grid. The viewport shows the projection to 1 µm."));
@@ -2477,9 +2482,13 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             }
         }
         Selection::Plate => {
-            let part = r.plate.objects.iter().find(|o| o.id == b.id).unwrap();
-            let [x, y] = part.offset();
-            info = info.child(prop_row("Object XY", format!("{x:.3}, {y:.3} mm")));
+            let slot = r.plate.objects.iter().position(|o| o.id == b.id).unwrap();
+            let placements = r.run.output(&r.plan.placements).unwrap();
+            let [u, v] = placements[slot].source_offset();
+            let [x, y] = r.plate.objects[slot].offset();
+            info = info
+                .child(prop_row("Mesh XY", format!("{u:.5}, {v:.5} mm")))
+                .child(prop_row("Path XY", format!("{x:.3}, {y:.3} mm")));
         }
         Selection::Schedule => {
             info = info.child(prop_row("Nonempty visits", group_thousands(visits.len())));

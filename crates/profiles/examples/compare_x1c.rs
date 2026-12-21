@@ -116,9 +116,7 @@ fn retraction_checks(r: &Report) -> Result<Value, String> {
     let mut walls = BTreeMap::new();
     let mut totals = [0; 6];
     let b = &r.plan.branches[0];
-    let xy = r.plate.objects[0]
-        .offset()
-        .map(|mm| (mm as f64 * 1000.).round() as i64);
+    let xy = r.plate.objects[0].offset_um();
     let offset = r.plan.planning.job.firmware.tool_offset_um;
     let origin = [xy[0] - offset[0], xy[1] - offset[1]];
     // Export local masks so the independent reader can test the original
@@ -1653,6 +1651,7 @@ fn main() -> Result<(), String> {
         "bottom_layers": o.strength.bottom_layers,
         "layer_height": o.slice.layer_height,
     });
+    ours["settings"]["section_xy"] = json!(format!("{:?}", o.planning.section_xy));
     ours["settings"]["section_z"] = json!(format!("{:?}", o.planning.section_z));
     ours["settings"]["loop_direction"] = json!(format!("{:?}", o.planning.loop_direction));
     ours["settings"]["detect_overhang_wall"] =

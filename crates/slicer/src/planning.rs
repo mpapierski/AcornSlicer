@@ -14,6 +14,7 @@ pub struct Planning {
     pub job: crate::JobSettings,
     pub acceleration: crate::AccelerationSettings,
     pub plane_side: mesh::PlaneSide,
+    pub section_xy: crate::SectionXY,
     pub section_z: crate::SectionZ,
     /// Per-layer morphological closing after cutting. Zero leaves open cracks.
     pub slice_closing_radius_um: u32,
@@ -1000,7 +1001,7 @@ impl Stage for PlaceDeposits {
     type Input = (Artifact<PlatePaths>, Artifact<Schedule>);
     type Output = DepositPlan;
     const NAME: &'static str = "Deposits";
-    const VERSION: u32 = 10;
+    const VERSION: u32 = 11;
     fn settings(&self) -> String {
         "Ordered deposits and transfer endpoints in plate coordinates".into()
     }
@@ -1011,7 +1012,7 @@ impl Stage for PlaceDeposits {
             let part = &plate.objects[slot];
             let span = part.order.schedule().span_um(layer).unwrap();
             let z = span.end as i64;
-            let [dx, dy] = part.offset().map(|mm| (mm as f64 * 1000.).round() as i64);
+            let [dx, dy] = part.offset_um();
             let world = |[x, y]: Point| [x + dx, y + dy, z];
             let mut last_top = None;
             for path in part.order[layer.0].iter() {

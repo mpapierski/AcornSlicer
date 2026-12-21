@@ -51,6 +51,7 @@ pub(crate) fn build(
     mesh: &Port<Source>,
     walls: &LayerPort<WallPaths>,
     regions: &LayerPort<Regions>,
+    frame: crate::stages::SectionFrame,
     z_offset_mm: f32,
     settings: AlignedSettings,
     widths: crate::LineWidths,
@@ -73,6 +74,7 @@ pub(crate) fn build(
         schedule.span_um(id).unwrap()
     });
     let stage = |away_from_overhangs| score::Evaluate {
+        frame,
         z_offset_bits: bits(z_offset_mm),
         away_from_overhangs,
     };

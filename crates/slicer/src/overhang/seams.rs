@@ -72,26 +72,26 @@ impl Stage for Transitions {
 pub(crate) struct SeamContours(pub WallResolution);
 
 impl Stage for SeamContours {
-    type Input = (Artifact<WallPaths>, Artifact<WallTransitions>);
+    type Input = (
+        Artifact<(
+            Artifact<crate::resolution::WallSamples>,
+            Artifact<WallTransitions>,
+        )>,
+        Artifact<Vec<Vec<usize>>>,
+    );
     type Output = WallPaths;
     const NAME: &'static str = "Seam contours";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     fn settings(&self) -> String {
         format!(
-            "Classic overhang boundaries · {:.3} mm resolution",
+            "Classic support and arc boundaries · section samples · {:.3} mm resolution",
             self.0.max_deviation_um as f64 / 1000.
         )
     }
 
-    fn run(&self, (walls, cuts): &Self::Input) -> Result<WallPaths> {
-        self.0.apply(walls, None, |i, w| {
-            if w.depth == 0 {
-                cuts.for_wall(i).collect()
-            } else {
-                Vec::new()
-            }
-        })
+    fn run(&self, (samples, arcs): &Self::Input) -> Result<WallPaths> {
+        self.0.seam_contours(&samples.0, &samples.1, arcs)
     }
 
     fn bytes(out: &WallPaths) -> usize {

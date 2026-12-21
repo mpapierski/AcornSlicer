@@ -6,6 +6,7 @@
 mod bands;
 pub use bands::BandPaths;
 mod concentric;
+mod contact;
 mod continuity;
 mod floating;
 mod grouping;
@@ -111,6 +112,7 @@ impl Stage for Rim {
 pub(crate) fn rims(
     areas: &LayerPort<BridgeAreas>,
     partition: &LayerPort<FillAreas>,
+    shell: Option<&LayerPort<crate::ShellPartition>>,
     pitch_um: i64,
     correction: PitchCorrection,
 ) -> LayerPort<BridgeRims> {
@@ -120,10 +122,10 @@ pub(crate) fn rims(
         .select("Expanded bridge spans", |a| &a.rim_spans)
         .window(1..=1, Boundary::Empty)
         .unwrap();
+    let contact = contact::build(areas, partition, shell);
     areas
-        .derive("Residual sparse area", |a| {
-            (a.sparse.clone(), a.sparse_contact.clone())
-        })
+        .select("Residual sparse area", |a| &a.sparse)
+        .zip(&contact)
         .zip(&partition.zip(&above))
         .derive("Bridge rim inputs", |(sparse, context)| {
             let (sparse, contact) = &**sparse;
@@ -136,7 +138,7 @@ pub(crate) fn rims(
                 })
                 .map(|span| (faces.clone(), span.clone()));
             RimInput {
-                sparse_contact: contact.clone(),
+                sparse_contact: (**contact).clone(),
                 sparse: sparse.clone(),
                 bank,
             }
@@ -732,6 +734,7 @@ mod tests {
             let result = rims(
                 &areas,
                 &partition,
+                None,
                 377,
                 PitchCorrection::new(crate::BeadShape::Rounded, 200),
             );

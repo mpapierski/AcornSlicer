@@ -58,7 +58,7 @@ impl Stage for Generate {
     type Input = WallPaths;
     type Output = Candidates;
     const NAME: &'static str = "Seam candidates";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     fn settings(&self) -> String {
         format!(
@@ -111,12 +111,11 @@ impl Stage for Generate {
 fn append(out: &mut Candidates, ring: &[Point], width: f32, arm: f32) {
     let n = ring.len();
     let mut lengths: Vec<_> = geometry::edges(ring)
-        .map(|[a, b]| ((b[0] - a[0]) as f64).hypot((b[1] - a[1]) as f64) as f32 / 1000.)
+        .map(|[a, b]| (((b[0] - a[0]) as f64).hypot((b[1] - a[1]) as f64) / 1000.) as f32)
         .collect();
     // Studio floors just the closing length for the angle walk. Bound the
     // arm on tiny features so neither pointer can wind around indefinitely.
-    let closing = lengths[n - 1];
-    lengths[n - 1] = closing.max(0.1);
+    lengths[n - 1] = lengths[n - 1].max(0.1);
     let arm = arm.min(lengths.iter().sum::<f32>() * 0.5);
     let (mut prev, mut next) = (0, 0);
     let (mut back, mut ahead) = (0., 0.);
@@ -139,19 +138,25 @@ fn append(out: &mut Candidates, ring: &[Point], width: f32, arm: f32) {
         let dot =
             (p[0] - a[0]) as f64 * (b[0] - p[0]) as f64 + (p[1] - a[1]) as f64 * (b[1] - p[1]) as f64;
         let perimeter = out.perimeters.len();
+        let position = |point: Point| point.map(|x| (x as f64 / 1000.) as f32);
+        let xy_mm = position(p);
         out.points.push(Candidate {
             perimeter,
-            xy_mm: p.map(|x| (x as f64 / 1000.) as f32),
+            xy_mm,
             angle_rad: cross.atan2(dot) as f32,
             midpoint: false,
         });
         // The upstream test really compares length to four times width²
         // in mm. Unpainted, exposed edges get exactly one extra sample.
-        let distance = if i == n - 1 { closing } else { lengths[i] };
-        if distance > width * width * 4. {
+        // For this decision Studio casts *positions* to Vec3f before
+        // measuring the distance. The angle walk above uses doubles.
+        let next_xy = position(q);
+        let dx = xy_mm[0] - next_xy[0];
+        let dy = xy_mm[1] - next_xy[1];
+        if (dx * dx + dy * dy).sqrt() > width * width * 4. {
             out.points.push(Candidate {
                 perimeter,
-                xy_mm: std::array::from_fn(|j| ((p[j] + q[j]) as f64 / 2000.) as f32),
+                xy_mm: std::array::from_fn(|j| (xy_mm[j] + next_xy[j]) * 0.5),
                 angle_rad: 0.,
                 midpoint: true,
             });

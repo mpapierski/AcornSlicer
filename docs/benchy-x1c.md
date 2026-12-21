@@ -38,6 +38,65 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Centred XY sections and seam contours
+
+The [geometry and cache controls](x1c-validation.md#centred-xy-sections-and-seam-contours)
+use the same 240 physical layers and pinned Studio listing. The table
+compares the deposited model paths and the moves between them. The
+last column sums absolute differences on each layer, counting incoming
+travel and retractions on the destination layer.
+
+| Studio routing | Our listing | Studio | Difference | Sum of absolute layer errors |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,032.607 | 119,052.251 | −19.644 | 101.250 |
+| Filament, mm | 3,859.615141 | 3,861.360010 | −1.744869 | 3.493425 |
+| Travel, mm | 28,753.296 | 28,730.056 | +23.240 | 1,252.557 |
+| Retraction pairs | 2,250 | 2,199 | +51 | 89 |
+
+The deposited footprint overlaps Studio by **99.858961%** intersection
+over union. The symmetric difference fell from 73.820 to **67.451 mm²**.
+Of this, 28.334 mm² appears only here and 39.117 mm² only in Studio.
+Another 0.839 mm² of shared material has different labels. Footprint
+error fell on 194 layers and rose on 46. The largest increase was
+0.369 mm² on layer 2. Absolute errors by layer and feature total
+119.115 mm of path and 4.178551 mm of filament. Features can overlap.
+
+| Feature | Intersection over union, % | Difference, mm² | Path error, mm | Filament error, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Bottom surface | 98.7235 | 2.467 | −3.009 | −0.112404 |
+| Bridge | 99.3183 | 13.352 | −18.286 | −1.058078 |
+| Floating vertical shell | 98.9811 | 21.476 | +28.951 | +0.401327 |
+| Gap infill | 99.6073 | 13.460 | −3.869 | −0.156450 |
+| Inner wall | 99.8178 | 24.417 | −1.389 | −0.044372 |
+| Internal solid infill | 99.6868 | 19.646 | +5.934 | +0.133364 |
+| Outer wall | 99.6472 | 48.341 | −6.920 | −0.212067 |
+| Overhang wall | 96.8786 | 3.132 | +5.717 | +0.189841 |
+| Sparse infill | 99.7326 | 20.092 | −27.133 | −0.899763 |
+| Top surface | 99.9488 | 1.102 | +0.361 | +0.013733 |
+
+The smaller net travel gap conceals offsetting changes. Aligned seams
+move between the two ends of the paired walls on the bow. At layer
+76 the route travels 172.430 mm against 212.614 mm in Studio. Four
+layers later the figures are 210.259 and 152.287 mm. Across layers
+76–116 the absolute travel error rose from 172.133 to 581.363 mm.
+That range contributes −28.045 mm of net travel and 29 extra pairs.
+
+| Physical layers | Net travel, mm | Absolute travel error, mm | Net pairs | Absolute pair error |
+| --- | ---: | ---: | ---: | ---: |
+| 1–75 | +76.859 | 492.954 | +20 | 38 |
+| 76–116 | −28.045 | 581.363 | +29 | 43 |
+| 117–240 | −25.574 | 178.240 | +2 | 8 |
+
+Layer 20 accounts for 7.227 mm² of bridge disagreement and 16.191 mm
+of missing bridge path. The [landing test](#remaining-bridge-contact-difference)
+still excludes seven interior turns in Studio's reference. The two
+local routes deposited the same 137,648 segments. Both independent
+readers verified the listings. All 1,525 bridge moves passed contact
+checks, with no detached or excessive cantilever layers. **Shorter**
+routing traveled 27,805.365 mm with 2,181 pairs. A shutdown template
+edit reused all 240 layers of closing, fitted walls, seam contours,
+seam scores, bridge areas and bridge rows, plus the object alignment.
+
 ### Shared edges in bridge candidates
 
 The [candidate intersection](x1c-validation.md#shared-edges-in-bridge-candidates)

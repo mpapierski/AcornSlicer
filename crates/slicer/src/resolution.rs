@@ -312,6 +312,8 @@ pub struct WallContours {
     pub retained: Artifact<WallPaths>,
     pub seams: Artifact<WallPaths>,
     pub curves: Artifact<Vec<WallCurve>>,
+    /// External fitted spans before any printable chord substitutions.
+    pub(crate) arc_ends: Artifact<Vec<Vec<usize>>>,
 }
 
 #[derive(Hash)]
@@ -331,7 +333,7 @@ impl Stage for ClassicResolution {
     );
     type Output = WallContours;
     const NAME: &'static str = "Simplify Classic walls";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
 
     fn settings(&self) -> String {
         self.0.settings() + " · fit Classic arcs on section samples and verify printable chords"
@@ -347,7 +349,17 @@ impl Stage for ClassicResolution {
         } else {
             path_bytes(&out.paths) + out.curves.capacity() * size_of::<WallCurve>()
         };
-        size_of::<WallContours>() + path_bytes(&out.retained) + path_bytes(&out.seams) + extra
+        let ends = out.arc_ends.capacity() * size_of::<Vec<usize>>()
+            + out
+                .arc_ends
+                .iter()
+                .map(|v| v.capacity() * size_of::<usize>())
+                .sum::<usize>();
+        size_of::<WallContours>()
+            + path_bytes(&out.retained)
+            + path_bytes(&out.seams)
+            + extra
+            + ends
     }
 }
 
@@ -413,8 +425,21 @@ impl ClassicResolution {
             cuts.for_wall(i).collect()
         })?);
         let (paths, curves) = project(input, &retained, &fits, f64::from(tolerance));
+        let arc_ends = input
+            .loops
+            .iter()
+            .zip(&fits)
+            .map(|(w, arcs)| {
+                if w.depth == 0 {
+                    arcs.iter().flat_map(|fit| [fit.start, fit.end]).collect()
+                } else {
+                    Vec::new()
+                }
+            })
+            .collect();
         Ok(WallContours {
             section_loops,
+            arc_ends: Artifact::new(arc_ends),
             paths,
             retained,
             seams: Artifact::new(seams),
@@ -514,11 +539,71 @@ fn project(
 }
 
 impl WallResolution {
+    /// An opening is chosen from the original simplified perimeter. Select
+    /// its vertices before projecting the section samples to micrometres.
+    /// The indices and transition anchors have the same meaning on both
+    /// grids. A split or ambiguous loop has no native correspondence.
+    pub(crate) fn seam_contours(
+        &self,
+        samples: &WallSamples,
+        transitions: &crate::WallTransitions,
+        arc_ends: &[Vec<usize>],
+    ) -> Result<WallPaths> {
+        self.select(&samples.paths, |i, wall| {
+            let n = wall.points.len();
+            if wall.depth > 0 || n <= 3 || self.max_deviation_um == 0 {
+                return simplify(&wall.points, self.max_deviation_um, None, Vec::new());
+            }
+            // ArcFitter::do_arc_fitting_and_simplify preserves every
+            // support and arc boundary, even for arcs that later need
+            // a linear fallback on the printable grid.
+            let mut cuts = arc_ends[i].clone();
+            cuts.extend(transitions.for_wall(i));
+            cuts.extend([0, n]);
+            cuts.sort_unstable();
+            cuts.dedup();
+            let tolerance = f64::from(self.max_deviation_um);
+            let (mut ring, tolerance) =
+                match samples.detail.restore(i, &wall.points, samples.origin) {
+                    Some(ring) => (
+                        ring,
+                        tolerance * crate::geometry::FinePolygons::UNITS_PER_UM as f64,
+                    ),
+                    None => (wall.points.clone(), tolerance),
+                };
+            ring.push(ring[0]);
+            let mut kept = Vec::new();
+            for &[a, b] in cuts.array_windows() {
+                crate::geometry::visit_simplified(&ring[a..=b], tolerance, false, |j| {
+                    if a + j < b {
+                        kept.push(a + j);
+                    }
+                });
+            }
+            if kept.len() < 3 {
+                (0..n).collect()
+            } else {
+                kept
+            }
+        })
+    }
+
     pub(crate) fn apply(
         &self,
         input: &WallPaths,
         canonical: Option<(&WallPaths, &[Vec<WallArc>])>,
         anchors: impl Fn(usize, &Wall) -> Vec<usize>,
+    ) -> Result<WallPaths> {
+        self.select(input, |wall, w| {
+            let seams = canonical.map(|(c, fits)| (&c.loops[wall], fits[wall].as_slice()));
+            simplify(&w.points, self.max_deviation_um, seams, anchors(wall, w))
+        })
+    }
+
+    fn select(
+        &self,
+        input: &WallPaths,
+        indices: impl Fn(usize, &Wall) -> Vec<usize>,
     ) -> Result<WallPaths> {
         if input.loops.iter().any(|w| w.points.len() < 3) {
             return Err("Wall has fewer than three vertices".into());
@@ -526,8 +611,7 @@ impl WallResolution {
         let mut loops = Vec::with_capacity(input.loops.len());
         let mut edges = Vec::new();
         for (wall, w) in input.loops.iter().enumerate() {
-            let seams = canonical.map(|(c, fits)| (&c.loops[wall], fits[wall].as_slice()));
-            let kept = simplify(&w.points, self.max_deviation_um, seams, anchors(wall, w));
+            let kept = indices(wall, w);
             let points: Ring = kept.iter().map(|&i| w.points[i]).collect();
             if kept.len() != w.points.len() {
                 if area(&points).signum() != area(&w.points).signum() {
@@ -618,6 +702,54 @@ mod tests {
             }
             assert_eq!(i, src.len());
         }
+    }
+
+    #[test]
+    fn seam_angle_arms_keep_the_tangents_of_a_concave_notch() {
+        // A 1 mm quarter circle between tangent lines. The support
+        // change at #12 is on the adjoining straight piece.
+        let mut points = vec![[0, 1000]];
+        for i in 0..=10 {
+            let (s, c) = (i as f64 * std::f64::consts::FRAC_PI_2 / 10.).sin_cos();
+            points.push([
+                (1000. * c).round() as i64 - 1000,
+                (-1000. * s).round() as i64,
+            ]);
+        }
+        points.extend([
+            [-2000, -1000],
+            [-3000, -1000],
+            [-3000, -2000],
+            [1000, -2000],
+            [1000, 2000],
+            [-1000, 2000],
+        ]);
+        let samples = WallSamples {
+            paths: Artifact::new(WallPaths {
+                loops: vec![Wall {
+                    depth: 0,
+                    width_um: 420,
+                    points: points.clone(),
+                }],
+            }),
+            detail: Artifact::default(),
+            origin: [0; 2],
+        };
+        let cuts = crate::WallTransitions {
+            vertices: vec![(0, 12)],
+        };
+        let resolution = WallResolution {
+            max_deviation_um: 12,
+        };
+        let fitted = ClassicResolution(resolution)
+            .fit(&samples.paths, &cuts)
+            .unwrap();
+        assert_eq!(&fitted.arc_ends[0][..2], &[1, 11]);
+        let contours = resolution
+            .seam_contours(&samples, &cuts, &fitted.arc_ends)
+            .unwrap();
+        assert_eq!(&contours.loops[0].points[..13], &points[..13]);
+        assert!(!fitted.seams.loops[0].points.contains(&points[1]));
     }
 
     #[test]

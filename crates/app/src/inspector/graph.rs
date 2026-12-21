@@ -1565,6 +1565,7 @@ mod tests {
         assert!(linked(WallOffsets, WallTransitions));
         assert!(linked(WallTransitions, Geometry(Walls)));
         assert!(linked(WallTransitions, SeamContours));
+        assert!(linked(Geometry(Walls), SeamContours));
         assert!(!linked(WallBands, WallTransitions));
         assert!(!linked(WallBands, SeamContours));
         assert!(linked(SeamContours, SeamCandidates));

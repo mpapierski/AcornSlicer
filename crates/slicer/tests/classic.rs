@@ -77,6 +77,171 @@ fn chimney(width: f32) -> Plate {
     p
 }
 
+fn centered_settings() -> Planning {
+    let mut options = settings();
+    options.slice_closing_radius_um = 49;
+    options.wall_resolution.max_deviation_um = 12;
+    options.section_xy = slicer::SectionXY::Centered;
+    options.seam = slicer::Seam::Aligned;
+    options
+}
+
+fn shifted_box(shift: f32, half_width: f32) -> Plate {
+    let mut plate = Plate::new([256., 256.]);
+    let mut mesh = Mesh::cuboid([-half_width, -5.00025, 0.], [half_width, 5.00025, 2.]);
+    mesh.translate([shift, -shift, 0.]);
+    plate.add("shifted box", mesh).unwrap();
+    plate
+}
+
+#[test]
+fn centered_xy_preserves_translated_source_and_reuses_local_geometry_on_placement() {
+    let slicer = Slicer::default();
+    let options = centered_settings();
+    let make = |shift| shifted_box(shift, 1.00025);
+    let world = |r: &Report| {
+        let o = &r.plate.objects[0];
+        let [dx, dy] = o.offset_um();
+        let branch = &r.plan.branches[0];
+        let cut = r.run.layer_output(&branch.regions, LayerId(3)).unwrap();
+        let project = |p: &[[i64; 2]]| p.iter().map(|&[x, y]| [x + dx, y + dy]).collect::<Vec<_>>();
+        (project(&cut[0]), project(&o.walls[3].loops[0].points))
+    };
+    let expected = world(&slice(&slicer, &make(0.), options, 15));
+    assert_eq!(
+        expected.0,
+        vec![
+            [127000, 123000],
+            [129000, 123000],
+            [129000, 133000],
+            [127000, 133000]
+        ]
+    );
+    for shift in [-0.0015, -0.0005, 0.0005, 0.0015] {
+        let mut plate = make(shift);
+        let first = slice(&slicer, &plate, options, 15);
+        assert_eq!(world(&first), expected);
+        let id = plate.objects()[0].id;
+        plate.get_mut(id).unwrap().offset[0] += 3.125;
+        let moved = slice(&slicer, &plate, options, 15);
+        let b = &moved.plan.branches[0];
+        for node in [
+            b.slice_closing.as_ref().unwrap(),
+            &b.regions.node,
+            &b.perimeters.node,
+            &b.seams.as_ref().unwrap().scores.node,
+        ] {
+            let stats = moved.run.stats(node);
+            assert_eq!(stats.computed, 0, "{}", node.name);
+            assert!(stats.reused > 0, "{} {stats:?}", node.name);
+        }
+        let mut translated = expected.clone();
+        for p in translated.0.iter_mut().chain(&mut translated.1) {
+            p[0] += 3125;
+        }
+        assert_eq!(world(&moved), translated);
+        let before = first.run.output(&first.plan.deposits).unwrap();
+        let after = moved.run.output(&moved.plan.deposits).unwrap();
+        assert_eq!(before.deposits.len(), after.deposits.len());
+        assert!(!before.deposits.is_empty());
+        for (mut original, actual) in before.deposits.iter().copied().zip(&after.deposits) {
+            original.to[0] += 3125;
+            assert_eq!(original, *actual);
+        }
+    }
+}
+
+#[test]
+fn centered_xy_rounds_half_micrometre_ties_in_the_mesh_frame() {
+    // Both sides are exact half-cell ties. Translating through zero before
+    // rounding would change the width by a micrometre on one side.
+    let s = Slicer::default();
+    let mut previous = None;
+    for shift in [0., 2., -2.] {
+        let plate = shifted_box(shift, 1.0005);
+        let r = slice(&s, &plate, centered_settings(), 15);
+        let placed = &r.plate.objects[0];
+        let source = &r.run.output(&r.plan.placements).unwrap()[0];
+        let [x, y, _] = plate.objects()[0].offset;
+        assert_eq!(source.source_offset(), [x, y]);
+        assert_eq!(source.offset_um().unwrap(), [128000; 2]);
+        assert_eq!(placed.offset_um(), [128000; 2]);
+        let b = &r.plan.branches[0];
+        let regions = r.run.layer_output(&b.regions, LayerId(3)).unwrap();
+        assert_eq!(
+            regions[0],
+            [[-1001, -5000], [1001, -5000], [1001, 5000], [-1001, 5000]]
+        );
+        let walls = placed.walls[3].fingerprint();
+        if let Some(expected) = previous {
+            assert_eq!(walls, expected);
+        }
+        previous = Some(walls);
+    }
+}
+
+#[test]
+fn centered_xy_combines_source_and_frame_before_rounding_placement() {
+    let s = Slicer::default();
+    let mut plate = shifted_box(2.00025, 1.00025);
+    let id = plate.objects()[0].id;
+    let [x, y, _] = plate.objects()[0].offset;
+    // Neither raw offset crosses a micrometre rounding boundary. Once
+    // the fractional centre is added, the second edit crosses it on both axes.
+    for (delta, um) in [(0.0004, 0), (0.0006, 1)] {
+        let object = plate.get_mut(id).unwrap();
+        object.offset[0] = x + delta;
+        object.offset[1] = y - delta;
+        let r = slice(&s, &plate, centered_settings(), 15);
+        let source = &r.run.output(&r.plan.placements).unwrap()[0];
+        assert_eq!(source.source_offset(), [x + delta, y - delta]);
+        let expected = [128000 + um, 128000 - um];
+        assert_eq!(source.offset_um().unwrap(), expected);
+        assert_eq!(r.plate.objects[0].offset_um(), expected);
+    }
+}
+
+#[test]
+fn centered_xy_edits_reuse_raw_sections_and_restore_cached_paths() {
+    let s = Slicer::default();
+    let plate = shifted_box(2.00025, 1.00025);
+    let mut options = centered_settings();
+    options.section_z = slicer::SectionZ::Centered;
+    let mut direct = options;
+    direct.section_xy = slicer::SectionXY::Direct;
+    let initial = slice(&s, &plate, direct, 15);
+    let centered = slice(&s, &plate, options, 15);
+    let restored = slice(&s, &plate, direct, 15);
+    for r in [&centered, &restored] {
+        let b = &r.plan.branches[0];
+        let visibility = &b.seams.as_ref().unwrap().visibility;
+        for node in [&b.cut.node, &visibility.node] {
+            let stats = r.run.stats(node);
+            assert_eq!(stats.computed, 0, "{}", node.name);
+            assert!(stats.reused > 0, "{} {stats:?}", node.name);
+        }
+        assert_eq!(r.layers.len(), initial.layers.len());
+    }
+    let b = &centered.plan.branches[0];
+    let closing = b.slice_closing.as_ref().unwrap();
+    assert!(centered.run.stats(closing).computed > 0);
+    assert_eq!(initial.plate.objects[0].offset_um(), [126000, 130000]);
+    assert_eq!(centered.plate.objects[0].offset_um(), [128000; 2]);
+    assert_ne!(initial.plate.fingerprint(), centered.plate.fingerprint());
+    assert_eq!(initial.plate.fingerprint(), restored.plate.fingerprint());
+    let b = &restored.plan.branches[0];
+    for node in [
+        b.slice_closing.as_ref().unwrap(),
+        &b.perimeters.node,
+        &b.seams.as_ref().unwrap().scores.node,
+        &restored.plan.deposits.node,
+    ] {
+        let stats = restored.run.stats(node);
+        assert_eq!(stats.computed, 0, "{}", node.name);
+        assert!(stats.reused > 0, "{} {stats:?}", node.name);
+    }
+}
+
 #[test]
 fn precise_wall_keys_do_not_invalidate_coarse_masks_or_compensated_footprints() {
     // At 0.2 mm layer height the nominal centre of the second wall is

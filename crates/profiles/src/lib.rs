@@ -300,6 +300,7 @@ pub struct ProcessProfile {
     pub strength: Strength,
     pub widths: LineWidths,
     pub plane_side: mesh::PlaneSide,
+    pub section_xy: slicer::SectionXY,
     pub section_z: slicer::SectionZ,
     pub slice_closing_radius_um: u32,
     pub bridges: slicer::BridgeSettings,

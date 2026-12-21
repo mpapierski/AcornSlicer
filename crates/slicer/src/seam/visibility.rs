@@ -125,8 +125,12 @@ impl Visibility {
     }
 
     pub fn at(&self, position_mm: [f32; 3]) -> f32 {
+        self.at_source(position_mm.map(f64::from))
+    }
+
+    pub(super) fn at_source(&self, position_mm: [f64; 3]) -> f32 {
         let mut sum = [0., 0.];
-        let point = (Vec3::from_array(position_mm).as_dvec3() - self.origin).as_vec3();
+        let point = (DVec3::from_array(position_mm) - self.origin).as_vec3();
         collect(&self.samples, 0, point, self.radius_mm, &mut sum);
         if sum[1] > 0. {
             (sum[0] / sum[1]).clamp(0., 1.)

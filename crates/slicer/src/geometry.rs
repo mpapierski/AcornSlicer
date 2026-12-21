@@ -152,13 +152,26 @@ pub(crate) fn simplify_contour(r: &mut Ring, tolerance: f64) {
 /// Studio uses the same segment-distance split for the straight parts
 /// between fitted arcs. Those spans retain both endpoints.
 pub(crate) fn douglas_peucker(r: &[Point], tolerance: f64, closed: bool) -> Ring {
+    let mut result = Ring::with_capacity(r.len());
+    visit_simplified(r, tolerance, closed, |i| result.push(r[i]));
+    result
+}
+
+/// Report source indices so the same splits can be applied on a second
+/// lattice without recovering point identity from rounded coordinates.
+pub(crate) fn visit_simplified(
+    r: &[Point],
+    tolerance: f64,
+    closed: bool,
+    mut keep: impl FnMut(usize),
+) {
     let n = r.len();
     if n < 3 {
-        return r.to_vec();
+        (0..n).for_each(keep);
+        return;
     }
     let mut stack = vec![if closed { n } else { n - 1 }];
     let mut start = 0;
-    let mut result = Ring::with_capacity(n);
     while let Some(&end) = stack.last() {
         let a = r[start].map(|x| x as f64);
         let b = r[end % n].map(|x| x as f64);
@@ -174,15 +187,14 @@ pub(crate) fn douglas_peucker(r: &[Point], tolerance: f64, closed: bool) -> Ring
         if let Some(i) = farthest {
             stack.push(i);
         } else {
-            result.push(r[start]);
+            keep(start);
             start = end;
             stack.pop();
         }
     }
     if !closed {
-        result.push(r[n - 1]);
+        keep(n - 1);
     }
-    result
 }
 
 /// Both inputs are normalized material with oppositely wound holes.

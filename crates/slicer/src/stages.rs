@@ -251,6 +251,15 @@ fn ring_bytes(r: &Ring) -> usize {
     r.capacity() * size_of::<Point>()
 }
 
+/// Choose the origin of the micrometre grid used to project fine cuts.
+/// Both variants keep the slice independent of the instance position.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SectionXY {
+    #[default]
+    Direct,
+    Centered,
+}
+
 /// How to transform vertex heights before intersecting the layer planes.
 /// The tie policy is a separate choice, applied after this transform.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -398,22 +407,56 @@ impl Stage for Cut {
     }
 }
 
+/// The native XY origin in section ticks. Use the complete translation
+/// because rounding a half-micrometre tie depends on its sign. Return it
+/// to the instance transform before rounding the placement once.
+#[derive(Clone, Copy, Default, Hash)]
+pub(crate) struct SectionFrame(Point);
+
+impl SectionFrame {
+    const SCALE: i64 = geometry::FinePolygons::UNITS_PER_UM;
+
+    pub(crate) fn centered(section: Point) -> Self {
+        Self(section)
+    }
+
+    pub(crate) fn local(self, p: Point) -> Point {
+        [p[0] - self.0[0], p[1] - self.0[1]]
+    }
+
+    pub(crate) fn source_mm(self, xy: [f32; 2]) -> [f64; 2] {
+        std::array::from_fn(|i| f64::from(xy[i]) + self.0[i] as f64 / (1000 * Self::SCALE) as f64)
+    }
+
+    pub(crate) fn placement(self, xy: [f32; 2]) -> Point {
+        std::array::from_fn(|i| {
+            (f64::from(xy[i]) * 1000. + self.0[i] as f64 / Self::SCALE as f64).round() as i64
+        })
+    }
+}
+
 #[derive(Hash)]
-pub(crate) struct CloseCuts(pub u32);
+pub(crate) struct CloseCuts {
+    pub radius_um: u32,
+    pub frame: SectionFrame,
+}
 impl Stage for CloseCuts {
     type Input = (Artifact<Contours>, Artifact<CutDetails>);
     type Output = geometry::FineRegions;
     const NAME: &'static str = "Slice closing";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         format!(
-            "Positive winding · {} µm radius · 10 nm grid · simplify at 2.5 µm",
-            self.0
+            "Positive winding · {} µm radius · 10 nm grid · simplify at 2.5 µm · centre offset {:?} ticks",
+            self.radius_um, self.frame.0
         )
     }
     fn run(&self, (contours, detail): &Self::Input) -> Result<Self::Output> {
-        let cuts = detail.rings(contours);
-        Ok(geometry::FinePolygons::close_cuts(&cuts, self.0)?.grid())
+        let mut cuts = detail.rings(contours);
+        for p in cuts.iter_mut().flatten() {
+            *p = self.frame.local(*p);
+        }
+        Ok(geometry::FinePolygons::close_cuts(&cuts, self.radius_um)?.grid())
     }
     fn bytes(r: &Self::Output) -> usize {
         r.bytes()
@@ -670,7 +713,12 @@ mod cut_tests {
         assert_ne!(narrow.detail[0].fingerprint(), wide.detail[0].fingerprint());
         let close = |cuts: &Cuts| {
             let input = (cuts.layers[0].clone(), cuts.detail[0].clone());
-            let fine = CloseCuts(49).run(&input).unwrap();
+            let fine = CloseCuts {
+                radius_um: 49,
+                frame: SectionFrame::default(),
+            }
+            .run(&input)
+            .unwrap();
             Quantize.run(&fine).unwrap()
         };
         assert_eq!(close(&narrow).len(), 1);

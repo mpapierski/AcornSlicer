@@ -158,7 +158,7 @@ pub(super) fn seam_contours(info: Div, paths: &slicer::WallPaths) -> Div {
     info.child(prop_row("External vertices", group_thousands(drawing.samples.len())))
         .child(drawing.plot())
         .child(hint(
-            "Classic preserves vertices at changes in support from the previous layer. Blue marks the vertices available for aligned openings.",
+            "Classic simplifies each arc and straight segment separately, keeping support changes and arc endpoints. Blue marks vertices available for aligned seams.",
         ))
 }
 

@@ -746,6 +746,7 @@ impl Reader<'_> {
             // Studio v02.09.02.62, TriangleMeshSlicer.cpp:195–225,
             // 503–510. Only top edges contribute on an exact tie after
             // centering the mesh and placing it back on the plate.
+            p.section_xy = slicer::SectionXY::Centered;
             p.section_z = slicer::SectionZ::Centered;
             p.plane_side = mesh::PlaneSide::Below;
             p.bead_shape = slicer::BeadShape::Rounded;

@@ -346,6 +346,7 @@ impl Registry {
                 profile: machine.motion,
                 widths: p.widths,
                 plane_side: p.plane_side,
+                section_xy: p.section_xy,
                 section_z: p.section_z,
                 slice_closing_radius_um: p.slice_closing_radius_um,
                 vertical_shell: p.vertical_shell,
