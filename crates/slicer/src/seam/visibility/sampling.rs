@@ -54,31 +54,7 @@ fn studio_random() -> impl FnMut() -> f64 {
 }
 
 pub(super) fn words() -> impl FnMut() -> u64 {
-    const N: usize = 312;
-    let mut state = [0_u64; N];
-    state[0] = 27_644_437;
-    for i in 1..N {
-        let p = state[i - 1];
-        state[i] = (p ^ (p >> 62))
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(i as u64);
-    }
-    let mut i = 0;
-    move || {
-        const LOW: u64 = (1 << 31) - 1;
-        let x = (state[i] & !LOW) | (state[(i + 1) % N] & LOW);
-        let mut y = state[(i + N / 2) % N] ^ (x >> 1);
-        if x & 1 != 0 {
-            y ^= 0xb5026f5aa96619e9;
-        }
-        state[i] = y;
-        i = (i + 1) % N;
-        y ^= (y >> 29) & 0x5555555555555555;
-        y ^= (y << 17) & 0x71d67fffeda60000;
-        y ^= (y << 37) & 0xfff7eee000000000;
-        y ^= y >> 43;
-        y
-    }
+    crate::mt19937::words(27_644_437)
 }
 
 #[test]

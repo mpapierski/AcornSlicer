@@ -586,3 +586,28 @@ fn immediate_bottom_face_excludes_only_the_overhanging_side_of_a_ledge() {
             .fingerprint()
     );
 }
+
+#[test]
+fn studio_schedules_reused_top_clips_without_changing_the_default_route() {
+    let s = Slicer::default();
+    let plate = block();
+    let mut options = settings();
+    options.bead_shape = slicer::BeadShape::Rounded;
+    options.machine.speed.gap_mm_s = 120;
+    options.surfaces = Some(slicer::SurfaceSettings {
+        monotonic_lines: true,
+        ..Default::default()
+    });
+    let base = preview(&s, &plate, options);
+    for routing in [slicer::Routing::Studio, slicer::Routing::Scanlines, slicer::Routing::Shorter] {
+        let report = preview(&s, &plate, Planning { routing, ..options });
+        let b = &report.plan.branches[0];
+        let top = b.top_raster.as_ref().unwrap();
+        for port in [&top.rows.node, &top.residual.node, &top.gaps.node, &b.walls.node] {
+            assert_eq!(report.run.stats(port).computed, 0, "{}", port.name);
+        }
+    }
+    let restored = preview(&s, &plate, options);
+    assert_eq!(restored.gcode.fingerprint(), base.gcode.fingerprint());
+    assert_eq!(restored.run.stats(&restored.plan.branches[0].order.node).computed, 0);
+}

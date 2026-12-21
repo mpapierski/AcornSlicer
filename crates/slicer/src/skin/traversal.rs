@@ -4,6 +4,7 @@
 //! chain_monotonic_regions (Bambu Lab, Prusa Research and contributors).
 //! Work on immutable, clipped row indices. A link is a precedence constraint,
 //! never a request to deposit a connecting line.
+mod ant;
 use crate::Point;
 
 fn squared(a: Point, b: Point) -> i128 {
@@ -18,16 +19,17 @@ struct Region {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Opening {
+pub(crate) enum Opening<'a> {
     Nearest,
-    Studio,
+    /// The two innermost bounds of each stroke, in the same direction.
+    Studio(&'a [crate::Segment]),
 }
 
 pub(crate) fn schedule_rows(
     rows: &[crate::Segment],
     width_um: i64,
     at: Point,
-    opening: Opening,
+    opening: Opening<'_>,
 ) -> Vec<(usize, bool)> {
     schedule(rows, width_um, at, opening, |_, _, _, _| None)
 }
@@ -36,7 +38,7 @@ pub(crate) fn schedule(
     rows: &[crate::Segment],
     width_um: i64,
     mut at: Point,
-    opening: Opening,
+    opening: Opening<'_>,
     turn: impl Fn(usize, bool, usize, bool) -> Option<f32>,
 ) -> Vec<(usize, bool)> {
     if rows.is_empty() {
@@ -44,8 +46,15 @@ pub(crate) fn schedule(
     }
     let along = usize::from(rows[0][0][0] == rows[0][1][0]);
     let across = 1 - along;
+    // Tips touching an outer contour can overlap in projection across
+    // a hole. Studio constructs the precedence graph on inner crossings.
+    let spans = match opening {
+        Opening::Studio(crossings) => crossings,
+        Opening::Nearest => rows,
+    };
+    debug_assert_eq!(spans.len(), rows.len());
     let key = |i: usize| {
-        let [a, b] = rows[i];
+        let [a, b] = spans[i];
         let scan = if along == 1 { -a[across] } else { a[across] };
         (scan, a[along].min(b[along]), a[along].max(b[along]))
     };
@@ -96,43 +105,13 @@ pub(crate) fn schedule(
         regions[region].rows.push(i);
     }
 
-    // FillRectilinear::montonous_region_path_length. A single region
-    // has just two possible routes. Studio compares their internal
-    // links without charging for the approach from earlier paths.
-    // The top raster has no extruding links. On a tie the first visit
-    // of Studio's default mt19937_64 search starts high in scan space
-    // (the lower coordinate in our two object-space scan directions).
-    if matches!(opening, Opening::Studio)
-        && let [region] = &regions[..]
+    // Bound the quadratic link matrix to 3 MiB per pass. Highly
+    // fragmented scans retain the linear-space scheduler below.
+    if let Opening::Studio(crossings) = opening
+        && regions.len() <= 256
     {
-        let start = |i: usize, flip: bool| {
-            let [a, b] = rows[region.rows[i]];
-            (a[along] > b[along]) ^ !i.is_multiple_of(2) ^ flip
-        };
-        let links = |flip| {
-            region
-                .rows
-                .array_windows()
-                .enumerate()
-                .fold(0f32, |total, (i, &[a, b])| {
-                    let from = rows[a][usize::from(!start(i, flip))];
-                    let to = rows[b][usize::from(start(i + 1, flip))];
-                    let cost = turn(a, start(i, flip), b, start(i + 1, flip))
-                        .map_or_else(|| (squared(from, to) as f32).sqrt(), |length| 0.5 * length);
-                    total + cost
-                })
-        };
-        let flip = links(true) < links(false);
-        return region
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(i, &index)| (index, start(i, flip)))
-            .collect();
+        return ant::schedule(&regions, rows, crossings, along, &turn);
     }
-
-    // Studio searches over the directed region graph. Choose a deterministic
-    // nearest ready entry here. Only the initial direction of a run is free.
     let mut ready: Vec<_> = regions
         .iter()
         .enumerate()
@@ -175,11 +154,17 @@ mod tests {
     #[test]
     fn a_valid_contour_turn_costs_half_its_length_in_a_connected_region() {
         let rows = [[[0, 0], [4000, 0]], [[0, 400], [4000, 400]]];
-        let order = schedule(&rows, 440, [0, 0], Opening::Studio, |a, back, b, next| {
-            assert_eq!((a, b), (0, 1));
-            assert_ne!(back, next);
-            back.then_some(700.)
-        });
+        let order = schedule(
+            &rows,
+            440,
+            [0, 0],
+            Opening::Studio(&rows),
+            |a, back, b, next| {
+                assert_eq!((a, b), (0, 1));
+                assert_ne!(back, next);
+                back.then_some(700.)
+            },
+        );
         // The contour return on the left costs 350 µm. A transfer on
         // the right costs the full 400 µm between the free ends.
         assert_eq!(order, [(0, true), (1, false)]);
@@ -189,7 +174,7 @@ mod tests {
     fn studio_prices_both_directions_of_a_taper_without_the_approach() {
         let rows = [[[0, 0], [6000, 0]], [[0, 380], [3000, 380]]];
         for at in [[0, 0], [6000, 0]] {
-            let route = schedule_rows(&rows, 420, at, Opening::Studio);
+            let route = schedule_rows(&rows, 420, at, Opening::Studio(&rows));
             assert_eq!(route, [(0, true), (1, false)]);
         }
         let route = schedule_rows(&rows, 420, [0, 0], Opening::Nearest);
@@ -199,8 +184,63 @@ mod tests {
     #[test]
     fn studio_tie_starts_at_scan_high_and_respects_the_stored_direction() {
         let rows = [[[0, 0], [0, 6000]], [[380, 6000], [380, 0]]];
-        let route = schedule_rows(&rows, 420, [380, 6000], Opening::Studio);
+        let route = schedule_rows(&rows, 420, [380, 6000], Opening::Studio(&rows));
         assert_eq!(route, [(1, true), (0, true)]);
+    }
+
+    #[test]
+    fn studio_uses_inner_crossings_to_keep_the_two_sides_of_a_stepped_hole_independent() {
+        // The left tip at 6150 overlaps the next right stroke at 6000.
+        // Their inner crossings leave a gap so either arm may go first.
+        let horizontal = [
+            [[0, 0], [12000, 0]],
+            [[0, 380], [6150, 380]],
+            [[7000, 380], [12000, 380]],
+            [[0, 760], [5300, 760]],
+            [[6000, 760], [12000, 760]],
+            [[0, 1140], [5300, 1140]],
+            [[6000, 1140], [12000, 1140]],
+            [[0, 1520], [12000, 1520]],
+        ];
+        let inner = horizontal.map(|[[x, y], [a, b]]| [[x + 190, y], [a - 190, b]]);
+        let rotate = |row: crate::Segment| row.map(|[x, y]| [-y, x]);
+        for (rows, core) in [
+            (horizontal, inner),
+            (horizontal.map(rotate), inner.map(rotate)),
+        ] {
+            // Studio chain_monotonic_regions for this four-region graph.
+            let expected = [
+                (0, false),
+                (2, true),
+                (4, false),
+                (6, true),
+                (1, true),
+                (3, false),
+                (5, true),
+                (7, false),
+            ];
+            for origin in [[0, 0], [12000, 1520]] {
+                assert_eq!(
+                    schedule_rows(&rows, 420, origin, Opening::Studio(&core)),
+                    expected
+                );
+            }
+            assert_ne!(
+                schedule_rows(&rows, 420, [0, 0], Opening::Studio(&rows)),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_search_preserves_all_disconnected_rows() {
+        let rows: Vec<_> = (0..300)
+            .map(|i| [[0, 1000 * i], [1000, 1000 * i]])
+            .collect();
+        let ordered = schedule_rows(&rows, 420, [0, 0], Opening::Studio(&rows));
+        let mut ids: Vec<_> = ordered.iter().map(|p| p.0).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..rows.len()).collect::<Vec<_>>());
     }
 
     #[test]

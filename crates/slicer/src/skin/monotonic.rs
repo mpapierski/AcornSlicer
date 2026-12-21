@@ -49,15 +49,17 @@ pub(crate) struct Rows {
 pub struct TopRows {
     pub lines: Artifact<InfillPaths>,
     pub island_ends: Artifact<Vec<usize>>,
+    /// First and last inner crossings in the direction of each exposed row.
+    pub crossings: Artifact<Vec<crate::Segment>>,
 }
 
 impl Stage for Rows {
     type Input = (Artifact<Regions>, Artifact<(Direction, i64)>);
     type Output = TopRows;
     const NAME: &'static str = "Monotonic lines";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
-        format!("{} · object grid · no turns", self.line)
+        format!("{} · object grid · inner crossings · no turns", self.line)
     }
     fn run(&self, (area, grid): &Self::Input) -> Result<TopRows> {
         self.line.validate()?;
@@ -66,6 +68,7 @@ impl Stage for Rows {
         let along = usize::from(vertical);
         let across = 1 - along;
         let mut segments = vec![];
+        let mut crossings = vec![];
         let mut ends = vec![];
         let mut runs = vec![];
         for island in geometry::components(area) {
@@ -92,15 +95,31 @@ impl Stage for Rows {
             let mut core = geometry::clip_segments(&inner, rows.iter().copied(), true)?;
             core.sort_unstable_by_key(|s| (s[0][across], s[0][along]));
             let mut i = 0;
+            let first = crossings.len();
             rows.retain(|[p, q]| {
                 while i < core.len()
                     && (core[i][1][across], core[i][1][along]) <= (p[across], p[along])
                 {
                     i += 1;
                 }
-                i < core.len() && core[i][0][across] == p[across] && core[i][0][along] < q[along]
+                if i == core.len()
+                    || core[i][0][across] != p[across]
+                    || core[i][0][along] >= q[along]
+                {
+                    return false;
+                }
+                let mut last = i;
+                while last + 1 < core.len()
+                    && core[last + 1][0][across] == p[across]
+                    && core[last + 1][0][along] < q[along]
+                {
+                    last += 1;
+                }
+                crossings.push([core[i][0], core[last][1]]);
+                true
             });
             if vertical {
+                crossings[first..].reverse();
                 rows.reverse();
             }
             if !rows.is_empty() {
@@ -125,10 +144,13 @@ impl Stage for Rows {
                 segments,
             }),
             island_ends: Artifact::new(ends),
+            crossings: Artifact::new(crossings),
         })
     }
     fn bytes(out: &TopRows) -> usize {
-        Rectilinear::bytes(&out.lines) + out.island_ends.capacity() * size_of::<usize>()
+        Rectilinear::bytes(&out.lines)
+            + out.island_ends.capacity() * size_of::<usize>()
+            + out.crossings.capacity() * size_of::<crate::Segment>()
     }
 }
 
@@ -267,6 +289,29 @@ mod tests {
                 lines.run(i),
                 (std::slice::from_ref(&lines.segments[i]), LINE.width_um)
             );
+        }
+    }
+
+    #[test]
+    fn inner_endpoints_follow_the_exposed_rows_on_both_axes() {
+        let material = Artifact::new(vec![
+            vec![[0, 0], [6400, 0], [6400, 5000], [0, 5000]],
+            vec![[1200, 1200], [1200, 3200], [3200, 3200], [3200, 1200]],
+        ]);
+        for (along, direction) in [Direction::Horizontal, Direction::Vertical]
+            .into_iter()
+            .enumerate()
+        {
+            let rows = ROWS
+                .run(&(material.clone(), Artifact::new((direction, 0))))
+                .unwrap();
+            assert!(!rows.crossings.is_empty());
+            assert_eq!(rows.crossings.len(), rows.lines.segments.len());
+            for ([p, q], [a, b]) in rows.lines.segments.iter().zip(rows.crossings.iter()) {
+                assert_eq!(p[1 - along], a[1 - along]);
+                assert_eq!(q[1 - along], b[1 - along]);
+                assert!(p[along] < a[along] && a[along] < b[along] && b[along] < q[along]);
+            }
         }
     }
 

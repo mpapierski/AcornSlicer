@@ -765,11 +765,14 @@ impl Graph {
                 self.strokes[groups[g].start].ends[0]
             }
         };
+        let crossings: Vec<_> = (0..groups.len())
+            .map(|g| [false, true].map(|high| sweep.object(self.point(endpoint(g, high)))))
+            .collect();
         let ordered = crate::skin::traversal::schedule(
             &rows,
             width_um,
             sweep.object(first.anchors[0]),
-            crate::skin::traversal::Opening::Studio,
+            crate::skin::traversal::Opening::Studio(&crossings),
             |a, back, b, next| {
                 let from = endpoint(a, !back);
                 let to = endpoint(b, next);

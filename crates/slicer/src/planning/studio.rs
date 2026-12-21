@@ -220,23 +220,25 @@ impl Ends {
     }
 }
 
+type TopInputs = (Artifact<Vec<usize>>, Artifact<Vec<crate::Segment>>);
+
 #[derive(Hash)]
 pub(crate) struct Order;
 impl Stage for Order {
     type Input = (
         Artifact<RoutingInput>,
-        Artifact<(Artifact<Vec<usize>>, Artifact<IslandOrder>)>,
+        Artifact<(Artifact<TopInputs>, Artifact<IslandOrder>)>,
     );
     type Output = LocalOrder;
     const NAME: &'static str = "Order paths";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
-        "Studio · nested walls then chained extrusion collections per island".into()
+        "Studio · nested walls · monotonic region search · chain per island".into()
     }
     fn run(&self, (base, layout): &Self::Input) -> Result<LocalOrder> {
         let (input, positions) = &**base;
         let (tree, starts) = &**positions;
-        let (top_ends, slices) = &**layout;
+        let (top, slices) = &**layout;
         let mut islands: Vec<Island> = (0..=slices.contours.len())
             .map(|_| Island::default())
             .collect();
@@ -251,7 +253,7 @@ impl Stage for Order {
         } else {
             tree.roots.iter().copied().for_each(add_root);
         }
-        fills::assign(input, starts, top_ends, slices, &mut islands);
+        fills::assign(input, starts, &top.0, &top.1, slices, &mut islands);
         let mut order = vec![];
         let mut last = None;
         for island in islands {

@@ -65,6 +65,7 @@ pub(super) fn assign(
     input: &LayerPaths,
     starts: &[WallStart],
     top_ends: &[usize],
+    crossings: &[crate::Segment],
     slices: &IslandOrder,
     islands: &mut [Island],
 ) {
@@ -185,7 +186,7 @@ pub(super) fn assign(
             top,
             top_ends,
             gaps,
-            crate::skin::traversal::Opening::Studio,
+            crate::skin::traversal::Opening::Studio(crossings),
             |i, p| {
                 if let Some(i) = i {
                     passes[i].push(p);

@@ -661,6 +661,16 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 ));
         }
         Feature::TopSkin | Feature::BottomSkin | Feature::Infill => {
+            if f == Feature::TopSkin
+                && r.plan.planning.routing == slicer::Routing::Studio
+                && let Some(top) = &b.top_raster
+            {
+                let rows = r.run.layer_output(&top.rows, id).unwrap();
+                info = info
+                    .child(prop_row("Monotonic passes", group_thousands(rows.island_ends.len())))
+                    .child(prop_row("Inner spans", group_thousands(rows.crossings.len())))
+                    .child(hint("The Studio route uses the inner crossings to order rows around holes. Each exposed line keeps its full length."));
+            }
             if f == Feature::BottomSkin && b.bottom_draft.is_some() {
                 let lines = r.run.layer_output(&b.bottom_skin, id).unwrap();
                 info = info.child(prop_row("Continuous runs", lines.runs.len().to_string()));

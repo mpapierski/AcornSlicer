@@ -58,6 +58,7 @@ pub use machine::{
     FilamentPlan, FilamentUsage, FlowDemand, MachinePlan, MachineSettings, MachineStep, Rate,
     RetractionPlan, RetractionSettings, ShellSpeed, SpeedPlan, SpeedSettings, Timing, VolumeStats,
 };
+mod mt19937;
 mod nesting;
 pub mod seam;
 mod wall_starts;
@@ -1551,8 +1552,12 @@ impl Slicer {
             let island_order = (planning.routing == Routing::Studio)
                 .then(|| regions.map(planning::studio::ChainIslands));
             let order = if let Some(islands) = &island_order {
+                let crossings = match &top_raster {
+                    Some(t) => t.rows.select("Top inner crossings", |r| &r.crossings),
+                    None => top_skin.context("No top crossings", |_, _| Vec::new()),
+                };
                 routing_input
-                    .zip(&top_order.zip(islands))
+                    .zip(&top_order.zip(&crossings).zip(islands))
                     .map(planning::studio::Order)
             } else {
                 routing_input.zip(&top_order).map(planning::OrderPaths {

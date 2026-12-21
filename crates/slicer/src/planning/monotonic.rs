@@ -70,17 +70,21 @@ pub(super) fn visit(
     top: &InfillPaths,
     islands: &[usize],
     gaps: &GapPaths,
-    opening: Opening,
+    opening: Opening<'_>,
     mut emit: impl FnMut(Option<usize>, LocalPath),
 ) {
     // Studio chains each no_sort top pass as an independent entity.
     // Neighbours in the source array need not be neighbours in the
     // eventual route. The default route keeps all passes consecutive.
-    let independent = matches!(opening, Opening::Studio);
+    let independent = matches!(opening, Opening::Studio(_));
     let mut start = 0;
     let mut rows = Vec::with_capacity(top.segments.len());
     for (island, &end) in islands.iter().enumerate() {
-        for (i, reverse) in schedule_rows(&top.segments[start..end], top.width_um, at, opening) {
+        let pass = match opening {
+            Opening::Studio(crossings) => Opening::Studio(&crossings[start..end]),
+            Opening::Nearest => Opening::Nearest,
+        };
+        for (i, reverse) in schedule_rows(&top.segments[start..end], top.width_um, at, pass) {
             let index = start + i;
             let mut ends = top.segments[index];
             if reverse {
@@ -328,7 +332,7 @@ mod tests {
             paths: vec![gap([[1000, 500], [1700, 0]])],
             top_count: 1,
         };
-        let route = |independent, opening| {
+        let route = |independent, studio| {
             let mut rows = vec![[[0, 0], [1000, 0]]];
             let mut islands = vec![1];
             if independent {
@@ -341,6 +345,11 @@ mod tests {
                 segments: rows,
             };
             let mut order = vec![];
+            let opening = if studio {
+                Opening::Studio(&top.segments)
+            } else {
+                Opening::Nearest
+            };
             visit([0, 0], &top, &islands, &gaps, opening, |pass, path| {
                 if pass == Some(0) {
                     order.push(path)
@@ -348,7 +357,7 @@ mod tests {
             });
             order
         };
-        let alone = route(false, Opening::Studio);
+        let alone = route(false, true);
         assert!(matches!(
             alone.as_slice(),
             [
@@ -363,8 +372,8 @@ mod tests {
                 },
             ]
         ));
-        assert_eq!(route(true, Opening::Studio), alone);
-        assert_ne!(route(true, Opening::Nearest), alone);
+        assert_eq!(route(true, true), alone);
+        assert_ne!(route(true, false), alone);
     }
 
     #[test]
