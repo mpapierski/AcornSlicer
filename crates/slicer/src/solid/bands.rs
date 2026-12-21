@@ -147,7 +147,7 @@ impl Stage for Build {
     type Input = Option<Material>;
     type Output = BandPaths;
     const NAME: &'static str = "Narrow strokes";
-    const VERSION: u32 = 18;
+    const VERSION: u32 = 19;
     fn settings(&self) -> String {
         let mode = if self.0.fitted {
             "Variable width"
@@ -237,6 +237,22 @@ impl Stage for Build {
     }
 }
 
+// Studio WallToolPaths.cpp:311–360, 476. The site opening can detach
+// small positive contours from a printable island. Compare each outer
+// area with (pitch / 2)² before snapping. A hole follows its own parent,
+// regardless of its area.
+fn printable_outline(prepared: geometry::FinePolygons, pitch_um: i64) -> Result<Regions> {
+    let pitch = i128::from(pitch_um) * i128::from(geometry::FinePolygons::UNITS_PER_UM);
+    let sites = prepared.grid();
+    let retained = sites
+        .components()
+        .filter(|part| geometry::twice_area(&part.working_rings()[0]) * 2 >= pitch * pitch)
+        .collect();
+    geometry::FineRegions::combine(retained)
+        .polygons()
+        .into_regions()
+}
+
 impl Build {
     fn variable(
         &self,
@@ -274,14 +290,8 @@ impl Build {
     ) -> Result<Option<Variable>> {
         let line = self.0.line;
         let s = spacing::Strategy::new(line, self.0.nozzle_um);
-        let contour = source.narrow_outline()?.into_regions()?;
-        // removeSmallAreas compares the outer contour area with half
-        // a pitch squared. Holes stay attached even below this threshold.
-        let min_area4 = i128::from(line.pitch_um).pow(2);
-        if contour
-            .iter()
-            .all(|r| geometry::twice_area(r) * 2 < min_area4)
-        {
+        let contour = printable_outline(source.narrow_outline()?, line.pitch_um)?;
+        if contour.is_empty() {
             return Ok(Some(Variable::default()));
         }
         let components = geometry::components(&contour);

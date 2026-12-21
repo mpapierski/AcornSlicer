@@ -14,6 +14,78 @@ fn rect(w: i64, h: i64) -> Ring {
     vec![[0, 0], [w, 0], [w, h], [0, h]]
 }
 
+#[test]
+fn native_area_filter_keeps_small_holes_with_their_own_parent() {
+    let hole = |x| {
+        let mut r = rect(20, 60);
+        for p in &mut r {
+            p[0] += x;
+            p[1] += 60;
+        }
+        r.reverse();
+        r
+    };
+    let mut satellite = rect(200, 200);
+    for p in &mut satellite {
+        p[0] += 3000;
+    }
+    let large = vec![rect(2000, 600), hole(100)];
+    let mut both = large.clone();
+    both.extend([satellite, hole(3050)]);
+    // At 400 µm pitch, a 200 µm square survives, even with a small
+    // hole. Removing one 10 nm tick leaves the µm projection unchanged.
+    let make = |delta| {
+        geometry::FinePolygons::new(&both)
+            .project(|[x, y]| [if x == 320000 { x + delta } else { x }, y])
+    };
+    let projected = geometry::normalize(&both).unwrap();
+    assert_eq!(make(-1).into_regions().unwrap(), projected);
+    assert_eq!(printable_outline(make(0), 400).unwrap(), projected);
+    assert_eq!(
+        printable_outline(make(-1), 400).unwrap(),
+        geometry::normalize(&large).unwrap()
+    );
+}
+
+#[test]
+fn opening_a_thin_neck_filters_only_the_undersized_island() {
+    let strip = |size| {
+        let lo = 300 - size / 2;
+        let hi = lo + size;
+        vec![vec![
+            [0, 0],
+            [3000, 0],
+            [3000, 290],
+            [3500, 290],
+            [3500, lo],
+            [3500 + size, lo],
+            [3500 + size, hi],
+            [3500, hi],
+            [3500, 310],
+            [3000, 310],
+            [3000, 600],
+            [0, 600],
+        ]]
+    };
+    let trace = |size| {
+        let part = strip(size);
+        let source = geometry::FinePolygons::new(&part);
+        let opened = source.narrow_outline().unwrap();
+        assert_eq!(opened.projected_regions().unwrap().len(), 2);
+        build()
+            .trace(&part, 0, geometry::FinePolygons::new(&part))
+            .unwrap()
+    };
+    let main = trace(160).unwrap();
+    assert!(!main.strokes.is_empty());
+    assert!(
+        main.strokes
+            .iter()
+            .all(|path| geometry::covers_path(&[rect(3000, 600)], &path.points).unwrap())
+    );
+    assert!(trace(220).is_none());
+}
+
 fn fit(material: Regions) -> Vec<SolidPath> {
     let a = Artifact::new(material);
     let inputs = Material::select(&(a.clone(), a.clone()), None);
