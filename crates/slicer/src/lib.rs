@@ -487,6 +487,8 @@ pub struct Branch {
     pub regions: LayerPort<Regions>,
     /// Contact-layer correction, with untouched regions on later layers.
     pub footprint: LayerPort<Regions>,
+    /// Producer of the footprint, including any retained section samples.
+    pub footprint_stage: Arc<Node>,
     pub perimeters: LayerPort<Perimeters>,
     pub top_walls: Option<TopWallBranch>,
     pub gap_fill: Option<GapBranch>,
@@ -711,8 +713,10 @@ impl Slicer {
             let contours = cut.project_layers(|batch| &batch.layers);
             let closing_radius_um = planning.slice_closing_radius_um;
             let center = assets[&id].bounds.map_or([0.; 3], |b| b.center());
-            let section = [center[0], center[1]].map(|v| {
-                (f64::from(v) * (1000 * geometry::FinePolygons::UNITS_PER_UM) as f64).round() as i64
+            let section = assets[&id].bounds.map_or([0; 2], |bounds| {
+                let scale = 1000 * geometry::FinePolygons::UNITS_PER_UM;
+                mesh::GridOrigin::Centered(bounds)
+                    .shift(std::num::NonZeroU32::new(scale as u32).unwrap())
             });
             // Fine cuts and the native fitters share the same local datum.
             // Neither the grid nor the sparse lattice reads plate placement.
@@ -790,8 +794,8 @@ impl Slicer {
                     Default::default()
                 },
             };
-            let footprint = if planning.elephant_foot_um == 0 {
-                regions.clone()
+            let correction_stage = if planning.elephant_foot_um == 0 {
+                None
             } else {
                 let role = if strength.walls == 0 {
                     widths.solid_um
@@ -806,11 +810,39 @@ impl Slicer {
                     ((f64::from(width_um) + spacing) * geometry::FinePolygons::UNITS_PER_UM as f64)
                         .round() as i64
                 });
-                regions.map_first_only(footprint::Compensate {
+                Some(footprint::Compensate {
                     distance_um: planning.elephant_foot_um,
                     width_um,
                     minimum_10nm,
                 })
+            };
+            let (footprint, wall_layer, footprint_stage) = match (
+                detailed.as_ref().filter(|_| studio.is_some()),
+                correction_stage,
+            ) {
+                (Some(detail), Some(stage)) => {
+                    let pair = regions
+                        .zip(detail)
+                        .map_first_only(footprint::Contact(stage));
+                    let projected = pair.select("Footprint projection", |c| &c.0);
+                    let precise = pair.select("Footprint samples", |c| &c.1);
+                    let walls = projected.zip(&precise);
+                    (projected, walls, pair.node.clone())
+                }
+                (Some(detail), None) => {
+                    (regions.clone(), regions.zip(detail), regions.node.clone())
+                }
+                (None, stage) => {
+                    let path = match stage {
+                        Some(stage) => regions.map_first_only(stage),
+                        None => regions.clone(),
+                    };
+                    let coarse =
+                        path.context("Object-grid walls", |_, _| geometry::FineRegions::default());
+                    let walls = path.zip(&coarse);
+                    let node = path.node.clone();
+                    (path, walls, node)
+                }
             };
             let width_key = |role, first| {
                 if first && widths.first_um.is_some() {
@@ -827,29 +859,11 @@ impl Slicer {
                 };
                 let keys = [ElephantFoot, width_key(role, true)];
                 if studio.is_some() {
-                    reads.first_line(&footprint.node, planning.bead_shape, keys);
+                    reads.first_line(&footprint_stage, planning.bead_shape, keys);
                 } else {
-                    reads.first(&footprint.node, keys);
+                    reads.first(&footprint_stage, keys);
                 }
             }
-            // Compensation owns the first layer when its footprint changed.
-            // Never restore obsolete sub-micrometre detail on a clipped mask.
-            let wall_layer = if let Some(detail) = detailed.as_ref().filter(|_| studio.is_some()) {
-                footprint
-                    .zip(&detail.zip(&regions))
-                    .derive("Wall outline", |(foot, source)| {
-                        let detail = if foot.fingerprint() == source.1.fingerprint() {
-                            source.0.clone()
-                        } else {
-                            Artifact::default()
-                        };
-                        (foot.clone(), detail)
-                    })
-            } else {
-                let coarse =
-                    footprint.context("Object-grid walls", |_, _| geometry::FineRegions::default());
-                footprint.zip(&coarse)
-            };
             let (top_walls, perimeters) = if let Some(settings) = studio.filter(|s| {
                 strength.walls > 1
                     && (s.top_one_wall != TopOneWall::Off || s.only_one_wall_first_layer)
@@ -1285,9 +1299,11 @@ impl Slicer {
             let prepared = planning.bridges.enabled.then(|| {
                 let guide_grid = sparse_grid.as_ref().filter(|_| surfaces.is_some()).cloned();
                 let prep = bridge::Detection {
+                    // Air directions need the fill boundary even if there
+                    // are no sparse rows or connections are disabled.
                     classic: classic_fill
                         .as_ref()
-                        .filter(|_| guide_grid.is_some())
+                        .filter(|_| surfaces.is_some())
                         .cloned(),
                     guide_grid,
                     settings: planning.bridges,
@@ -1816,6 +1832,7 @@ impl Slicer {
                 slice_closing,
                 regions,
                 footprint,
+                footprint_stage,
                 perimeters,
                 top_walls,
                 gap_fill,

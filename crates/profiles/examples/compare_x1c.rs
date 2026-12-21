@@ -1371,7 +1371,7 @@ fn main() -> Result<(), String> {
             let branch = &next.plan.branches[0];
             let mut geometry = vec![
                 &branch.regions.node,
-                &branch.footprint.node,
+                &branch.footprint_stage,
                 &branch.perimeters.node,
                 &branch.fill_areas.node,
                 &branch.bottom_skin.node,

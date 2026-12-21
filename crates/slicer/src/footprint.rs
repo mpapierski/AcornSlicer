@@ -6,7 +6,7 @@ use crate::{
     geometry::{self, Insets},
     stages::Normalize,
 };
-use pipeline::{Result, Stage};
+use pipeline::{Artifact, Result, Stage};
 
 #[derive(Hash)]
 pub(crate) struct Compensate {
@@ -70,6 +70,38 @@ impl Stage for Compensate {
 
     fn bytes(out: &Regions) -> usize {
         Normalize::bytes(out)
+    }
+}
+
+/// Keep section precision through first-layer compensation. Only the
+/// projected contour is used for display and coarse material queries.
+#[derive(Hash)]
+pub(crate) struct Contact(pub Compensate);
+
+impl Stage for Contact {
+    type Input = (Artifact<Regions>, Artifact<geometry::FineRegions>);
+    type Output = Self::Input;
+    const NAME: &'static str = Compensate::NAME;
+
+    fn settings(&self) -> String {
+        self.0.settings() + " · section samples"
+    }
+
+    fn run(&self, input: &Self::Input) -> Result<Self::Output> {
+        if self.0.distance_um > self.0.width_um {
+            return Err("Elephant-foot compensation exceeds first-layer line width".into());
+        }
+        let minimum = self.0.minimum_10nm.ok_or("Missing Classic contact width")?;
+        if input.0.is_empty() || self.0.distance_um == 0 {
+            return Ok(input.clone());
+        }
+        let fine = studio::native(&input.1, minimum, self.0.distance_um)?;
+        let projection = studio::clean(&fine.polygons().into_regions()?)?;
+        Ok((Artifact::new(projection), Artifact::new(fine)))
+    }
+
+    fn bytes(out: &Self::Output) -> usize {
+        Normalize::bytes(&out.0) + out.1.bytes()
     }
 }
 

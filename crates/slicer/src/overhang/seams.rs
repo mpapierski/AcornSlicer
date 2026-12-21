@@ -89,7 +89,7 @@ impl Stage for SeamContours {
     );
     type Output = crate::SeamGeometry;
     const NAME: &'static str = "Seam contours";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
 
     fn settings(&self) -> String {
         format!(

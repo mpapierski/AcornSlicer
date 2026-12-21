@@ -1693,6 +1693,7 @@ mod tests {
         assert!(linked(Geometry(ConnectedInfill), Islands));
         assert!(linked(Geometry(InternalBridge), Order));
         assert!(linked(Geometry(Regions), Geometry(Footprint)));
+        assert!(linked(Geometry(SliceClosing), Geometry(Footprint)));
         assert!(linked(Geometry(Footprint), OuterLoops));
         assert!(linked(OuterLoops, WallOffsets));
         assert!(linked(Geometry(Regions), Geometry(BottomMask)));

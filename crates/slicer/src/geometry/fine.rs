@@ -48,6 +48,9 @@ impl FineRegions {
     pub(crate) fn working_rings(&self) -> &[Ring] {
         &self.0
     }
+    pub(crate) fn from_normalized_ticks(rings: Vec<Ring>) -> Self {
+        Self(rings)
+    }
     pub(crate) fn from_regions(rings: &[Ring]) -> Self {
         FinePolygons::new(rings).grid()
     }

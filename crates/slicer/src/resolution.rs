@@ -576,8 +576,8 @@ pub struct SeamGeometry {
 
 pub(crate) struct SeamSection {
     pub points: Ring,
-    pub anchors: Vec<usize>,
-    pub crossings: usize,
+    pub changes: Vec<usize>,
+    pub crossings: Vec<usize>,
 }
 
 impl WallResolution {
@@ -605,8 +605,16 @@ impl WallResolution {
                 (kept.into_iter().map(|j| wall.points[j]).collect(), vec![])
             } else if let Some(section) = sections.remove(&i) {
                 let mut ring = section.points;
-                let mut cuts = section.anchors;
-                crossings.extend(cuts[..section.crossings].iter().map(|&j| project(ring[j])));
+                let mut cuts = section.crossings;
+                crossings.extend(cuts.iter().map(|&j| project(ring[j])));
+                cuts.extend(section.changes);
+                // Fit in the same mesh-centred frame as ClassicResolution.
+                // Absolute determinants and integer division depend on it.
+                let [x, y] = samples.origin;
+                for p in &mut ring {
+                    p[0] -= x;
+                    p[1] -= y;
+                }
                 ring.push(ring[0]);
                 cuts.extend([0, ring.len() - 1]);
                 cuts.sort_unstable();
@@ -622,7 +630,7 @@ impl WallResolution {
                 }
                 let native: Ring = seam_indices(&ring, tolerance * scale as f64, cuts)
                     .into_iter()
-                    .map(|j| ring[j])
+                    .map(|j| [ring[j][0] + x, ring[j][1] + y])
                     .collect();
                 let mut projected: Ring = native.iter().copied().map(project).collect();
                 projected.dedup();

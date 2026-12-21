@@ -280,7 +280,7 @@ impl Stage for Cut {
     type Input = Source;
     type Output = Cuts;
     const NAME: &'static str = "Contours";
-    const VERSION: u32 = 8;
+    const VERSION: u32 = 9;
     fn settings(&self) -> String {
         format!(
             "{:.2} mm · first {:.2} mm · {:?} Z · {:?} at ties · mesh-centred 10 nm detail",
@@ -318,15 +318,14 @@ impl Stage for Cut {
         // and TriangleMeshSlicer::transform_mesh_vertices_for_slicing. A
         // float endpoint is centred before scaling. Even a one-unit change
         // here can change a later Douglas–Peucker split at the shell edge.
-        let [cx, cy, cz] = bounds.center();
         let mesh::GridSections { sections, rings } = mesh::slice_mesh_in_frame(
             &mesh.positions,
             [0., 0., z],
             &planes,
             self.side,
             std::num::NonZeroU32::new((1000 * CutOffset::SCALE) as u32).unwrap(),
-            [cx, cy],
-            (self.section_z == SectionZ::Centered).then_some(cz),
+            mesh::GridOrigin::Centered(bounds),
+            (self.section_z == SectionZ::Centered).then(|| bounds.center()[2]),
         );
         let audit = sections.audit;
         for ((cuts, extras), grid) in sections.layers.into_iter().zip(sections.omitted).zip(rings) {

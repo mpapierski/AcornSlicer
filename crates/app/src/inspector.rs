@@ -108,7 +108,7 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
             .as_ref()
             .map_or(&b.regions.node, |p| &p.node),
         Feature::HopAreas => b.hop_areas.as_ref().map_or(&b.regions.node, |p| &p.node),
-        Feature::Footprint => &b.footprint.node,
+        Feature::Footprint => &b.footprint_stage,
         Feature::Walls if b.raw_walls.node.id != b.walls.node.id => {
             b.wall_contours.as_ref().map_or(&b.walls.node, |p| &p.node)
         }
@@ -204,6 +204,15 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
         Feature::SliceClosing => {
             let event = run.event(b.slice_closing.as_deref()?, Some(id))?;
             (event.output, run.layer_output(&b.regions, id)?.len())
+        }
+        Feature::Footprint => {
+            let rings = run.layer_output(&b.footprint, id)?;
+            // The samples can change while the µm projection stays fixed.
+            // Bypassed layers have no compensation event.
+            let hash = run
+                .event(&b.footprint_stage, Some(id))
+                .map_or_else(|| rings.fingerprint(), |e| e.output);
+            (hash, rings.len())
         }
         Feature::Contours => {
             let value = run.layer_output(&b.contours, id)?;
@@ -326,6 +335,9 @@ impl Previous {
             }
             Feature::HopAreas if changed(f) => "Adjacent regions or lift strategy",
             Feature::Footprint if changed(Feature::Regions) => "Regions",
+            Feature::Footprint if id.0 == 0 && changed(Feature::SliceClosing) && changed(f) => {
+                "Slice closing"
+            }
             Feature::Footprint if old.elephant_foot_um != r.plan.planning.elephant_foot_um => {
                 "Elephant foot"
             }
@@ -3248,6 +3260,45 @@ mod tests {
     use mesh::{Mesh, Plate, SliceSettings};
     use slicer::{Density, Strength};
     use std::{collections::HashMap, sync::atomic::AtomicBool};
+
+    #[test]
+    fn footprint_inspection_tracks_submicrometre_changes_only_at_contact() {
+        let engine = slicer::Slicer::default();
+        let mut options = slicer::Planning {
+            classic: Some(Default::default()),
+            slice_closing_radius_um: 49,
+            elephant_foot_um: 100,
+            ..Default::default()
+        };
+        options.wall_resolution.max_deviation_um = 12;
+        let preview = |left| {
+            let mut plate = Plate::default();
+            plate
+                .add("box", Mesh::cuboid([left, 0., 0.], [20., 20., 2.]))
+                .unwrap();
+            let plan = engine.plan_with(
+                &plate,
+                SliceSettings::default(),
+                Strength::default(),
+                &HashMap::new(),
+                options,
+            );
+            engine.slice(plan, &AtomicBool::new(false)).unwrap()
+        };
+        let before = preview(0.);
+        let history = Previous::capture(Some(&before));
+        let after = preview(0.00045);
+        let b = &after.plan.branches[0];
+        for (i, reason) in [(0, "Slice closing"), (1, "None")] {
+            let layer = LayerId(i);
+            let (previous, why) = history
+                .compare(&after, b, Feature::Footprint, layer)
+                .unwrap();
+            let (current, _) = output(&after, b, Feature::Footprint, layer).unwrap();
+            assert_eq!(why, reason);
+            assert_eq!(previous != current, i == 0);
+        }
+    }
 
     #[test]
     fn solid_gap_measurement_follows_whole_path_reversals() {

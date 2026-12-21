@@ -209,7 +209,7 @@ impl Stage for Find {
     type Input = Inputs;
     type Output = BridgeCandidates;
     const NAME: &'static str = "Bridge candidates";
-    const VERSION: u32 = 19;
+    const VERSION: u32 = 20;
     fn settings(&self) -> String {
         match self.sparse_pitch {
             Some(p) => format!("air and sparse · {:.2} µm sparse support pitch", p.um()),

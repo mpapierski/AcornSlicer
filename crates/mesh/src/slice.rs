@@ -384,6 +384,57 @@ pub fn slice_mesh_with_grid_at(
     slice_mesh_in_frame(positions, offset, planes, side, units_per_mm, origin, None)
 }
 
+/// Placement of a section's companion XY grid, independent of the plate.
+#[derive(Clone, Copy, Debug)]
+pub enum GridOrigin {
+    /// Scale relative to a supplied point.
+    Local([f32; 2]),
+    /// Scale centred mesh vertices, then apply the volume transform.
+    Centered(crate::Aabb),
+}
+
+impl From<[f32; 2]> for GridOrigin {
+    fn from(origin: [f32; 2]) -> Self {
+        Self::Local(origin)
+    }
+}
+
+impl GridOrigin {
+    /// Object-space origin added back after interpolating in the local grid.
+    pub fn shift(self, units_per_mm: std::num::NonZeroU32) -> [i64; 2] {
+        self.transform(units_per_mm).2
+    }
+
+    fn transform(self, units_per_mm: std::num::NonZeroU32) -> ([f64; 2], [f32; 2], [i64; 2]) {
+        let scale = f64::from(units_per_mm.get());
+        match self {
+            Self::Local(origin) => {
+                let origin = origin.map(f64::from);
+                (origin, [0.; 2], origin.map(|x| (x * scale).round() as i64))
+            }
+            Self::Centered(bounds) => {
+                // Studio v02.09.02.62, ModelVolume::center_geometry_after_creation.
+                // The vertices move by a float vector, the volume by a double.
+                let center: [f64; 2] = std::array::from_fn(|i| {
+                    (f64::from(bounds.min[i]) + f64::from(bounds.max[i])) * 0.5
+                });
+                let origin = center.map(|v| v as f32);
+                // PrintObject takes the integer part of the transformed
+                // bounding box centre. The fractional translation belongs
+                // in the scaled float transform, before interpolation.
+                let shift = std::array::from_fn(|i| {
+                    let lo = f64::from(bounds.min[i] - origin[i]);
+                    let hi = f64::from(bounds.max[i] - origin[i]);
+                    ((center[i] + (lo + hi) * 0.5) * scale) as i64
+                });
+                let translation =
+                    std::array::from_fn(|i| (center[i] * scale - shift[i] as f64) as f32);
+                (origin.map(f64::from), translation, shift)
+            }
+        }
+    }
+}
+
 /// Cut an object with an optional single-precision Z transform. The
 /// center is in the input mesh's frame. Plane heights stay in plate
 /// coordinates. Unlike the XY grid origin, this affects *both* cuts.
@@ -393,16 +444,17 @@ pub fn slice_mesh_in_frame(
     planes: &[f32],
     side: PlaneSide,
     units_per_mm: std::num::NonZeroU32,
-    origin: [f32; 2],
+    origin: impl Into<GridOrigin>,
     z_center: Option<f32>,
 ) -> GridSections {
     let mut rings = vec![vec![]; planes.len()];
-    let origin = origin.map(f64::from);
+    let (origin, translation, shift) = origin.into().transform(units_per_mm);
     let grid = Grid {
         scale: units_per_mm.get() as f32,
+        translation,
         origin,
         z_center,
-        shift: origin.map(|x| (x * f64::from(units_per_mm.get())).round() as i64),
+        shift,
         rings: &mut rings,
     };
     let sections = detailed_sections(positions, offset, planes, side, Some(grid));
@@ -411,6 +463,7 @@ pub fn slice_mesh_in_frame(
 
 struct Grid<'a> {
     scale: f32,
+    translation: [f32; 2],
     origin: [f64; 2],
     z_center: Option<f32>,
     shift: [i64; 2],
@@ -1307,7 +1360,8 @@ impl Welded {
     fn grid_point(&self, key: u64, z: f64, grid: &Grid<'_>) -> [i64; 2] {
         let (a, b, t) = self.edge_fraction(key, z);
         [0, 1].map(|i| {
-            let project = |x: f64| f64::from((x - grid.origin[i]) as f32 * grid.scale);
+            let project =
+                |x: f64| f64::from((x - grid.origin[i]) as f32 * grid.scale + grid.translation[i]);
             let a = project(a[i]);
             let b = project(b[i]);
             let local = if t == 0. {
@@ -3279,6 +3333,33 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn scaled_volume_translation_survives_centering_and_mirroring() {
+        let scale = std::num::NonZeroU32::new(100_000).unwrap();
+        for (min, max, expected) in [
+            (100., 125.2, [-1_259_999, 1_260_001]),
+            (-125.2, -100., [-1_260_001, 1_259_999]),
+            // The centre of the translated float mesh crosses a grid line.
+            (100.1, 125.2, [-1_255_000, 1_255_000]),
+        ] {
+            let bounds = crate::Aabb::new([min, -2., 0.], [max, 2., 1.]);
+            let mesh = Mesh::cuboid(bounds.min, bounds.max);
+            let origin = GridOrigin::Centered(bounds);
+            let result = slice_mesh_in_frame(
+                &mesh.positions,
+                [0.; 3],
+                &[0.5],
+                PlaneSide::Above,
+                scale,
+                origin,
+                None,
+            );
+            let shift = origin.shift(scale);
+            let xs = result.rings[0][0].iter().map(|p| p[0] - shift[0]);
+            assert_eq!([xs.clone().min().unwrap(), xs.max().unwrap()], expected);
         }
     }
 

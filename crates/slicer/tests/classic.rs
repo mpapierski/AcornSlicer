@@ -243,7 +243,7 @@ fn centered_xy_edits_reuse_raw_sections_and_restore_cached_paths() {
 }
 
 #[test]
-fn precise_wall_keys_do_not_invalidate_coarse_masks_or_compensated_footprints() {
+fn precise_wall_keys_include_compensation_without_invalidating_coarse_masks() {
     // At 0.2 mm layer height the nominal centre of the second wall is
     // 210.00 + 392.07 µm. A 0.45 µm displacement leaves the public outline
     // (and the first wall) unchanged but moves the second centre across a
@@ -295,8 +295,34 @@ fn precise_wall_keys_do_not_invalidate_coarse_masks_or_compensated_footprints() 
     );
     assert_eq!((min_x(&initial, 3, 0), min_x(&other, 3, 0)), (210, 210));
     assert_eq!((min_x(&initial, 3, 1), min_x(&other, 3, 1)), (602, 603));
-    // Compensation replaced both first-layer outlines with the same inset.
-    assert_eq!(min_x(&initial, 0, 1), min_x(&other, 0, 1));
+    // Applying a 100 µm inset must preserve the same 0.45 µm shift. The
+    // projection is shared, but the compensated centre crosses the tie.
+    let bed = LayerId(0);
+    assert_eq!(
+        initial
+            .run
+            .layer_output(&a.footprint, bed)
+            .unwrap()
+            .fingerprint(),
+        other
+            .run
+            .layer_output(&b.footprint, bed)
+            .unwrap()
+            .fingerprint()
+    );
+    assert_ne!(
+        initial
+            .run
+            .event(&a.footprint_stage, Some(bed))
+            .unwrap()
+            .output,
+        other
+            .run
+            .event(&b.footprint_stage, Some(bed))
+            .unwrap()
+            .output
+    );
+    assert_eq!((min_x(&initial, 0, 1), min_x(&other, 0, 1)), (702, 703));
     assert_eq!(other.run.stats(&b.top_mask.node).computed, 0);
     assert!(other.run.stats(&b.perimeters.node).computed > 0);
 
@@ -313,6 +339,13 @@ fn precise_wall_keys_do_not_invalidate_coarse_masks_or_compensated_footprints() 
     assert!(revised.run.layer_output(&branch.raw_interior, id).is_some());
     assert!(revised.run.stats(&branch.interior.node).computed > 0);
     let restored = slice(&engine, &aligned, options, 15);
+    assert_eq!(
+        restored
+            .run
+            .stats(&restored.plan.branches[0].footprint_stage)
+            .reused,
+        1
+    );
     assert_eq!(
         restored
             .run

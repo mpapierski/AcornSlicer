@@ -324,6 +324,40 @@ fn air_spacing_is_only_a_direct_input_when_classified_bridges_can_compete() {
 }
 
 #[test]
+fn external_bridge_vote_does_not_depend_on_sparse_connections() {
+    use slicer::InfillConnections;
+    let s = Slicer::default();
+    let mut plate = Plate::default();
+    plate.add("beam", beam()).unwrap();
+    let mut p = settings();
+    p.classic = Some(Default::default());
+    p.surfaces = Some(Default::default());
+    p.infill_overlap_percent = 15;
+    p.wall_resolution.max_deviation_um = 6;
+    let vote = |infill_connections| {
+        let strength = Strength {
+            infill_connections,
+            ..Default::default()
+        };
+        let plan = s.plan_with(&plate, Default::default(), strength, &Default::default(), p);
+        let b = plan.branches[0].bridges.as_ref().unwrap();
+        let run = s
+            .engine
+            .evaluate(&b.candidates.at(LayerId(10)), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(run.value.external.len(), 1);
+        (
+            run.value.external.fingerprint(),
+            run.stats(&b.candidates.node).computed,
+        )
+    };
+    let original = vote(InfillConnections::Studio);
+    assert_eq!(original.1, 1);
+    assert_eq!(vote(InfillConnections::Separate), (original.0, 0));
+    assert_eq!(vote(InfillConnections::Studio), (original.0, 0));
+}
+
+#[test]
 fn automatic_and_fixed_bridge_angles_share_native_sparse_guides() {
     use slicer::OptionKey::{BridgeAngle, Infill, LayerHeight, SparseWidth, WallResolution};
 

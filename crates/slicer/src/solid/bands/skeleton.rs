@@ -703,6 +703,39 @@ fn subminimum_waist_filters_paired_ribs_without_bridging_it() {
 }
 
 #[test]
+fn a_zero_count_fork_needs_a_printable_return_on_every_arm() {
+    let strategy = Strategy::new(
+        crate::bead::Line {
+            width_um: 420,
+            pitch_um: 377,
+        },
+        400,
+    );
+    let site = Site {
+        a: DVec2::ZERO,
+        b: DVec2::ZERO,
+        order: SiteOrder::default(),
+        cell: 0,
+    };
+    let counts = |widths: &[i64]| {
+        let mut graph = Skeleton::default();
+        for (i, &width) in widths.iter().enumerate() {
+            let at = [[0, 0], [-4000, 0], [4000, 0], [0, 4000]][i];
+            graph.add(xy(at), site);
+            graph.nodes[i].radius = width as f64 / 2.;
+            if i > 0 {
+                graph.link(0, i, [site, site], strategy);
+                graph.edges.last_mut().unwrap().central = true;
+            }
+        }
+        graph.counts(strategy)
+    };
+    assert_eq!(counts(&[80, 120, 120, 120]), [1; 4]);
+    assert_eq!(counts(&[80, 120, 120, 80]), [0, 1, 1, 0]);
+    assert_eq!(counts(&[120, 80, 80]), [1, 0, 0]);
+}
+
+#[test]
 fn narrow_strip_only_crosses_a_printable_waist() {
     let strategy = Strategy::new(
         crate::bead::Line {

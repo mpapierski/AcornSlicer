@@ -171,13 +171,12 @@ fn best_normal(
     let score =
         |[nx, ny]: [f64; 2]| -> f64 { floating.iter().map(|[x, y]| (x * nx + y * ny).abs()).sum() };
     let [nx, ny] = normals.min_by(|&a, &b| score(a).total_cmp(&score(b)))?;
-    // PI + atan2(-nx, ny). Keep the sign for the sweep
-    // separately from the half-turn angle used for grouping.
-    let angle = nx.atan2(-ny);
-    Some((
-        BridgeDirection::radians(angle),
-        angle.rem_euclid(std::f64::consts::TAU) >= std::f64::consts::PI,
-    ))
+    // Resolve the full turn before separating axis and sweep. A normal
+    // just short of 180° can round to the next half-turn.
+    let full = (nx.atan2(-ny).to_degrees() * 1000.)
+        .round()
+        .rem_euclid(360_000.) as u32;
+    Some((BridgeDirection(full % 180_000), full >= 180_000))
 }
 
 struct Span {

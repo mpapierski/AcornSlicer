@@ -107,7 +107,11 @@ pub(super) fn build(
         .zip(&detail)
         .window(-1..=-1, Boundary::Empty)
         .unwrap();
-    let bank = if let Some(classic) = opts.classic.as_ref().filter(|_| angle == 0) {
+    let bank = if let Some(classic) = opts
+        .classic
+        .as_ref()
+        .filter(|_| angle == 0 && opts.guide_grid.is_some())
+    {
         candidates
             .zip(classic)
             .derive("Bridge vote boundary", |(c, outline)| {

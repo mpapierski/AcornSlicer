@@ -89,7 +89,7 @@ impl Index {
 
     fn clearance(
         &self,
-        rings: &Regions,
+        rings: &[Ring],
         id: usize,
         contour: &[Sample],
         i: usize,
@@ -235,7 +235,7 @@ fn offset(samples: &[Sample], deltas: &[f32]) -> Ring {
     out
 }
 
-fn compensate(rings: &Regions, min_width: f64, inset: f64) -> Result<Regions> {
+fn compensate(rings: &[Ring], min_width: f64, inset: f64) -> Result<Regions> {
     let threshold = min_width + 2. * inset;
     let area = rings.iter().map(|r| geometry::twice_area(r)).sum::<i128>() as f64 / 2.;
     if area < 5. * threshold * threshold
@@ -246,7 +246,7 @@ fn compensate(rings: &Regions, min_width: f64, inset: f64) -> Result<Regions> {
             ((hi - lo) as f64) < threshold + 10.
         })
     {
-        return Ok(rings.clone());
+        return Ok(rings.to_vec());
     }
     let radius = threshold + 0.5 * min_width;
     let mut index = Index {
@@ -285,32 +285,52 @@ fn compensate(rings: &Regions, min_width: f64, inset: f64) -> Result<Regions> {
         .count()
         != 1
     {
-        return Ok(rings.clone());
+        return Ok(rings.to_vec());
     }
     Ok(result)
 }
 
-pub(super) fn apply(model: &Regions, min_width: i64, distance_um: u32) -> Result<Regions> {
+fn reduce(model: &geometry::FineRegions, min_width: i64, distance_um: u32) -> Result<Regions> {
     let mut reduced = Vec::new();
-    for mut island in geometry::components(model) {
-        for p in island.iter_mut().flatten() {
-            *p = p.map(|v| v * SCALE);
-        }
-        for ring in compensate(
-            &island,
+    for island in model.components() {
+        reduced.extend(compensate(
+            island.working_rings(),
             min_width as f64,
             f64::from(distance_um) * SCALE as f64,
-        )? {
-            reduced.push(
-                ring.into_iter()
-                    .map(|p| p.map(|v| (v as f64 / SCALE as f64).round() as i64))
-                    .collect(),
-            );
-        }
+        )?);
     }
+    Ok(reduced)
+}
+
+pub(super) fn native(
+    model: &geometry::FineRegions,
+    min_width: i64,
+    distance_um: u32,
+) -> Result<geometry::FineRegions> {
+    let reduced = reduce(model, min_width, distance_um)?;
+    Ok(geometry::FineRegions::from_normalized_ticks(clean(
+        &reduced,
+    )?))
+}
+
+pub(super) fn apply(model: &Regions, min_width: i64, distance_um: u32) -> Result<Regions> {
+    // The coarse branch has always snapped the individual samples before
+    // removing collinear runs. Keep that order for diagonal boundaries.
+    let mut reduced = reduce(
+        &geometry::FineRegions::from_regions(model),
+        min_width,
+        distance_um,
+    )?;
+    for p in reduced.iter_mut().flatten() {
+        *p = p.map(|x| (x as f64 / SCALE as f64).round() as i64);
+    }
+    clean(&reduced)
+}
+
+pub(super) fn clean(reduced: &[Ring]) -> Result<Regions> {
     // Remove redundant sample points on straight runs before caching
     // the canonical footprint, just as Clipper's union does in Studio.
-    let mut result = geometry::normalize(&reduced)?;
+    let mut result = geometry::normalize(reduced)?;
     for ring in &mut result {
         let n = ring.len();
         *ring = (0..n)

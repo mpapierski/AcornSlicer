@@ -59,9 +59,22 @@ impl Through {
             let body = bottom
                 .intersection(&FinePolygons::new(&projected))?
                 .into_regions()?;
-            if body.len() == 1 {
+            if body.len() != 1 {
+                continue;
+            }
+            let public = geometry::normalize(&geometry::difference(&projected, &body)?)?;
+            // A narrow shore may disappear in projection. Require both
+            // to cover real bank area, even if a rounded edge connects them.
+            let mut retained = 0;
+            for bank in banks.components() {
+                let area = bank.polygons().projected_regions()?;
+                if !geometry::intersection(&area, &public)?.is_empty() {
+                    retained += 1;
+                }
+            }
+            if retained == 2 {
                 votes.push(Vote {
-                    banks: geometry::normalize(&geometry::difference(&projected, &body)?)?,
+                    banks: public,
                     body,
                     heading,
                 });
@@ -133,6 +146,25 @@ mod tests {
         let cut = fine.polygons().difference(&hole).unwrap();
         assert_eq!(cut.projected_regions().unwrap(), interior);
         assert_eq!(source(&cut.grid()).heading(&body, &banks).unwrap(), None);
+    }
+
+    #[test]
+    fn safety_offset_alone_cannot_supply_a_missing_shore() {
+        let interior = rect(0, 8000);
+        let here = vec![vec![[-500, -500], [1500, -500], [1500, 8500], [-500, 8500]]];
+        let mut below = rect(-500, 0);
+        below.extend(rect(8000, 8500));
+        let classic = FineRegions::from_regions(&interior);
+        let votes = Through::new(&classic, &here, &below, &interior, 42).unwrap();
+        assert!(votes.0.is_empty());
+    }
+
+    #[test]
+    fn rounded_bearing_and_sweep_cross_the_half_turn_together() {
+        let a = [600000., -1.];
+        let b = [-600000., 1.];
+        assert_eq!(two_edges(&[a, b]), Some((BridgeDirection(0), true)));
+        assert_eq!(two_edges(&[b, a]), Some((BridgeDirection(0), false)));
     }
 
     #[test]

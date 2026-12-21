@@ -77,10 +77,18 @@ impl Masks {
         }
         ends.sort_unstable();
         ends.dedup();
+        let mut at_vertex = vec![false; ring.len()];
         let mut crossings = Vec::new();
         let xy = |p: Point| p.map(|x| x as f64);
         for p in ends {
-            if ring.contains(&p) {
+            // A real boundary at a vertex can separate fragments which
+            // quantize to the same tenth-degree. Keep the vertex once.
+            let mut matching = ring.iter().enumerate().filter(|(_, q)| **q == p);
+            if let Some((i, _)) = matching.next() {
+                if matching.next().is_some() {
+                    return Ok(None);
+                }
+                at_vertex[i] = true;
                 continue;
             }
             // Clipping rounds each coordinate by less than a tick. Use
@@ -95,21 +103,25 @@ impl Masks {
                 return Ok(None);
             }
             let project = |p: Point| p.map(|x| (x as f64 / SCALE as f64).round() as i64);
-            if project(p) != project(a) && project(p) != project(b) {
+            if project(p) == project(a) {
+                at_vertex[i] = true;
+            } else if project(p) == project(b) {
+                at_vertex[(i + 1) % ring.len()] = true;
+            } else {
                 let along = (0..2)
                     .map(|k| i128::from(p[k] - a[k]) * i128::from(b[k] - a[k]))
                     .sum::<i128>();
                 crossings.push((i, along, p));
             }
         }
-        if crossings.is_empty() {
-            return Ok(None);
-        }
         crossings.sort_unstable();
         let mut points = Vec::with_capacity(ring.len() + crossings.len());
         let mut anchors = Vec::with_capacity(crossings.len());
         let mut it = crossings.into_iter().peekable();
         for (i, &point) in ring.iter().enumerate() {
+            if at_vertex[i] {
+                anchors.push(points.len());
+            }
             points.push(point);
             while let Some((_, _, cut)) = it.next_if(|&(edge, _, _)| edge == i) {
                 anchors.push(points.len());
@@ -119,12 +131,10 @@ impl Masks {
         // An old edge midpoint can be on the opposite side of the
         // boundary. Re-evaluate the fragments rather than copying the
         // original transition to one of the two ends of the edge.
-        let crossings = anchors.len();
-        anchors.extend(self.bands.changes(&points, width));
         Ok(Some(SeamSection {
+            changes: self.bands.changes(&points, width),
             points,
-            anchors,
-            crossings,
+            crossings: anchors,
         }))
     }
 }
@@ -187,6 +197,56 @@ mod tests {
             assert!(!out.contains(&[1000, -300]));
             assert_eq!(geometry::twice_area(out), geometry::twice_area(&points));
             assert_eq!(before, Fingerprint::of(&input.paths));
+            points.reverse();
+        }
+    }
+
+    #[test]
+    fn shallow_crossing_survives_equal_degrees_at_and_near_a_vertex() {
+        let lower = vec![vec![[-4000, -3000], [4000, -3000], [4000, 0], [-4000, 0]]];
+        let input = samples(vec![
+            [-1000, -170],
+            [0, -169],
+            [1000, -168],
+            [1000, 1200],
+            [-1000, 1200],
+        ]);
+        let wall = &input.paths.loops[0];
+        let anchors = Bands::new(&lower, 420, 400).unwrap().boundaries(wall);
+        assert!(!anchors.contains(&1));
+        let geometry = openings(&input, FineRegions::from_regions(&lower));
+        assert!(geometry.paths.loops[0].points.contains(&[0, -169]));
+        assert_eq!(
+            geometry
+                .crossings
+                .iter()
+                .filter(|&&p| p == [0, -169])
+                .count(),
+            1
+        );
+        // Both directed traversals must retain an end which rounds onto
+        // an existing vertex from the interior of a vertical edge.
+        let mut points = vec![
+            [-1000, -500],
+            [1000, -500],
+            [1000, -169],
+            [1000, 500],
+            [-1000, 500],
+        ];
+        let fine = FinePolygons::new(&lower)
+            .project(|[x, y]| [x, y + 40])
+            .grid();
+        for _ in 0..2 {
+            let g = openings(&samples(points.clone()), fine.clone());
+            assert!(g.crossings.contains(&[1000, -169]));
+            assert_eq!(
+                g.paths.loops[0]
+                    .points
+                    .iter()
+                    .filter(|&&p| p == [1000, -169])
+                    .count(),
+                1
+            );
             points.reverse();
         }
     }

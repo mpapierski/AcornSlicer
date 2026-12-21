@@ -232,14 +232,33 @@ fn overlap_never_creates_material_without_walls_and_rejects_bad_dimensions() {
 
 #[test]
 fn classic_contact_width_reads_the_bed_bead_and_reuses_upper_contours() {
+    check_classic_contact(false);
+    check_classic_contact(true);
+}
+
+fn check_classic_contact(precise: bool) {
     use slicer::OptionKey::{ElephantFoot, FirstLayerHeight, FirstWidth};
     let s = Slicer::default();
     let mut o = rounded();
     o.classic = Some(Default::default());
+    if precise {
+        o.slice_closing_radius_um = 49;
+        o.wall_resolution.max_deviation_um = 12;
+    }
     o.elephant_foot_um = 150;
     let original = block(&s, o);
     let b = &original.plan.branches[0];
-    let footprint = &b.footprint.node;
+    let footprint = &b.footprint_stage;
+    assert_eq!(b.slice_closing.is_some(), precise);
+    assert_eq!(original.run.stats(footprint).logical, 1);
+    assert!(original.run.event(footprint, Some(LayerId(1))).is_none());
+    for (layer, edge) in [(0, 150), (1, 0)] {
+        let outline = original
+            .run
+            .layer_output(&b.footprint, LayerId(layer))
+            .unwrap();
+        assert!(outline[0].contains(&[edge, edge]));
+    }
     let keys = original.plan.setting_inputs(footprint, LayerId(0));
     assert!(keys.bead);
     assert_eq!(keys.numeric, [ElephantFoot, FirstWidth, FirstLayerHeight]);
@@ -253,7 +272,7 @@ fn classic_contact_width_reads_the_bed_bead_and_reuses_upper_contours() {
     o.elephant_foot_um = 100;
     let changed = block(&s, o);
     let b = &changed.plan.branches[0];
-    assert_eq!(changed.run.stats(&b.footprint.node).computed, 1);
+    assert_eq!(changed.run.stats(&b.footprint_stage).computed, 1);
     assert_eq!(changed.run.stats(&b.perimeters.node).computed, 1);
     assert_eq!(changed.run.stats(&b.regions.node).computed, 0);
     let outer = &changed.plate.objects[0].walls[0].loops[0].points;

@@ -113,7 +113,7 @@ impl Stage for Evaluate {
     type Input = (Artifact<Slice>, Artifact<Visibility>);
     type Output = Scores;
     const NAME: &'static str = "Seam scores";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
 
     fn settings(&self) -> String {
         if self.away_from_overhangs {
@@ -245,12 +245,24 @@ impl Outline {
         let p @ [x, y] = xy.map(f64::from);
         let mut best = f64::INFINITY;
         let mut inside = false;
+        let mut ambiguous = false;
         for &[a, b] in &self.0 {
             let d = geometry::distance2(p, a, b);
-            if d < best {
+            if d <= best {
+                let left = (b[0] - a[0]) * (y - a[1]) > (b[1] - a[1]) * (x - a[0]);
+                ambiguous = d == best && (ambiguous || left != inside);
                 best = d;
-                inside = (b[0] - a[0]) * (y - a[1]) > (b[1] - a[1]) * (x - a[0]);
+                inside = left;
             }
+        }
+        if ambiguous {
+            // Rays beyond an acute corner can be on opposite sides of
+            // two equally close segments. Resolve using material parity
+            // so that a different ring opening cannot flip the sign.
+            inside = self.0.iter().fold(false, |odd, &[a, b]| {
+                odd ^ ((a[1] > y) != (b[1] > y)
+                    && x < a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
+            });
         }
         let distance = (best.sqrt() as f32).min(f32::MAX);
         if inside { -distance } else { distance }
@@ -280,6 +292,17 @@ fn clean_ring(input: &[Point]) -> Vec<Point> {
         if ring.len() < 3 {
             return input.to_vec();
         }
+    }
+}
+
+#[test]
+fn acute_tip_does_not_hide_an_unsupported_query_on_a_distance_tie() {
+    let mut ring = vec![[0, 0], [1000, -125], [1000, 125]];
+    for _ in 0..3 {
+        let outline = Outline::new(&FineRegions::from_regions(std::slice::from_ref(&ring)));
+        assert_eq!(outline.distance([-0.125, 0.125]), 0.125_f32.hypot(0.125));
+        assert!(outline.distance([0.75, 0.]) < 0.);
+        ring.rotate_left(1);
     }
 }
 
