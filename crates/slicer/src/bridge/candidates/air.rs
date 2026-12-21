@@ -45,6 +45,14 @@ fn minor_axis(body: &Regions) -> BridgeDirection {
     BridgeDirection::radians(0.5 * (-2. * cov).atan2(vy - vx))
 }
 
+// A clipping point on the edge a → b can round into p's half-micrometre
+// cell only when the edge passes this integer cross-product test.
+fn rounded_cut(a: Point, b: Point, p: Point) -> bool {
+    (0..2).all(|k| (a[k].min(b[k])..=a[k].max(b[k])).contains(&p[k]))
+        && 2 * geometry::cross(a, b, p).abs()
+            <= i128::from(a[0].abs_diff(b[0])) + i128::from(a[1].abs_diff(b[1]))
+}
+
 // LayerRegion::detect_bridge_directions expands the adjacent banks by
 // SCALED_EPSILON (0.1 µm). A split between two projected zones has been
 // rounded to 1 µm here. If its junction still represents the same body
@@ -74,13 +82,8 @@ fn direction_banks(body: &Regions, banks: &Regions) -> Result<Regions> {
         for (i, &p) in ring.iter().enumerate() {
             let a = ring[(i + n - 1) % n];
             let b = ring[(i + 1) % n];
-            // The clipping point must round into p's half-micrometre
-            // cell on the opposite edge b → a. Test this in integer units.
-            let shared = junctions.contains(&p)
-                && body_edges.contains(&[b, a])
-                && (0..2).all(|k| (a[k].min(b[k])..=a[k].max(b[k])).contains(&p[k]))
-                && 2 * geometry::cross(a, b, p).abs()
-                    <= i128::from(a[0].abs_diff(b[0])) + i128::from(a[1].abs_diff(b[1]));
+            let shared =
+                junctions.contains(&p) && body_edges.contains(&[b, a]) && rounded_cut(a, b, p);
             if !shared {
                 keep.push(p);
             }
@@ -90,6 +93,51 @@ fn direction_banks(body: &Regions, banks: &Regions) -> Result<Regions> {
         }
     }
     Ok(outline)
+}
+
+// LayerRegion.cpp 352–354 measures floating edges against the original
+// anchor zones. A rounded intersection on the fill boundary can leave
+// a sliver of apparent support between opposite edges. Restore a split
+// only on a known boundary segment that shares a body endpoint and has
+// the opposite body edge in this bank. This affects the direction only.
+fn exposed_crossings(
+    body: &Regions,
+    banks: Regions,
+    boundary: &BTreeSet<[Point; 2]>,
+) -> Result<Regions> {
+    let edges: BTreeSet<_> = banks.iter().flat_map(|r| geometry::edges(r)).collect();
+    let mut starts = BTreeMap::new();
+    let mut ends = BTreeMap::new();
+    for [a, b] in body.iter().flat_map(|r| geometry::edges(r)) {
+        if edges.contains(&[b, a]) {
+            starts.insert(a, b);
+            ends.insert(b, a);
+        }
+    }
+    let mut cuts = BTreeMap::new();
+    for &[a, b] in boundary.intersection(&edges) {
+        for &p in starts.get(&a).into_iter().chain(ends.get(&b)) {
+            if p != a && p != b && rounded_cut(a, b, p) {
+                cuts.entry([a, b]).or_insert_with(Vec::new).push(p);
+            }
+        }
+    }
+    if cuts.is_empty() {
+        return Ok(banks);
+    }
+    let mut outline = Vec::new();
+    for ring in &banks {
+        let mut points = Vec::with_capacity(ring.len());
+        for [a, b] in geometry::edges(ring) {
+            points.push(a);
+            if let Some(mut inserts) = cuts.remove(&[a, b]) {
+                inserts.sort_by_key(|p| [a[0].abs_diff(p[0]), a[1].abs_diff(p[1])]);
+                points.extend(inserts);
+            }
+        }
+        outline.push(points);
+    }
+    geometry::normalize(&outline)
 }
 
 fn direction(body: &Regions, banks: &Regions) -> Result<(BridgeDirection, bool)> {
@@ -207,6 +255,7 @@ impl Find {
                 banks.push(bank);
             }
         }
+        let boundary = interior.iter().flat_map(|r| geometry::edges(r)).collect();
         let mut clusters: BTreeMap<usize, Vec<Span>> = BTreeMap::new();
         for mut span in spans {
             let anchors: Regions = span
@@ -219,6 +268,7 @@ impl Find {
             } else {
                 geometry::normalize(&anchors)?
             };
+            let anchors = exposed_crossings(&span.body, anchors, &boundary)?;
             (span.direction, span.reverse_sweep) = direction(&span.body, &anchors)?;
             let group = clusters.entry(span.root).or_default();
             if let Some(other) = group.iter_mut().find(|other| {
@@ -530,6 +580,32 @@ mod tests {
         assert!(!has_edge(&direction_banks(&body, &split(127)).unwrap()));
         assert!(!has_edge(&direction_banks(&body, &single).unwrap()));
         assert!(!has_edge(&direction_banks(&vec![], &banks).unwrap()));
+    }
+
+    #[test]
+    fn only_a_shared_crossing_on_the_fill_boundary_exposes_the_long_edge() {
+        let a = [0, 0];
+        let b = [201, 1000];
+        let axis = |x, boundary| {
+            let p = [x, 599];
+            let body = vec![vec![a, p, [-400, 100], [-400, 0]]];
+            let bank = vec![vec![
+                a,
+                b,
+                [-1000, 1000],
+                [-1000, 0],
+                [-400, 0],
+                [-400, 100],
+                p,
+            ]];
+            let bank = exposed_crossings(&body, bank, &boundary).unwrap();
+            direction(&body, &bank).unwrap().0
+        };
+        // At y=599 the edge crosses x=120.399. The projected bank
+        // folds across it and hides the longer exposed edge.
+        assert!(axis(120, BTreeSet::from([[a, b]])).0 > 70_000);
+        assert_eq!(axis(119, BTreeSet::from([[a, b]])), BridgeDirection(0));
+        assert_eq!(axis(120, BTreeSet::new()), BridgeDirection(0));
     }
 
     #[test]

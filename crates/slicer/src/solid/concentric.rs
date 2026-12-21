@@ -32,7 +32,7 @@ impl Stage for Generate {
     type Input = Option<Inputs>;
     type Output = SolidDraft;
     const NAME: &'static str = "Solid strokes";
-    const VERSION: u32 = 9;
+    const VERSION: u32 = 10;
     fn settings(&self) -> String {
         format!(
             "{} · {:.2} mm nozzle · covered rows and concentric shells",
@@ -89,6 +89,7 @@ impl Stage for Generate {
             } else {
                 false
             };
+            let surface_start = draft.raw.paths.len();
             for band in &group.islands {
                 let paths = &mut draft.raw;
                 let first = paths.paths.len();
@@ -126,6 +127,17 @@ impl Stage for Generate {
                     }
                 }
                 draft.record(first, band.material.clone(), strategy);
+            }
+            // One call to FillConcentricInternal / FillFloatingConcentric
+            // owns every clipped sibling of this surface. Transverse safety
+            // rows and offset fallbacks keep their existing separate passes.
+            if self.fitted && group.islands.len() > 1 {
+                let paths = &draft.raw.paths[surface_start..];
+                if !paths.is_empty() && paths.iter().all(|p| !p.widths_um.is_empty()) {
+                    draft
+                        .shared_surfaces
+                        .push(surface_start..draft.raw.paths.len());
+                }
             }
         }
         Ok(draft)

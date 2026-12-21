@@ -39,6 +39,36 @@ pub(super) fn island_order(info: Div, islands: &slicer::IslandOrder) -> Div {
         ))
 }
 
+pub(super) fn sparse_paths(
+    info: Div,
+    paths: &slicer::ConnectedInfill,
+    original: Option<&slicer::ConnectedInfill>,
+) -> Div {
+    if paths.chains.is_empty() {
+        return info.child(hint("No sparse paths on this layer."));
+    }
+    let mut drawing = Drawing {
+        walls: paths.segments().collect(),
+        ..Drawing::default()
+    };
+    for chain in &paths.chains {
+        drawing.starts.push(chain[0]);
+    }
+    let mut info = info;
+    if let Some(original) = original {
+        let edges = original
+            .segments()
+            .collect::<std::collections::BTreeSet<_>>();
+        drawing
+            .gaps
+            .extend(paths.segments().filter(|s| !edges.contains(s)));
+        info = info
+            .child(prop_row("New segments", group_thousands(drawing.gaps.len())))
+            .child(hint("Orange marks fitted segments. Green marks the original start of each reversible chain."));
+    }
+    info.child(drawing.plot())
+}
+
 pub(super) fn sparse_contours(info: Div, contours: &slicer::SparseContours) -> Div {
     let drawing = Drawing {
         walls: contours.free_end_edges().collect(),

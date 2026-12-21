@@ -78,6 +78,29 @@ fn taper_is_one_reversible_track_with_locally_widened_ends() {
 }
 
 #[test]
+fn pointed_strip_starts_its_middle_line_at_the_minimum_feature() {
+    // At a 1:10 slope the width across the bisector first reaches 100 µm
+    // just beyond x = 1 mm. The first transition rib is a few µm further in.
+    // Use the contour as supplied to the diagram, after any closing.
+    let params = build().0;
+    let strategy = spacing::Strategy::new(params.line, params.nozzle_um);
+    let island = vec![vec![[0, 0], [3000, 0], [3000, 300]]];
+    let mut graph = skeleton::Skeleton::build(&island, strategy).unwrap();
+    graph.distribute(strategy);
+    let paths = junctions::paths(&graph, &island, params.line.pitch_um)
+        .unwrap()
+        .unwrap();
+    assert_eq!(paths.len(), 1);
+    let samples = &paths[0].samples;
+    let [x, y] = samples.iter().map(|s| s.p).min().unwrap();
+    assert!((1000..=1020).contains(&x));
+    assert!((50..=51).contains(&y));
+    assert!(samples.iter().any(|s| s.p[0] > 2800));
+    assert!(samples.iter().all(|s| s.spacing == 340.));
+    assert!(fit(vec![vec![[0, 0], [3000, 0], [3000, 90]]]).is_empty());
+}
+
+#[test]
 fn tapered_strip_changes_from_one_to_two_without_a_duplicate_middle() {
     let paths = fit(vec![vec![[0, 0], [10000, 0], [10000, 860], [0, 480]]]);
     let crossings = |x: i64| {

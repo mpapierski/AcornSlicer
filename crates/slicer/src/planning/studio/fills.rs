@@ -61,11 +61,63 @@ fn open_gap_runs(index: usize, widths: &[i64]) -> impl Iterator<Item = LocalPath
     })
 }
 
+fn same_surface(
+    a: &SolidPath,
+    b: &SolidPath,
+    surfaces: &[std::ops::Range<usize>],
+    slices: &IslandOrder,
+) -> bool {
+    if a.component == b.component {
+        return a.component.is_some() || a.pass == b.pass;
+    }
+    let (Some(left), Some(right)) = (a.component, b.component) else {
+        return false;
+    };
+    // These are ordered, disjoint ranges of draft IDs, not path offsets.
+    let index = surfaces.partition_point(|surface| surface.end <= left);
+    surfaces.get(index).is_some_and(|s| {
+        s.contains(&left) && s.contains(&right) && {
+            // A shared fill source never allows chaining across slice islands.
+            let island = slices.owner(a.points[0]);
+            island < slices.contours.len() && island == slices.owner(b.points[0])
+        }
+    })
+}
+
+// FillConcentricInternal.cpp: append one clipped polygon, then chain the
+// openings of *all* thick polylines accumulated for the current surface.
+// FillFloatingConcentric.cpp appends siblings in their supported order.
+// Both produce one no_sort collection. Never reverse its constituent strokes.
+fn solid_collection(component: &[SolidPath], first: usize) -> LocalOrder {
+    let mut ids = Vec::with_capacity(component.len());
+    for pass in component.chunk_by(|a, b| a.pass == b.pass && a.component == b.component) {
+        ids.extend(ids.len()..ids.len() + pass.len());
+        if !pass[0].vertical && !pass[0].widths_um.is_empty() && ids.len() > 1 {
+            let openings: Vec<_> = ids
+                .iter()
+                .map(|&i| Ends::point(component[i].points[0]))
+                .collect();
+            ids = chain::order(&openings, None)
+                .into_iter()
+                .map(|(i, _)| ids[i])
+                .collect();
+        }
+    }
+    ids.into_iter()
+        .map(|i| LocalPath::Line {
+            fill: Fill::Solid,
+            index: first + i,
+            reverse: false,
+        })
+        .collect()
+}
+
 pub(super) fn assign(
     input: &LayerPaths,
     starts: &[WallStart],
     top_ends: &[usize],
     crossings: &[crate::Segment],
+    surfaces: &[std::ops::Range<usize>],
     slices: &IslandOrder,
     islands: &mut [Island],
 ) {
@@ -115,7 +167,7 @@ pub(super) fn assign(
     for component in input
         .solids
         .paths
-        .chunk_by(|a, b| a.component == b.component && (a.component.is_some() || a.pass == b.pass))
+        .chunk_by(|a, b| same_surface(a, b, surfaces, slices))
     {
         if component[0].component.is_none() {
             // A projected raster may span separate islands. Keep its
@@ -140,22 +192,8 @@ pub(super) fn assign(
             first += component.len();
             continue;
         }
-        let mut group = Vec::with_capacity(component.len());
-        for pass in component.chunk_by(|a, b| a.pass == b.pass) {
-            // FillConcentricInternal orders openings, without reversing
-            // the strokes. Floating insets already respect their supports.
-            if !pass[0].vertical && !pass[0].widths_um.is_empty() && pass.len() > 1 {
-                let points: Vec<_> = pass.iter().map(|p| Ends::point(p.points[0])).collect();
-                group.extend(
-                    chain::order(&points, None)
-                        .into_iter()
-                        .map(|(i, _)| line(Fill::Solid, first + i)),
-                );
-            } else {
-                group.extend((first..first + pass.len()).map(|i| line(Fill::Solid, i)));
-            }
-            first += pass.len();
-        }
+        let group = solid_collection(component, first);
+        first += component.len();
         add(locked(group));
     }
     let bottom = &input.bottom;
@@ -215,6 +253,59 @@ pub(super) fn assign(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipped_siblings_share_one_tour_but_adjacent_surfaces_stay_independent() {
+        let path = |id, x| SolidPath {
+            component: Some(id),
+            pass: id,
+            vertical: false,
+            monotonic: false,
+            from_loop: false,
+            points: vec![[x, 0], [x, 600]],
+            width_um: 420,
+            widths_um: vec![420],
+            floating: vec![false],
+        };
+        // One two-stroke clip and its one-stroke sibling, then a different
+        // surface. Draft component IDs can outlive deleted or joined rows.
+        let mut paths = [
+            path(7, 0),
+            path(7, 3000),
+            path(9, 900),
+            path(10, 1600),
+            path(11, 1200),
+        ];
+        let surfaces = [7..10, 10..12];
+        use pipeline::Stage;
+        let rectangle = |min, max| vec![[min, -100], [max, -100], [max, 700], [min, 700]];
+        let slices = super::super::ChainIslands
+            .run(&vec![rectangle(-100, 3200), rectangle(4000, 4700)])
+            .unwrap();
+        assert!(!same_surface(&paths[0], &path(9, 4100), &surfaces, &slices));
+        let counts = |s: &[std::ops::Range<usize>]| {
+            paths
+                .chunk_by(|a, b| same_surface(a, b, s, &slices))
+                .map(<[_]>::len)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(counts(&surfaces), [3, 2]);
+        assert_eq!(counts(&[]), [2, 1, 1, 1]);
+        let line = |index| LocalPath::Line {
+            fill: Fill::Solid,
+            index,
+            reverse: false,
+        };
+        let tour = solid_collection(&paths[..3], 20);
+        assert_eq!(tour[1], line(22)); // middle opening regardless of tour direction
+        for path in &mut paths {
+            path.vertical = true;
+        }
+        assert_eq!(
+            solid_collection(&paths[..3], 20),
+            [line(20), line(21), line(22)]
+        );
+    }
+
     #[test]
     fn open_gap_runs_recover_seed_order_before_a_shared_entry_is_chosen() {
         let runs: Vec<_> = open_gap_runs(7, &[400, 400, 430, 460, 460, 400]).collect();

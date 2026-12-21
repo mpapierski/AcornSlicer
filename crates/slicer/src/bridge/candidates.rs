@@ -98,7 +98,7 @@ impl Stage for Find {
     );
     type Output = BridgeCandidates;
     const NAME: &'static str = "Bridge candidates";
-    const VERSION: u32 = 8;
+    const VERSION: u32 = 9;
     fn settings(&self) -> String {
         format!(
             "{} µm solid pitch · {} µm shell · {}",

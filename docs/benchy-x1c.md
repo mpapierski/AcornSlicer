@@ -7,6 +7,29 @@ Bambu PLA Basic presets, textured PEI, two classic walls, 15% sparse infill,
 five top layers and three bottom layers. Both produced 240 layers ending at
 48 mm. The Y midpoint of deposited endpoints is now 126 mm in both files.
 
+The [reference tool](../scripts/reference-x1c.py) rebuilds the comparison
+listing offline with the installed macOS Studio app. Start with the same
+STL and a new output path.
+
+```sh
+python3 scripts/reference-x1c.py --stl ~/Downloads/3DBenchy.stl target/reference/plate_1.gcode
+SLICER_COMPARE_GEOMETRY=1 SLICER_COMPARE_STUDIO_ROUTING=1 \
+  cargo run --locked --offline -p profiles --example compare_x1c -- \
+  ~/Downloads/3DBenchy.stl target/reference/plate_1.gcode 20 46 70 188
+```
+
+The script pins the application version, input hash and regenerated
+listing hash. It uses inner walls first and 0° rectilinear infill
+(`zig-zag` in the profile). With an archived copy of that listing,
+use `--reference FILE` in place of `--stl FILE` to validate and copy
+without calling Studio. The original build directory disappeared
+during verification. Its listing had no recorded byte digest. The
+regenerated file matches all four recorded body totals to their full
+reported precision. Three independent generations produced the pinned
+bytes. A further generation reversed a floating shell on layer 187,
+adding 1.781 mm of travel. The script rejects a nonmatching listing.
+The benchmark reader and the slicing pipeline never read this hash.
+
 ## Local G-code export
 
 The [desktop and CLI exporter](../README.md#local-x1-carbon-g-code-export)
@@ -14,6 +37,84 @@ produce a standalone X1C `.gcode` file. Bambu Studio 02.09.02.62 on
 macOS opened the earlier direct-travel file in Preview. It displayed the hull, cabin,
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
+
+### Fitted sparse paths, pointed shells and bridge headings
+
+Both policies used the [same reference](#3dbenchy-on-the-x1-carbon).
+Previous refers to [the preceding Studio routing result](#fitted-classic-walls-and-monotonic-regions).
+Shorter travel is the default. The other column uses
+`SLICER_COMPARE_STUDIO_ROUTING=1`. All distances cover the model body.
+
+| Model body | Previous | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,048.26 | 119,057.56 | 119,057.56 | 119,052.25 |
+| Filament, mm | 3,860.22 | 3,860.49 | 3,860.49 | 3,861.36 |
+| Travel, mm | 28,604.05 | 27,599.49 | 28,655.77 | 28,730.06 |
+| Retraction pairs | 2,212 | 2,164 | 2,213 | 2,199 |
+| Sum of absolute layer travel errors, mm | 1,089.56 | 4,146.96 | 1,067.47 | 0 |
+| Sum of absolute layer retraction errors | 67 | 277 | 64 | 0 |
+
+The nominal deposited footprint IoU was **99.816%**. Area unique to
+one listing fell from 100.66 to **88.17 mm²**, comprising 43.33 mm²
+on our side and 44.84 mm² on Studio's. Shared material classified
+differently fell from 1.029 to 0.952 mm². Features can overlap.
+The signed differences use our Studio routing run minus Bambu Studio.
+
+| Feature | Footprint IoU | Extruding path Δ, mm | Filament Δ, mm |
+| --- | ---: | ---: | ---: |
+| Outer wall | 99.554% | −7.09 | −0.217 |
+| Inner wall | 99.710% | −1.45 | −0.046 |
+| Overhang wall | 96.832% | +5.70 | +0.189 |
+| Gap infill | 99.416% | +3.37 | −0.101 |
+| Bridge | 99.304% | −17.63 | −1.035 |
+| Floating vertical shell | 98.262% | +27.64 | +0.301 |
+| Internal solid infill | 99.288% | −3.68 | +0.078 |
+| Sparse infill | 99.768% | −0.42 | −0.014 |
+| Bottom surface | 99.065% | −1.52 | −0.045 |
+| Top surface | 99.935% | +0.39 | +0.015 |
+
+The net differences were +5.308 mm of deposition and −0.875 mm of
+filament. Summing magnitudes on each physical layer gave 99.215 and
+3.292 mm. Summing by layer and feature gave **123.045 and 4.362 mm**.
+Travel was 74.284 mm shorter, with 14 more retractions. Layer 38
+accounts for −50.29 mm. Its last two direct transfers into floating
+shells are 15.81 and 10.44 mm here, against 41.06 and 19.55 mm after
+sparse infill in Studio. Layer 2 increased from +20.83 to +34.32 mm,
+while layer 187 changed from −28.56 to +6.91 mm.
+
+* [Sparse path fitting](../crates/slicer/src/connect/fit.rs) uses the
+  [40 µm tolerance from Studio](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/LayerRegion.cpp#L1085-L1101).
+  Of 210 chains, 118 changed, preserving the free ends, widths and
+  turn counts. Sparse disagreement fell from 35.50 to 17.47 mm².
+  The output still uses linear moves. Sparse moves rose from 4,507 to
+  5,824 against 2,449 in Studio including 497 arcs. Moves under
+  0.1 mm fell from 554 to 83 against 32 in Studio.
+* [Narrow strokes](../crates/slicer/src/solid/bands/skeleton.rs) retain
+  central edges that begin on shallow pointed boundaries, following
+  [Studio's default](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Arachne/SkeletalTrapezoidation.hpp#L135).
+  The floating-shell shortfall on layer 38 fell from 11.18 to 0.90 mm.
+  The transverse fallback on long unsupported strands remains active.
+* [Bridge direction](../crates/slicer/src/bridge/candidates/air.rs)
+  recovers an edge split lost in projection only with evidence from
+  both contours. This affects the direction vote. Physical landing
+  checks still use the deposited tracks. Two layer 160 headings moved
+  from about 177° to 77.95° and 84.49°, compared with 77.93° and 84.54°.
+  Bridge disagreement on that layer fell from 1.162 to 0.287 mm².
+* [Studio routing](../crates/slicer/src/planning/studio/fills.rs)
+  retains a common surface for split solid strokes within the same
+  island. The default order has no new dependency on those groups.
+
+Layer 20 retains twelve bridge rows. Shortening two rows costs 15.781 mm,
+the other row differences recover 2.213 mm and five missing turns cost
+another 2.585 mm. Three of Studio's interior corners lack positive
+overlap with earlier material by 9.6, 295.6 and 122.6 µm. Copying that
+path would violate the current [landing check](../crates/slicer/src/validation/landings.rs).
+
+The independent readers confirmed the same 134,526 deposits across
+the two policies. All 1,531 bridge moves passed contact, and the island,
+span and retraction checks passed. The two-ring test passed on 20 layers.
+A shutdown edit reused sparse walks, fitted paths, bridge areas, narrow
+strokes and ordering on all 240 layers. These are offline checks.
 
 ### Fitted Classic walls and monotonic regions
 

@@ -8,6 +8,7 @@
 //! Insets and crossings stay on the working grid until the walk.
 //! Extrusion chains use object-local micrometres. Whole-chain routing,
 //! machine policy and G-code are independent downstream stages.
+mod fit;
 mod sweep;
 pub(crate) use sweep::{BridgeGrid, bridge_turns, fitted_turns, solid_turns};
 
@@ -255,8 +256,19 @@ impl Stage for SeparateStrokes {
     }
 }
 
+fn clears_walls(walls: &WallPaths, edge: Segment, line: crate::bead::Line, allowance: i64) -> bool {
+    walls.loops.iter().all(|w| {
+        let combined = (w.width_um + line.width_um + 1) / 2;
+        let spacing = combined - (line.width_um - line.pitch_um);
+        // Allow the configured simplification deviation and the
+        // independent rounding of the wall and the two insets.
+        let gap = (spacing - allowance - 2).max((w.width_um.max(line.width_um) + 1) / 2);
+        crate::geometry::edges(&w.points).all(|wall| !crate::geometry::closer_than(edge, wall, gap))
+    })
+}
+
 impl ConnectInfill {
-    fn limit(&self) -> Option<f64> {
+    pub(crate) fn limit(&self) -> Option<f64> {
         match self.settings {
             InfillConnections::Studio if self.grid.density.percent() > 80 => {
                 Some(3. * self.grid.line.pitch_um as f64)

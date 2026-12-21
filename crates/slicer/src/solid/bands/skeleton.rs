@@ -293,8 +293,10 @@ impl Skeleton {
             return;
         }
         let (ra, rb) = (self.nodes[a].radius, self.nodes[b].radius);
+        // WallToolPaths uses generateToolpaths with filter_outermost_central_edges
+        // disabled. A shallow bisector may start on the boundary. The 0 → 1
+        // transition clips its bead at the minimum feature inside the tip.
         let central = ra.max(rb) * 2. >= s.min_feature
-            && ra.min(rb) > 0.
             && (ra - rb).abs() < distance * 5_f64.to_radians().sin();
         self.nodes[a].central |= central;
         self.nodes[b].central |= central;

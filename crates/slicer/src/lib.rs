@@ -504,6 +504,8 @@ pub struct Branch {
     pub bottom_skin: LayerPort<InfillPaths>,
     pub infill: LayerPort<InfillPaths>,
     pub sparse_contours: Option<LayerPort<SparseContours>>,
+    /// Unfitted return contours, exposed only when a later fit is active.
+    pub sparse_walks: Option<LayerPort<ConnectedInfill>>,
     pub connected_infill: LayerPort<ConnectedInfill>,
     pub support: Option<SupportBranch>,
     /// The placement-independent baseline. PlacedPaths::order is the chosen order.
@@ -1243,6 +1245,30 @@ impl Slicer {
                 connected: connected_infill,
                 contours: sparse_contours,
             } = sparse_lines(&sparse_area, &mut reads);
+            // The provisional branch above votes on unmodified crossings.
+            // A capped walk must retain the measured contour length.
+            let (sparse_walks, connected_infill) =
+                if wall_contours.is_some() && connect(false).limit().is_none() {
+                    let fits = ConnectInfill::fit(
+                        &connected_infill,
+                        &sparse_area,
+                        &walls,
+                        connect(true),
+                        connect(false),
+                    );
+                    reads.lines(&fits.node, planning.bead_shape, |first| {
+                        let mut keys = overlap_keys(first);
+                        let width = width_key(SparseWidth, first);
+                        if !keys.contains(&width) {
+                            keys.push(width);
+                        }
+                        keys.push(WallResolution);
+                        keys
+                    });
+                    (Some(connected_infill), fits)
+                } else {
+                    (None, connected_infill)
+                };
             let covered = surfaces.as_ref().map(|faces| match bridge_areas {
                 Some(areas) => areas.select("Internal solid", |a| &a.solid),
                 None => faces.select("Internal solid", |a| {
@@ -1583,8 +1609,14 @@ impl Slicer {
                     Some(t) => t.rows.select("Top inner crossings", |r| &r.crossings),
                     None => top_skin.context("No top crossings", |_, _| Vec::new()),
                 };
+                let surfaces = match &solids.draft {
+                    Some(draft) => {
+                        draft.derive("Split solid surfaces", |s| s.shared_surfaces.clone())
+                    }
+                    None => paths.context("No split solid surfaces", |_, _| Vec::new()),
+                };
                 routing_input
-                    .zip(&top_order.zip(&crossings).zip(islands))
+                    .zip(&top_order.zip(&crossings).zip(&surfaces).zip(islands))
                     .map(planning::studio::Order)
             } else {
                 routing_input.zip(&top_order).map(planning::OrderPaths {
@@ -1652,6 +1684,7 @@ impl Slicer {
                 bottom_skin,
                 infill,
                 sparse_contours,
+                sparse_walks,
                 connected_infill,
                 support,
                 internal_regions: None,

@@ -70,3 +70,91 @@ fn wall_resolution_reuses_fill_geometry_and_switching_back_is_warm() {
         assert!(undo.run.stage_stats().all(|stats| stats.computed == 0));
     }
 }
+
+#[test]
+fn classic_sparse_fits_preserve_free_ends_and_ignore_plate_and_routing_edits() {
+    use slicer::{InfillConnections, LayerId, OptionKey, Routing, Strength};
+    let engine = Slicer::default();
+    let mut plate = Plate::default();
+    let id = plate.add("cylinder", cylinder()).unwrap();
+    let slice = |plate: &Plate, routing, connections| {
+        let options = Planning {
+            routing,
+            classic: Some(Default::default()),
+            wall_resolution: WallResolution {
+                max_deviation_um: 12,
+            },
+            infill_overlap_percent: 15,
+            ..Default::default()
+        };
+        let strength = Strength {
+            infill_connections: connections,
+            ..Default::default()
+        };
+        let plan = engine.plan_with(
+            plate,
+            Default::default(),
+            strength,
+            &Default::default(),
+            options,
+        );
+        let report = engine
+            .slice(plan.with_replay(), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(report.checks().unwrap().errors(), 0);
+        report
+    };
+    let initial = slice(&plate, Routing::Shorter, InfillConnections::Studio);
+    let branch = &initial.plan.branches[0];
+    let layer = LayerId(4);
+    let before = initial
+        .run
+        .layer_output(branch.sparse_walks.as_ref().unwrap(), layer)
+        .unwrap();
+    let after = initial
+        .run
+        .layer_output(&branch.connected_infill, layer)
+        .unwrap();
+    assert!(before.turns > 0);
+    assert_eq!(before.turns, after.turns);
+    assert_eq!(before.chains.len(), after.chains.len());
+    assert_ne!(before.chains, after.chains);
+    for (a, b) in before.chains.iter().zip(&after.chains) {
+        assert_eq!((a.first(), a.last()), (b.first(), b.last()));
+    }
+    assert_eq!(
+        initial.plate.objects[0].connected_infill[4].fingerprint(),
+        after.fingerprint()
+    );
+    let keys = initial
+        .plan
+        .setting_inputs(&branch.connected_infill.node, layer)
+        .numeric;
+    assert!(keys.contains(&OptionKey::WallResolution));
+    assert!(keys.contains(&OptionKey::InfillOverlap));
+    let limited = slice(&plate, Routing::Shorter, InfillConnections::Limited(2000));
+    let b = &limited.plan.branches[0];
+    assert!(b.sparse_walks.is_none());
+    assert_eq!(
+        limited
+            .run
+            .stats(&b.sparse_contours.as_ref().unwrap().node)
+            .computed,
+        0
+    );
+    plate.get_mut(id).unwrap().offset[0] += 12.;
+    let edited = slice(&plate, Routing::Studio, InfillConnections::Studio);
+    let b = &edited.plan.branches[0];
+    assert_eq!(
+        edited
+            .run
+            .stats(&b.sparse_walks.as_ref().unwrap().node)
+            .computed,
+        0
+    );
+    assert_eq!(edited.run.stats(&b.connected_infill.node).computed, 0);
+    assert_eq!(
+        edited.plate.objects[0].connected_infill[4].fingerprint(),
+        after.fingerprint()
+    );
+}

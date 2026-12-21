@@ -170,7 +170,7 @@ impl Edge {
 
 // A shortened edge must never introduce a crossing or a touch. Sweep by
 // minimum X instead of checking all pairs on densely tessellated models.
-fn crosses(edges: &mut [Edge], walls: &[Wall]) -> bool {
+fn crosses(edges: &mut [Edge], points: impl Fn(usize) -> usize) -> bool {
     edges.sort_unstable_by_key(|e| e.low(0));
     for (i, e) in edges.iter().enumerate() {
         for f in &edges[i + 1..] {
@@ -181,7 +181,7 @@ fn crosses(edges: &mut [Edge], walls: &[Wall]) -> bool {
                 continue;
             }
             if e.wall == f.wall {
-                let n = walls[e.wall].points.len();
+                let n = points(e.wall);
                 let (p, q) = if (e.index + 1) % n == f.index {
                     (e, f)
                 } else {
@@ -201,6 +201,31 @@ fn crosses(edges: &mut [Edge], walls: &[Wall]) -> bool {
         }
     }
     false
+}
+
+/// Reuse the contour intersection check on open sparse chains. The
+/// absent closing edge leaves the first and last segments non-adjacent.
+/// Existing touches between two unchanged paths are unaffected.
+pub(crate) fn crosses_after_fit(original: &[Ring], paths: &[Ring]) -> bool {
+    if original == paths {
+        return false;
+    }
+    let mut edges = Vec::new();
+    for (wall, path) in paths.iter().enumerate() {
+        let shortened = *path != original[wall];
+        edges.extend(
+            path.array_windows()
+                .enumerate()
+                .map(|(index, &[a, b])| Edge {
+                    wall,
+                    index,
+                    a,
+                    b,
+                    shortened,
+                }),
+        );
+    }
+    crosses(&mut edges, |i| paths[i].len())
 }
 
 fn contains(ring: &[Point], p: Point) -> bool {
@@ -413,7 +438,7 @@ fn project(
         }
         paths.loops.push(Wall { points, ..*w });
     }
-    if curves.is_empty() || crosses(&mut edges, &paths.loops) {
+    if curves.is_empty() || crosses(&mut edges, |i| paths.loops[i].points.len()) {
         fallback()
     } else {
         (Artifact::new(paths), curves)
@@ -462,7 +487,7 @@ impl WallResolution {
             }
             loops.push(Wall { points, ..*w });
         }
-        if crosses(&mut edges, &loops) {
+        if crosses(&mut edges, |i| loops[i].points.len()) {
             return Ok(input.clone());
         }
         Ok(WallPaths { loops })

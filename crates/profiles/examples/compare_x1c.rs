@@ -471,6 +471,56 @@ fn aligned_seams(report: &Report) -> Result<Value, String> {
     }))
 }
 
+fn check_sparse_fit(report: &Report) -> Result<Option<Value>, String> {
+    let (mut original, mut printed, mut changed, mut count) = (0, 0, 0, 0);
+    for b in &report.plan.branches {
+        let Some(port) = &b.sparse_walks else {
+            continue;
+        };
+        let n = report
+            .run
+            .output(&b.cut)
+            .ok_or("Missing cuts")?
+            .layers
+            .len();
+        for layer in (0..n).map(slicer::LayerId) {
+            let from = report
+                .run
+                .layer_output(port, layer)
+                .ok_or("Missing sparse walk")?;
+            let to = report
+                .run
+                .layer_output(&b.connected_infill, layer)
+                .ok_or("Missing fitted infill")?;
+            if from.width_um != to.width_um
+                || from.turns != to.turns
+                || from.chains.len() != to.chains.len()
+            {
+                return Err("Sparse fit changed the width, turn count or chain count".into());
+            }
+            for (p, q) in from.chains.iter().zip(&to.chains) {
+                if p.first() != q.first()
+                    || p.last() != q.last()
+                    || q.len() < 2
+                    || q.array_windows().any(|[a, b]| a == b)
+                {
+                    return Err("Sparse fit moved a free end or emitted an empty segment".into());
+                }
+                original += p.len() - 1;
+                printed += q.len() - 1;
+                count += 1;
+                changed += usize::from(p != q);
+            }
+        }
+    }
+    Ok((count > 0).then(|| {
+        json!({
+            "checked_chains": count, "changed_chains": changed,
+            "original_segments": original, "printable_segments": printed,
+        })
+    }))
+}
+
 fn wall_error(report: &Report) -> Result<Value, String> {
     let mut splits = 0;
     let mut split_error = 0_f64;
@@ -1280,6 +1330,9 @@ fn main() -> Result<(), String> {
                 &branch.order.node,
             ];
             geometry.extend(branch.slice_closing.iter());
+            if let Some(walks) = &branch.sparse_walks {
+                geometry.push(&walks.node);
+            }
             if let Some(contours) = &branch.sparse_contours {
                 geometry.push(&contours.node);
             }
@@ -1595,6 +1648,9 @@ fn main() -> Result<(), String> {
     ours["infill_connections"] = json!({
         "clipped_strokes": clips, "chains": chains, "turns": turns
     });
+    if let Some(fits) = check_sparse_fit(&report)? {
+        ours["infill_connections"]["fit"] = fits;
+    }
     let mut limits = Vec::new();
     if let Some(changes) = report.run.output(&report.plan.overhangs) {
         let mut deposits = 0;

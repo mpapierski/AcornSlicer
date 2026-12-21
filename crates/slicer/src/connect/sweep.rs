@@ -713,15 +713,7 @@ impl Graph {
     ) -> Result<bool> {
         let clear = |[a, b]: Segment| {
             let edge = [sweep.object(a), sweep.object(b)];
-            walls.loops.iter().all(|w| {
-                let combined = (w.width_um + turns.line.width_um + 1) / 2;
-                let spacing = combined - (turns.line.width_um - turns.line.pitch_um);
-                // Allow the configured simplification deviation and the
-                // independent rounding of the wall and the two insets.
-                let gap = (spacing - turns.allowance - 2)
-                    .max((w.width_um.max(turns.line.width_um) + 1) / 2);
-                geometry::edges(&w.points).all(|wall| !geometry::closer_than(edge, wall, gap))
-            })
+            super::clears_walls(walls, edge, turns.line, turns.allowance)
         };
         let mut start = self.point(from);
         if self.arc(from, to, right).all(|end| {

@@ -30,6 +30,9 @@ struct Pass {
 #[derive(Default, Hash)]
 pub struct SolidDraft {
     pub raw: SolidPaths,
+    /// Ranges in the original component ID space. Continuity and seam
+    /// opening preserve those IDs even when the path count changes.
+    pub(crate) shared_surfaces: Vec<Range<usize>>,
     passes: Vec<Pass>,
 }
 
@@ -63,6 +66,12 @@ pub(super) fn fitted_islands(area: &[Ring]) -> Vec<Regions> {
 }
 
 impl SolidDraft {
+    /// Number of original solid surfaces split into multiple variable-width
+    /// parts by clipping. The Studio router reads their component ranges.
+    pub fn split_surfaces(&self) -> usize {
+        self.shared_surfaces.len()
+    }
+
     // Studio's FillRectilinear resets the nominal spacing for every
     // expolygon. A hole participates in its parent grid. A neighbouring
     // island has its own pitch, extrusion width and set of legal turns.
@@ -120,6 +129,7 @@ impl SolidDraft {
 
     pub(super) fn bytes(&self) -> usize {
         self.raw.bytes()
+            + self.shared_surfaces.capacity() * size_of::<Range<usize>>()
             + self.passes.capacity() * size_of::<Pass>()
             + self
                 .passes

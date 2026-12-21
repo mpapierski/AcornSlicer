@@ -290,7 +290,7 @@ fn smooth(points: &[Point], tol: f64, out: &mut Ring) {
 /// consecutive vertices of either path both positions vary linearly, so
 /// the separation cannot exceed the larger endpoint distance. Comparing
 /// only the nearest vertex or segment can miss offsets across a fold.
-fn follows(source: &[Point], fitted: &[Point], tolerance: f64) -> bool {
+pub(crate) fn follows(source: &[Point], fitted: &[Point], tolerance: f64) -> bool {
     let span = |line: &[Point]| {
         line.array_windows()
             .map(|[a, b]| length(*a, *b))

@@ -34,6 +34,7 @@ pub(crate) enum Selection {
     BridgeGuideLines,
     GuideContours,
     InfillContours,
+    SparseWalks,
     BridgeGuides,
     BridgeAreas,
     BridgeDraft,
@@ -143,6 +144,7 @@ impl Selection {
                     .node
             }
             InfillContours => &b.sparse_contours.as_ref().unwrap().node,
+            SparseWalks => &b.sparse_walks.as_ref().unwrap().node,
             BridgeGuides => &b.bridges.as_ref().unwrap().guides.node,
             AirDraft => &b.bridges.as_ref().unwrap().air_draft.node,
             BridgeDraft => b
@@ -255,6 +257,9 @@ impl Selection {
             BridgeGuideLines => "Guide lines".into(),
             GuideContours => "Guide contours".into(),
             InfillContours => "Sparse contours".into(),
+            Geometry(Feature::ConnectedInfill) if b.sparse_walks.is_some() => {
+                "Fit sparse paths".into()
+            }
             BridgeGuides => "Sparse guides".into(),
             BridgeDraft => "Internal rows".into(),
             AirDraft => "Air rows".into(),
@@ -595,6 +600,9 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
     };
     if b.sparse_contours.is_some() {
         insert_before(Geometry(ConnectedInfill), InfillContours);
+    }
+    if b.sparse_walks.is_some() {
+        insert_before(Geometry(ConnectedInfill), SparseWalks);
     }
     if b.wall_transitions.is_some() {
         insert_before(Geometry(Walls), WallTransitions);
@@ -1164,6 +1172,7 @@ impl Slicer {
                                     | BridgeGuideLines
                                     | GuideContours
                                     | InfillContours
+                                    | SparseWalks
                                     | BridgeGuides
                                     | AirDraft
                                     | BridgeDraft
@@ -1544,6 +1553,7 @@ mod tests {
         for key in [
             SeamVisibility,
             WallTransitions,
+            SparseWalks,
             SeamContours,
             SeamCandidates,
             SeamScores,
@@ -1577,6 +1587,7 @@ mod tests {
         assert!(!linked(Geometry(ConnectedInfill), Geometry(NarrowStrokes)));
         assert!(linked(Geometry(ConnectedInfill), Geometry(Concentric)));
         assert!(linked(Geometry(Concentric), Geometry(SolidContinuity)));
+        assert!(!linked(Geometry(Concentric), Order));
         assert!(linked(Geometry(NarrowArea), Geometry(SubTop)));
         assert!(linked(Geometry(SubTop), Geometry(SolidContinuity)));
         assert!(linked(Geometry(Walls), Geometry(SolidContinuity)));
@@ -1599,7 +1610,13 @@ mod tests {
         assert!(linked(GuideContours, BridgeAreas));
         assert!(linked(Geometry(Infill), InfillContours));
         assert!(linked(ClassicFill, InfillContours));
-        assert!(linked(InfillContours, Geometry(ConnectedInfill)));
+        assert!(linked(InfillContours, SparseWalks));
+        assert!(linked(Geometry(Walls), SparseWalks));
+        assert!(linked(SparseWalks, Geometry(ConnectedInfill)));
+        assert!(linked(Geometry(Walls), Geometry(ConnectedInfill)));
+        assert!(linked(Geometry(SparseArea), Geometry(ConnectedInfill)));
+        assert!(!linked(SparseWalks, Islands));
+        assert!(!linked(SparseWalks, BridgeAreas));
         assert!(linked(BridgeGuides, BridgeAreas));
         assert!(linked(BridgeCandidates, BridgeAreas));
         assert!(!linked(Geometry(ConnectedInfill), BridgeAreas));
@@ -1615,7 +1632,7 @@ mod tests {
         assert!(linked(ShellSeams, Geometry(InternalBridge)));
         assert!(linked(Geometry(InternalSpan), BridgeDraft));
         assert!(linked(BridgeDraft, Geometry(InternalBridge)));
-        assert!(linked(Geometry(Infill), Geometry(ConnectedInfill)));
+        assert!(linked(Geometry(Infill), SparseWalks));
         assert!(linked(Geometry(ConnectedInfill), Geometry(InternalBridge)));
         assert!(linked(Geometry(ConnectedInfill), Islands));
         assert!(linked(Geometry(InternalBridge), Order));
@@ -1699,6 +1716,8 @@ mod tests {
             .unwrap();
         let opts = slicer::Planning {
             routing: slicer::Routing::Studio,
+            surfaces: Some(Default::default()),
+            detect_narrow_internal_solid_infill: true,
             ..Default::default()
         };
         let plan = s.plan_with(
@@ -1715,6 +1734,7 @@ mod tests {
         let linked = |a, b| wires.iter().any(|(from, to)| from.key == a && to.key == b);
         assert!(linked(Geometry(Feature::Regions), IslandOrder));
         assert!(linked(IslandOrder, Order));
+        assert!(linked(Geometry(Feature::Concentric), Order));
         assert!(!linked(WallStarts, IslandOrder));
         assert!(
             !cards

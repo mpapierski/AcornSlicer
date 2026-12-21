@@ -547,6 +547,8 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     let layer_count = r.run.output(&b.cut).unwrap().layers.len();
     let heading = if batch {
         format!("Batch · {layer_count} layers")
+    } else if f == Feature::ConnectedInfill && b.sparse_walks.is_some() {
+        format!("Fit sparse paths · Layer {}", layer + 1)
     } else {
         format!("{} · Layer {}", f.label(), layer + 1)
     };
@@ -653,6 +655,14 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::ConnectedInfill => {
             let clips = r.run.layer_output(&b.infill, id).unwrap();
             let chains = r.run.layer_output(&b.connected_infill, id).unwrap();
+            if let Some(original) = b
+                .sparse_walks
+                .as_ref()
+                .and_then(|p| r.run.layer_output(p, id))
+            {
+                info = info.child(prop_row("Original paths", original.fingerprint().short()));
+                info = walls::sparse_paths(info, chains, Some(original));
+            }
             info = info.child(prop_row(
                 "Clipped strokes",
                 format!("{} · {}", clips.segments.len(), clips.fingerprint().short()),
@@ -754,6 +764,18 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         }
         Feature::SolidPaths | Feature::SolidContinuity | Feature::Concentric => {
             let (paths, _) = f.shell_paths(r, b, id).unwrap();
+            if f == Feature::Concentric
+                && r.plan.planning.routing == slicer::Routing::Studio
+                && let Some(draft) = b
+                    .solids
+                    .draft
+                    .as_ref()
+                    .and_then(|d| r.run.layer_output(d, id))
+            {
+                info = info
+                    .child(prop_row("Split surfaces", draft.split_surfaces().to_string()))
+                    .child(hint("Studio routing keeps variable-width parts of the same surface together within each slice island."));
+            }
             if f == Feature::SolidContinuity {
                 let (raw, _) = Feature::Concentric.shell_paths(r, b, id).unwrap();
                 info = info
@@ -930,6 +952,9 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::NarrowArea => "Solid strokes and remaining skins",
         Feature::NarrowStrokes => "Solid strokes",
         Feature::BottomRows => "Monotonic bottom turns",
+        Feature::Concentric if r.plan.planning.routing == slicer::Routing::Studio => {
+            "Solid continuity and path order"
+        }
         Feature::Concentric => "Solid continuity",
         Feature::SolidContinuity => "Shell seams",
         Feature::SolidPaths if b.solids.detect_floating => "Plate and segment speeds",
@@ -1841,6 +1866,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             | Selection::BridgeGuideLines
             | Selection::GuideContours
             | Selection::InfillContours
+            | Selection::SparseWalks
             | Selection::BridgeGuides
             | Selection::AirDraft
             | Selection::BridgeAreas
@@ -2004,6 +2030,19 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     .child(hint(
                         "Air bridges use the banks before top expansion and sparse pocket promotion. Internal bridges use the resulting fill areas.",
                     ));
+            }
+        }
+        Selection::SparseWalks => {
+            if let Some(paths) = b
+                .sparse_walks
+                .as_ref()
+                .and_then(|p| r.run.layer_output(p, layer))
+            {
+                info = info
+                    .child(prop_row("Contour turns", paths.turns.to_string()))
+                    .child(prop_row("Original segments", paths.segments().count().to_string()))
+                    .child(hint("The sweep chooses whole turns before fitting the printable paths. Bridge direction votes use their own provisional guides."));
+                info = walls::sparse_paths(info, paths, None);
             }
         }
         Selection::GuideContours | Selection::InfillContours => {
