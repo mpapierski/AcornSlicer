@@ -38,6 +38,78 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Top spacing and Classic gap paths
+
+The [source controls and cross-model results](x1c-validation.md#top-spacing-and-gap-order)
+cover the initial Studio top sweep, the remaining top pockets and the
+individual width runs of Classic gap paths. Both routing policies use
+the same geometry. The reference listing, process settings and physical
+layer numbers are unchanged.
+
+| Model body | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: |
+| Extruding path, mm | 119,057.922 | 119,057.922 | 119,052.251 |
+| Filament, mm | 3,860.686 | 3,860.686 | 3,861.360 |
+| Travel, mm | 27,586.928 | 28,751.880 | 28,730.056 |
+| Retraction pairs | 2,161 | 2,220 | 2,199 |
+| Sum of absolute layer travel errors, mm | 4,120.730 | 1,007.526 | 0 |
+| Sum of absolute layer retraction errors | 278 | 57 | 0 |
+
+Footprint disagreement fell from 82.508 to **82.030 mm²**. We have
+39.667 mm² of unique coverage and Studio has 42.363 mm². The intersection
+over union is **99.8285%**. Another 0.920 mm² is covered by both with
+different roles. Differences below are ours minus Studio. Feature
+footprints can overlap, so their differences do not add to the total.
+
+| Feature | Footprint IoU | Difference, mm² | Extruding path Δ, mm | Filament Δ, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Outer wall | 99.559% | 60.474 | −7.058 | −0.216 |
+| Inner wall | 99.712% | 38.606 | −1.449 | −0.046 |
+| Overhang wall | 96.833% | 3.178 | +5.701 | +0.189 |
+| Gap infill | 99.504% | 17.008 | −4.327 | −0.115 |
+| Internal solid infill | 99.444% | 34.887 | +5.769 | +0.234 |
+| Floating vertical shell | 98.469% | 32.331 | +26.198 | +0.366 |
+| Sparse infill | 99.771% | 17.233 | −0.429 | −0.014 |
+| Top surface | 99.935% | 1.401 | +0.401 | +0.015 |
+| Bottom surface | 99.065% | 1.804 | −1.519 | −0.045 |
+| Bridge | 99.295% | 13.818 | −17.616 | −1.042 |
+
+With Studio routing, the signed travel difference changed from
+−62.889 to +21.824 mm and retractions from +12 to +21. The sum of
+absolute extruding path errors fell from 86.465 to 74.395 mm by layer
+and from 105.522 to 93.198 mm by layer and feature. The equivalent
+filament errors are 3.042 and 3.846 mm. The signed filament difference
+grew from −0.659 to −0.674 mm.
+
+The following comparisons isolate the operations in order. The first
+row uses the previous build. The second keeps the new Classic width
+boundaries, branch reconnection and routing fixes. The third retains
+the working grid through top gap tracing. The fourth also accounts for
+Studio's temporary zero-flow links before inserting gaps.
+
+| Cumulative change | Gap footprint difference, mm² | Gap path Δ, mm | Layer 43 gap difference, mm² | Layer 78 gap difference, mm² |
+| --- | ---: | ---: | ---: | ---: |
+| Previous | 20.061 | +3.074 | 0.799 | 0.372 |
+| Classic gaps | 20.022 | +3.073 | 0.799 | 0.372 |
+| Top tracing | 18.752 | +6.324 | 0.788 | 0.400 |
+| Top spacing | 17.008 | −4.327 | 0.242 | 0.536 |
+
+On layer 43 the listing contains two 1.061 mm moves with no extrusion
+between halves of a row. The spacing mask removed the five predicted
+extra gap paths while keeping all 100 deposited rows. On layer 78 the
+gap path difference dropped from +1.570 to +0.282 mm while footprint
+agreement worsened. One first-row endpoint is at Y132.639 instead of
+Y132.597 mm. The shorter first turn changes sides, so different pockets
+survive the spacing subtraction. Clipping is already different before
+the sweep. Adjusting the search tie rule would hide that discrepancy.
+
+Both saved files matched their plans and contained the same 134,901
+deposits. All 1,530 bridge moves passed the landing reader. The
+[existing contact and span limits](#narrow-contours-visibility-rays-and-bridge-collisions)
+remain in force. A shutdown template edit reused all 240 layers of
+ordering and the travel plan. One of 1,282 listing chunks needed fresh
+parsing and replay.
+
 ### Narrow contours, visibility rays and bridge collisions
 
 The [intermediate controls and cross-model comparison](x1c-validation.md#preparing-narrow-contours)

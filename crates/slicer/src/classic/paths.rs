@@ -21,8 +21,29 @@ pub struct GapPath {
     pub points: Ring,
     /// One physical extrusion width per edge in forward order.
     pub widths_um: Vec<i64>,
+    /// Interior vertex indices between distinct open Classic gap paths
+    /// with equal rounded widths. Sorted in forward traversal order.
+    pub equal_width_breaks: Vec<usize>,
 }
 impl GapPath {
+    pub(crate) fn width_runs(&self) -> impl DoubleEndedIterator<Item = &[i64]> {
+        let splits = &self.equal_width_breaks;
+        (0..=splits.len()).flat_map(move |i| {
+            let from = if i == 0 { 0 } else { splits[i - 1] };
+            let to = splits.get(i).copied().unwrap_or(self.widths_um.len());
+            self.widths_um[from..to].chunk_by(|a, b| a == b)
+        })
+    }
+
+    pub(super) fn reverse(&mut self) {
+        self.points.reverse();
+        self.widths_um.reverse();
+        self.equal_width_breaks.reverse();
+        for entry in &mut self.equal_width_breaks {
+            *entry = self.widths_um.len() - *entry;
+        }
+    }
+
     pub fn segments(&self) -> impl DoubleEndedIterator<Item = (Segment, i64)> + '_ {
         self.points
             .array_windows()
@@ -49,27 +70,42 @@ impl GapPaths {
                 .map(|p| {
                     p.points.capacity() * size_of::<crate::Point>()
                         + p.widths_um.capacity() * size_of::<i64>()
+                        + p.equal_width_breaks.capacity() * size_of::<usize>()
                 })
                 .sum::<usize>()
     }
 }
 
-pub(super) fn extrusion(mut chain: Chain, extra: i64, thin_wall: bool) -> Option<GapPath> {
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    Perimeter,
+    Thin,
+    Top,
+}
+
+pub(super) fn extrusion(mut chain: Chain, extra: i64, kind: Kind) -> Option<GapPath> {
     // MedialAxis::build prepends the backward arm. Graph::grow appends
     // it after reversing the seed, leaving the points in reverse order.
     // The 50 µm grouping in VariableWidth is directional. Measure in
     // Studio's seed direction, then put the widths back on the traversal
     // already chosen by the local axis, including its loop orientation.
     chain.reverse();
-    let (mut points, mut widths_um) = crate::bead::variable(&chain, extra)?;
-    points.reverse();
-    widths_um.reverse();
-    Some(GapPath {
+    let open = matches!(kind, Kind::Perimeter) && chain.first()?.p != chain.last()?.p;
+    let mut equal_width_breaks = Vec::new();
+    let (points, widths_um) = crate::bead::variable_with_breaks(&chain, extra, |i| {
+        if open {
+            equal_width_breaks.push(i);
+        }
+    })?;
+    let mut gap = GapPath {
         from_loop: points.first() == points.last(),
         points,
         widths_um,
-        thin_wall,
-    })
+        equal_width_breaks,
+        thin_wall: matches!(kind, Kind::Thin),
+    };
+    gap.reverse();
+    Some(gap)
 }
 
 // GCode::extrude_loop opens gap loops at the last deposited point.
@@ -139,7 +175,7 @@ impl Stage for StartLoops {
     type Input = (Artifact<GapPaths>, GapExits);
     type Output = GapPaths;
     const NAME: &'static str = "Gap starts";
-    const VERSION: u32 = 8;
+    const VERSION: u32 = 9;
     fn settings(&self) -> String {
         format!(
             "Island wall exits · {} µm loop gap · {:?} winding · {} µm open path fit",
@@ -184,6 +220,7 @@ impl Stage for StartLoops {
             let mut out = GapPath {
                 thin_wall: p.thin_wall,
                 from_loop: true,
+                equal_width_breaks: vec![],
                 points: vec![entry],
                 widths_um: vec![],
             };
@@ -249,6 +286,7 @@ fn closed_perimeter_gap_uses_exterior_exit_even_when_hole_is_nearer() {
             paths: vec![GapPath {
                 thin_wall,
                 from_loop: true,
+                equal_width_breaks: vec![],
                 points,
                 widths_um: vec![410; 4],
             }],
@@ -268,6 +306,7 @@ fn closed_perimeter_gap_uses_exterior_exit_even_when_hole_is_nearer() {
         paths: vec![GapPath {
             thin_wall: false,
             from_loop: false,
+            equal_width_breaks: vec![],
             points: vec![[0, 0], [1000, 0]],
             widths_um: vec![400],
         }],
@@ -281,6 +320,7 @@ fn reversed_gap_retains_each_source_width_across_the_clipped_seam() {
     let path = GapPath {
         thin_wall: false,
         from_loop: true,
+        equal_width_breaks: vec![],
         points: vec![[0, 0], [2000, 0], [2000, 1000], [0, 1000], [0, 0]],
         widths_um: vec![410, 420, 430, 440],
     };
@@ -333,11 +373,39 @@ fn the_seed_direction_sets_width_breaks_but_leaves_the_axis_reversible() {
             spacing: 500. + 25. * i as f64,
         })
         .collect();
-    let path = extrusion(chain, 43, false).unwrap();
+    let path = extrusion(chain, 43, Kind::Perimeter).unwrap();
     assert_eq!(path.points, [[0, 0], [1000, 0], [2000, 0], [3000, 0]]);
     assert_eq!(path.widths_um, [556, 593, 593]);
     assert_eq!(
         path.segments().next_back(),
         Some(([[2000, 0], [3000, 0]], 593))
     );
+}
+
+#[test]
+fn separate_open_runs_survive_rounding_and_seed_reversal() {
+    // At 410 → 290 the first 40 µm subdivision averages 390.0.
+    // The preceding two edges average 390.44. Both project to 433.
+    let chain: Chain = [(0, 390.), (1950, 390.), (2040, 410.), (2250, 290.)]
+        .into_iter()
+        .rev()
+        .map(|(x, spacing)| crate::bead::Sample { p: [x, 0], spacing })
+        .collect();
+    let mut gap = extrusion(chain.clone(), 43, Kind::Perimeter).unwrap();
+    assert_eq!(gap.widths_um, [353, 393, 433, 433, 433]);
+    assert_eq!(gap.equal_width_breaks, [3]);
+    gap.reverse();
+    assert_eq!(gap.equal_width_breaks, [2]);
+    assert_eq!(
+        gap.width_runs().map(<[_]>::len).collect::<Vec<_>>(),
+        [2, 1, 1, 1]
+    );
+    for kind in [Kind::Thin, Kind::Top] {
+        assert!(
+            extrusion(chain.clone(), 43, kind)
+                .unwrap()
+                .equal_width_breaks
+                .is_empty()
+        );
+    }
 }

@@ -246,7 +246,6 @@ impl Feature {
             Self::NarrowArea => b.solids.narrow.as_ref()?,
             Self::SubTop => b.solids.sub_top.as_ref()?,
             Self::TopMaterial => &b.top_raster.as_ref()?.material,
-            Self::TopResidual => &b.top_raster.as_ref()?.residual,
             Self::TopArea => &b.top_area,
             Self::BottomArea => &b.bottom_area,
             Self::SparseArea => &b.sparse_area,
@@ -475,6 +474,16 @@ impl<'a> Geometry<'a> {
             Feature::Contours => {
                 let cuts = r.run.output(&branch.cut).unwrap();
                 (Self::Contours(cuts), cuts.fingerprint())
+            }
+            Feature::TopResidual => {
+                let port = &branch.top_raster.as_ref().unwrap().residual;
+                let (layers, hashes): (Vec<_>, Vec<_>) = (0..part.walls.len())
+                    .map(|i| {
+                        let p = r.run.layer_output(port, LayerId(i)).unwrap();
+                        (&p.regions, p.fingerprint())
+                    })
+                    .unzip();
+                (Self::Regions(layers), Fingerprint::of(&hashes))
             }
             Feature::GapAreas => {
                 let port = &branch.gap_fill.as_ref().unwrap().areas;

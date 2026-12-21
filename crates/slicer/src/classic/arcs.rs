@@ -370,8 +370,12 @@ pub(super) fn fit(path: &GapPath, tolerance: u32) -> GapPath {
     original.reverse();
     let mut points = vec![original[0]];
     let mut widths_um = vec![];
+    let mut equal_width_breaks = Vec::with_capacity(path.equal_width_breaks.len());
     let mut start = 0;
-    for run in path.widths_um.chunk_by(|x, y| x == y).rev() {
+    for run in path.width_runs().rev() {
+        if widths_um.last() == run.first() {
+            equal_width_breaks.push(widths_um.len());
+        }
         let end = start + run.len();
         let source = &original[start..=end];
         let first = points.len() - 1;
@@ -395,14 +399,15 @@ pub(super) fn fit(path: &GapPath, tolerance: u32) -> GapPath {
     if (source_length - length).abs() >= source_length * LENGTH_TOLERANCE {
         return path.clone();
     }
-    points.reverse();
-    widths_um.reverse();
-    GapPath {
+    let mut fitted = GapPath {
+        equal_width_breaks,
         points,
         widths_um,
         thin_wall: path.thin_wall,
         from_loop: path.from_loop,
-    }
+    };
+    fitted.reverse();
+    fitted
 }
 
 #[cfg(test)]
@@ -526,12 +531,19 @@ mod tests {
             widths_um: vec![300, 300, 450, 450],
             thin_wall: false,
             from_loop: false,
+            equal_width_breaks: vec![],
         };
         let fitted = fit(&path, 12);
         assert_eq!(fitted.points, [[0, 0], [1000, 0], [2000, 0]]);
         assert_eq!(fitted.widths_um, [300, 450]);
         assert_eq!(fit(&path, 0), path);
         assert_eq!(fit(&path, 150), path);
+        path.widths_um.fill(300);
+        path.equal_width_breaks.push(2);
+        let same = fit(&path, 12);
+        assert_eq!(same.points, fitted.points);
+        assert_eq!(same.widths_um, [300, 300]);
+        assert_eq!(same.equal_width_breaks, [1]);
         path.thin_wall = true;
         assert_eq!(fit(&path, 12), path);
         path.thin_wall = false;
@@ -547,6 +559,7 @@ mod tests {
             widths_um: vec![300, 450, 450],
             thin_wall: false,
             from_loop: false,
+            equal_width_breaks: vec![],
         };
         assert_eq!(fit(&path, 12), path);
         // Uneven vertex spacing alone is allowed.

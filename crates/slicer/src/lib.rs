@@ -20,7 +20,10 @@ pub use classic::{
     ClassicSettings, GapAreas, GapBranch, GapPath, GapPaths, TopOneWall, TopWallAreas,
     TopWallBranch,
 };
-pub use skin::{SurfaceSettings, monotonic::TopRaster};
+pub use skin::{
+    SurfaceSettings,
+    monotonic::{TopRaster, TopResidual, TopRowVisit, TopSweep},
+};
 mod connect;
 use connect::ConnectInfill;
 pub use connect::{ConnectedInfill, InfillConnections, SparseContours, SparseWalk};
@@ -1581,7 +1584,7 @@ impl Slicer {
                 reads.bind(&port.node, [SeamGap, WallResolution]);
                 port
             } else {
-                raw_gaps
+                raw_gaps.clone()
             };
             let paths = bundle(&final_walls, &solids.seamed, &gap_paths);
             // The audit counts actual deposits, including speed splits.
@@ -1617,9 +1620,9 @@ impl Slicer {
             let island_order = (planning.routing == Routing::Studio)
                 .then(|| regions.map(planning::studio::ChainIslands));
             let order = if let Some(islands) = &island_order {
-                let crossings = match &top_raster {
-                    Some(t) => t.rows.select("Top inner crossings", |r| &r.crossings),
-                    None => top_skin.context("No top crossings", |_, _| Vec::new()),
+                let sweep = match &top_raster {
+                    Some(t) => t.sweep.select("Initial top row order", |s| &s.order),
+                    None => top_skin.context("No top sweep", |_, _| Vec::new()),
                 };
                 let surfaces = match &solids.draft {
                     Some(draft) => {
@@ -1627,8 +1630,10 @@ impl Slicer {
                     }
                     None => paths.context("No split solid surfaces", |_, _| Vec::new()),
                 };
+                let anchors = raw_gaps.derive("Gap loop anchors", planning::studio::loop_anchors);
+                let sources = surfaces.zip(&anchors);
                 routing_input
-                    .zip(&top_order.zip(&crossings).zip(&surfaces).zip(islands))
+                    .zip(&top_order.zip(&sweep).zip(&sources).zip(islands))
                     .map(planning::studio::Order {
                         center: [center[0], center[1]]
                             .map(|x| (f64::from(x) * 1000.).round() as i64),

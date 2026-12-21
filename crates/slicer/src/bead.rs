@@ -115,6 +115,17 @@ pub(crate) struct Sample {
 // each width run. Motion planning can reverse the resulting widths with
 // their edges without changing deposited volume.
 pub(crate) fn variable(chain: &[Sample], extra: i64) -> Option<(crate::Ring, Vec<i64>)> {
+    variable_with_breaks(chain, extra, |_| {})
+}
+
+// VariableWidth.cpp:123–146, 214–229. An overflowing width range starts
+// a separate extrusion path even when its mean rounds to the same µm.
+// Report those otherwise invisible boundaries in the input direction.
+pub(crate) fn variable_with_breaks(
+    chain: &[Sample],
+    extra: i64,
+    mut on_equal: impl FnMut(usize),
+) -> Option<(crate::Ring, Vec<i64>)> {
     let xy = |p: crate::Point| p.map(|x| x as f64);
     let length = |a, b| {
         let [x, y] = geometry::sub(xy(a), xy(b));
@@ -132,6 +143,9 @@ pub(crate) fn variable(chain: &[Sample], extra: i64) -> Option<(crate::Ring, Vec
     let mut finish = |len, sum: &mut f64, total: &mut f64| {
         if *total > 0. {
             let width = (*sum / *total).round().max(1.) as i64 + extra;
+            if widths_um.last() == Some(&width) {
+                on_equal(widths_um.len());
+            }
             widths_um.resize(len - 1, width);
             *sum = 0.;
             *total = 0.;

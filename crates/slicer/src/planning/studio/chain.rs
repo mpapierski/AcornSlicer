@@ -203,6 +203,26 @@ mod tests {
     }
 
     #[test]
+    fn tangent_split_at_a_shared_start_uses_studio_distance_units() {
+        // Both arms meet at the origin. At 2^40 squared native units the
+        // search epsilon becomes smaller than half an f64 spacing.
+        let arms = [
+            Ends {
+                start: [0, 1000],
+                end: [0, 0],
+                reversible: true,
+            },
+            Ends {
+                start: [0, 0],
+                end: [1000, 0],
+                reversible: true,
+            },
+        ];
+        assert_eq!(order(&arms, Some([-10485, 0])), [(1, false), (0, true)]);
+        assert_eq!(order(&arms, Some([-10486, 0])), [(0, true), (1, false)]);
+    }
+
+    #[test]
     fn reverse_strokes_but_never_a_locked_collection() {
         let line = |start, end, reversible| Ends {
             start: [start, 0],

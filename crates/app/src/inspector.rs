@@ -41,9 +41,11 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
         Feature::GapAxes | Feature::GapPaths | Feature::TopGaps | Feature::GapStarts => {
             f.gap_paths(b).map_or(&b.perimeters.node, |p| &p.node)
         }
-        Feature::TopMaterial | Feature::TopResidual => {
-            f.regions(b).map_or(&b.top_skin.node, |p| &p.node)
-        }
+        Feature::TopMaterial => f.regions(b).map_or(&b.top_skin.node, |p| &p.node),
+        Feature::TopResidual => b
+            .top_raster
+            .as_ref()
+            .map_or(&b.top_skin.node, |t| &t.residual.node),
         Feature::GapInterior => b
             .gap_fill
             .as_ref()
@@ -150,6 +152,10 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
         Feature::GapInterior => {
             let value = r.raw_interior(b, id)?;
             (value.fingerprint(), value.len())
+        }
+        Feature::TopResidual => {
+            let p = run.layer_output(&b.top_raster.as_ref()?.residual, id)?;
+            (p.fingerprint(), p.regions.len())
         }
         Feature::GapAreas => {
             let g = run.layer_output(&b.gap_fill.as_ref()?.areas, id)?;
@@ -1893,6 +1899,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             | Selection::ClassicFill
             | Selection::WallNesting
             | Selection::IslandOrder
+            | Selection::TopSweep
             | Selection::SeamContours
             | Selection::SeamCandidates
             | Selection::SeamScores
@@ -2000,6 +2007,16 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 r.run.layer_output(&b.walls, layer).unwrap()
             };
             info = walls::starts(info, walls, starts);
+        }
+        Selection::TopSweep => {
+            let sweep = r
+                .run
+                .layer_output(&b.top_raster.as_ref().unwrap().sweep, layer)
+                .unwrap();
+            info = info
+                .child(prop_row("Top rows", sweep.order.len().to_string()))
+                .child(prop_row("Spacing links", sweep.links.len().to_string()))
+                .child(hint("These zero-flow links affect gap detection only. Select Unfilled top to see the remaining pockets."));
         }
         Selection::IslandOrder => {
             let islands = r

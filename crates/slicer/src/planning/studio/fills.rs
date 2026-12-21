@@ -10,6 +10,7 @@ use crate::{
 
 pub(super) enum Entity {
     Stroke(Candidate),
+    Loop(crate::Point, Candidate),
     Locked(Ends, LocalOrder),
 }
 
@@ -17,11 +18,15 @@ impl Entity {
     pub(super) fn ends(&self) -> Ends {
         match self {
             Self::Stroke(c) => Ends::stroke(*c),
+            Self::Loop(anchor, _) => Ends::point(*anchor),
             Self::Locked(ends, _) => *ends,
         }
     }
 
-    pub(super) fn append(&self, reverse: bool, order: &mut LocalOrder) {
+    // ShortestPath::chain_extrusion_entities permits both directions in
+    // search but clears the reversal bit for loops. Carry the actual exit
+    // forward to the next island, never the projected search anchor.
+    pub(super) fn append(&self, reverse: bool, order: &mut LocalOrder) -> crate::Point {
         match self {
             Self::Stroke(c) => {
                 let mut c = *c;
@@ -29,10 +34,16 @@ impl Entity {
                     c.reverse();
                 }
                 order.push(c.path);
+                c.end
             }
-            Self::Locked(_, paths) => {
+            Self::Loop(_, c) => {
+                order.push(c.path);
+                c.end
+            }
+            Self::Locked(ends, paths) => {
                 debug_assert!(!reverse);
                 order.extend_from_slice(paths);
+                ends.end
             }
         }
     }
@@ -51,9 +62,9 @@ fn sortable(component: &[SolidPath]) -> bool {
 // stores the opposite direction. VariableWidth.cpp appends each open
 // path in seed order before GCode::extrude_infill chains it. Coincident
 // entry points make both emission order and initial direction observable.
-fn open_gap_runs(index: usize, widths: &[i64]) -> impl Iterator<Item = LocalPath> + '_ {
-    let mut from = widths.len();
-    widths.chunk_by(|a, b| a == b).rev().map(move |run| {
+fn open_gap_runs(index: usize, gap: &crate::GapPath) -> impl Iterator<Item = LocalPath> + '_ {
+    let mut from = gap.widths_um.len();
+    gap.width_runs().rev().map(move |run| {
         let to = from - run.len();
         let path = LocalPath::GapRun { index, from, to };
         from = to;
@@ -116,11 +127,13 @@ pub(super) fn assign(
     input: &LayerPaths,
     starts: &[WallStart],
     top_ends: &[usize],
-    crossings: &[crate::Segment],
-    surfaces: &[std::ops::Range<usize>],
+    sweep: &[crate::TopRowVisit],
+    sources: &super::FillSources,
     slices: &IslandOrder,
     islands: &mut [Island],
-) {
+) -> pipeline::Result<()> {
+    let (surfaces, anchors) = sources;
+    let anchor = |i| anchors.get(&i).copied().ok_or("Missing gap loop anchor");
     let candidate = |p| Candidate::new(p, input, starts);
     let line = |fill, index| LocalPath::Line {
         fill,
@@ -131,10 +144,11 @@ pub(super) fn assign(
     let ordinary = &gaps.paths[..gaps.paths.len() - gaps.top_count];
     for (i, p) in ordinary.iter().enumerate().filter(|(_, p)| p.thin_wall) {
         let c = candidate(line(p.fill(), i));
-        islands[slices.owner(c.start)].thin.push(Thin {
+        let thin = Thin {
             path: c,
-            from_loop: p.from_loop,
-        });
+            anchor: p.from_loop.then(|| anchor(i)).transpose()?,
+        };
+        islands[slices.owner(thin.ends().start)].thin.push(thin);
     }
     let mut add = |entity: Entity| {
         islands[slices.owner(entity.ends().start)]
@@ -219,40 +233,66 @@ pub(super) fn assign(
         }
     } else {
         let mut passes = vec![Vec::new(); top_ends.len()];
-        monotonic::visit(
-            [0, 0],
-            top,
-            top_ends,
-            gaps,
-            crate::skin::traversal::Opening::Studio(crossings),
-            |i, p| {
-                if let Some(i) = i {
-                    passes[i].push(p);
-                } else {
-                    add(locked(vec![p]));
-                }
-            },
-        );
+        monotonic::visit([0, 0], top, top_ends, gaps, Some(sweep), |i, p| {
+            if let Some(i) = i {
+                passes[i].push(p);
+            } else {
+                add(locked(vec![p]));
+            }
+        });
         for pass in passes.into_iter().filter(|v| !v.is_empty()) {
             add(locked(pass));
         }
     }
     for (index, path) in ordinary.iter().enumerate().filter(|(_, p)| !p.thin_wall) {
         if path.from_loop {
-            add(locked(vec![line(Fill::Gap, index)]));
+            add(Entity::Loop(
+                anchor(index)?,
+                candidate(line(Fill::Gap, index)),
+            ));
         } else {
             // A width change ends an independent extrusion path only on
             // open perimeter gaps. Loops and top residuals stay intact.
-            for run in open_gap_runs(index, &path.widths_um) {
+            for run in open_gap_runs(index, path) {
                 add(Entity::Stroke(candidate(run)));
             }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_search_uses_closed_anchor_but_deposits_the_directed_path() {
+        let path = LocalPath::Line {
+            fill: Fill::Gap,
+            index: 0,
+            reverse: false,
+        };
+        let printed = Candidate {
+            path,
+            start: [100, 0],
+            end: [160, 0],
+            fixed_gap: true,
+        };
+        let gap = Entity::Loop([1100, 0], printed);
+        let other = Ends {
+            start: [500, 700],
+            end: [1800, 700],
+            reversible: true,
+        };
+        // The clipped entry is closer, while the raw loop anchor is farther.
+        // Pinned Studio reaches the point via its nominal reverse endpoint.
+        let search = chain::order(&[gap.ends(), other], Some([0, 0]));
+        assert_eq!(search, [(1, false), (0, true)]);
+        let mut order = Vec::new();
+        assert_eq!(gap.append(search[1].1, &mut order), [160, 0]);
+        assert_eq!(order, [path]);
+    }
+
     #[test]
     fn clipped_siblings_share_one_tour_but_adjacent_surfaces_stay_independent() {
         let path = |id, x| SolidPath {
@@ -308,13 +348,29 @@ mod tests {
 
     #[test]
     fn open_gap_runs_recover_seed_order_before_a_shared_entry_is_chosen() {
-        let runs: Vec<_> = open_gap_runs(7, &[400, 400, 430, 460, 460, 400]).collect();
+        let gap = |widths_um: Vec<i64>| crate::GapPath {
+            points: vec![[0, 0]; widths_um.len() + 1],
+            thin_wall: false,
+            from_loop: false,
+            equal_width_breaks: vec![],
+            widths_um,
+        };
+        let runs: Vec<_> = open_gap_runs(7, &gap(vec![400, 400, 430, 460, 460, 400])).collect();
         let run = |from, to| LocalPath::GapRun { index: 7, from, to };
         // At vertex 3 either of the two adjacent runs could be first.
         // Present the original directed list, retaining every edge.
         assert_eq!(runs, [run(6, 5), run(5, 3), run(3, 2), run(2, 0)]);
-        assert_eq!(open_gap_runs(7, &[420; 3]).collect::<Vec<_>>(), [run(3, 0)]);
-        assert!(open_gap_runs(7, &[]).next().is_none());
+        assert_eq!(
+            open_gap_runs(7, &gap(vec![420; 3])).collect::<Vec<_>>(),
+            [run(3, 0)]
+        );
+        assert!(open_gap_runs(7, &gap(vec![])).next().is_none());
+        let mut split = gap(vec![420; 3]);
+        split.equal_width_breaks.push(1);
+        assert_eq!(
+            open_gap_runs(7, &split).collect::<Vec<_>>(),
+            [run(3, 1), run(1, 0)]
+        );
     }
 
     #[test]

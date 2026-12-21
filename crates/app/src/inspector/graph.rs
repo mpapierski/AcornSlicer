@@ -19,6 +19,7 @@ pub(crate) enum Selection {
     ClassicFill,
     WallNesting,
     IslandOrder,
+    TopSweep,
     SeamVisibility,
     SeamContours,
     SeamCandidates,
@@ -120,6 +121,7 @@ impl Selection {
             WallTransitions => &b.wall_transitions.as_ref().unwrap().node,
             ClassicFill => &b.classic_fill.as_ref().unwrap().node,
             IslandOrder => &b.island_order.as_ref().unwrap().node,
+            TopSweep => &b.top_raster.as_ref().unwrap().sweep.node,
             WallNesting => &b.wall_nesting.as_ref().unwrap().node,
             SeamVisibility => &b.seams.as_ref().unwrap().visibility.node,
             SeamContours => &b.seam_contours.as_ref().unwrap().node,
@@ -633,6 +635,7 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
     }
     if b.top_raster.is_some() {
         insert_before(Geometry(TopSkin), Geometry(TopMaterial));
+        insert_before(Order, TopSweep);
         insert_before(Order, Geometry(TopResidual));
         insert_before(Order, Geometry(TopGaps));
     }
@@ -1157,6 +1160,7 @@ impl Slicer {
                                     | ClassicFill
                                     | WallNesting
                                     | IslandOrder
+                                    | TopSweep
                                     | SeamContours
                                     | SeamCandidates
                                     | SeamVisibility
@@ -1517,7 +1521,10 @@ mod tests {
         assert!(linked(Geometry(BottomRows), Geometry(BottomSkin)));
         assert!(linked(Geometry(TopArea), Geometry(TopMaterial)));
         assert!(linked(Geometry(TopMaterial), Geometry(TopSkin)));
+        assert!(linked(Geometry(TopSkin), TopSweep));
+        assert!(linked(TopSweep, Geometry(TopResidual)));
         assert!(linked(Geometry(TopSkin), Geometry(TopResidual)));
+        let _ = super::super::stage_detail(&r, &r.plan.branches[0], TopSweep, LayerId(0));
         assert!(linked(Geometry(TopResidual), Geometry(TopGaps)));
         assert!(linked(Geometry(TopGaps), Geometry(GapStarts)));
         assert!(linked(Geometry(Walls), Geometry(GapStarts)));

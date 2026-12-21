@@ -609,6 +609,7 @@ fn studio_schedules_reused_top_clips_without_changing_the_default_route() {
         let top = b.top_raster.as_ref().unwrap();
         for port in [
             &top.rows.node,
+            &top.sweep.node,
             &top.residual.node,
             &top.gaps.node,
             &b.walls.node,

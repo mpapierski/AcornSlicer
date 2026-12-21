@@ -588,6 +588,7 @@ fn top_pattern_edit_reuses_faces_and_only_reorders_the_exposed_layers() {
             &b.order.node,
             &b.top_skin.node,
             &raster.gaps.node,
+            &raster.sweep.node,
             &raster.residual.node,
         ] {
             assert_eq!(restored.run.stats(node).computed, 0);

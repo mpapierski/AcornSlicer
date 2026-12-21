@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#results-on-34-parts) covers 34 parts in
+The [latest comparison](#results-on-37-parts) covers 37 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -551,3 +551,130 @@ from 4,814.521 to 5,051.040 mm. The independent readers verified all
 42 part listings. Each build covered 2,597 layers and 8,257 bridge
 moves. The revised build had 1,929,846 deposits and 20,212 pairs against
 1,927,496 and 20,202 previously.
+
+## Top spacing and gap order
+
+The [Benchy measurements](benchy-x1c.md#top-spacing-and-classic-gap-paths)
+separate four builds. We used the same stages on the other parts. All
+source comparisons below use Studio v02.09.02.62.
+
+### Top spacing before inserting gaps
+
+[Studio](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L3654-L3748)
+assembles the initial monotonic rows to measure their spacing coverage.
+With `monotonic_travel_into_wall = 0%`,
+[short links](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ExtrusionEntity.hpp#L671-L716)
+are straight, with an inclusive Euclidean limit of three widths.
+[Coverage](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ExtrusionEntity.cpp#L60-L107)
+includes each child of that temporary collection with its own flat ends.
+It includes links that have zero extrusion. Filling the resulting
+pockets can change the eventual sequence of moves.
+
+In Slices, [Top spacing links](../crates/slicer/src/skin/monotonic/sweep.rs)
+has two outputs. Only the link segments enter Unfilled top alongside
+the original rows. Only the initial row permutation enters Studio
+ordering. The links cannot contribute material, support, or instructions
+to the printer. Other routers keep their own choice of approach. A
+change of routing policy reuses the initial sweep and the gap geometry.
+We keep links inside one pass because unrelated surfaces can share a
+layer in our representation. Studio can also link adjacent islands
+within a known parent surface. Nonzero travel-into-wall compensation
+remains outside the supported profile.
+
+Unfilled top keeps a 10 nm outline for gap tracing and projects a copy
+for inspection. The stage hash includes the original outline. In the
+threshold test a 376.90 µm pitch requires 45.228 µm clearance. Pockets
+45.20 and 45.40 µm wide have identical previews. Only the second
+produces a path. Other tests cover the inclusive 3-width distance, a
+1 µm change across it, pass boundaries, flat ends and unchanged rows.
+
+### Classic gap controls
+
+* **Spur pruning.** The [axis](../crates/slicer/src/classic/axis.rs)
+  now reconnects surviving branches in seed order. Ordered centre
+  lines matched an isolated C++ control on 40 of 40 synthetic T and
+  cross slots, up from 38. None of the 1,058 Benchy components in this
+  control required reconnection. These comparisons used our own input
+  polygons, Boost Voronoi and adapters for the Studio geometry types.
+  They do not establish that both slicers produced identical polygons.
+* **Junctions.** The [upstream trace](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Geometry/MedialAxis.cpp#L484-L579)
+  reuses a temporary polyline. Its [clear operation](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Polyline.hpp#L265-L268)
+  can leave the previous tip flag set. This added 4.622 mm of raw
+  centre lines over eight Benchy components against a control resetting
+  that flag. In a separate two-crossbar fixture it moved a junction
+  800 µm through a 200 µm neck with about 632 µm of spacing. Our
+  regression test requires the centre line to stop at the junction.
+  It makes no claim about the full bead envelope.
+* **Widths.** [VariableWidth](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/VariableWidth.cpp#L101-L233)
+  can end a run even when adjacent mean widths project to the same
+  micrometre. We retained the two missing boundaries in 3,395 fragments
+  across 969 open axes. The boundaries survive reversal, arc fitting,
+  flat-end coverage and routing. Layer 121 now visits the two arms
+  in Studio's order. Of 184 comparable pairs of gap arms sharing a
+  start, 25 still appear in the opposite order, down from 26.
+* **Search.** Given the same inputs, an isolated Studio search matched
+  all 820 recorded island calls, including reversal flags. A separate
+  36,000-case synthetic comparison exposed 1,115 differences on tangent
+  splits. At large distances, adding the source epsilon to a squared
+  distance in Studio units rounds away. The [index](../crates/slicer/src/planning/studio/index.rs)
+  reproduces that test. Closed loops present two coincident positions
+  to the search. Emission keeps the directed opening and actual exit.
+  Neither correction changed those 820 Benchy searches.
+
+An additional input-only replay changed the search positions of 3,381
+open fragments using pre-rounding Rust axes, holding island ownership,
+the original fragment list and previous exits fixed. It corrected 12
+of the original 26 arm reversals and introduced three. A 0.15 µm
+separation of two endpoints explains a different tree split on layers
+149, 157 and 158. This experiment used reconstructed split positions.
+The listing does not expose Studio's native coordinates. These changes
+are excluded from the reported production measurements.
+
+### Results on 37 parts
+
+The three new held-out parts were frozen before applying the changes.
+The two builds admitted exactly the same 24 of 37 models. The other
+13 retained the same geometry warnings. All 48 emitted part listings
+passed the independent checks, covering 2,788 layers and 8,883 bridge
+moves per build. The new build had 2,024,543 deposits and 21,279
+retraction pairs, against 2,025,204 and 21,211 previously.
+
+| New part | Footprint difference mm² before → after | Travel Δ mm before → after | Retraction pairs Δ before → after |
+| --- | ---: | ---: | ---: |
+| Cable clip | 9.0585 → 9.0157 | +19.843 → +21.024 | 0 → 0 |
+| Pin | 3.4175 → 3.4172 | −51.799 → −50.853 | −1 → −1 |
+| Coin slot | 158.5909 → 158.5397 | −124.333 → −107.740 | −8 → −4 |
+
+Across all 24 comparable parts the footprint difference fell from
+3,514.863 to 3,514.057 mm². Seventeen improved, two were unchanged and
+five increased. The increases were gear 0.268, stage 0.131, knob 0.048,
+torus 0.003 and lock less than 0.001 mm². The gap footprint difference
+fell from 276.037 to 262.090 mm². Each other feature's total stayed
+the same to five decimal places.
+
+| Sum of absolute errors | By part, before → after | By layer, before → after |
+| --- | ---: | ---: |
+| Extruding path, mm | 1,515.832 → 1,523.287 | 3,298.170 → 3,213.736 |
+| Filament, mm | 55.620 → 55.992 | 121.387 → 120.955 |
+| Travel, mm | 5,247.015 → 5,339.126 | 21,673.733 → 21,549.413 |
+| Retraction pairs | 444 → 478 | 1,106 → 1,108 |
+
+Three parts were also sliced with both intermediate builds. These
+comparisons explain why aggregate errors can move in opposite directions.
+
+* **Holder.** Signed travel went from +252.454 to +386.225 mm while the
+  sum of absolute layer errors fell from 1,899.056 to 1,802.430 mm.
+  The Classic routing changes alone accounted for +103.615 mm. Layer
+  71 contains no gap paths. Its seven islands were previously visited
+  in reverse order. The new order agrees with Studio on all seven,
+  changing travel from 274.835 to 334.331 mm against 315.907 mm.
+* **Gear.** On layer 45 all 362 top rows paired uniquely with Studio
+  to within 6 µm at both ends, but 199 ran in the opposite direction.
+  This difference exists before spacing subtraction. Adding the links
+  changed the gap path delta from +16.448 to +1.274 mm while increasing
+  the gap footprint difference from 6.754 to 8.482 mm².
+* **Stage.** On layer 77 all 440 top rows matched Studio in direction
+  and sequence, with endpoints within 25 µm. Adding the links reduced
+  gap footprint disagreement from 4.525 to 1.873 mm². The whole-layer
+  footprint difference fell from 1.283 to 0.925 mm², still above
+  0.795 mm² in the original build.

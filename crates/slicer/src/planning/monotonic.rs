@@ -5,7 +5,7 @@
 //! Transfer generation still decides which moves require a retraction.
 use super::{Fill, LocalOrder, LocalPath, squared};
 use crate::{
-    GapPaths, InfillPaths, Point, Segment,
+    GapPaths, InfillPaths, Point, Segment, TopRowVisit,
     skin::traversal::{Opening, schedule_rows},
 };
 
@@ -58,9 +58,7 @@ pub(super) fn append(
     islands: &[usize],
     gaps: &GapPaths,
 ) {
-    visit(at, top, islands, gaps, Opening::Nearest, |_, path| {
-        order.push(path)
-    });
+    visit(at, top, islands, gaps, None, |_, path| order.push(path));
 }
 
 /// Supply the owning monotonic pass along with the stroke, including
@@ -70,22 +68,37 @@ pub(super) fn visit(
     top: &InfillPaths,
     islands: &[usize],
     gaps: &GapPaths,
-    opening: Opening<'_>,
+    sweep: Option<&[TopRowVisit]>,
     mut emit: impl FnMut(Option<usize>, LocalPath),
 ) {
     // Studio chains each no_sort top pass as an independent entity.
     // Neighbours in the source array need not be neighbours in the
     // eventual route. The default route keeps all passes consecutive.
-    let independent = matches!(opening, Opening::Studio(_));
+    let independent = sweep.is_some();
     let mut start = 0;
     let mut rows = Vec::with_capacity(top.segments.len());
     for (island, &end) in islands.iter().enumerate() {
-        let pass = match opening {
-            Opening::Studio(crossings) => Opening::Studio(&crossings[start..end]),
-            Opening::Nearest => Opening::Nearest,
+        // Only Studio uses the geometry pass verbatim. Other policies
+        // choose a traversal from the current approach point.
+        let nearest;
+        let pass = if let Some(sweep) = sweep {
+            &sweep[start..end]
+        } else {
+            nearest = schedule_rows(
+                &top.segments[start..end],
+                top.width_um,
+                at,
+                Opening::Nearest,
+            )
+            .into_iter()
+            .map(|(i, reverse)| TopRowVisit {
+                index: start + i,
+                reverse,
+            })
+            .collect::<Vec<_>>();
+            &nearest
         };
-        for (i, reverse) in schedule_rows(&top.segments[start..end], top.width_um, at, pass) {
-            let index = start + i;
+        for &TopRowVisit { index, reverse } in pass {
             let mut ends = top.segments[index];
             if reverse {
                 ends.swap(0, 1);
@@ -272,6 +285,7 @@ mod tests {
         GapPath {
             thin_wall: false,
             from_loop: false,
+            equal_width_breaks: vec![],
             points: points.to_vec(),
             widths_um: vec![210],
         }
@@ -332,7 +346,7 @@ mod tests {
             paths: vec![gap([[1000, 500], [1700, 0]])],
             top_count: 1,
         };
-        let route = |independent, studio| {
+        let route = |independent, studio: bool| {
             let mut rows = vec![[[0, 0], [1000, 0]]];
             let mut islands = vec![1];
             if independent {
@@ -345,16 +359,24 @@ mod tests {
                 segments: rows,
             };
             let mut order = vec![];
-            let opening = if studio {
-                Opening::Studio(&top.segments)
-            } else {
-                Opening::Nearest
-            };
-            visit([0, 0], &top, &islands, &gaps, opening, |pass, path| {
-                if pass == Some(0) {
-                    order.push(path)
-                }
-            });
+            let sweep: Vec<_> = (0..top.segments.len())
+                .map(|index| TopRowVisit {
+                    index,
+                    reverse: false,
+                })
+                .collect();
+            visit(
+                [0, 0],
+                &top,
+                &islands,
+                &gaps,
+                studio.then_some(sweep.as_slice()),
+                |pass, path| {
+                    if pass == Some(0) {
+                        order.push(path)
+                    }
+                },
+            );
             order
         };
         let alone = route(false, true);

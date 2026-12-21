@@ -47,6 +47,7 @@ impl Stage for ChainIslands {
     type Input = Regions;
     type Output = IslandOrder;
     const NAME: &'static str = "Island order";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Chain slice contours before walls and fill".into()
     }
@@ -85,7 +86,14 @@ enum Perimeter {
 
 struct Thin {
     path: Candidate,
-    from_loop: bool,
+    anchor: Option<Point>,
+}
+
+impl Thin {
+    fn ends(&self) -> Ends {
+        self.anchor
+            .map_or_else(|| Ends::stroke(self.path), Ends::point)
+    }
 }
 
 #[derive(Default)]
@@ -113,7 +121,8 @@ impl Island {
                 hi[axis] = hi[axis].max(p[axis]);
             }
         }
-        if squared(lo, last.path.start) < squared(hi, last.path.start) {
+        let start = last.ends().start;
+        if squared(lo, start) < squared(hi, start) {
             hi
         } else {
             lo
@@ -163,12 +172,7 @@ impl Island {
         }
         let ends: Vec<_> = self.fills.iter().map(fills::Entity::ends).collect();
         for (index, reverse) in chain::order(&ends, last) {
-            self.fills[index].append(reverse, order);
-            last = Some(if reverse {
-                ends[index].start
-            } else {
-                ends[index].end
-            });
+            last = Some(self.fills[index].append(reverse, order));
         }
         last
     }
@@ -188,15 +192,13 @@ fn visit(
     let ends: Vec<_> = siblings
         .iter()
         .map(|&i| Ends::point(walls.loops[i].points[0]))
-        .chain(thin.iter().map(|t| Ends {
-            reversible: !t.from_loop,
-            ..Ends::stroke(t.path)
-        }))
+        .chain(thin.iter().map(Thin::ends))
         .collect();
     for (slot, reverse) in chain::order(&ends, Some(origin)) {
         let Some(&i) = siblings.get(slot) else {
-            let mut c = thin[slot - siblings.len()].path;
-            if reverse {
+            let t = &thin[slot - siblings.len()];
+            let mut c = t.path;
+            if reverse && t.anchor.is_none() {
                 c.reverse();
             }
             out.push(Perimeter::Thin(c));
@@ -225,8 +227,22 @@ impl Ends {
     }
 }
 
-type TopInputs = (Artifact<Vec<usize>>, Artifact<Vec<crate::Segment>>);
-type FillInputs = (Artifact<TopInputs>, Artifact<Vec<std::ops::Range<usize>>>);
+type TopInputs = (Artifact<Vec<usize>>, Artifact<Vec<crate::TopRowVisit>>);
+// VariableWidth.cpp creates a closed ExtrusionLoop before GCode::extrude_loop
+// selects the deposited opening. Keep only the pre-split point used by
+// ShortestPath.cpp, keyed by ordinary gap index. Top residuals stay locked.
+pub(crate) type LoopAnchors = std::collections::BTreeMap<usize, Point>;
+pub(crate) fn loop_anchors(raw: &crate::GapPaths) -> LoopAnchors {
+    raw.paths[..raw.paths.len() - raw.top_count]
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.from_loop)
+        .map(|(index, p)| (index, p.points[0]))
+        .collect()
+}
+
+type FillSources = (Artifact<Vec<std::ops::Range<usize>>>, Artifact<LoopAnchors>);
+type FillInputs = (Artifact<TopInputs>, Artifact<FillSources>);
 
 #[derive(Hash)]
 pub(crate) struct Order {
@@ -242,7 +258,7 @@ impl Stage for Order {
     );
     type Output = LocalOrder;
     const NAME: &'static str = "Order paths";
-    const VERSION: u32 = 9;
+    const VERSION: u32 = 11;
     fn settings(&self) -> String {
         format!(
             "Studio · nested walls from mesh centre ({}, {}) µm · monotonic search · solid surface groups · chain per island",
@@ -253,7 +269,7 @@ impl Stage for Order {
         let (input, positions) = &**base;
         let (tree, starts) = &**positions;
         let (fills, slices) = &**layout;
-        let (top, surfaces) = &**fills;
+        let (top, sources) = &**fills;
         let mut islands: Vec<Island> = (0..=slices.contours.len())
             .map(|_| Island::default())
             .collect();
@@ -268,15 +284,7 @@ impl Stage for Order {
         } else {
             tree.roots.iter().copied().for_each(add_root);
         }
-        fills::assign(
-            input,
-            starts,
-            &top.0,
-            &top.1,
-            surfaces,
-            slices,
-            &mut islands,
-        );
+        fills::assign(input, starts, &top.0, &top.1, sources, slices, &mut islands)?;
         let mut order = vec![];
         let mut last = None;
         for island in islands {

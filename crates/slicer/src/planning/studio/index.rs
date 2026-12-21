@@ -47,7 +47,18 @@ impl<'a> Index<'a> {
             }
         }
         let delta = i128::from(p[axis]) - i128::from(q[axis]);
-        let both = delta * delta <= best.0;
+        // KDTreeIndirect::descent_mask adds EPSILON to the squared search
+        // radius in Studio's 10 nm units. Only a tangent split can be
+        // affected. At large radii the increment rounds away in f64, so
+        // the search visits only the near subtree even for an exact tie.
+        let plane = delta * delta;
+        let both = plane < best.0
+            || (plane == best.0 && {
+                const UNITS_PER_UM: f64 = crate::geometry::FinePolygons::UNITS_PER_UM as f64;
+                const EPSILON: f64 = 1e-4;
+                let radius2 = best.0 as f64 * UNITS_PER_UM * UNITS_PER_UM;
+                radius2 < radius2 + EPSILON
+            });
         if both || delta < 0 {
             self.visit(left, 1 - axis, p, accept, best);
         }

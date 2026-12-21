@@ -445,7 +445,7 @@ impl Stage for Trace {
     type Input = GapAreas;
     type Output = GapPaths;
     const NAME: &'static str = "Variable width paths";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         let mut label = format!("Segment Voronoi · {} · 50 µm width tolerance", self.inner);
         if let Some((nozzle, _)) = self.thin {
@@ -456,23 +456,29 @@ impl Stage for Trace {
     fn run(&self, areas: &GapAreas) -> Result<GapPaths> {
         let mut out = GapPaths::default();
         let extra = self.inner.width_um - self.inner.pitch_um;
-        let mut append = |chains: Vec<axis::Chain>, thin| {
+        let mut append = |chains: Vec<axis::Chain>, kind| {
             out.paths.extend(
                 chains
                     .into_iter()
-                    .filter_map(|chain| paths::extrusion(chain, extra, thin)),
+                    .filter_map(|chain| paths::extrusion(chain, extra, kind)),
             );
         };
         if let Some((nozzle, outer)) = self.thin {
             let high = outer.width_um as f64 + (outer.pitch_um + self.inner.pitch_um) as f64 / 2.;
             for component in geometry::components(&areas.thin) {
-                append(axis::trace(&component, nozzle as f64 / 3., high)?, true);
+                append(
+                    axis::trace(&component, nozzle as f64 / 3., high)?,
+                    paths::Kind::Thin,
+                );
             }
         }
         let low = self.inner.width_um as f64 * 0.12;
         let high = self.correction.spacing(self.inner.pitch_um) * 2.;
         for component in areas.detail.components() {
-            append(axis::trace_fine(&component, low, high)?, false);
+            append(
+                axis::trace_fine(&component, low, high)?,
+                paths::Kind::Perimeter,
+            );
         }
         Ok(out)
     }
@@ -483,13 +489,21 @@ impl Stage for Trace {
 
 /// Monotonic line residuals use the solid pitch for both bounds.
 /// Their medial axes use the same physical width conversion as wall gaps.
-pub(crate) fn surface_gaps(area: &Regions, line: Line, minimum_um: u32) -> Result<GapPaths> {
+pub(crate) fn surface_gaps(
+    area: &FineRegions,
+    line: Line,
+    step_nm: i64,
+    minimum_um: u32,
+) -> Result<GapPaths> {
     let mut result = GapPaths::default();
-    let pitch = line.pitch_um as f64;
-    let simplified = geometry::simplify_regions(area, 1.25)?;
-    for island in geometry::components(&simplified) {
-        for chain in axis::trace(&island, 0.12 * pitch, 2. * pitch)? {
-            if let Some(path) = paths::extrusion(chain, line.width_um - line.pitch_um, false)
+    // FillMonotonicLineWGapFill uses scaled_spacing() for both the
+    // opening and the axis, simplifying each island at 0.1 × resolution.
+    let pitch = step_nm as f64 / 1000.;
+    let simplified = area.clone().simplified(1.25)?;
+    for island in simplified.components() {
+        for chain in axis::trace_fine(&island, 0.12 * pitch, 2. * pitch)? {
+            if let Some(path) =
+                paths::extrusion(chain, line.width_um - line.pitch_um, paths::Kind::Top)
                 && path.length_um() >= f64::from(minimum_um)
             {
                 result.paths.push(path);
@@ -533,7 +547,7 @@ impl Stage for Coverage {
     type Input = GapPaths;
     type Output = Regions;
     const NAME: &'static str = "Gap coverage";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         "Gap width runs · flat ends · before seam trimming".into()
     }
@@ -541,7 +555,7 @@ impl Stage for Coverage {
         let mut covered = vec![];
         for path in input.paths.iter().filter(|p| !p.thin_wall) {
             let mut first = 0;
-            for run in path.widths_um.chunk_by(|a, b| a == b) {
+            for run in path.width_runs() {
                 let end = first + run.len();
                 covered.extend(FinePolygons::gap_footprint(
                     &path.points[first..=end],
@@ -725,12 +739,14 @@ mod gap_coverage_tests {
             widths_um: vec![400, 600],
             thin_wall: false,
             from_loop: false,
+            equal_width_breaks: vec![],
         };
         let thin = GapPath {
             points: vec![[4000, 0], [5000, 0]],
             widths_um: vec![400],
             thin_wall: true,
             from_loop: false,
+            equal_width_breaks: vec![],
         };
         let mut paths = GapPaths {
             paths: vec![path, thin],

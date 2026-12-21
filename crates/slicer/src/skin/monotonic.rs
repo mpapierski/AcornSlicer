@@ -3,6 +3,8 @@
 //! FillMonotonicLineWGapFill (Bambu Lab, Prusa Research and contributors).
 //! Keep the exposed raster and its variable-width residuals separate until
 //! routing. Neither changes the wall coverage that bounded the skin.
+mod sweep;
+pub use sweep::{TopRowVisit, TopSweep};
 use crate::{
     Direction, GapPaths, InfillPaths, Regions,
     bead::Line,
@@ -14,8 +16,9 @@ use pipeline::{Artifact, LayerPort, Result, Stage};
 
 pub struct TopRaster {
     pub rows: LayerPort<TopRows>,
+    pub sweep: LayerPort<TopSweep>,
     pub material: LayerPort<Regions>,
-    pub residual: LayerPort<Regions>,
+    pub residual: LayerPort<TopResidual>,
     pub gaps: LayerPort<GapPaths>,
 }
 
@@ -154,21 +157,39 @@ impl Stage for Rows {
     }
 }
 
+/// Unfilled top surface. The viewport draws the projected rings, but
+/// tracing and cache keys must distinguish sub-micrometre clearances.
+#[derive(Hash)]
+pub struct TopResidual {
+    pub regions: Regions,
+    detail: geometry::FineRegions,
+}
+
+impl TopResidual {
+    fn new(detail: geometry::FineRegions) -> Result<Self> {
+        let regions = detail.polygons().into_regions()?;
+        Ok(Self { regions, detail })
+    }
+}
+
+type TopSpacing = (Artifact<InfillPaths>, Artifact<Vec<crate::Segment>>);
+
 #[derive(Hash)]
 struct Residual(Rows);
 impl Stage for Residual {
-    type Input = (Artifact<Regions>, Artifact<InfillPaths>);
-    type Output = Regions;
+    type Input = (Artifact<Regions>, Artifact<TopSpacing>);
+    type Output = TopResidual;
     const NAME: &'static str = "Unfilled top";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         format!(
-            "Subtract row spacing · {} · {:.2} µm pitch",
+            "Subtract row and link spacing · {} · {:.2} µm pitch",
             self.0.line,
             self.0.step_nm as f64 / 1000.
         )
     }
-    fn run(&self, (area, rows): &Self::Input) -> Result<Regions> {
+    fn run(&self, (area, spacing): &Self::Input) -> Result<TopResidual> {
+        let (rows, links) = &**spacing;
         // FillMonotonicLineWGapFill subtracts polygons_covered_by_spacing.
         // Each row stops at its endpoint. Round caps here would consume
         // the adjacent pockets before the medial axis can reach them.
@@ -177,36 +198,49 @@ impl Stage for Residual {
         // Stay on the working grid through both openings. Clipping the
         // narrow remainder to the original material happens before them.
         let pitch = self.0.step_nm as f64 / 1000.;
-        let covered =
-            FinePolygons::covered_by_runs(rows.segments.iter().map(|line| line.as_slice()), pitch)?;
+        // ExtrusionMultiPath measures each child independently, including
+        // its zero-flow links. They must not acquire joined corners.
+        let strokes = rows
+            .segments
+            .iter()
+            .chain(links.iter())
+            .map(|line| line.as_slice());
+        let covered = FinePolygons::covered_by_runs(strokes, pitch)?;
         let free = material.difference(&covered)?.intersection(&material)?;
         let low = free.grow(-0.06 * pitch)?.grow(0.06 * pitch)?;
         let high = free.grow(-pitch)?.grow(pitch + 0.1)?;
-        low.difference(&high)?.into_regions()
+        TopResidual::new(low.difference(&high)?.grid())
     }
-    fn bytes(out: &Regions) -> usize {
-        Normalize::bytes(out)
+    fn bytes(out: &TopResidual) -> usize {
+        Normalize::bytes(&out.regions) + out.detail.bytes()
     }
 }
 
 #[derive(Hash)]
 struct Axes {
-    line: Line,
+    rows: Rows,
     minimum_um: u32,
 }
 impl Stage for Axes {
-    type Input = Regions;
+    type Input = TopResidual;
     type Output = GapPaths;
     const NAME: &'static str = "Top gap paths";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         format!(
-            "Medial axis · {} · minimum {} µm",
-            self.line, self.minimum_um
+            "Medial axis · 10 nm sites · {} · {:.2} µm pitch · minimum {} µm",
+            self.rows.line,
+            self.rows.step_nm as f64 / 1000.,
+            self.minimum_um
         )
     }
-    fn run(&self, area: &Regions) -> Result<GapPaths> {
-        classic::surface_gaps(area, self.line, self.minimum_um)
+    fn run(&self, area: &TopResidual) -> Result<GapPaths> {
+        classic::surface_gaps(
+            &area.detail,
+            self.rows.line,
+            self.rows.step_nm,
+            self.minimum_um,
+        )
     }
     fn bytes(out: &GapPaths) -> usize {
         out.bytes()
@@ -225,22 +259,25 @@ impl TopRaster {
         let material = area.zip(unexpanded).map(Material);
         let clips = material.zip(grid).map_first(first, normal);
         let rows = clips.select("Exposed lines", |clip| &clip.lines);
+        let sweep = clips.map(sweep::Sweep);
+        let links = sweep.select("Zero-flow spacing links", |s| &s.links);
         let residual = material
-            .zip(&rows)
+            .zip(&rows.zip(&links))
             .map_first(Residual(first), Residual(normal));
         let gaps = residual.map_first(
             Axes {
-                line: first.line,
+                rows: first,
                 minimum_um,
             },
             Axes {
-                line: normal.line,
+                rows: normal,
                 minimum_um,
             },
         );
         (
             Self {
                 rows: clips,
+                sweep,
                 material,
                 residual,
                 gaps,
@@ -315,6 +352,10 @@ mod tests {
         }
     }
 
+    fn unlinked(rows: Artifact<InfillPaths>) -> Artifact<TopSpacing> {
+        Artifact::new((rows, Artifact::new(vec![])))
+    }
+
     #[test]
     fn spacing_clearance_is_decided_before_rounding_the_stroke() {
         // The narrow opening keeps 12% of pitch. A 376.9 µm row with
@@ -334,14 +375,66 @@ mod tests {
                 },
                 step_nm: 376900,
             })
-            .run(&(area, rows))
+            .run(&(area, unlinked(rows)))
             .unwrap()
         };
-        assert!(free(233).is_empty());
+        assert!(free(233).regions.is_empty());
         assert_eq!(
-            free(234),
+            free(234).regions,
             vec![vec![[0, 189], [4000, 189], [4000, 234], [0, 234]]]
         );
+    }
+
+    #[test]
+    fn equal_previews_can_straddle_the_top_axis_width_threshold() {
+        // At a pitch of 376.90 µm, the minimum width is 45.228 µm.
+        // Expanding a 45 µm pocket to 45.20 or 45.40 leaves exactly
+        // the same preview. Only the wider pocket can carry a strand.
+        let pocket = geometry::FinePolygons::new(&[vec![[0, 0], [4000, 0], [4000, 45], [0, 45]]]);
+        let residual = |offset| {
+            let sites = pocket.grow(offset).unwrap().grid();
+            Artifact::new(TopResidual::new(sites).unwrap())
+        };
+        let narrow = residual(0.10);
+        let wide = residual(0.20);
+        assert_eq!(narrow.regions, wide.regions);
+        assert_ne!(narrow.fingerprint(), wide.fingerprint());
+        let axes = Axes {
+            rows: Rows {
+                line: Line {
+                    width_um: 420,
+                    pitch_um: 377,
+                },
+                step_nm: 376_900,
+            },
+            minimum_um: 0,
+        };
+        assert!(axes.run(&narrow).unwrap().paths.is_empty());
+        let paths = axes.run(&wide).unwrap();
+        assert_eq!(paths.paths.len(), 1);
+        assert!(paths.paths[0].widths_um.iter().all(|&w| w == 88));
+    }
+
+    #[test]
+    fn a_temporary_link_excludes_a_pocket_without_changing_the_raster() {
+        let area = Artifact::new(vec![vec![[0, 0], [4000, 0], [4000, 400], [0, 400]]]);
+        let rows = Artifact::new(InfillPaths {
+            runs: vec![],
+            segments: vec![[[0, 200], [1500, 200]], [[2500, 200], [4000, 200]]],
+            width_um: LINE.width_um,
+        });
+        let free = Residual(ROWS)
+            .run(&(area.clone(), unlinked(rows.clone())))
+            .unwrap();
+        assert_eq!(
+            free.regions,
+            vec![vec![[1500, 0], [2500, 0], [2500, 400], [1500, 400]]]
+        );
+        let links = Artifact::new(vec![[[1500, 200], [2500, 200]]]);
+        let spacing = Artifact::new((rows.clone(), links));
+        let covered = Residual(ROWS).run(&(area, spacing)).unwrap();
+        assert!(covered.detail.is_empty());
+        assert_eq!(rows.segments.len(), 2);
     }
 
     #[test]
@@ -352,9 +445,9 @@ mod tests {
             segments: vec![[[1000, 200], [3000, 200]]],
             width_um: LINE.width_um,
         });
-        let free = Residual(ROWS).run(&(area, rows)).unwrap();
+        let free = Residual(ROWS).run(&(area, unlinked(rows))).unwrap();
         assert_eq!(
-            free,
+            free.regions,
             vec![
                 vec![[0, 0], [1000, 0], [1000, 400], [0, 400]],
                 vec![[3000, 0], [4000, 0], [4000, 400], [3000, 400]]
@@ -393,10 +486,16 @@ mod tests {
                 assert!(q[0] <= 4800);
             }
         }
-        let free = Residual(ROWS).run(&(material.clone(), rows)).unwrap();
-        assert!(geometry::difference(&free, &material).unwrap().is_empty());
+        let free = Residual(ROWS)
+            .run(&(material.clone(), unlinked(rows)))
+            .unwrap();
+        assert!(
+            geometry::difference(&free.regions, &material)
+                .unwrap()
+                .is_empty()
+        );
         let gaps = Axes {
-            line: LINE,
+            rows: ROWS,
             minimum_um: 0,
         }
         .run(&free)

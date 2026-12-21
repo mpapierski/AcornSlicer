@@ -224,7 +224,17 @@ fn trace_grid(region: &[Ring], min: f64, max: f64, scale: i64) -> pipeline::Resu
         chains.push(path);
     }
     if removed {
+        // ExPolygon::medial_axis appends the second surviving strand to
+        // the first in Studio seed order. Graph::grow stores both in
+        // reverse. Restore seed order just for the greedy reconnection,
+        // or the directional width grouping will process each join backwards.
+        for chain in &mut chains {
+            chain.reverse();
+        }
         reconnect(&mut chains);
+        for chain in &mut chains {
+            chain.reverse();
+        }
     }
     // Width limits and short-branch pruning use the same units as
     // the Voronoi sites. Only committed centre lines become µm points.
@@ -254,11 +264,13 @@ fn reconnect(chains: &mut Vec<Chain>) {
                     continue;
                 }
                 let mut other = chains.remove(j);
-                if b != c && b != d {
-                    chains[i].reverse();
-                }
-                if ends(&chains[i]).1 == d {
+                if b == d {
                     other.reverse();
+                } else if a == d {
+                    chains[i].reverse();
+                    other.reverse();
+                } else if a == c {
+                    chains[i].reverse();
                 }
                 chains[i].extend(other.into_iter().skip(1));
                 joined = true;
@@ -274,6 +286,64 @@ fn reconnect(chains: &mut Vec<Chain>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pruning_a_short_spur_joins_surviving_arms_in_seed_order() {
+        // A 400 µm slot with a 100 µm spur. ExPolygon::medial_axis
+        // joins bottom to top after dropping the short fork. Check the
+        // direction in which paths::extrusion receives spacing samples.
+        let slot = vec![vec![
+            [-200, 2000],
+            [-200, -2000],
+            [200, -2000],
+            [200, -200],
+            [300, -200],
+            [300, 200],
+            [200, 200],
+            [200, 2000],
+        ]];
+        let chains = trace(&slot, 54., 814.).unwrap();
+        assert_eq!(chains.len(), 1);
+        assert_eq!(
+            chains[0].iter().rev().map(|s| s.p).collect::<Vec<_>>(),
+            [[0, -2000], [0, -200], [50, 0], [0, 200], [0, 2000]]
+        );
+    }
+
+    #[test]
+    fn pruning_a_branch_does_not_turn_its_junction_into_a_tip() {
+        // Two short crossbars joined by a 200 µm neck below the origin.
+        // The third seed reaches the upper crossbar at [0, 0]. Studio's
+        // reverse_polyline.clear() leaves the previous seed's tip flag set,
+        // extending a roughly 632 µm junction spacing through the narrow neck.
+        let slot = vec![vec![
+            [400, -800],
+            [400, -500],
+            [100, -500],
+            [100, -300],
+            [400, -300],
+            [400, 300],
+            [100, 300],
+            [100, 2400],
+            [-100, 2400],
+            [-100, 300],
+            [-400, 300],
+            [-400, -300],
+            [-100, -300],
+            [-100, -500],
+            [-400, -500],
+            [-400, -800],
+        ]];
+        let paths = trace(&slot, 54., 814.).unwrap();
+        assert_eq!(paths.len(), 1);
+        // Keep the full upper stem in either traversal direction. Its axis
+        // must stop at the junction, never extending into the pruned neck.
+        let stem = &paths[0];
+        assert!(stem.iter().all(|s| s.p[1] >= 0));
+        let mut ends = [stem[0].p, stem.last().unwrap().p];
+        ends.sort_unstable();
+        assert_eq!(ends, [[0, 0], [0, 2400]]);
+    }
 
     #[test]
     fn width_is_measured_before_rounding_the_outline() {
