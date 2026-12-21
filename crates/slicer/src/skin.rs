@@ -1,12 +1,16 @@
 //! A point needs solid fill if the column of material above or below it
 //! ends within the requested depth. Classify material before applying the
 //! current layer's wall inset so a wall edit never changes neighbouring masks.
+mod surfaces;
+pub(crate) mod traversal;
 use crate::{
     Direction, InfillPaths, Regions,
     geometry::{self, Pattern},
     stages::{Normalize, Rectilinear},
 };
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window};
+pub use surfaces::SurfaceSettings;
+pub(crate) use surfaces::{Faces, Prepare};
 
 #[derive(Clone, Copy, Hash)]
 pub(crate) enum Side {
@@ -88,6 +92,8 @@ impl Stage for Exposure {
 /// A partition of the post-wall interior. Each projection has its own digest.
 #[derive(Hash)]
 pub struct FillAreas {
+    /// Present once exterior faces have been separated from buried material.
+    pub internal: Option<Artifact<Regions>>,
     pub top: Artifact<Regions>,
     pub bottom: Artifact<Regions>,
     pub sparse: Artifact<Regions>,
@@ -101,6 +107,7 @@ impl Stage for SplitFill {
     type Input = (Artifact<Regions>, Artifact<Masks>);
     type Output = FillAreas;
     const NAME: &'static str = "Split fill";
+    const VERSION: u32 = 2;
 
     fn settings(&self) -> String {
         "Top, bottom, then sparse".into()
@@ -110,7 +117,12 @@ impl Stage for SplitFill {
         // Thin parts can be exposed on both sides. Assign the overlap once.
         let (top, remainder) = split(interior, &masks.0)?;
         let (bottom, sparse) = split(&remainder, &masks.1)?;
-        Ok(FillAreas { top, bottom, sparse })
+        Ok(FillAreas {
+            top,
+            bottom,
+            sparse,
+            internal: None,
+        })
     }
 
     fn bytes(p: &FillAreas) -> usize {
@@ -118,6 +130,7 @@ impl Stage for SplitFill {
             + Normalize::bytes(&p.top)
             + Normalize::bytes(&p.bottom)
             + Normalize::bytes(&p.sparse)
+            + p.internal.as_deref().map_or(0, Normalize::bytes)
     }
 }
 
@@ -154,6 +167,7 @@ impl Stage for SolidLines {
 
     fn run(&self, (area, direction): &Self::Input) -> Result<InfillPaths> {
         Ok(InfillPaths {
+            runs: Vec::new(),
             width_um: self.line.width_um,
             segments: geometry::lines(
                 area,

@@ -113,6 +113,7 @@ impl Stage for SpanLines {
                     continue;
                 }
                 let clips = InfillPaths {
+                    runs: Vec::new(),
                     width_um: line.width_um,
                     segments,
                 };

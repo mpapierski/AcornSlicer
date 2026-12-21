@@ -372,6 +372,7 @@ mod tests {
             }),
             angle: 0,
             fill: Artifact::new(FillAreas {
+                internal: None,
                 top: Artifact::default(),
                 bottom: area(0, 3000),
                 sparse: area(3000, 6000),
@@ -387,6 +388,7 @@ mod tests {
             candidates: Artifact::default(),
             angle: 0,
             fill: Artifact::new(FillAreas {
+                internal: None,
                 top: Artifact::default(),
                 bottom: Artifact::default(),
                 sparse: area(0, 6000),

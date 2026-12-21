@@ -280,6 +280,7 @@ impl Stage for Reinforce {
     fn run(&self, (fill, mask): &Self::Input) -> Result<FillAreas> {
         if mask.is_empty() {
             return Ok(FillAreas {
+                internal: None,
                 top: fill.top.clone(),
                 bottom: fill.bottom.clone(),
                 sparse: fill.sparse.clone(),
@@ -288,6 +289,7 @@ impl Stage for Reinforce {
         let mut solid = (*fill.top).clone();
         solid.extend(mask.iter().cloned());
         Ok(FillAreas {
+            internal: None,
             top: Artifact::new(geometry::normalize(&solid)?),
             bottom: fill.bottom.clone(),
             sparse: Artifact::new(geometry::difference(&fill.sparse, mask)?),

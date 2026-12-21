@@ -197,6 +197,7 @@ mod tests {
 
     fn rows(area: Regions, walls: Vec<Wall>) -> ConnectedInfill {
         let clips = InfillPaths {
+            runs: Vec::new(),
             width_um: 400,
             segments: vec![[[0, 1000], [6000, 1000]], [[0, 3000], [6000, 3000]]],
         };
@@ -275,6 +276,7 @@ mod tests {
     #[test]
     fn grazing_rows_are_consumed_without_a_deposit() {
         let clips = InfillPaths {
+            runs: Vec::new(),
             width_um: 400,
             segments: vec![[[0, 100], [6000, 100]], [[0, 2100], [6000, 2100]]],
         };

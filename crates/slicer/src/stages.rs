@@ -190,12 +190,47 @@ pub struct Wall {
 pub struct WallPaths {
     pub loops: Vec<Wall>,
 }
+/// One uniform-width, continuous skin stroke. Runs partition the edge array
+/// in traversal order, so the preview and the emitter consume the same edges.
+#[derive(Hash)]
+pub struct SkinRun {
+    /// Connected strokes in this monotonic pass keep their relative order.
+    pub pass: usize,
+    pub end: usize,
+    pub width_um: i64,
+}
 #[derive(Hash)]
 pub struct InfillPaths {
+    /// Empty for unconnected clips, where each segment is a separate stroke.
+    pub runs: Vec<SkinRun>,
     pub width_um: i64,
     pub segments: Vec<Segment>,
 }
 impl InfillPaths {
+    pub fn run(&self, index: usize) -> (&[Segment], i64) {
+        if self.runs.is_empty() {
+            return (std::slice::from_ref(&self.segments[index]), self.width_um);
+        }
+        let start = if index == 0 {
+            0
+        } else {
+            self.runs[index - 1].end
+        };
+        let run = &self.runs[index];
+        (&self.segments[start..run.end], run.width_um)
+    }
+    pub fn edges(&self) -> impl Iterator<Item = (Segment, i64)> + '_ {
+        let mut group = 0;
+        self.segments.iter().enumerate().map(move |(i, &s)| {
+            if self.runs.get(group).is_some_and(|r| r.end == i) {
+                group += 1;
+            }
+            (
+                s,
+                self.runs.get(group).map_or(self.width_um, |r| r.width_um),
+            )
+        })
+    }
     pub(crate) fn stroke(&self, index: usize) -> (&[Point], i64) {
         (&self.segments[index], self.width_um)
     }
@@ -520,6 +555,7 @@ impl Stage for Rectilinear {
             },
         )?;
         Ok(InfillPaths {
+            runs: Vec::new(),
             width_um: self.line.width_um,
             segments,
         })
