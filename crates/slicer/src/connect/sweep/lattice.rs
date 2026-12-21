@@ -202,8 +202,8 @@ impl SparseGrid {
         .into_walk()
     }
 
-    /// Voting detail only. Keep the original paths for bridge construction,
-    /// landing checks and all subsequent extrusion planning.
+    /// Provisional input to bridge direction and expansion. This walk
+    /// cannot certify a landing or replace a printed sparse path.
     pub(crate) fn chains(
         self,
         contours: &SparseContours,

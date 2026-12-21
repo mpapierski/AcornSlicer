@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#internal-bridge-row-precision) covers 93 parts in
+The [latest comparison](#constructing-bridges-from-the-sparse-lattice) covers 95 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -2585,8 +2585,8 @@ participate in the cut key and the X1C export check. Direct coordinates
 remain the default for other callers.
 
 On the perforated part, bases at 1.7, 4.5 and 5.5 mm move from layers 9,
-23 and 28 to 10, 24 and 29. The spurious layer 31 disappears. Choosing
-the side alone left a turn short of support by 13.356 µm. On Benchy,
+23 and 28 to 10, 24 and 29. The extra bridge on layer 31 disappears.
+Choosing the side alone left a turn short of support by 13.356 µm. On Benchy,
 the nominal 0.3 mm bottom becomes 0.299999237 mm in the centered frame
 and stays on layer 2. A deck at 8.5 mm stays on layer 43.
 
@@ -2731,3 +2731,162 @@ and 32,098 retraction pairs on 4,374 layers. All 18,623 bridge moves
 passed the contact check. The previous binary reproduced all 90
 earlier results. Nineteen of those parts had byte-identical listings
 in both builds.
+
+## Constructing bridges from the sparse lattice
+
+[Studio clips the lower infill once](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L3525-L3581)
+and uses its finite segments to vote and extend sections to the nearest
+strictly exterior anchors. We used the fine bank for votes but clipped
+rounded paths against a projected bank for construction.
+
+In the junction replay, clipping on the 10 nm grid agreed with the
+tagged Clipper on all 80 finite segments across two samples. Holding
+the body, sweep and section positions fixed, all 24 axis-aligned stops
+changed and matched the pinned intersection calculation. On an angled
+seed 11 of 24 still differ by one 10 nm unit. Studio intersects with
+the scanline first and truncates the absolute coordinate. Our section
+routine rounds a displacement and uses half-open crossings. Changing
+the endpoint rule alone would double count some shared vertices.
+
+A separate fixed-angle test makes the consequence visible. The
+body ends at X5.286 mm and the next sparse guide lies at X5.28614 mm.
+Rounding first puts the guide on the edge. The strict exterior search
+then skips to X8 mm. With a 0.4 mm extension the correct right edge
+is X5.68614 mm, a whole sparse pitch short of X8.4 mm. Studio then
+unions the sections with a 0.1 µm safety offset. The tested final
+coordinates are X5.68624 and X8.40010 mm respectively.
+
+[Bridge construction](../crates/slicer/src/bridge/expansion/trace.rs)
+now clips a complete provisional walk against the original bank.
+It preserves finite direction separately from the heading adjustments
+used by the vote. The layer key distinguishes a reconstructed lattice
+from a walk with only some corners recovered. In the latter case the
+finite object-grid paths still control construction. The lower layer
+supplies guides only where the next layer needs them. Changing the
+angle reuses that geometry, and a fixed angle skips sampling. Neither
+the lattice nor the vote can certify support. The landing checks still
+read actual paths and walls.
+
+### Why the slotted plate still differs
+
+The offset slots control isolates a separate direction error. On layer
+23 both listings have one 48-move sparse chain, 13 horizontal rows and
+identical endpoints. On layer 24 our measured bridge direction is
+4.639° and Studio's is 12.062°. Both listings have three chains.
+
+| Layer 24 | Our listing | Studio |
+| --- | ---: | ---: |
+| Tracks | 81 | 87 |
+| Fitted pitch, mm | 0.451074 | 0.455040 |
+| Nominal span across the rows, mm | 37.44029 | 40.49915 |
+| Fitted intervals before inset | 83 | 89 |
+| Median turn distance to inner wall centerline, mm | 0.369870 | 0.369845 |
+
+Projecting the same Classic surface at the two measured angles
+reproduces both pitches to the precision of the listing. Each inset
+removes two edge rows. Replaying the tagged clipper on our native bank
+and chain yields the same 22 directed segments as Rust. The pinned
+sampler and nearest-line vote produce the same 97 samples, 51 leftward
+and 46 rightward, with no distance ties. Their average gives 4.639°.
+This locates the discrepancy before the average. Changing the contour
+vertices can change where the 2 mm sampling counter resets. The
+reference G-code does not expose Studio's original voting polygon.
+
+On identical projected inputs, a stepwise comparison against
+[the candidate pass](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L2891-L2933)
+matches the seed and the final close. The next intersection with the
+original component adds one vertex in our kernel at (22.00180, 5.41100)
+mm. Two edges share a start, end one grid unit apart and have no
+interior crossing. The extra point lies at a slot's Y extremum, under
+one working unit from the edge. Splitting the edge changes two votes.
+The pinned projected replay gives 53 of 97 and 8.351°. With the 10 nm
+Classic input contours both replays give 57 of 99 and 13.636°.
+That still differs from the measured 12.062° by 1.574°. Neither
+experiment establishes which contours Studio used at that step.
+
+An independent control uses two trapezoids with a common vertex at
+the origin. Their other sloped endpoints are (350000, 1799999) and
+(350000, 1800000) in 10 nm units. A distant hole introduces a scan
+at Y550000. The two X coordinates round to neighboring ticks even
+though the true intersection is the shared endpoint. Clipper2 adds
+(106944, 550000) and the tagged Clipper 6 keeps the edge intact.
+This occurred in 57 of 338 variations of slope and hole height.
+The intersection handlers limit the Y coordinate differently. Our
+Clipper2 dependency uses the current scan band, whereas Studio uses
+the ends of the two edges. In an isolated kernel replay, changing this
+one clamp removed all 57 extra points and recovered two votes on the
+projected control. The other 26 mismatches at half-unit slopes remained.
+The production clipping library is unchanged. Removing nearby vertices
+globally would also remove real corners.
+
+### Results on 95 parts
+
+The previous build `a9ca05bbbcd5` and candidate `5d1edc100524` accepted
+the same 58 parts. The first 93 cases included 56 accepted parts and
+4,374 accepted layers. The table excludes the two new controls and
+Benchy. It measures the guide change alone.
+
+| Paired error | Previous | New | Parts improved | Parts worse |
+| --- | ---: | ---: | ---: | ---: |
+| Overall footprint, mm² | 4,098.371 | 4,098.339 | 11 | 10 |
+| Bridge footprint, mm² | 2,204.977 | 2,205.039 | 11 | 9 |
+| Extruding path by layer, mm | 3,218.981 | 3,218.473 | 7 | 14 |
+| Filament by layer, mm | 121.617 | 121.607 | 10 | 11 |
+| Travel by layer, mm | 28,216.448 | 28,223.085 | 10 | 8 |
+| Retraction pairs by layer | 1,281 | 1,280 | 1 | 0 |
+
+The fitting improved from 0.815 to 0.629 mm². The cross-drilled part
+regressed from 9.931 to 10.023 mm². The stepped bushing accounts for
+5.753 mm of added absolute travel error by layer. The main reason for
+the change is the corrected exterior stop in the geometric controls.
+Total agreement with Studio moved little in either direction.
+
+Of the 37 blocked parts, 36 have identical diagnostics. On the paired
+risers the number of unsupported bridge moves fell from 11 to nine.
+The 19.286° direction stayed the same, but the fitted width rose from
+0.403 to 0.406 mm. Studio reports 0.403 mm. The layer 10 bridge
+footprint difference in the diagnostic rose from 16.216 to 91.224 mm².
+The two builds both blocked the preview. Neither result enters the
+accepted totals.
+
+Two new synthetic solids were frozen under input manifest
+`58fa9c3f6c76` with the same fixed-axis Studio presets. Both gave
+identical comparison measurements in the two builds.
+
+| Geometry | Layers | Overall difference, mm² | Bridge difference, mm² | Travel error, mm | Pair error |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Flared elliptical bore, −7.5° | 34 | 145.659 | 112.132 | +120.930 | +29 |
+| Bevelled rim, +7° | 32 | 103.673 | 18.948 | −0.725 | −1 |
+
+Both independent readers verified all 118 listings, including the two
+Benchy routing policies. The 58 accepted candidate parts contain
+2,947,054 deposits and 32,339 retraction pairs on 4,440 layers. All
+19,060 bridge moves passed the contact check. The previous binary
+reproduced all 93 earlier results. Among those, 35 parts produced
+byte-identical listings across the two builds.
+
+### Combined effect of cut, wall and bridge changes
+
+The following comparison starts with build `75a348d9ed19` immediately
+before the centered cuts, hole openings and wall projection changes.
+The final build is `5d1edc100524`. Of the 90 cases measured at both
+endpoints, 54 passed both, on 4,271 physical layers. Every included
+pair has the same layer count and Studio listing digest. The holder
+and clamp changed acceptance as described [above](#results-on-90-parts).
+The five later synthetic controls have no baseline at the earlier
+endpoint and are excluded.
+
+| Paired error | Earlier | Current | Parts improved | Parts worse |
+| --- | ---: | ---: | ---: | ---: |
+| Overall footprint, mm² | 5,575.552 | 3,843.992 | 41 | 9 |
+| Bridge footprint, mm² | 3,643.904 | 2,015.954 | 33 | 7 |
+| Extruding path by layer, mm | 7,285.515 | 3,113.773 | 37 | 13 |
+| Filament by layer, mm | 263.699 | 117.885 | 33 | 16 |
+| Travel by layer, mm | 27,066.810 | 26,048.690 | 23 | 24 |
+| Retraction pairs by layer | 1,401 | 1,217 | 13 | 3 |
+
+Most of the gain comes from the earlier surface and layer corrections.
+The [matched Benchy](benchy-x1c.md#constructing-bridges-from-the-sparse-lattice)
+regressed over these same edits. Overall difference rose from 71.121 to
+73.820 mm² and the net travel gap from +16.793 to +75.757 mm. Its
+bridge difference fell from 13.377 to 13.350 mm².

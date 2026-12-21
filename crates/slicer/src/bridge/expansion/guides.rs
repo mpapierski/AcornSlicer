@@ -47,8 +47,8 @@ fn clipped(bank: &[Ring], chains: &[Ring], voting: bool) -> Result<Vec<Segment>>
         .collect())
 }
 
-/// Object-local sparse chains for the automatic vote on the next layer.
-/// The integer paths remain the authority for construction and contact.
+/// Provisional sparse chains for the next layer's bridge direction and
+/// expansion. Only deposited paths can establish actual contact.
 #[derive(Default, Hash)]
 pub struct DirectionGuides {
     pub(super) chains: pipeline::Artifact<Vec<Ring>>,
@@ -79,7 +79,7 @@ impl pipeline::Stage for Project {
     const VERSION: u32 = 2;
 
     fn settings(&self) -> String {
-        "Automatic bridge direction · 10 nm intersections and returns".into()
+        "Bridge direction and anchors · 10 nm intersections and returns".into()
     }
 
     fn run(&self, input: &Self::Input) -> Result<Self::Output> {
@@ -117,7 +117,7 @@ pub(super) fn angle_index(
             corners = working_chains(&paths.chains, turns);
             &corners
         }
-        super::GuideDetail::Grid(chains) => &**chains,
+        super::GuideDetail::Grid { chains, .. } => &**chains,
     };
     let edges = clipped(bank.working_rings(), projected, true)?;
     Ok((!edges.is_empty()).then(|| super::index::Index::from_grid(&edges)))

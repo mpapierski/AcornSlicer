@@ -55,9 +55,48 @@ fn crossings(lines: &[Segment], y: i64) -> Vec<i64> {
     xs
 }
 
+/// Exterior stops on the 10 nm grid, before rotating each seed. A guide
+/// rounded onto the section can be skipped in favour of the next row.
+pub(super) struct Supports(Vec<Segment>);
+
+impl Supports {
+    pub(super) fn for_bank(
+        bank: &crate::geometry::FineRegions,
+        projected: &[Segment],
+        detail: Option<&super::GuideDetail>,
+    ) -> Result<Self> {
+        // PrintObject.cpp 3525, 3577–3581. Only a reconstructed sparse
+        // walk supplies native intersections. The orientation adjustments
+        // for voting can change the rounding of a sloped intersection.
+        if let Some(super::GuideDetail::Grid {
+            chains,
+            on_lattice: true,
+        }) = detail
+        {
+            return super::guides::clip(bank.working_rings(), chains).map(Self);
+        }
+        Ok(Self::from_um(projected))
+    }
+
+    pub(super) fn from_um(segments: &[Segment]) -> Self {
+        let mut out = Self(Vec::with_capacity(segments.len()));
+        out.extend_um(segments.iter().copied());
+        out
+    }
+
+    pub(super) fn extend_um(&mut self, segments: impl Iterator<Item = Segment>) {
+        self.0
+            .extend(segments.map(|s| s.map(|p| p.map(|x| x * FinePolygons::UNITS_PER_UM))));
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
 pub(super) fn construct(
     area: &Regions,
-    anchors: &[Segment],
+    anchors: &Supports,
     limits: &crate::geometry::FineRegions,
     line: Line,
     sweep: Sweep,
@@ -79,8 +118,9 @@ pub(super) fn construct(
     // area may split a sloped edge. A rounded split vertex can move
     // that edge across the section and masquerade as an exterior bank.
     let anchors: Vec<_> = anchors
+        .0
         .iter()
-        .map(|s| s.map(project))
+        .map(|s| s.map(|p| frame.project(p)))
         .chain(
             limits
                 .working_rings()

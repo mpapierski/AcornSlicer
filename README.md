@@ -708,12 +708,13 @@ Speed. Bridge speed edits reuse geometry and deposited volumes.
 - **Direction guides** shows the pitch, segment count and whether the
   [10 nm walk](crates/slicer/src/connect/sweep/lattice.rs) succeeded.
   Inspect it one layer below the bridge. With fitted Studio sparse
-  paths and automatic direction, it reconstructs both coordinates of
-  each crossing and follows the return contours on that grid. Ambiguous
-  crossings or inconsistent chain or turn counts fall back to the
-  provisional paths with uniquely identified corners restored. Only
-  the angle vote uses this copy. Construction and landing checks use
-  the original finite guides. Fixed angles skip the node.
+  paths it reconstructs both coordinates of each crossing and follows
+  the return contours on that grid. Both fixed and automatic sweeps
+  use this walk to [locate the nearest anchor](docs/x1c-validation.md#constructing-bridges-from-the-sparse-lattice).
+  Ambiguous crossings or inconsistent chain or turn counts fall back
+  to the provisional paths. Only the automatic direction vote uses
+  recovered corners in that fallback. Final landing checks use the
+  actual paths below the bridge.
 - **Bridge areas** follows [Studio’s bridge-over-infill pass](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L2847-L3705).
   The depth of the round bead determines the lower fill window and how
   long prior bridge footprints stay in the scan. The stage clips connected

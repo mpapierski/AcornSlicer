@@ -38,6 +38,61 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Constructing bridges from the sparse lattice
+
+The [source and control replays](x1c-validation.md#constructing-bridges-from-the-sparse-lattice)
+cover the change to clipping lower guides before expanding the bridge.
+Both listing readers use the original 240 layers and the same Studio
+reference. Distances below exclude machine procedures.
+
+| Studio routing | Our listing | Studio | Difference | Sum of absolute layer errors |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,033.726 | 119,052.251 | −18.525 | 98.960 |
+| Filament, mm | 3,859.624443 | 3,861.360010 | −1.735567 | 3.443037 |
+| Travel, mm | 28,805.813 | 28,730.056 | +75.757 | 844.819 |
+| Retraction pairs | 2,221 | 2,199 | +22 | 58 |
+
+Footprint intersection over union is **99.845654%**. The symmetric
+difference of **73.820 mm²** comprises 31.378 mm² only here and
+42.442 mm² only in Studio. Shared material assigned different features
+totals 0.861 mm². Absolute errors per physical layer and feature sum to
+116.686 mm of path and 4.109029 mm of filament. Features can overlap.
+
+| Feature | Intersection over union, % | Difference, mm² | Path error, mm | Filament error, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Bottom surface | 99.0645 | 1.804 | −1.519 | −0.059069 |
+| Bridge | 99.3183 | 13.350 | −18.725 | −1.101123 |
+| Floating vertical shell | 98.9771 | 21.561 | +28.415 | +0.401264 |
+| Gap infill | 99.5240 | 16.324 | −4.789 | −0.166314 |
+| Inner wall | 99.7522 | 33.224 | −1.380 | −0.043844 |
+| Internal solid infill | 99.6851 | 19.753 | +7.490 | +0.143165 |
+| Outer wall | 99.5854 | 56.825 | −6.881 | −0.210823 |
+| Overhang wall | 96.8404 | 3.170 | +5.698 | +0.189211 |
+| Sparse infill | 99.7288 | 20.377 | −27.184 | −0.901423 |
+| Top surface | 99.9361 | 1.376 | +0.350 | +0.013389 |
+
+Relative to [the previous fit](#internal-bridge-row-precision), seven
+layer footprints improved and eight worsened. A changed bank also
+affects the rim and residual sparse fill below. The overall difference
+fell by 0.0013 mm². Bridge difference rose by 0.0059 mm². Layer 20
+still accounts for 7.218 mm² of bridge disagreement and 16.196 mm of
+the path deficit. Matching the unsupported Studio turns on that
+layer would fail the existing contact check.
+
+Both routes deposited the same 137,763 segments. All 1,526 bridge
+moves passed contact checks. No layer was detached or exceeded the
+cantilever limit. Default **Shorter** routing traveled 27,622.884 mm
+with 2,159 pairs. Both **Bridge rows** calculations and **Bridge
+areas** reused all 240 layers on a shutdown template edit.
+
+The two routes have identical footprints for every feature and layer
+and identical total filament. Reordering changes which role receives
+the last decimal places of extrusion. The largest difference in a
+feature's filament total is 0.000024 mm for internal solid infill.
+The Studio route's net travel difference combines 460.288 mm of
+extra travel and 384.531 mm less on other layers. The largest positive
+errors are on layers 2 (+64.191 mm) and 33 (+57.957 mm).
+
 ### Internal bridge row precision
 
 The [row fitting controls](x1c-validation.md#internal-bridge-row-precision)

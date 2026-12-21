@@ -43,7 +43,10 @@ struct Internal {
 #[derive(Clone, Hash)]
 enum GuideDetail {
     Corners(Artifact<geometry::FineRegions>),
-    Grid(Artifact<Regions>),
+    Grid {
+        chains: Artifact<Regions>,
+        on_lattice: bool,
+    },
 }
 type History = Vec<Artifact<Regions>>;
 
@@ -79,11 +82,16 @@ pub(super) fn build(
     let lower = partition
         .window(-(depth(81).max(1) as i32)..=-1, Boundary::Empty)
         .unwrap();
-    // A precise row can affect even a straight guide. Keep the working
-    // geometry out of the scan key on empty layers and with fixed angles.
+    // Both fixed and automatic sweeps need the position of a straight
+    // guide. Recovered corners alone are useful only for the angle vote.
     let detail = if let Some(paths) = direction {
-        paths.derive("Guide lattice", |paths| {
-            (!paths.chains.is_empty()).then(|| GuideDetail::Grid(paths.chains.clone()))
+        paths.derive("Guide lattice", move |paths| {
+            (!paths.chains.is_empty() && (angle == 0 || paths.on_lattice)).then(|| {
+                GuideDetail::Grid {
+                    chains: paths.chains.clone(),
+                    on_lattice: paths.on_lattice,
+                }
+            })
         })
     } else if let Some(c) = pass.contours.as_ref().filter(|_| angle == 0) {
         c.derive("Guide turns", |c| {
@@ -124,7 +132,7 @@ pub(super) fn build(
                             now.1.internal.is_some()
                                 && match d {
                                     GuideDetail::Corners(_) => guides.0.turns > 0,
-                                    GuideDetail::Grid(..) => !guides.0.chains.is_empty(),
+                                    GuideDetail::Grid { .. } => !guides.0.chains.is_empty(),
                                 }
                         })
                         .cloned(),
@@ -444,8 +452,8 @@ impl Expansion {
         let index = if forced.is_some() || anchors.is_empty() {
             None
         } else {
-            // The higher precision index changes votes only. The original
-            // finite lines still constrain expansion and actual landings.
+            // The vote consults directed headings. The geometric safeguards
+            // in directions() and choose() still use the finite object paths.
             let fine = internal
                 .detail
                 .as_ref()
@@ -461,7 +469,10 @@ impl Expansion {
         let boundary = super::grow(&c.interior, 13 * p / 10)?;
         // The outer boundary and clipped infill guides are common to every
         // seed. Each island contributes a separate fine limiting contour.
-        let supports: Vec<_> = edges(&boundary).chain(anchors.iter().copied()).collect();
+        let mut supports =
+            trace::Supports::for_bank(&fine_bank, &anchors, internal.detail.as_ref())?;
+        let guide_segments = supports.len();
+        supports.extend_um(edges(&boundary));
         let mut taken = vec![];
         for (_, seed) in order {
             let mut body = vec![];
@@ -546,7 +557,7 @@ impl Expansion {
             surfaces: group_surfaces(accepted)?,
             clips,
             spans,
-            guide_segments: anchors.len(),
+            guide_segments,
             direction_samples,
         })
     }
@@ -556,7 +567,7 @@ impl Stage for Expansion {
     type Input = (Artifact<Inputs>, Artifact<History>);
     type Output = BridgeAreas;
     const NAME: &'static str = "Bridge areas";
-    const VERSION: u32 = 20;
+    const VERSION: u32 = 21;
     fn settings(&self) -> String {
         format!("Per-island anchors · {} lower bridge layers", self.history)
     }
@@ -901,10 +912,16 @@ mod tests {
             let headings = samples(&area, &index::Index::from_um(&[guide]));
             let choices = directions(&headings, true, &area, &[guide], line.pitch_um).unwrap();
             let sweep = trace::choose(&area, &[guide], line, &choices).unwrap();
-            let mask = trace::construct(&area, &[guide], &Default::default(), line, sweep)
-                .unwrap()
-                .into_regions()
-                .unwrap();
+            let mask = trace::construct(
+                &area,
+                &trace::Supports::from_um(&[guide]),
+                &Default::default(),
+                line,
+                sweep,
+            )
+            .unwrap()
+            .into_regions()
+            .unwrap();
             let [[left, _], [right, _]] = bounds(&mask);
             (sweep, left, right)
         };
@@ -987,6 +1004,61 @@ mod tests {
     }
 
     #[test]
+    fn a_nearby_native_guide_must_not_snap_onto_the_edge_of_a_fixed_span() {
+        // A 2713.86 µm lattice crosses the bank three times. The middle
+        // strand is 0.14 µm beyond the body. Projecting it first skips a
+        // whole pitch when looking for the first strictly exterior stop.
+        let body = vec![vec![[3000, 0], [5286, 0], [5286, 2000], [3000, 2000]]];
+        let bank = vec![vec![[0, -500], [10000, -500], [10000, 2500], [0, 2500]]];
+        let [a, b, c] = [257_228, 528_614, 800_000];
+        let raw = vec![vec![
+            [a, -100_000],
+            [a, 300_000],
+            [b, 300_000],
+            [b, -100_000],
+            [c, -100_000],
+            [c, 300_000],
+        ]];
+        let snapped = raw[0].iter().map(|p| p.map(|x| x / 100)).collect();
+        let projected = guides::clip(&bank, &[snapped]).unwrap();
+        let bank = geometry::FineRegions::from_regions(&bank);
+        let line = Line {
+            width_um: 400,
+            pitch_um: 450,
+        };
+        let extent = |detail: Option<&GuideDetail>| {
+            let supports = trace::Supports::for_bank(&bank, &projected, detail).unwrap();
+            assert_eq!(supports.len(), 3);
+            let result = trace::construct(
+                &body,
+                &supports,
+                &Default::default(),
+                line,
+                Sweep::directed(180_000),
+            )
+            .unwrap()
+            .grid();
+            result
+                .working_rings()
+                .iter()
+                .flatten()
+                .map(|p| p[0])
+                .max()
+                .unwrap()
+        };
+        let detail = |on_lattice| GuideDetail::Grid {
+            chains: Artifact::new(raw.clone()),
+            on_lattice,
+        };
+        // PrintObject.cpp:3427 unions the traced sections with a
+        // 0.1 µm safety offset after adding the anchor extension.
+        let safety = 10;
+        assert_eq!(extent(Some(&detail(true))), 568_614 + safety);
+        assert_eq!(extent(Some(&detail(false))), 840_000 + safety);
+        assert_eq!(extent(None), 840_000 + safety);
+    }
+
+    #[test]
     fn trace_uses_the_nearest_strictly_exterior_anchor_before_rounding() {
         let area = vec![vec![[1000, 0], [6000, 0], [6000, 4500], [1000, 4500]]];
         // At the first scan the sloped strand is just 0.1 µm outside.
@@ -1002,7 +1074,7 @@ mod tests {
         };
         let mask = trace::construct(
             &area,
-            &anchors,
+            &trace::Supports::from_um(&anchors),
             &Default::default(),
             line,
             Sweep::from_axis(BridgeDirection(0)),
@@ -1033,7 +1105,7 @@ mod tests {
         // 0.1 µm beyond the section, hiding the real wall at x=2000.
         let mask = trace::construct(
             &area,
-            &wall,
+            &trace::Supports::from_um(&wall),
             &limits,
             line,
             Sweep::from_axis(BridgeDirection(0)),
@@ -1054,7 +1126,7 @@ mod tests {
         };
         let out = trace::construct(
             &area,
-            &anchors,
+            &trace::Supports::from_um(&anchors),
             &Default::default(),
             line,
             Sweep::from_axis(BridgeDirection(0)),

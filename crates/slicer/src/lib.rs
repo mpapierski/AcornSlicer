@@ -1257,10 +1257,7 @@ impl Slicer {
                     pass
                 };
             let prepared = planning.bridges.enabled.then(|| {
-                let guide_grid = sparse_grid
-                    .as_ref()
-                    .filter(|_| surfaces.is_some() && planning.bridges.angle_degrees == 0)
-                    .cloned();
+                let guide_grid = sparse_grid.as_ref().filter(|_| surfaces.is_some()).cloned();
                 let prep = bridge::Detection {
                     guide_grid,
                     settings: planning.bridges,

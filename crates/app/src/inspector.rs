@@ -2242,15 +2242,24 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 let segments = guides.segments();
                 info = info.child(prop_row("Guide segments", segments.to_string()));
                 if segments > 0 {
-                    let source = if guides.on_lattice {
-                        "10 nm intersections"
+                    let (source, message) = if guides.on_lattice {
+                        (
+                            "10 nm intersections",
+                            "The next layer uses this walk to locate anchors even with a fixed angle. Contact checks use deposited paths.",
+                        )
                     } else {
-                        "Original walk with inset corners"
+                        (
+                            "Original walk with inset corners",
+                            "Only the automatic angle vote uses recovered corners. The original walk supplies the bridge anchors.",
+                        )
                     };
                     info = info
-                        .child(prop_row("Row pitch", format!("{:.2} µm", guides.pitch_nm as f64 / 1000.)))
+                        .child(prop_row(
+                            "Row pitch",
+                            format!("{:.2} µm", guides.pitch_nm as f64 / 1000.),
+                        ))
                         .child(prop_row("Coordinates", source))
-                        .child(hint("The next layer uses these guides for its automatic bridge direction. Construction and contact checks keep the original strands."));
+                        .child(hint(message));
                 }
             }
         }

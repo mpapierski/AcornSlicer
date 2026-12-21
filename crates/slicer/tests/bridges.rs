@@ -324,8 +324,8 @@ fn air_spacing_is_only_a_direct_input_when_classified_bridges_can_compete() {
 }
 
 #[test]
-fn direction_guides_are_cached_only_for_automatic_sparse_votes() {
-    use slicer::OptionKey::{Infill, LayerHeight, SparseWidth, WallResolution};
+fn automatic_and_fixed_bridge_angles_share_native_sparse_guides() {
+    use slicer::OptionKey::{BridgeAngle, Infill, LayerHeight, SparseWidth, WallResolution};
 
     let s = Slicer::default();
     let mut p = settings();
@@ -345,6 +345,7 @@ fn direction_guides_are_cached_only_for_automatic_sparse_votes() {
             .all(|k| keys.contains(k))
     );
     assert!(!keys.contains(&WallResolution));
+    assert!(!keys.contains(&BridgeAngle));
     let rows = original.run.layer_output(guides, at).unwrap();
     assert!(rows.on_lattice && rows.segments() > 0);
     assert_eq!(rows.pitch_nm, 2_713_860);
@@ -371,7 +372,18 @@ fn direction_guides_are_cached_only_for_automatic_sparse_votes() {
     p.bridges.angle_degrees = 90;
     let forced = slice(&s, block(), p, 15);
     let forced_bridge = forced.plan.branches[0].bridges.as_ref().unwrap();
-    assert!(forced_bridge.direction_guides.is_none());
+    let same = forced_bridge.direction_guides.as_ref().unwrap();
+    assert_eq!(forced.run.stats(&same.node).computed, 0);
+    assert_eq!(
+        forced.run.layer_output(same, at).unwrap().fingerprint(),
+        rows.fingerprint()
+    );
+    let forced_area = forced
+        .run
+        .layer_output(&forced_bridge.areas, LayerId(20))
+        .unwrap();
+    assert!(forced_area.guide_segments > 0);
+    assert_eq!(forced_area.direction_samples, 0);
     assert_eq!(forced.run.stats(forced_bridge.guide_node()).computed, 0);
     p.bridges.angle_degrees = 0;
     for density in [0, 100] {
