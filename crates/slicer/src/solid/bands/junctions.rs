@@ -166,9 +166,9 @@ impl Inset {
     // A stitched connector has no source site and cannot own the opening.
     // Closed rings retain their winding. Only open odd strokes run in the
     // direction recorded by Visit after PolylineStitcher's reverse search.
-    fn seed_loop(&self, chain: &mut [Sample]) {
+    fn seed_loop(&self, chain: &mut [Sample]) -> Option<usize> {
         let n = chain.len() - 1;
-        let seed = chain
+        let (order, start) = chain
             .array_windows()
             .enumerate()
             .filter_map(|(i, [a, b])| {
@@ -186,14 +186,40 @@ impl Inset {
                 }
                 Some((visit.order, entry))
             })
-            .min();
-        if let Some((_, start)) = seed
-            && start != 0
-        {
+            .min()?;
+        if start != 0 {
             chain[0].spacing = 0.5 * (chain[0].spacing + chain[n].spacing);
             chain[..n].rotate_left(start);
             chain[n] = chain[0];
         }
+        Some(order)
+    }
+
+    // connectJunctions appends in quad order. PolylineStitcher processes
+    // these lines in insertion order. Our exact-endpoint trace visits open
+    // fragments before cycles, so a rejoined hole can precede its contour.
+    // Restore the visit order only among ranked even loops of this inset.
+    fn seeded(&self, chains: Vec<Chain>, odd: bool) -> impl Iterator<Item = Chain> {
+        let mut paths: Vec<_> = chains
+            .into_iter()
+            .map(|mut chain| {
+                let rank = if closed(&chain) {
+                    self.seed_loop(&mut chain)
+                } else {
+                    if odd {
+                        self.orient_odd(&mut chain);
+                    }
+                    None
+                };
+                (rank, chain)
+            })
+            .collect();
+        if !odd {
+            for siblings in paths.split_mut(|(rank, _)| rank.is_none()) {
+                siblings.sort_by_key(|(rank, _)| *rank);
+            }
+        }
+        paths.into_iter().map(|(_, chain)| chain)
     }
 
     // Only whole open centre beads can turn around.
@@ -538,13 +564,9 @@ pub(super) fn paths(
     }
     let mut paths = vec![];
     for ((depth, odd), mut layer) in layers {
-        for mut chain in stitch(layer.chains(), odd, pitch, island)? {
-            // ExtrusionLine::simplify preserves the initial junction.
-            if closed(&chain) {
-                layer.seed_loop(&mut chain);
-            } else if odd {
-                layer.orient_odd(&mut chain);
-            }
+        let chains = stitch(layer.chains(), odd, pitch, island)?;
+        // ExtrusionLine::simplify preserves the initial junction.
+        for chain in layer.seeded(chains, odd) {
             let length = length(&chain);
             let width = chain
                 .iter()
@@ -737,15 +759,61 @@ fn the_first_boundary_run_seeds_a_closed_loop_across_the_trace_origin() {
     // b splits the first site. Studio visits c→b→a. Neither storage
     // direction nor the arbitrary origin of the trace changes that.
     let mut ring = [b, c, d, e, a, b];
-    inset.seed_loop(&mut ring);
+    assert_eq!(inset.seed_loop(&mut ring), Some(1));
     assert_eq!(ring.map(|s| s.p), [c.p, d.p, e.p, a.p, b.p, c.p]);
     assert_eq!(
         ring.map(|s| s.spacing),
         [402., 403., 404., 400., 401., 402.]
     );
     ring.reverse();
-    inset.seed_loop(&mut ring);
+    assert_eq!(inset.seed_loop(&mut ring), Some(1));
     assert_eq!(ring.map(|s| s.p), [c.p, b.p, a.p, e.p, d.p, c.p]);
+}
+
+#[test]
+fn closing_a_one_micron_break_keeps_the_hole_after_the_outer_contour() {
+    let point = |p| Sample { p, spacing: 400. };
+    let outer = [[0, 0], [6000, 0], [6000, 6000], [0, 6000], [0, 0]].map(point);
+    let inner = [
+        [1000, 1000],
+        [1000, 5000],
+        [5000, 5000],
+        [5000, 1000],
+        [1001, 1000],
+    ]
+    .map(point);
+    let mut inset = Inset::default();
+    for (base, ring) in [(0, outer), (4, inner)] {
+        for (i, &edge) in ring.array_windows().enumerate() {
+            inset.insert(
+                edge,
+                Some(Visit {
+                    order: base + i,
+                    from: edge[0].p,
+                }),
+            );
+        }
+    }
+    let material = vec![
+        outer[..4].iter().map(|s| s.p).collect(),
+        vec![[1500, 1500], [1500, 4500], [4500, 4500], [4500, 1500]],
+    ];
+    let pieces = inset.chains();
+    assert!(!closed(&pieces[0]) && closed(&pieces[1]));
+    let mut joined = stitch(pieces, false, 377, &material).unwrap();
+    assert_eq!(joined.len(), 2);
+    assert!(joined.iter().all(|p| closed(p)));
+    let starts = |chains| {
+        inset
+            .seeded(chains, false)
+            .map(|p| p[0].p)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(starts(joined.clone()), [outer[1].p, inner[1].p]);
+    // Never exchange loops across an active open arm.
+    let arm = [point([500, 500]), point([500, 5500])];
+    joined.insert(1, arm.to_vec());
+    assert_eq!(starts(joined), [inner[1].p, arm[0].p, outer[1].p]);
 }
 
 #[test]

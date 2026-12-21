@@ -38,6 +38,97 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Sparse turns and narrow loop order
+
+The following sections record earlier builds against the same reference.
+
+We [replayed the Studio operations](x1c-validation.md#sparse-turns-and-narrow-loop-starts)
+on synthetic and captured inputs, then [compared 65 other parts](x1c-validation.md#results-on-65-parts).
+The table uses **Studio routing** and the pinned Studio listing.
+Distances are in millimetres. Positive errors mean our total is
+larger. The last column sums the magnitudes of the differences on
+all 240 physical layers, assigning travel to its destination layer.
+
+| Model body | Our listing | Studio | Difference | Sum of absolute layer errors |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path | 119,061.108 | 119,052.251 | +8.857 | 73.633 |
+| Filament | 3,860.555600 | 3,861.360010 | −0.804410 | 2.598326 |
+| Travel | 28,743.088 | 28,730.056 | +13.033 | 940.340 |
+| Retraction pairs | 2,213 | 2,199 | +14 | 56 |
+
+The footprint intersection over union is **99.858557%**. The
+**67.651 mm²** of disagreement includes 33.189 mm² only here and
+34.463 mm² only in Studio. Another 0.900 mm² of shared material differs
+in feature assignment. Each row compares the footprint of just that
+feature. Their areas can overlap, so adding the rows would double-count
+some discrepancies.
+
+| Feature | Intersection over union, % | Difference, mm² | Path error, mm | Filament error, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Bottom surface | 99.0647 | 1.804 | −1.519 | −0.059064 |
+| Bridge | 99.2975 | 13.762 | −17.609 | −1.043099 |
+| Floating vertical shell | 98.9308 | 22.540 | +26.660 | +0.355115 |
+| Gap infill | 99.5078 | 16.880 | −4.152 | −0.167503 |
+| Inner wall | 99.7121 | 38.606 | −1.449 | −0.046155 |
+| Internal solid infill | 99.6432 | 22.385 | +7.666 | +0.160886 |
+| Outer wall | 99.5588 | 60.474 | −7.058 | −0.216324 |
+| Overhang wall | 96.8328 | 3.178 | +5.701 | +0.189298 |
+| Sparse infill | 99.9131 | 6.525 | +0.216 | +0.007474 |
+| Top surface | 99.9349 | 1.401 | +0.401 | +0.014962 |
+
+Absolute errors by layer and feature total 92.517 mm of extruding
+path and 3.303296 mm of filament. Our default **Shorter** policy
+travels 27,634.513 mm and retracts 2,159 times. Independent readers
+found identical deposits across the two routing policies. Each
+listing has 136,801 deposit moves, no detached or cantilever layers
+and 1,533 bridge moves with zero missed contacts. Studio represents
+curves differently and uses 50,119 deposit moves. The paths differ
+even where their regions almost coincide.
+
+After editing the shutdown template, all 240 layers of sparse
+contours, sparse walks, fitted sparse paths, bridge candidates,
+bridge areas, narrow strokes and path ordering were reused. Only
+one of 1,286 G-code parses ran again.
+
+#### Previous path differences
+
+The largest travel errors are +64.040 mm on layer 2, −50.319 mm on
+layer 38, −42.138 mm on layer 73, −32.036 mm on layer 3 and
+−28.276 mm on layer 75. In aggregate, absolute layer travel
+error fell by 65.568 mm. Total path length moved 0.336 mm further
+from Studio even though the sum of absolute layer errors fell by
+0.430 mm.
+
+* **Sparse infill.** Keeping the original shell cut, the surviving
+  pockets and the mesh-relative grid through the boundary walk
+  reduced the feature difference from 17.260 to 6.525 mm². On
+  layers 36 and 182 the rows now connect to the same neighbours,
+  and on layer 54 a stroke now takes both detours. Across those
+  three layers the difference fell from 10.150 to 0.051 mm².
+  Layer 26 got worse by 0.215 mm². On layer 33, which still
+  accounts for 1.221 mm², Studio replaces a short return with a
+  chord. Dropping its tip seems to move it only 33 µm, but at
+  equal fractions of the two paths the displacement reaches
+  45.277 µm. We retain the [40 µm limit](../crates/slicer/src/classic/arcs.rs).
+* **Loop openings.** On layer 75 the second island now opens two
+  contours within 1 µm of Studio, near Y = 121.625 mm. The
+  travel error fell from −40.525 to −28.276 mm. On layer 199
+  the outer opening moved from Y = 134.761 to 117.240 mm and
+  the travel error went from +20.609 to −0.424 mm. The innermost
+  loop on layer 195 still needs investigation.
+* **A routing regression.** On layer 92 the bow opening moved from
+  Y = 128.742 to 122.061 mm. Studio opens at 122.479 mm. Moving
+  closer crossed a routing decision between 122.156 and 122.157 mm.
+  The tagged C++ sorter reproduced the change in order of the six
+  paths for all 720 permutations of the input. We now retract once
+  less than Studio and the travel error went from −1.124 to
+  −15.190 mm. Adjusting the sorter would hide an upstream difference.
+* **Supported material.** The [seven unsupported bridge turns](#remaining-bridge-contact-difference)
+  and the [floating shell span check](../crates/slicer/src/solid/concentric.rs)
+  account for differences we deliberately retain. The largest
+  overall footprint difference is on layer 20, at 7.397 mm².
+  The bridge difference on that layer alone is 7.249 mm².
+
 ### Bridge candidates, direction guides and solid openings
 
 The [source controls](x1c-validation.md#bridge-candidates-and-direction-guides)
@@ -110,9 +201,9 @@ A shutdown-template edit reused all 240 layers of bridge candidates,
 bridge areas, narrow strokes, shell seams and path ordering, and the
 flow check. Only one of 1,286 G-code parses ran again.
 
-#### Where the paths still differ
+#### Earlier loop openings and sparse connections
 
-The largest travel errors are +64.201 mm on layer 2, −50.319 mm on
+The largest travel errors were +64.201 mm on layer 2, −50.319 mm on
 layer 38, −42.141 mm on layer 73 and −40.525 mm on layer 75. Two
 of these layers show how geometry changes the sequence presented
 to the router.

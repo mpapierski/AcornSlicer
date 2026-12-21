@@ -131,12 +131,16 @@ impl Inset {
 enum Boundary {
     Object(Artifact<Regions>),
     Classic(Artifact<FineRegions>),
-    Shell(Artifact<crate::shell::ShellCut>, bool),
+    Shell {
+        cut: Artifact<crate::shell::ShellCut>,
+        solid_first: bool,
+        after_promotion: Option<Artifact<Regions>>,
+    },
 }
 
 /// A fine outline is valid only for the precise output of the stage that
 /// produced its object-grid mask. A later skin, pocket or bridge cut wins.
-#[derive(Hash)]
+#[derive(Clone, Hash)]
 pub(super) struct Outline {
     mask: Artifact<Regions>,
     boundary: Boundary,
@@ -146,32 +150,51 @@ impl Outline {
     pub(super) fn build(
         interior: &LayerPort<Regions>,
         classic: &LayerPort<FineRegions>,
-        shell: Option<(&LayerPort<crate::ShellPartition>, &LayerPort<bool>)>,
     ) -> LayerPort<Self> {
-        let source = interior.zip(classic);
-        if let Some((shell, priority)) = shell {
-            source
-                .zip(&shell.zip(priority))
-                .derive("Classic sparse source", |(source, detail)| {
-                    let (cut, solid_first) = &**detail;
-                    match &cut.sparse_cut {
-                        Some(cutter) => Self {
-                            mask: cut.sparse.clone(),
-                            boundary: Boundary::Shell(cutter.clone(), **solid_first),
-                        },
-                        None => Self::uncut(source),
-                    }
-                })
-        } else {
-            source.derive("Classic sparse source", Self::uncut)
-        }
+        interior
+            .zip(classic)
+            .derive("Classic sparse source", |(mask, detail)| Self {
+                mask: mask.clone(),
+                boundary: Boundary::Classic(detail.clone()),
+            })
     }
 
-    fn uncut((mask, detail): &(Artifact<Regions>, Artifact<FineRegions>)) -> Self {
-        Self {
-            mask: mask.clone(),
-            boundary: Boundary::Classic(detail.clone()),
-        }
+    pub(super) fn with_shell(
+        source: &LayerPort<Self>,
+        shell: &crate::ShellBranch,
+        faces: &LayerPort<crate::FillAreas>,
+        priority: &LayerPort<bool>,
+    ) -> LayerPort<Self> {
+        // With no exposed top, Faces can only remove entire sparse pockets
+        // by promoting them to internal solid. Test the actual input here,
+        // before any downstream bridge or rim has changed its ownership.
+        let promotion =
+            shell
+                .areas
+                .zip(faces)
+                .derive("Sparse pocket promotion", |(before, after)| {
+                    (before.top.is_empty()
+                        && before.sparse.fingerprint() != after.sparse.fingerprint())
+                    .then(|| after.sparse.clone())
+                });
+        source
+            .zip(&shell.partition)
+            .zip(&priority.zip(&promotion))
+            .derive("Reinforced sparse source", |(source, detail)| {
+                let (original, partition) = &**source;
+                let Some(cut) = &partition.sparse_cut else {
+                    return (**original).clone();
+                };
+                let (first, promoted) = &**detail;
+                Self {
+                    mask: promoted.as_ref().unwrap_or(&partition.sparse).clone(),
+                    boundary: Boundary::Shell {
+                        cut: cut.clone(),
+                        solid_first: **first,
+                        after_promotion: (**promoted).clone(),
+                    },
+                }
+            })
     }
 
     fn for_mask(&self, mask: &Artifact<Regions>) -> Boundary {
@@ -187,7 +210,7 @@ impl Stage for Inset {
     type Input = Boundary;
     type Output = SparseContours;
     const NAME: &'static str = "Sparse contours";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         format!(
             "Free ends {:.2} µm · turns {:.2} µm · 10 nm grid",
@@ -199,14 +222,30 @@ impl Stage for Inset {
         let area = match boundary {
             Boundary::Object(area) => FinePolygons::new(area),
             Boundary::Classic(area) => area.polygons(),
-            Boundary::Shell(cut, solid_first) => {
+            Boundary::Shell {
+                cut,
+                solid_first,
+                after_promotion,
+            } => {
                 let domain = cut.domain.polygons();
                 let stencil = cut.stencil.polygons();
                 let sparse = domain.difference(&stencil)?;
-                // Fill.cpp, group_fills. Earlier groups clip later ones
-                // with a safety offset on the *assigned* material only.
+                let (sparse, promoted) = if let Some(mask) = after_promotion {
+                    let Some((kept, added)) = sparse.grid().partition_components(mask)? else {
+                        return self.run(&Boundary::Object(mask.clone()));
+                    };
+                    (kept.polygons(), Some(added))
+                } else {
+                    (sparse, None)
+                };
+                // LayerRegion.cpp:897–913, then Fill.cpp:458–471. Union
+                // the promoted islands with the actual solid intersection.
+                // Reconstructing it by subtraction can leave extra spikes.
                 if *solid_first {
-                    let solid = domain.intersection(&stencil)?;
+                    let mut solid = domain.intersection(&stencil)?;
+                    if let Some(added) = promoted {
+                        solid = solid.union(&added.polygons())?;
+                    }
                     sparse.difference(&solid.safety_scan()?)?
                 } else {
                     sparse
@@ -220,7 +259,7 @@ impl Stage for Inset {
         Ok(SparseContours {
             classic_boundary: !matches!(boundary, Boundary::Object(_)),
             solid_first: match boundary {
-                Boundary::Shell(_, first) => Some(*first),
+                Boundary::Shell { solid_first, .. } => Some(*solid_first),
                 _ => None,
             },
             outer: outer.grid(),
@@ -550,6 +589,57 @@ mod tests {
     }
 
     #[test]
+    fn promoting_an_island_keeps_the_other_islands_native_edge_and_holes() {
+        let pocket = rect([0, 0], [1000, 6000]);
+        let island = rect([3000, 0], [10_000, 6000]);
+        let hole = vec![[5500, 1000], [5500, 5000], [7500, 5000], [7500, 1000]];
+        let domain = FinePolygons::new(&[rect([0, 0], [10_000, 6000]), hole.clone()])
+            .project(|[x, y]| [x + 31, y])
+            .grid();
+        let stencil = FineRegions::from_regions(&[rect([1000, -1000], [3000, 7000])]);
+        let chosen = vec![island.clone(), hole.clone()];
+        let (kept, promoted) = domain
+            .polygons()
+            .difference(&stencil.polygons())
+            .unwrap()
+            .grid()
+            .partition_components(&chosen)
+            .unwrap()
+            .unwrap();
+        assert_eq!(kept.polygons().into_regions().unwrap(), chosen);
+        assert_eq!(promoted.polygons().into_regions().unwrap(), [pocket]);
+        let cut = Artifact::new(crate::shell::ShellCut {
+            domain: Artifact::new(domain),
+            stencil,
+        });
+        let select = |mask| {
+            stage(15)
+                .inset()
+                .run(&Boundary::Shell {
+                    cut: cut.clone(),
+                    solid_first: true,
+                    after_promotion: Some(Artifact::new(mask)),
+                })
+                .unwrap()
+        };
+        let selected = select(chosen);
+        assert_eq!(selected.solid_first, Some(true));
+        assert_eq!(selected.rings(), (2, 2));
+        let x = selected
+            .outer
+            .working_rings()
+            .iter()
+            .flatten()
+            .map(|p| p[0]);
+        assert_eq!(x.clone().min(), Some(302_010));
+        assert_eq!(x.max(), Some(998_031));
+        // A later operation filled the hole or partially clipped the
+        // island. Neither result is evidence of a complete promotion.
+        assert!(!select(vec![island]).classic_boundary);
+        assert!(!select(vec![rect([3100, 0], [10_000, 6000]), hole]).classic_boundary);
+    }
+
+    #[test]
     fn solid_priority_clips_only_the_assigned_shell_and_only_on_its_own_mask() {
         let material = rect([0, 0], [10_000, 6000]);
         let domain = Artifact::new(FineRegions::from_regions(&[material]));
@@ -559,7 +649,11 @@ mod tests {
         for (first, limit) in [(true, 497_990), (false, 498_000)] {
             let source = Outline {
                 mask: mask.clone(),
-                boundary: Boundary::Shell(cut.clone(), first),
+                boundary: Boundary::Shell {
+                    cut: cut.clone(),
+                    solid_first: first,
+                    after_promotion: None,
+                },
             };
             let contours = stage(15).inset().run(&source.for_mask(&mask)).unwrap();
             assert_eq!(contours.solid_first, Some(first));

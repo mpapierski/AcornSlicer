@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#results-on-55-parts) covers 55 parts in
+The [latest comparison](#results-on-65-parts) covers 65 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -1404,3 +1404,294 @@ moves passed the contact check. The 23 rejected parts include nine
 with unsupported bridge moves, six with cantilevers, five with
 missing islands, two with detached islands and one with incomplete
 contours. They remain outside the distance and footprint totals.
+
+## Sparse turns and narrow loop starts
+
+These tests use the [same frozen profiles](#protocol) and Studio
+02.09.02.62. We compared decisions on common inputs before comparing
+listings. A source replay establishes what Studio would do with those
+inputs. Its listing alone cannot tell us every intermediate polygon.
+
+### Which sparse boundary is safe to use
+
+[Vertical shell](../crates/slicer/src/shell.rs) retains the Classic
+interior and the accepted shell stencil in 10 nm units. It still filters
+small components on the object grid. If the skin classifier removes
+islands, a subset can recover detail only when the complete component
+and its holes project uniquely to the remaining mask. A missing hole
+or partial island prevents that replay. A 0.4 µm slit that disappears
+during projection exercises this distinction.
+
+The second minimum-area pass may also promote a whole pocket after
+the shell cut. On layers without exposed top material, the input
+and output of **Expand surfaces** identify that promotion. The
+[component check](../crates/slicer/src/geometry/fine.rs) selects
+the remaining islands before the safety offset. The promoted pieces
+join the preceding solid intersection as in [LayerRegion](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/LayerRegion.cpp#L897-L913).
+Subtracting the survivors from the domain to reconstruct that solid
+introduced an extra near-backtracking vertex in a C++ control. Any
+later mask change falls back to the actual clipped mask.
+
+The [sparse contour stage](../crates/slicer/src/connect.rs) subtracts
+the stencil from the interior. For our single-extruder rectilinear
+pair, [Studio sorts groups by spacing](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/Fill.cpp#L93-L105).
+When the solid group comes first, its intersection with the interior
+also cuts the sparse group with the [0.1 µm safety offset](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/Fill.cpp#L458-L471).
+This only covers the identifiable shell cut. Other, more general
+combinations of previous fills still use their resulting masks.
+The wall overlap, bridge rim and printed-wall clearance are separate.
+
+A taper test changes the sparse width across the solid width. The
+priority changes and the neighbouring shell projections stay cached.
+Changing the link limit or turning wall fitting off reuses the same
+contours. Undo restores the previous walk with no stage computations.
+Slices shows the selected boundary, priority and grid in **Sparse
+contours** and **Sparse walk**. Routing and placement still operate
+on complete chains downstream.
+
+### Selecting and projecting a turn
+
+The [native walk](../crates/slicer/src/connect/sweep/lattice.rs)
+recovers the signed row index from the clips. The intersection uses
+the mesh centre restored on the section grid. The projected path uses
+the same transverse origin as its clips. The two miter offsets use the
+[existing Clipper 6 corner rule](../crates/slicer/src/geometry/fine/offset.rs).
+The [tagged walker](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L1576-L1583)
+sums in contour winding order and prefers the previous column on
+an exact tie. Intersections on one straight edge can still have
+unequal lengths after rounding to 10 nm.
+
+We checked 48 synthetic variations of the source walk and retained
+these [small regression fixtures](../crates/slicer/src/connect/sweep/lattice.rs).
+
+* On a sloping bank beside a hole, rises of 4,998, 5,000 and 5,002
+  ticks over 500,000 select next, previous and previous. At 5,080,
+  projecting first breaks a genuine tie.
+* On a pentagon with a hole, changing the first corner by three ticks
+  changes a tie to a shorter next link. The direct offset produced
+  chains of 10 and 4 vertices. The port and the tagged code both
+  produce 12 and 2 in the tested orientation.
+* Moving a notch one tick relative to the free-end inset switches a
+  straight stroke to a six-point return. The tests straddle a half-µm
+  centre and include negative coordinates and a translated part.
+* Two inner hits at ±10 ticks collapse to one projected point.
+  The two return ranges share that point, so a failed clearance test
+  can restore both pairs of free ends together.
+
+Each projected free stroke must fit in one original clip interval.
+If projection loses a chain, invalidates a turn or crosses a missing
+interval, we retry on the object grid. Dense 100% fill has its own
+adjusted pitch. Explicit link limits and separate strokes retain
+their existing paths. We kept our additional three-pitch limit above
+80% density. In the pinned [make_fills](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/Fill.cpp#L797-L871)
+the new filler's spacing is initially zero when the limit is computed.
+This is an intentional local guard. The 15% comparison never reaches it.
+
+### Why the first junction matters
+
+The [skeleton traversal](../crates/slicer/src/solid/bands/skeleton.rs)
+uses the terminal quadrilateral of the last segment cell first when an
+even inset reaches its rib. Odd centre strokes cannot start on that
+boundary. Point sites and stitched segments cannot claim that position.
+This implements the relevant part of [Studio's traversal](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Arachne/SkeletalTrapezoidation.cpp#L1982-L2013).
+The first point survives simplification, which changes the openings
+offered to the router. A C++ control using the original rib and quad
+walk agreed across 26 cyclic rotations of six convex fixtures. It does
+not establish full equivalence for nonconvex stitching.
+
+[Junctions](../crates/slicer/src/solid/bands/junctions.rs) round the
+Voronoi vertex, truncate the projected foot and interpolate from the
+higher radius using [signed integer division](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Arachne/SkeletalTrapezoidation.cpp#L1832-L1848).
+The arithmetic agreed in 5,012 C++ comparisons. The input positions
+and radii are still estimates. On a near-level bisector the code keeps
+the original projection if the new one would leave the surrounding
+µm cell. The existing material and span checks remain in force.
+
+A 2.4 × 8 mm strip illustrates the remaining precision issue. Moving
+the two left corners in opposite directions by 0.05 µm leaves the
+same rounded outline. The pinned beading code changes the two widths
+by four ticks relative to one another and keeps a different rib.
+Equalizing the widths removes the rib again. This demonstrates a
+possible cause for a different loop opening without proving that
+a particular hidden Studio contour had such a taper.
+
+### Independent changes and the first 60 parts
+
+This table shows successive builds of the offline comparison, all
+against the same 240-layer reference. Each row adds one change.
+The last column counts absolute travel distance errors separately
+on every layer. This prevents cancellation between layers.
+
+| Added change | Overall difference, mm² | Sparse difference, mm² | Travel error, mm | Absolute travel by layer, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Previous build | 74.767 | 17.260 | +16.621 | 1,005.908 |
+| Native row intersections and link decisions | 74.751 | 17.228 | +16.631 | 1,005.909 |
+| Classic interior through the shell cut | 77.878 | 21.509 | +5.845 | 1,000.461 |
+| First eligible rib | 77.812 | 21.509 | +60.017 | 961.666 |
+| Mesh centre in section units | 81.017 | 24.777 | +66.188 | 970.597 |
+| Integer junctions | 81.004 | 24.777 | +14.583 | 952.750 |
+| Clipper 6 miter offsets | 72.860 | 13.708 | +18.815 | 935.606 |
+| Retained shell and solid priority | 69.422 | 9.145 | +19.680 | 933.693 |
+| Common transverse projection for the whole turn | 69.396 | 9.055 | +19.680 | 933.693 |
+| Preserve surviving pockets | 67.651 | 6.525 | +13.033 | 940.340 |
+
+The first 60-part run used the common transverse projection, before
+the last row. The previous binary starts with SHA-256 `80fd8d5b2f73`
+and the new one with `3497a80db037`. All 55 prior references and
+baseline results reproduced. The five new inputs were frozen in
+manifest `b2c8f494d3c8` before comparison. Both builds admitted the
+same 33 parts and blocked 27. The 68 accepted listings including
+both Benchy policies passed the independent island, contact and
+retraction checks.
+
+Across 3,380 physical layers outside Benchy, footprint disagreement
+fell from 3,719.371 to 3,678.396 mm². It decreased on 24 parts,
+increased on six and stayed unchanged on three. The two largest
+reductions came from the cube and latch. The gear grew by 3.122 mm²
+and the gauge by 0.670 mm². Total absolute layer travel fell from
+24,233.204 to 24,224.588 mm, while absolute pair error increased
+from 1,195 to 1,197. The wheel alone gained 184.282 mm of absolute
+layer travel error. This prompted the sibling-order check below.
+
+### Sibling order after stitching
+
+The wheel's layer 34 explains most of the travel regression in the
+60-part trial. A 1 µm mismatch between two ends made an inner loop
+start as an open chain. Our exact-endpoint traversal processes open
+fragments before closed cycles. After stitching closed the gap, the
+inner loop still preceded the outer one in two insets. Comparing the
+22 individual paths showed the same points, widths, starts and
+directions before and after restoring their input order. The tagged
+unanchored sorter reversed the entire sequence when given those two
+exchanges.
+
+[The narrow stroke stage](../crates/slicer/src/solid/bands/junctions.rs)
+now retains the first quadrilateral's visit rank after stitching.
+Only adjacent ranked, closed, even loops within an inset of the same
+island can exchange places. Unranked paths and open arms are barriers.
+A synthetic annulus exercises both cases. This changes neither the
+endpoint tolerance nor the downstream route search.
+
+| Wheel layer 34 | Incoming travel, mm | Retraction pairs |
+| --- | ---: | ---: |
+| Previous build | 575.547 | 44 |
+| Integer interpolation and open fragments first | 778.993 | 53 |
+| Restore visit order after stitching | 575.544 | 44 |
+
+On the entire wheel, absolute layer travel error went from 792.045
+through 976.327 to 762.287 mm. The overall footprint error rose by
+0.132 mm² from the previous build. Restoring sibling order left the
+Benchy listing with Studio routing byte-identical.
+
+### Results on 65 parts
+
+We compared the previous build (`80fd8d5b2f73`) with the final build
+(`8cb9781202b1`). These are binary SHA-256 prefixes. All 60 prior
+Studio references and baseline measurements reproduced. We froze
+five more inputs and generated their references before testing the
+candidate. The SHA-256 prefix of this last manifest is `09a041706d7d`.
+The two latest batches are below. Their results are included in the
+totals. None of the rejected cases contributed distances or areas.
+
+| Input | Layers or first failed check | Footprint error, mm² | Travel error, mm | Pair error |
+| --- | --- | ---: | ---: | ---: |
+| Hook | 25 | 10.916 | +30.706 | +1 |
+| Baseplate | Four unsupported bridge moves | — | — | — |
+| Gasket | Cantilever on layer 26 | — | — | — |
+| Rail | Missing island on layer 65 | — | — | — |
+| Shim | Missing island on layer 1 | — | — | — |
+| Shell | 35 | 240.850 | +1,066.950 | −6 |
+| Axle tool | Cantilever on layer 15 | — | — | — |
+| Clip | Unbalanced shell, 36 occurrences | — | — | — |
+| Cover | 456 unsupported bridge moves | — | — | — |
+| Frame | Incomplete contours | — | — | — |
+
+Both builds admitted 34 parts with 3,415 physical layers. Area
+disagreement fell on 25, grew on six and stayed unchanged on three.
+The six increases were the gear, gauge, wheel, splitter, clamp and
+fitting. The 31 blocked parts comprise 11 with unsupported bridges,
+eight with cantilevers, seven with missing islands, two with detached
+islands, two with incomplete contours and one with an unbalanced shell.
+
+| Absolute error across accepted parts | Previous | Final |
+| --- | ---: | ---: |
+| Overall footprint, mm² | 3,961.465 | 3,917.969 |
+| Sparse infill footprint, mm² | 1,345.527 | 1,269.627 |
+| Bridge footprint, mm² | 2,097.857 | 2,101.446 |
+| Floating vertical shell footprint, mm² | 739.626 | 739.458 |
+| Internal solid footprint, mm² | 789.897 | 788.390 |
+| Extruding path by layer, mm | 4,186.293 | 4,160.453 |
+| Filament by layer, mm | 157.355 | 156.481 |
+| Travel by layer, mm | 25,529.368 | 25,380.132 |
+| Retraction pairs by layer | 1,253 | 1,247 |
+
+Measuring against the total on each part also matters. Summing
+absolute whole-part travel errors gives 8,040.910 → 8,070.312 mm
+and the corresponding retraction counts give 493 → 501. Whole-part
+travel worsened on 17 of 34 parts. The largest two footprint gains
+came from the cube and latch, accounting for 36.624 mm² together.
+Only two of ten new parts reached a listing. The wider experiment
+exposes limitations in geometry coverage and does not establish
+general parity.
+
+The independent readers checked all 68 accepted corpus listings
+plus both Benchy policies. The 34 current corpus listings contain
+2,345,053 deposits and 25,342 retraction pairs. All 10,446 bridge
+moves passed the contact check. No accepted listing had a detached
+island or a cantilever layer.
+
+### Why some measurements got worse
+
+**Shell.** Total travel grew by 42.631 mm. Layer 34 accounts for
+39.119 mm of that increase. Three left loop openings now match
+Studio to within 1 µm on each axis. The first shifted from near
+Y = 135 to 116.489 mm. Travel into, through and out of the three
+loops is now 62.027 mm against Studio's 61.068. The earlier opening
+hid excess travel elsewhere. The bottom and right groups alone
+contribute +51.950 and +41.166 mm on the same layer.
+
+**Gear.** Both builds selected 1,347 sparse turns. The number
+rejected by fitting and clearance rose from 85 to 86. On layer 52
+the same 13 links form two preliminary chains. With the new
+projection two 1 µm endpoint changes extend the fitted intervals
+from 14–27 and 37–50 to 13–27 and 37–51. Studio's C++ arc fitter
+chooses those same spans on the rounded inputs. The two new arcs
+clear the wall centre by 322.668 and 319.975 µm. The straight
+fallbacks reach 333.872 and 333.077 µm against a required 334 µm.
+Both turns split. On layer 57 a fallback changed from 334.510 to
+333.517 µm. Layer 51 crossed in the other direction. The final gear
+footprint error grew by 3.119 mm². We kept the clearance check.
+The replay does not reveal Studio's unrounded input to arc fitting.
+
+**Cap.** The bridge area error grew by 4.508 mm², entirely on
+layer 146. The direction moved from 17.283° to 16.757°. Studio's
+listing measures 26.187°. The tagged walker, clipping and voting
+on our insets reproduce 16.757°. Omitting the earlier solid group's
+0.1 µm offset on the same layer 145 shell gives 17.241°. Applying
+it changes two shared-endpoint ties, increasing the votes in the
+winning window from 71 to 73 of 129. Replacing the offset operations
+in the replay with the tagged ones gives 15.739° on the same mask.
+The voting input still differs upstream. Both listings here have
+two bridge chains, with no turn split or landing adjustment. We
+kept the solid priority rule and the separate contact check.
+
+**Junction.** The part was already blocked. The count of unsupported
+bridge moves rose from ten to eleven. Nine on layer 63 are unchanged.
+A 40 nm change in the layer 15 sparse grid origin shifted the next
+direction vote from 8.697° to 9.095° and exposed a second failed
+landing on layer 16. The later miter change moved the angle to
+13.343° with the same count. Both final endpoints also miss the
+Studio deposits in the corresponding frame, by 114 and 251 µm.
+Removing a failed end would discard required fill. The contact
+check still blocks the listing.
+
+A [six-vertex hole](../crates/slicer/src/geometry/fine/offset.rs)
+reproduces a separate difference in cleaning the first inset.
+Clipper 6 keeps (−1763, 1016) in 10 nm units. Clipper2 keeps
+(−1759, 1023), leaving a 14 nm edge after the second inset.
+Removing a near-straight vertex makes both stages agree in the
+90° control. In a diagnostic replay on the junction, changing just
+that corner preserved 305 undirected guide pieces but flipped 44
+of 306 sampled directions. This is a reason to compare Boolean
+cleanup and directed clipping separately. No global short-edge
+filter or bridge-angle correction was added.

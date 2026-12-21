@@ -1161,27 +1161,27 @@ impl Slicer {
                     });
             let shell_source = vertical_shell
                 .as_ref()
-                .filter(|branch| {
-                    branch.mode == VerticalShell::Enabled
-                        && classic_fill.is_some()
-                        && surfaces.is_some()
-                })
-                .map(|branch| &branch.partition);
+                .filter(|branch| branch.mode == VerticalShell::Enabled && classic_fill.is_some())
+                .zip(surfaces.as_ref());
             let sparse_outline = classic_fill.as_ref().map(|detail| {
-                let priority = shell_source.map(|_| {
-                    // Fill.cpp, SurfaceFillParams::operator<. In our single
-                    // extruder rectilinear pair, smaller spacing goes first.
-                    // On ties sparse sorts first by its lower density.
-                    let precedes = [true, false].map(|first| {
-                        let solid = line(first, widths.solid_um);
-                        let height = heights.height_um(first);
-                        planning.bead_shape.spacing_um(solid.width_um, height) < normal_pitch
-                    });
-                    grid.context("Solid precedes sparse", move |_, layer| {
-                        precedes[usize::from(layer.0 != 0)]
-                    })
+                let source = connect::Outline::build(&interior, detail);
+                let Some((shell, faces)) = shell_source else {
+                    return source;
+                };
+                // Fill.cpp, SurfaceFillParams::operator<. In our single
+                // extruder rectilinear pair, smaller spacing goes first.
+                // On ties sparse sorts first by its lower density.
+                let precedes = [true, false].map(|first| {
+                    let solid = line(first, widths.solid_um);
+                    planning
+                        .bead_shape
+                        .spacing_um(solid.width_um, heights.height_um(first))
+                        < normal_pitch
                 });
-                connect::Outline::build(&interior, detail, shell_source.zip(priority.as_ref()))
+                let priority = grid.context("Solid precedes sparse", move |_, layer| {
+                    precedes[usize::from(layer.0 != 0)]
+                });
+                connect::Outline::with_shell(&source, shell, faces, &priority)
             });
             let sparse_lines =
                 |area: &LayerPort<Regions>,

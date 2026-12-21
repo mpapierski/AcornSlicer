@@ -228,6 +228,55 @@ mod tests {
     }
 
     #[test]
+    fn shallow_hole_cleanup_controls_the_next_sparse_inset() {
+        // A 90° sweep of a hole with two consecutive shallow corners.
+        // On this edge the first scaled cross is -0.839, so Clipper 6
+        // inherits the normal. The next is -7.685 and generates a spike.
+        let panel = vec![
+            [-100000, -200000],
+            [350000, -200000],
+            [350000, 400000],
+            [-100000, 400000],
+        ];
+        let mut hole = vec![
+            [-31600, -54600],
+            [-5700, -9800],
+            [0, 0],
+            [92400, 160100],
+            [132300, 229300],
+            [190000, -90000],
+        ];
+        let trace = |hole: &crate::Ring| {
+            let rotate = |ring: &crate::Ring| ring.iter().map(|&[x, y]| [y, -x]).collect();
+            let input = crate::geometry::paths(&[rotate(&panel), rotate(hole)]);
+            let outer = miter(&input, -2035.).unwrap();
+            let inner = miter(&outer, -18318.).unwrap();
+            let corner = |paths: Paths64, x: i64, y: i64| {
+                assert_eq!(paths.len(), 2);
+                let mut points = paths
+                    .into_iter()
+                    .flatten()
+                    .map(|p| [-p.y, p.x])
+                    .filter(|[a, b]| (a - x).abs() < 100 && (b - y).abs() < 100)
+                    .collect::<Vec<_>>();
+                points.sort_unstable();
+                points
+            };
+            (corner(outer, -1763, 1016), corner(inner, -17597, 10226))
+        };
+        // The two Boolean cleanups keep opposite ends of this spike.
+        // Record both complete sequences, including the 14 nm edge in
+        // Clipper2, so a change cannot hide behind a per-point tolerance.
+        let studio = (vec![[-1763, 1016]], vec![[-17597, 10226]]);
+        let clipper2 = (vec![[-1759, 1023]], vec![[-17594, 10233], [-17593, 10232]]);
+        let observed = trace(&hole);
+        assert!(observed == studio || observed == clipper2, "{observed:?}");
+        // Removing the near-straight vertex makes both stages agree.
+        hole.remove(3);
+        assert_eq!(trace(&hole), (vec![[-1763, 1017]], vec![[-17598, 10226]]));
+    }
+
+    #[test]
     fn classic_miter_keeps_the_hole_and_a_shallow_corner_normal() {
         let panel = vec![
             [0, 0],

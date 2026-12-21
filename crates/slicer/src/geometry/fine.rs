@@ -89,6 +89,12 @@ impl FineRegions {
     /// Require a unique match for the outer ring and every hole together.
     /// A trimmed island, a new hole or a component split invalidates it.
     pub(crate) fn whole_components(&self, selection: &[Ring]) -> Result<Option<Self>> {
+        Ok(self.partition_components(selection)?.map(|(kept, _)| kept))
+    }
+
+    /// Keep a promoted island and its holes together. The complement
+    /// comes from the same source, without a second boolean difference.
+    pub(crate) fn partition_components(&self, selection: &[Ring]) -> Result<Option<(Self, Self)>> {
         let mut matches: std::collections::BTreeMap<_, _> = super::components(selection)
             .into_iter()
             .map(|component| (component, None))
@@ -96,18 +102,23 @@ impl FineRegions {
         if matches.keys().map(Vec::len).sum::<usize>() != selection.len() {
             return Ok(None);
         }
+        let mut remaining = Vec::new();
         for part in self.components() {
             let projected = part.polygons().into_regions()?;
             if projected.len() != part.working_rings().len() {
                 // In particular a sub-µm hole can vanish during projection.
-                continue;
+                return Ok(None);
             }
             let groups = super::components(&projected);
-            if let [group] = groups.as_slice()
-                && let Some(slot) = matches.get_mut(group)
-                && slot.replace(part).is_some()
-            {
+            let [group] = groups.as_slice() else {
                 return Ok(None);
+            };
+            if let Some(slot) = matches.get_mut(group) {
+                if slot.replace(part).is_some() {
+                    return Ok(None);
+                }
+            } else {
+                remaining.push(part);
             }
         }
         let Some(parts) = matches.into_values().collect::<Option<Vec<_>>>() else {
@@ -117,7 +128,8 @@ impl FineRegions {
         // Verify the assembly too. Adjacent projected islands can merge.
         let mut expected = selection.to_vec();
         expected.sort_unstable();
-        Ok((result.polygons().into_regions()? == expected).then_some(result))
+        Ok((result.polygons().into_regions()? == expected)
+            .then(|| (result, Self::combine(remaining))))
     }
 
     /// Merge disjoint islands without a new polygon operation.
