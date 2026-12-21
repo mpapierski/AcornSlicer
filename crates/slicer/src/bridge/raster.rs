@@ -151,6 +151,38 @@ pub(super) struct AirLines(pub Line);
 
 type AirGroups = (Artifact<Surfaces>, Artifact<Surfaces>);
 
+fn bearing(face: &super::BridgeSurface) -> (bool, BridgeDirection) {
+    (face.reverse_sweep, face.direction)
+}
+
+// Studio v02.09.02.62, Fill.cpp:460–471. Later groups lose a 0.1 µm
+// margin to all earlier groups. Use each original contour once, before
+// any margin or rotation. Equal bearings belong to the same fill group.
+// Only row masks change. Support and material still use the awarded area.
+fn air_margins(groups: &mut [super::BridgeSurface]) -> Result<()> {
+    if groups.len() < 2 || groups.iter().any(|g| g.detail.is_none()) {
+        return Ok(());
+    }
+    groups.sort_by_key(|s| std::cmp::Reverse(bearing(s)));
+    let mut previous: Vec<Artifact<geometry::FineRegions>> = Vec::new();
+    for group in groups.chunk_by_mut(|a, b| bearing(a) == bearing(b)) {
+        let margin = (!previous.is_empty())
+            .then(|| {
+                geometry::FinePolygons::from_grids(previous.iter().map(|p| &**p)).group_margin()
+            })
+            .transpose()?;
+        for face in group {
+            if let Some(detail) = &mut face.detail {
+                previous.push(detail.clone());
+                if let Some(margin) = &margin {
+                    *detail = Artifact::new(detail.polygons().difference(margin)?.grid());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn air_groups(detected: &Surfaces, assigned: &Surfaces) -> Result<Surfaces> {
     let mut groups = assigned.clone();
     let merged = detected.len() != assigned.len();
@@ -185,6 +217,7 @@ fn air_groups(detected: &Surfaces, assigned: &Surfaces) -> Result<Surfaces> {
         };
     }
     groups.retain(|s| !s.area.is_empty());
+    air_margins(&mut groups)?;
     Ok(groups)
 }
 
@@ -192,9 +225,12 @@ impl Stage for AirLines {
     type Input = (Artifact<AirGroups>, Artifact<Regions>);
     type Output = BridgeDraft;
     const NAME: &'static str = SpanLines::NAME;
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
-        SpanLines(self.0).settings()
+        format!(
+            "{} · 0.1 µm between air groups",
+            SpanLines(self.0).settings()
+        )
     }
     fn run(&self, (groups, footprint): &Self::Input) -> Result<BridgeDraft> {
         let faces = air_groups(&groups.0, &groups.1)?;
@@ -228,10 +264,9 @@ impl Stage for SpanLines {
         // bearing. Keep that order through row generation, including for
         // coincident endpoints at the later chaining stage. Equal keys
         // preserve the source order within a group.
-        let key = |s: &super::BridgeSurface| (s.reverse_sweep, s.direction);
         let mut ordered: Vec<_> = surfaces.iter().collect();
-        ordered.sort_by_key(|s| std::cmp::Reverse(key(s)));
-        let first = ordered.first().map(|s| key(s));
+        ordered.sort_by_key(|s| std::cmp::Reverse(bearing(s)));
+        let first = ordered.first().map(|s| bearing(s));
         for surface in ordered {
             let frame = surface.direction.frame().reversed(surface.reverse_sweep);
             let islands: Vec<_> = if let Some(detail) = &surface.detail {
@@ -247,7 +282,7 @@ impl Stage for SpanLines {
                     .map(BridgeGrid::Object)
                     .collect()
             };
-            let padded = Some(key(surface)) == first && islands.len() > 1;
+            let padded = Some(bearing(surface)) == first && islands.len() > 1;
             for island in islands {
                 let area = match island {
                     BridgeGrid::Object(area) if !padded => {
@@ -357,6 +392,65 @@ impl Stage for Air {
 mod tests {
     use super::*;
     use crate::BridgeSurface;
+
+    #[test]
+    fn earlier_air_groups_clip_row_masks_once_before_spacing() {
+        let face = |l, r, angle, reverse_sweep| {
+            let fine = geometry::FineRegions::from_normalized_ticks(vec![vec![
+                [l, 0],
+                [r, 0],
+                [r, 800000],
+                [l, 800000],
+            ]]);
+            BridgeSurface {
+                area: Artifact::new(fine.polygons().into_regions().unwrap()),
+                detail: Some(Artifact::new(fine)),
+                direction: BridgeDirection(angle),
+                reverse_sweep,
+            }
+        };
+        let first = face(-300000, 0, 178000, true);
+        let next = face(0, 226205, 90000, true);
+        let peer = face(226205, 526205, 90000, true);
+        let last = face(526205, 826205, 90000, false);
+        let faces = vec![last, next, first, peer];
+        let outline = super::super::footprint(&faces).unwrap();
+        let awarded = air_groups(&faces, &faces).unwrap();
+        let left = |face: &BridgeSurface| {
+            face.detail.as_ref().unwrap().working_rings()[0]
+                .iter()
+                .map(|p| p[0])
+                .min()
+                .unwrap()
+        };
+        // The two 270° faces share a bearing. Only a strictly earlier
+        // group trims their left edges. A 90° group is distinct.
+        assert_eq!(
+            awarded.iter().map(left).collect::<Vec<_>>(),
+            [-300000, 10, 226205, 526215]
+        );
+        assert_eq!(super::super::footprint(&awarded).unwrap(), outline);
+        assert_eq!(left(&faces[1]), 0);
+        let line = Line {
+            width_um: 420,
+            pitch_um: 377,
+        };
+        assert_eq!(line.fit_working(226205).1, 377000);
+        let input = Artifact::new(faces);
+        let draft = AirLines(line)
+            .run(&(
+                Artifact::new((input.clone(), input)),
+                Artifact::new(outline),
+            ))
+            .unwrap();
+        assert_eq!(draft.passes[1].fitted_width_nm, 495380);
+
+        let gap = vec![
+            face(-300000, -11, 178000, true),
+            face(0, 226205, 90000, true),
+        ];
+        assert_eq!(left(&air_groups(&gap, &gap).unwrap()[1]), 0);
+    }
 
     #[test]
     fn restoring_fine_air_contours_cannot_reclaim_a_shared_bank() {

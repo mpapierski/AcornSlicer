@@ -3268,3 +3268,110 @@ build produced 3,006,933 deposits and 32,970 retraction pairs on
 On both Benchy routes a shutdown template edit reused the bridge areas,
 wall bands, seam contours and ordering on all 240 layers, along with
 the complete transfer plan.
+
+## Native seam contours and directed bridge groups
+
+The [matched listing](benchy-x1c.md#native-seam-contours-and-directed-bridge-groups)
+keeps the previous machine profile, routing policies and reference
+digest. The comparison uses `09015d86c98a` as the earlier binary and
+`325e9e062751` as the current one. These are local SHA-256 prefixes
+for the comparison executables.
+
+### Working coordinates and first-layer compensation
+
+For an unrotated volume, [ModelVolume](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Model.cpp#L3527-L3545)
+translates the vertices by a single-precision vector and stores the
+volume shift in double precision. The translated extrema can have
+different magnitudes. [PrintObject](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L83-L99)
+uses their transformed bounds. The [mesh cut](../crates/mesh/src/slice.rs)
+truncates the centre in grid units, applies the residual translation
+to the scaled float endpoints, interpolates, then restores the integer
+offset. The visibility query shares the same native origin.
+
+The centred public projection rounds its own origin to the nearest
+tick. Truncating there would change the width of a 2.001 mm box when
+the author shifts its vertices by ±1.3 mm. The fitters receive the
+remaining local offset. Tests cover mirrored float extrema, exact
+grid centres and the half-micrometre ties at 0, ±1.3 and ±2 mm.
+Placement still happens downstream. Switching XY frames reuses the
+mesh cuts and visibility field.
+
+[Footprint](../crates/slicer/src/footprint.rs) applies Classic compensation
+to the closed section before projecting it. The first-layer stage
+reads the correction distance, effective width and bead geometry.
+A 0.45 µm wall edit leaves both public outlines unchanged. The second
+wall centre moves from 602 to 603 µm on an upper layer and from 702
+to 703 µm with a 100 µm bed inset. The top mask stays cached. Editing
+only the inset computes one footprint and one layer of walls. Undo
+restores the original result. Slices compares the producer digest
+and displays the projected rings. The coarse fallback still rounds
+each sample before removing collinear runs.
+
+### Seam candidates and printable geometry
+
+[Support crossings](../crates/slicer/src/overhang/seams/sections.rs)
+intersect the original external wall with the two extreme masks of
+the previous material outline before fitting each affected section.
+For a 0.42 mm wall and 0.4 mm nozzle the offsets are −169 and +200 µm.
+Tests cover a hole, both windings, and cuts that meet or round to a
+vertex. The [seam contour](../crates/slicer/src/resolution.rs) retains
+the arc endpoints of unaffected loops. Slices displays the crossing
+markers separately from the wall path.
+
+The candidate stage uses unambiguous original coordinates for turns,
+midpoints and support distances. Ambiguous correspondences retain
+the object-grid fallback. A 0.4 µm edit to the lower support recomputes
+the affected openings above it even when the displayed walls are equal.
+The object-wide alignment still projects its targets onto validated
+printable chords. The six starts on Benchy layers 108–113 agree with
+the listing to within 1 µm on each axis.
+
+The rounded control exposed a false success in testing these changes
+individually. Three edges measured 0.399844 mm on the fine contour
+and 0.400478 mm after rounding. The 0.4 mm angle arm therefore chose
+a different neighbour. Without the volume transform, using fine
+coordinates moved the opening across the part for a 128-layer chain.
+Absolute layer travel error rose from 26.994 to 4,135.643 mm. Keeping
+the first-layer section alone did not fix that. An independent replay
+of the volume transform reproduced 499 of 508 long straight-wall
+extrusion values, up from 452. The printed listing does not expose
+Studio’s original transformed vertices.
+
+### Narrow internal bands and bridge rows
+
+The [narrow-band skeleton](../crates/slicer/src/solid/bands/skeleton.rs)
+follows Studio’s `restore_central` across a level or short descending
+shoulder in a region with zero beads. The pinned replay on a layer 2
+solid agreed on 55 central edges and six promotions. A short transition
+from one bead to zero and back can dissolve only if every central
+arm returns. An unpaired peak or open tip stays protected. Tests
+include a three-arm fork, an isolated peak and short narrow waists.
+
+[Through-span voting](../crates/slicer/src/bridge/candidates/air/through.rs)
+clips the opened bottom and its complement separately against the
+Classic fill. A direction requires a complete island, two surviving
+banks, the matching public body and shores, and two opposing free
+edges. The source remains available independently of sparse density
+and connection settings. Other shapes keep the existing direction
+search. The full bearing rounds once before the split into direction
+and sweep. A half-turn can otherwise reverse the starting corner.
+The pinned replay of the four through-spans gave 89.999°, 3.179°,
+176.821° and 90° in layer order.
+
+[Row generation](../crates/slicer/src/bridge/raster.rs) follows the
+[Studio fill groups](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/Fill.cpp#L458-L471)
+in descending directed angle within each role. For external groups
+with full contours it subtracts earlier masks with a 0.1 µm margin
+before fitting rows. Each subsequent subtraction uses the original
+awarded contours. Equal bearings do not clip each other. Internal
+and external passes still have separate ownership and routing stages.
+The coarse support mask, landing checks and deviation limits are
+unchanged.
+
+A 2.26205 mm rectangular face beside an earlier group exposes the
+spacing threshold. With 0.377 mm nominal pitch, subtracting ten ticks
+changes the fitted pitch from 0.37700 to 0.45238 mm. An eleven-tick
+gap leaves it unchanged. The layer 2 replay for the seven vertical
+strokes changed pitch from 0.40385 to 0.38876 mm. This comparison
+uses the actual printed rows for acceptance. The isolated replay
+only locates the cause.

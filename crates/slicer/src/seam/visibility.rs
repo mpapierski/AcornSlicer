@@ -34,12 +34,9 @@ fn restore(p: Vec3, shift: DVec3) -> Vec3 {
 // The raw bounding box comes from the full transformed volume. Z stays
 // in the source frame so a Z edit only changes the layer queries.
 fn query_origin(bounds: Aabb) -> DVec3 {
-    let shift = volume_shift(bounds);
-    let local = |p| (Vec3::from_array(p) - shift.as_vec3()).as_dvec3();
-    let center = (local(bounds.min) + local(bounds.max)) * 0.5 + shift;
-    // Point::new_scale truncates on Studio's 10 nm grid.
-    let grid = |v: f64| (v / 1e-5) as i64 as f64 * 1e-5;
-    DVec3::new(grid(center.x), grid(center.y), 0.)
+    let scale = crate::stages::SECTION_SCALE;
+    let [x, y] = mesh::GridOrigin::Centered(bounds).shift(scale);
+    DVec3::new(x as f64, y as f64, 0.) * f64::from(scale.get()).recip()
 }
 
 fn occlusion_mesh(source: &Source) -> (Mesh, DVec3) {

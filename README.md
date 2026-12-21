@@ -435,9 +435,12 @@ original contour. The basic wall generator still protects possible line
 centres directly. Both reject corrections larger than the first line width.
 
 Select layer one in the graph to compare **Regions** with **Footprint**.
-The latter uses `LayerPort::map_first_only`. Later layers pass through their
-original artifacts without an extra computation or polygon copy. Both skin
-masks read the original regions, even when compensation is enabled.
+On the detailed Classic branch, **Footprint** corrects the 10 nm section
+and publishes both the corrected samples and a micrometre outline. Slices
+compares the producer’s fingerprint even when the displayed outline looks
+unchanged. Classic uses those samples for its wall offsets. Later layers
+pass through `LayerPort::map_first_only` without compensating or copying
+polygons. Both skin masks still read the original regions.
 
 **Slice gap closing radius** under Strength acts on each object's closed
 contours independently, before the wall inset and face masks. The Bambu
@@ -454,9 +457,10 @@ matching the opening vertex used by Studio's polygon sweep. That choice
 affects which corners survive simplification. The mesh cutter evaluates
 the same welded edges on the working grid. It subtracts the
 [mesh centre](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Model.cpp#L3527-L3545)
-before scaling XY endpoints, interpolates and restores the offset on the
-integer grid. Only skipped vertices that can change the fine contour
-enter the fine detail key.
+in single precision, then applies the fractional part of the volume
+transform to the scaled XY endpoints. The [integer offset](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L83-L99)
+returns after interpolation. Only skipped vertices that can change the
+fine contour enter the fine detail key.
 
 On this branch imported Bambu profiles use [centred XY sections](docs/x1c-validation.md#centred-xy-sections-and-seam-contours).
 `SectionXY::Centered` subtracts the full mesh centre before closing and
@@ -468,8 +472,7 @@ their source coordinates. **Slices → Plate** shows the mesh and path
 translations separately. Direct sections keep the original origin.
 **Slices → Contours** shows the original cuts. **Slice closing** reports the
 fine result's fingerprint and previews its micrometre projection. **Regions**
-keys that projection separately. Classic wall offsets retain the fine outline
-except where first-layer compensation changed the footprint. See [Studio's mesh slicer](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/TriangleMeshSlicer.cpp#L1933-L1967).
+keys that projection separately. See [Studio's mesh slicer](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/TriangleMeshSlicer.cpp#L1984-L2004).
 
 ### Top and bottom skins
 

@@ -157,7 +157,7 @@ fn centered_xy_rounds_half_micrometre_ties_in_the_mesh_frame() {
     // rounding would change the width by a micrometre on one side.
     let s = Slicer::default();
     let mut previous = None;
-    for shift in [0., 2., -2.] {
+    for shift in [0., 2., -2., 1.3, -1.3] {
         let plate = shifted_box(shift, 1.0005);
         let r = slice(&s, &plate, centered_settings(), 15);
         let placed = &r.plate.objects[0];

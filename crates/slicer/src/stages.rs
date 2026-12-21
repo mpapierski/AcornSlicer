@@ -8,6 +8,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 pub const LINE_WIDTH_UM: i64 = 450;
+pub(crate) const SECTION_SCALE: std::num::NonZeroU32 =
+    std::num::NonZeroU32::new((1000 * geometry::FinePolygons::UNITS_PER_UM) as u32).unwrap();
 pub struct Source {
     pub mesh: Arc<Mesh>,
     pub bounds: Option<mesh::Aabb>,
@@ -323,7 +325,7 @@ impl Stage for Cut {
             [0., 0., z],
             &planes,
             self.side,
-            std::num::NonZeroU32::new((1000 * CutOffset::SCALE) as u32).unwrap(),
+            SECTION_SCALE,
             mesh::GridOrigin::Centered(bounds),
             (self.section_z == SectionZ::Centered).then(|| bounds.center()[2]),
         );

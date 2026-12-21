@@ -38,6 +38,99 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Native seam contours and directed bridge groups
+
+The [geometry and cache checks](x1c-validation.md#native-seam-contours-and-directed-bridge-groups)
+use the archived Studio 02.09.02.62 listing and both X1C routes. The
+previous column is the [expanded boundary run](#sampling-the-expanded-bridge-boundary).
+Both builds use the Studio routing policy here. Each comparison matches
+all 240 physical heights and measures the generated text independently
+of the plan. The last two columns sum the absolute differences at each
+height before cancellation between layers.
+
+| Model only | Studio | Previous | Current | Previous absolute | Current absolute |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,052.251 | 119,032.607 | 119,032.416 | 101.250 | 98.939 |
+| Filament, mm | 3,861.360 | 3,859.615 | 3,859.590 | 3.493 | 3.374 |
+| Travel, mm | 28,730.056 | 28,737.457 | 28,657.471 | 1,249.995 | 1,157.540 |
+| Retraction pairs | 2,199 | 2,245 | 2,237 | 84 | 80 |
+
+All four absolute errors decreased. The signed differences are now
+−19.835 mm of extrusion, −1.769934 mm of filament, −72.585 mm of
+travel and +38 pairs. Only the net pair count moved closer. The shorter
+routing policy travels 27,740.238 mm with 2,169 pairs. The independent
+reader found the same 137,583 deposits under both policies, including
+1,526 bridge moves with no missed contacts or detached layers.
+
+Nominal bead overlap rose from **99.858961% to 99.861521%**. The union
+of the two listings differs by **66.226 mm²**, down from 67.451 mm².
+Of this, 27.471 mm² appears only in our listing and 38.755 mm² only
+in Studio’s. An additional 0.823 mm² is covered by different roles.
+The reader compares the union on each height before adding areas.
+Feature footprints can overlap. Their differences do not sum to the
+overall result. The signed lengths below are ours minus Studio.
+
+| Feature | Previous difference, mm² | Current difference, mm² | Path, mm | Filament, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Outer wall | 48.341 | 47.967 | −6.940 | −0.212777 |
+| Inner wall | 24.417 | 24.000 | −1.405 | −0.045010 |
+| Overhang wall | 3.132 | 3.132 | +5.717 | +0.189841 |
+| Gap infill | 13.460 | 12.844 | −4.218 | −0.158755 |
+| Sparse infill | 20.092 | 20.092 | −27.133 | −0.899773 |
+| Internal solid infill | 19.646 | 19.023 | +4.902 | +0.104754 |
+| Floating vertical shell | 21.476 | 21.475 | +28.952 | +0.401363 |
+| Bridge | 13.352 | 11.799 | −18.504 | −1.102040 |
+| Bottom surface | 2.467 | 1.983 | −1.567 | −0.061301 |
+| Top surface | 1.102 | 1.102 | +0.362 | +0.013764 |
+
+**Where the changes matter**
+
+- Layer 1 keeps the compensated section through the Classic offsets.
+  Its differing footprint fell from 1.156 to 0.687 mm² and excess
+  travel fell from 24.254 to 9.373 mm.
+- On layer 2, allowing a short descending shoulder in the narrow-band
+  skeleton removes a 0.222 mm solid spur. The changed endpoint set
+  affects both this layer and the next. The summed absolute travel
+  difference on layers 2–3 fell from 96.837 to 24.474 mm. The small
+  separate Studio bridge at line 3244 is still missing.
+- Separately, subtracting earlier directed bridge groups with Studio’s
+  margin reduced layer 2 bridge disagreement from 1.304 to 0.767 mm².
+  The change by itself cost 0.079 mm of travel and made the net
+  filament deficit 0.043 mm larger. It changes row spacing before
+  routing, with the same landing requirements.
+- On layers 160, 161 and 172 the four through-spans now use the
+  direction of the unrounded edges. Combined bridge disagreement fell
+  from 1.065 to 0.050 mm². On layer 172 an altered exit sends the
+  router to another gap first. Travel there is 17.013 mm longer than
+  Studio’s despite the better footprint.
+
+**Remaining differences**
+
+Our direct XY spans are 186.138 mm shorter. Moving departure points
+after wiping adds 66.223 mm, wipes add 13.215 mm, vertical motion
+adds 18.400 mm and other detours add 15.715 mm. We travel farther on
+94 layers and less on 146. The largest differences are on layers 33
+(+58.058 mm), 80 (+58.002 mm), 73 (−42.103 mm), 94 (−41.521 mm) and
+76 (−40.138 mm). Layers 76–116 account for 584.068 mm of absolute
+travel error and 24 net extra pairs.
+
+There are 5,652 transfers against 5,625. Pairing directed transfers
+one to one on the same source and destination layers within 50 µm
+at both ends matches 4,646. Three of these differ in retraction
+count. Studio retracts twice across the first layer change and once
+more on layer 144, while our layer 55 gap exit retracts once more.
+The other transfers account for **+39 pairs**. A change to the
+distance threshold alone cannot reproduce those endpoints.
+
+The [existing contact and clearance limits](#sampling-the-expanded-bridge-boundary)
+still account for large local differences. Layers 20, 39 and 70
+contribute 9.340 mm² of bridge disagreement, including seven corners
+where copying the Studio return would leave our path unsupported.
+Six layers with split sparse returns contribute 14.534 mm² of sparse
+disagreement. Six layers with transverse shell replacements contribute
+10.702 mm² of shell disagreement. These figures include all differences
+in that feature on the named layers. Every layer still differs.
+
 ### Sampling the expanded bridge boundary
 
 After [checking both inputs to the direction vote](x1c-validation.md#sampling-the-expanded-bridge-boundary),

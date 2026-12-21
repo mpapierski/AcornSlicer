@@ -714,15 +714,18 @@ impl Slicer {
             let closing_radius_um = planning.slice_closing_radius_um;
             let center = assets[&id].bounds.map_or([0.; 3], |b| b.center());
             let section = assets[&id].bounds.map_or([0; 2], |bounds| {
-                let scale = 1000 * geometry::FinePolygons::UNITS_PER_UM;
-                mesh::GridOrigin::Centered(bounds)
-                    .shift(std::num::NonZeroU32::new(scale as u32).unwrap())
+                mesh::GridOrigin::Centered(bounds).shift(stages::SECTION_SCALE)
             });
-            // Fine cuts and the native fitters share the same local datum.
-            // Neither the grid nor the sparse lattice reads plate placement.
+            // Studio truncates its transform. Our symmetric µm projection
+            // needs the nearest tick to the mesh centre instead, or a mesh
+            // translation can move just one side of a half-cell tie.
+            // Keep the remaining offset for fitters that work in native XY.
             let native = closing_radius_um > 0 && planning.wall_resolution.max_deviation_um > 1;
             let (frame, center_um) = if native && planning.section_xy == SectionXY::Centered {
-                (stages::SectionFrame::centered(section), [0; 2])
+                let rounded = [center[0], center[1]].map(|v| {
+                    (f64::from(v) * f64::from(stages::SECTION_SCALE.get())).round() as i64
+                });
+                (stages::SectionFrame::centered(rounded), [0; 2])
             } else {
                 let center_um =
                     [center[0], center[1]].map(|x| (f64::from(x) * 1000.).round() as i64);

@@ -425,7 +425,9 @@ impl GridOrigin {
                 let shift = std::array::from_fn(|i| {
                     let lo = f64::from(bounds.min[i] - origin[i]);
                     let hi = f64::from(bounds.max[i] - origin[i]);
-                    ((center[i] + (lo + hi) * 0.5) * scale) as i64
+                    // Point::new_scale divides by the grid spacing before
+                    // truncation. Multiplying can differ by one tick.
+                    ((center[i] + (lo + hi) * 0.5) / scale.recip()) as i64
                 });
                 let translation =
                     std::array::from_fn(|i| (center[i] * scale - shift[i] as f64) as f32);
@@ -3339,6 +3341,8 @@ mod tests {
     #[test]
     fn scaled_volume_translation_survives_centering_and_mirroring() {
         let scale = std::num::NonZeroU32::new(100_000).unwrap();
+        let exact = crate::Aabb::new([0., -12., 0.], [2., -8., 1.]);
+        assert_eq!(GridOrigin::Centered(exact).shift(scale), [99_999, -999_999]);
         for (min, max, expected) in [
             (100., 125.2, [-1_259_999, 1_260_001]),
             (-125.2, -100., [-1_260_001, 1_259_999]),
