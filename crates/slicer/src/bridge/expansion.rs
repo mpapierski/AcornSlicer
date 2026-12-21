@@ -432,7 +432,7 @@ impl Expansion {
                 };
                 let directed = inputs.fill.internal.is_some();
                 let votes = if directed {
-                    samples(&geometry::scan_contours(&body)?, reference)
+                    samples(&geometry::scan_expolygon_contours(&body)?, reference)
                 } else {
                     samples(&body, reference)
                 };
@@ -475,7 +475,7 @@ impl Stage for Expansion {
     type Input = (Artifact<Inputs>, Artifact<History>);
     type Output = BridgeAreas;
     const NAME: &'static str = "Bridge areas";
-    const VERSION: u32 = 15;
+    const VERSION: u32 = 16;
     fn settings(&self) -> String {
         format!("Per-island anchors · {} lower bridge layers", self.history)
     }
@@ -593,6 +593,23 @@ mod tests {
         .into_iter()
         .map(|s| s.axis)
         .collect()
+    }
+
+    #[test]
+    fn vote_contours_open_at_the_flat_minimum_of_a_hole() {
+        let outer = vec![[0, 0], [12000, 0], [12000, 12000], [0, 12000]];
+        let hole = vec![[2000, 2000], [2000, 8000], [10500, 8000], [10500, 2000]];
+        let mut rings = [outer, hole.clone()];
+        let anchors = index::Index::from_um(&[[[0, 0], [12000, 0]]]);
+        for _ in 0..hole.len() {
+            let scan = geometry::scan_expolygon_contours(&rings).unwrap();
+            assert_eq!(scan[0], [[12000, 12000], [0, 12000], [0, 0], [12000, 0]]);
+            assert_eq!(scan[1], hole);
+            // Three 12 mm outer edges and the 6, 8.5 and 6 mm hole
+            // edges. Skipping a vertical edge instead adds one vote.
+            assert_eq!(samples(&scan, &anchors).count(), 3 * 7 + 4 + 5 + 4);
+            rings[1].rotate_left(1);
+        }
     }
 
     #[test]

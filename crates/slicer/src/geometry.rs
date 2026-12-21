@@ -74,9 +74,30 @@ fn positive_union(input: &[Ring]) -> Result<Paths64> {
     Ok(result)
 }
 
-/// Studio samples open contour edges in the order returned by union_ex.
-/// This representation remains local to the consumer. Cached regions
-/// still start at the lexicographically smallest point.
+// Clipper 6.2.9 BuildResult2 starts a clockwise hole with a flat
+// minimum at its left vertex. Clipper2 opens one vertex later.
+// A repeated minimum elsewhere does not change the selected edge.
+fn restore_hole_start(contour: &mut [Point]) {
+    let n = contour.len();
+    let [x, y] = contour[n - 1];
+    let [prev_x, prev_y] = contour[n - 2];
+    if y == prev_y && x < prev_x && contour.iter().all(|p| p[1] >= y) && twice_area(contour) < 0 {
+        contour.rotate_right(1);
+    }
+}
+
+/// PrintObject.cpp 3191, 3539. Studio obtains the bridge vote contours
+/// from union_ex, then skips the implicit closing edge while sampling.
+/// Keep this ordering local to those samples, outside published masks.
+pub(crate) fn scan_expolygon_contours(input: &[Ring]) -> Result<Vec<Ring>> {
+    let mut contours = scan_contours(input)?;
+    for contour in &mut contours {
+        restore_hole_start(contour);
+    }
+    Ok(contours)
+}
+
+/// Restore local sweep order without changing canonical cached regions.
 pub(crate) fn scan_contours(input: &[Ring]) -> Result<Vec<Ring>> {
     Ok(positive_union(input)?
         .into_iter()

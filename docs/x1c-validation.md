@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#short-solid-segments) covers 50 parts in
+The [latest comparison](#results-on-55-parts) covers 55 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -1315,3 +1315,92 @@ The independent readers checked 2,238,175 deposits and 23,562
 retraction pairs on the 29 parts. None of their 9,247 bridge moves
 missed contact. Both Benchy routes passed the same checks and had
 identical deposits.
+
+## Bridge sampling around holes
+
+The [Studio vote](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L3177-L3215)
+walks the polygon edges in union order and skips the implicit closing
+edge. At a flat minimum of a clockwise hole, Clipper2 opens one vertex
+later than Studio's Clipper 6. The [opening rule](../crates/slicer/src/geometry.rs)
+already used before simplifying mesh cuts now also runs on the local
+vote contours in **Bridge areas**. It leaves the canonical masks,
+external direction search and fixed angles alone. No new settings
+or inter-layer reads are needed.
+
+On identical projected vertices, the opening matched the pinned C++
+union in 616 of 616 regular and notched holes, up from 192. Another
+3,867 polygons included 4,512 holes with repeated minima. All 4,512
+matched, up from 1,806. A [regression test](../crates/slicer/src/bridge/expansion.rs)
+checks each rotation of a 6 × 8.5 mm hole, the outer ring and the
+resulting 34 samples. This is a test of the opening given the same
+vertices. It does not cover differences in earlier construction.
+
+### Results on 55 parts
+
+This pass adds five mechanical parts from unused families. The part
+digests were fixed before testing the candidate. The same 50 prior
+reference digests and baseline results reproduced exactly. Benchy
+and 30 of the 32 comparable parts remained byte-identical. Both
+builds blocked the same 23 parts. The five new results are below.
+
+| Held-out part | Physical layers | Footprint error, mm² | Travel error, mm | Pair error |
+| --- | ---: | ---: | ---: | ---: |
+| Fixture | 110 | 118.770 | −208.174 | +2 |
+| Housing | 55 | 6.802 | +85.148 | −2 |
+| Splitter | 54 | 10.115 | +329.946 | −5 |
+| Catch | Blocked | One unsupported bridge move | — | — |
+| Hub | Blocked | Three missing islands on layer 1 | — | — |
+
+Two accepted listings changed. Studio angles below are measured
+from the long extruding moves. The C++ replay uses the same captured
+intermediate geometry as the Rust test.
+
+| Part and layer | Previous angle | New angle | C++ replay | Studio listing | Layer footprint disagreement in mm² |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cube 136 | 135.000° | 135.714° | 135.714° | 135.713° | 68.660 → 3.669 |
+| Slot 61 | 177.605° | 177.525° | 177.525° | 177.439° | 11.641 → 6.167 |
+
+On the cube the layer below also changes because **Bridge rims**
+consumes the next layer's footprint. Layer 135 falls from 3.672 to
+0.370 mm². The slot gains and loses samples on two earlier layers
+without changing the axes there. Its total signed extrusion distance
+error grows from −2.660 to −2.669 mm.
+
+Two rejected parts changed their unsupported move count. Both remain
+blocked. Power on layer 16 goes from seven to four. The C++ replay
+confirms 54.444° on our inputs, against 53.544° from the Studio
+listing. During the earlier change from four to seven, the seed,
+anchor bank and preceding deposits matched. Seven exact endpoint ties
+changed nearest segments. Moving an unsupported end to the first
+sparse crossing would remove required solid material. The trim
+guard rejected it. The Studio reference itself has 18 distinct
+uncovered endpoints on 28 of 433 bridge moves on this layer under
+the same nominal bead contact test.
+
+Junction goes from nine to ten. The new miss on layer 16 is 0.186 mm
+from contact. The other nine are on layer 63. Restoring eight openings
+matches all 36 contour starts and the pinned vote gives 8.697° on
+our segments in their current order. The tagged clipper produces
+the same 302 directed segments in a different order. Three exact
+ties switch, yielding 9.023°. Replaying the preceding offsets as
+well gives 9.338°. Studio's listing measures 10.539°. The guide
+order and earlier candidate geometry remain unresolved.
+
+| Error across 3,355 physical layers, excluding Benchy | Previous | Corrected openings |
+| --- | ---: | ---: |
+| Overall footprint, mm² | 3,782.144 | 3,708.378 |
+| Bridge footprint, mm² | 1,981.593 | 1,915.909 |
+| Floating vertical shell footprint, mm² | 680.505 | 672.886 |
+| Sparse infill footprint, mm² | 1,248.425 | 1,234.930 |
+| Absolute extrusion distance by layer, mm | 3,878.371 | 3,877.349 |
+| Absolute filament by layer, mm | 143.845 | 143.848 |
+| Absolute travel by layer, mm | 24,225.377 | 24,196.102 |
+| Absolute retraction pairs by layer | 1,197 | 1,192 |
+
+The independent readers verified all 64 accepted corpus listings
+and both Benchy routes. The current 32 corpus listings have
+2,288,971 deposits and 24,774 retraction pairs. All 10,017 bridge
+moves passed the contact check. The 23 rejected parts include nine
+with unsupported bridge moves, six with cantilevers, five with
+missing islands, two with detached islands and one with incomplete
+contours. They remain outside the distance and footprint totals.

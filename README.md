@@ -712,6 +712,9 @@ Speed. Bridge speed edits reuse geometry and deposited volumes.
   sparse guides against the anchor bank. The automatic vote follows
   the sweep direction of identifiable clipped runs. Each internal patch
   samples the nearest segment at Studio's nominal 2 mm interval. The
+  [opening of a hole](docs/x1c-validation.md#bridge-sampling-around-holes)
+  determines which edge the open sampling walk skips. This ordering
+  is local to the vote. The
   [threshold and tie controls](docs/x1c-validation.md#automatic-bridge-guide-directions)
   cover the 10 nm coordinate grid, bounding box traversal and cases
   where reversing a guide changes the vote. The directed vote averages

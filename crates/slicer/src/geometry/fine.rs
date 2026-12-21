@@ -26,21 +26,8 @@ fn remove_short_edges(ring: &mut Vec<Point64>, delta: f64) {
     ring.dedup_by(|a, b| short_edge(a, b, delta));
 }
 
-// TriangleMeshSlicer::make_expolygons, Clipper 6.2.9 BuildResult2.
-// A flat minimum of a hole ends at its left vertex. Clipper2 opens
-// the contour one vertex later. Reproduce the original split before
-// Douglas–Peucker, which measures from the repeated opening point.
 fn simplify_cut(contour: &mut Ring) {
-    let n = contour.len();
-    let [x, y] = contour[n - 1];
-    let [prev_x, prev_y] = contour[n - 2];
-    if y == prev_y
-        && x < prev_x
-        && contour.iter().all(|p| p[1] >= y)
-        && super::twice_area(contour) < 0
-    {
-        contour.rotate_right(1);
-    }
+    super::restore_hole_start(contour);
     super::simplify_contour(contour, 2.5 * SCALE as f64);
 }
 

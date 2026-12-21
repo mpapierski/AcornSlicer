@@ -42,9 +42,10 @@ roof, chimney and front purge lines, with the layer slider spanning 1 at
 
 The [source controls](x1c-validation.md#bridge-candidates-and-direction-guides)
 cover the internal bridge threshold, guide intersections, straight
-segments and loop openings. The latest run also includes the
-[short-edge rule](x1c-validation.md#short-solid-segments) evaluated
-on the same 50 parts. This comparison uses the unmodified pinned
+segments and loop openings. The [short-edge rule](x1c-validation.md#short-solid-segments)
+was evaluated on 50 parts. The [55-part follow-up](x1c-validation.md#results-on-55-parts)
+corrected the start of the vote around holes and left both Benchy
+listings byte-identical. This comparison uses the unmodified pinned
 Studio listing. All distances are in millimetres. Positive errors mean
 our listing contains more. Travel and pairs use **Studio routing**.
 
@@ -108,6 +109,40 @@ opposite side, 11.907 mm away. Other loops also got worse. On layer
 A shutdown-template edit reused all 240 layers of bridge candidates,
 bridge areas, narrow strokes, shell seams and path ordering, and the
 flow check. Only one of 1,286 G-code parses ran again.
+
+#### Where the paths still differ
+
+The largest travel errors are +64.201 mm on layer 2, −50.319 mm on
+layer 38, −42.141 mm on layer 73 and −40.525 mm on layer 75. Two
+of these layers show how geometry changes the sequence presented
+to the router.
+
+* **Layer 73.** From the first differing shell through the next island
+  entry, we travel 68.260 mm and Studio travels 110.344 mm. The
+  [span check](../crates/slicer/src/solid/concentric.rs) chooses
+  transverse rows where Studio has a lead, five loops and a centre
+  line. At Y = 126 mm one Studio move runs 0.2945 mm from a lower
+  sparse strand. The nominal beads overlap, but the centre misses
+  the supporting bead by 0.0695 mm.
+* **Layer 75.** The analogous group accounts for −28.287 mm. At
+  Y = 126 mm the two beads have a 0.2475 mm edge gap. Studio's
+  19.660 mm unsupported line exceeds the 14 mm export limit. On
+  the second island another −12.246 mm comes from three loops. The
+  tagged path sorter visits them in our order given our openings,
+  and in Studio's order given Studio's openings. One candidate
+  near Y = 121.625 mm exists in the unsimplified chain. Of 42
+  cyclic starts in both directions, only protecting that point as
+  the first junction keeps it as the opening. The initial traversal
+  of the skeleton remains to be verified.
+
+Four layers account for 11.376 mm² of the 17.260 mm² sparse infill
+disagreement. On layers 182 and 36 the same rows connect to opposite
+neighbours. On layer 54 a straight row in our output takes two
+detours in Studio. On layer 33 Studio fits a single chord across a
+short return. Each pair has the same number of sparse chains. Of
+875 selected turns, none failed the clearance check. These findings
+separate the choice of turn and curve fitting from a global shift
+of the sparse grid.
 
 ### Fitted extrusion
 
