@@ -290,7 +290,7 @@ impl Previous {
             Feature::GapAxes if changed(f) => "Medial axes or extrusion widths",
             Feature::GapPaths if changed(f) => "Gap axes or minimum length",
             Feature::GapCoverage if changed(f) => "Accepted paths",
-            Feature::GapStarts if changed(f) => "Gap paths, wall exits or resolution",
+            Feature::GapStarts if changed(f) => "Gap paths, wall containment, exits or resolution",
             Feature::GapInterior | Feature::Interior if changed(Feature::GapCoverage) => {
                 "Gap coverage"
             }
@@ -372,6 +372,9 @@ impl Previous {
             }
             Feature::InternalBridge if changed(Feature::InternalSpan) => "Internal span",
             Feature::ExternalBridge if changed(Feature::ExternalSpan) => "Air span",
+            Feature::ExternalBridge if old.wall_resolution != r.plan.planning.wall_resolution => {
+                "Wall resolution"
+            }
             Feature::InternalBridge | Feature::ExternalBridge if changed(f) => "Bridge landings",
             Feature::InternalSpan | Feature::ExternalSpan if changed(f) => "Solid fill or previous support",
             Feature::SparseArea | Feature::TopArea | Feature::BottomArea
@@ -590,6 +593,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 };
                 info = info
                     .child(prop_row("Final segments", segments.to_string()))
+                    .child(hint("Closed perimeter gaps start near the enclosing island’s outer wall exit in all routing modes. Ambiguous rings use the nearest wall exit."))
                     .child(hint(fit));
             }
         }
@@ -852,6 +856,10 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                         "Turns split for support",
                         paths.split_turns.to_string(),
                     ))
+                    .when(f == Feature::ExternalBridge, |d| {
+                        let um = r.plan.planning.wall_resolution.max_deviation_um;
+                        d.child(prop_row("Turn tolerance", format!("{um} µm")))
+                    })
                     .when(f == Feature::InternalBridge, |d| {
                         d.child(prop_row("Ends on sparse lines", paths.adjusted_ends.to_string()))
                             .child(prop_row(
@@ -2056,7 +2064,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                         .child(prop_row("Proposed lines", p.lines().to_string()))
                         .child(prop_row("Bridge islands", p.islands().to_string()));
                     if p.fine_islands() > 0 {
-                        info = info.child(prop_row("Islands on 10 nm grid", p.fine_islands().to_string()));
+                        info = info.child(prop_row(
+                            "Islands on 10 nm grid",
+                            p.fine_islands().to_string(),
+                        ));
                     }
                     if p.islands() > 0 {
                         let mut sweeps = p

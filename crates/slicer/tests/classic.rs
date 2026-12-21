@@ -970,3 +970,25 @@ fn studio_routes_tapered_runs_once_without_changing_beads_or_loop_winding() {
         assert_eq!(pieces(&native, LayerId(i)), pieces(&studio, LayerId(i)));
     }
 }
+
+#[test]
+fn opening_a_closed_annular_gap_is_cached_across_all_routes() {
+    use slicer::Routing;
+
+    let s = Slicer::default();
+    let plate = chimney(1.4);
+    let mut options = settings();
+    let initial = slice(&s, &plate, options, 15);
+    let original = &initial.plate.objects[0].gap_paths[4];
+    assert!(original.paths.iter().any(|p| p.from_loop && !p.thin_wall));
+    for routing in [Routing::Studio, Routing::Scanlines, Routing::Shorter] {
+        options.routing = routing;
+        let r = slice(&s, &plate, options, 15);
+        let b = &r.plan.branches[0];
+        assert_eq!(r.run.stats(&b.gap_paths.node).computed, 0);
+        assert_eq!(
+            r.plate.objects[0].gap_paths[4].fingerprint(),
+            original.fingerprint()
+        );
+    }
+}

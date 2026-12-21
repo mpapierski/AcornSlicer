@@ -414,14 +414,14 @@ impl Preparation {
         let external = air_draft
             .zip(&support)
             .zip(&wall_banks)
-            .derive("Air turn contacts", |(spans, walls)| {
+            .derive("Air turn contacts", move |(spans, walls)| {
                 let (draft, banks) = &**spans;
                 (
                     draft.clone(),
-                    (draft.islands() > 0).then(|| (banks.clone(), walls.clone())),
+                    (draft.islands() > 0).then(|| (banks.clone(), walls.clone(), resolution)),
                 )
             })
-            .map(raster::Air(resolution));
+            .map(raster::Air);
         BridgeBranch {
             air_draft,
             candidates,

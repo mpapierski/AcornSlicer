@@ -373,7 +373,7 @@ mod tests {
                 &WallPaths { loops: vec![] },
                 line,
                 line,
-                0,
+                crate::solid::TurnClearance::default(),
                 false,
             )
             .unwrap()

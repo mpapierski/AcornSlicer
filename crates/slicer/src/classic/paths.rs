@@ -2,7 +2,7 @@
 //! Bambu Studio v02.09.02.62, VariableWidth::thick_polyline_to_extrusion_paths_2.
 //! Keep joined width runs in one reversible path until motion planning.
 use super::axis::{Chain, length};
-use crate::{Ring, Segment, WallStart, wall_starts};
+use crate::{Point, Ring, Segment, WallPaths, WallStart, geometry, wall_starts};
 use pipeline::{Artifact, Result, Stage};
 
 #[derive(Default, Hash, Clone, Debug, PartialEq, Eq)]
@@ -72,8 +72,63 @@ pub(super) fn extrusion(mut chain: Chain, extra: i64, thin_wall: bool) -> Option
     })
 }
 
-/// Finalize the object-space geometry after coverage. Closed loops use
-/// nearby wall exits. Open gaps keep their ends and every width transition.
+// GCode::extrude_loop opens gap loops at the last deposited point.
+// In Classic traverse_loops a contour follows all its children and a
+// hole precedes them. Thus the exterior wall finishes an island's normal
+// wall pass. Use that local exit for all routers, before any fill order.
+// A hole around a smaller island must not claim its gap.
+fn exterior(gap: &[Point], walls: &WallPaths) -> Option<usize> {
+    let mut min = gap[0];
+    let mut max = gap[0];
+    for p in gap {
+        for i in 0..2 {
+            min[i] = min[i].min(p[i]);
+            max[i] = max[i].max(p[i]);
+        }
+    }
+    let mut enclosing = Vec::new();
+    for (i, w) in walls.loops.iter().enumerate().filter(|(_, w)| w.depth == 0) {
+        // Reject touches and crossings, including a chord through a concavity.
+        if geometry::edges(&w.points)
+            .filter(|[a, b]| (0..2).all(|k| a[k].max(b[k]) >= min[k] && a[k].min(b[k]) <= max[k]))
+            .any(|a| geometry::edges(gap).any(|b| geometry::closer_than(a, b, 1)))
+        {
+            return None;
+        }
+        if geometry::contains(&w.points, gap[0]) {
+            let area = geometry::twice_area(&w.points);
+            enclosing.push((area.abs(), area.signum(), i));
+        }
+    }
+    enclosing.sort_unstable();
+    // Require a uniquely nested, alternating set of material boundaries.
+    if enclosing.len().is_multiple_of(2)
+        || enclosing.iter().enumerate().any(|(i, &(size, sign, _))| {
+            let expected = if i.is_multiple_of(2) { 1 } else { -1 };
+            sign != expected || (i > 0 && enclosing[i - 1].0 == size)
+        })
+    {
+        return None;
+    }
+    Some(enclosing[0].2)
+}
+
+pub(crate) type GapExits = Option<(Artifact<WallPaths>, Vec<Point>)>;
+
+/// Project wall geometry only on layers where a loop needs opening.
+pub(crate) fn exits(
+    gaps: &GapPaths,
+    walls: &Artifact<WallPaths>,
+    starts: &[WallStart],
+) -> GapExits {
+    gaps.paths
+        .iter()
+        .any(|p| p.points.first() == p.points.last() && p.widths_um.len() >= 3)
+        .then(|| (walls.clone(), starts.iter().map(|s| s.exit).collect()))
+}
+
+/// Finalize object-space geometry after coverage. Open gaps keep their
+/// ends and every width transition.
 #[derive(Hash)]
 pub(crate) struct StartLoops {
     pub gap_um: u32,
@@ -81,13 +136,13 @@ pub(crate) struct StartLoops {
     pub direction: crate::LoopDirection,
 }
 impl Stage for StartLoops {
-    type Input = (Artifact<GapPaths>, Artifact<Vec<WallStart>>);
+    type Input = (Artifact<GapPaths>, GapExits);
     type Output = GapPaths;
     const NAME: &'static str = "Gap starts";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         format!(
-            "Project wall exits · {} µm loop gap · {:?} winding · {} µm open path fit",
+            "Island wall exits · {} µm loop gap · {:?} winding · {} µm open path fit",
             self.gap_um, self.direction, self.resolution_um
         )
     }
@@ -96,20 +151,35 @@ impl Stage for StartLoops {
             top_count: paths.top_count,
             ..Default::default()
         };
-        for p in &paths.paths {
+        for (index, p) in paths.paths.iter().enumerate() {
             if p.points.first() != p.points.last() || p.widths_um.len() < 3 {
                 result.paths.push(super::arcs::fit(p, self.resolution_um));
                 continue;
             }
             let ring = &p.points[..p.widths_um.len()];
-            let (edge, entry) = starts
-                .iter()
-                .map(|s| {
-                    let (i, q) = wall_starts::project(ring, s.exit);
-                    (length(q, s.exit), i, q)
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map_or((0, ring[0]), |(_, i, q)| (i, q));
+            let (walls, exits) = starts.as_ref().ok_or("Missing gap loop exits")?;
+            if walls.loops.len() != exits.len() {
+                return Err("Wall exit count mismatch".into());
+            }
+            let owner = if !p.thin_wall && index < paths.paths.len() - paths.top_count {
+                exterior(ring, walls)
+            } else {
+                None
+            };
+            let (edge, entry) = if let Some(i) = owner {
+                wall_starts::project(ring, exits[i])
+            } else {
+                // Preserve the nearest-wall fallback for thin paths,
+                // top residuals and incomplete or ambiguous containment.
+                exits
+                    .iter()
+                    .map(|&exit| {
+                        let (i, q) = wall_starts::project(ring, exit);
+                        (length(q, exit), i, q)
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map_or((0, ring[0]), |(_, i, q)| (i, q))
+            };
             let start = WallStart::new(ring, edge, entry, self.gap_um, self.direction);
             let mut out = GapPath {
                 thin_wall: p.thin_wall,
@@ -130,6 +200,82 @@ impl Stage for StartLoops {
     }
 }
 
+#[cfg(test)]
+fn square(min: i64, max: i64, hole: bool) -> crate::Wall {
+    let mut points = vec![[min, min], [max, min], [max, max], [min, max]];
+    if hole {
+        points.reverse();
+    }
+    crate::Wall {
+        depth: 0,
+        width_um: 420,
+        points,
+    }
+}
+
+#[test]
+fn gap_owner_follows_islands_inside_holes_and_rejects_ambiguous_contours() {
+    let mut walls = WallPaths {
+        loops: vec![
+            square(4000, 16000, false),
+            square(2000, 18000, true),
+            square(22000, 32000, false),
+            square(0, 20000, false),
+            square(6000, 14000, true),
+        ],
+    };
+    let owner = |a, b| exterior(&square(a, b, false).points, &walls);
+    assert_eq!(owner(1000, 19000), Some(3));
+    assert_eq!(owner(5000, 15000), Some(0));
+    assert_eq!(owner(23000, 31000), Some(2));
+    assert_eq!(owner(3000, 17000), None); // cavity
+    assert_eq!(owner(33000, 34000), None); // no surrounding wall
+    assert_eq!(owner(1000, 2000), None); // touches the hole
+    assert_eq!(owner(1000, 3000), None); // crosses the hole
+    walls.loops.push(square(4500, 15500, false));
+    assert_eq!(exterior(&square(5000, 15000, false).points, &walls), None);
+}
+
+#[test]
+fn closed_perimeter_gap_uses_exterior_exit_even_when_hole_is_nearer() {
+    let walls = Artifact::new(WallPaths {
+        loops: vec![square(1200, 8800, true), square(0, 10000, false)],
+    });
+    let starts = Some((walls.clone(), vec![[8800, 5000], [0, 4000]]));
+    let entry = |thin_wall, top_count| {
+        let mut points = square(900, 9100, false).points;
+        points.push(points[0]);
+        let gaps = Artifact::new(GapPaths {
+            paths: vec![GapPath {
+                thin_wall,
+                from_loop: true,
+                points,
+                widths_um: vec![410; 4],
+            }],
+            top_count,
+        });
+        let stage = StartLoops {
+            gap_um: 60,
+            resolution_um: 0,
+            direction: crate::LoopDirection::Clockwise,
+        };
+        stage.run(&(gaps, starts.clone())).unwrap().paths[0].points[0]
+    };
+    assert_eq!(entry(false, 0), [900, 4000]);
+    assert_eq!(entry(true, 0), [9100, 5000]); // thin wall
+    assert_eq!(entry(false, 1), [9100, 5000]); // top residual
+    let open = GapPaths {
+        paths: vec![GapPath {
+            thin_wall: false,
+            from_loop: false,
+            points: vec![[0, 0], [1000, 0]],
+            widths_um: vec![400],
+        }],
+        top_count: 0,
+    };
+    assert!(exits(&open, &walls, &[]).is_none());
+}
+
 #[test]
 fn reversed_gap_retains_each_source_width_across_the_clipped_seam() {
     let path = GapPath {
@@ -143,13 +289,16 @@ fn reversed_gap_retains_each_source_width_across_the_clipped_seam() {
             paths: vec![path],
             top_count: 0,
         }),
-        Artifact::new(vec![WallStart {
-            edge: 0,
-            entry: [1000, -100],
-            exit: [1000, -100],
-            segments: 4,
-            reversed: false,
-        }]),
+        Some((
+            Artifact::new(WallPaths {
+                loops: vec![crate::Wall {
+                    depth: 0,
+                    width_um: 420,
+                    points: vec![[-500, -100], [2500, -100], [2500, 1200], [-500, 1200]],
+                }],
+            }),
+            vec![[1000, -100]],
+        )),
     );
     let result = StartLoops {
         gap_um: 60,

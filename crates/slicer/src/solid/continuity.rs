@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Preserve the generated paths as a fallback. Only a complete, isolated
 //! pass can be replaced. No links between passes, islands or closed loops.
-use super::{SolidPath, SolidPaths};
+use super::{SolidPath, SolidPaths, TurnClearance};
 use crate::{
     Direction, Regions, Ring, WallPaths,
     bead::Line,
@@ -136,7 +136,7 @@ pub(super) fn build(
     walls: &LayerPort<WallPaths>,
     first: Line,
     normal: Line,
-    allowance: [i64; 2],
+    allowance: [TurnClearance; 2],
 ) -> LayerPort<SolidPaths> {
     let empty;
     let sub_top = match sub_top {
@@ -192,14 +192,17 @@ impl Stage for BottomRows {
 }
 
 #[derive(Hash)]
-struct BottomTurns(Line, i64);
+struct BottomTurns(Line, TurnClearance);
 impl Stage for BottomTurns {
     type Input = (Artifact<SolidDraft>, Option<Artifact<WallPaths>>);
     type Output = crate::InfillPaths;
     const NAME: &'static str = "Bottom turns";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
-        format!("Monotonic · {} · inset contour turns", self.0)
+        format!(
+            "Monotonic · {} · inset contour turns · {} µm fit",
+            self.0, self.1.fit_um
+        )
     }
     fn run(&self, (draft, walls): &Self::Input) -> Result<crate::InfillPaths> {
         let paths = Connect(self.0, self.1).run(&(draft.clone(), None, walls.clone(), None))?;
@@ -228,7 +231,7 @@ pub(crate) fn bottom(
     axis: &LayerPort<Direction>,
     walls: &LayerPort<WallPaths>,
     lines: [Line; 2],
-    allowance: [i64; 2],
+    allowance: [TurnClearance; 2],
 ) -> (LayerPort<SolidDraft>, LayerPort<crate::InfillPaths>) {
     let draft = area
         .zip(axis)
@@ -249,7 +252,7 @@ pub(crate) fn bottom(
 }
 
 #[derive(Hash)]
-struct Connect(Line, i64);
+struct Connect(Line, TurnClearance);
 
 impl Stage for Connect {
     type Input = (
@@ -260,9 +263,12 @@ impl Stage for Connect {
     );
     type Output = SolidPaths;
     const NAME: &'static str = "Solid continuity";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
-        format!("{} · single-bead strips · inset contour turns", self.0)
+        format!(
+            "{} · single-bead strips · inset contour turns · {} µm fit",
+            self.0, self.1.fit_um
+        )
     }
     fn run(&self, (draft, interior, walls, sub_top): &Self::Input) -> Result<SolidPaths> {
         let Some(walls) = walls else {
@@ -473,7 +479,7 @@ mod tests {
                 .unwrap(),
         );
         let build = |loops| {
-            BottomTurns(LINE, 0)
+            BottomTurns(LINE, TurnClearance::default())
                 .run(&(draft.clone(), Some(Artifact::new(WallPaths { loops }))))
                 .unwrap()
         };
@@ -507,7 +513,7 @@ mod tests {
                 .unwrap();
             let generated = draft.raw.paths.len();
             let walls = Artifact::new(WallPaths { loops: vec![] });
-            let paths = BottomTurns(LINE, 0)
+            let paths = BottomTurns(LINE, TurnClearance::default())
                 .run(&(Artifact::new(draft), Some(walls)))
                 .unwrap();
             assert_eq!(paths.runs.len(), 2);
@@ -552,8 +558,11 @@ mod tests {
                 Some(Artifact::new(WallPaths { loops: vec![] })),
                 None,
             );
-            let connected = Connect(LINE, 0).run(&input).unwrap();
-            assert_eq!(connected, Connect(LINE, 0).run(&input).unwrap());
+            let connected = Connect(LINE, TurnClearance::default()).run(&input).unwrap();
+            assert_eq!(
+                connected,
+                Connect(LINE, TurnClearance::default()).run(&input).unwrap()
+            );
             assert!(connected.paths.len() < input.0.raw.paths.len() / 2);
             let mut widths = std::collections::BTreeSet::new();
             for path in &connected.paths {

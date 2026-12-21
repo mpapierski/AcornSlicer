@@ -29,7 +29,7 @@ impl Sweep {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Id {
     row: usize,
     index: usize,
@@ -76,6 +76,8 @@ struct Graph {
     rings: Vec<Ring>,
     n_outer: usize,
     strokes: Vec<Stroke>,
+    // Only the accepted replacements for otherwise vetoed solid turns.
+    fitted: std::collections::BTreeMap<(Id, Id), Ring>,
 }
 
 struct Landing<'a> {
@@ -89,6 +91,7 @@ struct Turns<'a> {
     max_step: i64,
     limit: Option<f64>,
     allowance: i64,
+    fit_um: u32,
     same_row: bool,
     monotonic: bool,
 }
@@ -123,6 +126,7 @@ pub(super) fn walk_sparse(
         max_step: (step + 999) / 1000,
         limit: stage.limit(),
         allowance: stage.overlap_um + i64::from(stage.deviation_um),
+        fit_um: 0,
         same_row: true,
         monotonic: false,
     };
@@ -169,6 +173,7 @@ pub(crate) fn bridge_turns(
         max_step: fitted.pitch_um + 1,
         limit: None,
         allowance: 0,
+        fit_um: 0,
         same_row: true,
         monotonic: false,
     };
@@ -212,7 +217,7 @@ pub(crate) fn fitted_turns(
     walls: &WallPaths,
     nominal: Line,
     fitted: Line,
-    allowance: i64,
+    clearance: crate::solid::TurnClearance,
     monotonic: bool,
 ) -> Result<ConnectedInfill> {
     // Fill.cpp 799–811 reads Fill::spacing before assigning the island's
@@ -224,7 +229,8 @@ pub(crate) fn fitted_turns(
         line: fitted,
         max_step: fitted.pitch_um + 1,
         limit: None,
-        allowance: allowance + (fitted.pitch_um - nominal.pitch_um) / 2,
+        allowance: clearance.allowance_um + (fitted.pitch_um - nominal.pitch_um) / 2,
+        fit_um: clearance.fit_um,
         same_row: true,
         monotonic,
     };
@@ -283,7 +289,7 @@ fn walk_offsets(
     rings.extend(inside.into_iter().filter(significant));
     let (mut graph, sweep) = prepare(clips, rings, n_outer, scale);
     graph.sparse_strokes()?;
-    graph.link(&turns, sweep, walls);
+    graph.link(&turns, sweep, walls)?;
     if turns.monotonic {
         Ok(graph.monotonic(sweep, turns.line.width_um))
     } else {
@@ -351,12 +357,13 @@ pub(crate) fn solid_turns(
             max_step: line.pitch_um + 1,
             limit: Some(3. * line.pitch_um as f64),
             allowance: tolerance,
+            fit_um: 0,
             same_row: false,
             monotonic: false,
         },
         sweep,
         walls,
-    );
+    )?;
     let mut paths = graph.walk(sweep, line.width_um, None);
     paths.chains.extend(untouched);
     Ok(
@@ -395,6 +402,7 @@ fn prepare(rows: Rows<'_>, mut rings: Regions, n_outer: usize, scale: i64) -> (G
         rings,
         n_outer,
         strokes: Vec::new(),
+        fitted: Default::default(),
     };
     graph.crossings();
     if scale != 1 {
@@ -553,6 +561,18 @@ impl Graph {
             .chain(std::iter::once(self.point(to)))
     }
 
+    // LayerRegion::simplify_path projects curves only after scheduling.
+    // Keep contour costs on the original links and always emit the actual
+    // path that passed the wall check.
+    fn append_turn(&self, path: &mut Ring, from: Id, to: Id, right: bool) {
+        if let Some(curve) = self.fitted.get(&(from, to)) {
+            path.extend_from_slice(curve);
+        } else {
+            path.push(self.point(from));
+            path.extend(self.arc(from, to, right));
+        }
+    }
+
     fn length(&self, from: Id, to: Id, right: bool) -> f64 {
         let mut p = self.point(from);
         self.arc(from, to, right)
@@ -625,7 +645,7 @@ impl Graph {
         Some(Link { to, quality })
     }
 
-    fn link(&mut self, turns: &Turns, sweep: Sweep, walls: &WallPaths) {
+    fn link(&mut self, turns: &Turns, sweep: Sweep, walls: &WallPaths) -> Result<()> {
         for row in 0..self.rows.len() {
             for index in 0..self.rows[row].hits.len() {
                 let from = Id { row, index };
@@ -656,7 +676,7 @@ impl Graph {
                         link.quality = Quality::TooLong;
                     } else if self.hit(from).stroke.is_some()
                         && self.hit(link.to).stroke.is_some()
-                        && !self.clear_walls(from, link.to, right, turns, sweep, walls)
+                        && !self.clear_walls(from, link.to, right, turns, sweep, walls)?
                     {
                         link.quality = Quality::Invalid;
                     }
@@ -677,25 +697,22 @@ impl Graph {
                 }
             }
         }
+        Ok(())
     }
 
-    // Local geometry guard. This slicer can simplify the already printed
-    // walls independently of the mask. Veto a link if that shifted a wall
-    // into the connector, without replacing the link with a chord.
+    // The projected wall can approach a connector more closely than the
+    // polygon that generated the infill. Check the actual printable chords.
     fn clear_walls(
-        &self,
+        &mut self,
         from: Id,
         to: Id,
         right: bool,
         turns: &Turns,
         sweep: Sweep,
         walls: &WallPaths,
-    ) -> bool {
-        let mut start = sweep.object(self.point(from));
-        self.arc(from, to, right).all(|p| {
-            let end = sweep.object(p);
-            let edge = [start, end];
-            start = end;
+    ) -> Result<bool> {
+        let clear = |[a, b]: Segment| {
+            let edge = [sweep.object(a), sweep.object(b)];
             walls.loops.iter().all(|w| {
                 let combined = (w.width_um + turns.line.width_um + 1) / 2;
                 let spacing = combined - (turns.line.width_um - turns.line.pitch_um);
@@ -705,10 +722,59 @@ impl Graph {
                     .max((w.width_um.max(turns.line.width_um) + 1) / 2);
                 geometry::edges(&w.points).all(|wall| !geometry::closer_than(edge, wall, gap))
             })
-        })
+        };
+        let mut start = self.point(from);
+        if self.arc(from, to, right).all(|end| {
+            let edge = [start, end];
+            start = end;
+            clear(edge)
+        }) {
+            return Ok(true);
+        }
+
+        // Studio's LayerRegion::simplify_path fits solid fill as well as
+        // walls. If the polygonal turn failed, try a single complete arc
+        // between adjacent rows. Preserve both crossings and require the
+        // projected chords to pass the same wall and material checks.
+        if turns.fit_um == 0
+            || 2 * i64::from(turns.fit_um) >= turns.line.width_um
+            || from.row.abs_diff(to.row) != 1
+        {
+            return Ok(false);
+        }
+        let mut points = vec![self.point(from)];
+        points.extend(self.arc(from, to, right));
+        points.dedup();
+        let reverse = from.row > to.row;
+        if reverse {
+            points.reverse();
+        }
+        let tolerance = f64::from(turns.fit_um);
+        let arcs = crate::classic::wall_arcs(&points, tolerance);
+        let [arc] = arcs.as_slice() else {
+            return Ok(false);
+        };
+        if arc.start != 0 || arc.end + 1 != points.len() {
+            return Ok(false);
+        }
+        let Some(mut path) = arc.chords(&points, tolerance) else {
+            return Ok(false);
+        };
+        if !path
+            .array_windows()
+            .all(|&[a, b]| a[0] < b[0] && clear([a, b]))
+            || !geometry::covers_path(&self.rings[..self.n_outer], &path)?
+        {
+            return Ok(false);
+        }
+        if reverse {
+            path.reverse();
+        }
+        self.fitted.insert((from, to), path);
+        Ok(true)
     }
 
-    // Use the very same arc for region costing and deposition.
+    // Only the validated turns can be deposited.
     fn turn_side(&self, from: Id, to: Id) -> Option<bool> {
         self.hit(from)
             .links
@@ -776,7 +842,11 @@ impl Graph {
             |a, back, b, next| {
                 let from = endpoint(a, !back);
                 let to = endpoint(b, next);
+                // montonous_region_path_length prices valid contour
+                // links before arc fitting. Keep the free-end transfer
+                // cost when only a later projection restores continuity.
                 self.turn_side(from, to)
+                    .filter(|_| !self.fitted.contains_key(&(from, to)))
                     .map(|side| self.length(from, to, side) as f32)
             },
         );
@@ -802,8 +872,7 @@ impl Graph {
                 .map(|&(j, back)| self.strokes[j].ends[usize::from(back)]);
             let turn = next.and_then(|to| self.turn_side(from, to).map(|right| (right, to)));
             if let Some((right, to)) = turn {
-                path.push(self.point(from));
-                path.extend(self.arc(from, to, right));
+                self.append_turn(&mut path, from, to, right);
                 result.turns += 1;
             } else {
                 path.push(row.anchors[1 - entry]);
@@ -919,12 +988,12 @@ impl Graph {
                     enter = to;
                     continue;
                 }
-                path.push(self.point(from));
                 if quality == Quality::TooLong {
+                    path.push(self.point(from));
                     finish(&mut result, path, sweep);
                     path = vec![self.point(to)];
                 } else {
-                    path.extend(self.arc(from, to, right));
+                    self.append_turn(&mut path, from, to, right);
                     result.turns += 1;
                 }
                 enter = to;
@@ -962,6 +1031,7 @@ fn straight_turns_on_either_bank_of_a_sloping_hole_break_ties_before_projection(
             rings: vec![hole.clone()],
             n_outer: 0,
             strokes: vec![],
+            fitted: Default::default(),
         };
         graph.crossings();
         [0, 1].map(|index| {
@@ -973,4 +1043,81 @@ fn straight_turns_on_either_bank_of_a_sloping_hole_break_ties_before_projection(
     assert_eq!(compare(1000), [false, false]);
     // A genuinely shorter turn still wins.
     assert_eq!(compare(900), [true, true]);
+}
+
+#[test]
+fn fitted_solid_return_rechecks_printed_chords_and_can_be_reversed() {
+    // The short wall is 319 µm from a polygonal return. Projecting
+    // through the three crossings bows the return slightly away from it.
+    let turn = |fit_um, wall_y, reverse, cutout| {
+        let outer = vec![[-500, -600], [900, -600], [900, 600], [-500, 600]];
+        let inset = vec![[-100, -5], [200, 10], [500, -5], [500, 400], [-100, 400]];
+        let mut rings = vec![outer];
+        if cutout {
+            rings.push(vec![[75, 6], [75, 15], [125, 15], [125, 6]]);
+        }
+        let mut graph = Graph {
+            rows: [0, 400].map(|x| Row { x, hits: vec![] }).into(),
+            n_outer: rings.len(),
+            rings: {
+                rings.push(inset);
+                rings
+            },
+            strokes: vec![],
+            fitted: Default::default(),
+        };
+        graph.crossings();
+        let sweep = Sweep { vertical: true };
+        let wall = [[100, -600], [110, -600], [110, wall_y], [100, wall_y]];
+        let walls = WallPaths {
+            loops: vec![crate::Wall {
+                points: wall.map(|p| sweep.object(p)).to_vec(),
+                depth: 1,
+                width_um: 400,
+            }],
+        };
+        let turns = Turns {
+            landing: None,
+            line: Line {
+                width_um: 400,
+                pitch_um: 400,
+            },
+            max_step: 401,
+            limit: None,
+            allowance: 78,
+            fit_um,
+            same_row: true,
+            monotonic: false,
+        };
+        let [from, to] = if reverse { [1, 0] } else { [0, 1] }.map(|row| Id { row, index: 1 });
+        if !graph
+            .clear_walls(from, to, !reverse, &turns, sweep, &walls)
+            .unwrap()
+        {
+            return None;
+        }
+        let mut result = Vec::new();
+        graph.append_turn(&mut result, from, to, !reverse);
+        assert!(
+            result
+                .array_windows()
+                .all(|edge| geometry::edges(&wall).all(|w| !geometry::closer_than(*edge, w, 320)))
+        );
+        Some(result)
+    };
+    assert!(turn(0, -314, false, false).is_none());
+    let path = turn(12, -314, false, false).unwrap();
+    assert_eq!(path.first(), Some(&[0, 0]));
+    assert_eq!(path.last(), Some(&[400, 0]));
+    assert!(path.len() > 3);
+    assert_eq!(
+        path,
+        turn(12, -314, true, false)
+            .unwrap()
+            .into_iter()
+            .rev()
+            .collect::<Ring>()
+    );
+    assert!(turn(12, -312, false, false).is_none());
+    assert!(turn(12, -314, false, true).is_none());
 }

@@ -1251,10 +1251,13 @@ impl Slicer {
             });
             let allowance = [true, false].map(|first| {
                 if covered.is_some() && strength.walls > 0 {
-                    overlap(first).extension()
-                        + i64::from(planning.wall_resolution.max_deviation_um)
+                    let resolution = planning.wall_resolution.max_deviation_um;
+                    solid::TurnClearance {
+                        allowance_um: overlap(first).extension() + i64::from(resolution),
+                        fit_um: wall_contours.as_ref().map_or(0, |_| resolution),
+                    }
                 } else {
-                    0
+                    solid::TurnClearance::default()
                 }
             });
             let solids = solid::SolidOptions {
@@ -1527,11 +1530,16 @@ impl Slicer {
                 .clone()
                 .unwrap_or_else(|| starts.context("Regular walls", |_, _| WallBeads::default()));
             let gap_paths = if gap_fill.is_some() || top_raster.is_some() {
-                let port = raw_gaps.zip(&starts).map(classic::StartLoops {
-                    resolution_um: planning.wall_resolution.max_deviation_um,
-                    gap_um,
-                    direction: planning.loop_direction,
-                });
+                let port = raw_gaps
+                    .zip(&walls.zip(&starts))
+                    .derive("Gap wall exits", |(gaps, source)| {
+                        (gaps.clone(), classic::exits(gaps, &source.0, &source.1))
+                    })
+                    .map(classic::StartLoops {
+                        resolution_um: planning.wall_resolution.max_deviation_um,
+                        gap_um,
+                        direction: planning.loop_direction,
+                    });
                 reads.bind(&port.node, [SeamGap, WallResolution]);
                 port
             } else {

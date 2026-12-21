@@ -15,6 +15,116 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Fitted Classic walls and monotonic regions
+
+The matched [240-layer listing](#3dbenchy-on-the-x1-carbon) is unchanged.
+The previous column uses [the previous Studio routing run](#wall-support-projected-shells-and-fitted-bridge-flow).
+Shorter travel remains the default. The Studio routing column uses
+`SLICER_COMPARE_STUDIO_ROUTING=1`. All lengths exclude startup and shutdown.
+
+| Model body | Previous | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path, mm | 119,054.65 | 119,048.26 | 119,048.26 | 119,052.25 |
+| Filament, mm | 3,860.25 | 3,860.22 | 3,860.22 | 3,861.36 |
+| Travel, mm | 28,673.48 | 27,590.79 | 28,604.05 | 28,730.06 |
+| Retraction pairs | 2,213 | 2,162 | 2,212 | 2,199 |
+| Sum of absolute layer travel errors, mm | 1,120.11 | 4,137.07 | 1,089.56 | 0 |
+| Sum of absolute layer retraction errors | 72 | 277 | 67 | 0 |
+
+The nominal deposited footprint IoU rose from 99.708% to **99.790%**.
+The area present in only one listing fell from 139.74 to **100.66 mm²**,
+with 44.35 mm² unique to our paths and 56.31 mm² unique to Studio.
+Shared material assigned different features fell from 7.39 to **1.03 mm²**.
+Feature footprints can overlap. The differences below use our Studio
+routing run minus Bambu Studio.
+
+| Feature | Footprint IoU | Extruding path Δ, mm | Filament Δ, mm |
+| --- | ---: | ---: | ---: |
+| Outer wall | 99.554% | −7.09 | −0.217 |
+| Inner wall | 99.710% | −1.45 | −0.046 |
+| Overhang wall | 96.832% | +5.70 | +0.189 |
+| Gap infill | 99.416% | +3.37 | −0.101 |
+| Bridge | 99.236% | −16.77 | −1.022 |
+| Floating vertical shell | 98.077% | +17.36 | +0.016 |
+| Internal solid infill | 99.283% | −4.62 | +0.052 |
+| Sparse infill | 99.528% | +0.64 | +0.021 |
+| Bottom surface | 99.065% | −1.52 | −0.045 |
+| Top surface | 99.935% | +0.39 | +0.015 |
+
+The net path difference grew from +2.397 to −3.988 mm and the filament
+difference from −1.111 to −1.138 mm. Counting the magnitudes separately
+on each layer gives **111.198 mm** of path and **3.616 mm** of filament.
+Counting by layer and feature gives **135.664 mm** and **4.705 mm**,
+down from 170.126 and 5.773. The [comparison reader](../crates/profiles/examples/compare_x1c/geometry.rs)
+reports both under `geometry.sum_absolute_errors`. Most of the net
+filament shortfall comes from bridges. The [contact difference](#remaining-bridge-contact-difference)
+on layer 20 still accounts for 16.153 mm of missing bridge path and
+7.249 mm² of bridge disagreement.
+
+Travel moved farther below Studio (−56.57 to −126.01 mm) even as the
+sum of absolute layer errors improved. The largest differences are now
+layers 38 (−50.81 mm), 73 (−42.15 mm) and 3 (−33.12 mm). Layer 38
+also has 11.18 mm less floating shell. Overhang wall and gap footprints
+regressed by 0.31 and 0.12 mm² respectively.
+
+* **Walls.** [Support cuts](../crates/slicer/src/overhang/seams.rs)
+  on the raw wall are shared by seam selection and
+  [Classic curve fitting](../crates/slicer/src/resolution.rs).
+  [Studio's fitter](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ArcFitter.cpp#L97-L148)
+  finds arcs before simplifying the remaining straight pieces. Each
+  accepted interval retains its endpoints, centre, sweep and source
+  indices. Support still requires contact on the actual printable chords.
+  The [independent wall check](../crates/profiles/examples/compare_x1c/curves.rs)
+  measured 7,035 fitted intervals with a maximum displacement of
+  11.996 µm, within the 12 µm limit. Inner and outer footprint
+  disagreement fell from 202.16 to 100.06 mm² combined. The cost of
+  using straight moves for these curves is **94,003 wall moves** here,
+  up from 57,977, versus 30,212 in Studio with native arcs. New chords
+  are at least 0.1 mm long before downstream cuts. Wall moves below
+  that length fell from 3,048 to 2,511, versus 2,808 in Studio.
+* **Shell contact.** The [mesh intersection](../crates/mesh/src/slice.rs)
+  uses [Studio's local origin](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Model.cpp#L3527)
+  before scaling, then restores the integer displacement. This changed
+  the sparse boundary below layer 46. Shared material with different
+  roles there fell from 5.969 to 0.007 mm² at the same contact tolerance.
+* **Bridges.** [Air bridge ownership](../crates/slicer/src/bridge/candidates/air.rs)
+  preserves fine boundaries through growth and clipping. The
+  [contested bank pass](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/LayerRegion.cpp#L519-L563)
+  subtracts claims across all steps before assigning the remainder.
+  [Turn simplification](../crates/slicer/src/bridge/raster.rs) follows
+  landing checks. Internal row limits also retain the 10 nm grid.
+  Bridge footprint disagreement fell from 21.764 to 14.970 mm². Layer
+  2 improved from 4.249 to 1.222 mm² and layer 189 from 3.799 to 0.118 mm².
+* **Ordering and continuity.** The [monotonic search](../crates/slicer/src/skin/traversal/ant.rs)
+  uses inner crossings, turn costs and [Studio's seeded search](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp#L3255-L3873).
+  In a separate check its orders and orientations matched the C++ routine
+  for 2,500 generated region graphs. Above 256 regions the linear-space
+  fallback bounds memory. On adjacent bottom and internal solid rows a
+  single fitted turn can replace a rejected contour only if all chords
+  clear the walls and remain in the fill. Closed perimeter gaps use the
+  enclosing exterior wall exit as a shared approximation of Studio's
+  [nozzle position](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L6576-L6585).
+  This keeps deposited geometry independent of the selected route.
+
+#### Independent checks on the fitted paths
+
+Both files contain the same **133,200 deposits** by layer, feature, width
+and path. The file-only comparisons reproduced footprint totals, absolute
+errors, travel and retractions. The independent scripts found no detached
+or cantilever layers, no missed contacts on **1,526 bridge moves**, no
+unsupported samples above 10 mm/s and 239 layer changes in both files.
+A separate pair of offset hollow parts passed on all 20 layers with
+17,690 deposits. The Benchy replay still reports 440 opaque firmware
+effects. These are offline checks only.
+
+Editing shutdown reused all 240 layers of support cuts, wall fits,
+bridge areas, air turns, bottom turns and path order. Parsing and replay
+each recomputed one of 1,276 blocks. On a two-pier beam changing wall
+resolution from 6 to 12 µm reused all draft layers, reran one air turn
+layer and reused everything on undo. The workspace, comparison example and
+cold/warm Benchy run passed 621 test executions. Clippy passed for
+all targets with warnings denied.
+
 ### Wall support, projected shells and fitted bridge flow
 
 The [reference above](#3dbenchy-on-the-x1-carbon) covers the same 240

@@ -109,6 +109,71 @@ impl Summary {
     }
 }
 
+/// Keep net totals and absolute residuals separate. A missing strand at
+/// one height cannot cancel an extra strand at another height, nor can
+/// excess infill cancel a missing wall when grouping by feature.
+#[derive(Default)]
+struct AbsoluteErrors {
+    path_nm: u128,
+    filament_nm: u128,
+    feature_path_nm: u128,
+    feature_filament_nm: u128,
+    travel_mm: f64,
+    retractions: u64,
+}
+
+impl AbsoluteErrors {
+    fn include(
+        &mut self,
+        layer: &Summary,
+        index: usize,
+        ours: &Value,
+        studio: &Value,
+    ) -> Result<(), String> {
+        let n = index.to_string();
+        let incoming = |motion: &Value| -> Result<(f64, u64), String> {
+            // A layer with no moving deposits has no incoming transfer.
+            let Some(v) = motion["gaps"]["by_destination_layer"].get(&n) else {
+                return Ok((0., 0));
+            };
+            Ok((
+                v["travel_mm"].as_f64().ok_or("Missing incoming travel")?,
+                v["retractions"]
+                    .as_u64()
+                    .ok_or("Missing incoming retractions")?,
+            ))
+        };
+        let (a, x) = incoming(ours)?;
+        let (b, y) = incoming(studio)?;
+        self.travel_mm += (a - b).abs();
+        self.retractions += x.abs_diff(y);
+        let all = &layer.all;
+        self.path_nm += u128::from(all.ours.path_nm.abs_diff(all.bambu.path_nm));
+        self.filament_nm += u128::from(all.ours.filament_nm.abs_diff(all.bambu.filament_nm));
+        for m in layer.roles.values() {
+            self.feature_path_nm += u128::from(m.ours.path_nm.abs_diff(m.bambu.path_nm));
+            self.feature_filament_nm +=
+                u128::from(m.ours.filament_nm.abs_diff(m.bambu.filament_nm));
+        }
+        Ok(())
+    }
+
+    fn value(self) -> Value {
+        json!({
+            "by_layer": {
+                "path_mm": self.path_nm as f64 / 1e6,
+                "filament_mm": self.filament_nm as f64 / 1e6,
+                "incoming_travel_mm": self.travel_mm,
+                "incoming_retractions": self.retractions,
+            },
+            "by_layer_and_feature": {
+                "path_mm": self.feature_path_nm as f64 / 1e6,
+                "filament_mm": self.feature_filament_nm as f64 / 1e6,
+            }
+        })
+    }
+}
+
 // Cross-check the independent motion report so a parser or feature boundary
 // change cannot silently drop a portion of one listing.
 fn check(usage: Usage, motion: &Value) -> Result<(), String> {
@@ -146,6 +211,7 @@ pub(super) fn compare(
         return Err(format!("Layer {n} is outside 1..={}", run.value.len()));
     }
     let mut totals = Summary::default();
+    let mut errors = AbsoluteErrors::default();
     let mut layers = Vec::with_capacity(run.value.len());
     for (i, delta) in run.value.iter().enumerate() {
         let id = LayerId(i);
@@ -156,6 +222,7 @@ pub(super) fn compare(
             .layer_output(&plan.reference.deposits, id)
             .ok_or("Missing reference deposits")?;
         let layer = Summary::layer(delta, ours, studio);
+        errors.include(&layer, i + 1, candidate_motion, studio_motion)?;
         totals.include(&layer);
         let mut value = layer.value(draw.contains(&(i + 1)).then_some(delta));
         value["layer"] = json!(i + 1);
@@ -173,6 +240,7 @@ pub(super) fn compare(
     Ok(json!({
         "basis":"Nominal XY footprints in plate coordinates, by emitted FEATURE and LINE_WIDTH",
         "totals":totals.value(None),
+        "sum_absolute_errors":errors.value(),
         "layers":layers,
     }))
 }
@@ -208,6 +276,13 @@ G1 X4 E.6";
     };
     let g = run(&[2]).unwrap();
     let total = &g["totals"]["all"];
+    let errors = &g["sum_absolute_errors"];
+    assert_eq!(errors["by_layer"]["path_mm"], 0.);
+    assert_eq!(errors["by_layer"]["filament_mm"], 0.3);
+    assert_eq!(errors["by_layer_and_feature"]["path_mm"], 8.);
+    assert_eq!(errors["by_layer_and_feature"]["filament_mm"], 1.1);
+    assert_eq!(errors["by_layer"]["incoming_travel_mm"], 0.);
+    assert_eq!(errors["by_layer"]["incoming_retractions"], 0);
     assert_eq!(total["iou"], 1.);
     assert_eq!(total["filament_delta_mm"], 0.3);
     assert_eq!(total["shared_different_roles_mm2"], total["shared_mm2"]);
@@ -230,4 +305,27 @@ G1 X4 E.6";
     assert!(layers[1]["roles"]["Wall"]["polygons_um"]["only_ours"].is_array());
     assert!(run(&[0]).is_err());
     assert!(run(&[3]).is_err());
+}
+
+#[test]
+fn absolute_errors_preserve_opposite_differences_on_separate_layers() {
+    let motion = json!({"gaps":{"by_destination_layer":{
+        "1":{"travel_mm":10.25,"retractions":1},
+        "2":{"travel_mm":1.25,"retractions":0}
+    }}});
+    let other = json!({"gaps":{"by_destination_layer":{
+        "1":{"travel_mm":1.25,"retractions":0},
+        "2":{"travel_mm":10.25,"retractions":1}
+    }}});
+    let mut layer = Summary::default();
+    layer.all.ours.path_nm = 2_500_000;
+    layer.all.bambu.path_nm = 1_000_000;
+    let mut errors = AbsoluteErrors::default();
+    errors.include(&layer, 1, &motion, &other).unwrap();
+    std::mem::swap(&mut layer.all.ours, &mut layer.all.bambu);
+    errors.include(&layer, 2, &motion, &other).unwrap();
+    let result = errors.value();
+    assert_eq!(result["by_layer"]["path_mm"], 3.);
+    assert_eq!(result["by_layer"]["incoming_travel_mm"], 18.);
+    assert_eq!(result["by_layer"]["incoming_retractions"], 2);
 }

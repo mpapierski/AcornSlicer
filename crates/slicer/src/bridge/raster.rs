@@ -250,26 +250,27 @@ impl Stage for SpanLines {
 }
 
 #[derive(Hash)]
-pub(super) struct Air(pub u32);
+pub(super) struct Air;
 impl Stage for Air {
     type Input = (
         Artifact<BridgeDraft>,
         Option<(
             Artifact<Regions>,
             Artifact<pipeline::Window<crate::WallPaths>>,
+            u32,
         )>,
     );
     type Output = BridgePaths;
     const NAME: &'static str = "Air bridge turns";
     const VERSION: u32 = 5;
     fn settings(&self) -> String {
-        format!("Supported turns · {} µm resolution", self.0)
+        "Supported turns · path simplification".into()
     }
     fn run(&self, (draft, support): &Self::Input) -> Result<BridgePaths> {
-        let Some((banks, walls)) = support else {
+        let Some((banks, walls, resolution)) = support else {
             return Ok(BridgePaths::default());
         };
-        draft.connect(banks, self.0, |p, width| {
+        draft.connect(banks, *resolution, |p, width| {
             supported(p, banks)
                 || [-1, 0].into_iter().any(|offset| {
                     walls

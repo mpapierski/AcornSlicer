@@ -376,11 +376,12 @@ fn partition(group: &mut [Span], envelope: &FinePolygons, pitch: i64) -> Result<
     let extent = |i: usize| (hi[i] - lo[i]) as f64 / FinePolygons::UNITS_PER_UM as f64;
     let limit = (extent(0).hypot(extent(1)) / step).ceil() as usize + 1;
     let mut taken = empty();
+    let mut claimed = vec![vec![]; group.len()];
     for k in 1..=limit {
         // Recompute the reach from each original body on every step,
         // keeping only the preceding reach and this step's earlier claims.
         let mut next = empty();
-        for (span, (body, candidate)) in group.iter_mut().zip(&fronts) {
+        for (strips, (body, candidate)) in claimed.iter_mut().zip(&fronts) {
             if candidate.is_empty() {
                 continue;
             }
@@ -388,7 +389,7 @@ fn partition(group: &mut [Span], envelope: &FinePolygons, pitch: i64) -> Result<
                 .round_grow(k as f64 * step, 10.)?
                 .intersection(candidate)?;
             if !reach.is_empty() {
-                span.area = span.area.union(&reach.difference(&taken)?)?;
+                strips.push(reach.difference(&taken)?.grid());
                 taken = taken.union(&reach)?;
                 next = next.union(&reach)?;
             }
@@ -401,7 +402,9 @@ fn partition(group: &mut [Span], envelope: &FinePolygons, pitch: i64) -> Result<
             return Err("Could not partition bridge anchors".into());
         }
     }
-    group[0].area = group[0].area.union(&contest.difference(&taken)?)?;
+    for (span, strips) in group.iter_mut().zip(complete_claims(&contest, claimed)?) {
+        span.area = span.area.union(&strips)?;
+    }
 
     // Reassign a detached patch only if another group's connected area
     // touches it within Studio's 0.01 mm tolerance.
@@ -431,6 +434,20 @@ fn partition(group: &mut [Span], envelope: &FinePolygons, pitch: i64) -> Result<
         group[owner].area = group[owner].area.union(&part)?;
     }
     Ok(())
+}
+
+// The last reach determines when to stop. Rounded offsets may retreat
+// along an edge, so only strips unclaimed across *all* steps are residual.
+fn complete_claims(
+    contest: &FinePolygons,
+    mut claimed: Vec<Vec<geometry::FineRegions>>,
+) -> Result<Vec<FinePolygons>> {
+    let all = geometry::FineRegions::combine(claimed.iter().flatten().cloned().collect());
+    claimed[0].push(contest.difference(&all.polygons())?.grid());
+    Ok(claimed
+        .into_iter()
+        .map(|strips| geometry::FineRegions::combine(strips).polygons())
+        .collect())
 }
 
 #[cfg(test)]
@@ -586,6 +603,21 @@ mod tests {
         fill.sparse = Artifact::default();
         fill.internal = Some(Artifact::new(banks));
         assert_eq!(axis(&fill), BridgeDirection(90_000));
+    }
+
+    #[test]
+    fn a_retreating_front_cannot_return_an_earlier_strip_as_residual() {
+        let bank = |lo, hi| FinePolygons::new(&[rect([lo, 0], [hi, 1000])]);
+        let claims = vec![
+            vec![bank(0, 1000).grid()],
+            vec![bank(1001, 1002).grid(), bank(1002, 2000).grid()],
+        ];
+        let areas = complete_claims(&bank(0, 2000), claims).unwrap();
+        // The lower group takes the 1 µm leftover only. The first
+        // narrow claim of the second group stays with its original owner.
+        assert!(areas[0].intersection(&areas[1]).unwrap().is_empty());
+        assert!(bank(0, 1001).difference(&areas[0]).unwrap().is_empty());
+        assert!(bank(1001, 2000).difference(&areas[1]).unwrap().is_empty());
     }
 
     #[test]

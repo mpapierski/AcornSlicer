@@ -4,7 +4,7 @@
 //! Prusa Research and contributors). Cache the fine offset boundaries privately.
 //! Paths and inspectable masks use the object’s micrometre grid.
 mod arcs;
-pub(crate) use arcs::{wall_arcs, WallArc};
+pub(crate) use arcs::{WallArc, wall_arcs};
 mod axis;
 mod paths;
 mod top;
@@ -14,8 +14,8 @@ use crate::{
     geometry::{self, FinePolygons, FineRegions},
     stages::{Classic, Normalize},
 };
-pub(crate) use paths::StartLoops;
 pub use paths::{GapPath, GapPaths};
+pub(crate) use paths::{StartLoops, exits};
 use pipeline::{Artifact, LayerPort, Result, Stage};
 pub use top::{TopOneWall, TopWallAreas, TopWallBranch};
 

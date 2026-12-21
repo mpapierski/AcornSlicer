@@ -398,9 +398,17 @@ pub struct SolidBranch {
     pub detect_floating: bool,
 }
 
+/// Keep the allowed bead overlap separate from the maximum deviation of
+/// a projected Classic contour. Changing either can invalidate a turn.
+#[derive(Clone, Copy, Default, Hash)]
+pub(crate) struct TurnClearance {
+    pub allowance_um: i64,
+    pub fit_um: u32,
+}
+
 pub(crate) struct SolidOptions {
     pub monotonic_sub_top: bool,
-    pub allowance: [i64; 2],
+    pub allowance: [TurnClearance; 2],
     pub narrow: bool,
     pub floating: bool,
     pub nozzle_um: u32,

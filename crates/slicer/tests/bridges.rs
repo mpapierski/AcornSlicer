@@ -434,6 +434,25 @@ fn validation_links_unanchored_rows_to_the_correct_object_in_either_sequence() {
 }
 
 #[test]
+fn wall_resolution_rechecks_only_active_air_turns_and_reuses_the_draft() {
+    let s = Slicer::default();
+    let mut p = settings();
+    p.wall_resolution.max_deviation_um = 6;
+    let initial = slice(&s, beam(), p, 15);
+    p.wall_resolution.max_deviation_um = 12;
+    let edited = slice(&s, beam(), p, 15);
+    let b = edited.plan.branches[0].bridges.as_ref().unwrap();
+    let draft = edited.run.layer_output(&b.air_draft, LayerId(10)).unwrap();
+    assert_eq!(draft.islands(), 1);
+    assert_eq!(edited.run.stats(&b.air_draft.node).computed, 0);
+    assert_eq!(edited.run.stats(&b.external.node).computed, 1);
+    p.wall_resolution.max_deviation_um = 6;
+    let undo = slice(&s, beam(), p, 15);
+    assert!(undo.run.stage_stats().all(|stats| stats.computed == 0));
+    assert_eq!(undo.gcode.fingerprint(), initial.gcode.fingerprint());
+}
+
+#[test]
 fn separate_air_spans_keep_their_own_direction_width_and_turns() {
     // The second lintel crosses the Y axis and has a different raster span.
     let mut model = beam();

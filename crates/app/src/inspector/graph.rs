@@ -1511,6 +1511,7 @@ mod tests {
         assert!(linked(Geometry(TopSkin), Geometry(TopResidual)));
         assert!(linked(Geometry(TopResidual), Geometry(TopGaps)));
         assert!(linked(Geometry(TopGaps), Geometry(GapStarts)));
+        assert!(linked(Geometry(Walls), Geometry(GapStarts)));
         assert!(linked(WallStarts, Geometry(GapStarts)));
         assert!(linked(Geometry(GapStarts), Order));
         assert!(linked(Geometry(GapStarts), Islands));
