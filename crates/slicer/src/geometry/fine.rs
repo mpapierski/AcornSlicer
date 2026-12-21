@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Local working precision for operations whose intermediate intersections
+//! affect the next offset. Adapted from Bambu Studio v02.09.02.62,
+//! ClipperUtils.hpp/.cpp and ClipperOffset::AddPath (Bambu Lab,
+//! Prusa Research, Angus Johnson and contributors).
+mod offset;
+mod waves;
+use super::{
+    ClipType, ClipperOffset, EndType, JoinType, Paths64, Point, Point64, Ring, clip_paths,
+    normalize, paths, scaled_paths,
+};
+use pipeline::Result;
+
+const SCALE: i64 = 100;
+const SAFETY: f64 = 10.;
+
+fn short_edge(a: &Point64, b: &Point64, delta: f64) -> bool {
+    ((a.x - b.x) as f64).powi(2) + ((a.y - b.y) as f64).powi(2) < (delta * 0.005).powi(2)
+}
+
+fn remove_short_edges(ring: &mut Vec<Point64>, delta: f64) {
+    while ring.len() > 1 && short_edge(&ring[0], ring.last().unwrap(), delta) {
+        ring.pop();
+    }
+    ring.dedup_by(|a, b| short_edge(a, b, delta));
+}
+
+// TriangleMeshSlicer::make_expolygons, Clipper 6.2.9 BuildResult2.
+// A flat minimum of a hole ends at its left vertex. Clipper2 opens
+// the contour one vertex later. Reproduce the original split before
+// Douglas–Peucker, which measures from the repeated opening point.
+fn simplify_cut(contour: &mut Ring) {
+    let n = contour.len();
+    let [x, y] = contour[n - 1];
+    let [prev_x, prev_y] = contour[n - 2];
+    if y == prev_y
+        && x < prev_x
+        && contour.iter().all(|p| p[1] >= y)
+        && super::twice_area(contour) < 0
+    {
+        contour.rotate_right(1);
+    }
+    super::simplify_contour(contour, 2.5 * SCALE as f64);
+}
+
+/// Canonical 10 nm rings for hashing between geometric operations. These
+/// coordinates stay opaque. Convert to the object grid before exposing
+/// outlines in the preview or turning them into extrusion paths.
+#[derive(Clone, Default, Hash)]
+pub struct FineRegions(Vec<Ring>);
+
+impl FineRegions {
+    /// Voronoi segment sites in working units. Only trace on this grid.
+    /// The resulting path coordinates must return to the object grid.
+    pub(crate) fn working_rings(&self) -> &[Ring] {
+        &self.0
+    }
+    pub(crate) fn from_regions(rings: &[Ring]) -> Self {
+        FinePolygons::new(rings).grid()
+    }
+
+    /// Clipped neighbours must start with the source union's scan order.
+    pub(crate) fn scan(&self) -> Result<FinePolygons> {
+        super::positive_union(&self.0).map(FinePolygons)
+    }
+
+    pub(crate) fn polygons(&self) -> FinePolygons {
+        FinePolygons(paths(&self.0))
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.0.capacity() * size_of::<Ring>()
+            + self
+                .0
+                .iter()
+                .map(|r| r.capacity() * size_of::<Point>())
+                .sum::<usize>()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn simplified(self, tolerance_um: f64) -> Result<Self> {
+        if tolerance_um == 0. {
+            return Ok(self);
+        }
+        super::simplify_regions(&self.0, tolerance_um * SCALE as f64).map(Self)
+    }
+
+    pub(crate) fn components(&self) -> impl Iterator<Item = Self> {
+        super::components(&self.0).into_iter().map(Self)
+    }
+
+    /// Merge disjoint islands without a new polygon operation.
+    pub(crate) fn combine(parts: Vec<Self>) -> Self {
+        let mut rings: Vec<_> = parts.into_iter().flat_map(|part| part.0).collect();
+        rings.sort_unstable();
+        Self(rings)
+    }
+}
+
+/// Working geometry local to the kernel. Store the canonical representation
+/// in stage outputs instead of relying on Clipper's vertex order.
+pub(crate) struct FinePolygons(Paths64);
+
+impl FinePolygons {
+    pub(crate) const UNITS_PER_UM: i64 = SCALE;
+
+    /// Union the contour strips on the working grid and rotate the
+    /// padded outline back into the object frame before cleanup.
+    pub(crate) fn from_sections(
+        sections: &[Ring],
+        restore: impl Fn(Point) -> Point,
+    ) -> Result<Self> {
+        let paths = clip_paths(&paths(sections), &vec![], ClipType::Union)?;
+        Ok(Self(paths).safety()?.project(restore))
+    }
+
+    pub(crate) fn project(mut self, rotate: impl Fn(Point) -> Point) -> Self {
+        for p in self.0.iter_mut().flatten() {
+            [p.x, p.y] = rotate([p.x, p.y]);
+        }
+        self
+    }
+
+    /// TriangleMeshSlicer::make_expolygons closes the positive contours on
+    /// the working grid. The final union also chooses the scan origin that
+    /// ExPolygon::simplify_p uses for its initial Douglas–Peucker split.
+    pub(crate) fn close_cuts(cuts: &[Ring], radius_um: u32) -> Result<Self> {
+        let closed = offset::close(super::positive_union(cuts)?, radius_um)?;
+        let work = clip_paths(&closed, &vec![], ClipType::Union)?;
+        let mut rings = Vec::with_capacity(work.len());
+        for path in work {
+            let mut contour: Ring = path.into_iter().map(|p| [p.x, p.y]).collect();
+            if contour.len() > 3 {
+                simplify_cut(&mut contour);
+            }
+            rings.push(contour);
+        }
+        Ok(Self(super::positive_union(&rings)?))
+    }
+
+    /// Keep a scan's intersection topology until its links refer to
+    /// particular edges. Project the whole graph together afterwards.
+    pub(crate) fn into_working_rings(self) -> Vec<Ring> {
+        super::canonical(self.0)
+    }
+
+    pub(crate) fn grid(self) -> FineRegions {
+        FineRegions(self.into_working_rings())
+    }
+
+    /// PerimeterGenerator::process_classic subtracts the footprint of each
+    /// accepted extrusion *run*. ExtrusionPath::polygons_covered_by_width
+    /// uses square joins, open butt ends and a 0.1 µm safety allowance.
+    /// Round end caps here would eat into the adjacent fill at every turn
+    /// where the gap width changes. Physical bead validation is separate.
+    pub(crate) fn gap_footprint(points: &[Point], width_um: i64) -> Result<Vec<Ring>> {
+        Self::covered_by_runs([points], width_um as f64)?.into_regions()
+    }
+
+    /// The same open-stroke rule applies to row spacing for monotonic
+    /// residuals. Union the footprints before snapping the resulting cut.
+    pub(crate) fn covered_by_runs<'a>(
+        runs: impl IntoIterator<Item = &'a [Point]>,
+        width_um: f64,
+    ) -> Result<Self> {
+        let radius = width_um * SCALE as f64 / 2. + SAFETY;
+        let mut offset = ClipperOffset::new(0., 0., false, false);
+        for points in runs {
+            let mut path: Vec<_> = points
+                .iter()
+                .map(|&[x, y]| Point64::new(x * SCALE, y * SCALE))
+                .collect();
+            path.dedup_by(|a, b| short_edge(a, b, radius));
+            offset.add_path(&path, JoinType::Square, EndType::Butt);
+        }
+        let mut out = vec![];
+        offset.execute(radius, &mut out);
+        if offset.error_code() != 0 {
+            return Err("Gap footprint offset failed".into());
+        }
+        Ok(Self(out))
+    }
+
+    pub(crate) fn new(rings: &[Ring]) -> Self {
+        Self::from_rings(rings)
+    }
+
+    pub(crate) fn from_rings<'a>(rings: impl IntoIterator<Item = &'a Ring>) -> Self {
+        Self(scaled_paths(rings, SCALE))
+    }
+
+    pub(crate) fn into_regions(self) -> Result<Vec<Ring>> {
+        let rings: Vec<_> = self
+            .0
+            .into_iter()
+            .map(|path| {
+                path.into_iter()
+                    .map(|p| [p.x, p.y].map(|v| (v as f64 / SCALE as f64).round() as i64))
+                    .collect()
+            })
+            .collect();
+        normalize(&rings)
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn intersection(&self, clip: &Self) -> Result<Self> {
+        clip_paths(&self.0, &clip.0, ClipType::Intersection).map(Self)
+    }
+
+    pub(crate) fn difference(&self, clip: &Self) -> Result<Self> {
+        clip_paths(&self.0, &clip.0, ClipType::Difference).map(Self)
+    }
+
+    pub(crate) fn union(&self, other: &Self) -> Result<Self> {
+        clip_paths(&self.0, &other.0, ClipType::Union).map(Self)
+    }
+
+    pub(crate) fn safety(&self) -> Result<Self> {
+        self.offset(SAFETY)
+    }
+
+    pub(crate) fn close(&self) -> Result<Self> {
+        self.safety()?.offset(-SAFETY)
+    }
+
+    pub(crate) fn grow(&self, um: f64) -> Result<Self> {
+        self.offset(um * SCALE as f64)
+    }
+
+    /// PrintObject::discover_vertical_shells. Open narrow solid regions,
+    /// fill short sparse gaps and retain 20% expansion. Combining the
+    /// outward passes avoids snapping the tip of a taper between offsets.
+    pub(crate) fn shell(&self, spacing_um: f64) -> Result<Self> {
+        offset::shell(&self.0, spacing_um).map(Self)
+    }
+
+    // ClipperUtils.cpp, clip_clipper_polygons_with_subject_bbox. Keep the
+    // neighbours of every vertex in the box plus any possible corner crossing.
+    // Evaluate the reduced ring in scan order, including its closing edge.
+    pub(crate) fn adjacent(&self, subject: &FineRegions) -> Self {
+        let part = subject.working_rings();
+        let Some(&first) = part.iter().flatten().next() else {
+            return Self(vec![]);
+        };
+        let (mut lo, mut hi) = (first, first);
+        for p in part.iter().flatten() {
+            for i in 0..2 {
+                lo[i] = lo[i].min(p[i]);
+                hi[i] = hi[i].max(p[i]);
+            }
+        }
+        // Use SCALED_EPSILON (0.1 µm) on the same grid as the neighbouring cuts.
+        lo = lo.map(|v| v - SAFETY as i64);
+        hi = hi.map(|v| v + SAFETY as i64);
+        let sides = |p: Point64| {
+            let (x, y) = (p.x, p.y);
+            (x < lo[0]) as u8
+                | ((x > hi[0]) as u8) << 1
+                | ((y < lo[1]) as u8) << 2
+                | ((y > hi[1]) as u8) << 3
+        };
+        let mut result = vec![];
+        for src in &self.0 {
+            if src.len() < 3 {
+                continue;
+            }
+            let last = src[src.len() - 1];
+            let mut prev = sides(last);
+            let mut here = sides(src[0]);
+            let mut reduced = vec![];
+            for pair in src.windows(2) {
+                let next = sides(pair[1]);
+                if (prev & here & next) == 0 {
+                    reduced.push(pair[0]);
+                    prev = here;
+                }
+                here = next;
+            }
+            if let Some(&first) = reduced.first()
+                && (prev & here & sides(first)) == 0
+            {
+                reduced.push(last);
+            }
+            if reduced.len() >= 3 {
+                result.push(reduced);
+            }
+        }
+        Self(result)
+    }
+
+    pub(crate) fn grow_scan(self, um: f64) -> Result<Self> {
+        self.offset_scan(um * SCALE as f64)
+    }
+
+    pub(crate) fn safety_scan(self) -> Result<Self> {
+        self.offset_scan(SAFETY)
+    }
+
+    /// ClipperUtils raw_offset. The input is already in Clipper scan order.
+    /// Offset each boundary independently, in its own winding direction,
+    /// then combine the results with the non-zero fill rule. Reduced
+    /// adjacent contours may overlap outside the subject box. Grouping
+    /// their offsets, or normalizing first, can erase a bridge bank.
+    fn offset_scan(self, delta: f64) -> Result<Self> {
+        use clipper2_rust::{Clipper64, FillRule, is_positive};
+        let mut clip = Clipper64::new();
+        for mut ring in self.0 {
+            let outer = is_positive(&ring);
+            remove_short_edges(&mut ring, delta);
+            if ring.len() < 3 {
+                continue;
+            }
+            let mut offset = ClipperOffset::new(3., 0., false, !outer);
+            offset.add_path(&ring, JoinType::Miter, EndType::Polygon);
+            let mut out = vec![];
+            offset.execute(if outer { delta } else { -delta }, &mut out);
+            if offset.error_code() != 0 {
+                return Err("Adjacent ring offset failed".into());
+            }
+            clip.add_subject(&out);
+        }
+        let mut work = vec![];
+        if !clip.execute(ClipType::Union, FillRule::NonZero, &mut work, None) {
+            return Err("Adjacent ring union failed".into());
+        }
+        Ok(Self(work))
+    }
+
+    fn offset(&self, delta: f64) -> Result<Self> {
+        let join = JoinType::Miter;
+        let mut offset = ClipperOffset::new(3., 0., false, false);
+        let mut result = vec![];
+        // ClipperUtils sets ShortestEdgeLength to 0.5% of the offset.
+        // On very narrow slivers even one such edge can produce a long
+        // artificial miter. Walk from the start of the sweep, including
+        // the implicit closing edge.
+        let min = delta.abs() * 0.005;
+        if min > 1. {
+            let mut work = clip_paths(&self.0, &vec![], ClipType::Union)?;
+            for ring in &mut work {
+                remove_short_edges(ring, delta);
+            }
+            work.retain(|p| p.len() >= 3);
+            offset.add_paths(&work, join, EndType::Polygon);
+        } else {
+            offset.add_paths(&self.0, join, EndType::Polygon);
+        }
+        offset.execute(delta, &mut result);
+        if offset.error_code() != 0 {
+            return Err("Fine polygon offset failed".into());
+        }
+        Ok(Self(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn horizontal_hole_minimum_opens_at_the_left_end_before_simplification() {
+        // A 1 µm chamfer below the 2.5 µm simplification threshold.
+        // Clipper 6.2.9 keeps [40, 0] while removing [0, 100].
+        let mut hole = vec![[0, 100], [0, 2000], [4000, 2000], [4000, 0], [40, 0]];
+        simplify_cut(&mut hole);
+        assert_eq!(hole, [[40, 0], [0, 2000], [4000, 2000], [4000, 0]]);
+
+        let mut exterior = vec![[4000, 100], [4000, 2000], [0, 2000], [0, 0], [3960, 0]];
+        simplify_cut(&mut exterior);
+        assert_eq!(exterior, [[4000, 100], [4000, 2000], [0, 2000], [0, 0]]);
+    }
+
+    #[test]
+    fn closing_preserves_a_new_crossing_until_after_intersection() {
+        // Checked with Studio's Clipper 6.2.9 on a sloping shoulder.
+        // Snapping before clipping leaves an uninterrupted 3.37 mm edge.
+        let mut ring = vec![
+            [0, 0],
+            [4000, 0],
+            [4000, 4800],
+            [3650, 5100],
+            [400, 4200],
+            [0, 4200],
+        ];
+        let expected = vec![
+            [0, 0],
+            [4000, 0],
+            [4000, 4800],
+            [3650, 5100],
+            [1810, 4590],
+            [400, 4200],
+            [0, 4200],
+        ];
+        for _ in 0..ring.len() {
+            let material = FinePolygons::new(std::slice::from_ref(&ring));
+            let closed = material.close().unwrap();
+            let cut = closed
+                .intersection(&material)
+                .unwrap()
+                .into_regions()
+                .unwrap();
+            assert_eq!(cut.as_slice(), std::slice::from_ref(&expected));
+            ring.rotate_left(1);
+        }
+    }
+
+    #[test]
+    fn a_short_spike_cannot_set_the_slope_of_a_large_offset() {
+        let thin = vec![
+            [0, 0],
+            [2000, 0],
+            [2000, 2000],
+            [1000, 2000],
+            [999, 2001],
+            [0, 2000],
+        ];
+        let square = vec![[0, 0], [2000, 0], [2000, 2000], [0, 2000]];
+        let grow = |ring| {
+            FinePolygons::new(&[ring])
+                .grow(500.)
+                .unwrap()
+                .into_regions()
+                .unwrap()
+        };
+        assert_eq!(grow(thin), grow(square));
+    }
+}

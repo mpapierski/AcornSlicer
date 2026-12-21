@@ -313,6 +313,7 @@ impl Stage for Crossings {
     type Input = Pair<DecidedGaps, HazardLayers>;
     type Output = Vec<Crossing>;
     const NAME: &'static str = "Crossings";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "Before wipe · {:.3} mm rise at 3° · protect last 0.4 mm",
@@ -819,6 +820,17 @@ mod tests {
 
     fn rect(x: i64, y: i64, right: i64, top: i64) -> Ring {
         vec![[x, y], [right, y], [right, top], [x, top]]
+    }
+
+    #[test]
+    fn lift_distinguishes_a_short_overhang_crossing_from_a_point_touch() {
+        let hazard = [vec![[0, 1000], [100, 940], [100, 1200], [0, 1200]]];
+        let start = [1, 0];
+        let end = [1, 1000];
+        assert!(geometry::intersects(&hazard, [start, end]).unwrap());
+        assert!(geometry::intersects(&hazard, [end, start]).unwrap());
+        assert!(!geometry::intersects(&hazard, [start, [1, 999]]).unwrap());
+        assert!(!geometry::intersects(&hazard, [start, [0, 1000]]).unwrap());
     }
 
     #[test]

@@ -31,11 +31,143 @@ pub struct Contour {
     pub closed: bool,
 }
 pub type Contours = Vec<Contour>;
+
+/// Closed cuts only. Retain the fraction lost by the public µm projection
+/// without copying another set of 64-bit XY coordinates into the cache.
+/// Two distinct intersections can occupy one µm cell, including the seam.
+#[derive(Hash)]
+struct CutOffset {
+    fraction: [i32; 2],
+    repeated: bool,
+}
+
+impl CutOffset {
+    const SCALE: i64 = geometry::FinePolygons::UNITS_PER_UM;
+
+    #[cfg(test)]
+    fn fine(raw: [f32; 2]) -> Point {
+        raw.map(|v| (f64::from(v) * (1000 * Self::SCALE) as f64).round() as i64)
+    }
+
+    #[cfg(test)]
+    fn new(raw: [f32; 2], point: Point, repeated: bool) -> Self {
+        Self::from_grid(Self::fine(raw), point, repeated).unwrap()
+    }
+
+    fn from_grid(grid: Point, point: Point, repeated: bool) -> Result<Self> {
+        // The two projections round at different times. Their difference
+        // can exceed half a micron for large mesh coordinates.
+        let delta = |i: usize| {
+            i32::try_from(grid[i] - point[i] * Self::SCALE)
+                .map_err(|_| "Mesh exceeds the polygon coordinate range")
+        };
+        Ok(Self {
+            fraction: [delta(0)?, delta(1)?],
+            repeated,
+        })
+    }
+
+    fn restore(&self, point: Point) -> Point {
+        std::array::from_fn(|i| point[i] * Self::SCALE + i64::from(self.fraction[i]))
+    }
+}
+
+/// A vertex discarded by the mesh simplifier may become a corner after
+/// rounding to the 10 nm grid. Keep only the points that survive on this
+/// grid so flat faceted walls still share one layer key.
+#[derive(Hash, Default)]
+struct CutRing {
+    offsets: Vec<CutOffset>,
+    omitted: Vec<(usize, Point)>,
+}
+
+impl CutRing {
+    fn new(points: &mut Ring, omitted: Vec<mesh::OmittedPoint>) -> Result<Self> {
+        // Compact kept intersections in place. Omitted points refer to
+        // the next retained vertex in this same (possibly reversed) loop.
+        if points
+            .iter()
+            .flatten()
+            .any(|v| v.unsigned_abs() > 100_000_000 * 1000 * CutOffset::SCALE as u64)
+        {
+            return Err("Mesh exceeds the polygon coordinate range".into());
+        }
+        let mut removed = Vec::with_capacity(omitted.len());
+        let mut cursor = 0;
+        for (i, vertex) in omitted.iter().enumerate() {
+            if vertex.point.iter().any(|v| !v.is_finite() || v.abs() > 1e8) {
+                return Err("Mesh exceeds the polygon coordinate range".into());
+            }
+            let at = vertex.before + i;
+            points.copy_within(cursor..at, cursor - i);
+            removed.push((vertex.before, points[at]));
+            cursor = at + 1;
+        }
+        points.copy_within(cursor.., cursor - omitted.len());
+        points.truncate(points.len() - omitted.len());
+        let n = points.len();
+        removed.retain(|&(before, p)| {
+            let a = points[(before + n - 1) % n];
+            let b = points[before % n];
+            geometry::cross(a, b, p) != 0
+                || (0..2).any(|i| p[i] < a[i].min(b[i]) || p[i] > a[i].max(b[i]))
+        });
+        removed.shrink_to_fit();
+        Ok(Self {
+            offsets: Vec::with_capacity(n),
+            omitted: removed,
+        })
+    }
+
+    fn restore(&self, contour: &Contour) -> Ring {
+        // A final point removed by closure refers back to the first.
+        let mut points = contour.points.iter().cycle();
+        let mut point = contour.points[0];
+        let mut omitted = self.omitted.iter().peekable();
+        let mut ring = Vec::with_capacity(self.offsets.len() + self.omitted.len());
+        for (i, offset) in self.offsets.iter().enumerate() {
+            while let Some(&(_, p)) = omitted.next_if(|(before, _)| *before == i) {
+                ring.push(p);
+            }
+            if !offset.repeated {
+                point = *points.next().unwrap();
+            }
+            ring.push(offset.restore(point));
+        }
+        ring.extend(omitted.map(|&(_, p)| p));
+        ring
+    }
+
+    fn bytes(&self) -> usize {
+        self.offsets.capacity() * size_of::<CutOffset>()
+            + self.omitted.capacity() * size_of::<(usize, Point)>()
+    }
+}
+
+#[derive(Hash, Default)]
+pub(crate) struct CutDetails(Vec<CutRing>);
+
+impl CutDetails {
+    fn rings(&self, contours: &Contours) -> Vec<Ring> {
+        contours
+            .iter()
+            .filter(|c| c.closed)
+            .zip(&self.0)
+            .map(|(contour, detail)| detail.restore(contour))
+            .collect()
+    }
+
+    fn bytes(&self) -> usize {
+        self.0.capacity() * size_of::<CutRing>() + self.0.iter().map(CutRing::bytes).sum::<usize>()
+    }
+}
+
 #[derive(Hash)]
 pub struct Cuts {
     source_bounds: [[u32; 3]; 2],
     pub mesh: Artifact<mesh::MeshAudit>,
     pub layers: LayerStack<Contours>,
+    pub(crate) detail: LayerStack<CutDetails>,
     pub open: usize,
     pub truncated: bool,
 }
@@ -90,7 +222,7 @@ impl Stage for Cut {
     type Input = Source;
     type Output = Cuts;
     const NAME: &'static str = "Contours";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         format!(
             "{:.2} mm · first {:.2} mm · {:?} at ties",
@@ -109,19 +241,44 @@ impl Stage for Cut {
         let planes: Vec<_> = spans.iter().map(mesh::LayerSpan::slice_z).collect();
         let mut open = 0;
         let mut layers = Vec::with_capacity(spans.len());
+        let mut detail = Vec::with_capacity(spans.len());
         // Keep the plate's Z registration, but all paths use object-local XY.
-        let (slices, audit) = mesh::slice_mesh_checked(&mesh.positions, [0., 0., z], &planes, self.side);
-        for cuts in slices {
+        let mesh::GridSections { sections, rings } = mesh::slice_mesh_with_grid(
+            &mesh.positions,
+            [0., 0., z],
+            &planes,
+            self.side,
+            std::num::NonZeroU32::new((1000 * CutOffset::SCALE) as u32).unwrap(),
+        );
+        let audit = sections.audit;
+        for ((cuts, extras), grid) in sections.layers.into_iter().zip(sections.omitted).zip(rings) {
             let mut contours = Vec::new();
-            for c in cuts {
-                let mut points = Vec::with_capacity(c.points.len());
-                for p in c.points {
-                    if p.iter().any(|v| !v.is_finite() || v.abs() > 1e8) {
-                        return Err("Mesh exceeds the polygon coordinate range".into());
-                    }
-                    points.push(p.map(|v| (v as f64 * 1000.).round() as i64));
+            let mut offsets = CutDetails::default();
+            for ((c, omitted), mut grid) in cuts.into_iter().zip(extras).zip(grid) {
+                if c.points
+                    .iter()
+                    .flatten()
+                    .any(|v| !v.is_finite() || v.abs() > 1e8)
+                {
+                    return Err("Mesh exceeds the polygon coordinate range".into());
                 }
-                points.dedup();
+                let mut points = Vec::with_capacity(c.points.len());
+                let mut ring = if c.closed {
+                    CutRing::new(&mut grid, omitted)?
+                } else {
+                    CutRing::default()
+                };
+                for (i, p) in c.points.into_iter().enumerate() {
+                    let point = p.map(|v| (f64::from(v) * 1000.).round() as i64);
+                    let repeated = points.last() == Some(&point);
+                    if c.closed {
+                        ring.offsets
+                            .push(CutOffset::from_grid(grid[i], point, repeated)?);
+                    }
+                    if !repeated {
+                        points.push(point);
+                    }
+                }
                 if c.closed && points.len() > 1 && points.first() == points.last() {
                     points.pop();
                 }
@@ -129,13 +286,19 @@ impl Stage for Cut {
                     continue;
                 }
                 let closed = c.closed && points.len() >= 3;
-                open += usize::from(!closed);
+                if closed {
+                    offsets.0.push(ring);
+                } else {
+                    open += 1;
+                }
                 contours.push(Contour { points, closed });
             }
             layers.push(contours);
+            detail.push(Artifact::new(offsets));
         }
         while layers.last().is_some_and(Vec::is_empty) {
             layers.pop();
+            detail.pop();
         }
         let tops = (0..layers.len())
             .map(|i| u64::from(self.heights.first_um) + i as u64 * u64::from(self.heights.normal_um))
@@ -144,6 +307,7 @@ impl Stage for Cut {
         Ok(Cuts {
             source_bounds: [bounds.min, bounds.max].map(|p| p.map(f32::to_bits)),
             mesh: Artifact::new(audit),
+            detail: LayerStack::new(schedule.clone(), detail)?,
             layers: LayerStack::new(schedule, layers.into_iter().map(Artifact::new).collect())?,
             open,
             truncated,
@@ -152,14 +316,59 @@ impl Stage for Cut {
     fn bytes(o: &Cuts) -> usize {
         o.layers
             .iter()
-            .map(|layer| {
+            .zip(o.detail.iter())
+            .map(|(layer, detail)| {
                 size_of::<u64>()
+                    + size_of::<Artifact<CutDetails>>()
+                    + size_of::<CutDetails>()
+                    + detail.bytes()
                     + size_of::<Artifact<Contours>>()
                     + size_of::<Contours>()
                     + layer.capacity() * size_of::<Contour>()
                     + layer.iter().map(|c| ring_bytes(&c.points)).sum::<usize>()
             })
             .sum()
+    }
+}
+
+#[derive(Hash)]
+pub(crate) struct CloseCuts(pub u32);
+impl Stage for CloseCuts {
+    type Input = (Artifact<Contours>, Artifact<CutDetails>);
+    type Output = geometry::FineRegions;
+    const NAME: &'static str = "Slice closing";
+    const VERSION: u32 = 3;
+    fn settings(&self) -> String {
+        format!(
+            "Positive winding · {} µm radius · 10 nm grid · simplify at 2.5 µm",
+            self.0
+        )
+    }
+    fn run(&self, (contours, detail): &Self::Input) -> Result<Self::Output> {
+        let cuts = detail.rings(contours);
+        Ok(geometry::FinePolygons::close_cuts(&cuts, self.0)?.grid())
+    }
+    fn bytes(r: &Self::Output) -> usize {
+        r.bytes()
+    }
+}
+
+/// Keep sub-µm changes out of downstream cache keys when a consumer only
+/// needs the public outline.
+#[derive(Hash)]
+pub(crate) struct Quantize;
+impl Stage for Quantize {
+    type Input = geometry::FineRegions;
+    type Output = Regions;
+    const NAME: &'static str = "Regions";
+    fn settings(&self) -> String {
+        "Canonical material at 1 µm".into()
+    }
+    fn run(&self, fine: &Self::Input) -> Result<Regions> {
+        fine.polygons().into_regions()
+    }
+    fn bytes(r: &Regions) -> usize {
+        Normalize::bytes(r)
     }
 }
 
@@ -324,4 +533,121 @@ pub fn path_bytes(p: &WallPaths) -> usize {
     size_of::<WallPaths>()
         + p.loops.capacity() * size_of::<Wall>()
         + p.loops.iter().map(|w| ring_bytes(&w.points)).sum::<usize>()
+}
+
+#[cfg(test)]
+mod cut_tests {
+    use super::*;
+
+    #[test]
+    fn closing_distinguishes_slots_that_round_to_the_same_contour() {
+        let slots = |gap: f32| {
+            let mut mesh = Mesh::cuboid([0.; 3], [2., 4., 0.2]);
+            let bar = Mesh::cuboid([2. + gap, 0., 0.], [4., 4., 0.2]);
+            mesh.positions.extend(bar.positions);
+            mesh.normals.extend(bar.normals);
+            Cut {
+                side: mesh::PlaneSide::default(),
+                heights: mesh::SliceSettings::default().into(),
+                z_bits: 0_f32.to_bits(),
+            }
+            .run(&Source::new(Arc::new(mesh)))
+            .unwrap()
+        };
+        let narrow = slots(0.0977);
+        let wide = slots(0.0983);
+        assert_eq!(narrow.layers[0].fingerprint(), wide.layers[0].fingerprint());
+        assert_ne!(narrow.detail[0].fingerprint(), wide.detail[0].fingerprint());
+        let close = |cuts: &Cuts| {
+            let input = (cuts.layers[0].clone(), cuts.detail[0].clone());
+            let fine = CloseCuts(49).run(&input).unwrap();
+            Quantize.run(&fine).unwrap()
+        };
+        assert_eq!(close(&narrow).len(), 1);
+        assert_eq!(close(&wide).len(), 2);
+    }
+
+    #[test]
+    fn detail_restores_a_grid_corner_without_splitting_flat_edges() {
+        // The middle vertex misses the segment by 0.3 nm before rounding.
+        // On the 10 nm working grid it becomes a distinct corner.
+        let points = [[0., 0.], [1., 0.000010], [1., 1.]];
+        let omitted = vec![
+            mesh::OmittedPoint {
+                before: 1,
+                point: [0.49, 0.0000052],
+            },
+            mesh::OmittedPoint {
+                before: 2,
+                point: [1., 0.5],
+            },
+        ];
+        let contour = Contour {
+            points: vec![[0, 0], [1000, 0], [1000, 1000]],
+            closed: true,
+        };
+        let mut grid = points.map(CutOffset::fine).to_vec();
+        for (i, o) in omitted.iter().enumerate() {
+            grid.insert(o.before + i, CutOffset::fine(o.point));
+        }
+        let mut ring = CutRing::new(&mut grid, omitted).unwrap();
+        assert_eq!(grid, points.map(CutOffset::fine));
+        for (point, &coarse) in points.into_iter().zip(&contour.points) {
+            ring.offsets.push(CutOffset::new(point, coarse, false));
+        }
+        assert_eq!(
+            ring.restore(&contour),
+            vec![[0, 0], [49000, 1], [100000, 1], [100000, 100000]]
+        );
+
+        // A cuboid still has a single reusable closure input across heights.
+        let source = Source::new(Arc::new(Mesh::cuboid([0.; 3], [8., 4., 1.])));
+        let cuts = Cut {
+            side: mesh::PlaneSide::default(),
+            heights: mesh::SliceSettings::default().into(),
+            z_bits: 0_f32.to_bits(),
+        }
+        .run(&source)
+        .unwrap();
+        assert_eq!(cuts.layers.len(), 5);
+        assert!(
+            cuts.layers
+                .iter()
+                .all(|layer| layer.fingerprint() == cuts.layers[0].fingerprint())
+        );
+        assert!(
+            cuts.detail
+                .iter()
+                .all(|layer| layer.fingerprint() == cuts.detail[0].fingerprint())
+        );
+    }
+
+    #[test]
+    fn nearby_cut_vertices_survive_both_coarse_deduplication_and_closure() {
+        let points = vec![[0, 0], [1000, 0], [1000, 1000]];
+        let offsets = CutDetails(vec![CutRing {
+            offsets: vec![
+                CutOffset::new([0., 0.], points[0], false),
+                CutOffset::new([0.0004, -0.0004], points[0], true),
+                CutOffset::new([1., 0.], points[1], false),
+                CutOffset::new([1., 1.], points[2], false),
+                CutOffset::new([-0.0003, 0.0002], points[0], false),
+            ],
+            omitted: Vec::new(),
+        }]);
+        let contours = vec![Contour {
+            points,
+            closed: true,
+        }];
+        assert_eq!(
+            offsets.rings(&contours),
+            vec![vec![
+                [0, 0],
+                [40, -40],
+                [100000, 0],
+                [100000, 100000],
+                [-30, 20]
+            ]]
+        );
+    }
 }

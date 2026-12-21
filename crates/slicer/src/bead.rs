@@ -1,6 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Nominal geometry of supported, non-bridging FDM lines. Coordinates and
 //! offsets snap to micrometres, volume keeps the unrounded cross section.
-use crate::{Regions, geometry, stages::Normalize};
+use crate::{Point, Regions, geometry, stages::Normalize};
 use pipeline::{Result, Stage};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -50,6 +51,35 @@ pub(crate) struct Line {
 }
 
 impl Line {
+    /// Bambu Studio v02.09.02.62, Fill::_adjust_solid_spacing and
+    /// Flow::with_spacing. Preserve the difference between bead width and
+    /// pitch and carry fractional micrometres through the fitted grid.
+    pub(crate) fn fit(self, span: i64) -> (Line, i64) {
+        self.fit_working(span * crate::geometry::FinePolygons::UNITS_PER_UM)
+    }
+    pub(crate) fn fit_working(self, span: i64) -> (Line, i64) {
+        // Fit on the integer clipping grid before converting to the
+        // nanometre pitch used by the row generator.
+        const SCALE: i64 = crate::geometry::FinePolygons::UNITS_PER_UM;
+        let nominal = self.pitch_um * SCALE;
+        let width = span - 1;
+        let intervals = width / nominal;
+        let step = if intervals > 0 {
+            (width / intervals).min(nominal * 6 / 5)
+        } else {
+            nominal
+        };
+        let step_nm = step * (1000 / SCALE);
+        let pitch_um = (step_nm + 500) / 1000;
+        (
+            Line {
+                width_um: self.width_um + pitch_um - self.pitch_um,
+                pitch_um,
+            },
+            step_nm,
+        )
+    }
+
     pub fn validate(self) -> Result<()> {
         if self.width_um <= 0 {
             return Err("Line width must be positive".into());
@@ -70,6 +100,105 @@ impl std::fmt::Display for Line {
             self.pitch_um as f64 / 1000.
         )
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Sample {
+    pub p: Point,
+    pub spacing: f64,
+}
+
+// Adapted from Bambu Studio v02.09.02.62 (Bambu Lab and contributors),
+// VariableWidth::thick_polyline_to_extrusion_paths_2 and
+// FillFloatingConcentric::floating_thick_polyline_to_extrusion_paths.
+// Subdivide steep tapers and use the length-weighted mean spacing on
+// each width run. Motion planning can reverse the resulting widths with
+// their edges without changing deposited volume.
+pub(crate) fn variable(chain: &[Sample], extra: i64) -> Option<(crate::Ring, Vec<i64>)> {
+    let xy = |p: crate::Point| p.map(|x| x as f64);
+    let length = |a, b| {
+        let [x, y] = geometry::sub(xy(a), xy(b));
+        x.hypot(y)
+    };
+    const TOLERANCE: f64 = 50.;
+    let first = *chain.first()?;
+    let mut points = vec![first.p];
+    let mut widths_um = vec![];
+    let mut sum = 0.;
+    let mut total = 0.;
+    let mut range = [first.spacing; 2];
+    let outside =
+        |width: f64, [lo, hi]: [f64; 2]| (width - lo).abs().max((width - hi).abs()) > TOLERANCE;
+    let mut finish = |len, sum: &mut f64, total: &mut f64| {
+        if *total > 0. {
+            let width = (*sum / *total).round().max(1.) as i64 + extra;
+            widths_um.resize(len - 1, width);
+            *sum = 0.;
+            *total = 0.;
+        }
+    };
+    for &[a, b] in chain.array_windows() {
+        if a.p == b.p {
+            continue;
+        }
+        let n = if outside(b.spacing, range) {
+            ((b.spacing - a.spacing).abs() / TOLERANCE).ceil().max(1.) as usize
+        } else {
+            1
+        };
+        // A subdivided segment starts a new path and its first piece
+        // is reconsidered against the range at its original start.
+        if n > 1 {
+            finish(points.len(), &mut sum, &mut total);
+            range = [a.spacing; 2];
+        }
+        let delta = geometry::sub(xy(b.p), xy(a.p));
+        let mut prev = a;
+        for step in 1..=n {
+            let t = step as f64 / n as f64;
+            let p = geometry::along(xy(a.p), delta, t).map(|x| x.round() as i64);
+            if p == prev.p {
+                continue;
+            }
+            let spacing = a.spacing + t * (b.spacing - a.spacing);
+            if outside(spacing, range) {
+                // VariableWidth.cpp seeds a restarted (unsplit) run with
+                // the near width only. The following accepted piece adds
+                // both its endpoints to the tracked extrema.
+                finish(points.len(), &mut sum, &mut total);
+                range = [prev.spacing; 2];
+            } else {
+                range[0] = range[0].min(prev.spacing).min(spacing);
+                range[1] = range[1].max(prev.spacing).max(spacing);
+            }
+            let d = length(prev.p, p);
+            sum += d * (prev.spacing + spacing) / 2.;
+            total += d;
+            points.push(p);
+            prev = Sample { p, spacing };
+        }
+    }
+    finish(points.len(), &mut sum, &mut total);
+    (!widths_um.is_empty()).then_some((points, widths_um))
+}
+
+#[test]
+fn an_unsplit_restart_uses_the_near_width_for_the_next_comparison() {
+    // At 380 the first range (300 to 340) is exceeded, but the
+    // individual edge from 340 to 380 does not need subdivision.
+    // The following 315 is compared with 340. Only then are 380
+    // and 315 both included, forcing the final 300 into a new run.
+    let samples = [300., 340., 380., 315., 300.]
+        .into_iter()
+        .enumerate()
+        .map(|(i, spacing)| Sample {
+            p: [i as i64 * 1000, 0],
+            spacing,
+        })
+        .collect::<Vec<_>>();
+    let (points, widths) = variable(&samples, 43).unwrap();
+    assert_eq!(points, samples.iter().map(|s| s.p).collect::<Vec<_>>());
+    assert_eq!(widths, [363, 397, 397, 351]);
 }
 
 /// Expand the post-wall interior before partitioning it into fill roles.

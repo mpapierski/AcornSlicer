@@ -1,7 +1,9 @@
 //! Boundary to the polygon backend. All public coordinates are integer µm.
 //! Preserve winding, but normalize loop start and collection order so geometry
 //! fingerprints don't depend on Clipper's traversal order.
+mod fine;
 use clipper2_rust::{ClipType, Clipper64, ClipperOffset, EndType, FillRule, JoinType, Paths64, Point64};
+pub(crate) use fine::{FinePolygons, FineRegions};
 use pipeline::Result;
 
 pub type Point = [i64; 2];
@@ -22,9 +24,17 @@ pub fn area_mm2(regions: &[Ring]) -> f64 {
 }
 
 fn paths(rings: &[Ring]) -> Paths64 {
+    scaled_paths(rings, 1)
+}
+
+fn scaled_paths<'a>(rings: impl IntoIterator<Item = &'a Ring>, scale: i64) -> Paths64 {
     rings
-        .iter()
-        .map(|r| r.iter().map(|&[x, y]| Point64::new(x, y)).collect())
+        .into_iter()
+        .map(|r| {
+            r.iter()
+                .map(|&[x, y]| Point64::new(x * scale, y * scale))
+                .collect()
+        })
         .collect()
 }
 
@@ -44,6 +54,10 @@ fn canonical(paths: Paths64) -> Vec<Ring> {
 }
 
 pub fn normalize(input: &[Ring]) -> Result<Vec<Ring>> {
+    Ok(canonical(positive_union(input)?))
+}
+
+fn positive_union(input: &[Ring]) -> Result<Paths64> {
     if input.is_empty() {
         return Ok(vec![]);
     }
@@ -55,19 +69,154 @@ pub fn normalize(input: &[Ring]) -> Result<Vec<Ring>> {
     if !clip.execute(ClipType::Union, FillRule::Positive, &mut result, None) {
         return Err("Polygon union failed".into());
     }
-    Ok(canonical(result))
+    Ok(result)
+}
+
+/// Studio samples open contour edges in the order returned by union_ex.
+/// This representation remains local to the consumer. Cached regions
+/// still start at the lexicographically smallest point.
+pub(crate) fn scan_contours(input: &[Ring]) -> Result<Vec<Ring>> {
+    Ok(positive_union(input)?
+        .into_iter()
+        .filter(|r| r.len() >= 3)
+        .map(|p| p.into_iter().map(|p| [p.x, p.y]).collect())
+        .collect())
+}
+
+/// Studio v02.09.02.62, TriangleMeshSlicer::make_expolygons. Keep
+/// nanometres local to this offset pair. Rounding the intermediate contour
+/// moves otherwise unchanged edges, especially on nearly parallel walls.
+pub(crate) fn close_slices(material: Vec<Ring>, radius: i64) -> Result<Vec<Ring>> {
+    if radius == 0 || material.is_empty() {
+        return Ok(material);
+    }
+    offset_chain_nm(&material, &[radius * 1000, -radius * 1000])
+}
+
+/// Apply successive signed offsets before returning to the object grid.
+/// Positive distances expand material, negative ones erode it.
+pub(crate) fn offset_chain_nm(material: &[Ring], offsets_nm: &[i64]) -> Result<Vec<Ring>> {
+    let mut work = scaled_paths(material, 1000);
+    for &delta in offsets_nm {
+        let mut offset = ClipperOffset::new(3., 0., false, false);
+        offset.add_paths(&work, JoinType::Miter, EndType::Polygon);
+        offset.execute(delta as f64, &mut work);
+        if offset.error_code() != 0 {
+            return Err("Polygon offset sequence failed".into());
+        }
+    }
+    let rings: Vec<_> = work
+        .into_iter()
+        .map(|ring| {
+            ring.into_iter()
+                .map(|p| [p.x, p.y].map(|v| (v as f64 / 1000.).round() as i64))
+                .collect()
+        })
+        .collect();
+    normalize(&rings)
+}
+
+// ExPolygon::simplify_p and MultiPoint::_douglas_peucker. Keep a
+// repeated first point for the initial split. Distances are to the
+// segment, including when both ends are identical.
+pub(crate) fn simplify_contour(r: &mut Ring, tolerance: f64) {
+    let result = douglas_peucker(r, tolerance, true);
+    if result.len() >= 3 && twice_area(&result).signum() == twice_area(r).signum() {
+        *r = result;
+    }
+}
+
+/// Studio uses the same segment-distance split for the straight parts
+/// between fitted arcs. Those spans retain both endpoints.
+pub(crate) fn douglas_peucker(r: &[Point], tolerance: f64, closed: bool) -> Ring {
+    let n = r.len();
+    if n < 3 {
+        return r.to_vec();
+    }
+    let mut stack = vec![if closed { n } else { n - 1 }];
+    let mut start = 0;
+    let mut result = Ring::with_capacity(n);
+    while let Some(&end) = stack.last() {
+        let a = r[start].map(|x| x as f64);
+        let b = r[end % n].map(|x| x as f64);
+        let mut d = tolerance.powi(2);
+        let mut farthest = None;
+        for (i, p) in r[start + 1..end].iter().enumerate() {
+            let dd = distance2(p.map(|x| x as f64), a, b);
+            if dd > d {
+                farthest = Some(start + 1 + i);
+                d = dd;
+            }
+        }
+        if let Some(i) = farthest {
+            stack.push(i);
+        } else {
+            result.push(r[start]);
+            start = end;
+            stack.pop();
+        }
+    }
+    if !closed {
+        result.push(r[n - 1]);
+    }
+    result
+}
+
+/// Start closed simplification at the union sweep's opening vertex.
+/// A canonical start is useful for hashing but can change the initial
+/// Douglas-Peucker split. Keep the original material if a ring vanishes.
+pub(crate) fn simplify_regions(source: &[Ring], tolerance: f64) -> Result<Vec<Ring>> {
+    let mut reduced = scan_contours(source)?;
+    for ring in &mut reduced {
+        simplify_contour(ring, tolerance);
+    }
+    let result = normalize(&reduced)?;
+    Ok(if result.len() == source.len() {
+        result
+    } else {
+        source.to_vec()
+    })
 }
 
 /// Both inputs are normalized material with oppositely wound holes.
 fn boolean(a: &[Ring], b: &[Ring], op: ClipType) -> Result<Vec<Ring>> {
+    Ok(canonical(clip_paths(&paths(a), &paths(b), op)?))
+}
+
+fn clip_paths(a: &Paths64, b: &Paths64, op: ClipType) -> Result<Paths64> {
     let mut clip = Clipper64::new();
-    clip.add_subject(&paths(a));
-    clip.add_clip(&paths(b));
+    clip.add_subject(a);
+    clip.add_clip(b);
     let mut result = vec![];
     if !clip.execute(op, FillRule::Positive, &mut result, None) {
         return Err("Polygon clipping failed".into());
     }
-    Ok(canonical(result))
+    Ok(result)
+}
+
+/// Studio Fill.cpp expands a narrow region by SCALED_EPSILON (0.1 µm)
+/// before intersecting it with the lower internal region. Keep this
+/// sub-grid operation private and scale the lower mask once per layer.
+pub(crate) struct BandContact(FinePolygons);
+
+impl BandContact {
+    pub(crate) fn from_grid(fine: &FineRegions) -> Self {
+        Self(fine.polygons())
+    }
+
+    pub(crate) fn new(lower: &[Ring]) -> Self {
+        Self(FinePolygons::new(lower))
+    }
+
+    pub(crate) fn touches(&self, part: &[Ring]) -> Result<bool> {
+        if self.0.is_empty() || part.is_empty() {
+            return Ok(false);
+        }
+        Ok(!FinePolygons::new(part)
+            .safety()?
+            .intersection(&self.0)?
+            .is_empty())
+    }
 }
 
 pub fn intersection(a: &[Ring], b: &[Ring]) -> Result<Vec<Ring>> {
@@ -147,7 +296,13 @@ pub(crate) fn stroke_area(line: &Ring, diameter: i64) -> Result<Vec<Ring>> {
 pub enum Pattern {
     Sparse { center_nm: i64, step_nm: i64, full: bool },
     /// The caller fitted the pitch and adjusted the bead width together.
-    Fitted { step_nm: i64 },
+    Fitted {
+        step_nm: i64,
+    },
+    /// Fitted row positions and contours both use the 10 nm working grid.
+    FittedGrid {
+        step: i64,
+    },
     Solid,
 }
 
@@ -189,7 +344,19 @@ pub fn lines(
             let step = (width / gaps.max(1)).clamp(step_nm, (step_nm * 6 + 2) / 5);
             (step / 2, step, (width + step - 1) / step)
         }
-        Pattern::Fitted { step_nm } => (step_nm / 2, step_nm, (span * 1000 + step_nm - 1) / step_nm),
+        Pattern::FittedGrid { step } => (
+            ((step + 10) / 2) * 1000,
+            step * 1000,
+            (span + step - 1) / step,
+        ),
+        Pattern::Fitted { step_nm } => {
+            // FillRectilinear::fill_surface_by_lines offsets the first row
+            // by (line_spacing + SCALED_EPSILON) / 2 in integer units.
+            const UNIT_NM: i64 = 1000 / FinePolygons::UNITS_PER_UM;
+            const EPSILON_NM: i64 = 100;
+            let first_nm = (step_nm + EPSILON_NM) / (2 * UNIT_NM) * UNIT_NM;
+            (first_nm, step_nm, (span * 1000 + step_nm - 1) / step_nm)
+        }
         Pattern::Solid if span < width => return Ok(vec![]),
         Pattern::Solid => (0, 0, 1 + (span - width + line.pitch_um - 1) / line.pitch_um),
     };
@@ -200,7 +367,9 @@ pub fn lines(
     for i in 0..count {
         let t = min[b]
             + match pattern {
-                Pattern::Sparse { .. } | Pattern::Fitted { .. } => (start + i * step + 500) / 1000,
+                Pattern::Sparse { .. } | Pattern::FittedGrid { .. } | Pattern::Fitted { .. } => {
+                    (start + i * step + 500) / 1000
+                }
                 // Fit both outside strokes against the boundary and distribute
                 // the remainder so no interior pitch exceeds the nominal spacing.
                 Pattern::Solid if count == 1 => span / 2,
@@ -292,12 +461,19 @@ pub(crate) fn covers_path(rings: &[Ring], line: &[Point]) -> Result<bool> {
     Ok(outside.is_empty())
 }
 
+/// A travel can end just inside a sloping boundary. Keep the intersection on
+/// the fine grid so rounding the cut to the endpoint doesn't erase the crossing.
 pub(crate) fn intersects(rings: &[Ring], [a, b]: Segment) -> Result<bool> {
-    if rings.is_empty() {
+    if rings.is_empty() || a == b {
         return Ok(false);
     }
-    let line = vec![vec![Point64::new(a[0], a[1]), Point64::new(b[0], b[1])]];
-    Ok(!clip_lines(rings, &line)?.is_empty())
+    const SCALE: i64 = FinePolygons::UNITS_PER_UM;
+    let point = |[x, y]: Point| Point64::new(x * SCALE, y * SCALE);
+    let line = vec![vec![point(a), point(b)]];
+    let inside = clip_open_paths(&scaled_paths(rings, SCALE), &line, ClipType::Intersection)?;
+    Ok(inside
+        .iter()
+        .any(|path| path.windows(2).any(|p| p[0] != p[1])))
 }
 
 /// Keep consecutive edges together, including across the canonical start
@@ -381,23 +557,45 @@ pub(crate) fn clip_segments(
     edges: impl Iterator<Item = Segment>,
     inside: bool,
 ) -> Result<Vec<Segment>> {
-    let lines = edges.map(|edge| edge.map(|[x, y]| Point64::new(x, y)).to_vec()).collect();
-    trim_lines(rings, &lines, if inside { ClipType::Intersection } else { ClipType::Difference })
+    let lines = edges
+        .map(|edge| edge.map(|[x, y]| Point64::new(x, y)).to_vec())
+        .collect();
+    trim_lines(
+        rings,
+        &lines,
+        if inside {
+            ClipType::Intersection
+        } else {
+            ClipType::Difference
+        },
+    )
+}
+
+/// Keep traversal through a clipped polyline for direction-sensitive votes.
+pub(crate) fn clip_guides(rings: &[Ring], guides: &[Ring]) -> Result<Vec<Ring>> {
+    Ok(clip_open(rings, &paths(guides), ClipType::Intersection)?
+        .into_iter()
+        .map(|line| line.into_iter().map(|p| [p.x, p.y]).collect())
+        .collect())
+}
+
+fn clip_open(rings: &[Ring], lines: &Paths64, op: ClipType) -> Result<Paths64> {
+    clip_open_paths(&paths(rings), lines, op)
+}
+
+fn clip_open_paths(regions: &Paths64, lines: &Paths64, op: ClipType) -> Result<Paths64> {
+    let mut clip = Clipper64::new();
+    clip.add_open_subject(lines);
+    clip.add_clip(regions);
+    let mut result = vec![];
+    if !clip.execute(op, FillRule::NonZero, &mut vec![], Some(&mut result)) {
+        return Err("Open path clipping failed".into());
+    }
+    Ok(result)
 }
 
 fn trim_lines(rings: &[Ring], lines: &Paths64, op: ClipType) -> Result<Vec<Segment>> {
-    let mut clip = Clipper64::new();
-    clip.add_open_subject(lines);
-    clip.add_clip(&paths(rings));
-    let mut result = vec![];
-    if !clip.execute(
-        op,
-        FillRule::NonZero,
-        &mut vec![],
-        Some(&mut result),
-    ) {
-        return Err("Infill clipping failed".into());
-    }
+    let result = clip_open(rings, lines, op)?;
     let mut segments = Vec::with_capacity(result.len());
     for line in result {
         if let (Some(p), Some(q)) = (line.first(), line.last())

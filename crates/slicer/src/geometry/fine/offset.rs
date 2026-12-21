@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Adapted from TriangleMeshSlicer::remove_short_backtracks and Clipper
+//! 6.2.9 ClipperOffset::OffsetPoint, DoMiter and DoSquare in Bambu Studio
+//! v02.09.02.62 (Bambu Lab, Angus Johnson and contributors).
+//!
+//! Closing a cut and regularizing a shell both compare the distance
+//! between two offset contours. Retain the previous edge normal through
+//! near-collinear vertices, even when the offset is a shrink. Clipper2
+//! uses a different join there. Boolean cleanup stays in the same kernel.
+
+use super::{ClipType, Paths64, Point64, SCALE, clip_paths, remove_short_edges};
+use clipper2_rust::is_positive;
+use pipeline::Result;
+
+fn length(a: Point64, b: Point64) -> f64 {
+    ((a.x - b.x) as f64).hypot((a.y - b.y) as f64)
+}
+
+/// Remove short out-and-back excursions before either offset. Never
+/// discard a whole polygon or shortcut a longer, narrow feature.
+fn remove_backtracks(ring: &mut Vec<Point64>, radius: i64) {
+    let limit = (radius / 20).min(2 * SCALE);
+    if limit <= 0 {
+        return;
+    }
+    let tolerance = (limit / 20).clamp(1, SCALE / 10);
+    'scan: while ring.len() >= 5 {
+        let n = ring.len();
+        for start in 0..n {
+            let mut distance = 0.;
+            for edges in 1..=8.min(n - 3) {
+                let end = (start + edges) % n;
+                distance += length(ring[(start + edges - 1) % n], ring[end]);
+                if distance > limit as f64 {
+                    break;
+                }
+                if edges >= 2 && length(ring[start], ring[end]) <= tolerance as f64 {
+                    if start < end {
+                        ring.drain(start + 1..=end);
+                    } else {
+                        ring.truncate(start + 1);
+                        ring.drain(..=end);
+                    }
+                    continue 'scan;
+                }
+            }
+        }
+        break;
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Join {
+    Miter,
+    Square,
+}
+
+fn normal(a: Point64, b: Point64) -> [f64; 2] {
+    let x = (b.x - a.x) as f64;
+    let y = (b.y - a.y) as f64;
+    let scale = (x * x + y * y).sqrt().recip();
+    [y * scale, -x * scale]
+}
+
+fn offset(paths: Paths64, delta: f64, join: Join) -> Result<Paths64> {
+    if delta == 0. {
+        return Ok(paths);
+    }
+    let mut outlines = Vec::with_capacity(paths.len());
+    for mut ring in paths {
+        let hole = !is_positive(&ring);
+        remove_short_edges(&mut ring, delta);
+        let n = ring.len();
+        if n < 3 {
+            continue;
+        }
+        // ClipperUtils::offset_expolygon_inner offsets each hole on its
+        // own. A collapsed hole cannot lend winding to a neighbouring one.
+        let delta = if hole {
+            ring.reverse();
+            -delta
+        } else {
+            delta
+        };
+        let mut outline = Vec::with_capacity(n);
+        let mut previous = normal(ring[n - 1], ring[0]);
+        for (i, &p) in ring.iter().enumerate() {
+            let [a, b] = previous;
+            let [x, y] = normal(p, ring[(i + 1) % n]);
+            let cross = (a * y - b * x).clamp(-1., 1.);
+            let dot = a * x + b * y;
+            let at = |dx: f64, dy: f64| {
+                Point64::new(
+                    (p.x as f64 + dx).round() as i64,
+                    (p.y as f64 + dy).round() as i64,
+                )
+            };
+            // A displacement below a single working unit (10 nm)
+            // inherits the incoming normal at the next vertex too.
+            if (delta * cross).abs() < 1. && dot > 0. {
+                outline.push(at(a * delta, b * delta));
+                continue;
+            }
+            if delta * cross < 0. {
+                outline.extend([at(a * delta, b * delta), p, at(x * delta, y * delta)]);
+            } else if matches!(join, Join::Miter) && 1. + dot >= 2. / 3_f64.powi(2) {
+                let scale = delta / (1. + dot);
+                outline.push(at((a + x) * scale, (b + y) * scale));
+            } else {
+                let t = (cross.atan2(dot) * 0.25).tan();
+                outline.push(at((a - b * t) * delta, (b + a * t) * delta));
+                outline.push(at((x + y * t) * delta, (y - x * t) * delta));
+            }
+            previous = [x, y];
+        }
+        let mut parts = clip_paths(&vec![outline], &vec![], ClipType::Union)?;
+        if hole {
+            for part in &mut parts {
+                part.reverse();
+            }
+        }
+        outlines.extend(parts);
+    }
+    clip_paths(&outlines, &vec![], ClipType::Union)
+}
+
+pub(super) fn close(mut paths: Paths64, radius_um: u32) -> Result<Paths64> {
+    let radius = i64::from(radius_um) * SCALE;
+    for ring in &mut paths {
+        remove_backtracks(ring, radius);
+    }
+    let grown = offset(paths, radius as f64, Join::Miter)?;
+    offset(grown, -(radius as f64), Join::Miter)
+}
+
+pub(super) fn shell(paths: &Paths64, spacing_um: f64) -> Result<Paths64> {
+    let spacing = (spacing_um * SCALE as f64) as f32;
+    let opening = 0.325 * spacing;
+    let closing = 0.6 * spacing;
+    let shrink = closing - 0.2 * spacing;
+    let mut result = clip_paths(paths, &vec![], ClipType::Union)?;
+    for distance in [-opening, opening + closing, -shrink] {
+        result = offset(result, f64::from(distance), Join::Square)?;
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::{canonical, positive_union, twice_area};
+
+    #[test]
+    fn closing_a_shallow_corner_uses_the_incoming_normal_on_shrink() {
+        // Clipper 6.2.9 with 49 µm offsets, a 0.46° change of slope.
+        let contour = vec![
+            [0, 0],
+            [10000, 5000],
+            [20000, 10100],
+            [20000, 50000],
+            [0, 50000],
+        ];
+        let raw = positive_union(&[contour]).unwrap();
+        let closed = canonical(close(raw, 49).unwrap());
+        assert_eq!(closed.len(), 1);
+        assert!(closed[0].contains(&[10018, 5009]), "{closed:?}");
+    }
+
+    #[test]
+    fn backtrack_filter_includes_the_wrap_and_bounds_the_whole_excursion() {
+        let p = Point64::new;
+        let base = vec![p(0, 0), p(2000, 0), p(2000, 2000), p(0, 2000)];
+        let mut cut = base.clone();
+        cut.splice(1..1, [p(50, 50), p(8, 0)]);
+        for _ in 0..cut.len() {
+            let mut r = cut.clone();
+            remove_backtracks(&mut r, 4900);
+            assert_eq!(r.len(), base.len());
+            assert!(base.iter().all(|q| r.contains(q)));
+            cut.rotate_left(1);
+        }
+        let mut long = base;
+        long.splice(1..1, [p(100, 50), p(8, 0)]);
+        let original = long.clone();
+        remove_backtracks(&mut long, 4900);
+        assert_eq!(long, original);
+        remove_backtracks(&mut long, 0);
+        assert_eq!(long, original);
+    }
+
+    #[test]
+    fn closing_fills_a_collapsed_hole_but_leaves_the_wider_one_open() {
+        let rect = |x, w| vec![[x, 20000], [x, 80000], [x + w, 80000], [x + w, 20000]];
+        let outer = vec![[0, 0], [100000, 0], [100000, 100000], [0, 100000]];
+        let rings = positive_union(&[outer, rect(10000, 9000), rect(50000, 25000)]).unwrap();
+        let closed = canonical(close(rings, 49).unwrap());
+        assert_eq!(closed.len(), 2);
+        let hole = closed.iter().find(|r| twice_area(r) < 0).unwrap();
+        assert_eq!(twice_area(hole), -2 * 25000 * 60000);
+    }
+}
