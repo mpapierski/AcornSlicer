@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! PerimeterGenerator::traverse_loops (Studio v02.09.02.62). Cut the
-//! original perimeter at the lower layer's first and last support masks
-//! before classifying individual edges and fitting each section. These
-//! samples describe candidate openings, never extra print moves.
+//! original perimeter at the lower layer's first and last support masks,
+//! then where detect_overhang_degree starts a new path between them,
+//! before fitting each section. These samples describe candidate
+//! openings, never extra print moves.
 use super::{Bands, Outline};
 use crate::{
     Point, Ring,
@@ -128,15 +129,171 @@ impl Masks {
                 points.push(cut);
             }
         }
-        // An old edge midpoint can be on the opposite side of the
-        // boundary. Re-evaluate the fragments rather than copying the
-        // original transition to one of the two ends of the edge.
+        // Every source edge between the two masks is classified again,
+        // including the fragments either side of a crossing.
+        let middle: Vec<bool> = geometry::edges(&points)
+            .map(|[a, b]| {
+                let mid = [(a[0] + b[0]) as f64 * 0.5, (a[1] + b[1]) as f64 * 0.5];
+                winding(reach, mid) != 0 && winding(&self.seated, mid) == 0
+            })
+            .collect();
+        let Some(first) = middle.iter().position(|&m| !m) else {
+            return Ok(None);
+        };
+        let n = points.len();
+        let mut cuts = Vec::new();
+        let mut i = first;
+        for _ in 0..n {
+            i = (i + 1) % n;
+            if !middle[i] || middle[(i + n - 1) % n] {
+                continue;
+            }
+            let mut pieces = Vec::new();
+            let mut j = i;
+            while middle[j] {
+                self.split_edge(j, points[j], points[(j + 1) % n], width, &mut pieces);
+                j = (j + 1) % n;
+            }
+            let mut previous = None;
+            for piece in pieces {
+                let base = base_degree(piece.degree);
+                if previous.is_some_and(|b| b != base) {
+                    cuts.push((piece.edge, piece.along, piece.a));
+                }
+                previous = Some(base);
+            }
+        }
+        cuts.sort_unstable();
+        let mut ring = Vec::with_capacity(n + cuts.len());
+        let mut index = Vec::with_capacity(n);
+        let mut changes = Vec::new();
+        let mut it = cuts.into_iter().peekable();
+        for (i, &point) in points.iter().enumerate() {
+            index.push(ring.len());
+            ring.push(point);
+            while let Some((_, along, cut)) = it.next_if(|&(edge, _, _)| edge == i) {
+                if along == 0 {
+                    changes.push(ring.len() - 1);
+                } else if ring.last() != Some(&cut) && points[(i + 1) % n] != cut {
+                    changes.push(ring.len());
+                    ring.push(cut);
+                }
+            }
+        }
+        changes.dedup();
         Ok(Some(SeamSection {
-            changes: self.bands.changes(&points, width),
-            points,
-            crossings: anchors,
+            changes,
+            points: ring,
+            crossings: anchors.into_iter().map(|j| index[j]).collect(),
         }))
     }
+
+    // OverhangDetector.hpp SplitLines, check_degree and smoothing_degrees.
+    // An edge at least two cut lengths long keeps a cut length at either
+    // end, both measured at their own midpoints. The middle interpolates
+    // between them in equal sections. Only differing tenths survive in
+    // merged_with_degree as separate extrusion paths, hence seam samples.
+    fn split_edge(&self, edge: usize, a: Point, b: Point, width: i64, out: &mut Vec<Piece>) {
+        let length = distance(a, b);
+        let piece = |a: Point, along: u32, degree: f64| Piece {
+            edge,
+            along,
+            a,
+            degree,
+        };
+        if length < 2. * CUT {
+            out.push(piece(a, 0, self.degree(a, b, width)));
+            return;
+        }
+        // Each sampling count reduces to one cut of a cut length per end.
+        let at = |from: Point, to: Point, t: f64| {
+            let d = [to[0] - from[0], to[1] - from[1]];
+            [
+                from[0] + (d[0] as f64 * t) as i64,
+                from[1] + (d[1] as f64 * t) as i64,
+            ]
+        };
+        let start = at(a, b, CUT / length);
+        let end = at(a, b, (length - CUT) / length);
+        let (d1, d2) = (self.degree(a, start, width), self.degree(end, b, width));
+        out.push(piece(a, 0, d1));
+        let middle = distance(start, end);
+        if middle < 2. * CUT || (d2 - d1).abs() < GAP {
+            out.push(piece(start, 1, (d1 + d2) / 2.));
+        } else {
+            let count = ((middle / CUT) as i64).min(((d2 - d1).abs() / GAP / 0.6) as i64);
+            let (gap, step) = (middle / count as f64, (d2 - d1) / count as f64);
+            let mut from = start;
+            for k in 1..count {
+                let to = at(start, end, k as f64 * gap / middle);
+                out.push(piece(from, k as u32, d1 + k as f64 * step));
+                from = to;
+            }
+            out.push(piece(from, count as u32, d1 + count as f64 * step));
+        }
+        out.push(piece(end, u32::MAX, d2));
+    }
+
+    // get_mapped_degree on the unsigned distance from the first mask.
+    fn degree(&self, a: Point, b: Point, width: i64) -> f64 {
+        let mid = [((a[0] + b[0]) / 2) as f64, ((a[1] + b[1]) / 2) as f64];
+        let boundary = self
+            .bands
+            .outline
+            .local([a, b], width, self.bands.nozzle_um);
+        let fraction = boundary.signed(mid).abs() / self.bands.span * 100.;
+        if fraction >= 100. {
+            MAX_DEGREE
+        } else if fraction > 1e-2 {
+            let hi = DEGREES.partition_point(|&x| x <= fraction);
+            let t = (fraction - DEGREES[hi - 1]) / (DEGREES[hi] - DEGREES[hi - 1]);
+            (1. - t) * (hi - 1) as f64 + t * hi as f64
+        } else {
+            0.
+        }
+    }
+}
+
+// OverhangDetector.hpp: cut_length, min_degree_gap_classic,
+// non_uniform_degree_map and max_overhang_degree.
+const CUT: f64 = 600. * SCALE as f64;
+const GAP: f64 = 0.1;
+const DEGREES: [f64; 6] = [0., 10., 25., 50., 75., 100.];
+const MAX_DEGREE: f64 = 5.;
+
+struct Piece {
+    edge: usize,
+    /// Order of the piece start along its source edge.
+    along: u32,
+    a: Point,
+    degree: f64,
+}
+
+fn base_degree(d: f64) -> f64 {
+    (((d / GAP) as i64) as f64 * GAP).min(MAX_DEGREE)
+}
+
+fn distance(a: Point, b: Point) -> f64 {
+    ((b[0] - a[0]) as f64).hypot((b[1] - a[1]) as f64)
+}
+
+// Nonzero winding, as Clipper evaluates the masks for open paths.
+fn winding(rings: &[Ring], [x, y]: [f64; 2]) -> i32 {
+    let mut w = 0;
+    for ring in rings {
+        for [a, b] in geometry::edges(ring) {
+            let (a, b) = ([a[0] as f64, a[1] as f64], [b[0] as f64, b[1] as f64]);
+            let left = (b[0] - a[0]) * (y - a[1]) - (x - a[0]) * (b[1] - a[1]);
+            if a[1] <= y {
+                if b[1] > y && left > 0. {
+                    w += 1;
+                }
+            } else if b[1] <= y && left < 0. {
+                w -= 1;
+            }
+        }
+    }
+    w
 }
 
 #[cfg(test)]
@@ -249,6 +406,46 @@ mod tests {
             );
             points.reverse();
         }
+    }
+
+    #[test]
+    fn a_long_band_edge_samples_each_tenth_degree_of_its_smoothed_sections() {
+        // The seated mask ends at y = -169 µm and the reach at 200 µm.
+        // The top edge leaves the band 3.669 mm from its start, so a
+        // 0.6 mm piece remains at either end of that fragment. Their
+        // degrees (4.58 and 0.81) are interpolated over four sections.
+        let lower = vec![vec![[-8000, -8000], [8000, -8000], [8000, 0], [-8000, 0]]];
+        let input = samples(vec![
+            [-3000, -1000],
+            [3000, -1000],
+            [3000, 190],
+            [-3000, -400],
+        ]);
+        let geometry = openings(&input, FineRegions::from_regions(&lower));
+        let out = &geometry.paths.loops[0].points;
+        let (a, b): ([f64; 2], [f64; 2]) = ([3000., 190.], [-3000., -400.]);
+        let length = (b[0] - a[0]).hypot(b[1] - a[1]);
+        let along: Vec<f64> = out
+            .iter()
+            .map(|p| p.map(|x| x as f64))
+            .filter_map(|[x, y]| {
+                let [u, v] = [(b[0] - a[0]) / length, (b[1] - a[1]) / length];
+                let s = (x - a[0]) * u + (y - a[1]) * v;
+                let off = ((x - a[0]) * v - (y - a[1]) * u).abs();
+                (off <= 1. && s > 1. && s < length - 1.).then_some(s)
+            })
+            .collect();
+        // Four sample cuts precede the mask crossing at 3668.6 µm. The end
+        // piece shares the last section's tenth and adds no sample.
+        let crossing = 359. / 590. * length;
+        assert_eq!(along.len(), 5, "{out:?}");
+        let middle = (crossing - 1200.) / 4.;
+        for (k, s) in along[..4].iter().enumerate() {
+            assert!((s - (600. + k as f64 * middle)).abs() <= 1.5, "{k}: {s}");
+        }
+        assert!((along[4] - crossing).abs() <= 1.5);
+        assert!(geometry.crossings.contains(&[3000, -169]));
+        assert!(out.contains(&[3000, 190]));
     }
 
     #[test]

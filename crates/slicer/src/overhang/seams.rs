@@ -89,11 +89,11 @@ impl Stage for SeamContours {
     );
     type Output = crate::SeamGeometry;
     const NAME: &'static str = "Seam contours";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
 
     fn settings(&self) -> String {
         format!(
-            "Classic support crossings and arc boundaries · {:.2} mm nozzle · {:.3} mm resolution",
+            "Classic support crossings, degree cuts and arc boundaries · {:.2} mm nozzle · {:.3} mm resolution",
             self.nozzle_um as f64 / 1000.,
             self.resolution.max_deviation_um as f64 / 1000.
         )
