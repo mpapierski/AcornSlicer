@@ -1,6 +1,7 @@
 //! FDM motion planning. The local stage refers to immutable geometry by
 //! index. Place deposits, plan transfers, then expand the agreed XYZ routes.
 mod islands;
+pub(crate) mod studio;
 pub(crate) mod routes;
 use crate::{InfillPaths, LayerId, PlatePaths, Point, Segment, WallPaths, WallStart};
 use mesh::ObjectId;
