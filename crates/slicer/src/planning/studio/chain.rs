@@ -2,21 +2,33 @@
 //! Port of Bambu Studio v02.09.02.62, ShortestPath.cpp
 //! (chain_segments_greedy_constrained_reversals_) and
 //! MutablePriorityQueue.hpp. Bambu Lab, Prusa Research and contributors.
-use super::index::Index;
-use crate::{Point, planning::squared};
+use super::index::{Index, SearchPoint};
+use crate::{Point, classic::NativeRun};
 
 #[derive(Clone, Copy)]
 pub(super) struct Ends {
-    pub start: Point,
-    pub end: Point,
-    pub reversible: bool,
+    start: SearchPoint,
+    end: SearchPoint,
+    reversible: bool,
 }
 
 impl Ends {
-    pub fn point(p: Point) -> Self {
+    pub fn from_um(start: Point, end: Point, reversible: bool) -> Self {
         Self {
-            start: p,
-            end: p,
+            start: SearchPoint::from_um(start),
+            end: SearchPoint::from_um(end),
+            reversible,
+        }
+    }
+
+    pub fn point(p: Point) -> Self {
+        Self::from_um(p, p, true)
+    }
+
+    pub fn gap(run: NativeRun) -> Self {
+        Self {
+            start: SearchPoint::native(run.start),
+            end: SearchPoint::native(run.end),
             reversible: true,
         }
     }
@@ -100,12 +112,13 @@ impl Queue {
 /// A directed permutation of indivisible extrusion entities. A point has
 /// two free ends too, even though its orientation is discarded by callers.
 pub(super) fn order(items: &[Ends], near: Option<Point>) -> Vec<(usize, bool)> {
+    let near = near.map(SearchPoint::from_um);
     match items {
         [] => return vec![],
         [p] => {
             return vec![(
                 0,
-                p.reversible && near.is_some_and(|q| squared(q, p.end) < squared(q, p.start)),
+                p.reversible && near.is_some_and(|q| q.squared(p.end) < q.squared(p.start)),
             )];
         }
         _ => {}
@@ -124,7 +137,7 @@ pub(super) fn order(items: &[Ends], near: Option<Point>) -> Vec<(usize, bool)> {
         let j = index.nearest(points[i], |j| {
             Some(j) != entry && i != j && j != mate[i] && next[j].is_none()
         });
-        q.push(i, j, squared(points[i], points[j]));
+        q.push(i, j, points[i].squared(points[j]));
     };
     for i in 0..n {
         if entry != Some(i) {
@@ -207,28 +220,29 @@ mod tests {
         // Both arms meet at the origin. At 2^40 squared native units the
         // search epsilon becomes smaller than half an f64 spacing.
         let arms = [
-            Ends {
-                start: [0, 1000],
-                end: [0, 0],
-                reversible: true,
-            },
-            Ends {
-                start: [0, 0],
-                end: [1000, 0],
-                reversible: true,
-            },
+            Ends::from_um([0, 1000], [0, 0], true),
+            Ends::from_um([0, 0], [1000, 0], true),
         ];
         assert_eq!(order(&arms, Some([-10485, 0])), [(1, false), (0, true)]);
         assert_eq!(order(&arms, Some([-10486, 0])), [(0, true), (1, false)]);
     }
 
     #[test]
+    fn single_run_prices_the_exit_in_the_same_units_as_its_endpoints() {
+        // The printed endpoints tie. In native units the end is 10 nm closer.
+        let near = Some([1000, 0]);
+        let printed = Ends::from_um([500, 0], [1500, 0], true);
+        let native = Ends::gap(NativeRun {
+            start: [49_999, 0],
+            end: [150_000, 0],
+        });
+        assert_eq!(order(&[printed], near), [(0, false)]);
+        assert_eq!(order(&[native], near), [(0, true)]);
+    }
+
+    #[test]
     fn reverse_strokes_but_never_a_locked_collection() {
-        let line = |start, end, reversible| Ends {
-            start: [start, 0],
-            end: [end, 0],
-            reversible,
-        };
+        let line = |start, end, reversible| Ends::from_um([start, 0], [end, 0], reversible);
         let lines = [
             line(0, 2, false),
             line(5, 3, true),

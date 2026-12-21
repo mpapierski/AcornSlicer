@@ -4,7 +4,7 @@
 //! Studio first assembles the top rows without gap paths. Its spacing
 //! mask includes short zero-flow links, even if insertion of a gap will
 //! later break that link. This pass never requests a machine movement.
-use super::TopRows;
+use super::{Neighbors, TopRows};
 use crate::{
     Segment,
     skin::traversal::{self, Opening},
@@ -32,6 +32,7 @@ impl Stage for Sweep {
     type Input = TopRows;
     type Output = TopSweep;
     const NAME: &'static str = "Top spacing links";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Initial monotonic sweep · same pass · up to 3 line widths · zero flow".into()
     }
@@ -42,12 +43,16 @@ impl Stage for Sweep {
         let mut links = vec![];
         let mut start = 0;
         let mut at = [0, 0];
-        for &end in rows.island_ends.iter() {
+        for (i, &end) in rows.island_ends.iter().enumerate() {
+            let inner = &rows.crossings[start..end];
             let pass = traversal::schedule_rows(
                 &rows.lines.segments[start..end],
                 width,
                 at,
-                Opening::Studio(&rows.crossings[start..end]),
+                match &rows.neighbors[i] {
+                    Neighbors::Contours(links) => Opening::Contours(inner, links),
+                    Neighbors::Intervals => Opening::Studio(inner),
+                },
             );
             // A layer can aggregate unrelated surfaces. Never clear a
             // pocket using a neighbour belonging to a different pass.
@@ -107,11 +112,16 @@ mod tests {
             }),
             crossings: Artifact::new(lines),
             island_ends: Artifact::new(vec![2, 3]),
+            neighbors: Artifact::new(vec![
+                Neighbors::Contours(vec![[0, 1]]),
+                Neighbors::Contours(vec![]),
+            ]),
         };
         let sweep = Sweep.run(&rows).unwrap();
         assert_eq!(sweep.order.len(), 3);
         assert_eq!(&**sweep.links, &[[[3000, 0], [3000, 400]]]);
         rows.island_ends = Artifact::new(vec![3]);
+        rows.neighbors = Artifact::new(vec![Neighbors::Intervals]);
         let sweep = Sweep.run(&rows).unwrap();
         assert_eq!(sweep.links[1], [[0, 400], [0, 800]]);
         assert_eq!(rows.lines.segments.len(), 3);

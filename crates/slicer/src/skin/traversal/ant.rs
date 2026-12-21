@@ -3,8 +3,21 @@
 //! connect_monotonic_regions and chain_monotonic_regions (Bambu Lab,
 //! Prusa Research and contributors). Costs are relative to the cheaper
 //! traversal of each region. Only the order and initial side are chosen.
-use super::{Region, squared};
+use super::Region;
 use crate::{Point, Segment};
+
+// Studio accumulates costs in 10 nm units, then uses unscale<float>.
+// Applying the conversion before summing can reverse a near-tied route.
+const UNITS_PER_UM: f32 = crate::geometry::FinePolygons::UNITS_PER_UM as f32;
+const MM_PER_UNIT: f32 = 1. / (1000. * UNITS_PER_UM);
+
+fn distance(a: Point, b: Point, along: usize) -> f32 {
+    // AntPathMatrix subtracts integer inner crossings before Vec2f::norm.
+    // Use differences for outer tips too: casting absolute positions first
+    // can change a region's order when a large input mesh is translated.
+    let [x, y] = [1 - along, along].map(|i| a[i].abs_diff(b[i]) as f32 * UNITS_PER_UM);
+    x.mul_add(x, y * y).sqrt()
+}
 
 struct Visit {
     entry: Point,
@@ -35,14 +48,16 @@ impl Visit {
             let (back, next) = (backward(i), backward(i + 1));
             let from = rows[a][usize::from(!back)];
             let to = rows[b][usize::from(next)];
-            extra += turn(a, back, b, next)
-                .map_or_else(|| (squared(from, to) as f32).sqrt(), |length| 0.5 * length);
+            extra += turn(a, back, b, next).map_or_else(
+                || distance(from, to, along),
+                |length| 0.5 * (length * UNITS_PER_UM),
+            );
         }
         let j = region.rows.len() - 1;
         Self {
             entry: crossings[region.rows[0]][usize::from(backward(0))],
             exit: crossings[region.rows[j]][usize::from(!backward(j))],
-            extra: extra * 0.001,
+            extra: extra * MM_PER_UNIT,
         }
     }
 }
@@ -248,7 +263,7 @@ pub(super) fn schedule(
     let mut links = Vec::with_capacity(visits.len().pow(2));
     for a in &visits {
         for b in &visits {
-            let length = (squared(a.exit, b.entry) as f32).sqrt() * 0.001;
+            let length = distance(a.exit, b.entry, along) * MM_PER_UNIT;
             links.push(Link {
                 length,
                 visibility: 1. / (length + EPSILON),
@@ -273,4 +288,53 @@ pub(super) fn schedule(
         }
     }
     order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Opening, schedule_rows};
+
+    #[test]
+    fn four_way_split_preserves_studio_crossing_costs() {
+        // Both directions cost 2.3 mm geometrically. Studio's first
+        // two complete opposing sweeps cost 2.2999997 and 2.3 in f32.
+        let rows = [
+            [[0, 0], [15000, 0]],
+            [[0, 400], [3000, 400]],
+            [[3400, 400], [6100, 400]],
+            [[6700, 400], [9000, 400]],
+            [[9500, 400], [15000, 400]],
+            [[0, 800], [15000, 800]],
+        ];
+        assert_eq!(
+            schedule_rows(&rows, 420, [0, 0], Opening::Studio(&rows)),
+            [
+                (0, true),
+                (1, false),
+                (2, false),
+                (3, false),
+                (4, false),
+                (5, true)
+            ]
+        );
+    }
+
+    #[test]
+    fn mirrored_tip_costs_are_independent_of_the_mesh_origin() {
+        // Reversing the traversal visits the same three transfers in
+        // opposite order. The cheaper scan starts at the rightmost tip.
+        let rows = [
+            [[0, 0], [4000, 0]],
+            [[100, 400], [4400, 400]],
+            [[300, 800], [4600, 800]],
+            [[700, 1200], [4700, 1200]],
+        ];
+        for dx in [0, 667001, -5000001] {
+            let moved = rows.map(|row| row.map(|[x, y]| [x + dx, y]));
+            assert_eq!(
+                schedule_rows(&moved, 420, [0, 0], Opening::Studio(&moved)),
+                [(0, true), (1, false), (2, true), (3, false)]
+            );
+        }
+    }
 }

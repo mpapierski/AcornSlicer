@@ -115,85 +115,157 @@ pub(crate) struct Sample {
 // each width run. Motion planning can reverse the resulting widths with
 // their edges without changing deposited volume.
 pub(crate) fn variable(chain: &[Sample], extra: i64) -> Option<(crate::Ring, Vec<i64>)> {
-    variable_with_breaks(chain, extra, |_| {})
+    let mut points = vec![chain.first()?.p];
+    let mut widths_um = vec![];
+    width_runs(chain, WidthGrid::Object, |run, spacing| {
+        points.extend_from_slice(&run[1..]);
+        widths_um.resize(points.len() - 1, spacing.round().max(1.) as i64 + extra);
+    });
+    (!widths_um.is_empty()).then_some((points, widths_um))
 }
 
-// VariableWidth.cpp:123–146, 214–229. An overflowing width range starts
-// a separate extrusion path even when its mean rounds to the same µm.
-// Report those otherwise invisible boundaries in the input direction.
-pub(crate) fn variable_with_breaks(
-    chain: &[Sample],
-    extra: i64,
-    mut on_equal: impl FnMut(usize),
-) -> Option<(crate::Ring, Vec<i64>)> {
-    let xy = |p: crate::Point| p.map(|x| x as f64);
-    let length = |a, b| {
-        let [x, y] = geometry::sub(xy(a), xy(b));
-        x.hypot(y)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WidthGrid {
+    Object,
+    Working,
+}
+
+// VariableWidth.cpp:101–213. Each overflowing width range starts a new
+// path. Both vertices and the mean spacing stay in the input grid until
+// the caller projects the bead width and endpoints.
+pub(crate) fn width_runs(chain: &[Sample], grid: WidthGrid, mut emit: impl FnMut(&[Point], f64)) {
+    let Some(&first) = chain.first() else { return };
+    let units = match grid {
+        WidthGrid::Object => 1.,
+        WidthGrid::Working => geometry::FinePolygons::UNITS_PER_UM as f64,
     };
-    const TOLERANCE: f64 = 50.;
-    let first = *chain.first()?;
-    let mut points = vec![first.p];
-    let mut widths_um = vec![];
+    let tolerance = 50. * units;
+    let xy = |p: Point| p.map(|x| x as f64);
+    let mut run = vec![first.p];
     let mut sum = 0.;
     let mut total = 0.;
     let mut range = [first.spacing; 2];
     let outside =
-        |width: f64, [lo, hi]: [f64; 2]| (width - lo).abs().max((width - hi).abs()) > TOLERANCE;
-    let mut finish = |len, sum: &mut f64, total: &mut f64| {
-        if *total > 0. {
-            let width = (*sum / *total).round().max(1.) as i64 + extra;
-            if widths_um.last() == Some(&width) {
-                on_equal(widths_um.len());
-            }
-            widths_um.resize(len - 1, width);
-            *sum = 0.;
-            *total = 0.;
+        |width: f64, [lo, hi]: [f64; 2]| (width - lo).abs().max((width - hi).abs()) > tolerance;
+    let mut finish = |points: &mut Vec<Point>, sum: &mut f64, total: &mut f64| {
+        if *total > 0.1 * units {
+            emit(points, *sum / *total);
         }
+        let last = *points.last().unwrap();
+        points.clear();
+        points.push(last);
+        *sum = 0.;
+        *total = 0.;
     };
-    for &[a, b] in chain.array_windows() {
-        if a.p == b.p {
+    let norm = |[x, y]: [f64; 2]| match grid {
+        WidthGrid::Object => x.hypot(y),
+        // Eigen's norm determines whether the interpolated width is
+        // just over the tolerance at a multiple of the split interval.
+        WidthGrid::Working => (x * x + y * y).sqrt(),
+    };
+    let mut edges = chain.array_windows().copied();
+    let mut pending = Vec::new();
+    while let Some([a, b]) = pending.pop().or_else(|| edges.next()) {
+        let delta = geometry::sub(xy(b.p), xy(a.p));
+        let length = norm(delta);
+        if length == 0. {
             continue;
         }
-        let n = if outside(b.spacing, range) {
-            ((b.spacing - a.spacing).abs() / TOLERANCE).ceil().max(1.) as usize
+        // Short edges still contribute to the weighted mean, but do
+        // not trigger a restart of their own.
+        let split = length >= 0.1 * units && outside(b.spacing, range);
+        let n = if split {
+            ((b.spacing - a.spacing).abs() / tolerance).ceil().max(1.) as usize
         } else {
             1
         };
-        // A subdivided segment starts a new path and its first piece
-        // is reconsidered against the range at its original start.
         if n > 1 {
-            finish(points.len(), &mut sum, &mut total);
+            finish(&mut run, &mut sum, &mut total);
             range = [a.spacing; 2];
+            if grid == WidthGrid::Working {
+                // VariableWidth.cpp:172–181 reinserts all new edges and
+                // tests them again in seed order. A nominally equal split
+                // may itself overflow the width range after interpolation.
+                let unit = delta.map(|v| v / length);
+                let mut end = b;
+                for step in (1..n).rev() {
+                    let distance = step as f64 * (length / n as f64);
+                    let mid = Sample {
+                        p: geometry::along(xy(a.p), unit, distance).map(|x| x as i64),
+                        spacing: a.spacing + distance * (b.spacing - a.spacing) / length,
+                    };
+                    pending.push([mid, end]);
+                    end = mid;
+                }
+                pending.push([a, end]);
+                continue;
+            }
         }
-        let delta = geometry::sub(xy(b.p), xy(a.p));
         let mut prev = a;
         for step in 1..=n {
-            let t = step as f64 / n as f64;
-            let p = geometry::along(xy(a.p), delta, t).map(|x| x.round() as i64);
+            let Sample { p, spacing } = if step == n {
+                b
+            } else {
+                let t = step as f64 / n as f64;
+                Sample {
+                    p: geometry::along(xy(a.p), delta, t).map(|x| x.round() as i64),
+                    spacing: a.spacing + t * (b.spacing - a.spacing),
+                }
+            };
             if p == prev.p {
                 continue;
             }
-            let spacing = a.spacing + t * (b.spacing - a.spacing);
-            if outside(spacing, range) {
-                // VariableWidth.cpp seeds a restarted (unsplit) run with
-                // the near width only. The following accepted piece adds
-                // both its endpoints to the tracked extrema.
-                finish(points.len(), &mut sum, &mut total);
-                range = [prev.spacing; 2];
-            } else {
-                range[0] = range[0].min(prev.spacing).min(spacing);
-                range[1] = range[1].max(prev.spacing).max(spacing);
+            let d = norm(geometry::sub(xy(p), xy(prev.p)));
+            if d >= 0.1 * units {
+                if outside(spacing, range) {
+                    // An unsplit restart initially tracks the near width only.
+                    finish(&mut run, &mut sum, &mut total);
+                    range = [prev.spacing; 2];
+                } else {
+                    range[0] = range[0].min(prev.spacing).min(spacing);
+                    range[1] = range[1].max(prev.spacing).max(spacing);
+                }
             }
-            let d = length(prev.p, p);
             sum += d * (prev.spacing + spacing) / 2.;
             total += d;
-            points.push(p);
+            run.push(p);
             prev = Sample { p, spacing };
         }
     }
-    finish(points.len(), &mut sum, &mut total);
-    (!widths_um.is_empty()).then_some((points, widths_um))
+    finish(&mut run, &mut sum, &mut total);
+}
+
+#[test]
+fn recheck_taper_pieces_at_the_width_threshold() {
+    // From a T-slot arm in 10 nm units. The fifth of six nominally
+    // equal pieces spans 5000.000000000004 units of width. Studio
+    // splits it again and truncates its new vertex toward zero.
+    let samples = [
+        Sample {
+            p: [0, 5000],
+            spacing: 50_000.,
+        },
+        Sample {
+            p: [16_667, 30_000],
+            spacing: 20_000.,
+        },
+    ];
+    let mut ends = Vec::new();
+    width_runs(&samples, WidthGrid::Working, |run, _| {
+        ends.push(*run.last().unwrap());
+    });
+    assert_eq!(
+        ends,
+        [
+            [2777, 9166],
+            [5555, 13333],
+            [8333, 17500],
+            [11111, 21666],
+            [12500, 23749],
+            [13889, 25833],
+            [16667, 30000],
+        ]
+    );
 }
 
 #[test]

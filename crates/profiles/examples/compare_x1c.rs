@@ -1398,8 +1398,20 @@ fn main() -> Result<(), String> {
                 geometry.push(&surfaces.node);
             }
             if let Some(gaps) = &branch.gap_fill {
-                geometry.push(&gaps.areas.node);
-                geometry.push(&gaps.coverage.node);
+                geometry.extend([
+                    &gaps.areas.node,
+                    &gaps.axes.node,
+                    &gaps.paths.node,
+                    &gaps.coverage.node,
+                ]);
+            }
+            if let Some(top) = &branch.top_raster {
+                geometry.extend([
+                    &top.rows.node,
+                    &top.sweep.node,
+                    &top.residual.node,
+                    &top.gaps.node,
+                ]);
             }
             if let Some(shell) = &branch.vertical_shell {
                 geometry.extend([&shell.partition.node, &shell.areas.node]);
@@ -1565,7 +1577,7 @@ fn main() -> Result<(), String> {
                 .layer_output(&g.paths, i)
                 .ok_or("Missing gap paths")?;
             detail.push(json!({"layer":layer, "gaps_um":areas.gaps,"thin_um":areas.thin,
-                "paths":paths.paths.iter().map(|p|json!({"thin":p.thin_wall,"points_um":p.points,"widths_um":p.widths_um})).collect::<Vec<_>>()}));
+                "paths":paths.geometry.paths.iter().map(|p|json!({"thin":p.thin_wall,"points_um":p.points,"widths_um":p.widths_um})).collect::<Vec<_>>()}));
         }
         ours["classic_layers"] = json!(detail);
     }

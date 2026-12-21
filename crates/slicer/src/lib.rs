@@ -17,7 +17,7 @@ pub use bridge::{
 };
 mod classic;
 pub use classic::{
-    ClassicSettings, GapAreas, GapBranch, GapPath, GapPaths, TopOneWall, TopWallAreas,
+    ClassicSettings, GapAreas, GapBranch, GapPath, GapPaths, GapTrace, TopOneWall, TopWallAreas,
     TopWallBranch,
 };
 pub use skin::{
@@ -222,6 +222,10 @@ pub struct Heights {
     normal_um: u32,
 }
 impl Heights {
+    fn height_um(self, first: bool) -> u32 {
+        if first { self.first_um } else { self.normal_um }
+    }
+
     pub fn settings(self) -> SliceSettings {
         SliceSettings {
             first_layer_height: self.first_um as f32 / 1000.,
@@ -723,14 +727,7 @@ impl Slicer {
             };
             let studio = planning.classic.filter(|_| strength.walls > 0);
             let correction = |first| {
-                classic::PitchCorrection::new(
-                    planning.bead_shape,
-                    if first {
-                        heights.first_um
-                    } else {
-                        heights.normal_um
-                    },
-                )
+                classic::PitchCorrection::new(planning.bead_shape, heights.height_um(first))
             };
             let mode = |first| {
                 studio.map(|s| classic::OffsetSettings {
@@ -920,6 +917,7 @@ impl Slicer {
                             line(first, widths.outer_um),
                             line(first, widths.inner_um),
                             correction(first),
+                            heights.height_um(first),
                         )
                     },
                 );
@@ -1444,7 +1442,7 @@ impl Slicer {
             let spans = internal.zip(&external);
             let raw_gaps = gap_fill
                 .as_ref()
-                .map(|g| g.paths.clone())
+                .map(|g| g.paths.select("Deposited gap geometry", |t| &t.geometry))
                 .unwrap_or_else(|| walls.context("No variable paths", |_, _| GapPaths::default()));
             let raw_gaps = match &top_raster {
                 Some(t) => t.with_perimeter_gaps(&raw_gaps),
@@ -1584,7 +1582,7 @@ impl Slicer {
                 reads.bind(&port.node, [SeamGap, WallResolution]);
                 port
             } else {
-                raw_gaps.clone()
+                raw_gaps
             };
             let paths = bundle(&final_walls, &solids.seamed, &gap_paths);
             // The audit counts actual deposits, including speed splits.
@@ -1630,7 +1628,10 @@ impl Slicer {
                     }
                     None => paths.context("No split solid surfaces", |_, _| Vec::new()),
                 };
-                let anchors = raw_gaps.derive("Gap loop anchors", planning::studio::loop_anchors);
+                let anchors = match &gap_fill {
+                    Some(g) => g.paths.select("Gap search positions", |t| &t.anchors),
+                    None => walls.context("No gap anchors", |_, _| classic::GapAnchors::default()),
+                };
                 let sources = surfaces.zip(&anchors);
                 routing_input
                     .zip(&top_order.zip(&sweep).zip(&sources).zip(islands))

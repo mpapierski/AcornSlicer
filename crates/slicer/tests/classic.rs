@@ -237,7 +237,7 @@ fn opposing_wall_pairs_collapse_and_the_trial_only_finds_residual_space() {
         // With no projected shells the raw mask still belongs to the
         // evaluated boundary and must remain inspectable.
         assert!(r.raw_interior(b, id).is_some());
-        let raw = r.run.layer_output(&g.paths, id).unwrap();
+        let raw = &r.run.layer_output(&g.paths, id).unwrap().geometry;
         assert_eq!(raw.paths.len(), gaps, "{width}");
         assert_eq!(part.gap_paths[4].paths.len(), gaps);
         assert!(r.run.layer_output(&b.interior, id).unwrap().is_empty());
@@ -548,7 +548,7 @@ fn density_filters_and_rates_read_only_the_required_artifacts() {
     let b = &first.plan.branches[0];
     let g = b.gap_fill.as_ref().unwrap();
     let id = LayerId(1);
-    let axis = first.run.layer_output(&g.axes, id).unwrap();
+    let axis = &first.run.layer_output(&g.axes, id).unwrap().geometry;
     assert_eq!(axis.paths.len(), 1);
     assert_eq!(axis.paths[0].widths_um, [432]);
     assert!(!first.run.layer_output(&g.coverage, id).unwrap().is_empty());
@@ -906,7 +906,11 @@ fn studio_routes_tapered_runs_once_without_changing_beads_or_loop_winding() {
     options.routing = slicer::Routing::Studio;
     let studio = slice(&s, &plate, options, 15);
     let branch = &studio.plan.branches[0];
+    let traced = branch.gap_fill.as_ref().unwrap();
     for port in [
+        &traced.axes.node,
+        &traced.paths.node,
+        &traced.coverage.node,
         &branch.gap_paths.node,
         &branch.walls.node,
         &branch.wall_starts.node,
@@ -955,6 +959,12 @@ fn studio_routes_tapered_runs_once_without_changing_beads_or_loop_winding() {
         split |= runs > 1;
     }
     assert!(split && thin);
+    let anchors = studio.run.layer_output(&traced.paths, layer).unwrap();
+    let runs = order
+        .iter()
+        .filter(|p| matches!(p, LocalPath::GapRun { .. }))
+        .count();
+    assert_eq!(runs, anchors.open_run_count());
     let pieces = |r: &Report, layer: LayerId| {
         let p = &r.plate.objects[0];
         let mut pieces = std::collections::HashMap::new();

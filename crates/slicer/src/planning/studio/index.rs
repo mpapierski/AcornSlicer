@@ -2,22 +2,40 @@
 //! Adapted from Bambu Studio v02.09.02.62, KDTreeIndirect.hpp (Bambu
 //! Lab, Prusa Research and contributors). The order matters: a closed
 //! loop contributes two *coincident* endpoints to the chain search.
-use crate::Point;
-use crate::planning::squared;
+use crate::{Point, geometry::FinePolygons};
+
+/// Studio searches in 10 nm units. Keep the keys private to routing:
+/// converting back to µm would lose which side of a KD split a run is on.
+#[derive(Clone, Copy)]
+pub(super) struct SearchPoint([i64; 2]);
+
+impl SearchPoint {
+    pub fn from_um(p: Point) -> Self {
+        Self(p.map(|x| x * FinePolygons::UNITS_PER_UM))
+    }
+
+    pub fn native(p: [i64; 2]) -> Self {
+        Self(p)
+    }
+
+    pub fn squared(self, other: Self) -> i128 {
+        crate::planning::squared(self.0, other.0)
+    }
+}
 
 pub(super) struct Index<'a> {
-    points: &'a [Point],
+    points: &'a [SearchPoint],
     order: Vec<usize>,
 }
 
 impl<'a> Index<'a> {
-    pub fn new(points: &'a [Point]) -> Self {
+    pub fn new(points: &'a [SearchPoint]) -> Self {
         let mut order: Vec<_> = (0..points.len()).collect();
         build(&mut order, points, 0);
         Self { points, order }
     }
 
-    pub fn nearest(&self, p: Point, accept: impl Fn(usize) -> bool) -> usize {
+    pub fn nearest(&self, p: SearchPoint, accept: impl Fn(usize) -> bool) -> usize {
         let mut best = (i128::MAX, usize::MAX);
         self.visit(&self.order, 0, p, &accept, &mut best);
         // Callers query only when at least one free end remains.
@@ -29,7 +47,7 @@ impl<'a> Index<'a> {
         &self,
         ids: &[usize],
         axis: usize,
-        p: Point,
+        p: SearchPoint,
         accept: &impl Fn(usize) -> bool,
         best: &mut (i128, usize),
     ) {
@@ -40,13 +58,13 @@ impl<'a> Index<'a> {
         let id = rest[0];
         let q = self.points[id];
         if accept(id) {
-            let d = squared(p, q);
+            let d = p.squared(q);
             // lower_bound in find_closest_points replaces the earlier tie.
             if d <= best.0 {
                 *best = (d, id);
             }
         }
-        let delta = i128::from(p[axis]) - i128::from(q[axis]);
+        let delta = i128::from(p.0[axis]) - i128::from(q.0[axis]);
         // KDTreeIndirect::descent_mask adds EPSILON to the squared search
         // radius in Studio's 10 nm units. Only a tangent split can be
         // affected. At large radii the increment rounds away in f64, so
@@ -54,9 +72,8 @@ impl<'a> Index<'a> {
         let plane = delta * delta;
         let both = plane < best.0
             || (plane == best.0 && {
-                const UNITS_PER_UM: f64 = crate::geometry::FinePolygons::UNITS_PER_UM as f64;
                 const EPSILON: f64 = 1e-4;
-                let radius2 = best.0 as f64 * UNITS_PER_UM * UNITS_PER_UM;
+                let radius2 = best.0 as f64;
                 radius2 < radius2 + EPSILON
             });
         if both || delta < 0 {
@@ -70,13 +87,13 @@ impl<'a> Index<'a> {
 
 // Median-of-three quickselect with the lower middle as the root, including
 // Studio's partition of equal coordinates. The two subtrees stay contiguous.
-fn build(ids: &mut [usize], points: &[Point], axis: usize) {
+fn build(ids: &mut [usize], points: &[SearchPoint], axis: usize) {
     if ids.len() < 2 {
         return;
     }
     let (mut lo, mut hi) = (0, ids.len() - 1);
     let mid = hi / 2;
-    let coord = |i: usize| points[i][axis];
+    let coord = |i: usize| points[i].0[axis];
     while lo < hi {
         let c = (lo + hi) / 2;
         for (i, j) in [(lo, c), (lo, hi), (c, hi)] {

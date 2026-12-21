@@ -78,7 +78,6 @@ impl GapPaths {
 
 #[derive(Clone, Copy)]
 pub(super) enum Kind {
-    Perimeter,
     Thin,
     Top,
 }
@@ -90,18 +89,12 @@ pub(super) fn extrusion(mut chain: Chain, extra: i64, kind: Kind) -> Option<GapP
     // Studio's seed direction, then put the widths back on the traversal
     // already chosen by the local axis, including its loop orientation.
     chain.reverse();
-    let open = matches!(kind, Kind::Perimeter) && chain.first()?.p != chain.last()?.p;
-    let mut equal_width_breaks = Vec::new();
-    let (points, widths_um) = crate::bead::variable_with_breaks(&chain, extra, |i| {
-        if open {
-            equal_width_breaks.push(i);
-        }
-    })?;
+    let (points, widths_um) = crate::bead::variable(&chain, extra)?;
     let mut gap = GapPath {
         from_loop: points.first() == points.last(),
         points,
         widths_um,
-        equal_width_breaks,
+        equal_width_breaks: vec![],
         thin_wall: matches!(kind, Kind::Thin),
     };
     gap.reverse();
@@ -363,6 +356,21 @@ fn reversed_gap_retains_each_source_width_across_the_clipped_seam() {
     assert_eq!(gap.widths_um, [410, 440, 430, 420, 410]);
 }
 
+#[cfg(test)]
+fn perimeter(mut chain: Chain) -> GapPath {
+    let factor = geometry::FinePolygons::UNITS_PER_UM;
+    for s in &mut chain {
+        s.p = s.p.map(|x| x * factor);
+        s.spacing *= factor as f64;
+    }
+    let mut builder = super::trace::Builder::default();
+    builder.perimeter(
+        super::axis::WorkingChain(chain),
+        super::trace::GapBead::Rounded(200),
+    );
+    builder.finish().geometry.paths[0].clone()
+}
+
 #[test]
 fn the_seed_direction_sets_width_breaks_but_leaves_the_axis_reversible() {
     // Four spacing samples spanning 75 µm. Either end can start a two-edge
@@ -373,9 +381,10 @@ fn the_seed_direction_sets_width_breaks_but_leaves_the_axis_reversible() {
             spacing: 500. + 25. * i as f64,
         })
         .collect();
-    let path = extrusion(chain, 43, Kind::Perimeter).unwrap();
+    let path = perimeter(chain);
     assert_eq!(path.points, [[0, 0], [1000, 0], [2000, 0], [3000, 0]]);
-    assert_eq!(path.widths_um, [556, 593, 593]);
+    // The short run averages 512.5 µm before the 42.920... µm correction.
+    assert_eq!(path.widths_um, [555, 593, 593]);
     assert_eq!(
         path.segments().next_back(),
         Some(([[2000, 0], [3000, 0]], 593))
@@ -391,7 +400,7 @@ fn separate_open_runs_survive_rounding_and_seed_reversal() {
         .rev()
         .map(|(x, spacing)| crate::bead::Sample { p: [x, 0], spacing })
         .collect();
-    let mut gap = extrusion(chain.clone(), 43, Kind::Perimeter).unwrap();
+    let mut gap = perimeter(chain.clone());
     assert_eq!(gap.widths_um, [353, 393, 433, 433, 433]);
     assert_eq!(gap.equal_width_breaks, [3]);
     gap.reverse();

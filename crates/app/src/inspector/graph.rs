@@ -1725,6 +1725,7 @@ mod tests {
             .unwrap();
         let opts = slicer::Planning {
             routing: slicer::Routing::Studio,
+            classic: Some(Default::default()),
             surfaces: Some(Default::default()),
             detect_narrow_internal_solid_infill: true,
             ..Default::default()
@@ -1743,6 +1744,8 @@ mod tests {
         let linked = |a, b| wires.iter().any(|(from, to)| from.key == a && to.key == b);
         assert!(linked(Geometry(Feature::Regions), IslandOrder));
         assert!(linked(IslandOrder, Order));
+        assert!(linked(Geometry(Feature::GapPaths), Order));
+        assert!(linked(Geometry(Feature::GapStarts), Order));
         assert!(linked(Geometry(Feature::Concentric), Order));
         assert!(!linked(WallStarts, IslandOrder));
         assert!(

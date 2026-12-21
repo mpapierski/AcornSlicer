@@ -169,14 +169,31 @@ impl Feature {
         }
     }
 
-    pub fn gap_paths(self, b: &Branch) -> Option<&LayerPort<slicer::GapPaths>> {
+    pub fn gap_trace(self, b: &Branch) -> Option<&LayerPort<slicer::GapTrace>> {
         match self {
-            Self::TopGaps => Some(&b.top_raster.as_ref()?.gaps),
             Self::GapAxes => Some(&b.gap_fill.as_ref()?.axes),
             Self::GapPaths => Some(&b.gap_fill.as_ref()?.paths),
-            Self::GapStarts => Some(&b.gap_paths),
             _ => None,
         }
+    }
+
+    pub fn gap_paths<'a>(
+        self,
+        r: &'a Report,
+        b: &Branch,
+        id: LayerId,
+    ) -> Option<(&'a slicer::GapPaths, Fingerprint)> {
+        let port = match self {
+            Self::TopGaps => &b.top_raster.as_ref()?.gaps,
+            Self::GapStarts => &b.gap_paths,
+            _ => {
+                let t = r.run.layer_output(self.gap_trace(b)?, id)?;
+                // Routing anchors can change while every visible bead stays put.
+                return Some((&t.geometry, t.geometry.fingerprint()));
+            }
+        };
+        let paths = r.run.layer_output(port, id)?;
+        Some((paths, paths.fingerprint()))
     }
 
     pub fn shell_paths<'a>(
@@ -496,12 +513,8 @@ impl<'a> Geometry<'a> {
                 (Self::GapAreas(layers), Fingerprint::of(&hashes))
             }
             Feature::GapAxes | Feature::GapPaths | Feature::TopGaps | Feature::GapStarts => {
-                let port = feature.gap_paths(branch).unwrap();
                 let (layers, hashes): (Vec<_>, Vec<_>) = (0..part.walls.len())
-                    .map(|i| {
-                        let p = r.run.layer_output(port, LayerId(i)).unwrap();
-                        (&**p, p.fingerprint())
-                    })
+                    .map(|i| feature.gap_paths(r, branch, LayerId(i)).unwrap())
                     .unzip();
                 (Self::Gaps(layers), Fingerprint::of(&hashes))
             }

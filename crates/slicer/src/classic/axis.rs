@@ -157,8 +157,32 @@ fn extend(tip: Point, from: Point, sites: &[Segment], max: f64) -> Point {
 pub(super) fn trace(region: &Regions, min: f64, max: f64) -> pipeline::Result<Vec<Chain>> {
     trace_grid(region, min, max, 1)
 }
+/// Segment sites, points and spacing are all on the 10 nm grid.
+pub(super) struct WorkingChain(pub(super) Chain);
+
+pub(super) fn trace_working(
+    region: &FineRegions,
+    min: f64,
+    max: f64,
+) -> pipeline::Result<Vec<WorkingChain>> {
+    let raw = trace_grid(region.working_rings(), min, max, FinePolygons::UNITS_PER_UM)?;
+    Ok(raw.into_iter().map(WorkingChain).collect())
+}
+
 pub(super) fn trace_fine(region: &FineRegions, min: f64, max: f64) -> pipeline::Result<Vec<Chain>> {
-    trace_grid(region.working_rings(), min, max, FinePolygons::UNITS_PER_UM)
+    let factor = FinePolygons::UNITS_PER_UM as f64;
+    let chains = trace_working(region, min, max)?;
+    Ok(chains
+        .into_iter()
+        .filter_map(|WorkingChain(mut chain)| {
+            for s in &mut chain {
+                s.p = s.p.map(|x| (x as f64 / factor).round() as i64);
+                s.spacing /= factor;
+            }
+            chain.dedup_by_key(|s| s.p);
+            (chain.len() > 1).then_some(chain)
+        })
+        .collect())
 }
 
 fn trace_grid(region: &[Ring], min: f64, max: f64, scale: i64) -> pipeline::Result<Vec<Chain>> {
@@ -235,18 +259,6 @@ fn trace_grid(region: &[Ring], min: f64, max: f64, scale: i64) -> pipeline::Resu
         for chain in &mut chains {
             chain.reverse();
         }
-    }
-    // Width limits and short-branch pruning use the same units as
-    // the Voronoi sites. Only committed centre lines become µm points.
-    if scale != 1 {
-        for chain in &mut chains {
-            for s in chain.iter_mut() {
-                s.p = s.p.map(|x| (x as f64 / factor).round() as i64);
-                s.spacing /= factor;
-            }
-            chain.dedup_by_key(|s| s.p);
-        }
-        chains.retain(|c| c.len() > 1);
     }
     Ok(chains)
 }

@@ -7,6 +7,9 @@ mod arcs;
 pub(crate) use arcs::{WallArc, follows, wall_arcs};
 mod axis;
 mod paths;
+mod trace;
+pub use trace::GapTrace;
+pub(crate) use trace::{GapAnchors, NativeRun};
 mod top;
 use crate::{
     Perimeters, Regions, Wall, WallPaths,
@@ -280,8 +283,8 @@ fn inner_walls(
 
 pub struct GapBranch {
     pub areas: LayerPort<GapAreas>,
-    pub axes: LayerPort<GapPaths>,
-    pub paths: LayerPort<GapPaths>,
+    pub axes: LayerPort<GapTrace>,
+    pub paths: LayerPort<GapTrace>,
     pub coverage: LayerPort<Regions>,
     pub(crate) boundary: LayerPort<FillBoundary>,
 }
@@ -298,7 +301,7 @@ impl GapBranch {
         planning: &crate::Planning,
         density: crate::Density,
         tops: Option<&TopWallBranch>,
-        lines: impl Fn(bool) -> (Line, Line, PitchCorrection),
+        lines: impl Fn(bool) -> (Line, Line, PitchCorrection, u32),
     ) -> (Self, LayerPort<Regions>) {
         let last = perimeters.derive("Last wall centres", |p| {
             (p.centres.clone(), p.last_pitch_um)
@@ -313,7 +316,7 @@ impl GapBranch {
         // belongs to sparse fill and the positive rate belongs to Speed.
         let enabled = planning.machine.speed.gap_mm_s > 0;
         let stages = |first| {
-            let (outer, inner, correction) = lines(first);
+            let (outer, inner, correction, height_um) = lines(first);
             let trial = enabled && density.percent() > 0;
             let find = FindGaps {
                 correction: if enabled {
@@ -332,6 +335,7 @@ impl GapBranch {
             (
                 find,
                 Trace {
+                    bead: trace::GapBead::new(planning.bead_shape, height_um),
                     inner,
                     thin,
                     correction,
@@ -344,7 +348,9 @@ impl GapBranch {
         let areas = last.zip(&residual).map_first(first, rest);
         let axes = areas.map_first(first_axis, axis);
         let paths = axes.map(Filter(settings.filter_out_gap_fill_um));
-        let coverage = paths.map(Coverage);
+        let coverage = paths
+            .select("Gap coverage paths", |t| &t.geometry)
+            .map(Coverage);
         let boundary = last.zip(&coverage.zip(&cap)).map_first(first_inset, inset);
         let interior = boundary.select("Unexpanded fill", |b| &b.raw);
         (
@@ -437,52 +443,52 @@ impl Stage for FindGaps {
 
 #[derive(Hash)]
 struct Trace {
+    bead: trace::GapBead,
     correction: PitchCorrection,
     inner: Line,
     thin: Option<(u32, Line)>,
 }
 impl Stage for Trace {
     type Input = GapAreas;
-    type Output = GapPaths;
+    type Output = GapTrace;
     const NAME: &'static str = "Variable width paths";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 9;
     fn settings(&self) -> String {
-        let mut label = format!("Segment Voronoi · {} · 50 µm width tolerance", self.inner);
+        let mut label = format!(
+            "Segment Voronoi · {} · 50 µm width tolerance · 10 nm gap endpoints",
+            self.inner
+        );
+        if let trace::GapBead::Rounded(height) = self.bead {
+            label.push_str(&format!(" · rounded at {height} µm"));
+        }
         if let Some((nozzle, _)) = self.thin {
             label.push_str(&format!(" · thin walls from {:.0} µm", nozzle as f64 / 3.));
         }
         label
     }
-    fn run(&self, areas: &GapAreas) -> Result<GapPaths> {
-        let mut out = GapPaths::default();
-        let extra = self.inner.width_um - self.inner.pitch_um;
-        let mut append = |chains: Vec<axis::Chain>, kind| {
-            out.paths.extend(
-                chains
-                    .into_iter()
-                    .filter_map(|chain| paths::extrusion(chain, extra, kind)),
-            );
-        };
+    fn run(&self, areas: &GapAreas) -> Result<GapTrace> {
+        let mut out = trace::Builder::default();
         if let Some((nozzle, outer)) = self.thin {
+            let extra = self.inner.width_um - self.inner.pitch_um;
             let high = outer.width_um as f64 + (outer.pitch_um + self.inner.pitch_um) as f64 / 2.;
             for component in geometry::components(&areas.thin) {
-                append(
-                    axis::trace(&component, nozzle as f64 / 3., high)?,
-                    paths::Kind::Thin,
-                );
+                for chain in axis::trace(&component, nozzle as f64 / 3., high)? {
+                    if let Some(path) = paths::extrusion(chain, extra, paths::Kind::Thin) {
+                        out.thin(path);
+                    }
+                }
             }
         }
         let low = self.inner.width_um as f64 * 0.12;
         let high = self.correction.spacing(self.inner.pitch_um) * 2.;
         for component in areas.detail.components() {
-            append(
-                axis::trace_fine(&component, low, high)?,
-                paths::Kind::Perimeter,
-            );
+            for chain in axis::trace_working(&component, low, high)? {
+                out.perimeter(chain, self.bead);
+            }
         }
-        Ok(out)
+        Ok(out.finish())
     }
-    fn bytes(out: &GapPaths) -> usize {
+    fn bytes(out: &GapTrace) -> usize {
         out.bytes()
     }
 }
@@ -516,8 +522,9 @@ pub(crate) fn surface_gaps(
 #[derive(Hash)]
 struct Filter(u32);
 impl Stage for Filter {
-    type Input = GapPaths;
-    type Output = GapPaths;
+    type Input = GapTrace;
+    type Output = GapTrace;
+    const VERSION: u32 = 2;
     const NAME: &'static str = "Gap length";
     fn settings(&self) -> String {
         format!(
@@ -525,18 +532,10 @@ impl Stage for Filter {
             self.0 as f64 / 1000.
         )
     }
-    fn run(&self, input: &GapPaths) -> Result<GapPaths> {
-        Ok(GapPaths {
-            top_count: 0,
-            paths: input
-                .paths
-                .iter()
-                .filter(|p| p.thin_wall || p.length_um() >= self.0 as f64)
-                .cloned()
-                .collect(),
-        })
+    fn run(&self, input: &GapTrace) -> Result<GapTrace> {
+        Ok(input.filtered(self.0))
     }
-    fn bytes(out: &GapPaths) -> usize {
+    fn bytes(out: &GapTrace) -> usize {
         out.bytes()
     }
 }

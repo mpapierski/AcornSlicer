@@ -90,6 +90,10 @@ struct Thin {
 }
 
 impl Thin {
+    fn start(&self) -> Point {
+        self.anchor.unwrap_or(self.path.start)
+    }
+
     fn ends(&self) -> Ends {
         self.anchor
             .map_or_else(|| Ends::stroke(self.path), Ends::point)
@@ -121,7 +125,7 @@ impl Island {
                 hi[axis] = hi[axis].max(p[axis]);
             }
         }
-        let start = last.ends().start;
+        let start = last.start();
         if squared(lo, start) < squared(hi, start) {
             hi
         } else {
@@ -219,29 +223,15 @@ fn visit(
 
 impl Ends {
     fn stroke(c: Candidate) -> Self {
-        Self {
-            start: c.start,
-            end: c.end,
-            reversible: true,
-        }
+        Self::from_um(c.start, c.end, true)
     }
 }
 
 type TopInputs = (Artifact<Vec<usize>>, Artifact<Vec<crate::TopRowVisit>>);
-// VariableWidth.cpp creates a closed ExtrusionLoop before GCode::extrude_loop
-// selects the deposited opening. Keep only the pre-split point used by
-// ShortestPath.cpp, keyed by ordinary gap index. Top residuals stay locked.
-pub(crate) type LoopAnchors = std::collections::BTreeMap<usize, Point>;
-pub(crate) fn loop_anchors(raw: &crate::GapPaths) -> LoopAnchors {
-    raw.paths[..raw.paths.len() - raw.top_count]
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.from_loop)
-        .map(|(index, p)| (index, p.points[0]))
-        .collect()
-}
-
-type FillSources = (Artifact<Vec<std::ops::Range<usize>>>, Artifact<LoopAnchors>);
+type FillSources = (
+    Artifact<Vec<std::ops::Range<usize>>>,
+    Artifact<crate::classic::GapAnchors>,
+);
 type FillInputs = (Artifact<TopInputs>, Artifact<FillSources>);
 
 #[derive(Hash)]
@@ -258,10 +248,10 @@ impl Stage for Order {
     );
     type Output = LocalOrder;
     const NAME: &'static str = "Order paths";
-    const VERSION: u32 = 11;
+    const VERSION: u32 = 12;
     fn settings(&self) -> String {
         format!(
-            "Studio · nested walls from mesh centre ({}, {}) µm · monotonic search · solid surface groups · chain per island",
+            "Studio · nested walls from mesh centre ({}, {}) µm · monotonic search · solid surface groups · native gap runs · chain per island",
             self.center[0], self.center[1]
         )
     }

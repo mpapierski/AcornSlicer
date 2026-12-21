@@ -23,6 +23,8 @@ pub(crate) enum Opening<'a> {
     Nearest,
     /// The two innermost bounds of each stroke, in the same direction.
     Studio(&'a [crate::Segment]),
+    /// A top raster already knows which adjacent strokes share inner boundaries.
+    Contours(&'a [crate::Segment], &'a [[usize; 2]]),
 }
 
 pub(crate) fn schedule_rows(
@@ -49,7 +51,7 @@ pub(crate) fn schedule(
     // Tips touching an outer contour can overlap in projection across
     // a hole. Studio constructs the precedence graph on inner crossings.
     let spans = match opening {
-        Opening::Studio(crossings) => crossings,
+        Opening::Studio(crossings) | Opening::Contours(crossings, _) => crossings,
         Opening::Nearest => rows,
     };
     debug_assert_eq!(spans.len(), rows.len());
@@ -61,28 +63,36 @@ pub(crate) fn schedule(
     let mut ids: Vec<_> = (0..rows.len()).collect();
     ids.sort_unstable_by_key(|&i| (key(i), i));
     // A row that splits at a hole constrains both successors. Stop a run at
-    // either a split or a merge. Overlap is tested only on adjacent rows.
-    let mut previous: &[usize] = &[];
+    // either a split or a merge. Use adjacent row overlap when the clip
+    // does not supply a contour graph.
     let mut parents = vec![vec![]; rows.len()];
     let mut children = vec![0; rows.len()];
-    for group in ids.chunk_by(|&a, &b| key(a).0 == key(b).0) {
-        if !previous.is_empty() && key(group[0]).0 - key(previous[0]).0 <= width_um + 1 {
-            let mut start = 0;
-            for &i in group {
-                let (_, lo, hi) = key(i);
-                while start < previous.len() && key(previous[start]).2 <= lo {
-                    start += 1;
-                }
-                for &j in &previous[start..] {
-                    if key(j).1 >= hi {
-                        break;
+    if let Opening::Contours(_, links) = opening {
+        for &[a, b] in links {
+            parents[b].push(a);
+            children[a] += 1;
+        }
+    } else {
+        let mut previous: &[usize] = &[];
+        for group in ids.chunk_by(|&a, &b| key(a).0 == key(b).0) {
+            if !previous.is_empty() && key(group[0]).0 - key(previous[0]).0 <= width_um + 1 {
+                let mut start = 0;
+                for &i in group {
+                    let (_, lo, hi) = key(i);
+                    while start < previous.len() && key(previous[start]).2 <= lo {
+                        start += 1;
                     }
-                    parents[i].push(j);
-                    children[j] += 1;
+                    for &j in &previous[start..] {
+                        if key(j).1 >= hi {
+                            break;
+                        }
+                        parents[i].push(j);
+                        children[j] += 1;
+                    }
                 }
             }
+            previous = group;
         }
-        previous = group;
     }
     let mut owner = vec![0; rows.len()];
     let mut regions = Vec::<Region>::new();
@@ -107,7 +117,7 @@ pub(crate) fn schedule(
 
     // Bound the quadratic link matrix to 3 MiB per pass. Highly
     // fragmented scans retain the linear-space scheduler below.
-    if let Opening::Studio(crossings) = opening
+    if let Opening::Studio(crossings) | Opening::Contours(crossings, _) = opening
         && regions.len() <= 256
     {
         return ant::schedule(&regions, rows, crossings, along, &turn);

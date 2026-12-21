@@ -3,8 +3,8 @@
 //! FillMonotonicLineWGapFill (Bambu Lab, Prusa Research and contributors).
 //! Keep the exposed raster and its variable-width residuals separate until
 //! routing. Neither changes the wall coverage that bounded the skin.
+mod links;
 mod sweep;
-pub use sweep::{TopRowVisit, TopSweep};
 use crate::{
     Direction, GapPaths, InfillPaths, Regions,
     bead::Line,
@@ -12,7 +12,9 @@ use crate::{
     geometry::{self, Insets, Pattern},
     stages::{Normalize, Rectilinear},
 };
+use links::Neighbors;
 use pipeline::{Artifact, LayerPort, Result, Stage};
+pub use sweep::{TopRowVisit, TopSweep};
 
 pub struct TopRaster {
     pub rows: LayerPort<TopRows>,
@@ -54,15 +56,41 @@ pub struct TopRows {
     pub island_ends: Artifact<Vec<usize>>,
     /// First and last inner crossings in the direction of each exposed row.
     pub crossings: Artifact<Vec<crate::Segment>>,
+    /// Precedence by inner contour, scoped independently to each pass.
+    neighbors: Artifact<Vec<Neighbors>>,
+}
+
+impl TopRows {
+    /// Number of adjacency constraints supplied by the actual contour.
+    pub fn contour_links(&self) -> usize {
+        self.neighbors
+            .iter()
+            .map(|n| match n {
+                Neighbors::Contours(links) => links.len(),
+                Neighbors::Intervals => 0,
+            })
+            .sum()
+    }
+
+    /// Passes where the clipped strokes and contour crossings disagreed.
+    pub fn interval_passes(&self) -> usize {
+        self.neighbors
+            .iter()
+            .filter(|n| matches!(n, Neighbors::Intervals))
+            .count()
+    }
 }
 
 impl Stage for Rows {
     type Input = (Artifact<Regions>, Artifact<(Direction, i64)>);
     type Output = TopRows;
     const NAME: &'static str = "Monotonic lines";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
-        format!("{} · object grid · inner crossings · no turns", self.line)
+        format!(
+            "{} · object grid · inner contour links · no turns",
+            self.line
+        )
     }
     fn run(&self, (area, grid): &Self::Input) -> Result<TopRows> {
         self.line.validate()?;
@@ -72,6 +100,7 @@ impl Stage for Rows {
         let across = 1 - along;
         let mut segments = vec![];
         let mut crossings = vec![];
+        let mut neighbors = vec![];
         let mut ends = vec![];
         let mut runs = vec![];
         for island in geometry::components(area) {
@@ -99,6 +128,7 @@ impl Stage for Rows {
             core.sort_unstable_by_key(|s| (s[0][across], s[0][along]));
             let mut i = 0;
             let first = crossings.len();
+            let mut events = Vec::with_capacity(rows.len());
             rows.retain(|[p, q]| {
                 while i < core.len()
                     && (core[i][1][across], core[i][1][along]) <= (p[across], p[along])
@@ -118,9 +148,19 @@ impl Stage for Rows {
                 {
                     last += 1;
                 }
+                events.push(2 * (last + 1 - i));
                 crossings.push([core[i][0], core[last][1]]);
                 true
             });
+            if !rows.is_empty() {
+                neighbors.push(links::neighbors(
+                    &inner,
+                    &rows,
+                    events,
+                    vertical,
+                    self.step_nm,
+                ));
+            }
             if vertical {
                 crossings[first..].reverse();
                 rows.reverse();
@@ -148,12 +188,15 @@ impl Stage for Rows {
             }),
             island_ends: Artifact::new(ends),
             crossings: Artifact::new(crossings),
+            neighbors: Artifact::new(neighbors),
         })
     }
     fn bytes(out: &TopRows) -> usize {
         Rectilinear::bytes(&out.lines)
             + out.island_ends.capacity() * size_of::<usize>()
             + out.crossings.capacity() * size_of::<crate::Segment>()
+            + out.neighbors.capacity() * size_of::<Neighbors>()
+            + out.neighbors.iter().map(Neighbors::bytes).sum::<usize>()
     }
 }
 

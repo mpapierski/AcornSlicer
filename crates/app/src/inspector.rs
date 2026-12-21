@@ -38,9 +38,14 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
             .gap_fill
             .as_ref()
             .map_or(&b.perimeters.node, |g| &g.areas.node),
-        Feature::GapAxes | Feature::GapPaths | Feature::TopGaps | Feature::GapStarts => {
-            f.gap_paths(b).map_or(&b.perimeters.node, |p| &p.node)
+        Feature::GapAxes | Feature::GapPaths => {
+            f.gap_trace(b).map_or(&b.perimeters.node, |p| &p.node)
         }
+        Feature::TopGaps => b
+            .top_raster
+            .as_ref()
+            .map_or(&b.top_skin.node, |t| &t.gaps.node),
+        Feature::GapStarts => &b.gap_paths.node,
         Feature::TopMaterial => f.regions(b).map_or(&b.top_skin.node, |p| &p.node),
         Feature::TopResidual => b
             .top_raster
@@ -161,9 +166,13 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
             let g = run.layer_output(&b.gap_fill.as_ref()?.areas, id)?;
             (g.fingerprint(), g.gaps.len() + g.thin.len())
         }
-        Feature::GapAxes | Feature::GapPaths | Feature::TopGaps | Feature::GapStarts => {
-            let p = run.layer_output(f.gap_paths(b)?, id)?;
-            (p.fingerprint(), p.paths.len())
+        Feature::GapAxes | Feature::GapPaths => {
+            let trace = run.layer_output(f.gap_trace(b)?, id)?;
+            (trace.fingerprint(), trace.geometry.paths.len())
+        }
+        Feature::TopGaps | Feature::GapStarts => {
+            let (paths, hash) = f.gap_paths(r, b, id)?;
+            (hash, paths.paths.len())
         }
         Feature::BottomRows
         | Feature::SolidPaths
@@ -198,6 +207,10 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
         Feature::Walls => {
             let value = run.layer_output(&b.walls, id)?;
             (value.fingerprint(), value.loops.len())
+        }
+        Feature::TopSkin if b.top_raster.is_some() => {
+            let rows = run.layer_output(&b.top_raster.as_ref()?.rows, id)?;
+            (rows.fingerprint(), rows.lines.segments.len())
         }
         Feature::TopSkin | Feature::BottomSkin | Feature::Infill => {
             let lines = match f {
@@ -582,7 +595,12 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     info = info.child(div().h_px().bg(rgb(PANEL_BORDER)));
     match f {
         Feature::GapAxes | Feature::GapPaths | Feature::TopGaps | Feature::GapStarts => {
-            let p = r.run.layer_output(f.gap_paths(b).unwrap(), id).unwrap();
+            let (p, _) = f.gap_paths(r, b, id).unwrap();
+            if let Some(trace) = f.gap_trace(b).and_then(|port| r.run.layer_output(port, id)) {
+                info = info
+                    .child(prop_row("Open gap runs", trace.open_run_count().to_string()))
+                    .child(hint("Studio ordering compares the original 10 nm gap endpoints. The preview shows deposited paths in µm."));
+            }
             let thin = p.paths.iter().filter(|p| p.thin_wall).count();
             let widths = p.paths.iter().flat_map(|p| p.widths_um.iter());
             info = info.child(prop_row(
@@ -953,6 +971,9 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::TopGaps => "Gap starts and path ordering",
         Feature::GapAreas => "Variable width paths",
         Feature::GapAxes => "Gap length filter",
+        Feature::GapPaths if r.plan.planning.routing == slicer::Routing::Studio => {
+            "Coverage, wall contact, loop starts and Studio routing anchors"
+        }
         Feature::GapPaths => "Gap coverage, wall contact and loop starts",
         Feature::GapCoverage => "After gaps",
         Feature::GapInterior => "Infill overlap and shell geometry",
@@ -983,6 +1004,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::Walls if b.strength.infill_connections == slicer::InfillConnections::Separate => "Wall starts and ordering",
         Feature::Walls => "Wall starts, connections and ordering",
         Feature::ConnectedInfill if b.bridges.is_some() => "Land bridges and order paths",
+        Feature::TopSkin if b.top_raster.is_some() => "Top spacing links, residual coverage and path order",
         Feature::ConnectedInfill | Feature::TopSkin | Feature::BottomSkin => "Order paths",
     };
     info = info
@@ -2009,14 +2031,24 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             info = walls::starts(info, walls, starts);
         }
         Selection::TopSweep => {
-            let sweep = r
-                .run
-                .layer_output(&b.top_raster.as_ref().unwrap().sweep, layer)
-                .unwrap();
+            let raster = b.top_raster.as_ref().unwrap();
+            let rows = r.run.layer_output(&raster.rows, layer).unwrap();
+            let sweep = r.run.layer_output(&raster.sweep, layer).unwrap();
             info = info
                 .child(prop_row("Top rows", sweep.order.len().to_string()))
+                .child(prop_row("Contour dependencies", rows.contour_links().to_string()))
                 .child(prop_row("Spacing links", sweep.links.len().to_string()))
-                .child(hint("These zero-flow links affect gap detection only. Select Unfilled top to see the remaining pockets."));
+                .child(hint("Spacing links affect gap detection only. Select Unfilled top to see the remaining pockets."));
+            if rows.interval_passes() != 0 {
+                info = info
+                    .child(prop_row(
+                        "Passes using row overlap",
+                        rows.interval_passes().to_string(),
+                    ))
+                    .child(hint(
+                        "An ambiguous crossing count prevented contour ordering on these passes.",
+                    ));
+            }
         }
         Selection::IslandOrder => {
             let islands = r
