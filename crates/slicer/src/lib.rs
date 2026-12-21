@@ -1625,7 +1625,10 @@ impl Slicer {
                 };
                 routing_input
                     .zip(&top_order.zip(&crossings).zip(&surfaces).zip(islands))
-                    .map(planning::studio::Order)
+                    .map(planning::studio::Order {
+                        center: [center[0], center[1]]
+                            .map(|x| (f64::from(x) * 1000.).round() as i64),
+                    })
             } else {
                 routing_input.zip(&top_order).map(planning::OrderPaths {
                     shorter: planning.routing == Routing::Shorter,

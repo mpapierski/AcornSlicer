@@ -98,13 +98,13 @@ struct Island {
 impl Island {
     // Thin walls join the outermost sibling list. Studio seeds this
     // search at the more distant corner from the last thin wall.
-    fn origin(&self, walls: &WallPaths) -> Point {
+    fn origin(&self, walls: &WallPaths, center: Point) -> Point {
         let Some(last) = self.thin.last() else {
-            return [0, 0];
+            return center;
         };
         let mut points = self.roots.iter().flat_map(|&i| &walls.loops[i].points);
         let Some(&first) = points.next() else {
-            return [0, 0];
+            return center;
         };
         let (mut lo, mut hi) = (first, first);
         for p in points {
@@ -125,6 +125,7 @@ impl Island {
         tree: &WallNesting,
         walls: &WallPaths,
         starts: &[WallStart],
+        center: Point,
         order: &mut LocalOrder,
         mut last: Option<Point>,
     ) -> Option<Point> {
@@ -141,7 +142,8 @@ impl Island {
                 walls,
                 &self.roots,
                 &self.thin,
-                self.origin(walls),
+                self.origin(walls, center),
+                center,
                 &mut perimeter,
             );
         }
@@ -180,6 +182,7 @@ fn visit(
     siblings: &[usize],
     thin: &[Thin],
     origin: Point,
+    center: Point,
     out: &mut Vec<Perimeter>,
 ) {
     let ends: Vec<_> = siblings
@@ -203,7 +206,9 @@ fn visit(
         if node.hole {
             out.push(Perimeter::Loop(i));
         }
-        visit(tree, walls, &node.children, &[], [0, 0], out);
+        // PerimeterGenerator::traverse_loops resets zero at each
+        // recursion. Only the outer list may contain thin walls.
+        visit(tree, walls, &node.children, &[], center, center, out);
         if !node.hole {
             out.push(Perimeter::Loop(i));
         }
@@ -224,7 +229,12 @@ type TopInputs = (Artifact<Vec<usize>>, Artifact<Vec<crate::Segment>>);
 type FillInputs = (Artifact<TopInputs>, Artifact<Vec<std::ops::Range<usize>>>);
 
 #[derive(Hash)]
-pub(crate) struct Order;
+pub(crate) struct Order {
+    /// PrintObject shifts the mesh by its bounding-box centre before
+    /// traversal. Keep our paths in source coordinates and translate
+    /// the search origin instead. Plate placement is independent.
+    pub center: Point,
+}
 impl Stage for Order {
     type Input = (
         Artifact<RoutingInput>,
@@ -232,9 +242,12 @@ impl Stage for Order {
     );
     type Output = LocalOrder;
     const NAME: &'static str = "Order paths";
-    const VERSION: u32 = 8;
+    const VERSION: u32 = 9;
     fn settings(&self) -> String {
-        "Studio · nested walls · monotonic search · solid surface groups · chain per island".into()
+        format!(
+            "Studio · nested walls from mesh centre ({}, {}) µm · monotonic search · solid surface groups · chain per island",
+            self.center[0], self.center[1]
+        )
     }
     fn run(&self, (base, layout): &Self::Input) -> Result<LocalOrder> {
         let (input, positions) = &**base;
@@ -267,7 +280,7 @@ impl Stage for Order {
         let mut order = vec![];
         let mut last = None;
         for island in islands {
-            last = island.emit(tree, walls, starts, &mut order, last);
+            last = island.emit(tree, walls, starts, self.center, &mut order, last);
         }
         Ok(order)
     }

@@ -231,3 +231,86 @@ retraction checks. The 12 new files cover 1,598 layers, 819,372 deposits,
 gave byte-identical files to their previous versions. The 875 selected
 Benchy returns all passed clearance, so Benchy alone would have missed
 this failure mode.
+
+## Arc selection before clearance
+
+We compared the [Rust fitter](../crates/slicer/src/classic/arcs.rs) to
+the pinned [circle construction](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Circle.cpp#L43-L56),
+[direction test](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Circle.cpp#L303-L331)
+and [greedy arc selection](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/ArcFitter.cpp#L45-L88).
+An isolated C++ probe ran the source methods with adapters for their
+surrounding point and line types. Two committed tests check the choice
+of arc before the later G1 conversion or any wall checks.
+
+* On a 1 mm radius, 12-edge right semicircle traversed counterclockwise,
+  the middle angle is exactly zero. Studio ends its first arc at vertex
+  11. Reversing the path or rotating it 180° gives vertex 12. The strict
+  angle test matters even when the candidate fits the radius tolerance.
+* On a 1,176 µm semicircle with its middle vertex displaced by 1 µm,
+  Studio stores a centre offset of 40.70 µm on its 10 nm grid and keeps
+  the unrounded radius of 1,176.704225 µm. This changes peak deviation
+  from 40.000411 to 39.996186 µm. The Rust fitter now makes the same
+  selection on both sides of that threshold. The 36 rounded chords
+  still require 40.038887 µm. At 40 µm our independent two-way distance
+  check keeps the original polyline. A valid circle alone cannot
+  establish clearance for a different set of emitted segments.
+
+This pass added four unseen parts to the previous 17. Both builds
+accepted the disc and sensor and blocked the mount for a cantilever on
+layer 20 and the diamond for missing islands on layer 1. We kept the
+verified arc decisions despite the footprint difference rising from
+340.407 to 340.742 mm² on the knob and 13.367 to 13.659 mm² on the sensor.
+
+The diamond has a 0.20 mm wide first cross-section. Its first local
+deposit would occur at Z 0.40 mm. [Studio's initial layer repair](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObjectSlice.cpp#L945-L1041)
+checks for empty insets and can replace a thin section from a nearby
+layer. The observed first wall is consistent with that repair. Our
+slicer still reports the missing island. We leave any expansion of the
+source footprint to a separate repair policy. The comparison tool now
+checks preview eligibility before comparing the viewer's sequential
+layer numbers to physical layer numbers, so it reports the geometry
+failure directly.
+
+## Ordering sibling perimeters
+
+[Studio centres the mesh](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L76-L95)
+and [starts each sibling search at the local origin](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PerimeterGenerator.cpp#L453-L485).
+Our [Studio order stage](../crates/slicer/src/planning/studio.rs)
+now includes the immutable mesh bounds centre in its settings and
+starts each search there, preserving the special root for thin walls.
+The [regression fixture](../crates/slicer/tests/routes.rs) has holes at
+X 6 and 20 mm on a 40 × 24 mm block. The central hole wins under three
+translations of the STL coordinates. Moving the object on the plate
+reuses the order. The default Shorter travel policy is unchanged.
+
+We froze three more unseen parts for this change. Both builds admitted
+the countersink, blocked the controller for an unsupported bridge and
+blocked the display for a cantilever on layer 9. **15 of 24** cases
+produced listings in both builds. All nine failures were unchanged.
+Ten pairs of files were byte-identical. Independent listing replay
+confirmed the same deposits in the five changed pairs below. Deltas
+are signed against the same Studio listing for each part.
+
+| Part | Travel Δ mm before → after | Retraction pairs Δ before → after |
+| --- | ---: | ---: |
+| Cube | +173.594 → +214.509 | 0 → +1 |
+| Holder | −136.053 → +613.407 | +2 → +5 |
+| Knob | −129.188 → −58.706 | +13 → +33 |
+| Sensor | +895.639 → +122.441 | +23 → +23 |
+| Countersink, held out | +1.362 → +5.778 | −27 → −26 |
+
+On the holder the order of the holes now agrees with Studio on layer
+13. All three listings enter from (141.815, 106.917) mm. Both local
+builds start the right hole at (131.038, 155.548) mm. Studio starts it
+at (132.678, 115.059) mm. The resulting approach and trip between holes
+measure 49.81 and 41.17 mm locally, compared with 12.24 and 9.75 mm
+in Studio. The previous left-first order masked the seam discrepancy.
+Layers 12–24 account for +860.278 mm of the +749.460 mm net change.
+The two local builds have identical wall runs, including their opening
+points, on all 75 layers when visit order is ignored.
+
+The 30 saved listings passed independent island, span, bridge contact
+and retraction checks. Each build covers 1,715 layers, 859,095 deposits
+and 4,084 bridge moves. Retraction pairs rose from 13,100 to 13,125.
+Both Benchy listings were byte-identical before and after the origin
+change.

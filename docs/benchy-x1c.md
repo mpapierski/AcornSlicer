@@ -38,6 +38,54 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Arc selection and sibling order
+
+The [source and threshold checks](x1c-validation.md#arc-selection-before-clearance)
+changed which arcs survive the greedy fit. The subsequent
+[routing change](x1c-validation.md#ordering-sibling-perimeters) changed
+five other parts but left both Benchy files byte-identical. All values
+below use the same pinned Studio listing and 240 physical layers.
+
+| Model body | Shorter travel | Studio routing | Bambu Studio |
+| --- | ---: | ---: | ---: |
+| Extruding path, mm | 119,057.335 | 119,057.335 | 119,052.251 |
+| Filament, mm | 3,860.482 | 3,860.482 | 3,861.360 |
+| Travel, mm | 27,599.202 | 28,668.702 | 28,730.056 |
+| Retraction pairs | 2,164 | 2,213 | 2,199 |
+| Sum of absolute layer travel errors, mm | 4,147.204 | 1,058.872 | 0 |
+| Sum of absolute layer retraction errors | 277 | 64 | 0 |
+
+Nominal footprint disagreement fell from 88.328 to **87.889 mm²**.
+Of that, 43.251 mm² occurs only here and 44.638 mm² only in Studio.
+The intersection over union is **99.8163%**. Another 0.951 mm² has
+shared coverage assigned to different features. Per-feature differences
+can overlap, so they do not sum to the overall disagreement.
+
+| Feature | Footprint IoU | Difference, mm² | Extruding path Δ, mm | Filament Δ, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Outer wall | 99.559% | 60.474 | −7.058 | −0.216 |
+| Inner wall | 99.712% | 38.606 | −1.449 | −0.046 |
+| Overhang wall | 96.833% | 3.178 | +5.701 | +0.189 |
+| Gap infill | 99.415% | 20.061 | +3.074 | −0.101 |
+| Bridge | 99.295% | 13.818 | −17.616 | −1.042 |
+| Floating vertical shell | 98.261% | 36.758 | +27.641 | +0.301 |
+| Internal solid infill | 99.289% | 44.701 | −3.662 | +0.080 |
+| Sparse infill | 99.771% | 17.233 | −0.429 | −0.014 |
+| Bottom surface | 99.065% | 1.804 | −1.519 | −0.045 |
+| Top surface | 99.935% | 1.401 | +0.401 | +0.015 |
+
+Studio routing minus Studio gives +5.084 mm of extruding path,
+−0.878 mm of filament, −61.354 mm of travel and 14 extra retraction
+pairs. Absolute errors sum to 99.417 mm of extruding path and 3.296 mm
+of filament across layers, or 123.188 mm and 4.364 mm when split
+further by feature.
+
+Independent checks matched both files to their plans, confirmed the
+same 134,730 deposits across policies and verified positive contact
+on all 1,530 bridge moves. Changing the shutdown template reused all
+240 layers of sparse walks, fitting, bridge areas and ordering, plus
+239 provisional walks.
+
 ### Cross-model validation and midpoint rounding
 
 The [development and held-out comparisons](x1c-validation.md) found a

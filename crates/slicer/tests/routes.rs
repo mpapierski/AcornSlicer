@@ -348,6 +348,73 @@ fn placement_sequence_and_machine_edits_reuse_the_local_search() {
 }
 
 #[test]
+fn studio_prices_sibling_holes_from_the_mesh_center_in_any_stl_frame() {
+    let slicer = Slicer::default();
+    let run = |shift: f32, placed: f32| {
+        let mut frame = Mesh::cuboid([shift, 0., 0.], [shift + 40., 24., 2.]);
+        for x in [6., 20.] {
+            let opening = Mesh::cuboid([shift + x - 3., 9., 0.], [shift + x + 3., 15., 2.]);
+            for &[a, b, c] in opening.positions.as_chunks::<3>().0 {
+                frame.push_triangle(c, b, a);
+            }
+        }
+        let mut plate = Plate::default();
+        let id = plate.add("two openings", frame).unwrap();
+        plate.get_mut(id).unwrap().offset = [placed - shift, 60., 0.];
+        let plan = slicer.plan_with(
+            &plate,
+            Default::default(),
+            Strength::default(),
+            &Default::default(),
+            Planning {
+                classic: Some(Default::default()),
+                routing: slicer::Routing::Studio,
+                ..Default::default()
+            },
+        );
+        let report = slicer
+            .slice(plan.with_replay(), &AtomicBool::new(false))
+            .unwrap();
+        assert_eq!(report.checks().unwrap().errors(), 0);
+        let part = &report.plate.objects[0];
+        let wall_centers: Vec<_> = part.order[4]
+            .iter()
+            .filter_map(|path| {
+                let LocalPath::Wall { index, .. } = *path else {
+                    return None;
+                };
+                let wall = &part.walls[4].loops[index];
+                let min = wall.points.iter().map(|p| p[0]).min().unwrap();
+                let max = wall.points.iter().map(|p| p[0]).max().unwrap();
+                Some(((min + max) / 2 - (shift * 1000.) as i64, max - min < 12_000))
+            })
+            .collect();
+        let computed = report
+            .run
+            .stats(&report.plan.branches[0].order.node)
+            .computed;
+        (wall_centers, computed)
+    };
+    // Both holes precede the enclosing loops. Their sibling list starts
+    // at the hole near the object centre, even far from the STL origin.
+    let (visits, _) = run(0., 50.);
+    assert_eq!(
+        visits,
+        [
+            (20_000, true),
+            (20_000, true),
+            (6_000, true),
+            (6_000, true),
+            (20_000, false),
+            (20_000, false)
+        ]
+    );
+    assert_eq!(run(-100., 50.).0, visits);
+    assert_eq!(run(30., 50.).0, visits);
+    assert_eq!(run(0., 120.), (visits, 0));
+}
+
+#[test]
 fn studio_keeps_whole_islands_and_reuses_their_order_across_edits() {
     use slicer::Routing;
     let mut model = Mesh::cuboid([0.; 3], [22., 22., 2.]);
