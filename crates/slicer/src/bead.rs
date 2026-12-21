@@ -51,6 +51,14 @@ pub(crate) struct Line {
 }
 
 impl Line {
+    /// Flow.cpp 142–148. Studio stores the original supported line as
+    /// floats in mm before fitting or truncating to its polygon grid.
+    pub(crate) fn rounded_spacing_mm(self, height_um: u32) -> f32 {
+        let width = self.width_um as f32 / 1000.;
+        let height = height_um as f32 / 1000.;
+        width - height * (1. - std::f64::consts::FRAC_PI_4) as f32
+    }
+
     /// Bambu Studio v02.09.02.62, Fill::_adjust_solid_spacing and
     /// Flow::with_spacing. Preserve the difference between bead width and
     /// pitch and carry fractional micrometres through the fitted grid.

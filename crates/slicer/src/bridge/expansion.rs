@@ -2,6 +2,7 @@
 //! Adapted from Bambu Studio v02.09.02.62, PrintObject::bridge_over_infill
 //! (PrintObject.cpp 3146–3705). See the parent module for attribution.
 mod guides;
+pub use guides::DirectionGuides;
 mod index;
 mod trace;
 mod votes;
@@ -34,14 +35,36 @@ struct Internal {
     round: Line,
     lower: Artifact<Window<FillAreas>>,
     guides: Artifact<ConnectedInfill>,
-    turns: Option<Artifact<geometry::FineRegions>>,
+    detail: Option<GuideDetail>,
+}
+#[derive(Clone, Hash)]
+enum GuideDetail {
+    Corners(Artifact<geometry::FineRegions>),
+    Grid(Artifact<Regions>),
 }
 type History = Vec<Artifact<Regions>>;
+
+pub(super) fn direction_guides(
+    pass: &crate::connect::SparseLines,
+    grid: Option<&LayerPort<crate::connect::GuideGrid>>,
+) -> Option<LayerPort<DirectionGuides>> {
+    let contours = pass.contours.as_ref()?;
+    let inputs = contours.zip(&pass.connected).zip(grid?);
+    Some(
+        inputs
+            .derive("Guide intersections", |(source, grid)| {
+                let (contours, paths) = &**source;
+                (!paths.chains.is_empty()).then(|| (contours.clone(), paths.clone(), **grid))
+            })
+            .map(guides::Project),
+    )
+}
 
 pub(super) fn build(
     opts: &Detection,
     candidates: &LayerPort<BridgeCandidates>,
     pass: &crate::connect::SparseLines,
+    direction: Option<&LayerPort<DirectionGuides>>,
     partition: &LayerPort<FillAreas>,
     round: Line,
 ) -> LayerPort<BridgeAreas> {
@@ -52,15 +75,22 @@ pub(super) fn build(
     let lower = partition
         .window(-(depth(81).max(1) as i32)..=-1, Boundary::Empty)
         .unwrap();
-    // Only automatic direction reads sub-µm turn detail. Keep that
-    // dependency out of the scan key on empty and straight layers.
-    let turns = match pass.contours.as_ref().filter(|_| angle == 0) {
-        Some(contours) => contours.derive("Guide turns", |c| Some(c.inner.clone())),
-        None => pass.connected.derive("Straight guides", |_| None),
+    // A precise row can affect even a straight guide. Keep the working
+    // geometry out of the scan key on empty layers and with fixed angles.
+    let detail = if let Some(paths) = direction {
+        paths.derive("Guide lattice", |paths| {
+            (!paths.chains.is_empty()).then(|| GuideDetail::Grid(paths.chains.clone()))
+        })
+    } else if let Some(c) = pass.contours.as_ref().filter(|_| angle == 0) {
+        c.derive("Guide turns", |c| {
+            Some(GuideDetail::Corners(c.inner.clone()))
+        })
+    } else {
+        pass.connected.derive("Straight guides", |_| None)
     };
     let guides = pass
         .connected
-        .zip(&turns)
+        .zip(&detail)
         .window(-1..=-1, Boundary::Empty)
         .unwrap();
     candidates
@@ -80,11 +110,17 @@ pub(super) fn build(
                     round,
                     lower: below.0.clone(),
                     guides: guides.0.clone(),
-                    turns: if now.1.internal.is_some() && guides.0.turns > 0 {
-                        (*guides.1).clone()
-                    } else {
-                        None
-                    },
+                    detail: guides
+                        .1
+                        .as_ref()
+                        .filter(|d| {
+                            now.1.internal.is_some()
+                                && match d {
+                                    GuideDetail::Corners(_) => guides.0.turns > 0,
+                                    GuideDetail::Grid(..) => !guides.0.chains.is_empty(),
+                                }
+                        })
+                        .cloned(),
                 }),
             }
         })
@@ -346,9 +382,9 @@ impl Expansion {
             // The higher precision index changes votes only. The original
             // finite lines still constrain expansion and actual landings.
             let fine = internal
-                .turns
+                .detail
                 .as_ref()
-                .map(|turns| guides::angle_index(&fine_bank, &internal.guides.chains, turns))
+                .map(|detail| guides::angle_index(&fine_bank, &internal.guides, detail))
                 .transpose()?
                 .flatten();
             Some(fine.unwrap_or_else(|| index::Index::from_um(&anchors)))
@@ -439,7 +475,7 @@ impl Stage for Expansion {
     type Input = (Artifact<Inputs>, Artifact<History>);
     type Output = BridgeAreas;
     const NAME: &'static str = "Bridge areas";
-    const VERSION: u32 = 13;
+    const VERSION: u32 = 15;
     fn settings(&self) -> String {
         format!("Per-island anchors · {} lower bridge layers", self.history)
     }

@@ -158,6 +158,14 @@ pub(super) fn miter(paths: &Paths64, delta: f64) -> Result<Paths64> {
     offset(boundaries, f64::from(delta as f32), Join::Miter)
 }
 
+// PrintObject.cpp 2907, 2932 and ClipperUtils.cpp 591–596. Expand
+// before uniting. Reordering the input changes the inherited normal
+// at a shallow corner. Clipper 6 drops collinear vertices on each pass.
+pub(super) fn miter_close(paths: Paths64) -> Result<Paths64> {
+    let grown = offset_with_sites(paths, super::SAFETY, Join::Miter, true)?;
+    offset_with_sites(grown, -super::SAFETY, Join::Miter, true)
+}
+
 pub(super) fn close(mut paths: Paths64, radius_um: u32) -> Result<Paths64> {
     let radius = i64::from(radius_um) * SCALE;
     for ring in &mut paths {
@@ -236,6 +244,45 @@ mod tests {
         assert!(outer.contains(&[9955, 5089]));
         assert_eq!(twice_area(hole), -2 * 10200 * 15200);
         assert_eq!(result.len(), 2);
+    }
+
+    #[test]
+    fn bridge_closing_uses_the_supplied_start_and_hole_winding() {
+        // Tagged Clipper 6.2.9 closing at ±10 working units. The first
+        // vertex determines which shallow corner inherits the normal.
+        let close =
+            |rings: &[crate::Ring]| canonical(miter_close(crate::geometry::paths(rings)).unwrap());
+        let edge = |x, y| {
+            vec![
+                [0, 0],
+                [100_000, 0],
+                [x, 8000],
+                [300_000, y],
+                [300_000, 210_000],
+                [0, 210_000],
+            ]
+        };
+        let frame = vec![
+            [-100_000, -100_000],
+            [400_000, -100_000],
+            [400_000, 300_000],
+            [-100_000, 300_000],
+        ];
+        for (start, x, y, hole_x) in [(0, 199_999, 8500, 200_000), (3, 200_000, 8501, 199_999)] {
+            let mut contour = edge(200_000, 8500);
+            contour.insert(1, [50_000, 0]);
+            contour.rotate_left(start);
+            assert_eq!(close(std::slice::from_ref(&contour)), [edge(x, y)]);
+
+            contour.reverse();
+            let mut expected_hole = edge(hole_x, 8500);
+            expected_hole[1..].reverse();
+            let mut rings = [frame.clone(), contour];
+            let expected = [frame.clone(), expected_hole];
+            assert_eq!(close(&rings), expected);
+            rings.swap(0, 1);
+            assert_eq!(close(&rings), expected);
+        }
     }
 
     #[test]

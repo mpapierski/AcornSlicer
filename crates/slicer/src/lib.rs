@@ -14,7 +14,7 @@ mod bridge;
 pub use bead::BeadShape;
 pub use bridge::{
     BridgeAreas, BridgeBranch, BridgeCandidates, BridgeDirection, BridgeDraft, BridgeFit,
-    BridgeLines, BridgePath, BridgePaths, BridgeSettings, BridgeSurface,
+    BridgeLines, BridgePath, BridgePaths, BridgeSettings, BridgeSurface, DirectionGuides,
 };
 mod classic;
 pub use classic::{
@@ -1122,11 +1122,11 @@ impl Slicer {
             // The grid follows the immutable source mesh, independent of placement
             // metadata. Only the coordinate perpendicular to the lines sets phase.
             let center = assets[&id].bounds.map_or([0.; 3], |b| b.center());
+            let center_um = [center[0], center[1]].map(|x| (f64::from(x) * 1000.).round() as i64);
             let grid = direction.derive("Sparse grid", move |&axis| {
-                let origin = center[usize::from(axis == Direction::Horizontal)];
+                let origin_um = center_um[usize::from(axis == Direction::Horizontal)];
                 // Match the source origin to the object/placement grid once.
                 // Keep the pitch fractional when stepping away from this row.
-                let origin_um = (f64::from(origin) * 1000.).round() as i64;
                 (axis, origin_um * 1000)
             });
             let sparse = |first| {
@@ -1195,9 +1195,17 @@ impl Slicer {
                 pass
             };
             let prepared = planning.bridges.enabled.then(|| {
+                let guide_grid = (fit_sparse
+                    && studio.is_some()
+                    && surfaces.is_some()
+                    && planning.bridges.angle_degrees == 0
+                    && (1..100).contains(&strength.density.percent()))
+                .then(|| connect::GuideGrid::build(&grid, connect(true), connect(false)));
                 let prep = bridge::Detection {
+                    guide_grid,
                     settings: planning.bridges,
                     solid: line(false, widths.solid_um),
+                    bead_shape: planning.bead_shape,
                     layer_um: heights.normal_um,
                     over_sparse: strength.density.percent() < 100,
                     shell_um,
@@ -1211,6 +1219,15 @@ impl Slicer {
                     &raw_sparse,
                     |area| sparse_lines(area, &mut reads),
                 );
+                if let Some(guides) = &prep.direction_guides {
+                    reads.lines(&guides.node, planning.bead_shape, |first| {
+                        vec![
+                            InfillConnectionLength,
+                            Infill,
+                            width_key(SparseWidth, first),
+                        ]
+                    });
+                }
                 let mut keys = vec![Infill, SolidWidth, Walls];
                 if strength.walls > 0 {
                     keys.extend([OuterWidth, InnerWidth]);
@@ -1296,6 +1313,7 @@ impl Slicer {
                 }
             });
             let solids = solid::SolidOptions {
+                center_um,
                 monotonic_sub_top: planning.surfaces.is_some_and(|s| s.monotonic_sub_top),
                 allowance,
                 narrow: planning.detect_narrow_internal_solid_infill,
@@ -1636,10 +1654,7 @@ impl Slicer {
                 let sources = surfaces.zip(&anchors);
                 routing_input
                     .zip(&top_order.zip(&sweep).zip(&sources).zip(islands))
-                    .map(planning::studio::Order {
-                        center: [center[0], center[1]]
-                            .map(|x| (f64::from(x) * 1000.).round() as i64),
-                    })
+                    .map(planning::studio::Order { center: center_um })
             } else {
                 routing_input.zip(&top_order).map(planning::OrderPaths {
                     shorter: planning.routing == Routing::Shorter,

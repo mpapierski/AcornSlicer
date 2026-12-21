@@ -20,32 +20,45 @@ pub(super) fn seams(
     previous: &LayerPort<Window<Regions>>,
     below: &LayerPort<Window<ConnectedInfill>>,
     nozzle_um: u32,
+    center_um: Point,
 ) -> LayerPort<SolidPaths> {
     paths
         .zip(&previous.zip(below))
-        .derive("Loop support", |(paths, below)| {
+        .derive("Loop support", move |(paths, below)| {
             let support = if paths.paths.iter().any(|p| p.vertical && p.from_loop) {
                 below.0.at(-1).cloned().zip(below.1.at(-1).cloned())
             } else {
                 None
             };
-            (paths.clone(), support)
+            // Studio places the origin at the transformed mesh's centre
+            // before per-instance translation (PrintObject.cpp 84–95).
+            // Rows and open paths do not read this coordinate.
+            let origin = if paths
+                .paths
+                .iter()
+                .any(|p| p.from_loop && !p.vertical && !p.widths_um.is_empty())
+            {
+                center_um
+            } else {
+                [0, 0]
+            };
+            (paths.clone(), support, origin)
         })
         .map(Seams { nozzle_um })
 }
 
 impl Stage for Seams {
-    type Input = (Artifact<SolidPaths>, Option<Support>);
+    type Input = (Artifact<SolidPaths>, Option<Support>, Point);
     type Output = SolidPaths;
     const NAME: &'static str = "Shell seams";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         format!(
             "Prefer supported starts · {:.3} mm seam gap",
             self.nozzle_um as f64 * 0.00015
         )
     }
-    fn run(&self, (base, support): &Self::Input) -> Result<SolidPaths> {
+    fn run(&self, (base, support, origin): &Self::Input) -> Result<SolidPaths> {
         let mut out = (**base).clone();
         let lower = match support {
             Some((area, _)) => Insets::new(area).at(1)?,
@@ -60,7 +73,7 @@ impl Stage for Seams {
             // Each floating island starts a fresh traversal. Studio's
             // FillConcentricInternal instead chooses *each* closed opening
             // against the object origin, before it chains the polylines.
-            if first || (!path.vertical && !path.widths_um.is_empty()) {
+            if first {
                 last = [0, 0];
             }
             let closed = path.from_loop;
@@ -88,7 +101,7 @@ impl Stage for Seams {
                 let start = if path.vertical && component.is_some() {
                     supported_start(&path.points, supported, first, last, floating_bounds)
                 } else if component.is_some() && !path.widths_um.is_empty() {
-                    fitted_start(&path.points, last)
+                    fitted_start(&path.points, *origin)
                 } else {
                     path.points
                         .iter()
@@ -209,13 +222,19 @@ fn supported_start(
             } else {
                 dist(last, points[start])
             };
-            if best.is_none_or(|candidate| (score, start) < candidate) {
-                best = Some((score, start));
+            // FillFloatingConcentric.cpp 540–602 processes the repeated
+            // closing vertex first when extending a supported prefix.
+            // A run through vertex zero therefore wins an exact tie,
+            // even if its actual start is near the end of the ring.
+            let prefix = if prev < start { 0 } else { start };
+            let candidate = (score, prefix, start);
+            if best.is_none_or(|incumbent| candidate < incumbent) {
+                best = Some(candidate);
             }
             length = 0.;
         }
     }
-    best.map_or_else(|| flags.iter().position(|&s| s).unwrap_or(0), |(_, i)| i)
+    best.map_or_else(|| flags.iter().position(|&s| s).unwrap_or(0), |(_, _, i)| i)
 }
 
 // A repeated closing point triggers Studio's edge-intersection guard.
@@ -347,6 +366,42 @@ fn trim(path: &mut SolidPath, amount: f64) {
 mod tests {
     use super::*;
     #[test]
+    fn translated_source_keeps_fitted_openings_relative_to_the_mesh_center() {
+        let open = |dx, dy| {
+            let shift = |[x, y]: Point| [x + dx, y + dy];
+            let contour = SolidPath {
+                points: [[0, 0], [1200, 0], [1200, 800], [0, 800], [0, 0]]
+                    .map(shift)
+                    .to_vec(),
+                widths_um: vec![421, 422, 423, 424],
+                width_um: 421,
+                component: Some(0),
+                pass: 0,
+                vertical: false,
+                monotonic: false,
+                from_loop: true,
+                floating: vec![false; 4],
+            };
+            let base = SolidPaths {
+                paths: vec![contour],
+                ..Default::default()
+            };
+            let mut out = Seams { nozzle_um: 400 }
+                .run(&(Artifact::new(base), None, shift([1100, 700])))
+                .unwrap();
+            for point in &mut out.paths[0].points {
+                point[0] -= dx;
+                point[1] -= dy;
+            }
+            out
+        };
+        let original = open(0, 0);
+        assert_eq!(original.paths[0].points[0], [1200, 800]);
+        assert_eq!(original, open(-17_000, 12_345));
+        assert_eq!(original, open(23_000, -7719));
+    }
+
+    #[test]
     fn fitted_contours_and_holes_keep_edge_metadata_through_opening_and_clipping() {
         let contour = SolidPath {
             points: vec![[1000, 0], [1000, 1000], [0, 1000], [0, 0], [1000, 0]],
@@ -368,7 +423,7 @@ mod tests {
             ..Default::default()
         };
         let result = Seams { nozzle_um: 400 }
-            .run(&(Artifact::new(base), None))
+            .run(&(Artifact::new(base), None, [0, 0]))
             .unwrap();
         let outer = &result.paths[0];
         let inner = &result.paths[1];
@@ -427,11 +482,40 @@ mod tests {
         };
         let lower = Some((Artifact::new(area), Artifact::new(lines)));
         let result = Seams { nozzle_um: 400 }
-            .run(&(Artifact::new(base), lower))
+            .run(&(Artifact::new(base), lower, [0, 0]))
             .unwrap();
         // The clipped endpoint would choose the corner at x = 740.
         assert_eq!(result.paths[0].points.last(), Some(&[940, 0]));
         assert_eq!(result.paths[1].points[0], [1200, 400]);
+    }
+
+    #[test]
+    fn supported_prefix_breaks_equal_length_and_distance_ties_at_vertex_zero() {
+        let ring = [
+            [0, 0],
+            [0, 2000],
+            [0, 4000],
+            [0, 6000],
+            [2000, 6000],
+            [2000, 4000],
+            [2000, 2000],
+            [2000, 0],
+        ];
+        let bounds = bounds(ring.iter());
+        for first in [true, false] {
+            let choose = |ids: [usize; 4]| {
+                supported_start(
+                    &ring,
+                    |p| ids.iter().any(|&i| ring[i] == p),
+                    first,
+                    [1000, 2000],
+                    bounds,
+                )
+            };
+            assert_eq!(choose([7, 0, 2, 3]), 7);
+            // The tail alone does not wrap across the unsupported origin.
+            assert_eq!(choose([6, 7, 1, 2]), 1);
+        }
     }
 
     #[test]

@@ -1925,6 +1925,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             | Selection::InfillContours
             | Selection::SparseWalks
             | Selection::BridgeGuides
+            | Selection::DirectionGuides
             | Selection::AirDraft
             | Selection::BridgeAreas
             | Selection::BridgeDraft
@@ -2163,6 +2164,25 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     .child(prop_row("Guide chains", p.chains.len().to_string()))
                     .child(prop_row("Turns", p.turns.to_string()))
                     .child(hint("These provisional strands guide bridges one layer above. Final infill follows bridge and rim placement."));
+            }
+        }
+        Selection::DirectionGuides => {
+            if let Some(port) = b.bridges.as_ref().and_then(|b| b.direction_guides.as_ref())
+                && let Some(guides) = r.run.layer_output(port, layer)
+            {
+                let segments = guides.segments();
+                info = info.child(prop_row("Guide segments", segments.to_string()));
+                if segments > 0 {
+                    let source = if guides.on_lattice {
+                        "10 nm intersections"
+                    } else {
+                        "Original walk with inset corners"
+                    };
+                    info = info
+                        .child(prop_row("Row pitch", format!("{:.2} µm", guides.pitch_nm as f64 / 1000.)))
+                        .child(prop_row("Coordinates", source))
+                        .child(hint("The next layer uses these guides for its automatic bridge direction. Construction and contact checks keep the original strands."));
+                }
             }
         }
         Selection::BridgeDraft | Selection::AirDraft => {

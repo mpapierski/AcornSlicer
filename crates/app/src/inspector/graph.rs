@@ -37,6 +37,7 @@ pub(crate) enum Selection {
     InfillContours,
     SparseWalks,
     BridgeGuides,
+    DirectionGuides,
     BridgeAreas,
     BridgeDraft,
     AirDraft,
@@ -148,6 +149,15 @@ impl Selection {
             InfillContours => &b.sparse_contours.as_ref().unwrap().node,
             SparseWalks => &b.sparse_walks.as_ref().unwrap().node,
             BridgeGuides => b.bridges.as_ref().unwrap().guide_node(),
+            DirectionGuides => {
+                &b.bridges
+                    .as_ref()
+                    .unwrap()
+                    .direction_guides
+                    .as_ref()
+                    .unwrap()
+                    .node
+            }
             AirDraft => &b.bridges.as_ref().unwrap().air_draft.node,
             BridgeDraft => b
                 .bridges
@@ -263,6 +273,7 @@ impl Selection {
                 "Fit sparse paths".into()
             }
             BridgeGuides => "Sparse guides".into(),
+            DirectionGuides => "Direction guides".into(),
             BridgeDraft => "Internal rows".into(),
             AirDraft => "Air rows".into(),
             RouteCandidates => "Local routes".into(),
@@ -628,6 +639,12 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
             insert_before(BridgeAreas, GuideContours);
         }
         insert_before(BridgeAreas, BridgeGuides);
+        if b.bridges
+            .as_ref()
+            .is_some_and(|p| p.direction_guides.is_some())
+        {
+            insert_before(BridgeAreas, DirectionGuides);
+        }
         insert_before(Geometry(InternalBridge), BridgeDraft);
     }
     if b.bottom_draft.is_some() {
@@ -1178,6 +1195,7 @@ impl Slicer {
                                     | InfillContours
                                     | SparseWalks
                                     | BridgeGuides
+                                    | DirectionGuides
                                     | AirDraft
                                     | BridgeDraft
                                     | BridgeAreas
@@ -1615,7 +1633,11 @@ mod tests {
         assert!(linked(BridgeGuideLines, BridgeGuides));
         assert!(linked(BridgeGuideLines, GuideContours));
         assert!(linked(GuideContours, BridgeGuides));
-        assert!(linked(GuideContours, BridgeAreas));
+        assert!(linked(GuideContours, DirectionGuides));
+        assert!(linked(BridgeGuides, DirectionGuides));
+        assert!(linked(DirectionGuides, BridgeAreas));
+        assert!(!linked(DirectionGuides, Geometry(ConnectedInfill)));
+        assert!(!linked(Geometry(Walls), DirectionGuides));
         assert!(linked(Geometry(Infill), InfillContours));
         assert!(linked(ClassicFill, InfillContours));
         assert!(linked(InfillContours, SparseWalks));

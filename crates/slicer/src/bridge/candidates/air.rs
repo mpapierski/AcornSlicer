@@ -671,7 +671,7 @@ mod tests {
         };
         let finder = Find {
             solid: 380,
-            over_sparse: true,
+            sparse_pitch: None,
             shell_um: 1000,
             wall_pitch_um: 400,
         };
@@ -701,7 +701,7 @@ mod tests {
         };
         let finder = Find {
             solid: 380,
-            over_sparse: true,
+            sparse_pitch: None,
             shell_um: 1000,
             wall_pitch_um: 400,
         };
@@ -749,7 +749,7 @@ mod tests {
         };
         let finder = Find {
             solid: 380,
-            over_sparse: true,
+            sparse_pitch: None,
             shell_um: 1000,
             wall_pitch_um: 410,
         };

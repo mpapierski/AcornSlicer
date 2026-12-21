@@ -34,7 +34,7 @@ impl RowFit {
         // is computed before grid snapping, even for an unchanged pitch.
         let base = self.nominal.width_um as f32 / 1000.;
         let height = height_um as f32 / 1000.;
-        let spacing = base - height * (1. - std::f64::consts::FRAC_PI_4) as f32;
+        let spacing = self.nominal.rounded_spacing_mm(height_um);
         let width = base + (pitch as f32 - spacing);
         if width < height {
             return Err("Rounded fitted width must be at least the layer height".into());

@@ -407,6 +407,7 @@ pub(crate) struct TurnClearance {
 }
 
 pub(crate) struct SolidOptions {
+    pub center_um: Point,
     pub monotonic_sub_top: bool,
     pub allowance: [TurnClearance; 2],
     pub narrow: bool,
@@ -550,6 +551,7 @@ impl SolidOptions {
             &previous,
             raw.as_ref().unwrap_or(&strands),
             self.nozzle_um,
+            self.center_um,
         );
         let detect_floating = self.floating && self.narrow;
         let marked = if detect_floating {

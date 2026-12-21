@@ -10,7 +10,7 @@
 //! machine policy and G-code are independent downstream stages.
 mod fit;
 mod sweep;
-pub(crate) use sweep::{BridgeGrid, bridge_turns, fitted_turns, solid_turns};
+pub(crate) use sweep::{BridgeGrid, GuideGrid, bridge_turns, fitted_turns, solid_turns};
 
 use crate::{
     InfillPaths, Point, Regions, Segment, WallPaths,

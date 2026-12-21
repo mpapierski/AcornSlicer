@@ -89,6 +89,11 @@ impl FineRegions {
         super::simplify_regions(&self.0, tolerance_um * SCALE as f64).map(Self)
     }
 
+    /// Test individual signed contours in squared working units.
+    pub(crate) fn retain_by_area(&mut self, keep: impl Fn(i128) -> bool) {
+        self.0.retain(|ring| keep(super::twice_area(ring)));
+    }
+
     pub(crate) fn components(&self) -> impl Iterator<Item = Self> {
         super::components(&self.0).into_iter().map(Self)
     }
@@ -228,6 +233,11 @@ impl FinePolygons {
 
     pub(crate) fn close(&self) -> Result<Self> {
         self.safety()?.offset(-SAFETY)
+    }
+
+    /// Close a bridge mask in its supplied contour order.
+    pub(crate) fn miter_close(self) -> Result<Self> {
+        offset::miter_close(self.0).map(Self)
     }
 
     pub(crate) fn grow(&self, um: f64) -> Result<Self> {

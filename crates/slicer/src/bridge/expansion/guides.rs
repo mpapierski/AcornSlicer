@@ -33,17 +33,78 @@ fn clipped(bank: &[Ring], chains: &[Ring], voting: bool) -> Result<Vec<Segment>>
         .collect())
 }
 
-// Angle voting reads turn tangents before clipping on the working grid.
-// Keep the row anchors and all endpoints on their original trajectories.
-// Multiple corners may round to one point. In that case the printed
-// coordinate is the only unambiguous input to the direction vote.
+/// Object-local sparse chains for the automatic vote on the next layer.
+/// The integer paths remain the authority for construction and contact.
+#[derive(Default, Hash)]
+pub struct DirectionGuides {
+    pub(super) chains: pipeline::Artifact<Vec<Ring>>,
+    pub pitch_nm: i64,
+    pub on_lattice: bool,
+}
+
+impl DirectionGuides {
+    pub fn segments(&self) -> usize {
+        self.chains
+            .iter()
+            .map(|chain| chain.len().saturating_sub(1))
+            .sum()
+    }
+}
+
+#[derive(Hash)]
+pub(super) struct Project;
+
+impl pipeline::Stage for Project {
+    type Input = Option<(
+        pipeline::Artifact<crate::SparseContours>,
+        pipeline::Artifact<crate::ConnectedInfill>,
+        crate::connect::GuideGrid,
+    )>;
+    type Output = DirectionGuides;
+    const NAME: &'static str = "Direction guides";
+
+    fn settings(&self) -> String {
+        "Automatic bridge direction · 10 nm intersections and returns".into()
+    }
+
+    fn run(&self, input: &Self::Input) -> Result<Self::Output> {
+        let Some((contours, paths, grid)) = input else {
+            return Ok(DirectionGuides::default());
+        };
+        let chains = grid.chains(contours, paths);
+        Ok(DirectionGuides {
+            pitch_nm: grid.pitch_nm(),
+            on_lattice: chains.is_some(),
+            chains: pipeline::Artifact::new(
+                chains.unwrap_or_else(|| working_chains(&paths.chains, &contours.inner)),
+            ),
+        })
+    }
+
+    fn bytes(out: &DirectionGuides) -> usize {
+        out.chains.capacity() * size_of::<Ring>()
+            + out
+                .chains
+                .iter()
+                .map(|c| c.capacity() * size_of::<Point>())
+                .sum::<usize>()
+    }
+}
+
 pub(super) fn angle_index(
     bank: &geometry::FineRegions,
-    chains: &[Ring],
-    turns: &geometry::FineRegions,
+    paths: &crate::ConnectedInfill,
+    detail: &super::GuideDetail,
 ) -> Result<Option<super::index::Index>> {
-    let projected = working_chains(chains, turns);
-    let edges = clipped(bank.working_rings(), &projected, true)?;
+    let corners;
+    let projected = match detail {
+        super::GuideDetail::Corners(turns) => {
+            corners = working_chains(&paths.chains, turns);
+            &corners
+        }
+        super::GuideDetail::Grid(chains) => &**chains,
+    };
+    let edges = clipped(bank.working_rings(), projected, true)?;
     Ok((!edges.is_empty()).then(|| super::index::Index::from_grid(&edges)))
 }
 
@@ -288,6 +349,37 @@ mod tests {
         let ambiguous = working_chains(paths, &both);
         assert_eq!(ambiguous[0][1], [0, 0]);
         assert_eq!(ambiguous[0][2], projected[0][2]);
+    }
+
+    #[test]
+    fn clipping_a_sloped_free_end_uses_both_coordinates_from_the_same_crossing() {
+        let bank = vec![vec![
+            [400140, 540000],
+            [700000, 540000],
+            [700000, 850000],
+            [500140, 850000],
+            [500140, 550000],
+        ]];
+        let body = vec![vec![[7200, 5200], [7200, 8600], [3800, 8600], [3800, 5200]]];
+        let vote = |x| {
+            let paths = vec![vec![
+                [x, 542772],
+                [-1265, 542772],
+                [-10000, 700000],
+                [-1544, 814158],
+                [1000000, 814158],
+            ]];
+            let edges = clipped(&bank, &paths, true).unwrap();
+            let index = super::super::index::Index::from_grid(&edges);
+            (
+                edges.len(),
+                super::super::samples(&body, &index).sweep().axis.0,
+            )
+        };
+        // The 10 nm free end lies just outside the bank. Retaining
+        // the µm crossing with the 10 nm row invents a second guide.
+        assert_eq!(vote(427720), (1, 90000));
+        assert_eq!(vote(428000), (2, 30000));
     }
 
     #[test]

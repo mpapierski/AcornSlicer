@@ -38,6 +38,65 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
+### Bridge candidates, direction guides and solid openings
+
+The [source controls and 50-part comparison](x1c-validation.md#bridge-candidates-and-direction-guides)
+cover the new internal bridge threshold, guide intersections, straight
+segments and loop openings. This comparison uses the unmodified pinned
+Studio listing. All distances are in millimetres. Positive errors mean
+our listing contains more. Travel and pairs use **Studio routing**.
+
+| Model body | Our listing | Studio | Difference | Sum of absolute layer errors |
+| --- | ---: | ---: | ---: | ---: |
+| Extruding path | 119,057.751 | 119,052.251 | +5.500 | 73.931 |
+| Filament | 3,860.608222 | 3,861.360010 | −0.751788 | 2.869828 |
+| Travel | 28,753.992 | 28,730.056 | +23.936 | 1,022.255 |
+| Retraction pairs | 2,218 | 2,199 | +19 | 57 |
+
+Across 240 physical layers the intersection over union is **99.828428%**.
+Of the **82.073 mm²** of disagreement, 39.612 mm² occurs only here and
+42.460 mm² only in Studio. Another 0.917 mm² of shared material differs
+in feature assignment. Each row below compares the footprint of just
+that feature. These areas overlap. Adding the rows would double-count
+some discrepancies.
+
+| Feature | Intersection over union, % | Difference, mm² | Path error, mm | Filament error, mm |
+| --- | ---: | ---: | ---: | ---: |
+| Bottom surface | 99.0647 | 1.804 | −1.519 | −0.059064 |
+| Bridge | 99.2965 | 13.782 | −17.602 | −1.042714 |
+| Floating vertical shell | 98.4375 | 33.002 | +25.760 | +0.366948 |
+| Gap infill | 99.5078 | 16.880 | −4.152 | −0.167511 |
+| Inner wall | 99.7121 | 38.606 | −1.449 | −0.046150 |
+| Internal solid infill | 99.4327 | 35.619 | +5.843 | +0.222540 |
+| Outer wall | 99.5588 | 60.474 | −7.058 | −0.216336 |
+| Overhang wall | 96.8328 | 3.178 | +5.701 | +0.189311 |
+| Sparse infill | 99.7704 | 17.260 | −0.424 | −0.013779 |
+| Top surface | 99.9349 | 1.401 | +0.401 | +0.014967 |
+
+The sum of absolute errors by layer and feature is 92.591 mm of
+extrusion and 3.628 mm of filament. Bridge differences include the
+[seven unsupported turns](#remaining-bridge-contact-difference).
+We kept the contact check. Both of our listings have 134,542 deposits
+and 1,531 bridge moves with zero missed contacts. Neither listing
+has a detached or cantilever layer. The default **Shorter** policy
+has 27,680.709 mm travel and 2,161 pairs with the same deposits.
+
+The [previous result](#fitted-extrusion) had 0.032 mm² less footprint
+disagreement and 64.643 mm less absolute layer travel error. Nearly
+straight junctions and the mesh centre now change the start points
+offered to routing. With the new starts, 18 of 20 affected ordinary
+loops open closer to Studio. On layer 2, running Studio's ordering
+code on our grouped loops reproduces our order. Ordering the last
+nine separately reproduces Studio's order for that group. The Studio
+listing prints bridges between the two groups. This points to an
+earlier surface or grouping difference. The general
+[solid loop controls](x1c-validation.md#solid-loop-openings)
+explain why the start and simplification changes remain in place.
+
+A shutdown-template edit reused all 240 layers of bridge candidates,
+bridge areas, shell seams and path ordering, and the flow check.
+Only one of 1,281 G-code parses ran again.
+
 ### Fitted extrusion
 
 At this checkpoint both routing policies consumed **3,860.602670 mm** of filament

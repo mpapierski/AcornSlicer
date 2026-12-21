@@ -6,7 +6,7 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#fitted-extrusion) covers 45 parts in
+The [latest comparison](#results-on-50-parts) covers 50 parts in
 addition to Benchy. It includes every case that failed a geometry check.
 
 ## Protocol
@@ -1054,3 +1054,197 @@ The magnitude of the signed part error fell on 15 parts, rose on
 10 and stayed the same on two. The gauge changed from −1.069 to
 −0.877 mm. The [Benchy result](benchy-x1c.md#fitted-extrusion)
 illustrates why part totals alone are a poor indicator of local flow.
+
+## Bridge candidates and direction guides
+
+The [internal bridge detector](../crates/slicer/src/bridge/candidates.rs)
+uses the nominal solid line, bead shape and layer height to derive the
+spacing `p` on Studio's 10 nm grid. For the 0.42 × 0.20 mm rounded
+line this gives **377.07 µm**. The public pitch stays at 377 µm.
+[Studio's candidate pass](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L2891-L2933)
+gives walls and lower solids a three-pitch margin. A wholly unsupported
+component qualifies regardless of area. For partial support the free
+area must exceed `9p²`. Expand by four pitches and intersect with the
+component. Add back remnants only for areas strictly between `p²`
+and `12 mm × p`. Keep the working scale through closing and clipping.
+
+Two threshold controls distinguish the area test from its inputs.
+
+| Height, µm | Free rectangle 800 µm wide | After margin on the lower mask |
+| ---: | --- | --- |
+| 1,599 | Reject | Reject |
+| 1,600 | Accept | Reject |
+| 1,601 | Accept | Accept |
+
+The lower mask is 3,062 µm wide and 2,262 µm taller than the listed
+height. Compared with rounded spacing, each edge moves 0.21 µm farther
+in. Tagged C++ and Rust agree on the threshold. In isolation, changing
+only the threshold left the previous 45 parts and Benchy unchanged.
+Using the same spacing for the offsets also changed the sample and
+Benchy listings. A cache control varies the height 200 → 201 → 200 µm
+on the same masks. The two settings have identical public pitch,
+different decisions and a cache hit on undo. With internal detection
+disabled that spacing drops out of the key.
+
+### Closing the candidate
+
+The first offset difference in five captured cases was the small
+0.1 µm close. Replaying the larger pitch offsets with identical
+inputs reproduced the reference. The two closes in the candidate
+pass now preserve input order, use the preceding edge normal and
+remove collinear points in the [miter operation](../crates/slicer/src/geometry/fine/offset.rs).
+This change is local to bridge candidates. The shallow, unrotated bend
+controls matched 432 of 432 times, up from 224. With rotation the
+counts were 1,416 of 1,728 bends and 1,289 of 1,728 holes. Clipper2
+cleanup can still disagree on intersections and contour openings.
+
+On the rounded part at layer 124 the first close differs during
+shrink, then converges at the three-pitch offset. The final close
+and intersection add a point on a nearly horizontal edge in both
+the tagged replay and our result. Both project to the same micrometre.
+It changes where the open sampling walk starts and exposes 11.803 mm
+of an edge. Six extra samples change the split from 12 to 24 votes
+to 12 to 30. The constructed span mask stays the same. The measured
+orientation changes from 30.000° to **38.571°**, matching Studio's
+52 long strokes to within 0.001°. The whole part's footprint error
+falls by 112.621 mm². The tagged replay has 23 native vertices and
+our candidate has 24. Angle agreement does not imply equal contours.
+
+The same isolated change increases disagreement by 0.282 mm² on
+the gear. The 0° direction on layer 41 stays fixed. Two connecting
+turns near X = 122.747 mm in Studio become travels here. We retained
+the wall and landing checks.
+
+### Voting on the sparse grid
+
+**Direction guides** is a cached layer output for the automatic angle
+on the next layer. It reads the object grid, provisional contours and
+connected paths. Fixed angles and 0% or 100% infill have no such
+node. Empty layers share an empty input. The [graph tests](../crates/slicer/tests/bridges.rs)
+exercise resolution edits, fixed angles, density endpoints and undo.
+The [guide walk](../crates/slicer/src/connect/sweep/lattice.rs)
+recomputes both coordinates of intersections following
+[Studio's scan](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillRectilinear.cpp).
+Changing just one coordinate can create a false 1.4 µm guide. The
+sloped return and hole controls reproduce the five and fourteen
+points from the tagged walk. Ambiguity or a different chain or turn
+count falls back to the original guides with unique corners restored.
+Equal counts cannot establish identical topology. Only the heading
+uses the new walk. All anchor searches, clearance tests and emitted
+paths still use the finite printable geometry.
+
+On the cap at layer 146, the C++ scan reproduced all 241 points of
+the preceding two guide chains and the clipper reproduced 219 directed
+segments in order. Two 0.189 µm return edges affected three of 129
+nearest-segment votes at shared endpoints. The angle changed from
+17.743° to 17.283°. Tagged code on the same captured inputs gives
+17.283° even when recomputing the preceding offsets. Studio's final
+listing gives 26.187°. The original Studio masks and their opening
+order remain unknown. Changing only the sampled hole's starting
+vertex produced 22 headings in a sensitivity test. We retained the
+source traversal and tie rule. The cap's footprint disagreement fell
+5.029 mm² while its travel error rose 6.655 mm and it added one pair.
+All 677 bridge moves passed the contact check.
+
+## Solid loop openings
+
+The [junction simplifier](../crates/slicer/src/solid/bands/junctions.rs)
+checks long straight runs before the existing short-edge approximation.
+[Studio's straight-run rule](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Arachne/utils/ExtrusionLine.cpp#L76-L128)
+limits the accumulated area deviation, the distance of the current
+point from the chord and the error in extruded area. On 5,162 forward
+controls, Rust and tagged C++ made the same 12,455 removals. We keep
+turnarounds where removing a point could erase a bead beyond the chord.
+Our skeleton points are already projected to micrometres when the
+test runs. The source operates on finer junctions. The short-edge
+replacement and ordering of the first vertex also remain different.
+
+[Studio centres the mesh](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintObject.cpp#L76-L95)
+before [opening internal loops](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillConcentricInternal.cpp#L42-L87).
+The [shell seam stage](../crates/slicer/src/solid/floating.rs)
+now receives the local mesh centre on layers with ordinary closed
+variable-width loops. The origin of the STL can be far from that point.
+Changing placement on the plate does not change it. Floating loops
+still depend on lower sparse support. Their
+[supported interval search](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Fill/FillFloatingConcentric.cpp#L540-L602)
+now considers the repeated closing vertex when an interval wraps
+around the ring. This resolves ten discrepancies in 208 synthetic
+interval masks. Of the original 27 comparable parts only the screw
+listing changed in this last step. Its absolute layer travel error
+rose 4.205 mm. The Benchy listing was byte-identical in this step.
+
+The table isolates each change in sequence on the same 27 parts and
+the [same Benchy](benchy-x1c.md#bridge-candidates-direction-guides-and-solid-openings).
+Travel columns sum absolute physical-layer errors, in mm. Each
+footprint column is the symmetric difference in mm², summed over
+the physical layers. All entries use Studio routing.
+
+| Last change included | 27 parts, footprint | 27 parts, travel | Benchy footprint | Benchy travel |
+| --- | ---: | ---: | ---: | ---: |
+| Fitted extrusion | 3,640.401 | 20,813.485 | 82.041 | 957.613 |
+| Native bridge spacing and offsets | 3,640.405 | 20,813.485 | 81.998 | 957.405 |
+| Direction guides | 3,635.377 | 20,820.140 | 81.998 | 957.405 |
+| Straight junctions | 3,636.131 | 20,777.794 | 82.068 | 1,009.431 |
+| Candidate closing | 3,523.792 | 20,778.199 | 82.073 | 1,009.431 |
+| Local mesh centre | 3,523.790 | 20,526.961 | 82.073 | 1,022.255 |
+| Wrapped support intervals | 3,523.790 | 20,531.166 | 82.073 | 1,022.255 |
+
+On Benchy layer 2, the two runs of 13 and 9 ordinary openings in our
+output come from a single 12,779-vertex narrow contour. There are no
+repeated vertices and the point-contact split also gives one part.
+The tagged path sorter reproduces our order when it first orders 13
+and then accumulates all 22. In isolation it gives Studio's order for
+the nine. The listing alone cannot recover the source surfaces before
+clipping. On layers 195, 198 and 199 the innermost openings seen in
+Studio are present in our junction chains before simplification.
+Those candidates disappear in simplification, upstream of the sorter.
+
+### Results on 50 parts
+
+We reused the preceding 45 listings and froze five unused part
+families by digest before the new comparison. The same 45 baseline
+results reproduced exactly. All 50 input digests are distinct.
+The five new cases use the same presets, transform checks, reference
+generator and two frozen binaries as the older cases. They become
+regression cases after this comparison.
+
+| New part | Physical layers | Footprint error, mm² before → after | Travel error, mm before → after | Pair error before → after |
+| --- | ---: | ---: | ---: | ---: |
+| Connector | 63 | 8.368 → 8.372 | −124.663 → −104.716 | −1 → −4 |
+| Tube | 100 | 177.465 → 177.465 | +1,056.489 → +1,052.869 | −11 → −11 |
+
+Fit failed the cantilever check on layer 46. Power had four unsupported
+bridges before and seven after. Siren had seven in both runs. In the
+previous set, junction changed from ten unsupported bridges to nine.
+The [holder](#additional-holder-controls) still failed. Both builds
+blocked the same 21 of 50 cases. The first failures were eight
+unsupported bridges by part, six cantilevers, four missing islands,
+two detached islands and one incomplete contour. These parts have
+no score. The totals below cover the other 29 parts, excluding Benchy.
+
+| Error across 3,136 physical layers | Fitted extrusion | Current |
+| --- | ---: | ---: |
+| Overall footprint, mm² | 3,826.234 | 3,709.627 |
+| Bridge footprint, mm² | 1,784.958 | 1,665.659 |
+| Floating vertical shell footprint, mm² | 715.571 | 719.174 |
+| Internal solid footprint, mm² | 569.584 | 571.354 |
+| Absolute extrusion distance by layer, mm | 3,724.137 | 3,724.510 |
+| Absolute extrusion distance by layer and feature, mm | 6,792.827 | 6,792.494 |
+| Absolute filament by layer, mm | 125.192 | 125.191 |
+| Absolute filament by layer and feature, mm | 224.053 | 224.050 |
+| Absolute travel by layer, mm | 22,537.112 | 22,296.852 |
+| Absolute retraction pairs by layer | 1,153 | 1,146 |
+
+Footprint disagreement fell on eight parts, rose on sixteen and
+stayed the same on five. The rounded part accounts for 112.621 mm²
+of the 116.607 mm² net improvement. The largest increase was 0.450 mm²
+on the cube. Per-part absolute retraction error rose from 477 to
+482 pairs despite the lower layer total. On the connector, the
+signed travel error shrank while three more retractions were missing.
+These results do not establish uniform improvement.
+
+The two independent readers checked 58 corpus listings and both
+Benchy routing policies. The 29 current corpus listings contained
+2,214,968 deposits and 23,588 retraction pairs. All 9,247 bridge
+moves passed the contact test. Neither build produced a detached or
+cantilever layer among the accepted cases. These are offline checks.

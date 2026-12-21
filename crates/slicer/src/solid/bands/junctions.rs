@@ -323,15 +323,78 @@ fn stitch(
     Ok(result)
 }
 
+// Arachne/utils/ExtrusionLine.cpp:194–235. The source multiplies integral
+// lengths by integral spacings in its 10 nm coordinates. Reconstruct the
+// nearest such spacing from our unrounded skeleton samples.
+fn extrusion_area_error([a, b, c]: [Sample; 3], ac2: i128) -> i128 {
+    let [wa, wb, wc] = [a, b, c].map(|s| (s.spacing * GRID as f64).round() as i128);
+    let change = (wb - wa).abs().max((wc - wb).abs());
+    if change == 0 {
+        return 0;
+    }
+    let ab = length_squared(a.p, b.p).isqrt();
+    let bc = length_squared(b.p, c.p).isqrt();
+    if change == 1 {
+        return ab.min(bc);
+    }
+    let left = (wa + wb) / 2;
+    let right = (wb + wc) / 2;
+    let mean = (ab * left + bc * right) / ac2.isqrt();
+    ab * (left - mean).abs() + bc * (right - mean).abs()
+}
+
+const GRID: i128 = geometry::FinePolygons::UNITS_PER_UM as i128;
+
+fn length_squared(a: Point, b: Point) -> i128 {
+    let [dx, dy] = [0, 1].map(|axis| i128::from(a[axis] - b[axis]) * GRID);
+    dx * dx + dy * dy
+}
+
+// ExtrusionLine::simplify checks straight spans before the short-edge
+// test. Studio compares a truncated *squared* height to scaled(0.001),
+// and checks the current junction separately to catch cancellation.
+fn straight(samples: [Sample; 3], area2: i128, local: i128) -> bool {
+    let [a, b, c] = samples.map(|s| s.p);
+    let base2 = length_squared(a, c);
+    if base2 == 0 {
+        return false;
+    }
+    let native = |area: i128| (area * GRID * GRID) as f64;
+    let height2 = (native(area2).powi(2) / base2 as f64) as i128;
+    if height2 > GRID || native(local).powi(2) > (GRID * GRID * base2) as f64 {
+        return false;
+    }
+    // Preserve a turnaround instead of deleting material beyond the chord.
+    let projection = (0..2)
+        .map(|k| i128::from(b[k] - a[k]) * i128::from(c[k] - a[k]))
+        .sum::<i128>();
+    if projection <= 0 || projection * GRID * GRID >= base2 {
+        return false;
+    }
+    // WallToolPaths.hpp:21 and Point.hpp:537–541. Converting scaled(2.)
+    // to coord_t truncates 199999.999... on the 10 nm grid.
+    const MM_PER_UNIT: f64 = 0.001 / GRID as f64;
+    const MAX_ERROR: i128 = (2. / MM_PER_UNIT) as i128;
+    extrusion_area_error(samples, base2) <= MAX_ERROR
+}
+
 // Remove diagram tessellation only where both the geometry and the
 // deposited width remain within the resolution of the generator.
 fn simplify(chain: &[Sample]) -> Vec<Sample> {
     let mut out = Vec::with_capacity(chain.len());
     out.push(chain[0]);
+    // Fan anchored at the last retained junction, including any earlier
+    // removals by the short-edge approximation below.
+    let mut area2 = 0;
     for i in 1..chain.len() - 1 {
         let a = out.last().unwrap();
         let b = chain[i];
         let c = chain[i + 1];
+        let local = geometry::cross(a.p, b.p, c.p);
+        area2 += local;
+        if straight([*a, b, c], area2, local) {
+            continue;
+        }
         let xy = |p: Point| p.map(|x| x as f64);
         let d = distance(a.p, c.p);
         if d > 0.
@@ -345,6 +408,7 @@ fn simplify(chain: &[Sample]) -> Vec<Sample> {
             }
         }
         out.push(b);
+        area2 = 0;
     }
     out.push(*chain.last().unwrap());
     out
@@ -558,4 +622,58 @@ fn the_first_boundary_run_seeds_a_closed_loop_across_the_trace_origin() {
     ring.reverse();
     inset.seed_loop(&mut ring);
     assert_eq!(ring.map(|s| s.p), [c.p, b.p, a.p, e.p, d.p, c.p]);
+}
+
+#[test]
+fn remove_long_straight_junctions_before_selecting_the_opening() {
+    // All edges are longer than 0.5 mm. The middles are closer to the
+    // object origin than either actual corner, changing the opening.
+    let points = [
+        [4000, -6500],
+        [2000, -6500],
+        [2000, -500],
+        [2000, 750],
+        [2000, 7500],
+        [4000, 7500],
+        [4000, -6500],
+    ];
+    let samples = points.map(|p| Sample { p, spacing: 377. });
+    let kept: Vec<_> = simplify(&samples).into_iter().map(|s| s.p).collect();
+    assert_eq!(
+        kept,
+        [points[0], points[1], points[4], points[5], points[6]]
+    );
+}
+
+#[test]
+fn straight_spans_count_removed_area_and_native_width_error() {
+    let input = [[0, 0], [1000, 1], [2090, 2], [3300, 3]].map(|p| Sample { p, spacing: 377. });
+    // Both triangle heights alone would qualify. Together they don't.
+    let kept: Vec<_> = simplify(&input).into_iter().map(|s| s.p).collect();
+    assert_eq!(kept, [[0, 0], [2090, 2], [3300, 3]]);
+    let run = |n, spacing| {
+        simplify(&[
+            Sample {
+                p: [0, 0],
+                spacing: 377.,
+            },
+            Sample {
+                p: [n, 0],
+                spacing: 377.,
+            },
+            Sample {
+                p: [2 * n, 0],
+                spacing,
+            },
+        ])
+        .len()
+    };
+    assert_eq!(run(999, 377.04), 2);
+    assert_eq!(run(1000, 377.04), 3);
+    assert_eq!(run(1999, 377.01), 2);
+    assert_eq!(run(2000, 377.01), 3);
+
+    // Collinearity alone must not erase a turn back on the same line.
+    let turn = [[0, 0], [4000, 0], [1000, 0]].map(|p| Sample { p, spacing: 377. });
+    assert_eq!(simplify(&turn).len(), 3);
 }

@@ -7,6 +7,7 @@
 mod anchoring;
 mod candidates;
 mod expansion;
+pub use expansion::DirectionGuides;
 mod raster;
 use crate::{
     ConnectedInfill, FillAreas, InfillPaths, Point, Regions, Ring, WallPaths, bead::Line, geometry,
@@ -172,11 +173,6 @@ fn bounds(area: &Regions) -> [Point; 2] {
 fn grow(area: &[Ring], distance: i64) -> Result<Regions> {
     geometry::Insets::with_miter_limit(area, 3.).at(-distance)
 }
-// Studio's SCALED_EPSILON is 0.1 µm. Preserve it through both halves of
-// the closing so a narrow opening is not sealed at the full object grid.
-fn seal(area: &[Ring]) -> Result<Regions> {
-    geometry::offset_chain_nm(area, &[100, -100])
-}
 fn footprint(surfaces: &[BridgeSurface]) -> Result<Regions> {
     let area: Regions = surfaces
         .iter()
@@ -295,6 +291,7 @@ pub struct BridgeBranch {
     pub guide_contours: Option<LayerPort<crate::SparseContours>>,
     pub guide_walks: Option<LayerPort<crate::SparseWalk>>,
     pub guides: LayerPort<ConnectedInfill>,
+    pub direction_guides: Option<LayerPort<DirectionGuides>>,
     pub areas: LayerPort<BridgeAreas>,
     pub internal_area: LayerPort<Regions>,
     pub external_area: LayerPort<Regions>,
@@ -318,14 +315,17 @@ pub(crate) struct Preparation {
     pub guide_contours: Option<LayerPort<crate::SparseContours>>,
     pub guide_walks: Option<LayerPort<crate::SparseWalk>>,
     pub guides: LayerPort<ConnectedInfill>,
+    pub direction_guides: Option<LayerPort<DirectionGuides>>,
     pub areas: LayerPort<BridgeAreas>,
     pub round: Line,
     pub external: Line,
 }
 
 pub(crate) struct Detection {
+    pub guide_grid: Option<LayerPort<crate::connect::GuideGrid>>,
     pub settings: BridgeSettings,
     pub solid: Line,
+    pub bead_shape: crate::BeadShape,
     pub layer_um: u32,
     pub over_sparse: bool,
     pub shell_um: i64,
@@ -356,7 +356,15 @@ impl Detection {
             })
             .select("Sparse before bridges", |s| s);
         let pass = provisional(&needed);
-        let areas = expansion::build(&self, &candidates, &pass, partition, round);
+        let direction_guides = expansion::direction_guides(&pass, self.guide_grid.as_ref());
+        let areas = expansion::build(
+            &self,
+            &candidates,
+            &pass,
+            direction_guides.as_ref(),
+            partition,
+            round,
+        );
         let crate::connect::SparseLines {
             clips: guide_lines,
             connected: guides,
@@ -369,6 +377,7 @@ impl Detection {
             guide_contours,
             guide_walks,
             guides,
+            direction_guides,
             areas,
             round,
             external: if self.settings.thick_external {
@@ -394,6 +403,7 @@ impl Preparation {
             guide_contours,
             guide_walks,
             guides,
+            direction_guides,
             areas,
             round,
             external: air,
@@ -455,6 +465,7 @@ impl Preparation {
             guide_contours,
             guide_walks,
             guides,
+            direction_guides,
             areas,
             internal_area,
             external_area,

@@ -4,6 +4,8 @@
 //! See the parent module for provenance. Use indices into immutable rows
 //! rather than cross-linked pointers. Only the walk owns consumption state.
 
+mod lattice;
+pub(crate) use lattice::GuideGrid;
 use super::{ConnectedInfill, Return, Walk};
 #[cfg(test)]
 use super::ConnectInfill;
@@ -160,6 +162,7 @@ pub(crate) enum BridgeGrid {
 enum Rows<'a> {
     Object(&'a [Segment]),
     Working(&'a [Segment]),
+    Lattice(Sweep, Vec<Row>),
 }
 
 /// Bridges use the full-density rectilinear walk with no link length cap.
@@ -388,18 +391,16 @@ pub(crate) fn solid_turns(
     )
 }
 
-fn prepare(rows: Rows<'_>, mut rings: Regions, n_outer: usize, scale: i64) -> (Graph, Sweep) {
+fn scan_rows(rows: Rows<'_>, scale: i64) -> (Sweep, Vec<Row>) {
     let (segments, row_scale) = match rows {
         Rows::Object(s) => (s, scale),
         Rows::Working(s) => (s, 1),
+        Rows::Lattice(sweep, rows) => return (sweep, rows),
     };
     let first = segments[0];
     let sweep = Sweep {
         vertical: first[0][0] == first[1][0],
     };
-    for point in rings.iter_mut().flatten() {
-        *point = sweep.local(*point);
-    }
     let mut rows = Vec::new();
     for &[a, _] in segments {
         let x = sweep.local(a)[0] * row_scale;
@@ -412,6 +413,14 @@ fn prepare(rows: Rows<'_>, mut rings: Regions, n_outer: usize, scale: i64) -> (G
     }
     if sweep.vertical {
         rows.reverse();
+    }
+    (sweep, rows)
+}
+
+fn prepare(rows: Rows<'_>, mut rings: Regions, n_outer: usize, scale: i64) -> (Graph, Sweep) {
+    let (sweep, rows) = scan_rows(rows, scale);
+    for point in rings.iter_mut().flatten() {
+        *point = sweep.local(*point);
     }
     let mut graph = Graph {
         rows,

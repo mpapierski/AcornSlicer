@@ -301,6 +301,80 @@ fn wall_deviation_rechecks_turns_without_reselecting_guides() {
 }
 
 #[test]
+fn direction_guides_are_cached_only_for_automatic_sparse_votes() {
+    use slicer::OptionKey::{Infill, LayerHeight, SparseWidth, WallResolution};
+
+    let s = Slicer::default();
+    let mut p = settings();
+    p.classic = Some(Default::default());
+    p.surfaces = Some(Default::default());
+    p.infill_overlap_percent = 15;
+    p.widths.sparse_um = 450;
+    p.wall_resolution.max_deviation_um = 6;
+    let original = slice(&s, block(), p, 15);
+    let at = LayerId(19);
+    let bridge = original.plan.branches[0].bridges.as_ref().unwrap();
+    let guides = bridge.direction_guides.as_ref().unwrap();
+    let keys = original.plan.setting_inputs(&guides.node, at).numeric;
+    assert!(
+        [Infill, SparseWidth, LayerHeight]
+            .iter()
+            .all(|k| keys.contains(k))
+    );
+    assert!(!keys.contains(&WallResolution));
+    let rows = original.run.layer_output(guides, at).unwrap();
+    assert!(rows.on_lattice && rows.segments() > 0);
+    assert_eq!(rows.pitch_nm, 2_713_860);
+    assert_eq!(
+        original
+            .run
+            .layer_output(guides, LayerId(0))
+            .unwrap()
+            .segments(),
+        0
+    );
+
+    p.wall_resolution.max_deviation_um = 12;
+    let edited = slice(&s, block(), p, 15);
+    let edited_bridge = edited.plan.branches[0].bridges.as_ref().unwrap();
+    assert_eq!(
+        edited
+            .run
+            .stats(&edited_bridge.direction_guides.as_ref().unwrap().node)
+            .computed,
+        0
+    );
+
+    p.bridges.angle_degrees = 90;
+    let forced = slice(&s, block(), p, 15);
+    let forced_bridge = forced.plan.branches[0].bridges.as_ref().unwrap();
+    assert!(forced_bridge.direction_guides.is_none());
+    assert_eq!(forced.run.stats(forced_bridge.guide_node()).computed, 0);
+    p.bridges.angle_degrees = 0;
+    for density in [0, 100] {
+        let r = slice(&s, block(), p, density);
+        assert!(
+            r.plan.branches[0]
+                .bridges
+                .as_ref()
+                .unwrap()
+                .direction_guides
+                .is_none()
+        );
+    }
+    let undo = slice(&s, block(), p, 15);
+    let restored = undo.plan.branches[0]
+        .bridges
+        .as_ref()
+        .unwrap()
+        .direction_guides
+        .as_ref()
+        .unwrap();
+    assert_eq!(undo.run.stats(&restored.node).computed, 0);
+    assert_eq!(undo.gcode.fingerprint(), edited.gcode.fingerprint());
+}
+
+#[test]
 fn speed_angle_density_and_undo_stop_at_their_dependencies() {
     let s = Slicer::default();
     let mut p = settings();
