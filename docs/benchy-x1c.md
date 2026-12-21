@@ -38,13 +38,16 @@ macOS opened the earlier direct-travel file in Preview. It displayed the hull, c
 roof, chimney and front purge lines, with the layer slider spanning 1 at
 0.20 mm to 240 at 48.00 mm.
 
-### Arc selection and sibling order
+### Arc selection, sibling order and aligned seams
 
 The [source and threshold checks](x1c-validation.md#arc-selection-before-clearance)
 changed which arcs survive the greedy fit. The subsequent
 [routing change](x1c-validation.md#ordering-sibling-perimeters) changed
-five other parts but left both Benchy files byte-identical. All values
-below use the same pinned Studio listing and 240 physical layers.
+five other parts. We also [checked aligned seams](x1c-validation.md#aligned-seam-controls)
+and [matched the visibility mesh transform](x1c-validation.md#coordinates-of-the-visibility-mesh).
+Both Benchy listings remained byte-identical across the routing and seam
+changes. All values below use the same pinned Studio listing and 240
+physical layers.
 
 | Model body | Shorter travel | Studio routing | Bambu Studio |
 | --- | ---: | ---: | ---: |

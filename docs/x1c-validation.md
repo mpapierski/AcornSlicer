@@ -6,6 +6,9 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
+The [latest comparison](#results-on-31-parts) covers 31 parts in
+addition to Benchy. It includes every case that failed a geometry check.
+
 ## Protocol
 
 1. Freeze a development set and a separate set of unseen parts before
@@ -391,3 +394,65 @@ and retraction readers. Each build covers 2,272 layers and 5,067 bridge
 moves. The revised build had 1,253,453 deposits and 14,960 retraction
 pairs, against 1,253,466 and 14,930 previously. The two Benchy listings
 were unchanged.
+
+## Coordinates of the visibility mesh
+
+The preceding controls supplied the same input vertices to both
+implementations. A separate check against the exported 3MF confirmed
+that the holder's 152,724 input corners occur in the same order and have
+the same single-precision positions after subtracting the volume centre.
+The next operation differs from simply adding that rounded centre back.
+
+1. [ModelVolume](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Model.cpp#L3527-L3543)
+   keeps the double-precision translation on the volume. The
+   [mesh transform](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/admesh/stl.h#L372-L379)
+   restores vertices through that translation before edge collapse.
+   The test box spans X 0.1 to 2.1 mm. Its minimum becomes 0.1000000685 mm
+   instead of 0.1000000238 mm. In isolation this change affected 91 of
+   315 initial perimeter choices on the holder.
+2. [Global occlusion](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/SeamPlacer.cpp#L726-L768)
+   applies [the object's XY transform](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/Print.hpp#L421-L422)
+   after reduction. The offset uses the full transformed volume bounds
+   and truncates on the 10 nm grid. Visibility queries subtract this
+   origin and the inspector adds it back. The origin participates in the
+   visibility fingerprint. Plate XY stays downstream. We keep Z in source
+   coordinates and apply the vertical offset to the score query, so
+   changing Z does not invalidate the visibility field.
+
+On the holder the [revised visibility code](../crates/slicer/src/seam/visibility.rs)
+matched all 47,796 expanded vertices after the transform in the isolated
+control. Of 30,000 position and normal pairs, 29,971 matched byte for
+byte and 29 differed only in the sign of a zero component. Both signs
+have the same seam fingerprint. This control stops before ray traversal.
+
+### Results on 31 parts
+
+We held back the enclosure, magnet mount and stage before testing the
+coordinate change. Both frozen builds admitted 19 of 31 parts. The same
+11 earlier cases remained blocked and the magnet mount triggered
+`UnsupportedBridge` in both builds. Eighteen of the 19 comparable pairs
+were byte-identical across builds, including the enclosure and stage.
+The table gives the symmetric footprint difference and signed motion
+deltas against Studio.
+
+| Part | Footprint difference, mm² | Travel Δ, mm | Retraction pairs Δ |
+| --- | ---: | ---: | ---: |
+| Enclosure | 407.742 | −45.689 | +77 |
+| Stage | 201.823 | −1,251.264 | +1 |
+| Holder before | 105.948 | +191.144 | +2 |
+| Holder after | 105.994 | +218.620 | +18 |
+
+On holder layer 13, the left hole's outer wall now starts at
+(122.929, 115.009) mm, within 0.009 mm of Studio's (122.930, 115.000).
+Its previous error was 43.174 mm. The right hole still starts 39.846 mm
+from Studio's opening. Across the whole holder, travel between walls
+increased by 488.015 mm. Other moves offset most of that increase,
+leaving 27.477 mm more travel and 16 more retraction pairs. We retained
+the transform because the independent mesh and sampling controls verify
+the intermediate result. The remaining seam discrepancy is unresolved.
+
+All 38 part listings passed the independent island, span, bridge contact
+and retraction checks. Each build covered 2,497 layers and 7,955 bridge
+moves. The revised build had 1,802,302 deposits and 18,235 retraction
+pairs, against 1,802,328 and 18,219 previously. Both Benchy routing
+policies produced the same bytes as before the coordinate change.

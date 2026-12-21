@@ -4,7 +4,7 @@
 //! contributors). This transient mesh is only for visibility queries.
 //! The submitted mesh remains the source for slicing and validation.
 
-use super::{cross, dot, length, unit};
+use super::{cross, dot, length, restore, unit, volume_shift};
 use glam::Vec3;
 use mesh::Mesh;
 use std::collections::HashMap;
@@ -162,13 +162,9 @@ fn indexed(mesh: &Mesh) -> Option<(Vec<Vec3>, Vec<Face>)> {
             i += 1;
         }
     }
-    // ModelVolume::center_geometry_after_creation stores local vertices.
-    // The volume transform restores them before edge collapse. Keep
-    // both f32 steps, even for an otherwise untransformed mesh.
-    let bounds = mesh.bounds()?;
-    let shift = (Vec3::from(bounds.min) + Vec3::from(bounds.max)) * 0.5;
+    let shift = volume_shift(mesh.bounds()?);
     for v in &mut vertices {
-        *v = (*v - shift) + shift;
+        *v = restore(*v, shift);
     }
     Some((vertices, faces))
 }
