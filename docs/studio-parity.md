@@ -95,7 +95,7 @@ either:
 | Parts | Equal |
 |---|---:|
 | 34 models that no port was checked with before | 34 |
-| 749 random parts: models of the corpus turned, flipped, stretched or combined with a random solid | 749 |
+| 749 parts made from both sets, turned, tilted, laid on another side or stretched at random | 749 |
 | 105 shapes at the limits of a nozzle: needles, necks, thin walls, gaps, nested and inverted solids, and one as large as the bed | 105 |
 
 Studio refuses to slice some parts of the last two sets. These do not count.

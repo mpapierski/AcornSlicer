@@ -108,7 +108,7 @@ G-code templates that call `random` use a separate
 |---|---|
 | Same output with any thread count, for all settings | Checked only with the **Studio** path order and the X1 Carbon's settings. |
 | Same output in a fresh process | The parity tool checks it for those settings. `cargo test` does not: its cold slices use a new slicer in the same process. |
-| Undo that never recomputes | Only while the results fit the [cache](#reuse-and-preview-budgets). The largest parts of the corpus need more than the default of 384 MiB. |
+| Undo that never recomputes | Only while the results fit the [cache](#reuse-and-preview-budgets). `held-out-torture`, the corpus part with the most stage runs, needs more than the default of 384 MiB. |
 | Same output on every platform | Cross-platform agreement of floating-point calculations is untested. |
 | Cache that survives restarts | The cache is process-local. Fingerprints use Rust's `Hash` encoding, which has no stable on-disk format. |
 | Seeded tree supports and raft | Not implemented. Brims are automatic only, with the **Studio** path order. |
