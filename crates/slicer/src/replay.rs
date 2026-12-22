@@ -213,12 +213,14 @@ impl Checks {
     }
     // M73 has no modal effect. Verify its exact bytes and location against
     // the planned update and the number of XYZ moves actually replayed.
+    // Studio's times also count within the procedures around the moves.
     fn matches_progress(
         &self,
         code: &Gcode,
         line: usize,
         updates: &[ProgressUpdate],
         shutdown: bool,
+        studio: bool,
     ) -> bool {
         let i = self.checked_progress;
         let Some(update) = updates.get(i) else {
@@ -235,7 +237,7 @@ impl Checks {
                 && code.as_str().lines().take(line).all(|s| s.starts_with(';'));
         }
         let prev = &updates[i - 1];
-        if prev.before_move >= update.before_move
+        if prev.before_move + usize::from(!studio) > update.before_move
             || prev.percent > update.percent
             || prev.remaining_minutes < update.remaining_minutes
             || (prev.percent, prev.remaining_minutes) == (update.percent, update.remaining_minutes)
@@ -248,7 +250,7 @@ impl Checks {
                 && update.percent == 100
                 && update.remaining_minutes == 0
         } else {
-            !shutdown && update.percent < 100 && update.remaining_minutes > 0
+            update.percent < 100 && (studio || !shutdown && update.remaining_minutes > 0)
         }
     }
 
@@ -752,7 +754,10 @@ impl Stage for Check {
             let section = section(code, line);
             let state = &block.before;
             if let Section::Progress(i) = section {
-                if i != out.checked_progress || !out.matches_progress(code, line, progress, shutdown) {
+                let studio = self.studio.is_some();
+                if i != out.checked_progress
+                    || !out.matches_progress(code, line, progress, shutdown, studio)
+                {
                     out.note(
                         line,
                         Severity::Error,

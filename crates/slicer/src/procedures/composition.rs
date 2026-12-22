@@ -369,6 +369,8 @@ pub struct CompositionPlan {
     pub schedule: Port<Vec<ScheduledCall>>,
     pub compose: Port<ComposedJob>,
     pub progress: Port<Vec<gcode::ProgressUpdate>>,
+    /// Studio's estimate for the whole listing, with all that the printer does before.
+    pub time: Option<Port<gcode::PrintTime>>,
     pub viewer: Option<Port<gcode::ViewerTags>>,
     pub layout: Option<Port<crate::PlateLayout>>,
 }
@@ -451,22 +453,41 @@ impl Plan {
         let tags = viewer
             .clone()
             .unwrap_or_else(|| Port::source("No viewer metadata", Artifact::default()));
-        // Progress uses final move times. Its sparse output is independent
-        // of procedure selection, appearance, E conversion and text style.
-        let progress = self
-            .kinematics
-            .zip(&self.retraction)
-            .zip(&self.notation)
-            .then(gcode::PlanProgress);
         let controller = profile.controller.map(|c| (c, profile.axes));
-        self.gcode = if let Some(written) = &self.written {
+        let mut time = None;
+        let progress = if let Some(written) = &self.written {
             let frame = written.lines.zip(&tags.zip(&rates));
-            events.zip(&compose).zip(&frame).then(gcode::Listing { emit, controller })
+            let listing =
+                events.zip(&compose).zip(&frame).then(gcode::Listing { emit, controller });
+            // Studio reads the finished listing, with all of its procedures.
+            if let Some((controller, axes)) = controller {
+                let read = listing.then(gcode::EstimateTime {
+                    controller,
+                    axes,
+                    procedures: profile.procedures,
+                    first_layer_um: written.first_layer_um,
+                    tool_offset_um: emit.firmware.tool_offset_um,
+                });
+                self.gcode = listing.zip(&read).then(gcode::MarkTime);
+                time.insert(read).select("Progress", |time| &time.updates)
+            } else {
+                self.gcode = listing;
+                Port::source("No machine limits", Artifact::default())
+            }
         } else {
-            self.job
+            // Progress uses final move times. Its sparse output is independent
+            // of procedure selection, appearance, E conversion and text style.
+            let progress = self
+                .kinematics
+                .zip(&self.retraction)
+                .zip(&self.notation)
+                .then(gcode::PlanProgress);
+            self.gcode = self
+                .job
                 .zip(&compose)
                 .zip(&mapping.zip(&rates).zip(&tags.zip(&progress)))
-                .then(gcode::EmitComposed { emit, controller })
+                .then(gcode::EmitComposed { emit, controller });
+            progress
         };
         let layout = viewer.as_ref().map(|_| crate::layout::attach(&self));
         self.composition = Some(CompositionPlan {
@@ -475,6 +496,7 @@ impl Plan {
             schedule,
             compose,
             progress,
+            time,
             viewer,
         });
         self

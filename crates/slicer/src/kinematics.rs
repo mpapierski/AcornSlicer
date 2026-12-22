@@ -13,6 +13,15 @@ pub struct MachineProfile {
     pub junction_deviation_um: u32,
     pub build_height_um: u32,
     pub clearance: ToolheadClearance,
+    pub procedures: ProcedureTimes,
+}
+
+/// What the printer needs for steps that a line of G-code only starts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ProcedureTimes {
+    pub load_ms: u32,
+    pub unload_ms: u32,
+    pub leveling_ms: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -36,6 +45,7 @@ impl MachineProfile {
             radius_um: 20_000,
             gantry_height_um: 25_000,
         },
+        procedures: ProcedureTimes { load_ms: 0, unload_ms: 0, leveling_ms: 0 },
     };
     pub const COMPACT: Self = Self {
         controller: None,
@@ -49,6 +59,7 @@ impl MachineProfile {
             radius_um: 15_000,
             gantry_height_um: 20_000,
         },
+        procedures: ProcedureTimes { load_ms: 0, unload_ms: 0, leveling_ms: 0 },
     };
 }
 impl Default for MachineProfile {

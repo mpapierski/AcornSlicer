@@ -218,6 +218,12 @@ impl Reader<'_> {
         let model = self.text("printer_model", 0).unwrap_or_else(|| name.into());
         if bambu && model == "Bambu Lab X1 Carbon" {
             motion.controller = self.controller_limits(motion.axes);
+            let mut ms = |key, default| Ok::<_, String>(self.number(key, 0, 1000.)?.unwrap_or(default));
+            motion.procedures = slicer::ProcedureTimes {
+                load_ms: ms("machine_load_filament_time", 0)?,
+                unload_ms: ms("machine_unload_filament_time", 0)?,
+                leveling_ms: ms("machine_prepare_compensation_time", 260_000)?,
+            };
         }
         let machine = MachineProfile {
             model_id: self.text("printer_model_id", 0),

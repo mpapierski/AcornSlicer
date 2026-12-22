@@ -39,7 +39,9 @@ mod cooling;
 pub use cooling::{CoolingAtFloor, CoolingPlan, LayerControl, LayerTime, SlowdownSettings};
 mod gcode;
 pub mod replay;
-pub use gcode::{Dialect, Firmware, Frame, Gcode, GcodeStyle, ProcedureLine, ProgressUpdate, ViewerTags};
+pub use gcode::{
+    Dialect, Firmware, Frame, Gcode, GcodeStyle, PrintTime, ProcedureLine, ProgressUpdate, ViewerTags,
+};
 mod footprint;
 mod layout;
 pub use layout::{Contact, PlateLayout};
@@ -48,7 +50,8 @@ mod resolution;
 pub use resolution::{SeamGeometry, WallContours, WallCurve, WallResolution};
 mod kinematics;
 pub use kinematics::{
-    AxisLimits, KinematicPlan, MachineProfile, Motion, MotionLimits, MotionTotals, SegmentLimits,
+    AxisLimits, KinematicPlan, MachineProfile, Motion, MotionLimits, MotionTotals, ProcedureTimes,
+    SegmentLimits,
     ToolheadClearance,
 };
 mod validation;
@@ -617,6 +620,7 @@ pub(crate) struct WrittenLayers {
     seconds: Port<Vec<cooling::Seconds>>,
     /// Size of the bed.
     bed_um: [i64; 2],
+    first_layer_um: u32,
 }
 
 /// What the plate takes from an object.
@@ -2189,7 +2193,13 @@ impl Slicer {
                 }
             });
             let marks = moves.select("Marks of layers", |m| &m.marks);
-            written = Some(WrittenLayers { lines, marks, seconds: pace.seconds.clone(), bed_um });
+            written = Some(WrittenLayers {
+                lines,
+                marks,
+                seconds: pace.seconds.clone(),
+                bed_um,
+                first_layer_um: heights.first_um,
+            });
             let of_moves = demand.zip(&moves.select("Speeds of moves", |m| &m.paces));
             let rates = |speeds: Port<_>| of_moves.zip(&speeds).then(native::MoveRates(planning.machine.speed));
             (rates(pace.printed), rates(pace.cooled))
