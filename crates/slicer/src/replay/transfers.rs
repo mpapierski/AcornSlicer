@@ -312,9 +312,11 @@ impl Audit {
         // On the way there can be a path that rounds to a point.
         let dot = |s: &Sample| matches!(s.kind, SampleKind::Still) && s.delta_nm > Some(0);
         let may = changed || length > shortest - 2. || motion.iter().any(|(_, s)| dot(s));
+        // Studio only goes on to fills of the same layer without it.
+        let skips = !changed && !plan.deposits[gap.before_deposit].kind.is_wall();
         if t.gap != *gap
             || (retract && !may)
-            || (choice == RetractionDecision::Direct && has_to && self.retract.distance_um > 0)
+            || (!retract && has_to && !skips && self.retract.distance_um > 0)
         {
             error(line, "Invalid retraction decision for original gap");
         }

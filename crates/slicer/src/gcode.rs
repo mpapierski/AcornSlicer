@@ -809,6 +809,8 @@ fn moves(text: &str) -> bool {
 }
 
 #[cfg(test)]
+mod altered;
+#[cfg(test)]
 mod tests {
     use super::*;
     use mesh::{Mesh, Plate};

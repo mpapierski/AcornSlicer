@@ -255,7 +255,7 @@ struct Envelope {
     bed: [u32; 2],
 }
 impl Stage for Envelope {
-    type Input = Pair<PrintPlan, Pair<PlateLayout, Result<mesh::ObjectId>>>;
+    type Input = Pair<Pair<PrintPlan, Gcode>, Pair<PlateLayout, Result<mesh::ObjectId>>>;
     type Output = Decision;
     const NAME: &'static str = "Bed check";
     fn settings(&self) -> String {
@@ -263,7 +263,7 @@ impl Stage for Envelope {
     }
     fn run(&self, (print, plate): &Self::Input) -> Result<Decision> {
         Ok(plate.1.as_ref().map_err(Clone::clone).and_then(|&id| {
-            check_envelope(print, self.offset)?;
+            check_envelope(&print.0, &print.1, self.offset)?;
             manifest::check_contact(&plate.0, id, self.bed)?;
             Ok(())
         }))
@@ -465,7 +465,7 @@ fn attach(
         planning: options.planning,
         strength: options.strength,
     });
-    let envelope = plan.print.zip(&c.layout.as_ref()?.zip(&bound)).then(Envelope {
+    let envelope = plan.print.zip(&plan.gcode).zip(&c.layout.as_ref()?.zip(&bound)).then(Envelope {
         offset: options.planning.job.firmware.tool_offset_um,
         bed: registry.printers[&job.printer].data.machine.bed_um,
     });

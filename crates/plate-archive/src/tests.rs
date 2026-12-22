@@ -615,3 +615,27 @@ fn export_is_a_leaf_of_the_preview_and_local_strength_cannot_be_discarded() {
     assert!(restored.file.unwrap().matches_preview(&fresh.report));
     assert!(restored.report.run.stage_stats().all(|stats| stats.computed == 0));
 }
+
+#[test]
+fn installed_export_sees_the_way_after_the_last_path() {
+    let Some((registry, job)) = installed() else {
+        return;
+    };
+    // The last path is a ridge on the front edge.
+    let mut mesh = Mesh::cuboid([0.; 3], [16.13, 14., 1.2]);
+    let ridge = Mesh::cuboid([0., 0., 1.2], [16.13, 0.8, 1.4]);
+    mesh.positions.extend(ridge.positions);
+    mesh.normals.extend(ridge.normals);
+    let export = |[x, y]: [f64; 2]| {
+        let mut plate = Plate::default();
+        registry.resolve(&job).unwrap().update_plate(&mut plate);
+        let id = plate.add("ridge", mesh.clone()).unwrap();
+        let object = plate.get_mut(id).unwrap();
+        (object.offset[0], object.offset[1]) = (x, y);
+        export_x1c(&Slicer::default(), &registry, &job, &plate, &AtomicBool::new(false))
+    };
+    assert!(export([40., 60.]).is_ok());
+    // Its paths are beside the cutter, but the nozzle rises on a spiral that is not.
+    let refused = export([3., 30.05]).err().expect("expected rejection");
+    assert!(refused.contains("cutter exclusion"), "{refused}");
+}

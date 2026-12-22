@@ -258,21 +258,42 @@ fn single_placement(plate: &Plate) -> Result<&PlateObject> {
 /// after compensation. The reviewed leveling and flow calibration branches
 /// can deposit up to Y12. Reserve that full strip and a 2 mm margin. Use
 /// closed, conservative XY bounds for the front-left cutter exclusion.
-fn check_envelope(print: &slicer::PrintPlan, [dx, dy]: [i64; 2]) -> Result<()> {
+fn check_envelope(print: &slicer::PrintPlan, code: &Gcode, [dx, dy]: [i64; 2]) -> Result<()> {
     for (from, m) in print.segments() {
         let r = (m.width_um + 1) / 2;
-        let x = from[0].min(m.to[0]) - dx - r;
-        let y = from[1].min(m.to[1]) - dy - r;
-        if x < 0
-            || y < 14000
-            || from[0].max(m.to[0]) - dx + r > 256000
-            || from[1].max(m.to[1]) - dy + r > 256000
-            || (x <= 18000 && y <= 28000)
-        {
-            return Err(
-                "Compensated path enters the X1C purge strip, cutter exclusion or bed boundary".into(),
-            );
+        let (a, b) = ([from[0] - dx, from[1] - dy], [m.to[0] - dx, m.to[1] - dy]);
+        let low = std::array::from_fn(|i| a[i].min(b[i]) - r);
+        check_box(low, std::array::from_fn(|i| a[i].max(b[i]) + r))?;
+    }
+    // The plan ends with the last path, but Studio's order goes on.
+    let last = print.moves.last().map_or([0; 3], |m| m.to);
+    let mut at = [last[0] - dx, last[1] - dy];
+    let um = |mm: f64| (mm * 1000.).round() as i64;
+    let departure = (0..code.line_count()).filter(|&i| code.frame_for_line(i) == Some(slicer::Frame::Departure));
+    for instruction in departure.filter_map(|i| code.line(i)).map(slicer::replay::language::parse) {
+        use slicer::replay::Instruction::{Arc, Linear};
+        let (Linear { motion, .. } | Arc { motion, .. }) = &instruction else { continue };
+        let to: [i64; 2] = std::array::from_fn(|i| motion.xyz[i].map_or(at[i], um));
+        if let Arc { arc, .. } = &instruction {
+            let [i, j] = arc.center_offset;
+            let r = um(i.hypot(j)) + 1;
+            let center = [at[0] + um(i), at[1] + um(j)];
+            check_box(center.map(|v| v - r), center.map(|v| v + r))?;
         }
+        let low = std::array::from_fn(|i| at[i].min(to[i]));
+        check_box(low, std::array::from_fn(|i| at[i].max(to[i])))?;
+        at = to;
+    }
+    Ok(())
+}
+
+fn check_box(low: [i64; 2], high: [i64; 2]) -> Result<()> {
+    if low[0] < 0
+        || low[1] < 14000
+        || high.iter().any(|&v| v > 256000)
+        || (low[0] <= 18000 && low[1] <= 28000)
+    {
+        return Err("Compensated path enters the X1C purge strip, cutter exclusion or bed boundary".into());
     }
     Ok(())
 }
@@ -345,7 +366,7 @@ fn prepare<'a>(
     {
         return Err("One or more model layers have no paths".into());
     }
-    check_envelope(&report.machine.print, o.planning.job.firmware.tool_offset_um)?;
+    check_envelope(&report.machine.print, &report.gcode, o.planning.job.firmware.tool_offset_um)?;
     manifest::contact(
         &report,
         object,

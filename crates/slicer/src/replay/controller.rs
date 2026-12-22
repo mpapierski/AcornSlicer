@@ -126,7 +126,11 @@ fn observe((code, blocks): &(Artifact<Gcode>, Artifact<Blocks<Parsed>>)) -> Obse
                 }
                 Instruction::Arc { .. } if kind == Section::Body => {
                     // As many moves as the listing says; their shape is checked elsewhere.
-                    result.moves = code.moves_until(at);
+                    let moves = code.moves_until(at);
+                    if moved && moves == result.moves {
+                        result.unexpected.push(at);
+                    }
+                    result.moves = moves;
                     result.first.get_or_insert(at);
                 }
                 Instruction::Invalid(s) | Instruction::Unknown(s) => {

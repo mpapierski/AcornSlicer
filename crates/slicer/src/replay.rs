@@ -2,7 +2,7 @@
 //! Cache keys omit absolute line numbers. Diagnostics get their offsets only
 //! when the checked blocks are assembled into a publication.
 use crate::{
-    Command, Dialect, FilamentMapping, Firmware, Frame, Gcode, Heater, JobAction, JobPhase, Plan,
+    Command, Curve, Dialect, FilamentMapping, Firmware, Frame, Gcode, Heater, JobAction, JobPhase, Plan,
     Position, PrintJob, ProgressUpdate, Report,
     procedures::{Approach, HookKind, ScheduledCall},
 };
@@ -319,6 +319,15 @@ pub struct Replayed {
     setup: Setup,
     barrier: Option<Barrier>,
     notes: Vec<(usize, Severity, String)>,
+}
+impl Replayed {
+    /// Whether nothing here moves the nozzle or the filament, or changes where the nozzle is.
+    fn is_still(&self) -> bool {
+        use SampleKind::{Acceleration, Comment, Feed};
+        let still = |s: &Sample| matches!(s.kind, Comment | Acceleration | Feed);
+        self.samples.iter().flatten().all(still)
+            && (self.before.xyz, self.before.offset) == (self.after.xyz, self.after.offset)
+    }
 }
 #[derive(Default, Hash)]
 struct Setup {
@@ -753,6 +762,7 @@ impl Stage for Check {
         let mut residual = 0.;
         let mut last_body = None;
         let terse = job.body.notation.is_terse();
+        let mut curves = job.body.notation.curves.iter().peekable();
         for block in blocks.iter() {
             out.starts.push(line);
             for (relative, severity, msg) in &block.notes {
@@ -799,6 +809,17 @@ impl Stage for Check {
                     expected_at = xyz(&block.after);
                 }
                 _ => {}
+            }
+            let still = match section {
+                Section::Header | Section::Progress(_) | Section::Frame(Frame::Fixed) => true,
+                Section::Event(i) => {
+                    use JobAction::{Home, Park, Position, Prime};
+                    !matches!(job.events[i].action, Home | Park { .. } | Position { .. } | Prime { .. })
+                }
+                _ => false,
+            };
+            if still && !block.is_still() {
+                out.note(line, Severity::Error, "Motion that no command of the plan has");
             }
             // Do not mistake interpreter defaults for explicit body setup.
             if matches!(section, Section::Header | Section::Frame(Frame::Fixed)) {
@@ -963,6 +984,7 @@ impl Stage for Check {
                     last_body = Some(at);
                     // An arc covers all commands up to its end.
                     let arc = sample.as_ref().filter(|s| matches!(s.kind, SampleKind::Arc { .. }));
+                    let (from, first) = (expected_at, out.checked_moves);
                     let mut expected = None;
                     let mut material = 0.;
                     while let Some(&command) = job.body.steps.get(out.checked_commands) {
@@ -974,6 +996,7 @@ impl Stage for Check {
                                 volume_mm3,
                                 feed_mm_s,
                             } => {
+                                frame.leave();
                                 let end = self.machine(to);
                                 let start = expected_at.replace(end);
                                 out.checked_moves += 1;
@@ -994,6 +1017,7 @@ impl Stage for Check {
                                 (filament(-1, distance_nm), feed_mm_s)
                             }
                             Command::Travel { to, feed_mm_s } => {
+                                frame.leave();
                                 expected_at = Some(self.machine(to));
                                 out.checked_moves += 1;
                                 (0, feed_mm_s)
@@ -1005,7 +1029,10 @@ impl Stage for Check {
                             Command::Prime {
                                 distance_nm,
                                 speed_mm_s,
-                            } => (filament(1, distance_nm), f64::from(speed_mm_s)),
+                            } => {
+                                frame.leave();
+                                (filament(1, distance_nm), f64::from(speed_mm_s))
+                            }
                         };
                         expected = Some((delta, feed));
                         if arc.is_none_or(|arc| arc.xyz_nm == expected_at) {
@@ -1022,6 +1049,16 @@ impl Stage for Check {
                     };
                     if actual.xyz_nm != expected_at {
                         out.note(at, Severity::Error, "XYZ differs from planned position")
+                    }
+                    if let SampleKind::Arc { center_nm, clockwise } = actual.kind {
+                        let curve = curves.next_if(|curve| curve.moves == (first..out.checked_moves));
+                        let same = |curve: &Curve, from: [i64; 3]| {
+                            let near = |i: usize| (center_nm[i] - from[i] - curve.center_um[i] * 1000).abs() <= 1000;
+                            curve.counterclockwise != clockwise && near(0) && near(1)
+                        };
+                        if !curve.zip(from).is_some_and(|(curve, from)| same(curve, from)) {
+                            out.note(at, Severity::Error, "Arc differs from planned curve")
+                        }
                     }
                     if actual.delta_nm.map(|nm| nm + std::mem::take(&mut carried)) != Some(delta) {
                         out.note(

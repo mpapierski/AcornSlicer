@@ -1,5 +1,8 @@
 //! Headless FDM plan. `PlateObject` is the editable instance, `Arc<Mesh>` its
 //! shared asset. Assembly introduces the instance ID and XY placement.
+/// For what tests inside and outside of the crate share.
+#[cfg(test)]
+extern crate self as slicer;
 mod settings;
 pub use settings::{OptionKey, PrintOptions};
 mod reads;

@@ -53,6 +53,11 @@ impl Lines {
         self.after = Some((call.kind, call.occurrence));
     }
 
+    /// The layer goes on with more than what pulls the filament.
+    pub fn leave(&mut self) {
+        self.after = None;
+    }
+
     /// The nozzle leaves the last path. Whether it only begins to.
     pub fn departs(&mut self) -> bool {
         !std::mem::replace(&mut self.departed, true)

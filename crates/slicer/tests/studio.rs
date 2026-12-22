@@ -1,130 +1,14 @@
 //! Plans whose paths come from Bambu Studio's own algorithms.
-use mesh::{Mesh, Plate, PlaneSide, SliceSettings};
+use mesh::{Mesh, Plate, SliceSettings};
 use slicer::procedures::{Expansion, FirmwarePolicy, Procedure, Procedures};
-use slicer::{
-    Action, ClassicSettings, Density, InfillConnections, MoveKind, Planning, Report, Routing, Seam, Slicer,
-    Strength, VerticalShell,
-};
+use slicer::{Action, MoveKind, Planning, Report, Routing, Slicer};
 use std::sync::atomic::AtomicBool;
 
 #[path = "studio/architecture.rs"]
 mod architecture;
-
-fn planning() -> Planning {
-    let mut p = Planning {
-        slice_closing_radius_um: 49,
-        section_xy: slicer::SectionXY::Centered,
-        bead_shape: slicer::BeadShape::Rounded,
-        classic: Some(ClassicSettings::default()),
-        surfaces: Some(Default::default()),
-        vertical_shell: VerticalShell::Enabled,
-        detect_floating_vertical_shell: true,
-        seam: Seam::Aligned,
-        seam_placement_away_from_overhangs: false,
-        routing: Routing::Studio,
-        ..Planning::default()
-    };
-    p.wall_resolution.max_deviation_um = 12;
-    p.bridges.enabled = true;
-    p.bridges.thick_external = false;
-    p
-}
-
-fn strength(density: u8) -> Strength {
-    Strength {
-        density: Density::new(density).unwrap(),
-        infill_connections: InfillConnections::Studio,
-        ..Strength::default()
-    }
-}
-
-/// The settings of the X1 Carbon's 0.20 mm Standard profile with Bambu PLA Basic.
-fn x1_carbon() -> Planning {
-    let mut p = planning();
-    p.plane_side = PlaneSide::Below;
-    p.section_z = slicer::SectionZ::Centered;
-    p.classic = Some(ClassicSettings { top_one_wall: slicer::TopOneWall::All, ..Default::default() });
-    p.surfaces = Some(slicer::SurfaceSettings {
-        minimum_sparse_area_milli_mm2: 15_000,
-        monotonic_lines: true,
-        monotonic_bottom: true,
-        monotonic_sub_top: true,
-    });
-    p.detect_narrow_internal_solid_infill = true;
-    p.top_shell_thickness_um = 1000;
-    p.reduce_infill_retraction = true;
-    p.widths = slicer::LineWidths {
-        base_um: 420,
-        first_um: Some(500),
-        outer_um: 420,
-        inner_um: 450,
-        solid_um: 420,
-        sparse_um: 450,
-    };
-    p.infill_overlap_percent = 15;
-    p.brim = slicer::BrimSettings { auto: true, gap_um: 100, adhesion_permille: 1000 };
-    p.elephant_foot_um = 150;
-    p.seam_gap_um = 60;
-    p.hop.height_um = 400;
-    p.hop.strategy = slicer::HopStrategy::Auto;
-    p.hop.below_um = 249_000;
-    p.wipe.enabled = true;
-    p.acceleration = slicer::AccelerationSettings {
-        default: 10_000,
-        first: 500,
-        outer: 5000,
-        inner: 0,
-        top: 2000,
-        sparse: 10_000,
-        travel: 10_000,
-        first_travel: 6000,
-        short_travel: 250,
-    };
-    p.machine.extrusion.multiplier_permille = 980;
-    p.machine.retraction = slicer::RetractionSettings {
-        distance_um: 800,
-        min_travel_um: 1000,
-        on_layer_change: true,
-        speed_mm_s: 30,
-    };
-    p.machine.speed = slicer::SpeedSettings {
-        vertical_shell: slicer::ShellSpeed::Percent(80),
-        wall_mm_s: 200,
-        inner_wall_mm_s: Some(300),
-        first_layer_mm_s: Some(50),
-        first_fill_mm_s: Some(105),
-        infill_mm_s: 270,
-        gap_mm_s: 250,
-        skin_mm_s: 250,
-        top_mm_s: Some(200),
-        bridge_mm_s: 50,
-        overhang_bands_mm_s: [0, 50, 30, 10],
-        overhang_wall_mm_s: Some(10),
-        travel_mm_s: 500,
-        max_flow_hundredths: 2100,
-        smooth_coefficient_milli: 150_000,
-    };
-    p.job.slowdown = slicer::SlowdownSettings {
-        at_floor: slicer::CoolingAtFloor::Continue,
-        min_layer_ms: 4000,
-        min_print_mm_s: 20,
-    };
-    p.job.firmware.tool_offset_um = [0, 2000];
-    let axes = slicer::AxisLimits {
-        velocity_mm_s: [500, 500, 20],
-        acceleration_mm_s2: [20_000, 20_000, 500],
-    };
-    p.profile.axes = axes;
-    p.profile.controller = Some(slicer::ControllerLimits {
-        axes,
-        e_velocity_mm_s: 30,
-        e_acceleration_mm_s2: 5000,
-        print_mm_s2: 20_000,
-        retract_mm_s2: 5000,
-        jerk_hundredths: [900, 900, 300, 250],
-    });
-    p
-}
+#[path = "studio/prints.rs"]
+mod prints;
+use prints::{plan_for_x1_carbon, plan_with_templates, planning, plate_with, strength, x1_carbon};
 
 /// The motion from the first deposit to the last, each line with the feed that it has.
 fn motion(listing: &str) -> Vec<String> {
@@ -201,33 +85,11 @@ fn density_changes_only_what_reads_it() {
     assert_eq!(first.gcode.as_str(), again.gcode.as_str());
 }
 
-/// With the X1 Carbon's bed.
-fn plan_for_x1_carbon(engine: &Slicer, plate: &Plate, layer_height: f32, planning: Planning) -> slicer::Plan {
-    engine.plan_in_area(
-        plate,
-        SliceSettings { layer_height, first_layer_height: 0.2 },
-        Strength { walls: 2, top_layers: 5, bottom_layers: 3, ..strength(15) },
-        &Default::default(),
-        planning,
-        slicer::PrintArea {
-            excluded: vec![vec![[0, 0], [18_000, 0], [18_000, 28_000], [0, 28_000]]],
-            ..Default::default()
-        },
-    )
-}
-
 /// With the replay of the listing.
 fn slice_for_x1_carbon(plate: &Plate, layer_height: f32, planning: Planning) -> Report {
     let engine = Slicer::default();
     let plan = plan_for_x1_carbon(&engine, plate, layer_height, planning).with_replay();
     engine.slice(plan, &AtomicBool::new(false)).unwrap()
-}
-
-fn plate_with(name: &str, stl: &[u8]) -> Plate {
-    let mut plate = Plate::new([256.; 2]);
-    plate.excluded = vec![[0., 0.], [18., 0.], [18., 28.], [0., 28.]];
-    plate.add(name, mesh::parse_stl(stl).unwrap()).unwrap();
-    plate
 }
 
 /// `studio/shelf.gcode` has the motion that Bambu Studio 02.09.02.62 wrote for the same file.
@@ -244,48 +106,10 @@ fn listing_equals_that_of_bambu_studio() {
     assert_eq!(r.checks().unwrap().errors(), 0);
 }
 
-/// Everything that the printer runs, with short templates.
+/// Everything that the printer runs.
 fn executable(name: &str, stl: &[u8]) -> String {
-    let mut planning = x1_carbon();
-    let job = &mut planning.job;
-    job.thermal = slicer::ThermalSettings { first_nozzle_c: 220, nozzle_c: 220, first_bed_c: 55, bed_c: 55 };
-    job.fan = slicer::FanSettings {
-        first_layers: 1,
-        first_percent: 0,
-        min_percent: 100,
-        max_percent: 100,
-        threshold_ms: 100_000,
-    };
-    job.auxiliary_fan = Some(slicer::AuxiliaryFanSettings { off_layers: 1, percent: 70 });
-    job.overhang_fan = Some(3);
-    job.firmware.auxiliary_fan_p2 = true;
-    let hooks = [
-        (
-            "machine_start_gcode",
-            "; {total_layer_count} layers up to {max_print_z} mm\n\
-             M140 S55\nG28\nM190 S55\n\
-             G29 A X{first_layer_print_min[0]} Y{first_layer_print_min[1]} \
-             I{first_layer_print_size[0]} J{first_layer_print_size[1]}\n\
-             M109 S220\nG90\nM83\nG1 X18 Y3 Z0.8 F18000\nG1 Z0.2\nG1 X60 E4 F3000",
-        ),
-        ("filament_start_gcode", "; filament start\nM106 P3 S150"),
-        ("layer_change_gcode", "; layer {layer_num+1} of [total_layer_count]\nM73 L{layer_num+1}"),
-        ("time_lapse_gcode", "; picture at {layer_z} below {max_layer_z} mm"),
-        ("filament_end_gcode", "; filament end"),
-        (
-            "machine_end_gcode",
-            "M400\nG92 E0\nG1 E-0.8 F1800\nG1 Z{max_layer_z + 0.5} F900\nG1 X65 Y245 F12000\n\
-             M140 S0\nM106 S0\nM104 S0\nM400\nM18 X Y Z",
-        ),
-    ];
-    let procedures = Procedures {
-        policy: FirmwarePolicy::X1Carbon { time_lapse: true },
-        hooks: hooks.map(|(name, source)| Procedure::new(name, "Test", source)).into(),
-        ..Default::default()
-    };
-    let plate = plate_with(name, stl);
     let engine = Slicer::default();
-    let plan = plan_for_x1_carbon(&engine, &plate, 0.2, planning).with_procedures(procedures);
+    let plan = plan_with_templates(&engine, &plate_with(name, stl), true);
     let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
     assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
     let checks = r.checks().unwrap();

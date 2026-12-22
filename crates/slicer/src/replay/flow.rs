@@ -230,6 +230,10 @@ impl Stage for Audit {
                 ) => supported * f64::from(flow) / 1000.,
                 _ => supported,
             };
+            // Widths and heights of exact paths are rounded to a micrometre.
+            if exact.is_some_and(|strand| (strand.mm3_per_mm - area).abs() > 1e-3 * w.max(h)) {
+                errors.note(line, Severity::Error, "Material differs from the width and height of its path");
+            }
             // Studio limits the flow before the ratio of the filament. The length of an
             // exact line is that before its ends were rounded.
             let limited = exact.map_or(area * multiplier, |strand| strand.mm3_per_mm);
