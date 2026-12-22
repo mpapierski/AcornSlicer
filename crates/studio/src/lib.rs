@@ -17,6 +17,7 @@ pub mod cooling;
 mod clip2;
 mod crossing;
 pub mod elephant_foot;
+pub mod estimate;
 pub mod expansion;
 pub mod external;
 pub mod extrusion;

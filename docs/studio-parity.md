@@ -135,6 +135,12 @@ of Studio's listing, with its feed, from the first deposit to the last.
 Studio had and compares the results bit by bit. It reads the dumps that
 `corpus.py dumps` writes.
 
+```sh
+cargo run --release -p studio --example estimate -- CORPUS
+```
+
+estimates the times of the 107 listings and compares the marks with Studio's.
+
 ## Done
 
 The goal is reached when all of these hold.

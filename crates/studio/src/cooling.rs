@@ -313,7 +313,7 @@ impl Cooled {
 }
 
 /// `ArcSegment::calc_arc_length()`
-fn arc_length(start: [f32; 2], end: [f32; 2], center: [f32; 2], ccw: bool) -> f32 {
+pub(crate) fn arc_length(start: [f32; 2], end: [f32; 2], center: [f32; 2], ccw: bool) -> f32 {
     let norm = |[x, y]: [f32; 2]| (x * x + y * y).sqrt();
     let to_center = |p: [f32; 2]| [center[0] - p[0], center[1] - p[1]];
     let (a, b) = (to_center(start), to_center(end));

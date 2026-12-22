@@ -32,8 +32,13 @@ makes the comparison.
 | `travel_to`, `needs_retraction`, `retract`, `Wipe`, lifts | `studio/motion.rs` | 8,524 of 8,524 |
 | `_extrude`: speeds, `smooth_speed_discontinuity_area` | `studio/speed.rs` | 8,524 of 8,524 |
 | `CoolingBuffer` | `studio/cooling.rs` | 8,524 of 8,524 |
+| `GCodeProcessor`: times, `M73` | `studio/estimate.rs` | 107 of 107 |
 
 Paths under `studio/` are in `crates/studio/src`.
+
+`crates/studio/examples/estimate.rs` checks the last row: it takes the time
+marks out of Studio's listings, estimates the times and expects the same file
+again. The slicer does not use this estimate yet.
 
 ## Differences that remain
 
@@ -67,6 +72,12 @@ The ports keep these, because they decide paths.
 - The repair of a Voronoi diagram examines the defective one again after
   its first attempt, and so goes on to the second angle.
 - On the plate, a lone part is up to one unit off the centre.
+- The marks count G1, G2 and G3, but their times also G0 and G28. So every
+  mark lags behind by those moves.
+- A pause counts for the first move that is still in the queue, although the
+  printer waits behind the last one.
+- `M221 S`, which saves the flow, reads as a flow of zero. From there on
+  nothing limits the speed of the filament.
 
 ## Not ported
 
@@ -81,3 +92,6 @@ gyroid infill prints as zig-zag. These parts of Studio have no port:
 - Infill patterns other than zig-zag, monotonic and concentric
 - Brims other than automatic
 - Cooling that slows all walls alike
+- Times for the silent mode, for several nozzles, for flavours other than
+  Marlin and for `;VG1`, the moves in the filament change of newer printers
+  such as the P2S
