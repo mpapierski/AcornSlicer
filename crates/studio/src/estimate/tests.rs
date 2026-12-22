@@ -186,6 +186,22 @@ M73 P100 R0
     check(listing, 1, f64::from_bits(0x3fea_0c73_2000_0000), 0.);
 }
 
+/// Without a line to its end, the angle of an arc is zero, and not a half turn.
+#[test]
+fn an_arc_that_ends_at_its_centre_takes_no_time() {
+    let listing = "\
+; model printing time: 0.259983s; total estimated time: 0.259983s
+M73 P0 R0
+M83
+G1 X10 Y10 E1 F6000
+M73 P56 R0
+G3 X9 Y9 I-1 J-1 E1
+G1 X20 E1
+M73 P100 R0
+";
+    check(listing, 1, f64::from_bits(0x3fd0_a38e_0000_0000), 0.);
+}
+
 #[test]
 fn a_single_move_takes_no_time() {
     let listing = "\

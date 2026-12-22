@@ -320,7 +320,8 @@ pub(crate) fn arc_length(start: [f32; 2], end: [f32; 2], center: [f32; 2], ccw: 
     let turn = if f64::from(norm([a[0] - b[0], a[1] - b[1]])) < 1e-6 {
         (2. * PI) as f32
     } else {
-        let dot = a[0] * b[0] + a[1] * b[1];
+        // Eigen adds the zero of Z. So where an arc ends at its centre, no -0 turns it by 180°.
+        let dot = a[0] * b[0] + (a[1] * b[1] + 0.);
         let [a, b] = [a, b].map(|v| v.map(f64::from));
         let cross = a[0].mul_add(b[1], -(a[1] * b[0]));
         let turn = cross.atan2(dot.into()) as f32;
