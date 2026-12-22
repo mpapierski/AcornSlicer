@@ -285,6 +285,8 @@ enum SampleKind {
     Spatial,
     /// Has axis words, but the nozzle is already there.
     Still,
+    /// Moves with `E0`: a step of a path whose filament has too many decimals for Studio.
+    Faint,
     Filament,
     Arc {
         center_nm: [i64; 2],
@@ -405,6 +407,7 @@ impl Stage for Replay {
                     kind: if motion.xyz.iter().any(Option::is_some) {
                         match xyz(&state) {
                             Some(at) if xyz(&step.before) == Some(at) => SampleKind::Still,
+                            _ if motion.e.is_some() && step.delta_e.map(nm) == Some(0) => SampleKind::Faint,
                             _ => SampleKind::Spatial,
                         }
                     } else if motion.e.is_some() {

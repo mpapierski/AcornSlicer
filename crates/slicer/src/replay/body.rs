@@ -53,7 +53,7 @@ pub(super) fn expand((listing, print): &(Artifact<Listing>, Artifact<PrintPlan>)
             for (i, sample) in block.samples.iter().enumerate() {
                 let Some(sample) = sample else { continue };
                 match sample.kind {
-                    SampleKind::Spatial => plan.next += 1,
+                    SampleKind::Spatial | SampleKind::Faint => plan.next += 1,
                     SampleKind::Arc { center_nm, clockwise } => {
                         arcs.push((i, plan.along(at, sample, center_nm, clockwise)));
                     }
@@ -91,10 +91,11 @@ impl Plan<'_> {
         let mut spent = 0;
         let sample = |(xyz, share): ([i64; 3], f64)| {
             let until = (total * share).round() as i64;
+            let delta = until - std::mem::replace(&mut spent, until);
             Sample {
-                kind: SampleKind::Spatial,
+                kind: if delta == 0 { SampleKind::Faint } else { SampleKind::Spatial },
                 xyz_nm: Some(xyz),
-                delta_nm: arc.delta_nm.map(|_| until - std::mem::replace(&mut spent, until)),
+                delta_nm: arc.delta_nm.map(|_| delta),
                 feed_milli: arc.feed_milli,
             }
         };
@@ -171,7 +172,8 @@ impl Body {
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| {
-                        matches!(s.kind, SampleKind::Spatial | SampleKind::Still | SampleKind::Filament)
+                        use SampleKind::{Faint, Filament, Spatial, Still};
+                        matches!(s.kind, Spatial | Faint | Still | Filament)
                     })
                     .map(|(k, sample)| {
                         let from = std::mem::replace(&mut at, sample.xyz_nm);

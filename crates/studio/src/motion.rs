@@ -1017,11 +1017,11 @@ impl<'a> Printer<'a> {
         if let Some(to) = through {
             self.commands.push(Command::Travel { to, axes: Axes::Xyz, speed });
         }
-        self.at = to;
+        let z = std::mem::replace(&mut self.at, to)[2];
         if known {
             self.commands.push(Command::Travel { to, axes: Axes::Xyz, speed });
         } else {
-            self.commands.push(Command::Travel { to, axes: Axes::Xy, speed });
+            self.commands.push(Command::Travel { to: [to[0], to[1], z], axes: Axes::Xy, speed });
             self.commands.push(Command::Travel { to, axes: Axes::Z, speed });
         }
     }

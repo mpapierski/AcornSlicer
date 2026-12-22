@@ -96,7 +96,7 @@ impl Stage for Audit {
         // Find spatial instructions directly from parsed axis words. Do not
         // trust a move-to-line map or the command builder's E-only indices.
         let mut spatial = listing.actions().filter(|a| match a.sample.kind {
-            SampleKind::Spatial => true,
+            SampleKind::Spatial | SampleKind::Faint => true,
             // Studio has lines that are too short for their decimals.
             SampleKind::Still => !exact_paths,
             _ => false,
@@ -189,7 +189,9 @@ impl Stage for Audit {
                 continue;
             }
             audit.deposits += 1;
-            if e_nm <= 0 {
+            // Whether so little filament is right follows from the volume.
+            let faint = exact.is_some() && matches!(sample.kind, SampleKind::Faint);
+            if e_nm <= 0 && !faint {
                 errors.note(line, Severity::Error, "Geometric deposit has no positive E");
             }
             let w = match (m.kind, self.external) {

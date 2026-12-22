@@ -64,13 +64,21 @@ impl Stage for Audit {
         }
         let mut errors = Checks::default();
         let mut count = 0;
-        let mut pending = vec![];
+        let mut pending: Vec<(usize, &Sample)> = vec![];
         let mut last = None;
         let mut line = 0;
         for action in body.actions() {
             let s = action.sample;
             line = action.line;
-            if !matches!(s.kind, SampleKind::Spatial) || s.delta_nm.unwrap_or(0) <= 0 {
+            let deposits = match s.kind {
+                SampleKind::Spatial => s.delta_nm.is_some_and(|e| e > 0),
+                // Not while the filament is retracted.
+                SampleKind::Faint => {
+                    self.native && pending.iter().filter_map(|(_, s)| s.delta_nm).sum::<i64>() == 0
+                }
+                _ => false,
+            };
+            if !deposits {
                 pending.push((line, s));
                 continue;
             }
@@ -415,9 +423,9 @@ impl Audit {
                     e < 0 && feed == Some(i64::from(self.retract.speed_mm_s) * 60)
                 }
                 SampleKind::Spatial if e == 0 => rises,
-                SampleKind::Spatial => {
+                SampleKind::Spatial | SampleKind::Faint => {
                     let on = std::array::from_fn(|i| last.to[i] + (to[i] - start[i]) / 1000);
-                    e < 0 && to[2] == at[2] && on_last_stroke(plan, plan.gaps.len(), on)
+                    e <= 0 && to[2] == at[2] && on_last_stroke(plan, plan.gaps.len(), on)
                 }
                 SampleKind::Arc { center_nm, .. } => {
                     let radius = (0..2).map(|i| (center_nm[i] - at[i]) as f64).fold(0., f64::hypot);
