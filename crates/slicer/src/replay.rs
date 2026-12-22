@@ -489,7 +489,10 @@ struct Check {
 /// `GCode::change_layer()` before the first layer, where the nozzle is still at zero.
 #[derive(Hash)]
 struct StudioApproach {
-    hop_um: u32,
+    /// None if it does not lift.
+    hop_um: Option<u32>,
+    /// Whether it retracts and lifts before it leaves for the part.
+    on_layer_change: bool,
     travel_mm_s: u32,
 }
 
@@ -595,9 +598,13 @@ impl Check {
         modes(out, line, arrival.before);
         let [x, y, z] = self.machine(to);
         let high = match &self.studio {
-            Some(studio) => 1000 * i64::from(studio.hop_um),
-            None => z + 1000 * i64::from(a.lift_um),
+            Some(studio) => studio.hop_um.map(|um| 1000 * i64::from(um)),
+            None => Some(z + 1000 * i64::from(a.lift_um)),
         };
+        // Without a retraction at the layer change, Studio retracts for this travel, but
+        // does not lift until it is there, and only if that is above the path.
+        let late = self.studio.as_ref().is_some_and(|studio| !studio.on_layer_change);
+        let (before, after) = if late { (None, high.filter(|&high| high > z)) } else { (high, None) };
         if xyz(arrival.before).is_none() {
             out.note(
                 line,
@@ -605,7 +612,7 @@ impl Check {
                 "Unknown position at the end of the purge procedure",
             );
         }
-        if arrival.before.xyz[2].is_some_and(|v| nm(v) >= high) {
+        if arrival.before.xyz[2].is_some_and(|v| before.is_none_or(|high| nm(v) >= high)) {
             out.note(
                 line,
                 Severity::Error,
@@ -615,14 +622,19 @@ impl Check {
         let retract = 1000 * i64::from(a.retract_um);
         // Studio leaves the limits of the axes to the printer.
         let [z_mm_s, xy_mm_s] = self.studio.as_ref().map_or([a.z_mm_s, a.xy_mm_s], |s| [s.travel_mm_s; 2]);
+        let filament = |nm| (retract != 0).then_some(([None; 3], Some(nm), a.retract_mm_s));
+        let vertical = |z| ([None, None, Some(z)], None, z_mm_s);
+        // Studio does not descend to where it is.
+        let down = (self.studio.is_none() || before != Some(z)).then_some(z);
         let steps = [
-            ([None; 3], Some(-retract), a.retract_mm_s),
-            ([None, None, Some(high)], None, z_mm_s),
-            ([Some(x), Some(y), None], None, xy_mm_s),
-            ([None, None, Some(z)], None, z_mm_s),
-            ([None; 3], Some(retract), a.retract_mm_s),
+            filament(-retract),
+            before.map(vertical),
+            Some(([Some(x), Some(y), None], None, xy_mm_s)),
+            after.map(vertical),
+            down.map(vertical),
+            filament(retract),
         ];
-        let expected = if retract == 0 { &steps[1..4] } else { &steps[..] };
+        let expected: Vec<_> = steps.into_iter().flatten().collect();
         if arrival.lines.len() != expected.len() || arrival.net_e != 0 {
             out.note(
                 line,
@@ -1017,7 +1029,10 @@ impl Stage for Check {
                                 (filament(-1, distance_nm), feed_mm_s)
                             }
                             Command::Travel { to, feed_mm_s } => {
-                                frame.leave();
+                                // A wipe without a retraction is one, too.
+                                if self.approach.is_none_or(|a| a.retract_um > 0) {
+                                    frame.leave();
+                                }
                                 expected_at = Some(self.machine(to));
                                 out.checked_moves += 1;
                                 (0, feed_mm_s)
@@ -1142,7 +1157,8 @@ impl Plan {
             .map_items(Parse);
         let replay = parse.scan_items(State::new(dialect), Replay, |block| block.after);
         let listing = self.gcode.zip(&replay);
-        let body = listing.zip(&self.print).derive("Body replay", body::expand);
+        let resolution = self.planning.wall_resolution.max_deviation_um;
+        let body = listing.zip(&self.print).derive("Body replay", move |input| body::expand(input, resolution));
         let flow = self
             .flow_geometry
             .zip(&body)
@@ -1215,9 +1231,14 @@ impl Plan {
                     .zip(&flow.zip(&travel_check).zip(&audit.zip(&control_check))),
             )
             .then(Check {
-                studio: written.map(|_| StudioApproach {
-                    hop_um: self.planning.hop.effective().height_um,
-                    travel_mm_s: self.planning.machine.speed.travel_mm_s,
+                studio: written.map(|_| {
+                    let (hop, retraction) = (self.planning.hop.effective(), self.planning.machine.retraction);
+                    let lifts = hop.height_um > 0 && hop.above_um == 0 && retraction.distance_um > 0;
+                    StudioApproach {
+                        hop_um: lifts.then_some(hop.height_um),
+                        on_layer_change: retraction.on_layer_change,
+                        travel_mm_s: self.planning.machine.speed.travel_mm_s,
+                    }
                 }),
                 firmware,
                 max_flow_hundredths: self.planning.machine.speed.max_flow_hundredths,
@@ -1226,7 +1247,7 @@ impl Plan {
             });
         let mut keys = vec![MaxFlow];
         if written.is_some() {
-            keys.extend([HopHeight, TravelSpeed]);
+            keys.extend([HopHeight, HopAbove, TravelSpeed]);
         }
         if self.composition.is_some() {
             keys.extend(Approach::KEYS);

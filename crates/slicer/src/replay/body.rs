@@ -4,9 +4,9 @@ use crate::PrintPlan;
 use pipeline::Artifact;
 use std::f64::consts::TAU;
 
-/// How far the points of a path may be from the arc through them: what the fit of sparse
-/// infill allows, and rounding.
-const ARC_TOLERANCE_NM: f64 = 45_000.;
+/// How far Studio fits arcs to sparse infill, and what rounding adds, in micrometres.
+const SPARSE_FIT_UM: u32 = 40;
+const ROUNDING_UM: u32 = 5;
 
 /// Only retain body blocks and their source positions. An edit after
 /// the last model command leaves the physical audit reusable.
@@ -37,11 +37,16 @@ pub(super) struct Action<'a> {
 
 type Listing = (Artifact<Gcode>, Artifact<Blocks<Replayed>>);
 
-pub(super) fn expand((listing, print): &(Artifact<Listing>, Artifact<PrintPlan>)) -> Body {
+/// The points of a path are as far from the arcs through them as the resolution of the walls.
+pub(super) fn expand(
+    (listing, print): &(Artifact<Listing>, Artifact<PrintPlan>),
+    resolution_um: u32,
+) -> Body {
     let (code, replayed) = &**listing;
     let mut line = 0;
     let (mut blocks, mut departure) = (Vec::new(), Vec::new());
-    let mut plan = Plan { print, next: 0 };
+    let tolerance_nm = f64::from(1000 * (resolution_um.max(SPARSE_FIT_UM) + ROUNDING_UM));
+    let mut plan = Plan { print, next: 0, tolerance_nm };
     for block in replayed.iter() {
         let section = super::section(code, line);
         if section == Section::Frame(Frame::Departure) {
@@ -72,6 +77,7 @@ struct Plan<'a> {
     print: &'a PrintPlan,
     /// The move after those of the lines so far.
     next: usize,
+    tolerance_nm: f64,
 }
 
 impl Plan<'_> {
@@ -118,13 +124,13 @@ impl Plan<'_> {
         let angle = |[x, y]: [f64; 2]| if clockwise { -y.atan2(x) } else { y.atan2(x) };
         let first = about(from);
         let radius = first[0].hypot(first[1]);
-        let slack = ARC_TOLERANCE_NM / radius;
+        let slack = self.tolerance_nm / radius;
         let mut turned = 0_f64;
         let mut out = Vec::new();
         for m in self.print.moves.get(self.next..)? {
             let to: [i64; 3] = std::array::from_fn(|k| from[k] + (m.to[k] - start[k]) * 1000);
             let at = about(to);
-            if (at[0].hypot(at[1]) - radius).abs() > ARC_TOLERANCE_NM {
+            if (at[0].hypot(at[1]) - radius).abs() > self.tolerance_nm {
                 return None;
             }
             let mut turn = (angle(at) - angle(first)).rem_euclid(TAU);

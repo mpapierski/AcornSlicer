@@ -72,10 +72,14 @@ impl Stage for Audit {
             line = action.line;
             let deposits = match s.kind {
                 SampleKind::Spatial => s.delta_nm.is_some_and(|e| e > 0),
-                // Not while the filament is retracted.
+                // Not while the filament is retracted, nor on the planned way to a path.
                 SampleKind::Faint => {
                     let pulled = pending.iter().filter_map(|(_, s)| s.delta_nm).sum::<i64>();
-                    self.native && pulled.abs() <= E_STEP_NM * 64
+                    let goes = |s: &Sample| !matches!(s.kind, SampleKind::Still | SampleKind::Filament);
+                    let legs = pending.iter().filter(|(_, s)| goes(s)).count();
+                    let way = plan.gaps.get(audit.gaps).filter(|gap| gap.before_deposit == count);
+                    let arrived = way.is_none() || routes.get(audit.gaps).is_none_or(|t| legs >= t.points.len());
+                    self.native && arrived && pulled.abs() <= E_STEP_NM * 64
                 }
                 _ => false,
             };
@@ -312,8 +316,10 @@ impl Audit {
         // On the way there can be a path that rounds to a point.
         let dot = |s: &Sample| matches!(s.kind, SampleKind::Still) && s.delta_nm > Some(0);
         let may = changed || length > shortest - 2. || motion.iter().any(|(_, s)| dot(s));
-        // Studio only goes on to fills of the same layer without it.
-        let skips = !changed && !plan.deposits[gap.before_deposit].kind.is_wall();
+        // Studio only goes on to fills without it, and to the next layer if it does not have
+        // to retract for that.
+        let decides = !changed || !self.retract.on_layer_change;
+        let skips = decides && !plan.deposits[gap.before_deposit].kind.is_wall();
         if t.gap != *gap
             || (retract && !may)
             || (!retract && has_to && !skips && self.retract.distance_um > 0)
@@ -324,6 +330,8 @@ impl Audit {
         let near = |pulled: i64, wanted: i64| (pulled - wanted).abs() <= E_STEP_NM * 64;
         let (mut pulled, mut legs) = (0, 0);
         let (mut from, mut peak, mut departure) = (gap.from, gap.from[2], gap.from);
+        // For the scan of the first layer it retracts and primes on the spot. It may be done then.
+        let mut primed = false;
         for &(line, item) in motion {
             let (Some(e), Some(f)) = (item.delta_nm, item.feed_milli) else {
                 error(line, "Incomplete transfer sample");
@@ -353,8 +361,12 @@ impl Audit {
                     error(line, "Invalid wipe trajectory");
                 }
                 departure = to;
-            } else if e != 0 || !near(pulled, if retract { budget } else { 0 }) {
-                error(line, "Incomplete retraction or E during lifted travel");
+            } else {
+                let short = xy_um(departure, gap.to) <= shortest + 2.;
+                primed |= changed && decides && legs == t.wipe_count && near(pulled, 0) && (short || skips);
+                if e != 0 || !near(pulled, if retract && !primed { budget } else { 0 }) {
+                    error(line, "Incomplete retraction or E during lifted travel");
+                }
             }
             peak = peak.max(to[2]);
             legs += 1;
@@ -366,8 +378,9 @@ impl Audit {
         let z = departure[2];
         // Studio may also lift where a wipe has already come back.
         let moves = changed || departure[..2] != gap.to[..2];
-        let lifts = |lift: bool| (z + if lift { self.lift(z) } else { 0 }).max(gap.to[2]);
-        if peak != lifts(retract) && (moves || peak != lifts(false)) {
+        let lifts = |lift: bool| self.lifts(z).map(|by| (z + if lift { by } else { 0 }).max(gap.to[2]));
+        let lifted = lifts(retract && !primed).contains(&peak);
+        if !lifted && (moves || !lifts(false).contains(&peak)) {
             error(line, "Transfer clearance differs from configured lift");
         }
         audit.wipes += usize::from(t.wipe_count > 0);
@@ -382,11 +395,14 @@ impl Audit {
 }
 
 impl Audit {
-    /// How far the nozzle rises from a height, in micrometres.
-    fn lift(&self, z: i64) -> i64 {
-        let within = z >= i64::from(self.hop.above_um)
-            && (self.hop.below_um == 0 || z <= i64::from(self.hop.below_um));
-        if within { self.hop.height_um.into() } else { 0 }
+    /// How far the nozzle may rise from a height, in micrometres. There are two answers at a
+    /// limit, since Studio adds up the heights of the layers.
+    fn lifts(&self, z: i64) -> [i64; 2] {
+        [z - 1, z + 1].map(|z| {
+            let within = z >= i64::from(self.hop.above_um)
+                && (self.hop.below_um == 0 || z <= i64::from(self.hop.below_um));
+            if within { self.hop.height_um.into() } else { 0 }
+        })
     }
 
     /// The nozzle wipes over what it has printed last, pulls its filament and then rises
@@ -445,8 +461,8 @@ impl Audit {
             }
             at = to;
         }
-        let lift = if budget > 0 { self.lift(last.to[2]) } else { 0 };
-        if !near(pulled) || at[2] - start[2] != lift * 1000 {
+        let lifts = if budget > 0 { self.lifts(last.to[2]) } else { [0; 2] };
+        if !near(pulled) || !lifts.contains(&((at[2] - start[2]) / 1000)) {
             error(first, "Incomplete retraction or lift after the last path");
         }
     }

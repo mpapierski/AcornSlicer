@@ -177,6 +177,11 @@ fn decode(code: &str) -> Option<Instruction> {
     let number: u16 = code[1..=digits].parse().ok()?;
     let rest = code[1 + digits..].trim();
     let command = (letter, number);
+    // Studio marks the temperatures that it sets between layers.
+    let rest = match command {
+        (b'M', 104) => rest.strip_prefix("M ").unwrap_or(rest),
+        _ => rest,
+    };
     match command {
         (b'T', 0..=254) if rest.is_empty() => return Some(Tool(number)),
         (b'M', 17 | 18 | 84) if rest.is_empty() => return Some(Motors(number == 17)),
