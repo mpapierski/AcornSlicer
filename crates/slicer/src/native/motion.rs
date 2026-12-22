@@ -735,7 +735,7 @@ impl MotionSource {
                     speed_mm_s: planning.machine.speed.travel_mm_s,
                     nozzle,
                     bed_um: [firmware.origin_um, std::array::from_fn(|i| firmware.origin_um[i] + bed_um[i])],
-                    wall_distance_um: planning.check_infill_links().then(|| planning.wall_proximity_um()),
+                    wall_distance_um: planning.reduce_infill_retraction.then(|| planning.wall_proximity_um()),
                     scan: controller.is_some(),
                 },
                 |layer| layer.left.clone(),

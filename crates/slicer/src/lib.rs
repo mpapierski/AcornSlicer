@@ -2068,7 +2068,7 @@ impl Slicer {
         let moves = travels.as_ref().map(|t| &t.moves);
         let transfer_policy = match &travels {
             Some(travels) => {
-                let mut keys = vec![RetractDistance, RetractSpeed, MinTravel];
+                let mut keys = vec![RetractDistance, RetractSpeed, MinTravel, TravelSpeed];
                 if planning.wipe.enabled {
                     keys.extend([WipeDistance, BeforeWipe]);
                 }
@@ -2082,7 +2082,7 @@ impl Slicer {
                         TravelAccel, FirstTravelAccel, ShortTravelAccel,
                     ]);
                 }
-                if planning.check_infill_links() {
+                if planning.reduce_infill_retraction {
                     keys.push(InnerWidth);
                 }
                 reads.bind(&travels.stage, keys);
@@ -2192,8 +2192,8 @@ impl Slicer {
             SkinSpeed,
             VerticalShellSpeed,
             BridgeSpeed,
-            TravelSpeed,
             MaxFlow,
+            TravelSpeed,
         ];
         let paces = travels.as_ref().map(|native::Travels { stage, script, moves }| {
             let pace = native::Pace {
@@ -2203,7 +2203,8 @@ impl Slicer {
                 extrusion: planning.machine.extrusion,
             }
             .build(&route.layers, script);
-            reads.bind(&pace.stage, speeds);
+            // The last only moves the nozzle.
+            reads.bind(&pace.stage, &speeds[..speeds.len() - 1]);
             reads.bind(&pace.layers.node, [MinLayerTime, MinPrintSpeed, Diameter, Multiplier]);
             studio = Some(StudioStages {
                 brims: brims.stage.clone(),
