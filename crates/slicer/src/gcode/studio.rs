@@ -182,9 +182,12 @@ impl Writer<'_> {
 
     fn layers(&mut self, written: &Written) -> Result<()> {
         let mut complete = 0;
+        let all = written.done.iter().rev().find_map(|done| done.last()).map_or(0, |&done| done as usize);
         let layers = written.script.layers.iter().zip(&**written.layers).zip(&**written.done);
         for (ordinal, ((layer, paced), done)) in layers.enumerate() {
             let mut from = 0;
+            // Nothing is printed from here on.
+            let leaves = complete == all && complete > 0;
             for &(command, end) in &paced.text.lines {
                 let line = &paced.text.text[from as usize..end as usize];
                 let line = line.strip_suffix('\n').unwrap_or(line);
@@ -207,6 +210,8 @@ impl Writer<'_> {
                         if moves && done == 0 {
                             self.code.event_lines.push((at, self.approach));
                             self.code.body_start = at + 1;
+                        } else if leaves {
+                            self.code.frame_lines.push((at, Frame::Departure));
                         } else if moves && line != "G17" {
                             let lines = std::iter::repeat_n(at, done - complete);
                             self.code.motion_lines.extend(lines);

@@ -11,12 +11,16 @@ use studio::speed::{Speeds, WallSpeeds};
 /// The strokes of an object on one layer, in the order and direction of printing. They are
 /// in the object's coordinates, and those of its brim in the coordinates of the plate.
 #[derive(Clone, Default, Hash)]
-pub(crate) struct Strokes(pub Vec<Stroke>);
+pub(crate) struct Strokes {
+    /// `has_extrusions()`: Studio also starts the layer for paths that the seam gap uses up.
+    pub started: bool,
+    pub strokes: Vec<Stroke>,
+}
 
 impl Strokes {
     pub(super) fn bytes(&self) -> usize {
         let one = |s: &Stroke| size_of::<Stroke>() + s.paths.iter().map(path_bytes).sum::<usize>();
-        self.0.iter().map(one).sum()
+        self.strokes.iter().map(one).sum()
     }
 }
 
@@ -114,7 +118,7 @@ impl Stage for Print {
         let filled = |paths: &Collections| paths.0.iter().any(|c| !c.entities.is_empty());
         let mut started = false;
         for layer in 0..count {
-            // Studio leaves out a layer where nothing is printed.
+            // Studio leaves out a layer that has no paths.
             let prints = |object: &Artifact<Layers>| {
                 let (fills, walls) = (&object.0.1, &object.1.0);
                 [walls, fills].iter().any(|s| s.get(layer).is_some_and(|paths| filled(paths)))
@@ -152,7 +156,7 @@ impl Stage for Print {
                 for island in order::islands(&input) {
                     strokes.extend(order::island(&mut head, island, loops, |l, _| seams.place(l)));
                 }
-                out.push(Artifact::new(Strokes(strokes)));
+                out.push(Artifact::new(Strokes { started: prints(object), strokes }));
             }
         }
         let stack = |(object, strokes): (&Artifact<Layers>, Vec<Artifact<Strokes>>)| {

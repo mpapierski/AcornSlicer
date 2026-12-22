@@ -76,15 +76,16 @@ fn bytes(seams: &LayerSeams) -> usize {
 struct Align;
 
 impl Stage for Align {
-    type Input = LayerStack<LayerSeams>;
+    /// The seams, and how many layers the object has.
+    type Input = (Artifact<LayerStack<LayerSeams>>, Artifact<usize>);
     type Output = LayerStack<LayerSeams>;
     const NAME: &'static str = "Aligned seams";
     fn settings(&self) -> String {
         "Along smooth curves through the layers".into()
     }
-    fn run(&self, layers: &Self::Input) -> Result<Self::Output> {
+    fn run(&self, (layers, top): &Self::Input) -> Result<Self::Output> {
         let mut seams: Vec<LayerSeams> = layers.iter().map(|layer| (**layer).clone()).collect();
-        seam::align(&mut seams);
+        seam::align(&mut seams[..**top]);
         let seams = seams.into_iter().map(Artifact::new).collect();
         LayerStack::new(layers.schedule().clone(), seams)
     }
@@ -125,7 +126,7 @@ impl SeamBranch {
         if widths.first.is_some() {
             reads.first(&candidates.node, [OptionKey::FirstWidth]);
         }
-        let aligned = candidates.all().then(Align);
+        let aligned = candidates.all().zip(&slices.layers).then(Align);
         let stages = [&visibility.node, &candidates.node, &aligned.node].map(Arc::clone).into();
         Self { aligned: aligned.layers(), stages }
     }

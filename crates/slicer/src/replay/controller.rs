@@ -248,12 +248,16 @@ impl Stage for Audit {
         // An omitted reset must be visible even when the previous hook used
         // exactly the same rate as the first move.
         let mut changes = trace.changes.iter().copied().peekable();
+        // Studio also writes paths that round to a point.
+        let prints = |from: usize, to: usize| {
+            self.native && trace.still.iter().any(|line| (from..to).contains(line))
+        };
         let mut current = approach;
         let mut mismatch = None;
         for (i, &expected) in plan.mm_s2.iter().enumerate() {
             let mut changed = false;
             while let Some((line, _, rate)) = changes.next_if(|&(_, at, _)| at == i) {
-                if changed || current.is_some_and(|p| p.1 == rate) {
+                if current.is_some_and(|p| p.1 == rate || changed && !prints(p.0, line)) {
                     errors.note(line, Severity::Error, "Redundant acceleration change");
                 }
                 current = Some((line, rate));

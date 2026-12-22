@@ -2,7 +2,7 @@
 //! distinct, particularly for sequential printing and empty cross sections.
 use super::extent::Layers;
 use super::*;
-use crate::{Move, MoveKind, PrintPlan, Sequence};
+use crate::{LayerRun, Move, MoveKind, PrintPlan, Sequence};
 use mesh::ObjectId;
 use template::{ScalarType, Type, Value};
 
@@ -333,47 +333,47 @@ impl Measure {
     }
 }
 impl Stage for Measure {
-    type Input = (Artifact<(Artifact<PrintPlan>, Artifact<Layers>)>, Artifact<Option<ProbeArea>>);
+    type Input = (
+        Artifact<(Artifact<PrintPlan>, Artifact<Vec<LayerRun>>)>,
+        Artifact<(Artifact<Layers>, Artifact<Option<ProbeArea>>)>,
+    );
     type Output = PrintFacts;
     const NAME: &'static str = "Print facts";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         format!("{:?} · deposited paths in machine coordinates", self.sequence)
     }
-    fn run(&self, (plate, leveling): &Self::Input) -> Result<PrintFacts> {
-        let (p, layers) = &**plate;
-        let index = match self.sequence {
-            Sequence::ByLayer => &p.by_layer,
-            Sequence::ByObject => &p.by_object,
-        };
+    fn run(&self, (paths, plate): &Self::Input) -> Result<PrintFacts> {
+        let ((p, runs), (layers, leveling)) = (&**paths, &**plate);
         let mut facts = PrintFacts {
             layer_count: layers.count,
             height_mm: layers.height_mm,
             ..Default::default()
         };
         let mut max_layer_z = 0_f32;
-        for run in index.runs.iter() {
-            // Each nonempty run finishes with a deposition, even with Z lift.
-            let m = &p.moves[run.moves.end - 1];
+        for run in runs.iter() {
+            let last = p.moves[run.moves.clone()].last().map(|m| m.object);
             let print_z = layers.print_z(run.layer)?;
+            let (z_um, height_um) = layers.plane_um(run.layer)?;
             max_layer_z = max_layer_z.max(print_z as f32);
             facts.runs.push(PrintedLayer {
                 layer: run.layer,
-                object: (self.sequence == Sequence::ByObject).then_some(m.object),
-                z_um: m.to[2],
-                height_um: m.height_um,
+                object: last.filter(|_| self.sequence == Sequence::ByObject),
+                z_um,
+                height_um,
                 print_z: print_z.to_bits(),
                 max_layer_z: max_layer_z.to_bits(),
             });
         }
         facts.max_z_um = facts.runs.iter().map(|l| l.z_um).max();
-        if let Some(first) = index.runs.first() {
+        // Each run with moves finishes with a deposition, even with Z lift.
+        if let Some(first) = runs.iter().find(|run| !run.moves.is_empty()) {
             let [x, y, z] = p.moves[first.moves.end - 1].to;
             facts.first_end_um = Some([x + self.origin_um[0], y + self.origin_um[1], z]);
             let moves = first.moves.clone();
             facts.first_bounds_um = Some(self.deposits(p, moves, |m| (m.width_um + 1) / 2));
             // Each object has a first layer of its own when they are printed one by one.
-            let runs = index.runs.iter().filter(|run| run.layer == first.layer);
+            let runs = runs.iter().filter(|run| run.layer == first.layer);
             let moves = runs.flat_map(|run| run.moves.clone());
             facts.first_path_um = Some(self.deposits(p, moves, |_| 0));
             facts.probe_area = leveling.map(|area| area.moved_um(self.origin_um));

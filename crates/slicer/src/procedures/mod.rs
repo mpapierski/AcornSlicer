@@ -10,7 +10,7 @@ pub use composition::{
 };
 pub use context::{DataValue, PrintFacts, PrintedLayer, Variable, Variables};
 pub use extent::ProbeArea;
-pub(crate) use extent::{Extent, PlateExtent};
+pub(crate) use extent::{Extent, Layers, PlateExtent};
 pub use gcode_template as template;
 use pipeline::{Artifact, Port, Result, Stage};
 use std::{collections::BTreeMap, sync::Arc};
@@ -125,8 +125,8 @@ impl Plan {
             self.procedures = None;
             return self.with_composition(policy);
         }
-        let plate = self.print.zip(&self.extent.layers).zip(&self.extent.leveling);
-        let facts = plate.then(context::Measure {
+        let plate = self.extent.layers.zip(&self.extent.leveling);
+        let facts = self.print.zip(&self.runs).zip(&plate).then(context::Measure {
             sequence: self.planning.sequence,
             origin_um: self.planning.job.firmware.origin_um,
         });

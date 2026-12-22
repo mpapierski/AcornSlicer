@@ -87,7 +87,7 @@ impl Stage for Pace {
         };
         let filament = FilamentMapping::new(self.extrusion.filament_diameter_um)?
             .length_mm(f64::from(self.extrusion.multiplier_permille) / 1000.);
-        let strokes = layer.strokes.iter().flat_map(|s| &s.0);
+        let strokes = layer.strokes.iter().flat_map(|s| &s.strokes);
         let mut paths = strokes.flat_map(|stroke| &stroke.paths);
         let mut commands = layer.commands.to_vec();
         let (mut printed, mut wipes) = (Vec::new(), false);

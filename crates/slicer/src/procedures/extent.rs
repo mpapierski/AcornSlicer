@@ -2,6 +2,7 @@
 //! What procedures ask about the objects rather than about their paths: how many layers they
 //! have, and which part of the bed the printer has to probe.
 use crate::native::BrimAreas;
+use crate::slices::SliceBranch;
 use crate::stages::Source;
 use crate::{Islands, Placement, Regions, Sequence};
 use clipper6::EPSILON;
@@ -46,7 +47,8 @@ impl ProbeArea {
 /// The layers of one object.
 #[derive(Clone, Debug, Default)]
 struct Tops {
-    /// `print_z` in millimetres, as Studio adds up the heights.
+    /// `print_z` in millimetres, as Studio adds up the heights. Empty layers at the top are
+    /// not part of the object.
     print_z: Vec<f64>,
     /// Layers at the bottom that `fix_slicing_errors()` deletes, because they stay empty.
     deleted: usize,
@@ -61,16 +63,17 @@ impl Hash for Tops {
 }
 
 impl Tops {
-    fn new(schedule: &LayerSchedule, mut empty: impl FnMut(usize) -> bool) -> Self {
+    /// Of the first `layers`.
+    fn new(schedule: &LayerSchedule, layers: usize, empty: impl FnMut(&usize) -> bool) -> Self {
         let mut top = 0.;
-        let spans = (0..schedule.len()).filter_map(|i| schedule.span_um(LayerId(i)));
+        let spans = (0..layers).filter_map(|i| schedule.span_um(LayerId(i)));
         let print_z = spans.map(|span| {
             top += (span.end - span.start) as f64 / 1000.;
             top
         });
         Self {
             print_z: print_z.collect(),
-            deleted: (0..schedule.len()).take_while(|&i| empty(i)).count(),
+            deleted: (0..layers).take_while(empty).count(),
         }
     }
 
@@ -81,7 +84,7 @@ impl Tops {
 
 /// The layers of the plate.
 #[derive(Debug, Default)]
-pub(super) struct Layers {
+pub(crate) struct Layers {
     /// `print_z` by layer. All objects have the same heights, but not as many of them.
     print_z: Vec<f64>,
     /// `m_layer_count`: also layers on which nothing is printed.
@@ -111,6 +114,14 @@ impl Layers {
 
     pub(super) fn print_z(&self, layer: LayerId) -> Result<f64> {
         self.print_z.get(layer.0).copied().ok_or_else(|| "A printed layer has no height".into())
+    }
+
+    /// The top of a layer and its height in micrometres.
+    pub(crate) fn plane_um(&self, layer: LayerId) -> Result<(i64, u32)> {
+        let um = |z: f64| (z * 1000.).round() as i64;
+        let top = um(self.print_z(layer)?);
+        let below = layer.0.checked_sub(1).map_or(0, |i| um(self.print_z[i]));
+        Ok((top, (top - below) as u32))
     }
 }
 
@@ -146,20 +157,23 @@ impl Extent {
     /// `islands` are missing on the coarse grid, where the model's own box has to do.
     pub(crate) fn new(
         mesh: &Port<Source>,
-        islands: Option<&LayerPort<Islands>>,
+        islands: Option<&SliceBranch>,
         regions: &LayerPort<Regions>,
     ) -> Self {
-        let Some(islands) = islands.map(LayerPort::all) else {
+        let Some(slices) = islands else {
             return Self {
                 tops: regions.all().derive("Layer heights", |layers| {
-                    Tops::new(layers.schedule(), |i| layers[i].is_empty())
+                    let top = layers.iter().rposition(|layer| !layer.is_empty());
+                    let count = top.map_or(0, |top| top + 1);
+                    Tops::new(layers.schedule(), count, |&i| layers[i].is_empty())
                 }),
                 foot: mesh.derive("Model on the bed", |mesh| Foot { bounds: mesh.bounds, islands: None }),
             };
         };
+        let islands = slices.outlines.all();
         Self {
-            tops: islands.derive("Layer heights", |layers| {
-                Tops::new(layers.schedule(), |i| layers[i].0.is_empty())
+            tops: islands.zip(&slices.layers).derive("Layer heights", |(layers, count)| {
+                Tops::new(layers.schedule(), **count, |&i| layers[i].0.is_empty())
             }),
             foot: mesh.zip(&islands).derive("Model on the bed", |(mesh, layers)| Foot {
                 bounds: mesh.bounds,
@@ -241,9 +255,9 @@ mod tests {
     use mesh::ObjectId;
 
     /// Layers of 0.2 mm, some of them without a contour.
-    fn tops(layers: u64, empty: &[usize]) -> Tops {
-        let schedule = LayerSchedule::new((1..=layers).map(|i| i * 200).collect()).unwrap();
-        Tops::new(&schedule, |i| empty.contains(&i))
+    fn tops(layers: usize, empty: &[usize]) -> Tops {
+        let schedule = LayerSchedule::new((1..=8).map(|i| i * 200).collect()).unwrap();
+        Tops::new(&schedule, layers, |i| empty.contains(i))
     }
 
     #[test]
@@ -251,7 +265,7 @@ mod tests {
         let layers = |objects: &[Tops], sequence| Layers::new(objects.iter(), sequence);
         let one = |tops| layers(&[tops], Sequence::ByLayer);
         assert_eq!(one(tops(6, &[])).count, 6);
-        // A gap between two bodies, and a last section above the model.
+        // A gap between two bodies, and a last layer without room for a line.
         assert_eq!(one(tops(6, &[2, 3, 5])).count, 6);
         // Studio deletes only the empty layers at the bottom.
         assert_eq!(one(tops(6, &[0, 1, 4])).count, 4);
@@ -269,6 +283,7 @@ mod tests {
         let layers = Layers::new([tops(6, &[2])].iter(), Sequence::ByLayer);
         assert_eq!(layers.print_z(LayerId(2)).unwrap(), 0.6000000000000001);
         assert!(layers.print_z(LayerId(6)).is_err());
+        assert_eq!(layers.plane_um(LayerId(2)), Ok((600, 200)));
         assert_eq!(layers.height_mm, 2);
         // Heights closer than EPSILON are one layer.
         assert_eq!(distinct(vec![0.4, 0.2, 0.20005, 0.2]), 2);

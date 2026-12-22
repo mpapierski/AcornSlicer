@@ -344,7 +344,7 @@ impl Stage for Project {
         let grid = Grid::new(placement, self.nozzle)?;
         let plate = Grid { origin: [0.; 2], ..grid };
         let mut out = Sorter::default();
-        for stroke in &strokes.0 {
+        for stroke in &strokes.strokes {
             let grid = if stroke.part == Part::Brim { &plate } else { &grid };
             out.stroke(stroke, line.height, grid);
         }

@@ -73,6 +73,12 @@ impl ObjectFrame {
         [bounds.min, bounds.max].map(|p| std::array::from_fn(|i| place(p[i], i)))
     }
 
+    /// `ModelObject::bounding_box().max.z()` of the part on the bed.
+    pub fn height(&self, bounds: Aabb) -> f64 {
+        let center = self.center[2];
+        f64::from(bounds.max[2] - center as f32) + center + self.to_layers[2]
+    }
+
     /// `PrintObject::trafo_centered`: moves placed vertices to the frame of the layers.
     pub fn to_layers(&self) -> [f64; 3] {
         self.to_layers

@@ -96,6 +96,9 @@ pub(crate) struct Repaired {
     slices: LayerStack<Islands>,
     /// The same without elephant-foot compensation, for contact between layers.
     outlines: LayerStack<Islands>,
+    /// Whether the layer is part of the object: `slice_volumes()` removes empty ones at the top.
+    exists: LayerStack<bool>,
+    layers: usize,
     replaced: usize,
 }
 
@@ -112,12 +115,15 @@ impl Stage for RepairBottom {
     type Input = (Artifact<LayerStack<Islands>>, Artifact<LayerStack<Islands>>);
     type Output = Repaired;
     const NAME: &'static str = "Bottom repair";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         let width = f64::from(self.external_width) / 100_000.;
         format!("Replace layers below 1 mm without room for a {width:.3} mm line")
     }
     fn run(&self, (closed, compensated): &Self::Input) -> Result<Repaired> {
         let schedule = closed.schedule();
+        let layers = closed.iter().rposition(|layer| !layer.0.is_empty()).map_or(0, |top| top + 1);
+        let exists = (0..closed.len()).map(|i| Artifact::new(i < layers)).collect();
         let mut slices = compensated.to_vec();
         let mut outlines = slices.clone();
         if let (Some(first), Some(closed)) = (outlines.first_mut(), closed.first()) {
@@ -127,9 +133,9 @@ impl Stage for RepairBottom {
             let top = schedule.span_um(pipeline::LayerId(i)).map_or(0, |span| span.end);
             top as f64 / 1000.
         });
-        let layers = heights.zip(compensated.iter().map(|layer| &layer.0));
+        let islands = heights.zip(compensated.iter().map(|layer| &layer.0));
         let mut replaced = 0;
-        for (i, repair) in slices::bottom_repairs(layers, self.external_width).iter().enumerate() {
+        for (i, repair) in slices::bottom_repairs(islands, self.external_width).iter().enumerate() {
             if let slices::Repair::CopyFrom(donor) = *repair {
                 let copy = Artifact::new(Islands(slices::replaced(&compensated[donor].0)));
                 slices[i] = copy.clone();
@@ -140,12 +146,14 @@ impl Stage for RepairBottom {
         Ok(Repaired {
             slices: LayerStack::new(schedule.clone(), slices)?,
             outlines: LayerStack::new(schedule.clone(), outlines)?,
+            exists: LayerStack::new(schedule.clone(), exists)?,
+            layers,
             replaced,
         })
     }
     fn bytes(out: &Repaired) -> usize {
         // The other layers are shared with the stages before.
-        let shared = 2 * out.slices.len() * size_of::<Artifact<Islands>>();
+        let shared = 3 * out.slices.len() * size_of::<Artifact<Islands>>();
         shared + 2 * out.slices.iter().take(out.replaced).map(|layer| layer.bytes()).sum::<usize>()
     }
 }
@@ -201,6 +209,10 @@ pub(crate) struct SliceBranch {
     pub replaced: Port<usize>,
     pub slices: LayerPort<Islands>,
     pub outlines: LayerPort<Islands>,
+    /// The outlines, or none above the top of the object.
+    pub present: LayerPort<Option<Artifact<Islands>>>,
+    /// Up to the top of the object.
+    pub layers: Port<usize>,
 }
 
 impl SliceBranch {
@@ -214,12 +226,18 @@ impl SliceBranch {
             None => closed.clone(),
         };
         let repaired = closed.all().zip(&compensated.all()).then(RepairBottom { external_width });
+        let outlines = repaired.project_layers(|r| &r.outlines).map(Outlines);
+        let exists = repaired.project_layers(|r| &r.exists);
         Self {
             footprint: compensated.node.clone(),
             repaired: repaired.node.clone(),
             replaced: repaired.derive("Repaired layers", |r| r.replaced),
             slices: repaired.project_layers(|r| &r.slices),
-            outlines: repaired.project_layers(|r| &r.outlines).map(Outlines),
+            present: outlines.zip(&exists).derive("Islands of the object", |(islands, exists)| {
+                exists.then(|| islands.clone())
+            }),
+            layers: repaired.derive("Layers of the object", |r| r.layers),
+            outlines,
             closed,
         }
     }

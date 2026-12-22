@@ -9,7 +9,7 @@ use crate::{
     RetractionPlan, RetractionSettings, Transfer, TransferPlan, WipeMove, WipeSettings,
     machine::xy_um, transfer::SPIRAL_LEGS,
 };
-use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Port, Result, Stage, Window};
+use pipeline::{Artifact, Boundary, LayerId, LayerPort, LayerStack, Port, Result, Stage, Window};
 use std::f64::consts::TAU;
 use studio::order::Part;
 use studio::motion::{
@@ -51,7 +51,7 @@ struct Layers {
 /// `get_labeled_id()` of the first object that Studio loads. The others follow.
 const FIRST_LABEL: u32 = 15;
 
-/// A layer that prints something.
+/// A layer that Studio starts.
 #[derive(Hash)]
 pub(crate) struct ScriptLayer {
     /// Its place among all layers.
@@ -80,8 +80,9 @@ impl Script {
 }
 
 /// How many moves of the plan come before what a layer adds.
-#[derive(Clone, Copy, Debug, Default, Hash)]
+#[derive(Clone, Copy, Debug, Hash)]
 pub(crate) struct LayerMarks {
+    pub layer: LayerId,
     /// The profile's lines for a new layer, then the fans.
     pub change: usize,
     /// The picture for a time lapse.
@@ -201,12 +202,12 @@ impl Stage for Travel {
         let mut printer = Printer::new(self.settings(), &instances);
         let mut binder = Binder::new(deposits, self.nozzle, self.retraction);
         let strokes = |slot: usize, layer: usize| -> Option<&Strokes> {
-            route.0[slot].get(layer).map(|s| &**s).filter(|s| !s.0.is_empty())
+            route.0[slot].get(layer).map(|s| &**s).filter(|s| s.started)
         };
         let count = route.0.iter().map(|stack| stack.len()).max().unwrap_or(0);
         let mut layers = Vec::with_capacity(count);
         for layer in 0..count {
-            // `process_layer()` leaves out layers where nothing is printed.
+            // `process_layer()` leaves out layers that have no paths.
             let printed: Vec<_> =
                 (0..objects.len()).filter_map(|o| Some((o, strokes(o, layer)?))).collect();
             let Some(&(first, _)) = printed.first() else { continue };
@@ -216,7 +217,7 @@ impl Stage for Travel {
                 let object = &objects[slot];
                 printer.commands.push(Command::Object(FIRST_LABEL + slot as u32));
                 let inside = Inside::new(&object.slices[layer].0, &object.walls[layer].0);
-                for stroke in &strokes.0 {
+                for stroke in &strokes.strokes {
                     let on_plate = stroke.part == Part::Brim;
                     printer.set_origin(if on_plate { Default::default() } else { shifts[slot] });
                     // Neither how much material nor how fast matters here.
@@ -224,7 +225,7 @@ impl Stage for Travel {
                 }
             }
             let commands = std::mem::take(&mut printer.commands);
-            binder.layer(&commands)?;
+            binder.layer(layer, &commands)?;
             layers.push(ScriptLayer { layer, commands: Artifact::new(commands) });
         }
         if !layers.is_empty() {
@@ -328,8 +329,8 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn layer(&mut self, commands: &[Command]) -> Result<()> {
-        self.marks.push(LayerMarks::default());
+    fn layer(&mut self, layer: usize, commands: &[Command]) -> Result<()> {
+        self.marks.push(LayerMarks { layer: LayerId(layer), change: 0, picture: 0 });
         let after = |&command: &Command| {
             self.command(command)?;
             u32::try_from(self.complete()).map_err(|_| "Too many moves".to_owned())
@@ -556,10 +557,18 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn finish(self, script: Script) -> Result<Moves> {
+    fn finish(mut self, script: Script) -> Result<Moves> {
         if self.deposit != self.plan.deposits.len() || self.routes.len() != self.plan.gaps.len() {
             return Err("Strokes do not reach every deposit of the plan".into());
         }
+        // The plan ends with its last deposit, but layers can follow that print nothing.
+        let end = self.moves;
+        for layer in &mut self.marks {
+            layer.change = layer.change.min(end);
+            layer.picture = layer.picture.min(end);
+        }
+        let last = u32::try_from(end).map_err(|_| "Too many moves")?;
+        self.done.iter_mut().flatten().for_each(|done| *done = last.min(*done));
         let retraction = RetractionPlan::new(self.events, self.skipped, self.wipes);
         Ok(Moves {
             decisions: Artifact::new(self.decisions),

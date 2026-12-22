@@ -1,6 +1,7 @@
 //! Sparse reader annotations. A layer starts at its first transfer, whose
 //! destination may be a lift. Derive the plane from the first deposit.
 use super::Gcode;
+use crate::procedures::Layers;
 use crate::{Fill, LayerRun, MoveKind, PrintPlan};
 use pipeline::{Artifact, Result, Stage};
 use std::fmt::Write;
@@ -44,12 +45,12 @@ pub(crate) struct Annotate;
 
 impl Stage for Annotate {
     type Input = (
-        Artifact<(Artifact<PrintPlan>, Artifact<Vec<LayerRun>>)>,
+        Artifact<(Artifact<PrintPlan>, Artifact<(Artifact<Vec<LayerRun>>, Artifact<Layers>)>)>,
         Artifact<(Artifact<Vec<usize>>, Artifact<Vec<crate::WallChange>>)>,
     );
     type Output = ViewerTags;
     const NAME: &'static str = "Viewer tags";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
 
     fn settings(&self) -> String {
         "X1C · layer planes, feature changes and line widths".into()
@@ -61,26 +62,17 @@ impl Stage for Annotate {
             .filter(|w| !matches!(w.band, crate::WallBand::Partial(_)))
             .map(|w| w.index)
             .peekable();
-        let (print, runs) = &**paths;
+        let (print, layers) = &**paths;
+        let (runs, layers) = &**layers;
         let mut out = ViewerTags::default();
         let mut tops = exposed.iter().copied().peekable();
         for run in runs.iter() {
             let at = run.moves.start;
             let moves = &print.moves[run.moves.clone()];
-            let deposit = moves
-                .iter()
-                .find(|m| m.kind != MoveKind::Travel)
-                .ok_or("Empty viewer layer")?;
-            let z_um = deposit.to[2];
+            let (z_um, height_um) = layers.plane_um(run.layer)?;
             out.max_z_um = out.max_z_um.max(z_um);
             out.layers += 1;
-            out.tags.push((
-                at,
-                Tag::Layer {
-                    z_um,
-                    height_um: deposit.height_um,
-                },
-            ));
+            out.tags.push((at, Tag::Layer { z_um, height_um }));
             let mut last = ("", 0);
             for (i, m) in run.moves.clone().zip(moves) {
                 let role = match m.kind {

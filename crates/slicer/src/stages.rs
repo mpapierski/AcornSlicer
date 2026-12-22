@@ -2,7 +2,8 @@ use crate::{
     Density, Heights,
     geometry::{self, Point, Ring, Segment},
 };
-use mesh::Mesh;
+use mesh::studio::layer_tops;
+use mesh::{Mesh, SliceSettings};
 use pipeline::{Artifact, LayerSchedule, LayerStack, Result, Stage};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -293,7 +294,7 @@ impl Stage for Cut {
     type Input = Source;
     type Output = Cuts;
     const NAME: &'static str = "Contours";
-    const VERSION: u32 = 10;
+    const VERSION: u32 = 11;
     fn settings(&self) -> String {
         format!(
             "{:.2} mm · first {:.2} mm · {:?} Z · {:?} at ties · mesh-centred 10 nm detail",
@@ -308,8 +309,18 @@ impl Stage for Cut {
         let mesh = &source.mesh;
         let bounds = source.bounds.ok_or("Empty mesh")?;
         let height = bounds.max[2] + z;
-        let spans = self.heights.settings().layers(height);
-        let truncated = !height.is_finite() || spans.last().is_some_and(|s| s.top < height - 1e-6);
+        let limit = SliceSettings::MAX_LAYERS;
+        let count = match self.section_z {
+            SectionZ::Direct => self.heights.settings().layers(height).len(),
+            SectionZ::Centered => {
+                let mm = |um: u32| f64::from(um) / 1000.;
+                let rise = f64::from(z) + f64::from(bounds.min[2]);
+                let top = mesh::ObjectFrame::new(bounds).height(bounds) + rise;
+                let Heights { first_um, normal_um } = self.heights;
+                layer_tops(mm(first_um), mm(normal_um), top, limit).len()
+            }
+        };
+        let truncated = !height.is_finite() || count == limit;
         // Studio v02.09.02.62, PrintObjectSlice.cpp::new_layers. Round the
         // midpoint once when handing it to the mesh slicer. Averaging two
         // f32 layer boundaries can put a coplanar face on the wrong side
@@ -317,15 +328,15 @@ impl Stage for Cut {
         let top = |i: usize| {
             u64::from(self.heights.first_um) + i as u64 * u64::from(self.heights.normal_um)
         };
-        let planes: Vec<_> = (0..spans.len())
+        let planes: Vec<_> = (0..count)
             .map(|i| {
                 let bottom = i.checked_sub(1).map_or(0, top);
                 ((bottom + top(i)) as f64 / 2000.) as f32
             })
             .collect();
         let mut open = 0;
-        let mut layers = Vec::with_capacity(spans.len());
-        let mut detail = Vec::with_capacity(spans.len());
+        let mut layers = Vec::with_capacity(count);
+        let mut detail = Vec::with_capacity(count);
         // Keep the plate's Z registration, but all paths use object-local XY.
         // Bambu Studio v02.09.02.62, ModelVolume::center_geometry_after_creation
         // and TriangleMeshSlicer::transform_mesh_vertices_for_slicing. A

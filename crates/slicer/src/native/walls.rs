@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::{Collections, Line, Widths, expolygons_bytes};
+use super::{Collections, Line, Present, Widths, expolygons_bytes};
 use crate::{ClassicSettings, Islands, OptionKey, Planning, Strength, TopOneWall};
 use clipper6::ExPolygons;
 use pipeline::{Artifact, Boundary, LayerPort, Node, Result, Stage, Window};
@@ -43,7 +43,7 @@ struct Generate {
 impl Stage for Generate {
     /// Slices, the islands of the layers around, and flows of outer and inner walls and solid
     /// infill.
-    type Input = (Artifact<(Artifact<Islands>, Artifact<Window<Islands>>)>, Artifact<[Flow; 3]>);
+    type Input = (Artifact<(Artifact<Islands>, Artifact<Window<Present>>)>, Artifact<[Flow; 3]>);
     type Output = Perimeters;
     const NAME: &'static str = "Classic walls";
     fn settings(&self) -> String {
@@ -54,7 +54,7 @@ impl Stage for Generate {
     }
     fn run(&self, (input, flows): &Self::Input) -> Result<Perimeters> {
         let (slices, near) = &**input;
-        let near = |offset| near.at(offset).map(|islands| islands.0.as_slice());
+        let near = |offset| near.at(offset).and_then(|p| Some(p.as_ref()?.0.as_slice()));
         let [external, inner, solid] = **flows;
         let flows = walls::Flows { external, inner, overhang: inner, solid };
         let mm = |um: u32| f64::from(um) / 1000.;
@@ -138,7 +138,7 @@ impl WallBranch {
         reads: &mut crate::reads::Reads,
     ) -> Self {
         use OptionKey::*;
-        let around = slices.outlines.window(-1..=1, Boundary::Empty).expect("fixed window");
+        let around = slices.present.window(-1..=1, Boundary::Empty).expect("fixed window");
         let speed = planning.machine.speed;
         let resolution_um = planning.wall_resolution.max_deviation_um;
         let classic = planning.classic.expect("supported settings have Classic walls");

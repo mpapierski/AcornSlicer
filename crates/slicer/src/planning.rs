@@ -770,12 +770,25 @@ pub struct RunIndex {
     pub initial: Artifact<Vec<bool>>,
 }
 impl RunIndex {
-    fn new(runs: Vec<crate::LayerRun>) -> Artifact<Self> {
+    fn new(runs: Vec<crate::LayerRun>) -> Self {
         let initial = Artifact::new(runs.iter().map(|run| run.layer.0 == 0).collect());
-        Artifact::new(Self {
+        Self {
             runs: Artifact::new(runs),
             initial,
-        })
+        }
+    }
+
+    /// Runs without moves for the layers among these that print nothing.
+    pub(crate) fn with_empty(&self, layers: impl Iterator<Item = LayerId>) -> Self {
+        let mut own = self.runs.iter().peekable();
+        let mut end = 0;
+        let run = |layer| {
+            let run = own.next_if(|run| run.layer == layer).cloned();
+            let run = run.unwrap_or(crate::LayerRun { layer, moves: end..end });
+            end = run.moves.end;
+            run
+        };
+        Self::new(layers.map(run).collect())
     }
 }
 
@@ -1266,8 +1279,8 @@ impl Stage for ExpandMotion {
             return Err("Transfer has no destination deposit".into());
         }
         plan.endpoints = Artifact::new(plan.start.zip(plan.moves.last().map(|m| m.to)));
-        plan.by_layer = RunIndex::new(by_layer);
-        plan.by_object = RunIndex::new(by_object);
+        plan.by_layer = Artifact::new(RunIndex::new(by_layer));
+        plan.by_object = Artifact::new(RunIndex::new(by_object));
         Ok(plan)
     }
     fn bytes(plan: &PrintPlan) -> usize {

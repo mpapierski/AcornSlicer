@@ -25,6 +25,9 @@ pub(crate) use surfaces::SurfaceBranch;
 pub(crate) use walls::WallBranch;
 
 use crate::{Heights, Islands, Planning, Strength};
+
+/// The islands of a layer, or none above the top of the object.
+type Present = Option<pipeline::Artifact<Islands>>;
 use clipper6::{ExPolygons, Polygon};
 use pipeline::{LayerId, LayerPort, LayerSchedule, Node, Port};
 use std::hash::{Hash, Hasher};

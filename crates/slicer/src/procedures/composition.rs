@@ -197,12 +197,17 @@ impl Part {
 
     /// At a shared boundary finish the previous layer before changing
     /// targets and announcing the next one. Stable order preserves job events.
-    /// Studio takes its picture before the layer.
-    fn order(&self, events: &[JobEvent], studio: bool) -> (usize, u8) {
+    /// Studio takes its picture before the layer, and a layer of its can print nothing.
+    fn order(&self, events: &[JobEvent], studio: bool) -> (usize, u8, usize) {
         let priority = match self {
             Self::Event(i) if matches!(events[*i].action, JobAction::Dwell { .. }) => 0,
             Self::Procedure(call, _) => match call.kind {
-                TimeLapse if studio => 9,
+                LayerChange | TimeLapse if studio => {
+                    let place = 2 * call.occurrence + usize::from(call.kind == TimeLapse);
+                    return (self.before_move(events), 8, place);
+                }
+                FilamentEnd if studio => 9,
+                MachineEnd if studio => 10,
                 TimeLapse => 1,
                 FilamentEnd => 2,
                 MachineEnd => 3,
@@ -213,7 +218,7 @@ impl Part {
             Self::BodyModes => 6,
             Self::Event(_) | Self::Approach(..) => 7,
         };
-        (self.before_move(events), priority)
+        (self.before_move(events), priority, 0)
     }
 }
 
@@ -448,7 +453,7 @@ impl Plan {
             .filter(|_| profile.controller.is_some())
             .map(|a| {
                 self.print
-                    .zip(&self.runs)
+                    .zip(&self.runs.zip(&self.extent.layers))
                     .zip(&a.exposed.zip(&self.overhangs))
                     .then(gcode::Annotate)
             });

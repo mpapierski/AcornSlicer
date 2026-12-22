@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::fills::{Fillers, Filling, fill_settings};
 use super::walls::Inside;
-use super::{Line, Place, Surfaces, WallBranch, Widths, polygon_bytes};
+use super::{Line, Place, Present, Surfaces, WallBranch, Widths, polygon_bytes};
 use crate::{Heights, Islands, OptionKey, Planning, Strength};
 use clipper6::{Polyline, Polylines};
 use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Node, Result, Stage, Window};
@@ -19,7 +19,7 @@ struct Classify;
 
 impl Stage for Classify {
     /// Slices, the islands of the layers around and the flow of outer walls.
-    type Input = (Artifact<Pair<Islands, Window<Islands>>>, Artifact<[Flow; 1]>);
+    type Input = (Artifact<Pair<Islands, Window<Present>>>, Artifact<[Flow; 1]>);
     type Output = Surfaces;
     const NAME: &'static str = "Surface types";
     fn settings(&self) -> String {
@@ -27,7 +27,7 @@ impl Stage for Classify {
     }
     fn run(&self, (input, flow): &Self::Input) -> Result<Surfaces> {
         let ((slices, near), [flow]) = (&**input, **flow);
-        let near = |offset| near.at(offset).map(|islands| islands.0.as_slice());
+        let near = |offset| near.at(offset).and_then(|p| Some(p.as_ref()?.0.as_slice()));
         Ok(Surfaces(surfaces::classify(&slices.0, near(-1), near(1), flow)))
     }
     fn bytes(out: &Surfaces) -> usize {
@@ -81,7 +81,7 @@ impl Stage for Shells {
     }
 }
 
-type ShellSource = (Artifact<Pair<Shell, Islands>>, Artifact<Place>);
+type ShellSource = (Artifact<Pair<Shell, Present>>, Artifact<Place>);
 
 /// `PrintObject::discover_vertical_shells()`
 #[derive(Hash)]
@@ -107,9 +107,9 @@ impl Stage for VerticalShells {
             let source = near.at(offset)?;
             let ((shell, islands), place) = (&*source.0, &source.1);
             let (print_z, height) = (place.print_z, place.height());
-            Some(ShellLayer { shell, islands: &islands.0, print_z, height })
+            Some(ShellLayer { shell, islands: &islands.as_ref()?.0, print_z, height })
         };
-        let own = layer(0).ok_or("Missing shell layer")?;
+        let Some(own) = layer(0) else { return Ok(Surfaces(surfaces.0.clone())) };
         let above: Vec<_> = (1..).map_while(layer).collect();
         let below: Vec<_> = (1..).map_while(|i| layer(-i)).collect();
         let mm = |um: u32| f64::from(um) / 1000.;
@@ -378,7 +378,7 @@ impl SurfaceBranch {
         use OptionKey::*;
         let shape = planning.bead_shape;
         let key = |role, first: bool| if first && widths.first.is_some() { FirstWidth } else { role };
-        let around = slices.outlines.window(-1..=1, Boundary::Empty).expect("fixed window");
+        let around = slices.present.window(-1..=1, Boundary::Empty).expect("fixed window");
         let outer = widths.flows(lines, |w| [w.outer]);
         let solid = widths.flows(lines, |w| [w.solid]);
         let typed = slices.slices.zip(&around).zip(&outer).map(Classify);
@@ -400,7 +400,7 @@ impl SurfaceBranch {
             i32::from(layers).max(um.div_ceil(thinnest) as i32 + 1).max(1)
         };
         let near = shells
-            .zip(&slices.outlines)
+            .zip(&slices.present)
             .zip(places)
             .window(-reach(vertical.bottom)..=reach(vertical.top), Boundary::Empty)
             .expect("bounded window");

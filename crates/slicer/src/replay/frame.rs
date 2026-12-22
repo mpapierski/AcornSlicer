@@ -4,8 +4,9 @@ use crate::procedures::{HookKind, ScheduledCall};
 
 enum Place {
     After(HookKind, usize),
-    /// After the last path, and after the nozzle has left it.
+    /// After the last path. Layers can follow that print nothing.
     Body,
+    /// After the nozzle has left the last path.
     Departure,
 }
 
@@ -71,7 +72,7 @@ impl Lines {
         *text == line
             && match *place {
                 Place::After(kind, i) => self.after == Some((kind, i)) && !self.departed,
-                Place::Body => complete && !self.departed,
+                Place::Body => complete,
                 Place::Departure => complete && self.departed,
             }
     }

@@ -74,7 +74,8 @@ impl Stage for Audit {
                 SampleKind::Spatial => s.delta_nm.is_some_and(|e| e > 0),
                 // Not while the filament is retracted.
                 SampleKind::Faint => {
-                    self.native && pending.iter().filter_map(|(_, s)| s.delta_nm).sum::<i64>() == 0
+                    let pulled = pending.iter().filter_map(|(_, s)| s.delta_nm).sum::<i64>();
+                    self.native && pulled.abs() <= E_STEP_NM * 64
                 }
                 _ => false,
             };
@@ -308,7 +309,9 @@ impl Audit {
         let retract = choice == RetractionDecision::Retract;
         // The decision is made before the ends are rounded.
         let has_to = (changed && self.retract.on_layer_change) || length > shortest + 2.;
-        let may = changed || length > shortest - 2.;
+        // On the way there can be a path that rounds to a point.
+        let dot = |s: &Sample| matches!(s.kind, SampleKind::Still) && s.delta_nm > Some(0);
+        let may = changed || length > shortest - 2. || motion.iter().any(|(_, s)| dot(s));
         if t.gap != *gap
             || (retract && !may)
             || (choice == RetractionDecision::Direct && has_to && self.retract.distance_um > 0)

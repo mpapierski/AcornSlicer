@@ -886,8 +886,7 @@ impl Slicer {
                 }
                 (regions, None)
             };
-            let outlines = islands.as_ref().map(|i| &i.outlines);
-            extents.push(procedures::Extent::new(&mesh, outlines, &regions));
+            extents.push(procedures::Extent::new(&mesh, islands.as_ref(), &regions));
             let slice_closing = islands.as_ref().map(|p| p.closed.node.clone());
             let hop_areas = transfer::areas(planning, &regions);
             if let Some(areas) = &hop_areas {
@@ -2265,9 +2264,15 @@ impl Slicer {
         };
         reads.bind(&limits.node, [MaxX, MaxY, MaxZ, AccelX, AccelY, AccelZ]);
         let stops = retraction.select("XYZ stops", |r| &r.stops);
-        let runs = match planning.sequence {
-            Sequence::ByLayer => print.select("Plate layers", |p| &p.by_layer),
-            Sequence::ByObject => print.select("Object layers", |p| &p.by_object),
+        let runs = match (&written, planning.sequence) {
+            (Some(written), _) => {
+                let printed = print.select("Printed layers", |p| &p.by_layer);
+                printed.zip(&written.marks).derive("Plate layers", |(runs, marks)| {
+                    runs.with_empty(marks.iter().map(|marks| marks.layer))
+                })
+            }
+            (None, Sequence::ByLayer) => print.select("Plate layers", |p| &p.by_layer),
+            (None, Sequence::ByObject) => print.select("Object layers", |p| &p.by_object),
         };
         let settings = planning.job;
         let thermal = runs
