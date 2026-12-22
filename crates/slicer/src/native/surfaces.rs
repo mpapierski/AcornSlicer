@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::fills::{Fillers, Filling, fill_settings};
+use super::fills::{Fillers, Filling};
 use super::walls::Inside;
 use super::{Line, LineRole, Place, Present, Surfaces, WallBranch, Widths, polygon_bytes};
 use crate::{Heights, Islands, OptionKey, Planning, Strength};
 use clipper6::{Polyline, Polylines};
 use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Node, Result, Stage, Window};
 use std::sync::Arc;
+use studio::fill::Phase;
 use studio::infill_bridges::{self, Bridge};
 use studio::surfaces::{self, Shell, ShellLayer, ShellSettings};
 use studio::{Flow, external};
@@ -46,7 +47,8 @@ impl Stage for Classify {
 /// `slices_to_fill_surfaces_clipped()` and `prepare_fill_surfaces()`
 #[derive(Hash)]
 struct Clip {
-    smallest_milli_mm2: u32,
+    /// None without any sparse infill.
+    smallest_milli_mm2: Option<u32>,
 }
 
 impl Stage for Clip {
@@ -54,12 +56,14 @@ impl Stage for Clip {
     type Output = Surfaces;
     const NAME: &'static str = "Fill surfaces";
     fn settings(&self) -> String {
-        let area = f64::from(self.smallest_milli_mm2) / 1000.;
-        format!("Inside the walls · solid up to {area} mm²")
+        let area = |smallest| format!(" · solid up to {} mm²", f64::from(smallest) / 1000.);
+        format!("Inside the walls{}", self.smallest_milli_mm2.map_or_else(String::new, area))
     }
     fn run(&self, (typed, inside): &Self::Input) -> Result<Surfaces> {
         let mut out = surfaces::clip(&typed.0, &inside.fill);
-        surfaces::fill_small_areas(&mut out, f64::from(self.smallest_milli_mm2) / 1000.);
+        if let Some(smallest) = self.smallest_milli_mm2 {
+            surfaces::fill_small_areas(&mut out, f64::from(smallest) / 1000.);
+        }
         Ok(Surfaces(out))
     }
     fn bytes(out: &Surfaces) -> usize {
@@ -140,7 +144,7 @@ impl Stage for VerticalShells {
 #[derive(Hash)]
 struct External {
     walls: u8,
-    smallest_milli_mm2: u32,
+    smallest_milli_mm2: Option<u32>,
 }
 
 impl Stage for External {
@@ -154,7 +158,7 @@ impl Stage for External {
     fn run(&self, (surfaces, flows): &Self::Input) -> Result<Surfaces> {
         let [external, inner, solid] = **flows;
         let flows = external::Flows { external, inner, solid };
-        let smallest = f64::from(self.smallest_milli_mm2) / 1000.;
+        let smallest = self.smallest_milli_mm2.map(|smallest| f64::from(smallest) / 1000.);
         Ok(Surfaces(external::process(&surfaces.0, &flows, self.walls.into(), smallest)))
     }
     fn bytes(out: &Surfaces) -> usize {
@@ -179,13 +183,17 @@ fn bridge_layer<'a>(
     (surfaces, inside): &'a Filled,
     print_z: f64,
     solid: Flow,
+    dense: bool,
 ) -> infill_bridges::Layer<'a> {
-    infill_bridges::Layer { surfaces: &surfaces.0, fill: &inside.fill, print_z, solid }
+    infill_bridges::Layer { surfaces: &surfaces.0, fill: &inside.fill, print_z, solid, dense }
 }
 
 /// `PrintObject::bridge_over_infill()`: solid areas that nothing holds.
 #[derive(Hash)]
-struct FindBridges;
+struct FindBridges {
+    /// Sparse infill without gaps needs no bridges over it.
+    dense: bool,
+}
 
 impl Stage for FindBridges {
     /// The flow is that of solid infill.
@@ -193,7 +201,8 @@ impl Stage for FindBridges {
     type Output = Bridges;
     const NAME: &'static str = "Bridge candidates";
     fn settings(&self) -> String {
-        "Solid infill over sparse infill".into()
+        let over = if self.dense { "voids" } else { "sparse infill" };
+        format!("Solid infill over {over}")
     }
     fn run(&self, (near, flow): &Self::Input) -> Result<Bridges> {
         let (Some(own), Some(lower)) = (near.at(0), near.at(-1)) else {
@@ -202,8 +211,8 @@ impl Stage for FindBridges {
         // Neither the height nor the flow of the lower layer matters.
         let [solid] = **flow;
         let found = infill_bridges::candidates(
-            &bridge_layer(own, 0., solid),
-            &bridge_layer(lower, 0., solid),
+            &bridge_layer(own, 0., solid, self.dense),
+            &bridge_layer(lower, 0., solid, self.dense),
         );
         Ok(Bridges((!found.is_empty()).then_some(found)))
     }
@@ -212,9 +221,9 @@ impl Stage for FindBridges {
     }
 }
 
-/// A layer below bridges: its surfaces, how they are filled, whether it is the first and
-/// whether its number is odd.
-type Below = (Artifact<Pair<Surfaces, Filling>>, Artifact<(bool, bool)>);
+/// A layer below bridges: its surfaces, how they are filled, whether it is the first and the
+/// phase of its sparse infill.
+type Below = (Artifact<Pair<Surfaces, Filling>>, Artifact<Pair<bool, Phase>>);
 
 /// Sparse infill lines, for a layer that has bridges above.
 #[derive(Default, Hash)]
@@ -234,15 +243,11 @@ impl Stage for FindAnchors {
     }
     fn run(&self, below: &Self::Input) -> Result<Anchors> {
         let Some(below) = below else { return Ok(Anchors::default()) };
-        let ((surfaces, filling), (first, odd)) = (&*below.0, *below.1);
+        let ((surfaces, filling), (first, phase)) = (&*below.0, &*below.1);
         let Some((flows, choice)) = filling.lines() else { return Ok(Anchors::default()) };
         // What is further down only splits narrow solid infill.
-        let lower = (!first).then_some([].as_slice());
-        let settings = fill_settings();
-        let index = usize::from(odd);
-        let lines =
-            infill_bridges::sparse_lines(&surfaces.0, lower, index, &flows, &choice, &settings);
-        Ok(Anchors(lines))
+        let lower = (!**first).then_some([].as_slice());
+        Ok(Anchors(infill_bridges::sparse_lines(&surfaces.0, lower, &flows, &choice, phase)))
     }
     fn bytes(out: &Anchors) -> usize {
         let one = |line: &Polyline| {
@@ -305,6 +310,7 @@ struct Near {
 #[derive(Hash)]
 struct ExpandBridges {
     thick: Flow,
+    dense: bool,
 }
 
 impl Stage for ExpandBridges {
@@ -320,7 +326,7 @@ impl Stage for ExpandBridges {
         // Expanding reads no lines of solid infill.
         let layers = near.layers.iter();
         let layers: Vec<_> = layers
-            .map(|(filled, found)| bridge_layer(filled, found.1.print_z, thick))
+            .map(|(filled, found)| bridge_layer(filled, found.1.print_z, thick, self.dense))
             .collect();
         // They build on each other, from the first to the last.
         let mut done: Vec<(f64, Vec<Bridge>)> = Vec::with_capacity(near.with.len());
@@ -364,7 +370,8 @@ impl Stage for ApplyBridges {
         let (filled, near) = &**input;
         let bridges = |offset| near.at(offset).and_then(|b| b.0.as_deref());
         let solid = |offset| flows.at(offset).map(|flows| flows[0]);
-        let layer = bridge_layer(filled, 0., solid(0).ok_or("Missing layer height")?);
+        // Applying them does not read how dense the infill is.
+        let layer = bridge_layer(filled, 0., solid(0).ok_or("Missing layer height")?, false);
         let above = bridges(1).zip(solid(1));
         Ok(Surfaces(infill_bridges::apply(&layer, bridges(0), above)))
     }
@@ -427,11 +434,14 @@ impl SurfaceBranch {
         let detect = [strength.top_layers > 0, strength.bottom_layers > 0];
         let typed = slices.slices.zip(&around).zip(&outer).map(Classify { detect });
         reads.lines(&typed.node, shape, |first| vec![key(LineRole::Outer, first), TopLayers, BottomLayers]);
+        let density = strength.density.percent();
         let smallest_milli_mm2 =
             planning.surfaces.map_or(0, |settings| settings.minimum_sparse_area_milli_mm2);
+        let smallest_milli_mm2 = (density > 0).then_some(smallest_milli_mm2);
+        let dense = density == 100;
         let inside = typed.zip(&walls.inside);
         let prepared = inside.map(Clip { smallest_milli_mm2 });
-        reads.bind(&prepared.node, [MinimumSparseArea]);
+        reads.bind(&prepared.node, [MinimumSparseArea, Infill]);
 
         let shells = inside.zip(&solid).map(Shells);
         reads.lines(&shells.node, shape, |first| vec![key(LineRole::Solid, first)]);
@@ -459,7 +469,7 @@ impl SurfaceBranch {
         let external =
             shelled.zip(&flows).map(External { walls: strength.walls, smallest_milli_mm2 });
         reads.lines(&external.node, shape, |first| {
-            let mut keys = vec![Walls, MinimumSparseArea];
+            let mut keys = vec![Walls, MinimumSparseArea, Infill];
             keys.extend(roles.map(|role| key(role, first)));
             keys.dedup();
             keys
@@ -467,15 +477,16 @@ impl SurfaceBranch {
 
         let filled = external.zip(&walls.inside);
         let pairs = filled.window(-1..=0, Boundary::Empty).expect("fixed window");
-        let candidates = pairs.zip(&solid).map(FindBridges);
-        reads.lines(&candidates.node, shape, |first| vec![key(LineRole::Solid, first)]);
+        let candidates = pairs.zip(&solid).map(FindBridges { dense });
+        reads.lines(&candidates.node, shape, |first| vec![key(LineRole::Solid, first), Infill]);
         // Only the order of the fills matters here, not the narrow ones.
         let mut fillers = Fillers::new(planning, strength, heights);
         fillers.narrow = false;
-        let parity = places.derive("Layer parity", |p| (p.index == 0, p.index % 2 == 1));
+        let filling = fillers.of(&external, lines, widths);
+        let first = places.derive("First layer", |place| place.index == 0);
         let below = external
-            .zip(&fillers.of(&external, lines, widths))
-            .zip(&parity)
+            .zip(&filling)
+            .zip(&first.zip(&fillers.sparse_phases(places, &filling)))
             .window(-1..=-1, Boundary::Empty)
             .expect("fixed window");
         let anchors = candidates
@@ -485,6 +496,7 @@ impl SurfaceBranch {
             })
             .map(FindAnchors);
         fillers.bind(&anchors.node, widths, shape, reads);
+        Fillers::bind_phase(&anchors.node, reads);
         let nozzle = super::mm(widths.nozzle);
         let thick = Flow::bridging(nozzle, nozzle);
         let clusters = candidates.zip(places).all().then(FindClusters { thick });
@@ -500,8 +512,8 @@ impl SurfaceBranch {
                 });
                 clusters.iter().map(near).collect::<Vec<_>>()
             })
-            .map_items(ExpandBridges { thick });
-        reads.lines(&expanded.node, shape, |_| vec![]);
+            .map_items(ExpandBridges { thick, dense });
+        reads.lines(&expanded.node, shape, |_| vec![Infill]);
         let bridges = candidates
             .all()
             .zip(&clusters.zip(&expanded))

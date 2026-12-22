@@ -733,6 +733,12 @@ impl Slicer {
                     local.filter_out_gap_fill_um =
                         options.planning.classic.map(|c| c.filter_out_gap_fill_um)
                 }
+                OptionKey::SparsePattern => {
+                    local.sparse_pattern = Some(options.strength.sparse_pattern)
+                }
+                OptionKey::InfillDirection => {
+                    local.infill_degrees = Some(options.strength.infill_degrees)
+                }
                 OptionKey::InfillConnectionLength => {
                     local.infill_connections = Some(options.strength.infill_connections)
                 }
@@ -752,6 +758,8 @@ impl Slicer {
                 OptionKey::TopLayers => local.top_layers = None,
                 OptionKey::BottomLayers => local.bottom_layers = None,
                 OptionKey::Infill => local.density = None,
+                OptionKey::SparsePattern => local.sparse_pattern = None,
+                OptionKey::InfillDirection => local.infill_degrees = None,
                 OptionKey::SingleTopWall => local.top_one_wall = None,
                 OptionKey::SingleFirstWall => local.only_one_wall_first_layer = None,
                 OptionKey::SliceClosingRadius => local.slice_closing_radius_um = None,
@@ -1571,6 +1579,8 @@ impl Slicer {
                     OptionKey::TopLayers => o.top_layers.is_some(),
                     OptionKey::BottomLayers => o.bottom_layers.is_some(),
                     OptionKey::Infill => o.density.is_some(),
+                    OptionKey::SparsePattern => o.sparse_pattern.is_some(),
+                    OptionKey::InfillDirection => o.infill_degrees.is_some(),
                     OptionKey::SingleTopWall => o.top_one_wall.is_some(),
                     OptionKey::SingleFirstWall => o.only_one_wall_first_layer.is_some(),
                     OptionKey::SliceClosingRadius => o.slice_closing_radius_um.is_some(),
@@ -1599,7 +1609,10 @@ impl Slicer {
                 Some(e) => div().child(format!("{}|", e.text)),
                 None if matches!(
                     key,
-                    OptionKey::SingleTopWall | OptionKey::SingleFirstWall | OptionKey::MonotonicTop
+                    OptionKey::SingleTopWall
+                        | OptionKey::SingleFirstWall
+                        | OptionKey::MonotonicTop
+                        | OptionKey::SparsePattern
                 ) =>
                 {
                     div().child(key.format(&options))

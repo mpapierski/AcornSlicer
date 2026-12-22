@@ -2,7 +2,7 @@
 //! What the graph of stages promises, on a small part. The `--architecture` mode of the
 //! `studio_parity` example checks the same on whole prints and explains the rule for runs
 //! that give no other output.
-use super::{plate_with, strength, x1_carbon};
+use super::{plate_with, standard, x1_carbon};
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::{Action, Event, Fingerprint, LayerId, OptionKey, PrintOptions, Report, Slicer};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -17,7 +17,7 @@ fn options() -> PrintOptions {
         Some(slicer::AuxiliaryFanSettings { off_layers: 1, percent: 70, ..Default::default() });
     PrintOptions {
         slice: SliceSettings { layer_height: 0.2, first_layer_height: 0.2 },
-        strength: slicer::Strength { walls: 2, top_layers: 5, bottom_layers: 3, ..strength(15) },
+        strength: standard(),
         planning,
         ..Default::default()
     }
@@ -129,6 +129,8 @@ fn edits_run_what_reads_them_and_undoing_them_runs_nothing() {
         (OptionKey::InfillSpeed, 0.75),
         (OptionKey::TravelSpeed, 0.8),
         (OptionKey::Infill, 2.),
+        (OptionKey::SparsePattern, 2.),
+        (OptionKey::InfillDirection, 45.),
         (OptionKey::OuterAccel, 0.8),
         (OptionKey::MaxFlow, 0.6),
         (OptionKey::MinLayerTime, 2.),
@@ -137,9 +139,9 @@ fn edits_run_what_reads_them_and_undoing_them_runs_nothing() {
         (OptionKey::SeamGap, 1.5),
     ] {
         let mut edited = options();
-        let value = key.get(&edited) * factor;
-        key.set(&mut edited, value);
-        assert_ne!(key.get(&edited), key.get(&options()), "{key:?}");
+        let value = key.get(&edited);
+        key.set(&mut edited, if value == 0. { factor } else { value * factor });
+        assert_ne!(key.get(&edited), value, "{key:?}");
         let warm = slice(&engine, &plate, &edited);
         assert!(ran(&warm).next().is_some(), "{key:?} changes nothing");
         assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &format!("{key:?}"));

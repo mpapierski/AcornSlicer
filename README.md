@@ -88,8 +88,8 @@ parts and the settings of an X1 Carbon.
 | Case | What the test verifies |
 |---|---|
 | Slice with 1, 3 and 8 threads | Every stage and the G-code are the same. |
-| Edit one of ten settings: speeds, density, acceleration, layer time, retraction, wipe or seam gap | The result equals a cold slice. Undo recomputes nothing. |
-| The same ten edits | No stage gives the same output again because of a setting that it does not read. |
+| Edit one of 13 settings: speeds, density, pattern and direction of the infill, acceleration, flow limit, layer time, retraction, wipe or seam gap | The result equals a cold slice. Undo recomputes nothing. |
+| The same edits | No stage gives the same output again because of a setting that it does not read. |
 | Edit each number among the settings once, except three that this order does not support | The result equals a cold slice. |
 | Change the density or the width of sparse infill | Fills of a solid layer stay cached. |
 | Move one of two parts | None of Studio's algorithms that make the paths of a part run again. The result equals a cold slice. |
@@ -681,6 +681,9 @@ and walls stop where the feature disappears. Open contours are flagged
 and visible in the Contours node, but excluded from regions. Rectilinear
 infill alternates X and Y each layer. At 15% with a 0.45 mm sparse width,
 the nominal pitch is 3 mm.
+With the **Studio** path order, **Infill pattern** also has Studio's grid and
+gyroid for the sparse areas, and **Infill direction** turns the lines of all
+infill but bridges.
 Zero walls makes the whole region available for fill. Zero sparse density
 keeps walls and skins.
 

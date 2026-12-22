@@ -15,6 +15,18 @@ Infill=80 | sparse_infill_density=80%
 Infill=99 | sparse_infill_density=99%
 Infill=0 | sparse_infill_density=0%
 Infill=100 | sparse_infill_density=100%
+SparsePattern=1 | sparse_infill_pattern=grid
+SparsePattern=1, InfillDirection=45 | sparse_infill_pattern=grid, infill_direction=45
+SparsePattern=1, InfillDirection=30, Infill=60 | sparse_infill_pattern=grid, infill_direction=30, sparse_infill_density=60%
+SparsePattern=1, Infill=5 | sparse_infill_pattern=grid, sparse_infill_density=5%
+SparsePattern=2 | sparse_infill_pattern=gyroid
+SparsePattern=2, InfillDirection=45 | sparse_infill_pattern=gyroid, infill_direction=45
+SparsePattern=2, InfillDirection=10, Infill=40 | sparse_infill_pattern=gyroid, infill_direction=10, sparse_infill_density=40%
+SparsePattern=2, LayerHeight=0.12 | sparse_infill_pattern=gyroid, layer_height=0.12
+InfillDirection=45 | infill_direction=45
+InfillDirection=20 | infill_direction=20
+InfillDirection=135 | infill_direction=135
+sparse_infill_pattern=gyroid, sparse_infill_density=25%
 FirstLayerHeight=0.28 | initial_layer_print_height=0.28
 FirstLayerHeight=0.1 | initial_layer_print_height=0.1
 LayerHeight=0.1 | layer_height=0.1

@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::io::BufRead;
 use studio::extrusion::{Collection, Entity, Loop, Path, Role};
 use studio::fill::group::{Choice, Flows};
-use studio::fill::{self, Below, Group, Pattern};
+use studio::fill::{self, Below, Group, Pattern, Phase};
 use studio::infill_bridges::{self, Bridge};
 use studio::cooling::{self, Editor};
 use studio::motion::{self, Inside, Instance, Overhangs, Printer, State};
@@ -296,10 +296,9 @@ fn bridge_over_infill(layers: &[infill_bridges::Layer], zs: &[[f64; 2]]) -> Vec<
             let lines = infill_bridges::sparse_lines(
                 layers[i - 1].surfaces,
                 lower,
-                i - 1,
                 &flows,
                 &FILLS,
-                &FILLING,
+                &phase(i - 1),
             );
             let own = bridges[i].take().unwrap();
             let done = cluster[..at].iter().rev();
@@ -389,7 +388,7 @@ fn check_surfaces(dump: &Dump, report: &mut Report) {
                 inner: flow(i, 0.45),
                 solid: flow(i, 0.42),
             };
-            let ours = external::process(surfaces, &flows, 2, 15.);
+            let ours = external::process(surfaces, &flows, 2, Some(15.));
             check(report, "process_external_surfaces", i, &ours, &theirs[i]);
         }
     }
@@ -413,6 +412,7 @@ fn check_surfaces(dump: &Dump, report: &mut Report) {
             fill: &fills[i],
             print_z: zs[i][0],
             solid: flow(i, 0.42),
+            dense: false,
         };
         let layers: Vec<_> = (0..count).map(layer).collect();
         for (i, ours) in bridge_over_infill(&layers, &zs).iter().enumerate() {
@@ -443,6 +443,8 @@ fn group(value: &Value) -> Group {
         within_walls: expolygons(&value["no_overlap_expolygons"]),
         pattern: match params["pattern"].as_u64().unwrap() {
             1 => Pattern::Rectilinear,
+            2 => Pattern::Grid,
+            7 => Pattern::Gyroid,
             10 => Pattern::Monotonic,
             11 => Pattern::MonotonicLine,
             19 => Pattern::Concentric,
@@ -475,7 +477,9 @@ const FILLS: Choice = Choice {
     narrow: true,
 };
 
-const FILLING: fill::Settings = fill::Settings { angle: 0., origin: Point { x: 0, y: 0 } };
+fn phase(layer: usize) -> Phase {
+    Phase { odd: layer % 2 == 1, ..Phase::default() }
+}
 
 fn heights(dump: &Dump) -> Vec<f32> {
     dump.layers("layers", "layer").map(|(_, l)| l["height"].as_f64().unwrap() as f32).collect()
@@ -531,7 +535,7 @@ fn check_fills(dump: &Dump, report: &mut Report) {
         let flows = fill_flows(lower, heights[lower]);
         let lowest = lower.checked_sub(1).map(|l| surfaces[l].as_slice());
         let own = &surfaces[lower];
-        let lines = infill_bridges::sparse_lines(own, lowest, lower, &flows, &FILLS, &FILLING);
+        let lines = infill_bridges::sparse_lines(own, lowest, &flows, &FILLS, &phase(lower));
         Below::new(own, &lines, &flows.sparse)
     };
     let records = dump.0.get(&("surface_fills".into(), "surface_fill".into()));
@@ -548,6 +552,8 @@ fn check_fills(dump: &Dump, report: &mut Report) {
         for group in &groups {
             let step = match group.pattern {
                 Pattern::Rectilinear => "fill_rectilinear",
+                Pattern::Grid => "fill_grid",
+                Pattern::Gyroid => "fill_gyroid",
                 Pattern::Monotonic => "fill_monotonic",
                 Pattern::MonotonicLine => "fill_top",
                 Pattern::Concentric => "fill_concentric",
@@ -556,7 +562,7 @@ fn check_fills(dump: &Dump, report: &mut Report) {
             if !report.wants("fills") && !report.wants(step) {
                 continue;
             }
-            for ours in fill::fill(group, layer as usize, &below, &FILLING) {
+            for ours in fill::fill(group, &below, &phase(layer as usize)) {
                 let same = theirs.contains(&ours);
                 if !same {
                     // The closest one of theirs.

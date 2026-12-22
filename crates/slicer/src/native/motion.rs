@@ -49,6 +49,8 @@ struct Layers {
     overhangs: Artifact<LayerStack<Overhangs>>,
     slices: Artifact<LayerStack<Surfaces>>,
     walls: Artifact<LayerStack<Collections>>,
+    /// Without sparse infill all travels between fills retract.
+    sparse: bool,
 }
 
 /// What moves over an object on one layer depend on.
@@ -60,6 +62,7 @@ struct Contents {
     strokes: Artifact<Strokes>,
     slices: Artifact<Surfaces>,
     walls: Artifact<Collections>,
+    sparse: bool,
 }
 
 /// What may curl up near a layer, on each object where there is any.
@@ -95,6 +98,7 @@ impl Unlinked {
                 strokes,
                 slices: objects[slot].slices[layer].clone(),
                 walls: objects[slot].walls[layer].clone(),
+                sparse: objects[slot].sparse,
             };
             let contents: Vec<_> = printed.map(of_object).collect();
             let print_z = objects[contents[0].slot as usize].places[layer].print_z;
@@ -293,7 +297,8 @@ impl Stage for Travel {
         for object in &layer.objects {
             printer.commands.push(Command::Object(FIRST_LABEL + object.slot));
             let shift = object.placement.shift()?;
-            let inside = Inside::new(&object.slices.0, &object.walls.0);
+            let slices = if object.sparse { object.slices.0.as_slice() } else { &[] };
+            let inside = Inside::new(slices, &object.walls.0);
             for stroke in &object.strokes.strokes {
                 let on_plate = stroke.part == Part::Brim;
                 printer.set_origin(if on_plate { Default::default() } else { shift });
@@ -695,13 +700,15 @@ impl MotionSource {
             let near = object.islands.window(-1..=0, Boundary::Empty).expect("fixed window");
             let overhangs: LayerPort<Overhangs> = near.map(FindOverhangs { width_um });
             reads.bind(&overhangs.node, [OptionKey::LineWidth]);
+            let sparse = object.sparse;
             let shapes = object.places.all().zip(&overhangs.all());
             let paths = object.surfaces.typed.all().zip(&object.walls.loops.all());
-            shapes.zip(&paths).derive("Layers under travels", |(shapes, paths)| Layers {
+            shapes.zip(&paths).derive("Layers under travels", move |(shapes, paths)| Layers {
                 places: shapes.0.clone(),
                 overhangs: shapes.1.clone(),
                 slices: paths.0.clone(),
                 walls: paths.1.clone(),
+                sparse,
             })
         };
         Self(Port::gather(objects.iter().map(layers).collect()))

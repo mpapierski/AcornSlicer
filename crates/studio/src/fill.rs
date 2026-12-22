@@ -2,8 +2,11 @@
 //! Infill: Bambu Studio v02.09.02.62, src/libslic3r/Fill (Prusa Research, Bambu Lab and
 //! contributors).
 mod concentric;
+mod connect;
 pub mod floating;
+mod grid;
 pub mod group;
+mod gyroid;
 pub mod monotonic;
 pub mod rectilinear;
 pub mod scan;
@@ -11,16 +14,18 @@ pub mod top;
 
 pub use floating::Below;
 
-use crate::Flow;
+use crate::{Flow, scale};
 use crate::extrusion::{Collection, Entity, Path, Role};
 use crate::surfaces::Kind;
-use clipper6::{ApplySafetyOffset, ExPolygons, Point, Polyline, intersection_ex};
+use clipper6::{ApplySafetyOffset, ExPolygon, ExPolygons, Point, Polyline, Polylines, intersection_ex, offset_ex};
 use std::hash::{Hash, Hasher};
 
 /// `InfillPattern`, in Studio's order: the ones that the profiles use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Pattern {
     Rectilinear,
+    Grid,
+    Gyroid,
     Monotonic,
     MonotonicLine,
     /// `ipConcentricInternal`: narrow solid areas.
@@ -57,6 +62,12 @@ impl Hash for Group {
     }
 }
 
+impl Group {
+    fn density_of_one(&self) -> f32 {
+        (0.01 * f64::from(self.density)) as f32
+    }
+}
+
 /// What the fillers need to know about an area.
 #[derive(Clone, Copy, Debug)]
 pub struct Area {
@@ -69,32 +80,43 @@ pub struct Area {
     pub density: f32,
 }
 
-/// Settings of `Layer::make_fills()`.
-#[derive(Clone, Copy, Debug)]
-pub struct Settings {
+/// The place of a layer in the patterns, which go through all of them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Phase {
     /// `infill_direction`, radians.
     pub angle: f32,
     /// Centre of the object.
     pub origin: Point,
+    /// Whether the number of the layer is odd.
+    pub odd: bool,
+    /// Height of its top, mm. Only gyroids depend on it.
+    pub print_z: f64,
+}
+
+impl Hash for Phase {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        (self.angle.to_bits(), self.origin, self.odd, self.print_z.to_bits()).hash(h);
+    }
 }
 
 /// `Layer::make_fills()` for one group: a collection for each area that gets any line.
-pub fn fill(group: &Group, layer: usize, below: &Below, settings: &Settings) -> Vec<Entity> {
-    let angle = rectilinear::direction(settings.angle, group.bridge_angle, layer);
+pub fn fill(group: &Group, below: &Below, phase: &Phase) -> Vec<Entity> {
     let area = Area {
         flow: group.flow,
         role: group.role,
-        angle,
-        origin: settings.origin,
+        angle: rectilinear::direction(phase.angle, group.bridge_angle, phase.odd),
+        origin: phase.origin,
         spacing: group.spacing,
-        density: (0.01 * f64::from(group.density)) as f32,
+        density: group.density_of_one(),
     };
     let mut out = Vec::new();
     for expolygon in &group.areas {
         let one = std::slice::from_ref(expolygon);
         let islands = || intersection_ex(&group.within_walls, one, ApplySafetyOffset::Yes);
         let filled = match group.pattern {
-            Pattern::Rectilinear | Pattern::Monotonic => lines(expolygon, group, &area),
+            Pattern::Rectilinear | Pattern::Monotonic | Pattern::Grid | Pattern::Gyroid => {
+                lines(expolygon, group, phase)
+            }
             Pattern::MonotonicLine => top::fill(&islands(), &area),
             Pattern::Concentric => concentric::fill(&islands(), &area),
             Pattern::FloatingConcentric => floating::fill(&islands(), &area, below),
@@ -105,31 +127,55 @@ pub fn fill(group: &Group, layer: usize, below: &Below, settings: &Settings) -> 
 }
 
 /// `Fill::fill_surface_extrusion()` for lines of one width.
-fn lines(expolygon: &clipper6::ExPolygon, group: &Group, area: &Area) -> Option<Collection> {
-    let monotonic = group.pattern == Pattern::Monotonic;
-    let lines = rectilinear::Lines {
-        angle: area.angle,
-        origin: area.origin,
-        spacing: area.spacing,
-        density: area.density,
-        connect: true,
-        monotonic,
-    };
-    let (polylines, spacing) = rectilinear::fill(expolygon, &lines).ok()?;
+fn lines(expolygon: &ExPolygon, group: &Group, phase: &Phase) -> Option<Collection> {
+    let (polylines, spacing) = polylines(expolygon, group, phase);
     if polylines.is_empty() {
         return None;
     }
     let sparse = !group.kind.is_solid() && !group.bridge;
-    let flow = if sparse { area.flow } else { area.flow.with_spacing(spacing as f32) };
+    let flow = if sparse { group.flow } else { group.flow.with_spacing(spacing as f32) };
     let like = Path::new(
-        area.role,
+        group.role,
         Polyline::default(),
         flow.mm3_per_mm(),
         flow.width,
-        area.flow.height,
+        group.flow.height,
     );
+    let like = Path { can_reverse: group.pattern != Pattern::Grid, ..like };
     let mut paths = Vec::new();
     crate::extrusion::append_paths(&mut paths, polylines, &like);
     let entities = paths.into_iter().map(Entity::Path).collect();
-    Some(Collection { entities, no_sort: monotonic })
+    Some(Collection { entities, no_sort: group.pattern == Pattern::Monotonic })
+}
+
+/// `Fill::fill_surface()` for lines of one width, and their spacing.
+pub(crate) fn polylines(area: &ExPolygon, group: &Group, phase: &Phase) -> (Polylines, f64) {
+    let Group { pattern, bridge_angle, spacing, .. } = *group;
+    let Phase { angle, origin, odd, print_z } = *phase;
+    let density = group.density_of_one();
+    let anchors = connect::Anchors::usual(spacing);
+    match pattern {
+        Pattern::Grid => {
+            // Every layer has both directions.
+            let angle = rectilinear::direction(angle, bridge_angle, false);
+            let lines = grid::Lines { angle, origin, spacing, density, anchors };
+            let mut out = grid::fill(area, &lines).unwrap_or_default();
+            if odd {
+                out.iter_mut().for_each(|line| line.points.reverse());
+            }
+            (out, spacing)
+        }
+        Pattern::Gyroid => {
+            let waves = gyroid::Waves { angle, print_z, spacing, density, anchors };
+            let inside = offset_ex(area, scale(-0.5 * spacing) as f32);
+            (inside.iter().flat_map(|area| gyroid::fill(area, &waves)).collect(), spacing)
+        }
+        _ => {
+            let angle = rectilinear::direction(angle, bridge_angle, odd);
+            let monotonic = pattern == Pattern::Monotonic;
+            let lines =
+                rectilinear::Lines { angle, origin, spacing, density, connect: true, monotonic };
+            rectilinear::fill(area, &lines).unwrap_or_default()
+        }
+    }
 }

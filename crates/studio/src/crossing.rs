@@ -2,8 +2,8 @@
 //! Whether a line crosses itself: Bambu Studio v02.09.02.62, `EdgeGrid::Grid` of
 //! src/libslic3r/EdgeGrid.cpp and `segments_intersect()` of Geometry.hpp (Prusa Research,
 //! Bambu Lab and contributors).
+use crate::edge_grid::passed;
 use clipper6::{BoundingBox, Line, Point};
-use std::cmp::Ordering;
 use std::collections::HashMap;
 
 /// Largest block, in bytes, that macOS fills with zeros when it is freed.
@@ -25,47 +25,6 @@ fn after_free(points: &[Point]) -> Vec<Point> {
     }
     if size <= CLEARED_WHEN_FREED {
         out.iter_mut().skip(2).for_each(|point| *point = Point::default());
-    }
-    out
-}
-
-/// Cells of `size` that a line passes, relative to the origin of the grid.
-fn passed(a: Point, b: Point, size: i32) -> Vec<(i32, i32)> {
-    let (mut x, mut y) = (a.x / size, a.y / size);
-    let last = (b.x / size, b.y / size);
-    let mut out = vec![(x, y)];
-    let (dx, dy) = (i64::from((b.x - a.x).abs()), i64::from((b.y - a.y).abs()));
-    let (right, up) = (a.x < b.x, a.y < b.y);
-    let to_side = |v: i32, cell: i32, onwards: bool| {
-        i64::from(if onwards { (cell + 1) * size - v } else { v - cell * size })
-    };
-    let (step_x, step_y) = (dy * i64::from(size), dx * i64::from(size));
-    let mut ex = to_side(a.x, x, right) * dy;
-    let mut ey = to_side(a.y, y, up) * dx;
-    while (x, y) != last {
-        let (across, along) = match ex.cmp(&ey) {
-            Ordering::Less => (true, false),
-            Ordering::Greater => (false, true),
-            // A corner. Lower edges belong to the cell.
-            Ordering::Equal => match (right, up) {
-                (true, true) => (true, true),
-                (true, false) => (true, false),
-                (false, true) => (false, true),
-                (false, false) => (dx > 0, dy > 0),
-            },
-        };
-        (ex, ey) = match (across, along) {
-            (true, true) => (step_x, step_y),
-            (true, false) => (step_x, ey - ex),
-            _ => (ex - ey, step_y),
-        };
-        if across {
-            x += if right { 1 } else { -1 };
-        }
-        if along {
-            y += if up { 1 } else { -1 };
-        }
-        out.push((x, y));
     }
     out
 }

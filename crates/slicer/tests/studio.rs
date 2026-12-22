@@ -1,14 +1,16 @@
 //! Plans whose paths come from Bambu Studio's own algorithms.
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::procedures::{Expansion, FirmwarePolicy, Procedure, Procedures};
-use slicer::{Action, MoveKind, Planning, Report, Routing, Slicer};
+use slicer::{Action, MoveKind, Planning, Report, Routing, Slicer, SparsePattern, Strength};
 use std::sync::atomic::AtomicBool;
 
 #[path = "studio/architecture.rs"]
 mod architecture;
 #[path = "studio/prints.rs"]
 mod prints;
-use prints::{plan_for_x1_carbon, plan_with_templates, planning, plate_with, strength, x1_carbon};
+use prints::{
+    plan_for_x1_carbon, plan_with_templates, planning, plate_with, standard, strength, x1_carbon,
+};
 
 /// The motion from the first deposit to the last, each line with the feed that it has.
 fn motion(listing: &str) -> Vec<String> {
@@ -88,7 +90,7 @@ fn density_changes_only_what_reads_it() {
 /// With the replay of the listing.
 fn slice_for_x1_carbon(plate: &Plate, layer_height: f32, planning: Planning) -> Report {
     let engine = Slicer::default();
-    let plan = plan_for_x1_carbon(&engine, plate, layer_height, planning).with_replay();
+    let plan = plan_for_x1_carbon(&engine, plate, standard(), layer_height, planning).with_replay();
     engine.slice(plan, &AtomicBool::new(false)).unwrap()
 }
 
@@ -107,9 +109,9 @@ fn listing_equals_that_of_bambu_studio() {
 }
 
 /// Everything that the printer runs.
-fn executable(name: &str, stl: &[u8]) -> String {
+fn executable(name: &str, stl: &[u8], strength: Strength) -> String {
     let engine = Slicer::default();
-    let plan = plan_with_templates(&engine, &plate_with(name, stl), true);
+    let plan = plan_with_templates(&engine, &plate_with(name, stl), strength, true);
     let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
     assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
     let checks = r.checks().unwrap();
@@ -124,7 +126,7 @@ fn executable(name: &str, stl: &[u8]) -> String {
 #[test]
 fn executable_part_equals_that_of_bambu_studio() {
     let same = |name: &str, stl: &[u8], theirs: &str| {
-        let ours = executable(name, stl);
+        let ours = executable(name, stl, standard());
         for (i, (ours, theirs)) in ours.lines().zip(theirs.lines()).enumerate() {
             assert_eq!(ours, theirs, "{name}, line {}", i + 1);
         }
@@ -132,6 +134,26 @@ fn executable_part_equals_that_of_bambu_studio() {
     };
     same("joint", include_bytes!("studio/joint.stl"), include_str!("studio/joint.gcode"));
     same("sparse", include_bytes!("studio/sparse.stl"), include_str!("studio/sparse.gcode"));
+}
+
+/// `studio/grid.gcode` and `studio/gyroid.gcode` have the sparse infill that Bambu Studio
+/// 02.09.02.62 writes for `joint` with these patterns at 45 degrees.
+#[test]
+fn patterns_equal_those_of_bambu_studio() {
+    let same = |sparse_pattern, theirs: &str| {
+        let strength = Strength { sparse_pattern, infill_degrees: 45, ..standard() };
+        let listing = executable("joint", include_bytes!("studio/joint.stl"), strength);
+        let mut sparse = false;
+        let ours = listing.lines().filter(|line| {
+            if line.starts_with("; FEATURE: ") || line.starts_with("; CHANGE_LAYER") {
+                sparse = line.ends_with("Sparse infill");
+            }
+            sparse && !line.starts_with("M73")
+        });
+        assert!(ours.eq(theirs.lines()), "{sparse_pattern:?}");
+    };
+    same(SparsePattern::Grid, include_str!("studio/grid.gcode"));
+    same(SparsePattern::Gyroid, include_str!("studio/gyroid.gcode"));
 }
 
 /// Studio leaves out a feed in the same whole mm/min as the last.

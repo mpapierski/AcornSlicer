@@ -29,11 +29,11 @@ pub struct Lines {
 }
 
 /// `Fill::_infill_direction()`: that of a bridge, or 90 degrees apart on successive layers.
-pub fn direction(angle: f32, bridge_angle: f64, layer: usize) -> f32 {
+pub fn direction(angle: f32, bridge_angle: f64, odd: bool) -> f32 {
     let angle = if bridge_angle >= 0. {
         bridge_angle as f32
     } else {
-        angle + if layer & 1 == 1 { (PI / 2.) as f32 } else { 0. }
+        angle + if odd { (PI / 2.) as f32 } else { 0. }
     };
     angle + (PI / 2.) as f32
 }

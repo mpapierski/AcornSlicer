@@ -60,7 +60,6 @@ pub(crate) fn supports(planning: &Planning, strength: &Strength) -> bool {
         && p.sequence == crate::Sequence::ByLayer
         && p.travel == crate::Travel::Direct
         && strength.walls > 0
-        && (1..100).contains(&strength.density.percent())
         && strength.infill_connections == crate::InfillConnections::Studio
 }
 
@@ -240,6 +239,8 @@ pub(crate) struct Object {
     pub fills: FillBranch,
     pub seams: SeamBranch,
     pub standing: Port<Standing>,
+    /// Whether there is sparse infill, on any layer that has room for it.
+    pub sparse: bool,
 }
 
 impl Object {
@@ -272,6 +273,7 @@ impl Object {
         );
         let seams = SeamBranch::build(mesh, slices, &walls, &places, &lines, widths, reads);
         let standing = brim::standing(mesh, slices);
-        Self { places, islands: slices.outlines.clone(), walls, surfaces, fills, seams, standing }
+        let sparse = strength.density.percent() > 0;
+        Self { places, islands: slices.outlines.clone(), walls, surfaces, fills, seams, standing, sparse }
     }
 }

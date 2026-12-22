@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Bridges of solid infill over sparse infill: Bambu Studio v02.09.02.62,
 //! `PrintObject::bridge_over_infill()` (Prusa Research, Bambu Lab and contributors). For
-//! rectilinear sparse infill, one material and one nozzle.
+//! one material and one nozzle.
 //!
 //! The bridges are thicker than a layer, so those of a layer keep clear of the ones just
 //! below. `clusters()` names the layers that have to be worked on in turn, and `depth()` those
@@ -9,7 +9,7 @@
 use crate::aabb_lines::UnitLineTree;
 use crate::expansion::sort_by;
 use crate::fill::group::{Choice, Flows, groups};
-use crate::fill::{Group, rectilinear};
+use crate::fill::{self, Group, Phase};
 use crate::surfaces::{self, Kind, Surface, of_kinds, polygons, remove_kinds};
 use crate::{Flow, scale};
 use clipper6::ex_polygon::to_polygons;
@@ -38,6 +38,14 @@ pub struct Layer<'a> {
     /// Height of its top, mm.
     pub print_z: f64,
     pub solid: Flow,
+    /// Sparse infill without gaps holds like solid infill.
+    pub dense: bool,
+}
+
+impl Layer<'_> {
+    fn is_hollow(&self, kind: Kind) -> bool {
+        kind == Kind::InternalVoid || kind == Kind::Internal && !self.dense
+    }
 }
 
 /// `CandidateSurface`: solid infill that becomes a bridge.
@@ -60,7 +68,7 @@ impl Hash for Bridge {
 pub fn candidates(layer: &Layer, lower: &Layer) -> Vec<Bridge> {
     let spacing = f64::from(layer.solid.scaled_spacing());
     let times = |factor: f64| (factor * spacing) as f32;
-    let solid = lower.surfaces.iter().filter(|s| s.kind != Kind::Internal);
+    let solid = lower.surfaces.iter().filter(|s| s.kind != Kind::Internal || lower.dense);
     let solid: Vec<_> = solid.map(|s| &s.expolygon).collect();
     let solid = expand(&shrink(&polygons(&solid), times(1.)), times(4.));
     let unsupported = shrink(&closing(&to_polygons(lower.fill), TINY, TINY), times(3.));
@@ -91,34 +99,18 @@ pub fn candidates(layer: &Layer, lower: &Layer) -> Vec<Bridge> {
 pub fn sparse_lines(
     surfaces: &[Surface],
     lower: Option<&[Surface]>,
-    index: usize,
     flows: &Flows,
     choice: &Choice,
-    settings: &crate::fill::Settings,
+    phase: &Phase,
 ) -> Polylines {
-    lines_of_groups(&groups(surfaces, lower, &[], flows, choice), index, settings)
+    lines_of_groups(&groups(surfaces, lower, &[], flows, choice), phase)
 }
 
 /// The same for a layer whose fills are already grouped.
-pub fn lines_of_groups(
-    groups: &[Group],
-    index: usize,
-    settings: &crate::fill::Settings,
-) -> Polylines {
-    let mut out = Polylines::new();
-    for group in groups.iter().filter(|group| group.kind == Kind::Internal) {
-        let lines = rectilinear::Lines {
-            angle: rectilinear::direction(settings.angle, group.bridge_angle, index),
-            origin: settings.origin,
-            spacing: group.spacing,
-            density: (0.01 * f64::from(group.density)) as f32,
-            connect: true,
-            monotonic: false,
-        };
-        let filled = group.areas.iter().filter_map(|area| rectilinear::fill(area, &lines).ok());
-        out.extend(filled.flat_map(|(polylines, _)| polylines));
-    }
-    out
+pub fn lines_of_groups(groups: &[Group], phase: &Phase) -> Polylines {
+    let sparse = groups.iter().filter(|group| group.kind == Kind::Internal);
+    let areas = sparse.flat_map(|group| group.areas.iter().map(move |area| (area, group)));
+    areas.flat_map(|(area, group)| fill::polylines(area, group, phase).0).collect()
 }
 
 /// Layers whose bridges may meet, in the order in which they have to be expanded. `layers`
@@ -164,8 +156,7 @@ fn deep_infill<'a>(layers: impl Iterator<Item = &'a Layer<'a>>) -> Polygons {
     let (mut sparse, mut solid) = (ExPolygons::new(), ExPolygons::new());
     for layer in layers {
         for s in layer.surfaces {
-            let hollow = matches!(s.kind, Kind::Internal | Kind::InternalVoid);
-            if hollow { &mut sparse } else { &mut solid }.push(s.expolygon.clone());
+            if layer.is_hollow(s.kind) { &mut sparse } else { &mut solid }.push(s.expolygon.clone());
         }
     }
     let joined = |areas: &ExPolygons| closing_ex_expolygons(&union_ex(areas), TINY);

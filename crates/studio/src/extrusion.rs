@@ -52,6 +52,8 @@ pub struct Path {
     pub no_extrusion: bool,
     /// `cfFloatingVerticalShell`: hangs over sparse infill.
     pub floating: bool,
+    /// Whether it may be printed from its end on.
+    pub can_reverse: bool,
     /// In mm/s where `speed` has eased a jump, or zero.
     pub smooth_speed: f64,
     /// Arcs and straight parts; empty until they are fitted.
@@ -60,7 +62,8 @@ pub struct Path {
 
 impl Hash for Path {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (&self.polyline, self.role, self.no_extrusion, self.floating, &self.fitting).hash(h);
+        (&self.polyline, self.role, &self.fitting).hash(h);
+        [self.no_extrusion, self.floating, self.can_reverse].hash(h);
         [self.mm3_per_mm, self.overhang_degree, self.smooth_speed].map(f64::to_bits).hash(h);
         [self.width, self.height].map(f32::to_bits).hash(h);
     }
@@ -77,6 +80,7 @@ impl Path {
             overhang_degree: 0.,
             no_extrusion: false,
             floating: false,
+            can_reverse: true,
             smooth_speed: 0.,
             fitting: Vec::new(),
         }
@@ -289,7 +293,11 @@ impl Entity {
     }
 
     fn can_reverse(&self) -> bool {
-        !matches!(self, Self::Collection(Collection { no_sort: true, .. }))
+        match self {
+            Self::Path(path) => path.can_reverse,
+            Self::Collection(c) => !c.no_sort,
+            Self::Multi(_) | Self::Loop(_) => true,
+        }
     }
 
     fn reverse(&mut self) {

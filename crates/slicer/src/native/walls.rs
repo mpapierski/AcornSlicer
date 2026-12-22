@@ -34,6 +34,8 @@ struct Generate {
     classic: ClassicSettings,
     overhang_speeds: bool,
     gap_fill: bool,
+    /// Without it a hollow part has no gap fill inside its last wall.
+    sparse_infill: bool,
     overlap_percent: u8,
     resolution_um: u32,
     /// Width of sparse infill, which decides how far the fill reaches under a single top wall.
@@ -72,7 +74,7 @@ impl Stage for Generate {
             overhang_speeds: self.overhang_speeds,
             gap_fill: self.gap_fill,
             shortest_gap: mm(self.classic.filter_out_gap_fill_um),
-            sparse_infill: true,
+            sparse_infill: self.sparse_infill,
             sparse_width: mm(self.sparse_um.unwrap_or(0)),
             infill_overlap: f64::from(self.overlap_percent),
             resolution: mm(self.resolution_um),
@@ -152,6 +154,7 @@ impl WallBranch {
             },
             overhang_speeds: speed.overhang_wall_mm_s.is_some(),
             gap_fill: speed.gap_mm_s > 0,
+            sparse_infill: strength.density.percent() > 0,
             overlap_percent: planning.infill_overlap_percent,
             resolution_um,
             sparse_um: opens.then_some(widths.lines.sparse_um),
@@ -167,7 +170,7 @@ impl WallBranch {
         reads.lines(&perimeters.node, planning.bead_shape, |first| {
             let mut keys = vec![
                 Walls, SingleTopWall, ThinWalls, GapFilter, GapSpeed, OverhangWallSpeed,
-                InfillOverlap, WallResolution,
+                InfillOverlap, WallResolution, Infill,
             ];
             if opens {
                 keys.extend([TopAreaThreshold, SparseWidth]);

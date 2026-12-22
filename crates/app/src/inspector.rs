@@ -1902,6 +1902,8 @@ fn setting_sources(
             }
             profiles::OptionKey::ThinWalls => b.overrides.detect_thin_wall.is_some(),
             profiles::OptionKey::GapFilter => b.overrides.filter_out_gap_fill_um.is_some(),
+            profiles::OptionKey::SparsePattern => b.overrides.sparse_pattern.is_some(),
+            profiles::OptionKey::InfillDirection => b.overrides.infill_degrees.is_some(),
             profiles::OptionKey::InfillConnectionLength => b.overrides.infill_connections.is_some(),
             TopLayers => b.overrides.top_layers.is_some(),
             BottomLayers => b.overrides.bottom_layers.is_some(),

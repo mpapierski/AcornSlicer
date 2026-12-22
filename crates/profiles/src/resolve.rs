@@ -473,6 +473,8 @@ impl Registry {
                 | TopLayers
                 | BottomLayers
                 | Infill
+                | SparsePattern
+                | InfillDirection
                 | WallSpeed
                 | InnerWallSpeed
                 | FirstLayerSpeed

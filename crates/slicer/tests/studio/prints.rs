@@ -125,12 +125,23 @@ pub fn x1_carbon() -> Planning {
     p
 }
 
+/// Those of the same profile.
+pub fn standard() -> Strength {
+    Strength { walls: 2, top_layers: 5, bottom_layers: 3, ..strength(15) }
+}
+
 /// With the X1 Carbon's bed.
-pub fn plan_for_x1_carbon(engine: &Slicer, plate: &Plate, layer_height: f32, planning: Planning) -> Plan {
+pub fn plan_for_x1_carbon(
+    engine: &Slicer,
+    plate: &Plate,
+    strength: Strength,
+    layer_height: f32,
+    planning: Planning,
+) -> Plan {
     engine.plan_in_area(
         plate,
         SliceSettings { layer_height, first_layer_height: 0.2 },
-        Strength { walls: 2, top_layers: 5, bottom_layers: 3, ..strength(15) },
+        strength,
         &Default::default(),
         planning,
         slicer::PrintArea {
@@ -148,7 +159,12 @@ pub fn plate_with(name: &str, stl: &[u8]) -> Plate {
 }
 
 /// With short templates around the layers.
-pub fn plan_with_templates(engine: &Slicer, plate: &Plate, time_lapse: bool) -> Plan {
+pub fn plan_with_templates(
+    engine: &Slicer,
+    plate: &Plate,
+    strength: Strength,
+    time_lapse: bool,
+) -> Plan {
     let mut planning = x1_carbon();
     let job = &mut planning.job;
     job.thermal = slicer::ThermalSettings { first_nozzle_c: 220, nozzle_c: 220, first_bed_c: 55, bed_c: 55 };
@@ -188,5 +204,5 @@ pub fn plan_with_templates(engine: &Slicer, plate: &Plate, time_lapse: bool) -> 
         hooks: hooks.map(|(name, source)| Procedure::new(name, "Test", source)).into(),
         ..Default::default()
     };
-    plan_for_x1_carbon(engine, plate, 0.2, planning).with_procedures(procedures)
+    plan_for_x1_carbon(engine, plate, strength, 0.2, planning).with_procedures(procedures)
 }

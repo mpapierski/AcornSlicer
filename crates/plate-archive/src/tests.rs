@@ -250,6 +250,13 @@ fn installed_archive_refuses_unreviewed_profiles_and_placements() {
         modified.overrides.capture(key, &changed);
         assert!(build(&registry, &modified, &plate).contains("monotonic bottom"));
     }
+    for (key, value) in [(OptionKey::SparsePattern, 1.), (OptionKey::InfillDirection, 45.)] {
+        let mut modified = job.clone();
+        let mut changed = opts;
+        key.set(&mut changed, value);
+        modified.overrides.capture(key, &changed);
+        assert!(build(&registry, &modified, &plate).contains("rectilinear infill"));
+    }
     for speed in [0., 11.] {
         let mut unsafe_job = job.clone();
         let mut unsafe_opts = opts;

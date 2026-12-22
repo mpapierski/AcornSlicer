@@ -9,7 +9,7 @@ use clipper6::multi_point::{remove_duplicate_points, rotate};
 use clipper6::polygon::{remove_small, remove_sticks_all};
 use clipper6::sort::std_sort;
 use clipper6::{
-    BoundingBox, DEFAULT_MITER_LIMIT, ExPolygon, JoinType, Point, Polygons, SCALED_EPSILON,
+    BoundingBox, DEFAULT_MITER_LIMIT, ExPolygon, JoinType, Point, Polygon, Polygons, SCALED_EPSILON,
     offset_with,
 };
 
@@ -146,6 +146,25 @@ impl Outlines {
         ends.append(&mut connections);
         ends.iter_mut().for_each(|p| _ = remove_duplicate_points(&mut p.points));
         Self { area, contours: ends, outer }
+    }
+
+    /// The contours that end the lines, and those that connect them.
+    pub fn contours(&self) -> &Polygons {
+        &self.contours
+    }
+
+    pub fn rotated(&self, angle: f32) -> Self {
+        let turned = |polygon: &Polygon| {
+            let mut polygon = polygon.clone();
+            rotate(&mut polygon.points, f64::from(angle));
+            polygon
+        };
+        let holes = self.area.holes.iter().map(turned).collect();
+        Self {
+            area: ExPolygon { contour: turned(&self.area.contour), holes },
+            contours: self.contours.iter().map(turned).collect(),
+            outer: self.outer,
+        }
     }
 
     /// Whether not a single line fits.

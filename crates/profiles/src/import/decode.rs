@@ -593,6 +593,10 @@ impl Reader<'_> {
             .unwrap_or(0),
             read(OverhangFull, "overhang_4_4_speed", "filament_overhang_4_4_speed")?.unwrap_or(0),
         ];
+        if enabled && unsupported == Some(0) {
+            // Studio goes as fast as the filament flows.
+            self.meta.diagnostics.push("Unsupported overhang speed of 0 · no slowdown".into());
+        }
         Ok(OverhangSpeeds {
             bridge_mm_s,
             unsupported_mm_s: unsupported.filter(|&v| enabled && v > 0),
@@ -720,6 +724,8 @@ impl Reader<'_> {
             (TopLayers, "top_shell_layers"),
             (BottomLayers, "bottom_shell_layers"),
             (Infill, "sparse_infill_density"),
+            (SparsePattern, "sparse_infill_pattern"),
+            (InfillDirection, "infill_direction"),
             (WallSpeed, "outer_wall_speed"),
             (InnerWallSpeed, "inner_wall_speed"),
             (FirstLayerSpeed, "initial_layer_speed"),
@@ -769,6 +775,18 @@ impl Reader<'_> {
             bottom_layers: n(self.number("bottom_shell_layers", 0, 1.)?.unwrap_or(3))?,
             density: slicer::Density::new(n(self.number("sparse_infill_density", 0, 1.)?.unwrap_or(15))?)
                 .ok_or("Invalid density")?,
+            // The stock processes have a grid at 45 degrees. They still get the lines along the
+            // axes that the reference prints were made with.
+            sparse_pattern: match self.text("sparse_infill_pattern", 0).as_deref() {
+                Some("gyroid") => slicer::SparsePattern::Gyroid,
+                Some("grid" | "zig-zag" | "rectilinear") | None => slicer::SparsePattern::Rectilinear,
+                Some(pattern) => {
+                    let message = format!("Unsupported sparse infill pattern · {pattern}");
+                    self.meta.diagnostics.push(message);
+                    slicer::SparsePattern::Rectilinear
+                }
+            },
+            infill_degrees: 0,
             infill_connections: Default::default(),
         };
         let line_width = self.number("line_width", 0, 1000.)?;

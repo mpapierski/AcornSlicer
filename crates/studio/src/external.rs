@@ -367,7 +367,7 @@ pub fn process(
     surfaces: &[Surface],
     flows: &Flows,
     walls: u32,
-    min_sparse_area: f64,
+    min_sparse_area: Option<f64>,
 ) -> Vec<Surface> {
     let [outer, inner, solid] =
         [flows.external, flows.inner, flows.solid].map(|flow| flow.scaled_spacing());
@@ -394,9 +394,9 @@ pub fn process(
     let tops = expand_merge(tops, &mut zones, closing_radius);
 
     let [mut shells, sparse] = [0, 1].map(|i| std::mem::take(&mut zones[i].areas));
-    let min_area = scale(scale(min_sparse_area));
+    let min_area = min_sparse_area.map(|area| scale(scale(area)));
     let (small, sparse): (Vec<_>, Vec<_>) =
-        sparse.into_iter().partition(|ex| ex.area() <= min_area);
+        sparse.into_iter().partition(|ex| min_area.is_some_and(|min| ex.area() <= min));
     if !small.is_empty() {
         shells = union_ex_both(&shells, &small);
     }

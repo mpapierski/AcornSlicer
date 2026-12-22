@@ -202,6 +202,9 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
     }) {
         return Err("The X1C profile requires monotonic bottom and sub-top fill, monotonic top lines and a minimum sparse infill area of 15 mm²".into());
     }
+    if (o.strength.sparse_pattern, o.strength.infill_degrees) != Default::default() {
+        return Err("The X1C profile requires rectilinear infill along the axes".into());
+    }
     if p.vertical_shell != slicer::VerticalShell::Enabled {
         return Err("The X1C profile requires vertical shell reinforcement".into());
     }

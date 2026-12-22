@@ -16,6 +16,7 @@ pub mod brim;
 pub mod cooling;
 mod clip2;
 mod crossing;
+mod edge_grid;
 pub mod elephant_foot;
 pub mod estimate;
 pub mod expansion;

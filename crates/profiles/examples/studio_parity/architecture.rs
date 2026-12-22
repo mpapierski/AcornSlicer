@@ -39,13 +39,15 @@ const CACHE_BYTES: usize = 3 << 30;
 const DECIDE_LATE: [&str; 5] =
     ["Print order", "Travel moves", "Path speeds", "Layer G-code", "Part fan"];
 
-/// Settings and what they are multiplied by.
-const EDITS: [(OptionKey, f32); 12] = [
+/// Settings and what they are multiplied by, or their new value if they are zero.
+const EDITS: [(OptionKey, f32); 14] = [
     (OptionKey::WallSpeed, 0.75),
     (OptionKey::InnerWallSpeed, 0.75),
     (OptionKey::InfillSpeed, 0.75),
     (OptionKey::TravelSpeed, 0.8),
     (OptionKey::Infill, 2.),
+    (OptionKey::SparsePattern, 2.),
+    (OptionKey::InfillDirection, 45.),
     (OptionKey::OuterAccel, 0.8),
     (OptionKey::TravelAccel, 0.8),
     (OptionKey::MinLayerTime, 2.),
@@ -294,7 +296,7 @@ impl Case<'_> {
         for (key, factor) in EDITS {
             let mut options = self.resolved.options;
             let from = key.get(&options);
-            key.set(&mut options, from * factor);
+            key.set(&mut options, if from == 0. { factor } else { from * factor });
             let to = key.get(&options);
             if to == from {
                 return Err(format!("{key:?} stays {from}"));

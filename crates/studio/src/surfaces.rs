@@ -137,7 +137,8 @@ pub fn clip(typed: &[Surface], fill: &[ExPolygon]) -> Vec<Surface> {
     out
 }
 
-/// `LayerRegion::prepare_fill_surfaces()`: sparse areas up to `min_area` mm² become solid.
+/// `LayerRegion::prepare_fill_surfaces()`: sparse areas up to `min_area` mm² become solid, if
+/// there is any sparse infill.
 pub fn fill_small_areas(surfaces: &mut [Surface], min_area: f64) {
     let min_area = scale(scale(min_area));
     for s in surfaces.iter_mut().filter(|s| s.kind == Kind::Internal) {

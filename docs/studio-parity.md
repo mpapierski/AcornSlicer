@@ -107,6 +107,25 @@ either:
 Studio refuses to slice some parts of the last two sets. These do not count.
 Of the 13 among the shapes at the limits, none passes our checks either.
 
+### Other settings
+
+Nor are the ports fitted to the configuration. They read Studio's settings, so
+other ones have to give Studio's listings, too. We [compare](#check-it) 507 of
+them on four small parts: every process and material that Studio has for the
+X1 Carbon with each of its nozzles, and 142 edits of the configuration, from the
+number of walls to the pattern of the infill.
+
+**503 are equal, byte for byte.** The other four do not get as far: our checks
+refuse to retract as fast as SUNLU Wood PLA wants to, with any of three nozzles,
+and to travel on the first layer with an acceleration of 0. 18 of the 507 have
+infill of another pattern, density or direction. Those are equal for all 107
+parts of the corpus, too.
+
+One thing differs on purpose: Studio's processes have a grid at 45° for sparse
+infill, and the fixtures were made with lines along the axes. Imported processes
+give those lines. **Infill pattern** and **Infill direction** in the settings of
+the job or of an object give the grid, and it equals Studio's.
+
 ### Check it
 
 ```sh
@@ -129,6 +148,15 @@ memory that it has freed. For 90 of the 107 cases the reference is what the
 installed app wrote. The [oracle](../crates/studio/oracle/README.md) has the
 patches, the build and `corpus.py`, which checks both statements.
 
+```sh
+cargo run --release -p profiles --example studio_parity -- CORPUS --settings STUDIO_DEFINED
+```
+
+makes the sweep over [other settings](#other-settings) with four small parts, or
+with those of `--parts`. `STUDIO_DEFINED` is the program that wrote the
+reference. `--only` picks settings by a part of their name. The edits are in
+`crates/profiles/examples/studio_parity/settings.txt`.
+
 `scripts/compare-studio-templates.py DIR` compares only the lines that the
 printer's G-code templates give, in the listings that `--write DIR` saved. It
 expects all 221,627 of them to be the same and leaves out the progress of the
@@ -136,7 +164,8 @@ time estimator.
 
 `crates/slicer/tests/studio.rs` slices three small parts of our own and
 expects what Studio wrote for them. For two of them, with short templates,
-that is the whole executable block.
+that is the whole executable block. One also has the sparse infill of a grid and
+of gyroids.
 
 `crates/studio/examples/parity.rs` gives each algorithm the state that
 Studio had and compares the results bit by bit. It reads the dumps that
@@ -160,7 +189,7 @@ It does not read Studio's listings. It fails if one of these does not hold:
 - The listing and the key and output of every stage are the same with 1, 3
   and all threads, and in a fresh process.
 - After an edit, reused and recomputed stages together equal a cold slice.
-  Undoing the edit recomputes nothing. The edits are twelve settings, a box
+  Undoing the edit recomputes nothing. The edits are 14 settings, a box
   added to the mesh and a move of one of two parts.
 - The move runs none of the stages that make the paths of a part.
 - No stage gives the same output again because of settings that it does not

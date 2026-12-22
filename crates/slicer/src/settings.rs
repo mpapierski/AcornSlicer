@@ -1,5 +1,5 @@
 //! Typed effective settings shared by native presets, vendor adapters and job overrides.
-use crate::{Density, InfillConnections, Planning, Strength, TopPattern};
+use crate::{Density, InfillConnections, Planning, SparsePattern, Strength, TopPattern};
 use mesh::SliceSettings;
 
 /// Numeric settings, in slicer units, before per-object overrides.
@@ -63,6 +63,8 @@ pub enum OptionKey {
     BedDepth,
     Walls,
     Infill,
+    SparsePattern,
+    InfillDirection,
     TopLayers,
     BottomLayers,
     Diameter,
@@ -124,7 +126,7 @@ pub enum OptionKey {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 96] = [
+    pub const ALL: [OptionKey; 98] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -164,6 +166,8 @@ impl OptionKey {
         OptionKey::TopLayers,
         OptionKey::BottomLayers,
         OptionKey::Infill,
+        Self::SparsePattern,
+        Self::InfillDirection,
         Self::InfillConnectionLength,
         OptionKey::Diameter,
         OptionKey::Multiplier,
@@ -361,6 +365,12 @@ impl OptionKey {
             OptionKey::TopLayers => f32::from(o.strength.top_layers),
             OptionKey::BottomLayers => f32::from(o.strength.bottom_layers),
             OptionKey::Infill => f32::from(o.strength.density.percent()),
+            Self::SparsePattern => match o.strength.sparse_pattern {
+                SparsePattern::Rectilinear => 0.,
+                SparsePattern::Grid => 1.,
+                SparsePattern::Gyroid => 2.,
+            },
+            Self::InfillDirection => o.strength.infill_degrees.into(),
             OptionKey::LayerHeight => o.slice.layer_height,
             OptionKey::FirstLayerHeight => o.slice.first_layer_height,
             OptionKey::BedWidth => o.bed_size[0],
@@ -534,6 +544,14 @@ impl OptionKey {
             OptionKey::TopLayers => o.strength.top_layers = v as u8,
             OptionKey::BottomLayers => o.strength.bottom_layers = v as u8,
             OptionKey::Infill => o.strength.density = Density::new((v as u8).min(100)).unwrap(),
+            Self::SparsePattern => {
+                o.strength.sparse_pattern = match v.round() as u8 {
+                    1 => SparsePattern::Grid,
+                    2 => SparsePattern::Gyroid,
+                    _ => SparsePattern::Rectilinear,
+                }
+            }
+            Self::InfillDirection => o.strength.infill_degrees = v.round() as u16,
             OptionKey::LayerHeight => o.slice.layer_height = v,
             OptionKey::FirstLayerHeight => o.slice.first_layer_height = v,
             OptionKey::BedWidth => o.bed_size[0] = v,

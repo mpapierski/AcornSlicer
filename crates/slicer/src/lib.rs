@@ -129,12 +129,27 @@ impl Density {
     }
 }
 
+/// `sparse_infill_pattern`
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+pub enum SparsePattern {
+    /// Lines one way, across those of the layer below. Studio also calls them zig-zag.
+    #[default]
+    Rectilinear,
+    /// Lines both ways on every layer. Only Studio's order knows this and the next.
+    Grid,
+    Gyroid,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Strength {
     pub walls: u8,
     pub top_layers: u8,
     pub bottom_layers: u8,
     pub density: Density,
+    /// Solid infill does not follow it, nor does infill without gaps.
+    pub sparse_pattern: SparsePattern,
+    /// Of all infill but bridges, on the first layer. Only Studio's order knows it.
+    pub infill_degrees: u16,
     pub infill_connections: InfillConnections,
 }
 impl Default for Strength {
@@ -144,6 +159,8 @@ impl Default for Strength {
             top_layers: 3,
             bottom_layers: 3,
             density: Density(15),
+            sparse_pattern: SparsePattern::default(),
+            infill_degrees: 0,
             infill_connections: InfillConnections::default(),
         }
     }
@@ -155,6 +172,8 @@ pub struct Overrides {
     pub top_layers: Option<u8>,
     pub bottom_layers: Option<u8>,
     pub density: Option<Density>,
+    pub sparse_pattern: Option<SparsePattern>,
+    pub infill_degrees: Option<u16>,
     pub infill_connections: Option<InfillConnections>,
     pub vertical_shell: Option<VerticalShell>,
     pub detect_narrow_internal_solid_infill: Option<bool>,
@@ -224,6 +243,8 @@ impl Overrides {
             top_layers: self.top_layers.unwrap_or(default.top_layers),
             bottom_layers: self.bottom_layers.unwrap_or(default.bottom_layers),
             density: self.density.unwrap_or(default.density),
+            sparse_pattern: self.sparse_pattern.unwrap_or(default.sparse_pattern),
+            infill_degrees: self.infill_degrees.unwrap_or(default.infill_degrees),
             infill_connections: self.infill_connections.unwrap_or(default.infill_connections),
         }
     }
@@ -2093,7 +2114,7 @@ impl Slicer {
                     ]);
                 }
                 if planning.reduce_infill_retraction {
-                    keys.push(InnerWidth);
+                    keys.extend([InnerWidth, Infill]);
                 }
                 reads.bind(&travels.stage, keys);
                 reads.bind(&travels.moves.node, [RetractDistance, RetractSpeed, MinTravel]);

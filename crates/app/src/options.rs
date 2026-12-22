@@ -143,6 +143,8 @@ impl OptionEditor for OptionKey {
             Self::SingleFirstWall => field("One wall on layer one", "", 1., 0., 1., 0),
             Self::MonotonicSubTop => field("Monotonic sub-top", "", 1., 0., 1., 0),
             Self::MonotonicBottom => field("Monotonic bottom", "", 1., 0., 1., 0),
+            Self::SparsePattern => field("Infill pattern", "", 1., 0., 2., 0),
+            Self::InfillDirection => field("Infill direction", "°", 5., 0., 360., 0),
             Self::MonotonicTop => field("Top pattern", "", 1., 0., 2., 0),
             Self::MinimumSparseArea => field("Minimum sparse area", "mm²", 1., 0., 1000., 3),
             Self::TopAreaThreshold => field("Top area threshold", "%", 10., 0., 500., 0),
@@ -247,6 +249,8 @@ impl OptionEditor for OptionKey {
             | Self::MonotonicBottom
             | Self::MonotonicSubTop
             | Self::MonotonicTop
+            | Self::SparsePattern
+            | Self::InfillDirection
             | Self::GapFilter
             | OptionKey::Walls
             | OptionKey::Infill
@@ -331,6 +335,14 @@ impl OptionEditor for OptionKey {
                 slicer::TopOneWall::Off => "Off",
                 slicer::TopOneWall::All => "All tops",
                 slicer::TopOneWall::Topmost => "Topmost",
+            }
+            .to_owned();
+        }
+        if self == Self::SparsePattern {
+            return match o.strength.sparse_pattern {
+                slicer::SparsePattern::Rectilinear => "Rectilinear",
+                slicer::SparsePattern::Grid => "Grid",
+                slicer::SparsePattern::Gyroid => "Gyroid",
             }
             .to_owned();
         }

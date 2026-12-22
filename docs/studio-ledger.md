@@ -27,6 +27,7 @@ makes the comparison.
 | `FillRectilinear`, `FillMonotonic`, `FillMonotonicLineWGapFill` | `studio/fill/{scan,rectilinear,monotonic,top}.rs` | all |
 | `FillConcentricInternal`, Arachne | `studio/{fill/concentric,arachne}.rs` | all |
 | `FillFloatingConcentric` | `studio/fill/floating.rs` | 4,136 of 4,136 |
+| `FillGrid`, `FillGyroid`, `connect_infill`, `EdgeGrid` | `studio/fill/{grid,gyroid,connect}.rs`, `studio/edge_grid.rs` | [other settings](studio-parity.md#other-settings) |
 | `SeamPlacer`: visibility, candidates, alignment, placement | `studio/seam.rs` | 8,533 of 8,533 |
 | `process_layer`, `extrude_loop`, `extrude_infill`: order | `studio/order.rs` | 8,533 of 8,533 |
 | `travel_to`, `needs_retraction`, `retract`, `Wipe`, lifts | `studio/motion.rs` | 8,524 of 8,524 |
@@ -78,10 +79,9 @@ file again.
   beds, the smaller bed of a print by objects, with a skirt or with supports,
   `best_object_pos`, and the turning of long parts for a printer that moves
   the bed in Y. More parts go on our own grid.
-- **Fan for overhangs.** We import the threshold from which the fan turns up,
-  which decides how a layer slows down, but not the fan's speed. With Bambu PLA
-  Basic the fan already runs at 100%, and Studio writes nothing. For a material
-  with another speed Studio writes `M106` around such paths, and we do not.
+- **Stock infill.** The processes that come with Studio have a grid at 45°.
+  We import them as lines along the axes, which is what the fixtures have.
+  **Infill pattern** and **Infill direction** give Studio's own.
 
 ## What Studio does by accident
 
@@ -130,22 +130,24 @@ of all moves, its times and limits, the listing and the checks.
 ## Not ported
 
 These settings keep our own algorithms for the whole plate, without a message:
-print by object, sparse density of 0% or 100%, no walls, vertical shells other
-than **Enabled**, no detection of floating shells or of overhang walls, thick
-external bridges, a bridge flow or angle of your own, seams away from
-overhangs, a slice closing radius of 0 and a wall resolution of 1 µm or less.
-`supports()` in `crates/slicer/src/native.rs` decides that.
+print by object, no walls, vertical shells other than **Enabled**, no detection
+of floating shells or of overhang walls, thick external bridges, a bridge flow
+or angle of your own, seams away from overhangs, a slice closing radius of 0
+and a wall resolution of 1 µm or less. `supports()` in
+`crates/slicer/src/native.rs` decides that.
 
 Settings that the ports do not cover, such as other seams, keep our own
 algorithms for the whole plate. Of some settings below the import only says
 that they are unsupported, and the slice goes on without them: an imported
-gyroid infill prints as zig-zag. These parts of Studio have no port:
+honeycomb prints as lines. These parts of Studio have no port:
 
 - Arachne walls, supports, several materials, painted parts, negative
   volumes, spiral vase, fuzzy skin and scarf seams
 - Seams other than aligned, wall orders other than inner first
-- Infill patterns other than zig-zag, monotonic and concentric
+- Infill patterns other than lines, zig-zag, grid, gyroid, monotonic and
+  concentric, and infill with several lines side by side or combined over layers
 - Brims other than automatic
+- An overhang speed of 0, for which Studio goes as fast as the filament flows
 - Cooling that slows all walls alike
 - Times for the silent mode, for several nozzles, for flavours other than
   Marlin and for `;VG1`, the moves in the filament change of newer printers
