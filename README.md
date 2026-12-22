@@ -28,8 +28,9 @@ and orange marks stages that ran again.
   Bambu Studio, PrusaSlicer and OrcaSlicer to a deterministic directed
   acyclic graph (DAG) of strongly typed Rust stages. Give each stage
   explicit inputs and keep geometry, routing, machine policy and G-code
-  generation separate. [Classic walls and rectilinear infill](#license)
-  are two examples already ported from Bambu Studio.
+  generation separate. The [Bambu Studio ports](docs/studio-parity.md)
+  match its listings on 107 test parts to within its own variation from
+  run to run.
 - **Make every edit explainable.** Recompute only the affected objects,
   layers and stages. Show the dependencies, settings and intermediate
   geometry in **Slices** so you can see what changed and what was reused.
@@ -92,7 +93,7 @@ G-code templates that call `random` use a separate
 | Same output in a fresh process | The cold-slice tests create a new slicer in the same process. |
 | Same output on every platform | Cross-platform agreement of floating-point calculations is untested. |
 | Cache that survives restarts | The cache is process-local. Fingerprints use Rust's `Hash` encoding, which has no stable on-disk format. |
-| Seeded tree supports, brim and raft | Not implemented |
+| Seeded tree supports and raft | Not implemented. Brims are automatic only, with the **Studio** path order. |
 
 ### Next
 
@@ -123,13 +124,22 @@ The [narrow solid generator](crates/slicer/src/solid/bands.rs) adapts
 from Bambu Lab, Prusa Research, Ultimaker and contributors. This applies
 to internal fill even when the perimeter generator is Classic.
 
+[`crates/studio`](crates/studio/src/lib.rs), [`crates/clipper6`](crates/clipper6/src/lib.rs)
+and [`crates/mesh/src/studio`](crates/mesh/src/studio/mod.rs) are ports of
+Bambu Studio 02.09.02.62 and of the libraries it is built with: Clipper by
+Angus Johnson, Boost.Polygon, ADMesh, Arachne by Ultimaker, libnest2d, Eigen
+and LLVM's libc++. Each file names its source. [LICENSES](LICENSES/README.md)
+has the copyright notices and the texts of their licences.
+
 ## Crates
 
 | crate | what | deps |
 |---|---|---|
-| `crates/mesh` | binary + ASCII STL parser, `Aabb`, `Plate` scene (drop to z=0, grid arrange, ray pick), planar slicer (`slice_plate`) | none (wasm-friendly) |
+| `crates/mesh` | binary + ASCII STL parser, `Aabb`, `Plate` scene (drop to z=0, grid arrange, ray pick), planar slicer (`slice_plate`) | studio (wasm-friendly) |
+| `crates/clipper6` | Bambu Studio's polygon kernel: Clipper 6, `ClipperUtils` and geometry types | none |
+| `crates/studio` | Bambu Studio's slicing algorithms on its own integer grid | clipper6 |
 | `crates/pipeline` | Typed computation graph, content fingerprints, shared work and execution traces | blake3, rayon |
-| `crates/slicer` | FDM stages, per-object options, integer polygon operations, print planning, G-code and procedure previews | mesh, pipeline, clipper2-rust, boostvoronoi, gcode-template, gcode |
+| `crates/slicer` | FDM stages, per-object options, integer polygon operations, print planning, G-code and procedure previews | mesh, pipeline, clipper6, studio, clipper2-rust, boostvoronoi, gcode-template, gcode |
 | `crates/profiles` | Local printer, tool, process, material and firmware presets, inheritance, provenance, compatibility and template inputs | mesh, slicer, serde_json, gcode-template |
 | `crates/plate-archive` | Offline X1C sliced-plate inspection, thumbnails and checked local writer | mesh, slicer, profiles, pipeline, zip, png, serde_json, md-5, sha2, tempfile |
 | `crates/gcode` | Typed line parser, modal machine state and motion replay | none |
@@ -685,7 +695,7 @@ We sample each island and its holes at intervals up to 0.5 mm, divide the
 available clearance between opposing sides and smooth the inset over a
 0.4 mm band. If the result would erase or split an island, we retain its
 original contour. The basic wall generator still protects possible line
-centres directly. Both reject corrections larger than the first line width.
+centres directly and rejects corrections larger than the first line width.
 
 Select layer one in the graph to compare **Regions** with **Footprint**.
 On the detailed Classic branch, **Footprint** corrects the 10 nm section
@@ -699,9 +709,9 @@ polygons. Both skin masks still read the original regions.
 contours independently, before the wall inset and face masks. The Bambu
 default of 0.049 mm closes slots narrower than 0.098 mm. Zero skips the
 repair. With closing active and **Wall resolution** above 1 µm, the
-[Slice closing stage](crates/slicer/src/geometry/fine.rs) reconstructs the
+[Slice closing stage](crates/slicer/src/slices.rs) reconstructs the
 closed cuts on a 10 nm grid, closes gaps and simplifies at 2.5 µm.
-The [offset kernel](crates/slicer/src/geometry/fine/offset.rs) removes
+The [port of Studio's closing](crates/studio/src/slices.rs) removes
 short backtracks, then offsets each contour and hole separately.
 For a corner whose normal changes the offset by less than one working
 unit, it keeps the incoming normal. This also applies during shrinkage.
@@ -1327,6 +1337,10 @@ during refinement regardless of the configured threshold. This baseline
 keeps the first and last paths fixed. The next local stage can offer
 alternatives with other entries and exits.
 
+With **Studio**, [Bambu Studio's own algorithms](docs/studio-parity.md)
+make all paths from the slices to the travel moves, if every object uses
+settings that the ports cover. An imported X1C 0.20 mm Standard process
+does. **Slices** shows each algorithm as a stage. With other settings,
 **Studio** uses the [island order](crates/slicer/src/planning/studio.rs)
 of the current object's slice. **Slices → Island order** shows the contour
 points used to chain the islands. The first point is green. The only input
@@ -2139,46 +2153,41 @@ It skips walls, infill, ordering and motion.
 
 ## Mesh cutting
 
-The FDM graph uses `mesh::slice_mesh` on each object. The lower-level
+The FDM graph uses `mesh::slice_mesh_in_frame` on each object. The simpler
 `mesh::slice_plate(&plate, &SliceSettings { layer_height: 0.2, first_layer_height: 0.2 })`
 cuts every visible object at the middle of each layer and returns, per
 layer, closed contours in world XY: outer loops counter-clockwise, holes
-clockwise. Triangles are welded by exact vertex position and segments are
-chained by shared edge, so loops close exactly without distance tolerances.
-Messy meshes are repaired before cutting. Triangles stored more than once
-(either way round) are taken as connected regions: a region two touching
-bodies share is dropped, which joins them, so long as that leaves every
-edge around it used an even number of times; any other region (one side of
-a body stored double-sided, a whole body stored twice, a double-sided body
-with an opening) keeps one copy. Triangles are then wound to agree with
-their neighbours, so each connected shell faces one way (the way most of
-its area faced), and each shell's volume is measured with its openings
-capped. Shells whose openings run along each other (a surface tessellated
-in pieces, such as a bore or pocket stored apart from the face it opens
-into) count as one part, wound to agree where they meet. Rays cast from
-each part, against all parts with their openings capped (so a crack in an
-outer skin does not let them out), tell which parts it lies inside; a part
-counts as inside another only if every ray says so. An outermost part is
-turned to face out; a part facing the other way from the part around it is
-a void (or an island in one) and is turned along with it, since a body
-exported inside out has its voids inside out too; a part facing the same
-way is a body of its own and faces out. Parts the rays cannot judge are
-voids when they face inward and sit inside another part's bounding box.
-Shells too flat to have a volume follow the mesh as a whole. Overlapping
-bodies are not merged, so where one reaches into another's void or hole,
-the void wins in that spot.
-Triangles with NaN or infinite coordinates are skipped (the STL reader
-rejects such files). In each layer, loops that touch at a shared edge are
-split apart, and chains broken by non-manifold edges are joined and given
-their direction by a length-weighted vote of their segments, or by how they
-nest when the vote is close. Chains that end within a hair (a millionth of
-the model's size) of where another starts are joined too: that is a
-T-junction, a vertex lying on another triangle's edge, which CAD exports
-often have. Contours that still cannot close are kept as open polylines and
-counted. Points within a micron of the outline are
-dropped (Douglas-Peucker). At most 200,000 layers are made;
+clockwise.
+
+`mesh::studio` ports the import and the slicer of Bambu Studio
+v02.09.02.62 up to `make_loops`. `parse_stl` reads and repairs a file like
+Studio: it connects edges with equal vertices, then joins open edges that
+are about as far apart as the shortest edge, drops degenerate and
+unconnected facets, turns facets that disagree with their neighbours and
+turns the whole mesh if its volume is negative. Holes stay open. Voids and
+bodies are not told apart, so a part keeps its winding relative to the
+others. Facets with a NaN coordinate are dropped. Files with an infinite
+one are rejected. A `Mesh` keeps the connectivity it was imported with.
+Meshes built in memory pass through the same repair.
+
+`slice_mesh_in_frame` returns Studio's loops in ticks of 10 nm, with its
+order, starts and all intermediate points, before any union. It cuts around
+the truncated centre of the part, connects lines over shared edges and
+vertices, then joins open chains whose ends coincide, or are less than 2 mm
+apart. Studio cuts facets in parallel, so its loop order can vary between
+runs. The port takes the facets in order. Chains that remain open are kept
+as open polylines and counted. `PlaneSide::Below` is Studio's rule for
+vertices on the plane. `Above` and `Solid` are ours.
+
+The contours in millimetres leave out points within 1.5 ticks of the
+outline (Douglas-Peucker). At most 200,000 layers are made;
 `slice_plate_with` takes a cancel flag. The Benchy slices into 240 layers,
 758 contours, 0 open loops in about 140 ms.
+
+To compare the port with Studio's own code, build the
+[oracle](crates/mesh/oracle/build.sh) against a Studio checkout and run
+[`compare.sh`](crates/mesh/oracle/compare.sh) on any STL files. `golden.sh`
+updates the results that the tests expect.
 
 ## How the viewport is drawn
 
