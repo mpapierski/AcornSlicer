@@ -75,6 +75,25 @@ fn shared_pair_is_lazy_and_keyed_by_both_contents() {
 }
 
 #[test]
+fn sources_are_the_runs_behind_projections() {
+    let engine = Engine::new(1 << 20);
+    let doubles = data(0..9, 200).map(Double);
+    let shared = Port::source("Shared", Artifact::new(3)).then(Double);
+    let near = doubles.derive("Next", |n| n + 1).window(-1..=1, Boundary::Empty).unwrap();
+    let sums = near.zip_shared(&shared).derive("Near", |(near, _)| near.at(0).map_or(0, |n| **n));
+    let sums = sums.map(Double);
+    let run = engine.evaluate(&sums.all(), &ACTIVE).unwrap();
+    let mut found = run.sources(&sums.node, Some(LayerId(4)));
+    found.sort_by_key(|address| (address.node, address.layer));
+    let mut expected: Vec<_> = (3..=5).map(|i| doubles.node.address(Some(LayerId(i)))).collect();
+    expected.push(shared.node.address(None));
+    assert_eq!(found, expected);
+    // The first layer has only one neighbour.
+    assert_eq!(run.sources(&sums.node, Some(LayerId(0))).len(), 3);
+    assert!(run.sources(&doubles.node, Some(LayerId(4))).is_empty());
+}
+
+#[test]
 fn one_requested_output_only_pulls_its_window() {
     let engine = Engine::new(1 << 20);
     let doubles = data(0..100, 200).map(Double);

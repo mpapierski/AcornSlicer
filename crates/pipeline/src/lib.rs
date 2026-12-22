@@ -36,7 +36,14 @@ impl Fingerprint {
         Self(*h.0.finalize().as_bytes())
     }
     pub fn short(self) -> String {
-        blake3::Hash::from_bytes(self.0).to_hex()[..8].to_owned()
+        self.to_string()[..8].to_owned()
+    }
+}
+
+/// All digits, to compare the results of two processes that run the same program.
+impl std::fmt::Display for Fingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&blake3::Hash::from_bytes(self.0).to_hex())
     }
 }
 
@@ -150,6 +157,26 @@ impl Node {
 
     pub fn address(&self, layer: Option<LayerId>) -> Address {
         Address { node: self.id, layer }
+    }
+
+    /// The immediate inputs of one run, each with the layer that it reads, or None for all.
+    fn reads(&self, layer: Option<LayerId>) -> Vec<(&Self, Option<LayerId>)> {
+        let layers: Vec<_> = match (self.dependency, layer) {
+            (Dependency::SameLayer | Dependency::Shared, _) => vec![layer],
+            (Dependency::At(id), _) => vec![Some(id)],
+            (Dependency::Scan, Some(id)) => (0..=id.0).map(|i| Some(LayerId(i))).collect(),
+            (Dependency::Window(spec), Some(id)) => {
+                let near = spec.offsets().filter_map(|by| id.0.checked_add_signed(by as isize));
+                near.map(|i| Some(LayerId(i))).collect()
+            }
+            _ => vec![None],
+        };
+        let shared = self.dependency == Dependency::Shared;
+        let of = |(i, input)| {
+            let layers = if shared && i > 0 { vec![None] } else { layers.clone() };
+            layers.into_iter().map(move |layer| (input, layer))
+        };
+        self.inputs.iter().map(|input| &**input).enumerate().flat_map(of).collect()
     }
 }
 
@@ -376,6 +403,29 @@ impl<T> Evaluation<T> {
 
     pub fn event(&self, node: &Node, layer: Option<LayerId>) -> Option<&Event> {
         self.events.get(&node.address(layer))
+    }
+
+    /// The runs of stages whose outputs a run of this node reads. Projections have no runs of
+    /// their own, so those behind them count.
+    pub fn sources(&self, node: &Node, layer: Option<LayerId>) -> Vec<Address> {
+        let mut runs: HashMap<u64, Vec<Address>> = HashMap::new();
+        for &address in self.events.keys() {
+            runs.entry(address.node).or_default().push(address);
+        }
+        let (mut out, mut seen) = (Vec::new(), HashSet::new());
+        let mut open = node.reads(layer);
+        while let Some((node, layer)) = open.pop() {
+            if !seen.insert(node.address(layer)) {
+                continue;
+            }
+            let known = out.len();
+            let all = runs.get(&node.id).into_iter().flatten();
+            out.extend(all.filter(|run| layer.is_none() || run.layer == layer));
+            if out.len() == known {
+                open.extend(node.reads(layer));
+            }
+        }
+        out
     }
 
     pub fn layer_output<U: Data>(&self, port: &LayerPort<U>, id: LayerId) -> Option<&Artifact<U>> {
