@@ -201,22 +201,25 @@ fn density_changes_only_what_reads_it() {
     assert_eq!(first.gcode.as_str(), again.gcode.as_str());
 }
 
-/// With the X1 Carbon's bed and the replay of the listing.
+/// With the X1 Carbon's bed.
+fn plan_for_x1_carbon(engine: &Slicer, plate: &Plate, layer_height: f32, planning: Planning) -> slicer::Plan {
+    engine.plan_in_area(
+        plate,
+        SliceSettings { layer_height, first_layer_height: 0.2 },
+        Strength { walls: 2, top_layers: 5, bottom_layers: 3, ..strength(15) },
+        &Default::default(),
+        planning,
+        slicer::PrintArea {
+            excluded: vec![vec![[0, 0], [18_000, 0], [18_000, 28_000], [0, 28_000]]],
+            ..Default::default()
+        },
+    )
+}
+
+/// With the replay of the listing.
 fn slice_for_x1_carbon(plate: &Plate, layer_height: f32, planning: Planning) -> Report {
     let engine = Slicer::default();
-    let plan = engine
-        .plan_in_area(
-            plate,
-            SliceSettings { layer_height, first_layer_height: 0.2 },
-            Strength { walls: 2, top_layers: 5, bottom_layers: 3, ..strength(15) },
-            &Default::default(),
-            planning,
-            slicer::PrintArea {
-                excluded: vec![vec![[0, 0], [18_000, 0], [18_000, 28_000], [0, 28_000]]],
-                ..Default::default()
-            },
-        )
-        .with_replay();
+    let plan = plan_for_x1_carbon(&engine, plate, layer_height, planning).with_replay();
     engine.slice(plan, &AtomicBool::new(false)).unwrap()
 }
 
@@ -238,6 +241,72 @@ fn listing_equals_that_of_bambu_studio() {
     }
     assert_eq!(ours.len(), theirs.len());
     assert_eq!(r.checks().unwrap().errors(), 0);
+}
+
+/// Everything that the printer runs, with short templates.
+fn executable(name: &str, stl: &[u8]) -> String {
+    let mut planning = x1_carbon();
+    let job = &mut planning.job;
+    job.thermal = slicer::ThermalSettings { first_nozzle_c: 220, nozzle_c: 220, first_bed_c: 55, bed_c: 55 };
+    job.fan = slicer::FanSettings {
+        first_layers: 1,
+        first_percent: 0,
+        min_percent: 100,
+        max_percent: 100,
+        threshold_ms: 100_000,
+    };
+    job.auxiliary_fan = Some(slicer::AuxiliaryFanSettings { off_layers: 1, percent: 70 });
+    job.overhang_fan = Some(3);
+    job.firmware.auxiliary_fan_p2 = true;
+    let hooks = [
+        (
+            "machine_start_gcode",
+            "; {total_layer_count} layers up to {max_print_z} mm\n\
+             M140 S55\nG28\nM190 S55\n\
+             G29 A X{first_layer_print_min[0]} Y{first_layer_print_min[1]} \
+             I{first_layer_print_size[0]} J{first_layer_print_size[1]}\n\
+             M109 S220\nG90\nM83\nG1 X18 Y3 Z0.8 F18000\nG1 Z0.2\nG1 X60 E4 F3000",
+        ),
+        ("filament_start_gcode", "; filament start\nM106 P3 S150"),
+        ("layer_change_gcode", "; layer {layer_num+1} of [total_layer_count]\nM73 L{layer_num+1}"),
+        ("time_lapse_gcode", "; picture at {layer_z} below {max_layer_z} mm"),
+        ("filament_end_gcode", "; filament end"),
+        (
+            "machine_end_gcode",
+            "M400\nG92 E0\nG1 E-0.8 F1800\nG1 Z{max_layer_z + 0.5} F900\nG1 X65 Y245 F12000\n\
+             M140 S0\nM106 S0\nM104 S0\nM400\nM18 X Y Z",
+        ),
+    ];
+    let procedures = Procedures {
+        policy: FirmwarePolicy::X1Carbon { time_lapse: true },
+        hooks: hooks.map(|(name, source)| Procedure::new(name, "Test", source)).into(),
+        ..Default::default()
+    };
+    let plate = plate_with(name, stl);
+    let engine = Slicer::default();
+    let plan = plan_for_x1_carbon(&engine, &plate, 0.2, planning).with_procedures(procedures);
+    let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
+    assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
+    let checks = r.checks().unwrap();
+    assert_eq!(checks.errors(), 0, "{name}: {:?}", checks.issues);
+    let listing = r.gcode.as_str();
+    listing[listing.find("M73 P0 ").unwrap()..].to_owned()
+}
+
+/// The `.gcode` files have what Bambu Studio 02.09.02.62 writes for the same parts, settings
+/// and templates. `joint` has all kinds of paths except brims. `sparse` has layers that are
+/// empty or print nothing, below other layers and at the top.
+#[test]
+fn executable_part_equals_that_of_bambu_studio() {
+    let same = |name: &str, stl: &[u8], theirs: &str| {
+        let ours = executable(name, stl);
+        for (i, (ours, theirs)) in ours.lines().zip(theirs.lines()).enumerate() {
+            assert_eq!(ours, theirs, "{name}, line {}", i + 1);
+        }
+        assert_eq!(ours, theirs, "{name}");
+    };
+    same("joint", include_bytes!("studio/joint.stl"), include_str!("studio/joint.gcode"));
+    same("sparse", include_bytes!("studio/sparse.stl"), include_str!("studio/sparse.gcode"));
 }
 
 /// Studio leaves out a feed in the same whole mm/min as the last.

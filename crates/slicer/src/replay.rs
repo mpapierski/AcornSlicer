@@ -233,7 +233,8 @@ impl Checks {
         if i == 0 {
             return updates.len() >= 2
                 && update.percent == 0
-                && update.remaining_minutes > 0
+                // Studio rounds less than half a minute down.
+                && (studio || update.remaining_minutes > 0)
                 && code.as_str().lines().take(line).all(|s| s.starts_with(';'));
         }
         let prev = &updates[i - 1];
@@ -739,7 +740,10 @@ impl Stage for Check {
         let mut auxiliary = None;
         let mut hook_start = None;
         let mut arrival: Option<Arrival<'_>> = None;
-        let mut frame = frame::Lines::new(x1c.layers);
+        // The schedule of the calls has its own check.
+        let calls = code.procedure_lines().map(|(_, p)| p.call);
+        let changes = calls.filter(|call| call.kind == HookKind::LayerChange);
+        let mut frame = frame::Lines::new(changes.map(|call| call.occurrence + 1).max().unwrap_or(0));
         // Filament of lines without motion, which goes with the next command.
         let mut carried = 0;
         let mut positioned = false;
