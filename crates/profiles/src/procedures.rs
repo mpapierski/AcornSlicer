@@ -4,14 +4,19 @@ use super::*;
 use gcode_template::{Array, ScalarType, Type, Value};
 use slicer::procedures::{FirmwarePolicy, Invocation, Procedure, Procedures, Variables};
 
-/// Bambu uses nominal, rounded bead area for this startup placeholder.
+/// `get_outer_wall_volumetric_speed()`, which works in single precision.
 /// Calibration stays nominal even when comparing the rectangular model.
 fn outer_wall_flow(options: &PrintOptions) -> Option<f64> {
-    let height = (options.slice.layer_height as f64 * 1000.).round() as u32;
-    let width = options.planning.widths.outer_um;
+    let height_um = (options.slice.layer_height as f64 * 1000.).round() as u32;
+    let width_um = options.planning.widths.outer_um;
+    // Check the dimensions.
+    slicer::BeadShape::Rounded.area_mm2(width_um.into(), height_um).ok()?;
+    let mm = |um: u32| (f64::from(um) / 1000.) as f32;
+    let nozzle = mm(options.planning.bridges.nozzle_um);
+    let flow = studio::Flow::new(mm(width_um), mm(height_um), nozzle);
     let speed = options.planning.machine.speed;
-    let area = slicer::BeadShape::Rounded.area_mm2(width.into(), height).ok()?;
-    Some((area * speed.wall_mm_s as f64).min(speed.max_flow_mm3_s()))
+    let volume = (f64::from(speed.wall_mm_s) * flow.mm3_per_mm()) as f32;
+    Some(volume.min(speed.max_flow_mm3_s() as f32).into())
 }
 
 /// Keep missing slots in place and preserve each value's origin.
@@ -458,7 +463,6 @@ impl Registry {
         for (name, key) in [
             ("layer_height", LayerHeight),
             ("initial_layer_print_height", FirstLayerHeight),
-            ("max_print_z", BuildHeight),
             ("resolution", WallResolution),
             ("outer_wall_speed", WallSpeed),
             ("travel_speed", TravelSpeed),

@@ -3069,10 +3069,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             if r.plan.composition.is_some()
                 && let Some(area) = facts.probe_area
             {
-                for (label, xy) in [("Leveling min", area.min_nm), ("Leveling max", area.max_nm)] {
+                for (label, xy) in [("Leveling min", area.min), ("Leveling max", area.max)] {
                     info = info.child(prop_row(
                         label,
-                        format!("{:.4} × {:.4} mm", xy[0] as f64 / 1e6, xy[1] as f64 / 1e6),
+                        format!("{:.4} × {:.4} mm", xy[0], xy[1]),
                     ));
                 }
             }

@@ -4,7 +4,9 @@ use super::{Widths, entity_bytes};
 use crate::slices::SliceBranch;
 use crate::stages::Source;
 use crate::{Heights, Islands, OptionKey, Placement, Planning, Ring, SpeedSettings};
-use pipeline::{Artifact, LayerId, Port, Result, Stage};
+use clipper6::ExPolygons;
+use pipeline::{Artifact, LayerId, Node, Port, Result, Stage};
+use std::sync::Arc;
 use studio::Flow;
 use studio::brim::{self, AutoWidth};
 use studio::extrusion::{Entity, Loop, Path, Role, loop_role};
@@ -42,6 +44,17 @@ pub(crate) type Standing = (Artifact<Bottom>, Artifact<u64>);
 #[derive(Hash)]
 pub(crate) struct Brims(pub(super) Vec<Vec<Entity>>);
 
+/// `islands_area` of `make_brim()`: where the brims are, on the plate. `None` without brims.
+#[derive(Default, Hash)]
+pub(crate) struct BrimAreas(pub Option<Vec<ExPolygons>>);
+
+/// Both results of `make_brim()`, so that a consumer depends on one of them.
+#[derive(Hash)]
+struct Surrounded {
+    loops: Artifact<Brims>,
+    areas: Artifact<BrimAreas>,
+}
+
 /// `make_brim()` for automatic brims.
 #[derive(Hash)]
 struct Surround {
@@ -56,8 +69,9 @@ struct Surround {
 
 impl Stage for Surround {
     type Input = (Artifact<Vec<Artifact<Standing>>>, Artifact<Vec<Placement>>);
-    type Output = Brims;
+    type Output = Surrounded;
     const NAME: &'static str = "Brims";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         if !self.settings.auto {
             return "Off".into();
@@ -68,9 +82,13 @@ impl Stage for Surround {
             self.flow.width
         )
     }
-    fn run(&self, (objects, placements): &Self::Input) -> Result<Brims> {
+    fn run(&self, (objects, placements): &Self::Input) -> Result<Surrounded> {
+        let finish = |loops, areas| {
+            let (loops, areas) = (Artifact::new(Brims(loops)), Artifact::new(BrimAreas(areas)));
+            Ok(Surrounded { loops, areas })
+        };
         if !self.settings.auto {
-            return Ok(Brims(vec![Vec::new(); objects.len()]));
+            return finish(vec![Vec::new(); objects.len()], None);
         }
         let mm = |um: i64| um as f64 / 1000.;
         let [x, y] = self.bed_um.map(mm);
@@ -105,10 +123,11 @@ impl Stage for Surround {
         };
         let areas = brim::areas(&objects, &settings);
         let loops = |area| brim::loops(area, self.flow).into_iter().map(entity).collect();
-        Ok(Brims(areas.iter().map(loops).collect()))
+        finish(areas.iter().map(loops).collect(), Some(areas))
     }
-    fn bytes(out: &Brims) -> usize {
-        out.0.iter().flatten().map(entity_bytes).sum()
+    fn bytes(out: &Surrounded) -> usize {
+        let areas = out.areas.0.iter().flatten().map(super::expolygons_bytes);
+        out.loops.0.iter().flatten().map(entity_bytes).chain(areas).sum()
     }
 }
 
@@ -127,7 +146,14 @@ pub(super) fn standing(mesh: &Port<Source>, slices: &SliceBranch) -> Port<Standi
     bottom.zip(&height)
 }
 
-impl Brims {
+/// The brims of the plate.
+pub(crate) struct BrimBranch {
+    pub stage: Arc<Node>,
+    pub loops: Port<Brims>,
+    pub areas: Port<BrimAreas>,
+}
+
+impl BrimBranch {
     pub(crate) fn build(
         objects: Vec<Port<Standing>>,
         placements: &Port<Vec<Placement>>,
@@ -136,7 +162,7 @@ impl Brims {
         bed_mm: [f32; 2],
         excluded: &[Ring],
         reads: &mut crate::reads::Reads,
-    ) -> Port<Self> {
+    ) -> Self {
         use OptionKey::*;
         let widths = Widths::new(planning);
         let first = super::Line { first: true, height: super::mm(heights.first_um) };
@@ -157,6 +183,10 @@ impl Brims {
             ]);
         }
         reads.bind(&brims.node, keys);
-        brims
+        Self {
+            stage: brims.node.clone(),
+            loops: brims.select("Brim loops", |b| &b.loops),
+            areas: brims.select("Brim areas", |b| &b.areas),
+        }
     }
 }

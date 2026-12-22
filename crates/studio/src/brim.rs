@@ -8,7 +8,7 @@ use clipper6::polygon::to_polylines;
 use clipper6::{
     BoundingBox, ExPolygon, ExPolygons, JoinType, Point, Polygon, Polygons, Polylines,
     SCALING_FACTOR, diff_ex, intersection_ex, offset_ex, offset_ex_with, offset_with, offset2_ex,
-    union_ex, union_pt_chained_outside_in,
+    union_both, union_ex, union_pt_chained_outside_in,
 };
 
 /// `SCALED_RESOLUTION`, both the arc tolerance and the simplification of the loops.
@@ -272,6 +272,23 @@ pub fn loops(area: &ExPolygons, flow: Flow) -> Polylines {
         islands = round_offset(&islands, 0.3 * spacing);
     }
     to_polylines(&union_pt_chained_outside_in(&loops))
+}
+
+/// `m_first_layer_convex_hull`: around the contours of the first layer, which are on the plate,
+/// and the areas of the brims, if brims are enabled.
+pub fn first_layer_hull(islands: Polygons, brims: Option<&[ExPolygons]>) -> Polygon {
+    let outlines = match brims {
+        Some(areas) => {
+            let to_polygons = |area: &ExPolygons| clipper6::ex_polygon::to_polygons(area);
+            let mut areas: Polygons = areas.iter().flat_map(to_polygons).collect();
+            for area in &mut areas {
+                area.douglas_peucker(RESOLUTION);
+            }
+            union_both(&islands, &areas)
+        }
+        None => islands,
+    };
+    crate::arrange::convex_hull(outlines.into_iter().flat_map(|polygon| polygon.points).collect())
 }
 
 /// Bounds of an object's first layer with its brim, in plate coordinates.

@@ -922,7 +922,8 @@ fn main() {
         let [x, y, _] = frame.center();
         let surface = mesh.surface();
         let points = surface.vertices.iter().map(|p| [p[0] - x as f32, p[1] - y as f32]);
-        let ours = studio::arrange::center(points, [x, y], [256.; 2]).unwrap();
+        let [u, v] = studio::arrange::center(points, [x, y], [256.; 2]).unwrap().map(studio::scale);
+        let ours = clipper6::Point { x: u as i32, y: v as i32 };
         let object = dump.at("object", "object", -1).unwrap();
         let theirs = polygon(&serde_json::json!([object["shift"]])).points[0];
         let [x, y] = frame.shift();

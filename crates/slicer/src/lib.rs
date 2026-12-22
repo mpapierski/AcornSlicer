@@ -464,10 +464,10 @@ impl Placement {
         Ok(self.frame.placement(xy))
     }
 
-    /// `PrintInstance::shift` in Studio's units.
+    /// `PrintInstance::shift` in Studio's units, to which `Point::new_scale()` truncates.
     pub(crate) fn shift(&self) -> Result<clipper6::Point> {
         self.offset_um()?;
-        let [x, y] = self.source_offset().map(|mm| studio::scale(mm).round() as i64);
+        let [x, y] = self.source_offset().map(|mm| studio::scale(mm) as i64);
         let [dx, dy] = self.frame.origin();
         let unit = |v: i64| i32::try_from(v).map_err(|_| "Object is too far from the origin");
         Ok(clipper6::Point { x: unit(x + dx)?, y: unit(y + dy)? })
@@ -646,8 +646,8 @@ pub struct Plan {
     pub procedures: Option<procedures::ProcedurePlan>,
     pub composition: Option<procedures::CompositionPlan>,
     runs: Port<Vec<LayerRun>>,
-    // The full projected mesh can extend beyond every first-layer path.
-    model_xy: Option<procedures::ProbeArea>,
+    /// What procedures ask about the objects rather than about their paths.
+    extent: procedures::PlateExtent,
     pub branches: Vec<Branch>,
     pub placements: Port<Vec<Placement>>,
     pub plate: Port<PlatePaths>,
@@ -777,6 +777,7 @@ impl Slicer {
         let mut reads = reads::Reads::default();
         let mut branches = vec![];
         let mut placements = vec![];
+        let mut extents = vec![];
         let mut parts = vec![];
         let mut assets = self.assets.lock().unwrap();
         assets.retain(|id, _| plate.get(*id).is_some());
@@ -881,6 +882,8 @@ impl Slicer {
                 }
                 (regions, None)
             };
+            let outlines = islands.as_ref().map(|i| &i.outlines);
+            extents.push(procedures::Extent::new(&mesh, outlines, &regions));
             let slice_closing = islands.as_ref().map(|p| p.closed.node.clone());
             let hop_areas = transfer::areas(planning, &regions);
             if let Some(areas) = &hop_areas {
@@ -2014,7 +2017,6 @@ impl Slicer {
                 strands: None,
             });
         }
-        let model_xy = plate.visible_bounds().map(procedures::ProbeArea::from);
         let excluded = area.excluded.clone();
         let validate = validation::Validate::new(plate, planning, area);
         let placements = Port::source("XY placement", Artifact::new(placements));
@@ -2023,11 +2025,13 @@ impl Slicer {
         let travels = native
             .then(|| native::MotionSource::new(&objects, planning.widths.base_um));
         let standing = objects.iter().map(|o| o.standing.clone()).collect();
-        let brims = native::Brims::build(
+        let brims = native::BrimBranch::build(
             standing, &placements, &planning, heights, plate.bed_size, &excluded, &mut reads,
         );
         let (route, strokes) =
-            native::Route::build(&objects, &placements, &brims, &planning, &mut reads);
+            native::Route::build(&objects, &placements, &brims.loops, &planning, &mut reads);
+        let extent =
+            procedures::PlateExtent::build(extents, &placements, &brims.areas, planning.sequence);
         for (slot, (((source, own), object), strokes)) in
             sources.into_iter().zip(objects).zip(&strokes).enumerate()
         {
@@ -2171,7 +2175,7 @@ impl Slicer {
             .build(&route, &script);
             reads.bind(&pace.layers.node, [MinLayerTime, MinPrintSpeed, Diameter, Multiplier]);
             studio = Some(StudioStages {
-                brims: brims.node.clone(),
+                brims: brims.stage.clone(),
                 order: route.node.clone(),
                 travels: moves.node.clone(),
                 speeds: pace.layers.node.clone(),
@@ -2364,7 +2368,7 @@ impl Slicer {
             reads,
             export: None,
             emit,
-            model_xy,
+            extent,
             acceleration,
             replay: None,
             studio,

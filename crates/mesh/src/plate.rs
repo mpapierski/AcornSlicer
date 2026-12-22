@@ -1,6 +1,6 @@
 //! The build plate: objects placed on a printer bed.
 
-use crate::{Aabb, Mesh, ObjectFrame, UNITS_PER_MM, Vec3};
+use crate::{Aabb, Mesh, ObjectFrame, Vec3};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -31,8 +31,7 @@ impl PlateObject {
         let [x, y, _] = frame.center();
         let surface = self.mesh.surface();
         let vertices = surface.vertices.iter().map(|p| [p[0] - x as f32, p[1] - y as f32]);
-        let at = studio::arrange::center(vertices, [x, y], bed.map(f64::from))?;
-        Some([at.x, at.y].map(|v| f64::from(v) / f64::from(UNITS_PER_MM.get())))
+        studio::arrange::center(vertices, [x, y], bed.map(f64::from))
     }
 
     pub fn size(&self) -> Vec3 {
@@ -204,7 +203,7 @@ mod tests {
         assert_eq!(b.min[2], 0.0);
         // Studio packs into the top right corner first, which ends one unit short of it in X.
         // It then halves both ends of the box as integers.
-        assert_eq!(plate.get(id).unwrap().offset[..2], [100.00001, 100.]);
+        assert_eq!(plate.get(id).unwrap().offset[..2], [100.00001, 100.00000000000001]);
     }
 
     #[test]

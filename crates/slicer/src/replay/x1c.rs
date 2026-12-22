@@ -29,6 +29,8 @@ struct Audit {
 #[derive(Hash)]
 struct Expected {
     probe: Option<ProbeArea>,
+    /// Where the nozzle deposits the first layer.
+    contact_um: Option<[[i64; 2]; 2]>,
     layers: usize,
     max_z_um: Option<i64>,
 }
@@ -117,6 +119,7 @@ pub(super) fn attach(plan: &Plan, procedures: &Port<HookLines>) -> Option<Port<X
     let t = plan.planning.job.thermal;
     let expected = p.facts.derive("X1C boundaries", |f| Expected {
         probe: f.probe_area,
+        contact_um: f.first_path_um,
         layers: f.runs.len(),
         max_z_um: f.max_z_um,
     });
@@ -213,12 +216,13 @@ fn probe_matches(text: &str, area: ProbeArea) -> bool {
         return false;
     };
     let mut words = rest.split_whitespace();
-    let [x, y] = area.min_nm;
-    let [u, v] = area.max_nm;
+    let [x, y] = area.min.map(nm);
+    let [u, v] = area.max.map(nm);
+    let [width, depth] = area.size().map(nm);
     if x < 0 || y < 0 || x >= u || y >= v || u > 256_000_000 || v > 256_000_000 {
         return false;
     }
-    for (key, target) in [('X', x), ('Y', y), ('I', u - x), ('J', v - y)] {
+    for (key, target) in [('X', x), ('Y', y), ('I', width), ('J', depth)] {
         let Some(n) = words
             .next()
             .and_then(|s| s.strip_prefix(key)?.parse::<f64>().ok())
@@ -232,6 +236,14 @@ fn probe_matches(text: &str, area: ProbeArea) -> bool {
         }
     }
     words.next().is_none()
+}
+
+/// Studio's rectangle does not come from the paths, so check that it reaches all of them.
+/// The edge of the outermost bead can stick out, because a line is wider than its spacing.
+/// A path is rounded to a micrometre at each end.
+fn covers(area: ProbeArea, [min, max]: [[i64; 2]; 2]) -> bool {
+    let [low, high] = [area.min, area.max].map(|p| p.map(nm));
+    (0..2).all(|i| low[i] - 1000 <= min[i] * 1000 && max[i] * 1000 <= high[i] + 1000)
 }
 
 type Problem = (usize, &'static str);
@@ -262,7 +274,7 @@ impl Audit {
                     if !probe_matches(s, probe) {
                         return Err((
                             last,
-                            "X1C leveling rectangle differs from model and contact bounds",
+                            "X1C leveling rectangle differs from model and first-layer bounds",
                         ));
                     }
                     leveled += 1;
@@ -368,6 +380,7 @@ impl Stage for Audit {
     type Input = (Artifact<HookLines>, Artifact<Expected>);
     type Output = X1cAudit;
     const NAME: &'static str = "Check X1C";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "0.4 mm · {} · startup, notifications and parking",
@@ -383,6 +396,7 @@ impl Stage for Audit {
         let (Some(probe), Some(top)) = (expected.probe, expected.max_z_um) else {
             return Ok(audit);
         };
+        let contact = expected.contact_um.ok_or("Missing the first deposited layer")?;
         let commands = &commands.all;
         if commands.is_empty() {
             return Ok(audit);
@@ -437,6 +451,13 @@ impl Stage for Audit {
                 "Missing or extra X1C layer notifications",
             );
         }
+        if !covers(probe, contact) {
+            issues.note(
+                commands[0].index,
+                Severity::Error,
+                "First layer leaves the X1C leveling rectangle",
+            );
+        }
         // Keep one diagnostic per affected command across flag assignments.
         let mut seen = std::collections::BTreeSet::new();
         if !bad_start {
@@ -476,5 +497,26 @@ impl Stage for Audit {
     fn bytes(out: &X1cAudit) -> usize {
         out.issues.capacity() * size_of::<Issue>()
             + out.issues.iter().map(|s| s.message.capacity()).sum::<usize>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leveling_rectangle_reaches_every_path_of_the_first_layer() {
+        let area = ProbeArea { min: [10., 20.000004], max: [30., 40.] };
+        assert!(covers(area, [[10_000, 20_000], [30_000, 40_000]]));
+        // Rounding of a path.
+        assert!(covers(area, [[9_999, 20_000], [30_001, 40_000]]));
+        for path in [
+            [[9_998, 25_000], [15_000, 30_000]],
+            [[15_000, 19_998], [16_000, 30_000]],
+            [[15_000, 25_000], [30_002, 30_000]],
+            [[15_000, 25_000], [16_000, 40_002]],
+        ] {
+            assert!(!covers(area, path), "{path:?}");
+        }
     }
 }

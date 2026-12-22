@@ -1822,10 +1822,12 @@ typed plan. No replay stage feeds the emitter or changes the print job.
   XYZ maxima constrain overrides. The generic Marlin and Klipper listings
   omit the X1C setup and modal requests.
 - **Check X1C** inspects the actual executable lines of the resolved
-  0.4 mm X1 Carbon procedures. It checks the leveling and full homing
-  alternatives, Z trim for the selected surface, speed and flow resets,
-  soft endstop save and restore, heater waits and purge handoff. It pairs
-  each one-based `M73 L` update with a zero-based `M991 S0 P` notification.
+  0.4 mm X1 Carbon procedures. It checks that the leveling rectangle has
+  the planned values and reaches every path of the first layer. It checks
+  the leveling and full homing alternatives, Z trim for the selected
+  surface, speed and flow resets, soft endstop save and restore, heater
+  waits and purge handoff. It pairs each one-based `M73 L` update with a
+  zero-based `M991 S0 P` notification.
   At shutdown it checks the first lift before XY, Z clearance and limits,
   capture termination, fans and heaters. `report.x1c_audit()` exposes the
   case counts and errors. Absence of the stage means the selected profile
@@ -1955,13 +1957,15 @@ Changing the selection or browsing the text uses existing results.
 First-layer bounds include bead width and machine origin. The X1 Carbon
 also shows leveling bounds. Following [Studio's projection](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L1834-L1852),
 the `first_layer_print_min`, `first_layer_print_max` and `first_layer_print_size`
-placeholders cover both the contact paths and the full XY projections of
-all visible models. A flared hull and first-layer compensation can make
-the contact paths narrower than the models above them. Layer changes and
-time-lapse procedures use the nonempty print runs in execution order.
-`layer_num` is the zero-based run index, `total_layer_count` counts those
-runs and `layer_z` is the physical deposition height. When printing by
-object, select the object and physical layer to inspect its occurrence.
+placeholders cover the first layer's outlines with their brims and the full
+XY projections of all visible models. A flared hull and first-layer
+compensation can make the first layer narrower than the models above it.
+Layer changes and time-lapse procedures use the nonempty print runs in
+execution order. `layer_num` is the zero-based run index and `layer_z` the
+physical deposition height. `total_layer_count` counts the layers of the
+objects as Studio does. It includes those above the first contour on which
+nothing is printed, so the last run can be number 123 of 125. When printing
+by object, select the object and physical layer to inspect its occurrence.
 Other procedures get one independent preview. For a single-filament job,
 **change_filament_gcode** shows a labeled sample reload of the active slot
 at the end of the first printed layer. The sample uses the final deposited

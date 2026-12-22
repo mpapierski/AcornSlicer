@@ -299,11 +299,12 @@ fn placement_affects_machine_space_extents_but_not_unchanged_layers() {
         .procedures
         .insert("bounds_gcode".into(), bounds.into());
     let a = preview(&s, &r, &j, &p, Sequence::ByLayer);
-    assert_eq!(output(&a, "bounds_gcode", 0), "4 -5 12 10");
+    // Studio centres a part up to 0.00001 mm beside the centre of the bed.
+    assert_eq!(output(&a, "bounds_gcode", 0), "4.00001 -4.99999 12 10");
     let id = p.objects()[0].id;
     p.get_mut(id).unwrap().offset[0] += 10.;
     let b = preview(&s, &r, &j, &p, Sequence::ByLayer);
-    assert_eq!(output(&b, "bounds_gcode", 0), "14 -5 12 10");
+    assert_eq!(output(&b, "bounds_gcode", 0), "14 -4.99999 12 10");
     assert_eq!(b.run.stats(&hook(&b, "bounds_gcode").expand.node).computed, 1);
     assert_eq!(
         b.run.stats(&hook(&b, "layer_change_gcode").project.node).reused,

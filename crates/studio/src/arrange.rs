@@ -39,8 +39,9 @@ fn turn(a: Point, b: Point, c: Point) -> Ordering {
     (cross(b, c) - cross(a, c) + cross(a, b)).cmp(&0)
 }
 
-/// The offset of the instance as the print uses it, for a part whose `vertices` are around the `center` of its own
-/// coordinates, on a rectangular bed that starts at 0.
+/// `ModelInstance::get_offset()` in millimetres, for a part whose `vertices` are around the
+/// `center` of its own coordinates, on a rectangular bed that starts at 0. The print truncates
+/// it to units again, which can lose one of them.
 ///
 /// Studio first packs the part into the top right corner of the bed, by a numeric search along
 /// the no-fit polygon, and then moves its centre to that of the bed. The search is not ported:
@@ -51,7 +52,7 @@ pub fn center(
     vertices: impl Iterator<Item = [f32; 2]>,
     center: [f64; 2],
     bed: [f64; 2],
-) -> Option<Point> {
+) -> Option<[f64; 2]> {
     let ticks = |mm: f64| (mm / SCALING_FACTOR) as i32;
     let points = vertices.map(|v| v.map(|mm| ticks(mm.into()))).map(|[x, y]| Point { x, y });
     let mut hull = convex_hull(points.collect());
@@ -67,8 +68,7 @@ pub fn center(
         let (min, max) = (points.iter().map(axis).min()?, points.iter().map(axis).max()?);
         let packed = ticks(bed) - short - max;
         let offset = packed + ticks(bed) / 2 - ((min + packed) / 2 + (max + packed) / 2);
-        // The instance keeps it in mm, and `PrintInstance::shift` truncates it back.
-        Some(ticks(f64::from(offset) * SCALING_FACTOR))
+        Some(f64::from(offset) * SCALING_FACTOR)
     };
-    Some(Point { x: along(|p| p.x, bed[0], 1)?, y: along(|p| p.y, bed[1], 0)? })
+    Some([along(|p| p.x, bed[0], 1)?, along(|p| p.y, bed[1], 0)?])
 }

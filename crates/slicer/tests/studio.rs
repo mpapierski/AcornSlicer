@@ -1,8 +1,9 @@
 //! Plans whose paths come from Bambu Studio's own algorithms.
 use mesh::{Mesh, Plate, PlaneSide, SliceSettings};
+use slicer::procedures::{Expansion, FirmwarePolicy, Procedure, Procedures};
 use slicer::{
-    ClassicSettings, Density, InfillConnections, MoveKind, Planning, Report, Routing, Seam, Slicer, Strength,
-    VerticalShell,
+    Action, ClassicSettings, Density, InfillConnections, MoveKind, Planning, Report, Routing, Seam, Slicer,
+    Strength, VerticalShell,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -263,4 +264,78 @@ fn replay_accepts_the_feeds_that_studio_leaves_out() {
         line.starts_with("G1 E-") && feed.starts_with("F1800.")
     });
     assert!(retracts_at_other_feed);
+}
+
+/// A post in two pieces, with nothing between 1 and 1.6 mm.
+fn post(size: f32) -> Mesh {
+    let mut mesh = Mesh::cuboid([0.; 3], [size, size, 1.]);
+    let upper = Mesh::cuboid([0., 0., 1.6], [size, size, 40.]);
+    for &[a, b, c] in upper.positions.as_chunks::<3>().0 {
+        mesh.push_triangle(a, b, c);
+    }
+    mesh
+}
+
+fn templates(engine: &Slicer, plate: &Plate, density: u8) -> Report {
+    let hooks = [
+        ("machine_start_gcode", "N{total_layer_count} T{max_print_z}"),
+        ("layer_change_gcode", "L{layer_num+1} Z{layer_z} M{max_layer_z}"),
+        (
+            "machine_end_gcode",
+            "X{first_layer_print_min[0]} Y{first_layer_print_min[1]} \
+             I{first_layer_print_size[0]} J{first_layer_print_size[1]}",
+        ),
+    ];
+    let mut planning = x1_carbon();
+    planning.elephant_foot_um = 0;
+    let settings = SliceSettings { layer_height: 0.2, first_layer_height: 0.2 };
+    let plan = engine
+        .plan_with(plate, settings, strength(density), &Default::default(), planning)
+        .with_procedures(Procedures {
+            policy: FirmwarePolicy::Generic,
+            hooks: hooks.map(|(name, source)| Procedure::new(name, "Test", source)).into(),
+            ..Default::default()
+        });
+    engine.slice(plan, &AtomicBool::new(false)).unwrap()
+}
+
+fn rendered(r: &Report, name: &str) -> Vec<String> {
+    let hooks = &r.plan.procedures.as_ref().unwrap().hooks;
+    let hook = hooks.iter().find(|h| h.hook.name.as_ref() == name).unwrap();
+    let expansions = r.run.output(&hook.expand).unwrap();
+    let text = |e: &Expansion| match e {
+        Expansion::Rendered(e) => e.output.to_string(),
+        other => panic!("{name} · {other:?}"),
+    };
+    expansions.iter().map(|e| text(e)).collect()
+}
+
+#[test]
+fn templates_get_the_values_of_the_objects_and_not_of_the_paths() {
+    let engine = Slicer::default();
+    let mut plate = Plate::new([256.; 2]);
+    let id = plate.add("post", post(5.)).unwrap();
+    let first = templates(&engine, &plate, 15);
+    assert!(first.plan.branches[0].is_native());
+    // Three layers are empty, and 200 heights of 0.2 add up to slightly more than 40.
+    let layers = rendered(&first, "layer_change_gcode");
+    assert_eq!(layers.len(), 197);
+    assert_eq!(rendered(&first, "machine_start_gcode"), ["N200 T41"]);
+    assert_eq!(layers[4..6], ["L5 Z1 M1", "L6 Z1.8 M1.8"]);
+    let area = rendered(&first, "machine_end_gcode");
+
+    let computed = |r: &Report, name| {
+        let mut events = r.run.events.values().filter(|e| e.node.name == name).peekable();
+        assert!(events.peek().is_some(), "{name}");
+        events.any(|e| e.action == Action::Computed)
+    };
+    assert!(computed(&first, "Leveling area"));
+    let denser = templates(&engine, &plate, 25);
+    assert_eq!(rendered(&denser, "machine_end_gcode"), area);
+    assert!(computed(&denser, "Fills") && !computed(&denser, "Leveling area"));
+
+    plate.get_mut(id).unwrap().offset[0] += 10.;
+    let moved = templates(&engine, &plate, 25);
+    assert_ne!(rendered(&moved, "machine_end_gcode"), area);
+    assert!(computed(&moved, "Leveling area") && !computed(&moved, "Fills"));
 }

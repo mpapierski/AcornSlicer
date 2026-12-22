@@ -2,12 +2,15 @@
 //! The motion body and generic job never depend on template output.
 mod composition;
 mod context;
+mod extent;
 use crate::{LayerId, Plan, Report};
 pub(crate) use composition::{Approach, Part};
 pub use composition::{
     ComposedJob, CompositionPlan, FirmwarePolicy, HookKind, ProcedureSource, ScheduledCall,
 };
-pub use context::{DataValue, PrintFacts, PrintedLayer, ProbeArea, Variable, Variables};
+pub use context::{DataValue, PrintFacts, PrintedLayer, Variable, Variables};
+pub use extent::ProbeArea;
+pub(crate) use extent::{Extent, PlateExtent};
 pub use gcode_template as template;
 use pipeline::{Artifact, Port, Result, Stage};
 use std::{collections::BTreeMap, sync::Arc};
@@ -122,14 +125,12 @@ impl Plan {
             self.procedures = None;
             return self.with_composition(policy);
         }
-        let facts = self.print.then(context::Measure {
-            models: self.model_xy,
+        let plate = self.print.zip(&self.extent.layers).zip(&self.extent.leveling);
+        let facts = plate.then(context::Measure {
             sequence: self.planning.sequence,
             origin_um: self.planning.job.firmware.origin_um,
         });
-        procedures
-            .variables
-            .define_facts(procedures.x1c.is_some() || matches!(policy, FirmwarePolicy::X1Carbon { .. }));
+        procedures.variables.define_facts();
         let variables = Arc::new(procedures.variables);
         let providers = Port::source("Template variables", Artifact::new(variables.clone()));
         let mut hooks = Vec::new();

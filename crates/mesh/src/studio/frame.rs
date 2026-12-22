@@ -64,6 +64,15 @@ impl ObjectFrame {
         mesh.vertices.iter().map(|p| std::array::from_fn(|i| place(p[i], i))).collect()
     }
 
+    /// `PrintInstance::get_bounding_box()` in XY, for an instance at `offset`. `bounds` are those
+    /// of the imported mesh. The offsets of volume and instance are added up before the vertices.
+    pub fn instance_bounds(&self, bounds: Aabb, offset: [f64; 2]) -> [[f64; 2]; 2] {
+        let place = |v: f32, i: usize| {
+            f64::from(v - self.center[i] as f32) + (self.center[i] + offset[i])
+        };
+        [bounds.min, bounds.max].map(|p| std::array::from_fn(|i| place(p[i], i)))
+    }
+
     /// `PrintObject::trafo_centered`: moves placed vertices to the frame of the layers.
     pub fn to_layers(&self) -> [f64; 3] {
         self.to_layers

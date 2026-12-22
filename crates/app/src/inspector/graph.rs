@@ -1388,7 +1388,8 @@ mod tests {
                     .map(|(start, _)| start.key)
                     .collect::<Vec<_>>()
             };
-            assert_eq!(inputs(Facts), [Travel]);
+            // Templates count the layers of the objects, not only the printed ones.
+            assert_eq!(inputs(Facts), [Travel, Geometry(Feature::Regions)]);
             assert_eq!(inputs(Hook(i, Step::Bind)), [Hook(i, Step::Compile)]);
             assert_eq!(inputs(Hook(i, Step::Project)), [Hook(i, Step::Bind), Facts]);
             assert_eq!(inputs(Hook(i, Step::Expand)), [Hook(i, Step::Project)]);

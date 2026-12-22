@@ -14,7 +14,7 @@ mod surfaces;
 mod walls;
 
 pub use brim::Settings as BrimSettings;
-pub(crate) use brim::{Brims, Standing};
+pub(crate) use brim::{BrimAreas, BrimBranch, Brims, Standing};
 pub(crate) use fills::FillBranch;
 pub(crate) use motion::{LayerMarks, MotionSource, Moves, Script};
 pub(crate) use pace::{MoveRates, Pace, Paced};

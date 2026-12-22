@@ -128,6 +128,11 @@ memory that it has freed. For 90 of the 107 cases the reference is what the
 installed app wrote. The [oracle](../crates/studio/oracle/README.md) has the
 patches, the build and `corpus.py`, which checks both statements.
 
+`scripts/compare-studio-templates.py DIR` compares only the lines that the
+printer's G-code templates give, in the listings that `--write DIR` saved. It
+expects all 213,103 of them to be the same and leaves out the progress of the
+time estimator.
+
 `crates/slicer/tests/studio.rs` slices a small part and expects every line
 of Studio's listing, with its feed, from the first deposit to the last.
 

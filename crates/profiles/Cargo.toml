@@ -9,3 +9,4 @@ gcode-template = { version = "0.1.0", path = "../gcode-template" }
 mesh = { version = "0.1.0", path = "../mesh" }
 serde_json = "1.0.157"
 slicer = { version = "0.1.0", path = "../slicer" }
+studio = { path = "../studio" }

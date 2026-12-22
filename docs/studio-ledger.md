@@ -32,9 +32,15 @@ makes the comparison.
 | `travel_to`, `needs_retraction`, `retract`, `Wipe`, lifts | `studio/motion.rs` | 8,524 of 8,524 |
 | `_extrude`: speeds, `smooth_speed_discontinuity_area` | `studio/speed.rs` | 8,524 of 8,524 |
 | `CoolingBuffer` | `studio/cooling.rs` | 8,524 of 8,524 |
+| `_do_export`: `m_layer_count` | `slicer/src/procedures/extent.rs` | all |
+| `first_layer_projection`, `m_first_layer_convex_hull` | `slicer/src/procedures/extent.rs`, `studio/brim.rs` | all |
+| `get_outer_wall_volumetric_speed` | `profiles/src/procedures.rs` | all |
 | `GCodeProcessor`: times, `M73` | `studio/estimate.rs` | 107 of 107 |
 
-Paths under `studio/` are in `crates/studio/src`.
+Paths under `studio/` are in `crates/studio/src`. The three rows before
+the last give values to the printer's G-code templates, whose 213,103 lines in
+the 107 listings [equal Studio's](studio-parity.md#check-it). The templates of the
+fixture configuration do not use `max_print_z`, which is ported as well.
 
 `crates/studio/examples/estimate.rs` checks the last row: it takes the time
 marks out of Studio's listings, estimates the times and expects the same file
@@ -54,6 +60,10 @@ again. The slicer does not use this estimate yet.
   the end G-code.
 - **Steps under 1 µm.** Studio writes some of them as lines of their own
   with no or almost no filament. Ours joins them with the next line.
+- **Offset of a lone part.** On `twentieth-port-wedge` Studio's search ends
+  one unit of 10 nm short in Y as well as in X. The print truncates both
+  offsets to the same unit. Only the leveling rectangle could show the
+  difference, and it prints fewer digits.
 - **Several parts.** Studio's arranger is ported for one part. It neither
   searches for a better place nor avoids excluded areas. More parts go on
   our own grid.

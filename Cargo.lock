@@ -3698,6 +3698,7 @@ dependencies = [
  "mesh",
  "serde_json",
  "slicer",
+ "studio",
 ]
 
 [[package]]
