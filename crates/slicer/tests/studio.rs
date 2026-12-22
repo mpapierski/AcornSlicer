@@ -225,6 +225,7 @@ fn slice_for_x1_carbon(plate: &Plate, layer_height: f32, planning: Planning) -> 
 
 fn plate_with(name: &str, stl: &[u8]) -> Plate {
     let mut plate = Plate::new([256.; 2]);
+    plate.excluded = vec![[0., 0.], [18., 0.], [18., 28.], [0., 28.]];
     plate.add(name, mesh::parse_stl(stl).unwrap()).unwrap();
     plate
 }

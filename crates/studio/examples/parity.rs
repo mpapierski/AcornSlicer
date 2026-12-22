@@ -925,8 +925,10 @@ fn main() {
         let frame = mesh::ObjectFrame::new(mesh.bounds().unwrap());
         let [x, y, _] = frame.center();
         let surface = mesh.surface();
-        let points = surface.vertices.iter().map(|p| [p[0] - x as f32, p[1] - y as f32]);
-        let [u, v] = studio::arrange::center(points, [x, y], [256.; 2]).unwrap().map(studio::scale);
+        let excluded = [[0., 0.], [18., 0.], [18., 28.], [0., 28.]];
+        let bed = studio::arrange::Bed { size: [256.; 2], excluded: &excluded };
+        let placed = studio::arrange::center(&surface.vertices, [x, y], bed);
+        let [u, v] = placed.unwrap().map(studio::scale);
         let ours = clipper6::Point { x: u as i32, y: v as i32 };
         let object = dump.at("object", "object", -1).unwrap();
         let theirs = polygon(&serde_json::json!([object["shift"]])).points[0];

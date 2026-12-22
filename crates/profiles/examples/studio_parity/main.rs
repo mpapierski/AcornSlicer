@@ -52,7 +52,8 @@ fn name(case: &Path) -> Result<&str> {
 }
 
 fn plate(resolved: &Resolved, case: &Path) -> Result<Plate> {
-    let mut plate = Plate::new(resolved.options.bed_size);
+    let mut plate = Plate::default();
+    resolved.update_plate(&mut plate);
     let mesh = parse_stl(&read(&case.join("part.stl"))?).map_err(|e| e.to_string())?;
     plate.add("part", mesh).ok_or("Empty mesh")?;
     Ok(plate)

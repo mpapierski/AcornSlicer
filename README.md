@@ -143,9 +143,10 @@ to internal fill even when the perimeter generator is Classic.
 [`crates/studio`](crates/studio/src/lib.rs), [`crates/clipper6`](crates/clipper6/src/lib.rs)
 and [`crates/mesh/src/studio`](crates/mesh/src/studio/mod.rs) are ports of
 Bambu Studio 02.09.02.62 and of the libraries it is built with: Clipper by
-Angus Johnson, Boost.Polygon, ADMesh, Arachne by Ultimaker, libnest2d, Eigen
-and LLVM's libc++. Each file names its source. [LICENSES](LICENSES/README.md)
-has the copyright notices and the texts of their licences.
+Angus Johnson, Boost.Polygon, ADMesh, Arachne by Ultimaker, libnest2d, NLopt,
+Eigen and LLVM's libc++. Each file names its source.
+[LICENSES](LICENSES/README.md) has the copyright notices and the texts of their
+licences.
 
 ## Crates
 

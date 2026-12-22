@@ -2,6 +2,7 @@
 
 use crate::{Aabb, Mesh, ObjectFrame, Vec3};
 use std::sync::Arc;
+use studio::arrange::Bed;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectId(pub u64);
@@ -26,12 +27,10 @@ impl PlateObject {
     }
 
     /// Where Studio's arranger puts this object if it is alone on the bed.
-    fn centered(&self, bed: [f32; 2]) -> Option<[f64; 2]> {
+    fn centered(&self, bed: Bed) -> Option<[f64; 2]> {
         let frame = ObjectFrame::new(self.local_bounds);
         let [x, y, _] = frame.center();
-        let surface = self.mesh.surface();
-        let vertices = surface.vertices.iter().map(|p| [p[0] - x as f32, p[1] - y as f32]);
-        studio::arrange::center(vertices, [x, y], bed.map(f64::from))
+        studio::arrange::center(&self.mesh.surface().vertices, [x, y], bed)
     }
 
     pub fn size(&self) -> Vec3 {
@@ -47,6 +46,8 @@ impl PlateObject {
 #[derive(Clone, Debug)]
 pub struct Plate {
     pub bed_size: [f32; 2],
+    /// Where an object alone on the bed must not go, in mm: the corners of rectangles, four each.
+    pub excluded: Vec<[f64; 2]>,
     /// Gap kept between neighbouring objects when arranging, in mm.
     pub spacing: f32,
     objects: Vec<PlateObject>,
@@ -63,6 +64,7 @@ impl Plate {
     pub fn new(bed_size: [f32; 2]) -> Self {
         Self {
             bed_size,
+            excluded: Vec::new(),
             spacing: 5.0,
             objects: Vec::new(),
             next_id: 1,
@@ -129,15 +131,17 @@ impl Plate {
 
     /// Places every object on z = 0 in a square-ish grid centred on the bed.
     ///
-    /// An object alone on the bed goes where Studio puts it. Cells are as large as the largest footprint plus `spacing`, so nothing
-    /// overlaps. Objects keep their insertion order, row by row.
+    /// An object alone on the bed goes where Studio puts it, if it fits. Cells are as large as
+    /// the largest footprint plus `spacing`, so nothing overlaps. Objects keep their insertion
+    /// order, row by row.
     pub fn arrange(&mut self) {
         let n = self.objects.len();
         if n == 0 {
             return;
         }
+        let bed = Bed { size: self.bed_size.map(f64::from), excluded: &self.excluded };
         if let [object] = &mut self.objects[..]
-            && let Some([x, y]) = object.centered(self.bed_size)
+            && let Some([x, y]) = object.centered(bed)
         {
             object.offset = [x, y, f64::from(-object.local_bounds.min[2])];
             return;
@@ -201,9 +205,8 @@ mod tests {
             .unwrap();
         let b = plate.get(id).unwrap().world_bounds();
         assert_eq!(b.min[2], 0.0);
-        // Studio packs into the top right corner first, which ends one unit short of it in X.
-        // It then halves both ends of the box as integers.
-        assert_eq!(plate.get(id).unwrap().offset[..2], [100.00001, 100.00000000000001]);
+        // As Studio puts it on such a bed.
+        assert_eq!(plate.get(id).unwrap().offset[..2], [100.00000000000001; 2]);
     }
 
     #[test]

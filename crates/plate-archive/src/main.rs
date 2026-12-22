@@ -23,7 +23,8 @@ fn main() -> Result<(), String> {
     registry.import_manifest(&manifest)?;
     let mut job = registry.job_for(&Id::new("Bambulab", "Bambu Lab X1 Carbon 0.4 nozzle"), None)?;
     job.overrides.routing = shorter.then_some(Routing::Shorter);
-    let mut plate = Plate::new(registry.resolve(&job)?.options.bed_size);
+    let mut plate = Plate::default();
+    registry.resolve(&job)?.update_plate(&mut plate);
     let stl = fs::read(input).map_err(|e| e.to_string())?;
     let name = input
         .file_name()

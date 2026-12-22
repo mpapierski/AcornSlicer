@@ -123,9 +123,11 @@ fn choose<T>(
 }
 
 impl Resolved {
-    /// Apply XY dimensions without changing any object transform.
+    /// Apply XY dimensions and excluded areas without changing any object transform.
     pub fn update_plate(&self, plate: &mut mesh::Plate) {
         plate.bed_size = self.options.bed_size;
+        let corners = self.area.excluded.iter().flatten();
+        plate.excluded = corners.map(|p| p.map(|um| um as f64 / 1000.)).collect();
     }
     pub fn placement_warnings(&self, plate: &mesh::Plate) -> usize {
         let um = |mm: f32| (mm as f64 * 1000.).round() as i64;

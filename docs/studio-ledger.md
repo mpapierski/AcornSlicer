@@ -14,7 +14,7 @@ makes the comparison.
 | `slice_mesh_ex`, closing, simplification | `studio/slices.rs` | 8,533 of 8,533 |
 | `elephant_foot_compensation` | `studio/elephant_foot.rs` | 107 of 107 |
 | `fix_slicing_errors`, first layers | `studio/slices.rs` | 8,533 of 8,533 |
-| `arrange` for one part | `studio/arrange.rs` | 107 of 107 |
+| `arrange` for one part, NLopt's `LN_SBPLX` | `studio/arrange.rs` | 107 of 107 |
 | `make_brim`, automatic | `studio/brim.rs` | 107 of 107 |
 | `PerimeterGenerator::process_classic`, overhangs, gap fill | `studio/{walls,overhang,medial_axis,thick,voronoi}.rs` | 8,533 of 8,533 |
 | `ArcFitter` | `studio/arcs.rs` | 8,533 of 8,533 |
@@ -52,16 +52,20 @@ file again.
   crossings in points that it has already freed. In shells of more than 128
   points the result depends on a memory address and changes from run to
   run. Ours is always the same.
-- **Offset of a lone part.** On `twentieth-port-wedge` Studio's search ends
-  one unit of 10 nm short in Y as well as in X. The print truncates both
-  offsets to the same unit. Only the leveling rectangle could show the
-  difference, and it prints fewer digits.
+- **Corners of a part.** Studio's arranger takes them from the convex hull by
+  Qhull, which rounds and then merges what is flat. Ours has Qhull's limits
+  for flat, but computes the sides exactly. A corner that stands out by
+  about 1e-13 mm could be one for only one of them. On the fixtures and some
+  2,100 other parts, most of them turned or scaled, both have the same.
 - **Sums of layer heights.** Studio interpolates each height along a profile,
   which can change the last bit of a `print_z` if the first layer has another
   height than the rest. No printed digit shows it.
-- **Several parts.** Studio's arranger is ported for one part. It neither
-  searches for a better place nor avoids excluded areas. More parts go on
-  our own grid.
+- **Several parts.** Studio's arranger is ported for one part in a print by
+  layers: the search, the excluded areas and the last alignment. It does not
+  turn a part, which Studio tries if one is too long for the bed or the
+  printer moves the bed in Y. Nor does it know the smaller bed of a print by
+  objects, with a skirt or with supports, or `best_object_pos`. More parts go
+  on our own grid.
 
 ## What Studio does by accident
 
@@ -76,7 +80,9 @@ The ports keep these, because they decide paths.
   not move.
 - The repair of a Voronoi diagram examines the defective one again after
   its first attempt, and so goes on to the second angle.
-- On the plate, a lone part is up to one unit off the centre.
+- On the plate, a lone part is off the centre: by up to one unit, and by more
+  if it has sharp corners. What Studio centres is the outline 1 mm around the
+  part, with its corners cut off.
 - The marks count G1, G2 and G3, but their times also G0 and G28. So every
   mark lags behind by those moves.
 - A pause counts for the first move that is still in the queue, although the

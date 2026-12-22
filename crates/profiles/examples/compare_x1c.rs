@@ -1382,7 +1382,8 @@ fn main() -> Result<(), String> {
         "{} · {} · {} · {:?} · {:?} · {:?}",
         id.name, job.process.name, job.materials[0].name, resolved.bed_surface, o.slice, o.strength
     );
-    let mut plate = Plate::new(o.bed_size);
+    let mut plate = Plate::default();
+    resolved.update_plate(&mut plate);
     plate
         .add(
             "model",

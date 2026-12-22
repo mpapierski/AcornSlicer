@@ -314,8 +314,8 @@ fn placement_affects_machine_space_extents_but_not_unchanged_layers() {
         .procedures
         .insert("bounds_gcode".into(), bounds.into());
     let a = preview(&s, &r, &j, &p, Sequence::ByLayer);
-    // Studio centres a part up to 0.00001 mm beside the centre of the bed.
-    assert_eq!(output(&a, "bounds_gcode", 0), "4.00001 -4.99999 12 10");
+    // Studio puts this part 0.00001 mm beside the centre of the bed in Y.
+    assert_eq!(output(&a, "bounds_gcode", 0), "4 -4.99999 12 10");
     let id = p.objects()[0].id;
     p.get_mut(id).unwrap().offset[0] += 10.;
     let b = preview(&s, &r, &j, &p, Sequence::ByLayer);
@@ -367,7 +367,8 @@ fn installed_jobs_inspect_procedures() {
         j.overrides.routing = order;
         let p = if let Some(path) = std::env::var_os("SLICER_TEST_STL") {
             let mesh = mesh::parse_stl(&std::fs::read(path).unwrap()).unwrap();
-            let mut plate = Plate::new(r.resolve(&j).unwrap().options.bed_size);
+            let mut plate = Plate::default();
+            r.resolve(&j).unwrap().update_plate(&mut plate);
             plate.add("model", mesh).unwrap();
             plate
         } else {

@@ -315,7 +315,8 @@ impl Case<'_> {
         for &[a, b, c] in boss.positions.as_chunks().0 {
             mesh.push_triangle(a, b, c);
         }
-        let mut edited = Plate::new(plate.bed_size);
+        let mut edited = Plate::default();
+        self.resolved.update_plate(&mut edited);
         edited.add(part.name.clone(), mesh).ok_or("Empty mesh")?;
         let warm = self.edit("A box inside the part".into(), &edited, &self.resolved.options)?;
         self.row(first, &warm, None);
