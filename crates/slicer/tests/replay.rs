@@ -312,6 +312,7 @@ fn auxiliary_fan_is_independent_of_motion_and_restarts_by_object() {
     options.job.auxiliary_fan = Some(slicer::AuxiliaryFanSettings {
         off_layers: 1,
         percent: 70,
+        ..Default::default()
     });
     let b = preview(&s, options, spec.clone());
     verified(&b);

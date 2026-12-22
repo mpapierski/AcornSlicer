@@ -62,9 +62,12 @@ pub struct LineWidths {
     /// at import, so changing this tolerance leaves deposited paths alone.
     pub base_um: u32,
     pub first_um: Option<u32>,
+    /// Fills of the first layer. Only Studio's order tells them, and top surfaces, apart.
+    pub first_fill_um: Option<u32>,
     pub outer_um: u32,
     pub inner_um: u32,
     pub solid_um: u32,
+    pub top_um: u32,
     pub sparse_um: u32,
 }
 impl Default for LineWidths {
@@ -73,9 +76,11 @@ impl Default for LineWidths {
         Self {
             base_um: width,
             first_um: None,
+            first_fill_um: None,
             outer_um: width,
             inner_um: width,
             solid_um: width,
+            top_um: width,
             sparse_um: width,
         }
     }

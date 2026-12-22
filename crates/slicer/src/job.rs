@@ -1,5 +1,6 @@
 //! Sparse, firmware-independent job events around an immutable motion body.
 //! All indices refer to XYZ moves, including travel into the next layer.
+use crate::cooling::Moment;
 use crate::{CommandStream, LayerId, Position};
 use pipeline::{Artifact, Result, Stage};
 use std::ops::Range;
@@ -15,9 +16,6 @@ pub struct JobSettings {
     pub thermal: ThermalSettings,
     pub fan: FanSettings,
     pub auxiliary_fan: Option<AuxiliaryFanSettings>,
-    /// Studio's degree of overhang from which the part fan turns up, 1 to 5, or 0 for all outer
-    /// walls. Only the slowdown for cooling reads it, not the fan.
-    pub overhang_fan: Option<u8>,
     pub slowdown: crate::SlowdownSettings,
     pub lifecycle: LifecycleSettings,
     pub approach: ApproachSettings,
@@ -90,13 +88,40 @@ pub struct FanSettings {
     /// Below this duration, interpolate toward the maximum fan speed.
     /// Zero selects a constant maximum after the initial layers.
     pub threshold_ms: u32,
+    /// Whether the fan runs at its minimum on slower layers. Otherwise it rests.
+    pub keeps_running: bool,
+    /// The fan speeds up from the first layers to this one, counted from one, if there are any
+    /// between them. Only Studio's order knows this and the next.
+    pub full_layer: u32,
+    pub overhang: Option<OverhangFan>,
+}
+
+/// The part fan may turn up for overhangs and bridges.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct OverhangFan {
+    /// From this degree of Studio's, 1 to 5, or 0 for all outer walls.
+    pub degree: u8,
+    pub percent: u32,
+    /// How much earlier it starts to.
+    pub lead_ms: u32,
 }
 /// A separate air stream across the plate. The X1C controller maps this
 /// to P2. The layer count resets for each object in sequential printing.
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub struct AuxiliaryFanSettings {
     pub off_layers: u32,
     pub percent: u32,
+    /// How fast it is on those layers after all.
+    pub first_percent: u32,
+    /// The fan speeds up from them to this one, counted from one, if there are any between.
+    pub full_layer: u32,
+}
+
+impl FanSettings {
+    /// How fast the fan is while the printer prepares, if the settings tell.
+    pub(crate) fn at_start(&self) -> Option<u32> {
+        (self.first_layers > 0).then_some(self.first_percent)
+    }
 }
 
 impl Default for FanSettings {
@@ -107,6 +132,9 @@ impl Default for FanSettings {
             min_percent: 0,
             max_percent: 100,
             threshold_ms: 0,
+            keeps_running: true,
+            full_layer: 0,
+            overhang: None,
         }
     }
 }
@@ -292,43 +320,44 @@ impl Stage for AssembleJob {
                 action,
             })
         };
-        let mut previous = None;
+        let mut previous = None::<Targets>;
         let mut auxiliary = None;
         use JobPhase::*;
         for (i, (&target, control)) in targets.iter().zip(controls.iter()).enumerate() {
             let studio = marks.get(i);
             let at = studio.map_or(control.run.moves.start, |marks| marks.change);
-            let phase = if at == 0 { Startup } else { Layer };
-            let (prior, fan): (Option<Targets>, Option<u32>) = previous.unzip();
+            let phase_at = |at| if at == 0 { Startup } else { Layer };
             let mut heat = Vec::new();
             for (heater, celsius, old) in [
-                (Heater::Bed, target.bed_c, prior.map(|t| t.bed_c)),
-                (Heater::Nozzle, target.nozzle_c, prior.map(|t| t.nozzle_c)),
+                (Heater::Bed, target.bed_c, previous.map(|t| t.bed_c)),
+                (Heater::Nozzle, target.nozzle_c, previous.map(|t| t.nozzle_c)),
             ] {
                 // Preserve missing nozzle targets for capability diagnostics.
                 if old != Some(celsius) && (heater == Heater::Nozzle || old.is_some() || celsius > 0) {
                     // Wait at startup. Later setpoint changes are non-blocking.
                     let wait = at == 0 && celsius > 0;
-                    heat.push(JobAction::Temperature { heater, celsius, wait });
+                    heat.push((at, JobAction::Temperature { heater, celsius, wait }));
                 }
             }
-            let mut air = Vec::new();
-            if fan != Some(control.fan_percent) {
-                air.push(JobAction::Fan { percent: control.fan_percent });
-            }
+            let fan = |moment| {
+                let turns = control.fan_turns.iter().filter(move |turn| turn.moment == moment);
+                turns.map(|turn| (turn.before_move, JobAction::Fan { percent: turn.percent }))
+            };
+            let mut air: Vec<_> = fan(Moment::Start).collect();
             if let Some(percent) = control.auxiliary_percent
-                && auxiliary != Some(percent)
+                && auxiliary.replace(percent) != Some(percent)
             {
-                air.push(JobAction::AuxiliaryFan { percent });
-                auxiliary = Some(percent);
+                air.push((at, JobAction::AuxiliaryFan { percent }));
             }
+            air.extend(fan(Moment::BeforeTemperatures));
             let order = if studio.is_some() { [air, heat] } else { [heat, air] };
-            order.into_iter().flatten().for_each(|action| add(phase, at, action));
+            order.into_iter().flatten().for_each(|(at, action)| add(phase_at(at), at, action));
             if at == 0 {
                 for &action in &life.startup {
                     add(Startup, 0, action);
                 }
             }
+            fan(Moment::Layer).for_each(|(at, action)| add(phase_at(at), at, action));
             if control.dwell_ms > 0 {
                 add(
                     Layer,
@@ -336,7 +365,7 @@ impl Stage for AssembleJob {
                     JobAction::Dwell { ms: control.dwell_ms },
                 );
             }
-            previous = Some((target, control.fan_percent));
+            previous = Some(target);
         }
         if let Some(last) = controls.last() {
             for &action in &life.shutdown {

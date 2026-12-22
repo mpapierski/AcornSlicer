@@ -145,7 +145,7 @@ fn direct_top_links_use_the_surface_feed_and_keep_zero_flow_across_policy_edits(
     p.machine.retraction.min_travel_um = 200;
     p.reduce_infill_retraction = false;
     p.surfaces = Some(slicer::SurfaceSettings {
-        monotonic_lines: true,
+        top_pattern: slicer::TopPattern::MonotonicLines,
         ..Default::default()
     });
     let base = preview(&engine, &plate, p);
@@ -213,7 +213,7 @@ fn monotonic_pass_ownership_survives_wipe_edits_and_reuses_clipping() {
     p.bead_shape = slicer::BeadShape::Rounded;
     p.machine.speed.gap_mm_s = 120;
     p.surfaces = Some(slicer::SurfaceSettings {
-        monotonic_lines: true,
+        top_pattern: slicer::TopPattern::MonotonicLines,
         ..Default::default()
     });
     let base = preview(&engine, &plate, p);
@@ -667,7 +667,7 @@ fn studio_schedules_reused_top_clips_without_changing_the_default_route() {
     options.bead_shape = slicer::BeadShape::Rounded;
     options.machine.speed.gap_mm_s = 120;
     options.surfaces = Some(slicer::SurfaceSettings {
-        monotonic_lines: true,
+        top_pattern: slicer::TopPattern::MonotonicLines,
         ..Default::default()
     });
     let base = preview(&s, &plate, options);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The brims of all objects, which depend on where the others are.
-use super::{Widths, entity_bytes};
+use super::{LineRole, Widths, entity_bytes};
 use crate::slices::SliceBranch;
 use crate::stages::Source;
 use crate::{Heights, Islands, OptionKey, Placement, Planning, Ring, SpeedSettings};
@@ -178,14 +178,14 @@ impl BrimBranch {
             gap_um,
             adhesion_permille,
             fastest_mm_s: fastest(&planning.machine.speed),
-            flow: widths.flow(widths.inner, &first),
+            flow: widths.flow(LineRole::Inner, &first),
             resolution_um: planning.wall_resolution.max_deviation_um,
             bed_um: bed_mm.map(|mm| (f64::from(mm) * 1000.).round() as i64),
             excluded: excluded.to_vec(),
         };
         let brims =
             Port::gather(objects).zip(placements).then(Surround(auto.then(automatic)));
-        let width = if widths.first.is_some() { FirstWidth } else { InnerWidth };
+        let width = widths.key(LineRole::Inner, true);
         let mut keys = vec![AutoBrim];
         if planning.brim.auto {
             keys.extend([

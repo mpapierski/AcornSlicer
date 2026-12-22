@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::{Collections, Line, Present, Widths, expolygons_bytes};
+use super::{Collections, Line, LineRole, Present, Widths, expolygons_bytes};
 use crate::{ClassicSettings, Islands, OptionKey, Planning, Strength, TopOneWall};
 use clipper6::ExPolygons;
 use pipeline::{Artifact, Boundary, LayerPort, Node, Result, Stage, Window};
@@ -154,10 +154,11 @@ impl WallBranch {
             gap_fill: speed.gap_mm_s > 0,
             overlap_percent: planning.infill_overlap_percent,
             resolution_um,
-            sparse_um: opens.then_some(widths.sparse),
+            sparse_um: opens.then_some(widths.lines.sparse_um),
         };
         let classic = ClassicSettings { only_one_wall_first_layer: false, ..on_bed.classic };
-        let flows = widths.flows(lines, |w| [w.outer, w.inner, w.solid]);
+        let roles = [LineRole::Outer, LineRole::Inner, LineRole::Solid];
+        let flows = widths.flows(lines, roles);
         let perimeters = slices
             .slices
             .zip(&around)
@@ -174,11 +175,8 @@ impl WallBranch {
             if first {
                 keys.push(SingleFirstWall);
             }
-            if first && widths.first.is_some() {
-                keys.push(FirstWidth);
-            } else {
-                keys.extend([OuterWidth, InnerWidth, SolidWidth]);
-            }
+            keys.extend(roles.map(|role| widths.key(role, first)));
+            keys.dedup();
             keys
         });
         let loops = perimeters.select("Wall loops", |p| &p.loops).map(FitArcs { resolution_um });

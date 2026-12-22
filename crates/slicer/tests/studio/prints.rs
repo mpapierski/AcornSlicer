@@ -43,7 +43,7 @@ pub fn x1_carbon() -> Planning {
     p.classic = Some(ClassicSettings { top_one_wall: slicer::TopOneWall::All, ..Default::default() });
     p.surfaces = Some(slicer::SurfaceSettings {
         minimum_sparse_area_milli_mm2: 15_000,
-        monotonic_lines: true,
+        top_pattern: slicer::TopPattern::MonotonicLines,
         monotonic_bottom: true,
         monotonic_sub_top: true,
     });
@@ -53,9 +53,11 @@ pub fn x1_carbon() -> Planning {
     p.widths = slicer::LineWidths {
         base_um: 420,
         first_um: Some(500),
+        first_fill_um: Some(500),
         outer_um: 420,
         inner_um: 450,
         solid_um: 420,
+        top_um: 420,
         sparse_um: 450,
     };
     p.infill_overlap_percent = 15;
@@ -77,7 +79,7 @@ pub fn x1_carbon() -> Planning {
         first_travel: 6000,
         short_travel: 250,
     };
-    p.machine.extrusion.multiplier_permille = 980;
+    p.machine.extrusion.multiplier_bp = 9800;
     p.machine.retraction = slicer::RetractionSettings {
         distance_um: 800,
         min_travel_um: 1000,
@@ -156,9 +158,11 @@ pub fn plan_with_templates(engine: &Slicer, plate: &Plate, time_lapse: bool) -> 
         min_percent: 100,
         max_percent: 100,
         threshold_ms: 100_000,
+        overhang: Some(slicer::OverhangFan { degree: 3, percent: 100, lead_ms: 0 }),
+        ..Default::default()
     };
-    job.auxiliary_fan = Some(slicer::AuxiliaryFanSettings { off_layers: 1, percent: 70 });
-    job.overhang_fan = Some(3);
+    job.auxiliary_fan =
+        Some(slicer::AuxiliaryFanSettings { off_layers: 1, percent: 70, ..Default::default() });
     job.firmware.auxiliary_fan_p2 = true;
     let hooks = [
         (

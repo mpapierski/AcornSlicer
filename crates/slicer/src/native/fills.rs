@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::walls::{FitArcs, Inside};
 use super::{
-    Collections, Line, Place, SurfaceBranch, Surfaces, WallBranch, Widths, expolygons_bytes, mm,
+    Collections, Line, LineRole, Place, SurfaceBranch, Surfaces, WallBranch, Widths, expolygons_bytes, mm,
 };
 use crate::reads::Reads;
-use crate::{BeadShape, Heights, OptionKey, Planning, Strength};
+use crate::{BeadShape, Heights, OptionKey, Planning, Strength, TopPattern};
 use pipeline::{Artifact, Boundary, LayerPort, Node, Result, Stage, Window};
 use std::sync::Arc;
 use studio::extrusion::Entity;
@@ -19,7 +19,7 @@ use studio::{Flow, infill_bridges};
 pub(super) struct Fillers {
     density: u8,
     normal_um: u32,
-    top_lines: bool,
+    top: TopPattern,
     monotonic_bottom: bool,
     monotonic_sub_top: bool,
     pub narrow: bool,
@@ -41,7 +41,9 @@ struct Sparse {
 pub(super) struct Filling {
     sparse: Option<Sparse>,
     solid: Option<Flow>,
-    top_lines: bool,
+    top: Option<Flow>,
+    /// Bridges only tell whether it is monotonic.
+    top_pattern: TopPattern,
     monotonic_bottom: bool,
     monotonic_sub_top: bool,
     narrow: bool,
@@ -58,7 +60,7 @@ impl Fillers {
         Self {
             density: strength.density.percent(),
             normal_um: heights.normal_um,
-            top_lines: surfaces.monotonic_lines,
+            top: surfaces.top_pattern,
             monotonic_bottom: surfaces.monotonic_bottom,
             monotonic_sub_top: surfaces.monotonic_sub_top,
             narrow: planning.detect_narrow_internal_solid_infill,
@@ -69,13 +71,18 @@ impl Fillers {
         let any = |test: fn(Kind) -> bool| surfaces.0.iter().any(|s| test(s.kind));
         let sparse = || Sparse {
             density: self.density,
-            flow: w.flow(w.sparse, line),
-            usual: Flow::new(mm(w.sparse), mm(self.normal_um), mm(w.nozzle)),
+            flow: w.flow(LineRole::Sparse, line),
+            usual: w.flow(LineRole::Sparse, &Line { first: false, height: mm(self.normal_um) }),
         };
+        let top = any(|kind| kind == Kind::Top);
+        let bridge = any(|kind| matches!(kind, Kind::BottomBridge | Kind::InternalBridge));
+        let monotonic = self.top == TopPattern::Monotonic;
         Filling {
             sparse: any(|kind| !kind.is_solid()).then(sparse),
-            solid: any(Kind::is_solid).then(|| w.flow(w.solid, line)),
-            top_lines: self.top_lines && any(|kind| kind == Kind::Top),
+            solid: any(|kind| kind.is_solid() && kind != Kind::Top)
+                .then(|| w.flow(LineRole::Solid, line)),
+            top: top.then(|| w.flow(LineRole::Top, line)),
+            top_pattern: if top || (bridge && monotonic) { self.top } else { TopPattern::default() },
             monotonic_bottom: self.monotonic_bottom
                 && any(|kind| matches!(kind, Kind::Bottom | Kind::BottomBridge)),
             monotonic_sub_top: self.monotonic_sub_top && any(|kind| kind == Kind::SubTop),
@@ -102,18 +109,23 @@ impl Fillers {
         use OptionKey::*;
         reads.lines(node, shape, |first| {
             let mut keys = vec![Infill, MonotonicTop, MonotonicBottom, MonotonicSubTop, SparseWidth];
-            keys.push(if first && widths.first.is_some() { FirstWidth } else { SolidWidth });
+            keys.extend([LineRole::Solid, LineRole::Top].map(|role| widths.key(role, first)));
+            keys.dedup();
             keys
         });
     }
 
     fn describe(&self) -> String {
-        let named = |wanted, name| if wanted { name } else { "Rectilinear" };
+        let named = |wanted, name| if wanted { name } else { "rectilinear" };
         format!(
             "{}% rectilinear · below top {} · top {} · bottom {}",
             self.density,
             named(self.monotonic_sub_top, "monotonic"),
-            named(self.top_lines, "monotonic lines"),
+            match self.top {
+                TopPattern::Rectilinear => "rectilinear",
+                TopPattern::Monotonic => "monotonic",
+                TopPattern::MonotonicLines => "monotonic lines",
+            },
             named(self.monotonic_bottom, "monotonic"),
         )
     }
@@ -123,14 +135,14 @@ impl Filling {
     /// Studio's names for the lines and patterns; None without anything to fill.
     pub fn lines(&self) -> Option<(Flows, Choice)> {
         // An area that the layer does not have needs lines only to complete the table.
-        let any = self.solid.or(self.sparse.map(|sparse| sparse.flow))?;
+        let any = self.solid.or(self.top).or(self.sparse.map(|sparse| sparse.flow))?;
         let sparse = self.sparse.unwrap_or(Sparse { density: 0, flow: any, usual: any });
         let solid = self.solid.unwrap_or(any);
         let or_lines = |wanted, pattern| if wanted { pattern } else { Pattern::Rectilinear };
         let flows = Flows {
             sparse: sparse.flow,
             solid,
-            top: solid,
+            top: self.top.unwrap_or(any),
             sparse_spacing: sparse.usual.spacing,
         };
         let choice = Choice {
@@ -138,7 +150,11 @@ impl Filling {
             density: sparse.density.into(),
             solid: Pattern::Rectilinear,
             sub_top: or_lines(self.monotonic_sub_top, Pattern::Monotonic),
-            top: or_lines(self.top_lines, Pattern::MonotonicLine),
+            top: match self.top_pattern {
+                TopPattern::Rectilinear => Pattern::Rectilinear,
+                TopPattern::Monotonic => Pattern::Monotonic,
+                TopPattern::MonotonicLines => Pattern::MonotonicLine,
+            },
             bottom: or_lines(self.monotonic_bottom, Pattern::Monotonic),
             narrow: self.narrow,
         };

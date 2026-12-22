@@ -292,7 +292,7 @@ fn surface_options() -> Planning {
     });
     p.surfaces = Some(slicer::SurfaceSettings {
         minimum_sparse_area_milli_mm2: 15_000,
-        monotonic_lines: true,
+        top_pattern: slicer::TopPattern::MonotonicLines,
         monotonic_bottom: true,
         monotonic_sub_top: true,
     });
@@ -504,7 +504,7 @@ fn top_pattern_edit_reuses_faces_and_only_reorders_the_exposed_layers() {
     let edit = run([(
         copy,
         Overrides {
-            monotonic_lines: Some(false),
+            top_pattern: Some(slicer::TopPattern::Rectilinear),
             ..Default::default()
         },
     )]

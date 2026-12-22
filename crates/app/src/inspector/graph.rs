@@ -1483,7 +1483,7 @@ mod tests {
             ..Default::default()
         });
         o.surfaces = Some(slicer::SurfaceSettings {
-            monotonic_lines: true,
+            top_pattern: slicer::TopPattern::MonotonicLines,
             monotonic_bottom: true,
             monotonic_sub_top: true,
             ..Default::default()

@@ -2,12 +2,13 @@
 //! layers, whose text is ready. Only the places of the printer's procedures and of the job's
 //! events are empty in it, so that no layer is written again for either of them.
 use super::{Dialect, Emit, Frame, Gcode, VendorMotion, ViewerTags};
-use crate::native::{Paced, Script};
+use crate::native::{Blown, Paced, Script};
 use crate::procedures::{ComposedJob, Expansion, HookKind, Part, ScheduledCall};
 use crate::{AccelerationPlan, AxisLimits, ControllerLimits, Heater, JobAction, JobEvent};
 use pipeline::{Artifact, Result, Stage};
 use std::iter::Peekable;
-use studio::motion::{Command, General, Mark};
+use studio::cooling::Turn;
+use studio::motion::{Command, Mark};
 
 /// What the printer does, and the lines for it.
 #[derive(Hash)]
@@ -16,11 +17,14 @@ pub(crate) struct Written {
     /// How many moves are complete after each command of each layer.
     pub done: Artifact<Vec<Vec<u32>>>,
     pub layers: Artifact<Vec<Artifact<Paced>>>,
+    pub fan: Artifact<Vec<Artifact<Blown>>>,
 }
 
 #[derive(Hash)]
 pub(crate) struct Listing {
     pub emit: Emit,
+    /// The part fan before the first layer.
+    pub first_fan: Option<u32>,
     pub controller: Option<(ControllerLimits, AxisLimits)>,
 }
 
@@ -41,7 +45,8 @@ impl Stage for Listing {
             return Ok(code);
         }
         let parts = &composed.parts;
-        let vendor = VendorMotion { parts, rates, viewer, progress: &[], controller: self.controller };
+        let Self { first_fan, controller, .. } = *self;
+        let vendor = VendorMotion { parts, rates, viewer, progress: &[], first_fan, controller };
         code.diagnostics = self.emit.validate(events);
         code.diagnostics.extend(vendor.validate(written.script.fastest_filament()));
         if self.emit.firmware.dialect != Dialect::Marlin {
@@ -94,12 +99,10 @@ fn rendered(part: &Part) -> Option<(ScheduledCall, &str)> {
     }
 }
 
-/// `set_fan()`, which takes fractions, and `set_additional_fan()`, which does not.
+/// `set_additional_fan()` takes whole numbers, unlike the other.
 fn event_text(action: JobAction) -> Option<String> {
     Some(match action {
-        JobAction::Fan { percent } => {
-            format!("M106 S{}", General(255. * f64::from(percent) / 100.))
-        }
+        JobAction::Fan { percent } => super::part_fan(percent),
         JobAction::AuxiliaryFan { percent } => format!("M106 P2 S{}", 255 * percent / 100),
         JobAction::Temperature { heater: Heater::Bed, celsius, .. } => {
             format!("M140 S{celsius} ; set bed temperature")
@@ -164,6 +167,19 @@ impl Writer<'_> {
         }
     }
 
+    /// The fan where the next line belongs to the given command.
+    fn fan(&mut self, turns: &mut std::slice::Iter<Turn>, command: u32) -> Result<()> {
+        while let Some(turn) = turns.as_slice().first().filter(|turn| turn.command <= command) {
+            turns.next();
+            let action = JobAction::Fan { percent: turn.percent };
+            let event = self.events.next_if(|&(_, _, event)| event == action);
+            let (i, ..) = event.ok_or("The fan of the listing is not that of the job")?;
+            self.code.event_lines.push((self.code.line_count(), i));
+            self.line(&event_text(action).expect("a line for the fan"));
+        }
+        Ok(())
+    }
+
     fn start(&mut self, vendor: &VendorMotion) -> Result<()> {
         self.line(super::INSPECTION_ONLY);
         vendor.header(&mut self.code, None);
@@ -183,22 +199,24 @@ impl Writer<'_> {
     fn layers(&mut self, written: &Written) -> Result<()> {
         let mut complete = 0;
         let all = written.done.iter().rev().find_map(|done| done.last()).map_or(0, |&done| done as usize);
-        let layers = written.script.layers.iter().zip(&**written.layers).zip(&**written.done);
-        for (ordinal, ((layer, paced), done)) in layers.enumerate() {
+        let layers = written.script.layers.iter().zip(&**written.layers);
+        let layers = layers.zip(&**written.fan).zip(&**written.done);
+        for (ordinal, (((layer, paced), fan), done)) in layers.enumerate() {
             let mut from = 0;
+            let mut turns = fan.turns.iter();
             // Nothing is printed from here on.
             let leaves = complete == all && complete > 0;
             for &(command, end) in &paced.text.lines {
                 let line = &paced.text.text[from as usize..end as usize];
                 let line = line.strip_suffix('\n').unwrap_or(line);
                 from = end;
+                self.fan(&mut turns, command)?;
                 let (of, done) = (&layer.commands[command as usize], done[command as usize] as usize);
                 match of {
                     Command::Mark(Mark::LayerChange) => self.of_layer(HookKind::LayerChange, ordinal),
                     Command::Mark(Mark::Picture) => self.of_layer(HookKind::TimeLapse, ordinal),
                     Command::Mark(Mark::Fans) => {
-                        use JobAction::{AuxiliaryFan, Fan};
-                        self.events(done, |action| matches!(action, Fan { .. } | AuxiliaryFan { .. }));
+                        self.events(done, |action| matches!(action, JobAction::AuxiliaryFan { .. }));
                     }
                     Command::Mark(Mark::Temperatures) => {
                         self.events(done, |action| matches!(action, JobAction::Temperature { .. }));
@@ -221,6 +239,7 @@ impl Writer<'_> {
                     }
                 }
             }
+            self.fan(&mut turns, u32::MAX)?;
         }
         if self.events.peek().is_some() {
             return Err("Job event outside the layers".into());

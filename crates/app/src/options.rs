@@ -96,6 +96,7 @@ impl OptionEditor for OptionKey {
             Self::StartupPrime => field("Startup prime", "mm³", 0.1, 0.0, 100.0, 2),
             Self::ParkLift => field("Park lift", "mm", 0.5, 0.0, 100.0, 2),
             Self::FirstWidth => field("First width (0 = auto)", "mm", 0.01, 0., 3., 3),
+            Self::FirstFillWidth => field("First fill width (0 = as walls)", "mm", 0.01, 0., 3., 3),
             Self::ElephantFoot => field("Elephant foot (0 = off)", "mm", 0.005, 0., 0.5, 3),
             Self::AutoBrim => field("Automatic brim (0 = off)", "", 1., 0., 1., 0),
             Self::BrimGap => field("Brim gap", "mm", 0.05, 0., 2., 2),
@@ -109,6 +110,7 @@ impl OptionEditor for OptionKey {
             Self::OuterWidth => field("Outer wall width", "mm", 0.01, 0.05, 3., 3),
             Self::InnerWidth => field("Inner wall width", "mm", 0.01, 0.05, 3., 3),
             Self::SolidWidth => field("Solid width", "mm", 0.01, 0.05, 3., 3),
+            Self::TopWidth => field("Top width", "mm", 0.01, 0.05, 3., 3),
             Self::SparseWidth => field("Sparse width", "mm", 0.01, 0.05, 3., 3),
             Self::BuildHeight => field("Height (Z)", "mm", 10.0, 1.0, 2000.0, 1),
             Self::MaxX => field("X speed", "mm/s", 10.0, 1.0, 2000.0, 0),
@@ -121,7 +123,7 @@ impl OptionEditor for OptionKey {
             Self::HeadRadius => field("Toolhead radius", "mm", 1.0, 0.0, 500.0, 2),
             Self::GantryHeight => field("Gantry height", "mm", 1.0, 0.0, 2000.0, 2),
             Self::Diameter => field("Filament diameter", "mm", 0.05, 0.1, 5.0, 2),
-            Self::Multiplier => field("Extrusion multiplier", "×", 0.01, 0.01, 3.0, 3),
+            Self::Multiplier => field("Extrusion multiplier", "×", 0.01, 0.01, 3.0, 4),
             Self::MaxFlow => field("Max volumetric flow", "mm³/s", 0.5, 0.01, 500.0, 2),
             Self::RetractDistance => field("Distance", "mm", 0.1, 0.0, 20.0, 2),
             Self::HopHeight => field("Z-hop height", "mm", 0.1, 0., 10.0, 3),
@@ -141,7 +143,7 @@ impl OptionEditor for OptionKey {
             Self::SingleFirstWall => field("One wall on layer one", "", 1., 0., 1., 0),
             Self::MonotonicSubTop => field("Monotonic sub-top", "", 1., 0., 1., 0),
             Self::MonotonicBottom => field("Monotonic bottom", "", 1., 0., 1., 0),
-            Self::MonotonicTop => field("Monotonic top lines", "", 1., 0., 1., 0),
+            Self::MonotonicTop => field("Top pattern", "", 1., 0., 2., 0),
             Self::MinimumSparseArea => field("Minimum sparse area", "mm²", 1., 0., 1000., 3),
             Self::TopAreaThreshold => field("Top area threshold", "%", 10., 0., 500., 0),
             Self::ThinWalls => field("Detect thin walls (0 = off)", "", 1., 0., 1., 0),
@@ -262,6 +264,8 @@ impl OptionEditor for OptionKey {
             | Self::OuterWidth
             | Self::InnerWidth
             | Self::SolidWidth
+            | Self::TopWidth
+            | Self::FirstFillWidth
             | Self::SparseWidth
             | Self::FirstWidth
             | OptionKey::LayerHeight
@@ -330,10 +334,17 @@ impl OptionEditor for OptionKey {
             }
             .to_owned();
         }
+        if self == Self::MonotonicTop {
+            return match o.planning.surfaces.unwrap_or_default().top_pattern {
+                slicer::TopPattern::Rectilinear => "Rectilinear",
+                slicer::TopPattern::Monotonic => "Monotonic",
+                slicer::TopPattern::MonotonicLines => "Monotonic lines",
+            }
+            .to_owned();
+        }
         if matches!(
             self,
             Self::SingleFirstWall
-                | Self::MonotonicTop
                 | Self::MonotonicBottom
                 | Self::MonotonicSubTop
         ) {
@@ -510,7 +521,7 @@ mod tests {
         OptionKey::TravelSpeed.set_value(&mut o, 0.);
         let m = o.planning.machine;
         assert_eq!(m.extrusion.filament_diameter_um, 2850);
-        assert_eq!(m.extrusion.multiplier_permille, 1015);
+        assert_eq!(m.extrusion.multiplier_bp, 10_150);
         assert_eq!(m.speed.max_flow_hundredths, 873);
         assert_eq!(m.retraction.distance_um, 0);
         assert_eq!(m.speed.travel_mm_s, 1);

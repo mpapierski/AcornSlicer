@@ -122,7 +122,7 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     options.machine.retraction.min_travel_um = 0;
     let still_disabled = run(options);
     assert_eq!(ran(&still_disabled), BTreeSet::from(["Retraction"]));
-    options.machine.extrusion.multiplier_permille = 1100;
+    options.machine.extrusion.multiplier_bp = 11000;
     let more = run(options);
     assert_eq!(
         ran(&more),
@@ -160,7 +160,7 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
         ..Default::default()
     };
     options.machine.extrusion.filament_diameter_um = 2000;
-    options.machine.extrusion.multiplier_permille = 1250;
+    options.machine.extrusion.multiplier_bp = 12500;
     options.machine.speed.max_flow_hundredths = 500;
     let plan = s.plan_with(
         &plate(),
@@ -335,7 +335,7 @@ fn empty_and_invalid_inputs_and_intermediate_requests() {
     assert!(s.engine.evaluate(&plan.estimate, &stop).is_err());
     assert!(s.slice(plan, &stop).is_err());
     options.machine.extrusion = Default::default();
-    options.machine.extrusion.multiplier_permille = 0;
+    options.machine.extrusion.multiplier_bp = 0;
     let plan = build(options);
     assert!(s.engine.evaluate(&plan.extrusion, &stop).is_err());
     assert!(s.engine.evaluate(&plan.commands, &stop).is_err());

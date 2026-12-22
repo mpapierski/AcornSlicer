@@ -57,7 +57,7 @@ fn only_the_first_solid_layer_over_sparse_uses_round_strands() {
     let s = Slicer::default();
     let mut p = settings();
     p.bridges.flow_permille = 810;
-    p.machine.extrusion.multiplier_permille = 975;
+    p.machine.extrusion.multiplier_bp = 9750;
     let r = slice(&s, block(), p, 15);
     let b = &r.plan.branches[0];
     let bridge = b.bridges.as_ref().unwrap();
@@ -187,7 +187,7 @@ fn material_edits_reuse_fitted_bridge_geometry() {
     let slicer = Slicer::default();
     let mut p = settings();
     let initial = slice(&slicer, block(), p, 15);
-    p.machine.extrusion.multiplier_permille = 970;
+    p.machine.extrusion.multiplier_bp = 9700;
     let changed = slice(&slicer, block(), p, 15);
     let bridge = changed.plan.branches[0].bridges.as_ref().unwrap();
     for node in [

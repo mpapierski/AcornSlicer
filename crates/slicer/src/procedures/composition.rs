@@ -2,7 +2,7 @@
 //! execution order. Composition keeps the motion body and event IDs intact.
 use super::{Expansion, Invocation, Plan, ProcedurePorts, Report};
 use crate::native::LayerMarks;
-use crate::{JobAction, JobEvent, JobPhase, LayerRun, gcode};
+use crate::{JobAction, JobEvent, JobPhase, LayerRun, OptionKey, gcode};
 use pipeline::{Artifact, Port, Result, Stage};
 use std::collections::BTreeSet;
 
@@ -389,6 +389,9 @@ pub struct CompositionPlan {
     pub layout: Option<Port<crate::PlateLayout>>,
 }
 
+/// What the lines before the printer's procedures set, besides the limits of the machine.
+const HEADER: [OptionKey; 2] = [OptionKey::FirstFanLayers, OptionKey::FirstFan];
+
 impl Plan {
     pub(super) fn with_composition(mut self, policy: FirmwarePolicy) -> Self {
         let emit = self.emit;
@@ -455,11 +458,13 @@ impl Plan {
             .clone()
             .unwrap_or_else(|| Port::source("No viewer metadata", Artifact::default()));
         let controller = profile.controller.map(|c| (c, profile.axes));
+        let first_fan = self.planning.job.fan.at_start();
         let mut time = None;
         let progress = if let Some(written) = &self.written {
             let frame = written.lines.zip(&tags.zip(&rates));
             let listing =
-                events.zip(&compose).zip(&frame).then(gcode::Listing { emit, controller });
+                events.zip(&compose).zip(&frame).then(gcode::Listing { emit, first_fan, controller });
+            self.reads.bind(&listing.node, HEADER);
             // Studio reads the finished listing, with all of its procedures.
             if let Some((controller, axes)) = controller {
                 let read = listing.then(gcode::EstimateTime {
@@ -487,7 +492,8 @@ impl Plan {
                 .job
                 .zip(&compose)
                 .zip(&mapping.zip(&rates).zip(&tags.zip(&progress)))
-                .then(gcode::EmitComposed { emit, controller });
+                .then(gcode::EmitComposed { emit, first_fan, controller });
+            self.reads.bind(&self.gcode.node, HEADER);
             progress
         };
         let layout = viewer.as_ref().map(|_| crate::layout::attach(&self));

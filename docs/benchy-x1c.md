@@ -3038,10 +3038,9 @@ skips now retract. The longest eligible move measured 32.849 mm.
 
 The local checks use integer micrometre boundaries, closed wall centerlines
 including seam openings, and floating-point sample positions. Studio's
-submicrometre clipping tolerance falls below our grid resolution. The
-existing material policy still limits automatic reduction for unspecified
-metal stickiness to Bambu PLA profiles. These details can affect other
-models and materials.
+submicrometre clipping tolerance falls below our grid resolution. As in
+Studio, a material without a known metal stickiness counts as one that
+sticks little. These details can affect other models and materials.
 
 The [comparison example](../README.md#comparing-a-reference-slice) with
 `SLICER_COMPARE_CACHE=1` reused all 240 layers of **Internal regions**,

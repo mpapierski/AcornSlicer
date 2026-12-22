@@ -9,7 +9,7 @@ use crate::{SlowdownSettings, SpeedSettings};
 use pipeline::{Artifact, Node, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use studio::cooling::{self, Editor, Text};
+use studio::cooling::{self, Editor, Step, Text};
 use studio::motion::Command;
 use studio::speed::Speeds;
 
@@ -73,6 +73,8 @@ pub(crate) struct Paced {
     cooled: Feeds,
     /// How long it takes after the slowdown.
     pub seconds: Seconds,
+    /// Where the fan may turn, as it needs them.
+    pub steps: Artifact<Vec<Step>>,
     pub text: Artifact<Text>,
     pub end: Nozzle,
 }
@@ -111,7 +113,7 @@ impl Stage for Cool {
             overhang_fan: self.overhang_fan,
         };
         let filament = FilamentMapping::new(self.extrusion.filament_diameter_um)?
-            .length_mm(f64::from(self.extrusion.multiplier_permille) / 1000.);
+            .length_mm(self.extrusion.multiplier());
         let mut speeds = layer.speeds.0.iter();
         let mut commands = layer.commands.to_vec();
         let (mut printed, mut wipes) = (Vec::new(), false);
@@ -146,12 +148,14 @@ impl Stage for Cool {
             printed: Feeds(printed),
             seconds: Seconds(cooled.seconds),
             text: Artifact::new(cooled.write(&commands)),
+            steps: Artifact::new(cooled.steps),
             cooled: Feeds(cooled.speeds.iter().map(|feed| feed / 60.).collect()),
             end,
         })
     }
     fn bytes(out: &Paced) -> usize {
         (out.printed.0.capacity() + out.cooled.0.capacity()) * size_of::<f64>()
+            + out.steps.capacity() * size_of::<Step>()
             + out.text.text.capacity()
             + out.text.lines.capacity() * size_of::<(u32, u32)>()
     }
@@ -164,7 +168,6 @@ pub(crate) struct Paces {
     pub layers: Port<Vec<Artifact<Paced>>>,
     pub printed: Port<Feeds>,
     pub cooled: Port<Feeds>,
-    pub seconds: Port<Vec<Seconds>>,
 }
 
 impl Pace {
@@ -206,9 +209,6 @@ impl Pace {
             stage: speeds.node,
             printed: layers.derive("Printed speeds", all(|layer| &layer.printed)),
             cooled: layers.derive("Cooled speeds", all(|layer| &layer.cooled)),
-            seconds: layers.derive("Layer durations", |layers| {
-                layers.iter().map(|layer| layer.seconds).collect()
-            }),
             layers,
         }
     }

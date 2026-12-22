@@ -290,8 +290,10 @@ impl Registry {
             min_percent: m.fan_min_percent.unwrap_or(0),
             max_percent: m.fan_max_percent.unwrap_or(100),
             threshold_ms: m.fan_threshold_ms.unwrap_or(0),
+            keeps_running: m.fan_keeps_running,
+            full_layer: m.full_fan_layer.unwrap_or(0),
+            overhang: m.overhang_fan,
         };
-        settings.overhang_fan = m.overhang_fan;
         let x1c = job.single_x1c(config);
         settings.slowdown = slicer::SlowdownSettings {
             at_floor: if x1c {
@@ -463,6 +465,8 @@ impl Registry {
                 | OuterWidth
                 | SparseWidth
                 | SolidWidth
+                | TopWidth
+                | FirstFillWidth
                 | LayerHeight
                 | FirstLayerHeight
                 | Walls
@@ -590,9 +594,10 @@ impl Registry {
             }
         }
         let w = options.planning.widths;
-        if [w.outer_um, w.inner_um, w.solid_um, w.sparse_um]
+        if [w.outer_um, w.inner_um, w.solid_um, w.top_um, w.sparse_um]
             .into_iter()
             .chain(w.first_um)
+            .chain(w.first_fill_um)
             .any(|v| v < tool.nozzle_um / 2 || v > tool.nozzle_um.saturating_mul(2))
         {
             warnings.push("Line width outside 0.5–2× nozzle diameter".into());

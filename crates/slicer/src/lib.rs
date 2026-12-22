@@ -25,7 +25,7 @@ pub use classic::{
     TopWallAreas, TopWallBranch,
 };
 pub use skin::{
-    SurfaceSettings,
+    SurfaceSettings, TopPattern,
     monotonic::{TopRaster, TopResidual, TopRowVisit, TopSweep},
 };
 mod connect;
@@ -35,11 +35,13 @@ mod commands;
 pub use commands::{Axes, Command, CommandStream, Curve, Notation};
 mod job;
 pub use job::{
-    ApproachSettings, AuxiliaryFanSettings, FanSettings, Heater, JobAction, JobEvent, JobPhase,
+    ApproachSettings, AuxiliaryFanSettings, FanSettings, Heater, JobAction, JobEvent, JobPhase, OverhangFan,
     JobSettings, LayerRun, Lifecycle, LifecycleSettings, PrintJob, Targets, ThermalPlan, ThermalSettings,
 };
 mod cooling;
-pub use cooling::{CoolingAtFloor, CoolingPlan, LayerControl, LayerTime, SlowdownSettings};
+pub use cooling::{
+    CoolingAtFloor, CoolingPlan, FanTurn, LayerControl, LayerTime, Moment, SlowdownSettings,
+};
 mod gcode;
 pub mod replay;
 pub use gcode::{
@@ -161,7 +163,7 @@ pub struct Overrides {
     pub top_area_threshold_percent: Option<u16>,
     pub minimum_sparse_area_milli_mm2: Option<u32>,
     pub slice_closing_radius_um: Option<u32>,
-    pub monotonic_lines: Option<bool>,
+    pub top_pattern: Option<TopPattern>,
     pub monotonic_bottom: Option<bool>,
     pub monotonic_sub_top: Option<bool>,
     pub only_one_wall_first_layer: Option<bool>,
@@ -197,8 +199,8 @@ impl Overrides {
         if let Some(enabled) = self.monotonic_sub_top {
             planning.surfaces.get_or_insert_default().monotonic_sub_top = enabled;
         }
-        if let Some(enabled) = self.monotonic_lines {
-            planning.surfaces.get_or_insert_default().monotonic_lines = enabled;
+        if let Some(pattern) = self.top_pattern {
+            planning.surfaces.get_or_insert_default().top_pattern = pattern;
         }
         if let Some(value) = self.minimum_sparse_area_milli_mm2 {
             planning
@@ -615,12 +617,18 @@ pub struct StudioStages {
     pub speeds: Arc<Node>,
 }
 
+/// What decides on the part fan.
+const FAN: [OptionKey; 6] = {
+    use OptionKey::*;
+    [FirstFanLayers, FirstFan, FanMin, FanMax, FanThreshold, MinLayerTime]
+};
+
 /// The layers that Studio's algorithms wrote, for a listing with the printer's procedures.
 pub(crate) struct WrittenLayers {
     lines: Port<gcode::Written>,
     marks: Port<Vec<native::LayerMarks>>,
-    /// How long Studio expects each layer to take.
-    seconds: Port<Vec<cooling::Seconds>>,
+    /// The part fan of each layer.
+    fan: Port<Vec<cooling::LayerFan>>,
     /// Size of the bed.
     bed_um: [i64; 2],
     first_layer_um: u32,
@@ -1606,7 +1614,9 @@ impl Slicer {
             } else {
                 (top_area, bottom_area)
             };
-            let (top_raster, top_skin) = if planning.surfaces.is_some_and(|s| s.monotonic_lines)
+            let (top_raster, top_skin) = if planning
+                .surfaces
+                .is_some_and(|s| s.top_pattern == TopPattern::MonotonicLines)
                 && planning.machine.speed.gap_mm_s > 0
             {
                 let rows = |first| {
@@ -2162,7 +2172,7 @@ impl Slicer {
         let extrusion = flow_geometry.then(machine::Deposition {
             external: planning.bridges.external_flow(),
             shape: planning.bead_shape,
-            multiplier_permille: planning.machine.extrusion.multiplier_permille,
+            multiplier_bp: planning.machine.extrusion.multiplier_bp,
         });
         let filament = extrusion
             .select("Volume totals", |p| &p.volumes)
@@ -2199,7 +2209,7 @@ impl Slicer {
             let pace = native::Pace {
                 speed: planning.machine.speed,
                 slowdown: planning.job.slowdown,
-                overhang_fan: planning.job.overhang_fan,
+                overhang_fan: planning.job.fan.overhang.map(|overhang| overhang.degree),
                 extrusion: planning.machine.extrusion,
             }
             .build(&route.layers, script);
@@ -2212,19 +2222,29 @@ impl Slicer {
                 travels: stage.clone(),
                 speeds: pace.layers.node.clone(),
             });
+            let fan = native::Fan::new(
+                &pace.layers,
+                script,
+                moves,
+                planning.job.fan,
+                planning.job.slowdown.min_layer_ms,
+            );
+            reads.bind(&fan.layers.node, FAN);
             let done = moves.select("Finished moves", |m| &m.done);
-            let lines = script.zip(&done).zip(&pace.layers).derive("Written layers", |(script, layers)| {
-                gcode::Written {
+            let lines = script
+                .zip(&done)
+                .zip(&pace.layers.zip(&fan.layers))
+                .derive("Written layers", |(script, layers)| gcode::Written {
                     script: script.0.clone(),
                     done: script.1.clone(),
-                    layers: layers.clone(),
-                }
-            });
+                    layers: layers.0.clone(),
+                    fan: layers.1.clone(),
+                });
             let marks = moves.select("Marks of layers", |m| &m.marks);
             written = Some(WrittenLayers {
                 lines,
                 marks,
-                seconds: pace.seconds.clone(),
+                fan: fan.plan,
                 bed_um,
                 first_layer_um: heights.first_um,
             });
@@ -2320,23 +2340,16 @@ impl Slicer {
             .zip(&nominal)
             .zip(&kinematics.zip(&retraction))
             .then(cooling::LayerTimes);
-        let seconds = written.as_ref().map_or_else(
-            || Port::source("Layer times decide on fans", Artifact::default()),
-            |written: &WrittenLayers| written.seconds.clone(),
+        let fan = written.as_ref().map_or_else(
+            || Port::source("Layer times decide on the fan", Artifact::default()),
+            |written: &WrittenLayers| written.fan.clone(),
         );
-        let cooling = layer_times.zip(&seconds).then(cooling::Cooling {
-            fan: settings.fan,
+        let cooling = layer_times.zip(&fan).then(cooling::Cooling {
+            fan: written.is_none().then_some(settings.fan),
             auxiliary: settings.auxiliary_fan,
             full_fan_ms: settings.slowdown.min_layer_ms,
         });
-        let mut fans = vec![
-            FirstFanLayers,
-            FirstFan,
-            FanMin,
-            FanMax,
-            FanThreshold,
-            MinLayerTime,
-        ];
+        let mut fans = if written.is_some() { vec![MinLayerTime] } else { FAN.to_vec() };
         if settings.auxiliary_fan.is_some() {
             fans.extend([AuxiliaryFan, AuxiliaryOffLayers]);
         }

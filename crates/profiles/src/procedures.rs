@@ -390,7 +390,7 @@ impl Registry {
         )?;
         for (name, key, divisor) in [
             ("filament_diameter", Diameter, 1000.),
-            ("filament_flow_ratio", Multiplier, 1000.),
+            ("filament_flow_ratio", Multiplier, 10_000.),
             ("retraction_length", RetractDistance, 1000.),
         ] {
             let values = materials.iter().enumerate().map(|(i, m)| {
@@ -401,7 +401,7 @@ impl Registry {
                 };
                 let value = match key {
                     Diameter => extrusion.filament_diameter_um,
-                    Multiplier => extrusion.multiplier_permille,
+                    Multiplier => extrusion.multiplier_bp,
                     _ if i == tool => motion.retraction.distance_um,
                     _ => m
                         .data

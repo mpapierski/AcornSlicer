@@ -17,14 +17,19 @@ pub struct MachineSettings {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct ExtrusionSettings {
     pub filament_diameter_um: u32,
-    /// Effective bead area multiplier in thousandths (1000 means 1.0).
-    pub multiplier_permille: u32,
+    /// How much more filament than the paths hold, in ten-thousandths.
+    pub multiplier_bp: u32,
+}
+impl ExtrusionSettings {
+    pub(crate) fn multiplier(&self) -> f64 {
+        f64::from(self.multiplier_bp) / 10_000.
+    }
 }
 impl Default for ExtrusionSettings {
     fn default() -> Self {
         Self {
             filament_diameter_um: 1750,
-            multiplier_permille: 1000,
+            multiplier_bp: 10_000,
         }
     }
 }
@@ -209,7 +214,7 @@ pub struct ExtrusionPlan {
 pub(crate) struct Deposition {
     pub external: crate::bridge::ExternalFlow,
     pub shape: BeadShape,
-    pub multiplier_permille: u32,
+    pub multiplier_bp: u32,
 }
 impl Stage for Deposition {
     type Input = crate::fitted::FlowGeometry;
@@ -220,12 +225,12 @@ impl Stage for Deposition {
         format!(
             "{:?} bead · ×{}",
             self.shape,
-            self.multiplier_permille as f64 / 1000.
+            f64::from(self.multiplier_bp) / 10_000.
         )
     }
     fn run(&self, (plan, fits): &Self::Input) -> Result<ExtrusionPlan> {
         let mut sections = crate::fitted::Sections::new(fits);
-        if self.multiplier_permille == 0 {
+        if self.multiplier_bp == 0 {
             return Err("Extrusion multiplier must be positive".into());
         }
         let mut volumes = VolumeStats::default();
@@ -235,7 +240,7 @@ impl Stage for Deposition {
         for (from, m) in plan.segments() {
             let length_mm = xy_um(from, m.to).hypot(from[2].abs_diff(m.to[2]) as f64) / 1000.;
             use crate::bridge::ExternalFlow;
-            let multiplier = f64::from(self.multiplier_permille) / 1000.;
+            let multiplier = f64::from(self.multiplier_bp) / 10_000.;
             let section = sections.next(m, self.shape, self.external)?;
             let (fitted, exact) = match section {
                 crate::fitted::Section::Bead(fitted) => (fitted, None),

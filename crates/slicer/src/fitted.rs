@@ -340,7 +340,7 @@ mod tests {
         Deposition {
             shape: BeadShape::Rounded,
             external: ExternalFlow::Thin(1000),
-            multiplier_permille: 1000,
+            multiplier_bp: 10_000,
         }
         .run(&(Artifact::new(plan), Artifact::new(Some(Fits::Rows(runs)))))
     }

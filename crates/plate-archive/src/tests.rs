@@ -588,7 +588,7 @@ fn export_is_a_leaf_of_the_preview_and_local_strength_cannot_be_discarded() {
             ..Default::default()
         },
         slicer::Overrides {
-            monotonic_lines: Some(false),
+            top_pattern: Some(slicer::TopPattern::Rectilinear),
             ..Default::default()
         },
         slicer::Overrides {

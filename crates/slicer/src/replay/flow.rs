@@ -90,7 +90,7 @@ impl Stage for Audit {
         let exact_paths = matches!(**fits, Some(crate::fitted::Fits::Exact(_)));
         let mut errors = Checks::default();
         let filament_area = PI * (f64::from(self.material.filament_diameter_um) / 2000.).powi(2);
-        let multiplier = f64::from(self.material.multiplier_permille) / 1000.;
+        let multiplier = self.material.multiplier();
         let max_flow = f64::from(self.flow_hundredths) / 100.;
         let mut discrepancy = 0_f64;
         // Find spatial instructions directly from parsed axis words. Do not

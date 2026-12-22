@@ -3,10 +3,11 @@
 //!
 //! Needs `studio-defined`, see `crates/studio/oracle/README.md`. The parts are those of the
 //! slicer's tests, or cases of the corpus. Each is sliced with every process and material for
-//! the X1 Carbon, and with the edits in `settings.txt`.
+//! the X1 Carbon, and with the edits in `settings.txt`: of our options, or of Studio's presets
+//! to import.
 use super::{Result, executable, plate, read, registry, slice};
 use profiles::{BedSurface, Id, Job, OptionKey, Registry};
-use serde_json::Value;
+use serde_json::{Value, json};
 use slicer::replay::Severity;
 use slicer::{HopStrategy, Slicer};
 use std::collections::{BTreeMap, BTreeSet};
@@ -20,6 +21,8 @@ const PRINTER: &str = "Bambu Lab X1 Carbon 0.4 nozzle";
 const PROCESS: &str = "0.20mm Standard @BBL X1C";
 const MATERIAL: &str = "Bambu PLA Basic @BBL X1C";
 const EDITS: &str = include_str!("settings.txt");
+/// Before the reasons why there is no listing of ours.
+const REFUSED: &str = "refused: ";
 
 /// The settings of a material that go before those of the printer.
 const OVERRIDES: [&str; 15] = [
@@ -57,6 +60,35 @@ impl Vendor {
             }
         }
         Ok(Self(docs))
+    }
+
+    /// A copy of the installed presets with one process and material for each of the edits.
+    fn edited(manifest: &Path, edits: &[Variation], dir: &Path) -> Result<PathBuf> {
+        let error = |e: std::io::Error| e.to_string();
+        let mut list: Value = serde_json::from_slice(&read(manifest)?).map_err(|e| e.to_string())?;
+        let (from, to) = (manifest.with_extension(""), dir.join("BBL"));
+        for kind in ["machine_model", "machine", "process", "filament"] {
+            for entry in list[format!("{kind}_list")].as_array().ok_or("No presets")? {
+                let path = entry["sub_path"].as_str().ok_or("No path")?;
+                fs::create_dir_all(to.join(path).parent().ok_or("No folder")?).map_err(error)?;
+                fs::copy(from.join(path), to.join(path)).map_err(error)?;
+            }
+        }
+        for (i, edit) in edits.iter().enumerate() {
+            for (kind, base, name) in [("process", PROCESS, &edit.presets[1]), ("filament", MATERIAL, &edit.presets[2])] {
+                let mut preset = json!({"type":kind,"name":name,"inherits":base,"instantiation":"true"});
+                for (key, value) in &edit.edits[1] {
+                    preset[key] = json!(value);
+                }
+                let path = format!("{kind}/edited-{i}.json");
+                fs::write(to.join(&path), preset.to_string()).map_err(error)?;
+                let entries = list[format!("{kind}_list")].as_array_mut().ok_or("No presets")?;
+                entries.push(json!({"name":name,"sub_path":path}));
+            }
+        }
+        let manifest = to.with_extension("json");
+        fs::write(&manifest, list.to_string()).map_err(error)?;
+        Ok(manifest)
     }
 
     fn values(value: &Value) -> Vec<String> {
@@ -129,10 +161,11 @@ fn setting(key: &str, values: &[String], like: &str) -> String {
     format!("; {key} = {value}")
 }
 
+#[derive(Clone)]
 struct Variation {
     name: String,
     presets: [String; 3],
-    /// Ours and Studio's.
+    /// Ours and Studio's. Without ours, those are in presets of their own.
     edits: [Vec<(String, String)>; 2],
 }
 
@@ -145,7 +178,7 @@ impl Variation {
     }
 
     fn edit(line: &str) -> Result<Self> {
-        let (ours, theirs) = line.split_once('|').ok_or(format!("No Studio settings in {line}"))?;
+        let (ours, theirs) = line.split_once('|').unwrap_or(("", line));
         let edits = |text: &str| {
             let pairs = text.split(',').map(|pair| {
                 let (key, value) = pair.split_once('=').ok_or(format!("No value in {pair}"))?;
@@ -153,6 +186,14 @@ impl Variation {
             });
             pairs.collect::<Result<Vec<_>>>()
         };
+        if ours.is_empty() {
+            let preset = |base| format!("{base} · {line}");
+            return Ok(Self {
+                name: line.into(),
+                presets: [PRINTER.to_owned(), preset(PROCESS), preset(MATERIAL)],
+                edits: [Vec::new(), edits(theirs)?],
+            });
+        }
         Ok(Self {
             name: ours.trim().into(),
             presets: [PRINTER, PROCESS, MATERIAL].map(str::to_owned),
@@ -204,7 +245,13 @@ impl Variation {
         let normal = vendor.config([PRINTER, PROCESS, MATERIAL])?;
         let mut changed = vendor.config(self.presets.each_ref().map(String::as_str))?;
         changed.retain(|key, value| normal.get(key) != Some(value));
-        changed.extend(self.edits[1].iter().map(|(k, v)| (k.clone(), vec![v.clone()])));
+        let imported = self.edits[0].is_empty();
+        if imported && !self.edits[1].is_empty() && changed.is_empty() {
+            return Err("The presets have these settings already".into());
+        }
+        if !imported {
+            changed.extend(self.edits[1].iter().map(|(k, v)| (k.clone(), vec![v.clone()])));
+        }
         let mut found = 0;
         let mut out = String::with_capacity(base.len());
         for line in base.lines() {
@@ -221,7 +268,7 @@ impl Variation {
                 break;
             }
         }
-        if found != self.edits[1].len() {
+        if !imported && found != self.edits[1].len() {
             return Err("Studio's listing does not have all of these settings".into());
         }
         Ok(out)
@@ -262,7 +309,11 @@ impl Sweep<'_> {
     fn compare(&self, registry: &Registry, listing: &Path, v: &Variation, part: &Path, out: &Path) -> Result<Vec<String>> {
         let resolved = registry.resolve(&v.job(registry)?)?;
         let report = slice(&Slicer::default(), &plate(&resolved, part)?, &resolved, &resolved.options)?;
-        let mut problems = report.gcode.diagnostics.clone();
+        let refusals = &report.gcode.diagnostics;
+        if !refusals.is_empty() {
+            return Ok(vec![format!("{REFUSED}{}", refusals.join(" · "))]);
+        }
+        let mut problems = Vec::new();
         if report.plan.studio.is_none() {
             problems.push("not Studio's order".into());
         }
@@ -298,9 +349,12 @@ impl Sweep<'_> {
     }
 
     pub fn run(&self) -> Result<()> {
-        let registry = registry()?;
-        let vendor = Vendor::load(&super::manifest())?;
-        let variations = self.variations(&registry)?;
+        let variations = self.variations(&registry(&super::manifest())?)?;
+        let presets = env::temp_dir().join(format!("studio-presets-{}", std::process::id()));
+        let imported: Vec<_> = variations.iter().filter(|v| v.edits[0].is_empty() && !v.edits[1].is_empty()).cloned().collect();
+        let manifest = Vendor::edited(&super::manifest(), &imported, &presets)?;
+        let (registry, vendor) = (registry(&manifest)?, Vendor::load(&manifest)?);
+        fs::remove_dir_all(&presets).map_err(|e| e.to_string())?;
         let cases = self.corpus.join("cases");
         let base = String::from_utf8(read(&cases.join("development-cube/reference.gcode"))?).map_err(|e| e.to_string())?;
         let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("../slicer/tests/studio");
@@ -336,10 +390,11 @@ impl Sweep<'_> {
             fs::remove_dir_all(&own).map_err(|e| e.to_string())?;
         }
         let results = results.into_inner().unwrap();
-        let mut equal = 0;
+        let [mut equal, mut refused] = [0; 2];
         for (v, variation) in variations.iter().enumerate() {
             let bad: Vec<_> = (0..parts.len()).map(|p| (p, &results[&(v, p)])).filter(|(_, r)| !r.is_empty()).collect();
             equal += usize::from(bad.is_empty());
+            refused += usize::from(bad.iter().any(|(_, r)| r[0].starts_with(REFUSED)));
             for (p, problems) in &bad {
                 let part = parts[*p].with_extension("");
                 let part = if part.ends_with("part") { part.parent().unwrap() } else { &part };
@@ -347,7 +402,7 @@ impl Sweep<'_> {
                 println!("{v:03}-{p} {} · {part} · {}", variation.name, problems.join(" · "));
             }
         }
-        println!("{equal} of {} settings equal Bambu Studio byte for byte, with {} parts each", variations.len(), parts.len());
+        println!("{equal} of {} settings equal Bambu Studio byte for byte, with {} parts each; our checks refuse {refused}", variations.len(), parts.len());
         if equal == variations.len() { Ok(()) } else { Err("Some settings do not match".into()) }
     }
 }

@@ -4,6 +4,7 @@ use crate::{
     FanSettings, KinematicPlan, LayerRun, MotionLimits, RetractionPlan, SpeedPlan, kinematics::Kinematics,
 };
 use pipeline::{Artifact, Result, Stage};
+use std::fmt::Write;
 
 /// What to do when a layer is still too short at minimum feed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -241,10 +242,37 @@ impl Stage for LayerTimes {
     }
 }
 
+/// When the part fan changes, next to what else the printer does as a layer starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Moment {
+    /// Before the auxiliary fan and the temperatures.
+    Start,
+    BeforeTemperatures,
+    /// Anywhere later.
+    Layer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FanTurn {
+    pub before_move: usize,
+    pub percent: u32,
+    pub moment: Moment,
+}
+
+/// The part fan of a layer that Studio wrote.
+#[derive(Hash)]
+pub(crate) struct LayerFan {
+    pub percent: u32,
+    pub turns: Vec<FanTurn>,
+}
+
 #[derive(Clone, Debug, Hash)]
 pub struct LayerControl {
     pub run: LayerRun,
+    /// Apart from overhangs, where the fan may be faster.
     pub fan_percent: u32,
+    /// Every change of the part fan, in order.
+    pub fan_turns: Vec<FanTurn>,
     pub auxiliary_percent: Option<u32>,
     /// Unmet target after slowdown and any dwell. This is diagnostic only.
     pub shortfall_ms: u32,
@@ -271,73 +299,118 @@ impl std::hash::Hash for Seconds {
     }
 }
 
+impl FanSettings {
+    pub(crate) fn description(&self) -> String {
+        let mut settings = format!(
+            "First {} layers {}% · regular {}–{}%",
+            self.first_layers, self.first_percent, self.min_percent, self.max_percent
+        );
+        if self.full_layer > self.first_layers + 1 {
+            write!(settings, " from layer {}", self.full_layer).expect("text");
+        }
+        if !self.keeps_running {
+            settings.push_str(" · off on slow layers");
+        }
+        settings
+    }
+
+    pub(crate) fn checked(self) -> Result<Self> {
+        let overhang = self.overhang.map_or(0, |overhang| overhang.percent);
+        let speeds = [self.first_percent, self.min_percent, self.max_percent, overhang];
+        if speeds.iter().any(|&percent| percent > 100) {
+            return Err("Part fan must be between 0 and 100%".into());
+        }
+        Ok(self)
+    }
+
+    /// `full_fan_ms` is for the shortest layers.
+    pub(crate) fn of_studio(&self, full_fan_ms: u32) -> studio::cooling::Fan {
+        let seconds = |ms: u32| (f64::from(ms) / 1000.) as f32;
+        studio::cooling::Fan {
+            first_layers: self.first_layers,
+            first: self.first_percent,
+            full_layer: self.full_layer,
+            slowest: self.min_percent,
+            fastest: self.max_percent,
+            keeps_running: self.keeps_running,
+            short: seconds(full_fan_ms),
+            long: seconds(self.threshold_ms),
+            overhang: self.overhang.map_or(0, |overhang| overhang.percent),
+            lead: self.overhang.map_or(0., |overhang| seconds(overhang.lead_ms)),
+        }
+    }
+
+    /// The curve is driven by the uncooled layer time. A wait or extra acceleration after
+    /// reducing feeds must not turn the fan back down.
+    fn percent(&self, layer: usize, layer_ms: u64, full_fan_ms: u32) -> u32 {
+        let min = if self.keeps_running { self.min_percent.min(self.max_percent) } else { 0 };
+        if layer < self.first_layers as usize {
+            self.first_percent
+        } else if self.threshold_ms == 0 || layer_ms <= u64::from(full_fan_ms) {
+            self.max_percent
+        } else if layer_ms >= u64::from(self.threshold_ms) {
+            min
+        } else {
+            let t = (layer_ms as f64 - full_fan_ms as f64) / (self.threshold_ms - full_fan_ms) as f64;
+            (self.max_percent as f64 - t * self.max_percent.saturating_sub(self.min_percent) as f64).round()
+                as u32
+        }
+    }
+}
+
+/// What the fans do on each layer.
 #[derive(Hash)]
 pub(crate) struct Cooling {
-    pub fan: FanSettings,
+    /// None if Studio's own durations decide on the part fan.
+    pub fan: Option<FanSettings>,
     pub auxiliary: Option<crate::AuxiliaryFanSettings>,
     pub full_fan_ms: u32,
 }
 impl Stage for Cooling {
-    /// Studio's own durations, if there are any, decide on its fans.
-    type Input = (Artifact<Vec<LayerTime>>, Artifact<Vec<Seconds>>);
+    type Input = (Artifact<Vec<LayerTime>>, Artifact<Vec<LayerFan>>);
     type Output = CoolingPlan;
     const NAME: &'static str = "Cooling";
     fn settings(&self) -> String {
-        let f = self.fan;
-        let mut settings = format!(
-            "First {} layers {}% · regular {}–{}%",
-            f.first_layers, f.first_percent, f.min_percent, f.max_percent
-        );
-        if let Some(aux) = self.auxiliary {
-            settings.push_str(&format!(
-                " · auxiliary {}% after {} layers",
-                aux.percent, aux.off_layers
-            ));
-        }
-        settings
+        let fan = self.fan.map(|fan| fan.description());
+        let auxiliary = self.auxiliary.map(|aux| {
+            format!("Auxiliary {}% after {} layers", aux.percent, aux.off_layers)
+        });
+        let settings: Vec<_> = fan.into_iter().chain(auxiliary).collect();
+        settings.join(" · ")
     }
     fn run(&self, (input, studio): &Self::Input) -> Result<CoolingPlan> {
-        let f = self.fan;
-        let studio_fan = studio::cooling::Fan {
-            slowest: f.min_percent.min(f.max_percent),
-            fastest: f.max_percent,
-            short: self.full_fan_ms as f32 / 1000.,
-            long: f.threshold_ms as f32 / 1000.,
-        };
-        if f.first_percent > 100 || f.min_percent > 100 || f.max_percent > 100 {
-            return Err("Part fan must be between 0 and 100%".into());
+        let fan = self.fan.map(FanSettings::checked).transpose()?;
+        if fan.is_none() && studio.len() != input.len() {
+            return Err("The fan does not know every layer".into());
         }
-        if self.auxiliary.is_some_and(|aux| aux.percent > 100) {
+        if self.auxiliary.is_some_and(|aux| aux.percent.max(aux.first_percent) > 100) {
             return Err("Auxiliary fan must be between 0 and 100%".into());
         }
         let mut controls = Vec::with_capacity(input.len());
-        // Drive the curve from the uncooled layer time. A wait or extra
-        // acceleration after reducing feeds must not turn the fan back down.
+        let mut before = None;
         for (i, layer) in input.iter().enumerate() {
             let run = &layer.run;
-            let ms = layer.nominal_ms;
-            let fan_percent = if run.layer.0 < (f.first_layers as usize) {
-                f.first_percent
-            } else if let Some(Seconds(seconds)) = studio.get(i) {
-                studio_fan.percent(*seconds)
-            } else if f.threshold_ms == 0 || ms <= u64::from(self.full_fan_ms) {
-                f.max_percent
-            } else if ms >= u64::from(f.threshold_ms) {
-                f.min_percent.min(f.max_percent)
-            } else {
-                let t = (ms as f64 - self.full_fan_ms as f64) / (f.threshold_ms - self.full_fan_ms) as f64;
-                (f.max_percent as f64 - t * f.max_percent.saturating_sub(f.min_percent) as f64).round()
-                    as u32
+            let (fan_percent, fan_turns) = match fan {
+                Some(fan) => {
+                    let percent = fan.percent(run.layer.0, layer.nominal_ms, self.full_fan_ms);
+                    let turn = FanTurn { before_move: run.moves.start, percent, moment: Moment::Start };
+                    let changes = before.replace(percent) != Some(percent);
+                    (percent, changes.then_some(turn).into_iter().collect())
+                }
+                None => (studio[i].percent, studio[i].turns.clone()),
             };
             controls.push(LayerControl {
                 run: run.clone(),
                 fan_percent,
+                fan_turns,
                 auxiliary_percent: self.auxiliary.map(|aux| {
-                    if run.layer.0 < (aux.off_layers as usize) {
-                        0
-                    } else {
-                        aux.percent
-                    }
+                    let fan = studio::cooling::AuxiliaryFan {
+                        first_layers: aux.off_layers,
+                        first: aux.first_percent,
+                        full_layer: aux.full_layer,
+                        percent: aux.percent,
+                    };
+                    fan.percent(run.layer.0 as u32)
                 }),
                 shortfall_ms: u64::from(self.full_fan_ms).saturating_sub(layer.duration_ms) as u32,
                 dwell_ms: layer.dwell_ms,
@@ -346,6 +419,7 @@ impl Stage for Cooling {
         Ok(CoolingPlan { controls })
     }
     fn bytes(p: &CoolingPlan) -> usize {
-        p.controls.capacity() * size_of::<LayerControl>()
+        let turns = |c: &LayerControl| c.fan_turns.capacity() * size_of::<FanTurn>();
+        p.controls.capacity() * size_of::<LayerControl>() + p.controls.iter().map(turns).sum::<usize>()
     }
 }

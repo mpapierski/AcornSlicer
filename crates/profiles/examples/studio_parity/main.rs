@@ -39,16 +39,15 @@ fn manifest() -> PathBuf {
     env::var_os("SLICER_BBL_MANIFEST").map_or_else(|| installed.into(), PathBuf::from)
 }
 
-/// The installed profiles.
-fn registry() -> Result<Registry> {
+fn registry(manifest: &Path) -> Result<Registry> {
     let mut registry = Registry::default();
-    registry.import_manifest(&manifest())?;
+    registry.import_manifest(manifest)?;
     Ok(registry)
 }
 
 /// Those of the reference, from the installed profiles.
 fn settings() -> Result<Resolved> {
-    let registry = registry()?;
+    let registry = registry(&manifest())?;
     let name = "Bambu Lab X1 Carbon 0.4 nozzle";
     let id = registry.printers.keys().find(|id| id.name.as_ref() == name);
     let mut job = registry.job_for(&id.ok_or("Missing X1C 0.4 preset")?.clone(), None)?;

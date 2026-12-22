@@ -257,7 +257,7 @@ impl Emit {
             .max(s.first_layer_mm_s.unwrap_or(0))
             .max(s.first_fill_mm_s.unwrap_or(0));
         let m = p.machine.extrusion;
-        let area = f64::from(width) * f64::from(height) * f64::from(m.multiplier_permille) / 1e9;
+        let area = f64::from(width) * f64::from(height) * m.multiplier() / 1e6;
         let quantum = std::f64::consts::PI * (f64::from(m.filament_diameter_um) / 2000.).powi(2) * 1e-6;
         let upper = f64::from(speed) * (area + quantum / 0.001);
         Self {
@@ -299,6 +299,8 @@ impl Stage for Emit {
 #[derive(Hash)]
 pub(crate) struct EmitComposed {
     pub emit: Emit,
+    /// The part fan before the first layer.
+    pub first_fan: Option<u32>,
     pub controller: Option<(crate::ControllerLimits, crate::AxisLimits)>,
 }
 
@@ -307,7 +309,13 @@ struct VendorMotion<'a> {
     rates: &'a crate::AccelerationPlan,
     viewer: &'a ViewerTags,
     progress: &'a [ProgressUpdate],
+    first_fan: Option<u32>,
     controller: Option<(crate::ControllerLimits, crate::AxisLimits)>,
+}
+
+/// `set_fan()`, which takes fractions.
+fn part_fan(percent: u32) -> String {
+    format!("M106 S{}", ::studio::motion::General(255. * f64::from(percent) / 100.))
 }
 
 impl VendorMotion<'_> {
@@ -365,15 +373,14 @@ impl VendorMotion<'_> {
         let [jx, jy, jz, je] = c.jerk_hundredths.map(|v| f64::from(v) / 100.);
         // X1C uses legacy Marlin M204 S, where P and T start equal.
         let print = c.print_mm_s2;
-        for line in [
+        let limits = [
             format!("M201 X{ax} Y{ay} Z{az} E{}", c.e_acceleration_mm_s2),
             format!("M203 X{vx} Y{vy} Z{vz} E{}", c.e_velocity_mm_s),
             format!("M204 P{print} R{} T{print}", c.retract_mm_s2),
             format!("M205 X{jx:.2} Y{jy:.2} Z{jz:.2} E{je:.2}"),
-            "M106 S0".into(),
-            "M106 P2 S0".into(),
-            "; FEATURE: Custom".into(),
-        ] {
+        ];
+        let fans = self.first_fan.map(|percent| [part_fan(percent), "M106 P2 S0".into()]);
+        for line in limits.into_iter().chain(fans.into_iter().flatten()).chain(["; FEATURE: Custom".into()]) {
             code.text.push_str(&line);
             code.end_line();
         }
@@ -421,6 +428,7 @@ impl Stage for EmitComposed {
                 rates,
                 viewer,
                 progress,
+                first_fan: self.first_fan,
                 controller: self.controller,
             }),
         )
@@ -862,7 +870,7 @@ mod tests {
         // Commands, E mapping and emitted bytes all agree with each other.
         // Only the independent check knows the intended material settings.
         let mut drift = plan();
-        drift.planning.machine.extrusion.multiplier_permille = 990;
+        drift.planning.machine.extrusion.multiplier_bp = 9900;
         drift.planning.profile.axes.velocity_mm_s = [10, 10, 5];
         let bad = s.slice(drift.with_replay(), &cancel).unwrap();
         assert_eq!(r.gcode.fingerprint(), bad.gcode.fingerprint());
@@ -947,6 +955,7 @@ mod tests {
                         parts: &overlay.parts,
                         rates,
                         progress: r.x1c_progress().unwrap(),
+                        first_fan: Some(0),
                         viewer: r
                             .run
                             .output(r.plan.composition.as_ref().unwrap().viewer.as_ref().unwrap())
@@ -1024,6 +1033,7 @@ mod tests {
                     parts: &overlay.parts,
                     rates: &Default::default(),
                     progress: r.x1c_progress().unwrap(),
+                    first_fan: Some(0),
                     viewer: &Default::default(),
                     controller: None,
                 }),

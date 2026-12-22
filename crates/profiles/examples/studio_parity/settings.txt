@@ -1,5 +1,6 @@
 # Edits of the corpus' settings that Studio has to answer in the same way:
 # our options | Studio's settings
+# or only Studio's settings, in presets to import.
 Walls=1 | wall_loops=1
 Walls=3 | wall_loops=3
 Walls=6 | wall_loops=6
@@ -30,8 +31,12 @@ OuterWidth=0.5 | outer_wall_line_width=0.5
 InnerWidth=0.6 | inner_wall_line_width=0.6
 SparseWidth=0.6 | sparse_infill_line_width=0.6
 SolidWidth=0.5 | internal_solid_infill_line_width=0.5
-FirstWidth=0.4 | initial_layer_line_width=0.4, initial_layer_infill_line_width=0.4
-FirstWidth=0 | initial_layer_line_width=0, initial_layer_infill_line_width=0
+TopWidth=0.5 | top_surface_line_width=0.5
+FirstWidth=0.4, FirstFillWidth=0.4 | initial_layer_line_width=0.4, initial_layer_infill_line_width=0.4
+FirstWidth=0, FirstFillWidth=0 | initial_layer_line_width=0, initial_layer_infill_line_width=0
+FirstWidth=0.42 | initial_layer_line_width=0.42
+FirstFillWidth=0.6 | initial_layer_infill_line_width=0.6
+FirstFillWidth=0 | initial_layer_infill_line_width=0
 LineWidth=0.6 | line_width=0.6
 WallResolution=0.05 | resolution=0.05
 WallResolution=0.1 | resolution=0.1
@@ -59,6 +64,7 @@ SingleFirstWall=1 | only_one_wall_first_layer=1
 MonotonicBottom=0 | bottom_surface_pattern=zig-zag
 MonotonicSubTop=0 | sub_top_surface_pattern=zig-zag
 MonotonicTop=0 | top_surface_pattern=zig-zag
+MonotonicTop=2 | top_surface_pattern=monotonic
 BridgeSpeed=20 | bridge_speed=20
 OverhangWallSpeed=5 | overhang_totally_speed=5
 OverhangWallSpeed=0 | enable_overhang_speed=0
@@ -113,6 +119,18 @@ FanMin=30, FanThreshold=30, MinLayerTime=8 | fan_min_speed=30, fan_cooling_layer
 FirstFanLayers=3, FirstFan=30 | close_fan_the_first_x_layers=3, first_x_layer_part_fan_speed=30
 FirstFanLayers=0 | close_fan_the_first_x_layers=0
 AuxiliaryFan=30, AuxiliaryOffLayers=3 | additional_cooling_fan_speed=30, close_additional_fan_first_x_layers=3
+fan_min_speed=30, overhang_fan_speed=80
+fan_min_speed=30, overhang_fan_speed=80, pre_start_fan_time=2
+fan_min_speed=30, fan_max_speed=50, overhang_fan_threshold=0%, pre_start_fan_time=0.5
+fan_min_speed=30, overhang_fan_threshold=10%, close_fan_the_first_x_layers=0, pre_start_fan_time=5
+fan_min_speed=30, overhang_fan_threshold=95%, overhang_fan_speed=60, full_fan_speed_layer=12, first_x_layer_part_fan_speed=10
+fan_min_speed=30, enable_overhang_bridge_fan=0
+fan_min_speed=30, reduce_fan_stop_start_freq=0, fan_cooling_layer_time=20
+fan_min_speed=60, fan_max_speed=20, fan_cooling_layer_time=30
+full_fan_speed_layer=6, close_fan_the_first_x_layers=0
+first_x_layer_fan_speed=20, additional_fan_full_speed_layer=9, close_additional_fan_first_x_layers=2
+filament_flow_ratio=0.9555
+filament_metal_stickiness=High
 FirstNozzle=230 | nozzle_temperature_initial_layer=230
 FirstBed=65 | textured_plate_temp_initial_layer=65
 Plate=High Temp Plate | curr_bed_type=High Temp Plate

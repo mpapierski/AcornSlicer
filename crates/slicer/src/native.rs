@@ -4,6 +4,7 @@
 //! at that point, in its units and order. `project` turns the result into the paths that the
 //! rest of the plan reads.
 mod brim;
+mod fan;
 mod fills;
 mod motion;
 mod pace;
@@ -15,6 +16,7 @@ mod walls;
 
 pub use brim::Settings as BrimSettings;
 pub(crate) use brim::{BrimAreas, BrimBranch, Brims, Standing};
+pub(crate) use fan::{Blown, Fan};
 pub(crate) use fills::FillBranch;
 pub(crate) use motion::{LayerMarks, MotionSource, Moves, Script, Travels};
 pub(crate) use pace::{MoveRates, Pace, Paced};
@@ -24,7 +26,7 @@ pub(crate) use seams::SeamBranch;
 pub(crate) use surfaces::SurfaceBranch;
 pub(crate) use walls::WallBranch;
 
-use crate::{Heights, Islands, Planning, Strength};
+use crate::{Heights, Islands, OptionKey, Planning, Strength};
 
 /// The islands of a layer, or none above the top of the object.
 type Present = Option<pipeline::Artifact<Islands>>;
@@ -67,44 +69,62 @@ fn mm(um: u32) -> f32 {
     (f64::from(um) / 1000.) as f32
 }
 
+/// `FlowRole`
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LineRole {
+    Outer,
+    Inner,
+    Solid,
+    Top,
+    Sparse,
+}
+
 /// Line widths and the nozzle, in micrometres. They are not part of any key: a stage gets the
 /// flows that it reads.
 #[derive(Clone, Copy)]
 pub(crate) struct Widths {
-    first: Option<u32>,
-    outer: u32,
-    inner: u32,
-    solid: u32,
-    sparse: u32,
+    lines: crate::LineWidths,
     nozzle: u32,
 }
 
 impl Widths {
     fn new(planning: &Planning) -> Self {
-        let w = planning.widths;
-        Self {
-            first: w.first_um,
-            outer: w.outer_um,
-            inner: w.inner_um,
-            solid: w.solid_um,
-            sparse: w.sparse_um,
-            nozzle: planning.bridges.nozzle_um,
+        Self { lines: planning.widths, nozzle: planning.bridges.nozzle_um }
+    }
+
+    /// The width on usual layers.
+    fn usual(&self, role: LineRole) -> (OptionKey, u32) {
+        match role {
+            LineRole::Outer => (OptionKey::OuterWidth, self.lines.outer_um),
+            LineRole::Inner => (OptionKey::InnerWidth, self.lines.inner_um),
+            LineRole::Solid => (OptionKey::SolidWidth, self.lines.solid_um),
+            LineRole::Top => (OptionKey::TopWidth, self.lines.top_um),
+            LineRole::Sparse => (OptionKey::SparseWidth, self.lines.sparse_um),
         }
     }
 
-    /// `Print::flow()` for a width on a layer.
-    fn flow(&self, width: u32, layer: &Line) -> Flow {
-        let width = if layer.first { self.first.unwrap_or(width) } else { width };
-        Flow::new(mm(width), layer.height, mm(self.nozzle))
+    /// `PrintRegion::flow()`: which setting decides, and its value.
+    fn width(&self, role: LineRole, first: bool) -> (OptionKey, u32) {
+        let walls = self.lines.first_um.map(|um| (OptionKey::FirstWidth, um));
+        let fills = self.lines.first_fill_um.map(|um| (OptionKey::FirstFillWidth, um));
+        let on_bed = match role {
+            LineRole::Outer | LineRole::Inner => walls,
+            _ => fills.or(walls),
+        };
+        on_bed.filter(|_| first).unwrap_or_else(|| self.usual(role))
     }
 
-    /// The flows of each layer for some of the widths.
-    fn flows<const N: usize>(
-        self,
-        lines: &LayerPort<Line>,
-        of: fn(&Self) -> [u32; N],
-    ) -> LayerPort<[Flow; N]> {
-        lines.derive("Flows", move |line| of(&self).map(|width| self.flow(width, line)))
+    fn key(&self, role: LineRole, first: bool) -> OptionKey {
+        self.width(role, first).0
+    }
+
+    fn flow(&self, role: LineRole, layer: &Line) -> Flow {
+        Flow::new(mm(self.width(role, layer.first).1), layer.height, mm(self.nozzle))
+    }
+
+    /// The flows of each layer for some of the lines.
+    fn flows<const N: usize>(self, lines: &LayerPort<Line>, of: [LineRole; N]) -> LayerPort<[Flow; N]> {
+        lines.derive("Flows", move |line| of.map(|role| self.flow(role, line)))
     }
 }
 

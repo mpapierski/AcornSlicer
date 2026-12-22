@@ -164,7 +164,7 @@ pub(super) fn parts(
         "filament_vendor":[filament.vendor.as_ref().ok_or("Missing filament vendor")?],
         "filament_density":[density.to_string()],
         "filament_diameter":[mm(p.machine.extrusion.filament_diameter_um).to_string()],
-        "filament_flow_ratio":[mm(p.machine.extrusion.multiplier_permille).to_string()],
+        "filament_flow_ratio":[(f64::from(p.machine.extrusion.multiplier_bp) / 10_000.).to_string()],
         "filament_max_volumetric_speed":[p.machine.speed.max_flow_mm3_s().to_string()],
         "nozzle_temperature":[t.nozzle_c.to_string()],
         "nozzle_temperature_initial_layer":[t.first_nozzle_c.to_string()],

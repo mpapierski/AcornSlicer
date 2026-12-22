@@ -1729,7 +1729,7 @@ fn main() -> Result<(), String> {
     ours["settings"]["monotonic_bottom"] =
         json!(o.planning.surfaces.is_some_and(|p| p.monotonic_bottom));
     ours["settings"]["monotonic_top_lines"] =
-        json!(o.planning.surfaces.is_some_and(|p| p.monotonic_lines));
+        json!(o.planning.surfaces.is_some_and(|p| p.top_pattern == slicer::TopPattern::MonotonicLines));
     ours["settings"]["minimum_sparse_infill_area_mm2"] = json!(
         o.planning
             .surfaces

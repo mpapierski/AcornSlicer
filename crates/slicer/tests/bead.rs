@@ -8,9 +8,11 @@ fn rounded() -> Planning {
         widths: LineWidths {
             base_um: 420,
             first_um: Some(500),
+            first_fill_um: Some(500),
             outer_um: 420,
             inner_um: 450,
             solid_um: 420,
+            top_um: 420,
             sparse_um: 450,
         },
         infill_overlap_percent: 15,
@@ -142,7 +144,7 @@ fn changing_overlap_and_flow_obeys_graph_boundaries() {
         a.plate.objects[0].infill.fingerprint(),
         b.plate.objects[0].infill.fingerprint()
     );
-    options.machine.extrusion.multiplier_permille = 980;
+    options.machine.extrusion.multiplier_bp = 9800;
     let c = block(&s, options);
     assert_eq!(c.machine.print.fingerprint(), b.machine.print.fingerprint());
     assert_eq!(c.event(&c.plan.print).unwrap().action, Action::Reused);
@@ -168,7 +170,7 @@ fn changing_overlap_and_flow_obeys_graph_boundaries() {
 #[test]
 fn layer_height_and_material_each_contribute_once() {
     let mut o = rounded();
-    o.machine.extrusion.multiplier_permille = 980;
+    o.machine.extrusion.multiplier_bp = 9800;
     let r = run(
         &Slicer::default(),
         o,

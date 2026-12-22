@@ -326,6 +326,7 @@ fn fan_curve_and_moderate_slowdown_reuse_nominal_motion() {
         min_percent: 20,
         max_percent: 80,
         threshold_ms: 2 * ms,
+        ..Default::default()
     };
     let middle = preview(&s, &plate, o);
     assert_eq!(middle.cooling.controls[0].fan_percent, 50);

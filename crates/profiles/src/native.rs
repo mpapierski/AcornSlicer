@@ -42,6 +42,8 @@ impl Registry {
                     min_print_mm_s: Some(10),
                     fan_min_percent: Some(0),
                     fan_max_percent: Some(if kind == "PLA" { 100 } else { 40 }),
+                    fan_keeps_running: true,
+                    full_fan_layer: None,
                     overhang_fan: None,
                     retract_distance_um: None,
                     retract_speed_mm_s: None,
@@ -62,9 +64,11 @@ impl Registry {
                 profile.widths = LineWidths {
                     base_um: 650,
                     first_um: None,
+                    first_fill_um: None,
                     outer_um: 650,
                     inner_um: 650,
                     solid_um: 650,
+                    top_um: 650,
                     sparse_um: 650,
                 };
             }

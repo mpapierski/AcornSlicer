@@ -12,16 +12,21 @@ use std::sync::atomic::AtomicBool;
 type Place = (&'static str, usize, Option<LayerId>);
 
 fn options() -> PrintOptions {
+    let mut planning = x1_carbon();
+    planning.job.auxiliary_fan =
+        Some(slicer::AuxiliaryFanSettings { off_layers: 1, percent: 70, ..Default::default() });
     PrintOptions {
         slice: SliceSettings { layer_height: 0.2, first_layer_height: 0.2 },
         strength: slicer::Strength { walls: 2, top_layers: 5, bottom_layers: 3, ..strength(15) },
-        planning: x1_carbon(),
+        planning,
         ..Default::default()
     }
 }
 
 fn slice(engine: &Slicer, plate: &Plate, o: &PrintOptions) -> Report {
-    let plan = engine.plan_with(plate, o.slice, o.strength, &Default::default(), o.planning);
+    let mut plate = plate.clone();
+    plate.bed_size = o.bed_size;
+    let plan = engine.plan_with(&plate, o.slice, o.strength, &Default::default(), o.planning);
     let report = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
     assert!(report.plan.branches.iter().all(slicer::Branch::is_native));
     report
@@ -59,7 +64,8 @@ fn ran(r: &Report) -> impl Iterator<Item = &Event> {
 
 /// Stages for one layer that only find out whether a setting matters as they run. The others
 /// have it in their input only if their layer needs it.
-const DECIDE_LATE: [&str; 4] = ["Print order", "Travel moves", "Path speeds", "Layer G-code"];
+const DECIDE_LATE: [&str; 5] =
+    ["Print order", "Travel moves", "Path speeds", "Layer G-code", "Part fan"];
 
 /// Names of stages that gave the same output again because of a setting that they do not say
 /// they read.
@@ -124,6 +130,7 @@ fn edits_run_what_reads_them_and_undoing_them_runs_nothing() {
         (OptionKey::TravelSpeed, 0.8),
         (OptionKey::Infill, 2.),
         (OptionKey::OuterAccel, 0.8),
+        (OptionKey::MaxFlow, 0.6),
         (OptionKey::MinLayerTime, 2.),
         (OptionKey::RetractDistance, 1.25),
         (OptionKey::WipeDistance, 0.5),
@@ -165,6 +172,7 @@ fn an_edit_of_any_setting_equals_a_cold_slice() {
         let value = key.get(&edited);
         let other = if value == 0. { 1. } else if value == 1. { 0. } else { value * 0.6 };
         key.set(&mut edited, other);
+        assert_ne!(key.get(&edited), value, "{key:?}");
         let warm = slice(&engine, &plate, &edited);
         assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &format!("{key:?}"));
         assert_eq!(undeclared(&first, &warm, key), BTreeSet::new(), "{key:?}");

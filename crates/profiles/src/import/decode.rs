@@ -337,12 +337,12 @@ impl Reader<'_> {
         })
     }
 
-    /// `overhang_fan_threshold` by its place in Studio's list, and its default.
-    fn overhang_fan(&mut self) -> Option<u8> {
+    /// `overhang_fan_threshold` by its place in Studio's list. All have Studio's defaults.
+    fn overhang_fan(&mut self) -> Result<Option<slicer::OverhangFan>, String> {
         if self.flag("enable_overhang_bridge_fan") == Some(false) {
-            return None;
+            return Ok(None);
         }
-        Some(match self.text("overhang_fan_threshold", 0).as_deref() {
+        let degree = match self.text("overhang_fan_threshold", 0).as_deref() {
             Some("0%") => 0,
             // Studio reads the 5% of old profiles as 10%.
             Some("5%" | "10%") => 1,
@@ -350,7 +350,20 @@ impl Reader<'_> {
             Some("50%") => 3,
             Some("75%") => 4,
             _ => 5,
-        })
+        };
+        Ok(Some(slicer::OverhangFan {
+            degree,
+            percent: self.fan_percent("overhang_fan_speed")?.unwrap_or(100),
+            lead_ms: self.number("pre_start_fan_time", 0, 1000.)?.unwrap_or(0),
+        }))
+    }
+
+    fn fan_percent(&mut self, key: &'static str) -> Result<Option<u32>, String> {
+        let percent = self.number(key, 0, 1.)?;
+        if percent.is_some_and(|p| p > 100) {
+            return Err(format!("Invalid {key} · fan percentage above 100"));
+        }
+        Ok(percent)
     }
 
     pub(super) fn material(&mut self) -> Result<MaterialProfile, String> {
@@ -360,7 +373,7 @@ impl Reader<'_> {
             (FirstBed, "hot_plate_temp_initial_layer"),
             (Bed, "hot_plate_temp"),
             (FirstFanLayers, "close_fan_the_first_x_layers"),
-            (FirstFan, "first_x_layer_fan_speed"),
+            (FirstFan, "first_x_layer_part_fan_speed"),
             (FanMin, "fan_min_speed"),
             (FanMax, "fan_max_speed"),
             (AuxiliaryFan, "additional_cooling_fan_speed"),
@@ -411,26 +424,22 @@ impl Reader<'_> {
         if bed_c.is_none() {
             self.origin(Bed, "hot_plate_temp_initial_layer");
         }
-        let mut fan_percent = |key| -> Result<Option<u32>, String> {
-            let percent = self.number(key, 0, 1.)?;
-            if percent.is_some_and(|p| p > 100) {
-                return Err(format!("Invalid {key} · fan percentage above 100"));
-            }
-            Ok(percent)
-        };
-        let fan_min_percent = fan_percent("fan_min_speed")?;
-        let fan_max_percent = fan_percent("fan_max_speed")?;
-        let first_fan_percent = fan_percent("first_x_layer_fan_speed")?;
+        let fan_min_percent = self.fan_percent("fan_min_speed")?;
+        let fan_max_percent = self.fan_percent("fan_max_speed")?;
+        let first_fan_percent = self.fan_percent("first_x_layer_part_fan_speed")?;
         // Preserve the difference between an explicitly disabled fan and
-        // an unknown policy. Ramped auxiliary cooling needs a separate curve.
+        // an unknown policy.
         let auxiliary_fan = match (
-            fan_percent("additional_cooling_fan_speed")?,
+            self.fan_percent("additional_cooling_fan_speed")?,
             self.number("close_additional_fan_first_x_layers", 0, 1.)?,
             self.number("additional_fan_full_speed_layer", 0, 1.)?,
         ) {
-            (Some(percent), Some(off_layers), Some(0)) => {
-                Some(slicer::AuxiliaryFanSettings { off_layers, percent })
-            }
+            (Some(percent), Some(off_layers), Some(full_layer)) => Some(slicer::AuxiliaryFanSettings {
+                off_layers,
+                percent,
+                first_percent: self.fan_percent("first_x_layer_fan_speed")?.unwrap_or(0),
+                full_layer,
+            }),
             _ => None,
         };
         let overhang_override = if self
@@ -451,7 +460,7 @@ impl Reader<'_> {
             kind: self.text("filament_type", 0).unwrap_or_else(|| "Unknown".into()),
             extrusion: ExtrusionSettings {
                 filament_diameter_um: self.positive("filament_diameter", 0, 1000., 1750)?,
-                multiplier_permille: self.positive("filament_flow_ratio", i, 1000., 1000)?,
+                multiplier_bp: self.positive("filament_flow_ratio", i, 10_000., 10_000)?,
             },
             max_flow_hundredths: flow.filter(|&v| v != 0),
             nozzle_c,
@@ -479,7 +488,9 @@ impl Reader<'_> {
             min_print_mm_s: self.number("slow_down_min_speed", i, 1.)?.filter(|v| *v > 0),
             fan_min_percent,
             fan_max_percent,
-            overhang_fan: self.overhang_fan(),
+            fan_keeps_running: self.flag("reduce_fan_stop_start_freq").unwrap_or(false),
+            full_fan_layer: self.number("full_fan_speed_layer", 0, 1.)?,
+            overhang_fan: self.overhang_fan()?,
             retract_distance_um: self.number("filament_retraction_length", i, 1000.)?,
             retract_speed_mm_s: self
                 .number("filament_retraction_speed", i, 1.)?
@@ -487,15 +498,11 @@ impl Reader<'_> {
             retract_on_layer_change: self
                 .sourced_flag("filament_retract_when_changing_layer", i)
                 .map(|s| s.value),
-            // Studio treats an unspecified stickiness as Low. Limit this
-            // fallback to its own PLA profiles, fail closed for other materials.
-            allow_auto_reduction: match self.text("filament_metal_stickiness", i).as_deref() {
-                Some("Low") => true,
-                Some("None") | None => {
-                    self.vendor == "Bambulab" && self.text("filament_type", 0).as_deref() == Some("PLA")
-                }
-                _ => false,
-            },
+            // Studio treats an unknown stickiness as Low.
+            allow_auto_reduction: matches!(
+                self.text("filament_metal_stickiness", i).as_deref(),
+                Some("Low" | "None") | None
+            ),
             retract_min_travel_um: self.number("filament_retraction_minimum_travel", i, 1000.)?,
             compatible_processes: self.ids("compatible_prints"),
         })
@@ -774,6 +781,12 @@ impl Reader<'_> {
             self.origin(FirstWidth, "initial_layer_line_width");
             None
         };
+        let first_fill_um = if self.number("initial_layer_infill_line_width", 0, 1000.)?.unwrap_or(0) > 0 {
+            Some(self.width(FirstFillWidth, "initial_layer_infill_line_width", base)?)
+        } else {
+            self.origin(FirstFillWidth, "initial_layer_infill_line_width");
+            None
+        };
         if self.vendor == "Bambulab" {
             p.bridges.enabled = true;
             // Studio v02.09.02.62, TriangleMeshSlicer.cpp:195–225,
@@ -826,10 +839,11 @@ impl Reader<'_> {
             Some(s) => return Err(format!("Invalid print_in_clockwise · {s}")),
         };
         let minimum = self.number("minimum_sparse_infill_area", 0, 1000.)?;
-        let monotonic_lines = matches!(
-            self.text("top_surface_pattern", 0).as_deref(),
-            Some("monotonicline")
-        );
+        let top_pattern = match self.text("top_surface_pattern", 0).as_deref() {
+            Some("monotonicline") => slicer::TopPattern::MonotonicLines,
+            Some("monotonic") => slicer::TopPattern::Monotonic,
+            _ => slicer::TopPattern::Rectilinear,
+        };
         let monotonic_bottom = matches!(
             self.text("bottom_surface_pattern", 0).as_deref(),
             Some("monotonic")
@@ -838,10 +852,11 @@ impl Reader<'_> {
         let monotonic_sub_top = self
             .text("sub_top_surface_pattern", 0)
             .map_or(studio, |pattern| pattern == "monotonic");
-        if studio || minimum.is_some() || monotonic_lines || monotonic_bottom || monotonic_sub_top {
+        let patterned = top_pattern != slicer::TopPattern::Rectilinear;
+        if studio || minimum.is_some() || patterned || monotonic_bottom || monotonic_sub_top {
             p.surfaces = Some(slicer::SurfaceSettings {
                 minimum_sparse_area_milli_mm2: minimum.unwrap_or(15_000),
-                monotonic_lines,
+                top_pattern,
                 monotonic_bottom,
                 monotonic_sub_top,
             });
@@ -927,9 +942,11 @@ impl Reader<'_> {
         p.widths = LineWidths {
             base_um: line_width.unwrap_or(if self.vendor == "Bambulab" { 400 } else { base }),
             first_um,
+            first_fill_um,
             outer_um: self.width(OuterWidth, "outer_wall_line_width", base)?,
             inner_um: self.width(InnerWidth, "inner_wall_line_width", base)?,
             solid_um: self.width(SolidWidth, "internal_solid_infill_line_width", base)?,
+            top_um: self.width(TopWidth, "top_surface_line_width", base)?,
             sparse_um: self.width(SparseWidth, "sparse_infill_line_width", base)?,
         };
         p.seam_gap = self.seam_gap()?;

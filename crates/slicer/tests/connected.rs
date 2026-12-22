@@ -12,9 +12,11 @@ fn settings() -> Planning {
         widths: LineWidths {
             base_um: 420,
             first_um: Some(500),
+            first_fill_um: Some(500),
             outer_um: 420,
             inner_um: 450,
             solid_um: 420,
+            top_um: 420,
             sparse_um: 450,
         },
         infill_overlap_percent: 15,

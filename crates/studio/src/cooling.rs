@@ -12,7 +12,6 @@ use clipper6::sort::std_sort;
 use std::f64::consts::PI;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
-use std::iter::repeat_n;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -25,30 +24,169 @@ pub struct Settings {
     pub overhang_fan: Option<u8>,
 }
 
-/// The part fan after the first layers: `change_extruder_set_fan()`, for filaments that keep it
-/// running (`reduce_fan_stop_start_freq`).
+/// The part fan: `change_extruder_set_fan()`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fan {
-    /// `fan_min_speed` and `fan_max_speed`, in percent.
+    /// `close_fan_the_first_x_layers` and `first_x_layer_part_fan_speed`. Speeds are in percent.
+    pub first_layers: u32,
+    pub first: u32,
+    /// `full_fan_speed_layer`: the fan speeds up until then. Zero for at once.
+    pub full_layer: u32,
+    /// `fan_min_speed` and `fan_max_speed`
     pub slowest: u32,
     pub fastest: u32,
+    /// `reduce_fan_stop_start_freq`: on slow layers the fan runs at its slowest, or not at all.
+    pub keeps_running: bool,
     /// `slow_down_layer_time` and `fan_cooling_layer_time`, in seconds.
     pub short: f32,
     pub long: f32,
+    /// `overhang_fan_speed`, where the fan turns up.
+    pub overhang: u32,
+    /// `pre_start_fan_time`: how much earlier it starts to do that, in seconds.
+    pub lead: f32,
+}
+
+/// Part of the way from the speed on the first layers to the one that a layer asks for.
+fn ramp(layer: u32, first_layers: u32, full_layer: u32) -> impl Fn(u32, u32) -> u32 {
+    let factor = (layer + 1 - first_layers) as f32 / (full_layer - first_layers) as f32;
+    move |first, percent| {
+        ((first as f32).mul_add(1. - factor, percent as f32 * factor) + 0.5) as u32
+    }
+}
+
+/// A fan besides that of the part: `calc_aux_fan_speed()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AuxiliaryFan {
+    /// `close_additional_fan_first_x_layers` and `first_x_layer_fan_speed`, in percent.
+    pub first_layers: u32,
+    pub first: u32,
+    /// `additional_fan_full_speed_layer`
+    pub full_layer: u32,
+    /// `additional_cooling_fan_speed`
+    pub percent: u32,
+}
+
+impl AuxiliaryFan {
+    #[must_use]
+    pub fn percent(&self, layer: u32) -> u32 {
+        if layer < self.first_layers {
+            self.first
+        } else if layer + 1 < self.full_layer {
+            ramp(layer, self.first_layers, self.full_layer)(self.first, self.percent)
+        } else {
+            self.percent
+        }
+    }
+}
+
+/// How fast the fan is before a layer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Running {
+    /// `m_fan_speed` of the last layer, and `m_current_fan_speed`.
+    layer: Option<u32>,
+    now: Option<u32>,
+}
+
+/// Sets the fan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Turn {
+    /// The command that comes next, or the mark that this replaces.
+    pub command: u32,
+    pub percent: u32,
 }
 
 impl Fan {
+    /// On a layer that takes so long, and for its overhangs if the fan turns up for them.
     #[must_use]
-    pub fn percent(&self, layer_time: f32) -> u32 {
-        if layer_time < self.short {
+    pub fn percent(&self, layer: u32, layer_time: f32) -> (u32, Option<u32>) {
+        let first_layers = if self.full_layer > 0 { self.first_layers.max(1) } else { self.first_layers };
+        if layer < first_layers {
+            return (self.first, None);
+        }
+        let mut usual = if layer_time < self.short {
             self.fastest
         } else if layer_time < self.long {
             let t = f64::from((layer_time - self.short) / (self.long - self.short));
             let percent = t * f64::from(self.slowest) + (1. - t) * f64::from(self.fastest);
             (percent.floor() + 0.5) as u32
-        } else {
+        } else if self.keeps_running {
             self.slowest
+        } else {
+            0
+        };
+        let mut overhang = self.overhang;
+        if layer + 1 < self.full_layer {
+            let ramp = ramp(layer, first_layers, self.full_layer);
+            (usual, overhang) = (ramp(self.first, usual), ramp(self.first, overhang));
         }
+        (usual, (overhang > usual).then_some(overhang))
+    }
+
+    /// `write_layer_gcode()`: sets the fan for a layer and turns it up for overhangs.
+    pub fn turns(&self, layer: u32, layer_time: f32, steps: &[Step], fan: &mut Running) -> Vec<Turn> {
+        let (usual, overhang) = self.percent(layer, layer_time);
+        let mut changes = fan.layer != Some(usual);
+        if changes {
+            *fan = Running { layer: Some(usual), now: Some(usual) };
+        }
+        let mut turns = Vec::new();
+        let (mut elapsed, mut searched, mut next) = (0_f32, 0_f32, 0);
+        for (i, step) in steps.iter().enumerate() {
+            if let Some(percent) = overhang.filter(|_| self.lead > 0.) {
+                elapsed += step.seconds;
+                next = next.max(i);
+                searched = searched.max(elapsed);
+                while searched - elapsed < self.lead && next < steps.len() && fan.now < overhang {
+                    searched += steps[next].seconds;
+                    if steps[next].fan == Some(FanMark::Up) {
+                        fan.now = overhang;
+                        turns.push(Turn { command: i.checked_sub(1).map_or(0, |i| steps[i].end), percent });
+                        break;
+                    }
+                    next += 1;
+                }
+            }
+            match (step.fan, overhang) {
+                (Some(FanMark::Up), Some(percent)) if fan.now < overhang => {
+                    fan.now = overhang;
+                    turns.push(Turn { command: step.end, percent });
+                }
+                (Some(FanMark::Down), Some(_)) => {
+                    fan.now = Some(usual);
+                    turns.push(Turn { command: step.end, percent: usual });
+                }
+                (Some(FanMark::Layer), _) if std::mem::take(&mut changes) => {
+                    turns.push(Turn { command: step.end - 1, percent: fan.now.unwrap_or(usual) });
+                }
+                _ => {}
+            }
+        }
+        turns
+    }
+}
+
+/// Where Studio may set the fan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FanMark {
+    /// `;_SET_FAN_SPEED_CHANGING_LAYER`
+    Layer,
+    /// `;_OVERHANG_FAN_START` and `;_OVERHANG_FAN_END`
+    Up,
+    Down,
+}
+
+/// A line, or a path with all its lines, for the fan.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Step {
+    pub fan: Option<FanMark>,
+    pub seconds: f32,
+    /// The command after the line. A path ends with the line that sets its speed.
+    pub end: u32,
+}
+
+impl Hash for Step {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        (self.fan, self.seconds.to_bits(), self.end).hash(h);
     }
 }
 
@@ -62,13 +200,31 @@ struct Timed {
     time: f32,
     longest: f32,
     slowed: bool,
+    fan: Option<FanMark>,
+    /// The command after it.
+    end: u32,
+    /// Its place among the lines.
+    order: u32,
 }
 
 impl Timed {
+    const DEFAULT: Self = Self {
+        speed: None,
+        length: 0.,
+        feed: 0.,
+        time: 0.,
+        longest: 0.,
+        slowed: false,
+        fan: None,
+        end: 0,
+        order: 0,
+    };
+
     /// `;_EXTRUDE_END` and the marks for fans. They take no time, but decide with the others how
     /// Studio's sort leaves paths of the same speed.
-    const MARK: Self =
-        Self { speed: None, length: 0., feed: 0., time: 0., longest: 0., slowed: false };
+    fn mark(fan: Option<FanMark>, end: usize) -> Self {
+        Self { fan, end: end as u32, ..Self::DEFAULT }
+    }
 
     fn adjustable(&self) -> bool {
         self.speed.is_some() && self.time < self.longest
@@ -98,6 +254,8 @@ pub struct Cooled {
     pub speeds: Vec<f64>,
     /// How long it takes, which decides on the fan.
     pub seconds: f32,
+    /// All lines, if the fan turns up for some, and else only where it changes for the layer.
+    pub steps: Vec<Step>,
     /// Commands with a speed that neither move the nozzle nor any filament.
     still: Vec<usize>,
 }
@@ -121,10 +279,12 @@ impl Editor {
         let mut lines: Vec<Timed> = Vec::new();
         // The path that takes the times of its lines.
         let mut path: Option<usize> = None;
-        let mut marks_at_end = 0;
+        // The marks after a path, and where it ends.
+        let mut closing: Vec<Timed> = Vec::new();
+        let mut path_end = 0;
         for (i, command) in commands.iter().enumerate() {
             if !matches!(command, Command::Line { .. } | Command::Arc { .. } | Command::Acceleration(_)) {
-                lines.extend(repeat_n(Timed::MARK, std::mem::take(&mut marks_at_end)));
+                lines.extend(closing.drain(..).map(|mark| Timed { end: path_end, ..mark }));
             }
             let from = self.at;
             let mut arc = None;
@@ -132,7 +292,7 @@ impl Editor {
             let sets_speed = !matches!(command, Command::Line { .. } | Command::Arc { .. });
             match *command {
                 Command::Mark(Mark::Fans) => {
-                    lines.push(Timed::MARK);
+                    lines.push(Timed::mark(Some(FanMark::Layer), i + 1));
                     continue;
                 }
                 Command::Layer { .. }
@@ -150,9 +310,10 @@ impl Editor {
                 }
                 Command::Speed { speed, pace, overhang, outer } => {
                     let fan = settings.turns_fan_up(pace, overhang, outer);
-                    lines.extend(fan.then_some(Timed::MARK));
+                    lines.extend(fan.then(|| Timed::mark(Some(FanMark::Up), i)));
                     let ends = !matches!(pace, Pace::Bridge | Pace::Wipe);
-                    marks_at_end = usize::from(ends) + usize::from(fan);
+                    closing.extend(ends.then(|| Timed::mark(None, 0)));
+                    closing.extend(fan.then(|| Timed::mark(Some(FanMark::Down), 0)));
                     self.feed = read(speed, 3) / 60.;
                     path = None;
                     paced = (pace == Pace::Adjustable).then_some(speeds.len());
@@ -189,6 +350,7 @@ impl Editor {
                     self.feed = read(speed, 3) / 60.;
                 }
             }
+            path_end = i as u32 + 1;
             let length = self.length(from, arc);
             if sets_speed && length == 0. {
                 still.push(i);
@@ -209,15 +371,18 @@ impl Editor {
                 continue;
             }
             path = paced.map(|_| lines.len());
-            lines.push(Timed { speed: paced, length, feed: self.feed, time, longest, slowed: false });
+            let feed = self.feed;
+            lines.push(Timed { speed: paced, length, feed, time, longest, end: path_end, ..Timed::DEFAULT });
         }
-        lines.extend(repeat_n(Timed::MARK, marks_at_end));
+        lines.extend(closing.into_iter().map(|mark| Timed { end: path_end, ..mark }));
+        (0..).zip(&mut lines).for_each(|(order, line)| line.order = order);
         let seconds = settings.slow_down(&mut lines);
+        let steps = steps(&lines);
         for line in lines.iter().filter(|line| line.slowed) {
             let feed = 60_f64.mul_add(line.feed.into(), 0.5).floor();
             speeds[line.speed.expect("only paths slow down")] = feed;
         }
-        Cooled { speeds, seconds, still }
+        Cooled { speeds, seconds, steps, still }
     }
 
     fn length(&self, from: [f32; 3], arc: Option<([f64; 2], bool)>) -> f32 {
@@ -273,6 +438,19 @@ impl Settings {
         }
         elapsed(lines)
     }
+}
+
+/// What the fan needs of lines that Studio's sort has moved.
+fn steps(lines: &[Timed]) -> Vec<Step> {
+    let step = |line: &Timed| Step { fan: line.fan, seconds: line.time, end: line.end };
+    if !lines.iter().any(|line| line.fan == Some(FanMark::Up)) {
+        return lines.iter().filter(|line| line.fan.is_some()).map(step).collect();
+    }
+    let mut steps = vec![step(&Timed::DEFAULT); lines.len()];
+    for line in lines {
+        steps[line.order as usize] = step(line);
+    }
+    steps
 }
 
 /// A layer as text. Marks that something else replaces are empty lines without an end.

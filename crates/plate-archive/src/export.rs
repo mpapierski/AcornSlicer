@@ -53,7 +53,8 @@ fn profile(p: Planning, s: Strength) -> Result<()> {
         || s.bottom_layers != 3
         || s.density.percent() != 15
         || w.first_um != Some(500)
-        || [w.outer_um, w.inner_um, w.solid_um, w.sparse_um] != [420, 450, 420, 450]
+        || w.first_fill_um != Some(500)
+        || [w.outer_um, w.inner_um, w.solid_um, w.top_um, w.sparse_um] != [420, 450, 420, 420, 450]
         || p.bead_shape != slicer::BeadShape::Rounded
         || p.infill_overlap_percent != 15
         || p.elephant_foot_um != 150
@@ -72,10 +73,13 @@ fn profile(p: Planning, s: Strength) -> Result<()> {
     let f = p.job.fan;
     let slow = p.job.slowdown;
     if [f.first_layers, f.first_percent, f.min_percent, f.max_percent] != [1, 0, 100, 100]
+        || (f.keeps_running, f.full_layer) != (true, 0)
         || p.job.auxiliary_fan
             != Some(slicer::AuxiliaryFanSettings {
                 off_layers: 1,
                 percent: 70,
+                first_percent: 0,
+                full_layer: 0,
             })
         || slow.at_floor != slicer::CoolingAtFloor::Continue
         || slow.min_layer_ms != 4000

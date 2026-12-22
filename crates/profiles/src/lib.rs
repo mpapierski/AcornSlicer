@@ -186,8 +186,10 @@ pub struct MaterialProfile {
     pub min_print_mm_s: Option<u32>,
     pub fan_min_percent: Option<u32>,
     pub fan_max_percent: Option<u32>,
-    /// Studio's degree of overhang from which the fan turns up.
-    pub overhang_fan: Option<u8>,
+    /// Whether the fan runs at its minimum on slow layers.
+    pub fan_keeps_running: bool,
+    pub full_fan_layer: Option<u32>,
+    pub overhang_fan: Option<slicer::OverhangFan>,
     pub retract_distance_um: Option<u32>,
     pub retract_speed_mm_s: Option<u32>,
     pub retract_min_travel_um: Option<u32>,

@@ -173,8 +173,8 @@ not, or if the input has the same fingerprint, only settings can have changed
 the key. A stage for a whole object or plate may do that, if it declares that
 it reads the setting. The table names these stages for each edit. A run for
 one layer must never do it, except in **Print order**, **Travel moves**,
-**Path speeds** and **Layer G-code**: only while they run do they find out
-whether a layer needs the setting. Cooling, for example, has to add up the
+**Path speeds**, **Layer G-code** and **Part fan**: only while they run do they
+find out whether a layer needs the setting. Cooling, for example, has to add up the
 time of a layer to compare it with the shortest.
 
 Edits of line widths are not part of this. A layer reads its widths before it

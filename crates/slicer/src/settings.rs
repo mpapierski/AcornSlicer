@@ -1,5 +1,5 @@
 //! Typed effective settings shared by native presets, vendor adapters and job overrides.
-use crate::{Density, InfillConnections, Planning, Strength};
+use crate::{Density, InfillConnections, Planning, Strength, TopPattern};
 use mesh::SliceSettings;
 
 /// Numeric settings, in slicer units, before per-object overrides.
@@ -53,8 +53,10 @@ pub enum OptionKey {
     OuterWidth,
     InnerWidth,
     SolidWidth,
+    TopWidth,
     SparseWidth,
     FirstWidth,
+    FirstFillWidth,
     LayerHeight,
     FirstLayerHeight,
     BedWidth,
@@ -122,7 +124,7 @@ pub enum OptionKey {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 94] = [
+    pub const ALL: [OptionKey; 96] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -142,6 +144,7 @@ impl OptionKey {
         OptionKey::LayerHeight,
         OptionKey::FirstLayerHeight,
         Self::FirstWidth,
+        Self::FirstFillWidth,
         Self::SliceClosingRadius,
         Self::WallResolution,
         Self::SeamGap,
@@ -153,6 +156,7 @@ impl OptionKey {
         Self::OuterWidth,
         Self::InnerWidth,
         Self::SolidWidth,
+        Self::TopWidth,
         Self::SparseWidth,
         OptionKey::BedWidth,
         OptionKey::BedDepth,
@@ -257,7 +261,9 @@ impl OptionKey {
             Self::InnerWidth => w.inner_um as f32 / 1000.,
             Self::SolidWidth => w.solid_um as f32 / 1000.,
             Self::SparseWidth => w.sparse_um as f32 / 1000.,
+            Self::TopWidth => w.top_um as f32 / 1000.,
             Self::FirstWidth => w.first_um.unwrap_or(0) as f32 / 1000.,
+            Self::FirstFillWidth => w.first_fill_um.unwrap_or(0) as f32 / 1000.,
             Self::BuildHeight => p.build_height_um as f32 / 1000.,
             Self::MaxX => p.axes.velocity_mm_s[0] as f32,
             Self::MaxY => p.axes.velocity_mm_s[1] as f32,
@@ -270,7 +276,7 @@ impl OptionKey {
             Self::GantryHeight => p.clearance.gantry_height_um as f32 / 1000.,
 
             Self::Diameter => m.extrusion.filament_diameter_um as f32 / 1000.,
-            Self::Multiplier => m.extrusion.multiplier_permille as f32 / 1000.,
+            Self::Multiplier => m.extrusion.multiplier() as f32,
             Self::MaxFlow => m.speed.max_flow_hundredths as f32 / 100.,
             Self::WallSpeed => m.speed.wall_mm_s as f32,
             Self::InnerWallSpeed => m.speed.inner_wall_mm_s.unwrap_or(0) as f32,
@@ -299,9 +305,11 @@ impl OptionKey {
             Self::MonotonicBottom => {
                 u8::from(o.planning.surfaces.is_some_and(|s| s.monotonic_bottom)) as f32
             }
-            Self::MonotonicTop => {
-                u8::from(o.planning.surfaces.is_some_and(|s| s.monotonic_lines)) as f32
-            }
+            Self::MonotonicTop => match o.planning.surfaces.unwrap_or_default().top_pattern {
+                TopPattern::Rectilinear => 0.,
+                TopPattern::MonotonicLines => 1.,
+                TopPattern::Monotonic => 2.,
+            },
             Self::MinimumSparseArea => {
                 o.planning
                     .surfaces
@@ -414,8 +422,12 @@ impl OptionKey {
             Self::InnerWidth => w.inner_um = (v * 1000.).round() as u32,
             Self::SolidWidth => w.solid_um = (v * 1000.).round() as u32,
             Self::SparseWidth => w.sparse_um = (v * 1000.).round() as u32,
+            Self::TopWidth => w.top_um = (v * 1000.).round() as u32,
             Self::FirstWidth => {
                 w.first_um = ((v * 1000.).round() >= 1.).then_some((v * 1000.).round() as u32)
+            }
+            Self::FirstFillWidth => {
+                w.first_fill_um = ((v * 1000.).round() >= 1.).then_some((v * 1000.).round() as u32)
             }
             Self::BuildHeight => p.build_height_um = (v * 1000.).round() as u32,
             Self::MaxX => p.axes.velocity_mm_s[0] = v as u32,
@@ -429,7 +441,7 @@ impl OptionKey {
             Self::GantryHeight => p.clearance.gantry_height_um = (v * 1000.).round() as u32,
 
             Self::Diameter => m.extrusion.filament_diameter_um = (v * 1000.).round() as u32,
-            Self::Multiplier => m.extrusion.multiplier_permille = (v * 1000.).round() as u32,
+            Self::Multiplier => m.extrusion.multiplier_bp = (v * 10_000.).round() as u32,
             Self::MaxFlow => m.speed.max_flow_hundredths = (v * 100.).round() as u32,
             Self::WallSpeed => m.speed.wall_mm_s = v as u32,
             Self::InnerWallSpeed => m.speed.inner_wall_mm_s = (v >= 1.).then_some(v as u32),
@@ -463,7 +475,11 @@ impl OptionKey {
                 o.planning.surfaces.get_or_insert_default().monotonic_bottom = v >= 0.5
             }
             Self::MonotonicTop => {
-                o.planning.surfaces.get_or_insert_default().monotonic_lines = v >= 0.5
+                o.planning.surfaces.get_or_insert_default().top_pattern = match v.round() as u8 {
+                    1 => TopPattern::MonotonicLines,
+                    2 => TopPattern::Monotonic,
+                    _ => TopPattern::Rectilinear,
+                }
             }
             Self::MinimumSparseArea => {
                 o.planning

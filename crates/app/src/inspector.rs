@@ -1893,7 +1893,7 @@ fn setting_sources(
             profiles::OptionKey::SingleFirstWall => b.overrides.only_one_wall_first_layer.is_some(),
             profiles::OptionKey::MonotonicSubTop => b.overrides.monotonic_sub_top.is_some(),
             profiles::OptionKey::MonotonicBottom => b.overrides.monotonic_bottom.is_some(),
-            profiles::OptionKey::MonotonicTop => b.overrides.monotonic_lines.is_some(),
+            profiles::OptionKey::MonotonicTop => b.overrides.top_pattern.is_some(),
             profiles::OptionKey::MinimumSparseArea => {
                 b.overrides.minimum_sparse_area_milli_mm2.is_some()
             }

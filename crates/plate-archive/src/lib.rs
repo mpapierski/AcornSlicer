@@ -101,7 +101,7 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
         || material.filament_id.as_deref() != Some("GFA00")
         || material.density_g_cm3.as_ref().map(|d| d.value) != Some(1.26)
         || material.vendor.as_deref() != Some("Bambu Lab")
-        || p.machine.extrusion.multiplier_permille != 980
+        || p.machine.extrusion.multiplier_bp != 9800
         || p.machine.extrusion.filament_diameter_um != 1750
         || [thermal.first_bed_c, thermal.bed_c] != [55; 2]
         || [thermal.first_nozzle_c, thermal.nozzle_c] != [220; 2]
@@ -196,7 +196,7 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
     }
     if p.surfaces.is_none_or(|s| {
         s.minimum_sparse_area_milli_mm2 != 15_000
-            || !s.monotonic_lines
+            || s.top_pattern != slicer::TopPattern::MonotonicLines
             || !s.monotonic_bottom
             || !s.monotonic_sub_top
     }) {

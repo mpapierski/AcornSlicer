@@ -9,12 +9,22 @@ use crate::{
 };
 use pipeline::{Artifact, Result, Stage, Window};
 
+/// `top_surface_pattern`
+#[derive(Clone, Copy, Hash, Default, PartialEq, Eq, Debug)]
+pub enum TopPattern {
+    #[default]
+    Rectilinear,
+    /// Only Studio's order knows these.
+    Monotonic,
+    MonotonicLines,
+}
+
 /// Enable explicit exterior surface processing independently of the wall generator.
 #[derive(Clone, Copy, Hash, Default, PartialEq, Eq, Debug)]
 pub struct SurfaceSettings {
     /// Minimum net area of a sparse island, in thousandths of a square millimetre.
     pub minimum_sparse_area_milli_mm2: u32,
-    pub monotonic_lines: bool,
+    pub top_pattern: TopPattern,
     pub monotonic_bottom: bool,
     /// Use monotonic turns in internal islands directly supporting a broad top.
     pub monotonic_sub_top: bool,

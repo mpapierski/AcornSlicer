@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::fills::{Fillers, Filling, fill_settings};
 use super::walls::Inside;
-use super::{Line, Place, Present, Surfaces, WallBranch, Widths, polygon_bytes};
+use super::{Line, LineRole, Place, Present, Surfaces, WallBranch, Widths, polygon_bytes};
 use crate::{Heights, Islands, OptionKey, Planning, Strength};
 use clipper6::{Polyline, Polylines};
 use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Node, Result, Stage, Window};
@@ -420,13 +420,13 @@ impl SurfaceBranch {
     ) -> Self {
         use OptionKey::*;
         let shape = planning.bead_shape;
-        let key = |role, first: bool| if first && widths.first.is_some() { FirstWidth } else { role };
+        let key = |role, first| widths.key(role, first);
         let around = slices.present.window(-1..=1, Boundary::Empty).expect("fixed window");
-        let outer = widths.flows(lines, |w| [w.outer]);
-        let solid = widths.flows(lines, |w| [w.solid]);
+        let outer = widths.flows(lines, [LineRole::Outer]);
+        let solid = widths.flows(lines, [LineRole::Solid]);
         let detect = [strength.top_layers > 0, strength.bottom_layers > 0];
         let typed = slices.slices.zip(&around).zip(&outer).map(Classify { detect });
-        reads.lines(&typed.node, shape, |first| vec![key(OuterWidth, first), TopLayers, BottomLayers]);
+        reads.lines(&typed.node, shape, |first| vec![key(LineRole::Outer, first), TopLayers, BottomLayers]);
         let smallest_milli_mm2 =
             planning.surfaces.map_or(0, |settings| settings.minimum_sparse_area_milli_mm2);
         let inside = typed.zip(&walls.inside);
@@ -434,7 +434,7 @@ impl SurfaceBranch {
         reads.bind(&prepared.node, [MinimumSparseArea]);
 
         let shells = inside.zip(&solid).map(Shells);
-        reads.lines(&shells.node, shape, |first| vec![key(SolidWidth, first)]);
+        reads.lines(&shells.node, shape, |first| vec![key(LineRole::Solid, first)]);
         let vertical = VerticalShells {
             top: (strength.top_layers, planning.top_shell_thickness_um),
             bottom: (strength.bottom_layers, planning.bottom_shell_thickness_um),
@@ -448,19 +448,19 @@ impl SurfaceBranch {
             .zip(places)
             .window(-reach(vertical.bottom)..=reach(vertical.top), Boundary::Empty)
             .expect("bounded window");
-        let flows = widths.flows(lines, |w| [w.solid, w.outer]);
+        let flows = widths.flows(lines, [LineRole::Solid, LineRole::Outer]);
         let shelled = prepared.zip(&flows).zip(&near).map(vertical);
         reads.lines(&shelled.node, shape, |first| {
-            vec![TopLayers, BottomLayers, key(SolidWidth, first), key(OuterWidth, first)]
+            vec![TopLayers, BottomLayers, key(LineRole::Solid, first), key(LineRole::Outer, first)]
         });
 
-        let flows = widths.flows(lines, |w| [w.outer, w.inner, w.solid]);
+        let roles = [LineRole::Outer, LineRole::Inner, LineRole::Solid];
+        let flows = widths.flows(lines, roles);
         let external =
             shelled.zip(&flows).map(External { walls: strength.walls, smallest_milli_mm2 });
         reads.lines(&external.node, shape, |first| {
-            let widths = [OuterWidth, InnerWidth, SolidWidth].map(|role| key(role, first));
             let mut keys = vec![Walls, MinimumSparseArea];
-            keys.extend(widths);
+            keys.extend(roles.map(|role| key(role, first)));
             keys.dedup();
             keys
         });
@@ -468,7 +468,7 @@ impl SurfaceBranch {
         let filled = external.zip(&walls.inside);
         let pairs = filled.window(-1..=0, Boundary::Empty).expect("fixed window");
         let candidates = pairs.zip(&solid).map(FindBridges);
-        reads.lines(&candidates.node, shape, |first| vec![key(SolidWidth, first)]);
+        reads.lines(&candidates.node, shape, |first| vec![key(LineRole::Solid, first)]);
         // Only the order of the fills matters here, not the narrow ones.
         let mut fillers = Fillers::new(planning, strength, heights);
         fillers.narrow = false;
@@ -519,11 +519,11 @@ impl SurfaceBranch {
         let near = bridges.window(0..=1, Boundary::Empty).expect("fixed window");
         let flows = solid.window(0..=1, Boundary::Empty).expect("fixed window");
         let bridged = filled.zip(&near).zip(&flows).map(ApplyBridges);
-        reads.lines(&bridged.node, shape, |first| vec![key(SolidWidth, first)]);
+        reads.lines(&bridged.node, shape, |first| vec![key(LineRole::Solid, first)]);
 
         let above = bridged.window(0..=1, Boundary::Empty).expect("fixed window");
         let fill = above.zip(&solid).map(SubTops);
-        reads.lines(&fill.node, shape, |first| vec![key(SolidWidth, first)]);
+        reads.lines(&fill.node, shape, |first| vec![key(LineRole::Solid, first)]);
         let stages = [
             &typed.node, &prepared.node, &shells.node, &shelled.node, &external.node,
             &candidates.node, &anchors.node, &clusters.node, &expanded.node, &bridged.node,

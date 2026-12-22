@@ -194,8 +194,9 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert!(printer.meta.unsupported.iter().any(|k| &**k == "custom_option"));
     assert_eq!(r.processes_for(&job.printer).count(), 1);
     assert_eq!(r.materials[&job.materials[0]].data.fan_max_percent, Some(87));
-    assert_eq!(pla.overhang_fan, Some(2));
-    assert_eq!(r.materials[&id("PETG")].data.overhang_fan, Some(5), "Studio's default is 95%");
+    let degree = |name| r.materials[&id(name)].data.overhang_fan.map(|fan| fan.degree);
+    assert_eq!(degree("PLA"), Some(2));
+    assert_eq!(degree("PETG"), Some(5), "Studio's default is 95%");
     let a = r.resolve(&job).unwrap();
     assert_eq!(
         a.options.planning.hop,
@@ -246,7 +247,7 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
         a.options.planning.surfaces,
         Some(slicer::SurfaceSettings {
             minimum_sparse_area_milli_mm2: 9_250,
-            monotonic_lines: true,
+            top_pattern: slicer::TopPattern::MonotonicLines,
             monotonic_bottom: true,
             monotonic_sub_top: true,
         })
@@ -490,7 +491,7 @@ fn imported_thermal_cooling_and_firmware_reach_the_job_without_templates() {
             "nozzle_diameter":"0.4","printable_height":"100","gcode_flavor":"klipper","auxiliary_fan":"1","machine_start_gcode":"START_SECRET","machine_end_gcode":"END_SECRET"})),
         ("process",json!({"name":"Standard","layer_height":"0.2"})),
         ("filament",json!({"name":"Parent","instantiation":"false","nozzle_temperature":"205","hot_plate_temp":55,
-            "additional_cooling_fan_speed":["70"],"close_additional_fan_first_x_layers":["1"],"additional_fan_full_speed_layer":["0"],"fan_min_speed":"25%","fan_max_speed":"88%","fan_cooling_layer_time":"13.5","close_fan_the_first_x_layers":"2","first_x_layer_fan_speed":"5%","slow_down_layer_time":"7.25","slow_down_min_speed":"12"})),
+            "additional_cooling_fan_speed":["70"],"close_additional_fan_first_x_layers":["1"],"additional_fan_full_speed_layer":["0"],"fan_min_speed":"25%","fan_max_speed":"88%","fan_cooling_layer_time":"13.5","close_fan_the_first_x_layers":"2","first_x_layer_part_fan_speed":"5%","reduce_fan_stop_start_freq":"1","full_fan_speed_layer":"4","overhang_fan_speed":"90","pre_start_fan_time":"0.5","overhang_fan_threshold":"10%","slow_down_layer_time":"7.25","slow_down_min_speed":"12"})),
         ("filament",json!({"name":"PLA","inherits":"Parent","nozzle_temperature_initial_layer":215,"filament_start_gcode":"VENDOR_PURGE"})),
         ("filament",json!({"name":"Other","inherits":"Parent","additional_fan_full_speed_layer":"3","slow_down_for_layer_cooling":"0"})),
         ("filament",json!({"name":"Bad fan","inherits":"Parent","fan_max_speed":"101%"})),
@@ -508,10 +509,11 @@ fn imported_thermal_cooling_and_firmware_reach_the_job_without_templates() {
         r.materials[&id("PLA")].data.auxiliary_fan,
         Some(slicer::AuxiliaryFanSettings {
             off_layers: 1,
-            percent: 70
+            percent: 70,
+            ..Default::default()
         })
     );
-    assert!(r.materials[&id("Other")].data.auxiliary_fan.is_none());
+    assert_eq!(r.materials[&id("Other")].data.auxiliary_fan.unwrap().full_layer, 3);
     assert!(
         settings.auxiliary_fan.is_none(),
         "generic dialect must not inherit the X1C fan channel"
@@ -532,7 +534,10 @@ fn imported_thermal_cooling_and_firmware_reach_the_job_without_templates() {
             first_percent: 5,
             min_percent: 25,
             max_percent: 88,
-            threshold_ms: 13500
+            threshold_ms: 13500,
+            keeps_running: true,
+            full_layer: 4,
+            overhang: Some(slicer::OverhangFan { degree: 1, percent: 90, lead_ms: 500 }),
         }
     );
     assert_eq!(settings.slowdown.min_layer_ms, 7250);
