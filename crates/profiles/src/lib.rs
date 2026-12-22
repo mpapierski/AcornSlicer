@@ -322,6 +322,7 @@ pub struct ProcessProfile {
     pub infill_overlap_percent: u8,
     pub wall_resolution: slicer::WallResolution,
     pub seam: Seam,
+    pub routing: slicer::Routing,
     pub loop_direction: slicer::LoopDirection,
     pub seam_placement_away_from_overhangs: bool,
     pub seam_gap: SeamGap,

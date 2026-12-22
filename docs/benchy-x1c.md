@@ -13,10 +13,15 @@ STL and a new output path.
 
 ```sh
 python3 scripts/reference-x1c.py --stl ~/Downloads/3DBenchy.stl target/reference/plate_1.gcode
-SLICER_COMPARE_GEOMETRY=1 SLICER_COMPARE_STUDIO_ROUTING=1 \
+SLICER_COMPARE_GEOMETRY=1 \
   cargo run --locked --offline -p profiles --example compare_x1c -- \
   ~/Downloads/3DBenchy.stl target/reference/plate_1.gcode 20 46 70 188
 ```
+
+The sections below describe earlier versions, when **Shorter travel** was the
+default and `SLICER_COMPARE_STUDIO_ROUTING=1` selected **Studio**. Now the
+imported process does, and `SLICER_COMPARE_SHORTER=1` selects the other. The
+[current state](studio-parity.md#state) covers this model too.
 
 The script pins the application version, input hash and regenerated
 listing hash. It uses inner walls first and 0° rectilinear infill

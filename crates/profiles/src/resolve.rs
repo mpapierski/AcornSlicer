@@ -7,6 +7,7 @@ use slicer::{MachineSettings, Planning, PrintArea, SpeedSettings};
 pub struct JobOverrides {
     fields: BTreeMap<OptionKey, f32>,
     pub seam: Option<Seam>,
+    pub routing: Option<slicer::Routing>,
     pub seam_placement_away_from_overhangs: Option<bool>,
     pub bead_shape: Option<slicer::BeadShape>,
     pub bridges: Option<bool>,
@@ -35,6 +36,7 @@ impl JobOverrides {
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
             && self.seam.is_none()
+            && self.routing.is_none()
             && self.seam_placement_away_from_overhangs.is_none()
             && self.bead_shape.is_none()
             && self.bridges.is_none()
@@ -380,6 +382,7 @@ impl Registry {
                 wall_resolution: p.wall_resolution,
                 support_check: x1c.then(slicer::SupportSettings::default),
                 seam: p.seam,
+                routing: p.routing,
                 loop_direction: p.loop_direction,
                 seam_placement_away_from_overhangs: p.seam_placement_away_from_overhangs,
                 seam_gap_um: p.seam_gap.resolve_um(tool.nozzle_um)?,
@@ -552,6 +555,9 @@ impl Registry {
         }
         if let Some(seam) = job.overrides.seam {
             options.planning.seam = seam;
+        }
+        if let Some(routing) = job.overrides.routing {
+            options.planning.routing = routing;
         }
         if let Some(dialect) = job.overrides.dialect {
             options.planning.job.firmware.dialect = dialect;

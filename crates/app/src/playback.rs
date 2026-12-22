@@ -102,6 +102,12 @@ impl Slicer {
                         job.overrides.seam = (value.seam != s.profiles.resolved.inherited.planning.seam)
                             .then_some(value.seam);
                         s.set_job(Ok(job), cx);
+                    } else if value.routing != s.options.planning.routing {
+                        let mut job = s.profiles.job.clone();
+                        job.overrides.routing = (value.routing
+                            != s.profiles.resolved.inherited.planning.routing)
+                            .then_some(value.routing);
+                        s.set_job(Ok(job), cx);
                     } else {
                         s.options.planning = value;
                         s.plate_changed(cx);

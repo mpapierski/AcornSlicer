@@ -134,6 +134,9 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
     }
     let mut inherited = resolved.inherited.planning;
     inherited.job.auxiliary_fan = p.job.auxiliary_fan;
+    if p.routing == slicer::Routing::Shorter {
+        inherited.routing = p.routing;
+    }
     if p.job
         .auxiliary_fan
         .is_none_or(|fan| fan.percent > 100 || fan.off_layers == 0)
@@ -220,7 +223,7 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
         || o.strength.top_layers == 0
         || o.strength.bottom_layers == 0
     {
-        return Err("Requires the X1C 0.20 mm Standard preset with walls and closed skins. Only strength and auxiliary fan overrides are supported".into());
+        return Err("Requires the X1C 0.20 mm Standard preset with walls and closed skins. Only strength, auxiliary fan and Shorter travel overrides are supported".into());
     }
     Ok(())
 }

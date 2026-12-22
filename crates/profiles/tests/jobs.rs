@@ -104,39 +104,54 @@ fn optional_installed_bambu_round_trip() {
         return;
     };
     let x = r.job_for(&a, None).unwrap();
-    let mut h = r.job_for(&b, Some(&x)).unwrap();
+    assert_eq!(r.resolve(&x).unwrap().options.planning.routing, slicer::Routing::Studio);
+    let mut shorter = x.clone();
+    shorter.overrides.routing = Some(slicer::Routing::Shorter);
+    for x in [x, shorter] {
+        switch_printers(&r, x, &a, &b);
+    }
+}
+
+fn switch_printers(r: &Registry, x: Job, a: &Id, b: &Id) {
+    let mut h = r.job_for(b, Some(&x)).unwrap();
+    assert_eq!(h.overrides.routing, x.overrides.routing);
     assert_eq!(h.materials.len(), 2);
-    assert!(!r.printers[&a].meta.procedures.is_empty());
+    assert!(!r.printers[a].meta.procedures.is_empty());
     let mut p = plate();
     let s = Slicer::default();
-    let first = preview(&s, &r, &x, &mut p);
-    let second = preview(&s, &r, &h, &mut p);
+    let first = preview(&s, r, &x, &mut p);
+    let second = preview(&s, r, &h, &mut p);
+    let native = first.plan.branches.iter().all(slicer::Branch::is_native);
+    assert_eq!(native, x.overrides.routing.is_none());
     eprintln!("X1C → H2C · {:?}", computed(&second));
     // Machine-specific wiping and lift policy can change XYZ travel. The
     // placed deposits and their original gaps must be identical.
     let deposits = |r: &slicer::Report| r.run.output(&r.plan.deposits).unwrap().fingerprint();
     assert_eq!(deposits(&first), deposits(&second));
     if first.plan.planning.wipe != second.plan.planning.wipe {
-        assert!(computed(&second).contains("Wipe paths"));
+        assert!(computed(&second).contains(if native { "Travel moves" } else { "Wipe paths" }));
     }
     assert!(computed(&second).contains("Validation"));
-    for node in [
-        &second.plan.plate.node,
-        &second.plan.schedule.node,
-        &second.plan.deposits.node,
-    ] {
+    // Studio orders the paths by their speeds and after the wipes, but only at the plate.
+    let same: &[_] = if native {
+        assert!(computed(&second).contains("Print order"));
+        &[&second.plan.branches[0].perimeters.node]
+    } else {
+        &[&second.plan.plate.node, &second.plan.schedule.node, &second.plan.deposits.node]
+    };
+    for node in same {
         assert_eq!(second.run.stats(node).computed, 0);
     }
     let mut other = h.clone();
     other.active_tool = 1 - h.active_tool;
-    let swapped = preview(&s, &r, &other, &mut p);
+    let swapped = preview(&s, r, &other, &mut p);
     assert_eq!(computed(&swapped), BTreeSet::from(["Validation"]));
     let petg = r
-        .materials_for(&b)
+        .materials_for(b)
         .find(|m| r.materials[*m].data.kind == "PETG")
         .unwrap();
     h.materials[h.active_tool] = petg.clone();
-    let third = preview(&s, &r, &h, &mut p);
+    let third = preview(&s, r, &h, &mut p);
     eprintln!("PLA → PETG · {:?}", computed(&third));
     assert_eq!(deposits(&first), deposits(&third));
     assert_eq!(third.run.stats(&third.plan.deposits.node).computed, 0);
@@ -151,9 +166,9 @@ fn optional_installed_bambu_round_trip() {
         );
         assert_eq!(third.run.stats(&third.plan.print.node).computed, 0);
     }
-    let returned = r.job_for(&a, Some(&h)).unwrap();
+    let returned = r.job_for(a, Some(&h)).unwrap();
     assert_eq!(r.materials[&returned.materials[0]].data.kind, "PETG");
-    assert!(computed(&preview(&s, &r, &x, &mut p)).is_empty());
+    assert!(computed(&preview(&s, r, &x, &mut p)).is_empty());
 }
 
 #[test]

@@ -1366,8 +1366,8 @@ fn main() -> Result<(), String> {
     if env::var_os("SLICER_COMPARE_ABOVE").is_some() {
         o.planning.plane_side = mesh::PlaneSide::Above;
     }
-    if env::var_os("SLICER_COMPARE_STUDIO_ROUTING").is_some() {
-        o.planning.routing = slicer::Routing::Studio;
+    if env::var_os("SLICER_COMPARE_SHORTER").is_some() {
+        o.planning.routing = slicer::Routing::Shorter;
     }
     if env::var_os("SLICER_COMPARE_SCANLINES").is_some() {
         o.planning.routing = slicer::Routing::Scanlines;

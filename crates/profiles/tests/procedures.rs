@@ -341,11 +341,14 @@ fn installed_jobs_inspect_procedures() {
     let mut r = Registry::default();
     r.import_manifest(&path).unwrap();
     let s = Slicer::default();
-    for model in ["Bambu Lab X1 Carbon 0.4 nozzle", "Bambu Lab H2C 0.4 nozzle"] {
+    let models = ["Bambu Lab X1 Carbon 0.4 nozzle", "Bambu Lab H2C 0.4 nozzle"];
+    let orders = [None, Some(slicer::Routing::Shorter)];
+    for (model, order) in models.into_iter().flat_map(|model| orders.map(|order| (model, order))) {
         let Some(id) = r.printers.keys().find(|id| id.name.as_ref() == model) else {
             continue;
         };
-        let j = r.job_for(id, None).unwrap();
+        let mut j = r.job_for(id, None).unwrap();
+        j.overrides.routing = order;
         let p = if let Some(path) = std::env::var_os("SLICER_TEST_STL") {
             let mesh = mesh::parse_stl(&std::fs::read(path).unwrap()).unwrap();
             let mut plate = Plate::new(r.resolve(&j).unwrap().options.bed_size);
@@ -369,7 +372,10 @@ fn installed_jobs_inspect_procedures() {
         let flow = a.flow_audit().unwrap();
         assert_eq!(flow.moves, a.machine.print.moves.len());
         assert_eq!(flow.deposits, flow.moves - a.machine.print.travels);
-        assert!(flow.max_error_pm <= 500);
+        let native = a.plan.branches.iter().all(slicer::Branch::is_native);
+        assert_eq!(native, j.overrides.routing.is_none());
+        // Studio writes E with five decimals.
+        assert!(flow.max_error_pm <= if native { 5000 } else { 500 });
         assert!(
             flow.peak_encoded_flow_micros
                 <= u64::from(a.plan.planning.machine.speed.max_flow_hundredths) * 10000
@@ -510,7 +516,11 @@ fn installed_jobs_inspect_procedures() {
             assert!(g.plan.composition.is_none());
             assert!(g.controller_audit().is_none());
             assert!(!g.gcode.as_str().contains("M204"));
-            assert_eq!(g.job.fingerprint(), a.job.fingerprint());
+            assert_eq!(g.machine.print.fingerprint(), a.machine.print.fingerprint());
+            if !native {
+                // Studio rounds moves with the offset of the nozzle, which only the X1C has.
+                assert_eq!(g.job.fingerprint(), a.job.fingerprint());
+            }
             assert_eq!(g.gcode.procedure_lines().count(), 0);
             assert!(g.gcode.as_str().contains("generic Marlin"));
             for name in [

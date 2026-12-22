@@ -2,22 +2,27 @@
 use mesh::{Plate, parse_stl};
 use plate_archive::{Appearance, inspect};
 use profiles::{Id, Registry};
-use slicer::Slicer;
+use slicer::{Routing, Slicer};
 use std::{env, fs, path::PathBuf, sync::atomic::AtomicBool};
 
 fn main() -> Result<(), String> {
-    let args: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
+    let mut args: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
+    let shorter = args.first().is_some_and(|flag| flag.as_os_str() == "--shorter");
+    if shorter {
+        args.remove(0);
+    }
     let (input,output,export) = match args.as_slice() {
         [input,output] => (input,output,false),
         [flag,input,output] if flag.as_os_str() == "--export-x1c" => (input,output,true),
-        _ => return Err("Usage · plate-archive object.stl output.preview.gcode.3mf or plate-archive --export-x1c object.stl output.gcode".into()),
+        _ => return Err("Usage · plate-archive [--shorter] object.stl output.preview.gcode.3mf or plate-archive [--shorter] --export-x1c object.stl output.gcode".into()),
     };
     let manifest = env::var_os("SLICER_BBL_MANIFEST")
         .map(PathBuf::from)
         .unwrap_or_else(|| "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json".into());
     let mut registry = Registry::default();
     registry.import_manifest(&manifest)?;
-    let job = registry.job_for(&Id::new("Bambulab", "Bambu Lab X1 Carbon 0.4 nozzle"), None)?;
+    let mut job = registry.job_for(&Id::new("Bambulab", "Bambu Lab X1 Carbon 0.4 nozzle"), None)?;
+    job.overrides.routing = shorter.then_some(Routing::Shorter);
     let mut plate = Plate::new(registry.resolve(&job)?.options.bed_size);
     let stl = fs::read(input).map_err(|e| e.to_string())?;
     let name = input

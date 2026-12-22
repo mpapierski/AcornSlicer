@@ -81,6 +81,16 @@ fn seam_overhang_avoidance_inherits_and_defaults_off_in_studio() {
 }
 
 #[test]
+fn only_bambu_processes_print_in_the_order_of_studio() {
+    use slicer::Routing::*;
+    let process = || vec![("process", json!({"name":"Default"}))];
+    let other = Bundle::new().load(process());
+    assert_eq!(other.processes[&id("Default")].data.routing, Shorter);
+    let r = Bundle::new().load_vendor("Bambulab", process());
+    assert_eq!(r.processes[&Id::new("Bambulab", "Default")].data.routing, Studio);
+}
+
+#[test]
 fn studio_loop_direction_follows_the_process_and_preserves_a_native_default() {
     use slicer::LoopDirection::*;
     let native = Bundle::new().load(vec![("process", json!({"name":"Default"}))]);
@@ -258,6 +268,7 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     edited.overrides.seam_placement_away_from_overhangs = Some(false);
     assert!(!edited.overrides.is_empty());
     edited.overrides.seam = Some(slicer::Seam::Rear);
+    edited.overrides.routing = Some(slicer::Routing::Scanlines);
     edited.overrides.bead_shape = Some(slicer::BeadShape::Rounded);
     let mut opts = a.options;
     OptionKey::SeamGap.set(&mut opts, 0.);
@@ -271,6 +282,8 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     let resolved = r.resolve(&edited).unwrap();
     assert_eq!(resolved.options.planning.seam, slicer::Seam::Rear);
     assert_eq!(&*resolved.seam_origin, "Job override");
+    assert_eq!(resolved.options.planning.routing, slicer::Routing::Scanlines);
+    assert_eq!(resolved.inherited.planning.routing, slicer::Routing::Shorter);
     assert!(!resolved.options.planning.seam_placement_away_from_overhangs);
     assert!(resolved.inherited.planning.seam_placement_away_from_overhangs);
     assert_eq!(resolved.options.planning.seam_gap_um, 0);

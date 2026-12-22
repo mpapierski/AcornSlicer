@@ -760,6 +760,7 @@ impl Reader<'_> {
             p.section_z = slicer::SectionZ::Centered;
             p.plane_side = mesh::PlaneSide::Below;
             p.bead_shape = slicer::BeadShape::Rounded;
+            p.routing = slicer::Routing::Studio;
         }
         // Studio supplies this default in the resolved listing even
         // when the process JSON omits the switch.

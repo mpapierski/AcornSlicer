@@ -403,6 +403,18 @@ fn installed_air_span_must_fit_the_checked_envelope_and_follow_the_banks() {
     let Some((registry, job)) = installed() else {
         return;
     };
+    let mut shorter = job.clone();
+    shorter.overrides.routing = Some(slicer::Routing::Shorter);
+    let mut scanlines = job.clone();
+    scanlines.overrides.routing = Some(slicer::Routing::Scanlines);
+    for job in [job, shorter] {
+        check_air_spans(&registry, &job);
+    }
+    let refused = export_x1c(&Slicer::default(), &registry, &scanlines, &block(), &AtomicBool::new(false));
+    assert!(refused.err().unwrap().contains("Shorter travel"));
+}
+
+fn check_air_spans(registry: &Registry, job: &Job) {
     let engine = Slicer::default();
     let cancel = AtomicBool::new(false);
     let beam = |gap: f32| {
@@ -419,27 +431,26 @@ fn installed_air_span_must_fit_the_checked_envelope_and_follow_the_banks() {
         p
     };
     let small = beam(10.);
-    let checked = inspect(&engine, &registry, &job, &small, Appearance::default(), &cancel).unwrap();
+    let checked = inspect(&engine, registry, job, &small, Appearance::default(), &cancel).unwrap();
     let b = &checked.report.plan.branches[0];
     let layer = slicer::LayerId(15);
-    let paths = checked
-        .report
-        .run
-        .layer_output(&b.bridges.as_ref().unwrap().external, layer)
-        .unwrap();
-    assert_eq!(paths.directions, [slicer::BridgeDirection(0)]);
+    assert_eq!(b.is_native(), job.overrides.routing.is_none());
+    let lines = checked.report.bridge_lines(b, false, layer).unwrap();
+    let along = |[a, b]: slicer::Segment| (b[0] - a[0]).abs() > 9_000 && a[1] == b[1];
+    assert!(lines.segments().filter(|s| along(s.0)).count() > 20);
+    assert!(lines.segments().all(|(s, _)| along(s) || (s[1][0] - s[0][0]).abs() < 1_000));
     let audit = checked
         .report
         .run
         .layer_output(&b.support.as_ref().unwrap().islands, layer)
         .unwrap();
     assert!((9500..=9700).contains(&audit.free_line_um));
-    export_x1c(&engine, &registry, &job, &small, &cancel).unwrap();
+    export_x1c(&engine, registry, job, &small, &cancel).unwrap();
     let large = beam(40.);
     let preview = slice_preview(
         &engine,
-        &registry,
-        &job,
+        registry,
+        job,
         &large,
         None,
         &Default::default(),
@@ -463,7 +474,7 @@ fn installed_air_span_must_fit_the_checked_envelope_and_follow_the_banks() {
             .iter()
             .all(|gate| preview.report.run.stats(&gate.node).logical == 1)
     );
-    let error = export_x1c(&engine, &registry, &job, &large, &cancel)
+    let error = export_x1c(&engine, registry, job, &large, &cancel)
         .err()
         .unwrap();
     assert!(error.contains("span"), "{error}");

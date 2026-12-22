@@ -75,11 +75,10 @@ impl Profiles {
     }
     fn apply(&mut self, job: Job, options: &mut PrintOptions) -> Result<(), String> {
         let resolved = self.registry.resolve(&job)?;
-        // Sequence, routing, travel and annotation style are job controls.
+        // Sequence, travel and annotation style are job controls.
         let prior = options.planning;
         *options = resolved.options;
         options.planning.sequence = prior.sequence;
-        options.planning.routing = prior.routing;
         options.planning.travel = prior.travel;
         options.planning.gcode = prior.gcode;
         self.resolved = Arc::new(resolved);
@@ -618,7 +617,10 @@ mod tests {
             .unwrap()
             .1;
         let mut options = state.resolved.options;
-        let selected = state.select(choice).unwrap();
+        let mut selected = state.select(choice).unwrap();
+        if std::env::var_os("SLICER_TEST_SHORTER").is_some() {
+            selected.overrides.routing = Some(slicer::Routing::Shorter);
+        }
         state.apply(selected, &mut options).unwrap();
         assert_eq!(options, state.resolved.options);
         let mut plate = mesh::Plate::new(options.bed_size);
@@ -677,7 +679,7 @@ mod tests {
             .add("block", mesh::Mesh::cuboid([0.; 3], [5., 5., 1.]))
             .unwrap();
         plate.get_mut(id).unwrap().offset = [190., 60., 0.];
-        o.planning.routing = slicer::Routing::Scanlines;
+        state.job.overrides.routing = Some(slicer::Routing::Scanlines);
         o.planning.sequence = Sequence::ByObject;
         o.planning.travel = Travel::Lift;
         o.planning.gcode = GcodeStyle::Annotated;

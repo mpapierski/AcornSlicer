@@ -1337,7 +1337,9 @@ during refinement regardless of the configured threshold. This baseline
 keeps the first and last paths fixed. The next local stage can offer
 alternatives with other entries and exits.
 
-With **Studio**, [Bambu Studio's own algorithms](docs/studio-parity.md)
+**Studio** is the default for imported Bambu processes and **Shorter travel**
+for built-in ones. A choice in **Path order** overrides the profile and stays
+when the profile changes. With **Studio**, [Bambu Studio's own algorithms](docs/studio-parity.md)
 make all paths from the slices to the travel moves, if every object uses
 settings that the ports cover. An imported X1C 0.20 mm Standard process
 does. **Slices** shows each algorithm as a stage. With other settings,
@@ -1414,7 +1416,7 @@ before and after ordering, excluding entry, exit and intervening features.
 
 ### Selecting routes across visits
 
-**Shorter travel** is the default. In **Slices → Local routes**, use the
+These stages belong to **Shorter travel**. In **Slices → Local routes**, use the
 arrows to inspect up to eight [candidate orders](crates/slicer/src/planning/routes.rs)
 per object and layer. Green and blue mark the local entry and exit. Orange
 shows direct XY gaps. Route 1 always retains the baseline. Each alternative
@@ -2301,6 +2303,8 @@ include the original retraction decisions, wipe paths and routes.
 For aligned profiles this also logs cache statistics from visibility through
 path ordering. `ours.routing` reports the baseline and selected XY totals,
 the count of changed visits and the alternatives available on each visit.
+These logs and fields describe our own algorithms: with the default order
+of an imported process they need `SLICER_COMPARE_SHORTER=1`.
 `gaps.wall_to_wall_xy_mm_by_layer` and `gaps.incoming_xy_mm_by_layer` record
 the direct wall gaps and approaches from the previous layer in each listing.
 The entries in `gaps` and `transfers_by_feature` also separate the straight
@@ -2310,8 +2314,9 @@ These add up to the original travel metric. `gaps.by_destination_layer`
 records these components and retraction counts for the layer of the next
 deposit, even if the lift began before the layer marker. Sum the absolute
 differences by layer to see [how much travel cancels in the total](docs/benchy-x1c.md#sub-top-solids-supported-bridge-ends-and-top-wipes).
-Set `SLICER_COMPARE_STUDIO_ROUTING=1` to compare Studio island ordering
-with the same geometry. In this mode `ours.routing.visits` gives the
+The imported process selects the **Studio** path order. Set
+`SLICER_COMPARE_SHORTER=1` for **Shorter travel**. If the ports do not cover
+a setting, `ours.routing.visits` gives the
 contour points in local micrometres in visit order. These points select
 the island sequence. The actual seams and extrusion endpoints determine
 the distances in the listing.
@@ -2364,7 +2369,8 @@ The offline controls
 `SLICER_COMPARE_PARTIAL_VERTICAL_SHELL=1`, `SLICER_COMPARE_NO_NARROW=1`
 and `SLICER_COMPARE_NO_FLOATING=1` isolate each policy. Coordinates of
 omitted details and detached paths are in local micrometres. To check the commanded footprints independently with Shapely,
-run the following against the same local slice and its comparison JSON.
+run the following against the same local slice and its comparison JSON. The
+`--plan` checks here and below read slices made with `SLICER_COMPARE_SHORTER=1`.
 
 ```sh
 uv run scripts/check-x1c-islands.py target/boat.preview.gcode.3mf --plan comparison.json
@@ -2412,15 +2418,20 @@ set `SLICER_BBL_MANIFEST` to the installed `BBL.json`. The app uses
 `SLICER_PROFILE_PATH` for custom profile locations.
 
 ```sh
-cargo run --locked -p plate-archive -- --export-x1c 3DBenchy.stl target/boat.gcode
+cargo run --locked -p plate-archive -- --shorter --export-x1c 3DBenchy.stl target/boat.gcode
 ```
+
+`--shorter` stands for **Path order → Shorter travel**. Without it the paths
+are Studio's own, which for the Benchy
+[fail the bridge check](docs/studio-parity.md#safety-checks).
 
 To compare the desktop save code with these exact bytes, use absolute paths
 for both inputs. This test exercises profile selection, replay, saving and
 stale preview rejection. It bypasses the native file chooser.
 
 ```sh
-SLICER_TEST_STL="$PWD/3DBenchy.stl" SLICER_TEST_EXPECTED_GCODE="$PWD/target/boat.gcode" \
+SLICER_TEST_SHORTER=1 SLICER_TEST_STL="$PWD/3DBenchy.stl" \
+  SLICER_TEST_EXPECTED_GCODE="$PWD/target/boat.gcode" \
   cargo test --locked -p app installed_x1c_selection_exports_only_the_current_preview
 ```
 
@@ -2477,7 +2488,8 @@ run these commands at the workspace root with a local Studio reference.
 
 ```sh
 mkdir -p target
-SLICER_COMPARE_PREVIEW=boat cargo run -p profiles --example compare_x1c -- \
+SLICER_COMPARE_SHORTER=1 SLICER_COMPARE_PREVIEW=boat \
+  cargo run -p profiles --example compare_x1c -- \
   3DBenchy.stl plate_1.gcode > target/boat.json
 npm install --prefix target/x1c/reader --ignore-scripts --no-audit --no-fund --save-exact \
   gcode-preview@3.0.0-alpha.7 three@0.185.0
@@ -2521,7 +2533,7 @@ It uses the installed Bambu Studio profile directory on macOS, or the
 inspection archive. **Keep it offline. Do not send it to a printer.**
 
 ```sh
-cargo run -p plate-archive -- 3DBenchy.stl target/boat.preview.gcode.3mf
+cargo run -p plate-archive -- --shorter 3DBenchy.stl target/boat.preview.gcode.3mf
 python3 scripts/check-x1c-plate.py target/boat.preview.gcode.3mf \
   studio-boat.gcode.3mf --listing target/x1c/inspection/boat.preview.gcode \
   --exported target/boat.gcode
@@ -2540,9 +2552,9 @@ Studio CLI settings and the limits of this check.
 
 `plate_archive::inspect` resolves a typed job and slices it on the supplied
 `Slicer`. The current scope is one visible grounded object, X1 Carbon 0.4 mm,
-0.20 mm Standard, textured PEI, Bambu PLA Basic and time-lapse off. Strength
-and auxiliary fan overrides are allowed with positive wall and skin counts
-and auxiliary cooling off on the first layer. **Plate layout** in Slices
+0.20 mm Standard, textured PEI, Bambu PLA Basic and time-lapse off. Strength,
+auxiliary fan and **Shorter travel** overrides are allowed with positive wall
+and skin counts and auxiliary cooling off on the first layer. **Plate layout** in Slices
 shows the uncorrected contact bounds and area including islands and holes.
 The reviewed profile requires full vertical shell reinforcement and both
 detectors. The standalone export also checks the effective shell speed

@@ -68,13 +68,19 @@ the geometry. They should not reshape it. Where one of our stages trims,
 moves or rejects a Studio result to satisfy a check, the ledger lists it as
 a deviation with the reason **gate**.
 
+Studio does not make these checks, and some of its paths fail them. Of the
+107 fixtures, 45 pass the X1C export with **Studio** and 56 with **Shorter
+travel**, which trims bridges to their landings. The difference is ten models
+with ends of internal bridges beyond their support, the Benchy among them,
+and `nineteenth-flared-bore` with a line of 30.5 mm over air.
+
 ## State
 
 All ports are in. `crates/clipper6` has Studio's polygon kernel and
 `crates/studio` its slicing algorithms, both on Studio's integer grid.
 `crates/slicer/src/native` runs them as stages. They make the paths when
-**Path order** is **Studio** and every object uses settings that the ports
-cover. The
+**Path order** is **Studio**, the default for imported Bambu processes, and
+every object uses settings that the ports cover. The
 [port ledger](studio-ledger.md) lists each port and what is left.
 
 | 107 fixtures | At `9f57dd7` | Now |
