@@ -3,8 +3,13 @@
 ## Goal
 
 **Port the Bambu Studio 02.09.02.62 algorithms that our fixtures reach
-onto our typed, per-layer DAG, so that our toolpaths match Studio's on
-those fixtures.**
+onto our typed, per-layer DAG, so that for each of those fixtures we write
+the same program for the printer as Studio, byte for byte.**
+
+The program is the executable block of the G-code file, with its comments and
+progress marks. The header and the list of settings around it are our own.
+The DAG keeps its [promises](#check-the-graph): the same output every time,
+and after an edit only the necessary work.
 
 Parity is the result of faithful ports. We do not search for changes that
 lower a difference. The unit of progress is a ported algorithm.
@@ -76,35 +81,25 @@ and `nineteenth-flared-bore` with a line of 30.5 mm over air.
 
 ## State
 
-All ports are in. `crates/clipper6` has Studio's polygon kernel and
-`crates/studio` its slicing algorithms, both on Studio's integer grid.
-`crates/slicer/src/native` runs them as stages. They make the paths when
-**Path order** is **Studio**, the default for imported Bambu processes, and
-every object uses settings that the ports cover. The
+**All 107 fixtures are equal, byte for byte.** `crates/clipper6` has Studio's
+polygon kernel and `crates/studio` its slicing algorithms, both on Studio's
+integer grid. `crates/slicer/src/native` runs them as stages. They make the
+paths when **Path order** is **Studio**, the default for imported Bambu
+processes, and every object uses settings that the ports cover. The
 [port ledger](studio-ledger.md) lists each port and what is left.
 
-| 107 fixtures | At `9f57dd7` | Now |
-|---|---:|---:|
-| Compared | 103 | 107 |
-| Deposited area that differs, of 2.35 m² | 13,061 mm² | 4.8 mm² |
-| Median area mismatch | 0.199% | 0% |
-| Median travel mismatch | 0.99% | 0% |
-| Sum of differences in retraction pairs | 1,143 | 6 |
+The ports have never been fitted to the fixtures, so other models with the same
+settings have to be equal as well. These sets are not part of the repository
+either:
 
-Of the remaining 4.8 mm², 4.3 mm² are on `reserve-cap`, where twelve
-floating shells depend on [Studio's run](studio-ledger.md#differences-that-remain).
+| Parts | Equal |
+|---|---:|
+| 34 models that no port was checked with before | 34 |
+| 749 random parts: models of the corpus turned, flipped, stretched or combined with a random solid | 749 |
+| 105 shapes at the limits of a nozzle: needles, necks, thin walls, gaps, nested and inverted solids, and one as large as the bed | 105 |
 
-**Studio differs more from itself.** Two runs of Studio on the same 106
-files disagree on 15,895 of 2.08 million motion lines. Ours disagree with
-one run on 13,632 and with the other on 5,876. Of these, 11 or 12 per
-fixture are the [start and end](studio-ledger.md#differences-that-remain)
-of the print.
-
-**Bounds.** 104 fixtures are within the bounds below. `development-posts`,
-`fresh-display` and `seventeenth-open-sector` exceed the one for travel, by
-up to 1.1%. In these, Studio printed two islands or a floating shell in
-another order in the recorded run. Against the second run, all three are
-within every bound.
+Studio refuses to slice some parts of the last two sets. These do not count.
+Of the 13 among the shapes at the limits, none passes our checks either.
 
 ### Check it
 
@@ -133,8 +128,9 @@ printer's G-code templates give, in the listings that `--write DIR` saved. It
 expects all 221,627 of them to be the same and leaves out the progress of the
 time estimator.
 
-`crates/slicer/tests/studio.rs` slices a small part and expects every line
-of Studio's listing, with its feed, from the first deposit to the last.
+`crates/slicer/tests/studio.rs` slices three small parts of our own and
+expects what Studio wrote for them. For two of them, with short templates,
+that is the whole executable block.
 
 `crates/studio/examples/parity.rs` gives each algorithm the state that
 Studio had and compares the results bit by bit. It reads the dumps that
@@ -188,19 +184,6 @@ The goal is reached when all of these hold.
 1. Every port in the [ledger](studio-ledger.md) equals Studio, and each
    difference that remains there has been accepted. No step of ours without
    a counterpart in Studio alters a path.
-2. All 107 fixtures produce a comparison.
-3. Each fixture is within the bounds below, or the ledger names the
-   accepted deviation that explains it.
-
-| Quantity, per fixture | Bound |
-|---|---:|
-| Physical layers and Z heights | identical |
-| Deposited area that differs, whole model | 0.1% |
-| Deposited area that differs, each feature | 0.5% |
-| Extruding path and filament | 0.05% |
-| Model travel | 0.5% |
-| Retraction pairs | 0.5%, at least 1 |
-
-The bounds say when a port is finished. They do not rank or select changes.
-Studio's own output is not fully repeatable, so a fixture may meet them
-against either of two Studio runs.
+2. The executable block of all 107 fixtures equals the reference, byte for
+   byte.
+3. The graph keeps its promises on all of them.

@@ -66,6 +66,10 @@ file again.
   printer moves the bed in Y. Nor does it know the smaller bed of a print by
   objects, with a skirt or with supports, or `best_object_pos`. More parts go
   on our own grid.
+- **Fan for overhangs.** We import the threshold from which the fan turns up,
+  which decides how a layer slows down, but not the fan's speed. With Bambu PLA
+  Basic the fan already runs at 100%, and Studio writes nothing. For a material
+  with another speed Studio writes `M106` around such paths, and we do not.
 
 ## What Studio does by accident
 
@@ -89,6 +93,20 @@ The ports keep these, because they decide paths.
   printer waits behind the last one.
 - `M221 S`, which saves the flow, reads as a flow of zero. From there on
   nothing limits the speed of the filament.
+
+## Stages for a whole object or plate
+
+These read all layers at once, because Studio's algorithm does. An edit of one
+layer runs them again. Everything else runs layer by layer. The order of a
+layer, its moves and its G-code also read what the layer before it left: the
+nozzle, the last path, the filament. They run again only as far as that
+differs.
+
+- The visibility of seams, and their alignment along the object
+- The repair of the first layers and the empty layers at the top
+- Bridges over infill
+- Brims, and the place of a part on the bed
+- The time estimate and its marks
 
 ## Not ported
 
