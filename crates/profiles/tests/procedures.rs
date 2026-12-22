@@ -1,8 +1,8 @@
 use mesh::{Mesh, Plate};
 use profiles::{Job, OptionKey, Registry};
 use slicer::{
-    Action, LayerId, Report, Sequence, Slicer,
-    procedures::{Expansion, ProcedurePorts},
+    Action, LayerId, MoveKind, Report, Sequence, Slicer,
+    procedures::{Expansion, HookKind, ProcedurePorts, ScheduledCall},
 };
 use std::{path::PathBuf, sync::atomic::AtomicBool};
 
@@ -38,6 +38,21 @@ fn output<'a>(r: &'a Report, name: &str, i: usize) -> &'a str {
     };
     assert!(e.trace.is_some());
     &e.output
+}
+/// A layer starts before its first move, and its picture comes after the last one. Studio waits
+/// for both until the nozzle has left the layer below.
+fn announced(r: &Report, call: &ScheduledCall, line: usize) {
+    let at = call.before_move;
+    let moves = &r.machine.print.by_layer.runs[call.occurrence].moves;
+    if r.plan.branches[0].is_native() {
+        assert!(moves.contains(&at));
+        let leaving = &r.machine.print.moves[moves.start..at];
+        assert!(leaving.iter().all(|m| m.kind == MoveKind::Travel));
+    } else {
+        assert_eq!(at, if call.kind == HookKind::TimeLapse { moves.end } else { moves.start });
+    }
+    assert!(r.gcode.line_for_move(at).is_none_or(|next| line < next));
+    assert!(at == 0 || line > r.gcode.line_for_move(at - 1).unwrap());
 }
 fn setup() -> (Slicer, Registry, Job, Plate) {
     let mut r = Registry::native();
@@ -439,19 +454,25 @@ fn installed_jobs_inspect_procedures() {
             let schedule = a.run.output(&listing.schedule).unwrap();
             assert_eq!(schedule.len(), count + 4);
             assert!(a.gcode.diagnostics.is_empty(), "{:?}", a.gcode.diagnostics);
-            assert!(
-                a.gcode
-                    .as_str()
-                    .contains(output(&a, "machine_start_gcode", 0).trim_end())
-            );
-            assert!(
-                a.gcode
-                    .as_str()
-                    .strip_suffix("M73 P100 R0\n")
-                    .unwrap()
-                    .trim_end()
-                    .ends_with(output(&a, "machine_end_gcode", 0).trim_end())
-            );
+            // Only marks of the time come between the vendor's lines.
+            for (kind, name) in [
+                (MachineStart, "machine_start_gcode"),
+                (MachineEnd, "machine_end_gcode"),
+            ] {
+                let lines: Vec<_> = a
+                    .gcode
+                    .procedure_lines()
+                    .filter(|(_, p)| p.call.kind == kind)
+                    .map(|(line, _)| line)
+                    .collect();
+                let text: Vec<_> = lines.iter().map(|&line| a.gcode.line(line).unwrap()).collect();
+                assert_eq!(text.join("\n").trim_end(), output(&a, name, 0).trim_end());
+                assert!(
+                    (lines[0]..=*lines.last().unwrap())
+                        .all(|line| lines.contains(&line) || a.gcode.progress_for_line(line).is_some())
+                );
+            }
+            assert!(a.gcode.as_str().ends_with("\nM73 P100 R0\n"));
             let mut layers = 0;
             for (line, entry) in a.gcode.procedure_lines() {
                 let source = a.procedure_source(line).expect("vendor source mapping");
@@ -460,13 +481,8 @@ fn installed_jobs_inspect_procedures() {
                 assert!(a.gcode.event_for_line(line).is_none());
                 assert!(!matches!(entry.call.kind, TimeLapse));
                 if entry.call.kind == LayerChange && a.gcode.line(line).unwrap().starts_with("M73 L") {
-                    let run = &a.machine.print.by_layer.runs[layers];
                     assert_eq!(entry.call.occurrence, layers);
-                    assert_eq!(entry.call.before_move, run.moves.start);
-                    assert!(line < a.gcode.line_for_move(run.moves.start).unwrap());
-                    assert!(
-                        run.moves.start == 0 || line > a.gcode.line_for_move(run.moves.start - 1).unwrap()
-                    );
+                    announced(&a, &entry.call, line);
                     layers += 1;
                 }
             }
@@ -492,12 +508,9 @@ fn installed_jobs_inspect_procedures() {
                 .procedure_lines()
                 .filter(|(_, l)| l.call.kind == TimeLapse)
             {
-                let i = entry.call.occurrence;
-                let run = &t.machine.print.by_layer.runs[i];
-                assert_eq!(entry.call.before_move, run.moves.end);
-                assert!(line > t.gcode.line_for_move(run.moves.end - 1).unwrap());
+                announced(&t, &entry.call, line);
                 assert_eq!(t.procedure_source(line).unwrap().call, entry.call);
-                snapshots.insert(i);
+                snapshots.insert(entry.call.occurrence);
             }
             assert_eq!(snapshots.len(), count);
             eprintln!(

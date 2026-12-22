@@ -1,7 +1,7 @@
 //! The listing of a print with Studio's moves on an X1 Carbon: `GCode::_do_export()` around the
 //! layers, whose text is ready. Only the places of the printer's procedures and of the job's
 //! events are empty in it, so that no layer is written again for either of them.
-use super::{Dialect, Emit, Frame, Gcode, VendorMotion, ViewerTags};
+use super::{Dialect, Emit, Frame, Gcode, ProcedureLine, VendorMotion, ViewerTags};
 use crate::native::{Paced, Script};
 use crate::procedures::{ComposedJob, Expansion, HookKind, Part, ScheduledCall};
 use crate::{AccelerationPlan, AxisLimits, ControllerLimits, Heater, JobAction, JobEvent};
@@ -148,7 +148,13 @@ impl Writer<'_> {
         if let Some((call, text)) =
             self.calls.next_if(|(call, _)| (call.kind, call.occurrence) == (kind, layer))
         {
-            self.code.procedure(call, &format!("{text}\n"));
+            self.code.procedure(call, text);
+            if text.is_empty() || text.ends_with('\n') {
+                let output_byte = text.len().saturating_sub(1);
+                let line = self.code.line_count();
+                self.code.procedure_lines.push((line, ProcedureLine { call, output_byte }));
+                self.line("");
+            }
         }
     }
 

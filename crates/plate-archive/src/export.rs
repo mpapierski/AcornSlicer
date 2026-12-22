@@ -6,7 +6,7 @@ use mesh::Plate;
 use pipeline::{Artifact, Port, Result, Stage, StageStats};
 use profiles::{Job, PrintOptions, Registry, Resolved};
 use slicer::{
-    ExportPlan, Gcode, IslandAudit, LayerStack, LayerTime, Plan, Planning, PlateLayout, PrintJob,
+    ExportPlan, Frame, Gcode, IslandAudit, LayerStack, LayerTime, Plan, Planning, PlateLayout, PrintJob,
     PrintPlan, Report, Slicer, Strength, ViewerTags,
     replay::{Instruction, Parsed},
 };
@@ -352,7 +352,13 @@ impl Instructions {
                 {
                     return Err(format!("Unscheduled X1C progress on line {}", i + 1));
                 }
-                Instruction::Unknown(_) if code.procedure_for_line(i).is_some() => opaque += 1,
+                // Replay requires the exact text and place of the fixed lines.
+                Instruction::Unknown(_)
+                    if code.procedure_for_line(i).is_some()
+                        || code.frame_for_line(i) == Some(Frame::Fixed) =>
+                {
+                    opaque += 1;
+                }
                 Instruction::Unknown(_) | Instruction::Invalid(_) => {
                     return Err(format!("Unreviewed instruction on line {}", i + 1));
                 }
