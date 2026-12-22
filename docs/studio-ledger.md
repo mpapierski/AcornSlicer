@@ -38,13 +38,13 @@ makes the comparison.
 | `GCodeProcessor`: times, `M73` | `studio/estimate.rs` | 107 of 107 |
 
 Paths under `studio/` are in `crates/studio/src`. The three rows before
-the last give values to the printer's G-code templates, whose 213,103 lines in
+the last give values to the printer's G-code templates, whose 221,627 lines in
 the 107 listings [equal Studio's](studio-parity.md#check-it). The templates of the
 fixture configuration do not use `max_print_z`, which is ported as well.
 
-`crates/studio/examples/estimate.rs` checks the last row: it takes the time
-marks out of Studio's listings, estimates the times and expects the same file
-again. The slicer does not use this estimate yet.
+`crates/studio/examples/estimate.rs` checks the last row by itself: it takes the
+time marks out of Studio's listings, estimates the times and expects the same
+file again.
 
 ## Differences that remain
 
@@ -52,18 +52,13 @@ again. The slicer does not use this estimate yet.
   crossings in points that it has already freed. In shells of more than 128
   points the result depends on a memory address and changes from run to
   run. Ours is always the same.
-- **Start of the print.** The approach to the first point has the same
-  moves and stands before the layer tag instead of behind it. Z moves at
-  the axis limit.
-- **End of the print.** Studio wipes, retracts and lifts after the last
-  line. Then its end G-code retracts again. Ours leaves the retraction to
-  the end G-code.
-- **Steps under 1 µm.** Studio writes some of them as lines of their own
-  with no or almost no filament. Ours joins them with the next line.
 - **Offset of a lone part.** On `twentieth-port-wedge` Studio's search ends
   one unit of 10 nm short in Y as well as in X. The print truncates both
   offsets to the same unit. Only the leveling rectangle could show the
   difference, and it prints fewer digits.
+- **Sums of layer heights.** Studio interpolates each height along a profile,
+  which can change the last bit of a `print_z` if the first layer has another
+  height than the rest. No printed digit shows it.
 - **Several parts.** Studio's arranger is ported for one part. It neither
   searches for a better place nor avoids excluded areas. More parts go on
   our own grid.

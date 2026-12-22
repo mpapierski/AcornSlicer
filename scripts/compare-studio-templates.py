@@ -6,12 +6,13 @@ compare-studio-templates.py DIR
 
 DIR holds what `studio_parity CORPUS --write DIR` saved: NAME.ours and NAME.studio. Everything up to
 the end of the machine's start G-code is compared, then every filament start, layer change, time-lapse
-and end block, in their order. Between them stand lines that other stages write. Left out are progress
-lines of the time estimator and the tag at the end of the start G-code. Fails if a line differs.
+and end block, in their order and with the empty lines after them. Between them stand lines that
+other stages write. Left out are progress lines of the time estimator and the tag at the end of the
+start G-code. Fails if a line differs.
 """
 import collections, pathlib, re, sys
 
-# Hook, its first line, its last line. The end goes on to the end of the listing.
+# Hook, its first line, its last line with text. The end goes on to the end of the listing.
 HOOKS = (
     ("filament start", "; filament start gcode", "M142 P1 R35 S40"),
     ("layer change", "; layer num/total_layer_count: ", "M991 S0 P"),
@@ -37,8 +38,11 @@ def blocks(path):
         end = at
         while end < len(lines) and (last is None or not lines[end].startswith(last)):
             end += 1
-        yield name, lines[at : end + 1]
-        at = end + 1
+        end += 1
+        while end < len(lines) and not lines[end]:
+            end += 1
+        yield name, lines[at:end]
+        at = end
 
 
 def differences(case):

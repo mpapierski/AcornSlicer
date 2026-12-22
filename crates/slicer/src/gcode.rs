@@ -389,7 +389,7 @@ impl Stage for EmitComposed {
     );
     type Output = Gcode;
     const NAME: &'static str = "G-code";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         let [x, y] = self
             .emit
@@ -643,7 +643,12 @@ impl Emit {
                 let Expansion::Rendered(e) = &*expansion else {
                     return Err("Invalid composition with unresolved procedure".into());
                 };
-                code.procedure(call, &e.output);
+                // `writeln()` ends the last line, `process_layer()` always adds a line end.
+                if call.kind.is_of_layer() {
+                    code.procedure(call, &format!("{}\n", e.output));
+                } else {
+                    code.procedure(call, &e.output);
+                }
             }
         }
         Ok(())

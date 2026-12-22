@@ -209,6 +209,10 @@ fn leveling_encloses_models_despite_contact_compensation_and_sequential_order() 
         let r = run(&s, &plate, settings, spec.clone());
         valid(&r);
         assert!(r.gcode.as_str().contains("G29 A X50 Y90 I115 J36\n"));
+        // The rectangle has to reach every object, also those that are printed later.
+        let facts = r.run.output(&r.plan.procedures.as_ref().unwrap().facts).unwrap();
+        let [min, max] = facts.first_path_um.unwrap();
+        assert!(min[0] < 51_000 && max[0] > 164_000, "{sequence:?} · {min:?} {max:?}");
         assert_eq!(r.run.stats(&r.plan.branches[0].perimeters.node).computed, 0);
     }
     plate.set_visible(other, false);

@@ -130,7 +130,7 @@ patches, the build and `corpus.py`, which checks both statements.
 
 `scripts/compare-studio-templates.py DIR` compares only the lines that the
 printer's G-code templates give, in the listings that `--write DIR` saved. It
-expects all 213,103 of them to be the same and leaves out the progress of the
+expects all 221,627 of them to be the same and leaves out the progress of the
 time estimator.
 
 `crates/slicer/tests/studio.rs` slices a small part and expects every line

@@ -2,7 +2,7 @@
 //! distinct, particularly for sequential printing and empty cross sections.
 use super::extent::Layers;
 use super::*;
-use crate::{MoveKind, PrintPlan, Sequence};
+use crate::{Move, MoveKind, PrintPlan, Sequence};
 use mesh::ObjectId;
 use template::{ScalarType, Type, Value};
 
@@ -288,7 +288,7 @@ pub struct PrintFacts {
     pub runs: Vec<PrintedLayer>,
     /// Material of the first printed run.
     pub first_bounds_um: Option<Bounds>,
-    /// The nozzle on its deposits in that run.
+    /// The nozzle on the first layer of all objects.
     pub first_path_um: Option<Bounds>,
     /// Machine-space position immediately after the first printed run.
     pub first_end_um: Option<[i64; 3]>,
@@ -305,6 +305,32 @@ impl PrintFacts {
 pub(super) struct Measure {
     pub sequence: Sequence,
     pub origin_um: [i64; 2],
+}
+impl Measure {
+    /// Bounds of what `moves` deposit in machine coordinates, `radius` around the nozzle.
+    fn deposits(
+        &self,
+        plan: &PrintPlan,
+        moves: impl Iterator<Item = usize>,
+        radius: impl Fn(&Move) -> i64,
+    ) -> Bounds {
+        let [mut min, mut max] = [[i64::MAX; 2], [i64::MIN; 2]];
+        for i in moves {
+            let m = &plan.moves[i];
+            if m.kind == MoveKind::Travel {
+                continue;
+            }
+            let radius = radius(m);
+            for point in [plan.start_of(i).unwrap(), m.to] {
+                for axis in 0..2 {
+                    let coord = point[axis] + self.origin_um[axis];
+                    min[axis] = min[axis].min(coord - radius);
+                    max[axis] = max[axis].max(coord + radius);
+                }
+            }
+        }
+        [min, max]
+    }
 }
 impl Stage for Measure {
     type Input = (Artifact<(Artifact<PrintPlan>, Artifact<Layers>)>, Artifact<Option<ProbeArea>>);
@@ -344,26 +370,12 @@ impl Stage for Measure {
         if let Some(first) = index.runs.first() {
             let [x, y, z] = p.moves[first.moves.end - 1].to;
             facts.first_end_um = Some([x + self.origin_um[0], y + self.origin_um[1], z]);
-            let empty = [[i64::MAX; 2], [i64::MIN; 2]];
-            let (mut material, mut path) = (empty, empty);
-            for i in first.moves.clone() {
-                let m = &p.moves[i];
-                if m.kind == MoveKind::Travel {
-                    continue;
-                }
-                let radius = (m.width_um + 1) / 2;
-                for point in [p.start_of(i).unwrap(), m.to] {
-                    for axis in 0..2 {
-                        let coord = point[axis] + self.origin_um[axis];
-                        for ([min, max], radius) in [(&mut material, radius), (&mut path, 0)] {
-                            min[axis] = min[axis].min(coord - radius);
-                            max[axis] = max[axis].max(coord + radius);
-                        }
-                    }
-                }
-            }
-            facts.first_bounds_um = Some(material);
-            facts.first_path_um = Some(path);
+            let moves = first.moves.clone();
+            facts.first_bounds_um = Some(self.deposits(p, moves, |m| (m.width_um + 1) / 2));
+            // Each object has a first layer of its own when they are printed one by one.
+            let runs = index.runs.iter().filter(|run| run.layer == first.layer);
+            let moves = runs.flat_map(|run| run.moves.clone());
+            facts.first_path_um = Some(self.deposits(p, moves, |_| 0));
             facts.probe_area = leveling.map(|area| area.moved_um(self.origin_um));
         }
         Ok(facts)

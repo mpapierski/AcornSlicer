@@ -157,6 +157,11 @@ fn calls_follow_real_runs_and_their_sources_in_both_print_orders() {
                     .unwrap()
                     .starts_with(&format!("; photo {} Z", i + 1))
             );
+            // Studio adds a line end to those of a layer, also to one that has its own.
+            let size = |call| code.procedure_lines().filter(|(_, e)| e.call == call).count();
+            assert_eq!((size(start), size(end)), (3, 1));
+            assert_eq!(code.line(start_line + 2), Some(""));
+            assert_eq!(r.procedure_source(start_line + 2).unwrap().line, 1);
             previous_end = end_line;
         }
         for (i, event) in r.job.events.iter().enumerate() {

@@ -94,10 +94,12 @@ impl Report {
         let Expansion::Rendered(e) = h.expansion(self, call.occurrence)? else {
             return None;
         };
+        // The line end that a procedure of a layer gets belongs to its last line.
+        let byte = mapped.output_byte.min(e.output.len().checked_sub(1)?);
         Some(ProcedureSource {
             hook,
             call,
-            line: e.source_line(&h.hook.source, mapped.output_byte)?,
+            line: e.source_line(&h.hook.source, byte)?,
         })
     }
 }
