@@ -5,9 +5,9 @@ use super::{Collections, Object, Place, Surfaces};
 use crate::commands::{Curve, Notation};
 use crate::{
     AccelerationPlan, AccelerationSettings, DepositPlan, FilamentMove, Gap, HopSettings,
-    HopStrategy, Islands, LiftKind, Placement, Planning, Position, RetractionDecision,
+    HopStrategy, Islands, LiftKind, OptionKey, Placement, Planning, Position, RetractionDecision,
     RetractionPlan, RetractionSettings, Transfer, TransferPlan, WipeMove, WipeSettings,
-    machine::xy_um, transfer::SPIRAL_LEGS,
+    machine::xy_um, reads::Reads, transfer::SPIRAL_LEGS,
 };
 use pipeline::{
     Artifact, Boundary, LayerId, LayerPort, LayerStack, Node, Port, Result, Stage, Window,
@@ -690,10 +690,11 @@ impl<'a> Binder<'a> {
 pub(crate) struct MotionSource(Port<Vec<Artifact<Layers>>>);
 
 impl MotionSource {
-    pub(crate) fn new(objects: &[Object], width_um: u32) -> Self {
+    pub(crate) fn new(objects: &[Object], width_um: u32, reads: &mut Reads) -> Self {
         let layers = |object: &Object| {
             let near = object.islands.window(-1..=0, Boundary::Empty).expect("fixed window");
             let overhangs: LayerPort<Overhangs> = near.map(FindOverhangs { width_um });
+            reads.bind(&overhangs.node, [OptionKey::LineWidth]);
             let shapes = object.places.all().zip(&overhangs.all());
             let paths = object.surfaces.typed.all().zip(&object.walls.loops.all());
             shapes.zip(&paths).derive("Layers under travels", |(shapes, paths)| Layers {

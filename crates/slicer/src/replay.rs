@@ -1133,13 +1133,13 @@ impl Plan {
                 Artifact::new(TransferAudit::default()),
             )
         });
-        let mut flow_inputs = vec![Diameter, Multiplier, MaxFlow, MaxX, MaxY, MaxZ];
+        let mut flow_inputs =
+            vec![Diameter, Multiplier, MaxFlow, MaxX, MaxY, MaxZ, OverhangWallSpeed];
         if self.planning.machine.speed.overhang_wall_mm_s.is_some() {
             flow_inputs.extend([
                 BridgeSpeed,
                 WallSpeed,
                 InnerWallSpeed,
-                OverhangWallSpeed,
                 OverhangQuarter,
                 OverhangHalf,
                 OverhangThreeQuarters,
@@ -1187,6 +1187,14 @@ impl Plan {
                 approach: self.composition.as_ref().map(|_| Approach::from(&self.planning)),
                 has_acceleration: controller.is_some(),
             });
+        let mut keys = vec![MaxFlow];
+        if written.is_some() {
+            keys.extend([HopHeight, TravelSpeed]);
+        }
+        if self.composition.is_some() {
+            keys.extend(Approach::KEYS);
+        }
+        self.reads.bind(&check.node, keys);
         self.replay = Some(ReplayPlan {
             blocks,
             parse,

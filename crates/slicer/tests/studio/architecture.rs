@@ -5,7 +5,7 @@
 use super::{plate_with, strength, x1_carbon};
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::{Action, Event, Fingerprint, LayerId, OptionKey, PrintOptions, Report, Slicer};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::AtomicBool;
 
 /// The name of a stage, which of the stages with that name it is, and the layer.
@@ -61,26 +61,38 @@ fn ran(r: &Report) -> impl Iterator<Item = &Event> {
 /// have it in their input only if their layer needs it.
 const DECIDE_LATE: [&str; 4] = ["Print order", "Travel moves", "Path speeds", "Layer G-code"];
 
-/// Names of stages that gave the same output again because of a setting that they do not read.
-fn needless(before: &Report, now: &Report, key: OptionKey) -> Vec<&'static str> {
+/// Names of stages that gave the same output again because of a setting that they do not say
+/// they read.
+fn undeclared(before: &Report, now: &Report, key: OptionKey) -> BTreeSet<&'static str> {
+    let declared = |event: &Event| {
+        let named = |layer| now.plan.setting_inputs(&event.node, LayerId(layer)).numeric.contains(&key);
+        named(0) || named(1)
+    };
+    repeated(before, now).into_iter().filter(|(_, e)| !declared(e)).map(|(p, _)| p.0).collect()
+}
+
+/// These, and the stages for one layer that a setting reaches although they do not need it.
+fn needless(before: &Report, now: &Report, key: OptionKey) -> BTreeSet<&'static str> {
+    let late = |place: &Place| place.2.is_none() || DECIDE_LATE.contains(&place.0);
+    let repeated = repeated(before, now).into_iter();
+    let mut out: BTreeSet<_> = repeated.filter(|(p, _)| !late(p)).map(|(p, _)| p.0).collect();
+    out.extend(undeclared(before, now, key));
+    out
+}
+
+/// Runs with the same output as before that only a setting can have caused.
+fn repeated<'a>(before: &'a Report, now: &'a Report) -> Vec<(Place, &'a Event)> {
     let (old, runs) = (places(before), places(now));
     let same = |place: &Place, event: &Event| old.get(place).is_some_and(|o| o.output == event.output);
     let new: HashSet<_> =
         runs.iter().filter(|(p, e)| !same(p, e)).map(|(p, e)| e.node.address(p.2)).collect();
-    let mut out = Vec::new();
-    for (place, event) in &runs {
-        if event.action == Action::Reused || !same(place, event) {
-            continue;
-        }
+    let by_settings = |place: &Place, event: &Event| {
         let fed = now.run.sources(&event.node, place.2).iter().any(|run| new.contains(run));
-        let by_settings = !fed || old[place].input == event.input;
-        let named = |layer| now.plan.setting_inputs(&event.node, LayerId(layer)).numeric.contains(&key);
-        let may = place.2.is_none() || DECIDE_LATE.contains(&place.0);
-        if by_settings && !(may && (named(0) || named(1))) {
-            out.push(place.0);
-        }
-    }
-    out
+        !fed || old[place].input == event.input
+    };
+    let again = |place: &Place, event: &Event| event.action != Action::Reused && same(place, event);
+    let runs = runs.iter().filter(|&(p, e)| again(p, e) && by_settings(p, e));
+    runs.map(|(place, event)| (*place, *event)).collect()
 }
 
 fn part() -> Plate {
@@ -124,7 +136,7 @@ fn edits_run_what_reads_them_and_undoing_them_runs_nothing() {
         let warm = slice(&engine, &plate, &edited);
         assert!(ran(&warm).next().is_some(), "{key:?} changes nothing");
         assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &format!("{key:?}"));
-        assert_eq!(needless(&first, &warm, key), [""; 0], "{key:?}");
+        assert_eq!(needless(&first, &warm, key), BTreeSet::new(), "{key:?}");
         let undone = slice(&engine, &plate, &options());
         assert_eq!(ran(&undone).count(), 0, "{key:?}");
         assert_same(&first, &undone, &format!("{key:?}, undone"));
@@ -140,11 +152,12 @@ fn leaning() -> Plate {
     plate
 }
 
-/// A key without something that its stage reads would bring back an old result.
+/// A key without something that its stage reads would bring back an old result. A stage that
+/// does not say what it reads would run again without a reason.
 #[test]
 fn an_edit_of_any_setting_equals_a_cold_slice() {
     let (engine, plate) = (Slicer::default(), leaning());
-    slice(&engine, &plate, &options());
+    let first = slice(&engine, &plate, &options());
     // Studio's algorithms have one choice for these.
     let fixed = [OptionKey::InfillConnectionLength, OptionKey::BridgeAngle, OptionKey::BridgeFlow];
     for key in OptionKey::ALL.into_iter().filter(|key| !fixed.contains(key)) {
@@ -154,6 +167,7 @@ fn an_edit_of_any_setting_equals_a_cold_slice() {
         key.set(&mut edited, other);
         let warm = slice(&engine, &plate, &edited);
         assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &format!("{key:?}"));
+        assert_eq!(undeclared(&first, &warm, key), BTreeSet::new(), "{key:?}");
     }
 }
 

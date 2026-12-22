@@ -2026,7 +2026,7 @@ impl Slicer {
         let (sources, objects): (Vec<_>, Vec<_>) =
             natives.into_iter().map(|(source, object, own)| ((source, own), object)).unzip();
         let travels = native
-            .then(|| native::MotionSource::new(&objects, planning.widths.base_um));
+            .then(|| native::MotionSource::new(&objects, planning.widths.base_um, &mut reads));
         let standing = objects.iter().map(|o| o.standing.clone()).collect();
         let brims = native::BrimBranch::build(
             standing, &placements, &planning, heights, plate.bed_size, &excluded, &mut reads,
@@ -2078,6 +2078,9 @@ impl Slicer {
                         DefaultAccel, FirstAccel, InnerAccel, OuterAccel, TopAccel, SparseAccel,
                         TravelAccel, FirstTravelAccel, ShortTravelAccel,
                     ]);
+                }
+                if planning.check_infill_links() {
+                    keys.push(InnerWidth);
                 }
                 reads.bind(&travels.stage, keys);
                 reads.bind(&travels.moves.node, [RetractDistance, RetractSpeed, MinTravel]);
@@ -2197,7 +2200,7 @@ impl Slicer {
                 extrusion: planning.machine.extrusion,
             }
             .build(&route.layers, script);
-            reads.bind(&pace.stage, &speeds[..15]);
+            reads.bind(&pace.stage, speeds);
             reads.bind(&pace.layers.node, [MinLayerTime, MinPrintSpeed, Diameter, Multiplier]);
             studio = Some(StudioStages {
                 brims: brims.stage.clone(),

@@ -161,6 +161,13 @@ pub(crate) struct Approach {
     pub build_height_um: u32,
 }
 
+impl Approach {
+    pub const KEYS: [crate::OptionKey; 8] = {
+        use crate::OptionKey::*;
+        [ApproachLift, RetractDistance, RetractSpeed, TravelSpeed, MaxX, MaxY, MaxZ, BuildHeight]
+    };
+}
+
 impl From<&crate::Planning> for Approach {
     fn from(p: &crate::Planning) -> Self {
         let [x, y, z] = p.profile.axes.velocity_mm_s;
@@ -427,20 +434,7 @@ impl Plan {
             approach: Approach::from(&self.planning),
             studio: self.written.is_some(),
         });
-        use crate::OptionKey::*;
-        self.reads.bind(
-            &compose.node,
-            [
-                ApproachLift,
-                RetractDistance,
-                RetractSpeed,
-                TravelSpeed,
-                MaxX,
-                MaxY,
-                MaxZ,
-                BuildHeight,
-            ],
-        );
+        self.reads.bind(&compose.node, Approach::KEYS);
         let rates = self
             .acceleration
             .as_ref()
