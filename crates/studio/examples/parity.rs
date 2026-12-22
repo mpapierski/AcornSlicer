@@ -348,6 +348,7 @@ fn check_surfaces(dump: &Dump, report: &mut Report) {
                 near(i.checked_sub(1)),
                 near(Some(i + 1)),
                 flow(i, 0.42),
+                [true, true],
             );
             check(report, "detect_surfaces_type", i, &ours, &slices[i]);
         }

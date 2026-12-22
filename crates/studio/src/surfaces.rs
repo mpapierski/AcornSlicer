@@ -98,19 +98,22 @@ pub fn polygons(expolygons: &[&ExPolygon]) -> Polygons {
 
 /// The slices of a layer by what lies above and below: `PrintObject::detect_surfaces_type()`.
 /// `lower` and `upper` are the islands of the next layers, None at the end of the object.
+/// `detect` tells whether there are top and bottom shells at all.
 pub fn classify(
     slices: &[ExPolygon],
     lower: Option<&[ExPolygon]>,
     upper: Option<&[ExPolygon]>,
     external: Flow,
+    detect: [bool; 2],
 ) -> Vec<Surface> {
     let width = external.scaled_width() as f32 / 10.;
-    let exposed = |other: Option<&[ExPolygon]>| match other {
+    let exposed = |other: Option<&[ExPolygon]>, detect: bool| match other {
+        _ if !detect => Vec::new(),
         Some(other) => opening_ex(&diff_ex(slices, other, Yes), width),
         None => slices.to_vec(),
     };
-    let mut top = exposed(upper);
-    let bottom = exposed(lower);
+    let mut top = exposed(upper, detect[0]);
+    let bottom = exposed(lower, detect[1]);
     if !top.is_empty() && !bottom.is_empty() {
         top = diff_ex(&top, &bottom, No);
     }

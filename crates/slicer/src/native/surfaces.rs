@@ -14,7 +14,10 @@ type Pair<A, B> = (Artifact<A>, Artifact<B>);
 
 /// `PrintObject::detect_surfaces_type()`: what is open to the air or the bed.
 #[derive(Hash)]
-struct Classify;
+struct Classify {
+    /// Whether there are top and bottom surfaces.
+    detect: [bool; 2],
+}
 
 impl Stage for Classify {
     /// Slices, the islands of the layers around and the flow of outer walls.
@@ -22,12 +25,18 @@ impl Stage for Classify {
     type Output = Surfaces;
     const NAME: &'static str = "Surface types";
     fn settings(&self) -> String {
-        "Open areas wider than a tenth of a wall".into()
+        let open = match self.detect {
+            [true, true] => "Open areas",
+            [true, false] => "Areas open to the top",
+            [false, true] => "Areas open to the bottom",
+            [false, false] => return "None are open".into(),
+        };
+        format!("{open} wider than a tenth of a wall")
     }
     fn run(&self, (input, flow): &Self::Input) -> Result<Surfaces> {
         let ((slices, near), [flow]) = (&**input, **flow);
         let near = |offset| near.at(offset).and_then(|p| Some(p.as_ref()?.0.as_slice()));
-        Ok(Surfaces(surfaces::classify(&slices.0, near(-1), near(1), flow)))
+        Ok(Surfaces(surfaces::classify(&slices.0, near(-1), near(1), flow, self.detect)))
     }
     fn bytes(out: &Surfaces) -> usize {
         out.bytes()
@@ -415,8 +424,9 @@ impl SurfaceBranch {
         let around = slices.present.window(-1..=1, Boundary::Empty).expect("fixed window");
         let outer = widths.flows(lines, |w| [w.outer]);
         let solid = widths.flows(lines, |w| [w.solid]);
-        let typed = slices.slices.zip(&around).zip(&outer).map(Classify);
-        reads.lines(&typed.node, shape, |first| vec![key(OuterWidth, first)]);
+        let detect = [strength.top_layers > 0, strength.bottom_layers > 0];
+        let typed = slices.slices.zip(&around).zip(&outer).map(Classify { detect });
+        reads.lines(&typed.node, shape, |first| vec![key(OuterWidth, first), TopLayers, BottomLayers]);
         let smallest_milli_mm2 =
             planning.surfaces.map_or(0, |settings| settings.minimum_sparse_area_milli_mm2);
         let inside = typed.zip(&walls.inside);
