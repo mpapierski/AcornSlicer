@@ -60,7 +60,8 @@ if its other inputs still match and the result is still cached.
 The slicer cuts each mesh in a batch, then tracks individual sections.
 Some stages read neighbouring layers or carry state forward. Independent
 objects and layers can run in parallel on the Rayon pool. Concurrent
-requests for the same key share work in progress.
+requests for the same key share work in progress. A thread that others wait
+for does not wait for the pool itself, so they cannot block each other.
 [Reuse and preview budgets](#reuse-and-preview-budgets) and
 [Layer evaluation](#layer-evaluation) cover the details.
 
@@ -108,7 +109,7 @@ G-code templates that call `random` use a separate
 |---|---|
 | Same output with any thread count, for all settings | Checked only with the **Studio** path order and the X1 Carbon's settings. |
 | Same output in a fresh process | The parity tool checks it for those settings. `cargo test` does not: its cold slices use a new slicer in the same process. |
-| Undo that never recomputes | Only while the results fit the [cache](#reuse-and-preview-budgets). `held-out-torture`, the corpus part with the most stage runs, needs more than the default of 384 MiB. |
+| Undo that never recomputes | Only while the results fit the [cache](#reuse-and-preview-budgets). Some parts of the corpus need more than the default of 384 MiB, among them `held-out-torture`, `reserve-cap` and `development-gear`. |
 | Same output on every platform | Cross-platform agreement of floating-point calculations is untested. |
 | Cache that survives restarts | The cache is process-local. Fingerprints use Rust's `Hash` encoding, which has no stable on-disk format. |
 | Seeded tree supports and raft | Not implemented. Brims are automatic only, with the **Studio** path order. |
@@ -158,11 +159,11 @@ licences.
 | `crates/studio` | Bambu Studio's slicing algorithms on its own integer grid | clipper6 |
 | `crates/pipeline` | Typed computation graph, content fingerprints, shared work and execution traces | blake3, rayon |
 | `crates/slicer` | FDM stages, per-object options, integer polygon operations, print planning, G-code and procedure previews | mesh, pipeline, clipper6, studio, clipper2-rust, boostvoronoi, gcode-template, gcode |
-| `crates/profiles` | Local printer, tool, process, material and firmware presets, inheritance, provenance, compatibility and template inputs | mesh, slicer, serde_json, gcode-template |
+| `crates/profiles` | Local printer, tool, process, material and firmware presets, inheritance, provenance, compatibility and template inputs | mesh, slicer, studio, serde_json, gcode-template |
 | `crates/plate-archive` | Offline X1C sliced-plate inspection, thumbnails and checked local writer | mesh, slicer, profiles, pipeline, zip, png, serde_json, md-5, sha2, tempfile |
 | `crates/gcode` | Typed line parser, modal machine state and motion replay | none |
 | `crates/gcode-template` | Standalone Bambu-style template compiler, dependency projection, text expansion and tracing | memchr, rand, regex, regex-syntax |
-| `crates/viewport` | Z-up camera, lit meshes, bed, path preview and stage inspection with 4× MSAA | wgpu, glam, slicer |
+| `crates/viewport` | Z-up camera, lit meshes, bed, path preview and stage inspection with 4× MSAA | wgpu, glam, mesh, slicer |
 | `crates/app` | GPUI binary `slicer` with Prepare and Preview tabs, settings, Slices inspector, layer slider and local export | gpui, gpui_platform, mesh, plate-archive, profiles, slicer, viewport |
 
 ## Try the slicing pipeline
@@ -609,7 +610,8 @@ flowchart TD
 
 [X1 Carbon composition](#x1-carbon-composition) uses the plate layout,
 hook schedule and [vendor procedures](#inspecting-vendor-procedures).
-Final motion times drive progress updates. Both emitters use the linear
+Final motion times drive progress updates, or Studio's estimate of the listing
+with the **Studio** path order. Both emitters use the linear
 extrusion mapping, flow limit and formatting options.
 
 </details>
@@ -1892,8 +1894,13 @@ diagnostics and has no line states.
 
 ### X1 Carbon composition
 
-**Progress** schedules `M73 P… R…` from the final motion times, including
-slowdown, wipes, filament-only retractions and primes, and cooling waits.
+With the **Studio** path order **Print time** estimates the finished listing as
+Studio does, with the printer's procedures, and sets the `M73 P… R…` marks.
+Any change of the listing runs it again.
+
+With the other path orders **Progress** schedules `M73 P… R…` from the final
+motion times, including slowdown, wipes, filament-only retractions and primes,
+and cooling waits.
 The estimate excludes heating, leveling and other printer procedures.
 The first executable line reports 0% and the model time rounded up to
 whole minutes. At move boundaries the emitter sends a new pair only when
@@ -1933,7 +1940,9 @@ indices. The following order applies to a nonempty, single-filament job.
    travel and any filament-only commands. Keep fan changes, subsequent
    temperature targets and cooling waits. **Time-lapse** is off by default.
    When enabled, its hook follows each completed run and any cooling wait,
-   before the next run's controls. The final run gets a snapshot too.
+   before the next run's controls. The final run gets a snapshot too. With
+   the **Studio** path order the hook comes before the paths of each layer, as
+   in Studio, so the picture shows the layers below.
 3. Run filament shutdown followed by machine shutdown. These replace all
    generic shutdown events. Pause and sample reload hooks remain unscheduled.
 
@@ -2028,6 +2037,8 @@ lift** (0.20 mm by default), travels in XY, lowers Z and restores the
 retraction. A zero retraction length skips both E moves. XY and Z feeds
 respect their respective velocity limits. A lift outside build height
 blocks composition. Changing this clearance reuses the entire **Print job**.
+With the **Studio** path order the way to the first path is Studio's own. It
+lifts by the Z hop of the profile, whatever the approach lift is.
 
 ### Standalone G-code templates
 

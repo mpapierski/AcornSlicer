@@ -88,6 +88,12 @@ paths when **Path order** is **Studio**, the default for imported Bambu
 processes, and every object uses settings that the ports cover. The
 [port ledger](studio-ledger.md) lists each port and what is left.
 
+Studio always writes the printer's time-lapse hook, which the printer skips
+unless it records. We write it only with **Time-lapse** on, and the comparison
+turns it on. It is off by default and the X1C export refuses it. So an exported
+file has every line of Studio's block except these hooks, 13 lines for each
+layer.
+
 The ports have never been fitted to the fixtures, so other models with the same
 settings have to be equal as well. These sets are not part of the repository
 either:
@@ -95,7 +101,7 @@ either:
 | Parts | Equal |
 |---|---:|
 | 34 models that no port was checked with before | 34 |
-| 749 parts made from both sets, turned, tilted, laid on another side or stretched at random | 749 |
+| 944 parts made from both sets, turned, tilted, laid on another side or stretched at random | 944 |
 | 105 shapes at the limits of a nozzle: needles, necks, thin walls, gaps, nested and inverted solids, and one as large as the bed | 105 |
 
 Studio refuses to slice some parts of the last two sets. These do not count.

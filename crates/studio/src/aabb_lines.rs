@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Nearest line of a set: Bambu Studio v02.09.02.62, src/libslic3r/AABBTreeIndirect.hpp and
-//! AABBTreeLines.hpp (Prusa Research, Bambu Lab and contributors). The shape of the tree
-//! decides which of equally close lines is found.
+//! AABBTreeLines.hpp (Prusa Research, Bambu Lab, Alec Jacobson's libigl and contributors). The
+//! shape of the tree decides which of equally close lines is found.
 use clipper6::point::{EPSILON, Vec2d, cross2};
 use clipper6::sort::std_sort;
 use clipper6::{BoundingBox, Line, Point, Polygon};

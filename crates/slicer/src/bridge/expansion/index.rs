@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Nearest anchor for PrintObject's direction vote. Adapted from
 //! Bambu Studio v02.09.02.62, AABBTreeLines and AABBTreeIndirect
-//! (Bambu Lab, Prusa Research and contributors).
+//! (Bambu Lab, Prusa Research, Alec Jacobson's libigl and contributors).
 use crate::{Segment, geometry};
 type XY = [f64; 2];
 

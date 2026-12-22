@@ -6,8 +6,14 @@ readers. The [Benchy comparison](benchy-x1c.md) is one diagnostic. A
 smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
-The [latest comparison](#sampling-the-expanded-bridge-boundary) covers 104 parts in
-addition to Benchy. It includes every case that failed a geometry check.
+The sections below describe earlier versions of our own algorithms, when
+**Shorter travel** was the default and we had no brims. Imported Bambu processes
+now use ports of Studio's algorithms. [Bambu Studio parity](studio-parity.md#state)
+has their current state on the Benchy and 106 parts.
+
+The [last comparison](#sampling-the-expanded-bridge-boundary) of our own
+algorithms covers 104 parts in addition to Benchy. It includes every case that
+failed a geometry check.
 
 ## Protocol
 

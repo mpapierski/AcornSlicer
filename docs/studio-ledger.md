@@ -26,7 +26,7 @@ makes the comparison.
 | `group_fills` | `studio/fill/group.rs` | 8,533 of 8,533 |
 | `FillRectilinear`, `FillMonotonic`, `FillMonotonicLineWGapFill` | `studio/fill/{scan,rectilinear,monotonic,top}.rs` | all |
 | `FillConcentricInternal`, Arachne | `studio/{fill/concentric,arachne}.rs` | all |
-| `FillFloatingConcentric` | `studio/fill/floating.rs` | 4,116 of 4,136 |
+| `FillFloatingConcentric` | `studio/fill/floating.rs` | 4,136 of 4,136 |
 | `SeamPlacer`: visibility, candidates, alignment, placement | `studio/seam.rs` | 8,533 of 8,533 |
 | `process_layer`, `extrude_loop`, `extrude_infill`: order | `studio/order.rs` | 8,533 of 8,533 |
 | `travel_to`, `needs_retraction`, `retract`, `Wipe`, lifts | `studio/motion.rs` | 8,524 of 8,524 |
@@ -51,7 +51,10 @@ file again.
 - **Floating shells on 19 layers of seven fixtures.** Studio looks for
   crossings in points that it has already freed. In shells of more than 128
   points the result depends on a memory address and changes from run to
-  run. Ours is always the same.
+  run. Ours is always the same, and equal to `studio-defined`. The installed
+  Studio and `studio-oracle` can differ in 20 of the 4,136 fills.
+- **Time-lapse.** Studio always writes the printer's hook for it. We do only
+  with **Time-lapse** on, which the X1C export refuses.
 - **Turned parts.** If the outline of a part, made 1 mm wider all around, is
   more than 2 mm longer than the bed, Studio also tries the part turned, with
   the smallest box around it upright. It keeps that if the part then comes
@@ -110,18 +113,28 @@ The ports keep these, because they decide paths.
 ## Stages for a whole object or plate
 
 These read all layers at once, because Studio's algorithm does. An edit of one
-layer runs them again. Everything else runs layer by layer. The order of a
-layer, its moves and its G-code also read what the layer before it left: the
-nozzle, the last path, the filament. They run again only as far as that
-differs.
+layer runs them again. The other ports that make paths run layer by layer. The
+order of a layer, its moves and its G-code also read what the layer before it
+left: the nozzle, the last path, the filament. They run again only as far as
+that differs. Not ports, but whole as well, are the cut of the mesh, which runs
+once for an object, and what puts the layers together for the plate: the plan
+of all moves, its times and limits, the listing and the checks.
 
 - The visibility of seams, and their alignment along the object
 - The repair of the first layers and the empty layers at the top
-- Bridges over infill
+- Which layers have bridges over infill that build on each other. The bridges
+  themselves run cluster by cluster.
 - Brims, and the place of a part on the bed
 - The time estimate and its marks
 
 ## Not ported
+
+These settings keep our own algorithms for the whole plate, without a message:
+print by object, sparse density of 0% or 100%, no walls, vertical shells other
+than **Enabled**, no detection of floating shells or of overhang walls, thick
+external bridges, a bridge flow or angle of your own, seams away from
+overhangs, a slice closing radius of 0 and a wall resolution of 1 µm or less.
+`supports()` in `crates/slicer/src/native.rs` decides that.
 
 Settings that the ports do not cover, such as other seams, keep our own
 algorithms for the whole plate. Of some settings below the import only says

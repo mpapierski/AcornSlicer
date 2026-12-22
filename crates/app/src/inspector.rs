@@ -3104,9 +3104,12 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     format!("{} min", first.remaining_minutes),
                 ));
             }
-            info = info.child(hint(
-                "Includes model motion, retractions and cooling waits. Heating, leveling and printer scripts are untimed.",
-            ));
+            let whole = r.plan.composition.as_ref().is_some_and(|plan| plan.time.is_some());
+            info = info.child(hint(if whole {
+                "Studio's estimate of the whole listing, with heating, leveling and printer scripts."
+            } else {
+                "Includes model motion, retractions and cooling waits. Heating, leveling and printer scripts are untimed."
+            }));
         }
         Selection::ViewerTags => {
             let tags = r.x1c_viewer_tags().unwrap();
@@ -3133,9 +3136,11 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             for (kind, count) in counts {
                 info = info.child(prop_row(kind.name(), group_thousands(count)));
             }
-            info = info.child(hint(
-                "Layer changes precede travel. Time-lapse follows each completed layer.",
-            ));
+            info = info.child(hint(if plan.time.is_some() {
+                "Layer changes precede travel. Time-lapse comes before the paths of a layer."
+            } else {
+                "Layer changes precede travel. Time-lapse follows each completed layer."
+            }));
         }
         Selection::Compose => {
             let plan = r.plan.composition.as_ref().unwrap();
@@ -3143,7 +3148,11 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             info = info
                 .child(prop_row("Kept job events", composed.retained_events.len().to_string()))
                 .child(prop_row("Vendor lines", group_thousands(r.gcode.procedure_lines().count())))
-                .child(hint("The printer scripts handle heating, homing, purge and shutdown. Positioning lifts above the first path before XY travel, then lowers and restores any retraction."));
+                .child(hint(if plan.time.is_some() {
+                    "The printer scripts handle heating, homing, purge and shutdown. The way to the first path is Studio's, with the Z hop of the profile."
+                } else {
+                    "The printer scripts handle heating, homing, purge and shutdown. Positioning lifts above the first path before XY travel, then lowers and restores any retraction."
+                }));
             for issue in &composed.diagnostics {
                 info = info.child(hint(issue.clone()).text_color(rgb(WARN)));
             }

@@ -11,7 +11,7 @@ these dumps by equality.
 | `build/studio-oracle` | tag + `patches/oracle.patch` (inserted dump calls only) | the reference |
 | `build/studio-pristine` | tag, no edits | shows that the dump calls change nothing |
 | `build/studio-defined` | `studio-oracle` + `patches/defined.patch` | the same slicer without its two reads of freed memory; repeatable |
-| `build/studio-kernel` | tag | single functions over stdin and stdout |
+| `build/studio-kernel` | tag, with the `FillFloatingConcentric.cpp` of `studio-defined` | single functions over stdin and stdout |
 
 ## Build
 
@@ -87,6 +87,10 @@ freed memory in shells of more than 128 points, or its threads chain the
 triangles of a section in another order, and it differs from itself from run to
 run. `studio-defined` replaces the first with a fixed value.
 
+Two options of `studio-defined` give what another run of Studio could have
+given: `--flip-loops LAYER:LOOP,...` inverts what the freed memory said about
+these loops, and `--schedule SEED` slices the triangles in another order.
+
 ## Dump schema
 
 One object per line, ordered by layer within a step:
@@ -124,6 +128,7 @@ Steps in execution order:
 | `prepare_fill_surfaces`, `discover_vertical_shells`, `process_external_surfaces`, `discover_horizontal_shells`, `clip_fill_surfaces`, `bridge_over_infill`, `combine_adaptive_infill`, `combine_infill`, `discover_sub_top_surfaces` | fill_surfaces | likewise, in Studio's order |
 | `surface_fills` | surface_fill, floating_lower | `group_fills()` with all `SurfaceFillParams`; the lower areas given to floating shells |
 | `fills` | fills | end of `make_fills()` |
+| `floating_loops` | loop | each floating shell: `points`, `closed`, `self_intersect` |
 | `brim` | brim, skirt, first_layer_convex_hull_points | |
 | `simplify_wall`, `simplify_infill` | perimeters, fills | after arc fitting |
 | `seam_samples` | visibility_samples | `[position,normal,visibility]` |
