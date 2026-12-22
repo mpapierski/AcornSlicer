@@ -165,7 +165,8 @@ impl WallBranch {
             .map_first(on_bed, Generate { classic, ..on_bed });
         reads.lines(&perimeters.node, planning.bead_shape, |first| {
             let mut keys = vec![
-                Walls, SingleTopWall, ThinWalls, GapFilter, GapSpeed, InfillOverlap, WallResolution,
+                Walls, SingleTopWall, ThinWalls, GapFilter, GapSpeed, OverhangWallSpeed,
+                InfillOverlap, WallResolution,
             ];
             if opens {
                 keys.extend([TopAreaThreshold, SparseWidth]);

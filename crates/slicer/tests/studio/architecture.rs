@@ -131,6 +131,32 @@ fn edits_run_what_reads_them_and_undoing_them_runs_nothing() {
     }
 }
 
+/// A block with a side that leans out, where the walls are overhangs and slow down gradually.
+fn leaning() -> Plate {
+    let mut mesh = Mesh::cuboid([0.; 3], [16., 16., 3.]);
+    mesh.positions.iter_mut().filter(|p| p[0] > 0. && p[2] > 0.).for_each(|p| p[0] += 3.5);
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("leaning", mesh).unwrap();
+    plate
+}
+
+/// A key without something that its stage reads would bring back an old result.
+#[test]
+fn an_edit_of_any_setting_equals_a_cold_slice() {
+    let (engine, plate) = (Slicer::default(), leaning());
+    slice(&engine, &plate, &options());
+    // Studio's algorithms have one choice for these.
+    let fixed = [OptionKey::InfillConnectionLength, OptionKey::BridgeAngle, OptionKey::BridgeFlow];
+    for key in OptionKey::ALL.into_iter().filter(|key| !fixed.contains(key)) {
+        let mut edited = options();
+        let value = key.get(&edited);
+        let other = if value == 0. { 1. } else if value == 1. { 0. } else { value * 0.6 };
+        key.set(&mut edited, other);
+        let warm = slice(&engine, &plate, &edited);
+        assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &format!("{key:?}"));
+    }
+}
+
 /// Where stages with this name ran.
 fn runs(r: &Report, name: &str) -> Vec<Option<LayerId>> {
     let all: Vec<_> = r.run.events.iter().filter(|(_, event)| event.node.name == name).collect();

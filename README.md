@@ -81,14 +81,15 @@ the installed Bambu Studio profiles for both printers.
 | Repeat a section or duplicate a part | A 500-layer tower with skins off computes one wall set and two infill directions. A duplicate reuses aligned seams and wall starts. | [`flow.rs`](crates/slicer/tests/flow.rs), [`aligned_seams.rs`](crates/slicer/tests/aligned_seams.rs) |
 
 With the **Studio** path order, [`architecture.rs`](crates/slicer/tests/studio/architecture.rs)
-compares the key and the output of every stage, and the G-code. It uses one
-small part and the settings of an X1 Carbon.
+compares the key and the output of every stage, and the G-code. It uses small
+parts and the settings of an X1 Carbon.
 
 | Case | What the test verifies |
 |---|---|
 | Slice with 1, 3 and 8 threads | Every stage and the G-code are the same. |
 | Edit one of ten settings: speeds, density, acceleration, layer time, retraction, wipe or seam gap | The result equals a cold slice. Undo recomputes nothing. |
 | The same ten edits | No stage gives the same output again because of a setting that it does not read. |
+| Edit each number among the settings once, except three that this order does not support | The result equals a cold slice. |
 | Change the density or the width of sparse infill | Fills of a solid layer stay cached. |
 | Move one of two parts | None of Studio's algorithms that make the paths of a part run again. The result equals a cold slice. |
 

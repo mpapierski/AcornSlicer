@@ -175,7 +175,8 @@ Edits of line widths are not part of this. A layer reads its widths before it
 is known whether they make a difference.
 
 `crates/slicer/tests/studio/architecture.rs` makes the same checks on a small
-part, without the fresh process and the mesh edit.
+part, without the fresh process and the mesh edit. It also edits each number
+among the settings once and compares the result with a cold slice.
 
 ## Done
 
