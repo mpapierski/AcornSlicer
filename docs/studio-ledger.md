@@ -93,6 +93,10 @@ The ports keep these, because they decide paths.
   printer waits behind the last one.
 - `M221 S`, which saves the flow, reads as a flow of zero. From there on
   nothing limits the speed of the filament.
+- An arc of less than 1 µm can end at the coordinates where it starts. For
+  the printer that is a whole circle, so the nozzle goes round once, a few
+  tenths of a millimetre wide and with next to no filament. Two of about
+  1,200 parts have one.
 
 ## Stages for a whole object or plate
 

@@ -78,10 +78,10 @@ fn millimetres(a: clipper6::Point, b: clipper6::Point) -> f64 {
 
 /// The edges of a stroke that are not empty in micrometres, between the points that the
 /// G-code writer prints. Studio has lines for the others, but they do not move and are too
-/// short to count. Within an arc they go to its other edges.
+/// short to count. Within an arc they go to its other edges. An arc that ends where it starts
+/// is such a line too.
 fn edges<'a>(stroke: &'a Stroke, grid: &Grid) -> Vec<Edge<'a>> {
     let mut out: Vec<Edge> = Vec::new();
-    let mut lost = 0.;
     let mut last = None;
     let mut at = Point::default();
     for path in &stroke.paths {
@@ -94,8 +94,9 @@ fn edges<'a>(stroke: &'a Stroke, grid: &Grid) -> Vec<Edge<'a>> {
             at = last.map_or(at, |&p| grid.point(p));
             continue;
         }
-        let started = out.len();
         for fit in parts(path) {
+            let started = out.len();
+            let mut lost = 0.;
             let line = |i: usize| millimetres(points[i - 1], points[i]);
             // An arc is longer than the line through its points.
             let bent = fit.arc.map_or(1., |arc| {
@@ -588,4 +589,40 @@ pub(crate) fn branch(
         strands: Some(paths.select("Extruded volumes", |p| &p.strands)),
     };
     (branch, parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clipper6::{Point as Fine, Polyline};
+    use studio::arcs::{Arc, Fit};
+
+    #[test]
+    fn arcs_that_end_where_they_start_give_nothing_to_their_neighbours() {
+        let points = [[0, 0], [100_000, 0], [200_000, 0], [200_030, 0], [200_030, 100_000]];
+        let points = points.map(|[x, y]| Fine { x, y }).to_vec();
+        let arc = |start: usize, end: usize, length| Fit {
+            start,
+            end,
+            arc: Some(Arc {
+                center: Fine::default(),
+                radius: 0.,
+                length,
+                angle: 0.,
+                polar_start: 0.,
+                polar_end: 0.,
+                start: points[start],
+                end: points[end],
+                ccw: true,
+            }),
+        };
+        let mut path =
+            Path::new(Role::InternalInfill, Polyline { points: points.clone() }, 2., 0.45, 0.2);
+        path.fitting = vec![arc(0, 2, 220_000.), arc(2, 3, 30.), arc(3, 4, 110_000.)];
+        let stroke = Stroke { part: Part::Infill, paths: vec![path], closed: false };
+        let grid = Grid { origin: [0.; 2], nozzle: [0.; 2], offset: [0; 2] };
+        let printed = edges(&stroke, &grid);
+        let volumes: Vec<_> = printed.iter().map(|e| (e.to, (e.volume * 1e9).round())).collect();
+        assert_eq!(volumes, [([1000, 0], 2.2e9), ([2000, 0], 2.2e9), ([2000, 1000], 2.2e9)]);
+    }
 }
