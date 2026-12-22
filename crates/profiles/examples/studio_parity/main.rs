@@ -4,14 +4,17 @@
 //!
 //! `studio_parity CORPUS [--only a,b] [--write DIR]`
 //! `studio_parity CORPUS --architecture [--only a,b]`
+//! `studio_parity CORPUS --settings STUDIO [--only a,b] [--parts a,b] [--write DIR]`
 //!
 //! `CORPUS/cases/NAME` has the model `part.stl` and Studio's listing `reference.gcode`. Their
 //! digests are in `docs/studio-corpus.sha256`. With `--write` both executable parts are saved
 //! as `NAME.ours` and `NAME.studio`, for `diff`. Fails if a case differs.
 //!
 //! With `--architecture` it checks what the graph of stages promises instead: see
-//! `architecture.rs`.
+//! `architecture.rs`. With `--settings` it compares other presets and settings with what
+//! `studio-defined` writes: see `settings.rs`.
 mod architecture;
+mod settings;
 
 use mesh::{Plate, parse_stl};
 use profiles::{Registry, Resolved};
@@ -31,14 +34,21 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).map_err(|e| format!("{} · {e}", path.display()))
 }
 
+fn manifest() -> PathBuf {
+    let installed = "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json";
+    env::var_os("SLICER_BBL_MANIFEST").map_or_else(|| installed.into(), PathBuf::from)
+}
+
+/// The installed profiles.
+fn registry() -> Result<Registry> {
+    let mut registry = Registry::default();
+    registry.import_manifest(&manifest())?;
+    Ok(registry)
+}
+
 /// Those of the reference, from the installed profiles.
 fn settings() -> Result<Resolved> {
-    let mut registry = Registry::default();
-    let manifest = env::var_os("SLICER_BBL_MANIFEST").map_or_else(
-        || "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json".into(),
-        PathBuf::from,
-    );
-    registry.import_manifest(&manifest)?;
+    let registry = registry()?;
     let name = "Bambu Lab X1 Carbon 0.4 nozzle";
     let id = registry.printers.keys().find(|id| id.name.as_ref() == name);
     let mut job = registry.job_for(&id.ok_or("Missing X1C 0.4 preset")?.clone(), None)?;
@@ -54,7 +64,8 @@ fn name(case: &Path) -> Result<&str> {
 fn plate(resolved: &Resolved, case: &Path) -> Result<Plate> {
     let mut plate = Plate::default();
     resolved.update_plate(&mut plate);
-    let mesh = parse_stl(&read(&case.join("part.stl"))?).map_err(|e| e.to_string())?;
+    let part = if case.is_dir() { case.join("part.stl") } else { case.into() };
+    let mesh = parse_stl(&read(&part)?).map_err(|e| e.to_string())?;
     plate.add("part", mesh).ok_or("Empty mesh")?;
     Ok(plate)
 }
@@ -107,6 +118,24 @@ impl Extra {
     }
 }
 
+fn difference(ours: &str, theirs: &str) -> String {
+    let [a, b] = Extra::between(ours, theirs);
+    // The progress follows from the rest.
+    let numbered = |text| {
+        let lines = str::lines(text).enumerate();
+        lines.filter(|(_, line)| !line.starts_with("M73 P"))
+    };
+    let first = numbered(ours).zip(numbered(theirs)).find(|((_, a), (_, b))| a != b);
+    let first = first.map_or("only in length or progress".into(), |((i, a), (_, b))| {
+        let cut = |line: &str| line.chars().take(60).collect::<String>();
+        format!("line {}: `{}` for `{}`", i + 1, cut(a), cut(b))
+    });
+    format!(
+        "commands +{} -{} · progress +{} -{} · comments +{} -{} · {first}",
+        a.commands, b.commands, a.progress, b.progress, a.comments, b.comments
+    )
+}
+
 fn compare(resolved: &Resolved, case: &Path, write: Option<&Path>) -> Result<Option<String>> {
     let name = name(case)?;
     let plate = plate(resolved, case)?;
@@ -128,17 +157,7 @@ fn compare(resolved: &Resolved, case: &Path, write: Option<&Path>) -> Result<Opt
     if ours == theirs {
         return Ok(None);
     }
-    let [a, b] = Extra::between(ours, theirs);
-    let mut pairs = ours.lines().zip(theirs.lines()).enumerate();
-    let first = pairs.find(|(_, (a, b))| a != b);
-    let first = first.map_or("one is longer".into(), |(i, (a, b))| {
-        let cut = |line: &str| line.chars().take(60).collect::<String>();
-        format!("line {}: `{}` for `{}`", i + 1, cut(a), cut(b))
-    });
-    Ok(Some(format!(
-        "commands +{} -{} · progress +{} -{} · comments +{} -{} · {first}",
-        a.commands, b.commands, a.progress, b.progress, a.comments, b.comments
-    )))
+    Ok(Some(difference(ours, theirs)))
 }
 
 /// What another process compares with its own result.
@@ -151,11 +170,14 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let corpus = PathBuf::from(args.next().ok_or("Pass the corpus directory")?);
     let (mut only, mut write, mut architecture) = (None, None, false);
+    let (mut studio, mut parts) = (None, None);
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--architecture" => architecture = true,
             "--digest" => return digest(&corpus, &value()?),
+            "--settings" => studio = Some(PathBuf::from(value()?)),
+            "--parts" => parts = Some(value()?),
             "--only" => only = Some(value()?),
             "--write" => write = Some(PathBuf::from(value()?)),
             _ => return Err(format!("Unknown option {flag}")),
@@ -163,6 +185,10 @@ fn main() -> Result<()> {
     }
     if let Some(dir) = &write {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    if let Some(studio) = studio {
+        let (parts, only, write) = (parts.as_deref(), only.as_deref(), write.as_deref());
+        return settings::Sweep { corpus: &corpus, studio: &studio, parts, only, write }.run();
     }
     let wanted = |name: &str| only.as_ref().is_none_or(|list| list.split(',').any(|w| name.contains(w)));
     let entries = fs::read_dir(corpus.join("cases")).map_err(|e| e.to_string())?;

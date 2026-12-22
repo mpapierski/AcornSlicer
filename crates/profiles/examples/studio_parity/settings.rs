@@ -1,0 +1,353 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Compares listings with other presets and settings than those of the corpus.
+//!
+//! Needs `studio-defined`, see `crates/studio/oracle/README.md`. The parts are those of the
+//! slicer's tests, or cases of the corpus. Each is sliced with every process and material for
+//! the X1 Carbon, and with the edits in `settings.txt`.
+use super::{Result, executable, plate, read, registry, slice};
+use profiles::{BedSurface, Id, Job, OptionKey, Registry};
+use serde_json::Value;
+use slicer::replay::Severity;
+use slicer::{HopStrategy, Slicer};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::{env, fs, process::Command};
+
+/// The settings that all listings of the corpus have.
+const PRINTER: &str = "Bambu Lab X1 Carbon 0.4 nozzle";
+const PROCESS: &str = "0.20mm Standard @BBL X1C";
+const MATERIAL: &str = "Bambu PLA Basic @BBL X1C";
+const EDITS: &str = include_str!("settings.txt");
+
+/// The settings of a material that go before those of the printer.
+const OVERRIDES: [&str; 15] = [
+    "retraction_length",
+    "retraction_speed",
+    "deretraction_speed",
+    "retraction_minimum_travel",
+    "retract_before_wipe",
+    "retract_restart_extra",
+    "retract_when_changing_layer",
+    "retract_lift_above",
+    "retract_lift_below",
+    "z_hop",
+    "z_hop_types",
+    "wipe",
+    "wipe_distance",
+    "long_retractions_when_cut",
+    "retraction_distances_when_cut",
+];
+
+type Config = BTreeMap<String, Vec<String>>;
+
+/// The vendor's documents by kind and name, as Studio reads them.
+struct Vendor(BTreeMap<(&'static str, String), Value>);
+
+impl Vendor {
+    fn load(manifest: &Path) -> Result<Self> {
+        let parse = |path: &Path| serde_json::from_slice::<Value>(&read(path)?).map_err(|e| e.to_string());
+        let list = parse(manifest)?;
+        let mut docs = BTreeMap::new();
+        for kind in ["machine", "process", "filament"] {
+            for entry in list[format!("{kind}_list")].as_array().ok_or("No presets")? {
+                let [name, path] = ["name", "sub_path"].map(|key| entry[key].as_str().unwrap_or_default());
+                docs.insert((kind, name.to_owned()), parse(&manifest.with_extension("").join(path))?);
+            }
+        }
+        Ok(Self(docs))
+    }
+
+    fn values(value: &Value) -> Vec<String> {
+        match value {
+            Value::Array(values) => values.iter().flat_map(Self::values).collect(),
+            Value::String(s) => vec![s.clone()],
+            other => vec![other.to_string()],
+        }
+    }
+
+    fn collect(&self, kind: &'static str, name: &str, out: &mut Config) -> Result<()> {
+        let doc = self.0.get(&(kind, name.to_owned())).ok_or(format!("No preset {name}"))?;
+        for key in ["inherits", "include"] {
+            for parent in Self::values(&doc[key]).iter().filter(|p| !p.is_empty() && *p != "null") {
+                self.collect(kind, parent, out)?;
+            }
+        }
+        for (key, value) in doc.as_object().ok_or("Not a preset")? {
+            out.insert(key.clone(), Self::values(value));
+        }
+        Ok(())
+    }
+
+    /// With the values for the nozzle that every printer has.
+    fn preset(&self, kind: &'static str, name: &str) -> Result<Config> {
+        let mut out = Config::new();
+        self.collect(kind, name, &mut out)?;
+        let list = match kind {
+            "machine" => "printer_extruder_variant",
+            "process" => "print_extruder_variant",
+            _ => "filament_extruder_variant",
+        };
+        let variants = out.get(list).cloned().unwrap_or_default();
+        if let (Some(i), n @ 2..) = (variants.iter().position(|v| v == "Direct Drive Standard"), variants.len()) {
+            for values in out.values_mut() {
+                // The limits of the machine have one for the silent mode, too.
+                if values.len() == n || values.len() == 2 * n {
+                    let each = values.len() / n;
+                    *values = values[i * each..(i + 1) * each].to_vec();
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn config(&self, [printer, process, material]: [&str; 3]) -> Result<Config> {
+        let mut out = self.preset("machine", printer)?;
+        out.append(&mut self.preset("process", process)?);
+        let mut material = self.preset("filament", material)?;
+        for key in OVERRIDES {
+            let value = material.remove(&format!("filament_{key}"));
+            if let Some(value) = value.filter(|v| v.first().is_some_and(|v| v != "nil")) {
+                out.insert(key.into(), value);
+            }
+        }
+        out.append(&mut material);
+        Ok(out)
+    }
+}
+
+/// One line of the block of settings in a listing.
+fn setting(key: &str, values: &[String], like: &str) -> String {
+    let escape = |s: &String| s.replace('\\', "\\\\").replace('\r', "\\r").replace('\n', "\\n");
+    let value = if like.starts_with('"') {
+        let quoted = values.iter().map(|v| format!("\"{}\"", escape(v).replace('"', "\\\"")));
+        quoted.collect::<Vec<_>>().join(";")
+    } else {
+        values.iter().map(escape).collect::<Vec<_>>().join(",")
+    };
+    format!("; {key} = {value}")
+}
+
+struct Variation {
+    name: String,
+    presets: [String; 3],
+    /// Ours and Studio's.
+    edits: [Vec<(String, String)>; 2],
+}
+
+impl Variation {
+    fn preset(presets: [&str; 3]) -> Self {
+        let base = [PRINTER, PROCESS, MATERIAL];
+        let differ: Vec<_> = presets.into_iter().zip(base).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
+        let name = if differ.is_empty() { "Corpus".into() } else { differ.join(" · ") };
+        Self { name, presets: presets.map(str::to_owned), edits: Default::default() }
+    }
+
+    fn edit(line: &str) -> Result<Self> {
+        let (ours, theirs) = line.split_once('|').ok_or(format!("No Studio settings in {line}"))?;
+        let edits = |text: &str| {
+            let pairs = text.split(',').map(|pair| {
+                let (key, value) = pair.split_once('=').ok_or(format!("No value in {pair}"))?;
+                Ok((key.trim().to_owned(), value.trim().to_owned()))
+            });
+            pairs.collect::<Result<Vec<_>>>()
+        };
+        Ok(Self {
+            name: ours.trim().into(),
+            presets: [PRINTER, PROCESS, MATERIAL].map(str::to_owned),
+            edits: [edits(ours)?, edits(theirs)?],
+        })
+    }
+
+    fn job(&self, registry: &Registry) -> Result<Job> {
+        let [printer, process, material] = self.presets.each_ref().map(|name| Id::new("Bambulab", name));
+        let mut job = registry.job_for(&printer, None)?;
+        job.process = process;
+        let tool = job.active_tool;
+        job.materials[tool] = material;
+        job.overrides.time_lapse = true;
+        let mut options = registry.resolve(&job)?.options;
+        for (name, value) in &self.edits[0] {
+            let on = Some(value == "1");
+            let o = &mut job.overrides;
+            match name.as_str() {
+                "Wipe" => o.wipe = on,
+                "RetractOnLayerChange" => o.retract_on_layer_change = on,
+                "ReduceInfillRetraction" => o.reduce_infill_retraction = on,
+                "DetectNarrow" => o.detect_narrow_internal_solid_infill = on,
+                "Hop" => {
+                    o.hop_strategy = Some(match value.as_str() {
+                        "Normal" => HopStrategy::Normal,
+                        "Slope" => HopStrategy::Slope,
+                        "Spiral" => HopStrategy::Spiral,
+                        _ => return Err(format!("No hop {value}")),
+                    });
+                }
+                "Plate" => {
+                    let surface = BedSurface::ALL.into_iter().find(|s| s.label() == value);
+                    o.bed_surface = Some(surface.ok_or(format!("No plate {value}"))?);
+                }
+                _ => {
+                    let key = OptionKey::ALL.into_iter().find(|key| format!("{key:?}") == *name);
+                    let key = key.ok_or(format!("No option {name}"))?;
+                    key.set(&mut options, value.parse().map_err(|_| format!("No number {value}"))?);
+                    o.capture(key, &options);
+                }
+            }
+        }
+        Ok(job)
+    }
+
+    /// The corpus' listing with the settings of this one.
+    fn listing(&self, vendor: &Vendor, base: &str) -> Result<String> {
+        let normal = vendor.config([PRINTER, PROCESS, MATERIAL])?;
+        let mut changed = vendor.config(self.presets.each_ref().map(String::as_str))?;
+        changed.retain(|key, value| normal.get(key) != Some(value));
+        changed.extend(self.edits[1].iter().map(|(k, v)| (k.clone(), vec![v.clone()])));
+        let mut found = 0;
+        let mut out = String::with_capacity(base.len());
+        for line in base.lines() {
+            let pair = line.strip_prefix("; ").and_then(|line| line.split_once(" ="));
+            match pair.and_then(|(key, old)| Some((key, changed.get(key)?, old))) {
+                Some((key, values, old)) => {
+                    found += usize::from(self.edits[1].iter().any(|(edited, _)| edited == key));
+                    out += &setting(key, values, old.trim_start());
+                }
+                None => out += line,
+            }
+            out.push('\n');
+            if line == "; CONFIG_BLOCK_END" {
+                break;
+            }
+        }
+        if found != self.edits[1].len() {
+            return Err("Studio's listing does not have all of these settings".into());
+        }
+        Ok(out)
+    }
+}
+
+pub struct Sweep<'a> {
+    pub corpus: &'a Path,
+    /// `studio-defined`
+    pub studio: &'a Path,
+    /// Cases of the corpus in place of the parts of the slicer's tests.
+    pub parts: Option<&'a str>,
+    pub only: Option<&'a str>,
+    pub write: Option<&'a Path>,
+}
+
+impl Sweep<'_> {
+    fn variations(&self, registry: &Registry) -> Result<Vec<Variation>> {
+        let mut out = vec![Variation::preset([PRINTER, PROCESS, MATERIAL])];
+        for nozzle in ["0.2", "0.4", "0.6", "0.8"] {
+            let printer = Id::new("Bambulab", &format!("Bambu Lab X1 Carbon {nozzle} nozzle"));
+            let job = registry.job_for(&printer, None)?;
+            let material = &job.materials[job.active_tool];
+            let processes = registry.processes_for(&printer).map(|id| [id, material]);
+            let materials = registry.materials_for(&printer).map(|id| [&job.process, id]);
+            let all = processes.chain(materials);
+            out.extend(all.map(|[a, b]| Variation::preset([&printer.name, &a.name, &b.name])));
+        }
+        let edits = EDITS.lines().filter(|line| !line.is_empty() && !line.starts_with('#'));
+        out.extend(edits.map(Variation::edit).collect::<Result<Vec<_>>>()?);
+        let mut names = BTreeSet::new();
+        out.retain(|v| names.insert(v.name.clone()));
+        out.retain(|v| self.only.is_none_or(|list| list.split(',').any(|w| v.name.contains(w))));
+        Ok(out)
+    }
+
+    /// What is different, if anything.
+    fn compare(&self, registry: &Registry, listing: &Path, v: &Variation, part: &Path, out: &Path) -> Result<Vec<String>> {
+        let resolved = registry.resolve(&v.job(registry)?)?;
+        let report = slice(&Slicer::default(), &plate(&resolved, part)?, &resolved, &resolved.options)?;
+        let mut problems = report.gcode.diagnostics.clone();
+        if report.plan.studio.is_none() {
+            problems.push("not Studio's order".into());
+        }
+        // Studio, too, stays below the end of the purge line with some settings.
+        let known = "Approach does not clear the end of the purge procedure";
+        let issues = &report.checks().ok_or("Missing replay")?.issues;
+        for issue in issues.iter().filter(|i| i.severity == Severity::Error && i.message != known) {
+            problems.push(format!("{} at line {} ×{}", issue.message, issue.line + 1, issue.count));
+        }
+        let gcode = out.with_extension("gcode");
+        let run = Command::new(self.studio)
+            .args(["--config".as_ref(), listing.as_os_str(), "--gcode".as_ref(), gcode.as_os_str()])
+            .args(["--threads", "1"])
+            .arg(part)
+            .output()
+            .map_err(|e| format!("{} · {e}", self.studio.display()))?;
+        if !run.status.success() {
+            let error = String::from_utf8_lossy(&run.stderr).lines().last().unwrap_or_default().to_owned();
+            return Err(format!("Studio · {error}"));
+        }
+        let theirs = String::from_utf8(read(&gcode)?).map_err(|e| e.to_string())?;
+        fs::remove_file(&gcode).map_err(|e| e.to_string())?;
+        let (ours, theirs) = (executable(report.gcode.as_str())?, executable(&theirs)?);
+        if ours != theirs {
+            problems.push(super::difference(ours, theirs));
+        }
+        if self.write.is_some() {
+            for (side, text) in [("ours", ours), ("studio", theirs)] {
+                fs::write(out.with_extension(side), text).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(problems)
+    }
+
+    pub fn run(&self) -> Result<()> {
+        let registry = registry()?;
+        let vendor = Vendor::load(&super::manifest())?;
+        let variations = self.variations(&registry)?;
+        let cases = self.corpus.join("cases");
+        let base = String::from_utf8(read(&cases.join("development-cube/reference.gcode"))?).map_err(|e| e.to_string())?;
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("../slicer/tests/studio");
+        let parts: Vec<PathBuf> = match self.parts {
+            Some(names) => names.split(',').map(|name| cases.join(name).join("part.stl")).collect(),
+            None => ["joint", "sparse", "shelf", "collar"].map(|name| tests.join(name).with_extension("stl")).into(),
+        };
+        let own = env::temp_dir().join(format!("studio-settings-{}", std::process::id()));
+        let dir = self.write.unwrap_or(&own);
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let jobs: Vec<_> = (0..variations.len()).flat_map(|v| (0..parts.len()).map(move |p| (v, p))).collect();
+        let (next, results) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| {
+                    while let Some(&(v, p)) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let out = dir.join(format!("{v:03}-{p}"));
+                        let listing = out.with_extension("settings");
+                        let outcome = variations[v].listing(&vendor, &base).and_then(|text| {
+                            fs::write(&listing, text).map_err(|e| e.to_string())?;
+                            let outcome = self.compare(&registry, &listing, &variations[v], &parts[p], &out);
+                            fs::remove_file(&listing).map_err(|e| e.to_string())?;
+                            outcome
+                        });
+                        let problems = outcome.unwrap_or_else(|e| vec![format!("failed: {e}")]);
+                        results.lock().unwrap().insert((v, p), problems);
+                    }
+                });
+            }
+        });
+        if self.write.is_none() {
+            fs::remove_dir_all(&own).map_err(|e| e.to_string())?;
+        }
+        let results = results.into_inner().unwrap();
+        let mut equal = 0;
+        for (v, variation) in variations.iter().enumerate() {
+            let bad: Vec<_> = (0..parts.len()).map(|p| (p, &results[&(v, p)])).filter(|(_, r)| !r.is_empty()).collect();
+            equal += usize::from(bad.is_empty());
+            for (p, problems) in &bad {
+                let part = parts[*p].with_extension("");
+                let part = if part.ends_with("part") { part.parent().unwrap() } else { &part };
+                let part = part.file_name().unwrap().to_string_lossy();
+                println!("{v:03}-{p} {} · {part} · {}", variation.name, problems.join(" · "));
+            }
+        }
+        println!("{equal} of {} settings equal Bambu Studio byte for byte, with {} parts each", variations.len(), parts.len());
+        if equal == variations.len() { Ok(()) } else { Err("Some settings do not match".into()) }
+    }
+}

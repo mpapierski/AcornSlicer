@@ -1,0 +1,118 @@
+# Edits of the corpus' settings that Studio has to answer in the same way:
+# our options | Studio's settings
+Walls=1 | wall_loops=1
+Walls=3 | wall_loops=3
+Walls=6 | wall_loops=6
+TopLayers=0 | top_shell_layers=0
+TopLayers=1 | top_shell_layers=1
+BottomLayers=0 | bottom_shell_layers=0
+BottomLayers=1 | bottom_shell_layers=1
+TopLayers=0, BottomLayers=0 | top_shell_layers=0, bottom_shell_layers=0
+Infill=5 | sparse_infill_density=5%
+Infill=40 | sparse_infill_density=40%
+Infill=80 | sparse_infill_density=80%
+Infill=99 | sparse_infill_density=99%
+Infill=0 | sparse_infill_density=0%
+Infill=100 | sparse_infill_density=100%
+FirstLayerHeight=0.28 | initial_layer_print_height=0.28
+FirstLayerHeight=0.1 | initial_layer_print_height=0.1
+LayerHeight=0.1 | layer_height=0.1
+LayerHeight=0.17 | layer_height=0.17
+ElephantFoot=0 | elefant_foot_compensation=0
+ElephantFoot=0.3 | elefant_foot_compensation=0.3
+AutoBrim=0 | brim_type=no_brim
+BrimGap=0 | brim_object_gap=0
+SeamGap=0 | seam_gap=0%
+SeamGap=0.12 | seam_gap=30%
+InfillOverlap=0 | infill_wall_overlap=0%
+InfillOverlap=30 | infill_wall_overlap=30%
+OuterWidth=0.5 | outer_wall_line_width=0.5
+InnerWidth=0.6 | inner_wall_line_width=0.6
+SparseWidth=0.6 | sparse_infill_line_width=0.6
+SolidWidth=0.5 | internal_solid_infill_line_width=0.5
+FirstWidth=0.4 | initial_layer_line_width=0.4, initial_layer_infill_line_width=0.4
+FirstWidth=0 | initial_layer_line_width=0, initial_layer_infill_line_width=0
+LineWidth=0.6 | line_width=0.6
+WallResolution=0.05 | resolution=0.05
+WallResolution=0.1 | resolution=0.1
+WallResolution=0.002 | resolution=0.002
+SliceClosingRadius=0.02 | slice_closing_radius=0.02
+MaxFlow=5 | filament_max_volumetric_speed=5
+Multiplier=1.05 | filament_flow_ratio=1.05
+Diameter=2.85 | filament_diameter=2.85
+
+WallSpeed=60 | outer_wall_speed=60
+InnerWallSpeed=100 | inner_wall_speed=100
+FirstLayerSpeed=20 | initial_layer_speed=20
+FirstFillSpeed=20 | initial_layer_infill_speed=20
+GapSpeed=30 | gap_infill_speed=30
+GapSpeed=0 | gap_infill_speed=0
+GapFilter=2 | filter_out_gap_fill=2
+ThinWalls=1 | detect_thin_wall=1
+SingleTopWall=0 | top_one_wall_type=not apply
+SingleTopWall=2 | top_one_wall_type=topmost
+TopAreaThreshold=0 | top_area_threshold=0%
+TopAreaThreshold=400 | top_area_threshold=400%
+MinimumSparseArea=0 | minimum_sparse_infill_area=0
+MinimumSparseArea=60 | minimum_sparse_infill_area=60
+SingleFirstWall=1 | only_one_wall_first_layer=1
+MonotonicBottom=0 | bottom_surface_pattern=zig-zag
+MonotonicSubTop=0 | sub_top_surface_pattern=zig-zag
+MonotonicTop=0 | top_surface_pattern=zig-zag
+BridgeSpeed=20 | bridge_speed=20
+OverhangWallSpeed=5 | overhang_totally_speed=5
+OverhangWallSpeed=0 | enable_overhang_speed=0
+OverhangQuarter=80 | overhang_1_4_speed=80
+OverhangHalf=0 | overhang_2_4_speed=0
+OverhangFull=0 | overhang_4_4_speed=0
+VerticalShellSpeed=100 | vertical_shell_speed=100
+TravelSpeed=200 | travel_speed=200
+DefaultAccel=5000, SparseAccel=5000 | default_acceleration=5000
+OuterAccel=0 | outer_wall_acceleration=0
+InnerAccel=3000 | inner_wall_acceleration=3000
+TopAccel=0 | top_surface_acceleration=0
+ShortTravelAccel=0 | travel_short_distance_acceleration=0
+TravelAccel=0 | travel_acceleration=0
+FirstAccel=0 | initial_layer_acceleration=0
+FirstTravelAccel=0 | initial_layer_travel_acceleration=0
+SparseAccel=3000 | sparse_infill_acceleration=3000
+
+RetractDistance=0 | retraction_length=0
+RetractDistance=2 | retraction_length=2
+RetractSpeed=20 | retraction_speed=20, deretraction_speed=20
+HopHeight=0 | z_hop=0
+HopHeight=1 | z_hop=1
+HopHeight=0.2 | z_hop=0.2
+HopHeight=0.1 | z_hop=0.1
+HopAbove=2 | retract_lift_above=2
+HopBelow=2 | retract_lift_below=2
+Hop=Normal | z_hop_types=Normal Lift
+Hop=Slope | z_hop_types=Slope Lift
+Hop=Spiral | z_hop_types=Spiral Lift
+Wipe=0 | wipe=0
+WipeDistance=0 | wipe_distance=0
+WipeDistance=8 | wipe_distance=8
+BeforeWipe=70 | retract_before_wipe=70%
+BeforeWipe=100 | retract_before_wipe=100%
+MinTravel=0 | retraction_minimum_travel=0
+MinTravel=20 | retraction_minimum_travel=20
+RetractOnLayerChange=0 | retract_when_changing_layer=0
+RetractOnLayerChange=0, HopHeight=0 | retract_when_changing_layer=0, z_hop=0
+RetractOnLayerChange=0, Wipe=0 | retract_when_changing_layer=0, wipe=0
+RetractOnLayerChange=0, HopAbove=1 | retract_when_changing_layer=0, retract_lift_above=1
+RetractOnLayerChange=0, RetractDistance=0 | retract_when_changing_layer=0, retraction_length=0
+ReduceInfillRetraction=0 | reduce_infill_retraction_mode=Disabled
+DetectNarrow=0 | detect_narrow_internal_solid_infill=0
+
+MinLayerTime=0 | slow_down_layer_time=0
+MinLayerTime=30 | slow_down_layer_time=30
+MinPrintSpeed=5 | slow_down_min_speed=5
+MinPrintSpeed=60 | slow_down_min_speed=60
+FanMin=20, FanMax=60 | fan_min_speed=20, fan_max_speed=60
+FanMin=30, FanThreshold=30, MinLayerTime=8 | fan_min_speed=30, fan_cooling_layer_time=30, slow_down_layer_time=8
+FirstFanLayers=3, FirstFan=30 | close_fan_the_first_x_layers=3, first_x_layer_part_fan_speed=30
+FirstFanLayers=0 | close_fan_the_first_x_layers=0
+AuxiliaryFan=30, AuxiliaryOffLayers=3 | additional_cooling_fan_speed=30, close_additional_fan_first_x_layers=3
+FirstNozzle=230 | nozzle_temperature_initial_layer=230
+FirstBed=65 | textured_plate_temp_initial_layer=65
+Plate=High Temp Plate | curr_bed_type=High Temp Plate
