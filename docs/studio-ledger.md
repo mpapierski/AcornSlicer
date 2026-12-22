@@ -52,20 +52,29 @@ file again.
   crossings in points that it has already freed. In shells of more than 128
   points the result depends on a memory address and changes from run to
   run. Ours is always the same.
+- **Turned parts.** If the outline of a part, made 1 mm wider all around, is
+  more than 2 mm longer than the bed, Studio also tries the part turned, with
+  the smallest box around it upright. It keeps that if the part then comes
+  closer to the corner of the bed. Sharp corners get more than 1 mm wider, so
+  it can happen to parts some tenths of a millimetre shorter than the bed,
+  which would fit as they are. `arrange::place` gives Studio's angle and
+  offset, but an object on our plate has no angle. It stays as it is, in the
+  middle of the bed. One that only fits turned counts as too large.
 - **Corners of a part.** Studio's arranger takes them from the convex hull by
   Qhull, which rounds and then merges what is flat. Ours has Qhull's limits
-  for flat, but computes the sides exactly. A corner that stands out by
-  about 1e-13 mm could be one for only one of them. On the fixtures and some
-  2,100 other parts, most of them turned or scaled, both have the same.
+  for flat, but computes the sides exactly. On the fixtures and 1,108 other
+  parts, most of them turned or scaled, both have the same corners. On 112 of
+  44,000 rounded bodies made for this they do not, by corners that stand out
+  by less than 1e-6 mm. All of these still go to the same place, but such a
+  corner could move a part by one unit of 1e-5 mm.
 - **Sums of layer heights.** Studio interpolates each height along a profile,
   which can change the last bit of a `print_z` if the first layer has another
   height than the rest. No printed digit shows it.
-- **Several parts.** Studio's arranger is ported for one part in a print by
-  layers: the search, the excluded areas and the last alignment. It does not
-  turn a part, which Studio tries if one is too long for the bed or the
-  printer moves the bed in Y. Nor does it know the smaller bed of a print by
-  objects, with a skirt or with supports, or `best_object_pos`. More parts go
-  on our own grid.
+- **Several parts.** Studio's arranger is ported for one part on a rectangular
+  bed that starts at 0, in a print by layers. Missing are round and polygonal
+  beds, the smaller bed of a print by objects, with a skirt or with supports,
+  `best_object_pos`, and the turning of long parts for a printer that moves
+  the bed in Y. More parts go on our own grid.
 - **Fan for overhangs.** We import the threshold from which the fan turns up,
   which decides how a layer slows down, but not the fan's speed. With Bambu PLA
   Basic the fan already runs at 100%, and Studio writes nothing. For a material

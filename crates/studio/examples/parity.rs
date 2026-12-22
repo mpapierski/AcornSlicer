@@ -927,8 +927,8 @@ fn main() {
         let surface = mesh.surface();
         let excluded = [[0., 0.], [18., 0.], [18., 28.], [0., 28.]];
         let bed = studio::arrange::Bed { size: [256.; 2], excluded: &excluded };
-        let placed = studio::arrange::center(&surface.vertices, [x, y], bed);
-        let [u, v] = placed.unwrap().map(studio::scale);
+        let placed = studio::arrange::place(&surface.vertices, [x, y], bed).unwrap();
+        let [u, v] = placed.offset.map(studio::scale);
         let ours = clipper6::Point { x: u as i32, y: v as i32 };
         let object = dump.at("object", "object", -1).unwrap();
         let theirs = polygon(&serde_json::json!([object["shift"]])).points[0];
@@ -937,7 +937,8 @@ fn main() {
         if ours != theirs {
             eprintln!("{} placement: {ours:?}, Studio {theirs:?}", report.case);
         }
-        report.check("placement", 0, ours == theirs);
+        // We do not turn the slices of a part.
+        report.check("placement", 0, ours == theirs && placed.angle == 0.);
     }
     if report.wants("slice_loops") {
         let bytes = std::fs::read(std::env::var("PART").unwrap()).unwrap();

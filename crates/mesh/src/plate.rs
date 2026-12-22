@@ -26,7 +26,9 @@ impl PlateObject {
         self.local_bounds.translated(self.offset.map(|mm| mm as f32))
     }
 
-    /// Where Studio's arranger puts this object if it is alone on the bed.
+    /// Where Studio's arranger puts this object if it is alone on the bed. Studio also turns
+    /// some that are about as long as the bed (`studio::arrange::place`), but an object has no
+    /// angle.
     fn centered(&self, bed: Bed) -> Option<[f64; 2]> {
         let frame = ObjectFrame::new(self.local_bounds);
         let [x, y, _] = frame.center();
@@ -139,7 +141,9 @@ impl Plate {
         if n == 0 {
             return;
         }
-        let bed = Bed { size: self.bed_size.map(f64::from), excluded: &self.excluded };
+        // Beds are whole micrometres, which an `f32` need not hold.
+        let size = self.bed_size.map(|mm| (f64::from(mm) * 1000.).round() / 1000.);
+        let bed = Bed { size, excluded: &self.excluded };
         if let [object] = &mut self.objects[..]
             && let Some([x, y]) = object.centered(bed)
         {
@@ -207,6 +211,14 @@ mod tests {
         assert_eq!(b.min[2], 0.0);
         // As Studio puts it on such a bed.
         assert_eq!(plate.get(id).unwrap().offset[..2], [100.00000000000001; 2]);
+    }
+
+    /// The offset comes from Bambu Studio 02.09.02.62.
+    #[test]
+    fn centres_on_a_bed_that_a_float_cannot_hold() {
+        let mut plate = Plate::new([168.9, 391.3]);
+        let id = plate.add("cube", Mesh::cuboid([0.; 3], [10.; 3])).unwrap();
+        assert_eq!(plate.get(id).unwrap().offset[..2], [79.45001, 190.65001]);
     }
 
     #[test]
