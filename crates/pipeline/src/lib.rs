@@ -160,14 +160,14 @@ impl Node {
     }
 
     /// The immediate inputs of one run, each with the layer that it reads, or None for all.
-    fn reads(&self, layer: Option<LayerId>) -> Vec<(&Self, Option<LayerId>)> {
+    /// No schedule has more layers than `count`.
+    fn reads(&self, layer: Option<LayerId>, count: usize) -> Vec<(&Self, Option<LayerId>)> {
         let layers: Vec<_> = match (self.dependency, layer) {
             (Dependency::SameLayer | Dependency::Shared, _) => vec![layer],
             (Dependency::At(id), _) => vec![Some(id)],
             (Dependency::Scan, Some(id)) => (0..=id.0).map(|i| Some(LayerId(i))).collect(),
             (Dependency::Window(spec), Some(id)) => {
-                let near = spec.offsets().filter_map(|by| id.0.checked_add_signed(by as isize));
-                near.map(|i| Some(LayerId(i))).collect()
+                spec.inputs(id, count).map(|i| Some(LayerId(i))).collect()
             }
             _ => vec![None],
         };
@@ -313,6 +313,7 @@ impl Engine {
             events,
             layers: run.layers.into_inner().unwrap(),
             outputs: run.outputs.into_inner().unwrap(),
+            visited: OnceLock::new(),
         })
     }
 }
@@ -392,7 +393,15 @@ pub struct Evaluation<T> {
     stats: HashMap<u64, StageStats>,
     layers: HashMap<Address, Slot>,
     outputs: HashMap<u64, Erased>,
+    visited: OnceLock<Visited>,
 }
+
+/// The layers of each node that were read or ran, and how many layers there are at most.
+struct Visited {
+    layers: HashMap<u64, Vec<LayerId>>,
+    count: usize,
+}
+
 impl<T> Evaluation<T> {
     pub fn stage_stats(&self) -> impl Iterator<Item = &StageStats> {
         self.stats.values()
@@ -405,25 +414,40 @@ impl<T> Evaluation<T> {
         self.events.get(&node.address(layer))
     }
 
+    fn visited(&self) -> &Visited {
+        self.visited.get_or_init(|| {
+            let mut layers: HashMap<u64, Vec<LayerId>> = HashMap::new();
+            let ran = self.events.keys().filter(|run| !self.layers.contains_key(run));
+            let read = self.layers.keys().chain(ran);
+            for (node, layer) in read.filter_map(|run| Some((run.node, run.layer?))) {
+                layers.entry(node).or_default().push(layer);
+            }
+            let count = layers.values().flatten().map(|layer| layer.0 + 1).max().unwrap_or(0);
+            Visited { layers, count }
+        })
+    }
+
     /// The runs of stages whose outputs a run of this node reads. Projections have no runs of
-    /// their own, so those behind them count.
+    /// their own, so those behind them count. What reads the heights of layers counts as
+    /// reading the layers.
     pub fn sources(&self, node: &Node, layer: Option<LayerId>) -> Vec<Address> {
-        let mut runs: HashMap<u64, Vec<Address>> = HashMap::new();
-        for &address in self.events.keys() {
-            runs.entry(address.node).or_default().push(address);
-        }
+        let Visited { layers, count } = self.visited();
         let (mut out, mut seen) = (Vec::new(), HashSet::new());
-        let mut open = node.reads(layer);
+        let mut open = node.reads(layer, *count);
         while let Some((node, layer)) = open.pop() {
-            if !seen.insert(node.address(layer)) {
+            let whole = node.address(None);
+            let address = if self.events.contains_key(&whole) { whole } else { node.address(layer) };
+            if !seen.insert(address) {
                 continue;
             }
-            let known = out.len();
-            let all = runs.get(&node.id).into_iter().flatten();
-            out.extend(all.filter(|run| layer.is_none() || run.layer == layer));
-            if out.len() == known {
-                open.extend(node.reads(layer));
+            if self.events.contains_key(&address) {
+                out.push(address);
+            } else if let (None, Some(layers)) = (layer, layers.get(&node.id)) {
+                open.extend(layers.iter().map(|&layer| (node, Some(layer))));
+            } else if self.layers.contains_key(&address) || self.outputs.contains_key(&node.id) {
+                open.extend(node.reads(layer, *count));
             }
+            // Nobody asked for the rest. An object can have fewer layers than another.
         }
         out
     }

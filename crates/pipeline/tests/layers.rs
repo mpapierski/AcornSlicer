@@ -93,6 +93,94 @@ fn sources_are_the_runs_behind_projections() {
     assert!(run.sources(&doubles.node, Some(LayerId(4))).is_empty());
 }
 
+/// All layers, or numbers, from one run.
+#[derive(Hash)]
+struct Stack;
+impl Stage for Stack {
+    type Input = i32;
+    type Output = LayerStack<i32>;
+    const NAME: &'static str = "Stack";
+    fn settings(&self) -> String {
+        String::new()
+    }
+    fn run(&self, n: &i32) -> Result<LayerStack<i32>> {
+        let schedule = LayerSchedule::new((1..=*n as u64).collect())?;
+        LayerStack::new(schedule, (0..*n).map(Artifact::new).collect())
+    }
+    fn bytes(_: &LayerStack<i32>) -> usize {
+        4
+    }
+}
+
+#[test]
+fn sources_are_exact_at_the_top_and_for_whole_inputs() {
+    let engine = Engine::new(1 << 20);
+    let stack = Port::source("Count", Artifact::new(5)).then(Stack);
+    let doubles = stack.layers().map(Double);
+    let layer = |node: &pipeline::Node, i| node.address(Some(LayerId(i)));
+    for offsets in [-1..=1, -1..=i32::MAX] {
+        let sums = doubles.window(offsets, Boundary::Empty).unwrap().map(Sum);
+        let run = engine.evaluate(&sums.all(), &ACTIVE).unwrap();
+        // Nothing is above the last layer, not even the stage that made all layers.
+        let mut found = run.sources(&sums.node, Some(LayerId(4)));
+        found.sort_by_key(|address| address.layer);
+        assert_eq!(found, [layer(&doubles.node, 3), layer(&doubles.node, 4)]);
+    }
+    let run = engine.evaluate(&doubles.all(), &ACTIVE).unwrap();
+    assert_eq!(run.sources(&doubles.node, Some(LayerId(4))), [stack.node.address(None)]);
+
+    // Only the first layer has a run of its own. The others are still those of the input.
+    let changed = doubles.map_first_only(Double);
+    let all = changed.all();
+    let run = engine.evaluate(&all, &ACTIVE).unwrap();
+    let mut found = run.sources(&all.node, None);
+    found.sort_by_key(|address| (address.node, address.layer));
+    let mut expected: Vec<_> = (1..5).map(|i| layer(&doubles.node, i)).collect();
+    expected.push(layer(&changed.node, 0));
+    assert_eq!(found, expected);
+
+    // Each step of a scan reads the one run that made all items.
+    let items = Port::source("Count", Artifact::new(4)).then(Items);
+    let sums = items.scan_items(0, Add, |sum| *sum);
+    let run = engine.evaluate(&sums, &ACTIVE).unwrap();
+    assert_eq!(run.sources(&sums.node, Some(LayerId(3))), [items.node.address(None)]);
+}
+
+/// Numbers that are not layers.
+#[derive(Hash)]
+struct Items;
+impl Stage for Items {
+    type Input = i32;
+    type Output = Vec<Artifact<i32>>;
+    const NAME: &'static str = "Items";
+    fn settings(&self) -> String {
+        String::new()
+    }
+    fn run(&self, n: &i32) -> Result<Vec<Artifact<i32>>> {
+        Ok((0..*n).map(Artifact::new).collect())
+    }
+    fn bytes(_: &Vec<Artifact<i32>>) -> usize {
+        4
+    }
+}
+
+#[derive(Hash)]
+struct Add;
+impl Stage for Add {
+    type Input = (Artifact<i32>, Artifact<i32>);
+    type Output = i32;
+    const NAME: &'static str = "Add";
+    fn settings(&self) -> String {
+        String::new()
+    }
+    fn run(&self, (a, b): &Self::Input) -> Result<i32> {
+        Ok(**a + **b)
+    }
+    fn bytes(_: &i32) -> usize {
+        4
+    }
+}
+
 #[test]
 fn one_requested_output_only_pulls_its_window() {
     let engine = Engine::new(1 << 20);
