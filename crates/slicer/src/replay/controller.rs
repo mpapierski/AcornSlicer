@@ -2,8 +2,8 @@
 //! transitions. Advance the move index from parsed XYZ words independently
 //! of the emitter's command, motion and E-only indices.
 use super::{
-    Blocks, Checks, Gcode, HookKind, Instruction, Issue, Parsed, Plan, Section, Severity,
-    language::Control, section,
+    Blocks, Checks, Frame, Gcode, HookKind, Instruction, Issue, Parsed, Plan, Section, Severity,
+    language::Control, nm, section,
 };
 use crate::{AccelerationPlan, AxisLimits, ControllerLimits};
 use pipeline::{Artifact, Port, Result, Stage};
@@ -23,8 +23,12 @@ pub struct Observed {
     startup: Vec<(usize, u32)>,
     approach: Vec<(usize, u32)>,
     changes: Vec<(usize, usize, u32)>,
+    /// After the last path.
+    departure: Vec<(usize, u32)>,
     unexpected: Vec<usize>,
     moves: usize,
+    /// Lines with axis words that do not move the nozzle.
+    still: Vec<usize>,
     first: Option<usize>,
     // Largest E-only feed commanded during transfer or model motion.
     e_feed: (u64, usize),
@@ -56,9 +60,10 @@ impl Stage for Observe {
     }
     fn bytes(o: &Observed) -> usize {
         o.setup.capacity() * size_of::<(usize, Control)>()
-            + (o.startup.capacity() + o.approach.capacity()) * size_of::<(usize, u32)>()
+            + (o.startup.capacity() + o.approach.capacity() + o.departure.capacity())
+                * size_of::<(usize, u32)>()
             + o.changes.capacity() * size_of::<(usize, usize, u32)>()
-            + o.unexpected.capacity() * size_of::<usize>()
+            + (o.unexpected.capacity() + o.still.capacity()) * size_of::<usize>()
     }
 }
 
@@ -70,13 +75,20 @@ fn observe((code, blocks): &(Artifact<Gcode>, Artifact<Blocks<Parsed>>)) -> Obse
     let mut base = 0;
     let mut started = false;
     let mut feed = None;
+    // The body and the way to it have absolute positions.
+    let mut at_nm = [None; 3];
     for block in blocks.iter() {
         let kind = section(code, base);
         started |= matches!(kind, Section::Hook(_));
         for (i, op) in block.instructions.iter().enumerate() {
             let at = base + i;
+            let mut moved = false;
             if let Instruction::Linear { motion, .. } | Instruction::Arc { motion, .. } = op {
                 feed = motion.feed.or(feed);
+                if matches!(kind, Section::Body | Section::Event(_)) {
+                    let to = std::array::from_fn(|i| motion.xyz[i].map(nm).or(at_nm[i]));
+                    moved = std::mem::replace(&mut at_nm, to) != to;
+                }
             }
             match op {
                 Instruction::Control(c) => match (kind, *c) {
@@ -90,11 +102,18 @@ fn observe((code, blocks): &(Artifact<Gcode>, Artifact<Blocks<Parsed>>)) -> Obse
                     (Section::Body, Control::SharedAcceleration(s)) => {
                         result.changes.push((at, result.moves, s))
                     }
+                    (Section::Frame(Frame::Departure), Control::SharedAcceleration(s)) => {
+                        result.departure.push((at, s))
+                    }
                     _ => result.unexpected.push(at),
                 },
-                Instruction::Linear { motion, .. } if matches!(kind, Section::Body | Section::Event(_)) => {
+                Instruction::Linear { motion, .. }
+                    if matches!(kind, Section::Body | Section::Event(_) | Section::Frame(_)) =>
+                {
                     if motion.xyz.iter().any(Option::is_some) {
-                        if kind == Section::Body {
+                        if kind == Section::Body && !moved {
+                            result.still.push(at);
+                        } else if kind == Section::Body {
                             result.moves += 1;
                             result.first.get_or_insert(at);
                         }
@@ -130,8 +149,9 @@ fn observe((code, blocks): &(Artifact<Gcode>, Artifact<Blocks<Parsed>>)) -> Obse
 
 #[derive(Hash)]
 struct Audit {
-    /// Studio leaves out a feed in the same whole mm/min as the last.
-    whole_feeds: bool,
+    /// Studio leaves out a feed in the same whole mm/min as the last, and has lines that are
+    /// too short for their decimals.
+    native: bool,
     axes: AxisLimits,
     controller: Option<ControllerLimits>,
 }
@@ -176,7 +196,7 @@ impl Stage for Audit {
                     "X1C machine limit preamble differs from profile",
                 );
             }
-            let slack = if self.whole_feeds { 999 } else { 0 };
+            let slack = if self.native { 999 } else { 0 };
             if trace.e_feed.0 > u64::from(c.e_velocity_mm_s) * 60000 + slack {
                 errors.note(
                     trace.e_feed.1,
@@ -193,7 +213,8 @@ impl Stage for Audit {
                     );
                 }
             }
-            for &(line, _, value) in &trace.changes {
+            let body = trace.changes.iter().map(|&(line, _, value)| (line, value));
+            for (line, value) in body.chain(trace.departure.iter().copied()) {
                 if value > c.print_mm_s2 {
                     errors.note(line, Severity::Error, "Body acceleration exceeds machine maximum");
                 }
@@ -204,6 +225,9 @@ impl Stage for Audit {
                 Severity::Error,
                 "X1C machine limit settings are incomplete",
             );
+        }
+        for &line in trace.still.iter().filter(|_| !self.native) {
+            errors.note(line, Severity::Error, "Line without motion");
         }
         for &line in &trace.unexpected {
             errors.note(
@@ -269,7 +293,7 @@ pub(super) fn attach(plan: &Plan, words: &Port<Observed>) -> Option<Port<Control
     let rates = &plan.acceleration.as_ref()?.plan;
     let profile = plan.planning.profile;
     Some(words.zip(rates).then(Audit {
-        whole_feeds: plan.studio.is_some(),
+        native: plan.studio.is_some(),
         axes: profile.axes,
         controller: profile.controller,
     }))

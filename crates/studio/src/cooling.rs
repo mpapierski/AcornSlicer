@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-//! Slows layers down that would not cool: Bambu Studio v02.09.02.62,
-//! src/libslic3r/GCode/GCodeEditor.cpp (`parse_layer_gcode()`) and GCode/CoolingBuffer.cpp
-//! (`calculate_layer_slowdown()` for one extruder; Prusa Research, Bambu Lab and contributors).
+//! Slows layers down that would not cool, and writes them: Bambu Studio v02.09.02.62,
+//! src/libslic3r/GCode/GCodeEditor.cpp (`parse_layer_gcode()` and `write_layer_gcode()`) and
+//! GCode/CoolingBuffer.cpp (`calculate_layer_slowdown()` for one extruder; Prusa Research, Bambu
+//! Lab and contributors).
 //!
 //! Studio reads its own G-code back, so lengths and times are those of the rounded numbers, in
 //! single precision.
-use crate::motion::{Axes, Command};
+use crate::motion::{Axes, Command, Pace, Word};
 use clipper6::EPSILON;
 use clipper6::sort::std_sort;
 use std::f64::consts::PI;
+use std::fmt::Write;
+use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -16,6 +19,33 @@ pub struct Settings {
     pub layer_time: f32,
     /// `slow_down_min_speed`, in mm/s. Zero for any.
     pub slowest: f32,
+}
+
+/// The part fan after the first layers: `change_extruder_set_fan()`, for filaments that keep it
+/// running (`reduce_fan_stop_start_freq`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fan {
+    /// `fan_min_speed` and `fan_max_speed`, in percent.
+    pub slowest: u32,
+    pub fastest: u32,
+    /// `slow_down_layer_time` and `fan_cooling_layer_time`, in seconds.
+    pub short: f32,
+    pub long: f32,
+}
+
+impl Fan {
+    #[must_use]
+    pub fn percent(&self, layer_time: f32) -> u32 {
+        if layer_time < self.short {
+            self.fastest
+        } else if layer_time < self.long {
+            let t = f64::from((layer_time - self.short) / (self.long - self.short));
+            let percent = t * f64::from(self.slowest) + (1. - t) * f64::from(self.fastest);
+            (percent.floor() + 0.5) as u32
+        } else {
+            self.slowest
+        }
+    }
 }
 
 /// `CoolingLine`: a line, or a path that may slow down with all its lines.
@@ -37,12 +67,30 @@ impl Timed {
 }
 
 /// `GCodeEditor`: where the lines before a layer left the nozzle, as text says.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Editor {
-    settings: Settings,
     at: [f32; 3],
     /// Of the last line that moved it. Studio takes it for the length of lines without moves.
     filament: f32,
     feed: f32,
+}
+
+impl Hash for Editor {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        let [x, y, z] = self.at;
+        [x, y, z, self.filament, self.feed].map(f32::to_bits).hash(h);
+    }
+}
+
+/// A layer after the cooling.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cooled {
+    /// The F of every `Command::Speed`, in mm/min.
+    pub speeds: Vec<f64>,
+    /// How long it takes, which decides on the fan.
+    pub seconds: f32,
+    /// Commands with a speed that neither move the nozzle nor any filament.
+    still: Vec<usize>,
 }
 
 /// `atof()` of a number that was written with the given count of decimals.
@@ -54,30 +102,39 @@ fn read(value: f64, digits: i32) -> f32 {
 impl Editor {
     /// `travel_speed` is in mm/s.
     #[must_use]
-    pub fn new(settings: Settings, travel_speed: f64) -> Self {
-        Self { settings, at: [0.; 3], filament: 0., feed: travel_speed as f32 }
+    pub fn new(travel_speed: f64) -> Self {
+        Self { at: [0.; 3], filament: 0., feed: travel_speed as f32 }
     }
 
-    /// The F of every `Command::Speed` of a layer, in mm/min.
-    pub fn layer(&mut self, commands: &[Command]) -> Vec<f64> {
+    pub fn layer(&mut self, commands: &[Command], settings: &Settings) -> Cooled {
         let mut speeds = Vec::new();
+        let mut still = Vec::new();
         let mut lines: Vec<Timed> = Vec::new();
         // The path that takes the times of its lines.
         let mut path: Option<usize> = None;
-        for command in commands {
+        for (i, command) in commands.iter().enumerate() {
             let from = self.at;
             let mut arc = None;
             let mut paced = None;
+            let sets_speed = !matches!(command, Command::Line { .. } | Command::Arc { .. });
             match *command {
-                Command::Acceleration(_) => continue,
+                Command::Layer { .. }
+                | Command::Mark(_)
+                | Command::Object(_)
+                | Command::Role(_)
+                | Command::Width(_)
+                | Command::Height(_)
+                | Command::SlowStart
+                | Command::SlowEnd
+                | Command::Acceleration(_) => continue,
                 Command::WipeStart | Command::WipeEnd => {
                     path = None;
                     continue;
                 }
-                Command::Speed { speed, paced: slows } => {
+                Command::Speed { speed, pace } => {
                     self.feed = read(speed, 3) / 60.;
                     path = None;
-                    paced = slows.then_some(speeds.len());
+                    paced = (pace == Pace::Adjustable).then_some(speeds.len());
                     speeds.push(speed);
                 }
                 Command::Travel { to, axes, speed } => {
@@ -112,10 +169,13 @@ impl Editor {
                 }
             }
             let length = self.length(from, arc);
+            if sets_speed && length == 0. {
+                still.push(i);
+            }
             let time = if length > 0. && self.feed != 0. { length / self.feed } else { 0. };
             let mut longest = time;
             if paced.is_some() || path.is_some() {
-                let slowest = self.settings.slowest;
+                let slowest = settings.slowest;
                 longest = if slowest == 0. { f32::MAX } else { time.max(length / slowest) };
             }
             if let Some(path) = path {
@@ -130,12 +190,12 @@ impl Editor {
             path = paced.map(|_| lines.len());
             lines.push(Timed { speed: paced, length, feed: self.feed, time, longest, slowed: false });
         }
-        self.slow_down(&mut lines);
+        let seconds = settings.slow_down(&mut lines);
         for line in lines.iter().filter(|line| line.slowed) {
             let feed = 60_f64.mul_add(line.feed.into(), 0.5).floor();
             speeds[line.speed.expect("only paths slow down")] = feed;
         }
-        speeds
+        Cooled { speeds, seconds, still }
     }
 
     fn length(&self, from: [f32; 3], arc: Option<([f64; 2], bool)>) -> f32 {
@@ -150,10 +210,12 @@ impl Editor {
         let squared = by[2].mul_add(by[2], flat);
         if squared > 0. { squared.sqrt() } else { self.filament.abs() }
     }
+}
 
-    /// `calculate_layer_slowdown()`
-    fn slow_down(&self, lines: &mut [Timed]) {
-        let Settings { layer_time, slowest } = self.settings;
+impl Settings {
+    /// `calculate_layer_slowdown()`: returns the time that the layer takes.
+    fn slow_down(&self, lines: &mut [Timed]) -> f32 {
+        let Self { layer_time, slowest } = *self;
         let total: f32 = lines.iter().map(|line| line.time).sum();
         let longest = |line: &Timed| if line.adjustable() { line.longest } else { line.time };
         let endless = lines.iter().any(|line| longest(line) == f32::MAX);
@@ -163,8 +225,9 @@ impl Editor {
             (x, _) => x,
         });
         let target = layer_time * 1.001;
+        let elapsed = |lines: &[Timed]| lines.iter().map(|line| line.time).sum();
         if total > target {
-            return;
+            return elapsed(lines);
         }
         let count = lines.iter().take_while(|line| line.adjustable()).count();
         let paths = &mut lines[..count];
@@ -177,6 +240,75 @@ impl Editor {
                 path.feed = path.length / path.time;
             }
         }
+        elapsed(lines)
+    }
+}
+
+/// A layer as text. Marks that something else replaces are empty lines without an end.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Text {
+    pub text: String,
+    /// The command that wrote each line, and where the line ends.
+    pub lines: Vec<(u32, u32)>,
+}
+
+impl Cooled {
+    /// `write_layer_gcode()`: leaves speeds out that do not change, as far as Studio does.
+    pub fn write(&self, commands: &[Command]) -> Text {
+        let mut out = Text::default();
+        let mut speeds = self.speeds.iter();
+        let mut still = self.still.iter().copied().peekable();
+        // Studio starts over on every layer, and looks at whole numbers only.
+        let mut now = 0;
+        let mut line = String::new();
+        for (i, command) in commands.iter().enumerate() {
+            let is_still = still.next_if_eq(&i).is_some();
+            let mut command = *command;
+            let speed = match &mut command {
+                Command::Speed { speed, .. } => {
+                    *speed = *speeds.next().expect("a speed for each command that sets one");
+                    Some(*speed)
+                }
+                Command::Travel { speed, .. }
+                | Command::Spiral { speed, .. }
+                | Command::Filament { speed, .. } => Some(*speed),
+                _ => None,
+            };
+            line.clear();
+            write!(line, "{command}").expect("text");
+            let mut written = true;
+            if let Some(speed) = speed {
+                let whole = (speed * 1000.).round() as i64 / 1000;
+                let repeats = std::mem::replace(&mut now, whole) == whole;
+                let pace = if let Command::Speed { pace, .. } = command { Some(pace) } else { None };
+                if repeats {
+                    written = !is_still && !matches!(pace, Some(Pace::Adjustable | Pace::Fixed));
+                    let word = Word('F', speed, 3).to_string();
+                    line.truncate(line.len() - word.len());
+                    line.truncate(line.trim_end().len());
+                    if pace.is_some() {
+                        line.clear();
+                    }
+                }
+                if pace == Some(Pace::Marked) {
+                    line.push_str(";_EXTRUDE_SET_SPEED");
+                }
+            }
+            if !written {
+                continue;
+            }
+            let replaced = matches!(command, Command::Mark(_)) && line.is_empty();
+            if replaced {
+                out.lines.push((i as u32, out.text.len() as u32));
+                continue;
+            }
+            for line in line.split('\n') {
+                out.text.push_str(line);
+                out.text.push('\n');
+                out.lines.push((i as u32, out.text.len() as u32));
+            }
+        }
+        out
     }
 }
 

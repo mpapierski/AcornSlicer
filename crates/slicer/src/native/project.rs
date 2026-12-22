@@ -77,7 +77,8 @@ fn millimetres(a: clipper6::Point, b: clipper6::Point) -> f64 {
 }
 
 /// The edges of a stroke that are not empty in micrometres, between the points that the
-/// G-code writer prints. The material of the others goes to their neighbours.
+/// G-code writer prints. Studio has lines for the others, but they do not move and are too
+/// short to count. Within an arc they go to its other edges.
 fn edges<'a>(stroke: &'a Stroke, grid: &Grid) -> Vec<Edge<'a>> {
     let mut out: Vec<Edge> = Vec::new();
     let mut lost = 0.;
@@ -113,6 +114,7 @@ fn edges<'a>(stroke: &'a Stroke, grid: &Grid) -> Vec<Edge<'a>> {
                 let over = i > fit.start + 1 && Some(at) == end;
                 if at == to || over {
                     match out[started..].last_mut() {
+                        _ if fit.arc.is_none() => {}
                         Some(before) => before.volume += volume,
                         None => lost += volume,
                     }

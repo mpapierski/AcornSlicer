@@ -39,7 +39,7 @@ mod cooling;
 pub use cooling::{CoolingAtFloor, CoolingPlan, LayerControl, LayerTime, SlowdownSettings};
 mod gcode;
 pub mod replay;
-pub use gcode::{Dialect, Firmware, Gcode, GcodeStyle, ProcedureLine, ProgressUpdate, ViewerTags};
+pub use gcode::{Dialect, Firmware, Frame, Gcode, GcodeStyle, ProcedureLine, ProgressUpdate, ViewerTags};
 mod footprint;
 mod layout;
 pub use layout::{Contact, PlateLayout};
@@ -609,6 +609,16 @@ pub struct StudioStages {
     pub speeds: Arc<Node>,
 }
 
+/// The layers that Studio's algorithms wrote, for a listing with the printer's procedures.
+pub(crate) struct WrittenLayers {
+    lines: Port<gcode::Written>,
+    marks: Port<Vec<native::LayerMarks>>,
+    /// How long Studio expects each layer to take.
+    seconds: Port<Vec<cooling::Seconds>>,
+    /// Size of the bed.
+    bed_um: [i64; 2],
+}
+
 /// What the plate takes from an object.
 pub(crate) struct ObjectPaths {
     features: Port<Features>,
@@ -631,6 +641,8 @@ pub struct Plan {
     pub replay: Option<replay::ReplayPlan>,
     /// Bambu Studio's algorithms for the whole plate, from brims to the speeds of paths.
     pub studio: Option<StudioStages>,
+    /// What only a listing with Studio's own lines needs.
+    pub(crate) written: Option<WrittenLayers>,
     pub procedures: Option<procedures::ProcedurePlan>,
     pub composition: Option<procedures::CompositionPlan>,
     runs: Port<Vec<LayerRun>>,
@@ -2040,8 +2052,8 @@ impl Slicer {
         });
         let deposits = assembled.zip(&schedule).then(planning::PlaceDeposits);
         let gaps = deposits.select("Transfer gaps", |p| &p.gaps);
-        let moves = travels
-            .map(|t| t.moves(&route, &placements, &deposits, &planning, plate.bed_size));
+        let bed_um = plate.bed_size.map(|mm| (f64::from(mm) * 1000.).round() as i64);
+        let moves = travels.map(|t| t.moves(&route, &placements, &deposits, &planning, bed_um));
         let transfer_policy = match &moves {
             Some(moves) => {
                 let mut keys = vec![RetractDistance, RetractSpeed, MinTravel];
@@ -2148,23 +2160,35 @@ impl Slicer {
             planning.travel == Travel::Direct && branches.iter().any(|b| b.top_raster.is_some());
         // Studio's paths have their speeds before and after the slowdown for cooling.
         let mut studio = None;
+        let mut written = None;
         let paces = moves.as_ref().map(|moves| {
-            let pace = route.zip(&moves.select("Script", |m| &m.script)).then(native::Pace {
+            let script = moves.select("Script", |m| &m.script);
+            let pace = native::Pace {
                 speed: planning.machine.speed,
                 slowdown: planning.job.slowdown,
                 extrusion: planning.machine.extrusion,
-            });
-            reads.bind(&pace.node, [MinLayerTime, MinPrintSpeed, Diameter, Multiplier]);
+            }
+            .build(&route, &script);
+            reads.bind(&pace.layers.node, [MinLayerTime, MinPrintSpeed, Diameter, Multiplier]);
             studio = Some(StudioStages {
                 brims: brims.node.clone(),
                 order: route.node.clone(),
                 travels: moves.node.clone(),
-                speeds: pace.node.clone(),
+                speeds: pace.layers.node.clone(),
             });
+            let done = moves.select("Finished moves", |m| &m.done);
+            let lines = script.zip(&done).zip(&pace.layers).derive("Written layers", |(script, layers)| {
+                gcode::Written {
+                    script: script.0.clone(),
+                    done: script.1.clone(),
+                    layers: layers.clone(),
+                }
+            });
+            let marks = moves.select("Marks of layers", |m| &m.marks);
+            written = Some(WrittenLayers { lines, marks, seconds: pace.seconds.clone(), bed_um });
             let of_moves = demand.zip(&moves.select("Speeds of moves", |m| &m.paces));
             let rates = |speeds: Port<_>| of_moves.zip(&speeds).then(native::MoveRates(planning.machine.speed));
-            let printed = rates(pace.select("Printed speeds", |p| &p.printed));
-            (printed, rates(pace.select("Cooled speeds", |p| &p.cooled)))
+            (rates(pace.printed), rates(pace.cooled))
         });
         let speed = if let Some((printed, _)) = &paces {
             printed.clone()
@@ -2266,7 +2290,11 @@ impl Slicer {
             .zip(&nominal)
             .zip(&kinematics.zip(&retraction))
             .then(cooling::LayerTimes);
-        let cooling = layer_times.then(cooling::Cooling {
+        let seconds = written.as_ref().map_or_else(
+            || Port::source("Layer times decide on fans", Artifact::default()),
+            |written: &WrittenLayers| written.seconds.clone(),
+        );
+        let cooling = layer_times.zip(&seconds).then(cooling::Cooling {
             fan: settings.fan,
             auxiliary: settings.auxiliary_fan,
             full_fan_ms: settings.slowdown.min_layer_ms,
@@ -2322,9 +2350,13 @@ impl Slicer {
             .zip(&extrusion)
             .zip(&feeds.zip(&retraction).zip(&notation))
             .then(commands::BuildCommands);
+        let marks = written.as_ref().map_or_else(
+            || Port::source("Layers start with their moves", Artifact::default()),
+            |written| written.marks.clone(),
+        );
         let job = commands
             .zip(&lifecycle)
-            .zip(&thermal.zip(&cooling))
+            .zip(&thermal.zip(&cooling.zip(&marks)))
             .then(job::AssembleJob);
         let emit = gcode::Emit::planned(&planning, heights);
         let gcode = job.zip(&filament.select("Linear E", |f| &f.mapping)).then(emit);
@@ -2336,6 +2368,7 @@ impl Slicer {
             acceleration,
             replay: None,
             studio,
+            written,
             procedures: None,
             composition: None,
             runs,

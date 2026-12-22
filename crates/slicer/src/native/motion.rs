@@ -12,7 +12,9 @@ use crate::{
 use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Port, Result, Stage, Window};
 use std::f64::consts::TAU;
 use studio::order::Part;
-use studio::motion::{self, Accelerations, Axes, Command, Inside, Instance, Lift, Overhangs, Printer};
+use studio::motion::{
+    self, Accelerations, Axes, Command, Inside, Instance, Lift, Mark, Overhangs, Printer,
+};
 
 /// `detect_overhangs_for_lift()`
 #[derive(Hash)]
@@ -46,10 +48,45 @@ struct Layers {
     walls: Artifact<LayerStack<Collections>>,
 }
 
-/// Everything the printer does, one list for each layer that prints something. Speeds are left
-/// open, and the filament of extrusions is in mm³.
+/// `get_labeled_id()` of the first object that Studio loads. The others follow.
+const FIRST_LABEL: u32 = 15;
+
+/// A layer that prints something.
 #[derive(Hash)]
-pub(crate) struct Script(pub Vec<Vec<Command>>);
+pub(crate) struct ScriptLayer {
+    /// Its place among all layers.
+    pub layer: usize,
+    pub commands: Artifact<Vec<Command>>,
+}
+
+/// Everything the printer does. Speeds are left open, and the filament of extrusions is in mm³.
+#[derive(Hash)]
+pub(crate) struct Script {
+    pub layers: Vec<ScriptLayer>,
+    /// After the last layer.
+    pub end: Artifact<Vec<Command>>,
+}
+
+impl Script {
+    /// In mm/s, where only the filament moves.
+    pub(crate) fn fastest_filament(&self) -> f64 {
+        let layers = self.layers.iter().map(|layer| &layer.commands);
+        let speed = |command: &Command| match *command {
+            Command::Filament { speed, .. } => speed / 60.,
+            _ => 0.,
+        };
+        layers.chain([&self.end]).flat_map(|commands| commands.iter()).map(speed).fold(0., f64::max)
+    }
+}
+
+/// How many moves of the plan come before what a layer adds.
+#[derive(Clone, Copy, Debug, Default, Hash)]
+pub(crate) struct LayerMarks {
+    /// The profile's lines for a new layer, then the fans.
+    pub change: usize,
+    /// The picture for a time lapse.
+    pub picture: usize,
+}
 
 /// All that happens between deposits. Indices are those of the moves of the plan.
 #[derive(Hash)]
@@ -60,6 +97,9 @@ pub(crate) struct Moves {
     pub acceleration: Artifact<AccelerationPlan>,
     pub notation: Artifact<Notation>,
     pub script: Artifact<Script>,
+    /// How many moves are complete after each command of each layer.
+    pub done: Artifact<Vec<Vec<u32>>>,
+    pub marks: Artifact<Vec<LayerMarks>>,
     /// Which of the script's speeds each move has. Travels have their own.
     pub paces: Artifact<Vec<Option<u32>>>,
 }
@@ -74,9 +114,10 @@ struct Travel {
     /// Largest acceleration of the machine.
     ceiling: u32,
     speed_mm_s: u32,
-    /// Offset of the nozzle, in micrometres.
+    /// From the coordinates of the machine to those of the plate, in micrometres.
     nozzle: [i64; 2],
-    bed_um: [i64; 2],
+    /// Corners of the bed for the machine.
+    bed_um: [[i64; 2]; 2],
     /// Travels between fills stay this far from walls or retract.
     wall_distance_um: Option<u32>,
     /// The printer looks at the first layer before it starts the second.
@@ -86,7 +127,7 @@ struct Travel {
 impl Travel {
     fn settings(&self) -> motion::Settings {
         let mm = |um: u32| f64::from(um) / 1000.;
-        let bed = self.bed_um.map(|um| um as f64 / 1000.);
+        let bed = self.bed_um.map(|corner| corner.map(|um| um as f64 / 1000.));
         let speed = f64::from(self.retraction.speed_mm_s);
         let a = self.acceleration;
         motion::Settings {
@@ -107,7 +148,7 @@ impl Travel {
                 HopStrategy::Slope => Some(Lift::Slope),
                 HopStrategy::Spiral => Some(Lift::Spiral),
             },
-            bed: Some([[0.; 2], bed]),
+            bed: Some(bed),
             wall_distance: self.wall_distance_um.map(mm),
             travel_speed: self.speed_mm_s.into(),
             accelerations: Accelerations {
@@ -163,7 +204,7 @@ impl Stage for Travel {
             route.0[slot].get(layer).map(|s| &**s).filter(|s| !s.0.is_empty())
         };
         let count = route.0.iter().map(|stack| stack.len()).max().unwrap_or(0);
-        let mut script = Vec::with_capacity(count);
+        let mut layers = Vec::with_capacity(count);
         for layer in 0..count {
             // `process_layer()` leaves out layers where nothing is printed.
             let printed: Vec<_> =
@@ -173,6 +214,7 @@ impl Stage for Travel {
             printer.change_layer(print_z, layer == 0, self.scan && layer == 1);
             for (slot, strokes) in printed {
                 let object = &objects[slot];
+                printer.commands.push(Command::Object(FIRST_LABEL + slot as u32));
                 let inside = Inside::new(&object.slices[layer].0, &object.walls[layer].0);
                 for stroke in &strokes.0 {
                     let on_plate = stroke.part == Part::Brim;
@@ -182,10 +224,13 @@ impl Stage for Travel {
                 }
             }
             let commands = std::mem::take(&mut printer.commands);
-            commands.iter().try_for_each(|&command| binder.command(command))?;
-            script.push(commands);
+            binder.layer(&commands)?;
+            layers.push(ScriptLayer { layer, commands: Artifact::new(commands) });
         }
-        binder.finish(Script(script))
+        if !layers.is_empty() {
+            printer.finish();
+        }
+        binder.finish(Script { layers, end: Artifact::new(printer.commands) })
     }
     fn bytes(out: &Moves) -> usize {
         let points = |t: &Transfer| size_of::<Transfer>() + t.points.capacity() * size_of::<Position>();
@@ -195,7 +240,9 @@ impl Stage for Travel {
             + RetractionSettings::bytes(&out.retraction)
             + out.acceleration.mm_s2.capacity() * size_of::<u32>()
             + out.notation.bytes()
-            + out.script.0.iter().map(|l| l.capacity() * size_of::<Command>()).sum::<usize>()
+            + out.script.layers.iter().map(|l| l.commands.capacity() * size_of::<Command>()).sum::<usize>()
+            + out.done.iter().map(|l| l.capacity() * size_of::<u32>()).sum::<usize>()
+            + out.marks.capacity() * size_of::<LayerMarks>()
             + out.paces.capacity() * size_of::<Option<u32>>()
     }
 }
@@ -240,6 +287,8 @@ struct Binder<'a> {
     paces: Vec<Option<u32>>,
     axes: Vec<Axes>,
     curves: Vec<Curve>,
+    done: Vec<Vec<u32>>,
+    marks: Vec<LayerMarks>,
 }
 
 /// As the G-code writer rounds it, to the fifth decimal.
@@ -274,7 +323,25 @@ impl<'a> Binder<'a> {
             paces: Vec::new(),
             axes: Vec::new(),
             curves: Vec::new(),
+            done: Vec::new(),
+            marks: Vec::new(),
         }
+    }
+
+    fn layer(&mut self, commands: &[Command]) -> Result<()> {
+        self.marks.push(LayerMarks::default());
+        let after = |&command: &Command| {
+            self.command(command)?;
+            u32::try_from(self.complete()).map_err(|_| "Too many moves".to_owned())
+        };
+        let done = commands.iter().map(after).collect::<Result<_>>()?;
+        self.done.push(done);
+        Ok(())
+    }
+
+    /// Moves so far. The one to the first deposit is not in the plan.
+    fn complete(&self) -> usize {
+        if self.deposit == 0 { 0 } else { self.moves + self.now.legs.len() }
     }
 
     fn xy(&self, to: [f64; 2]) -> [i64; 2] {
@@ -307,7 +374,24 @@ impl<'a> Binder<'a> {
         match command {
             Command::Acceleration(rate) => self.rate = rate,
             Command::Speed { .. } => self.speeds += 1,
-            Command::WipeStart | Command::WipeEnd => {}
+            Command::Mark(mark) => {
+                let at = self.complete();
+                let layer = self.marks.last_mut().ok_or("A mark before the first layer")?;
+                match mark {
+                    Mark::LayerChange => layer.change = at,
+                    Mark::Picture => layer.picture = at,
+                    Mark::Fans | Mark::Recovery | Mark::Scan | Mark::Temperatures => {}
+                }
+            }
+            Command::Layer { .. }
+            | Command::Object(_)
+            | Command::Role(_)
+            | Command::Width(_)
+            | Command::Height(_)
+            | Command::SlowStart
+            | Command::SlowEnd
+            | Command::WipeStart
+            | Command::WipeEnd => {}
             Command::Filament { amount, .. } => {
                 let amount = filament_nm(amount) + std::mem::take(&mut self.carried_nm);
                 self.now.filament.push((self.now.legs.len(), amount));
@@ -487,6 +571,8 @@ impl<'a> Binder<'a> {
             }),
             notation: Artifact::new(Notation { axes: self.axes, curves: self.curves }),
             script: Artifact::new(script),
+            done: Artifact::new(self.done),
+            marks: Artifact::new(self.marks),
             paces: Artifact::new(self.paces),
         })
     }
@@ -518,9 +604,10 @@ impl MotionSource {
         placements: &Port<Vec<Placement>>,
         deposits: &Port<DepositPlan>,
         planning: &Planning,
-        bed_mm: [f32; 2],
+        bed_um: [i64; 2],
     ) -> Port<Moves> {
         let controller = planning.profile.controller;
+        let firmware = planning.job.firmware;
         route.zip(&self.0).zip(&placements.zip(deposits)).then(Travel {
             retraction: planning.machine.retraction,
             wipe: planning.wipe,
@@ -528,8 +615,8 @@ impl MotionSource {
             acceleration: planning.acceleration,
             ceiling: controller.map_or(0, |c| c.print_mm_s2),
             speed_mm_s: planning.machine.speed.travel_mm_s,
-            nozzle: planning.job.firmware.tool_offset_um,
-            bed_um: bed_mm.map(|mm| (f64::from(mm) * 1000.).round() as i64),
+            nozzle: std::array::from_fn(|i| firmware.tool_offset_um[i] - firmware.origin_um[i]),
+            bed_um: [firmware.origin_um, std::array::from_fn(|i| firmware.origin_um[i] + bed_um[i])],
             wall_distance_um: planning.check_infill_links().then(|| planning.wall_proximity_um()),
             scan: controller.is_some(),
         })

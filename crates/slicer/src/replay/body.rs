@@ -1,5 +1,5 @@
 //! The moves of the body, one after the other, whatever lines and arcs the listing has.
-use super::{Blocks, Gcode, Replayed, Sample, SampleKind, Section, xyz};
+use super::{Blocks, Frame, Gcode, Replayed, Sample, SampleKind, Section, xyz};
 use crate::PrintPlan;
 use pipeline::Artifact;
 use std::f64::consts::TAU;
@@ -14,6 +14,8 @@ const ARC_TOLERANCE_NM: f64 = 45_000.;
 pub(super) struct Body {
     pub blocked: bool,
     blocks: Vec<Block>,
+    /// Studio's way from the last path, which is not in the plan.
+    departure: Vec<(usize, Artifact<Replayed>)>,
 }
 
 #[derive(Hash)]
@@ -38,10 +40,14 @@ type Listing = (Artifact<Gcode>, Artifact<Blocks<Replayed>>);
 pub(super) fn expand((listing, print): &(Artifact<Listing>, Artifact<PrintPlan>)) -> Body {
     let (code, replayed) = &**listing;
     let mut line = 0;
-    let mut blocks = Vec::new();
+    let (mut blocks, mut departure) = (Vec::new(), Vec::new());
     let mut plan = Plan { print, next: 0 };
     for block in replayed.iter() {
-        if super::section(code, line) == Section::Body {
+        let section = super::section(code, line);
+        if section == Section::Frame(Frame::Departure) {
+            departure.push((line, block.clone()));
+        }
+        if section == Section::Body {
             let mut at = xyz(&block.before);
             let mut arcs = Vec::new();
             for (i, sample) in block.samples.iter().enumerate() {
@@ -59,7 +65,7 @@ pub(super) fn expand((listing, print): &(Artifact<Listing>, Artifact<PrintPlan>)
         }
         line += block.samples.len();
     }
-    Body { blocked: !code.diagnostics.is_empty(), blocks }
+    Body { blocked: !code.diagnostics.is_empty(), blocks, departure }
 }
 
 struct Plan<'a> {
@@ -143,6 +149,11 @@ impl Plan<'_> {
 }
 
 impl Body {
+    /// The lines after the last deposit.
+    pub fn departure(&self) -> impl Iterator<Item = (usize, &Option<Sample>)> {
+        self.departure.iter().flat_map(|(line, block)| (*line..).zip(&block.samples))
+    }
+
     /// Everything that moves the nozzle or the filament, in order.
     pub fn actions(&self) -> impl Iterator<Item = Action<'_>> {
         self.blocks.iter().flat_map(|block| {
@@ -159,7 +170,9 @@ impl Body {
                 let actions: Vec<_> = moves
                     .iter()
                     .enumerate()
-                    .filter(|(_, s)| matches!(s.kind, SampleKind::Spatial | SampleKind::Filament))
+                    .filter(|(_, s)| {
+                        matches!(s.kind, SampleKind::Spatial | SampleKind::Still | SampleKind::Filament)
+                    })
                     .map(|(k, sample)| {
                         let from = std::mem::replace(&mut at, sample.xyz_nm);
                         Action { line, from, sample, open: k + 1 < count }

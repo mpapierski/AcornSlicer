@@ -1,6 +1,7 @@
 //! Single-filament vendor listing. A schedule addresses XYZ boundaries in
 //! execution order. Composition keeps the motion body and event IDs intact.
 use super::{Expansion, Invocation, Plan, ProcedurePorts, Report};
+use crate::native::LayerMarks;
 use crate::{JobAction, JobEvent, JobPhase, LayerRun, gcode};
 use pipeline::{Artifact, Port, Result, Stage};
 use std::collections::BTreeSet;
@@ -39,10 +40,15 @@ impl HookKind {
         }
     }
 
+    pub(crate) fn is_of_layer(self) -> bool {
+        matches!(self, LayerChange | TimeLapse)
+    }
+
     fn accepts(self, h: &ProcedurePorts) -> bool {
-        match self {
-            LayerChange | TimeLapse => matches!(h.hook.invocation, Invocation::EachLayer),
-            _ => matches!(h.hook.invocation, Invocation::Job),
+        if self.is_of_layer() {
+            matches!(h.hook.invocation, Invocation::EachLayer)
+        } else {
+            matches!(h.hook.invocation, Invocation::Job)
         }
     }
 }
@@ -101,7 +107,8 @@ struct ScheduleCalls {
     time_lapse: bool,
 }
 impl Stage for ScheduleCalls {
-    type Input = Vec<LayerRun>;
+    /// Studio has its own places in each layer. Its picture shows the layer below.
+    type Input = (Artifact<Vec<LayerRun>>, Artifact<Vec<LayerMarks>>);
     type Output = Vec<ScheduledCall>;
     const NAME: &'static str = "Hook schedule";
     fn settings(&self) -> String {
@@ -110,7 +117,7 @@ impl Stage for ScheduleCalls {
             if self.time_lapse { "on" } else { "off" }
         )
     }
-    fn run(&self, runs: &Self::Input) -> Result<Self::Output> {
+    fn run(&self, (runs, marks): &Self::Input) -> Result<Self::Output> {
         let Some(last) = runs.last() else {
             return Ok(vec![]);
         };
@@ -125,9 +132,10 @@ impl Stage for ScheduleCalls {
         add(MachineStart, 0, 0);
         add(FilamentStart, 0, 0);
         for (i, run) in runs.iter().enumerate() {
-            add(LayerChange, i, run.moves.start);
+            let marks = marks.get(i);
+            add(LayerChange, i, marks.map_or(run.moves.start, |marks| marks.change));
             if self.time_lapse {
-                add(TimeLapse, i, run.moves.end);
+                add(TimeLapse, i, marks.map_or(run.moves.end, |marks| marks.picture));
             }
         }
         add(FilamentEnd, 0, last.moves.end);
@@ -187,10 +195,12 @@ impl Part {
 
     /// At a shared boundary finish the previous layer before changing
     /// targets and announcing the next one. Stable order preserves job events.
-    fn order(&self, events: &[JobEvent]) -> (usize, u8) {
+    /// Studio takes its picture before the layer.
+    fn order(&self, events: &[JobEvent], studio: bool) -> (usize, u8) {
         let priority = match self {
             Self::Event(i) if matches!(events[*i].action, JobAction::Dwell { .. }) => 0,
             Self::Procedure(call, _) => match call.kind {
+                TimeLapse if studio => 9,
                 TimeLapse => 1,
                 FilamentEnd => 2,
                 MachineEnd => 3,
@@ -220,6 +230,7 @@ struct Compose {
     /// Parallel to the gathered expansion ports, independent of picker order.
     kinds: Vec<HookKind>,
     approach: Approach,
+    studio: bool,
 }
 impl Compose {
     fn resolve(&self, call: ScheduledCall, expansions: &[Artifact<Expansions>]) -> Result<Part> {
@@ -335,7 +346,7 @@ impl Stage for Compose {
                 }
             }
         }
-        composed.parts.sort_by_key(|part| part.order(events));
+        composed.parts.sort_by_key(|part| part.order(events, self.studio));
         Ok(composed)
     }
     fn bytes(out: &ComposedJob) -> usize {
@@ -372,7 +383,11 @@ impl Plan {
             }
             return self;
         };
-        let schedule = self.runs.then(ScheduleCalls { time_lapse });
+        let marks = self.written.as_ref().map_or_else(
+            || Port::source("Layers start after their moves", Artifact::default()),
+            |written| written.marks.clone(),
+        );
+        let schedule = self.runs.zip(&marks).then(ScheduleCalls { time_lapse });
         // Only these ports feed composition. Other previews are evaluated
         // independently for inspection and cannot invalidate the listing.
         let mut kinds = vec![];
@@ -401,6 +416,7 @@ impl Plan {
         let compose = events.zip(&schedule).zip(&Port::gather(ports)).then(Compose {
             kinds,
             approach: Approach::from(&self.planning),
+            studio: self.written.is_some(),
         });
         use crate::OptionKey::*;
         self.reads.bind(
@@ -442,14 +458,16 @@ impl Plan {
             .zip(&self.retraction)
             .zip(&self.notation)
             .then(gcode::PlanProgress);
-        self.gcode = self
-            .job
-            .zip(&compose)
-            .zip(&mapping.zip(&rates).zip(&tags.zip(&progress)))
-            .then(gcode::EmitComposed {
-                emit,
-                controller: profile.controller.map(|c| (c, profile.axes)),
-            });
+        let controller = profile.controller.map(|c| (c, profile.axes));
+        self.gcode = if let Some(written) = &self.written {
+            let frame = written.lines.zip(&tags.zip(&rates));
+            events.zip(&compose).zip(&frame).then(gcode::Listing { emit, controller })
+        } else {
+            self.job
+                .zip(&compose)
+                .zip(&mapping.zip(&rates).zip(&tags.zip(&progress)))
+                .then(gcode::EmitComposed { emit, controller })
+        };
         let layout = viewer.as_ref().map(|_| crate::layout::attach(&self));
         self.composition = Some(CompositionPlan {
             layout,

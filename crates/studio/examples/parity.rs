@@ -13,7 +13,7 @@ use studio::fill::group::{Choice, Flows};
 use studio::fill::{self, Below, Group, Pattern};
 use studio::infill_bridges::{self, Bridge};
 use studio::cooling::{self, Editor};
-use studio::motion::{self, Command, Inside, Instance, Overhangs, Printer};
+use studio::motion::{self, Inside, Instance, Overhangs, Printer};
 use studio::order::{self, Head, Loops, Part};
 use studio::seam::{self, Candidate, LayerSeams, Outline, Point3, Visibility, Wall};
 use studio::speed::Speeds;
@@ -742,31 +742,6 @@ fn moves(listing: &str, speeds: bool) -> Vec<Vec<String>> {
     out
 }
 
-/// Commands as text. `feeds` has the F of every `Command::Speed` in a layer that the cooling
-/// has gone through; it leaves out those that change nothing.
-fn listing(commands: &[Command], feeds: Option<&[f64]>) -> String {
-    let mut feeds = feeds.map(|feeds| feeds.iter());
-    let mut current = 0;
-    let mut out = String::new();
-    for command in commands {
-        let mut command = *command;
-        if let (Command::Speed { speed, .. }, Some(feeds)) = (&mut command, &mut feeds) {
-            *speed = *feeds.next().unwrap();
-        }
-        let mut text = command.to_string();
-        if let (Some(at), true) = (text.rfind(" F"), feeds.is_some()) {
-            let feed = text[at + 2..].parse::<f64>().unwrap() as i64;
-            if feed == current {
-                text.truncate(at);
-            }
-            current = feed;
-        }
-        out += &text;
-        out.push('\n');
-    }
-    out
-}
-
 /// Every move of the print, against Studio's G-code.
 fn check_motion(report: &mut Report, brim: &[order::Stroke], layers: &[PrintedLayer], shift: Point) {
     let path = format!("target/studio-oracle/dumps/{}.gcode", report.case);
@@ -782,7 +757,8 @@ fn check_motion(report: &mut Report, brim: &[order::Stroke], layers: &[PrintedLa
     let instances = [Instance { shift, layers: &overhangs }];
     let mut printer = Printer::new(MOTION, &instances);
     let filament = 0.98 / (std::f64::consts::PI * 1.75 * 1.75 / 4.);
-    let mut editor = Editor::new(cooling::Settings { layer_time: 4., slowest: 20. }, 500.);
+    let cooling = cooling::Settings { layer_time: 4., slowest: 20. };
+    let mut editor = Editor::new(500.);
     // `process_layer()` leaves out layers where nothing is printed.
     let printed = layers.iter().rposition(|layer| !layer.strokes.is_empty());
     for (i, layer) in layers.iter().enumerate().filter(|(_, l)| !l.strokes.is_empty()) {
@@ -796,12 +772,13 @@ fn check_motion(report: &mut Report, brim: &[order::Stroke], layers: &[PrintedLa
         let speed = |p: &Path| SPEEDS.printed(p, i == 0);
         layer.strokes.iter().for_each(|s| printer.stroke(s, &inside, filament, speed));
         let commands = std::mem::take(&mut printer.commands);
-        let mut text = listing(&commands, Some(&editor.layer(&commands)));
+        let mut text = editor.layer(&commands, &cooling).write(&commands).text;
         if Some(i) == printed {
-            printer.retract(motion::Lift::Spiral, true);
-            text += &listing(&std::mem::take(&mut printer.commands), None);
+            printer.finish();
+            for command in std::mem::take(&mut printer.commands) {
+                text += &format!("{command}\n");
+            }
         }
-        let text = format!("; CHANGE_LAYER\n{text}");
         for (step, theirs) in ["motion", "feeds"].into_iter().zip(&theirs) {
             let ours = moves(&text, step == "feeds").remove(0);
             let none = Vec::new();

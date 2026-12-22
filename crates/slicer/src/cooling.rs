@@ -262,6 +262,15 @@ impl CoolingPlan {
     }
 }
 
+/// As Studio's cooling expects it, without accelerations.
+#[derive(Clone, Copy)]
+pub(crate) struct Seconds(pub f32);
+impl std::hash::Hash for Seconds {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.0.to_bits().hash(h);
+    }
+}
+
 #[derive(Hash)]
 pub(crate) struct Cooling {
     pub fan: FanSettings,
@@ -269,7 +278,8 @@ pub(crate) struct Cooling {
     pub full_fan_ms: u32,
 }
 impl Stage for Cooling {
-    type Input = Vec<LayerTime>;
+    /// Studio's own durations, if there are any, decide on its fans.
+    type Input = (Artifact<Vec<LayerTime>>, Artifact<Vec<Seconds>>);
     type Output = CoolingPlan;
     const NAME: &'static str = "Cooling";
     fn settings(&self) -> String {
@@ -286,8 +296,14 @@ impl Stage for Cooling {
         }
         settings
     }
-    fn run(&self, input: &Self::Input) -> Result<CoolingPlan> {
+    fn run(&self, (input, studio): &Self::Input) -> Result<CoolingPlan> {
         let f = self.fan;
+        let studio_fan = studio::cooling::Fan {
+            slowest: f.min_percent.min(f.max_percent),
+            fastest: f.max_percent,
+            short: self.full_fan_ms as f32 / 1000.,
+            long: f.threshold_ms as f32 / 1000.,
+        };
         if f.first_percent > 100 || f.min_percent > 100 || f.max_percent > 100 {
             return Err("Part fan must be between 0 and 100%".into());
         }
@@ -297,11 +313,13 @@ impl Stage for Cooling {
         let mut controls = Vec::with_capacity(input.len());
         // Drive the curve from the uncooled layer time. A wait or extra
         // acceleration after reducing feeds must not turn the fan back down.
-        for layer in input {
+        for (i, layer) in input.iter().enumerate() {
             let run = &layer.run;
             let ms = layer.nominal_ms;
             let fan_percent = if run.layer.0 < (f.first_layers as usize) {
                 f.first_percent
+            } else if let Some(Seconds(seconds)) = studio.get(i) {
+                studio_fan.percent(*seconds)
             } else if f.threshold_ms == 0 || ms <= u64::from(self.full_fan_ms) {
                 f.max_percent
             } else if ms >= u64::from(f.threshold_ms) {

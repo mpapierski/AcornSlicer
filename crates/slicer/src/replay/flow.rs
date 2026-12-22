@@ -95,8 +95,12 @@ impl Stage for Audit {
         let mut discrepancy = 0_f64;
         // Find spatial instructions directly from parsed axis words. Do not
         // trust a move-to-line map or the command builder's E-only indices.
-        let mut spatial =
-            listing.actions().filter(|a| matches!(a.sample.kind, SampleKind::Spatial));
+        let mut spatial = listing.actions().filter(|a| match a.sample.kind {
+            SampleKind::Spatial => true,
+            // Studio has lines that are too short for their decimals.
+            SampleKind::Still => !exact_paths,
+            _ => false,
+        });
         // Lines of exact paths are rounded one by one, arcs after all of their moves.
         let mut written = 0.;
         let mut wanted = 0.;

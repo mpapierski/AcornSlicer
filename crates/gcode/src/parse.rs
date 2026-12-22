@@ -270,11 +270,9 @@ fn decode(code: &str) -> Option<Instruction> {
             if channel >= 4 {
                 return Some(unknown());
             }
-            let pwm = if number == 107 {
-                0
-            } else {
-                u8::try_from(uint(b'S', 255.)?).ok()?
-            };
+            // Marlin reads the whole part.
+            let pwm = if number == 107 { 0. } else { w(b'S').unwrap_or(255.) };
+            let pwm = (0.0..256.).contains(&pwm).then_some(pwm as u8)?;
             Fan {
                 channel: channel as u8,
                 pwm,

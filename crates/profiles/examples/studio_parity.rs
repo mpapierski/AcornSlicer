@@ -57,7 +57,7 @@ fn executable(listing: &str) -> Result<&str> {
     if let Some((_, rest)) = listing.split_once(BEGIN) {
         return Ok(rest.split_once(END).ok_or("Unfinished executable block")?.0);
     }
-    let start = listing.find("M73 P0 ").ok_or("No progress in the listing")?;
+    let start = listing.find("M73 P0 ").or_else(|| listing.find("M201 ")).ok_or("No progress in the listing")?;
     Ok(&listing[start..])
 }
 
@@ -105,6 +105,9 @@ fn compare(registry: &Registry, job: &Job, case: &Path, write: Option<&Path>) ->
         }
     }
     let checks = report.checks().ok_or("Missing replay")?;
+    if std::env::var_os("ISSUES").is_some() {
+        for i in &checks.issues { println!("  {name} · {:?} line {} ×{} {}", i.severity, i.line + 1, i.count, i.message); }
+    }
     if checks.errors() != 0 {
         return Err(format!("{} replay errors, first {:?}", checks.errors(), checks.issues.first()));
     }

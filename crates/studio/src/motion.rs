@@ -86,13 +86,53 @@ pub struct Settings {
     pub accelerations: Accelerations,
 }
 
+/// What the cooling does with a line that only sets the speed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Pace {
+    /// `;_EXTRUDE_SET_SPEED`: may slow down to let the layer cool.
+    Adjustable,
+    /// `;_WIPE`, or an outer wall that does not slow down.
+    Fixed,
+    /// Bridges, which have no mark. An empty line stays where the speed is the same.
+    Bridge,
+    /// Between the marks of a slow path `;_EXTRUDE_SET_SPEED` means nothing, and stays.
+    Marked,
+}
+
+/// What `process_layer()` writes besides the paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Mark {
+    /// `layer_change_gcode`
+    LayerChange,
+    /// `;_SET_FAN_SPEED_CHANGING_LAYER`
+    Fans,
+    /// The print can go on after a loss of power from here.
+    Recovery,
+    /// The camera looks at the first layer.
+    Scan,
+    /// Those of the layers after the first.
+    Temperatures,
+    /// `time_lapse_gcode`
+    Picture,
+}
+
 /// One line of G-code. Coordinates are in millimetres on the plate, speeds in mm/min.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
+    /// `; CHANGE_LAYER`, with the top of the layer and its thickness.
+    Layer { z: f64, height: f32 },
+    Mark(Mark),
+    /// `; OBJECT_ID`
+    Object(u32),
+    Role(Role),
+    Width(f32),
+    Height(f32),
+    /// Around paths that are printed slowly for what is below them.
+    SlowStart,
+    SlowEnd,
     Acceleration(u32),
-    /// In mm/min, for the lines that follow. Those of a paced path may slow down to let the
-    /// layer cool.
-    Speed { speed: f64, paced: bool },
+    /// In mm/min, for the lines that follow.
+    Speed { speed: f64, pace: Pace },
     /// Moves along the given axes only.
     Travel { to: [f64; 3], axes: Axes, speed: f64 },
     /// One turn around the center, given from the start.
@@ -110,8 +150,13 @@ impl Hash for Command {
         std::mem::discriminant(self).hash(h);
         let bits = |v: &[f64], h: &mut H| v.iter().for_each(|v| v.to_bits().hash(h));
         match *self {
+            Self::Layer { z, height } => (z.to_bits(), height.to_bits()).hash(h),
+            Self::Mark(mark) => mark.hash(h),
+            Self::Object(id) => id.hash(h),
+            Self::Role(role) => role.hash(h),
+            Self::Width(mm) | Self::Height(mm) => mm.to_bits().hash(h),
             Self::Acceleration(a) => a.hash(h),
-            Self::Speed { speed, paced } => (speed.to_bits(), paced).hash(h),
+            Self::Speed { speed, pace } => (speed.to_bits(), pace).hash(h),
             Self::Travel { to: [x, y, z], axes, speed } => {
                 axes.hash(h);
                 bits(&[x, y, z, speed], h);
@@ -123,8 +168,17 @@ impl Hash for Command {
                 bits(&[x, y, i, j, filament.unwrap_or(0.)], h);
             }
             Self::Filament { amount, speed } => bits(&[amount, speed], h),
-            Self::WipeStart | Self::WipeEnd => {}
+            Self::SlowStart | Self::SlowEnd | Self::WipeStart | Self::WipeEnd => {}
         }
+    }
+}
+
+impl Command {
+    /// Whether the nozzle or the filament moves.
+    #[must_use]
+    pub fn moves(&self) -> bool {
+        use Command::{Arc, Filament, Line, Spiral, Travel};
+        matches!(self, Travel { .. } | Spiral { .. } | Line { .. } | Arc { .. } | Filament { .. })
     }
 }
 
@@ -157,6 +211,49 @@ impl Display for Word {
     }
 }
 
+/// `%g`: six significant digits, without zeros at the end.
+pub struct General(pub f64);
+
+impl Display for General {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let scientific = format!("{:.5e}", self.0);
+        let (digits, exponent) = scientific.split_once('e').ok_or(fmt::Error)?;
+        let exponent: i32 = exponent.parse().map_err(|_| fmt::Error)?;
+        let short = |s: &str| -> String {
+            if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').into() } else { s.into() }
+        };
+        if (-4..6).contains(&exponent) {
+            let places = (5 - exponent) as usize;
+            f.write_str(&short(&format!("{:.places$}", self.0)))
+        } else {
+            write!(f, "{}e{exponent:+03}", short(digits))
+        }
+    }
+}
+
+impl Role {
+    /// `ExtrusionEntity::role_to_string()`
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::None => "Undefined",
+            Self::Perimeter => "Inner wall",
+            Self::ExternalPerimeter => "Outer wall",
+            Self::OverhangPerimeter => "Overhang wall",
+            Self::InternalInfill => "Sparse infill",
+            Self::SolidInfill => "Internal solid infill",
+            Self::FloatingVerticalShell => "Floating vertical shell",
+            Self::TopSolidInfill => "Top surface",
+            Self::BottomSurface => "Bottom surface",
+            Self::Ironing => "Ironing",
+            Self::BridgeInfill => "Bridge",
+            Self::GapFill => "Gap infill",
+            Self::Skirt => "Skirt",
+            Self::Brim => "Brim",
+        }
+    }
+}
+
+/// Marks that something else replaces are empty.
 impl Display for Command {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let length = |axis, v| Word(axis, v, 3);
@@ -165,6 +262,21 @@ impl Display for Command {
             None => Ok(()),
         };
         match *self {
+            Self::Layer { z, height } => {
+                let (z, height) = (General(z), General(height.into()));
+                write!(f, "; CHANGE_LAYER\n; Z_HEIGHT: {z}\n; LAYER_HEIGHT: {height}")
+            }
+            Self::Mark(Mark::Recovery) => write!(f, "; open powerlost recovery\nM1003 S1"),
+            Self::Mark(Mark::Scan) => {
+                write!(f, "M976 S1 P1 ; scan model before printing 2nd layer\nM400 P100")
+            }
+            Self::Mark(_) => Ok(()),
+            Self::Object(id) => write!(f, "; OBJECT_ID: {id}"),
+            Self::Role(role) => write!(f, "; FEATURE: {}", role.name()),
+            Self::Width(mm) => write!(f, "; LINE_WIDTH: {}", General(mm.into())),
+            Self::Height(mm) => write!(f, "; LAYER_HEIGHT: {}", General(mm.into())),
+            Self::SlowStart => write!(f, "; Slow Down Start"),
+            Self::SlowEnd => write!(f, "; Slow Down End"),
             Self::Acceleration(a) => write!(f, "M204 S{a}"),
             Self::Speed { speed, .. } => write!(f, "G1{}", length('F', speed)),
             Self::Travel { to: [x, y, z], axes, speed } => {
@@ -413,6 +525,12 @@ pub struct Printer<'a> {
     layer_z: f64,
     /// `m_need_change_layer_lift_z`
     layer_changed: bool,
+    /// `m_last_layer_z`
+    top: f32,
+    /// `m_second_layer_things_done`
+    second_layer_done: bool,
+    /// Role, width and height that the viewer knows.
+    shown: (Option<Role>, f32, f32),
 }
 
 impl<'a> Printer<'a> {
@@ -436,6 +554,9 @@ impl<'a> Printer<'a> {
             first_layer: true,
             layer_z: 0.,
             layer_changed: false,
+            top: 0.,
+            second_layer_done: false,
+            shown: (None, 0., 0.),
         }
     }
 
@@ -455,29 +576,56 @@ impl<'a> Printer<'a> {
         std::array::from_fn(|i| p[i] + self.origin[i] - self.settings.nozzle[i])
     }
 
-    /// `change_layer()`: retracts, wipes and lifts. `scan` inspects the first layer, so the
-    /// filament goes back and forth on the second.
+    /// `process_layer()` until the first object: retracts, wipes and lifts. `scan` inspects the
+    /// first layer, so the filament goes back and forth on the second.
     pub fn change_layer(&mut self, print_z: f64, first: bool, scan: bool) {
+        let top = print_z as f32;
+        let height = if first { top } else { top - self.top };
+        self.commands.push(Command::Layer { z: print_z, height });
+        self.top = top;
+        self.shown.2 = height;
         if self.settings.on_layer_change && self.moves_z(print_z) {
             self.retract(self.settings.lift.unwrap_or(Lift::Spiral), false);
         }
         self.layer_changed = true;
         self.layer_z = print_z;
         self.first_layer = first;
+        self.mark(Mark::LayerChange);
+        self.mark(Mark::Fans);
         let accelerations = &self.settings.accelerations;
-        if accelerations.default > 0 && accelerations.first_layer > 0 {
-            let of_layer = if first { accelerations.first_layer } else { accelerations.default };
-            self.next_acceleration = of_layer;
+        let first_layer = if accelerations.default > 0 { accelerations.first_layer } else { 0 };
+        if first && first_layer > 0 {
+            self.next_acceleration = first_layer;
         }
-        if scan {
-            self.retract(Lift::Normal, false);
-            self.unlift();
-            self.unretract();
+        if !first && !std::mem::replace(&mut self.second_layer_done, true) {
+            self.mark(Mark::Recovery);
+            if scan {
+                self.retract(Lift::Normal, false);
+                self.mark(Mark::Scan);
+                self.unlift();
+                self.unretract();
+            }
+            if first_layer > 0 {
+                self.next_acceleration = self.settings.accelerations.default;
+            }
+            self.mark(Mark::Temperatures);
         }
-        // The camera takes its picture here.
         if self.settings.on_layer_change {
-            self.retract(self.settings.lift.map_or(Lift::Spiral, |_| Lift::Normal), true);
+            let straight = self.settings.lift == Some(Lift::Normal);
+            self.retract(if straight { Lift::Normal } else { Lift::Spiral }, true);
         }
+        self.mark(Mark::Picture);
+        // The camera may need the nozzle elsewhere.
+        self.known = false;
+    }
+
+    fn mark(&mut self, mark: Mark) {
+        self.commands.push(Command::Mark(mark));
+    }
+
+    /// What `_do_export()` moves after the last layer.
+    pub fn finish(&mut self) {
+        self.retract(Lift::Spiral, true);
     }
 
     /// Paths of a stroke after the move to its start. `speed` is in mm/s, `filament` in mm
@@ -512,9 +660,18 @@ impl<'a> Printer<'a> {
         self.next_acceleration = self.path_acceleration(path.role);
         self.last_role = path.role;
         self.speed = speed * 60.;
+        if path.floating {
+            self.commands.push(Command::SlowStart);
+        }
+        self.show(path);
         // `overhang_threshold_participating_cooling` leaves out bridges only.
-        let paced = !path.role.is_bridge() && !path.floating;
-        self.commands.push(Command::Speed { speed: self.speed, paced });
+        let pace = match path.role {
+            role if role.is_bridge() => Pace::Bridge,
+            _ if !path.floating => Pace::Adjustable,
+            Role::ExternalPerimeter => Pace::Fixed,
+            _ => Pace::Marked,
+        };
+        self.commands.push(Command::Speed { speed: self.speed, pace });
         let per_mm = filament * path.mm3_per_mm;
         let points = &path.polyline.points;
         let straight = |from: usize, to: usize| (from + 1..=to).map(|i| (i, None));
@@ -550,7 +707,27 @@ impl<'a> Printer<'a> {
             self.commands.push(command);
             [self.at[0], self.at[1]] = to;
         }
+        if path.floating {
+            self.commands.push(Command::SlowEnd);
+        }
         self.last = Some(path.last_point());
+    }
+
+    /// Tells the viewer what changes.
+    fn show(&mut self, path: &Path) {
+        let (role, width, height) = self.shown;
+        if role != Some(path.role) {
+            self.commands.push(Command::Role(path.role));
+        }
+        if width != path.width {
+            self.commands.push(Command::Width(path.width));
+        }
+        let mut now = (Some(path.role), path.width, height);
+        if f64::from((height - path.height).abs()) > EPSILON {
+            self.commands.push(Command::Height(path.height));
+            now.2 = path.height;
+        }
+        self.shown = now;
     }
 
     fn path_acceleration(&self, role: Role) -> u32 {
@@ -710,7 +887,7 @@ impl<'a> Printer<'a> {
             distance = if distance < EPSILON { EPSILON } else { distance };
         }
         self.commands.push(Command::WipeStart);
-        self.commands.push(Command::Speed { speed: self.speed, paced: false });
+        self.commands.push(Command::Speed { speed: self.speed, pace: Pace::Fixed });
         for l in line.lines() {
             let amount = length * (l.length() / distance) * WIPED;
             let to = self.place(l.b);

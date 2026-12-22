@@ -258,12 +258,15 @@ pub struct PrintJob {
     pub events: Vec<JobEvent>,
 }
 
+/// Studio changes fans before temperatures, and both after the wipe that ends a layer.
+type CoolingAndMarks = (Artifact<crate::CoolingPlan>, Artifact<Vec<crate::native::LayerMarks>>);
+
 #[derive(Hash)]
 pub(crate) struct AssembleJob;
 impl Stage for AssembleJob {
     type Input = (
         Artifact<(Artifact<CommandStream>, Artifact<Lifecycle>)>,
-        Artifact<(Artifact<ThermalPlan>, Artifact<crate::CoolingPlan>)>,
+        Artifact<(Artifact<ThermalPlan>, Artifact<CoolingAndMarks>)>,
     );
     type Output = PrintJob;
     const NAME: &'static str = "Print job";
@@ -273,8 +276,9 @@ impl Stage for AssembleJob {
     fn run(&self, input: &Self::Input) -> Result<PrintJob> {
         let (body, life) = &*input.0;
         let (targets, cooling) = &*input.1;
+        let (cooling, marks) = &**cooling;
         let controls = &cooling.controls;
-        if targets.len() != controls.len() {
+        if targets.len() != controls.len() || !(marks.is_empty() || marks.len() == controls.len()) {
             return Err("Job layer plans disagree".into());
         }
         let mut events = vec![];
@@ -288,10 +292,12 @@ impl Stage for AssembleJob {
         let mut previous = None;
         let mut auxiliary = None;
         use JobPhase::*;
-        for (&target, control) in targets.iter().zip(controls.iter()) {
-            let at = control.run.moves.start;
+        for (i, (&target, control)) in targets.iter().zip(controls.iter()).enumerate() {
+            let studio = marks.get(i);
+            let at = studio.map_or(control.run.moves.start, |marks| marks.change);
             let phase = if at == 0 { Startup } else { Layer };
             let (prior, fan): (Option<Targets>, Option<u32>) = previous.unzip();
+            let mut heat = Vec::new();
             for (heater, celsius, old) in [
                 (Heater::Bed, target.bed_c, prior.map(|t| t.bed_c)),
                 (Heater::Nozzle, target.nozzle_c, prior.map(|t| t.nozzle_c)),
@@ -299,32 +305,22 @@ impl Stage for AssembleJob {
                 // Preserve missing nozzle targets for capability diagnostics.
                 if old != Some(celsius) && (heater == Heater::Nozzle || old.is_some() || celsius > 0) {
                     // Wait at startup. Later setpoint changes are non-blocking.
-                    add(
-                        phase,
-                        at,
-                        JobAction::Temperature {
-                            heater,
-                            celsius,
-                            wait: at == 0 && celsius > 0,
-                        },
-                    );
+                    let wait = at == 0 && celsius > 0;
+                    heat.push(JobAction::Temperature { heater, celsius, wait });
                 }
             }
+            let mut air = Vec::new();
             if fan != Some(control.fan_percent) {
-                add(
-                    phase,
-                    at,
-                    JobAction::Fan {
-                        percent: control.fan_percent,
-                    },
-                );
+                air.push(JobAction::Fan { percent: control.fan_percent });
             }
             if let Some(percent) = control.auxiliary_percent
                 && auxiliary != Some(percent)
             {
-                add(phase, at, JobAction::AuxiliaryFan { percent });
+                air.push(JobAction::AuxiliaryFan { percent });
                 auxiliary = Some(percent);
             }
+            let order = if studio.is_some() { [air, heat] } else { [heat, air] };
+            order.into_iter().flatten().for_each(|action| add(phase, at, action));
             if at == 0 {
                 for &action in &life.startup {
                     add(Startup, 0, action);

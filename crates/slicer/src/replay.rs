@@ -2,7 +2,7 @@
 //! Cache keys omit absolute line numbers. Diagnostics get their offsets only
 //! when the checked blocks are assembled into a publication.
 use crate::{
-    Command, Dialect, FilamentMapping, Firmware, Gcode, Heater, JobAction, JobPhase, Plan,
+    Command, Dialect, FilamentMapping, Firmware, Frame, Gcode, Heater, JobAction, JobPhase, Plan,
     Position, PrintJob, ProgressUpdate, Report,
     procedures::{Approach, HookKind, ScheduledCall},
 };
@@ -15,6 +15,7 @@ pub mod coverage;
 pub use controller::{ControllerAudit, Observed as ControllerWords};
 mod body;
 mod flow;
+mod frame;
 mod transfers;
 pub use transfers::TransferAudit;
 mod x1c;
@@ -22,6 +23,11 @@ pub use flow::FlowAudit;
 pub use x1c::{HookLines, VendorLine, X1cAudit, X1cRequirements};
 
 const BLOCK: usize = 256;
+/// The most filament that Studio may write for a line too short for its three decimals.
+const STILL_NM: i64 = 100;
+/// The largest radius of an arc too short for its decimals. The printer may turn once around
+/// its centre, which has to stay on the line.
+const STILL_RADIUS_NM: f64 = 200_000.;
 type Blocks<T> = Vec<Artifact<T>>;
 
 pub struct ReplayPlan {
@@ -43,6 +49,8 @@ enum Section {
     Hook(ScheduledCall),
     Event(usize),
     Progress(usize),
+    /// Around Studio's layers.
+    Frame(Frame),
     Header,
 }
 
@@ -55,6 +63,8 @@ fn section(code: &Gcode, line: usize) -> Section {
         Section::Body
     } else if let Some(i) = code.progress_for_line(line) {
         Section::Progress(i)
+    } else if let Some(frame) = code.frame_for_line(line) {
+        Section::Frame(frame)
     } else {
         Section::Header
     }
@@ -271,6 +281,8 @@ enum SampleKind {
     /// Only sets the feed of the lines after it.
     Feed,
     Spatial,
+    /// Has axis words, but the nozzle is already there.
+    Still,
     Filament,
     Arc {
         center_nm: [i64; 2],
@@ -355,10 +367,18 @@ impl Stage for Replay {
                 Instruction::Arc { arc, motion: _ } if arc.turns == 1 => {
                     let start = xyz(&step.before);
                     let center = arc.center_offset.map(nm);
+                    let radius = (center[0] as f64).hypot(center[1] as f64);
+                    let still = start == xyz(&state)
+                        && radius <= STILL_RADIUS_NM
+                        && step.delta_e.is_some_and(|e| nm(e) <= STILL_NM);
                     start.map(|[x, y, _]| Sample {
-                        kind: SampleKind::Arc {
-                            center_nm: [x + center[0], y + center[1]],
-                            clockwise: arc.clockwise,
+                        kind: if still {
+                            SampleKind::Still
+                        } else {
+                            SampleKind::Arc {
+                                center_nm: [x + center[0], y + center[1]],
+                                clockwise: arc.clockwise,
+                            }
                         },
                         xyz_nm: xyz(&state),
                         delta_nm: step.delta_e.map(nm),
@@ -381,7 +401,10 @@ impl Stage for Replay {
                 }
                 Instruction::Linear { motion, .. } => Some(Sample {
                     kind: if motion.xyz.iter().any(Option::is_some) {
-                        SampleKind::Spatial
+                        match xyz(&state) {
+                            Some(at) if xyz(&step.before) == Some(at) => SampleKind::Still,
+                            _ => SampleKind::Spatial,
+                        }
                     } else if motion.e.is_some() {
                         SampleKind::Filament
                     } else {
@@ -444,6 +467,24 @@ struct Check {
     max_flow_hundredths: u32,
     approach: Option<Approach>,
     has_acceleration: bool,
+    /// The layers are Studio's, with its way to the first of them.
+    studio: Option<StudioApproach>,
+}
+
+/// `GCode::change_layer()` before the first layer, where the nozzle is still at zero.
+#[derive(Hash)]
+struct StudioApproach {
+    hop_um: u32,
+    travel_mm_s: u32,
+}
+
+/// The way to the first path. Studio writes other lines between those that move.
+struct Arrival<'a> {
+    event: usize,
+    before: &'a State,
+    after: &'a State,
+    lines: Vec<(usize, &'a Option<Sample>)>,
+    net_e: i64,
 }
 
 fn modes(checks: &mut Checks, line: usize, state: &State) {
@@ -533,19 +574,23 @@ impl Check {
 
     // Check axis words as well as endpoints. A diagonal move straight to the
     // first path has the correct endpoint and net E but can drag the nozzle.
-    fn check_approach(&self, out: &mut Checks, code: &Gcode, line: usize, block: &Replayed, to: Position) {
+    fn check_approach(&self, out: &mut Checks, code: &Gcode, arrival: &Arrival<'_>, to: Position) {
         let Some(a) = self.approach else { return };
-        modes(out, line, &block.before);
+        let line = arrival.lines.first().map_or(0, |first| first.0);
+        modes(out, line, arrival.before);
         let [x, y, z] = self.machine(to);
-        let high = z + 1000 * i64::from(a.lift_um);
-        if xyz(&block.before).is_none() {
+        let high = match &self.studio {
+            Some(studio) => 1000 * i64::from(studio.hop_um),
+            None => z + 1000 * i64::from(a.lift_um),
+        };
+        if xyz(arrival.before).is_none() {
             out.note(
                 line,
                 Severity::Unknown,
                 "Unknown position at the end of the purge procedure",
             );
         }
-        if block.before.xyz[2].is_some_and(|v| nm(v) >= high) {
+        if arrival.before.xyz[2].is_some_and(|v| nm(v) >= high) {
             out.note(
                 line,
                 Severity::Error,
@@ -553,15 +598,17 @@ impl Check {
             );
         }
         let retract = 1000 * i64::from(a.retract_um);
+        // Studio leaves the limits of the axes to the printer.
+        let [z_mm_s, xy_mm_s] = self.studio.as_ref().map_or([a.z_mm_s, a.xy_mm_s], |s| [s.travel_mm_s; 2]);
         let steps = [
             ([None; 3], Some(-retract), a.retract_mm_s),
-            ([None, None, Some(high)], None, a.z_mm_s),
-            ([Some(x), Some(y), None], None, a.xy_mm_s),
-            ([None, None, Some(z)], None, a.z_mm_s),
+            ([None, None, Some(high)], None, z_mm_s),
+            ([Some(x), Some(y), None], None, xy_mm_s),
+            ([None, None, Some(z)], None, z_mm_s),
             ([None; 3], Some(retract), a.retract_mm_s),
         ];
         let expected = if retract == 0 { &steps[1..4] } else { &steps[..] };
-        if block.samples.len() != expected.len() || block.net_e != 0 {
+        if arrival.lines.len() != expected.len() || arrival.net_e != 0 {
             out.note(
                 line,
                 Severity::Error,
@@ -569,21 +616,34 @@ impl Check {
             );
         }
         for (i, &(axes, extrusion, speed)) in expected.iter().enumerate() {
-            let Some(Instruction::Linear { motion, .. }) = code.line(line + i).map(language::parse) else {
+            let step = arrival.lines.get(i).and_then(|&(at, sample)| {
+                let parsed = code.line(at).map(language::parse);
+                let Some(Instruction::Linear { motion, .. }) = parsed else { return None };
+                Some((at, motion, sample.as_ref()?.feed_milli?))
+            });
+            let Some((at, motion, feed)) = step else {
                 out.note(line + i, Severity::Error, "Missing approach motion");
                 continue;
             };
+            // Studio writes a feed only if it changes.
             if motion.xyz.map(|v| v.map(nm)) != axes
                 || motion.e.map(nm) != extrusion
-                || motion.feed != Some(60. * f64::from(speed))
+                || feed != 60_000 * i64::from(speed)
+                || (motion.feed.is_none() && self.studio.is_none())
             {
                 out.note(
-                    line + i,
+                    at,
                     Severity::Error,
                     "Approach axes, feed or extrusion differ from plan",
                 );
             }
         }
+    }
+
+    /// What the firmware makes of the speed of the part's fan.
+    fn fan(&self, percent: u32) -> u8 {
+        let percent = percent * 255;
+        (if self.studio.is_some() { percent / 100 } else { (percent + 50) / 100 }) as u8
     }
 
     fn matches_event(&self, action: JobAction, block: &Replayed, mapping: &FilamentMapping) -> bool {
@@ -602,7 +662,9 @@ impl Check {
                 };
                 target == Some(f64::from(celsius)) && (!wait || waited)
             }
-            JobAction::Position { to } | JobAction::Park { to } => xyz(end) == Some(self.machine(to)),
+            // The way to the first path has several parts.
+            JobAction::Position { .. } => true,
+            JobAction::Park { to } => xyz(end) == Some(self.machine(to)),
             JobAction::Prime { hundredths_mm3 } => {
                 block.net_e == nm(mapping.length_mm(f64::from(hundredths_mm3) / 100.))
             }
@@ -610,7 +672,7 @@ impl Check {
                 end.nozzle == Some(0.) && (!self.firmware.heated_bed || end.bed == Some(0.))
             }
             JobAction::Fan { percent } => {
-                !self.firmware.part_fan || end.fans[0] == Some(((percent * 255 + 50) / 100) as u8)
+                !self.firmware.part_fan || end.fans[0] == Some(self.fan(percent))
             }
             JobAction::AuxiliaryFan { percent } => end.fans[2] == Some((percent * 255 / 100) as u8),
             JobAction::MotorsOff => end.motors == Some(false),
@@ -666,10 +728,15 @@ impl Stage for Check {
         }
         let mut expected_at = job.body.start.map(|p| self.machine(p));
         let mut targets = [None; 2];
-        let mut events = job.events.iter().peekable();
+        let mut events = job.events.iter().enumerate().peekable();
+        let mut seen = vec![false; job.events.len()];
         let mut fan = None;
         let mut auxiliary = None;
         let mut hook_start = None;
+        let mut arrival: Option<Arrival<'_>> = None;
+        let mut frame = frame::Lines::new(x1c.layers);
+        // Filament of lines without motion, which goes with the next command.
+        let mut carried = 0;
         let mut positioned = false;
         let mut shutdown = false;
         let mut setup = Setup::default();
@@ -694,8 +761,35 @@ impl Stage for Check {
                 }
                 out.checked_progress += 1;
             }
+            if let Section::Hook(call) = section {
+                frame.after(call);
+            }
+            match section {
+                Section::Frame(Frame::Fixed) => {
+                    let complete = out.checked_commands == job.body.steps.len();
+                    for at in line..line + block.samples.len() {
+                        if !frame.accepts(code.line(at).unwrap_or_default(), complete) {
+                            out.note(at, Severity::Error, "Unexpected line around the layers");
+                        }
+                    }
+                }
+                // Check travel follows it line by line.
+                Section::Frame(Frame::Departure) => {
+                    if frame.departs() {
+                        modes(&mut out, line, state);
+                        if xyz(state) != expected_at || shutdown {
+                            out.note(line, Severity::Error, "Position changed before the departure");
+                        }
+                        if out.checked_commands != job.body.steps.len() {
+                            out.note(line, Severity::Error, "Departure before motion completed");
+                        }
+                    }
+                    expected_at = xyz(&block.after);
+                }
+                _ => {}
+            }
             // Do not mistake interpreter defaults for explicit body setup.
-            if section == Section::Header {
+            if matches!(section, Section::Header | Section::Frame(Frame::Fixed)) {
                 setup.metric |= block.setup.metric;
                 setup.absolute_xyz |= block.setup.absolute_xyz;
                 setup.relative_e |= block.setup.relative_e;
@@ -717,19 +811,42 @@ impl Stage for Check {
             }
             if let Section::Event(i) = section {
                 let event = &job.events[i];
-                if let JobAction::Position { to } = event.action {
-                    if positioned || out.checked_commands != 0 {
+                seen[i] = true;
+                if event.before_move != out.checked_moves {
+                    out.note(line, Severity::Error, "Job event out of place");
+                }
+                if let JobAction::Position { .. } = event.action {
+                    let way = arrival.get_or_insert_with(|| Arrival {
+                        event: i,
+                        before: &block.before,
+                        after: &block.after,
+                        lines: Vec::new(),
+                        net_e: 0,
+                    });
+                    if positioned || out.checked_commands != 0 || way.event != i {
                         out.note(line, Severity::Error, "Unexpected repeated positioning");
                     }
-                    positioned = true;
-                    self.check_approach(&mut out, code, line, block, to);
-                }
-                if !self.matches_event(event.action, block, mapping) {
+                    way.lines.extend((line..).zip(&block.samples));
+                    way.after = &block.after;
+                    way.net_e = way.net_e.saturating_add(block.net_e);
+                } else if !self.matches_event(event.action, block, mapping) {
                     out.note(
                         line,
                         Severity::Error,
                         format!("Unexpected event result · {}", event.action.description()),
                     )
+                }
+            }
+            // Studio's way there ends with the last line before the body.
+            if let Some(way) = arrival.take_if(|_| self.studio.is_none() || section == Section::Body)
+                && let JobAction::Position { to } = job.events[way.event].action
+            {
+                positioned = true;
+                self.check_approach(&mut out, code, &way, to);
+                if xyz(way.after) != Some(self.machine(to)) {
+                    let at = way.lines.first().map_or(line, |first| first.0);
+                    let action = job.events[way.event].action.description();
+                    out.note(at, Severity::Error, format!("Unexpected event result · {action}"));
                 }
             }
             let ending = match section {
@@ -761,11 +878,14 @@ impl Stage for Check {
                         "Motion discontinuity · check preceding procedure and initial positioning",
                     )
                 }
-                while let Some(event) =
-                    events.next_if(|e| e.before_move <= out.checked_moves && e.phase != JobPhase::Shutdown)
-                {
+                // Studio pulls filament between the last move of a layer and its events.
+                while let Some((_, event)) = events.next_if(|&(i, e)| {
+                    e.before_move <= out.checked_moves
+                        && e.phase != JobPhase::Shutdown
+                        && (seen[i] || code.line_for_event(i).is_none())
+                }) {
                     if let JobAction::Fan { percent } = event.action {
-                        fan = Some(((percent * 255 + 50) / 100) as u8);
+                        fan = Some(self.fan(percent));
                     }
                     if let JobAction::AuxiliaryFan { percent } = event.action {
                         auxiliary = Some((percent * 255 / 100) as u8);
@@ -817,6 +937,15 @@ impl Stage for Check {
                         Some(SampleKind::Comment) => continue,
                         Some(SampleKind::Acceleration) if self.has_acceleration => continue,
                         Some(SampleKind::Feed) if terse => continue,
+                        Some(SampleKind::Still) if self.studio.is_some() => {
+                            let nm = sample.as_ref().and_then(|s| s.delta_nm).unwrap_or(i64::MAX);
+                            if nm > STILL_NM {
+                                out.note(at, Severity::Error, "Filament without motion");
+                            }
+                            // What a wipe pulls here belongs to the rest of it.
+                            carried += nm.min(0);
+                            continue;
+                        }
                         _ => (),
                     }
                     last_body = Some(at);
@@ -882,7 +1011,7 @@ impl Stage for Check {
                     if actual.xyz_nm != expected_at {
                         out.note(at, Severity::Error, "XYZ differs from planned position")
                     }
-                    if actual.delta_nm != Some(delta) {
+                    if actual.delta_nm.map(|nm| nm + std::mem::take(&mut carried)) != Some(delta) {
                         out.note(
                             at,
                             Severity::Error,
@@ -909,8 +1038,11 @@ impl Stage for Check {
         if out.checked_progress != progress.len() {
             out.note(last, Severity::Error, "Incomplete X1C progress updates");
         }
-        if out.checked_commands != job.body.steps.len() {
+        if out.checked_commands != job.body.steps.len() || carried != 0 {
             out.note(last, Severity::Error, "Incomplete motion body")
+        }
+        if self.studio.is_some() && !frame.is_complete() {
+            out.note(last, Severity::Error, "Missing lines around the layers");
         }
         if !shutdown || last_body.is_none() {
             out.note(last, Severity::Error, "Missing body or shutdown transition")
@@ -941,6 +1073,8 @@ impl Plan {
         } else {
             language::Dialect::Marlin
         };
+        // Studio's own lines are only in the listing with the printer's procedures.
+        let written = self.written.as_ref().filter(|_| self.composition.is_some());
         let blocks = self.gcode.then(Split);
         let parse = self
             .gcode
@@ -970,7 +1104,7 @@ impl Plan {
             let check = body
                 .zip(&self.deposits)
                 .zip(&t.decisions.zip(&t.routes))
-                .then(transfers::Audit::new(&self.planning, t.native));
+                .then(transfers::Audit::new(&self.planning, t.native, written.map(|w| w.bed_um)));
             let mut keys = vec![RetractDistance, RetractSpeed, MinTravel, HopHeight];
             if self.planning.hop.height_um > 0 {
                 keys.extend([HopAbove, HopBelow]);
@@ -1032,6 +1166,10 @@ impl Plan {
                     .zip(&flow.zip(&travel_check).zip(&audit.zip(&control_check))),
             )
             .then(Check {
+                studio: written.map(|_| StudioApproach {
+                    hop_um: self.planning.hop.effective().height_um,
+                    travel_mm_s: self.planning.machine.speed.travel_mm_s,
+                }),
                 firmware,
                 max_flow_hundredths: self.planning.machine.speed.max_flow_hundredths,
                 approach: self.composition.as_ref().map(|_| Approach::from(&self.planning)),

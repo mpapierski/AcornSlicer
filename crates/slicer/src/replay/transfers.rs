@@ -2,7 +2,7 @@
 //! relying on command indices, the filament side table or preview line maps.
 use super::{Checks, Issue, Sample, SampleKind, Severity, body::Body};
 use crate::{
-    DepositPlan, HopSettings, LiftKind, Planning, RetractionDecision, RetractionSettings, TransferPlan,
+    DepositPlan, HopSettings, LiftKind, Planning, Position, RetractionDecision, RetractionSettings, TransferPlan,
     WipeSettings, machine::xy_um,
 };
 use pipeline::{Artifact, Result, Stage};
@@ -26,11 +26,16 @@ pub(super) struct Audit {
     wipe: Option<WipeSettings>,
     /// Studio's own moves are not derived again, but have to be safe.
     native: bool,
+    /// Where the nozzle may go after the last path, if Studio wrote the way.
+    departure: Option<[Position; 2]>,
 }
 impl Audit {
-    pub(super) fn new(p: &Planning, native: bool) -> Self {
+    pub(super) fn new(p: &Planning, native: bool, bed_um: Option<[i64; 2]>) -> Self {
+        let [x, y] = p.job.firmware.origin_um;
+        let high = |[w, d]: [i64; 2]| [x + w, y + d, p.profile.build_height_um.into()];
         Self {
             native,
+            departure: bed_um.map(|bed| [[x, y, 0], high(bed)]),
             retract: p.machine.retraction,
             hop: p.hop.effective(),
             wipe: p.coordinated_wipe().then_some(p.wipe),
@@ -69,6 +74,10 @@ impl Stage for Audit {
                 pending.push((line, s));
                 continue;
             }
+            // Only the order of the commands says what these are for.
+            let moves = |pending: &[(usize, &Sample)]| {
+                pending.iter().any(|(_, s)| !self.native || !matches!(s.kind, SampleKind::Still))
+            };
             let index = count;
             count += 1;
             let start = last.replace(s.xyz_nm).flatten();
@@ -77,7 +86,7 @@ impl Stage for Audit {
                 .get(audit.gaps)
                 .is_none_or(|g| g.before_deposit != index)
             {
-                if !pending.is_empty() {
+                if moves(&pending) {
                     errors.note(line, Severity::Error, "Unexpected motion within a stroke");
                 }
                 pending.clear();
@@ -105,13 +114,14 @@ impl Stage for Audit {
             }
             pending.clear();
         }
-        if !pending.is_empty()
+        if pending.iter().any(|(_, s)| !self.native || !matches!(s.kind, SampleKind::Still))
             || audit.gaps != plan.gaps.len()
             || audit.gaps != routes.len()
             || count != plan.deposits.len()
         {
             errors.note(line, Severity::Error, "Incomplete travel audit");
         }
+        self.check_departure(body, plan, last.flatten(), &mut errors);
         audit.issues = errors.issues;
         Ok(audit)
     }
@@ -307,6 +317,9 @@ impl Audit {
                 continue;
             };
             pulled -= e;
+            if matches!(item.kind, SampleKind::Still) {
+                continue;
+            }
             if matches!(item.kind, SampleKind::Filament) {
                 // Studio leaves out a feed in the same whole mm/min as the last.
                 if f / 1000 != i64::from(self.retract.speed_mm_s) * 60 || !retract || e == 0 {
@@ -323,7 +336,7 @@ impl Audit {
                 error(line, "Transfer leaves planned route");
             }
             if legs < t.wipe_count {
-                if !retract || e > 0 || to[2] != from[2] || !observed.on_last_stroke(to) {
+                if !retract || e > 0 || to[2] != from[2] || !on_last_stroke(plan, k, to) {
                     error(line, "Invalid wipe trajectory");
                 }
                 departure = to;
@@ -338,11 +351,8 @@ impl Audit {
             error(line, "Unbalanced transfer or missing endpoint");
         }
         let z = departure[2];
-        let lift = retract
-            && (changed || departure[..2] != gap.to[..2])
-            && z >= i64::from(self.hop.above_um)
-            && (self.hop.below_um == 0 || z <= i64::from(self.hop.below_um));
-        let expected = z + if lift { i64::from(self.hop.height_um) } else { 0 };
+        let lift = retract && (changed || departure[..2] != gap.to[..2]);
+        let expected = z + if lift { self.lift(z) } else { 0 };
         if peak != expected.max(gap.to[2]) {
             error(line, "Transfer clearance differs from configured lift");
         }
@@ -357,36 +367,104 @@ impl Audit {
     }
 }
 
-impl ObservedGap<'_> {
-    /// Whether a point is on the material of the stroke before the gap, or on a link between
-    /// its rows.
-    fn on_last_stroke(&self, to: crate::Position) -> bool {
-        let end = self.plan.gaps[self.k].before_deposit;
-        let last = self.plan.deposits[end - 1];
-        let reach = (last.width_um / 2 + 2) as f64;
-        let mut links = self.plan.gaps[..self.k].iter().rev();
-        let mut rows = (0..=self.k).rev().map(|k| {
-            let gap = &self.plan.gaps[k];
-            let start = k.checked_sub(1).map(|k| &self.plan.gaps[k]);
-            let first = start.map_or(0, |gap| gap.before_deposit);
-            let from = start.map_or(self.plan.start.unwrap_or(gap.from), |gap| gap.to);
-            (first..gap.before_deposit, from, start.is_some_and(|gap| gap.top_link))
-        });
-        loop {
-            let Some((row, mut from, linked)) = rows.next() else { return false };
-            for m in &self.plan.deposits[row] {
-                let on = (m.object, m.layer) == (last.object, last.layer)
-                    && distance_um(to, [from, m.to]) <= reach;
-                if on {
-                    return true;
-                }
-                from = m.to;
+impl Audit {
+    /// How far the nozzle rises from a height, in micrometres.
+    fn lift(&self, z: i64) -> i64 {
+        let within = z >= i64::from(self.hop.above_um)
+            && (self.hop.below_um == 0 || z <= i64::from(self.hop.below_um));
+        if within { self.hop.height_um.into() } else { 0 }
+    }
+
+    /// The nozzle wipes over what it has printed last, pulls its filament and then rises
+    /// without leaving the bed.
+    fn check_departure(
+        &self,
+        body: &Body,
+        plan: &DepositPlan,
+        start: Option<[i64; 3]>,
+        errors: &mut Checks,
+    ) {
+        let mut lines = body.departure().peekable();
+        let first = lines.peek().map_or(0, |line| line.0);
+        let mut error = |line, message: &str| errors.note(line, Severity::Error, message);
+        let (Some([low, high]), Some(last), Some(start)) =
+            (self.departure, plan.deposits.last(), start)
+        else {
+            if lines.next().is_some() || self.departure.is_some() {
+                error(first, "Unexpected departure");
             }
-            let link = links.next().filter(|_| linked);
-            let Some(link) = link else { return false };
-            if distance_um(to, [link.from, link.to]) <= reach {
+            return;
+        };
+        let inside = |axis: usize, nm: i64| (low[axis] * 1000..=high[axis] * 1000).contains(&nm);
+        let budget = i64::from(self.retract.distance_um) * 1000;
+        let near = |pulled: i64| (pulled - budget).abs() <= E_STEP_NM * 64;
+        let (mut pulled, mut at) = (0, start);
+        for (line, sample) in lines {
+            let known = sample.as_ref().and_then(|s| Some((s, s.xyz_nm?, s.delta_nm?)));
+            let Some((sample, to, e)) = known else {
+                error(line, "Incomplete departure sample");
+                continue;
+            };
+            pulled -= e;
+            let rises = e == 0 && near(pulled) && to[..2] == at[..2] && to[2] > at[2] && inside(2, to[2]);
+            let expected = match sample.kind {
+                SampleKind::Comment | SampleKind::Acceleration | SampleKind::Feed => true,
+                SampleKind::Still => e <= 0,
+                SampleKind::Filament => {
+                    let feed = sample.feed_milli.map(|f| f / 1000);
+                    e < 0 && feed == Some(i64::from(self.retract.speed_mm_s) * 60)
+                }
+                SampleKind::Spatial if e == 0 => rises,
+                SampleKind::Spatial => {
+                    let on = std::array::from_fn(|i| last.to[i] + (to[i] - start[i]) / 1000);
+                    e < 0 && to[2] == at[2] && on_last_stroke(plan, plan.gaps.len(), on)
+                }
+                SampleKind::Arc { center_nm, .. } => {
+                    let radius = (0..2).map(|i| (center_nm[i] - at[i]) as f64).fold(0., f64::hypot);
+                    let radius = radius.ceil() as i64;
+                    let fits = |i| inside(i, center_nm[i] - radius) && inside(i, center_nm[i] + radius);
+                    rises && (0..2).all(fits)
+                }
+            };
+            if !expected {
+                error(line, "Unexpected motion after the last path");
+            }
+            at = to;
+        }
+        let lift = if budget > 0 { self.lift(last.to[2]) } else { 0 };
+        if !near(pulled) || at[2] - start[2] != lift * 1000 {
+            error(first, "Incomplete retraction or lift after the last path");
+        }
+    }
+}
+
+/// Whether a point is on the material of the stroke before a gap, or on a link between its
+/// rows. The one after the last gap ends the print.
+fn on_last_stroke(plan: &DepositPlan, k: usize, to: Position) -> bool {
+    let before = |k: usize| plan.gaps.get(k).map_or(plan.deposits.len(), |gap| gap.before_deposit);
+    let last = plan.deposits[before(k) - 1];
+    let reach = (last.width_um / 2 + 2) as f64;
+    let mut links = plan.gaps[..k].iter().rev();
+    let mut rows = (0..=k).rev().map(|k| {
+        let start = k.checked_sub(1).map(|k| &plan.gaps[k]);
+        let first = start.map_or(0, |gap| gap.before_deposit);
+        let from = start.map(|gap| gap.to).or(plan.start).unwrap_or(plan.deposits[first].to);
+        (first..before(k), from, start.is_some_and(|gap| gap.top_link))
+    });
+    loop {
+        let Some((row, mut from, linked)) = rows.next() else { return false };
+        for m in &plan.deposits[row] {
+            let on = (m.object, m.layer) == (last.object, last.layer)
+                && distance_um(to, [from, m.to]) <= reach;
+            if on {
                 return true;
             }
+            from = m.to;
+        }
+        let link = links.next().filter(|_| linked);
+        let Some(link) = link else { return false };
+        if distance_um(to, [link.from, link.to]) <= reach {
+            return true;
         }
     }
 }

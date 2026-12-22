@@ -75,6 +75,8 @@ pub(crate) struct Route(pub(super) Vec<LayerStack<Strokes>>);
 #[derive(Hash)]
 struct Print {
     seam_gap_um: u32,
+    /// Studio has the gap as a part of it, which decides how the gap is rounded.
+    nozzle_um: u32,
     /// Distance of the wipe before the nozzle rises to a new layer.
     wipe_um: Option<u32>,
     speed: SpeedSettings,
@@ -93,6 +95,7 @@ impl Stage for Print {
     fn run(&self, (input, brims): &Self::Input) -> Result<Route> {
         let (objects, placements) = &**input;
         let units = |um: u32| studio::scale(f64::from(um) / 1000.);
+        let gap = units(self.nozzle_um) * (f64::from(self.seam_gap_um) / f64::from(self.nozzle_um));
         let speeds = speeds(&self.speed);
         let shifts = placements.iter().map(Placement::shift).collect::<Result<Vec<_>>>()?;
         let count = objects.iter().map(|o| o.0.0.len()).max().unwrap_or(0);
@@ -123,7 +126,7 @@ impl Stage for Print {
                     fills: &fills[layer].0,
                 };
                 let loops = Loops {
-                    gap: units(self.seam_gap_um),
+                    gap,
                     smooth: Some(&speeds),
                     on_bed: layer == 0,
                 };
@@ -172,6 +175,7 @@ impl Route {
         let layers = Port::gather(objects.iter().map(layers).collect()).zip(placements);
         let route = layers.zip(brims).then(Print {
             seam_gap_um: planning.seam_gap_um,
+            nozzle_um: planning.bridges.nozzle_um,
             wipe_um: wipes.then_some(planning.wipe.distance_um),
             speed: planning.machine.speed,
         });

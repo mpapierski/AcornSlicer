@@ -1,0 +1,251 @@
+//! The listing of a print with Studio's moves on an X1 Carbon: `GCode::_do_export()` around the
+//! layers, whose text is ready. Only the places of the printer's procedures and of the job's
+//! events are empty in it, so that no layer is written again for either of them.
+use super::{Dialect, Emit, Frame, Gcode, VendorMotion, ViewerTags};
+use crate::native::{Paced, Script};
+use crate::procedures::{ComposedJob, Expansion, HookKind, Part, ScheduledCall};
+use crate::{AccelerationPlan, AxisLimits, ControllerLimits, Heater, JobAction, JobEvent};
+use pipeline::{Artifact, Result, Stage};
+use std::iter::Peekable;
+use studio::motion::{Command, General, Mark};
+
+/// What the printer does, and the lines for it.
+#[derive(Hash)]
+pub(crate) struct Written {
+    pub script: Artifact<Script>,
+    /// How many moves are complete after each command of each layer.
+    pub done: Artifact<Vec<Vec<u32>>>,
+    pub layers: Artifact<Vec<Artifact<Paced>>>,
+}
+
+#[derive(Hash)]
+pub(crate) struct Listing {
+    pub emit: Emit,
+    pub controller: Option<(ControllerLimits, AxisLimits)>,
+}
+
+type Pair<A, B> = (Artifact<A>, Artifact<B>);
+
+impl Stage for Listing {
+    type Input = Pair<Pair<Vec<JobEvent>, ComposedJob>, Pair<Written, Pair<ViewerTags, AccelerationPlan>>>;
+    type Output = Gcode;
+    const NAME: &'static str = "Listing";
+    fn settings(&self) -> String {
+        "X1 Carbon · procedures, fans and temperatures between the layers".into()
+    }
+    fn run(&self, (job, body): &Self::Input) -> Result<Gcode> {
+        let ((events, composed), (written, frame)) = (&**job, &**body);
+        let (viewer, rates) = &**frame;
+        let mut code = Gcode { diagnostics: composed.diagnostics.clone(), ..Gcode::default() };
+        if !code.diagnostics.is_empty() || written.script.layers.is_empty() {
+            return Ok(code);
+        }
+        let parts = &composed.parts;
+        let vendor = VendorMotion { parts, rates, viewer, progress: &[], controller: self.controller };
+        code.diagnostics = self.emit.validate(events);
+        code.diagnostics.extend(vendor.validate(written.script.fastest_filament()));
+        if self.emit.firmware.dialect != Dialect::Marlin {
+            code.diagnostics.push(super::MARLIN_ONLY.into());
+        }
+        code.diagnostics.extend(parts.iter().find_map(moves_nozzle));
+        if !code.diagnostics.is_empty() {
+            return Ok(code);
+        }
+        let retained = composed.retained_events.iter().map(|&i| (i, events[i].before_move, events[i].action));
+        let positions = |&(_, _, action): &_| matches!(action, JobAction::Position { .. });
+        let approach = retained.clone().find(positions).map(|(i, ..)| i);
+        let between = retained.filter(|event| !positions(event));
+        let mut writer = Writer {
+            code,
+            calls: parts.iter().filter_map(rendered).collect::<Vec<_>>().into_iter().peekable(),
+            events: between.collect::<Vec<_>>().into_iter().peekable(),
+            approach: approach.ok_or("Missing move to the first path")?,
+        };
+        writer.start(&vendor)?;
+        writer.layers(written)?;
+        writer.end(written)?;
+        Ok(writer.code)
+    }
+    fn bytes(out: &Gcode) -> usize {
+        Emit::bytes(out)
+    }
+}
+
+/// Studio's cooling reads the lines of the layer's procedures as if they were its own. They
+/// have none that it understands on this printer, and may not, because layers do not know them.
+fn moves_nozzle(part: &Part) -> Option<String> {
+    let (call, text) = rendered(part)?;
+    let reads = |line: &str| {
+        let word = line.split_whitespace().next().unwrap_or_default();
+        matches!(word, "G0" | "G1" | "G2" | "G3" | "G4" | "G92") || word.starts_with('T')
+    };
+    (call.kind.is_of_layer() && text.lines().any(reads)).then(|| {
+        format!("{} moves the nozzle, waits or changes the tool between layers", call.kind.name())
+    })
+}
+
+fn rendered(part: &Part) -> Option<(ScheduledCall, &str)> {
+    match part {
+        Part::Procedure(call, expansion) => match &**expansion {
+            Expansion::Rendered(e) => Some((*call, &e.output)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `set_fan()`, which takes fractions, and `set_additional_fan()`, which does not.
+fn event_text(action: JobAction) -> Option<String> {
+    Some(match action {
+        JobAction::Fan { percent } => {
+            format!("M106 S{}", General(255. * f64::from(percent) / 100.))
+        }
+        JobAction::AuxiliaryFan { percent } => format!("M106 P2 S{}", 255 * percent / 100),
+        JobAction::Temperature { heater: Heater::Bed, celsius, .. } => {
+            format!("M140 S{celsius} ; set bed temperature")
+        }
+        JobAction::Temperature { heater: Heater::Nozzle, celsius, .. } => {
+            format!("M104 M S{celsius} ; set nozzle temperature")
+        }
+        _ => return None,
+    })
+}
+
+struct Writer<'a> {
+    code: Gcode,
+    /// In the order of the listing.
+    calls: Peekable<std::vec::IntoIter<(ScheduledCall, &'a str)>>,
+    /// Fans and temperatures with their index and place in the job.
+    events: Peekable<std::vec::IntoIter<(usize, usize, JobAction)>>,
+    /// The event for the way to the first path.
+    approach: usize,
+}
+
+impl Writer<'_> {
+    fn line(&mut self, text: &str) {
+        self.code.text.push_str(text);
+        self.code.end_line();
+    }
+
+    /// Lines that are the same in every print.
+    fn fixed(&mut self, lines: &[&str]) {
+        for line in lines {
+            self.code.frame_lines.push((self.code.line_count(), Frame::Fixed));
+            self.line(line);
+        }
+    }
+
+    /// `writeln()`: a procedure of the job ends its last line.
+    fn of_job(&mut self, kind: HookKind) -> Result<()> {
+        let next = self.calls.next_if(|(call, _)| call.kind == kind);
+        let (call, text) = next.ok_or("The printer's procedures are out of order")?;
+        self.code.procedure(call, text);
+        Ok(())
+    }
+
+    /// Those of a layer get another line end.
+    fn of_layer(&mut self, kind: HookKind, layer: usize) {
+        if let Some((call, text)) =
+            self.calls.next_if(|(call, _)| (call.kind, call.occurrence) == (kind, layer))
+        {
+            self.code.procedure(call, &format!("{text}\n"));
+        }
+    }
+
+    /// The events of a kind before a move.
+    fn events(&mut self, before_move: usize, of: fn(JobAction) -> bool) {
+        while let Some((i, _, action)) =
+            self.events.next_if(|&(_, at, action)| at == before_move && of(action))
+        {
+            if let Some(text) = event_text(action) {
+                self.code.event_lines.push((self.code.line_count(), i));
+                self.line(&text);
+            }
+        }
+    }
+
+    fn start(&mut self, vendor: &VendorMotion) -> Result<()> {
+        self.line(super::INSPECTION_ONLY);
+        vendor.header(&mut self.code, None);
+        self.of_job(HookKind::MachineStart)?;
+        self.fixed(&["; MACHINE_START_GCODE_END"]);
+        self.of_job(HookKind::FilamentStart)?;
+        self.fixed(&[
+            ";VT0 H-1",
+            "G90",
+            "G21",
+            "M83 ; use relative distances for extrusion",
+            "M981 S1 P20000 ;open spaghetti detector",
+        ]);
+        Ok(())
+    }
+
+    fn layers(&mut self, written: &Written) -> Result<()> {
+        let mut complete = 0;
+        let layers = written.script.layers.iter().zip(&**written.layers).zip(&**written.done);
+        for (ordinal, ((layer, paced), done)) in layers.enumerate() {
+            let mut from = 0;
+            for &(command, end) in &paced.text.lines {
+                let line = &paced.text.text[from as usize..end as usize];
+                let line = line.strip_suffix('\n').unwrap_or(line);
+                from = end;
+                let (of, done) = (&layer.commands[command as usize], done[command as usize] as usize);
+                match of {
+                    Command::Mark(Mark::LayerChange) => self.of_layer(HookKind::LayerChange, ordinal),
+                    Command::Mark(Mark::Picture) => self.of_layer(HookKind::TimeLapse, ordinal),
+                    Command::Mark(Mark::Fans) => {
+                        use JobAction::{AuxiliaryFan, Fan};
+                        self.events(done, |action| matches!(action, Fan { .. } | AuxiliaryFan { .. }));
+                    }
+                    Command::Mark(Mark::Temperatures) => {
+                        self.events(done, |action| matches!(action, JobAction::Temperature { .. }));
+                    }
+                    Command::Mark(Mark::Recovery | Mark::Scan) => self.fixed(&[line]),
+                    _ => {
+                        let at = self.code.line_count();
+                        let moves = of.moves();
+                        if moves && done == 0 {
+                            self.code.event_lines.push((at, self.approach));
+                            self.code.body_start = at + 1;
+                        } else if moves && line != "G17" {
+                            let lines = std::iter::repeat_n(at, done - complete);
+                            self.code.motion_lines.extend(lines);
+                            complete = done;
+                        }
+                        self.line(line);
+                    }
+                }
+            }
+        }
+        if self.events.peek().is_some() {
+            return Err("Job event outside the layers".into());
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, written: &Written) -> Result<()> {
+        if written.script.layers.len() > 1 {
+            self.fixed(&["; close powerlost recovery", "M1003 S0"]);
+        }
+        let last = written.layers.last().map_or(0., |layer| layer.end.speed);
+        for command in &**written.script.end {
+            let mut command = *command;
+            if let Command::Speed { speed, .. } = &mut command {
+                *speed = last * 60.;
+            }
+            for line in command.to_string().split('\n') {
+                self.code.frame_lines.push((self.code.line_count(), Frame::Departure));
+                self.line(line);
+            }
+        }
+        self.fixed(&[
+            "M106 S0",
+            "M106 P2 S0",
+            "M981 S0 P20000 ; close spaghetti detector",
+            "; FEATURE: Custom",
+            "; MACHINE_END_GCODE_START",
+        ]);
+        self.of_job(HookKind::FilamentEnd)?;
+        self.of_job(HookKind::MachineEnd)
+    }
+}
