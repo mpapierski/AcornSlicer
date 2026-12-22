@@ -6,12 +6,13 @@
 //!
 //! Studio reads its own G-code back, so lengths and times are those of the rounded numbers, in
 //! single precision.
-use crate::motion::{Axes, Command, Pace, Word};
+use crate::motion::{Axes, Command, Mark, Pace, Word};
 use clipper6::EPSILON;
 use clipper6::sort::std_sort;
 use std::f64::consts::PI;
 use std::fmt::Write;
 use std::hash::{Hash, Hasher};
+use std::iter::repeat_n;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
@@ -19,6 +20,9 @@ pub struct Settings {
     pub layer_time: f32,
     /// `slow_down_min_speed`, in mm/s. Zero for any.
     pub slowest: f32,
+    /// `overhang_fan_threshold`, with `enable_overhang_bridge_fan`: the fan turns up for paths
+    /// that overhang at least as much, and for bridges.
+    pub overhang_fan: Option<i32>,
 }
 
 /// The part fan after the first layers: `change_extruder_set_fan()`, for filaments that keep it
@@ -61,6 +65,11 @@ struct Timed {
 }
 
 impl Timed {
+    /// `;_EXTRUDE_END` and the marks for fans. They take no time, but decide with the others how
+    /// Studio's sort leaves paths of the same speed.
+    const MARK: Self =
+        Self { speed: None, length: 0., feed: 0., time: 0., longest: 0., slowed: false };
+
     fn adjustable(&self) -> bool {
         self.speed.is_some() && self.time < self.longest
     }
@@ -112,12 +121,20 @@ impl Editor {
         let mut lines: Vec<Timed> = Vec::new();
         // The path that takes the times of its lines.
         let mut path: Option<usize> = None;
+        let mut marks_at_end = 0;
         for (i, command) in commands.iter().enumerate() {
+            if !matches!(command, Command::Line { .. } | Command::Arc { .. } | Command::Acceleration(_)) {
+                lines.extend(repeat_n(Timed::MARK, std::mem::take(&mut marks_at_end)));
+            }
             let from = self.at;
             let mut arc = None;
             let mut paced = None;
             let sets_speed = !matches!(command, Command::Line { .. } | Command::Arc { .. });
             match *command {
+                Command::Mark(Mark::Fans) => {
+                    lines.push(Timed::MARK);
+                    continue;
+                }
                 Command::Layer { .. }
                 | Command::Mark(_)
                 | Command::Object(_)
@@ -131,7 +148,13 @@ impl Editor {
                     path = None;
                     continue;
                 }
-                Command::Speed { speed, pace } => {
+                Command::Speed { speed, pace, overhang } => {
+                    let fan = pace == Pace::Bridge
+                        || (pace != Pace::Wipe && settings.overhang_fan.is_some_and(|least| overhang >= least));
+                    let fan = fan && settings.overhang_fan.is_some();
+                    lines.extend(fan.then_some(Timed::MARK));
+                    let ends = !matches!(pace, Pace::Bridge | Pace::Wipe);
+                    marks_at_end = usize::from(ends) + usize::from(fan);
                     self.feed = read(speed, 3) / 60.;
                     path = None;
                     paced = (pace == Pace::Adjustable).then_some(speeds.len());
@@ -190,6 +213,7 @@ impl Editor {
             path = paced.map(|_| lines.len());
             lines.push(Timed { speed: paced, length, feed: self.feed, time, longest, slowed: false });
         }
+        lines.extend(repeat_n(Timed::MARK, marks_at_end));
         let seconds = settings.slow_down(&mut lines);
         for line in lines.iter().filter(|line| line.slowed) {
             let feed = 60_f64.mul_add(line.feed.into(), 0.5).floor();
@@ -215,7 +239,7 @@ impl Editor {
 impl Settings {
     /// `calculate_layer_slowdown()`: returns the time that the layer takes.
     fn slow_down(&self, lines: &mut [Timed]) -> f32 {
-        let Self { layer_time, slowest } = *self;
+        let Self { layer_time, slowest, .. } = *self;
         let total: f32 = lines.iter().map(|line| line.time).sum();
         let longest = |line: &Timed| if line.adjustable() { line.longest } else { line.time };
         let endless = lines.iter().any(|line| longest(line) == f32::MAX);
@@ -282,7 +306,7 @@ impl Cooled {
                 let repeats = std::mem::replace(&mut now, whole) == whole;
                 let pace = if let Command::Speed { pace, .. } = command { Some(pace) } else { None };
                 if repeats {
-                    written = !is_still && !matches!(pace, Some(Pace::Adjustable | Pace::Fixed));
+                    written = !is_still && !matches!(pace, Some(Pace::Adjustable | Pace::Fixed | Pace::Wipe));
                     let word = Word('F', speed, 3).to_string();
                     line.truncate(line.len() - word.len());
                     line.truncate(line.trim_end().len());

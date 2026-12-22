@@ -48,6 +48,13 @@ pub(crate) struct ThickLine {
     pub floating: bool,
 }
 
+/// Lines of about the same width.
+pub(crate) struct Run {
+    pub lines: Range<usize>,
+    /// The flag of the line that follows, as it was before it was cut, or of the last one.
+    pub floating: bool,
+}
+
 /// Bytes of a `FloatingThickline`.
 const STUDIO_LINE_SIZE: usize = 40;
 
@@ -61,7 +68,7 @@ pub(crate) fn path_of(polyline: Polyline, role: Role, flow: &Flow, spacing: f64)
 
 /// Cuts the lines that taper by more than `tolerance`, and splits them all into runs whose
 /// width stays within it from the extremes so far.
-pub(crate) fn runs(lines: &mut Vec<ThickLine>, tolerance: f32) -> Vec<Range<usize>> {
+pub(crate) fn runs(lines: &mut Vec<ThickLine>, tolerance: f32) -> Vec<Run> {
     let tolerance = f64::from(tolerance);
     let mut capacity = lines.len();
     let mut out = Vec::new();
@@ -80,7 +87,7 @@ pub(crate) fn runs(lines: &mut Vec<ThickLine>, tolerance: f32) -> Vec<Range<usiz
         }
         if f64::max((max_width - b).abs(), (min_width - b).abs()) > tolerance {
             if start != i {
-                out.push(start..i);
+                out.push(Run { lines: start..i, floating: lines[i].floating });
             }
             start = i;
             (max_width, min_width) = (a, a);
@@ -123,8 +130,8 @@ pub(crate) fn runs(lines: &mut Vec<ThickLine>, tolerance: f32) -> Vec<Range<usiz
         }
         i += 1;
     }
-    if !lines.is_empty() {
-        out.push(start..lines.len());
+    if let Some(last) = lines.last() {
+        out.push(Run { lines: start..lines.len(), floating: last.floating });
     }
     out
 }
@@ -134,7 +141,7 @@ pub(crate) fn paths(polyline: &ThickPolyline, role: Role, flow: &Flow, tolerance
     let mut lines = polyline.lines();
     let runs = runs(&mut lines, tolerance);
     let mut out = Vec::new();
-    for run in runs {
+    for Run { lines: run, .. } in runs {
         let mut path = Polyline::default();
         let (mut length, mut area) = (0., 0.);
         let is_last = run.end == lines.len();

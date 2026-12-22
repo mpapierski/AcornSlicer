@@ -9,7 +9,7 @@ use crate::arachne::order::outside_in;
 use crate::crossing::crosses_itself;
 use crate::extrusion::{Collection, Path, Role};
 use crate::surfaces::{Kind, Surface};
-use crate::thick::{ThickLine, ThickPolyline, entities, path_of, runs, tolerance};
+use crate::thick::{Run, ThickLine, ThickPolyline, entities, path_of, runs, tolerance};
 use crate::{Flow, scale};
 use clipper6::{
     BoundingBox, ClipType, Clipper, ExPolygon, ExPolygons, Point, PolyFillType, PolyTree, PolyType,
@@ -333,9 +333,8 @@ fn paths(line: &Line, role: Role, flow: &Flow) -> Vec<Path> {
         line.floating = floats == [true, true];
     }
     let mut out = Vec::new();
-    for run in runs(&mut lines, tolerance()) {
-        // Studio marks the end of a run by the line that follows it.
-        let end = lines.get(run.end).unwrap_or(&lines[run.end - 1]).floating;
+    // Studio marks the end of a run by the line that follows it.
+    for Run { lines: run, floating: end } in runs(&mut lines, tolerance()) {
         let mut path = Polyline::default();
         let (mut length, mut area) = (0., 0.);
         let mut hangs = false;

@@ -757,7 +757,7 @@ fn check_motion(report: &mut Report, brim: &[order::Stroke], layers: &[PrintedLa
     let instances = [Instance { shift, layers: &overhangs }];
     let mut printer = Printer::new(MOTION, &instances);
     let filament = 0.98 / (std::f64::consts::PI * 1.75 * 1.75 / 4.);
-    let cooling = cooling::Settings { layer_time: 4., slowest: 20. };
+    let cooling = cooling::Settings { layer_time: 4., slowest: 20., overhang_fan: Some(3) };
     let mut editor = Editor::new(500.);
     // `process_layer()` leaves out layers where nothing is printed.
     let printed = layers.iter().rposition(|layer| !layer.strokes.is_empty());

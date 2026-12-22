@@ -83,6 +83,7 @@ impl Stage for Pace {
         let settings = cooling::Settings {
             layer_time: self.slowdown.min_layer_ms as f32 / 1000.,
             slowest: self.slowdown.min_print_mm_s as f32,
+            overhang_fan: Some(3),
         };
         let filament = FilamentMapping::new(self.extrusion.filament_diameter_um)?
             .length_mm(f64::from(self.extrusion.multiplier_permille) / 1000.);

@@ -359,9 +359,10 @@ impl Audit {
             error(line, "Unbalanced transfer or missing endpoint");
         }
         let z = departure[2];
-        let lift = retract && (changed || departure[..2] != gap.to[..2]);
-        let expected = z + if lift { self.lift(z) } else { 0 };
-        if peak != expected.max(gap.to[2]) {
+        // Studio may also lift where a wipe has already come back.
+        let moves = changed || departure[..2] != gap.to[..2];
+        let lifts = |lift: bool| (z + if lift { self.lift(z) } else { 0 }).max(gap.to[2]);
+        if peak != lifts(retract) && (moves || peak != lifts(false)) {
             error(line, "Transfer clearance differs from configured lift");
         }
         audit.wipes += usize::from(t.wipe_count > 0);

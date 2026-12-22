@@ -91,8 +91,10 @@ pub struct Settings {
 pub enum Pace {
     /// `;_EXTRUDE_SET_SPEED`: may slow down to let the layer cool.
     Adjustable,
-    /// `;_WIPE`, or an outer wall that does not slow down.
+    /// An outer wall that does not slow down.
     Fixed,
+    /// `;_WIPE`
+    Wipe,
     /// Bridges, which have no mark. An empty line stays where the speed is the same.
     Bridge,
     /// Between the marks of a slow path `;_EXTRUDE_SET_SPEED` means nothing, and stays.
@@ -131,8 +133,8 @@ pub enum Command {
     SlowStart,
     SlowEnd,
     Acceleration(u32),
-    /// In mm/min, for the lines that follow.
-    Speed { speed: f64, pace: Pace },
+    /// In mm/min, for the lines that follow, with their `get_overhang_degree()`.
+    Speed { speed: f64, pace: Pace, overhang: i32 },
     /// Moves along the given axes only.
     Travel { to: [f64; 3], axes: Axes, speed: f64 },
     /// One turn around the center, given from the start.
@@ -156,7 +158,7 @@ impl Hash for Command {
             Self::Role(role) => role.hash(h),
             Self::Width(mm) | Self::Height(mm) => mm.to_bits().hash(h),
             Self::Acceleration(a) => a.hash(h),
-            Self::Speed { speed, pace } => (speed.to_bits(), pace).hash(h),
+            Self::Speed { speed, pace, overhang } => (speed.to_bits(), pace, overhang).hash(h),
             Self::Travel { to: [x, y, z], axes, speed } => {
                 axes.hash(h);
                 bits(&[x, y, z, speed], h);
@@ -671,7 +673,8 @@ impl<'a> Printer<'a> {
             Role::ExternalPerimeter => Pace::Fixed,
             _ => Pace::Marked,
         };
-        self.commands.push(Command::Speed { speed: self.speed, pace });
+        let overhang = if path.role.is_perimeter() { path.overhang_degree as i32 } else { 0 };
+        self.commands.push(Command::Speed { speed: self.speed, pace, overhang });
         let per_mm = filament * path.mm3_per_mm;
         let points = &path.polyline.points;
         let straight = |from: usize, to: usize| (from + 1..=to).map(|i| (i, None));
@@ -887,7 +890,7 @@ impl<'a> Printer<'a> {
             distance = if distance < EPSILON { EPSILON } else { distance };
         }
         self.commands.push(Command::WipeStart);
-        self.commands.push(Command::Speed { speed: self.speed, pace: Pace::Fixed });
+        self.commands.push(Command::Speed { speed: self.speed, pace: Pace::Wipe, overhang: 0 });
         for l in line.lines() {
             let amount = length * (l.length() / distance) * WIPED;
             let to = self.place(l.b);
