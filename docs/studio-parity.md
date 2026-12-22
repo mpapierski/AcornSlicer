@@ -108,12 +108,32 @@ within every bound.
 
 ### Check it
 
+```sh
+cargo run --release -p profiles --example studio_parity -- CORPUS
+```
+
+slices all 107 parts and compares the executable part of each listing with
+Studio's, byte for byte: commands, comments and progress. It lists the cases
+that differ and fails if there are any. `--only NAME` picks cases and
+`--write DIR` saves both sides for `diff`.
+
+`CORPUS/cases/NAME` has `part.stl`, `app.gcode`, which the installed Bambu
+Studio wrote, and `reference.gcode`. The models are not ours to publish, so the
+corpus is not part of the repository. In its directory
+`shasum -a 256 -c docs/studio-corpus.sha256` verifies a copy.
+
+**The reference** is written by `studio-defined`, a build of the pinned source
+that repeats every listing byte for byte. Studio itself does not: it reads
+memory that it has freed. For 90 of the 107 cases the reference is what the
+installed app wrote. The [oracle](../crates/studio/oracle/README.md) has the
+patches, the build and `corpus.py`, which checks both statements.
+
 `crates/slicer/tests/studio.rs` slices a small part and expects every line
 of Studio's listing, with its feed, from the first deposit to the last.
 
 `crates/studio/examples/parity.rs` gives each algorithm the state that
-Studio had and compares the results bit by bit. It reads dumps of an
-instrumented Studio build, which are not part of the repository.
+Studio had and compares the results bit by bit. It reads the dumps that
+`corpus.py dumps` writes.
 
 ## Done
 

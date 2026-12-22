@@ -1,0 +1,85 @@
+--- a/src/libslic3r/Fill/FillFloatingConcentric.cpp
++++ b/src/libslic3r/Fill/FillFloatingConcentric.cpp
+@@ -8,6 +8,7 @@
+ #include "../EdgeGrid.hpp"
+ #include "FillFloatingConcentric.hpp"
+ #include "dump.hpp" // ORACLE_DUMP
++#include "schedule.hpp" // ORACLE_DEFINED
+ #include <libslic3r/ShortestPath.hpp>
+ #include "libslic3r/Log.hpp"
+ 
+@@ -154,9 +155,20 @@
+                 }
+ 
+                 // delete this line and insert new ones
++                // ORACLE_DEFINED begin
++                // Studio reads both flags through `line`: the erase puts the next line there (or
++                // leaves this one, if it was the last), and once insert() has moved the lines,
++                // `line` is in a freed block, which macOS clears up to 1024 bytes.
++                bool a_floating = lines[i + 1 < lines.size() ? i + 1 : i].is_a_floating;
++                bool b_floating = lines[i + 1 < lines.size() ? i + 1 : i].is_b_floating;
++                // ORACLE_DEFINED end
+                 lines.erase(lines.begin() + i);
+                 for (size_t j = 0; j < segments; ++j) {
+-                    FloatingThickline new_line(pp[j], pp[j + 1],width[2 * j],width[2 * j+1], line.is_a_floating,line.is_b_floating);
++                    FloatingThickline new_line(pp[j], pp[j + 1],width[2 * j],width[2 * j+1], a_floating,b_floating); // ORACLE_DEFINED
++                    // ORACLE_DEFINED begin
++                    if (lines.size() == lines.capacity() && lines.capacity() * sizeof(FloatingThickline) <= 1024)
++                        a_floating = b_floating = false;
++                    // ORACLE_DEFINED end
+                     lines.insert(lines.begin() + i + j, new_line);
+                 }
+                 --i;
+@@ -696,9 +708,27 @@
+ 
+             EdgeGrid::Grid grid;
+             grid.set_bbox(bbox_line);
+-            grid.create({ polyline.points }, scaled<coord_t>(10.), !all_extrusions[idx]->is_closed);
++            // ORACLE_DEFINED begin
++            // Studio passes a temporary, so has_intersecting_edges() reads a freed block. On macOS
++            // its first 16 bytes hold an encoded pointer and a counter, and the rest is zero up to
++            // 1024 bytes, intact from there to 32 KiB; larger blocks stay intact. Up to 128 points
++            // the pointer has no influence on the result. From 129 to 4096 points Studio's result
++            // depends on the run, and the pointer below is an arbitrary choice.
++            std::vector<Points> contours{ polyline.points };
++            grid.create(contours, scaled<coord_t>(10.), !all_extrusions[idx]->is_closed);
++            if (Points &freed = contours.front(); freed.size() * sizeof(Point) <= 32768) {
++                freed[0] = Point(-1236917409, 1550255233);
++                if (freed.size() > 1)
++                    freed[1] = Point(512, 0);
++                if (freed.size() * sizeof(Point) <= 1024)
++                    for (size_t i = 2; i < freed.size(); ++i)
++                        freed[i] = Point(0, 0);
++            }
++            // ORACLE_DEFINED end
+             if (grid.has_intersecting_edges())
+                 is_self_intersect = true;
++            if (oracle::flip_loop(int(this->layer_id))) // ORACLE_DEFINED
++                is_self_intersect = !is_self_intersect; // ORACLE_DEFINED
+ // ORACLE_DUMP begin
+             // Formatted after the read above, so that the freed block is still as Studio left it.
+             if (oracle::on("floating_loops", int(this->layer_id)))
+--- a/src/libslic3r/TriangleMeshSlicer.cpp
++++ b/src/libslic3r/TriangleMeshSlicer.cpp
+@@ -5,6 +5,7 @@
+ #include "TriangleMesh.hpp"
+ #include "TriangleMeshSlicer.hpp"
+ #include "dump.hpp" // ORACLE_DUMP
++#include "schedule.hpp" // ORACLE_DEFINED
+ #include "Utils.hpp"
+ // BBS
+ #include "MeshBoolean.hpp"
+@@ -535,6 +536,13 @@
+             slice_facet_at_zs(vertices, transform_vertex_fn, indices[face_idx], face_edge_ids[face_idx], zs, lines, lines_mutex);
+         }
+     };
++// ORACLE_DEFINED begin
++    if (const std::vector<int> order = oracle::face_order(int(indices.size())); !order.empty()) {
++        for (int face_idx : order)
++            slice_range(face_idx, face_idx + 1);
++        return lines;
++    }
++// ORACLE_DEFINED end
+     tbb::parallel_for(
+         tbb::blocked_range<int>(0, int(indices.size())),
+         [&](const tbb::blocked_range<int> &range) {

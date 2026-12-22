@@ -1,0 +1,607 @@
+--- a/src/libslic3r/Fill/Fill.cpp
++++ b/src/libslic3r/Fill/Fill.cpp
+@@ -6,6 +6,7 @@
+ #include "../Geometry.hpp"
+ #include "../Layer.hpp"
+ #include "../Print.hpp"
++#include "dump.hpp" // ORACLE_DUMP
+ #include "../PrintConfig.hpp"
+ #include "../Surface.hpp"
+ 
+@@ -711,6 +712,32 @@
+     LockRegionParam lock_param;
+     set_outlook_range(lock_param);
+     std::vector<SurfaceFill>     surface_fills = group_fills(*this, lock_param);
++// ORACLE_DUMP begin
++    // The barrier follows the parallel loop in PrintObject::infill().
++    if (oracle::on("surface_fills", int(this->id())))
++        for (const SurfaceFill &f : surface_fills) {
++            const SurfaceFillParams &p = f.params;
++            std::vector<std::string> group;
++            for (size_t region : f.region_id_group)
++                group.push_back(oracle::number(region));
++            oracle::emit("surface_fills", int(this->id()), int(f.region_id), "surface_fill", oracle::object({
++                {"surface", oracle::json(f.surface)},
++                {"expolygons", oracle::json(f.expolygons)},
++                {"no_overlap_expolygons", oracle::json(f.no_overlap_expolygons)},
++                {"region_id_group", oracle::array(group)},
++                {"params", oracle::object({
++                    {"idx", oracle::number(p.idx)}, {"extruder", oracle::number(p.extruder)}, {"pattern", oracle::number(int(p.pattern))},
++                    {"spacing", oracle::number(p.spacing)}, {"overlap", oracle::number(p.overlap)}, {"angle", oracle::number(p.angle)},
++                    {"bridge", oracle::boolean(p.bridge)}, {"bridge_angle", oracle::number(p.bridge_angle)}, {"density", oracle::number(p.density)},
++                    {"multiline", oracle::number(p.multiline)}, {"monotonic_travel_into_wall", oracle::number(p.monotonic_travel_into_wall)},
++                    {"anchor_length", oracle::number(p.anchor_length)}, {"anchor_length_max", oracle::number(p.anchor_length_max)},
++                    {"flow", oracle::json(p.flow)}, {"extrusion_role", oracle::quote(oracle::name(p.extrusion_role))},
++                    {"sparse_infill_speed", oracle::number(p.sparse_infill_speed)}, {"top_surface_speed", oracle::number(p.top_surface_speed)},
++                    {"solid_infill_speed", oracle::number(p.solid_infill_speed)}, {"bridge_speed", oracle::number(p.bridge_speed)},
++                    {"initial_layer_flow_ratio", oracle::number(p.initial_layer_flow_ratio)}})},
++            }));
++        }
++// ORACLE_DUMP end
+     const Slic3r::BoundingBox bbox 			= this->object()->bounding_box();
+     const auto                resolution 	= this->object()->print()->config().resolution.value;
+ #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+@@ -791,6 +818,12 @@
+ 			}
+ 			fill_contour->lower_sparse_polys = lower_sparse_polys;
+ 			fill_contour->lower_layer_unsupport_areas = lower_unsuporrt_expolys;
++// ORACLE_DUMP begin
++			if (oracle::on("surface_fills", int(this->id())))
++				oracle::emit("surface_fills", int(this->id()), int(surface_fill.region_id), "floating_lower", oracle::object({
++					{"idx", oracle::number(surface_fill.params.idx)}, {"lower_unsupported", oracle::json(lower_unsuporrt_expolys)},
++					{"lower_sparse", oracle::json(lower_sparse_polys)}}));
++// ORACLE_DUMP end
+ 			fill_contour->print_config = &this->object()->print()->config();
+ 			fill_contour->print_object_config = &this->object()->config();
+ 		}
+--- a/src/libslic3r/Fill/FillFloatingConcentric.cpp
++++ b/src/libslic3r/Fill/FillFloatingConcentric.cpp
+@@ -7,6 +7,7 @@
+ #include "../format.hpp"
+ #include "../EdgeGrid.hpp"
+ #include "FillFloatingConcentric.hpp"
++#include "dump.hpp" // ORACLE_DUMP
+ #include <libslic3r/ShortestPath.hpp>
+ #include "libslic3r/Log.hpp"
+ 
+@@ -698,6 +699,13 @@
+             grid.create({ polyline.points }, scaled<coord_t>(10.), !all_extrusions[idx]->is_closed);
+             if (grid.has_intersecting_edges())
+                 is_self_intersect = true;
++// ORACLE_DUMP begin
++            // Formatted after the read above, so that the freed block is still as Studio left it.
++            if (oracle::on("floating_loops", int(this->layer_id)))
++                oracle::emit("floating_loops", int(this->layer_id), -1, "loop", oracle::object({
++                    {"points", oracle::number(polyline.points.size())}, {"closed", oracle::boolean(all_extrusions[idx]->is_closed)},
++                    {"self_intersect", oracle::boolean(is_self_intersect)}}));
++// ORACLE_DUMP end
+         }
+         FloatingThickPolyline thick_line_with_floating = detect_floating_line(thick_polyline, floating_areas, default_width, !print_object_config->detect_floating_vertical_shell.value || is_self_intersect);
+         smooth_floating_line(thick_line_with_floating, scale_(2), scale_(2));
+--- a/src/libslic3r/GCode.cpp
++++ b/src/libslic3r/GCode.cpp
+@@ -1,6 +1,7 @@
+ #include "libslic3r.h"
+ #include "I18N.hpp"
+ #include "GCode.hpp"
++#include "dump.hpp" // ORACLE_DUMP
+ #include "Exception.hpp"
+ #include "ExtrusionEntity.hpp"
+ #include "EdgeGrid.hpp"
+@@ -5822,6 +5823,16 @@
+                 // Sequential tool path ordering of multiple parts within the same object, aka. perimeter tracking (#5511)
+                 for (ObjectByExtruder::Island &island : instance_to_print.object_by_extruder.islands) {
+                     const auto& by_region_specific = is_anything_overridden ? island.by_region_per_copy(by_region_per_copy_cache, static_cast<unsigned int>(instance_to_print.instance_id), extruder_id, print_wipe_extrusions != 0) : island.by_region;
++// ORACLE_DUMP begin
++                    if (m_layer != nullptr && oracle::on("visit", int(m_layer->id()))) {
++                        std::vector<std::string> regions;
++                        for (const ObjectByExtruder::Island::Region &region : by_region_specific)
++                            regions.push_back(oracle::object({{"perimeters", oracle::number(region.perimeters.size())}, {"infills", oracle::number(region.infills.size())}}));
++                        oracle::emit("visit", int(m_layer->id()), -1, "island", oracle::object({
++                            {"island", oracle::number(size_t(&island - instance_to_print.object_by_extruder.islands.data()))},
++                            {"last_pos", oracle::json(m_last_pos)}, {"regions", oracle::array(regions)}}));
++                    }
++// ORACLE_DUMP end
+                     //BBS: add brim by obj by extruder
+                     if (is_object_brim_layer(instance_to_print.print_object, extruder_id)) {
+                         if (this->m_objsWithBrim.find(instance_to_print.print_object.id()) != this->m_objsWithBrim.end() && !print_wipe_extrusions) {
+@@ -6581,6 +6592,11 @@
+         assert(m_layer != nullptr);
+         bool is_outer_wall_first = m_config.wall_sequence == WallSequence::OuterInner;
+         m_seam_placer.place_seam(m_layer, loop, is_outer_wall_first, this->last_pos(), satisfy_scarf_seam_angle_threshold);
++// ORACLE_DUMP begin
++        if (oracle::on("seam_placed", int(m_layer->id())))
++            oracle::emit("seam_placed", int(m_layer->id()), -1, "loop", oracle::object({{"last_pos", oracle::json(last_pos)},
++                {"satisfy_scarf_angle", oracle::boolean(satisfy_scarf_seam_angle_threshold)}, {"loop", oracle::json(loop)}}));
++// ORACLE_DUMP end
+     } else
+         loop.split_at(last_pos, false);
+ 
+@@ -6895,7 +6911,20 @@
+                     extrusions.emplace_back(ee);
+             if (! extrusions.empty()) {
+                 m_config.apply(print.get_print_region(&region - &by_region.front()).config());
++// ORACLE_DUMP begin
++                const ExtrusionEntitiesPtr oracle_before = extrusions;
++                const Point                oracle_last   = m_last_pos;
++// ORACLE_DUMP end
+                 chain_and_reorder_extrusion_entities(extrusions, &m_last_pos);
++// ORACLE_DUMP begin
++                if (m_layer != nullptr && oracle::on("visit", int(m_layer->id()))) {
++                    std::vector<std::string> order;
++                    for (const ExtrusionEntity *e : extrusions)
++                        order.push_back(oracle::number(size_t(std::find(oracle_before.begin(), oracle_before.end(), e) - oracle_before.begin())));
++                    oracle::emit("visit", int(m_layer->id()), int(&region - &by_region.front()), "infill_order",
++                        oracle::object({{"last_pos", oracle::json(oracle_last)}, {"order", oracle::array(order)}}));
++                }
++// ORACLE_DUMP end
+                 for (const ExtrusionEntity *fill : extrusions) {
+                     auto *eec = dynamic_cast<const ExtrusionEntityCollection*>(fill);
+                     if (eec) {
+@@ -7488,6 +7517,11 @@
+ std::string GCode::_extrude(const ExtrusionPath &path, std::string description, double speed, bool use_seperate_speed, bool is_first_slope)
+ {
+     std::string gcode;
++// ORACLE_DUMP begin
++    if (const int layer = m_layer == nullptr ? -1 : int(m_layer->id()); oracle::on("extrude", layer))
++        oracle::emit("extrude", layer, -1, "path", oracle::object({{"last_pos", oracle::json(m_last_pos)}, {"origin", oracle::json(m_origin)},
++            {"description", oracle::quote(description)}, {"speed", oracle::number(speed)}, {"path", oracle::json(path)}}));
++// ORACLE_DUMP end
+ 
+     if (is_bridge(path.role()))
+         description += " (bridge)";
+--- a/src/libslic3r/GCode/SeamPlacer.cpp
++++ b/src/libslic3r/GCode/SeamPlacer.cpp
+@@ -1,4 +1,5 @@
+ #include "SeamPlacer.hpp"
++#include "dump.hpp" // ORACLE_DUMP
+ 
+ #include "tbb/parallel_for.h"
+ #include "tbb/blocked_range.h"
+@@ -1705,6 +1706,28 @@
+     }
+ }
+ 
++// ORACLE_DUMP begin
++static void oracle_dump_seams(const PrintObjectSeamData &data, const char *step)
++{
++    for (size_t layer = 0; layer < data.layers.size(); ++ layer) {
++        if (!oracle::on(step, int(layer)))
++            continue;
++        std::vector<std::string> perimeters, points;
++        for (const SeamPlacerImpl::Perimeter &p : data.layers[layer].perimeters)
++            perimeters.push_back(oracle::object({{"start_index", oracle::number(p.start_index)}, {"end_index", oracle::number(p.end_index)},
++                {"seam_index", oracle::number(p.seam_index)}, {"flow_width", oracle::number(p.flow_width)}, {"region_id", oracle::number(p.region_id)},
++                {"finalized", oracle::boolean(p.finalized)}, {"final_seam_position", oracle::json(p.final_seam_position)}}));
++        for (const SeamPlacerImpl::SeamCandidate &c : data.layers[layer].points)
++            points.push_back(oracle::object({{"position", oracle::json(Vec3f(c.position))}, {"local_ccw_angle", oracle::number(c.local_ccw_angle)},
++                {"type", oracle::number(int(c.type))}, {"visibility", oracle::number(c.visibility)}, {"overhang", oracle::number(c.overhang)},
++                {"overhang_degree", oracle::number(c.overhang_degree)}, {"extra_overhang_point", oracle::number(c.extra_overhang_point)},
++                {"embedded_distance", oracle::number(c.embedded_distance)}, {"central_enforcer", oracle::boolean(c.central_enforcer)},
++                {"enable_scarf_seam", oracle::boolean(c.enable_scarf_seam)}, {"is_grouped", oracle::boolean(c.is_grouped)}}));
++        oracle::emit(step, int(layer), -1, "seams", oracle::object({{"perimeters", oracle::array(perimeters)}, {"points", oracle::array(points)}}));
++    }
++    oracle::barrier();
++}
++// ORACLE_DUMP end
+ void SeamPlacer::init(const Print &print, std::function<void(void)> throw_if_canceled_func)
+ {
+     using namespace SeamPlacerImpl;
+@@ -1720,9 +1743,23 @@
+             gather_enforcers_blockers(global_model_info, po);
+             throw_if_canceled_func();
+             if (configured_seam_preference == spAligned || configured_seam_preference == spNearest) { compute_global_occlusion(global_model_info, po, throw_if_canceled_func); }
++// ORACLE_DUMP begin
++            if (oracle::on("seam_samples")) {
++                std::vector<std::string> samples;
++                const TriangleSetSamples &s = global_model_info.mesh_samples;
++                for (size_t i = 0; i < s.positions.size(); ++ i)
++                    samples.push_back(oracle::array({oracle::json(s.positions[i]), oracle::json(s.normals[i]), oracle::number(global_model_info.mesh_samples_visibility[i])}));
++                oracle::emit("seam_samples", -1, -1, "visibility_samples", oracle::object({{"radius", oracle::number(global_model_info.mesh_samples_radius)},
++                    {"total_area", oracle::number(s.total_area)}, {"samples", oracle::array(samples)}}));
++                oracle::barrier();
++            }
++// ORACLE_DUMP end
+             throw_if_canceled_func();
+             BOOST_LOG_TRIVIAL(debug) << "SeamPlacer: gather_seam_candidates: start";
+             gather_seam_candidates(po, global_model_info, configured_seam_preference);
++// ORACLE_DUMP begin
++    oracle_dump_seams(m_seam_per_object[po], "seam_candidates");
++// ORACLE_DUMP end
+             BOOST_LOG_TRIVIAL(debug) << "SeamPlacer: gather_seam_candidates: end";
+             throw_if_canceled_func();
+             if (configured_seam_preference == spAligned || configured_seam_preference == spNearest) {
+@@ -1734,6 +1771,9 @@
+         throw_if_canceled_func();
+         BOOST_LOG_TRIVIAL(debug) << "SeamPlacer: calculate_overhangs and layer embdedding : start";
+         calculate_overhangs_and_layer_embedding(po);
++// ORACLE_DUMP begin
++    oracle_dump_seams(m_seam_per_object[po], "seam_scores");
++// ORACLE_DUMP end
+         BOOST_LOG_TRIVIAL(debug) << "SeamPlacer: calculate_overhangs and layer embdedding: end";
+         throw_if_canceled_func();
+         if (configured_seam_preference != spNearest) { // For spNearest, the seam is picked in the place_seam method with actual nozzle position information
+@@ -1751,11 +1791,17 @@
+                 }
+             });
+             BOOST_LOG_TRIVIAL(debug) << "SeamPlacer: pick_seam_point : end";
++// ORACLE_DUMP begin
++    oracle_dump_seams(m_seam_per_object[po], "seam_picked");
++// ORACLE_DUMP end
+         }
+         throw_if_canceled_func();
+         if (configured_seam_preference == spAligned || configured_seam_preference == spRear) {
+             BOOST_LOG_TRIVIAL(debug) << "SeamPlacer: align_seam_points : start";
+             align_seam_points(po, comparator);
++// ORACLE_DUMP begin
++    oracle_dump_seams(m_seam_per_object[po], "seam_aligned");
++// ORACLE_DUMP end
+             BOOST_LOG_TRIVIAL(debug) << "SeamPlacer: align_seam_points : end";
+         }
+ 
+@@ -1764,6 +1810,9 @@
+             BOOST_LOG_TRIVIAL(debug) << "SeamPlacer: check_enable_scarf_seam : start";
+             //find seam lines and get angle imformation
+             filter_scarf_seam_switch_by_angle(po->config().scarf_angle_threshold / 180.0f * PI, m_seam_per_object[po].layers);
++// ORACLE_DUMP begin
++    oracle_dump_seams(m_seam_per_object[po], "seam_scarf");
++// ORACLE_DUMP end
+             //filter scarf seam setting with gaussian filter
+             BOOST_LOG_TRIVIAL(debug) << "SeamPlacer: check_enable_scarf_seam : end";
+         }
+--- a/src/libslic3r/Print.cpp
++++ b/src/libslic3r/Print.cpp
+@@ -1,5 +1,6 @@
+ #include "Exception.hpp"
+ #include "Print.hpp"
++#include "dump.hpp" // ORACLE_DUMP
+ #include "AdaptiveLayerMerge.hpp"
+ #include "BoundingBox.hpp"
+ #include "Brim.hpp"
+@@ -2760,6 +2761,13 @@
+             _make_skirt();
+         }
+ 
++// ORACLE_DUMP begin
++        for (const auto &[id, brim] : m_brimMap)
++            ORACLE_DUMP("brim", -1, -1, "brim", brim.entities);
++        ORACLE_DUMP("brim", -1, -1, "skirt", m_skirt.entities);
++        ORACLE_DUMP("brim", -1, -1, "first_layer_convex_hull_points", m_first_layer_convex_hull);
++        oracle::barrier();
++// ORACLE_DUMP end
+         this->finalize_first_layer_convex_hull();
+         this->set_done(psSkirtBrim);
+ 
+--- a/src/libslic3r/PrintObject.cpp
++++ b/src/libslic3r/PrintObject.cpp
+@@ -1,6 +1,7 @@
+ #include "Exception.hpp"
+ #include "AdaptiveLayerMerge.hpp"
+ #include "Print.hpp"
++#include "dump.hpp" // ORACLE_DUMP
+ #include "BoundingBox.hpp"
+ #include "ClipperUtils.hpp"
+ #include "ElephantFootCompensation.hpp"
+@@ -468,6 +469,15 @@
+ // 1) Merges typed region slices into stInternal type.
+ // 2) Increases an "extra perimeters" counter at region slices where needed.
+ // 3) Generates perimeters, gap fills and fill regions (fill regions of type stInternal).
++// ORACLE_DUMP begin
++static void oracle_dump_fill_surfaces(const LayerPtrs &layers, const char *step)
++{
++    for (const Layer *layer : layers)
++        for (size_t region = 0; region < layer->regions().size(); ++ region)
++            ORACLE_DUMP(step, int(layer->id()), int(region), "fill_surfaces", layer->regions()[region]->fill_surfaces);
++    oracle::barrier();
++}
++// ORACLE_DUMP end
+ void PrintObject::make_perimeters()
+ {
+     // prerequisites
+@@ -643,6 +653,20 @@
+         m_print->throw_if_canceled();
+         BOOST_LOG_TRIVIAL(debug) << "Recrod cooling_node id for each extrusion in parallel - end";
+     }
++// ORACLE_DUMP begin
++    for (const Layer *layer : m_layers)
++        for (size_t region = 0; region < layer->regions().size(); ++ region) {
++            const LayerRegion &r  = *layer->regions()[region];
++            const int          id = int(layer->id());
++            ORACLE_DUMP("perimeters", id, int(region), "slices", r.slices);
++            ORACLE_DUMP("perimeters", id, int(region), "perimeters", r.perimeters.entities);
++            ORACLE_DUMP("perimeters", id, int(region), "thin_fills", r.thin_fills.entities);
++            ORACLE_DUMP("perimeters", id, int(region), "fill_surfaces", r.fill_surfaces);
++            ORACLE_DUMP("perimeters", id, int(region), "fill_expolygons", r.fill_expolygons);
++            ORACLE_DUMP("perimeters", id, int(region), "fill_no_overlap", r.fill_no_overlap_expolygons);
++        }
++    oracle::barrier();
++// ORACLE_DUMP end
+     this->set_done(posPerimeters);
+ 
+     if (record_wall_time)
+@@ -925,6 +949,12 @@
+     // by the cummulative area of the previous $layerm->fill_surfaces.
+     std::vector<std::vector<SurfaceCollection>> slice_surfaces_cpy;
+     this->detect_surfaces_type(slice_surfaces_cpy);
++// ORACLE_DUMP begin
++    for (const Layer *layer : m_layers)
++        for (size_t region = 0; region < layer->regions().size(); ++ region)
++            ORACLE_DUMP("detect_surfaces_type", int(layer->id()), int(region), "slices", layer->regions()[region]->slices);
++    oracle_dump_fill_surfaces(m_layers, "detect_surfaces_type");
++// ORACLE_DUMP end
+     m_print->throw_if_canceled();
+     if (this->print()->uses_multiple_nozzle_diameters())
+         type_bridges_over_suppressed_orphans(m_layers);
+@@ -965,8 +995,14 @@
+             m_print->throw_if_canceled();
+         }
+ 
++// ORACLE_DUMP begin
++    oracle_dump_fill_surfaces(m_layers, "prepare_fill_surfaces");
++// ORACLE_DUMP end
+     // Add solid fills to ensure the shell vertical thickness.
+     this->discover_vertical_shells();
++// ORACLE_DUMP begin
++    oracle_dump_fill_surfaces(m_layers, "discover_vertical_shells");
++// ORACLE_DUMP end
+     m_print->throw_if_canceled();
+ 
+ 
+@@ -981,6 +1017,9 @@
+     //FIXME This does not likely merge surfaces, which are supported by a material with different colors, but same properties.
+     this->process_external_surfaces();
+     m_print->throw_if_canceled();
++// ORACLE_DUMP begin
++    oracle_dump_fill_surfaces(m_layers, "process_external_surfaces");
++// ORACLE_DUMP end
+ 
+ 
+     // Debugging output.
+@@ -1002,6 +1041,9 @@
+     //FIXME Vojtech: Is this a good place to add supporting infills below sloping perimeters?
+     this->discover_horizontal_shells();
+     m_print->throw_if_canceled();
++// ORACLE_DUMP begin
++    oracle_dump_fill_surfaces(m_layers, "discover_horizontal_shells");
++// ORACLE_DUMP end
+ 
+ #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+     for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
+@@ -1024,6 +1066,9 @@
+     // Also one wishes the perimeters to be supported by a full infill.
+     this->clip_fill_surfaces();
+     m_print->throw_if_canceled();
++// ORACLE_DUMP begin
++    oracle_dump_fill_surfaces(m_layers, "clip_fill_surfaces");
++// ORACLE_DUMP end
+ 
+ #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+     for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
+@@ -1039,18 +1084,30 @@
+     // to remove only half of the combined infill
+     this->bridge_over_infill();
+     m_print->throw_if_canceled();
++// ORACLE_DUMP begin
++    oracle_dump_fill_surfaces(m_layers, "bridge_over_infill");
++// ORACLE_DUMP end
+ 
+     // BBS multi-diameter: merge large-nozzle regions' internal fill into N x base height layers before the
+     // regular infill combination, so the shared core is printed thick while the boundary keeps base height.
+     this->combine_adaptive_infill();
+     m_print->throw_if_canceled();
++// ORACLE_DUMP begin
++    oracle_dump_fill_surfaces(m_layers, "combine_adaptive_infill");
++// ORACLE_DUMP end
+ 
+     // combine fill surfaces to honor the "infill every N layers" option
+     this->combine_infill();
+     m_print->throw_if_canceled();
++// ORACLE_DUMP begin
++    oracle_dump_fill_surfaces(m_layers, "combine_infill");
++// ORACLE_DUMP end
+ 
+     this->discover_sub_top_surfaces();
+     m_print->throw_if_canceled();
++// ORACLE_DUMP begin
++    oracle_dump_fill_surfaces(m_layers, "discover_sub_top_surfaces");
++// ORACLE_DUMP end
+ 
+ #ifdef SLIC3R_DEBUG_SLICE_PROCESSING
+     for (size_t region_id = 0; region_id < this->num_printing_regions(); ++ region_id) {
+@@ -1239,6 +1296,13 @@
+         /*  we could free memory now, but this would make this step not idempotent
+         ### $_->fill_surfaces->clear for map @{$_->regions}, @{$object->layers};
+         */
++// ORACLE_DUMP begin
++        oracle::barrier(); // surface_fills
++        for (const Layer *layer : m_layers)
++            for (size_t region = 0; region < layer->regions().size(); ++ region)
++                ORACLE_DUMP("fills", int(layer->id()), int(region), "fills", layer->regions()[region]->fills.entities);
++        oracle::barrier();
++// ORACLE_DUMP end
+         this->set_done(posInfill);
+ 
+         if (record_infill_generate_time)
+@@ -1389,6 +1453,12 @@
+         );
+         m_print->throw_if_canceled();
+         BOOST_LOG_TRIVIAL(debug) << "Simplify wall extrusion path of object in parallel - end";
++// ORACLE_DUMP begin
++        for (const Layer *layer : m_layers)
++            for (size_t region = 0; region < layer->regions().size(); ++ region)
++                ORACLE_DUMP("simplify_wall", int(layer->id()), int(region), "perimeters", layer->regions()[region]->perimeters.entities);
++        oracle::barrier();
++// ORACLE_DUMP end
+         this->set_done(posSimplifyWall);
+     }
+ 
+@@ -1407,6 +1477,12 @@
+         );
+         m_print->throw_if_canceled();
+         BOOST_LOG_TRIVIAL(debug) << "Simplify infill extrusion path of object in parallel - end";
++// ORACLE_DUMP begin
++        for (const Layer *layer : m_layers)
++            for (size_t region = 0; region < layer->regions().size(); ++ region)
++                ORACLE_DUMP("simplify_infill", int(layer->id()), int(region), "fills", layer->regions()[region]->fills.entities);
++        oracle::barrier();
++// ORACLE_DUMP end
+         this->set_done(posSimplifyInfill);
+     }
+ 
+--- a/src/libslic3r/PrintObjectSlice.cpp
++++ b/src/libslic3r/PrintObjectSlice.cpp
+@@ -4,6 +4,7 @@
+ #include "Layer.hpp"
+ #include "MultiMaterialSegmentation.hpp"
+ #include "Print.hpp"
++#include "dump.hpp" // ORACLE_DUMP
+ #include "ClipperUtils.hpp"
+ #include "Interlocking/InterlockingGenerator.hpp"
+ #include "Time.hpp"
+@@ -99,6 +100,22 @@
+                     zs_hit.push_back(zs[i]);
+                     zs_idx.push_back(i);
+                 }
++// ORACLE_DUMP begin
++            if (oracle::on("its")) {
++                std::vector<std::string> vertices, indices;
++                for (const stl_vertex &v : its->vertices)
++                    vertices.push_back(oracle::json(Vec3f(v)));
++                for (const stl_triangle_vertex_indices &f : its->indices)
++                    indices.push_back(oracle::json(Vec3i(f)));
++                std::vector<std::string> matrix;
++                for (int row = 0; row < 4; ++ row)
++                    for (int col = 0; col < 4; ++ col)
++                        matrix.push_back(oracle::number(double(tm(row, col))));
++                oracle::emit("its", -1, -1, "mesh", oracle::object({{"volume", oracle::number(volume.id().id)}, {"trafo", oracle::array(matrix)},
++                    {"vertices", oracle::array(vertices)}, {"indices", oracle::array(indices)}}));
++            }
++            oracle::SliceScope oracle_scope(zs_idx);
++// ORACLE_DUMP end
+ 
+             auto scatter_slices = [&](std::vector<ExPolygons> &&sliced) {
+                 layers.assign(zs.size(), ExPolygons());
+@@ -1107,6 +1124,17 @@
+     m_typed_slices = false;
+     this->clear_layers();
+     m_layers = new_layers(this, generate_object_layers(m_slicing_params, layer_height_profile, m_config.precise_z_height.value));
++// ORACLE_DUMP begin
++    if (oracle::on("object"))
++        oracle::emit("object", -1, -1, "object", oracle::object({{"name", oracle::quote(this->model_object()->name)},
++            {"bounding_box", oracle::array({oracle::json(this->bounding_box().min), oracle::json(this->bounding_box().max)})},
++            {"center_offset", oracle::json(this->center_offset())}, {"shift", oracle::json(this->instances().front().shift)}}));
++    for (const Layer *layer : m_layers)
++        if (oracle::on("layers", int(layer->id())))
++            oracle::emit("layers", int(layer->id()), -1, "layer", oracle::object({{"print_z", oracle::number(layer->print_z)},
++                {"slice_z", oracle::number(layer->slice_z)}, {"height", oracle::number(layer->height)}}));
++    oracle::barrier();
++// ORACLE_DUMP end
+     this->slice_volumes(&region_split_time, &mm_segment_time);
+     m_print->throw_if_canceled();
+     int firstLayerReplacedBy = 0;
+@@ -1124,6 +1152,14 @@
+     //}
+ #endif
+ 
++// ORACLE_DUMP begin
++    for (const Layer *layer : m_layers) {
++        for (size_t region = 0; region < layer->m_regions.size(); ++ region)
++            ORACLE_DUMP("fix_slicing_errors", int(layer->id()), int(region), "surfaces", layer->m_regions[region]->slices);
++        ORACLE_DUMP("fix_slicing_errors", int(layer->id()), -1, "lslices", layer->lslices);
++    }
++    oracle::barrier();
++// ORACLE_DUMP end
+     // BBS: the actual first layer slices stored in layers are re-sorted by volume group and will be used to generate brim
+     m_print->set_status(12, L("Slicing mesh"));
+     groupingVolumesForBrim(this, m_layers, firstLayerReplacedBy);
+@@ -1144,6 +1180,11 @@
+             }
+         });
+ 
++// ORACLE_DUMP begin
++    for (const Layer *layer : m_layers)
++        ORACLE_DUMP("lslices", int(layer->id()), -1, "expolygons", layer->lslices);
++    oracle::barrier();
++// ORACLE_DUMP end
+     if (m_layers.empty())
+         throw Slic3r::SlicingError(L("No layers were detected. You might want to repair your STL file(s) or check their size or thickness and retry.\n"));
+ 
+@@ -2281,6 +2322,13 @@
+     }
+     this->build_part_limited_transparent();
+ 
++// ORACLE_DUMP begin
++    // Slices of the regions before the XY and elephant foot compensation.
++    for (const Layer *layer : m_layers)
++        for (size_t region = 0; region < layer->m_regions.size(); ++ region)
++            ORACLE_DUMP("region_slices", int(layer->id()), int(region), "surfaces", layer->m_regions[region]->slices);
++    oracle::barrier();
++// ORACLE_DUMP end
+     BOOST_LOG_TRIVIAL(debug) << "Slicing volumes - make_slices in parallel - begin";
+     {
+         // Compensation value, scaled. Only applying the negative scaling here, as the positive scaling has already been applied during slicing.
+@@ -2422,6 +2470,14 @@
+ 	}
+ 
+     m_print->throw_if_canceled();
++// ORACLE_DUMP begin
++    for (const Layer *layer : m_layers) {
++        for (size_t region = 0; region < layer->m_regions.size(); ++ region)
++            ORACLE_DUMP("elephant_foot", int(layer->id()), int(region), "surfaces", layer->m_regions[region]->slices);
++        ORACLE_DUMP("elephant_foot", int(layer->id()), -1, "lslices", layer->lslices);
++    }
++    oracle::barrier();
++// ORACLE_DUMP end
+     BOOST_LOG_TRIVIAL(debug) << "Slicing volumes - make_slices in parallel - end";
+ }
+ 
+--- a/src/libslic3r/TriangleMeshSlicer.cpp
++++ b/src/libslic3r/TriangleMeshSlicer.cpp
+@@ -4,6 +4,7 @@
+ #include "Tesselate.hpp"
+ #include "TriangleMesh.hpp"
+ #include "TriangleMeshSlicer.hpp"
++#include "dump.hpp" // ORACLE_DUMP
+ #include "Utils.hpp"
+ // BBS
+ #include "MeshBoolean.hpp"
+@@ -2043,7 +2044,26 @@
+ 
+     throw_on_cancel();
+ 
++// ORACLE_DUMP begin
++    // make_loops() consumes the lines.
++    if (oracle::SliceScope::active())
++        for (size_t i = 0; i < lines.size(); ++ i)
++            if (int layer = oracle::SliceScope::layer(i); oracle::on("slice_lines", layer)) {
++                std::vector<std::string> out;
++                for (const IntersectionLine &l : lines[i])
++                    out.push_back(oracle::array({oracle::json(l.a), oracle::json(l.b), oracle::number(l.a_id), oracle::number(l.b_id),
++                        oracle::number(l.edge_a_id), oracle::number(l.edge_b_id), oracle::number(int(l.edge_type)), oracle::number(int(l.flags))}));
++                oracle::emit("slice_lines", layer, -1, "intersection_lines", oracle::array(out));
++            }
++    oracle::barrier();
++// ORACLE_DUMP end
+     std::vector<Polygons> layers = make_loops(lines, params, throw_on_cancel);
++// ORACLE_DUMP begin
++    if (oracle::SliceScope::active())
++        for (size_t i = 0; i < layers.size(); ++ i)
++            ORACLE_DUMP("slice_loops", oracle::SliceScope::layer(i), -1, "polygons", layers[i]);
++    oracle::barrier();
++// ORACLE_DUMP end
+ 
+ #ifdef SLIC3R_DEBUG
+     {
+@@ -2190,6 +2210,12 @@
+                 finish_layer(layer_id);
+         });
+ //    BOOST_LOG_TRIVIAL(debug) << "slice_mesh make_expolygons in parallel - end";
++// ORACLE_DUMP begin
++    if (oracle::SliceScope::active())
++        for (size_t i = 0; i < layers.size(); ++ i)
++            ORACLE_DUMP("slices_closed", oracle::SliceScope::layer(i), -1, "expolygons", layers[i]);
++    oracle::barrier();
++// ORACLE_DUMP end
+ 
+     return layers;
+ }
