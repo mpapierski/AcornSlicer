@@ -1,0 +1,851 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! How the nozzle moves along strokes and between them: Bambu Studio v02.09.02.62,
+//! src/libslic3r/GCode.cpp (`change_layer()`, `travel_to()`, `needs_retraction()`, `retract()`,
+//! `_extrude()` and `Wipe::wipe()`), GCodeWriter.cpp, Extruder.cpp,
+//! GCode/RetractWhenCrossingPerimeters.cpp and `PrintObject::detect_overhangs_for_lift()`
+//! (Prusa Research, Bambu Lab and contributors).
+use crate::aabb_lines::LineTree;
+use crate::extrusion::{Collection, Entity, Path, Role};
+use crate::order::Stroke;
+use crate::surfaces::{Kind, Surface};
+use crate::{scale, unscale};
+use clipper6::clipper_utils::clip_clipper_polygons_with_subject_bbox;
+use clipper6::ex_polygon::get_extents;
+use clipper6::point::Vec2d;
+use clipper6::{
+    ApplySafetyOffset, BoundingBox, EPSILON, ExPolygon, ExPolygons, Line, Point, Polygon,
+    Polyline, SCALED_EPSILON, diff_ex, diff_pl, intersection_pl, offset_ex, offset2_ex,
+};
+use std::cell::OnceCell;
+use std::f64::consts::PI;
+use std::fmt::{self, Display, Formatter};
+use std::hash::{Hash, Hasher};
+
+/// `GCodeWriter::slope_threshold`
+const SLOPE: f64 = 3. * PI / 180.;
+/// `g_min_overhang_percent_for_lift`
+const SUPPORTED: f32 = 0.3;
+/// `protect_z`, in millimetres: overhangs this far below still count.
+const PROTECTED: f32 = 0.4;
+/// Share of the retraction that a wipe spreads over its path.
+const WIPED: f64 = 0.95;
+
+/// `LiftType`
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Lift {
+    Normal,
+    Slope,
+    Spiral,
+}
+
+/// In mm/s², zero if not set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Accelerations {
+    pub default: u32,
+    pub first_layer: u32,
+    pub outer_wall: u32,
+    pub inner_wall: u32,
+    pub sparse: u32,
+    pub top: u32,
+    pub travel: u32,
+    pub first_layer_travel: u32,
+    /// To outer walls closer than the shortest travel with a retraction.
+    pub short_travel: u32,
+    /// Largest of the machine.
+    pub limit: u32,
+}
+
+/// In millimetres and mm/s.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Settings {
+    /// `extruder_offset`
+    pub nozzle: [f64; 2],
+    /// `retraction_length`
+    pub retraction: f64,
+    pub retract_speed: f64,
+    pub unretract_speed: f64,
+    /// `retraction_minimum_travel`
+    pub min_travel: f64,
+    pub on_layer_change: bool,
+    /// `wipe_distance`, or None without `wipe`.
+    pub wipe: Option<f64>,
+    /// `retract_before_wipe`, as a fraction.
+    pub before_wipe: f64,
+    /// `z_hop` and the heights between which it applies.
+    pub hop: f64,
+    pub hop_above: f64,
+    pub hop_below: f64,
+    /// `z_hop_types`, or None for `zhtAuto`.
+    pub lift: Option<Lift>,
+    /// Corners of the bed, if a spiral has to stay on it.
+    pub bed: Option<[[f64; 2]; 2]>,
+    /// `reduce_infill_retraction_mode`, resolved for the material: how far travels between
+    /// fills stay away from walls. None if every one of them retracts.
+    pub wall_distance: Option<f64>,
+    pub travel_speed: f64,
+    pub accelerations: Accelerations,
+}
+
+/// One line of G-code. Coordinates are in millimetres on the plate, speeds in mm/min.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Command {
+    Acceleration(u32),
+    /// In mm/min, for the lines that follow. Those of a paced path may slow down to let the
+    /// layer cool.
+    Speed { speed: f64, paced: bool },
+    /// Moves along the given axes only.
+    Travel { to: [f64; 3], axes: Axes, speed: f64 },
+    /// One turn around the center, given from the start.
+    Spiral { z: f64, center: [f64; 2], speed: f64 },
+    /// Without filament between two lines that belong together; negative while wiping.
+    Line { to: [f64; 2], filament: Option<f64> },
+    Arc { to: [f64; 2], center: [f64; 2], ccw: bool, filament: Option<f64> },
+    Filament { amount: f64, speed: f64 },
+    WipeStart,
+    WipeEnd,
+}
+
+impl Hash for Command {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        std::mem::discriminant(self).hash(h);
+        let bits = |v: &[f64], h: &mut H| v.iter().for_each(|v| v.to_bits().hash(h));
+        match *self {
+            Self::Acceleration(a) => a.hash(h),
+            Self::Speed { speed, paced } => (speed.to_bits(), paced).hash(h),
+            Self::Travel { to: [x, y, z], axes, speed } => {
+                axes.hash(h);
+                bits(&[x, y, z, speed], h);
+            }
+            Self::Spiral { z, center: [i, j], speed } => bits(&[z, i, j, speed], h),
+            Self::Line { to: [x, y], filament } => bits(&[x, y, filament.unwrap_or(0.)], h),
+            Self::Arc { to: [x, y], center: [i, j], ccw, filament } => {
+                ccw.hash(h);
+                bits(&[x, y, i, j, filament.unwrap_or(0.)], h);
+            }
+            Self::Filament { amount, speed } => bits(&[amount, speed], h),
+            Self::WipeStart | Self::WipeEnd => {}
+        }
+    }
+}
+
+/// Which coordinates a line spells out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Axes {
+    Xy,
+    Xyz,
+    Z,
+}
+
+/// `GCodeFormatter::emit_axis()`: a letter and a number, rounded to the given count of
+/// decimals and without zeros at both ends.
+pub struct Word(pub char, pub f64, pub usize);
+
+impl Display for Word {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let &Self(axis, value, digits) = self;
+        let unit = 10_i64.pow(digits as u32);
+        let v = (value * unit as f64).round() as i64;
+        let (whole, part) = (v.unsigned_abs() / unit as u64, v.unsigned_abs() % unit as u64);
+        write!(f, " {axis}{}", if v < 0 { "-" } else { "" })?;
+        if whole > 0 || part == 0 {
+            write!(f, "{whole}")?;
+        }
+        if part > 0 {
+            write!(f, ".{}", format!("{part:0digits$}").trim_end_matches('0'))?;
+        }
+        Ok(())
+    }
+}
+
+impl Display for Command {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let length = |axis, v| Word(axis, v, 3);
+        let filament = |f: &mut Formatter, amount: Option<f64>| match amount {
+            Some(amount) => write!(f, "{}", Word('E', amount, 5)),
+            None => Ok(()),
+        };
+        match *self {
+            Self::Acceleration(a) => write!(f, "M204 S{a}"),
+            Self::Speed { speed, .. } => write!(f, "G1{}", length('F', speed)),
+            Self::Travel { to: [x, y, z], axes, speed } => {
+                write!(f, "G1")?;
+                if axes != Axes::Z {
+                    write!(f, "{}{}", length('X', x), length('Y', y))?;
+                }
+                if axes != Axes::Xy {
+                    write!(f, "{}", length('Z', z))?;
+                }
+                write!(f, "{}", length('F', speed))
+            }
+            Self::Spiral { z, center: [i, j], speed } => {
+                let (z, i, j) = (length('Z', z), length('I', i), length('J', j));
+                write!(f, "G17\nG3{z}{i}{j} P1 {}", length('F', speed))
+            }
+            Self::Line { to: [x, y], filament: e } => {
+                write!(f, "G1{}{}", length('X', x), length('Y', y))?;
+                filament(f, e)
+            }
+            Self::Arc { to: [x, y], center: [i, j], ccw, filament: e } => {
+                write!(f, "G{}{}{}", if ccw { 3 } else { 2 }, length('X', x), length('Y', y))?;
+                write!(f, "{}{}", length('I', i), length('J', j))?;
+                filament(f, e)
+            }
+            Self::Filament { amount, speed } => {
+                write!(f, "G1{}{}", Word('E', amount, 5), length('F', speed))
+            }
+            Self::WipeStart => write!(f, "; WIPE_START"),
+            Self::WipeEnd => write!(f, "; WIPE_END"),
+        }
+    }
+}
+
+/// `loverhangs` of a layer: what may curl up, so that travels over it lift at once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Overhangs {
+    pub areas: ExPolygons,
+    bounds: BoundingBox,
+}
+
+impl std::hash::Hash for Overhangs {
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        self.areas.hash(h);
+    }
+}
+
+impl Overhangs {
+    /// `detect_overhangs_for_lift()`; `width` is the general line width. `islands` are the
+    /// `lslices` of the layer, `below` those of the one below. The first layer has none.
+    pub fn new(islands: &ExPolygons, below: Option<&ExPolygons>, width: f32) -> Self {
+        let areas = below.map_or_else(ExPolygons::new, |below| {
+            let supported = offset_ex(below, scale(f64::from(width * SUPPORTED)) as f32);
+            let areas = diff_ex(islands, &supported, ApplySafetyOffset::No);
+            let tenth = f64::from(0.1_f32) * scale(f64::from(width));
+            offset2_ex(&areas, -tenth as f32, tenth as f32)
+        });
+        let bounds = get_extents(&areas);
+        Self { areas, bounds }
+    }
+
+    fn crossed_by(&self, travel: &Polyline, bounds: &BoundingBox, shift: Point) -> bool {
+        self.areas.iter().any(|area| {
+            let moved = |ring: &Polygon| -> Polygon {
+                ring.points.iter().map(|&p| p + shift).collect::<Vec<_>>().into()
+            };
+            let area = ExPolygon {
+                contour: moved(&area.contour),
+                holes: area.holes.iter().map(moved).collect(),
+            };
+            area.contour.bounding_box().overlap(bounds) && !intersection_pl(travel, &area).is_empty()
+        })
+    }
+}
+
+/// One copy of an object on the plate.
+#[derive(Clone, Copy)]
+pub struct Instance<'a> {
+    /// `shift_without_plate_offset()`
+    pub shift: Point,
+    /// `print_z` and overhangs of each layer.
+    pub layers: &'a [(f64, &'a Overhangs)],
+}
+
+impl Instance<'_> {
+    /// `get_certain_layers()` and the loop over an instance in `needs_retraction()`.
+    fn overhangs_under(&self, travel: &Polyline, print_z: f64) -> bool {
+        let end = print_z as f32;
+        let start = (end - PROTECTED).max(0.);
+        let near = |&&(z, _): &&(f64, _)| {
+            z >= f64::from(start) && z <= f64::from(end) + EPSILON
+        };
+        let layers: Vec<_> = self.layers.iter().filter(near).map(|(_, o)| o).collect();
+        let mut bounds = BoundingBox::default();
+        layers.iter().for_each(|o| bounds.merge(&o.bounds));
+        if !bounds.defined {
+            return false;
+        }
+        let bounds = bounds.inflated(scale(EPSILON));
+        let corners = [bounds.min + self.shift, bounds.max + self.shift];
+        let bounds = BoundingBox::new(corners[0], corners[1]);
+        let travel_bounds = travel.bounding_box();
+        let [min, max] = corners;
+        let around = [min, Point { x: max.x, y: min.y }, max, Point { x: min.x, y: max.y }];
+        bounds.overlap(&travel_bounds)
+            && !intersection_pl(travel, &Polygon::from(around.to_vec())).is_empty()
+            && layers.iter().any(|o| o.crossed_by(travel, &travel_bounds, self.shift))
+    }
+}
+
+/// `RetractWhenCrossingPerimeters` for one layer.
+pub struct Inside<'a> {
+    islands: Vec<(&'a ExPolygon, BoundingBox)>,
+    walls: &'a [Collection],
+    lines: OnceCell<LineTree>,
+}
+
+impl<'a> Inside<'a> {
+    /// The typed `slices` of the layer and its walls.
+    pub fn new(slices: &'a [Surface], walls: &'a [Collection]) -> Self {
+        let internal = |s: &&Surface| {
+            use Kind::{Internal, InternalBridge, InternalSolid, InternalVoid};
+            matches!(s.kind, Internal | InternalBridge | InternalSolid | InternalVoid)
+        };
+        let islands = slices.iter().filter(internal).map(|s| &s.expolygon);
+        let islands = islands.map(|e| (e, e.contour.bounding_box())).collect();
+        Self { islands, walls, lines: OnceCell::new() }
+    }
+
+    fn lines(&self) -> &LineTree {
+        self.lines.get_or_init(|| {
+            let mut lines = Vec::new();
+            for (island, _) in &self.islands {
+                lines.extend(island.contours().flat_map(Polygon::lines));
+            }
+            if !self.islands.is_empty() {
+                self.walls.iter().for_each(|c| wall_lines(&c.entities, &mut lines));
+            }
+            LineTree::new(lines.iter().map(|l| [l.a, l.b].map(Point::cast)).collect())
+        })
+    }
+
+    /// `travel_inside_internal_regions_no_wall_crossing()`
+    fn holds(&self, travel: &Polyline, distance: i32, longest: i32) -> bool {
+        let touched = travel.bounding_box();
+        let near = touched.inflated(SCALED_EPSILON);
+        let holds = |(island, bounds): &(&ExPolygon, BoundingBox)| {
+            bounds.overlap(&touched) && {
+                let clipped = clip_clipper_polygons_with_subject_bbox(*island, &near, false);
+                diff_pl(travel, &clipped).is_empty()
+            }
+        };
+        self.islands.iter().any(holds)
+            && !travel.lines().iter().any(|l| self.lines().is_crossed_by(l))
+            && !self.follows_wall(travel, distance, longest)
+    }
+
+    /// `travel_near_perimeters_too_long()`
+    fn follows_wall(&self, travel: &Polyline, distance: i32, longest: i32) -> bool {
+        if distance <= 0 || longest <= 0 || travel.length() <= f64::from(longest) {
+            return false;
+        }
+        let short = 0.5 * f64::from(longest);
+        let points: Vec<_> = travel.points.iter().map(|p| p.cast()).collect();
+        let (mut segment, mut offset, mut at) = (0, 0., points[0]);
+        let mut advance = |mut distance: f64| -> Option<Vec2d> {
+            while segment + 1 < points.len() {
+                let start = points[segment];
+                let along = points[segment + 1] - start;
+                let length = along.norm();
+                if length > 0. {
+                    let available = length - offset;
+                    if distance <= available {
+                        offset += distance;
+                        return Some(start + along * (offset / length));
+                    }
+                    distance -= available;
+                }
+                segment += 1;
+                offset = 0.;
+            }
+            None
+        };
+        let (mut was_near, mut step, mut followed) = (false, 0., 0.);
+        loop {
+            let hit = self.lines().closest(at.trunc().cast());
+            let to_wall = hit.map_or(f64::INFINITY, |hit| hit.squared_distance.sqrt());
+            let near = to_wall <= f64::from(distance);
+            if near {
+                followed = if was_near { followed + step } else { 0. };
+                if followed >= f64::from(longest) {
+                    return true;
+                }
+            } else {
+                followed = 0.;
+            }
+            step = if near { short } else { short.max(to_wall - f64::from(distance)) };
+            was_near = near;
+            match advance(step) {
+                Some(next) => at = next,
+                None => return false,
+            }
+        }
+    }
+}
+
+/// Lines of `collect_polylines()`.
+fn wall_lines(entities: &[Entity], out: &mut Vec<Line>) {
+    let paths = |paths: &[Path], out: &mut Vec<Line>| {
+        out.extend(paths.iter().flat_map(|p| p.polyline.lines()));
+    };
+    for entity in entities {
+        match entity {
+            Entity::Path(path) => paths(std::slice::from_ref(path), out),
+            Entity::Multi(parts) => paths(parts, out),
+            Entity::Loop(l) => paths(&l.paths, out),
+            Entity::Collection(c) => wall_lines(&c.entities, out),
+        }
+    }
+}
+
+/// The nozzle and the filament: `GCodeWriter`, `Extruder` and what `GCode` knows about them.
+pub struct Printer<'a> {
+    settings: Settings,
+    /// Copies of objects that a travel could hit.
+    pub instances: &'a [Instance<'a>],
+    pub commands: Vec<Command>,
+    at: [f64; 3],
+    /// Whether custom G-code has not moved the nozzle since.
+    known: bool,
+    lifted: f64,
+    /// A lift that waits for the next travel.
+    pending: Option<(f64, Lift)>,
+    retracted: f64,
+    speed: f64,
+    acceleration: u32,
+    /// `m_acceleration`: of the next extrusion.
+    next_acceleration: u32,
+    /// `m_last_pos`, `m_origin` and `m_wipe.path`, in the coordinates of the object.
+    last: Option<Point>,
+    origin: [f64; 2],
+    wipe: Vec<Point>,
+    last_role: Role,
+    first_layer: bool,
+    /// `m_nominal_z`
+    layer_z: f64,
+    /// `m_need_change_layer_lift_z`
+    layer_changed: bool,
+}
+
+impl<'a> Printer<'a> {
+    pub fn new(settings: Settings, instances: &'a [Instance<'a>]) -> Self {
+        Self {
+            settings,
+            instances,
+            commands: Vec::new(),
+            at: [0.; 3],
+            known: false,
+            lifted: 0.,
+            pending: None,
+            retracted: 0.,
+            speed: 0.,
+            acceleration: 0,
+            next_acceleration: 0,
+            last: None,
+            origin: [0.; 2],
+            wipe: Vec::new(),
+            last_role: Role::None,
+            first_layer: true,
+            layer_z: 0.,
+            layer_changed: false,
+        }
+    }
+
+    /// `set_origin()`, with the shift of the instance.
+    pub fn set_origin(&mut self, shift: Point) {
+        let origin = [shift.x, shift.y].map(|v| unscale(v.into()));
+        let by: [i32; 2] = std::array::from_fn(|i| scale(self.origin[i] - origin[i]) as i32);
+        let by = Point { x: by[0], y: by[1] };
+        self.last = self.last.map(|p| p + by);
+        self.wipe.iter_mut().for_each(|p| *p = *p + by);
+        self.origin = origin;
+    }
+
+    /// `point_to_gcode()`
+    fn place(&self, p: Point) -> [f64; 2] {
+        let p = [p.x, p.y].map(|v| unscale(v.into()));
+        std::array::from_fn(|i| p[i] + self.origin[i] - self.settings.nozzle[i])
+    }
+
+    /// `change_layer()`: retracts, wipes and lifts. `scan` inspects the first layer, so the
+    /// filament goes back and forth on the second.
+    pub fn change_layer(&mut self, print_z: f64, first: bool, scan: bool) {
+        if self.settings.on_layer_change && self.moves_z(print_z) {
+            self.retract(self.settings.lift.unwrap_or(Lift::Spiral), false);
+        }
+        self.layer_changed = true;
+        self.layer_z = print_z;
+        self.first_layer = first;
+        let accelerations = &self.settings.accelerations;
+        if accelerations.default > 0 && accelerations.first_layer > 0 {
+            let of_layer = if first { accelerations.first_layer } else { accelerations.default };
+            self.next_acceleration = of_layer;
+        }
+        if scan {
+            self.retract(Lift::Normal, false);
+            self.unlift();
+            self.unretract();
+        }
+        // The camera takes its picture here.
+        if self.settings.on_layer_change {
+            self.retract(self.settings.lift.map_or(Lift::Spiral, |_| Lift::Normal), true);
+        }
+    }
+
+    /// Paths of a stroke after the move to its start. `speed` is in mm/s, `filament` in mm
+    /// for each mm³.
+    pub fn stroke(&mut self, stroke: &Stroke, inside: &Inside, filament: f64, speed: impl Fn(&Path) -> f64) {
+        for path in &stroke.paths {
+            self.path(path, inside, filament, speed(path));
+        }
+        if !self.first_layer {
+            self.next_acceleration = self.settings.accelerations.default;
+        }
+        self.wipe.clear();
+        for path in &stroke.paths {
+            let points = &path.polyline.points;
+            let repeats = !points.is_empty() && self.wipe.last() == points.first();
+            self.wipe.extend_from_slice(&points[usize::from(repeats)..]);
+        }
+        if !stroke.closed {
+            self.wipe.reverse();
+        }
+    }
+
+    /// `_extrude()`
+    fn path(&mut self, path: &Path, inside: &Inside, filament: f64, speed: f64) {
+        let first = path.first_point();
+        if self.last != Some(first) || self.layer_changed {
+            self.travel_to(first, path.role, inside);
+            self.layer_changed = false;
+        }
+        self.unlift();
+        self.unretract();
+        self.next_acceleration = self.path_acceleration(path.role);
+        self.last_role = path.role;
+        self.speed = speed * 60.;
+        // `overhang_threshold_participating_cooling` leaves out bridges only.
+        let paced = !path.role.is_bridge() && !path.floating;
+        self.commands.push(Command::Speed { speed: self.speed, paced });
+        let per_mm = filament * path.mm3_per_mm;
+        let points = &path.polyline.points;
+        let straight = |from: usize, to: usize| (from + 1..=to).map(|i| (i, None));
+        let steps: Vec<_> = if path.fitting.is_empty() {
+            straight(0, points.len().saturating_sub(1)).collect()
+        } else {
+            let of = |fit: &crate::arcs::Fit| -> Vec<_> {
+                match fit.arc {
+                    Some(arc) => vec![(fit.end, Some(arc))],
+                    None => straight(fit.start, fit.end).collect(),
+                }
+            };
+            path.fitting.iter().flat_map(of).collect()
+        };
+        for (i, arc) in steps {
+            let length = arc.map_or_else(|| Line::new(points[i - 1], points[i]).length(), |a| a.length);
+            let length = unscale(length);
+            if length < EPSILON {
+                continue;
+            }
+            let amount = (!path.no_extrusion).then_some(per_mm * length);
+            let end = arc.map_or(points[i], |arc| arc.end);
+            let to = self.place(end);
+            let command = match arc {
+                None => Command::Line { to, filament: amount },
+                Some(arc) => {
+                    let (center, start) = (self.place(arc.center), self.place(arc.start));
+                    let center = std::array::from_fn(|i| center[i] - start[i]);
+                    Command::Arc { to, center, ccw: arc.ccw, filament: amount }
+                }
+            };
+            self.accelerate(self.next_acceleration);
+            self.commands.push(command);
+            [self.at[0], self.at[1]] = to;
+        }
+        self.last = Some(path.last_point());
+    }
+
+    fn path_acceleration(&self, role: Role) -> u32 {
+        let of = &self.settings.accelerations;
+        let own = match role {
+            _ if self.first_layer && of.first_layer > 0 => of.first_layer,
+            Role::ExternalPerimeter | Role::OverhangPerimeter => of.outer_wall,
+            Role::TopSolidInfill => of.top,
+            Role::Perimeter => of.inner_wall,
+            Role::InternalInfill => of.sparse,
+            _ => 0,
+        };
+        match of.default {
+            0 => self.next_acceleration,
+            default => if own > 0 { own } else { default },
+        }
+    }
+
+    /// `set_acceleration_impl()`
+    fn accelerate(&mut self, acceleration: u32) {
+        let limit = self.settings.accelerations.limit;
+        let acceleration = if limit > 0 { acceleration.min(limit) } else { acceleration };
+        if acceleration != 0 && acceleration != self.acceleration {
+            self.acceleration = acceleration;
+            self.commands.push(Command::Acceleration(acceleration));
+        }
+    }
+
+    fn accelerate_travel(&mut self, short: bool) {
+        let of = &self.settings.accelerations;
+        self.accelerate(if self.first_layer {
+            of.first_layer_travel
+        } else if short && of.short_travel > 0 {
+            of.short_travel
+        } else {
+            of.travel
+        });
+    }
+
+    fn travel_to(&mut self, point: Point, role: Role, inside: &Inside) {
+        let mut length = f64::INFINITY;
+        if let Some(last) = self.last {
+            let travel = Polyline { points: vec![last, point] };
+            length = travel.length();
+            match self.lift_for(&travel, role, inside) {
+                Some(lift) => self.retract(lift, false),
+                None => self.wipe.clear(),
+            }
+        }
+        // The length before the wipe decides.
+        let outer = matches!(role, Role::ExternalPerimeter | Role::OverhangPerimeter);
+        let short = outer && !self.first_layer && unscale(length) < self.settings.min_travel;
+        let [x, y] = self.place(point);
+        self.travel([x, y, self.layer_z], short);
+        self.last = Some(point);
+    }
+
+    /// `needs_retraction()`: how to lift, or None to travel without a retraction.
+    fn lift_for(&self, travel: &Polyline, role: Role, inside: &Inside) -> Option<Lift> {
+        let settings = &self.settings;
+        if travel.length() < scale(settings.min_travel) {
+            return None;
+        }
+        // Long moves away from outer walls always retract.
+        let from_outer = self.last_role.is_perimeter() && self.last_role != Role::Perimeter;
+        if !from_outer
+            && !role.is_perimeter()
+            && settings.wall_distance.is_some_and(|distance| {
+                let longest = scale(settings.min_travel) as i32;
+                inside.holds(travel, scale(distance) as i32, longest)
+            })
+        {
+            return None;
+        }
+        Some(settings.lift.unwrap_or_else(|| {
+            let hop = f64::from(settings.hop as f32);
+            let reach = scale(hop / SLOPE.tan()) as f32;
+            let (start, mut end) = (travel.points[0], travel.points[1]);
+            let length = travel.length();
+            if length > f64::from(reach) {
+                end = start + ((end - start).cast() * (f64::from(reach) / length)).trunc();
+            }
+            let by = self.origin.map(|v| scale(v) as i32);
+            let by = Point { x: by[0], y: by[1] };
+            let travel = Polyline { points: vec![start + by, end + by] };
+            let over = |i: &Instance| i.overhangs_under(&travel, self.layer_z);
+            if self.instances.iter().any(over) { Lift::Spiral } else { Lift::Slope }
+        }))
+    }
+
+    /// `retract()`. `now` lifts at once instead of with the next travel.
+    pub fn retract(&mut self, lift: Lift, now: bool) {
+        if let Some(distance) = self.settings.wipe
+            && !self.wipe.is_empty()
+            && scale(distance) > SCALED_EPSILON
+        {
+            self.pull(self.settings.before_wipe * self.settings.retraction);
+            self.wipe(distance);
+        }
+        self.pull(self.settings.retraction);
+        if self.settings.retraction > 0. {
+            if now {
+                self.lift_now(lift);
+            } else {
+                let hop = self.hop();
+                if self.lifted == 0. && self.pending.is_none() && hop > 0. {
+                    self.pending = Some((hop, lift));
+                }
+            }
+        }
+    }
+
+    fn hop(&self) -> f64 {
+        let (above, below) = (self.settings.hop_above, self.settings.hop_below);
+        if (above..=below).contains(&self.at[2]) { self.settings.hop } else { 0. }
+    }
+
+    /// `Extruder::retract()`: only what is missing to the length.
+    fn pull(&mut self, length: f64) {
+        let missing = (length - self.retracted).max(0.);
+        if missing > 0. {
+            self.retracted += missing;
+            let speed = self.settings.retract_speed * 60.;
+            self.commands.push(Command::Filament { amount: -missing, speed });
+        }
+    }
+
+    fn unretract(&mut self) {
+        if self.retracted != 0. {
+            let speed = self.settings.unretract_speed * 60.;
+            self.commands.push(Command::Filament { amount: self.retracted, speed });
+            self.retracted = 0.;
+        }
+    }
+
+    fn unlift(&mut self) {
+        if self.lifted > 0. {
+            self.move_z(self.at[2] - self.lifted);
+            self.lifted = 0.;
+        }
+        self.pending = None;
+    }
+
+    /// `Wipe::wipe()`
+    fn wipe(&mut self, distance: f64) {
+        let length = self.settings.retraction * (1. - self.settings.before_wipe);
+        let mut distance = scale(distance);
+        let last = self.last.expect("a position after a stroke");
+        let mut line = Polyline { points: vec![last] };
+        let path = std::mem::take(&mut self.wipe);
+        let repeats = path.get(1) == Some(&last);
+        line.points.extend(path.into_iter().skip(1 + usize::from(repeats)));
+        line.clip_end(line.length() - distance);
+        let Some(&end) = line.points.last() else { return };
+        if line.length() < distance {
+            distance = line.length();
+            distance = if distance < EPSILON { EPSILON } else { distance };
+        }
+        self.commands.push(Command::WipeStart);
+        self.commands.push(Command::Speed { speed: self.speed, paced: false });
+        for l in line.lines() {
+            let amount = length * (l.length() / distance) * WIPED;
+            let to = self.place(l.b);
+            self.accelerate(self.next_acceleration);
+            self.commands.push(Command::Line { to, filament: Some(-amount) });
+            self.retracted += amount;
+            [self.at[0], self.at[1]] = to;
+        }
+        self.commands.push(Command::WipeEnd);
+        self.last = Some(end);
+    }
+
+    /// `will_move_z()`
+    fn moves_z(&self, z: f64) -> bool {
+        if self.lifted > 0. {
+            z < self.at[2] - self.lifted - EPSILON || z > self.at[2] + EPSILON
+        } else {
+            (self.at[2] - z).abs() >= EPSILON
+        }
+    }
+
+    fn move_z(&mut self, z: f64) {
+        self.at[2] = z;
+        self.accelerate_travel(false);
+        let speed = self.settings.travel_speed * 60.;
+        self.commands.push(Command::Travel { to: self.at, axes: Axes::Z, speed });
+    }
+
+    /// `_spiral_travel_to_z()`
+    fn spiral(&mut self, z: f64, center: [f64; 2]) {
+        self.at[2] = z;
+        self.accelerate_travel(false);
+        let speed = self.settings.travel_speed * 60.;
+        self.commands.push(Command::Spiral { z, center, speed });
+    }
+
+    /// Whether a turn around the center stays on the bed.
+    fn fits(&self, center: [f64; 2], radius: f64) -> bool {
+        self.settings.bed.is_none_or(|[min, max]| {
+            (0..2).all(|i| {
+                let at = self.at[i] + center[i];
+                at - radius >= min[i] && at + radius <= max[i]
+            })
+        })
+    }
+
+    /// `eager_lift()`
+    fn lift_now(&mut self, lift: Lift) {
+        let hop = self.hop();
+        let rise = hop - self.lifted;
+        if rise < EPSILON {
+            return;
+        }
+        let z = self.at[2] + rise;
+        let radius = rise / (2. * PI * SLOPE.atan());
+        let around = [[1., 0.], [-1., 0.], [0., 1.], [0., -1.]].map(|d| d.map(|d| radius * d));
+        let turn = lift == Lift::Spiral && self.known;
+        match around.into_iter().find(|&center| turn && self.fits(center, radius)) {
+            Some(center) => self.spiral(z, center),
+            None => self.move_z(z),
+        }
+        self.lifted = hop;
+        self.pending = None;
+    }
+
+    /// `travel_to_xyz()`
+    fn travel(&mut self, point: [f64; 3], short: bool) {
+        let speed = self.settings.travel_speed * 60.;
+        let mut to = point;
+        let Some((hop, lift)) = self.pending.take() else {
+            if self.moves_z(point[2]) {
+                self.lifted = 0.;
+            } else {
+                self.lifted -= point[2] - (self.at[2] - self.lifted);
+                if self.lifted.abs() < EPSILON {
+                    self.lifted = 0.;
+                }
+                to[2] = self.at[2];
+                self.at = to;
+                self.known = true;
+                self.accelerate_travel(short);
+                self.commands.push(Command::Travel { to, axes: Axes::Xy, speed });
+                return;
+            }
+            self.go(to, short, None);
+            return;
+        };
+        let top = hop + self.at[2];
+        if (!self.known || self.at != to) && top > point[2] {
+            self.lifted = top - point[2];
+            to[2] = top;
+        }
+        let delta: [f64; 3] = std::array::from_fn(|i| to[i] - self.at[i]);
+        let across = Vec2d::new(delta[0], delta[1]);
+        let mut first = None;
+        if delta[2] > 0. && across.norm() != 0. {
+            match lift {
+                Lift::Spiral if self.known => {
+                    let radius = delta[2] / (2. * PI * SLOPE.atan());
+                    let side = across.normalized() * radius;
+                    let turns = [[-side.y, side.x], [side.y, -side.x]];
+                    let center = turns.into_iter().find(|&center| self.fits(center, radius));
+                    // The acceleration changes before either of them.
+                    match center {
+                        Some(center) => self.spiral(to[2], center),
+                        None => self.move_z(to[2]),
+                    }
+                }
+                Lift::Slope if self.known && delta[2].atan2(across.norm()) < SLOPE => {
+                    let run = across.normalized() * delta[2];
+                    let run = [run.x, run.y].map(|v| v / SLOPE.tan());
+                    let [x, y, z] = self.at;
+                    first = Some([run[0] + x, run[1] + y, delta[2] + z]);
+                }
+                Lift::Normal => self.move_z(to[2]),
+                _ => {}
+            }
+        }
+        self.go(to, short, first);
+    }
+
+    /// Moves in a straight line, or through a point. Where the nozzle is unknown, Z is last.
+    fn go(&mut self, to: [f64; 3], short: bool, through: Option<[f64; 3]>) {
+        let speed = self.settings.travel_speed * 60.;
+        let known = std::mem::replace(&mut self.known, true);
+        self.accelerate_travel(short);
+        if let Some(to) = through {
+            self.commands.push(Command::Travel { to, axes: Axes::Xyz, speed });
+        }
+        self.at = to;
+        if known {
+            self.commands.push(Command::Travel { to, axes: Axes::Xyz, speed });
+        } else {
+            self.commands.push(Command::Travel { to, axes: Axes::Xy, speed });
+            self.commands.push(Command::Travel { to, axes: Axes::Z, speed });
+        }
+    }
+}
