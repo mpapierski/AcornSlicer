@@ -1,14 +1,21 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! Slices the parity corpus and compares the executable part of each listing with Bambu
 //! Studio's, byte for byte. See `docs/studio-parity.md`.
 //!
 //! `studio_parity CORPUS [--only a,b] [--write DIR]`
+//! `studio_parity CORPUS --architecture [--only a,b]`
 //!
 //! `CORPUS/cases/NAME` has the model `part.stl` and Studio's listing `reference.gcode`. Their
-//! digests are in `docs/studio-corpus.tsv`. With `--write` both executable parts are saved as
-//! `NAME.ours` and `NAME.studio`, for `diff`. Fails if a case differs.
+//! digests are in `docs/studio-corpus.sha256`. With `--write` both executable parts are saved
+//! as `NAME.ours` and `NAME.studio`, for `diff`. Fails if a case differs.
+//!
+//! With `--architecture` it checks what the graph of stages promises instead: see
+//! `architecture.rs`.
+mod architecture;
+
 use mesh::{Plate, parse_stl};
-use profiles::{Job, Registry};
-use slicer::Slicer;
+use profiles::{Registry, Resolved};
+use slicer::{PrintOptions, Report, Slicer};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -24,7 +31,9 @@ fn read(path: &Path) -> Result<Vec<u8>> {
     fs::read(path).map_err(|e| format!("{} · {e}", path.display()))
 }
 
-fn job(registry: &mut Registry) -> Result<Job> {
+/// Those of the reference, from the installed profiles.
+fn settings() -> Result<Resolved> {
+    let mut registry = Registry::default();
     let manifest = env::var_os("SLICER_BBL_MANIFEST").map_or_else(
         || "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json".into(),
         PathBuf::from,
@@ -35,19 +44,25 @@ fn job(registry: &mut Registry) -> Result<Job> {
     let mut job = registry.job_for(&id.ok_or("Missing X1C 0.4 preset")?.clone(), None)?;
     // Studio always writes the hook. The printer skips it unless it records.
     job.overrides.time_lapse = true;
-    Ok(job)
+    registry.resolve(&job)
 }
 
-fn slice(registry: &Registry, job: &Job, stl: &[u8]) -> Result<slicer::Report> {
-    let resolved = registry.resolve(job)?;
-    let o = resolved.options;
-    let mut plate = Plate::new(o.bed_size);
-    let mesh = parse_stl(stl).map_err(|e| e.to_string())?;
+fn name(case: &Path) -> Result<&str> {
+    case.file_name().and_then(|n| n.to_str()).ok_or("Unnamed case".into())
+}
+
+fn plate(resolved: &Resolved, case: &Path) -> Result<Plate> {
+    let mut plate = Plate::new(resolved.options.bed_size);
+    let mesh = parse_stl(&read(&case.join("part.stl"))?).map_err(|e| e.to_string())?;
     plate.add("part", mesh).ok_or("Empty mesh")?;
-    let engine = Slicer::default();
+    Ok(plate)
+}
+
+fn slice(engine: &Slicer, plate: &Plate, resolved: &Resolved, o: &PrintOptions) -> Result<Report> {
+    let area = resolved.area.clone();
     let plan = engine
-        .plan_in_area(&plate, o.slice, o.strength, &Default::default(), o.planning, resolved.area)
-        .with_procedures(resolved.procedures)
+        .plan_in_area(plate, o.slice, o.strength, &Default::default(), o.planning, area)
+        .with_procedures(resolved.procedures.clone())
         .with_replay();
     engine.slice(plan, &AtomicBool::new(false))
 }
@@ -57,7 +72,7 @@ fn executable(listing: &str) -> Result<&str> {
     if let Some((_, rest)) = listing.split_once(BEGIN) {
         return Ok(rest.split_once(END).ok_or("Unfinished executable block")?.0);
     }
-    let start = listing.find("M73 P0 ").or_else(|| listing.find("M201 ")).ok_or("No progress in the listing")?;
+    let start = listing.find("M73 P0 ").ok_or("No progress in the listing")?;
     Ok(&listing[start..])
 }
 
@@ -91,9 +106,10 @@ impl Extra {
     }
 }
 
-fn compare(registry: &Registry, job: &Job, case: &Path, write: Option<&Path>) -> Result<Option<String>> {
-    let name = case.file_name().and_then(|n| n.to_str()).ok_or("Unnamed case")?;
-    let report = slice(registry, job, &read(&case.join("part.stl"))?)?;
+fn compare(resolved: &Resolved, case: &Path, write: Option<&Path>) -> Result<Option<String>> {
+    let name = name(case)?;
+    let plate = plate(resolved, case)?;
+    let report = slice(&Slicer::default(), &plate, resolved, &resolved.options)?;
     if !report.gcode.diagnostics.is_empty() {
         return Err(report.gcode.diagnostics.join(" · "));
     }
@@ -105,9 +121,6 @@ fn compare(registry: &Registry, job: &Job, case: &Path, write: Option<&Path>) ->
         }
     }
     let checks = report.checks().ok_or("Missing replay")?;
-    if std::env::var_os("ISSUES").is_some() {
-        for i in &checks.issues { println!("  {name} · {:?} line {} ×{} {}", i.severity, i.line + 1, i.count, i.message); }
-    }
     if checks.errors() != 0 {
         return Err(format!("{} replay errors, first {:?}", checks.errors(), checks.issues.first()));
     }
@@ -127,15 +140,23 @@ fn compare(registry: &Registry, job: &Job, case: &Path, write: Option<&Path>) ->
     )))
 }
 
+/// What another process compares with its own result.
+fn digest(corpus: &Path, name: &str) -> Result<()> {
+    println!("{}", architecture::digest(&settings()?, &corpus.join("cases").join(name))?);
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let corpus = PathBuf::from(args.next().ok_or("Pass the corpus directory")?);
-    let (mut only, mut write) = (None, None);
+    let (mut only, mut write, mut architecture) = (None, None, false);
     while let Some(flag) = args.next() {
-        let value = args.next().ok_or(format!("{flag} needs a value"))?;
+        let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
-            "--only" => only = Some(value),
-            "--write" => write = Some(PathBuf::from(value)),
+            "--architecture" => architecture = true,
+            "--digest" => return digest(&corpus, &value()?),
+            "--only" => only = Some(value()?),
+            "--write" => write = Some(PathBuf::from(value()?)),
             _ => return Err(format!("Unknown option {flag}")),
         }
     }
@@ -147,8 +168,10 @@ fn main() -> Result<()> {
     let mut cases: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
     cases.retain(|case| case.file_name().and_then(|n| n.to_str()).is_some_and(wanted));
     cases.sort();
-    let mut registry = Registry::default();
-    let job = job(&mut registry)?;
+    let resolved = settings()?;
+    if architecture {
+        return architecture::check(&corpus, &resolved, &cases);
+    }
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(BTreeMap::new());
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
@@ -156,7 +179,7 @@ fn main() -> Result<()> {
         for _ in 0..workers {
             scope.spawn(|| {
                 while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let outcome = compare(&registry, &job, case, write.as_deref());
+                    let outcome = compare(&resolved, case, write.as_deref());
                     let problem = outcome.unwrap_or_else(|e| Some(format!("failed: {e}")));
                     if let Some(problem) = problem {
                         failures.lock().unwrap().insert(case.clone(), problem);

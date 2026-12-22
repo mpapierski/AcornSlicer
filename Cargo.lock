@@ -3696,6 +3696,7 @@ version = "0.1.0"
 dependencies = [
  "gcode-template",
  "mesh",
+ "rayon",
  "serde_json",
  "slicer",
  "studio",

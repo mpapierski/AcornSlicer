@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! What the graph of stages promises, on a small part. The `--architecture` mode of the
+//! `studio_parity` example checks the same on whole prints and explains the rule for runs
+//! that give no other output.
+use super::{plate_with, strength, x1_carbon};
+use mesh::{Mesh, Plate, SliceSettings};
+use slicer::{Action, Event, Fingerprint, LayerId, OptionKey, PrintOptions, Report, Slicer};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::AtomicBool;
+
+/// The name of a stage, which of the stages with that name it is, and the layer.
+type Place = (&'static str, usize, Option<LayerId>);
+
+fn options() -> PrintOptions {
+    PrintOptions {
+        slice: SliceSettings { layer_height: 0.2, first_layer_height: 0.2 },
+        strength: slicer::Strength { walls: 2, top_layers: 5, bottom_layers: 3, ..strength(15) },
+        planning: x1_carbon(),
+        ..Default::default()
+    }
+}
+
+fn slice(engine: &Slicer, plate: &Plate, o: &PrintOptions) -> Report {
+    let plan = engine.plan_with(plate, o.slice, o.strength, &Default::default(), o.planning);
+    let report = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
+    assert!(report.plan.branches.iter().all(slicer::Branch::is_native));
+    report
+}
+
+/// Nodes have other numbers in every plan, but always the same order.
+fn places(r: &Report) -> BTreeMap<Place, &Event> {
+    let mut nodes: Vec<_> = r.run.events.values().map(|e| (e.node.name, e.node.id)).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    let start = |name| nodes.partition_point(|node| node.0 < name);
+    let place = |event: &Event| {
+        let node = (event.node.name, event.node.id);
+        nodes.binary_search(&node).unwrap() - start(node.0)
+    };
+    let runs = r.run.events.iter();
+    runs.map(|(run, event)| ((event.node.name, place(event), run.layer), event)).collect()
+}
+
+/// Keys and outputs of all stages, and the listing.
+fn assert_same(a: &Report, b: &Report, what: &str) {
+    let of = |r| -> Vec<(Place, [Fingerprint; 2])> {
+        places(r).into_iter().map(|(place, event)| (place, [event.key, event.output])).collect()
+    };
+    for (a, b) in of(a).into_iter().zip(of(b)) {
+        assert_eq!(a, b, "{what}");
+    }
+    assert_eq!(of(a).len(), of(b).len(), "{what}");
+    assert!(a.gcode.as_str() == b.gcode.as_str(), "{what}: the listing differs");
+}
+
+fn ran(r: &Report) -> impl Iterator<Item = &Event> {
+    r.run.events.values().filter(|event| event.action != Action::Reused)
+}
+
+/// Names of stages that gave the same output again because of a setting that they do not read.
+fn needless(before: &Report, now: &Report, key: OptionKey) -> Vec<&'static str> {
+    let (old, runs) = (places(before), places(now));
+    let same = |place: &Place, event: &Event| old.get(place).is_some_and(|o| o.output == event.output);
+    let new: HashSet<_> =
+        runs.iter().filter(|(p, e)| !same(p, e)).map(|(p, e)| e.node.address(p.2)).collect();
+    let mut out = Vec::new();
+    for (place, event) in &runs {
+        if event.action == Action::Reused || !same(place, event) {
+            continue;
+        }
+        let fed = now.run.sources(&event.node, place.2).iter().any(|run| new.contains(run));
+        let by_settings = !fed || old[place].input == event.input;
+        let named = |layer| now.plan.setting_inputs(&event.node, LayerId(layer)).numeric.contains(&key);
+        if by_settings && !(place.2.is_none() && (named(0) || named(1))) {
+            out.push(place.0);
+        }
+    }
+    out
+}
+
+fn part() -> Plate {
+    plate_with("shelf", include_bytes!("shelf.stl"))
+}
+
+#[test]
+fn threads_do_not_change_any_stage() {
+    let plate = part();
+    let with = |threads| {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        pool.install(|| slice(&Slicer::default(), &plate, &options()))
+    };
+    let one = with(1);
+    assert!(one.run.events.len() > 100);
+    for threads in [3, 8] {
+        assert_same(&one, &with(threads), &format!("{threads} threads"));
+    }
+}
+
+#[test]
+fn edits_run_what_reads_them_and_undoing_them_runs_nothing() {
+    let (engine, plate) = (Slicer::default(), part());
+    let first = slice(&engine, &plate, &options());
+    for (key, factor) in [
+        (OptionKey::WallSpeed, 0.75),
+        (OptionKey::InnerWallSpeed, 0.75),
+        (OptionKey::InfillSpeed, 0.75),
+        (OptionKey::TravelSpeed, 0.8),
+        (OptionKey::Infill, 2.),
+        (OptionKey::OuterAccel, 0.8),
+        (OptionKey::MinLayerTime, 2.),
+        (OptionKey::RetractDistance, 1.25),
+        (OptionKey::WipeDistance, 0.5),
+        (OptionKey::SeamGap, 1.5),
+    ] {
+        let mut edited = options();
+        let value = key.get(&edited) * factor;
+        key.set(&mut edited, value);
+        assert_ne!(key.get(&edited), key.get(&options()), "{key:?}");
+        let warm = slice(&engine, &plate, &edited);
+        assert!(ran(&warm).next().is_some(), "{key:?} changes nothing");
+        assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &format!("{key:?}"));
+        assert_eq!(needless(&first, &warm, key), [""; 0], "{key:?}");
+        let undone = slice(&engine, &plate, &options());
+        assert_eq!(ran(&undone).count(), 0, "{key:?}");
+        assert_same(&first, &undone, &format!("{key:?}, undone"));
+    }
+}
+
+/// Where stages with this name ran.
+fn runs(r: &Report, name: &str) -> Vec<Option<LayerId>> {
+    let all: Vec<_> = r.run.events.iter().filter(|(_, event)| event.node.name == name).collect();
+    assert!(!all.is_empty(), "no stage {name}");
+    let ran = all.into_iter().filter(|(_, event)| event.action != Action::Reused);
+    ran.map(|(run, _)| run.layer).collect()
+}
+
+#[test]
+fn stages_do_not_see_settings_of_others() {
+    let (engine, plate) = (Slicer::default(), part());
+    slice(&engine, &plate, &options());
+    let after = |edit: &dyn Fn(&mut PrintOptions)| {
+        let mut edited = options();
+        edit(&mut edited);
+        slice(&engine, &plate, &edited)
+    };
+    // The order reads the speeds of walls, which cut the loops that speed up gradually. The
+    // width of a brim reads the fastest speed.
+    for key in [OptionKey::InfillSpeed, OptionKey::TravelSpeed] {
+        let r = after(&|o| key.set(o, key.get(o) * 0.5));
+        for name in ["Fills", "Print order", "Brims"] {
+            assert_eq!(runs(&r, name), [], "{key:?}: {name}");
+        }
+    }
+    // Only layers with sparse infill read its density and width. The first one is solid.
+    let bed = Some(LayerId(0));
+    let sparse = after(&|o| o.planning.widths.sparse_um = 480);
+    let dense = after(&|o| o.strength.density = slicer::Density::new(30).unwrap());
+    for r in [&sparse, &dense] {
+        for name in ["Fill groups", "Fills"] {
+            assert!(!runs(r, name).is_empty(), "{name}");
+            assert!(!runs(r, name).contains(&bed), "{name}");
+        }
+        for name in ["Surface types", "Shell surfaces", "External surfaces", "Seam candidates"] {
+            assert_eq!(runs(r, name), [], "{name}");
+        }
+    }
+    // The first layer has lines of its own width.
+    let first = after(&|o| o.planning.widths.first_um = Some(520));
+    for name in ["Surface types", "Classic walls", "Shell surfaces"] {
+        assert_eq!(runs(&first, name), [bed], "{name}");
+    }
+}
+
+#[test]
+fn moving_a_part_keeps_its_paths() {
+    let engine = Slicer::default();
+    let mut plate = part();
+    let small = plate.add("box", Mesh::cuboid([0.; 3], [12., 12., 2.])).unwrap();
+    slice(&engine, &plate, &options());
+    plate.get_mut(small).unwrap().offset[0] += 7.3;
+    let moved = slice(&engine, &plate, &options());
+    for stage in moved.plan.branches.iter().flat_map(|b| &b.studio_stages) {
+        assert_eq!(moved.run.stats(stage).computed, 0, "{}", stage.name);
+    }
+    assert_eq!(runs(&moved, "Print order"), [None]);
+    assert_same(&moved, &slice(&Slicer::default(), &plate, &options()), "moved");
+}

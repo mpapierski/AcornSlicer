@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! What the graph of stages promises, checked on the parts of the corpus:
+//!
+//! - The listing and the output of every stage are the same with 1, 3 and all threads, and in
+//!   another process.
+//! - After an edit of a setting, of the mesh or of a place on the plate, reused and computed
+//!   stages make up what a cold slice gives. Undoing the edit computes nothing.
+//! - No stage runs again without another output because of settings that it does not read.
+//! - Moving one of two parts runs none of the stages that make the paths of a part.
+//!
+//! A stage that runs again and gives the same output has one of two causes. Either a stage
+//! before it gave another output than in the slice before the edit. That is what a graph is
+//! for, and it only gets counted. Or nothing before it changed, so that the new key can only
+//! come from settings: its own, or those that a projection mixed into its input. That breaks
+//! the promise, with one exception. A stage for a whole object or plate may name the setting
+//! among those that it reads (`Plan::setting_inputs()`), as one part of its work may need it
+//! even if this part of the corpus does not. Line widths are not among the edits for the same
+//! reason: a layer reads them long before it is known whether they matter.
+use crate::{Result, name, plate, slice};
+use mesh::{Mesh, ObjectId, Plate};
+use profiles::Resolved;
+use slicer::{
+    Action, Event, Fingerprint, LayerId, Node, OptionKey, Plan, PrintOptions, Report, Slicer,
+};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::env;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+/// Room for the largest part twice, before and after an edit. The default of the app has less,
+/// and then drops the results that were not used for the longest time.
+const CACHE_BYTES: usize = 3 << 30;
+
+/// Settings and what they are multiplied by.
+const EDITS: [(OptionKey, f32); 12] = [
+    (OptionKey::WallSpeed, 0.75),
+    (OptionKey::InnerWallSpeed, 0.75),
+    (OptionKey::InfillSpeed, 0.75),
+    (OptionKey::TravelSpeed, 0.8),
+    (OptionKey::Infill, 2.),
+    (OptionKey::OuterAccel, 0.8),
+    (OptionKey::TravelAccel, 0.8),
+    (OptionKey::MinLayerTime, 2.),
+    (OptionKey::RetractDistance, 1.25),
+    (OptionKey::WipeDistance, 0.5),
+    (OptionKey::HopHeight, 1.5),
+    (OptionKey::SeamGap, 1.5),
+];
+
+/// One use of a stage: its name, which of the plan's stages with that name it is, and the layer.
+type Place = (&'static str, usize, Option<usize>);
+
+/// What every stage did for one report.
+struct Trace {
+    report: Report,
+    listing: Fingerprint,
+    stages: BTreeMap<Place, Event>,
+}
+
+impl Trace {
+    /// Nodes have other numbers in every plan, but always the same order.
+    fn of(report: Report) -> Self {
+        let mut nodes: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+        for event in report.run.events.values() {
+            nodes.entry(event.node.name).or_default().push(event.node.id);
+        }
+        for ids in nodes.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        let stages = report.run.events.iter().map(|(address, event)| {
+            let (name, id) = (event.node.name, address.node);
+            let nth = nodes[name].binary_search(&id).expect("the node has an event");
+            ((name, nth, address.layer.map(|layer| layer.0)), event.clone())
+        });
+        let stages = stages.collect();
+        Self { listing: Fingerprint::of(&report.gcode.as_str()), stages, report }
+    }
+
+    /// Where the listing, the use of a stage, its settings and input or its output differ.
+    fn difference(&self, other: &Self) -> Option<String> {
+        let show = |place: &Place| match place {
+            (name, _, Some(layer)) => format!("{name}, layer {layer}"),
+            (name, _, None) => (*name).to_owned(),
+        };
+        let same = |place: &Place| {
+            let of = |trace: &Self| trace.stages.get(place).map(|e| (e.key, e.input, e.output));
+            of(self) == of(other)
+        };
+        let mut places = self.stages.keys().chain(other.stages.keys());
+        let stage = places.find(|place| !same(place)).map(show);
+        stage.or((self.listing != other.listing).then(|| "listing".to_owned()))
+    }
+
+    fn digest(&self) -> Fingerprint {
+        let stages: Vec<_> = self.stages.iter().map(|(p, e)| (p, e.key, e.output)).collect();
+        Fingerprint::of(&(self.listing, stages))
+    }
+
+    fn ran(&self) -> impl Iterator<Item = (&Place, &Event)> {
+        self.stages.iter().filter(|(_, event)| event.action != Action::Reused)
+    }
+
+    /// The runs that gave another output than before.
+    fn new_outputs(&self, before: &Self) -> HashSet<(u64, Option<LayerId>)> {
+        let new = |(place, event): &(&Place, &Event)| {
+            before.stages.get(place).is_none_or(|old| old.output != event.output)
+        };
+        let run = |(place, event): (&Place, &Event)| (event.node.id, place.2.map(LayerId));
+        self.stages.iter().filter(new).map(run).collect()
+    }
+
+    /// Runs that gave what they gave before, by their cause: another output of a stage before
+    /// them, or else settings.
+    fn needless(&self, before: &Self) -> [Vec<&Place>; 2] {
+        let new = self.new_outputs(before);
+        let mut out = [Vec::new(), Vec::new()];
+        for (place, event) in self.ran() {
+            let layer = place.2.map(LayerId);
+            if !new.contains(&(event.node.id, layer)) {
+                let sources = self.report.run.sources(&event.node, layer);
+                let fed = sources.iter().any(|run| new.contains(&(run.node, run.layer)));
+                let settings = !fed || before.stages[place].input == event.input;
+                out[usize::from(settings)].push(place);
+            }
+        }
+        out
+    }
+
+    /// The stages of these nodes that ran.
+    fn ran_of(&self, nodes: &HashSet<u64>) -> Vec<&Place> {
+        let ran = self.ran().filter(|(_, event)| nodes.contains(&event.node.id));
+        ran.map(|(place, _)| place).collect()
+    }
+}
+
+/// Names, each with how often it occurs.
+fn list<'a>(places: impl IntoIterator<Item = &'a Place>) -> String {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    places.into_iter().for_each(|(name, ..)| *counts.entry(name).or_default() += 1);
+    let one = |(name, n): (&str, usize)| if n > 1 { format!("{name} ×{n}") } else { name.into() };
+    counts.into_iter().map(one).collect::<Vec<_>>().join(", ")
+}
+
+/// Whether the plan names a setting among those that a stage reads, on the first layer or
+/// the others.
+fn names(plan: &Plan, node: &Node, key: OptionKey) -> bool {
+    [0, 1].into_iter().any(|l| plan.setting_inputs(node, LayerId(l)).numeric.contains(&key))
+}
+
+/// The stages that make the paths of each part, wherever it stands: Studio's algorithms and
+/// all that they read.
+fn object_stages(plan: &Plan) -> HashSet<u64> {
+    let mut out = HashSet::new();
+    let mut open: Vec<&Node> = Vec::new();
+    open.extend(plan.branches.iter().flat_map(|b| &b.studio_stages).map(|node| &**node));
+    while let Some(node) = open.pop() {
+        if out.insert(node.id) {
+            open.extend(node.inputs.iter().map(|node| &**node));
+        }
+    }
+    out
+}
+
+/// A slice after an edit, and the same without what was left from before.
+struct Warm {
+    what: String,
+    trace: Trace,
+    time: Duration,
+    cold: Trace,
+}
+
+impl Warm {
+    /// The part of the work that was done again, by the times of the cold slice.
+    fn share(&self) -> f64 {
+        let all: Duration = self.cold.stages.values().map(|event| event.elapsed).sum();
+        let ran = self.trace.ran().filter_map(|(place, _)| self.cold.stages.get(place));
+        let ran: Duration = ran.map(|event| event.elapsed).sum();
+        ran.as_secs_f64() / all.as_secs_f64().max(f64::MIN_POSITIVE)
+    }
+}
+
+struct Case<'a> {
+    name: &'a str,
+    resolved: &'a Resolved,
+    engine: Slicer,
+    broken: Vec<String>,
+    /// Stages for the whole plate or an object that ran without another output.
+    whole: BTreeSet<&'static str>,
+}
+
+impl Case<'_> {
+    fn broke(&mut self, what: &str) {
+        println!("    BROKEN: {what}");
+        self.broken.push(format!("{} · {what}", self.name));
+    }
+
+    fn expect_same(&mut self, what: &str, a: &Trace, b: &Trace) {
+        if let Some(place) = a.difference(b) {
+            self.broke(&format!("{what} differs: {place}"));
+        }
+    }
+
+    fn cold(&self, plate: &Plate, options: &PrintOptions) -> Result<Trace> {
+        slice(&Slicer::default(), plate, self.resolved, options).map(Trace::of)
+    }
+
+    /// Other threads and another process.
+    fn repeat(&mut self, corpus: &Path, plate: &Plate, first: &Trace) -> Result<()> {
+        for threads in [1, 3] {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
+            let slice = || self.cold(plate, &self.resolved.options);
+            let other = pool.map_err(|e| e.to_string())?.install(slice)?;
+            self.expect_same(&format!("a slice with {threads} threads"), first, &other);
+        }
+        let program = env::current_exe().map_err(|e| e.to_string())?;
+        let other = Command::new(program).arg(corpus).args(["--digest", self.name]).output();
+        let other = other.map_err(|e| e.to_string())?;
+        if String::from_utf8_lossy(&other.stdout).trim() != first.digest().to_string() {
+            self.broke("a slice in another process differs");
+        }
+        Ok(())
+    }
+
+    /// Slices with what is left from before the edit, and compares it with a cold slice.
+    fn edit(&mut self, what: String, plate: &Plate, options: &PrintOptions) -> Result<Warm> {
+        let start = Instant::now();
+        let report = slice(&self.engine, plate, self.resolved, options)?;
+        let time = start.elapsed();
+        let trace = Trace::of(report);
+        let cold = self.cold(plate, options)?;
+        self.expect_same(&format!("{what}: a cold slice"), &trace, &cold);
+        Ok(Warm { what, trace, time, cold })
+    }
+
+    /// Prints a row of the table. `key` is the setting that was edited, if it was one. Meshes
+    /// and places have no stages of their own, so what reads them has a new input.
+    fn row(&mut self, before: &Trace, warm: &Warm, key: Option<OptionKey>) {
+        let [mut fine, by_settings] = warm.trace.needless(before);
+        let plan = &warm.trace.report.plan;
+        let read = |place: &&Place| {
+            let node = &warm.trace.stages[*place].node;
+            key.is_none_or(|key| place.2.is_none() && names(plan, node, key))
+        };
+        let (read, unread): (Vec<&Place>, Vec<_>) = by_settings.into_iter().partition(read);
+        fine.extend(read);
+        let (layers, whole): (Vec<&Place>, Vec<_>) =
+            fine.into_iter().partition(|place| place.2.is_some());
+        self.whole.extend(whole.iter().map(|place| place.0));
+        println!(
+            "  {:<30} {:>5} of {:<5} {:>3.0}% {:>5} ms {:>5}   {}",
+            warm.what,
+            warm.trace.ran().count(),
+            warm.trace.stages.len(),
+            100. * warm.share(),
+            warm.time.as_millis(),
+            layers.len(),
+            list(whole)
+        );
+        let same = |(place, event): &(&Place, &Event)| {
+            before.stages.get(place).is_some_and(|old| old.key == event.key)
+        };
+        let lost = list(warm.trace.ran().filter(same).map(|(place, _)| place));
+        if !lost.is_empty() {
+            self.broke(&format!("{}: the cache has lost {lost}", warm.what));
+        }
+        if !unread.is_empty() {
+            let stages = list(unread);
+            self.broke(&format!("{}: ran because of settings they do not read: {stages}", warm.what));
+        }
+    }
+
+    /// Back to where everything is known.
+    fn undo(&mut self, what: &str, plate: &Plate, first: &Trace) -> Result<()> {
+        let undone = Trace::of(slice(&self.engine, plate, self.resolved, &self.resolved.options)?);
+        self.expect_same(&format!("{what}, undone,"), &undone, first);
+        let ran = list(undone.ran().map(|(place, _)| place));
+        if !ran.is_empty() {
+            self.broke(&format!("{what}: undoing it ran {ran}"));
+        }
+        Ok(())
+    }
+
+    fn settings(&mut self, plate: &Plate, first: &Trace) -> Result<()> {
+        for (key, factor) in EDITS {
+            let mut options = self.resolved.options;
+            let from = key.get(&options);
+            key.set(&mut options, from * factor);
+            let to = key.get(&options);
+            if to == from {
+                return Err(format!("{key:?} stays {from}"));
+            }
+            let warm = self.edit(format!("{key:?} {from} → {to}"), plate, &options)?;
+            self.row(first, &warm, Some(key));
+            self.undo(&warm.what, plate, first)?;
+        }
+        Ok(())
+    }
+
+    /// A box in the middle of the part, through a tenth of its height.
+    fn mesh(&mut self, plate: &Plate, first: &Trace) -> Result<()> {
+        let part = &plate.objects()[0];
+        let (center, size) = (part.local_bounds.center(), part.size());
+        let corner = |side: f32| [0, 1, 2].map(|i| center[i] + side * size[i] / 20.);
+        let boss = Mesh::cuboid(corner(-1.), corner(1.));
+        let mut mesh = Mesh::clone(&part.mesh);
+        for &[a, b, c] in boss.positions.as_chunks().0 {
+            mesh.push_triangle(a, b, c);
+        }
+        let mut edited = Plate::new(plate.bed_size);
+        edited.add(part.name.clone(), mesh).ok_or("Empty mesh")?;
+        let warm = self.edit("A box inside the part".into(), &edited, &self.resolved.options)?;
+        self.row(first, &warm, None);
+        self.undo(&warm.what, plate, first)
+    }
+
+    /// The part and a small box in a corner of the bed. The part moves.
+    fn placement(&mut self, plate: &Plate) -> Result<()> {
+        let place = |plate: &mut Plate, id: ObjectId, offset: [f64; 3]| {
+            plate.get_mut(id).expect("the part is on the plate").offset = offset;
+        };
+        let part = &plate.objects()[0];
+        let [x, y, z] = part.offset;
+        let mut two = plate.clone();
+        let small = two.add("box", Mesh::cuboid([0.; 3], [12., 12., 5.])).ok_or("Empty mesh")?;
+        let corner = plate.bed_size.map(|size| f64::from(size) - 25.);
+        place(&mut two, small, [corner[0], corner[1], 0.]);
+        place(&mut two, part.id, [x, y, z]);
+        let [right, back, _] = part.world_bounds().max.map(|mm| f64::from(mm) + 5.);
+        if right > corner[0] && back > corner[1] {
+            println!("  No room for a second part");
+            return Ok(());
+        }
+        let mut moved = two.clone();
+        place(&mut moved, part.id, [x - 3.7, y + 2.3, z]);
+        let before = Trace::of(slice(&self.engine, &two, self.resolved, &self.resolved.options)?);
+        let warm = self.edit("One of two parts moved".into(), &moved, &self.resolved.options)?;
+        self.row(&before, &warm, None);
+        let stages = object_stages(&warm.trace.report.plan);
+        if stages.is_empty() {
+            self.broke("Studio's algorithms do not make the paths");
+        }
+        let ran = list(warm.trace.ran_of(&stages));
+        if !ran.is_empty() {
+            self.broke(&format!("{}: ran {ran}", warm.what));
+        }
+        self.undo(&warm.what, &two, &before)
+    }
+}
+
+/// The digest of a case, for a process that compares it with its own.
+pub fn digest(resolved: &Resolved, case: &Path) -> Result<Fingerprint> {
+    let report = slice(&Slicer::default(), &plate(resolved, case)?, resolved, &resolved.options)?;
+    Ok(Trace::of(report).digest())
+}
+
+pub fn check(corpus: &Path, resolved: &Resolved, cases: &[PathBuf]) -> Result<()> {
+    let mut broken = Vec::new();
+    let mut whole = BTreeSet::new();
+    println!("After each edit: the runs of stages that were not reused, their part of the work,");
+    println!("the time, runs for one layer that gave no other output than before the edit, and");
+    println!("the names of such stages for whole objects and plates.\n");
+    for path in cases {
+        let plate = plate(resolved, path)?;
+        let mut case = Case {
+            name: name(path)?,
+            resolved,
+            engine: Slicer::with_cache_budget(CACHE_BYTES),
+            broken: Vec::new(),
+            whole: BTreeSet::new(),
+        };
+        let start = Instant::now();
+        let first = Trace::of(slice(&case.engine, &plate, resolved, &resolved.options)?);
+        let (stages, time) = (first.stages.len(), start.elapsed().as_millis());
+        println!("{} · {stages} stage runs · {time} ms cold", case.name);
+        case.repeat(corpus, &plate, &first)?;
+        case.settings(&plate, &first)?;
+        case.mesh(&plate, &first)?;
+        case.placement(&plate)?;
+        broken.append(&mut case.broken);
+        whole.append(&mut case.whole);
+    }
+    let whole = whole.into_iter().collect::<Vec<_>>().join(", ");
+    println!("\nStages of whole objects and plates that ran without another output: {whole}");
+    println!("{} cases, {} broken promises", cases.len(), broken.len());
+    broken.iter().for_each(|what| println!("{what}"));
+    if cases.is_empty() || !broken.is_empty() {
+        return Err("The graph does not keep its promises".into());
+    }
+    Ok(())
+}

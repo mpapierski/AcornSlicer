@@ -146,6 +146,38 @@ cargo run --release -p studio --example estimate -- CORPUS
 
 estimates the times of the 107 listings and compares the marks with Studio's.
 
+### Check the graph
+
+```sh
+cargo run --release -p profiles --example studio_parity -- CORPUS --architecture
+```
+
+checks what the graph of stages promises, for all parts or those of `--only`.
+It does not read Studio's listings. It fails if one of these does not hold:
+
+- The listing and the key and output of every stage are the same with 1, 3
+  and all threads, and in a fresh process.
+- After an edit, reused and recomputed stages together equal a cold slice.
+  Undoing the edit recomputes nothing. The edits are twelve settings, a box
+  added to the mesh and a move of one of two parts.
+- The move runs none of the stages that make the paths of a part.
+- No stage gives the same output again because of settings that it does not
+  read.
+
+For the last point the tool looks at every run that was not reused and gave
+the same output as before the edit. If a stage before it gave another output,
+the run is legitimate: the graph compares contents, and here they changed. If
+not, or if the input has the same fingerprint, only settings can have changed
+the key. A run for one layer must never do that. A stage for a whole object or
+plate may, if it declares that it reads the setting, as **Print order** does
+with the wall speeds. The table names these stages for each edit.
+
+Edits of line widths are not part of this. A layer reads its widths before it
+is known whether they make a difference.
+
+`crates/slicer/tests/studio/architecture.rs` makes the same checks on a small
+part, without the fresh process and the mesh edit.
+
 ## Done
 
 The goal is reached when all of these hold.

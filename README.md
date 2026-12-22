@@ -80,6 +80,22 @@ the installed Bambu Studio profiles for both printers.
 | Change the first layer height of a block | All ten XY sections keep their local paths. The new Z heights change the plate and print fingerprints. | [`flow.rs`](crates/slicer/tests/flow.rs) |
 | Repeat a section or duplicate a part | A 500-layer tower with skins off computes one wall set and two infill directions. A duplicate reuses aligned seams and wall starts. | [`flow.rs`](crates/slicer/tests/flow.rs), [`aligned_seams.rs`](crates/slicer/tests/aligned_seams.rs) |
 
+With the **Studio** path order, [`architecture.rs`](crates/slicer/tests/studio/architecture.rs)
+compares the key and the output of every stage, and the G-code. It uses one
+small part and the settings of an X1 Carbon.
+
+| Case | What the test verifies |
+|---|---|
+| Slice with 1, 3 and 8 threads | Every stage and the G-code are the same. |
+| Edit one of ten settings: speeds, density, acceleration, layer time, retraction, wipe or seam gap | The result equals a cold slice. Undo recomputes nothing. |
+| The same ten edits | No stage gives the same output again because of a setting that it does not read. |
+| Change the density or the width of sparse infill | Fills of a solid layer stay cached. |
+| Move one of two parts | None of Studio's algorithms that make the paths of a part run again. The result equals a cold slice. |
+
+The [`--architecture`](docs/studio-parity.md#check-the-graph) mode of the
+parity tool makes these checks on the prints of the parity corpus. It also
+edits a mesh and compares the result with that of a fresh process.
+
 Seam visibility sampling and monotonic region ordering use fixed seeds
 with a Rust port of [`std::mt19937_64`](crates/slicer/src/mt19937.rs).
 G-code templates that call `random` use a separate
@@ -89,18 +105,18 @@ G-code templates that call `random` use a separate
 
 | Claim | Status |
 |---|---|
-| Same output with any thread count | Evaluation is parallel, but no test yet compares runs with different thread counts. |
-| Same output in a fresh process | The cold-slice tests create a new slicer in the same process. |
+| Same output with any thread count, for all settings | Checked only with the **Studio** path order and the X1 Carbon's settings. |
+| Same output in a fresh process | The parity tool checks it for those settings. `cargo test` does not: its cold slices use a new slicer in the same process. |
+| Undo that never recomputes | Only while the results fit the [cache](#reuse-and-preview-budgets). The largest parts of the corpus need more than the default of 384 MiB. |
 | Same output on every platform | Cross-platform agreement of floating-point calculations is untested. |
 | Cache that survives restarts | The cache is process-local. Fingerprints use Rust's `Hash` encoding, which has no stable on-disk format. |
 | Seeded tree supports and raft | Not implemented. Brims are automatic only, with the **Studio** path order. |
 
 ### Next
 
-- **Determinism test suite.** Compare intermediate fingerprints, ordered
-  deposits and final G-code bytes across cold and warm runs, edits and
-  undo. Repeat with different thread counts. Compare the output bytes
-  across fresh processes.
+- **Wider determinism tests.** Compare all stages across thread counts,
+  edits, undo and fresh processes for the other path orders and printers
+  too, and on more than one platform.
 - **Seeded tree supports.** Give supports their own cached branch so an
   unrelated infill, seam or dialect edit can reuse the tree. Derive
   random choices from a project seed and stable identifiers. Let users

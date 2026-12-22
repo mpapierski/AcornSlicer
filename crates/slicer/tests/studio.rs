@@ -7,6 +7,9 @@ use slicer::{
 };
 use std::sync::atomic::AtomicBool;
 
+#[path = "studio/architecture.rs"]
+mod architecture;
+
 fn planning() -> Planning {
     let mut p = Planning {
         slice_closing_radius_um: 49,
