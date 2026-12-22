@@ -14,8 +14,9 @@
 //! come from settings: its own, or those that a projection mixed into its input. That breaks
 //! the promise, with one exception. A stage for a whole object or plate may name the setting
 //! among those that it reads (`Plan::setting_inputs()`), as one part of its work may need it
-//! even if this part of the corpus does not. Line widths are not among the edits for the same
-//! reason: a layer reads them long before it is known whether they matter.
+//! even if this part of the corpus does not. So may the stages of `DECIDE_LATE`. Line widths
+//! are not among the edits for the same reason: a layer reads them long before it is known
+//! whether they matter.
 use crate::{Result, name, plate, slice};
 use mesh::{Mesh, ObjectId, Plate};
 use profiles::Resolved;
@@ -31,6 +32,11 @@ use std::time::{Duration, Instant};
 /// Room for the largest part twice, before and after an edit. The default of the app has less,
 /// and then drops the results that were not used for the longest time.
 const CACHE_BYTES: usize = 3 << 30;
+
+/// Stages for one layer that only find out whether a setting matters as they run: cooling adds
+/// up the time of a layer to compare it with the shortest. The other stages for a layer have a
+/// setting in their input only if the layer needs it.
+const DECIDE_LATE: [&str; 4] = ["Print order", "Travel moves", "Path speeds", "Layer G-code"];
 
 /// Settings and what they are multiplied by.
 const EDITS: [(OptionKey, f32); 12] = [
@@ -241,7 +247,8 @@ impl Case<'_> {
         let plan = &warm.trace.report.plan;
         let read = |place: &&Place| {
             let node = &warm.trace.stages[*place].node;
-            key.is_none_or(|key| place.2.is_none() && names(plan, node, key))
+            let may = place.2.is_none() || DECIDE_LATE.contains(&place.0);
+            key.is_none_or(|key| may && names(plan, node, key))
         };
         let (read, unread): (Vec<&Place>, Vec<_>) = by_settings.into_iter().partition(read);
         fine.extend(read);

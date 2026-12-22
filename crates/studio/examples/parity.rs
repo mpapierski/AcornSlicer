@@ -13,7 +13,7 @@ use studio::fill::group::{Choice, Flows};
 use studio::fill::{self, Below, Group, Pattern};
 use studio::infill_bridges::{self, Bridge};
 use studio::cooling::{self, Editor};
-use studio::motion::{self, Inside, Instance, Overhangs, Printer};
+use studio::motion::{self, Inside, Instance, Overhangs, Printer, State};
 use studio::order::{self, Head, Loops, Part};
 use studio::seam::{self, Candidate, LayerSeams, Outline, Point3, Visibility, Wall};
 use studio::speed::{Speeds, WallSpeeds};
@@ -755,15 +755,16 @@ fn check_motion(report: &mut Report, brim: &[order::Stroke], layers: &[PrintedLa
             (layers[i].print_z, Overhangs::new(&layers[i].islands, below, 0.42))
         })
         .collect();
-    let overhangs: Vec<_> = overhangs.iter().map(|(z, o)| (*z, o)).collect();
-    let instances = [Instance { shift, layers: &overhangs }];
-    let mut printer = Printer::new(MOTION, &instances);
+    let mut nozzle = State::default();
     let filament = 0.98 / (std::f64::consts::PI * 1.75 * 1.75 / 4.);
     let cooling = cooling::Settings { layer_time: 4., slowest: 20., overhang_fan: Some(3) };
     let mut editor = Editor::new(500.);
     // `process_layer()` leaves out layers where nothing is printed.
     let printed = layers.iter().rposition(|layer| !layer.strokes.is_empty());
     for (i, layer) in layers.iter().enumerate().filter(|(_, l)| !l.strokes.is_empty()) {
+        let near = overhangs.iter().filter(|(z, _)| motion::is_near(*z, layer.print_z));
+        let instances = [Instance { shift, overhangs: near.map(|(_, o)| o).collect() }];
+        let mut printer = Printer::new(&MOTION, &instances, nozzle);
         printer.change_layer(layer.print_z, i == 0, i == 1);
         let inside = Inside::new(&layer.slices, &layer.walls);
         if i == 0 {
@@ -781,6 +782,7 @@ fn check_motion(report: &mut Report, brim: &[order::Stroke], layers: &[PrintedLa
                 text += &format!("{command}\n");
             }
         }
+        nozzle = printer.now;
         for (step, theirs) in ["motion", "feeds"].into_iter().zip(&theirs) {
             let ours = moves(&text, step == "feeds").remove(0);
             let none = Vec::new();

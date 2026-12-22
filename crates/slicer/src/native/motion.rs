@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Studio's moves between the deposits of a plan, with the filament and accelerations of all.
-use super::route::{Route, Strokes};
+use super::route::{Ordered, Strokes};
 use super::{Collections, Object, Place, Surfaces};
 use crate::commands::{Curve, Notation};
 use crate::{
@@ -9,11 +9,14 @@ use crate::{
     RetractionPlan, RetractionSettings, Transfer, TransferPlan, WipeMove, WipeSettings,
     machine::xy_um, transfer::SPIRAL_LEGS,
 };
-use pipeline::{Artifact, Boundary, LayerId, LayerPort, LayerStack, Port, Result, Stage, Window};
+use pipeline::{
+    Artifact, Boundary, LayerId, LayerPort, LayerStack, Node, Port, Result, Stage, Window,
+};
 use std::f64::consts::TAU;
+use std::sync::Arc;
 use studio::order::Part;
 use studio::motion::{
-    self, Accelerations, Axes, Command, Inside, Instance, Lift, Mark, Overhangs, Printer,
+    self, Accelerations, Axes, Command, Inside, Instance, Lift, Mark, Overhangs, Printer, State,
 };
 
 /// `detect_overhangs_for_lift()`
@@ -48,6 +51,89 @@ struct Layers {
     walls: Artifact<LayerStack<Collections>>,
 }
 
+/// What moves over an object on one layer depend on.
+#[derive(Hash)]
+struct Contents {
+    /// Its number on the plate.
+    slot: u32,
+    placement: Placement,
+    strokes: Artifact<Strokes>,
+    slices: Artifact<Surfaces>,
+    walls: Artifact<Collections>,
+}
+
+/// What may curl up near a layer, on each object where there is any.
+type Curls = Vec<(Placement, Vec<Artifact<Overhangs>>)>;
+
+/// A layer that Studio starts, before the moves between its strokes.
+#[derive(Hash)]
+struct Unlinked {
+    /// Its place on the plate decides on accelerations and on what the printer does besides.
+    on_bed: bool,
+    second: bool,
+    last: bool,
+    /// In millimetres, as bits.
+    print_z: u64,
+    objects: Vec<Contents>,
+    curls: Curls,
+}
+
+impl Unlinked {
+    fn all(
+        layers: &[Artifact<Ordered>],
+        objects: &[Artifact<Layers>],
+        placements: &[Placement],
+    ) -> Vec<Artifact<Self>> {
+        // `process_layer()` leaves out layers that have no paths.
+        let numbers: Vec<_> = started(layers).collect();
+        let layer = |&layer: &usize| {
+            let printed = layers[layer].strokes.iter().enumerate();
+            let printed = printed.filter_map(|(slot, s)| Some((slot, s.clone().filter(|s| s.started)?)));
+            let of_object = |(slot, strokes): (usize, Artifact<Strokes>)| Contents {
+                slot: slot as u32,
+                placement: placements[slot],
+                strokes,
+                slices: objects[slot].slices[layer].clone(),
+                walls: objects[slot].walls[layer].clone(),
+            };
+            let contents: Vec<_> = printed.map(of_object).collect();
+            let print_z = objects[contents[0].slot as usize].places[layer].print_z;
+            let near = |object: &Artifact<Layers>| -> Vec<_> {
+                let layers = object.places.iter().zip(object.overhangs.iter());
+                let near = |(place, curls): &(&Artifact<Place>, &Artifact<Overhangs>)| {
+                    motion::is_near(place.print_z, print_z) && !curls.areas.is_empty()
+                };
+                layers.filter(near).map(|(_, curls)| curls.clone()).collect()
+            };
+            let curls = placements.iter().copied().zip(objects.iter().map(near));
+            Artifact::new(Self {
+                on_bed: layer == 0,
+                second: layer == 1,
+                last: Some(&layer) == numbers.last(),
+                print_z: print_z.to_bits(),
+                objects: contents,
+                curls: curls.filter(|(_, curls)| !curls.is_empty()).collect(),
+            })
+        };
+        numbers.iter().map(layer).collect()
+    }
+}
+
+/// The layers that have paths.
+fn started(layers: &[Artifact<Ordered>]) -> impl Iterator<Item = usize> {
+    let starts = |layer: &Artifact<Ordered>| layer.strokes.iter().flatten().any(|s| s.started);
+    layers.iter().enumerate().filter(move |(_, layer)| starts(layer)).map(|(i, _)| i)
+}
+
+/// A layer with all its moves.
+#[derive(Hash)]
+struct Linked {
+    commands: Artifact<Vec<Command>>,
+    /// After the last layer.
+    end: Artifact<Vec<Command>>,
+    left: State,
+}
+
 /// `get_labeled_id()` of the first object that Studio loads. The others follow.
 const FIRST_LABEL: u32 = 15;
 
@@ -68,6 +154,17 @@ pub(crate) struct Script {
 }
 
 impl Script {
+    fn new(layers: &[Artifact<Ordered>], linked: &[Artifact<Linked>]) -> Self {
+        let layer = |(layer, linked): (usize, &Artifact<Linked>)| ScriptLayer {
+            layer,
+            commands: linked.commands.clone(),
+        };
+        Self {
+            layers: started(layers).zip(linked).map(layer).collect(),
+            end: linked.last().map(|linked| linked.end.clone()).unwrap_or_default(),
+        }
+    }
+
     /// In mm/s, where only the filament moves.
     pub(crate) fn fastest_filament(&self) -> f64 {
         let layers = self.layers.iter().map(|layer| &layer.commands);
@@ -97,7 +194,6 @@ pub(crate) struct Moves {
     pub retraction: Artifact<RetractionPlan>,
     pub acceleration: Artifact<AccelerationPlan>,
     pub notation: Artifact<Notation>,
-    pub script: Artifact<Script>,
     /// How many moves are complete after each command of each layer.
     pub done: Artifact<Vec<Vec<u32>>>,
     pub marks: Artifact<Vec<LayerMarks>>,
@@ -168,11 +264,9 @@ impl Travel {
     }
 }
 
-type Objects = (Artifact<Route>, Artifact<Vec<Artifact<Layers>>>);
-
 impl Stage for Travel {
-    type Input = (Artifact<Objects>, Artifact<(Artifact<Vec<Placement>>, Artifact<DepositPlan>)>);
-    type Output = Moves;
+    type Input = (Artifact<Unlinked>, Artifact<State>);
+    type Output = Linked;
     const NAME: &'static str = "Travel moves";
     fn settings(&self) -> String {
         let mm = |um: u32| f64::from(um) / 1000.;
@@ -187,51 +281,58 @@ impl Stage for Travel {
             self.acceleration.first_travel,
         )
     }
-    fn run(&self, (objects, plan): &Self::Input) -> Result<Moves> {
-        let ((route, objects), (placements, deposits)) = (&**objects, &**plan);
-        let shifts = placements.iter().map(Placement::shift).collect::<Result<Vec<_>>>()?;
-        let overhangs: Vec<Vec<_>> = objects
-            .iter()
-            .map(|o| o.places.iter().zip(o.overhangs.iter()).map(|(p, o)| (p.print_z, &**o)).collect())
-            .collect();
-        let instances: Vec<_> = shifts
-            .iter()
-            .zip(&overhangs)
-            .map(|(&shift, layers)| Instance { shift, layers })
-            .collect();
-        let mut printer = Printer::new(self.settings(), &instances);
-        let mut binder = Binder::new(deposits, self.nozzle, self.retraction);
-        let strokes = |slot: usize, layer: usize| -> Option<&Strokes> {
-            route.0[slot].get(layer).map(|s| &**s).filter(|s| s.started)
-        };
-        let count = route.0.iter().map(|stack| stack.len()).max().unwrap_or(0);
-        let mut layers = Vec::with_capacity(count);
-        for layer in 0..count {
-            // `process_layer()` leaves out layers that have no paths.
-            let printed: Vec<_> =
-                (0..objects.len()).filter_map(|o| Some((o, strokes(o, layer)?))).collect();
-            let Some(&(first, _)) = printed.first() else { continue };
-            let print_z = objects[first].places[layer].print_z;
-            printer.change_layer(print_z, layer == 0, self.scan && layer == 1);
-            for (slot, strokes) in printed {
-                let object = &objects[slot];
-                printer.commands.push(Command::Object(FIRST_LABEL + slot as u32));
-                let inside = Inside::new(&object.slices[layer].0, &object.walls[layer].0);
-                for stroke in &strokes.strokes {
-                    let on_plate = stroke.part == Part::Brim;
-                    printer.set_origin(if on_plate { Default::default() } else { shifts[slot] });
-                    // Neither how much material nor how fast matters here.
-                    printer.stroke(stroke, &inside, 1., |_| 1.);
-                }
-            }
-            let commands = std::mem::take(&mut printer.commands);
-            binder.layer(layer, &commands)?;
-            layers.push(ScriptLayer { layer, commands: Artifact::new(commands) });
+    fn run(&self, (layer, left): &Self::Input) -> Result<Linked> {
+        let mut instances = Vec::with_capacity(layer.curls.len());
+        for (placement, curls) in &layer.curls {
+            let overhangs = curls.iter().map(|curls| &**curls).collect();
+            instances.push(Instance { shift: placement.shift()?, overhangs });
         }
-        if !layers.is_empty() {
+        let settings = self.settings();
+        let mut printer = Printer::new(&settings, &instances, State::clone(left));
+        printer.change_layer(f64::from_bits(layer.print_z), layer.on_bed, self.scan && layer.second);
+        for object in &layer.objects {
+            printer.commands.push(Command::Object(FIRST_LABEL + object.slot));
+            let shift = object.placement.shift()?;
+            let inside = Inside::new(&object.slices.0, &object.walls.0);
+            for stroke in &object.strokes.strokes {
+                let on_plate = stroke.part == Part::Brim;
+                printer.set_origin(if on_plate { Default::default() } else { shift });
+                // Neither how much material nor how fast matters here.
+                printer.stroke(stroke, &inside, 1., |_| 1.);
+            }
+        }
+        let commands = std::mem::take(&mut printer.commands);
+        let left = printer.now.clone();
+        if layer.last {
             printer.finish();
         }
-        binder.finish(Script { layers, end: Artifact::new(printer.commands) })
+        Ok(Linked { commands: Artifact::new(commands), end: Artifact::new(printer.commands), left })
+    }
+    fn bytes(out: &Linked) -> usize {
+        size_of::<Linked>() + (out.commands.capacity() + out.end.capacity()) * size_of::<Command>()
+    }
+}
+
+/// Gives the moves of the script to the plan, whose deposits are in micrometres.
+#[derive(Hash)]
+struct Bind {
+    nozzle: [i64; 2],
+    retraction: RetractionSettings,
+}
+
+impl Stage for Bind {
+    type Input = (Artifact<Script>, Artifact<DepositPlan>);
+    type Output = Moves;
+    const NAME: &'static str = "Moves of the plan";
+    fn settings(&self) -> String {
+        "Between deposits, in micrometres".into()
+    }
+    fn run(&self, (script, deposits): &Self::Input) -> Result<Moves> {
+        let mut binder = Binder::new(deposits, self.nozzle, self.retraction);
+        for layer in &script.layers {
+            binder.layer(layer.layer, &layer.commands)?;
+        }
+        binder.finish()
     }
     fn bytes(out: &Moves) -> usize {
         let points = |t: &Transfer| size_of::<Transfer>() + t.points.capacity() * size_of::<Position>();
@@ -241,7 +342,6 @@ impl Stage for Travel {
             + RetractionSettings::bytes(&out.retraction)
             + out.acceleration.mm_s2.capacity() * size_of::<u32>()
             + out.notation.bytes()
-            + out.script.layers.iter().map(|l| l.commands.capacity() * size_of::<Command>()).sum::<usize>()
             + out.done.iter().map(|l| l.capacity() * size_of::<u32>()).sum::<usize>()
             + out.marks.capacity() * size_of::<LayerMarks>()
             + out.paces.capacity() * size_of::<Option<u32>>()
@@ -557,7 +657,7 @@ impl<'a> Binder<'a> {
         }
     }
 
-    fn finish(mut self, script: Script) -> Result<Moves> {
+    fn finish(mut self) -> Result<Moves> {
         if self.deposit != self.plan.deposits.len() || self.routes.len() != self.plan.gaps.len() {
             return Err("Strokes do not reach every deposit of the plan".into());
         }
@@ -579,7 +679,6 @@ impl<'a> Binder<'a> {
                 mm_s2: self.rates,
             }),
             notation: Artifact::new(Notation { axes: self.axes, curves: self.curves }),
-            script: Artifact::new(script),
             done: Artifact::new(self.done),
             marks: Artifact::new(self.marks),
             paces: Artifact::new(self.paces),
@@ -607,27 +706,49 @@ impl MotionSource {
         Self(Port::gather(objects.iter().map(layers).collect()))
     }
 
-    pub(crate) fn moves(
+    pub(crate) fn travels(
         &self,
-        route: &Port<Route>,
+        layers: &Port<Vec<Artifact<Ordered>>>,
         placements: &Port<Vec<Placement>>,
         deposits: &Port<DepositPlan>,
         planning: &Planning,
         bed_um: [i64; 2],
-    ) -> Port<Moves> {
+    ) -> Travels {
         let controller = planning.profile.controller;
         let firmware = planning.job.firmware;
-        route.zip(&self.0).zip(&placements.zip(deposits)).then(Travel {
-            retraction: planning.machine.retraction,
-            wipe: planning.wipe,
-            hop: planning.hop.effective(),
-            acceleration: planning.acceleration,
-            ceiling: controller.map_or(0, |c| c.print_mm_s2),
-            speed_mm_s: planning.machine.speed.travel_mm_s,
-            nozzle: std::array::from_fn(|i| firmware.tool_offset_um[i] - firmware.origin_um[i]),
-            bed_um: [firmware.origin_um, std::array::from_fn(|i| firmware.origin_um[i] + bed_um[i])],
-            wall_distance_um: planning.check_infill_links().then(|| planning.wall_proximity_um()),
-            scan: controller.is_some(),
-        })
+        let nozzle = std::array::from_fn(|i| firmware.tool_offset_um[i] - firmware.origin_um[i]);
+        let retraction = planning.machine.retraction;
+        let linked = layers
+            .zip(&self.0.zip(placements))
+            .derive("Strokes of each layer", |(layers, objects)| {
+                Unlinked::all(layers, &objects.0, &objects.1)
+            })
+            .scan_items(
+                State::default(),
+                Travel {
+                    retraction,
+                    wipe: planning.wipe,
+                    hop: planning.hop.effective(),
+                    acceleration: planning.acceleration,
+                    ceiling: controller.map_or(0, |c| c.print_mm_s2),
+                    speed_mm_s: planning.machine.speed.travel_mm_s,
+                    nozzle,
+                    bed_um: [firmware.origin_um, std::array::from_fn(|i| firmware.origin_um[i] + bed_um[i])],
+                    wall_distance_um: planning.check_infill_links().then(|| planning.wall_proximity_um()),
+                    scan: controller.is_some(),
+                },
+                |layer| layer.left.clone(),
+            );
+        let script = layers.zip(&linked).derive("Script", |(layers, linked)| Script::new(layers, linked));
+        let moves = script.zip(deposits).then(Bind { nozzle, retraction });
+        Travels { stage: linked.node, script, moves }
     }
+}
+
+/// The moves between the strokes.
+pub(crate) struct Travels {
+    /// Of each layer.
+    pub stage: Arc<Node>,
+    pub script: Port<Script>,
+    pub moves: Port<Moves>,
 }

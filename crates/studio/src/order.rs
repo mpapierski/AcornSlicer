@@ -26,7 +26,7 @@ pub struct Stroke {
 }
 
 /// Nozzle position in object coordinates and what was printed there last.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Head {
     pub at: Point,
     /// `m_wipe.path`: from the end of the last stroke.

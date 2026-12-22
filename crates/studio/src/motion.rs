@@ -357,26 +357,28 @@ impl Overhangs {
     }
 }
 
+/// `get_certain_layers()`: whether travels at `print_z` could hit what curls up on a layer.
+#[must_use]
+pub fn is_near(layer_z: f64, print_z: f64) -> bool {
+    let end = print_z as f32;
+    let start = (end - PROTECTED).max(0.);
+    layer_z >= f64::from(start) && layer_z <= f64::from(end) + EPSILON
+}
+
 /// One copy of an object on the plate.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Instance<'a> {
     /// `shift_without_plate_offset()`
     pub shift: Point,
-    /// `print_z` and overhangs of each layer.
-    pub layers: &'a [(f64, &'a Overhangs)],
+    /// Of the layers that are near.
+    pub overhangs: Vec<&'a Overhangs>,
 }
 
 impl Instance<'_> {
-    /// `get_certain_layers()` and the loop over an instance in `needs_retraction()`.
-    fn overhangs_under(&self, travel: &Polyline, print_z: f64) -> bool {
-        let end = print_z as f32;
-        let start = (end - PROTECTED).max(0.);
-        let near = |&&(z, _): &&(f64, _)| {
-            z >= f64::from(start) && z <= f64::from(end) + EPSILON
-        };
-        let layers: Vec<_> = self.layers.iter().filter(near).map(|(_, o)| o).collect();
+    /// The loop over an instance in `needs_retraction()`.
+    fn overhangs_under(&self, travel: &Polyline) -> bool {
         let mut bounds = BoundingBox::default();
-        layers.iter().for_each(|o| bounds.merge(&o.bounds));
+        self.overhangs.iter().for_each(|o| bounds.merge(&o.bounds));
         if !bounds.defined {
             return false;
         }
@@ -388,7 +390,7 @@ impl Instance<'_> {
         let around = [min, Point { x: max.x, y: min.y }, max, Point { x: min.x, y: max.y }];
         bounds.overlap(&travel_bounds)
             && !intersection_pl(travel, &Polygon::from(around.to_vec())).is_empty()
-            && layers.iter().any(|o| o.crossed_by(travel, &travel_bounds, self.shift))
+            && self.overhangs.iter().any(|o| o.crossed_by(travel, &travel_bounds, self.shift))
     }
 }
 
@@ -504,11 +506,8 @@ fn wall_lines(entities: &[Entity], out: &mut Vec<Line>) {
 }
 
 /// The nozzle and the filament: `GCodeWriter`, `Extruder` and what `GCode` knows about them.
-pub struct Printer<'a> {
-    settings: Settings,
-    /// Copies of objects that a travel could hit.
-    pub instances: &'a [Instance<'a>],
-    pub commands: Vec<Command>,
+#[derive(Clone, Debug, PartialEq)]
+pub struct State {
     at: [f64; 3],
     /// Whether custom G-code has not moved the nozzle since.
     known: bool,
@@ -538,12 +537,9 @@ pub struct Printer<'a> {
     shown: (Option<Role>, f32, f32),
 }
 
-impl<'a> Printer<'a> {
-    pub fn new(settings: Settings, instances: &'a [Instance<'a>]) -> Self {
+impl Default for State {
+    fn default() -> Self {
         Self {
-            settings,
-            instances,
-            commands: Vec::new(),
             at: [0.; 3],
             known: false,
             lifted: 0.,
@@ -564,45 +560,75 @@ impl<'a> Printer<'a> {
             shown: (None, 0., 0.),
         }
     }
+}
+
+impl Hash for State {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        let Self { at: [x, y, z], origin: [i, j], ref pending, ref wipe, .. } = *self;
+        let pending = pending.map(|(hop, lift)| (hop.to_bits(), lift));
+        let (role, width, height) = self.shown;
+        [x, y, z, i, j, self.lifted, self.retracted, self.speed, self.layer_z]
+            .map(f64::to_bits)
+            .hash(h);
+        [self.top, width, height].map(f32::to_bits).hash(h);
+        [self.known, self.first_layer, self.layer_changed, self.second_layer_done].hash(h);
+        (pending, self.acceleration, self.next_acceleration, self.last).hash(h);
+        (wipe, self.last_role, role).hash(h);
+    }
+}
+
+/// Moves the nozzle through a layer.
+pub struct Printer<'a> {
+    settings: &'a Settings,
+    /// Copies of objects that a travel could hit.
+    instances: &'a [Instance<'a>],
+    pub commands: Vec<Command>,
+    pub now: State,
+}
+
+impl<'a> Printer<'a> {
+    pub fn new(settings: &'a Settings, instances: &'a [Instance<'a>], now: State) -> Self {
+        Self { settings, instances, commands: Vec::new(), now }
+    }
 
     /// `set_origin()`, with the shift of the instance.
     pub fn set_origin(&mut self, shift: Point) {
         let origin = [shift.x, shift.y].map(|v| unscale(v.into()));
-        let by: [i32; 2] = std::array::from_fn(|i| scale(self.origin[i] - origin[i]) as i32);
+        let by: [i32; 2] = std::array::from_fn(|i| scale(self.now.origin[i] - origin[i]) as i32);
         let by = Point { x: by[0], y: by[1] };
-        self.last = self.last.map(|p| p + by);
-        self.wipe.iter_mut().for_each(|p| *p = *p + by);
-        self.origin = origin;
+        self.now.last = self.now.last.map(|p| p + by);
+        self.now.wipe.iter_mut().for_each(|p| *p = *p + by);
+        self.now.origin = origin;
     }
 
     /// `point_to_gcode()`
     fn place(&self, p: Point) -> [f64; 2] {
         let p = [p.x, p.y].map(|v| unscale(v.into()));
-        std::array::from_fn(|i| p[i] + self.origin[i] - self.settings.nozzle[i])
+        std::array::from_fn(|i| p[i] + self.now.origin[i] - self.settings.nozzle[i])
     }
 
     /// `process_layer()` until the first object: retracts, wipes and lifts. `scan` inspects the
     /// first layer, so the filament goes back and forth on the second.
     pub fn change_layer(&mut self, print_z: f64, first: bool, scan: bool) {
         let top = print_z as f32;
-        let height = if first { top } else { top - self.top };
+        let height = if first { top } else { top - self.now.top };
         self.commands.push(Command::Layer { z: print_z, height });
-        self.top = top;
-        self.shown.2 = height;
+        self.now.top = top;
+        self.now.shown.2 = height;
         if self.settings.on_layer_change && self.moves_z(print_z) {
             self.retract(self.settings.lift.unwrap_or(Lift::Spiral), false);
         }
-        self.layer_changed = true;
-        self.layer_z = print_z;
-        self.first_layer = first;
+        self.now.layer_changed = true;
+        self.now.layer_z = print_z;
+        self.now.first_layer = first;
         self.mark(Mark::LayerChange);
         self.mark(Mark::Fans);
         let accelerations = &self.settings.accelerations;
         let first_layer = if accelerations.default > 0 { accelerations.first_layer } else { 0 };
         if first && first_layer > 0 {
-            self.next_acceleration = first_layer;
+            self.now.next_acceleration = first_layer;
         }
-        if !first && !std::mem::replace(&mut self.second_layer_done, true) {
+        if !first && !std::mem::replace(&mut self.now.second_layer_done, true) {
             self.mark(Mark::Recovery);
             if scan {
                 self.retract(Lift::Normal, false);
@@ -611,7 +637,7 @@ impl<'a> Printer<'a> {
                 self.unretract();
             }
             if first_layer > 0 {
-                self.next_acceleration = self.settings.accelerations.default;
+                self.now.next_acceleration = self.settings.accelerations.default;
             }
             self.mark(Mark::Temperatures);
         }
@@ -621,7 +647,7 @@ impl<'a> Printer<'a> {
         }
         self.mark(Mark::Picture);
         // The camera may need the nozzle elsewhere.
-        self.known = false;
+        self.now.known = false;
     }
 
     fn mark(&mut self, mark: Mark) {
@@ -639,32 +665,32 @@ impl<'a> Printer<'a> {
         for path in &stroke.paths {
             self.path(path, inside, filament, speed(path));
         }
-        if !self.first_layer {
-            self.next_acceleration = self.settings.accelerations.default;
+        if !self.now.first_layer {
+            self.now.next_acceleration = self.settings.accelerations.default;
         }
-        self.wipe.clear();
+        self.now.wipe.clear();
         for path in &stroke.paths {
             let points = &path.polyline.points;
-            let repeats = !points.is_empty() && self.wipe.last() == points.first();
-            self.wipe.extend_from_slice(&points[usize::from(repeats)..]);
+            let repeats = !points.is_empty() && self.now.wipe.last() == points.first();
+            self.now.wipe.extend_from_slice(&points[usize::from(repeats)..]);
         }
         if !stroke.closed {
-            self.wipe.reverse();
+            self.now.wipe.reverse();
         }
     }
 
     /// `_extrude()`
     fn path(&mut self, path: &Path, inside: &Inside, filament: f64, speed: f64) {
         let first = path.first_point();
-        if self.last != Some(first) || self.layer_changed {
+        if self.now.last != Some(first) || self.now.layer_changed {
             self.travel_to(first, path.role, inside);
-            self.layer_changed = false;
+            self.now.layer_changed = false;
         }
         self.unlift();
         self.unretract();
-        self.next_acceleration = self.path_acceleration(path.role);
-        self.last_role = path.role;
-        self.speed = speed * 60.;
+        self.now.next_acceleration = self.path_acceleration(path.role);
+        self.now.last_role = path.role;
+        self.now.speed = speed * 60.;
         if path.floating {
             self.commands.push(Command::SlowStart);
         }
@@ -678,7 +704,7 @@ impl<'a> Printer<'a> {
         };
         let overhang = if path.role.is_perimeter() { path.overhang_degree as i32 } else { 0 };
         let outer = path.role == Role::ExternalPerimeter;
-        self.commands.push(Command::Speed { speed: self.speed, pace, overhang, outer });
+        self.commands.push(Command::Speed { speed: self.now.speed, pace, overhang, outer });
         let per_mm = filament * path.mm3_per_mm;
         let points = &path.polyline.points;
         let straight = |from: usize, to: usize| (from + 1..=to).map(|i| (i, None));
@@ -710,19 +736,19 @@ impl<'a> Printer<'a> {
                     Command::Arc { to, center, ccw: arc.ccw, filament: amount }
                 }
             };
-            self.accelerate(self.next_acceleration);
+            self.accelerate(self.now.next_acceleration);
             self.commands.push(command);
-            [self.at[0], self.at[1]] = to;
+            [self.now.at[0], self.now.at[1]] = to;
         }
         if path.floating {
             self.commands.push(Command::SlowEnd);
         }
-        self.last = Some(path.last_point());
+        self.now.last = Some(path.last_point());
     }
 
     /// Tells the viewer what changes.
     fn show(&mut self, path: &Path) {
-        let (role, width, height) = self.shown;
+        let (role, width, height) = self.now.shown;
         if role != Some(path.role) {
             self.commands.push(Command::Role(path.role));
         }
@@ -734,13 +760,13 @@ impl<'a> Printer<'a> {
             self.commands.push(Command::Height(path.height));
             now.2 = path.height;
         }
-        self.shown = now;
+        self.now.shown = now;
     }
 
     fn path_acceleration(&self, role: Role) -> u32 {
         let of = &self.settings.accelerations;
         let own = match role {
-            _ if self.first_layer && of.first_layer > 0 => of.first_layer,
+            _ if self.now.first_layer && of.first_layer > 0 => of.first_layer,
             Role::ExternalPerimeter | Role::OverhangPerimeter => of.outer_wall,
             Role::TopSolidInfill => of.top,
             Role::Perimeter => of.inner_wall,
@@ -748,7 +774,7 @@ impl<'a> Printer<'a> {
             _ => 0,
         };
         match of.default {
-            0 => self.next_acceleration,
+            0 => self.now.next_acceleration,
             default => if own > 0 { own } else { default },
         }
     }
@@ -757,15 +783,15 @@ impl<'a> Printer<'a> {
     fn accelerate(&mut self, acceleration: u32) {
         let limit = self.settings.accelerations.limit;
         let acceleration = if limit > 0 { acceleration.min(limit) } else { acceleration };
-        if acceleration != 0 && acceleration != self.acceleration {
-            self.acceleration = acceleration;
+        if acceleration != 0 && acceleration != self.now.acceleration {
+            self.now.acceleration = acceleration;
             self.commands.push(Command::Acceleration(acceleration));
         }
     }
 
     fn accelerate_travel(&mut self, short: bool) {
         let of = &self.settings.accelerations;
-        self.accelerate(if self.first_layer {
+        self.accelerate(if self.now.first_layer {
             of.first_layer_travel
         } else if short && of.short_travel > 0 {
             of.short_travel
@@ -776,20 +802,20 @@ impl<'a> Printer<'a> {
 
     fn travel_to(&mut self, point: Point, role: Role, inside: &Inside) {
         let mut length = f64::INFINITY;
-        if let Some(last) = self.last {
+        if let Some(last) = self.now.last {
             let travel = Polyline { points: vec![last, point] };
             length = travel.length();
             match self.lift_for(&travel, role, inside) {
                 Some(lift) => self.retract(lift, false),
-                None => self.wipe.clear(),
+                None => self.now.wipe.clear(),
             }
         }
         // The length before the wipe decides.
         let outer = matches!(role, Role::ExternalPerimeter | Role::OverhangPerimeter);
-        let short = outer && !self.first_layer && unscale(length) < self.settings.min_travel;
+        let short = outer && !self.now.first_layer && unscale(length) < self.settings.min_travel;
         let [x, y] = self.place(point);
-        self.travel([x, y, self.layer_z], short);
-        self.last = Some(point);
+        self.travel([x, y, self.now.layer_z], short);
+        self.now.last = Some(point);
     }
 
     /// `needs_retraction()`: how to lift, or None to travel without a retraction.
@@ -799,7 +825,7 @@ impl<'a> Printer<'a> {
             return None;
         }
         // Long moves away from outer walls always retract.
-        let from_outer = self.last_role.is_perimeter() && self.last_role != Role::Perimeter;
+        let from_outer = self.now.last_role.is_perimeter() && self.now.last_role != Role::Perimeter;
         if !from_outer
             && !role.is_perimeter()
             && settings.wall_distance.is_some_and(|distance| {
@@ -817,10 +843,10 @@ impl<'a> Printer<'a> {
             if length > f64::from(reach) {
                 end = start + ((end - start).cast() * (f64::from(reach) / length)).trunc();
             }
-            let by = self.origin.map(|v| scale(v) as i32);
+            let by = self.now.origin.map(|v| scale(v) as i32);
             let by = Point { x: by[0], y: by[1] };
             let travel = Polyline { points: vec![start + by, end + by] };
-            let over = |i: &Instance| i.overhangs_under(&travel, self.layer_z);
+            let over = |i: &Instance| i.overhangs_under(&travel);
             if self.instances.iter().any(over) { Lift::Spiral } else { Lift::Slope }
         }))
     }
@@ -828,7 +854,7 @@ impl<'a> Printer<'a> {
     /// `retract()`. `now` lifts at once instead of with the next travel.
     pub fn retract(&mut self, lift: Lift, now: bool) {
         if let Some(distance) = self.settings.wipe
-            && !self.wipe.is_empty()
+            && !self.now.wipe.is_empty()
             && scale(distance) > SCALED_EPSILON
         {
             self.pull(self.settings.before_wipe * self.settings.retraction);
@@ -840,8 +866,8 @@ impl<'a> Printer<'a> {
                 self.lift_now(lift);
             } else {
                 let hop = self.hop();
-                if self.lifted == 0. && self.pending.is_none() && hop > 0. {
-                    self.pending = Some((hop, lift));
+                if self.now.lifted == 0. && self.now.pending.is_none() && hop > 0. {
+                    self.now.pending = Some((hop, lift));
                 }
             }
         }
@@ -849,42 +875,42 @@ impl<'a> Printer<'a> {
 
     fn hop(&self) -> f64 {
         let (above, below) = (self.settings.hop_above, self.settings.hop_below);
-        if (above..=below).contains(&self.at[2]) { self.settings.hop } else { 0. }
+        if (above..=below).contains(&self.now.at[2]) { self.settings.hop } else { 0. }
     }
 
     /// `Extruder::retract()`: only what is missing to the length.
     fn pull(&mut self, length: f64) {
-        let missing = (length - self.retracted).max(0.);
+        let missing = (length - self.now.retracted).max(0.);
         if missing > 0. {
-            self.retracted += missing;
+            self.now.retracted += missing;
             let speed = self.settings.retract_speed * 60.;
             self.commands.push(Command::Filament { amount: -missing, speed });
         }
     }
 
     fn unretract(&mut self) {
-        if self.retracted != 0. {
+        if self.now.retracted != 0. {
             let speed = self.settings.unretract_speed * 60.;
-            self.commands.push(Command::Filament { amount: self.retracted, speed });
-            self.retracted = 0.;
+            self.commands.push(Command::Filament { amount: self.now.retracted, speed });
+            self.now.retracted = 0.;
         }
     }
 
     fn unlift(&mut self) {
-        if self.lifted > 0. {
-            self.move_z(self.at[2] - self.lifted);
-            self.lifted = 0.;
+        if self.now.lifted > 0. {
+            self.move_z(self.now.at[2] - self.now.lifted);
+            self.now.lifted = 0.;
         }
-        self.pending = None;
+        self.now.pending = None;
     }
 
     /// `Wipe::wipe()`
     fn wipe(&mut self, distance: f64) {
         let length = self.settings.retraction * (1. - self.settings.before_wipe);
         let mut distance = scale(distance);
-        let last = self.last.expect("a position after a stroke");
+        let last = self.now.last.expect("a position after a stroke");
         let mut line = Polyline { points: vec![last] };
-        let path = std::mem::take(&mut self.wipe);
+        let path = std::mem::take(&mut self.now.wipe);
         let repeats = path.get(1) == Some(&last);
         line.points.extend(path.into_iter().skip(1 + usize::from(repeats)));
         line.clip_end(line.length() - distance);
@@ -894,39 +920,39 @@ impl<'a> Printer<'a> {
             distance = if distance < EPSILON { EPSILON } else { distance };
         }
         self.commands.push(Command::WipeStart);
-        let speed = self.speed;
+        let speed = self.now.speed;
         self.commands.push(Command::Speed { speed, pace: Pace::Wipe, overhang: 0, outer: false });
         for l in line.lines() {
             let amount = length * (l.length() / distance) * WIPED;
             let to = self.place(l.b);
-            self.accelerate(self.next_acceleration);
+            self.accelerate(self.now.next_acceleration);
             self.commands.push(Command::Line { to, filament: Some(-amount) });
-            self.retracted += amount;
-            [self.at[0], self.at[1]] = to;
+            self.now.retracted += amount;
+            [self.now.at[0], self.now.at[1]] = to;
         }
         self.commands.push(Command::WipeEnd);
-        self.last = Some(end);
+        self.now.last = Some(end);
     }
 
     /// `will_move_z()`
     fn moves_z(&self, z: f64) -> bool {
-        if self.lifted > 0. {
-            z < self.at[2] - self.lifted - EPSILON || z > self.at[2] + EPSILON
+        if self.now.lifted > 0. {
+            z < self.now.at[2] - self.now.lifted - EPSILON || z > self.now.at[2] + EPSILON
         } else {
-            (self.at[2] - z).abs() >= EPSILON
+            (self.now.at[2] - z).abs() >= EPSILON
         }
     }
 
     fn move_z(&mut self, z: f64) {
-        self.at[2] = z;
+        self.now.at[2] = z;
         self.accelerate_travel(false);
         let speed = self.settings.travel_speed * 60.;
-        self.commands.push(Command::Travel { to: self.at, axes: Axes::Z, speed });
+        self.commands.push(Command::Travel { to: self.now.at, axes: Axes::Z, speed });
     }
 
     /// `_spiral_travel_to_z()`
     fn spiral(&mut self, z: f64, center: [f64; 2]) {
-        self.at[2] = z;
+        self.now.at[2] = z;
         self.accelerate_travel(false);
         let speed = self.settings.travel_speed * 60.;
         self.commands.push(Command::Spiral { z, center, speed });
@@ -936,7 +962,7 @@ impl<'a> Printer<'a> {
     fn fits(&self, center: [f64; 2], radius: f64) -> bool {
         self.settings.bed.is_none_or(|[min, max]| {
             (0..2).all(|i| {
-                let at = self.at[i] + center[i];
+                let at = self.now.at[i] + center[i];
                 at - radius >= min[i] && at + radius <= max[i]
             })
         })
@@ -945,37 +971,37 @@ impl<'a> Printer<'a> {
     /// `eager_lift()`
     fn lift_now(&mut self, lift: Lift) {
         let hop = self.hop();
-        let rise = hop - self.lifted;
+        let rise = hop - self.now.lifted;
         if rise < EPSILON {
             return;
         }
-        let z = self.at[2] + rise;
+        let z = self.now.at[2] + rise;
         let radius = rise / (2. * PI * SLOPE.atan());
         let around = [[1., 0.], [-1., 0.], [0., 1.], [0., -1.]].map(|d| d.map(|d| radius * d));
-        let turn = lift == Lift::Spiral && self.known;
+        let turn = lift == Lift::Spiral && self.now.known;
         match around.into_iter().find(|&center| turn && self.fits(center, radius)) {
             Some(center) => self.spiral(z, center),
             None => self.move_z(z),
         }
-        self.lifted = hop;
-        self.pending = None;
+        self.now.lifted = hop;
+        self.now.pending = None;
     }
 
     /// `travel_to_xyz()`
     fn travel(&mut self, point: [f64; 3], short: bool) {
         let speed = self.settings.travel_speed * 60.;
         let mut to = point;
-        let Some((hop, lift)) = self.pending.take() else {
+        let Some((hop, lift)) = self.now.pending.take() else {
             if self.moves_z(point[2]) {
-                self.lifted = 0.;
+                self.now.lifted = 0.;
             } else {
-                self.lifted -= point[2] - (self.at[2] - self.lifted);
-                if self.lifted.abs() < EPSILON {
-                    self.lifted = 0.;
+                self.now.lifted -= point[2] - (self.now.at[2] - self.now.lifted);
+                if self.now.lifted.abs() < EPSILON {
+                    self.now.lifted = 0.;
                 }
-                to[2] = self.at[2];
-                self.at = to;
-                self.known = true;
+                to[2] = self.now.at[2];
+                self.now.at = to;
+                self.now.known = true;
                 self.accelerate_travel(short);
                 self.commands.push(Command::Travel { to, axes: Axes::Xy, speed });
                 return;
@@ -983,17 +1009,17 @@ impl<'a> Printer<'a> {
             self.go(to, short, None);
             return;
         };
-        let top = hop + self.at[2];
-        if (!self.known || self.at != to) && top > point[2] {
-            self.lifted = top - point[2];
+        let top = hop + self.now.at[2];
+        if (!self.now.known || self.now.at != to) && top > point[2] {
+            self.now.lifted = top - point[2];
             to[2] = top;
         }
-        let delta: [f64; 3] = std::array::from_fn(|i| to[i] - self.at[i]);
+        let delta: [f64; 3] = std::array::from_fn(|i| to[i] - self.now.at[i]);
         let across = Vec2d::new(delta[0], delta[1]);
         let mut first = None;
         if delta[2] > 0. && across.norm() != 0. {
             match lift {
-                Lift::Spiral if self.known => {
+                Lift::Spiral if self.now.known => {
                     let radius = delta[2] / (2. * PI * SLOPE.atan());
                     let side = across.normalized() * radius;
                     let turns = [[-side.y, side.x], [side.y, -side.x]];
@@ -1004,10 +1030,10 @@ impl<'a> Printer<'a> {
                         None => self.move_z(to[2]),
                     }
                 }
-                Lift::Slope if self.known && delta[2].atan2(across.norm()) < SLOPE => {
+                Lift::Slope if self.now.known && delta[2].atan2(across.norm()) < SLOPE => {
                     let run = across.normalized() * delta[2];
                     let run = [run.x, run.y].map(|v| v / SLOPE.tan());
-                    let [x, y, z] = self.at;
+                    let [x, y, z] = self.now.at;
                     first = Some([run[0] + x, run[1] + y, delta[2] + z]);
                 }
                 Lift::Normal => self.move_z(to[2]),
@@ -1020,12 +1046,12 @@ impl<'a> Printer<'a> {
     /// Moves in a straight line, or through a point. Where the nozzle is unknown, Z is last.
     fn go(&mut self, to: [f64; 3], short: bool, through: Option<[f64; 3]>) {
         let speed = self.settings.travel_speed * 60.;
-        let known = std::mem::replace(&mut self.known, true);
+        let known = std::mem::replace(&mut self.now.known, true);
         self.accelerate_travel(short);
         if let Some(to) = through {
             self.commands.push(Command::Travel { to, axes: Axes::Xyz, speed });
         }
-        let z = std::mem::replace(&mut self.at, to)[2];
+        let z = std::mem::replace(&mut self.now.at, to)[2];
         if known {
             self.commands.push(Command::Travel { to, axes: Axes::Xyz, speed });
         } else {

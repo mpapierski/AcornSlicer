@@ -42,7 +42,7 @@ impl Registry {
                     min_print_mm_s: Some(10),
                     fan_min_percent: Some(0),
                     fan_max_percent: Some(if kind == "PLA" { 100 } else { 40 }),
-                    overhang_fan: Some(3),
+                    overhang_fan: None,
                     retract_distance_um: None,
                     retract_speed_mm_s: None,
                     retract_min_travel_um: None,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{Brims, Collections, Object, path_bytes};
 use crate::{Islands, OptionKey, Placement, Planning, SpeedSettings};
-use pipeline::{Artifact, LayerPort, LayerSchedule, LayerStack, Port, Result, Stage};
+use pipeline::{Artifact, LayerPort, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use studio::extrusion::Role;
 use studio::order::{self, Head, Loops, Stroke};
@@ -75,15 +75,81 @@ pub(crate) fn speeds(s: &SpeedSettings) -> Speeds {
     }
 }
 
-type Walls = (Artifact<LayerStack<Collections>>, Artifact<LayerStack<LayerSeams>>);
-type Objects = (Artifact<Vec<Artifact<Layers>>>, Artifact<Vec<Placement>>);
-type Layers = (Artifact<(Artifact<LayerStack<Islands>>, Artifact<LayerStack<Collections>>)>, Artifact<Walls>);
-
-/// Strokes of each object.
+/// What an object has on a layer.
 #[derive(Hash)]
-pub(crate) struct Route(pub(super) Vec<LayerStack<Strokes>>);
+struct Contents {
+    placement: Placement,
+    islands: Artifact<Islands>,
+    walls: Artifact<Collections>,
+    fills: Artifact<Collections>,
+    seams: Artifact<LayerSeams>,
+}
 
-/// `GCode::process_layer()`: layer after layer, the objects in the order of the plate.
+impl Contents {
+    /// `has_extrusions()`
+    fn prints(&self) -> bool {
+        let filled = |paths: &Collections| paths.0.iter().any(|c| !c.entities.is_empty());
+        filled(&self.walls) || filled(&self.fills)
+    }
+}
+
+/// A layer of the plate. Its objects are in the order of printing, up to their tops.
+#[derive(Hash)]
+struct Unordered {
+    /// On the bed, of each object.
+    brims: Option<Artifact<Brims>>,
+    objects: Vec<Option<Contents>>,
+}
+
+type Shapes = (Artifact<LayerStack<Islands>>, Artifact<LayerStack<Collections>>);
+type Walls = (Artifact<LayerStack<Collections>>, Artifact<LayerStack<LayerSeams>>);
+type Paths = (Artifact<Shapes>, Artifact<Walls>);
+
+impl Unordered {
+    fn all(
+        objects: &[Artifact<Paths>],
+        placements: &[Placement],
+        brims: &Artifact<Brims>,
+    ) -> Vec<Artifact<Self>> {
+        let count = objects.iter().map(|o| o.0.0.len()).max().unwrap_or(0);
+        let layer = |layer: usize| {
+            let of_object = |(object, &placement): (&Artifact<Paths>, &Placement)| {
+                let ((islands, fills), (walls, seams)) = (&*object.0, &*object.1);
+                Some(Contents {
+                    placement,
+                    islands: islands.get(layer)?.clone(),
+                    walls: walls[layer].clone(),
+                    fills: fills[layer].clone(),
+                    seams: seams[layer].clone(),
+                })
+            };
+            Artifact::new(Self {
+                brims: (layer == 0).then(|| brims.clone()),
+                objects: objects.iter().zip(placements).map(of_object).collect(),
+            })
+        };
+        (0..count).map(layer).collect()
+    }
+}
+
+/// Where a layer leaves the nozzle.
+#[derive(Clone, Hash)]
+struct Left {
+    /// In the coordinates of the object there.
+    head: Head,
+    origin: clipper6::Point,
+    /// Whether anything has been printed.
+    started: bool,
+}
+
+/// A layer of the plate, with the strokes of each object up to its top.
+#[derive(Hash)]
+pub(crate) struct Ordered {
+    pub strokes: Vec<Option<Artifact<Strokes>>>,
+    left: Left,
+}
+
+/// `GCode::process_layer()`, for all objects in the order of the plate.
 #[derive(Hash)]
 struct Print {
     seam_gap_um: u32,
@@ -97,8 +163,8 @@ struct Print {
 }
 
 impl Stage for Print {
-    type Input = (Artifact<Objects>, Artifact<Brims>);
-    type Output = Route;
+    type Input = (Artifact<Unordered>, Artifact<Left>);
+    type Output = Ordered;
     const NAME: &'static str = "Print order";
     fn settings(&self) -> String {
         format!(
@@ -106,94 +172,96 @@ impl Stage for Print {
             self.seam_gap_um
         )
     }
-    fn run(&self, (input, brims): &Self::Input) -> Result<Route> {
-        let (objects, placements) = &**input;
+    fn run(&self, (layer, left): &Self::Input) -> Result<Ordered> {
         let units = |um: u32| studio::scale(f64::from(um) / 1000.);
         let gap = units(self.nozzle_um) * (f64::from(self.seam_gap_um) / f64::from(self.nozzle_um));
-        let shifts = placements.iter().map(Placement::shift).collect::<Result<Vec<_>>>()?;
-        let count = objects.iter().map(|o| o.0.0.len()).max().unwrap_or(0);
-        let mut head = Head::new(clipper6::Point::default());
-        let mut origin = clipper6::Point::default();
-        let mut out: Vec<Vec<Artifact<Strokes>>> = vec![Vec::new(); objects.len()];
-        let filled = |paths: &Collections| paths.0.iter().any(|c| !c.entities.is_empty());
-        let mut started = false;
-        for layer in 0..count {
-            // Studio leaves out a layer that has no paths.
-            let prints = |object: &Artifact<Layers>| {
-                let (fills, walls) = (&object.0.1, &object.1.0);
-                [walls, fills].iter().any(|s| s.get(layer).is_some_and(|paths| filled(paths)))
-            };
-            if objects.iter().any(prints) {
-                if let (Some(um), true) = (self.wipe_um, started) {
-                    head.wipe(units(um));
-                }
-                started = true;
+        let loops = Loops { gap, smooth: self.speeds.as_ref(), on_bed: layer.brims.is_some() };
+        let Left { mut head, mut origin, mut started } = Left::clone(left);
+        // Studio leaves out a layer that has no paths.
+        if layer.objects.iter().flatten().any(Contents::prints) {
+            if let (Some(um), true) = (self.wipe_um, started) {
+                head.wipe(units(um));
             }
-            for (slot, ((object, &shift), out)) in objects.iter().zip(&shifts).zip(&mut out).enumerate() {
-                let ((islands, fills), (walls, seams)) = (&*object.0, &*object.1);
-                let Some(islands) = islands.get(layer) else { continue };
-                let seams = &seams[layer];
-                let input = order::Layer {
-                    islands: &islands.0,
-                    walls: &walls[layer].0,
-                    fills: &fills[layer].0,
-                };
-                let loops = Loops {
-                    gap,
-                    smooth: self.speeds.as_ref(),
-                    on_bed: layer == 0,
-                };
-                let mut strokes = Vec::new();
-                if let (0, true, Some(brim)) = (layer, prints(object), brims.0.get(slot)) {
-                    if !brim.is_empty() {
-                        head = head.moved_to(clipper6::Point::default() - origin);
-                        origin = clipper6::Point::default();
-                    }
-                    strokes = order::brim(&mut head, brim.clone(), loops);
-                }
-                head = head.moved_to(shift - origin);
-                origin = shift;
-                for island in order::islands(&input) {
-                    strokes.extend(order::island(&mut head, island, loops, |l, _| seams.place(l)));
-                }
-                out.push(Artifact::new(Strokes { started: prints(object), strokes }));
-            }
+            started = true;
         }
-        let stack = |(object, strokes): (&Artifact<Layers>, Vec<Artifact<Strokes>>)| {
-            let schedule: LayerSchedule = object.0.0.schedule().clone();
-            LayerStack::new(schedule, strokes)
-        };
-        Ok(Route(objects.iter().zip(out).map(stack).collect::<Result<_>>()?))
+        let mut strokes = Vec::with_capacity(layer.objects.len());
+        for (slot, object) in layer.objects.iter().enumerate() {
+            let Some(object) = object else {
+                strokes.push(None);
+                continue;
+            };
+            let mut own = Vec::new();
+            let brim = layer.brims.as_ref().and_then(|brims| brims.0.get(slot));
+            if let (true, Some(brim)) = (object.prints(), brim) {
+                if !brim.is_empty() {
+                    head = head.moved_to(clipper6::Point::default() - origin);
+                    origin = clipper6::Point::default();
+                }
+                own = order::brim(&mut head, brim.clone(), loops);
+            }
+            let shift = object.placement.shift()?;
+            head = head.moved_to(shift - origin);
+            origin = shift;
+            let input = order::Layer {
+                islands: &object.islands.0,
+                walls: &object.walls.0,
+                fills: &object.fills.0,
+            };
+            for island in order::islands(&input) {
+                own.extend(order::island(&mut head, island, loops, |l, _| object.seams.place(l)));
+            }
+            strokes.push(Some(Artifact::new(Strokes { started: object.prints(), strokes: own })));
+        }
+        Ok(Ordered { strokes, left: Left { head, origin, started } })
     }
-    fn bytes(out: &Route) -> usize {
-        out.0.iter().flat_map(|stack| stack.iter()).map(|layer| layer.bytes()).sum()
+    fn bytes(out: &Ordered) -> usize {
+        out.strokes.iter().flatten().map(|layer| layer.bytes()).sum()
     }
 }
 
-impl Route {
-    /// The strokes of the plate and those of each object.
+/// The strokes of the plate.
+pub(crate) struct RouteBranch {
+    pub layers: Port<Vec<Artifact<Ordered>>>,
+    /// Of each object.
+    pub objects: Vec<LayerPort<Strokes>>,
+}
+
+impl RouteBranch {
     pub(crate) fn build(
         objects: &[Object],
         placements: &Port<Vec<Placement>>,
         brims: &Port<Brims>,
         planning: &Planning,
         reads: &mut crate::reads::Reads,
-    ) -> (Port<Self>, Vec<LayerPort<Strokes>>) {
+    ) -> Self {
         use OptionKey::*;
-        let layers = |o: &Object| {
+        let contents = |o: &Object| {
             let shapes = o.islands.all().zip(&o.fills.paths.all());
             shapes.zip(&o.walls.loops.all().zip(&o.seams.aligned.all()))
         };
         let wipes = planning.wipe.enabled && planning.machine.retraction.on_layer_change;
-        let layers = Port::gather(objects.iter().map(layers).collect()).zip(placements);
         let speed = &planning.machine.speed;
         let eased = speed.smooth_coefficient_milli > 0;
-        let route = layers.zip(brims).then(Print {
-            seam_gap_um: planning.seam_gap_um,
-            nozzle_um: planning.bridges.nozzle_um,
-            wipe_um: wipes.then_some(planning.wipe.distance_um),
-            speeds: eased.then(|| wall_speeds(speed)),
-        });
+        let start = Left {
+            head: Head::new(clipper6::Point::default()),
+            origin: clipper6::Point::default(),
+            started: false,
+        };
+        let layers = Port::gather(objects.iter().map(contents).collect())
+            .zip(&placements.zip(brims))
+            .derive("Paths of each layer", |(objects, on_plate)| {
+                Unordered::all(objects, &on_plate.0, &on_plate.1)
+            })
+            .scan_items(
+                start,
+                Print {
+                    seam_gap_um: planning.seam_gap_um,
+                    nozzle_um: planning.bridges.nozzle_um,
+                    wipe_um: wipes.then_some(planning.wipe.distance_um),
+                    speeds: eased.then(|| wall_speeds(speed)),
+                },
+                |layer| layer.left.clone(),
+            );
         let mut keys = vec![SeamGap];
         if wipes {
             keys.push(WipeDistance);
@@ -204,16 +272,19 @@ impl Route {
                 OverhangQuarter, OverhangHalf, OverhangThreeQuarters, OverhangFull, MaxFlow,
             ]);
         }
-        reads.bind(&route.node, keys);
-        let of_object = |slot: usize| {
-            let strokes = route.derive("Printed strokes", move |route: &Route| {
-                let stack = &route.0[slot];
-                LayerStack::new(stack.schedule().clone(), stack.to_vec())
-                    .expect("one stroke list for each layer")
-            });
+        reads.bind(&layers.node, keys);
+        let of_object = |(slot, object): (usize, &Object)| {
+            let strokes = layers.zip(&object.islands.all()).derive(
+                "Printed strokes",
+                move |(layers, islands): &(Artifact<Vec<Artifact<Ordered>>>, Artifact<LayerStack<Islands>>)| {
+                    let own = layers.iter().filter_map(|layer| layer.strokes[slot].clone());
+                    LayerStack::new(islands.schedule().clone(), own.collect())
+                        .expect("one stroke list for each layer")
+                },
+            );
             strokes.layers()
         };
-        let strokes = (0..objects.len()).map(of_object).collect();
-        (route, strokes)
+        let objects = objects.iter().enumerate().map(of_object).collect();
+        Self { layers, objects }
     }
 }

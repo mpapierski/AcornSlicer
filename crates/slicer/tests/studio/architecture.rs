@@ -57,6 +57,10 @@ fn ran(r: &Report) -> impl Iterator<Item = &Event> {
     r.run.events.values().filter(|event| event.action != Action::Reused)
 }
 
+/// Stages for one layer that only find out whether a setting matters as they run. The others
+/// have it in their input only if their layer needs it.
+const DECIDE_LATE: [&str; 4] = ["Print order", "Travel moves", "Path speeds", "Layer G-code"];
+
 /// Names of stages that gave the same output again because of a setting that they do not read.
 fn needless(before: &Report, now: &Report, key: OptionKey) -> Vec<&'static str> {
     let (old, runs) = (places(before), places(now));
@@ -71,7 +75,8 @@ fn needless(before: &Report, now: &Report, key: OptionKey) -> Vec<&'static str> 
         let fed = now.run.sources(&event.node, place.2).iter().any(|run| new.contains(run));
         let by_settings = !fed || old[place].input == event.input;
         let named = |layer| now.plan.setting_inputs(&event.node, LayerId(layer)).numeric.contains(&key);
-        if by_settings && !(place.2.is_none() && (named(0) || named(1))) {
+        let may = place.2.is_none() || DECIDE_LATE.contains(&place.0);
+        if by_settings && !(may && (named(0) || named(1))) {
             out.push(place.0);
         }
     }
@@ -182,6 +187,8 @@ fn moving_a_part_keeps_its_paths() {
     for stage in moved.plan.branches.iter().flat_map(|b| &b.studio_stages) {
         assert_eq!(moved.run.stats(stage).computed, 0, "{}", stage.name);
     }
-    assert_eq!(runs(&moved, "Print order"), [None]);
+    // It still prints first on every layer, and the box after it only on the lowest.
+    let order = runs(&moved, "Print order");
+    assert!(!order.is_empty() && order.iter().all(|layer| layer.is_some_and(|l| l.0 <= 10)));
     assert_same(&moved, &slice(&Slicer::default(), &plate, &options()), "moved");
 }

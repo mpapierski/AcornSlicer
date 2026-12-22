@@ -2031,12 +2031,12 @@ impl Slicer {
         let brims = native::BrimBranch::build(
             standing, &placements, &planning, heights, plate.bed_size, &excluded, &mut reads,
         );
-        let (route, strokes) =
-            native::Route::build(&objects, &placements, &brims.loops, &planning, &mut reads);
+        let route =
+            native::RouteBranch::build(&objects, &placements, &brims.loops, &planning, &mut reads);
         let extent =
             procedures::PlateExtent::build(extents, &placements, &brims.areas, planning.sequence);
         for (slot, (((source, own), object), strokes)) in
-            sources.into_iter().zip(objects).zip(&strokes).enumerate()
+            sources.into_iter().zip(objects).zip(&route.objects).enumerate()
         {
             let placement = placements.derive("Placement", move |all| all[slot]);
             let (branch, paths) = native::branch(source, object, strokes, &placement, &own);
@@ -2060,9 +2060,11 @@ impl Slicer {
         let deposits = assembled.zip(&schedule).then(planning::PlaceDeposits);
         let gaps = deposits.select("Transfer gaps", |p| &p.gaps);
         let bed_um = plate.bed_size.map(|mm| (f64::from(mm) * 1000.).round() as i64);
-        let moves = travels.map(|t| t.moves(&route, &placements, &deposits, &planning, bed_um));
-        let transfer_policy = match &moves {
-            Some(moves) => {
+        let travels = travels
+            .map(|t| t.travels(&route.layers, &placements, &deposits, &planning, bed_um));
+        let moves = travels.as_ref().map(|t| &t.moves);
+        let transfer_policy = match &travels {
+            Some(travels) => {
                 let mut keys = vec![RetractDistance, RetractSpeed, MinTravel];
                 if planning.wipe.enabled {
                     keys.extend([WipeDistance, BeforeWipe]);
@@ -2077,8 +2079,9 @@ impl Slicer {
                         TravelAccel, FirstTravelAccel, ShortTravelAccel,
                     ]);
                 }
-                reads.bind(&moves.node, keys);
-                Some(TransferBranch::native(moves))
+                reads.bind(&travels.stage, keys);
+                reads.bind(&travels.moves.node, [RetractDistance, RetractSpeed, MinTravel]);
+                Some(TransferBranch::native(&travels.moves))
             }
             None => TransferBranch::build(
                 planning, plate.bed_size, &branches, &placements, &deposits, &gaps,
@@ -2089,7 +2092,7 @@ impl Slicer {
             .map_or_else(|| gaps.then(planning.travel), |t| t.routes.clone());
         let print = deposits.zip(&transfers).then(planning::ExpandMotion);
         let acceleration = AccelerationBranch::build(
-            planning, &branches, &placements, &print, &transfers, moves.as_ref(),
+            planning, &branches, &placements, &print, &transfers, moves,
         );
         if let Some(a) = acceleration.as_ref().filter(|_| !native) {
             let mut keys = vec![
@@ -2186,22 +2189,20 @@ impl Slicer {
             TravelSpeed,
             MaxFlow,
         ];
-        let paces = moves.as_ref().map(|moves| {
-            let script = moves.select("Script", |m| &m.script);
+        let paces = travels.as_ref().map(|native::Travels { stage, script, moves }| {
             let pace = native::Pace {
                 speed: planning.machine.speed,
                 slowdown: planning.job.slowdown,
                 overhang_fan: planning.job.overhang_fan,
                 extrusion: planning.machine.extrusion,
             }
-            .build(&route, &script);
-            let mut keys = vec![MinLayerTime, MinPrintSpeed, Diameter, Multiplier];
-            keys.extend(speeds);
-            reads.bind(&pace.layers.node, keys);
+            .build(&route.layers, script);
+            reads.bind(&pace.stage, &speeds[..15]);
+            reads.bind(&pace.layers.node, [MinLayerTime, MinPrintSpeed, Diameter, Multiplier]);
             studio = Some(StudioStages {
                 brims: brims.stage.clone(),
-                order: route.node.clone(),
-                travels: moves.node.clone(),
+                order: route.layers.node.clone(),
+                travels: stage.clone(),
                 speeds: pace.layers.node.clone(),
             });
             let done = moves.select("Finished moves", |m| &m.done);

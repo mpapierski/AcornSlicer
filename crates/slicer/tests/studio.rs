@@ -317,7 +317,7 @@ fn rendered(r: &Report, name: &str) -> Vec<String> {
 fn templates_get_the_values_of_the_objects_and_not_of_the_paths() {
     let engine = Slicer::default();
     let mut plate = Plate::new([256.; 2]);
-    let id = plate.add("post", post(5.)).unwrap();
+    let id = plate.add("post", post(9.)).unwrap();
     let first = templates(&engine, &plate, 15);
     assert!(first.plan.branches[0].is_native());
     // Three layers are empty, and 200 heights of 0.2 add up to slightly more than 40.

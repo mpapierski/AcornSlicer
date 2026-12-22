@@ -51,6 +51,16 @@ pub struct Speeds {
     pub first_layer_infill: f64,
 }
 
+impl Hash for Speeds {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        let Self { walls, sparse, solid, vertical_shell, top, gap, first_layer_infill } = self;
+        walls.hash(h);
+        for speed in [sparse, solid, vertical_shell, top, gap, first_layer_infill] {
+            speed.to_bits().hash(h);
+        }
+    }
+}
+
 impl WallSpeeds {
     /// `get_overhang_degree_corr_speed()`
     fn overhang(&self, normal: f64, degree: f64) -> f64 {

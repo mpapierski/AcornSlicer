@@ -1,36 +1,54 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Speeds of Studio's paths, before and after slowing down for cooling, and the layers as text.
-use super::motion::Script;
-use super::route::{Route, Strokes, speeds};
+use super::motion::{Script, ScriptLayer};
+use super::route::{Ordered, Strokes, speeds};
 use crate::kinematics::Feeds;
 use crate::machine::{ExtrusionSettings, FilamentMapping, FlowDemand, Rate, SpeedPlan};
 use crate::cooling::Seconds;
 use crate::{SlowdownSettings, SpeedSettings};
-use pipeline::{Artifact, Port, Result, Stage};
+use pipeline::{Artifact, Node, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 use studio::cooling::{self, Editor, Text};
 use studio::motion::Command;
+use studio::speed::Speeds;
 
-/// A layer of the script with the paths that its speeds belong to.
+/// The paths of a layer that Studio starts.
 #[derive(Hash)]
-pub(crate) struct Unpaced {
+struct Strung {
     on_bed: bool,
-    commands: Artifact<Vec<Command>>,
     strokes: Vec<Artifact<Strokes>>,
 }
 
-impl Unpaced {
-    fn all((route, script): &(Artifact<Route>, Artifact<Script>)) -> Vec<Artifact<Self>> {
-        let layer = |layer: &super::motion::ScriptLayer| {
-            let strokes = route.0.iter().filter_map(|stack| stack.get(layer.layer)).cloned();
-            Artifact::new(Self {
-                on_bed: layer.layer == 0,
-                commands: layer.commands.clone(),
-                strokes: strokes.collect(),
-            })
-        };
-        script.layers.iter().map(layer).collect()
+/// `GCode::_extrude()`: the speed of each path, in mm/s.
+#[derive(Hash)]
+struct PathSpeeds(Speeds);
+
+impl Stage for PathSpeeds {
+    type Input = Strung;
+    type Output = Feeds;
+    const NAME: &'static str = "Path speeds";
+    fn settings(&self) -> String {
+        let Speeds { walls, sparse, solid, top, .. } = &self.0;
+        format!(
+            "Outer walls {} · inner walls {} · sparse fill {sparse} · solid fill {solid} · top {top} mm/s",
+            walls.outer_wall, walls.inner_wall
+        )
     }
+    fn run(&self, layer: &Strung) -> Result<Feeds> {
+        let paths = layer.strokes.iter().flat_map(|s| &s.strokes).flat_map(|stroke| &stroke.paths);
+        Ok(Feeds(paths.map(|path| self.0.printed(path, layer.on_bed)).collect()))
+    }
+    fn bytes(out: &Feeds) -> usize {
+        out.0.capacity() * size_of::<f64>()
+    }
+}
+
+/// A layer of the script with the speeds of its paths.
+#[derive(Hash)]
+pub(crate) struct Unpaced {
+    commands: Artifact<Vec<Command>>,
+    speeds: Artifact<Feeds>,
 }
 
 /// What a layer leaves to the next.
@@ -59,8 +77,15 @@ pub(crate) struct Paced {
     pub end: Nozzle,
 }
 
-/// The speeds of `GCode::_extrude()`, then `CoolingBuffer`.
+/// `CoolingBuffer`, and the lines of `GCodeWriter`.
 #[derive(Hash)]
+struct Cool {
+    slowdown: SlowdownSettings,
+    overhang_fan: Option<u8>,
+    extrusion: ExtrusionSettings,
+}
+
+/// What decides on the speeds.
 pub(crate) struct Pace {
     pub speed: SpeedSettings,
     pub slowdown: SlowdownSettings,
@@ -68,7 +93,7 @@ pub(crate) struct Pace {
     pub extrusion: ExtrusionSettings,
 }
 
-impl Stage for Pace {
+impl Stage for Cool {
     type Input = (Artifact<Unpaced>, Artifact<Nozzle>);
     type Output = Paced;
     const NAME: &'static str = "Layer G-code";
@@ -80,7 +105,6 @@ impl Stage for Pace {
         )
     }
     fn run(&self, (layer, start): &Self::Input) -> Result<Paced> {
-        let speeds = speeds(&self.speed);
         let settings = cooling::Settings {
             layer_time: self.slowdown.min_layer_ms as f32 / 1000.,
             slowest: self.slowdown.min_print_mm_s as f32,
@@ -88,8 +112,7 @@ impl Stage for Pace {
         };
         let filament = FilamentMapping::new(self.extrusion.filament_diameter_um)?
             .length_mm(f64::from(self.extrusion.multiplier_permille) / 1000.);
-        let strokes = layer.strokes.iter().flat_map(|s| &s.strokes);
-        let mut paths = strokes.flat_map(|stroke| &stroke.paths);
+        let mut speeds = layer.speeds.0.iter();
         let mut commands = layer.commands.to_vec();
         let (mut printed, mut wipes) = (Vec::new(), false);
         let mut end = **start;
@@ -101,8 +124,7 @@ impl Stage for Pace {
                 Command::Speed { speed, .. } => {
                     // A wipe is as fast as the path before it.
                     if !wipes {
-                        let path = paths.next().ok_or("More speeds than paths")?;
-                        end.speed = speeds.printed(path, layer.on_bed);
+                        end.speed = *speeds.next().ok_or("More speeds than paths")?;
                     }
                     *speed = end.speed * 60.;
                     printed.push(end.speed);
@@ -116,7 +138,7 @@ impl Stage for Pace {
                 _ => {}
             }
         }
-        if paths.next().is_some() {
+        if speeds.next().is_some() {
             return Err("More paths than speeds".into());
         }
         let cooled = end.editor.layer(&commands, &settings);
@@ -137,6 +159,8 @@ impl Stage for Pace {
 
 /// The speeds and texts of all layers.
 pub(crate) struct Paces {
+    /// The stage that finds the speeds of paths.
+    pub stage: Arc<Node>,
     pub layers: Port<Vec<Artifact<Paced>>>,
     pub printed: Port<Feeds>,
     pub cooled: Port<Feeds>,
@@ -144,18 +168,42 @@ pub(crate) struct Paces {
 }
 
 impl Pace {
-    pub(crate) fn build(self, route: &Port<Route>, script: &Port<Script>) -> Paces {
+    pub(crate) fn build(self, layers: &Port<Vec<Artifact<Ordered>>>, script: &Port<Script>) -> Paces {
         let start = Nozzle { editor: Editor::new(self.speed.travel_mm_s.into()), speed: 0. };
-        let layers = route
+        let speeds = layers
             .zip(script)
-            .derive("Paths of each layer", Unpaced::all)
-            .scan_items(start, self, |layer| layer.end);
+            .derive("Paths of the script", |(layers, script)| {
+                let strung = |layer: &ScriptLayer| Artifact::new(Strung {
+                    on_bed: layer.layer == 0,
+                    strokes: layers[layer.layer].strokes.iter().flatten().cloned().collect(),
+                });
+                script.layers.iter().map(strung).collect::<Vec<_>>()
+            })
+            .map_items(PathSpeeds(speeds(&self.speed)));
+        let layers = script
+            .zip(&speeds)
+            .derive("Script with speeds", |(script, speeds)| {
+                let unpaced = |(layer, speeds): (&ScriptLayer, &Artifact<Feeds>)| {
+                    Artifact::new(Unpaced { commands: layer.commands.clone(), speeds: speeds.clone() })
+                };
+                script.layers.iter().zip(&**speeds).map(unpaced).collect::<Vec<_>>()
+            })
+            .scan_items(
+                start,
+                Cool {
+                    slowdown: self.slowdown,
+                    overhang_fan: self.overhang_fan,
+                    extrusion: self.extrusion,
+                },
+                |layer| layer.end,
+            );
         let all = |of: fn(&Paced) -> &Feeds| {
             move |layers: &Vec<Artifact<Paced>>| {
                 Feeds(layers.iter().flat_map(|layer| &of(layer).0).copied().collect())
             }
         };
         Paces {
+            stage: speeds.node,
             printed: layers.derive("Printed speeds", all(|layer| &layer.printed)),
             cooled: layers.derive("Cooled speeds", all(|layer| &layer.cooled)),
             seconds: layers.derive("Layer durations", |layers| {
