@@ -4,7 +4,8 @@
 //! rectilinear sparse infill, one material and one nozzle.
 //!
 //! The bridges are thicker than a layer, so those of a layer keep clear of the ones just
-//! below. `clusters()` names the layers that have to be worked on in turn.
+//! below. `clusters()` names the layers that have to be worked on in turn, and `depth()` those
+//! below that they need.
 use crate::aabb_lines::UnitLineTree;
 use crate::expansion::sort_by;
 use crate::fill::group::{Choice, Flows, groups};
@@ -149,19 +150,19 @@ pub fn clusters(layers: &[(usize, f64, &[Bridge])], thick: Flow) -> Vec<Vec<usiz
     out
 }
 
-/// `gather_areas_w_depth()`: sparse infill that is as deep as a bridge is thick. `below`
-/// starts with the layer under this one.
-fn deep_infill<'a>(
-    print_z: f64,
-    height: f32,
-    below: impl Iterator<Item = &'a Layer<'a>>,
-) -> Polygons {
-    let bottom = print_z - f64::from(height * FITTING_HEIGHT) - EPSILON;
+/// How many layers right below one at `print_z` have the infill that its bridges have to fit
+/// into. `below` are their heights, starting with the layer under it.
+pub fn depth(print_z: f64, below: impl Iterator<Item = f64>, thick: Flow) -> usize {
+    // `gather_areas_w_depth()` takes the factor once more.
+    let height = thick.height * FITTING_HEIGHT * FITTING_HEIGHT;
+    let bottom = print_z - f64::from(height) - EPSILON;
+    below.enumerate().take_while(|&(i, z)| i == 0 || z >= bottom).count()
+}
+
+/// `gather_areas_w_depth()`: what is sparse in all of the layers.
+fn deep_infill<'a>(layers: impl Iterator<Item = &'a Layer<'a>>) -> Polygons {
     let (mut sparse, mut solid) = (ExPolygons::new(), ExPolygons::new());
-    for (i, layer) in below.enumerate() {
-        if i > 0 && layer.print_z < bottom {
-            break;
-        }
+    for layer in layers {
         for s in layer.surfaces {
             let hollow = matches!(s.kind, Kind::Internal | Kind::InternalVoid);
             if hollow { &mut sparse } else { &mut solid }.push(s.expolygon.clone());
@@ -172,7 +173,7 @@ fn deep_infill<'a>(
 }
 
 /// Extends the candidates of a layer to where they can hold on to something. `below` are
-/// the layers from the one under this one down. `done` are those of its cluster, the
+/// the `depth()` layers from the one under this one down. `done` are those of its cluster, the
 /// nearest first: height of the top and bridges. `lines` are the sparse infill below.
 pub fn expand_bridges<'a>(
     layer: &Layer,
@@ -188,7 +189,7 @@ pub fn expand_bridges<'a>(
     let bottom = layer.print_z - f64::from(height) - EPSILON;
     let filled = done.iter().take_while(|(print_z, _)| *print_z >= bottom);
     let filled: Polygons = filled.flat_map(|l| l.1).flat_map(|b| &b.area).cloned().collect();
-    let deep = diff(&deep_infill(layer.print_z, height, below), &filled, No);
+    let deep = diff(&deep_infill(below), &filled, No);
     let deep = expand(&deep, (spacing * 1.5) as f32);
 
     let of = |kinds: &[Kind]| polygons(&of_kinds(layer.surfaces, kinds));

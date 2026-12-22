@@ -3,6 +3,8 @@ use pipeline::{
     Result, Stage, Window, WindowSpec,
 };
 use std::sync::atomic::AtomicBool;
+use std::sync::mpsc;
+use std::time::Duration;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -424,4 +426,50 @@ fn scan_handles_long_prefixes_and_overlapping_parallel_consumers() {
     assert_eq!(r.stats(&a.node).logical, 900);
     assert_eq!(*r.value.0[699].sum, 800);
     assert_eq!(*r.value.1[299].sum, 900);
+}
+
+/// The time gives other threads a chance to take over parts of the loop.
+#[derive(Hash)]
+struct Slow;
+impl Stage for Slow {
+    type Input = i32;
+    type Output = i32;
+    const NAME: &'static str = "Slow";
+    fn settings(&self) -> String {
+        String::new()
+    }
+    fn run(&self, n: &i32) -> Result<i32> {
+        std::thread::sleep(Duration::from_micros(200));
+        Ok(*n)
+    }
+    fn bytes(_: &i32) -> usize {
+        4
+    }
+}
+
+/// Neighbours wait for the same layer, which waits for all layers of another stage. A thread
+/// that computes these must not turn to one of the neighbours meanwhile.
+#[test]
+fn a_layer_can_read_a_whole_stage_that_reads_layers() {
+    let (done, rounds) = mpsc::channel();
+    std::thread::spawn(move || {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(6).build().unwrap();
+        for round in 0..200 {
+            let slow = data(round..round + 12, 200).map(Slow);
+            let total = slow.all().derive("Total", |all| all.iter().map(|n| **n).sum::<i32>());
+            let near = data([1; 9], 200)
+                .zip_shared(&total)
+                .derive("Sum", |(n, total)| **n + **total)
+                .window(-1..=1, Boundary::Empty)
+                .unwrap()
+                .map(Sum);
+            let stack = pool.install(|| Engine::new(1 << 20).evaluate(&near.all(), &ACTIVE)).unwrap();
+            let each = 1 + 12 * round + 66;
+            assert_eq!([0, 4, 8].map(|i| *stack.value[i]), [2 * each, 3 * each, 2 * each]);
+            done.send(round).unwrap();
+        }
+    });
+    for round in 0..200 {
+        assert_eq!(rounds.recv_timeout(Duration::from_secs(20)), Ok(round), "deadlock");
+    }
 }

@@ -5,7 +5,6 @@ use super::{Line, Place, Present, Surfaces, WallBranch, Widths, polygon_bytes};
 use crate::{Heights, Islands, OptionKey, Planning, Strength};
 use clipper6::{Polyline, Polylines};
 use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Node, Result, Stage, Window};
-use rayon::prelude::*;
 use std::sync::Arc;
 use studio::infill_bridges::{self, Bridge};
 use studio::surfaces::{self, Shell, ShellLayer, ShellSettings};
@@ -244,61 +243,96 @@ impl Stage for FindAnchors {
     }
 }
 
-/// Bridges with their anchors and directions.
+/// Candidates, the infill that they can hold on to and the height of their layer.
+type Candidates = (Artifact<Pair<Bridges, Anchors>>, Artifact<Place>);
+
+/// Layers whose bridges build on each other.
 #[derive(Hash)]
-struct ExpandBridges {
+struct Cluster {
+    /// The lowest layer that they reach into.
+    first: usize,
+    /// Those with bridges, from the first to the last.
+    with: Vec<usize>,
+}
+
+/// Bridges of layers that are too close to each other to be worked on alone.
+#[derive(Hash)]
+struct FindClusters {
     /// Bridges are as thick as the nozzle.
     thick: Flow,
 }
 
-/// Candidates, the infill that they can hold on to and the height of their layer.
-type Candidates = (Artifact<Pair<Bridges, Anchors>>, Artifact<Place>);
+impl Stage for FindClusters {
+    type Input = LayerStack<Pair<Bridges, Place>>;
+    type Output = Vec<Cluster>;
+    const NAME: &'static str = "Bridge clusters";
+    fn settings(&self) -> String {
+        format!("Above each other within {} mm", self.thick.height)
+    }
+    fn run(&self, layers: &Self::Input) -> Result<Vec<Cluster>> {
+        let z = |i: usize| layers[i].1.print_z;
+        let bridges = |i: usize| Some((i, z(i), layers[i].0.0.as_deref()?));
+        let with: Vec<_> = (0..layers.len()).filter_map(bridges).collect();
+        let cluster = |with: Vec<usize>| {
+            let top = with[0];
+            let depth = infill_bridges::depth(z(top), (0..top).rev().map(z), self.thick);
+            Cluster { first: top - depth, with }
+        };
+        Ok(infill_bridges::clusters(&with, self.thick).into_iter().map(cluster).collect())
+    }
+    fn bytes(out: &Vec<Cluster>) -> usize {
+        out.iter().map(|c| size_of::<Cluster>() + c.with.capacity() * size_of::<usize>()).sum()
+    }
+}
+
+/// The layers from the lowest to the last of a cluster, and which of them have bridges.
+#[derive(Hash)]
+struct Near {
+    layers: Vec<Pair<Filled, Candidates>>,
+    with: Vec<usize>,
+}
+
+/// Bridges with their anchors and directions.
+#[derive(Hash)]
+struct ExpandBridges {
+    thick: Flow,
+}
 
 impl Stage for ExpandBridges {
-    type Input = Pair<LayerStack<Filled>, LayerStack<Candidates>>;
-    type Output = LayerStack<Bridges>;
+    type Input = Near;
+    /// Of the layers that have some.
+    type Output = Vec<Artifact<Bridges>>;
     const NAME: &'static str = "Bridges over infill";
     fn settings(&self) -> String {
         format!("Anchored in the infill below · {} mm thick", self.thick.height)
     }
-    fn run(&self, (filled, found): &Self::Input) -> Result<Self::Output> {
+    fn run(&self, near: &Near) -> Result<Self::Output> {
         let thick = self.thick;
         // Expanding reads no lines of solid infill.
-        let layers: Vec<_> = filled
-            .iter()
-            .zip(found.iter())
+        let layers = near.layers.iter();
+        let layers: Vec<_> = layers
             .map(|(filled, found)| bridge_layer(filled, found.1.print_z, thick))
             .collect();
-        let candidates = |i: usize| &found[i].0.0.0;
-        let bridges = |i: usize| Some((i, layers[i].print_z, candidates(i).as_deref()?));
-        let with: Vec<_> = (0..layers.len()).filter_map(bridges).collect();
-        let clusters = infill_bridges::clusters(&with, thick);
-        // The bridges of a cluster build on each other, from the first to the last.
-        let expand = |cluster: &Vec<usize>| {
-            let mut done: Vec<(usize, Vec<Bridge>)> = Vec::with_capacity(cluster.len());
-            for &i in cluster {
-                let own = candidates(i).clone().unwrap_or_default();
-                let nearest: Vec<_> =
-                    done.iter().rev().map(|(l, b)| (layers[*l].print_z, b.as_slice())).collect();
-                let expanded = infill_bridges::expand_bridges(
-                    &layers[i],
-                    own,
-                    layers[..i].iter().rev(),
-                    &nearest,
-                    &found[i].0.1.0,
-                    thick,
-                );
-                done.push((i, expanded));
-            }
-            done
-        };
-        let expanded: Vec<_> = clusters.par_iter().flat_map_iter(expand).collect();
-        let none = Artifact::new(Bridges::default());
-        let mut out = vec![none; layers.len()];
-        for (i, bridges) in expanded {
-            out[i] = Artifact::new(Bridges(Some(bridges)));
+        // They build on each other, from the first to the last.
+        let mut done: Vec<(f64, Vec<Bridge>)> = Vec::with_capacity(near.with.len());
+        for &i in &near.with {
+            let (found, _) = &*near.layers[i].1;
+            let (own, anchors) = &**found;
+            let below = || layers[..i].iter().rev();
+            let z = layers[i].print_z;
+            let depth = infill_bridges::depth(z, below().map(|l| l.print_z), thick);
+            let nearest: Vec<_> = done.iter().rev().map(|(z, b)| (*z, b.as_slice())).collect();
+            let expanded = infill_bridges::expand_bridges(
+                &layers[i],
+                own.0.clone().unwrap_or_default(),
+                below().take(depth),
+                &nearest,
+                &anchors.0,
+                thick,
+            );
+            done.push((z, expanded));
         }
-        LayerStack::new(filled.schedule().clone(), out)
+        Ok(done.into_iter().map(|(_, bridges)| Artifact::new(Bridges(Some(bridges)))).collect())
     }
     fn bytes(out: &Self::Output) -> usize {
         out.iter().map(|b| size_of::<Bridges>() + b.bytes()).sum()
@@ -442,12 +476,36 @@ impl SurfaceBranch {
             .map(FindAnchors);
         fillers.bind(&anchors.node, widths, shape, reads);
         let nozzle = super::mm(widths.nozzle);
+        let thick = Flow::bridging(nozzle, nozzle);
+        let clusters = candidates.zip(places).all().then(FindClusters { thick });
+        reads.lines(&clusters.node, shape, |_| vec![]);
         let expanded = filled
+            .zip(&candidates.zip(&anchors).zip(places))
             .all()
-            .zip(&candidates.zip(&anchors).zip(places).all())
-            .then(ExpandBridges { thick: Flow::bridging(nozzle, nozzle) });
+            .zip(&clusters)
+            .derive("Layers of clusters", |(layers, clusters)| {
+                let near = |c: &Cluster| Artifact::new(Near {
+                    layers: (c.first..=c.with[c.with.len() - 1]).map(|i| (*layers[i]).clone()).collect(),
+                    with: c.with.iter().map(|i| i - c.first).collect(),
+                });
+                clusters.iter().map(near).collect::<Vec<_>>()
+            })
+            .map_items(ExpandBridges { thick });
         reads.lines(&expanded.node, shape, |_| vec![]);
-        let bridges = expanded.layers();
+        let bridges = candidates
+            .all()
+            .zip(&clusters.zip(&expanded))
+            .derive("Bridges by layer", |(layers, found)| {
+                let mut out = vec![Artifact::<Bridges>::default(); layers.len()];
+                let (clusters, expanded) = &**found;
+                for (cluster, bridges) in clusters.iter().zip(expanded.iter()) {
+                    for (&i, bridges) in cluster.with.iter().zip(bridges.iter()) {
+                        out[i] = bridges.clone();
+                    }
+                }
+                LayerStack::new(layers.schedule().clone(), out).expect("one entry for each layer")
+            })
+            .layers();
         let near = bridges.window(0..=1, Boundary::Empty).expect("fixed window");
         let flows = solid.window(0..=1, Boundary::Empty).expect("fixed window");
         let bridged = filled.zip(&near).zip(&flows).map(ApplyBridges);
@@ -458,7 +516,8 @@ impl SurfaceBranch {
         reads.lines(&fill.node, shape, |first| vec![key(SolidWidth, first)]);
         let stages = [
             &typed.node, &prepared.node, &shells.node, &shelled.node, &external.node,
-            &candidates.node, &anchors.node, &expanded.node, &bridged.node, &fill.node,
+            &candidates.node, &anchors.node, &clusters.node, &expanded.node, &bridged.node,
+            &fill.node,
         ];
         Self { stages: stages.map(Arc::clone).into(), typed, fill }
     }

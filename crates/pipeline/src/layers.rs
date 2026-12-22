@@ -1,7 +1,6 @@
 //! An indexed port is one logical node. Requesting it creates values only
 //! for the addresses reached from the request, including bounded neighbours.
 use super::{Arc, Artifact, Data, Dependency, Erased, Node, Ordering, Port, Result, Run, Stage};
-use rayon::prelude::*;
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, Range, RangeInclusive};
 
@@ -209,7 +208,10 @@ impl<T: Data> LayerPort<T> {
             .or_default()
             .clone();
         let erased = slot
-            .get_or_init(|| (self.read)(run, &self.node, schedule, id).map(|a| Arc::new(a) as Erased))
+            .get_or_init(|| {
+                super::awaited(|| (self.read)(run, &self.node, schedule, id))
+                    .map(|a| Arc::new(a) as Erased)
+            })
             .as_ref()
             .map_err(Clone::clone)?;
         Ok(erased.downcast_ref::<Artifact<T>>().unwrap().clone())
@@ -494,10 +496,7 @@ impl<T: Data> LayerPort<T> {
         if range.start > range.end || range.end > s.len() {
             return Err("Invalid layer range".into());
         }
-        range
-            .into_par_iter()
-            .map(|i| self.get(r, s, LayerId(i)))
-            .collect()
+        super::parallel(range, |i| self.get(r, s, LayerId(i)))
     }
     /// Evaluate only the requested half-open range, preserving stack order.
     pub fn range(&self, range: Range<usize>) -> Port<Vec<Artifact<T>>> {

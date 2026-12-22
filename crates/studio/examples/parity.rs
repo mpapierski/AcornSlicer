@@ -2,7 +2,8 @@
 //! Runs each algorithm on the state that Studio had and compares the results with Studio's
 //! own. Reads a dump of `target/studio-oracle` from stdin:
 //! `zstd -dc dumps/benchy.jsonl.zst | parity benchy [step...]`
-//! `HEIGHT` is that of the model in millimetres and `PART` its STL file, which the dump lacks.
+//! `HEIGHT` is that of the model in millimetres, `PART` its STL file and `GCODE` the listing
+//! that `corpus.py dumps` wrote next to the dump.
 //! Prints one line for each step: layers, how many differ and the first that does.
 use clipper6::{ExPolygon, ExPolygons, Point, Polygon, Polyline};
 use serde_json::Value;
@@ -304,7 +305,9 @@ fn bridge_over_infill(layers: &[infill_bridges::Layer], zs: &[[f64; 2]]) -> Vec<
             let done = cluster[..at].iter().rev();
             let done: Vec<_> =
                 done.map(|&l| (layers[l].print_z, bridges[l].as_deref().unwrap())).collect();
-            let below = layers[..i].iter().rev();
+            let zs = layers[..i].iter().rev().map(|l| l.print_z);
+            let depth = infill_bridges::depth(layers[i].print_z, zs, thick);
+            let below = layers[i - depth..i].iter().rev();
             let expanded =
                 infill_bridges::expand_bridges(&layers[i], own, below, &done, &lines, thick);
             bridges[i] = Some(expanded);
@@ -746,7 +749,7 @@ fn moves(listing: &str, speeds: bool) -> Vec<Vec<String>> {
 
 /// Every move of the print, against Studio's G-code.
 fn check_motion(report: &mut Report, brim: &[order::Stroke], layers: &[PrintedLayer], shift: Point) {
-    let path = format!("target/studio-oracle/dumps/{}.gcode", report.case);
+    let path = std::env::var("GCODE").unwrap();
     let theirs = std::fs::read_to_string(path).unwrap();
     let theirs = [false, true].map(|speeds| moves(&theirs, speeds));
     let overhangs: Vec<_> = (0..layers.len())

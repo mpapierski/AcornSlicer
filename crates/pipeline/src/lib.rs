@@ -2,9 +2,10 @@
 //! identifies a calculation across plans, and an artifact identifies its value.
 use rayon::prelude::*;
 use std::any::{Any, TypeId};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::ops::Deref;
+use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -100,6 +101,9 @@ pub trait Stage: Data + Hash {
     const NAME: &'static str;
     const VERSION: u32 = 1;
     fn settings(&self) -> String;
+    /// Others wait for the result, so this must not wait for the Rayon pool: the thread could
+    /// pick up work there that needs the same result. Parallel parts are stages of their own,
+    /// for example of `map_items`.
     fn run(&self, input: &Self::Input) -> Result<Self::Output>;
     /// Approximate retained bytes, including nested heap allocations.
     fn bytes(output: &Self::Output) -> usize;
@@ -317,6 +321,36 @@ impl Engine {
         })
     }
 }
+thread_local! {
+    /// Whether this thread reads a layer that others wait for.
+    static AWAITED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Read a layer for its slot, which makes others wait.
+fn awaited<T>(read: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            AWAITED.set(self.0);
+        }
+    }
+    let _restore = Restore(AWAITED.replace(true));
+    read()
+}
+
+/// Independent reads in parallel, with the results in order. A thread that waits for the pool
+/// works on what else there is, which could be waiting for a layer that this thread has yet to
+/// finish. So a thread that others wait for does all of them itself.
+fn parallel<T: Send>(
+    indices: Range<usize>,
+    read: impl Fn(usize) -> Result<T> + Send + Sync,
+) -> Result<Vec<T>> {
+    if AWAITED.get() {
+        return indices.map(read).collect();
+    }
+    indices.into_par_iter().map(read).collect()
+}
+
 struct Run<'a> {
     engine: &'a Engine,
     superseded: &'a AtomicBool,
@@ -552,11 +586,7 @@ impl<T: Data> Port<T> {
             String::new(),
             ports.iter().map(|p| p.node.clone()).collect(),
             move |run, _| {
-                ports
-                    .par_iter()
-                    .map(|p| p.get(run))
-                    .collect::<Result<Vec<_>>>()
-                    .map(Artifact::new)
+                parallel(0..ports.len(), |i| ports[i].get(run)).map(Artifact::new)
             },
         )
     }
@@ -601,13 +631,9 @@ impl<T: Data> Port<Vec<Artifact<T>>> {
             vec![self.node.clone()],
             Dependency::Each,
             move |run, node| {
-                input
-                    .get(run)?
-                    .par_iter()
-                    .enumerate()
-                    .map(|(i, item)| run.compute(node, Some(LayerId(i)), &stage, item))
-                    .collect::<Result<Vec<_>>>()
-                    .map(Artifact::new)
+                let items = input.get(run)?;
+                let compute = |i| run.compute(node, Some(LayerId(i)), &stage, &items[i]);
+                parallel(0..items.len(), compute).map(Artifact::new)
             },
         )
     }
