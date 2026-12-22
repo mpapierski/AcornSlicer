@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/mesh", "crates/viewport", "crates/app", "crates/pipeline", "crates/slicer", "crates/profiles", "crates/gcode-template", "crates/gcode", "crates/plate-archive"]
+members = ["crates/mesh", "crates/viewport", "crates/app", "crates/pipeline", "crates/slicer", "crates/profiles", "crates/gcode-template", "crates/gcode", "crates/plate-archive", "crates/clipper6"]
 
 [workspace.package]
 version = "0.1.0"
