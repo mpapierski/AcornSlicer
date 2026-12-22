@@ -57,9 +57,10 @@ struct Surrounded {
 
 /// `make_brim()` for automatic brims.
 #[derive(Hash)]
-struct Surround {
-    settings: Settings,
-    speed: SpeedSettings,
+struct Automatic {
+    gap_um: u32,
+    adhesion_permille: u32,
+    fastest_mm_s: u32,
     flow: Flow,
     /// `resolution`, in micrometres.
     resolution_um: u32,
@@ -67,19 +68,27 @@ struct Surround {
     excluded: Vec<Ring>,
 }
 
+/// The fastest of the wall, infill and surface speeds, which decides the width of a brim.
+fn fastest(s: &SpeedSettings) -> u32 {
+    let optional = [s.inner_wall_mm_s, s.top_mm_s];
+    optional.into_iter().flatten().fold(s.wall_mm_s.max(s.infill_mm_s).max(s.skin_mm_s), u32::max)
+}
+
+/// None makes no brims.
+#[derive(Hash)]
+struct Surround(Option<Automatic>);
+
 impl Stage for Surround {
     type Input = (Artifact<Vec<Artifact<Standing>>>, Artifact<Vec<Placement>>);
     type Output = Surrounded;
     const NAME: &'static str = "Brims";
     const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        if !self.settings.auto {
-            return "Off".into();
-        }
+        let Some(brim) = &self.0 else { return "Off".into() };
         format!(
             "Automatic width · {} mm gap · {:.3} mm line",
-            f64::from(self.settings.gap_um) / 1000.,
-            self.flow.width
+            f64::from(brim.gap_um) / 1000.,
+            brim.flow.width
         )
     }
     fn run(&self, (objects, placements): &Self::Input) -> Result<Surrounded> {
@@ -87,27 +96,25 @@ impl Stage for Surround {
             let (loops, areas) = (Artifact::new(Brims(loops)), Artifact::new(BrimAreas(areas)));
             Ok(Surrounded { loops, areas })
         };
-        if !self.settings.auto {
+        let Some(own) = &self.0 else {
             return finish(vec![Vec::new(); objects.len()], None);
-        }
+        };
         let mm = |um: i64| um as f64 / 1000.;
-        let [x, y] = self.bed_um.map(mm);
-        let s = self.speed;
-        let fastest = [Some(s.wall_mm_s), s.inner_wall_mm_s, Some(s.infill_mm_s), Some(s.skin_mm_s), s.top_mm_s];
+        let [x, y] = own.bed_um.map(mm);
         let settings = brim::Settings {
             auto: AutoWidth {
-                adhesion: f64::from(self.settings.adhesion_permille) / 1000.,
-                max_speed: fastest.into_iter().flatten().max().unwrap_or(0).into(),
+                adhesion: f64::from(own.adhesion_permille) / 1000.,
+                max_speed: own.fastest_mm_s.into(),
             },
-            gap: mm(self.settings.gap_um.into()),
-            flow: self.flow,
+            gap: mm(own.gap_um.into()),
+            flow: own.flow,
             bed: vec![[0., 0.], [x, 0.], [x, y], [0., y]],
-            excluded: self.excluded.iter().flatten().map(|corner| corner.map(mm)).collect(),
+            excluded: own.excluded.iter().flatten().map(|corner| corner.map(mm)).collect(),
         };
         let object = |(standing, placement): (&Artifact<Standing>, &Placement)| {
             let (bottom, height) = &**standing;
             let islands = bottom.islands.0.clone();
-            let resolution = mm(self.resolution_um.into());
+            let resolution = mm(own.resolution_um.into());
             Ok(brim::Object {
                 brimmed: brim::brimmed_islands(&islands, &bottom.volume.0, resolution),
                 islands,
@@ -116,13 +123,13 @@ impl Stage for Surround {
             })
         };
         let objects = objects.iter().zip(placements.iter()).map(object).collect::<Result<Vec<_>>>()?;
-        let (mm3_per_mm, Flow { width, height, .. }) = (self.flow.mm3_per_mm(), self.flow);
+        let (mm3_per_mm, Flow { width, height, .. }) = (own.flow.mm3_per_mm(), own.flow);
         let entity = |ring| {
             let path = Path::new(Role::Brim, ring, mm3_per_mm, width, height);
             Entity::Loop(Loop { paths: vec![path], role: loop_role::DEFAULT })
         };
         let areas = brim::areas(&objects, &settings);
-        let loops = |area| brim::loops(area, self.flow).into_iter().map(entity).collect();
+        let loops = |area| brim::loops(area, own.flow).into_iter().map(entity).collect();
         finish(areas.iter().map(loops).collect(), Some(areas))
     }
     fn bytes(out: &Surrounded) -> usize {
@@ -166,14 +173,18 @@ impl BrimBranch {
         use OptionKey::*;
         let widths = Widths::new(planning);
         let first = super::Line { first: true, height: super::mm(heights.first_um) };
-        let brims = Port::gather(objects).zip(placements).then(Surround {
-            settings: planning.brim,
-            speed: planning.machine.speed,
+        let Settings { auto, gap_um, adhesion_permille } = planning.brim;
+        let automatic = || Automatic {
+            gap_um,
+            adhesion_permille,
+            fastest_mm_s: fastest(&planning.machine.speed),
             flow: widths.flow(widths.inner, &first),
             resolution_um: planning.wall_resolution.max_deviation_um,
             bed_um: bed_mm.map(|mm| (f64::from(mm) * 1000.).round() as i64),
             excluded: excluded.to_vec(),
-        });
+        };
+        let brims =
+            Port::gather(objects).zip(placements).then(Surround(auto.then(automatic)));
         let width = if widths.first.is_some() { FirstWidth } else { InnerWidth };
         let mut keys = vec![AutoBrim];
         if planning.brim.auto {

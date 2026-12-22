@@ -3,19 +3,44 @@ use super::walls::{FitArcs, Inside};
 use super::{
     Collections, Line, Place, SurfaceBranch, Surfaces, WallBranch, Widths, expolygons_bytes, mm,
 };
-use crate::{Heights, OptionKey, Planning, Strength};
+use crate::reads::Reads;
+use crate::{BeadShape, Heights, OptionKey, Planning, Strength};
 use pipeline::{Artifact, Boundary, LayerPort, Node, Result, Stage, Window};
 use std::sync::Arc;
 use studio::extrusion::Entity;
 use studio::fill::group::{Choice, Flows, groups};
 use studio::fill::{self, Below, Group, Pattern};
+use studio::surfaces::Kind;
 use studio::{Flow, infill_bridges};
 
-/// The patterns of an object and its sparse infill.
-#[derive(Clone, Copy, Hash)]
+/// The patterns of an object and its sparse infill. They are not part of any key: each layer
+/// gets its `Filling`.
+#[derive(Clone, Copy)]
 pub(super) struct Fillers {
     density: u8,
     normal_um: u32,
+    top_lines: bool,
+    monotonic_bottom: bool,
+    monotonic_sub_top: bool,
+    pub narrow: bool,
+}
+
+/// Sparse infill of a layer.
+#[derive(Clone, Copy, Hash)]
+struct Sparse {
+    /// Percent.
+    density: u8,
+    flow: Flow,
+    /// On a usual layer, so that the lines meet on all layers.
+    usual: Flow,
+}
+
+/// What the settings mean for the areas that a layer has. It says nothing about others, so
+/// another density leaves layers without sparse infill alone.
+#[derive(Clone, Copy, Hash)]
+pub(super) struct Filling {
+    sparse: Option<Sparse>,
+    solid: Option<Flow>,
     top_lines: bool,
     monotonic_bottom: bool,
     monotonic_sub_top: bool,
@@ -40,35 +65,84 @@ impl Fillers {
         }
     }
 
-    pub fn choice(&self) -> Choice {
+    fn filling(&self, surfaces: &Surfaces, line: &Line, w: &Widths) -> Filling {
+        let any = |test: fn(Kind) -> bool| surfaces.0.iter().any(|s| test(s.kind));
+        let sparse = || Sparse {
+            density: self.density,
+            flow: w.flow(w.sparse, line),
+            usual: Flow::new(mm(w.sparse), mm(self.normal_um), mm(w.nozzle)),
+        };
+        Filling {
+            sparse: any(|kind| !kind.is_solid()).then(sparse),
+            solid: any(Kind::is_solid).then(|| w.flow(w.solid, line)),
+            top_lines: self.top_lines && any(|kind| kind == Kind::Top),
+            monotonic_bottom: self.monotonic_bottom
+                && any(|kind| matches!(kind, Kind::Bottom | Kind::BottomBridge)),
+            monotonic_sub_top: self.monotonic_sub_top && any(|kind| kind == Kind::SubTop),
+            narrow: self.narrow
+                && any(|kind| matches!(kind, Kind::InternalSolid | Kind::SubTop)),
+        }
+    }
+
+    /// The filling of each layer with these surfaces.
+    pub fn of(
+        self,
+        surfaces: &LayerPort<Surfaces>,
+        lines: &LayerPort<Line>,
+        widths: Widths,
+    ) -> LayerPort<Filling> {
+        let filling = move |(surfaces, line): &(Artifact<Surfaces>, Artifact<Line>)| {
+            self.filling(surfaces, line, &widths)
+        };
+        surfaces.zip(lines).derive_with_settings("Fill settings", self.describe(), filling)
+    }
+
+    /// Names what a stage reads of its `Filling`.
+    pub fn bind(&self, node: &Node, widths: Widths, shape: BeadShape, reads: &mut Reads) {
+        use OptionKey::*;
+        reads.lines(node, shape, |first| {
+            let mut keys = vec![Infill, MonotonicTop, MonotonicBottom, MonotonicSubTop, SparseWidth];
+            keys.push(if first && widths.first.is_some() { FirstWidth } else { SolidWidth });
+            keys
+        });
+    }
+
+    fn describe(&self) -> String {
+        let named = |wanted, name| if wanted { name } else { "Rectilinear" };
+        format!(
+            "{}% rectilinear · below top {} · top {} · bottom {}",
+            self.density,
+            named(self.monotonic_sub_top, "monotonic"),
+            named(self.top_lines, "monotonic lines"),
+            named(self.monotonic_bottom, "monotonic"),
+        )
+    }
+}
+
+impl Filling {
+    /// Studio's names for the lines and patterns; None without anything to fill.
+    pub fn lines(&self) -> Option<(Flows, Choice)> {
+        // An area that the layer does not have needs lines only to complete the table.
+        let any = self.solid.or(self.sparse.map(|sparse| sparse.flow))?;
+        let sparse = self.sparse.unwrap_or(Sparse { density: 0, flow: any, usual: any });
+        let solid = self.solid.unwrap_or(any);
         let or_lines = |wanted, pattern| if wanted { pattern } else { Pattern::Rectilinear };
-        Choice {
+        let flows = Flows {
+            sparse: sparse.flow,
+            solid,
+            top: solid,
+            sparse_spacing: sparse.usual.spacing,
+        };
+        let choice = Choice {
             sparse: Pattern::Rectilinear,
-            density: self.density.into(),
+            density: sparse.density.into(),
             solid: Pattern::Rectilinear,
             sub_top: or_lines(self.monotonic_sub_top, Pattern::Monotonic),
             top: or_lines(self.top_lines, Pattern::MonotonicLine),
             bottom: or_lines(self.monotonic_bottom, Pattern::Monotonic),
             narrow: self.narrow,
-        }
-    }
-
-    pub fn flows(&self, w: &Widths, line: &Line) -> Flows {
-        let usual = Flow::new(mm(w.sparse), mm(self.normal_um), mm(w.nozzle));
-        Flows {
-            sparse: w.flow(w.sparse, line),
-            solid: w.flow(w.solid, line),
-            top: w.flow(w.solid, line),
-            sparse_spacing: usual.spacing,
-        }
-    }
-
-    pub fn describe(&self) -> String {
-        let Choice { solid, sub_top, top, bottom, .. } = self.choice();
-        format!(
-            "{}% rectilinear · solid {solid:?} · below top {sub_top:?} · top {top:?} · bottom {bottom:?}",
-            self.density
-        )
+        };
+        Some((flows, choice))
     }
 }
 
@@ -78,24 +152,20 @@ pub(crate) struct Groups(Vec<Group>);
 
 /// `group_fills()`
 #[derive(Hash)]
-struct GroupFills {
-    widths: Widths,
-    fillers: Fillers,
-}
+struct GroupFills;
 
 impl Stage for GroupFills {
-    type Input = (Artifact<(Artifact<Window<Surfaces>>, Artifact<Inside>)>, Artifact<Line>);
+    type Input = (Artifact<(Artifact<Window<Surfaces>>, Artifact<Inside>)>, Artifact<Filling>);
     type Output = Groups;
     const NAME: &'static str = "Fill groups";
     fn settings(&self) -> String {
-        self.fillers.describe()
+        "Areas with the same lines".into()
     }
-    fn run(&self, (input, line): &Self::Input) -> Result<Groups> {
+    fn run(&self, (input, filling): &Self::Input) -> Result<Groups> {
         let (near, inside) = &**input;
         let surfaces = |offset| near.at(offset).map(|s| s.0.as_slice());
         let own = surfaces(0).ok_or("Missing fill surfaces")?;
-        let flows = self.fillers.flows(&self.widths, line);
-        let choice = self.fillers.choice();
+        let Some((flows, choice)) = filling.lines() else { return Ok(Groups(Vec::new())) };
         Ok(Groups(groups(own, surfaces(-1), &inside.within, &flows, &choice)))
     }
     fn bytes(out: &Groups) -> usize {
@@ -106,44 +176,43 @@ impl Stage for GroupFills {
     }
 }
 
-/// `Layer::make_fills()`
-#[derive(Hash)]
-struct Fill {
-    widths: Widths,
-    fillers: Fillers,
+impl Groups {
+    /// Whether some lines have to hold on to the layer below.
+    fn float(&self) -> bool {
+        self.0.iter().any(|group| group.pattern == Pattern::FloatingConcentric)
+    }
 }
 
-type Lower = (Artifact<Surfaces>, Artifact<Place>);
+/// `Layer::make_fills()`
+#[derive(Hash)]
+struct Fill;
+
+/// The areas of a layer by how they are filled, and its surfaces.
+type Areas = (Artifact<Groups>, Artifact<Surfaces>);
+/// Whether the number of a layer is odd, and the layer below if that matters.
+type Under = (Artifact<bool>, Artifact<Option<Artifact<Areas>>>);
 
 impl Stage for Fill {
-    /// Areas, the paths between walls and the two layers below.
-    type Input = (Artifact<(Artifact<Groups>, Artifact<Collections>)>, Artifact<Window<Lower>>);
+    /// Areas, the paths between walls and what is below.
+    type Input = (Artifact<(Artifact<Groups>, Artifact<Collections>)>, Artifact<Under>);
     type Output = Collections;
     const NAME: &'static str = "Fills";
     fn settings(&self) -> String {
-        self.fillers.describe()
+        "Lines across every other layer".into()
     }
-    fn run(&self, (input, near): &Self::Input) -> Result<Collections> {
-        let (groups, gaps) = &**input;
-        let layer = near.at(0).ok_or("Missing fill layer")?.1.index;
-        let floats = |g: &Group| g.pattern == Pattern::FloatingConcentric;
-        let below = match near.at(-1) {
-            Some(lower) if groups.0.iter().any(floats) => {
-                let surfaces = &lower.0.0;
-                let flows = self.fillers.flows(&self.widths, &lower.1.line());
-                let lines = infill_bridges::sparse_lines(
-                    surfaces,
-                    near.at(-2).map(|lowest| lowest.0.0.as_slice()),
-                    lower.1.index,
-                    &flows,
-                    &self.fillers.choice(),
-                    &fill_settings(),
-                );
-                Below::new(surfaces, &lines, &flows.sparse)
-            }
-            _ => Below::default(),
-        };
-        let fills = groups.0.iter().flat_map(|g| fill::fill(g, layer, &below, &fill_settings()));
+    fn run(&self, (input, under): &Self::Input) -> Result<Collections> {
+        let ((own, gaps), (odd, lower)) = (&**input, &**under);
+        // Only the direction of the lines depends on the number of the layer.
+        let layer = usize::from(**odd);
+        let below = (**lower).as_ref().map_or_else(Below::default, |lower| {
+            let (groups, surfaces) = (&lower.0.0, &lower.1.0);
+            let lines = infill_bridges::lines_of_groups(groups, layer ^ 1, &fill_settings());
+            // Without sparse infill there are no lines, whatever their flow.
+            let sparse = groups.iter().find(|group| group.kind == Kind::Internal);
+            let sparse = sparse.or(own.0.first());
+            sparse.map_or_else(Below::default, |sparse| Below::new(surfaces, &lines, &sparse.flow))
+        });
+        let fills = own.0.iter().flat_map(|g| fill::fill(g, layer, &below, &fill_settings()));
         let collection = |entity| match entity {
             Entity::Collection(c) => c,
             _ => unreachable!("a fill is a collection"),
@@ -169,34 +238,29 @@ impl FillBranch {
         surfaces: &SurfaceBranch,
         walls: &WallBranch,
         places: &LayerPort<Place>,
+        lines: &LayerPort<Line>,
         widths: Widths,
         planning: &Planning,
         strength: Strength,
         heights: Heights,
-        reads: &mut crate::reads::Reads,
+        reads: &mut Reads,
     ) -> Self {
-        use OptionKey::*;
         let fillers = Fillers::new(planning, strength, heights);
-        let lines = places.derive("Line heights", Place::line);
+        let filling = fillers.of(&surfaces.fill, lines, widths);
         let near = surfaces.fill.window(-1..=0, Boundary::Empty).expect("fixed window");
-        let groups =
-            near.zip(&walls.inside).zip(&lines).map(GroupFills { widths, fillers });
-        let near = surfaces.fill.zip(places).window(-2..=0, Boundary::Empty).expect("fixed window");
-        let fills = groups.zip(&walls.gaps).zip(&near).map(Fill { widths, fillers });
-        for node in [&groups.node, &fills.node] {
-            reads.lines(node, planning.bead_shape, |first| {
-                let mut keys = vec![Infill, MonotonicTop, MonotonicBottom, MonotonicSubTop];
-                if first && widths.first.is_some() {
-                    keys.push(FirstWidth);
-                } else {
-                    keys.extend([SolidWidth, SparseWidth]);
-                }
-                keys
-            });
-        }
+        let groups = near.zip(&walls.inside).zip(&filling).map(GroupFills);
+        fillers.bind(&groups.node, widths, planning.bead_shape, reads);
+        let areas = groups.zip(&surfaces.fill);
+        let near = areas.window(-1..=0, Boundary::Empty).expect("fixed window");
+        let lower = near.derive("Layer below floating lines", |near| {
+            let floats = near.at(0).is_some_and(|own| own.0.float());
+            floats.then(|| near.at(-1).cloned()).flatten()
+        });
+        let odd = places.derive("Layer parity", |place| place.index % 2 == 1);
+        let fills = groups.zip(&walls.gaps).zip(&odd.zip(&lower)).map(Fill);
         let paths =
             fills.map(FitArcs { resolution_um: planning.wall_resolution.max_deviation_um });
-        reads.bind(&paths.node, [WallResolution]);
+        reads.bind(&paths.node, [OptionKey::WallResolution]);
         let stages = [&groups.node, &fills.node, &paths.node].map(Arc::clone).into();
         Self { paths, stages }
     }

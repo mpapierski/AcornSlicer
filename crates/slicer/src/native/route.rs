@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use studio::extrusion::Role;
 use studio::order::{self, Head, Loops, Stroke};
 use studio::seam::LayerSeams;
-use studio::speed::Speeds;
+use studio::speed::{Speeds, WallSpeeds};
 
 /// The strokes of an object on one layer, in the order and direction of printing. They are
 /// in the object's coordinates, and those of its brim in the coordinates of the plate.
@@ -41,25 +41,33 @@ impl Hash for Strand {
     }
 }
 
-/// Studio's names for the speeds of a print.
-pub(crate) fn speeds(s: &SpeedSettings) -> Speeds {
+/// Studio's names for the speeds of walls.
+fn wall_speeds(s: &SpeedSettings) -> WallSpeeds {
     let [a, b, c, d] = s.overhang_bands_mm_s.map(f64::from);
-    let (outer_wall, solid) = (f64::from(s.wall_mm_s), f64::from(s.skin_mm_s));
-    let first_layer = s.first_layer_mm_s.map(f64::from);
-    Speeds {
+    let outer_wall = f64::from(s.wall_mm_s);
+    WallSpeeds {
         inner_wall: s.inner_wall_mm_s.map_or(outer_wall, f64::from),
         outer_wall,
         overhangs: s.overhang_wall_mm_s.map(|open| [a, b, c, d, f64::from(open)]),
         bridge: s.bridge_mm_s.into(),
+        first_layer: s.first_layer_mm_s.map(f64::from),
+        flow: s.max_flow_mm3_s(),
+        smoothing: s.smooth_coefficient_milli as f32 / 1000.,
+    }
+}
+
+/// Studio's names for the speeds of a print.
+pub(crate) fn speeds(s: &SpeedSettings) -> Speeds {
+    let walls = wall_speeds(s);
+    let solid = f64::from(s.skin_mm_s);
+    Speeds {
         sparse: s.infill_mm_s.into(),
         solid,
         vertical_shell: s.vertical_shell.resolve(s.skin_mm_s).into(),
         top: s.top_mm_s.map_or(solid, f64::from),
         gap: s.gap_mm_s.into(),
-        first_layer,
-        first_layer_infill: s.first_fill_mm_s.map(f64::from).or(first_layer).unwrap_or(solid),
-        flow: s.max_flow_mm3_s(),
-        smoothing: s.smooth_coefficient_milli as f32 / 1000.,
+        first_layer_infill: s.first_fill_mm_s.map(f64::from).or(walls.first_layer).unwrap_or(solid),
+        walls,
     }
 }
 
@@ -79,7 +87,9 @@ struct Print {
     nozzle_um: u32,
     /// Distance of the wipe before the nozzle rises to a new layer.
     wipe_um: Option<u32>,
-    speed: SpeedSettings,
+    /// Loops are cut where these make them speed up gradually. A wipe goes back over the cuts,
+    /// and what comes next starts from its end. None cuts no loops.
+    speeds: Option<WallSpeeds>,
 }
 
 impl Stage for Print {
@@ -96,7 +106,6 @@ impl Stage for Print {
         let (objects, placements) = &**input;
         let units = |um: u32| studio::scale(f64::from(um) / 1000.);
         let gap = units(self.nozzle_um) * (f64::from(self.seam_gap_um) / f64::from(self.nozzle_um));
-        let speeds = speeds(&self.speed);
         let shifts = placements.iter().map(Placement::shift).collect::<Result<Vec<_>>>()?;
         let count = objects.iter().map(|o| o.0.0.len()).max().unwrap_or(0);
         let mut head = Head::new(clipper6::Point::default());
@@ -127,7 +136,7 @@ impl Stage for Print {
                 };
                 let loops = Loops {
                     gap,
-                    smooth: Some(&speeds),
+                    smooth: self.speeds.as_ref(),
                     on_bed: layer == 0,
                 };
                 let mut strokes = Vec::new();
@@ -173,20 +182,25 @@ impl Route {
         };
         let wipes = planning.wipe.enabled && planning.machine.retraction.on_layer_change;
         let layers = Port::gather(objects.iter().map(layers).collect()).zip(placements);
+        let speed = &planning.machine.speed;
+        let eased = speed.smooth_coefficient_milli > 0;
         let route = layers.zip(brims).then(Print {
             seam_gap_um: planning.seam_gap_um,
             nozzle_um: planning.bridges.nozzle_um,
             wipe_um: wipes.then_some(planning.wipe.distance_um),
-            speed: planning.machine.speed,
+            speeds: eased.then(|| wall_speeds(speed)),
         });
-        reads.bind(
-            &route.node,
-            [
-                SeamGap, WipeDistance, WallSpeed, InnerWallSpeed, FirstLayerSpeed, BridgeSpeed,
-                OverhangWallSpeed, OverhangQuarter, OverhangHalf, OverhangThreeQuarters,
-                OverhangFull, MaxFlow,
-            ],
-        );
+        let mut keys = vec![SeamGap];
+        if wipes {
+            keys.push(WipeDistance);
+        }
+        if eased {
+            keys.extend([
+                WallSpeed, InnerWallSpeed, FirstLayerSpeed, BridgeSpeed, OverhangWallSpeed,
+                OverhangQuarter, OverhangHalf, OverhangThreeQuarters, OverhangFull, MaxFlow,
+            ]);
+        }
+        reads.bind(&route.node, keys);
         let of_object = |slot: usize| {
             let strokes = route.derive("Printed strokes", move |route: &Route| {
                 let stack = &route.0[slot];

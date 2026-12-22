@@ -6,29 +6,22 @@ use crate::extrusion::{Path, Role};
 use crate::track::Track;
 use crate::{scale, unscale};
 use clipper6::{Line, Point};
+use std::hash::{Hash, Hasher};
 
 /// `smooth_speed_step`, in mm/s: smaller jumps stay.
 const JUMP: f64 = 10.;
 
-/// In mm/s.
+/// Speeds of walls and bridges, in mm/s: all that decides how the speed of a loop changes.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Speeds {
+pub struct WallSpeeds {
     pub inner_wall: f64,
     pub outer_wall: f64,
     /// `overhang_1_4_speed` to `overhang_4_4_speed` and `overhang_totally_speed`; zero is the
     /// speed of the wall. None without `enable_overhang_speed`.
     pub overhangs: Option<[f64; 5]>,
     pub bridge: f64,
-    pub sparse: f64,
-    pub solid: f64,
-    /// Narrow solid infill that thickens walls.
-    pub vertical_shell: f64,
-    pub top: f64,
-    pub gap: f64,
     /// Studio always has one. Without it, the first layer prints like the others.
     pub first_layer: Option<f64>,
-    /// Of the bottom on the bed.
-    pub first_layer_infill: f64,
     /// `filament_max_volumetric_speed`, in mm³/s.
     pub flow: f64,
     /// `smooth_coefficient` times `filament_velocity_adaptation_factor`: speeds of loops rise
@@ -36,7 +29,29 @@ pub struct Speeds {
     pub smoothing: f32,
 }
 
-impl Speeds {
+impl Hash for WallSpeeds {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        [self.inner_wall, self.outer_wall, self.bridge, self.flow].map(f64::to_bits).hash(h);
+        self.overhangs.map(|speeds| speeds.map(f64::to_bits)).hash(h);
+        (self.first_layer.map(f64::to_bits), self.smoothing.to_bits()).hash(h);
+    }
+}
+
+/// In mm/s.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Speeds {
+    pub walls: WallSpeeds,
+    pub sparse: f64,
+    pub solid: f64,
+    /// Narrow solid infill that thickens walls.
+    pub vertical_shell: f64,
+    pub top: f64,
+    pub gap: f64,
+    /// Of the bottom on the bed.
+    pub first_layer_infill: f64,
+}
+
+impl WallSpeeds {
     /// `get_overhang_degree_corr_speed()`
     fn overhang(&self, normal: f64, degree: f64) -> f64 {
         let Some(overhangs) = &self.overhangs else { return normal };
@@ -76,30 +91,6 @@ impl Speeds {
             speed = fastest;
         }
         if on_bed && role != Role::BottomSurface {
-            speed = self.first_layer.unwrap_or(speed);
-        }
-        if self.flow > 0. { speed.min(fastest) } else { speed }
-    }
-
-    /// `_extrude()`: the speed of any path.
-    pub fn printed(&self, path: &Path, on_bed: bool) -> f64 {
-        let eased = path.smooth_speed != 0.;
-        let mut speed = match path.role {
-            Role::Perimeter | Role::ExternalPerimeter if eased => path.smooth_speed,
-            Role::InternalInfill => self.sparse,
-            Role::FloatingVerticalShell if path.floating => self.bridge,
-            Role::FloatingVerticalShell => self.vertical_shell,
-            Role::TopSolidInfill => self.top,
-            Role::BottomSurface if on_bed => self.first_layer_infill,
-            Role::SolidInfill | Role::BottomSurface => self.solid,
-            Role::GapFill => self.gap,
-            _ => return self.of(path, on_bed),
-        };
-        let fastest = self.flow / path.mm3_per_mm;
-        if speed == 0. {
-            speed = fastest;
-        }
-        if on_bed && path.role != Role::BottomSurface {
             speed = self.first_layer.unwrap_or(speed);
         }
         if self.flow > 0. { speed.min(fastest) } else { speed }
@@ -296,6 +287,33 @@ impl Speeds {
         if group.first().is_some_and(|path| path.smooth_speed != to) {
             group.iter_mut().for_each(|path| path.smooth_speed = to);
         }
+    }
+}
+
+impl Speeds {
+    /// `_extrude()`: the speed of any path.
+    pub fn printed(&self, path: &Path, on_bed: bool) -> f64 {
+        let eased = path.smooth_speed != 0.;
+        let mut speed = match path.role {
+            Role::Perimeter | Role::ExternalPerimeter if eased => path.smooth_speed,
+            Role::InternalInfill => self.sparse,
+            Role::FloatingVerticalShell if path.floating => self.walls.bridge,
+            Role::FloatingVerticalShell => self.vertical_shell,
+            Role::TopSolidInfill => self.top,
+            Role::BottomSurface if on_bed => self.first_layer_infill,
+            Role::SolidInfill | Role::BottomSurface => self.solid,
+            Role::GapFill => self.gap,
+            _ => return self.walls.of(path, on_bed),
+        };
+        let WallSpeeds { flow, first_layer, .. } = self.walls;
+        let fastest = flow / path.mm3_per_mm;
+        if speed == 0. {
+            speed = fastest;
+        }
+        if on_bed && path.role != Role::BottomSurface {
+            speed = first_layer.unwrap_or(speed);
+        }
+        if flow > 0. { speed.min(fastest) } else { speed }
     }
 }
 

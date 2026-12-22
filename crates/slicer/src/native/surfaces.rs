@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::fills::{Fillers, fill_settings};
+use super::fills::{Fillers, Filling, fill_settings};
 use super::walls::Inside;
 use super::{Line, Place, Surfaces, WallBranch, Widths, polygon_bytes};
 use crate::{Heights, Islands, OptionKey, Planning, Strength};
+use clipper6::{Polyline, Polylines};
 use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Node, Result, Stage, Window};
 use rayon::prelude::*;
 use std::sync::Arc;
@@ -14,22 +15,19 @@ type Pair<A, B> = (Artifact<A>, Artifact<B>);
 
 /// `PrintObject::detect_surfaces_type()`: what is open to the air or the bed.
 #[derive(Hash)]
-struct Classify {
-    widths: Widths,
-}
+struct Classify;
 
 impl Stage for Classify {
-    /// Slices, and the islands of the layers around.
-    type Input = (Artifact<Pair<Islands, Window<Islands>>>, Artifact<Line>);
+    /// Slices, the islands of the layers around and the flow of outer walls.
+    type Input = (Artifact<Pair<Islands, Window<Islands>>>, Artifact<[Flow; 1]>);
     type Output = Surfaces;
     const NAME: &'static str = "Surface types";
     fn settings(&self) -> String {
         "Open areas wider than a tenth of a wall".into()
     }
-    fn run(&self, (input, line): &Self::Input) -> Result<Surfaces> {
-        let (slices, near) = &**input;
+    fn run(&self, (input, flow): &Self::Input) -> Result<Surfaces> {
+        let ((slices, near), [flow]) = (&**input, **flow);
         let near = |offset| near.at(offset).map(|islands| islands.0.as_slice());
-        let flow = self.widths.flow(self.widths.outer, line);
         Ok(Surfaces(surfaces::classify(&slices.0, near(-1), near(1), flow)))
     }
     fn bytes(out: &Surfaces) -> usize {
@@ -63,20 +61,18 @@ impl Stage for Clip {
 
 /// What a layer means for the solid layers above and below it.
 #[derive(Hash)]
-struct Shells {
-    widths: Widths,
-}
+struct Shells;
 
 impl Stage for Shells {
-    type Input = (Artifact<Pair<Surfaces, Inside>>, Artifact<Line>);
+    /// The flow is that of solid infill.
+    type Input = (Artifact<Pair<Surfaces, Inside>>, Artifact<[Flow; 1]>);
     type Output = Shell;
     const NAME: &'static str = "Shell surfaces";
     fn settings(&self) -> String {
         "Surfaces that layers near them support".into()
     }
-    fn run(&self, (input, line): &Self::Input) -> Result<Shell> {
-        let (typed, inside) = &**input;
-        let solid = self.widths.flow(self.widths.solid, line);
+    fn run(&self, (input, flow): &Self::Input) -> Result<Shell> {
+        let ((typed, inside), [solid]) = (&**input, **flow);
         Ok(Shell::new(&typed.0, &inside.fill, solid))
     }
     fn bytes(out: &Shell) -> usize {
@@ -90,13 +86,13 @@ type ShellSource = (Artifact<Pair<Shell, Islands>>, Artifact<Place>);
 /// `PrintObject::discover_vertical_shells()`
 #[derive(Hash)]
 struct VerticalShells {
-    widths: Widths,
     top: (u8, u32),
     bottom: (u8, u32),
 }
 
 impl Stage for VerticalShells {
-    type Input = Pair<Surfaces, Window<ShellSource>>;
+    /// The flows are those of solid infill and outer walls.
+    type Input = (Artifact<Pair<Surfaces, [Flow; 2]>>, Artifact<Window<ShellSource>>);
     type Output = Surfaces;
     const NAME: &'static str = "Vertical shells";
     fn settings(&self) -> String {
@@ -105,7 +101,8 @@ impl Stage for VerticalShells {
         };
         format!("Top {} · bottom {}", one(self.top), one(self.bottom))
     }
-    fn run(&self, (surfaces, near): &Self::Input) -> Result<Surfaces> {
+    fn run(&self, (input, near): &Self::Input) -> Result<Surfaces> {
+        let (surfaces, flows) = &**input;
         let layer = |offset| -> Option<ShellLayer> {
             let source = near.at(offset)?;
             let ((shell, islands), place) = (&*source.0, &source.1);
@@ -115,9 +112,6 @@ impl Stage for VerticalShells {
         let own = layer(0).ok_or("Missing shell layer")?;
         let above: Vec<_> = (1..).map_while(layer).collect();
         let below: Vec<_> = (1..).map_while(|i| layer(-i)).collect();
-        let line = near.at(0).ok_or("Missing shell layer")?.1.line();
-        let solid = self.widths.flow(self.widths.solid, &line);
-        let external = self.widths.flow(self.widths.outer, &line);
         let mm = |um: u32| f64::from(um) / 1000.;
         let settings = ShellSettings {
             top_layers: self.top.0.into(),
@@ -126,7 +120,7 @@ impl Stage for VerticalShells {
             bottom_thickness: mm(self.bottom.1),
         };
         let mut out = surfaces.0.clone();
-        surfaces::vertical_shells(&mut out, &own, &above, &below, [solid, external], &settings);
+        surfaces::vertical_shells(&mut out, &own, &above, &below, **flows, &settings);
         Ok(Surfaces(out))
     }
     fn bytes(out: &Surfaces) -> usize {
@@ -137,25 +131,21 @@ impl Stage for VerticalShells {
 /// `LayerRegion::process_external_surfaces()`
 #[derive(Hash)]
 struct External {
-    widths: Widths,
     walls: u8,
     smallest_milli_mm2: u32,
 }
 
 impl Stage for External {
-    type Input = Pair<Surfaces, Line>;
+    /// The flows are those of outer and inner walls and solid infill.
+    type Input = Pair<Surfaces, [Flow; 3]>;
     type Output = Surfaces;
     const NAME: &'static str = "External surfaces";
     fn settings(&self) -> String {
         "Grown into the walls and sparse infill · bridge directions".into()
     }
-    fn run(&self, (surfaces, line): &Self::Input) -> Result<Surfaces> {
-        let w = self.widths;
-        let flows = external::Flows {
-            external: w.flow(w.outer, line),
-            inner: w.flow(w.inner, line),
-            solid: w.flow(w.solid, line),
-        };
+    fn run(&self, (surfaces, flows): &Self::Input) -> Result<Surfaces> {
+        let [external, inner, solid] = **flows;
+        let flows = external::Flows { external, inner, solid };
         let smallest = f64::from(self.smallest_milli_mm2) / 1000.;
         Ok(Surfaces(external::process(&surfaces.0, &flows, self.walls.into(), smallest)))
     }
@@ -187,23 +177,22 @@ fn bridge_layer<'a>(
 
 /// `PrintObject::bridge_over_infill()`: solid areas that nothing holds.
 #[derive(Hash)]
-struct FindBridges {
-    widths: Widths,
-}
+struct FindBridges;
 
 impl Stage for FindBridges {
-    type Input = (Artifact<Window<Filled>>, Artifact<Line>);
+    /// The flow is that of solid infill.
+    type Input = (Artifact<Window<Filled>>, Artifact<[Flow; 1]>);
     type Output = Bridges;
     const NAME: &'static str = "Bridge candidates";
     fn settings(&self) -> String {
         "Solid infill over sparse infill".into()
     }
-    fn run(&self, (near, line): &Self::Input) -> Result<Bridges> {
+    fn run(&self, (near, flow): &Self::Input) -> Result<Bridges> {
         let (Some(own), Some(lower)) = (near.at(0), near.at(-1)) else {
             return Ok(Bridges::default());
         };
         // Neither the height nor the flow of the lower layer matters.
-        let solid = self.widths.flow(self.widths.solid, line);
+        let [solid] = **flow;
         let found = infill_bridges::candidates(
             &bridge_layer(own, 0., solid),
             &bridge_layer(lower, 0., solid),
@@ -215,50 +204,80 @@ impl Stage for FindBridges {
     }
 }
 
+/// A layer below bridges: its surfaces, how they are filled, whether it is the first and
+/// whether its number is odd.
+type Below = (Artifact<Pair<Surfaces, Filling>>, Artifact<(bool, bool)>);
+
+/// Sparse infill lines, for a layer that has bridges above.
+#[derive(Default, Hash)]
+struct Anchors(Polylines);
+
+/// `generate_sparse_infill_polylines_for_anchoring()`
+#[derive(Hash)]
+struct FindAnchors;
+
+impl Stage for FindAnchors {
+    /// The layer below, if this one has candidates.
+    type Input = Option<Artifact<Below>>;
+    type Output = Anchors;
+    const NAME: &'static str = "Infill below bridges";
+    fn settings(&self) -> String {
+        "Sparse infill of the layer below bridges".into()
+    }
+    fn run(&self, below: &Self::Input) -> Result<Anchors> {
+        let Some(below) = below else { return Ok(Anchors::default()) };
+        let ((surfaces, filling), (first, odd)) = (&*below.0, *below.1);
+        let Some((flows, choice)) = filling.lines() else { return Ok(Anchors::default()) };
+        // What is further down only splits narrow solid infill.
+        let lower = (!first).then_some([].as_slice());
+        let settings = fill_settings();
+        let index = usize::from(odd);
+        let lines =
+            infill_bridges::sparse_lines(&surfaces.0, lower, index, &flows, &choice, &settings);
+        Ok(Anchors(lines))
+    }
+    fn bytes(out: &Anchors) -> usize {
+        let one = |line: &Polyline| {
+            size_of::<Polyline>() + line.points.capacity() * size_of::<clipper6::Point>()
+        };
+        size_of::<Anchors>() + out.0.iter().map(one).sum::<usize>()
+    }
+}
+
 /// Bridges with their anchors and directions.
 #[derive(Hash)]
 struct ExpandBridges {
-    widths: Widths,
-    fillers: Fillers,
+    /// Bridges are as thick as the nozzle.
+    thick: Flow,
 }
 
+/// Candidates, the infill that they can hold on to and the height of their layer.
+type Candidates = (Artifact<Pair<Bridges, Anchors>>, Artifact<Place>);
+
 impl Stage for ExpandBridges {
-    type Input = Pair<LayerStack<Filled>, LayerStack<(Artifact<Bridges>, Artifact<Place>)>>;
+    type Input = Pair<LayerStack<Filled>, LayerStack<Candidates>>;
     type Output = LayerStack<Bridges>;
     const NAME: &'static str = "Bridges over infill";
     fn settings(&self) -> String {
-        format!("Anchored in the infill below · {}", self.fillers.describe())
+        format!("Anchored in the infill below · {} mm thick", self.thick.height)
     }
     fn run(&self, (filled, found): &Self::Input) -> Result<Self::Output> {
-        let w = self.widths;
+        let thick = self.thick;
+        // Expanding reads no lines of solid infill.
         let layers: Vec<_> = filled
             .iter()
             .zip(found.iter())
-            .map(|(filled, found)| {
-                let place = &found.1;
-                bridge_layer(filled, place.print_z, w.flow(w.solid, &place.line()))
-            })
+            .map(|(filled, found)| bridge_layer(filled, found.1.print_z, thick))
             .collect();
-        let bridges = |i: usize| Some((i, layers[i].print_z, found[i].0.0.as_deref()?));
+        let candidates = |i: usize| &found[i].0.0.0;
+        let bridges = |i: usize| Some((i, layers[i].print_z, candidates(i).as_deref()?));
         let with: Vec<_> = (0..layers.len()).filter_map(bridges).collect();
-        let nozzle = super::mm(w.nozzle);
-        let thick = Flow::bridging(nozzle, nozzle);
         let clusters = infill_bridges::clusters(&with, thick);
-        let choice = self.fillers.choice();
         // The bridges of a cluster build on each other, from the first to the last.
         let expand = |cluster: &Vec<usize>| {
             let mut done: Vec<(usize, Vec<Bridge>)> = Vec::with_capacity(cluster.len());
             for &i in cluster {
-                let below = &found[i - 1].1;
-                let lines = infill_bridges::sparse_lines(
-                    layers[i - 1].surfaces,
-                    i.checked_sub(2).map(|l| layers[l].surfaces),
-                    i - 1,
-                    &self.fillers.flows(&w, &below.line()),
-                    &choice,
-                    &fill_settings(),
-                );
-                let own = found[i].0.0.clone().unwrap_or_default();
+                let own = candidates(i).clone().unwrap_or_default();
                 let nearest: Vec<_> =
                     done.iter().rev().map(|(l, b)| (layers[*l].print_z, b.as_slice())).collect();
                 let expanded = infill_bridges::expand_bridges(
@@ -266,7 +285,7 @@ impl Stage for ExpandBridges {
                     own,
                     layers[..i].iter().rev(),
                     &nearest,
-                    &lines,
+                    &found[i].0.1.0,
                     thick,
                 );
                 done.push((i, expanded));
@@ -288,21 +307,20 @@ impl Stage for ExpandBridges {
 
 /// Bridges cut out of the solid infill, and room for them in the layer below.
 #[derive(Hash)]
-struct ApplyBridges {
-    widths: Widths,
-}
+struct ApplyBridges;
 
 impl Stage for ApplyBridges {
-    type Input = Pair<(Artifact<Filled>, Artifact<Window<Bridges>>), Window<Line>>;
+    /// The flows are those of solid infill.
+    type Input = Pair<(Artifact<Filled>, Artifact<Window<Bridges>>), Window<[Flow; 1]>>;
     type Output = Surfaces;
     const NAME: &'static str = "Infill surfaces";
     fn settings(&self) -> String {
         "Solid infill without bridges".into()
     }
-    fn run(&self, (input, lines): &Self::Input) -> Result<Surfaces> {
+    fn run(&self, (input, flows): &Self::Input) -> Result<Surfaces> {
         let (filled, near) = &**input;
         let bridges = |offset| near.at(offset).and_then(|b| b.0.as_deref());
-        let solid = |offset| Some(self.widths.flow(self.widths.solid, lines.at(offset)?));
+        let solid = |offset| flows.at(offset).map(|flows| flows[0]);
         let layer = bridge_layer(filled, 0., solid(0).ok_or("Missing layer height")?);
         let above = bridges(1).zip(solid(1));
         Ok(Surfaces(infill_bridges::apply(&layer, bridges(0), above)))
@@ -314,21 +332,20 @@ impl Stage for ApplyBridges {
 
 /// `PrintObject::discover_sub_top_surfaces()`
 #[derive(Hash)]
-struct SubTops {
-    widths: Widths,
-}
+struct SubTops;
 
 impl Stage for SubTops {
-    type Input = Pair<Window<Surfaces>, Line>;
+    /// The flow is that of solid infill.
+    type Input = Pair<Window<Surfaces>, [Flow; 1]>;
     type Output = Surfaces;
     const NAME: &'static str = "Sub-top surfaces";
     fn settings(&self) -> String {
         "Solid infill below wide top surfaces".into()
     }
-    fn run(&self, (near, line): &Self::Input) -> Result<Surfaces> {
+    fn run(&self, (near, flow): &Self::Input) -> Result<Surfaces> {
         let mut out = near.at(0).ok_or("Missing surfaces")?.0.clone();
         if let Some(upper) = near.at(1) {
-            surfaces::sub_tops(&mut out, &upper.0, self.widths.flow(self.widths.solid, line));
+            surfaces::sub_tops(&mut out, &upper.0, flow[0]);
         }
         Ok(Surfaces(out))
     }
@@ -362,7 +379,9 @@ impl SurfaceBranch {
         let shape = planning.bead_shape;
         let key = |role, first: bool| if first && widths.first.is_some() { FirstWidth } else { role };
         let around = slices.outlines.window(-1..=1, Boundary::Empty).expect("fixed window");
-        let typed = slices.slices.zip(&around).zip(lines).map(Classify { widths });
+        let outer = widths.flows(lines, |w| [w.outer]);
+        let solid = widths.flows(lines, |w| [w.solid]);
+        let typed = slices.slices.zip(&around).zip(&outer).map(Classify);
         reads.lines(&typed.node, shape, |first| vec![key(OuterWidth, first)]);
         let smallest_milli_mm2 =
             planning.surfaces.map_or(0, |settings| settings.minimum_sparse_area_milli_mm2);
@@ -370,10 +389,9 @@ impl SurfaceBranch {
         let prepared = inside.map(Clip { smallest_milli_mm2 });
         reads.bind(&prepared.node, [MinimumSparseArea]);
 
-        let shells = inside.zip(lines).map(Shells { widths });
+        let shells = inside.zip(&solid).map(Shells);
         reads.lines(&shells.node, shape, |first| vec![key(SolidWidth, first)]);
         let vertical = VerticalShells {
-            widths,
             top: (strength.top_layers, planning.top_shell_thickness_um),
             bottom: (strength.bottom_layers, planning.bottom_shell_thickness_um),
         };
@@ -386,41 +404,61 @@ impl SurfaceBranch {
             .zip(places)
             .window(-reach(vertical.bottom)..=reach(vertical.top), Boundary::Empty)
             .expect("bounded window");
-        let shelled = prepared.zip(&near).map(vertical);
+        let flows = widths.flows(lines, |w| [w.solid, w.outer]);
+        let shelled = prepared.zip(&flows).zip(&near).map(vertical);
         reads.lines(&shelled.node, shape, |first| {
             vec![TopLayers, BottomLayers, key(SolidWidth, first), key(OuterWidth, first)]
         });
 
+        let flows = widths.flows(lines, |w| [w.outer, w.inner, w.solid]);
         let external =
-            shelled.zip(lines).map(External { widths, walls: strength.walls, smallest_milli_mm2 });
+            shelled.zip(&flows).map(External { walls: strength.walls, smallest_milli_mm2 });
         reads.lines(&external.node, shape, |first| {
-            vec![Walls, MinimumSparseArea, key(OuterWidth, first), key(SolidWidth, first)]
+            let widths = [OuterWidth, InnerWidth, SolidWidth].map(|role| key(role, first));
+            let mut keys = vec![Walls, MinimumSparseArea];
+            keys.extend(widths);
+            keys.dedup();
+            keys
         });
 
         let filled = external.zip(&walls.inside);
         let pairs = filled.window(-1..=0, Boundary::Empty).expect("fixed window");
-        let candidates = pairs.zip(lines).map(FindBridges { widths });
+        let candidates = pairs.zip(&solid).map(FindBridges);
         reads.lines(&candidates.node, shape, |first| vec![key(SolidWidth, first)]);
-        let fillers = Fillers::new(planning, strength, heights);
+        // Only the order of the fills matters here, not the narrow ones.
+        let mut fillers = Fillers::new(planning, strength, heights);
+        fillers.narrow = false;
+        let parity = places.derive("Layer parity", |p| (p.index == 0, p.index % 2 == 1));
+        let below = external
+            .zip(&fillers.of(&external, lines, widths))
+            .zip(&parity)
+            .window(-1..=-1, Boundary::Empty)
+            .expect("fixed window");
+        let anchors = candidates
+            .zip(&below)
+            .derive("Layer below bridges", |(found, below)| {
+                found.0.as_ref().and_then(|_| below.at(-1).cloned())
+            })
+            .map(FindAnchors);
+        fillers.bind(&anchors.node, widths, shape, reads);
+        let nozzle = super::mm(widths.nozzle);
         let expanded = filled
             .all()
-            .zip(&candidates.zip(places).all())
-            .then(ExpandBridges { widths, fillers });
-        reads.lines(&expanded.node, shape, |first| {
-            vec![Infill, key(SparseWidth, first), key(SolidWidth, first)]
-        });
+            .zip(&candidates.zip(&anchors).zip(places).all())
+            .then(ExpandBridges { thick: Flow::bridging(nozzle, nozzle) });
+        reads.lines(&expanded.node, shape, |_| vec![]);
         let bridges = expanded.layers();
         let near = bridges.window(0..=1, Boundary::Empty).expect("fixed window");
-        let above = lines.window(0..=1, Boundary::Empty).expect("fixed window");
-        let bridged = filled.zip(&near).zip(&above).map(ApplyBridges { widths });
+        let flows = solid.window(0..=1, Boundary::Empty).expect("fixed window");
+        let bridged = filled.zip(&near).zip(&flows).map(ApplyBridges);
         reads.lines(&bridged.node, shape, |first| vec![key(SolidWidth, first)]);
 
         let above = bridged.window(0..=1, Boundary::Empty).expect("fixed window");
-        let fill = above.zip(lines).map(SubTops { widths });
+        let fill = above.zip(&solid).map(SubTops);
         reads.lines(&fill.node, shape, |first| vec![key(SolidWidth, first)]);
         let stages = [
             &typed.node, &prepared.node, &shells.node, &shelled.node, &external.node,
-            &candidates.node, &expanded.node, &bridged.node, &fill.node,
+            &candidates.node, &anchors.node, &expanded.node, &bridged.node, &fill.node,
         ];
         Self { stages: stages.map(Arc::clone).into(), typed, fill }
     }

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::{Collections, Place, WallBranch, Widths, mm};
+use super::{Collections, Line, Place, WallBranch, Widths};
 use crate::stages::Source;
 use crate::{Islands, OptionKey};
 use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Node, Port, Result, Stage};
 use std::sync::Arc;
+use studio::Flow;
 use studio::seam::{self, Candidate, LayerSeams, Outline, Visibility};
 
 /// `SeamPlacer::init()`: how well the parts of the surface are seen from outside.
@@ -33,25 +34,25 @@ type WallsInPlace = (Artifact<(Artifact<Collections>, Artifact<Place>)>, Artifac
 
 /// `gather_seam_candidates()` and `calculate_overhangs_and_layer_embedding()`
 #[derive(Hash)]
-struct Gather {
-    widths: Widths,
-}
+struct Gather;
 
 impl Stage for Gather {
-    type Input = (Artifact<WallsInPlace>, Artifact<Visibility>);
+    /// The flow is that of outer walls.
+    type Input = (Artifact<(Artifact<WallsInPlace>, Artifact<[Flow; 1]>)>, Artifact<Visibility>);
     type Output = LayerSeams;
     const NAME: &'static str = "Seam candidates";
     fn settings(&self) -> String {
         "Corners and middles of outer walls · angle, visibility and overhang".into()
     }
     fn run(&self, (input, visibility): &Self::Input) -> Result<LayerSeams> {
-        let (layer, below) = &**input;
-        let (walls, place) = &**layer;
+        let (layer, flow) = &**input;
+        let (walls, below) = &**layer;
+        let ((walls, place), [outer]) = (&**walls, **flow);
         let input = seam::Layer {
             walls: &walls.0,
             slice_z: place.middle(),
-            width: self.widths.flow(self.widths.outer, &place.line()).width,
-            nozzle: mm(self.widths.nozzle),
+            width: outer.width,
+            nozzle: outer.nozzle,
         };
         let mut out = LayerSeams::new(&input, |position| visibility.at(position));
         if let Some(below) = &**below {
@@ -103,6 +104,7 @@ impl SeamBranch {
         slices: &crate::slices::SliceBranch,
         walls: &WallBranch,
         places: &LayerPort<Place>,
+        lines: &LayerPort<Line>,
         widths: Widths,
         reads: &mut crate::reads::Reads,
     ) -> Self {
@@ -116,8 +118,9 @@ impl SeamBranch {
             .loops
             .zip(places)
             .zip(&below)
+            .zip(&widths.flows(lines, |w| [w.outer]))
             .zip_shared(&visibility)
-            .map(Gather { widths });
+            .map(Gather);
         reads.bind(&candidates.node, [OptionKey::OuterWidth]);
         if widths.first.is_some() {
             reads.first(&candidates.node, [OptionKey::FirstWidth]);

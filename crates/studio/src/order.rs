@@ -4,7 +4,7 @@
 //! `Wipe::wipe()`; Prusa Research, Bambu Lab and contributors).
 use crate::extrusion::{Collection, Entity, Loop, Path, chained};
 use crate::scale;
-use crate::speed::Speeds;
+use crate::speed::WallSpeeds;
 use clipper6::sort::std_sort;
 use clipper6::{ExPolygon, Point, Polyline};
 
@@ -47,7 +47,7 @@ pub struct Loops<'a> {
     /// Left open at the end of a loop, in units.
     pub gap: f64,
     /// `smooth_speed_discontinuity_area`
-    pub smooth: Option<&'a Speeds>,
+    pub smooth: Option<&'a WallSpeeds>,
     /// `path_touches_bed()`
     pub on_bed: bool,
 }

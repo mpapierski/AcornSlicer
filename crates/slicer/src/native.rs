@@ -64,8 +64,9 @@ fn mm(um: u32) -> f32 {
     (f64::from(um) / 1000.) as f32
 }
 
-/// Line widths and the nozzle, in micrometres.
-#[derive(Clone, Copy, Hash)]
+/// Line widths and the nozzle, in micrometres. They are not part of any key: a stage gets the
+/// flows that it reads.
+#[derive(Clone, Copy)]
 pub(crate) struct Widths {
     first: Option<u32>,
     outer: u32,
@@ -92,6 +93,15 @@ impl Widths {
     fn flow(&self, width: u32, layer: &Line) -> Flow {
         let width = if layer.first { self.first.unwrap_or(width) } else { width };
         Flow::new(mm(width), layer.height, mm(self.nozzle))
+    }
+
+    /// The flows of each layer for some of the widths.
+    fn flows<const N: usize>(
+        self,
+        lines: &LayerPort<Line>,
+        of: fn(&Self) -> [u32; N],
+    ) -> LayerPort<[Flow; N]> {
+        lines.derive("Flows", move |line| of(&self).map(|width| self.flow(width, line)))
     }
 }
 
@@ -234,9 +244,10 @@ impl Object {
         let surfaces = SurfaceBranch::build(
             slices, &walls, &places, &lines, widths, planning, strength, heights, reads,
         );
-        let fills =
-            FillBranch::build(&surfaces, &walls, &places, widths, planning, strength, heights, reads);
-        let seams = SeamBranch::build(mesh, slices, &walls, &places, widths, reads);
+        let fills = FillBranch::build(
+            &surfaces, &walls, &places, &lines, widths, planning, strength, heights, reads,
+        );
+        let seams = SeamBranch::build(mesh, slices, &walls, &places, &lines, widths, reads);
         let standing = brim::standing(mesh, slices);
         Self { places, islands: slices.outlines.clone(), walls, surfaces, fills, seams, standing }
     }

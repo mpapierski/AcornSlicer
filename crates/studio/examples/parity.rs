@@ -16,7 +16,7 @@ use studio::cooling::{self, Editor};
 use studio::motion::{self, Inside, Instance, Overhangs, Printer};
 use studio::order::{self, Head, Loops, Part};
 use studio::seam::{self, Candidate, LayerSeams, Outline, Point3, Visibility, Wall};
-use studio::speed::Speeds;
+use studio::speed::{Speeds, WallSpeeds};
 use studio::surfaces::{self, Kind, Shell, ShellLayer, Surface};
 use studio::{Flow, arcs, brim, elephant_foot, external, scale, slices, walls};
 
@@ -587,25 +587,27 @@ fn check_arcs(dump: &Dump, report: &mut Report, step: &'static str, [from, kind]
 }
 
 const SPEEDS: Speeds = Speeds {
-    inner_wall: 300.,
-    outer_wall: 200.,
-    overhangs: Some([0., 50., 30., 10., 10.]),
-    bridge: 50.,
+    walls: WallSpeeds {
+        inner_wall: 300.,
+        outer_wall: 200.,
+        overhangs: Some([0., 50., 30., 10., 10.]),
+        bridge: 50.,
+        first_layer: Some(50.),
+        flow: 21.,
+        smoothing: 150.,
+    },
     sparse: 270.,
     solid: 250.,
     vertical_shell: 200.,
     top: 200.,
     gap: 250.,
-    first_layer: Some(50.),
     first_layer_infill: 105.,
-    flow: 21.,
-    smoothing: 150.,
 };
 
 /// Every path in the order of printing, over the whole print, with the walls and fills that
 /// Studio had.
 fn check_order(dump: &Dump, report: &mut Report, seams: &[LayerSeams]) {
-    let loops = |on_bed| Loops { gap: 40000. * 0.15, smooth: Some(&SPEEDS), on_bed };
+    let loops = |on_bed| Loops { gap: 40000. * 0.15, smooth: Some(&SPEEDS.walls), on_bed };
     let shift = polygon(&serde_json::json!([dump.at("object", "object", -1).unwrap()["shift"]]));
     let mut head = Head::new(Point::default());
     let mut brim = Vec::new();

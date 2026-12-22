@@ -4,6 +4,7 @@ use crate::{ClassicSettings, Islands, OptionKey, Planning, Strength, TopOneWall}
 use clipper6::ExPolygons;
 use pipeline::{Artifact, Boundary, LayerPort, Node, Result, Stage, Window};
 use std::sync::Arc;
+use studio::Flow;
 use studio::arcs;
 use studio::extrusion::{Collection, Entity};
 use studio::walls::{self, SingleTopWall};
@@ -27,45 +28,35 @@ pub(crate) struct Perimeters {
 }
 
 /// `PerimeterGenerator::process_classic()`
-#[derive(Hash)]
+#[derive(Clone, Copy, Hash)]
 struct Generate {
-    widths: Widths,
     walls: u32,
     classic: ClassicSettings,
     overhang_speeds: bool,
     gap_fill: bool,
     overlap_percent: u8,
     resolution_um: u32,
+    /// Width of sparse infill, which decides how far the fill reaches under a single top wall.
+    sparse_um: Option<u32>,
 }
 
 impl Stage for Generate {
-    /// Slices, and the islands of the layers around.
-    type Input = (Artifact<(Artifact<Islands>, Artifact<Window<Islands>>)>, Artifact<Line>);
+    /// Slices, the islands of the layers around, and flows of outer and inner walls and solid
+    /// infill.
+    type Input = (Artifact<(Artifact<Islands>, Artifact<Window<Islands>>)>, Artifact<[Flow; 3]>);
     type Output = Perimeters;
     const NAME: &'static str = "Classic walls";
     fn settings(&self) -> String {
-        let w = self.widths;
-        let um = |um| f64::from(um) / 1000.;
         format!(
-            "{} walls · {} / {} mm · single top wall {:?} · {} µm resolution · {}% overlap",
-            self.walls,
-            um(w.outer),
-            um(w.inner),
-            self.classic.top_one_wall,
-            self.resolution_um,
-            self.overlap_percent,
+            "{} walls · single top wall {:?} · {} µm resolution · {}% overlap",
+            self.walls, self.classic.top_one_wall, self.resolution_um, self.overlap_percent,
         )
     }
-    fn run(&self, (input, line): &Self::Input) -> Result<Perimeters> {
+    fn run(&self, (input, flows): &Self::Input) -> Result<Perimeters> {
         let (slices, near) = &**input;
         let near = |offset| near.at(offset).map(|islands| islands.0.as_slice());
-        let w = self.widths;
-        let flows = walls::Flows {
-            external: w.flow(w.outer, line),
-            inner: w.flow(w.inner, line),
-            overhang: w.flow(w.inner, line),
-            solid: w.flow(w.solid, line),
-        };
+        let [external, inner, solid] = **flows;
+        let flows = walls::Flows { external, inner, overhang: inner, solid };
         let mm = |um: u32| f64::from(um) / 1000.;
         let settings = walls::Settings {
             walls: self.walls,
@@ -82,7 +73,7 @@ impl Stage for Generate {
             gap_fill: self.gap_fill,
             shortest_gap: mm(self.classic.filter_out_gap_fill_um),
             sparse_infill: true,
-            sparse_width: mm(w.sparse),
+            sparse_width: mm(self.sparse_um.unwrap_or(0)),
             infill_overlap: f64::from(self.overlap_percent),
             resolution: mm(self.resolution_um),
             arcs: true,
@@ -150,22 +141,40 @@ impl WallBranch {
         let around = slices.outlines.window(-1..=1, Boundary::Empty).expect("fixed window");
         let speed = planning.machine.speed;
         let resolution_um = planning.wall_resolution.max_deviation_um;
-        let perimeters = slices.slices.zip(&around).zip(lines).map(Generate {
-            widths,
+        let classic = planning.classic.expect("supported settings have Classic walls");
+        // `open_top` of the walls.
+        let opens = classic.top_one_wall == TopOneWall::All && strength.walls > 1;
+        let on_bed = Generate {
             walls: strength.walls.into(),
-            classic: planning.classic.expect("supported settings have Classic walls"),
+            classic: ClassicSettings {
+                top_area_threshold_percent: if opens { classic.top_area_threshold_percent } else { 0 },
+                ..classic
+            },
             overhang_speeds: speed.overhang_wall_mm_s.is_some(),
             gap_fill: speed.gap_mm_s > 0,
             overlap_percent: planning.infill_overlap_percent,
             resolution_um,
-        });
+            sparse_um: opens.then_some(widths.sparse),
+        };
+        let classic = ClassicSettings { only_one_wall_first_layer: false, ..on_bed.classic };
+        let flows = widths.flows(lines, |w| [w.outer, w.inner, w.solid]);
+        let perimeters = slices
+            .slices
+            .zip(&around)
+            .zip(&flows)
+            .map_first(on_bed, Generate { classic, ..on_bed });
         reads.lines(&perimeters.node, planning.bead_shape, |first| {
             let mut keys = vec![
-                Walls, SingleTopWall, TopAreaThreshold, ThinWalls, GapFilter, GapSpeed, InfillOverlap,
-                WallResolution, SparseWidth,
+                Walls, SingleTopWall, ThinWalls, GapFilter, GapSpeed, InfillOverlap, WallResolution,
             ];
+            if opens {
+                keys.extend([TopAreaThreshold, SparseWidth]);
+            }
+            if first {
+                keys.push(SingleFirstWall);
+            }
             if first && widths.first.is_some() {
-                keys.extend([SingleFirstWall, FirstWidth]);
+                keys.push(FirstWidth);
             } else {
                 keys.extend([OuterWidth, InnerWidth, SolidWidth]);
             }

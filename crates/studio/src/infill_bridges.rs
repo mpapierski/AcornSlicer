@@ -8,7 +8,7 @@
 use crate::aabb_lines::UnitLineTree;
 use crate::expansion::sort_by;
 use crate::fill::group::{Choice, Flows, groups};
-use crate::fill::rectilinear;
+use crate::fill::{Group, rectilinear};
 use crate::surfaces::{self, Kind, Surface, of_kinds, polygons, remove_kinds};
 use crate::{Flow, scale};
 use clipper6::ex_polygon::to_polygons;
@@ -95,11 +95,17 @@ pub fn sparse_lines(
     choice: &Choice,
     settings: &crate::fill::Settings,
 ) -> Polylines {
+    lines_of_groups(&groups(surfaces, lower, &[], flows, choice), index, settings)
+}
+
+/// The same for a layer whose fills are already grouped.
+pub fn lines_of_groups(
+    groups: &[Group],
+    index: usize,
+    settings: &crate::fill::Settings,
+) -> Polylines {
     let mut out = Polylines::new();
-    for group in groups(surfaces, lower, &[], flows, choice) {
-        if group.kind != Kind::Internal {
-            continue;
-        }
+    for group in groups.iter().filter(|group| group.kind == Kind::Internal) {
         let lines = rectilinear::Lines {
             angle: rectilinear::direction(settings.angle, group.bridge_angle, index),
             origin: settings.origin,

@@ -2169,6 +2169,24 @@ impl Slicer {
         // Studio's paths have their speeds before and after the slowdown for cooling.
         let mut studio = None;
         let mut written = None;
+        let speeds = [
+            FirstLayerSpeed,
+            FirstFillSpeed,
+            OverhangWallSpeed,
+            OverhangQuarter,
+            OverhangHalf,
+            OverhangThreeQuarters,
+            OverhangFull,
+            WallSpeed,
+            InnerWallSpeed,
+            InfillSpeed,
+            GapSpeed,
+            SkinSpeed,
+            VerticalShellSpeed,
+            BridgeSpeed,
+            TravelSpeed,
+            MaxFlow,
+        ];
         let paces = moves.as_ref().map(|moves| {
             let script = moves.select("Script", |m| &m.script);
             let pace = native::Pace {
@@ -2177,7 +2195,9 @@ impl Slicer {
                 extrusion: planning.machine.extrusion,
             }
             .build(&route, &script);
-            reads.bind(&pace.layers.node, [MinLayerTime, MinPrintSpeed, Diameter, Multiplier]);
+            let mut keys = vec![MinLayerTime, MinPrintSpeed, Diameter, Multiplier];
+            keys.extend(speeds);
+            reads.bind(&pace.layers.node, keys);
             studio = Some(StudioStages {
                 brims: brims.stage.clone(),
                 order: route.node.clone(),
@@ -2202,7 +2222,9 @@ impl Slicer {
             });
             let of_moves = demand.zip(&moves.select("Speeds of moves", |m| &m.paces));
             let rates = |speeds: Port<_>| of_moves.zip(&speeds).then(native::MoveRates(planning.machine.speed));
-            (rates(pace.printed), rates(pace.cooled))
+            let (printed, cooled) = (rates(pace.printed), rates(pace.cooled));
+            reads.bind(&cooled.node, speeds);
+            (printed, cooled)
         });
         let speed = if let Some((printed, _)) = &paces {
             printed.clone()
@@ -2225,27 +2247,7 @@ impl Slicer {
         } else {
             demand.then(planning.machine.speed)
         };
-        reads.bind(
-            &speed.node,
-            [
-                FirstLayerSpeed,
-                FirstFillSpeed,
-                OverhangWallSpeed,
-                OverhangQuarter,
-                OverhangHalf,
-                OverhangThreeQuarters,
-                OverhangFull,
-                WallSpeed,
-                InnerWallSpeed,
-                InfillSpeed,
-                GapSpeed,
-                SkinSpeed,
-                VerticalShellSpeed,
-                BridgeSpeed,
-                TravelSpeed,
-                MaxFlow,
-            ],
-        );
+        reads.bind(&speed.node, speeds);
         let feature_speed = speed;
         let speed = if transfer_policy.as_ref().is_some_and(|t| t.wipes.is_some()) {
             let v = transfer::speed(planning, &feature_speed, &retraction);
