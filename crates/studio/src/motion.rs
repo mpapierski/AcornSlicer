@@ -520,7 +520,7 @@ pub struct State {
     /// `m_acceleration`: of the next extrusion.
     next_acceleration: u32,
     /// `m_last_pos`, `m_origin` and `m_wipe.path`, in the coordinates of the object.
-    last: Option<Point>,
+    last: Point,
     origin: [f64; 2],
     wipe: Vec<Point>,
     last_role: Role,
@@ -548,7 +548,7 @@ impl Default for State {
             speed: 0.,
             acceleration: 0,
             next_acceleration: 0,
-            last: None,
+            last: Point { x: 0, y: 0 },
             origin: [0.; 2],
             wipe: Vec::new(),
             last_role: Role::None,
@@ -596,7 +596,7 @@ impl<'a> Printer<'a> {
         let origin = [shift.x, shift.y].map(|v| unscale(v.into()));
         let by: [i32; 2] = std::array::from_fn(|i| scale(self.now.origin[i] - origin[i]) as i32);
         let by = Point { x: by[0], y: by[1] };
-        self.now.last = self.now.last.map(|p| p + by);
+        self.now.last = self.now.last + by;
         self.now.wipe.iter_mut().for_each(|p| *p = *p + by);
         self.now.origin = origin;
     }
@@ -682,7 +682,7 @@ impl<'a> Printer<'a> {
     /// `_extrude()`
     fn path(&mut self, path: &Path, inside: &Inside, filament: f64, speed: f64) {
         let first = path.first_point();
-        if self.now.last != Some(first) || self.now.layer_changed {
+        if self.now.last != first || self.now.layer_changed {
             self.travel_to(first, path.role, inside);
             self.now.layer_changed = false;
         }
@@ -743,7 +743,7 @@ impl<'a> Printer<'a> {
         if path.floating {
             self.commands.push(Command::SlowEnd);
         }
-        self.now.last = Some(path.last_point());
+        self.now.last = path.last_point();
     }
 
     /// Tells the viewer what changes.
@@ -801,21 +801,17 @@ impl<'a> Printer<'a> {
     }
 
     fn travel_to(&mut self, point: Point, role: Role, inside: &Inside) {
-        let mut length = f64::INFINITY;
-        if let Some(last) = self.now.last {
-            let travel = Polyline { points: vec![last, point] };
-            length = travel.length();
-            match self.lift_for(&travel, role, inside) {
-                Some(lift) => self.retract(lift, false),
-                None => self.now.wipe.clear(),
-            }
+        let travel = Polyline { points: vec![self.now.last, point] };
+        match self.lift_for(&travel, role, inside) {
+            Some(lift) => self.retract(lift, false),
+            None => self.now.wipe.clear(),
         }
         // The length before the wipe decides.
         let outer = matches!(role, Role::ExternalPerimeter | Role::OverhangPerimeter);
-        let short = outer && !self.now.first_layer && unscale(length) < self.settings.min_travel;
+        let short = outer && !self.now.first_layer && unscale(travel.length()) < self.settings.min_travel;
         let [x, y] = self.place(point);
         self.travel([x, y, self.now.layer_z], short);
-        self.now.last = Some(point);
+        self.now.last = point;
     }
 
     /// `needs_retraction()`: how to lift, or None to travel without a retraction.
@@ -908,7 +904,7 @@ impl<'a> Printer<'a> {
     fn wipe(&mut self, distance: f64) {
         let length = self.settings.retraction * (1. - self.settings.before_wipe);
         let mut distance = scale(distance);
-        let last = self.now.last.expect("a position after a stroke");
+        let last = self.now.last;
         let mut line = Polyline { points: vec![last] };
         let path = std::mem::take(&mut self.now.wipe);
         let repeats = path.get(1) == Some(&last);
@@ -931,7 +927,7 @@ impl<'a> Printer<'a> {
             [self.now.at[0], self.now.at[1]] = to;
         }
         self.commands.push(Command::WipeEnd);
-        self.now.last = Some(end);
+        self.now.last = end;
     }
 
     /// `will_move_z()`
@@ -989,6 +985,15 @@ impl<'a> Printer<'a> {
 
     /// `travel_to_xyz()`
     fn travel(&mut self, point: [f64; 3], short: bool) {
+        let start = self.commands.len();
+        self.move_to(point);
+        // Studio puts this in front of the moves, but those along Z have set theirs by then.
+        let moves = self.commands.split_off(start);
+        self.accelerate_travel(short);
+        self.commands.extend(moves);
+    }
+
+    fn move_to(&mut self, point: [f64; 3]) {
         let speed = self.settings.travel_speed * 60.;
         let mut to = point;
         let Some((hop, lift)) = self.now.pending.take() else {
@@ -1002,11 +1007,10 @@ impl<'a> Printer<'a> {
                 to[2] = self.now.at[2];
                 self.now.at = to;
                 self.now.known = true;
-                self.accelerate_travel(short);
                 self.commands.push(Command::Travel { to, axes: Axes::Xy, speed });
                 return;
             }
-            self.go(to, short, None);
+            self.go(to);
             return;
         };
         let top = hop + self.now.at[2];
@@ -1016,16 +1020,13 @@ impl<'a> Printer<'a> {
         }
         let delta: [f64; 3] = std::array::from_fn(|i| to[i] - self.now.at[i]);
         let across = Vec2d::new(delta[0], delta[1]);
-        let mut first = None;
         if delta[2] > 0. && across.norm() != 0. {
             match lift {
                 Lift::Spiral if self.now.known => {
                     let radius = delta[2] / (2. * PI * SLOPE.atan());
                     let side = across.normalized() * radius;
                     let turns = [[-side.y, side.x], [side.y, -side.x]];
-                    let center = turns.into_iter().find(|&center| self.fits(center, radius));
-                    // The acceleration changes before either of them.
-                    match center {
+                    match turns.into_iter().find(|&center| self.fits(center, radius)) {
                         Some(center) => self.spiral(to[2], center),
                         None => self.move_z(to[2]),
                     }
@@ -1034,29 +1035,26 @@ impl<'a> Printer<'a> {
                     let run = across.normalized() * delta[2];
                     let run = [run.x, run.y].map(|v| v / SLOPE.tan());
                     let [x, y, z] = self.now.at;
-                    first = Some([run[0] + x, run[1] + y, delta[2] + z]);
+                    let to = [run[0] + x, run[1] + y, delta[2] + z];
+                    self.commands.push(Command::Travel { to, axes: Axes::Xyz, speed });
                 }
                 Lift::Normal => self.move_z(to[2]),
                 _ => {}
             }
         }
-        self.go(to, short, first);
+        self.go(to);
     }
 
-    /// Moves in a straight line, or through a point. Where the nozzle is unknown, Z is last.
-    fn go(&mut self, to: [f64; 3], short: bool, through: Option<[f64; 3]>) {
+    /// In a straight line, or first above the point if the nozzle is anywhere.
+    fn go(&mut self, to: [f64; 3]) {
         let speed = self.settings.travel_speed * 60.;
-        let known = std::mem::replace(&mut self.now.known, true);
-        self.accelerate_travel(short);
-        if let Some(to) = through {
-            self.commands.push(Command::Travel { to, axes: Axes::Xyz, speed });
-        }
-        let z = std::mem::replace(&mut self.now.at, to)[2];
-        if known {
+        if std::mem::replace(&mut self.now.known, true) {
+            self.now.at = to;
             self.commands.push(Command::Travel { to, axes: Axes::Xyz, speed });
         } else {
-            self.commands.push(Command::Travel { to: [to[0], to[1], z], axes: Axes::Xy, speed });
-            self.commands.push(Command::Travel { to, axes: Axes::Z, speed });
+            [self.now.at[0], self.now.at[1], _] = to;
+            self.commands.push(Command::Travel { to: self.now.at, axes: Axes::Xy, speed });
+            self.move_z(to[2]);
         }
     }
 }
