@@ -15,6 +15,9 @@ pub struct JobSettings {
     pub thermal: ThermalSettings,
     pub fan: FanSettings,
     pub auxiliary_fan: Option<AuxiliaryFanSettings>,
+    /// Studio's degree of overhang from which the part fan turns up, 1 to 5, or 0 for all outer
+    /// walls. Only the slowdown for cooling reads it, not the fan.
+    pub overhang_fan: Option<u8>,
     pub slowdown: crate::SlowdownSettings,
     pub lifecycle: LifecycleSettings,
     pub approach: ApproachSettings,

@@ -2191,6 +2191,7 @@ impl Slicer {
             let pace = native::Pace {
                 speed: planning.machine.speed,
                 slowdown: planning.job.slowdown,
+                overhang_fan: planning.job.overhang_fan,
                 extrusion: planning.machine.extrusion,
             }
             .build(&route, &script);

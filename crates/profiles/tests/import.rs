@@ -169,7 +169,7 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
         ("filament",json!({"name":"PLA","filament_type":["PLA"],"filament_density":["1.26"],"filament_id":"DemoPLA","filament_vendor":["Demo"],"filament_max_volumetric_speed":["8.75"],"filament_flow_ratio":"0.99",
             "filament_z_hop":["0.3"],"filament_z_hop_types":["nil"],"filament_wipe":["nil"],
             "filament_wipe_distance":["1.75"],"filament_retract_before_wipe":["25%"],
-            "filament_retraction_length":["0.42"],"filament_metal_stickiness":["Low"],"filament_retract_when_changing_layer":["1"],"fan_max_speed":"87%","nozzle_temperature":["215"],"hot_plate_temp":["55"]})),
+            "filament_retraction_length":["0.42"],"filament_metal_stickiness":["Low"],"filament_retract_when_changing_layer":["1"],"fan_max_speed":"87%","overhang_fan_threshold":["25%"],"nozzle_temperature":["215"],"hot_plate_temp":["55"]})),
         ("filament",json!({"name":"PETG","filament_type":"PETG","filament_retraction_length":["nil"],"filament_metal_stickiness":["High"],"filament_diameter":"2.85"})),
     ]);
     assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
@@ -194,6 +194,8 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert!(printer.meta.unsupported.iter().any(|k| &**k == "custom_option"));
     assert_eq!(r.processes_for(&job.printer).count(), 1);
     assert_eq!(r.materials[&job.materials[0]].data.fan_max_percent, Some(87));
+    assert_eq!(pla.overhang_fan, Some(2));
+    assert_eq!(r.materials[&id("PETG")].data.overhang_fan, Some(5), "Studio's default is 95%");
     let a = r.resolve(&job).unwrap();
     assert_eq!(
         a.options.planning.hop,

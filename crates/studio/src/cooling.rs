@@ -21,8 +21,8 @@ pub struct Settings {
     /// `slow_down_min_speed`, in mm/s. Zero for any.
     pub slowest: f32,
     /// `overhang_fan_threshold`, with `enable_overhang_bridge_fan`: the fan turns up for paths
-    /// that overhang at least as much, and for bridges.
-    pub overhang_fan: Option<i32>,
+    /// that overhang at least as much, and for bridges. Zero is for all outer walls.
+    pub overhang_fan: Option<u8>,
 }
 
 /// The part fan after the first layers: `change_extruder_set_fan()`, for filaments that keep it
@@ -148,10 +148,8 @@ impl Editor {
                     path = None;
                     continue;
                 }
-                Command::Speed { speed, pace, overhang } => {
-                    let fan = pace == Pace::Bridge
-                        || (pace != Pace::Wipe && settings.overhang_fan.is_some_and(|least| overhang >= least));
-                    let fan = fan && settings.overhang_fan.is_some();
+                Command::Speed { speed, pace, overhang, outer } => {
+                    let fan = settings.turns_fan_up(pace, overhang, outer);
                     lines.extend(fan.then_some(Timed::MARK));
                     let ends = !matches!(pace, Pace::Bridge | Pace::Wipe);
                     marks_at_end = usize::from(ends) + usize::from(fan);
@@ -237,6 +235,15 @@ impl Editor {
 }
 
 impl Settings {
+    /// `_extrude()`: whether `;_OVERHANG_FAN_START` is before a path.
+    fn turns_fan_up(&self, pace: Pace, overhang: i32, outer: bool) -> bool {
+        self.overhang_fan.is_some_and(|least| match pace {
+            Pace::Wipe => false,
+            Pace::Bridge => true,
+            _ => overhang >= i32::from(least).max(1) || (least == 0 && outer),
+        })
+    }
+
     /// `calculate_layer_slowdown()`: returns the time that the layer takes.
     fn slow_down(&self, lines: &mut [Timed]) -> f32 {
         let Self { layer_time, slowest, .. } = *self;
@@ -421,4 +428,28 @@ fn feed_to_stretch(paths: &[Timed], mut slowest: f32, by: f32) -> f32 {
         slowest = feed;
     }
     feed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fan_turns_up_from_the_threshold() {
+        let up = |overhang_fan, pace, overhang, outer| {
+            Settings { layer_time: 4., slowest: 20., overhang_fan }.turns_fan_up(pace, overhang, outer)
+        };
+        for pace in [Pace::Adjustable, Pace::Fixed, Pace::Marked] {
+            assert!(up(Some(3), pace, 3, false));
+            assert!(!up(Some(3), pace, 2, true));
+            assert!(!up(None, pace, 5, true));
+            // 0% is for outer walls, and otherwise like 10%.
+            assert!(up(Some(0), pace, 0, true));
+            assert!(!up(Some(0), pace, 0, false));
+            assert!(up(Some(0), pace, 1, false));
+        }
+        assert!(up(Some(5), Pace::Bridge, 0, false));
+        assert!(!up(None, Pace::Bridge, 0, false));
+        assert!(!up(Some(0), Pace::Wipe, 5, true));
+    }
 }

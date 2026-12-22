@@ -289,6 +289,7 @@ impl Registry {
             max_percent: m.fan_max_percent.unwrap_or(100),
             threshold_ms: m.fan_threshold_ms.unwrap_or(0),
         };
+        settings.overhang_fan = m.overhang_fan;
         let x1c = job.single_x1c(config);
         settings.slowdown = slicer::SlowdownSettings {
             at_floor: if x1c {

@@ -133,8 +133,9 @@ pub enum Command {
     SlowStart,
     SlowEnd,
     Acceleration(u32),
-    /// In mm/min, for the lines that follow, with their `get_overhang_degree()`.
-    Speed { speed: f64, pace: Pace, overhang: i32 },
+    /// In mm/min, for the lines that follow, with their `get_overhang_degree()` and whether they
+    /// are an external perimeter.
+    Speed { speed: f64, pace: Pace, overhang: i32, outer: bool },
     /// Moves along the given axes only.
     Travel { to: [f64; 3], axes: Axes, speed: f64 },
     /// One turn around the center, given from the start.
@@ -158,7 +159,9 @@ impl Hash for Command {
             Self::Role(role) => role.hash(h),
             Self::Width(mm) | Self::Height(mm) => mm.to_bits().hash(h),
             Self::Acceleration(a) => a.hash(h),
-            Self::Speed { speed, pace, overhang } => (speed.to_bits(), pace, overhang).hash(h),
+            Self::Speed { speed, pace, overhang, outer } => {
+                (speed.to_bits(), pace, overhang, outer).hash(h)
+            }
             Self::Travel { to: [x, y, z], axes, speed } => {
                 axes.hash(h);
                 bits(&[x, y, z, speed], h);
@@ -674,7 +677,8 @@ impl<'a> Printer<'a> {
             _ => Pace::Marked,
         };
         let overhang = if path.role.is_perimeter() { path.overhang_degree as i32 } else { 0 };
-        self.commands.push(Command::Speed { speed: self.speed, pace, overhang });
+        let outer = path.role == Role::ExternalPerimeter;
+        self.commands.push(Command::Speed { speed: self.speed, pace, overhang, outer });
         let per_mm = filament * path.mm3_per_mm;
         let points = &path.polyline.points;
         let straight = |from: usize, to: usize| (from + 1..=to).map(|i| (i, None));
@@ -890,7 +894,8 @@ impl<'a> Printer<'a> {
             distance = if distance < EPSILON { EPSILON } else { distance };
         }
         self.commands.push(Command::WipeStart);
-        self.commands.push(Command::Speed { speed: self.speed, pace: Pace::Wipe, overhang: 0 });
+        let speed = self.speed;
+        self.commands.push(Command::Speed { speed, pace: Pace::Wipe, overhang: 0, outer: false });
         for l in line.lines() {
             let amount = length * (l.length() / distance) * WIPED;
             let to = self.place(l.b);

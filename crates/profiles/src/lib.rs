@@ -186,6 +186,8 @@ pub struct MaterialProfile {
     pub min_print_mm_s: Option<u32>,
     pub fan_min_percent: Option<u32>,
     pub fan_max_percent: Option<u32>,
+    /// Studio's degree of overhang from which the fan turns up.
+    pub overhang_fan: Option<u8>,
     pub retract_distance_um: Option<u32>,
     pub retract_speed_mm_s: Option<u32>,
     pub retract_min_travel_um: Option<u32>,

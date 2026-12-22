@@ -337,6 +337,22 @@ impl Reader<'_> {
         })
     }
 
+    /// `overhang_fan_threshold` by its place in Studio's list, and its default.
+    fn overhang_fan(&mut self) -> Option<u8> {
+        if self.flag("enable_overhang_bridge_fan") == Some(false) {
+            return None;
+        }
+        Some(match self.text("overhang_fan_threshold", 0).as_deref() {
+            Some("0%") => 0,
+            // Studio reads the 5% of old profiles as 10%.
+            Some("5%" | "10%") => 1,
+            Some("25%") => 2,
+            Some("50%") => 3,
+            Some("75%") => 4,
+            _ => 5,
+        })
+    }
+
     pub(super) fn material(&mut self) -> Result<MaterialProfile, String> {
         for (field, key) in [
             (FirstNozzle, "nozzle_temperature_initial_layer"),
@@ -463,6 +479,7 @@ impl Reader<'_> {
             min_print_mm_s: self.number("slow_down_min_speed", i, 1.)?.filter(|v| *v > 0),
             fan_min_percent,
             fan_max_percent,
+            overhang_fan: self.overhang_fan(),
             retract_distance_um: self.number("filament_retraction_length", i, 1000.)?,
             retract_speed_mm_s: self
                 .number("filament_retraction_speed", i, 1.)?
