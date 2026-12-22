@@ -477,7 +477,7 @@ pub(crate) fn follows(source: &[Point], fitted: &[Point], tolerance: f64) -> boo
 
 pub(super) fn fit(path: &GapPath, tolerance: u32) -> GapPath {
     if tolerance == 0
-        || path.thin_wall
+        || path.fill == crate::Fill::ThinWall
         || path.from_loop
         || path.points.len() < 3
         || path
@@ -526,7 +526,7 @@ pub(super) fn fit(path: &GapPath, tolerance: u32) -> GapPath {
         equal_width_breaks,
         points,
         widths_um,
-        thin_wall: path.thin_wall,
+        fill: path.fill,
         from_loop: path.from_loop,
     };
     fitted.reverse();
@@ -728,7 +728,7 @@ mod tests {
         let mut path = GapPath {
             points: vec![[0, 0], [500, 0], [1000, 0], [1500, 0], [2000, 0]],
             widths_um: vec![300, 300, 450, 450],
-            thin_wall: false,
+            fill: crate::Fill::Gap,
             from_loop: false,
             equal_width_breaks: vec![],
         };
@@ -743,9 +743,9 @@ mod tests {
         assert_eq!(same.points, fitted.points);
         assert_eq!(same.widths_um, [300, 300]);
         assert_eq!(same.equal_width_breaks, [1]);
-        path.thin_wall = true;
+        path.fill = crate::Fill::ThinWall;
         assert_eq!(fit(&path, 12), path);
-        path.thin_wall = false;
+        path.fill = crate::Fill::Gap;
         path.from_loop = true;
         assert_eq!(fit(&path, 12), path);
     }
@@ -756,7 +756,7 @@ mod tests {
         let path = GapPath {
             points: vec![[0, 0], [1000, 0], [1003, 3], [1006, 0]],
             widths_um: vec![300, 450, 450],
-            thin_wall: false,
+            fill: crate::Fill::Gap,
             from_loop: false,
             equal_width_breaks: vec![],
         };

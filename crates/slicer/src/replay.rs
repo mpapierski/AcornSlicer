@@ -13,6 +13,7 @@ use std::hash::{Hash, Hasher};
 mod controller;
 pub mod coverage;
 pub use controller::{ControllerAudit, Observed as ControllerWords};
+mod body;
 mod flow;
 mod transfers;
 pub use transfers::TransferAudit;
@@ -264,10 +265,17 @@ impl Checks {
 // replays at full precision from the nearest cached entry state.
 #[derive(Hash)]
 enum SampleKind {
+    /// Does not move anything.
     Comment,
     Acceleration,
+    /// Only sets the feed of the lines after it.
+    Feed,
     Spatial,
     Filament,
+    Arc {
+        center_nm: [i64; 2],
+        clockwise: bool,
+    },
 }
 #[derive(Hash)]
 struct Sample {
@@ -344,12 +352,27 @@ impl Stage for Replay {
                     notes.push((i, Severity::Unknown, "Arc length unavailable".into()));
                     None
                 }
-                Instruction::Empty | Instruction::Control(language::Control::SharedAcceleration(_)) => {
+                Instruction::Arc { arc, motion: _ } if arc.turns == 1 => {
+                    let start = xyz(&step.before);
+                    let center = arc.center_offset.map(nm);
+                    start.map(|[x, y, _]| Sample {
+                        kind: SampleKind::Arc {
+                            center_nm: [x + center[0], y + center[1]],
+                            clockwise: arc.clockwise,
+                        },
+                        xyz_nm: xyz(&state),
+                        delta_nm: step.delta_e.map(nm),
+                        feed_milli: state.feed.map(|v| (v * 1000.).round() as i64),
+                    })
+                }
+                Instruction::Empty
+                | Instruction::Plane(17)
+                | Instruction::Control(language::Control::SharedAcceleration(_)) => {
                     Some(Sample {
-                        kind: if matches!(instruction, Instruction::Empty) {
-                            SampleKind::Comment
-                        } else {
+                        kind: if matches!(instruction, Instruction::Control(_)) {
                             SampleKind::Acceleration
+                        } else {
+                            SampleKind::Comment
                         },
                         xyz_nm: xyz(&state),
                         delta_nm: Some(0),
@@ -359,8 +382,10 @@ impl Stage for Replay {
                 Instruction::Linear { motion, .. } => Some(Sample {
                     kind: if motion.xyz.iter().any(Option::is_some) {
                         SampleKind::Spatial
-                    } else {
+                    } else if motion.e.is_some() {
                         SampleKind::Filament
+                    } else {
+                        SampleKind::Feed
                     },
                     xyz_nm: xyz(&state),
                     delta_nm: step.delta_e.map(nm),
@@ -475,6 +500,35 @@ impl Check {
         let [u, v] = self.firmware.origin_um;
         let [a, b] = self.firmware.tool_offset_um;
         [(x + u - a) * 1000, (y + v - b) * 1000, z * 1000]
+    }
+
+    /// E with six decimals, which carries its rounding error to the next deposit, and the feed
+    /// that keeps it within the flow limit.
+    fn encoded(
+        &self,
+        start: Option<[i64; 3]>,
+        end: [i64; 3],
+        mut feed: f64,
+        length_mm: f64,
+        mapping: &FilamentMapping,
+        residual: &mut f64,
+    ) -> (i64, f64) {
+        let exact = length_mm + *residual;
+        let rounded = nm(exact);
+        *residual = exact - rounded as f64 / 1e6;
+        if let Some(start) = start
+            && rounded > 0
+        {
+            let d = (0..3)
+                .map(|i| (end[i].abs_diff(start[i]) / 1000) as f64)
+                .map(|x| x * x)
+                .sum::<f64>()
+                .sqrt()
+                / 1000.;
+            let max_e = mapping.length_mm(f64::from(self.max_flow_hundredths) / 100.);
+            feed = feed.min(max_e * d / (rounded as f64 / 1e6));
+        }
+        (rounded, feed)
     }
 
     // Check axis words as well as endpoints. A diagonal move straight to the
@@ -622,6 +676,7 @@ impl Stage for Check {
         let mut line = 0;
         let mut residual = 0.;
         let mut last_body = None;
+        let terse = job.body.notation.is_terse();
         for block in blocks.iter() {
             out.starts.push(line);
             for (relative, severity, msg) in &block.notes {
@@ -761,63 +816,64 @@ impl Stage for Check {
                     match sample.as_ref().map(|s| &s.kind) {
                         Some(SampleKind::Comment) => continue,
                         Some(SampleKind::Acceleration) if self.has_acceleration => continue,
+                        Some(SampleKind::Feed) if terse => continue,
                         _ => (),
                     }
                     last_body = Some(at);
-                    let Some(&command) = job.body.steps.get(out.checked_commands) else {
+                    // An arc covers all commands up to its end.
+                    let arc = sample.as_ref().filter(|s| matches!(s.kind, SampleKind::Arc { .. }));
+                    let mut expected = None;
+                    let mut material = 0.;
+                    while let Some(&command) = job.body.steps.get(out.checked_commands) {
+                        out.checked_commands += 1;
+                        let filament = |sign: i64, nm: u64| sign * nm as i64;
+                        let (delta, feed) = match command {
+                            Command::Extrude {
+                                to,
+                                volume_mm3,
+                                feed_mm_s,
+                            } => {
+                                let end = self.machine(to);
+                                let start = expected_at.replace(end);
+                                out.checked_moves += 1;
+                                material += mapping.length_mm(volume_mm3);
+                                if terse {
+                                    ((material * 1e5).round() as i64 * 10, feed_mm_s)
+                                } else {
+                                    self.encoded(start, end, feed_mm_s, material, mapping, &mut residual)
+                                }
+                            }
+                            Command::Wipe {
+                                to,
+                                feed_mm_s,
+                                distance_nm,
+                            } => {
+                                expected_at = Some(self.machine(to));
+                                out.checked_moves += 1;
+                                (filament(-1, distance_nm), feed_mm_s)
+                            }
+                            Command::Travel { to, feed_mm_s } => {
+                                expected_at = Some(self.machine(to));
+                                out.checked_moves += 1;
+                                (0, feed_mm_s)
+                            }
+                            Command::Retract {
+                                distance_nm,
+                                speed_mm_s,
+                            } => (filament(-1, distance_nm), f64::from(speed_mm_s)),
+                            Command::Prime {
+                                distance_nm,
+                                speed_mm_s,
+                            } => (filament(1, distance_nm), f64::from(speed_mm_s)),
+                        };
+                        expected = Some((delta, feed));
+                        if arc.is_none_or(|arc| arc.xyz_nm == expected_at) {
+                            break;
+                        }
+                    }
+                    let Some((delta, feed)) = expected else {
                         out.note(at, Severity::Error, "Extra body instruction");
                         continue;
-                    };
-                    out.checked_commands += 1;
-                    let (delta, feed) = match command {
-                        Command::Extrude {
-                            to,
-                            volume_mm3,
-                            feed_mm_s,
-                        } => {
-                            let end = self.machine(to);
-                            let start = expected_at.replace(end);
-                            out.checked_moves += 1;
-                            let exact = mapping.length_mm(volume_mm3) + residual;
-                            let rounded = nm(exact);
-                            residual = exact - rounded as f64 / 1e6;
-                            let mut feed = feed_mm_s;
-                            if let Some(start) = start
-                                && rounded > 0
-                            {
-                                let d = (0..3)
-                                    .map(|i| (end[i].abs_diff(start[i]) / 1000) as f64)
-                                    .map(|x| x * x)
-                                    .sum::<f64>()
-                                    .sqrt()
-                                    / 1000.;
-                                let max_e = mapping.length_mm(f64::from(self.max_flow_hundredths) / 100.);
-                                feed = feed.min(max_e * d / (rounded as f64 / 1e6));
-                            }
-                            (rounded, feed)
-                        }
-                        Command::Wipe {
-                            to,
-                            feed_mm_s,
-                            distance_um,
-                        } => {
-                            expected_at = Some(self.machine(to));
-                            out.checked_moves += 1;
-                            (-i64::from(distance_um) * 1000, feed_mm_s)
-                        }
-                        Command::Travel { to, feed_mm_s } => {
-                            expected_at = Some(self.machine(to));
-                            out.checked_moves += 1;
-                            (0, feed_mm_s)
-                        }
-                        Command::Retract {
-                            distance_um,
-                            speed_mm_s,
-                        } => (-(distance_um as i64) * 1000, f64::from(speed_mm_s)),
-                        Command::Prime {
-                            distance_um,
-                            speed_mm_s,
-                        } => (distance_um as i64 * 1000, f64::from(speed_mm_s)),
                     };
                     let Some(actual) = sample else {
                         out.note(at, Severity::Error, "Expected a linear body command");
@@ -833,7 +889,16 @@ impl Stage for Check {
                             "Filament displacement differs from planned E",
                         )
                     }
-                    if actual.feed_milli != Some((feed * 60000.).floor() as i64) {
+                    let milli = feed * 60000.;
+                    let as_planned = |feed: i64| {
+                        if terse {
+                            // Studio leaves out a feed in the same whole mm/min as the last.
+                            feed / 1000 == milli.round() as i64 / 1000
+                        } else {
+                            feed == milli.floor() as i64
+                        }
+                    };
+                    if !actual.feed_milli.is_some_and(as_planned) {
                         out.note(at, Severity::Error, "Feed differs from planned limit")
                     }
                 }
@@ -894,7 +959,7 @@ impl Plan {
             .map_items(Parse);
         let replay = parse.scan_items(State::new(dialect), Replay, |block| block.after);
         let listing = self.gcode.zip(&replay);
-        let body = listing.derive("Body replay", flow::body);
+        let body = listing.zip(&self.print).derive("Body replay", body::expand);
         let flow = self
             .flow_geometry
             .zip(&body)
@@ -905,12 +970,12 @@ impl Plan {
             let check = body
                 .zip(&self.deposits)
                 .zip(&t.decisions.zip(&t.routes))
-                .then(transfers::Audit::from(&self.planning));
+                .then(transfers::Audit::new(&self.planning, t.native));
             let mut keys = vec![RetractDistance, RetractSpeed, MinTravel, HopHeight];
             if self.planning.hop.height_um > 0 {
                 keys.extend([HopAbove, HopBelow]);
             }
-            if t.wipes.is_some() {
+            if t.wipes.is_some() || t.native {
                 keys.extend([WipeDistance, BeforeWipe]);
             }
             self.reads.bind(&check.node, keys);

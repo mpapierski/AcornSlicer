@@ -291,7 +291,7 @@ mod tests {
 
     fn gap(points: Segment) -> GapPath {
         GapPath {
-            thin_wall: false,
+            fill: crate::Fill::Gap,
             from_loop: false,
             equal_width_breaks: vec![],
             points: points.to_vec(),

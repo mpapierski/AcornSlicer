@@ -157,6 +157,39 @@ impl Stage for Slowdown {
     }
 }
 
+type SpeedPair = (Artifact<SpeedPlan>, Artifact<SpeedPlan>);
+/// The motion of paths whose speeds were reduced for cooling before this point.
+#[derive(Hash)]
+pub(crate) struct Reduced {
+    pub junction_deviation_um: u32,
+}
+impl Stage for Reduced {
+    /// The speeds before and after the reduction.
+    type Input = (
+        Artifact<(Artifact<MotionLimits>, Artifact<SpeedPair>)>,
+        Artifact<Vec<usize>>,
+    );
+    type Output = KinematicPlan;
+    const NAME: &'static str = "Cooled motion";
+    fn settings(&self) -> String {
+        Kinematics { junction_deviation_um: self.junction_deviation_um }.settings()
+    }
+    fn run(&self, (input, stops): &Self::Input) -> Result<KinematicPlan> {
+        let (limits, speeds) = &**input;
+        let (printed, cooled) = &**speeds;
+        let mut plan = Kinematics { junction_deviation_um: self.junction_deviation_um }
+            .solve(limits, cooled, stops, None)?;
+        let slower = printed.iter().zip(cooled.iter()).filter(|(printed, cooled)| {
+            cooled.flow_mm3_s > 0. && cooled.actual_mm_s < printed.actual_mm_s
+        });
+        plan.slowed_moves = slower.count();
+        Ok(plan)
+    }
+    fn bytes(p: &KinematicPlan) -> usize {
+        Kinematics::bytes(p)
+    }
+}
+
 /// Keep the timing reduction separate so fan edits never scan the motion body.
 #[derive(Clone, Debug, Hash)]
 pub struct LayerTime {

@@ -258,6 +258,7 @@ impl AccelerationBranch {
         placements: &Port<Vec<crate::Placement>>,
         print: &Port<PrintPlan>,
         transfers: &Port<crate::TransferPlan>,
+        native: Option<&Port<crate::native::Moves>>,
     ) -> Option<Self> {
         let rates = settings.acceleration;
         if rates.default == 0 {
@@ -274,6 +275,10 @@ impl AccelerationBranch {
             );
             print.zip(&placements.zip(&local)).then(Locate)
         };
+        if let Some(moves) = native {
+            let plan = moves.select("Acceleration", |m| &m.acceleration);
+            return Some(Self { exposed, plan });
+        }
         let plan = print.zip(transfers).zip(&exposed).then(Select {
             rates,
             ceiling: settings.profile.controller.map_or(u32::MAX, |m| m.print_mm_s2),

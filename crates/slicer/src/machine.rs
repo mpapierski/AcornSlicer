@@ -64,6 +64,8 @@ pub struct SpeedSettings {
     /// Zero disables Classic gap fill.
     pub gap_mm_s: u32,
     pub skin_mm_s: u32,
+    /// None prints top surfaces like the other skins.
+    pub top_mm_s: Option<u32>,
     pub bridge_mm_s: u32,
     /// Process speed controls for the four partial overhang bands.
     /// A zero entry inherits the ordinary wall speed.
@@ -73,6 +75,9 @@ pub struct SpeedSettings {
     pub travel_mm_s: u32,
     /// Hundredths of a cubic millimetre per second.
     pub max_flow_hundredths: u32,
+    /// How fast a wall may speed up after an overhang: thousandths of mm/s for each square
+    /// millimetre behind it. Zero changes the speed at once.
+    pub smooth_coefficient_milli: u32,
 }
 impl Default for SpeedSettings {
     fn default() -> Self {
@@ -84,17 +89,19 @@ impl Default for SpeedSettings {
             infill_mm_s: 80,
             gap_mm_s: 80,
             skin_mm_s: 35,
+            top_mm_s: None,
             vertical_shell: ShellSpeed::Absolute(28),
             bridge_mm_s: 25,
             overhang_wall_mm_s: None,
             overhang_bands_mm_s: [0; 4],
             travel_mm_s: 150,
             max_flow_hundredths: 1200,
+            smooth_coefficient_milli: 0,
         }
     }
 }
 impl SpeedSettings {
-    fn requested(self, d: &FlowDemand) -> u32 {
+    pub(crate) fn requested(self, d: &FlowDemand) -> u32 {
         let regular = match d.kind {
             MoveKind::Travel => return self.travel_mm_s,
             MoveKind::Wall { depth: 0 } | MoveKind::OverhangWall { depth: 0, .. } => self.wall_mm_s,
@@ -102,10 +109,13 @@ impl SpeedSettings {
                 self.inner_wall_mm_s.unwrap_or(self.wall_mm_s)
             }
             MoveKind::Line(Fill::Bridge | Fill::InternalBridge) => self.bridge_mm_s,
+            // Only used where the first layer has no speed of its own.
+            MoveKind::Line(Fill::Brim) => self.wall_mm_s,
             MoveKind::Line(Fill::Gap) => self.gap_mm_s,
             MoveKind::Line(Fill::ThinWall) => self.wall_mm_s,
             MoveKind::Line(Fill::Sparse) => self.infill_mm_s,
-            MoveKind::Line(Fill::Bottom | Fill::Top | Fill::Solid) => self.skin_mm_s,
+            MoveKind::Line(Fill::Top) => self.top_mm_s.unwrap_or(self.skin_mm_s),
+            MoveKind::Line(Fill::Bottom | Fill::Solid) => self.skin_mm_s,
             MoveKind::Line(Fill::VerticalShell) => self.vertical_shell.resolve(self.skin_mm_s),
             MoveKind::Line(Fill::FloatingShell) => self.bridge_mm_s,
         };
@@ -214,7 +224,7 @@ impl Stage for Deposition {
         )
     }
     fn run(&self, (plan, fits): &Self::Input) -> Result<ExtrusionPlan> {
-        let mut rows = fits.as_ref().map(crate::fitted::deposits);
+        let mut sections = crate::fitted::Sections::new(fits);
         if self.multiplier_permille == 0 {
             return Err("Extrusion multiplier must be positive".into());
         }
@@ -225,7 +235,12 @@ impl Stage for Deposition {
         for (from, m) in plan.segments() {
             let length_mm = xy_um(from, m.to).hypot(from[2].abs_diff(m.to[2]) as f64) / 1000.;
             use crate::bridge::ExternalFlow;
-            let fitted = crate::fitted::dimensions(&mut rows, m, self.shape, self.external)?;
+            let multiplier = f64::from(self.multiplier_permille) / 1000.;
+            let section = sections.next(m, self.shape, self.external)?;
+            let (fitted, exact) = match section {
+                crate::fitted::Section::Bead(fitted) => (fitted, None),
+                crate::fitted::Section::Exact(strand) => (None, Some(strand)),
+            };
             let strand = match m.kind {
                 MoveKind::Line(Fill::InternalBridge) => ExternalFlow::Round,
                 MoveKind::Line(Fill::Bridge) | MoveKind::OverhangWall { .. } => self.external,
@@ -233,7 +248,9 @@ impl Stage for Deposition {
             };
             let area_mm2 = if m.kind == MoveKind::Travel {
                 0.
-            } else if matches!(m.kind, MoveKind::Line(Fill::Gap | Fill::ThinWall)) {
+            } else if let Some(strand) = exact {
+                strand.mm3_per_mm * multiplier
+            } else if matches!(m.kind, MoveKind::Line(Fill::Brim | Fill::Gap | Fill::ThinWall)) {
                 // Studio Flow::mm3_per_mm uses height × centre spacing.
                 // A medial-axis taper can be narrower than the layer. The
                 // minimum nominal line width still applies to fixed tracks.
@@ -243,7 +260,7 @@ impl Stage for Deposition {
                         "Variable-width extrusion requires positive spacing and height".into(),
                     );
                 }
-                pitch * f64::from(m.height_um) / 1e6 * f64::from(self.multiplier_permille) / 1000.
+                pitch * f64::from(m.height_um) / 1e6 * multiplier
             } else {
                 let area = match strand {
                     ExternalFlow::Round => {
@@ -267,9 +284,10 @@ impl Stage for Deposition {
                         supported * (f64::from(ratio) / 1000.)
                     }
                 };
-                area * f64::from(self.multiplier_permille) / 1000.
+                area * multiplier
             };
-            let volume_mm3 = area_mm2 * length_mm;
+            let volume_mm3 =
+                exact.map_or(area_mm2 * length_mm, |strand| strand.volume_mm3 * multiplier);
             // Compensate for lost low bits when summing in execution order.
             // Reordering the same deposits should preserve the usage key.
             let total = volumes.total_mm3;
@@ -291,7 +309,7 @@ impl Stage for Deposition {
                 area_mm2,
             });
         }
-        if rows.is_some_and(|mut rows| rows.next().is_some()) {
+        if !sections.is_finished() {
             return Err("Extra extrusion fit".into());
         }
         volumes.total_mm3 += correction;
@@ -408,7 +426,7 @@ impl Stage for SpeedSettings {
     fn settings(&self) -> String {
         let auto = |speed: Option<u32>| speed.map_or_else(|| "auto".to_owned(), |v| v.to_string());
         format!(
-            "First layer {} · first bottom {} · outer {} · inner {} · infill {} · gaps {} · skins {} · vertical shells {} · bridges {} · wall bands {:?} · unsupported walls {} · travel {} mm/s · max {} mm³/s",
+            "First layer {} · first bottom {} · outer {} · inner {} · infill {} · gaps {} · skins {} · top {} · vertical shells {} · bridges {} · wall bands {:?} · unsupported walls {} · travel {} mm/s · max {} mm³/s",
             auto(self.first_layer_mm_s),
             auto(self.first_fill_mm_s),
             self.wall_mm_s,
@@ -416,6 +434,7 @@ impl Stage for SpeedSettings {
             self.infill_mm_s,
             self.gap_mm_s,
             self.skin_mm_s,
+            self.top_mm_s.unwrap_or(self.skin_mm_s),
             self.vertical_shell,
             self.bridge_mm_s,
             self.overhang_bands_mm_s,
@@ -451,39 +470,44 @@ impl Stage for FeatureRates {
     fn run(&self, (features, links): &Self::Input) -> Result<SpeedPlan> {
         let (demand, overhangs) = &**features;
         let mut rates = self.0.rates(demand, overhangs)?;
-        // GCode::extrude_multi_path keeps the top feed on zero-flow
-        // legs. Honor both neighbouring flow caps and the travel limit.
-        for &i in links.iter() {
-            let Some([a, leg, b]) = i
-                .checked_sub(1)
-                .and_then(|j| demand.get(j..))
-                .and_then(|slice| slice.first_chunk::<3>())
-            else {
-                return Err("Missing row around top link".into());
-            };
-            if a.kind != MoveKind::Line(Fill::Top)
-                || b.kind != a.kind
-                || leg.kind != MoveKind::Travel
-                || leg.area_mm2 != 0.
-            {
-                return Err("Invalid zero-flow top link".into());
-            }
-            let (before, after) = (rates[i - 1], rates[i + 1]);
-            let link = &mut rates[i];
-            link.requested_mm_s = link
-                .requested_mm_s
-                .min(before.requested_mm_s)
-                .min(after.requested_mm_s);
-            link.actual_mm_s = link
-                .actual_mm_s
-                .min(before.actual_mm_s)
-                .min(after.actual_mm_s);
-        }
+        slow_links(&mut rates, demand, links)?;
         Ok(rates)
     }
     fn bytes(p: &SpeedPlan) -> usize {
         SpeedSettings::bytes(p)
     }
+}
+
+/// GCode::extrude_multi_path keeps the top feed on zero-flow
+/// legs. Honor both neighbouring flow caps and the travel limit.
+fn slow_links(rates: &mut SpeedPlan, demand: &[FlowDemand], links: &[usize]) -> Result<()> {
+    for &i in links {
+        let Some([a, leg, b]) = i
+            .checked_sub(1)
+            .and_then(|j| demand.get(j..))
+            .and_then(|slice| slice.first_chunk::<3>())
+        else {
+            return Err("Missing row around top link".into());
+        };
+        if a.kind != MoveKind::Line(Fill::Top)
+            || b.kind != a.kind
+            || leg.kind != MoveKind::Travel
+            || leg.area_mm2 != 0.
+        {
+            return Err("Invalid zero-flow top link".into());
+        }
+        let (before, after) = (rates[i - 1], rates[i + 1]);
+        let link = &mut rates[i];
+        link.requested_mm_s = link
+            .requested_mm_s
+            .min(before.requested_mm_s)
+            .min(after.requested_mm_s);
+        link.actual_mm_s = link
+            .actual_mm_s
+            .min(before.actual_mm_s)
+            .min(after.actual_mm_s);
+    }
+    Ok(())
 }
 
 impl SpeedSettings {
@@ -495,6 +519,7 @@ impl SpeedSettings {
             self.first_fill_mm_s.unwrap_or(self.skin_mm_s),
             self.infill_mm_s,
             self.skin_mm_s,
+            self.top_mm_s.unwrap_or(self.skin_mm_s),
             self.vertical_shell.resolve(self.skin_mm_s),
             self.bridge_mm_s,
             self.overhang_wall_mm_s.unwrap_or(self.wall_mm_s),
@@ -539,12 +564,12 @@ impl SpeedSettings {
 pub struct FilamentMove {
     pub before_move: usize,
     /// Negative retracts, positive restores the same length.
-    pub delta_um: i64,
+    pub delta_nm: i64,
     pub speed_mm_s: u32,
 }
 impl FilamentMove {
     pub(crate) fn seconds(&self) -> f64 {
-        self.delta_um.unsigned_abs() as f64 / 1000. / self.speed_mm_s as f64
+        self.delta_nm.unsigned_abs() as f64 / 1e6 / self.speed_mm_s as f64
     }
 }
 #[derive(Hash)]
@@ -564,19 +589,20 @@ impl RetractionPlan {
             .map(|i| &self.wipes[i])
     }
     pub fn pairs(&self) -> usize {
-        self.events.iter().filter(|e| e.delta_um > 0).count()
+        self.events.iter().filter(|e| e.delta_nm > 0).count()
     }
     pub(crate) fn new(events: Vec<FilamentMove>, skipped: Vec<usize>, wipes: Vec<crate::WipeMove>) -> Self {
-        let stops = Artifact::new(events.iter().map(|e| e.before_move).collect());
+        let mut stops: Vec<_> = events.iter().map(|e| e.before_move).collect();
+        stops.dedup();
         Self {
             events,
             wipes: Artifact::new(wipes),
-            stops,
+            stops: Artifact::new(stops),
             skipped,
         }
     }
 
-    /// There is at most one E-only event immediately before each XYZ move.
+    /// E-only events come immediately before their XYZ move.
     pub(crate) fn interleave<'a, T: 'a>(
         &'a self,
         moves: impl Iterator<Item = T> + 'a,
@@ -584,11 +610,11 @@ impl RetractionPlan {
     ) -> impl Iterator<Item = T> + 'a {
         let mut events = self.iter().copied().peekable();
         moves.enumerate().flat_map(move |(i, movement)| {
-            events
-                .next_if(|e| e.before_move == i)
-                .map(filament)
-                .into_iter()
-                .chain(std::iter::once(movement))
+            let mut steps = Vec::new();
+            while let Some(event) = events.next_if(|e| e.before_move == i) {
+                steps.push(filament(event));
+            }
+            steps.into_iter().chain(std::iter::once(movement))
         })
     }
 }
@@ -793,7 +819,7 @@ pub enum MachineStep<'a> {
 impl MachinePlan {
     pub fn filament_mm(&self, index: usize) -> f64 {
         if let Some(w) = self.retraction.wipe_at(index) {
-            return -f64::from(w.distance_um) / 1000.;
+            return -(w.distance_nm as f64) / 1e6;
         }
         self.filament
             .mapping

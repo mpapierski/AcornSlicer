@@ -173,8 +173,8 @@ pub(super) fn assign(
     };
     let gaps = &input.gaps;
     let ordinary = &gaps.paths[..gaps.paths.len() - gaps.top_count];
-    for (i, p) in ordinary.iter().enumerate().filter(|(_, p)| p.thin_wall) {
-        let c = candidate(line(p.fill(), i));
+    for (i, p) in ordinary.iter().enumerate().filter(|(_, p)| p.fill == crate::Fill::ThinWall) {
+        let c = candidate(line(p.fill, i));
         let thin = Thin {
             path: c,
             anchor: p.from_loop.then(|| anchor(i)).transpose()?,
@@ -264,7 +264,7 @@ pub(super) fn assign(
             add(locked(pass));
         }
     }
-    for (index, path) in ordinary.iter().enumerate().filter(|(_, p)| !p.thin_wall) {
+    for (index, path) in ordinary.iter().enumerate().filter(|(_, p)| p.fill != crate::Fill::ThinWall) {
         if path.from_loop {
             add(Entity::Loop(
                 anchor(index)?,
@@ -366,7 +366,7 @@ mod tests {
     fn open_gap_runs_recover_seed_order_before_a_shared_entry_is_chosen() {
         let gap = |widths_um: Vec<i64>| crate::GapPath {
             points: vec![[0, 0]; widths_um.len() + 1],
-            thin_wall: false,
+            fill: crate::Fill::Gap,
             from_loop: false,
             equal_width_breaks: vec![],
             widths_um,
@@ -398,7 +398,7 @@ mod tests {
             points: vec![[3000, 0], [1000, 0], [2000, -500], [2000, -1000]],
             widths_um: vec![421, 420, 420],
             equal_width_breaks: vec![2],
-            thin_wall: false,
+            fill: crate::Fill::Gap,
             from_loop: false,
         };
         let keys = |x| {

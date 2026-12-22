@@ -440,6 +440,7 @@ impl Plan {
         let progress = self
             .kinematics
             .zip(&self.retraction)
+            .zip(&self.notation)
             .then(gcode::PlanProgress);
         self.gcode = self
             .job

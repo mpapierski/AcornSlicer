@@ -100,14 +100,14 @@ fn original_gaps_own_decisions_even_after_wiping_and_lifting() {
             .moves
             .clone()
             .filter_map(|i| r.machine.retraction.wipe_at(i))
-            .map(|w| i64::from(w.distance_um))
+            .map(|w| (w.distance_nm / 1000) as i64)
             .sum();
         let stationary: i64 = r
             .machine
             .retraction
             .iter()
             .filter(|e| route.moves.contains(&e.before_move))
-            .map(|e| e.delta_um)
+            .map(|e| e.delta_nm / 1000)
             .sum();
         assert_eq!(moving - stationary, 800);
         assert!(moving > 0 && moving <= 760);

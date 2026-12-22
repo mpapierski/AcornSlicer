@@ -1,0 +1,172 @@
+//! The moves of the body, one after the other, whatever lines and arcs the listing has.
+use super::{Blocks, Gcode, Replayed, Sample, SampleKind, Section, xyz};
+use crate::PrintPlan;
+use pipeline::Artifact;
+use std::f64::consts::TAU;
+
+/// How far the points of a path may be from the arc through them: what the fit of sparse
+/// infill allows, and rounding.
+const ARC_TOLERANCE_NM: f64 = 45_000.;
+
+/// Only retain body blocks and their source positions. An edit after
+/// the last model command leaves the physical audit reusable.
+#[derive(Hash)]
+pub(super) struct Body {
+    pub blocked: bool,
+    blocks: Vec<Block>,
+}
+
+#[derive(Hash)]
+struct Block {
+    line: usize,
+    replayed: Artifact<Replayed>,
+    /// The moves that the plan has for the arcs, with the index of their line.
+    arcs: Vec<(usize, Vec<Sample>)>,
+}
+
+/// One move, or one change of the filament.
+pub(super) struct Action<'a> {
+    pub line: usize,
+    pub from: Option<[i64; 3]>,
+    pub sample: &'a Sample,
+    /// Whether the line goes on with the next move.
+    pub open: bool,
+}
+
+type Listing = (Artifact<Gcode>, Artifact<Blocks<Replayed>>);
+
+pub(super) fn expand((listing, print): &(Artifact<Listing>, Artifact<PrintPlan>)) -> Body {
+    let (code, replayed) = &**listing;
+    let mut line = 0;
+    let mut blocks = Vec::new();
+    let mut plan = Plan { print, next: 0 };
+    for block in replayed.iter() {
+        if super::section(code, line) == Section::Body {
+            let mut at = xyz(&block.before);
+            let mut arcs = Vec::new();
+            for (i, sample) in block.samples.iter().enumerate() {
+                let Some(sample) = sample else { continue };
+                match sample.kind {
+                    SampleKind::Spatial => plan.next += 1,
+                    SampleKind::Arc { center_nm, clockwise } => {
+                        arcs.push((i, plan.along(at, sample, center_nm, clockwise)));
+                    }
+                    _ => {}
+                }
+                at = sample.xyz_nm;
+            }
+            blocks.push(Block { line, replayed: block.clone(), arcs });
+        }
+        line += block.samples.len();
+    }
+    Body { blocked: !code.diagnostics.is_empty(), blocks }
+}
+
+struct Plan<'a> {
+    print: &'a PrintPlan,
+    /// The move after those of the lines so far.
+    next: usize,
+}
+
+impl Plan<'_> {
+    /// The planned moves up to the end of an arc, if all of them follow it. Otherwise a
+    /// straight move to its end, which cannot match the plan.
+    fn along(
+        &mut self,
+        from: Option<[i64; 3]>,
+        arc: &Sample,
+        [i, j]: [i64; 2],
+        clockwise: bool,
+    ) -> Vec<Sample> {
+        let points = from.and_then(|from| self.follow(from, arc.xyz_nm?, [i, j], clockwise));
+        let points = points.unwrap_or_else(|| arc.xyz_nm.map(|end| (end, 1.)).into_iter().collect());
+        self.next += points.len().max(1);
+        let total = arc.delta_nm.unwrap_or(0) as f64;
+        let mut spent = 0;
+        let sample = |(xyz, share): ([i64; 3], f64)| {
+            let until = (total * share).round() as i64;
+            Sample {
+                kind: SampleKind::Spatial,
+                xyz_nm: Some(xyz),
+                delta_nm: arc.delta_nm.map(|_| until - std::mem::replace(&mut spent, until)),
+                feed_milli: arc.feed_milli,
+            }
+        };
+        points.into_iter().map(sample).collect()
+    }
+
+    /// Ends of the moves and the shares of the turn that they complete.
+    fn follow(
+        &self,
+        from: [i64; 3],
+        end: [i64; 3],
+        [i, j]: [i64; 2],
+        clockwise: bool,
+    ) -> Option<Vec<([i64; 3], f64)>> {
+        let start = match self.next {
+            0 => self.print.start?,
+            next => self.print.moves.get(next - 1)?.to,
+        };
+        let about = |[x, y, _]: [i64; 3]| [(x - i) as f64, (y - j) as f64];
+        let angle = |[x, y]: [f64; 2]| if clockwise { -y.atan2(x) } else { y.atan2(x) };
+        let first = about(from);
+        let radius = first[0].hypot(first[1]);
+        let slack = ARC_TOLERANCE_NM / radius;
+        let mut turned = 0_f64;
+        let mut out = Vec::new();
+        for m in self.print.moves.get(self.next..)? {
+            let to: [i64; 3] = std::array::from_fn(|k| from[k] + (m.to[k] - start[k]) * 1000);
+            let at = about(to);
+            if (at[0].hypot(at[1]) - radius).abs() > ARC_TOLERANCE_NM {
+                return None;
+            }
+            let mut turn = (angle(at) - angle(first)).rem_euclid(TAU);
+            if to == end && to[..2] == from[..2] {
+                turn = TAU;
+            } else if turn > TAU - slack && turned < TAU / 2. {
+                // Beside the start.
+                turn = 0.;
+            }
+            // Points may be slightly out of step with the arc, but never go back along it.
+            if turn < turned - slack {
+                return None;
+            }
+            turned = turn.max(turned);
+            out.push((to, turned));
+            if to == end {
+                out.iter_mut().for_each(|(_, turn)| *turn /= turned);
+                return Some(out);
+            }
+        }
+        None
+    }
+}
+
+impl Body {
+    /// Everything that moves the nozzle or the filament, in order.
+    pub fn actions(&self) -> impl Iterator<Item = Action<'_>> {
+        self.blocks.iter().flat_map(|block| {
+            let mut at = xyz(&block.replayed.before);
+            let mut arcs = block.arcs.iter().peekable();
+            let samples = block.replayed.samples.iter().enumerate();
+            samples.flat_map(move |(i, sample)| {
+                let line = block.line + i;
+                let moves = match arcs.next_if(|(k, _)| *k == i) {
+                    Some((_, moves)) => moves.as_slice(),
+                    None => sample.as_slice(),
+                };
+                let count = moves.len();
+                let actions: Vec<_> = moves
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| matches!(s.kind, SampleKind::Spatial | SampleKind::Filament))
+                    .map(|(k, sample)| {
+                        let from = std::mem::replace(&mut at, sample.xyz_nm);
+                        Action { line, from, sample, open: k + 1 < count }
+                    })
+                    .collect();
+                actions
+            })
+        })
+    }
+}

@@ -1,6 +1,6 @@
 //! The build plate: objects placed on a printer bed.
 
-use crate::{Aabb, Mesh, Vec3};
+use crate::{Aabb, Mesh, ObjectFrame, UNITS_PER_MM, Vec3};
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -14,14 +14,25 @@ pub struct PlateObject {
     pub mesh: Arc<Mesh>,
     /// Bounds of `mesh` in its own coordinates.
     pub local_bounds: Aabb,
-    /// Translation applied to the mesh to place it on the bed.
-    pub offset: Vec3,
+    /// Translation applied to the mesh to place it on the bed. An `f32` cannot hold the
+    /// slicer's 1e-5 mm units across a bed.
+    pub offset: [f64; 3],
     pub visible: bool,
 }
 
 impl PlateObject {
     pub fn world_bounds(&self) -> Aabb {
-        self.local_bounds.translated(self.offset)
+        self.local_bounds.translated(self.offset.map(|mm| mm as f32))
+    }
+
+    /// Where Studio's arranger puts this object if it is alone on the bed.
+    fn centered(&self, bed: [f32; 2]) -> Option<[f64; 2]> {
+        let frame = ObjectFrame::new(self.local_bounds);
+        let [x, y, _] = frame.center();
+        let surface = self.mesh.surface();
+        let vertices = surface.vertices.iter().map(|p| [p[0] - x as f32, p[1] - y as f32]);
+        let at = studio::arrange::center(vertices, [x, y], bed.map(f64::from))?;
+        Some([at.x, at.y].map(|v| f64::from(v) / f64::from(UNITS_PER_MM.get())))
     }
 
     pub fn size(&self) -> Vec3 {
@@ -119,11 +130,17 @@ impl Plate {
 
     /// Places every object on z = 0 in a square-ish grid centred on the bed.
     ///
-    /// Cells are as large as the largest footprint plus `spacing`, so nothing
+    /// An object alone on the bed goes where Studio puts it. Cells are as large as the largest footprint plus `spacing`, so nothing
     /// overlaps. Objects keep their insertion order, row by row.
     pub fn arrange(&mut self) {
         let n = self.objects.len();
         if n == 0 {
+            return;
+        }
+        if let [object] = &mut self.objects[..]
+            && let Some([x, y]) = object.centered(self.bed_size)
+        {
+            object.offset = [x, y, f64::from(-object.local_bounds.min[2])];
             return;
         }
         let cols = (n as f32).sqrt().ceil() as usize;
@@ -145,7 +162,7 @@ impl Plate {
             let target_x = origin_x + cell_w * (col as f32 + 0.5);
             let target_y = origin_y - cell_d * (row as f32 + 0.5);
             let c = o.local_bounds.center();
-            o.offset = [target_x - c[0], target_y - c[1], -o.local_bounds.min[2]];
+            o.offset = [target_x - c[0], target_y - c[1], -o.local_bounds.min[2]].map(f64::from);
         }
     }
 
@@ -185,8 +202,9 @@ mod tests {
             .unwrap();
         let b = plate.get(id).unwrap().world_bounds();
         assert_eq!(b.min[2], 0.0);
-        assert_eq!(b.center()[0], 100.0);
-        assert_eq!(b.center()[1], 100.0);
+        // Studio packs into the top right corner first, which ends one unit short of it in X.
+        // It then halves both ends of the box as integers.
+        assert_eq!(plate.get(id).unwrap().offset[..2], [100.00001, 100.]);
     }
 
     #[test]

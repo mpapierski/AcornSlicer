@@ -585,7 +585,7 @@ impl Renderer {
             }
             let selected = scene.selected == Some(object.id);
             let uniform = ObjectUniform {
-                offset: [object.offset[0], object.offset[1], object.offset[2], 0.0],
+                offset: [object.offset[0] as f32, object.offset[1] as f32, object.offset[2] as f32, 0.0],
                 color: palette(object.id),
                 params: [if selected { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
             };

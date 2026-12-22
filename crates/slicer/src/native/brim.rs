@@ -1,0 +1,162 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! The brims of all objects, which depend on where the others are.
+use super::{Widths, entity_bytes};
+use crate::slices::SliceBranch;
+use crate::stages::Source;
+use crate::{Heights, Islands, OptionKey, Placement, Planning, Ring, SpeedSettings};
+use pipeline::{Artifact, LayerId, Port, Result, Stage};
+use studio::Flow;
+use studio::brim::{self, AutoWidth};
+use studio::extrusion::{Entity, Loop, Path, Role, loop_role};
+
+/// `brim_type` and what decides the width of an automatic one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Settings {
+    /// Wider, the higher and the narrower an object is, and none below 5 mm. Only Studio's
+    /// routing prints it.
+    pub auto: bool,
+    /// Between an object and its brim.
+    pub gap_um: u32,
+    /// How well the material sticks to the bed: 1000 for PLA.
+    pub adhesion_permille: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { auto: false, gap_um: 0, adhesion_permille: 1000 }
+    }
+}
+
+/// The bottom of an object.
+#[derive(Hash)]
+pub(crate) struct Bottom {
+    islands: Artifact<Islands>,
+    /// Cut from the mesh, on the first layer that was not repaired.
+    volume: Artifact<Islands>,
+}
+
+/// The bottom of an object and the bits of its height in millimetres.
+pub(crate) type Standing = (Artifact<Bottom>, Artifact<u64>);
+
+/// The loops of each object's brim, on the plate and outside in.
+#[derive(Hash)]
+pub(crate) struct Brims(pub(super) Vec<Vec<Entity>>);
+
+/// `make_brim()` for automatic brims.
+#[derive(Hash)]
+struct Surround {
+    settings: Settings,
+    speed: SpeedSettings,
+    flow: Flow,
+    /// `resolution`, in micrometres.
+    resolution_um: u32,
+    bed_um: [i64; 2],
+    excluded: Vec<Ring>,
+}
+
+impl Stage for Surround {
+    type Input = (Artifact<Vec<Artifact<Standing>>>, Artifact<Vec<Placement>>);
+    type Output = Brims;
+    const NAME: &'static str = "Brims";
+    fn settings(&self) -> String {
+        if !self.settings.auto {
+            return "Off".into();
+        }
+        format!(
+            "Automatic width · {} mm gap · {:.3} mm line",
+            f64::from(self.settings.gap_um) / 1000.,
+            self.flow.width
+        )
+    }
+    fn run(&self, (objects, placements): &Self::Input) -> Result<Brims> {
+        if !self.settings.auto {
+            return Ok(Brims(vec![Vec::new(); objects.len()]));
+        }
+        let mm = |um: i64| um as f64 / 1000.;
+        let [x, y] = self.bed_um.map(mm);
+        let s = self.speed;
+        let fastest = [Some(s.wall_mm_s), s.inner_wall_mm_s, Some(s.infill_mm_s), Some(s.skin_mm_s), s.top_mm_s];
+        let settings = brim::Settings {
+            auto: AutoWidth {
+                adhesion: f64::from(self.settings.adhesion_permille) / 1000.,
+                max_speed: fastest.into_iter().flatten().max().unwrap_or(0).into(),
+            },
+            gap: mm(self.settings.gap_um.into()),
+            flow: self.flow,
+            bed: vec![[0., 0.], [x, 0.], [x, y], [0., y]],
+            excluded: self.excluded.iter().flatten().map(|corner| corner.map(mm)).collect(),
+        };
+        let object = |(standing, placement): (&Artifact<Standing>, &Placement)| {
+            let (bottom, height) = &**standing;
+            let islands = bottom.islands.0.clone();
+            let resolution = mm(self.resolution_um.into());
+            Ok(brim::Object {
+                brimmed: brim::brimmed_islands(&islands, &bottom.volume.0, resolution),
+                islands,
+                height: f64::from_bits(**height),
+                shifts: vec![placement.shift()?],
+            })
+        };
+        let objects = objects.iter().zip(placements.iter()).map(object).collect::<Result<Vec<_>>>()?;
+        let (mm3_per_mm, Flow { width, height, .. }) = (self.flow.mm3_per_mm(), self.flow);
+        let entity = |ring| {
+            let path = Path::new(Role::Brim, ring, mm3_per_mm, width, height);
+            Entity::Loop(Loop { paths: vec![path], role: loop_role::DEFAULT })
+        };
+        let areas = brim::areas(&objects, &settings);
+        let loops = |area| brim::loops(area, self.flow).into_iter().map(entity).collect();
+        Ok(Brims(areas.iter().map(loops).collect()))
+    }
+    fn bytes(out: &Brims) -> usize {
+        out.0.iter().flatten().map(entity_bytes).sum()
+    }
+}
+
+/// What the brim of an object depends on.
+pub(super) fn standing(mesh: &Port<Source>, slices: &SliceBranch) -> Port<Standing> {
+    let closed = slices.closed.all().zip(&slices.replaced);
+    let islands = slices.outlines.at(LayerId(0));
+    let bottom = islands.zip(&closed).derive("Bottom of the object", |(islands, closed)| {
+        let (layers, replaced) = &**closed;
+        let first = layers.get(usize::from(**replaced > 0)).or(layers.first());
+        Bottom { islands: islands.clone(), volume: first.cloned().unwrap_or_default() }
+    });
+    let height = mesh.derive("Height of the object", |mesh| {
+        mesh.bounds.map_or(0., |b| f64::from(b.max[2] - b.min[2])).to_bits()
+    });
+    bottom.zip(&height)
+}
+
+impl Brims {
+    pub(crate) fn build(
+        objects: Vec<Port<Standing>>,
+        placements: &Port<Vec<Placement>>,
+        planning: &Planning,
+        heights: Heights,
+        bed_mm: [f32; 2],
+        excluded: &[Ring],
+        reads: &mut crate::reads::Reads,
+    ) -> Port<Self> {
+        use OptionKey::*;
+        let widths = Widths::new(planning);
+        let first = super::Line { first: true, height: super::mm(heights.first_um) };
+        let brims = Port::gather(objects).zip(placements).then(Surround {
+            settings: planning.brim,
+            speed: planning.machine.speed,
+            flow: widths.flow(widths.inner, &first),
+            resolution_um: planning.wall_resolution.max_deviation_um,
+            bed_um: bed_mm.map(|mm| (f64::from(mm) * 1000.).round() as i64),
+            excluded: excluded.to_vec(),
+        });
+        let width = if widths.first.is_some() { FirstWidth } else { InnerWidth };
+        let mut keys = vec![AutoBrim];
+        if planning.brim.auto {
+            keys.extend([
+                BrimGap, width, FirstLayerHeight, WallResolution, BedWidth, BedDepth, WallSpeed,
+                InnerWallSpeed, InfillSpeed, SkinSpeed,
+            ]);
+        }
+        reads.bind(&brims.node, keys);
+        brims
+    }
+}

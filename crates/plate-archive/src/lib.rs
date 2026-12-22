@@ -384,7 +384,7 @@ pub fn inspect(
     let parts = manifest::parts(registry, job, &resolved, object, &report, appearance.color)?;
     let shape = Port::source("Mesh", Artifact::new(Shape(object.mesh.clone())));
     let pictures = shape.then(Render {
-        offset_um: object.offset.map(|v| (f64::from(v) * 1000.).round() as i64),
+        offset_um: object.offset.map(|v| (v * 1000.).round() as i64),
         bed_um: registry.printers[&job.printer].data.machine.bed_um,
         color: appearance.color,
         pick_id: manifest::PICK_ID,

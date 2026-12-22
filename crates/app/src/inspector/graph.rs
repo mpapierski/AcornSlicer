@@ -11,6 +11,12 @@ use viewport::Feature;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Selection {
     Geometry(Feature),
+    /// One of Bambu Studio's algorithms for the object.
+    Studio(usize),
+    StudioBrims,
+    StudioOrder,
+    StudioTravels,
+    StudioSpeeds,
     Direction,
     OuterLoops,
     TopWallLimits,
@@ -115,6 +121,11 @@ impl Selection {
                 | Feature::NarrowArea),
             ) => node(b, f),
             Geometry(f) => f.regions(b).map_or_else(|| node(b, f), |p| &p.node),
+            Studio(i) => &b.studio_stages[i],
+            StudioBrims => &r.plan.studio.as_ref().unwrap().brims,
+            StudioOrder => &r.plan.studio.as_ref().unwrap().order,
+            StudioTravels => &r.plan.studio.as_ref().unwrap().travels,
+            StudioSpeeds => &r.plan.studio.as_ref().unwrap().speeds,
             Direction => &b.direction.node,
             OuterLoops => &b.top_walls.as_ref().unwrap().outer.node,
             TopWallLimits => &b.top_walls.as_ref().unwrap().zones.node,
@@ -286,6 +297,14 @@ impl Selection {
             Geometry(f) => f.label().into(),
             Other => format!("+{} more", r.plan.branches.len() - 1),
             HookSchedule => "Hook order".into(),
+            Studio(i) => match b.studio_stages[i].name {
+                "Bridges over infill" => "Infill bridges",
+                "Bridge candidates" => "Bridge seeds",
+                "Surface visibility" => "Visibility",
+                "Seam candidates" => "Seam points",
+                name => name,
+            }
+            .into(),
             _ => self.port(r, b).name.into(),
         }
     }
@@ -403,7 +422,7 @@ impl Selection {
             }
             _ => self.port(r, b),
         };
-        let (text, color) = stage_status(r.run.stats(stage));
+        let (text, color) = stage_status(r.run.stats(super::producer(r, stage)));
         if matches!(
             self,
             Geometry(
@@ -864,6 +883,25 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         }
         cards.push((LocalTops, 1, start));
     }
+    if r.plan.studio.is_some() && b.is_native() {
+        // The features below show the results of these stages.
+        cards.retain(|c| !matches!(c.0, Direction | BridgeAreas | LocalTops | ExposedTops));
+        let stages = b.studio_stages.len();
+        let mut insert = |before, keys: Vec<Selection>| {
+            let start = cards.iter().find(|c| c.0 == before).unwrap().2;
+            let rows = keys.len().div_ceil(3);
+            for (_, _, row) in &mut cards {
+                if *row >= start {
+                    *row += rows;
+                }
+            }
+            cards.extend(keys.into_iter().enumerate().map(|(i, key)| (key, i % 3, start + i / 3)));
+        };
+        insert(Speed, vec![StudioSpeeds]);
+        insert(Transfers, vec![StudioTravels]);
+        let keys = (0..stages).map(Studio).chain([StudioBrims, StudioOrder]).collect();
+        insert(WallOffsets, keys);
+    }
     cards
         .into_iter()
         .map(|(key, col, row)| Card { key, col, row })
@@ -1119,7 +1157,7 @@ impl Slicer {
                         div()
                             .font_weight(FontWeight::MEDIUM)
                             .whitespace_nowrap()
-                            .when(key == Geometry(Feature::BottomMask), |d| d.text_size(px(11.)))
+                            .when(key == Geometry(Feature::BottomMask) || matches!(key, Studio(_)), |d| d.text_size(px(11.)))
                             .child(key.label(r, b)),
                     )
                     .child(div().text_color(rgb(color)).text_xs().child(status))
@@ -1172,6 +1210,7 @@ impl Slicer {
                             && matches!(
                                 key,
                                 Geometry(_)
+                                    | Studio(_)
                                     | Direction
                                     | OuterLoops
                                     | TopWallLimits
@@ -1454,7 +1493,7 @@ mod tests {
         o.reduce_infill_retraction = true;
         o.infill_overlap_percent = 15;
         o.acceleration.default = 9000;
-        o.acceleration.top = 2000;
+        o.acceleration = slicer::AccelerationSettings { default: 10_000, top: 2000, ..Default::default() };
         o.hop = slicer::HopSettings {
             height_um: 400,
             strategy: slicer::HopStrategy::Auto,
@@ -1692,7 +1731,8 @@ mod tests {
         assert!(linked(Geometry(ConnectedInfill), Geometry(InternalBridge)));
         assert!(linked(Geometry(ConnectedInfill), Islands));
         assert!(linked(Geometry(InternalBridge), Order));
-        assert!(linked(Geometry(Regions), Geometry(Footprint)));
+        // Studio compensates the closed slices, not their outlines on the object grid.
+        assert!(!linked(Geometry(Regions), Geometry(Footprint)));
         assert!(linked(Geometry(SliceClosing), Geometry(Footprint)));
         assert!(linked(Geometry(Footprint), OuterLoops));
         assert!(linked(OuterLoops, WallOffsets));
@@ -1802,6 +1842,78 @@ mod tests {
                 .any(|c| matches!(c.key, RouteCandidates | SelectRoutes))
         );
         let _ = super::super::stage_detail(&r, b, IslandOrder, LayerId(0));
+    }
+
+    #[test]
+    fn studio_algorithms_stand_between_the_slices_and_the_features() {
+        use Feature::*;
+        let s = slicer::Slicer::default();
+        let mut plate = mesh::Plate::default();
+        plate.add("a", mesh::Mesh::cuboid([0.; 3], [12., 9., 3.])).unwrap();
+        let mut o = slicer::Planning {
+            slice_closing_radius_um: 49,
+            section_xy: slicer::SectionXY::Centered,
+            bead_shape: slicer::BeadShape::Rounded,
+            classic: Some(Default::default()),
+            surfaces: Some(Default::default()),
+            vertical_shell: slicer::VerticalShell::Enabled,
+            detect_floating_vertical_shell: true,
+            seam: slicer::Seam::Aligned,
+            routing: slicer::Routing::Studio,
+            support_check: Some(Default::default()),
+            ..Default::default()
+        };
+        o.wall_resolution.max_deviation_um = 12;
+        o.bridges.enabled = true;
+        o.bridges.thick_external = false;
+        o.machine.speed.overhang_wall_mm_s = Some(10);
+        o.machine.speed.first_layer_mm_s = Some(50);
+        o.job.slowdown.min_layer_ms = 8_000;
+        o.reduce_infill_retraction = true;
+        o.elephant_foot_um = 150;
+        o.travel = slicer::Travel::Direct;
+        o.wipe = slicer::WipeSettings { enabled: true, ..Default::default() };
+        o.hop.height_um = 400;
+        o.hop.strategy = slicer::HopStrategy::Auto;
+        o.acceleration = slicer::AccelerationSettings { default: 10_000, top: 2000, ..Default::default() };
+        let strength = slicer::Strength {
+            infill_connections: slicer::InfillConnections::Studio,
+            ..Default::default()
+        };
+        let plan = s.plan_with(&plate, Default::default(), strength, &Default::default(), o);
+        let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
+        let b = &r.plan.branches[0];
+        assert!(b.is_native());
+        let cards = layout(&r);
+        let layers = r.layers.len();
+        let previous = super::super::Previous::capture(Some(&r));
+        for a in &cards {
+            let same = cards.iter().filter(|b| (a.row, a.col) == (b.row, b.col));
+            assert_eq!(same.map(|c| c.key).collect::<Vec<_>>(), [a.key]);
+            a.key.label(&r, b);
+            a.key.status(&r, b, LayerId(0));
+            match a.key {
+                Geometry(f) => (0..layers).for_each(|i| {
+                    super::super::detail(&r, b, f, i, &previous);
+                }),
+                key => (0..layers).for_each(|i| {
+                    super::super::stage_detail(&r, b, key, LayerId(i));
+                }),
+            }
+        }
+        let wires = edges(&r, b, &cards);
+        let named = |name| {
+            Studio(b.studio_stages.iter().position(|s| s.name == name).unwrap())
+        };
+        let linked = |a, b| wires.iter().any(|(from, to)| from.key == a && to.key == b);
+        assert!(linked(named("Classic walls"), named("Fill groups")));
+        assert!(linked(named("Fill groups"), named("Fills")));
+        assert!(linked(named("Aligned seams"), StudioOrder));
+        assert!(linked(StudioBrims, StudioOrder));
+        assert!(linked(StudioOrder, Geometry(Walls)));
+        assert!(linked(StudioOrder, StudioTravels));
+        assert!(linked(StudioTravels, Transfers));
+        assert!(linked(StudioSpeeds, Speed));
     }
 
     #[test]

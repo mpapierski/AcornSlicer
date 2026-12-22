@@ -448,7 +448,7 @@ fn split_scanlines_traverse_holes_without_extruding_across_them() {
 fn rejects_unrepresentable_placements_before_motion() {
     let mut p = fixture();
     let a = p.objects()[0].id;
-    p.get_mut(a).unwrap().offset[0] = f32::MAX;
+    p.get_mut(a).unwrap().offset[0] = f64::MAX;
     let s = Slicer::default();
     let plan = s.plan(&p, Default::default(), Default::default(), &Default::default());
     assert!(

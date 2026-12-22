@@ -42,6 +42,8 @@ pub enum OptionKey {
     ParkLift,
 
     ElephantFoot,
+    AutoBrim,
+    BrimGap,
     SliceClosingRadius,
     WallResolution,
     SeamGap,
@@ -120,7 +122,7 @@ pub enum OptionKey {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 92] = [
+    pub const ALL: [OptionKey; 94] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -144,6 +146,8 @@ impl OptionKey {
         Self::WallResolution,
         Self::SeamGap,
         Self::ElephantFoot,
+        Self::AutoBrim,
+        Self::BrimGap,
         Self::InfillOverlap,
         Self::LineWidth,
         Self::OuterWidth,
@@ -237,6 +241,8 @@ impl OptionKey {
             Self::StartupPrime => o.planning.job.lifecycle.prime_hundredths as f32 / 100.,
             Self::ParkLift => o.planning.job.lifecycle.park_lift_um as f32 / 1000.,
             Self::ElephantFoot => o.planning.elephant_foot_um as f32 / 1000.,
+            Self::AutoBrim => u8::from(o.planning.brim.auto).into(),
+            Self::BrimGap => o.planning.brim.gap_um as f32 / 1000.,
             Self::InfillConnectionLength => match o.strength.infill_connections {
                 InfillConnections::Studio => -1.,
                 InfillConnections::Separate => 0.,
@@ -394,6 +400,8 @@ impl OptionKey {
             }
             Self::InfillOverlap => o.planning.infill_overlap_percent = v.round() as u8,
             Self::ElephantFoot => o.planning.elephant_foot_um = (v * 1000.).round() as u32,
+            Self::AutoBrim => o.planning.brim.auto = v != 0.,
+            Self::BrimGap => o.planning.brim.gap_um = (v * 1000.).round() as u32,
             Self::SeamGap => o.planning.seam_gap_um = (v * 1000.).round() as u32,
             Self::SliceClosingRadius => {
                 o.planning.slice_closing_radius_um = (v * 1000.).round() as u32

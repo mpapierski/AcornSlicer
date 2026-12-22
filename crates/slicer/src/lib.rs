@@ -29,7 +29,7 @@ mod connect;
 use connect::ConnectInfill;
 pub use connect::{ConnectedInfill, InfillConnections, SparseContours, SparseWalk};
 mod commands;
-pub use commands::{Command, CommandStream};
+pub use commands::{Axes, Command, CommandStream, Curve, Notation};
 mod job;
 pub use job::{
     ApproachSettings, AuxiliaryFanSettings, FanSettings, Heater, JobAction, JobEvent, JobPhase,
@@ -63,6 +63,8 @@ pub use machine::{
     RetractionPlan, RetractionSettings, ShellSpeed, SpeedPlan, SpeedSettings, Timing, VolumeStats,
 };
 mod mt19937;
+mod native;
+pub use native::BrimSettings;
 mod nesting;
 pub mod seam;
 mod wall_starts;
@@ -87,6 +89,8 @@ pub use retraction::{InfillCrossings, InfillLinks};
 mod shell;
 mod skin;
 pub use shell::{ShellBranch, ShellPartition, VerticalShell};
+mod slices;
+pub use slices::Islands;
 mod solid;
 pub use solid::{BandPaths, BridgeRims, SolidAreas, SolidBranch, SolidDraft, SolidPath, SolidPaths};
 mod stages;
@@ -430,14 +434,14 @@ impl Stage for Assemble {
 #[derive(Clone, Copy, Hash)]
 pub struct Placement {
     pub id: ObjectId,
-    xy: [u32; 2],
+    xy: [u64; 2],
     frame: stages::SectionFrame,
 }
 impl Placement {
-    fn new(id: ObjectId, xy: [f32; 2]) -> Self {
+    fn new(id: ObjectId, xy: [f64; 2]) -> Self {
         Self {
             id,
-            xy: xy.map(f32::to_bits),
+            xy: xy.map(f64::to_bits),
             frame: stages::SectionFrame::default(),
         }
     }
@@ -448,8 +452,8 @@ impl Placement {
     }
 
     /// Raw mesh sections precede the local XY frame change.
-    pub fn source_offset(&self) -> [f32; 2] {
-        self.xy.map(f32::from_bits)
+    pub fn source_offset(&self) -> [f64; 2] {
+        self.xy.map(f64::from_bits)
     }
 
     pub fn offset_um(&self) -> Result<Point> {
@@ -458,6 +462,15 @@ impl Placement {
             return Err("Object placement exceeds the path coordinate range".into());
         }
         Ok(self.frame.placement(xy))
+    }
+
+    /// `PrintInstance::shift` in Studio's units.
+    pub(crate) fn shift(&self) -> Result<clipper6::Point> {
+        self.offset_um()?;
+        let [x, y] = self.source_offset().map(|mm| studio::scale(mm).round() as i64);
+        let [dx, dy] = self.frame.origin();
+        let unit = |v: i64| i32::try_from(v).map_err(|_| "Object is too far from the origin");
+        Ok(clipper6::Point { x: unit(x + dx)?, y: unit(y + dy)? })
     }
 }
 type PlacedLayers<T> = (Artifact<Vec<Placement>>, Artifact<Vec<Artifact<LayerStack<T>>>>);
@@ -484,6 +497,8 @@ pub struct Branch {
     /// Optional producer of the fine outline. The geometry viewport uses
     /// its public µm projection in `regions`.
     pub slice_closing: Option<Arc<Node>>,
+    /// Studio's islands at 10 nm after bed repairs, in visit order.
+    pub islands: Option<LayerPort<Islands>>,
     pub regions: LayerPort<Regions>,
     /// Contact-layer correction, with untouched regions on later layers.
     pub footprint: LayerPort<Regions>,
@@ -540,7 +555,68 @@ pub struct Branch {
     pub infill_crossings: Option<LayerPort<InfillCrossings>>,
     pub infill_links: Option<LayerPort<InfillLinks>>,
     pub hop_areas: Option<LayerPort<Regions>>,
+    /// Bambu Studio's algorithms in the order of their work, if they make this object's paths.
+    pub studio_stages: Vec<Arc<Node>>,
+    pub(crate) studio_bridges: Option<StudioBridges>,
+    /// Outputs for the views alone. Nothing in the print reads them.
+    pub(crate) shown: Option<Port<()>>,
+    /// Exact material of each deposit, if Studio's algorithms made the paths.
+    pub(crate) strands: Option<LayerPort<Vec<native::Strand>>>,
 }
+
+impl Branch {
+    /// Whether Bambu Studio's own algorithms make this object's paths.
+    #[must_use]
+    pub const fn is_native(&self) -> bool {
+        self.strands.is_some()
+    }
+
+    /// Areas of bridges over sparse infill, or of those over air.
+    #[must_use]
+    pub fn bridge_areas(&self, internal: bool) -> Option<&LayerPort<Regions>> {
+        match (&self.bridges, &self.studio_bridges) {
+            (Some(b), _) => Some(if internal { &b.internal_area } else { &b.external_area }),
+            (_, Some(b)) => Some(if internal { &b.internal_area } else { &b.external_area }),
+            _ => None,
+        }
+    }
+
+    /// What makes the lines in `bridge_areas()`.
+    #[must_use]
+    pub fn bridge_node(&self, internal: bool) -> Option<&Node> {
+        match (&self.bridges, &self.studio_bridges) {
+            (Some(b), _) => Some(if internal { &b.internal.node } else { &b.external.node }),
+            (_, Some(b)) => Some(if internal { &b.internal.node } else { &b.external.node }),
+            _ => None,
+        }
+    }
+}
+
+type Runs = (Artifact<LayerStack<Vec<WallStart>>>, Artifact<LayerStack<WallBeads>>);
+
+pub(crate) struct StudioBridges {
+    pub internal_area: LayerPort<Regions>,
+    pub external_area: LayerPort<Regions>,
+    pub internal: LayerPort<BridgeLines>,
+    pub external: LayerPort<BridgeLines>,
+}
+
+/// Bambu Studio's algorithms that work on all objects together.
+pub struct StudioStages {
+    pub brims: Arc<Node>,
+    pub order: Arc<Node>,
+    pub travels: Arc<Node>,
+    pub speeds: Arc<Node>,
+}
+
+/// What the plate takes from an object.
+pub(crate) struct ObjectPaths {
+    features: Port<Features>,
+    paths: LayerPort<planning::LayerPaths>,
+    walls: LayerPort<WallPaths>,
+    runs: Port<Runs>,
+}
+
 /// Optional publication leaves supplied by a downstream file adapter. A policy
 /// failure is inspectable data, so it never prevents a diagnostic preview.
 pub struct ExportPlan {
@@ -553,6 +629,8 @@ pub struct Plan {
     pub export: Option<ExportPlan>,
     reads: reads::Reads,
     pub replay: Option<replay::ReplayPlan>,
+    /// Bambu Studio's algorithms for the whole plate, from brims to the speeds of paths.
+    pub studio: Option<StudioStages>,
     pub procedures: Option<procedures::ProcedurePlan>,
     pub composition: Option<procedures::CompositionPlan>,
     runs: Port<Vec<LayerRun>>,
@@ -575,6 +653,7 @@ pub struct Plan {
     pub speed: Port<SpeedPlan>,
     pub feature_speed: Port<SpeedPlan>,
     pub retraction: Port<RetractionPlan>,
+    pub notation: Port<Notation>,
     pub acceleration: Option<AccelerationBranch>,
     pub limits: Port<MotionLimits>,
     pub nominal: Port<KinematicPlan>,
@@ -689,6 +768,19 @@ impl Slicer {
         let mut parts = vec![];
         let mut assets = self.assets.lock().unwrap();
         assets.retain(|id, _| plate.get(*id).is_some());
+        // Where the nozzle goes next depends on every object, so all of them or none.
+        let mut visible = plate.objects().iter().filter(|o| o.visible).peekable();
+        let native = visible.peek().is_some() && visible.all(|o| {
+            let overrides = overrides.get(&o.id).copied().unwrap_or_default();
+            let mut planning = planning;
+            overrides.apply_shells(&mut planning);
+            let known = assets.get(&o.id).filter(|s| Arc::ptr_eq(&s.mesh, &o.mesh));
+            let bounds = known.map_or_else(|| o.mesh.bounds(), |s| s.bounds);
+            // Studio puts every object on the bed.
+            bounds.is_some_and(|b| (f64::from(b.min[2]) + o.offset[2]).abs() < 1e-3)
+                && native::supports(&planning, &overrides.resolve(defaults))
+        });
+        let mut natives = vec![];
         for object in plate.objects().iter().filter(|o| o.visible) {
             let id = object.id;
             let overrides = overrides.get(&id).copied().unwrap_or_default();
@@ -707,39 +799,67 @@ impl Slicer {
                 side: planning.plane_side,
                 section_z: planning.section_z,
                 heights,
-                z_bits: object.offset[2].to_bits(),
+                z_bits: (object.offset[2] as f32).to_bits(),
             });
             reads.bind(&cut.node, [FirstLayerHeight, LayerHeight]);
             let contours = cut.project_layers(|batch| &batch.layers);
             let closing_radius_um = planning.slice_closing_radius_um;
             let center = assets[&id].bounds.map_or([0.; 3], |b| b.center());
-            let section = assets[&id].bounds.map_or([0; 2], |bounds| {
-                mesh::GridOrigin::Centered(bounds).shift(stages::SECTION_SCALE)
-            });
-            // Studio truncates its transform. Our symmetric µm projection
-            // needs the nearest tick to the mesh centre instead, or a mesh
-            // translation can move just one side of a half-cell tie.
-            // Keep the remaining offset for fitters that work in native XY.
-            let native = closing_radius_um > 0 && planning.wall_resolution.max_deviation_um > 1;
-            let (frame, center_um) = if native && planning.section_xy == SectionXY::Centered {
-                let rounded = [center[0], center[1]].map(|v| {
-                    (f64::from(v) * f64::from(stages::SECTION_SCALE.get())).round() as i64
-                });
-                (stages::SectionFrame::centered(rounded), [0; 2])
+            let section =
+                assets[&id].bounds.map_or([0; 2], |bounds| mesh::ObjectFrame::new(bounds).shift());
+            // The fine grid follows Studio's object, whose centre it truncates to a tick.
+            let fine = closing_radius_um > 0 && planning.wall_resolution.max_deviation_um > 1;
+            let (frame, center_um) = if fine && planning.section_xy == SectionXY::Centered {
+                (stages::SectionFrame::centered(section), [0; 2])
             } else {
                 let center_um =
                     [center[0], center[1]].map(|x| (f64::from(x) * 1000.).round() as i64);
                 (stages::SectionFrame::default(), center_um)
             };
             let section_origin = frame.local(section);
-            let (regions, detailed) = if native {
+            let islands = fine.then(|| {
                 let detail = cut.project_layers(|batch| &batch.detail);
-                let closed = contours.zip(&detail).map(stages::CloseCuts {
+                let closed = contours.zip(&detail).map(slices::CloseCuts {
                     radius_um: closing_radius_um,
                     frame,
                 });
                 reads.bind(&closed.node, [SliceClosingRadius, WallResolution]);
-                (closed.map(stages::Quantize), Some(closed))
+                let widths = planning.widths;
+                let first_um = widths.first_um.unwrap_or(widths.outer_um);
+                let nozzle = planning.bridges.nozzle_um;
+                let [first_mm, height_mm, nozzle_mm] = [first_um, heights.first_um, nozzle]
+                    .map(|um| (f64::from(um) / 1000.) as f32);
+                let mut external = studio::Flow::new(first_mm, height_mm, nozzle_mm);
+                if planning.bead_shape == BeadShape::Rectangular {
+                    external.spacing = first_mm;
+                }
+                let widest = if first_um < widths.outer_um {
+                    (f64::from(widths.outer_um) / 1000.) as f32
+                } else {
+                    first_mm
+                };
+                let branch = slices::SliceBranch::build(
+                    closed,
+                    (planning.elephant_foot_um > 0).then_some(slices::Compensate {
+                        distance_um: planning.elephant_foot_um,
+                        external,
+                    }),
+                    studio::scale(f64::from(widest)) as i32,
+                );
+                let width = if widths.first_um.is_some() { FirstWidth } else { OuterWidth };
+                if planning.elephant_foot_um > 0 {
+                    reads.first_line(&branch.footprint, planning.bead_shape, [ElephantFoot, width]);
+                }
+                let mut keys = vec![OuterWidth];
+                if width != OuterWidth {
+                    keys.push(width);
+                }
+                reads.bind(&branch.repaired, keys);
+                branch
+            });
+            let (regions, detailed) = if let Some(islands) = &islands {
+                let rings = islands.outlines.map(slices::Rings);
+                (rings.map(stages::Quantize), Some(rings))
             } else {
                 let regions = contours.map(Normalize { closing_radius_um });
                 if closing_radius_um > 0 {
@@ -749,7 +869,7 @@ impl Slicer {
                 }
                 (regions, None)
             };
-            let slice_closing = detailed.as_ref().map(|p| p.node.clone());
+            let slice_closing = islands.as_ref().map(|p| p.closed.node.clone());
             let hop_areas = transfer::areas(planning, &regions);
             if let Some(areas) = &hop_areas {
                 reads.bind(&areas.node, [LineWidth]);
@@ -768,6 +888,28 @@ impl Slicer {
             let correction = |first| {
                 classic::PitchCorrection::new(planning.bead_shape, heights.height_um(first))
             };
+            if let (true, Some(slices)) = (native, &islands) {
+                let paths =
+                    native::Object::build(&mesh, slices, &planning, strength, heights, &mut reads);
+                let footprint = slices.slices.map(slices::Rings).map(stages::Quantize);
+                let source = native::Source {
+                    id,
+                    name: object.name.clone(),
+                    strength,
+                    overrides,
+                    cut,
+                    contours,
+                    slice_closing,
+                    regions,
+                    footprint,
+                    footprint_stage: slices.footprint.clone(),
+                    hop_areas,
+                };
+                placements
+                    .push(Placement::new(id, [object.offset[0], object.offset[1]]).in_frame(frame));
+                natives.push((source, paths, planning));
+                continue;
+            }
             let mode = |first| {
                 studio.map(|s| classic::OffsetSettings {
                     correction: correction(first),
@@ -797,55 +939,26 @@ impl Slicer {
                     Default::default()
                 },
             };
-            let correction_stage = if planning.elephant_foot_um == 0 {
-                None
+            let (footprint, wall_layer, footprint_stage) = if let Some(islands) = &islands {
+                let rings = islands.slices.map(slices::Rings);
+                let projected = rings.map(stages::Quantize);
+                let walls = projected.zip(&rings);
+                (projected, walls, islands.footprint.clone())
             } else {
-                let role = if strength.walls == 0 {
-                    widths.solid_um
+                let path = if planning.elephant_foot_um == 0 {
+                    regions.clone()
                 } else {
-                    widths.outer_um
+                    let role = if strength.walls == 0 { widths.solid_um } else { widths.outer_um };
+                    regions.map_first_only(footprint::Compensate {
+                        distance_um: planning.elephant_foot_um,
+                        width_um: widths.first_um.unwrap_or(role),
+                    })
                 };
-                let width_um = widths.first_um.unwrap_or(role);
-                let minimum_10nm = studio.map(|_| {
-                    let spacing = planning
-                        .bead_shape
-                        .spacing_um(i64::from(width_um), heights.first_um);
-                    ((f64::from(width_um) + spacing) * geometry::FinePolygons::UNITS_PER_UM as f64)
-                        .round() as i64
-                });
-                Some(footprint::Compensate {
-                    distance_um: planning.elephant_foot_um,
-                    width_um,
-                    minimum_10nm,
-                })
-            };
-            let (footprint, wall_layer, footprint_stage) = match (
-                detailed.as_ref().filter(|_| studio.is_some()),
-                correction_stage,
-            ) {
-                (Some(detail), Some(stage)) => {
-                    let pair = regions
-                        .zip(detail)
-                        .map_first_only(footprint::Contact(stage));
-                    let projected = pair.select("Footprint projection", |c| &c.0);
-                    let precise = pair.select("Footprint samples", |c| &c.1);
-                    let walls = projected.zip(&precise);
-                    (projected, walls, pair.node.clone())
-                }
-                (Some(detail), None) => {
-                    (regions.clone(), regions.zip(detail), regions.node.clone())
-                }
-                (None, stage) => {
-                    let path = match stage {
-                        Some(stage) => regions.map_first_only(stage),
-                        None => regions.clone(),
-                    };
-                    let coarse =
-                        path.context("Object-grid walls", |_, _| geometry::FineRegions::default());
-                    let walls = path.zip(&coarse);
-                    let node = path.node.clone();
-                    (path, walls, node)
-                }
+                let coarse =
+                    path.context("Object-grid walls", |_, _| geometry::FineRegions::default());
+                let walls = path.zip(&coarse);
+                let node = path.node.clone();
+                (path, walls, node)
             };
             let width_key = |role, first| {
                 if first && widths.first_um.is_some() {
@@ -854,18 +967,14 @@ impl Slicer {
                     role
                 }
             };
-            if planning.elephant_foot_um != 0 {
+            if planning.elephant_foot_um != 0 && islands.is_none() {
                 let role = if strength.walls == 0 {
                     SolidWidth
                 } else {
                     OuterWidth
                 };
                 let keys = [ElephantFoot, width_key(role, true)];
-                if studio.is_some() {
-                    reads.first_line(&footprint_stage, planning.bead_shape, keys);
-                } else {
-                    reads.first(&footprint_stage, keys);
-                }
+                reads.first(&footprint_stage, keys);
             }
             let (top_walls, perimeters) = if let Some(settings) = studio.filter(|s| {
                 strength.walls > 1
@@ -1686,7 +1795,7 @@ impl Slicer {
                     ),
                     &seam_outlines,
                     frame,
-                    object.offset[2],
+                    object.offset[2] as f32,
                     seam::AlignedSettings {
                         nozzle_um: planning.bridges.nozzle_um,
                         away_from_overhangs: planning.seam_placement_away_from_overhangs,
@@ -1822,7 +1931,12 @@ impl Slicer {
                 .zip(&gap_paths.all())
                 .zip(&infill.all().zip(&connected_infill.all()))
                 .zip(&skins);
-            parts.push((features, paths, final_walls, starts.all().zip(&beads.all())));
+            parts.push(ObjectPaths {
+                features,
+                paths,
+                walls: final_walls,
+                runs: starts.all().zip(&beads.all()),
+            });
             placements
                 .push(Placement::new(id, [object.offset[0], object.offset[1]]).in_frame(frame));
             branches.push(Branch {
@@ -1833,6 +1947,7 @@ impl Slicer {
                 cut,
                 contours,
                 slice_closing,
+                islands: islands.map(|p| p.outlines),
                 regions,
                 footprint,
                 footprint_stage,
@@ -1881,22 +1996,43 @@ impl Slicer {
                 wall_nesting,
                 island_order,
                 order,
+                studio_stages: vec![],
+                studio_bridges: None,
+                shown: None,
+                strands: None,
             });
         }
         let model_xy = plate.visible_bounds().map(procedures::ProbeArea::from);
+        let excluded = area.excluded.clone();
         let validate = validation::Validate::new(plate, planning, area);
         let placements = Port::source("XY placement", Artifact::new(placements));
+        let (sources, objects): (Vec<_>, Vec<_>) =
+            natives.into_iter().map(|(source, object, own)| ((source, own), object)).unzip();
+        let travels = native
+            .then(|| native::MotionSource::new(&objects, planning.widths.base_um));
+        let standing = objects.iter().map(|o| o.standing.clone()).collect();
+        let brims = native::Brims::build(
+            standing, &placements, &planning, heights, plate.bed_size, &excluded, &mut reads,
+        );
+        let (route, strokes) =
+            native::Route::build(&objects, &placements, &brims, &planning, &mut reads);
+        for (slot, (((source, own), object), strokes)) in
+            sources.into_iter().zip(objects).zip(&strokes).enumerate()
+        {
+            let placement = placements.derive("Placement", move |all| all[slot]);
+            let (branch, paths) = native::branch(source, object, strokes, &placement, &own);
+            branches.push(branch);
+            parts.push(paths);
+        }
         let schedule = planning::routes::schedule(&branches, planning.sequence);
         let (route_selection, orders) = planning::routes::build(&branches, &placements, &schedule);
         let fitted = fitted::build(&branches, &orders, &schedule);
         let mut ordered = Vec::with_capacity(parts.len());
-        for ((b, (features, paths, final_walls, starts)), order) in
-            branches.iter_mut().zip(parts).zip(orders)
-        {
-            if planning.check_infill_links() {
-                retraction::build(b, &order, &paths, &final_walls, planning, &mut reads);
+        for ((b, part), order) in branches.iter_mut().zip(parts).zip(orders) {
+            if planning.check_infill_links() && !b.is_native() {
+                retraction::build(b, &order, &part.paths, &part.walls, planning, &mut reads);
             }
-            ordered.push(features.zip(&order.all().zip(&starts)));
+            ordered.push(part.features.zip(&order.all().zip(&part.runs)));
         }
         let assembled = Port::gather(ordered).zip(&placements).then(Assemble {
             heights,
@@ -1904,14 +2040,39 @@ impl Slicer {
         });
         let deposits = assembled.zip(&schedule).then(planning::PlaceDeposits);
         let gaps = deposits.select("Transfer gaps", |p| &p.gaps);
-        let transfer_policy =
-            TransferBranch::build(planning, plate.bed_size, &branches, &placements, &deposits, &gaps);
+        let moves = travels
+            .map(|t| t.moves(&route, &placements, &deposits, &planning, plate.bed_size));
+        let transfer_policy = match &moves {
+            Some(moves) => {
+                let mut keys = vec![RetractDistance, RetractSpeed, MinTravel];
+                if planning.wipe.enabled {
+                    keys.extend([WipeDistance, BeforeWipe]);
+                }
+                keys.push(HopHeight);
+                if planning.hop.height_um > 0 {
+                    keys.extend([HopAbove, HopBelow, BedWidth, BedDepth]);
+                }
+                if planning.acceleration.default > 0 {
+                    keys.extend([
+                        DefaultAccel, FirstAccel, InnerAccel, OuterAccel, TopAccel, SparseAccel,
+                        TravelAccel, FirstTravelAccel, ShortTravelAccel,
+                    ]);
+                }
+                reads.bind(&moves.node, keys);
+                Some(TransferBranch::native(moves))
+            }
+            None => TransferBranch::build(
+                planning, plate.bed_size, &branches, &placements, &deposits, &gaps,
+            ),
+        };
         let transfers = transfer_policy
             .as_ref()
             .map_or_else(|| gaps.then(planning.travel), |t| t.routes.clone());
         let print = deposits.zip(&transfers).then(planning::ExpandMotion);
-        let acceleration = AccelerationBranch::build(planning, &branches, &placements, &print, &transfers);
-        if let Some(a) = &acceleration {
+        let acceleration = AccelerationBranch::build(
+            planning, &branches, &placements, &print, &transfers, moves.as_ref(),
+        );
+        if let Some(a) = acceleration.as_ref().filter(|_| !native) {
             let mut keys = vec![
                 DefaultAccel,
                 FirstAccel,
@@ -1928,12 +2089,16 @@ impl Slicer {
             }
             reads.bind(&a.plan.node, keys);
         }
-        let overhangs = if planning.machine.speed.overhang_wall_mm_s.is_some() {
+        let overhangs = if native {
+            Port::source("Speeds are those of the walls", Artifact::default())
+        } else if planning.machine.speed.overhang_wall_mm_s.is_some() {
             overhang::link(&branches, &placements, &print)
         } else {
             Port::source("No wall slowdown", Artifact::default())
         };
-        let retraction = if let Some(t) = &transfer_policy {
+        let retraction = if let Some(t) = transfer_policy.as_ref().filter(|_| native) {
+            t.retraction.clone()
+        } else if let Some(t) = &transfer_policy {
             reads.bind(&t.decisions.node, [RetractDistance, MinTravel]);
             if let Some(crossings) = &t.crossings {
                 reads.bind(&crossings.node, [HopHeight]);
@@ -1981,7 +2146,29 @@ impl Slicer {
         let demand = extrusion.select("Flow demand", |p| &p.demand);
         let monotonic =
             planning.travel == Travel::Direct && branches.iter().any(|b| b.top_raster.is_some());
-        let speed = if monotonic || planning.machine.speed.overhang_wall_mm_s.is_some() {
+        // Studio's paths have their speeds before and after the slowdown for cooling.
+        let mut studio = None;
+        let paces = moves.as_ref().map(|moves| {
+            let pace = route.zip(&moves.select("Script", |m| &m.script)).then(native::Pace {
+                speed: planning.machine.speed,
+                slowdown: planning.job.slowdown,
+                extrusion: planning.machine.extrusion,
+            });
+            reads.bind(&pace.node, [MinLayerTime, MinPrintSpeed, Diameter, Multiplier]);
+            studio = Some(StudioStages {
+                brims: brims.node.clone(),
+                order: route.node.clone(),
+                travels: moves.node.clone(),
+                speeds: pace.node.clone(),
+            });
+            let of_moves = demand.zip(&moves.select("Speeds of moves", |m| &m.paces));
+            let rates = |speeds: Port<_>| of_moves.zip(&speeds).then(native::MoveRates(planning.machine.speed));
+            let printed = rates(pace.select("Printed speeds", |p| &p.printed));
+            (printed, rates(pace.select("Cooled speeds", |p| &p.cooled)))
+        });
+        let speed = if let Some((printed, _)) = &paces {
+            printed.clone()
+        } else if monotonic || planning.machine.speed.overhang_wall_mm_s.is_some() {
             let links = if monotonic {
                 transfers.derive("Top multipath moves", |routes| {
                     routes
@@ -2053,7 +2240,11 @@ impl Slicer {
         let nominal = limits.zip(&speed).zip(&stops).then(kinematics::Kinematics {
             junction_deviation_um: planning.profile.junction_deviation_um,
         });
-        let kinematics = if settings.slowdown.min_layer_ms == 0 {
+        let kinematics = if let Some((printed, cooled)) = &paces {
+            limits.zip(&printed.zip(cooled)).zip(&stops).then(cooling::Reduced {
+                junction_deviation_um: planning.profile.junction_deviation_um,
+            })
+        } else if settings.slowdown.min_layer_ms == 0 {
             nominal.clone()
         } else {
             runs.zip(&nominal)
@@ -2066,7 +2257,9 @@ impl Slicer {
         reads.bind(&nominal.node, [Junction]);
         reads.bind(&lifecycle.node, [StartupPrime, ParkLift]);
         reads.bind(&thermal.node, [FirstNozzle, Nozzle, FirstBed, Bed]);
-        if kinematics.node.id != nominal.node.id {
+        if paces.is_some() {
+            reads.bind(&kinematics.node, [Junction]);
+        } else if kinematics.node.id != nominal.node.id {
             reads.bind(&kinematics.node, [MinLayerTime, MinPrintSpeed, Junction]);
         }
         let layer_times = runs
@@ -2114,10 +2307,20 @@ impl Slicer {
         let estimate = timing
             .zip(&filament.select("Consumption", |f| &f.usage))
             .then(machine::EstimatePrint);
-        let feeds = kinematics.select("Feed ceilings", |p| &p.feeds);
+        let feeds = match &paces {
+            // As fast as Studio asks. The controller holds the limits of its axes.
+            Some((_, cooled)) => cooled.derive("Feeds", |rates| {
+                kinematics::Feeds(rates.iter().map(|rate| rate.actual_mm_s).collect())
+            }),
+            None => kinematics.select("Feed ceilings", |p| &p.feeds),
+        };
+        let notation = moves.as_ref().map_or_else(
+            || Port::source("Every coordinate", Artifact::default()),
+            |moves| moves.select("Notation", |m| &m.notation),
+        );
         let commands = print
             .zip(&extrusion)
-            .zip(&feeds.zip(&retraction))
+            .zip(&feeds.zip(&retraction).zip(&notation))
             .then(commands::BuildCommands);
         let job = commands
             .zip(&lifecycle)
@@ -2132,6 +2335,7 @@ impl Slicer {
             model_xy,
             acceleration,
             replay: None,
+            studio,
             procedures: None,
             composition: None,
             runs,
@@ -2152,6 +2356,7 @@ impl Slicer {
             overhangs,
             speed,
             retraction,
+            notation,
             limits,
             nominal,
             kinematics,
@@ -2191,6 +2396,16 @@ impl Slicer {
             Some(export) => preview
                 .zip(&export.file)
                 .select("Preview with export checks", |v| &v.0),
+            None => preview,
+        };
+        let shown = plan.branches.iter().filter_map(|b| b.shown.as_ref());
+        let preview = shown.fold(preview, |preview, areas| {
+            preview.zip(areas).select("Preview with areas", |v| &v.0)
+        });
+        let preview = match plan.transfer_policy.as_ref().filter(|_| plan.studio.is_some()) {
+            Some(policy) => {
+                preview.zip(&policy.decisions).select("Preview with retractions", |v| &v.0)
+            }
             None => preview,
         };
         let run = self.engine.evaluate(&preview, superseded)?;
@@ -2248,7 +2463,7 @@ impl Slicer {
                 summary.contours += l.len();
                 summary.walls += part.walls[i].loops.len();
                 let paths = &part.gap_paths[i].paths;
-                let thin = paths.iter().filter(|p| p.thin_wall).count();
+                let thin = paths.iter().filter(|p| p.fill == crate::Fill::ThinWall).count();
                 summary.thin_walls += thin;
                 summary.gap_paths += paths.len() - thin;
                 summary.top_skin += part.top_skin[i].segments.len();
@@ -2289,6 +2504,16 @@ pub struct Report {
     pub truncated: bool,
 }
 impl Report {
+    /// The lines in `Branch::bridge_areas()`.
+    pub fn bridge_lines(&self, b: &Branch, internal: bool, id: LayerId) -> Option<&Artifact<BridgeLines>> {
+        if let Some(b) = &b.bridges {
+            let paths = self.run.layer_output(if internal { &b.internal } else { &b.external }, id)?;
+            return Some(&paths.lines);
+        }
+        let b = b.studio_bridges.as_ref()?;
+        self.run.layer_output(if internal { &b.internal } else { &b.external }, id)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.layers.is_empty()
     }

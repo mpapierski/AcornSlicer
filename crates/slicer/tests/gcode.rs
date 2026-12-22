@@ -112,9 +112,9 @@ fn check_body(report: &Report) {
                 assert_eq!(event.before_move, index);
                 assert_eq!(code.line_for_move(index), Some(line + 1));
                 assert_eq!(f.unwrap(), f64::from(event.speed_mm_s) * 60.);
-                assert_eq!(e.unwrap(), event.delta_um as f64 / 1000.);
+                assert_eq!(e.unwrap(), event.delta_nm as f64 / 1e6);
                 net_e += e.unwrap();
-                if event.delta_um < 0 { "retract" } else { "prime" }
+                if event.delta_nm < 0 { "retract" } else { "prime" }
             }
             MachineStep::Motion {
                 movement,
@@ -379,6 +379,7 @@ fn small_relative_extrusions_carry_rounding_and_invalid_commands_fail() {
                 volume_mm3: 0.0000014 * std::f64::consts::PI,
             })
             .collect(),
+        notation: Default::default(),
     };
     let code = GcodeStyle::Plain
         .emit(&body, &mapping, &Default::default())

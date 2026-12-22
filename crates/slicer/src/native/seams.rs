@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+use super::{Collections, Place, WallBranch, Widths, mm};
+use crate::stages::Source;
+use crate::{Islands, OptionKey};
+use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Node, Port, Result, Stage};
+use std::sync::Arc;
+use studio::seam::{self, Candidate, LayerSeams, Outline, Visibility};
+
+/// `SeamPlacer::init()`: how well the parts of the surface are seen from outside.
+#[derive(Hash)]
+struct See;
+
+impl Stage for See {
+    type Input = Source;
+    type Output = Visibility;
+    const NAME: &'static str = "Surface visibility";
+    fn settings(&self) -> String {
+        "30,000 samples · 25 rays each".into()
+    }
+    fn run(&self, source: &Source) -> Result<Visibility> {
+        let bounds = source.bounds.ok_or("Empty mesh")?;
+        let frame = mesh::ObjectFrame::new(bounds);
+        let surface = source.mesh.surface();
+        Ok(Visibility::new(&frame.placed(&surface), &surface.triangles, frame.to_layers()))
+    }
+    fn bytes(out: &Visibility) -> usize {
+        // The tree holds one more position and an index for each sample.
+        out.samples().len() * (size_of::<seam::Sample>() + 32)
+    }
+}
+
+type WallsInPlace = (Artifact<(Artifact<Collections>, Artifact<Place>)>, Artifact<Option<Artifact<Islands>>>);
+
+/// `gather_seam_candidates()` and `calculate_overhangs_and_layer_embedding()`
+#[derive(Hash)]
+struct Gather {
+    widths: Widths,
+}
+
+impl Stage for Gather {
+    type Input = (Artifact<WallsInPlace>, Artifact<Visibility>);
+    type Output = LayerSeams;
+    const NAME: &'static str = "Seam candidates";
+    fn settings(&self) -> String {
+        "Corners and middles of outer walls · angle, visibility and overhang".into()
+    }
+    fn run(&self, (input, visibility): &Self::Input) -> Result<LayerSeams> {
+        let (layer, below) = &**input;
+        let (walls, place) = &**layer;
+        let input = seam::Layer {
+            walls: &walls.0,
+            slice_z: place.middle(),
+            width: self.widths.flow(self.widths.outer, &place.line()).width,
+            nozzle: mm(self.widths.nozzle),
+        };
+        let mut out = LayerSeams::new(&input, |position| visibility.at(position));
+        if let Some(below) = &**below {
+            out.add_overhangs(&Outline::new(&below.0), place.height());
+        }
+        Ok(out)
+    }
+    fn bytes(out: &LayerSeams) -> usize {
+        bytes(out)
+    }
+}
+
+fn bytes(seams: &LayerSeams) -> usize {
+    size_of::<LayerSeams>()
+        + seams.walls.capacity() * size_of::<seam::Wall>()
+        + seams.candidates.capacity() * (size_of::<Candidate>() + 32)
+}
+
+/// `align_seam_points()`
+#[derive(Hash)]
+struct Align;
+
+impl Stage for Align {
+    type Input = LayerStack<LayerSeams>;
+    type Output = LayerStack<LayerSeams>;
+    const NAME: &'static str = "Aligned seams";
+    fn settings(&self) -> String {
+        "Along smooth curves through the layers".into()
+    }
+    fn run(&self, layers: &Self::Input) -> Result<Self::Output> {
+        let mut seams: Vec<LayerSeams> = layers.iter().map(|layer| (**layer).clone()).collect();
+        seam::align(&mut seams);
+        let seams = seams.into_iter().map(Artifact::new).collect();
+        LayerStack::new(layers.schedule().clone(), seams)
+    }
+    fn bytes(out: &Self::Output) -> usize {
+        out.iter().map(|layer| bytes(layer)).sum()
+    }
+}
+
+pub(crate) struct SeamBranch {
+    pub aligned: LayerPort<LayerSeams>,
+    pub stages: Vec<Arc<Node>>,
+}
+
+impl SeamBranch {
+    pub(super) fn build(
+        mesh: &Port<Source>,
+        slices: &crate::slices::SliceBranch,
+        walls: &WallBranch,
+        places: &LayerPort<Place>,
+        widths: Widths,
+        reads: &mut crate::reads::Reads,
+    ) -> Self {
+        let visibility = mesh.then(See);
+        let below = slices
+            .outlines
+            .window(-1..=-1, Boundary::Empty)
+            .expect("fixed window")
+            .derive("Islands below", |near| near.at(-1).cloned());
+        let candidates = walls
+            .loops
+            .zip(places)
+            .zip(&below)
+            .zip_shared(&visibility)
+            .map(Gather { widths });
+        reads.bind(&candidates.node, [OptionKey::OuterWidth]);
+        if widths.first.is_some() {
+            reads.first(&candidates.node, [OptionKey::FirstWidth]);
+        }
+        let aligned = candidates.all().then(Align);
+        let stages = [&visibility.node, &candidates.node, &aligned.node].map(Arc::clone).into();
+        Self { aligned: aligned.layers(), stages }
+    }
+}

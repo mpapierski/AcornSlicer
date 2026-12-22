@@ -31,11 +31,6 @@ fn remove_short_edges(ring: &mut Vec<Point64>, delta: f64) {
     ring.dedup_by(|a, b| short_edge(a, b, delta));
 }
 
-fn simplify_cut(contour: &mut Ring) {
-    super::restore_hole_start(contour);
-    super::simplify_contour(contour, 2.5 * SCALE as f64);
-}
-
 /// Canonical 10 nm rings for hashing between geometric operations. These
 /// coordinates stay opaque. Convert to the object grid before exposing
 /// outlines in the preview or turning them into extrusion paths.
@@ -48,8 +43,13 @@ impl FineRegions {
     pub(crate) fn working_rings(&self) -> &[Ring] {
         &self.0
     }
+    #[cfg(test)]
     pub(crate) fn from_normalized_ticks(rings: Vec<Ring>) -> Self {
         Self(rings)
+    }
+    /// Union of oriented rings in working units.
+    pub(crate) fn material(rings: &[Ring]) -> Result<Self> {
+        Ok(FinePolygons(super::positive_union(rings)?).grid())
     }
     pub(crate) fn from_regions(rings: &[Ring]) -> Self {
         FinePolygons::new(rings).grid()
@@ -230,23 +230,6 @@ impl FinePolygons {
             }
         }
         Ok(self.grid())
-    }
-
-    /// TriangleMeshSlicer::make_expolygons closes the positive contours on
-    /// the working grid. The final union also chooses the scan origin that
-    /// ExPolygon::simplify_p uses for its initial Douglas–Peucker split.
-    pub(crate) fn close_cuts(cuts: &[Ring], radius_um: u32) -> Result<Self> {
-        let closed = offset::close(super::positive_union(cuts)?, radius_um)?;
-        let work = clip_paths(&closed, &vec![], ClipType::Union)?;
-        let mut rings = Vec::with_capacity(work.len());
-        for path in work {
-            let mut contour: Ring = path.into_iter().map(|p| [p.x, p.y]).collect();
-            if contour.len() > 3 {
-                simplify_cut(&mut contour);
-            }
-            rings.push(contour);
-        }
-        Ok(Self(super::positive_union(&rings)?))
     }
 
     /// Keep a scan's intersection topology until its links refer to
@@ -666,19 +649,6 @@ mod tests {
             assert_eq!(cut.clone().simplified_fill(0.).unwrap().0, cut.0);
             hole.rotate_left(1);
         }
-    }
-
-    #[test]
-    fn horizontal_hole_minimum_opens_at_the_left_end_before_simplification() {
-        // A 1 µm chamfer below the 2.5 µm simplification threshold.
-        // Clipper 6.2.9 keeps [40, 0] while removing [0, 100].
-        let mut hole = vec![[0, 100], [0, 2000], [4000, 2000], [4000, 0], [40, 0]];
-        simplify_cut(&mut hole);
-        assert_eq!(hole, [[40, 0], [0, 2000], [4000, 2000], [4000, 0]]);
-
-        let mut exterior = vec![[4000, 100], [4000, 2000], [0, 2000], [0, 0], [3960, 0]];
-        simplify_cut(&mut exterior);
-        assert_eq!(exterior, [[4000, 100], [4000, 2000], [0, 2000], [0, 0]]);
     }
 
     #[test]

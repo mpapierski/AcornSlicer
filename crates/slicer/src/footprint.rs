@@ -1,18 +1,16 @@
 //! Elephant-foot compensation applies to the contact layer only. Keep
 //! the unmodified model available to the inter-layer exposure tests.
-mod studio;
 use crate::{
     Regions,
     geometry::{self, Insets},
     stages::Normalize,
 };
-use pipeline::{Artifact, Result, Stage};
+use pipeline::{Result, Stage};
 
 #[derive(Hash)]
 pub(crate) struct Compensate {
     pub distance_um: u32,
     pub width_um: u32,
-    pub minimum_10nm: Option<i64>,
 }
 
 impl Stage for Compensate {
@@ -23,12 +21,9 @@ impl Stage for Compensate {
 
     fn settings(&self) -> String {
         format!(
-            "First layer · {:.3} mm elephant-foot compensation · {:.3} mm line{}",
+            "First layer · {:.3} mm elephant-foot compensation · {:.3} mm line",
             f64::from(self.distance_um) / 1000.,
             f64::from(self.width_um) / 1000.,
-            self.minimum_10nm
-                .map(|d| format!(" · {:.3} mm minimum width", d as f64 / 100000.))
-                .unwrap_or_default()
         )
     }
 
@@ -38,9 +33,6 @@ impl Stage for Compensate {
         }
         if model.is_empty() || self.distance_um == 0 {
             return Ok(model.clone());
-        }
-        if let Some(minimum) = self.minimum_10nm {
-            return studio::apply(model, minimum, self.distance_um);
         }
         let distance = i64::from(self.distance_um);
         let radius = i64::from(self.width_um.div_ceil(2));
@@ -73,38 +65,6 @@ impl Stage for Compensate {
     }
 }
 
-/// Keep section precision through first-layer compensation. Only the
-/// projected contour is used for display and coarse material queries.
-#[derive(Hash)]
-pub(crate) struct Contact(pub Compensate);
-
-impl Stage for Contact {
-    type Input = (Artifact<Regions>, Artifact<geometry::FineRegions>);
-    type Output = Self::Input;
-    const NAME: &'static str = Compensate::NAME;
-
-    fn settings(&self) -> String {
-        self.0.settings() + " · section samples"
-    }
-
-    fn run(&self, input: &Self::Input) -> Result<Self::Output> {
-        if self.0.distance_um > self.0.width_um {
-            return Err("Elephant-foot compensation exceeds first-layer line width".into());
-        }
-        let minimum = self.0.minimum_10nm.ok_or("Missing Classic contact width")?;
-        if input.0.is_empty() || self.0.distance_um == 0 {
-            return Ok(input.clone());
-        }
-        let fine = studio::native(&input.1, minimum, self.0.distance_um)?;
-        let projection = studio::clean(&fine.polygons().into_regions()?)?;
-        Ok((Artifact::new(projection), Artifact::new(fine)))
-    }
-
-    fn bytes(out: &Self::Output) -> usize {
-        Normalize::bytes(&out.0) + out.1.bytes()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,7 +77,6 @@ mod tests {
     const CORRECTION: Compensate = Compensate {
         distance_um: 150,
         width_um: 500,
-        minimum_10nm: None,
     };
 
     #[test]

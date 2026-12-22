@@ -32,6 +32,16 @@ fn timing(event: &Event) -> String {
 }
 /// Stage statistics cover all requested addresses. The selected layer's
 /// action can be a cache hit even if another layer did the original work.
+/// The stage that did the work for an output. Projections of an output have no events.
+fn producer<'a>(r: &Report, node: &'a slicer::Node) -> &'a slicer::Node {
+    let mut at = node;
+    while r.run.stats(at).logical == 0 {
+        let Some(input) = at.inputs.first() else { return node };
+        at = input;
+    }
+    at
+}
+
 fn node(b: &Branch, f: Feature) -> &slicer::Node {
     match f {
         Feature::GapAreas => b
@@ -120,14 +130,9 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
             .vertical_shell
             .as_ref()
             .map_or(&b.fill_areas.node, |p| &p.partition.node),
-        Feature::InternalBridge => b
-            .bridges
-            .as_ref()
-            .map_or(&b.fill_areas.node, |p| &p.internal.node),
-        Feature::ExternalBridge => b
-            .bridges
-            .as_ref()
-            .map_or(&b.fill_areas.node, |p| &p.external.node),
+        Feature::InternalBridge | Feature::ExternalBridge => b
+            .bridge_node(f == Feature::InternalBridge)
+            .unwrap_or(&b.fill_areas.node),
         Feature::SparseArea
         | Feature::TopArea
         | Feature::BottomArea
@@ -188,14 +193,8 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
             (hash, paths.paths.len())
         }
         Feature::InternalBridge | Feature::ExternalBridge => {
-            let bridges = b.bridges.as_ref()?;
-            let port = if f == Feature::InternalBridge {
-                &bridges.internal
-            } else {
-                &bridges.external
-            };
-            let paths = run.layer_output(port, id)?;
-            (paths.lines.fingerprint(), paths.lines.segments().count())
+            let lines = r.bridge_lines(b, f == Feature::InternalBridge, id)?;
+            (lines.fingerprint(), lines.segments().count())
         }
         Feature::ConnectedInfill => {
             let paths = run.layer_output(&b.connected_infill, id)?;
@@ -383,6 +382,10 @@ impl Previous {
             Feature::SolidContinuity if changed(f) => "Solid passes or wall clearance",
             Feature::VerticalShell if changed(f) => "Wall insets or skin depth",
             Feature::TopArea | Feature::SparseArea if changed(Feature::VerticalShell) => "Vertical shell",
+            // Studio types the slices by the layers right above and below.
+            Feature::TopMask | Feature::BottomMask if b.is_native() => {
+                if changed(f) { "Adjacent regions" } else { "None" }
+            }
             Feature::TopMask if old.strength.top_layers != b.strength.top_layers => "Top layers",
             Feature::BottomMask if old.strength.bottom_layers != b.strength.bottom_layers => {
                 "Bottom layers"
@@ -502,7 +505,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         .py_1()
         .rounded_md()
         .bg(rgb(FIELD_BG));
-    let stage = node(b, f);
+    let stage = producer(r, node(b, f));
     let stats = r.run.stats(stage);
     if f == Feature::BottomRows && b.bottom_draft.is_none() {
         return info.child(hint("Monotonic bottom fill is off."));
@@ -556,7 +559,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
     if f == Feature::VerticalShell && b.vertical_shell.is_none() {
         return info.child(hint("Vertical shell reinforcement is off."));
     }
-    if f.is_bridge() && b.bridges.is_none() {
+    if f.is_bridge() && !f.enabled(b) {
         return info.child(hint("Bridge detection is off."));
     }
     if f == Feature::Footprint && (layer > 0 || b.footprint.node.id == b.regions.node.id) {
@@ -642,7 +645,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                     .child(prop_row("Open gap runs", trace.open_run_count().to_string()))
                     .child(hint("Studio ordering compares the original 10 nm gap endpoints. The preview shows deposited paths in µm."));
             }
-            let thin = p.paths.iter().filter(|p| p.thin_wall).count();
+            let thin = p.paths.iter().filter(|p| p.fill == slicer::Fill::ThinWall).count();
             let widths = p.paths.iter().flat_map(|p| p.widths_um.iter());
             info = info.child(prop_row(
                 "Gap fill / thin walls",
@@ -783,14 +786,15 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 _ => Feature::SparseArea,
             };
             let area = output(r, b, source, id).unwrap().0;
-            let direction = r.run.layer_output(&b.direction, id).unwrap();
-            let angle = match **direction {
-                Direction::Horizontal => "0° · X",
-                Direction::Vertical => "90° · Y",
-            };
-            info = info
-                .child(prop_row(source.label(), area.short()))
-                .child(prop_row("Direction", angle));
+            info = info.child(prop_row(source.label(), area.short()));
+            // Studio turns each pattern on its own.
+            if let Some(direction) = r.run.layer_output(&b.direction, id) {
+                let angle = match **direction {
+                    Direction::Horizontal => "0° · X",
+                    Direction::Vertical => "90° · Y",
+                };
+                info = info.child(prop_row("Direction", angle));
+            }
         }
         Feature::InternalRegions | Feature::HopAreas => {
             let Dependency::Window(spec) = stage.inputs[0].dependency else {
@@ -948,35 +952,35 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 .child(hint("Highlighted regions become solid to support adjacent walls. Bridge detection runs on the reinforced fill."));
         }
         Feature::TopMask | Feature::BottomMask => {
-            let Dependency::Window(spec) = stage.inputs[0].dependency else {
-                unreachable!()
-            };
-            let inputs = spec.inputs(id, layer_count);
-            let missing = spec.offsets().count() - inputs.len();
-            info = info
-                .child(prop_row("Regions", layer_range(inputs)))
-                .child(prop_row("Window input", e.input.short()));
-            if missing > 0 {
-                info = info.child(prop_row("Beyond object", format!("{missing} empty")));
+            if let Dependency::Window(spec) = stage.inputs[0].dependency {
+                let inputs = spec.inputs(id, layer_count);
+                let missing = spec.offsets().count() - inputs.len();
+                info = info
+                    .child(prop_row("Regions", layer_range(inputs)))
+                    .child(prop_row("Window input", e.input.short()));
+                if missing > 0 {
+                    info = info.child(prop_row("Beyond object", format!("{missing} empty")));
+                }
             }
         }
         Feature::InternalBridge | Feature::ExternalBridge => {
-            let bridge = b.bridges.as_ref().unwrap();
-            let port = if f == Feature::InternalBridge {
-                &bridge.internal
-            } else {
-                &bridge.external
-            };
-            let paths = r.run.layer_output(port, id).unwrap();
-            if !paths.lines.paths.is_empty() {
-                let widths = paths.lines.paths.iter().map(|p| p.width_um);
-                let min = widths.clone().min().unwrap();
-                let max = widths.max().unwrap();
+            let internal = f == Feature::InternalBridge;
+            let lines = r.bridge_lines(b, internal, id).unwrap();
+            let widths = lines.paths.iter().map(|p| p.width_um);
+            if let (Some(min), Some(max)) = (widths.clone().min(), widths.max()) {
                 let width = if min == max {
                     format!("{min} µm")
                 } else {
                     format!("{min}–{max} µm")
                 };
+                info = info
+                    .child(prop_row("Chains", lines.paths.len().to_string()))
+                    .child(prop_row("Fitted width", width));
+            }
+            let port = b.bridges.as_ref().map(|b| if internal { &b.internal } else { &b.external });
+            if let Some(paths) = port.and_then(|port| r.run.layer_output(port, id))
+                && !lines.paths.is_empty()
+            {
                 let directions = paths
                     .directions
                     .iter()
@@ -985,8 +989,6 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                     .join(", ");
                 info = info
                     .child(prop_row("Direction", directions))
-                    .child(prop_row("Chains", paths.lines.paths.len().to_string()))
-                    .child(prop_row("Fitted width", width))
                     .child(
                         if f == Feature::InternalBridge || r.plan.planning.bridges.thick_external {
                             prop_row(
@@ -1958,7 +1960,7 @@ fn solid_gaps_mm(solids: &slicer::SolidPaths, order: &[slicer::LocalPath]) -> (f
 }
 
 fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
-    let port = key.port(r, b);
+    let port = producer(r, key.port(r, b));
     let mut info = div()
         .flex()
         .flex_col()
@@ -2033,7 +2035,13 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             | Selection::SeamTargets
             | Selection::WallStarts
     );
-    let Some(event) = r.run.event(port, local.then_some(layer)) else {
+    let event = match key {
+        Selection::Studio(_) => {
+            r.run.event(port, Some(layer)).or_else(|| r.run.event(port, None))
+        }
+        _ => r.run.event(port, local.then_some(layer)),
+    };
+    let Some(event) = event else {
         return info.child(hint("No object at this layer").text_color(rgb(WARN)));
     };
     info = info
@@ -2927,12 +2935,12 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .run
                 .layer_output(b.wall_beads.as_ref().unwrap(), layer)
                 .unwrap();
-            let bands = r
-                .run
-                .layer_output(b.wall_bands.as_ref().unwrap(), layer)
-                .unwrap();
+            let walls = match &b.wall_bands {
+                Some(bands) => &r.run.layer_output(bands, layer).unwrap().walls,
+                None => r.run.layer_output(&b.walls, layer).unwrap(),
+            };
             let starts = r.run.layer_output(&b.wall_starts, layer).unwrap();
-            info = walls::beads(info, &bands.walls, starts, beads);
+            info = walls::beads(info, walls, starts, beads);
         }
         Selection::WallBands => {
             let a = r.run.layer_output(b.wall_bands.as_ref().unwrap(), layer).unwrap();
@@ -3238,6 +3246,13 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     })
                     .text_color(rgb(WARN)),
                 );
+        }
+        Selection::Studio(_)
+        | Selection::StudioBrims
+        | Selection::StudioOrder
+        | Selection::StudioTravels
+        | Selection::StudioSpeeds => {
+            info = info.child(hint("An algorithm of Bambu Studio, on its own integer grid."));
         }
         _ => unreachable!(),
     }

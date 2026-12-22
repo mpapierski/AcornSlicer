@@ -360,7 +360,7 @@ fn studio_prices_sibling_holes_from_the_mesh_center_in_any_stl_frame() {
         }
         let mut plate = Plate::default();
         let id = plate.add("two openings", frame).unwrap();
-        plate.get_mut(id).unwrap().offset = [placed - shift, 60., 0.];
+        plate.get_mut(id).unwrap().offset = [f64::from(placed - shift), 60., 0.];
         let plan = slicer.plan_with(
             &plate,
             Default::default(),

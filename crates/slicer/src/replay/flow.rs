@@ -1,7 +1,7 @@
 //! Cross-check the replayed motion directly against geometric paths and
 //! material settings. This branch deliberately bypasses Commands, Deposition
 //! and FilamentMapping so a shared error in those stages remains visible.
-use super::{Blocks, Checks, Gcode, Issue, Replayed, Severity, xyz};
+use super::{Checks, Issue, SampleKind, Severity, body::Body};
 use crate::{BeadShape, ExtrusionSettings, MoveKind, Planning};
 use pipeline::{Artifact, Result, Stage};
 use std::f64::consts::PI;
@@ -18,28 +18,6 @@ pub struct FlowAudit {
     /// Maximum implied by six-decimal E after rounding.
     pub peak_encoded_flow_micros: u64,
     pub issues: Vec<Issue>,
-}
-
-/// Only retain body blocks and their source positions. An edit after
-/// the last model command leaves the physical audit reusable.
-#[derive(Hash)]
-pub(super) struct Body {
-    pub(super) blocked: bool,
-    pub(super) blocks: Vec<(usize, Artifact<Replayed>)>,
-}
-pub(super) fn body((code, blocks): &(Artifact<Gcode>, Artifact<Blocks<Replayed>>)) -> Body {
-    let mut line = 0;
-    let mut motion = Vec::new();
-    for block in blocks.iter() {
-        if super::section(code, line) == super::Section::Body {
-            motion.push((line, block.clone()));
-        }
-        line += block.samples.len();
-    }
-    Body {
-        blocked: !code.diagnostics.is_empty(),
-        blocks: motion,
-    }
 }
 
 #[derive(Hash)]
@@ -104,11 +82,12 @@ impl Stage for Audit {
     fn run(&self, (model, overhangs): &Self::Input) -> Result<FlowAudit> {
         let (geometry, listing) = &**model;
         let (paths, fits) = &**geometry;
-        let mut rows = fits.as_ref().map(crate::fitted::deposits);
+        let mut sections = crate::fitted::Sections::new(fits);
         let mut audit = FlowAudit::default();
         if listing.blocked || paths.moves.is_empty() {
             return Ok(audit);
         }
+        let exact_paths = matches!(**fits, Some(crate::fitted::Fits::Exact(_)));
         let mut errors = Checks::default();
         let filament_area = PI * (f64::from(self.material.filament_diameter_um) / 2000.).powi(2);
         let multiplier = f64::from(self.material.multiplier_permille) / 1000.;
@@ -116,30 +95,26 @@ impl Stage for Audit {
         let mut discrepancy = 0_f64;
         // Find spatial instructions directly from parsed axis words. Do not
         // trust a move-to-line map or the command builder's E-only indices.
-        let mut spatial = listing.blocks.iter().flat_map(|(base, block)| {
-            block.samples.iter().enumerate().filter_map(move |(j, sample)| {
-                let sample = sample
-                    .as_ref()
-                    .filter(|s| matches!(s.kind, super::SampleKind::Spatial))?;
-                let start = if j == 0 {
-                    xyz(&block.before)
-                } else {
-                    block.samples[j - 1].as_ref().and_then(|s| s.xyz_nm)
-                };
-                Some((base + j, start, sample))
-            })
-        });
+        let mut spatial =
+            listing.actions().filter(|a| matches!(a.sample.kind, SampleKind::Spatial));
+        // Lines of exact paths are rounded one by one, arcs after all of their moves.
+        let mut written = 0.;
+        let mut wanted = 0.;
         let mut last = 0;
         let mut walls = overhangs.iter().copied().peekable();
         for (i, (from, m)) in paths.segments().enumerate() {
-            let fitted = crate::fitted::dimensions(&mut rows, m, self.shape, self.external)?;
-            let Some((line, start, sample)) = spatial.next() else {
+            let (fitted, exact) = match sections.next(m, self.shape, self.external)? {
+                crate::fitted::Section::Bead(fitted) => (fitted, None),
+                crate::fitted::Section::Exact(strand) => (None, Some(strand)),
+            };
+            let Some(action) = spatial.next() else {
                 errors.note(last, Severity::Error, "Geometric path missing from replay");
                 break;
             };
+            let (line, sample) = (action.line, action.sample);
             last = line;
             let (Some(a), Some(b), Some(e_nm), Some(feed)) =
-                (start, sample.xyz_nm, sample.delta_nm, sample.feed_milli)
+                (action.from, sample.xyz_nm, sample.delta_nm, sample.feed_milli)
             else {
                 errors.note(
                     line,
@@ -183,10 +158,9 @@ impl Stage for Audit {
                 errors.note(line, Severity::Error, "Nonpositive path length or feed");
                 continue;
             }
-            if delta
-                .iter()
-                .zip(self.axes)
-                .any(|(d, cap)| speed * d.abs() / distance > f64::from(cap) + 1e-8)
+            // Studio leaves the limits of the axes to the printer too.
+            if !exact_paths
+                && delta.iter().zip(self.axes).any(|(d, cap)| speed * d.abs() / distance > f64::from(cap) + 1e-8)
             {
                 errors.note(
                     line,
@@ -198,7 +172,9 @@ impl Stage for Audit {
                 // Check travel independently verifies the exact wipe range,
                 // retraction budget, ordering and recovery.
                 if e_nm < 0 && self.coordinated_wipe && delta[2] == 0. {
-                    if self.e_velocity.is_some_and(|cap| {
+                    // Studio leaves it to the printer to slow down for the filament.
+                    let limit = self.e_velocity.filter(|_| !exact_paths);
+                    if limit.is_some_and(|cap| {
                         speed * e_nm.unsigned_abs() as f64 / 1e6 / distance > f64::from(cap) + 1e-8
                     }) {
                         errors.note(line, Severity::Error, "Wipe exceeds extruder velocity");
@@ -247,14 +223,21 @@ impl Stage for Audit {
                     ExternalFlow::Thin(flow),
                 ) => supported * f64::from(flow) / 1000.,
                 _ => supported,
-            } * multiplier;
+            };
+            // Studio limits the flow before the ratio of the filament. The length of an
+            // exact line is that before its ends were rounded.
+            let limited = exact.map_or(area * multiplier, |strand| strand.mm3_per_mm);
+            let volume = exact.map_or(area * distance, |strand| strand.volume_mm3) * multiplier;
             // Each deposited E is rounded with a carried residual. Even
             // after thousands of moves the total must stay within half a
             // nanometre, allowing for floating-point evaluation order.
-            let encoded_volume = e_nm as f64 / 1e6 * filament_area;
+            let encoded_volume = match exact {
+                Some(strand) => strand.mm3_per_mm * distance,
+                None => e_nm as f64 / 1e6 * filament_area,
+            };
             if self
                 .e_velocity
-                .is_some_and(|cap| e_nm as f64 / 1e6 * speed / distance > f64::from(cap) + 1e-8)
+                .is_some_and(|cap| encoded_volume / filament_area * speed / distance > f64::from(cap) + 1e-8)
             {
                 errors.note(
                     line,
@@ -262,21 +245,32 @@ impl Stage for Audit {
                     "Replayed extrusion exceeds E velocity limit",
                 );
             }
-            discrepancy += e_nm as f64 / 1e6 - area * distance / filament_area;
-            audit.max_error_pm = audit.max_error_pm.max((discrepancy.abs() * 1e9).round() as u64);
-            if discrepancy.abs() > 0.5001e-6 {
-                errors.note(
-                    line,
-                    Severity::Error,
-                    "Cumulative E differs from geometric bead volume",
-                );
+            written += e_nm as f64 / 1e6;
+            wanted += volume / filament_area;
+            if exact.is_none() || !action.open {
+                discrepancy += std::mem::take(&mut written) - std::mem::take(&mut wanted);
+                let error_pm = (discrepancy.abs() * 1e9).round() as u64;
+                audit.max_error_pm = audit.max_error_pm.max(error_pm);
+                let quantum = if exact.is_some() { 1e-5 } else { 1e-6 };
+                if discrepancy.abs() > 0.5001 * quantum {
+                    errors.note(
+                        line,
+                        Severity::Error,
+                        "Cumulative E differs from geometric bead volume",
+                    );
+                }
+                if exact.is_some() {
+                    discrepancy = 0.;
+                }
             }
-            let flow = area * speed;
+            let flow = limited * speed;
             let encoded = encoded_volume * speed / distance;
             audit.peak_flow_micros = audit.peak_flow_micros.max((flow * 1e6).round() as u64);
             audit.peak_encoded_flow_micros =
                 audit.peak_encoded_flow_micros.max((encoded * 1e6).round() as u64);
-            if flow > max_flow + 1e-8 || encoded > max_flow + 1e-8 {
+            // Studio leaves out a feed in the same whole mm/min as the last.
+            let slack = if exact.is_some() { limited / 60. } else { 1e-8 };
+            if flow > max_flow + slack || encoded > max_flow + slack {
                 errors.note(
                     line,
                     Severity::Error,
@@ -284,16 +278,16 @@ impl Stage for Audit {
                 );
             }
         }
-        if rows.is_some_and(|mut rows| rows.next().is_some()) {
+        if !sections.is_finished() {
             errors.note(
                 last,
                 Severity::Error,
                 "Geometric extrusion fits exceed replayed paths",
             );
         }
-        if let Some((line, _, _)) = spatial.next() {
+        if let Some(extra) = spatial.next() {
             errors.note(
-                line,
+                extra.line,
                 Severity::Error,
                 "Extra spatial motion outside the geometric plan",
             );

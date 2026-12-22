@@ -97,6 +97,8 @@ impl OptionEditor for OptionKey {
             Self::ParkLift => field("Park lift", "mm", 0.5, 0.0, 100.0, 2),
             Self::FirstWidth => field("First width (0 = auto)", "mm", 0.01, 0., 3., 3),
             Self::ElephantFoot => field("Elephant foot (0 = off)", "mm", 0.005, 0., 0.5, 3),
+            Self::AutoBrim => field("Automatic brim (0 = off)", "", 1., 0., 1., 0),
+            Self::BrimGap => field("Brim gap", "mm", 0.05, 0., 2., 2),
             Self::InfillConnectionLength => {
                 field("Max infill turn (0 = off)", "mm", 1., -1., 50., 2)
             }
@@ -252,6 +254,8 @@ impl OptionEditor for OptionKey {
             | Self::BridgeAngle
             | Self::BridgeFlow
             | Self::ElephantFoot
+            | Self::AutoBrim
+            | Self::BrimGap
             | Self::WallResolution
             | Self::SeamGap
             | Self::LineWidth

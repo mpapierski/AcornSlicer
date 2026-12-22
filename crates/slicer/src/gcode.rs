@@ -4,6 +4,8 @@ use crate::procedures::{Approach, ComposedJob, Expansion, Part, ScheduledCall};
 use crate::{Command, CommandStream, FilamentMapping, Heater, JobAction, JobEvent, Position, PrintJob};
 use pipeline::{Artifact, Result, Stage};
 use std::fmt::Write;
+mod line;
+use line::Lines;
 mod progress;
 pub(crate) use progress::PlanProgress;
 pub use progress::ProgressUpdate;
@@ -107,6 +109,10 @@ impl Gcode {
     /// The XYZ line, skipping an optional retract or prime before the move.
     pub fn line_for_move(&self, index: usize) -> Option<usize> {
         self.motion_lines.get(index).copied()
+    }
+    /// How many moves are complete after a line.
+    pub(crate) fn moves_until(&self, line: usize) -> usize {
+        self.motion_lines.partition_point(|&i| i <= line)
     }
     pub fn event_for_line(&self, line: usize) -> Option<usize> {
         self.event_lines
@@ -696,7 +702,6 @@ impl Emit {
             .into_iter()
             .flat_map(|v| &v.viewer.tags)
             .peekable();
-        let mut last_acceleration = 0;
         let pending: Box<dyn Iterator<Item = Part> + '_> = match parts {
             Some(parts) => Box::new(parts.iter().cloned()),
             None => {
@@ -705,14 +710,9 @@ impl Emit {
             }
         };
         let mut pending = pending.peekable();
-        // Carry only deposition rounding error. Each retract/prime pair
-        // remains exactly balanced, even across many short segments.
-        let mut residual = 0.;
-        let mut position = start;
-        let max_filament_s = self
-            .flow_hundredths
-            .map(|v| mapping.length_mm(f64::from(v) / 100.));
-        for &command in &stream.steps {
+        let mut lines = Lines::new(self, stream, mapping, start);
+        let mut last_acceleration = 0;
+        while let Some(line) = lines.next()? {
             let at = code.motion_lines.len();
             while let Some(part) = pending.next_if(|p| p.before_move(events) == at) {
                 if matches!(part, Part::BodyModes)
@@ -722,95 +722,35 @@ impl Emit {
                     write!(code.text, "M204 S{last_acceleration}").unwrap();
                     code.end_line();
                 }
+                let from = code.text.len();
                 self.part(&mut code, part, events, mapping)?;
+                // Procedures leave their own feed behind.
+                if !stream.notation.is_terse() || moves(&code.text[from..]) {
+                    lines.forget_feed();
+                }
             }
             if let Some(update) = updates.next_if(|update| update.before_move == at) {
                 code.progress(update);
             }
             while let Some((_, tag)) = tags.next_if(|(i, _)| *i == at) {
                 tag.write(&mut code);
+                // Studio starts over on every layer.
+                if matches!(tag, viewer::Tag::Layer { .. }) {
+                    lines.forget_feed();
+                }
             }
+            lines.introduce(&line, &mut code);
             if let Some(a) = rates {
                 let rate = *a.mm_s2.get(at).ok_or("Missing motion acceleration")?;
-                if rate != last_acceleration {
+                // Only what moves the nozzle needs it. A plain listing sets it at once.
+                let due = !stream.notation.is_terse() || line.moves > 0;
+                if rate != last_acceleration && due {
                     write!(code.text, "M204 S{rate}").unwrap();
                     code.end_line();
                     last_acceleration = rate;
                 }
             }
-            let (feed, label) = match command {
-                Command::Wipe { to, feed_mm_s, .. }
-                | Command::Travel { to, feed_mm_s }
-                | Command::Extrude { to, feed_mm_s, .. } => {
-                    let from = position;
-                    position = to;
-                    code.motion_lines.push(code.line_count());
-                    code.text.push_str("G1");
-                    xyz(&mut code.text, self.machine_position(to)?);
-                    if let Command::Extrude { volume_mm3, .. } = command {
-                        let filament_mm = mapping.length_mm(volume_mm3);
-                        let amount = filament_mm + residual;
-                        let rounded = (amount * 1e6).round() / 1e6;
-                        if !rounded.is_finite() || filament_mm <= 0. {
-                            return Err("Extrusion requires positive finite filament length".into());
-                        }
-                        residual = amount - rounded;
-                        // Avoid a negative zero when the previous segment rounded up.
-                        write!(code.text, " E{:.6}", if rounded == 0. { 0. } else { rounded }).unwrap();
-                        // Quantizing E can raise flow above the material
-                        // ceiling, particularly on very short segments.
-                        let mut feed = feed_mm_s;
-                        if let Some(max_e) = max_filament_s
-                            && rounded > 0.
-                        {
-                            let length = (0..3)
-                                .map(|k| (to[k].abs_diff(from[k]) as f64).powi(2))
-                                .sum::<f64>()
-                                .sqrt()
-                                / 1000.;
-                            feed = feed.min(max_e * length / rounded);
-                        }
-                        (feed, "extrude")
-                    } else if let Command::Wipe { distance_um, .. } = command {
-                        write!(code.text, " E-{}.{:03}", distance_um / 1000, distance_um % 1000).unwrap();
-                        (feed_mm_s, "wipe")
-                    } else {
-                        (feed_mm_s, "travel")
-                    }
-                }
-                Command::Retract {
-                    distance_um,
-                    speed_mm_s,
-                }
-                | Command::Prime {
-                    distance_um,
-                    speed_mm_s,
-                } => {
-                    let (sign, label) = if matches!(command, Command::Retract { .. }) {
-                        ("-", "retract")
-                    } else {
-                        ("", "prime")
-                    };
-                    write!(
-                        code.text,
-                        "G1 E{sign}{}.{:03}",
-                        distance_um / 1000,
-                        distance_um % 1000
-                    )
-                    .unwrap();
-                    (f64::from(speed_mm_s), label)
-                }
-            };
-            // F is in mm/min. Round down so a decimal cannot raise a limit.
-            let f = (feed * 60_000.).floor() / 1000.;
-            if !f.is_finite() || f <= 0. {
-                return Err("Feed outside G-code precision range".into());
-            }
-            write!(code.text, " F{f}").unwrap();
-            if self.style == GcodeStyle::Annotated {
-                write!(code.text, " ; {label}").unwrap();
-            }
-            code.end_line();
+            lines.write(&line, &mut code)?;
         }
         if tags.next().is_some() {
             return Err("Viewer metadata outside motion body".into());
@@ -832,6 +772,11 @@ impl Emit {
         }
         Ok(code)
     }
+}
+
+/// Whether a listing has lines that could change the feed.
+fn moves(text: &str) -> bool {
+    text.lines().any(|line| ["G0 ", "G1 ", "G2 ", "G3 "].iter().any(|word| line.starts_with(word)))
 }
 
 #[cfg(test)]

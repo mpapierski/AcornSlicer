@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+//! Studio's moves between the deposits of a plan, with the filament and accelerations of all.
+use super::route::{Route, Strokes};
+use super::{Collections, Object, Place, Surfaces};
+use crate::commands::{Curve, Notation};
+use crate::{
+    AccelerationPlan, AccelerationSettings, DepositPlan, FilamentMove, Gap, HopSettings,
+    HopStrategy, Islands, LiftKind, Placement, Planning, Position, RetractionDecision,
+    RetractionPlan, RetractionSettings, Transfer, TransferPlan, WipeMove, WipeSettings,
+    machine::xy_um, transfer::SPIRAL_LEGS,
+};
+use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Port, Result, Stage, Window};
+use std::f64::consts::TAU;
+use studio::order::Part;
+use studio::motion::{self, Accelerations, Axes, Command, Inside, Instance, Lift, Overhangs, Printer};
+
+/// `detect_overhangs_for_lift()`
+#[derive(Hash)]
+struct FindOverhangs {
+    width_um: u32,
+}
+
+impl Stage for FindOverhangs {
+    type Input = Window<Islands>;
+    type Output = Overhangs;
+    const NAME: &'static str = "Overhangs under travels";
+    fn settings(&self) -> String {
+        format!("Beyond 30% of a {} µm line over the layer below", self.width_um)
+    }
+    fn run(&self, near: &Self::Input) -> Result<Overhangs> {
+        let islands = near.at(0).ok_or("Missing islands")?;
+        let below = near.at(-1).map(|below| &below.0);
+        Ok(Overhangs::new(&islands.0, below, super::mm(self.width_um)))
+    }
+    fn bytes(out: &Overhangs) -> usize {
+        super::expolygons_bytes(&out.areas)
+    }
+}
+
+/// What the moves of an object depend on besides its strokes.
+#[derive(Hash)]
+struct Layers {
+    places: Artifact<LayerStack<Place>>,
+    overhangs: Artifact<LayerStack<Overhangs>>,
+    slices: Artifact<LayerStack<Surfaces>>,
+    walls: Artifact<LayerStack<Collections>>,
+}
+
+/// Everything the printer does, one list for each layer that prints something. Speeds are left
+/// open, and the filament of extrusions is in mm³.
+#[derive(Hash)]
+pub(crate) struct Script(pub Vec<Vec<Command>>);
+
+/// All that happens between deposits. Indices are those of the moves of the plan.
+#[derive(Hash)]
+pub(crate) struct Moves {
+    pub decisions: Artifact<Vec<RetractionDecision>>,
+    pub routes: Artifact<TransferPlan>,
+    pub retraction: Artifact<RetractionPlan>,
+    pub acceleration: Artifact<AccelerationPlan>,
+    pub notation: Artifact<Notation>,
+    pub script: Artifact<Script>,
+    /// Which of the script's speeds each move has. Travels have their own.
+    pub paces: Artifact<Vec<Option<u32>>>,
+}
+
+/// `GCode::travel_to()`, `retract()` and the accelerations of `_extrude()`.
+#[derive(Hash)]
+struct Travel {
+    retraction: RetractionSettings,
+    wipe: WipeSettings,
+    hop: HopSettings,
+    acceleration: AccelerationSettings,
+    /// Largest acceleration of the machine.
+    ceiling: u32,
+    speed_mm_s: u32,
+    /// Offset of the nozzle, in micrometres.
+    nozzle: [i64; 2],
+    bed_um: [i64; 2],
+    /// Travels between fills stay this far from walls or retract.
+    wall_distance_um: Option<u32>,
+    /// The printer looks at the first layer before it starts the second.
+    scan: bool,
+}
+
+impl Travel {
+    fn settings(&self) -> motion::Settings {
+        let mm = |um: u32| f64::from(um) / 1000.;
+        let bed = self.bed_um.map(|um| um as f64 / 1000.);
+        let speed = f64::from(self.retraction.speed_mm_s);
+        let a = self.acceleration;
+        motion::Settings {
+            nozzle: self.nozzle.map(|um| um as f64 / 1000.),
+            retraction: mm(self.retraction.distance_um),
+            retract_speed: speed,
+            unretract_speed: speed,
+            min_travel: mm(self.retraction.min_travel_um),
+            on_layer_change: self.retraction.on_layer_change,
+            wipe: self.wipe.enabled.then(|| mm(self.wipe.distance_um)),
+            before_wipe: f64::from(self.wipe.before_percent) / 100.,
+            hop: mm(self.hop.height_um),
+            hop_above: mm(self.hop.above_um),
+            hop_below: if self.hop.below_um == 0 { f64::INFINITY } else { mm(self.hop.below_um) },
+            lift: match self.hop.strategy {
+                HopStrategy::Auto => None,
+                HopStrategy::Normal => Some(Lift::Normal),
+                HopStrategy::Slope => Some(Lift::Slope),
+                HopStrategy::Spiral => Some(Lift::Spiral),
+            },
+            bed: Some([[0.; 2], bed]),
+            wall_distance: self.wall_distance_um.map(mm),
+            travel_speed: self.speed_mm_s.into(),
+            accelerations: Accelerations {
+                default: a.default,
+                first_layer: a.first,
+                outer_wall: a.outer,
+                inner_wall: a.inner,
+                sparse: a.sparse,
+                top: a.top,
+                travel: a.travel,
+                first_layer_travel: a.first_travel,
+                short_travel: a.short_travel,
+                limit: self.ceiling,
+            },
+        }
+    }
+}
+
+type Objects = (Artifact<Route>, Artifact<Vec<Artifact<Layers>>>);
+
+impl Stage for Travel {
+    type Input = (Artifact<Objects>, Artifact<(Artifact<Vec<Placement>>, Artifact<DepositPlan>)>);
+    type Output = Moves;
+    const NAME: &'static str = "Travel moves";
+    fn settings(&self) -> String {
+        let mm = |um: u32| f64::from(um) / 1000.;
+        format!(
+            "Retract {} mm from {} mm · wipe {} mm · lift {} mm ({:?}) · {} mm/s² ({} on layer 1)",
+            mm(self.retraction.distance_um),
+            mm(self.retraction.min_travel_um),
+            if self.wipe.enabled { mm(self.wipe.distance_um) } else { 0. },
+            mm(self.hop.height_um),
+            self.hop.strategy,
+            self.acceleration.travel,
+            self.acceleration.first_travel,
+        )
+    }
+    fn run(&self, (objects, plan): &Self::Input) -> Result<Moves> {
+        let ((route, objects), (placements, deposits)) = (&**objects, &**plan);
+        let shifts = placements.iter().map(Placement::shift).collect::<Result<Vec<_>>>()?;
+        let overhangs: Vec<Vec<_>> = objects
+            .iter()
+            .map(|o| o.places.iter().zip(o.overhangs.iter()).map(|(p, o)| (p.print_z, &**o)).collect())
+            .collect();
+        let instances: Vec<_> = shifts
+            .iter()
+            .zip(&overhangs)
+            .map(|(&shift, layers)| Instance { shift, layers })
+            .collect();
+        let mut printer = Printer::new(self.settings(), &instances);
+        let mut binder = Binder::new(deposits, self.nozzle, self.retraction);
+        let strokes = |slot: usize, layer: usize| -> Option<&Strokes> {
+            route.0[slot].get(layer).map(|s| &**s).filter(|s| !s.0.is_empty())
+        };
+        let count = route.0.iter().map(|stack| stack.len()).max().unwrap_or(0);
+        let mut script = Vec::with_capacity(count);
+        for layer in 0..count {
+            // `process_layer()` leaves out layers where nothing is printed.
+            let printed: Vec<_> =
+                (0..objects.len()).filter_map(|o| Some((o, strokes(o, layer)?))).collect();
+            let Some(&(first, _)) = printed.first() else { continue };
+            let print_z = objects[first].places[layer].print_z;
+            printer.change_layer(print_z, layer == 0, self.scan && layer == 1);
+            for (slot, strokes) in printed {
+                let object = &objects[slot];
+                let inside = Inside::new(&object.slices[layer].0, &object.walls[layer].0);
+                for stroke in &strokes.0 {
+                    let on_plate = stroke.part == Part::Brim;
+                    printer.set_origin(if on_plate { Default::default() } else { shifts[slot] });
+                    // Neither how much material nor how fast matters here.
+                    printer.stroke(stroke, &inside, 1., |_| 1.);
+                }
+            }
+            let commands = std::mem::take(&mut printer.commands);
+            commands.iter().try_for_each(|&command| binder.command(command))?;
+            script.push(commands);
+        }
+        binder.finish(Script(script))
+    }
+    fn bytes(out: &Moves) -> usize {
+        let points = |t: &Transfer| size_of::<Transfer>() + t.points.capacity() * size_of::<Position>();
+        size_of::<Moves>()
+            + out.decisions.capacity() * size_of::<RetractionDecision>()
+            + out.routes.iter().map(points).sum::<usize>()
+            + RetractionSettings::bytes(&out.retraction)
+            + out.acceleration.mm_s2.capacity() * size_of::<u32>()
+            + out.notation.bytes()
+            + out.script.0.iter().map(|l| l.capacity() * size_of::<Command>()).sum::<usize>()
+            + out.paces.capacity() * size_of::<Option<u32>>()
+    }
+}
+
+/// Moves since the last deposit.
+#[derive(Default)]
+struct Transition {
+    legs: Vec<Position>,
+    axes: Vec<Axes>,
+    rates: Vec<u32>,
+    paces: Vec<Option<u32>>,
+    /// How many legs come before each, and nanometres of filament.
+    filament: Vec<(usize, i64)>,
+    wipes: Vec<WipeMove>,
+    spiral: Option<Curve>,
+    slope: bool,
+}
+
+/// Finds the deposits of the plan in Studio's commands and gives the moves between them to
+/// its gaps.
+struct Binder<'a> {
+    plan: &'a DepositPlan,
+    nozzle: [i64; 2],
+    settings: RetractionSettings,
+    /// The next deposit and gap, and the number of moves so far.
+    deposit: usize,
+    moves: usize,
+    at: Option<Position>,
+    rate: u32,
+    /// How many speeds were set.
+    speeds: u32,
+    now: Transition,
+    /// Filament pulled during wipes too short to be moves.
+    carried_nm: i64,
+    approach: u32,
+    decisions: Vec<RetractionDecision>,
+    routes: Vec<Transfer>,
+    events: Vec<FilamentMove>,
+    wipes: Vec<WipeMove>,
+    skipped: Vec<usize>,
+    rates: Vec<u32>,
+    paces: Vec<Option<u32>>,
+    axes: Vec<Axes>,
+    curves: Vec<Curve>,
+}
+
+/// As the G-code writer rounds it, to the fifth decimal.
+fn filament_nm(mm: f64) -> i64 {
+    (mm * 1e5).round() as i64 * 10
+}
+
+fn micrometres(mm: f64) -> i64 {
+    (mm * 1000.).round() as i64
+}
+
+impl<'a> Binder<'a> {
+    fn new(plan: &'a DepositPlan, nozzle: [i64; 2], settings: RetractionSettings) -> Self {
+        Self {
+            plan,
+            nozzle,
+            settings,
+            deposit: 0,
+            moves: 0,
+            at: None,
+            rate: 0,
+            speeds: 0,
+            now: Transition::default(),
+            carried_nm: 0,
+            approach: 0,
+            decisions: Vec::new(),
+            routes: Vec::new(),
+            events: Vec::new(),
+            wipes: Vec::new(),
+            skipped: Vec::new(),
+            rates: Vec::new(),
+            paces: Vec::new(),
+            axes: Vec::new(),
+            curves: Vec::new(),
+        }
+    }
+
+    fn xy(&self, to: [f64; 2]) -> [i64; 2] {
+        std::array::from_fn(|i| micrometres(to[i]) + self.nozzle[i])
+    }
+
+    /// Where the nozzle is: on the way to the first deposit it is only known at the end.
+    fn here(&self) -> Position {
+        let start = self.plan.start.unwrap_or_default();
+        self.now.legs.last().copied().or(self.at).unwrap_or(start)
+    }
+
+    /// The speed that was set last.
+    fn pace(&self) -> Option<u32> {
+        self.speeds.checked_sub(1)
+    }
+
+    fn leg(&mut self, to: Position, axes: Axes, pace: Option<u32>) -> bool {
+        let moves = to != self.here();
+        if moves {
+            self.now.paces.push(pace);
+            self.now.legs.push(to);
+            self.now.axes.push(axes);
+            self.now.rates.push(self.rate);
+        }
+        moves
+    }
+
+    fn command(&mut self, command: Command) -> Result<()> {
+        match command {
+            Command::Acceleration(rate) => self.rate = rate,
+            Command::Speed { .. } => self.speeds += 1,
+            Command::WipeStart | Command::WipeEnd => {}
+            Command::Filament { amount, .. } => {
+                let amount = filament_nm(amount) + std::mem::take(&mut self.carried_nm);
+                self.now.filament.push((self.now.legs.len(), amount));
+            }
+            Command::Travel { to: [x, y, z], axes, .. } => {
+                let [x, y] = self.xy([x, y]);
+                let to = [x, y, micrometres(z)];
+                let from = self.here();
+                self.now.slope |= from[..2] != to[..2] && to[2] > from[2] && self.at.is_some();
+                self.leg(to, axes, None);
+            }
+            Command::Spiral { z, center, .. } => self.spiral(micrometres(z), center),
+            Command::Line { to, filament: Some(amount) } if amount > 0. => {
+                let to = self.xy(to);
+                if !self.is_at(to) {
+                    self.arrive()?;
+                    if !self.extrude(to)? {
+                        return Err("A line ends away from its deposit".into());
+                    }
+                }
+            }
+            Command::Line { to, filament } => self.slide(to, filament.map_or(0, filament_nm)),
+            Command::Arc { to, center, ccw, .. } => {
+                let to = self.xy(to);
+                if !self.is_at(to) {
+                    self.arrive()?;
+                    let start = self.moves;
+                    while !self.extrude(to)? {}
+                    self.curves.push(Curve {
+                        moves: start..self.moves,
+                        center_um: center.map(micrometres),
+                        counterclockwise: ccw,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_at(&self, [x, y]: [i64; 2]) -> bool {
+        let [u, v, _] = self.here();
+        self.at.is_some() && [u, v] == [x, y]
+    }
+
+    /// Wipes, and links between rows, which are not filled.
+    fn slide(&mut self, to: [f64; 2], amount_nm: i64) {
+        let from = self.here();
+        let [x, y] = self.xy(to);
+        let to = [x, y, from[2]];
+        self.carried_nm += amount_nm;
+        if self.leg(to, Axes::Xy, self.pace()) && amount_nm != 0 {
+            self.now.wipes.push(WipeMove {
+                index: self.now.legs.len() - 1,
+                distance_nm: std::mem::take(&mut self.carried_nm).unsigned_abs(),
+                length_nm: (xy_um(from, to) * 1000.) as u64,
+            });
+        }
+    }
+
+    /// One turn in as many legs as the other spirals have.
+    fn spiral(&mut self, top: i64, center: [f64; 2]) {
+        let start = self.here();
+        let first = self.now.legs.len();
+        let [i, j] = center.map(|mm| mm * 1000.);
+        for leg in 1..=SPIRAL_LEGS {
+            let turn = leg as f64 / SPIRAL_LEGS as f64;
+            let (sin, cos) = (TAU * turn).sin_cos();
+            let to = [
+                start[0] + (i * (1. - cos) + j * sin).round() as i64,
+                start[1] + (j * (1. - cos) - i * sin).round() as i64,
+                start[2] + ((top - start[2]) as f64 * turn).round() as i64,
+            ];
+            self.leg(to, Axes::Xyz, None);
+        }
+        self.now.spiral = Some(Curve {
+            moves: first..self.now.legs.len(),
+            center_um: center.map(micrometres),
+            counterclockwise: true,
+        });
+    }
+
+    /// The next deposit; whether it ends at the point.
+    fn extrude(&mut self, [x, y]: [i64; 2]) -> Result<bool> {
+        let deposit = self.plan.deposits.get(self.deposit).ok_or("Fewer deposits than strokes")?;
+        self.deposit += 1;
+        self.moves += 1;
+        self.at = Some(deposit.to);
+        self.rates.push(self.rate);
+        self.paces.push(self.pace());
+        self.axes.push(Axes::Xy);
+        Ok(deposit.to[..2] == [x, y])
+    }
+
+    /// The nozzle is at the start of the next deposit.
+    fn arrive(&mut self) -> Result<()> {
+        let now = std::mem::take(&mut self.now);
+        if self.deposit == 0 {
+            // The job moves to the first deposit.
+            self.approach = now.rates.last().copied().unwrap_or(self.rate);
+            return Ok(());
+        }
+        let start = self.moves;
+        let events = now.filament.iter().map(|&(legs, delta_nm)| FilamentMove {
+            before_move: start + legs,
+            delta_nm,
+            speed_mm_s: self.settings.speed_mm_s,
+        });
+        self.events.extend(events);
+        if now.legs.is_empty() {
+            return Ok(());
+        }
+        let gap = self.plan.gaps.get(self.routes.len()).copied();
+        let gap = gap.filter(|gap| {
+            let ends = (Some(gap.from), Some(&gap.to));
+            gap.before_deposit == self.deposit && ends == (self.at, now.legs.last())
+        });
+        let gap = gap.ok_or("Moves between strokes do not fill the gaps of the plan")?;
+        self.decisions.push(self.decide(&gap, &now));
+        if self.decisions.last() == Some(&RetractionDecision::Infill) {
+            self.skipped.push(start);
+        }
+        let shifted = |w: &WipeMove| WipeMove { index: start + w.index, ..*w };
+        self.wipes.extend(now.wipes.iter().map(shifted));
+        let base = gap.from[2].max(gap.to[2]);
+        let top = now.legs.iter().map(|to| to[2]).max().unwrap_or(base);
+        self.moves += now.legs.len();
+        self.rates.extend(now.rates);
+        self.paces.extend(now.paces);
+        self.axes.extend(now.axes);
+        let kind = match &now.spiral {
+            _ if top <= base => LiftKind::Direct,
+            Some(_) => LiftKind::Spiral,
+            None if now.slope => LiftKind::Slope,
+            None => LiftKind::Normal,
+        };
+        self.curves.extend(now.spiral.map(|curve| Curve {
+            moves: start + curve.moves.start..start + curve.moves.end,
+            ..curve
+        }));
+        self.routes.push(Transfer {
+            gap,
+            lift_um: top - base,
+            moves: start..self.moves,
+            kind,
+            wipe_count: now.wipes.last().map_or(0, |w| w.index + 1),
+            points: now.legs,
+        });
+        Ok(())
+    }
+
+    fn decide(&self, gap: &Gap, now: &Transition) -> RetractionDecision {
+        let changed = gap.from[2] != gap.to[2] && self.settings.on_layer_change;
+        let long = xy_um(gap.from, gap.to) >= f64::from(self.settings.min_travel_um);
+        if !now.filament.is_empty() || !now.wipes.is_empty() {
+            RetractionDecision::Retract
+        } else if self.settings.distance_um == 0 || !(changed || long) {
+            RetractionDecision::Direct
+        } else if gap.top_link {
+            RetractionDecision::TopLink
+        } else {
+            RetractionDecision::Infill
+        }
+    }
+
+    fn finish(self, script: Script) -> Result<Moves> {
+        if self.deposit != self.plan.deposits.len() || self.routes.len() != self.plan.gaps.len() {
+            return Err("Strokes do not reach every deposit of the plan".into());
+        }
+        let retraction = RetractionPlan::new(self.events, self.skipped, self.wipes);
+        Ok(Moves {
+            decisions: Artifact::new(self.decisions),
+            routes: Artifact::new(self.routes),
+            retraction: Artifact::new(retraction),
+            acceleration: Artifact::new(AccelerationPlan {
+                approach_mm_s2: self.approach,
+                mm_s2: self.rates,
+            }),
+            notation: Artifact::new(Notation { axes: self.axes, curves: self.curves }),
+            script: Artifact::new(script),
+            paces: Artifact::new(self.paces),
+        })
+    }
+}
+
+/// The objects' part of the input, taken before the rest of the plan consumes them.
+pub(crate) struct MotionSource(Port<Vec<Artifact<Layers>>>);
+
+impl MotionSource {
+    pub(crate) fn new(objects: &[Object], width_um: u32) -> Self {
+        let layers = |object: &Object| {
+            let near = object.islands.window(-1..=0, Boundary::Empty).expect("fixed window");
+            let overhangs: LayerPort<Overhangs> = near.map(FindOverhangs { width_um });
+            let shapes = object.places.all().zip(&overhangs.all());
+            let paths = object.surfaces.typed.all().zip(&object.walls.loops.all());
+            shapes.zip(&paths).derive("Layers under travels", |(shapes, paths)| Layers {
+                places: shapes.0.clone(),
+                overhangs: shapes.1.clone(),
+                slices: paths.0.clone(),
+                walls: paths.1.clone(),
+            })
+        };
+        Self(Port::gather(objects.iter().map(layers).collect()))
+    }
+
+    pub(crate) fn moves(
+        &self,
+        route: &Port<Route>,
+        placements: &Port<Vec<Placement>>,
+        deposits: &Port<DepositPlan>,
+        planning: &Planning,
+        bed_mm: [f32; 2],
+    ) -> Port<Moves> {
+        let controller = planning.profile.controller;
+        route.zip(&self.0).zip(&placements.zip(deposits)).then(Travel {
+            retraction: planning.machine.retraction,
+            wipe: planning.wipe,
+            hop: planning.hop.effective(),
+            acceleration: planning.acceleration,
+            ceiling: controller.map_or(0, |c| c.print_mm_s2),
+            speed_mm_s: planning.machine.speed.travel_mm_s,
+            nozzle: planning.job.firmware.tool_offset_um,
+            bed_um: bed_mm.map(|mm| (f64::from(mm) * 1000.).round() as i64),
+            wall_distance_um: planning.check_infill_links().then(|| planning.wall_proximity_um()),
+            scan: controller.is_some(),
+        })
+    }
+}

@@ -79,7 +79,7 @@ impl GapTrace {
         }
         let mut selected = Builder::default();
         for (path, key) in self.geometry.paths.iter().zip(&self.anchors.0) {
-            if path.thin_wall || path.length_um() >= f64::from(minimum_um) {
+            if path.fill == crate::Fill::ThinWall || path.length_um() >= f64::from(minimum_um) {
                 selected.push(path.clone(), key.clone());
             }
         }
@@ -165,7 +165,7 @@ impl Builder {
         let from_loop = strand.points.first() == strand.points.last();
         let mut path = GapPath {
             from_loop,
-            thin_wall: false,
+            fill: crate::Fill::Gap,
             points: strand.points,
             widths_um: strand.widths_um,
             equal_width_breaks: if from_loop { vec![] } else { strand.breaks },

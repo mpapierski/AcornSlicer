@@ -6,3 +6,7 @@ license.workspace = true
 
 [dependencies]
 clipper6 = { path = "../clipper6" }
+
+[dev-dependencies]
+mesh = { path = "../mesh" }
+serde_json = { version = "1", features = ["float_roundtrip"] }

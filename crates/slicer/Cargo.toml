@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+clipper6 = { path = "../clipper6" }
+studio = { path = "../studio" }
 boostvoronoi = "0.12.1"
 clipper2-rust = "2.0.4"
 gcode = { version = "0.1.0", path = "../gcode" }
@@ -12,3 +14,4 @@ gcode-template = { version = "0.1.0", path = "../gcode-template" }
 glam.workspace = true
 mesh = { version = "0.1.0", path = "../mesh" }
 pipeline = { version = "0.1.0", path = "../pipeline" }
+rayon = "1.12.0"

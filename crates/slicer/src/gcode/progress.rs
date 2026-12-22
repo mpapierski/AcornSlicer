@@ -15,7 +15,10 @@ pub struct ProgressUpdate {
 pub(crate) struct PlanProgress;
 
 impl Stage for PlanProgress {
-    type Input = (Artifact<KinematicPlan>, Artifact<RetractionPlan>);
+    type Input = (
+        Artifact<(Artifact<KinematicPlan>, Artifact<RetractionPlan>)>,
+        Artifact<crate::Notation>,
+    );
     type Output = Vec<ProgressUpdate>;
     const NAME: &'static str = "Progress";
 
@@ -23,7 +26,8 @@ impl Stage for PlanProgress {
         "X1C · model time · whole percent and remaining minutes".into()
     }
 
-    fn run(&self, (motion, retractions): &Self::Input) -> Result<Self::Output> {
+    fn run(&self, (plan, notation): &Self::Input) -> Result<Self::Output> {
+        let (motion, retractions) = &**plan;
         if motion.moves.is_empty() {
             return Ok(vec![]);
         }
@@ -40,6 +44,7 @@ impl Stage for PlanProgress {
         let mut elapsed = 0.;
         let mut filament = retractions.iter().peekable();
         let mut waits = motion.waits.iter().peekable();
+        let mut curves = notation.curves.iter().map(|c| &c.moves).peekable();
         for (i, movement) in motion.moves.iter().enumerate() {
             if let Some((_, ms)) = waits.next_if(|(at, _)| *at == i) {
                 elapsed += f64::from(*ms) / 1000.;
@@ -47,7 +52,10 @@ impl Stage for PlanProgress {
             let done = micros(elapsed).min(total - 1);
             let percent = (u128::from(done) * 100 / u128::from(total)) as u8;
             let remaining_minutes = (total - done).div_ceil(60_000_000);
-            if last != Some((percent, remaining_minutes)) {
+            // Nothing fits between the moves of one arc.
+            while curves.next_if(|moves| moves.end <= i).is_some() {}
+            let inside = curves.peek().is_some_and(|moves| moves.start < i);
+            if last != Some((percent, remaining_minutes)) && !inside {
                 updates.push(ProgressUpdate {
                     before_move: i,
                     percent,
@@ -57,7 +65,7 @@ impl Stage for PlanProgress {
             }
             // An E-only retract/prime belongs to the following move. A wipe
             // already has XYZ duration and must not be charged twice.
-            if let Some(e) = filament.next_if(|e| e.before_move == i) {
+            while let Some(e) = filament.next_if(|e| e.before_move == i) {
                 elapsed += e.seconds();
             }
             elapsed += movement.seconds;
@@ -112,7 +120,10 @@ mod tests {
         };
         let retractions = RetractionPlan::new(events, vec![], vec![]);
         PlanProgress
-            .run(&(Artifact::new(motion), Artifact::new(retractions)))
+            .run(&(
+                Artifact::new((Artifact::new(motion), Artifact::new(retractions))),
+                Artifact::default(),
+            ))
             .unwrap()
             .into_iter()
             .map(|u| (u.before_move, u.percent, u.remaining_minutes))
@@ -123,7 +134,7 @@ mod tests {
     fn updates_follow_completed_motion_filament_and_waits() {
         let retract = FilamentMove {
             before_move: 0,
-            delta_um: -1000,
+            delta_nm: -1_000_000,
             speed_mm_s: 1,
         };
         assert_eq!(

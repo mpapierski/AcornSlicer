@@ -126,9 +126,9 @@ fn retraction_checks(r: &Report) -> Result<Value, String> {
         for i in 0..r.plate.objects[0].walls.len() {
             let mask = r
                 .run
-                .layer_output(areas, slicer::LayerId(i))
-                .ok_or("Missing Auto lift mask")?;
-            if !mask.is_empty() {
+                .layer_output(areas, slicer::LayerId(i));
+            // Studio's own moves have their own areas.
+            if let Some(mask) = mask.filter(|mask| !mask.is_empty()) {
                 hop_areas.insert(i + 1, &**mask);
             }
         }
@@ -375,6 +375,9 @@ fn deviation(raw: &slicer::WallPaths, out: &slicer::WallPaths, split: bool) -> R
 }
 
 fn routing(report: &Report) -> Result<Value, String> {
+    if report.plan.branches.iter().all(slicer::Branch::is_native) {
+        return Ok(json!({"policy":"Studio"}));
+    }
     if report.plan.planning.routing == slicer::Routing::Studio {
         let schedule = report
             .run
@@ -619,7 +622,7 @@ fn wall_error(report: &Report) -> Result<Value, String> {
     let mut maximum = 0_f64;
     let mut original = 0_usize;
     let mut kept = 0_usize;
-    for b in &report.plan.branches {
+    for b in report.plan.branches.iter().filter(|b| !b.is_native()) {
         let n = report.run.output(&b.cut).ok_or("Missing cuts")?.layers.len();
         for layer in (0..n).map(slicer::LayerId) {
             let raw = report
@@ -909,6 +912,7 @@ fn model(text: &str, report: Option<&Report>, draw: &[usize]) -> Result<Value, S
                 }
                 MoveKind::Line(Fill::Gap) => "Gap infill",
                 MoveKind::Line(Fill::ThinWall) => "Outer wall",
+                MoveKind::Line(Fill::Brim) => "Brim",
                 MoveKind::Line(Fill::Sparse) => "Sparse infill",
             };
             layer = m.layer.0 + 1;
@@ -1628,6 +1632,10 @@ fn main() -> Result<(), String> {
             report.gcode.line(issue.line).unwrap_or_default()
         );
     }
+    // Opt-in diagnostic, marked as not printable in its first line.
+    if let Some(path) = env::var_os("SLICER_COMPARE_LISTING") {
+        fs::write(path, report.gcode.as_str()).map_err(|e| format!("Listing: {e}"))?;
+    }
     let mut ours = model(report.gcode.as_str(), Some(&report), &draw)?;
     if let Some(g) = &report.plan.branches[0].gap_fill {
         let mut detail = Vec::new();
@@ -1643,7 +1651,7 @@ fn main() -> Result<(), String> {
                 .layer_output(&g.paths, i)
                 .ok_or("Missing gap paths")?;
             detail.push(json!({"layer":layer, "gaps_um":areas.gaps,"thin_um":areas.thin,
-                "paths":paths.geometry.paths.iter().map(|p|json!({"thin":p.thin_wall,"points_um":p.points,"widths_um":p.widths_um})).collect::<Vec<_>>()}));
+                "paths":paths.geometry.paths.iter().map(|p|json!({"thin":p.fill == Fill::ThinWall,"points_um":p.points,"widths_um":p.widths_um})).collect::<Vec<_>>()}));
         }
         ours["classic_layers"] = json!(detail);
     }

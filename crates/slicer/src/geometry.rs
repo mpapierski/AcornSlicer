@@ -59,16 +59,34 @@ pub fn normalize(input: &[Ring]) -> Result<Vec<Ring>> {
     Ok(canonical(positive_union(input)?))
 }
 
+/// Rings of our own stages. Their holes are oriented, so a clockwise ring
+/// that no outer ring surrounds must not become material.
 fn positive_union(input: &[Ring]) -> Result<Paths64> {
+    union(input, FillRule::Positive)
+}
+
+/// Studio v02.09.02.62, TriangleMeshSlicer.cpp:1957 and 2168-2173. The
+/// regular slicing mode unions the loops of a layer with `pftNonZero`. The
+/// import turns the mesh as a whole, so a body can stay inside out, and its
+/// clockwise loops are material too.
+fn loop_union(loops: &[Ring]) -> Result<Paths64> {
+    union(loops, FillRule::NonZero)
+}
+
+/// The material that the loops of one layer enclose. Outer rings come out
+/// counter-clockwise whatever the direction of their loops.
+pub(crate) fn loop_material(loops: &[Ring]) -> Result<Vec<Ring>> {
+    Ok(canonical(loop_union(loops)?))
+}
+
+fn union(input: &[Ring], rule: FillRule) -> Result<Paths64> {
     if input.is_empty() {
         return Ok(vec![]);
     }
     let mut clip = Clipper64::new();
     clip.add_subject(&paths(input));
     let mut result = vec![];
-    // Only positive winding is material. An orphan clockwise hole must never
-    // become a new solid if a surrounding contour failed to close.
-    if !clip.execute(ClipType::Union, FillRule::Positive, &mut result, None) {
+    if !clip.execute(ClipType::Union, rule, &mut result, None) {
         return Err("Polygon union failed".into());
     }
     Ok(result)

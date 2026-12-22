@@ -35,7 +35,7 @@ fn restore(p: Vec3, shift: DVec3) -> Vec3 {
 // in the source frame so a Z edit only changes the layer queries.
 fn query_origin(bounds: Aabb) -> DVec3 {
     let scale = crate::stages::SECTION_SCALE;
-    let [x, y] = mesh::GridOrigin::Centered(bounds).shift(scale);
+    let [x, y] = mesh::ObjectFrame::new(bounds).shift();
     DVec3::new(x as f64, y as f64, 0.) * f64::from(scale.get()).recip()
 }
 

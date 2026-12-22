@@ -367,6 +367,15 @@ impl Registry {
                 },
                 bead_shape: p.bead_shape,
                 elephant_foot_um: p.elephant_foot_um,
+                brim: slicer::BrimSettings {
+                    // `getadhesionCoeff()`
+                    adhesion_permille: match mat.data.kind.as_str() {
+                        "PETG" | "PCTG" => 2000,
+                        "TPU" | "TPU-AMS" => 500,
+                        _ => 1000,
+                    },
+                    ..p.brim
+                },
                 infill_overlap_percent: p.infill_overlap_percent,
                 wall_resolution: p.wall_resolution,
                 support_check: x1c.then(slicer::SupportSettings::default),
@@ -383,6 +392,8 @@ impl Registry {
                         infill_mm_s: v.infill_mm_s,
                         gap_mm_s: v.gap_mm_s,
                         skin_mm_s: v.skin_mm_s,
+                        top_mm_s: v.top_mm_s,
+                        smooth_coefficient_milli: v.smooth_coefficient_milli,
                         vertical_shell: v.vertical_shell,
                         bridge_mm_s: overhang.bridge_mm_s,
                         overhang_wall_mm_s: overhang.unsupported_mm_s,
@@ -433,6 +444,8 @@ impl Registry {
                 | OverhangThreeQuarters
                 | OverhangFull
                 | ElephantFoot
+                | AutoBrim
+                | BrimGap
                 | InfillOverlap
                 | InfillConnectionLength
                 | OptionKey::SeamGap

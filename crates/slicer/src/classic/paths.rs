@@ -15,7 +15,8 @@ pub struct GapPaths {
 
 #[derive(Hash, Clone, Debug, PartialEq, Eq)]
 pub struct GapPath {
-    pub thin_wall: bool,
+    /// `Fill::Gap`, `Fill::ThinWall` or `Fill::Brim`.
+    pub fill: crate::Fill,
     /// Capture closure before the seam gap opens a loop.
     pub from_loop: bool,
     pub points: Ring,
@@ -53,13 +54,6 @@ impl GapPath {
     pub fn length_um(&self) -> f64 {
         self.segments().map(|([a, b], _)| length(a, b)).sum()
     }
-    pub fn fill(&self) -> crate::Fill {
-        if self.thin_wall {
-            crate::Fill::ThinWall
-        } else {
-            crate::Fill::Gap
-        }
-    }
 }
 impl GapPaths {
     pub(crate) fn bytes(&self) -> usize {
@@ -95,7 +89,7 @@ pub(super) fn extrusion(mut chain: Chain, extra: i64, kind: Kind) -> Option<GapP
         points,
         widths_um,
         equal_width_breaks: vec![],
-        thin_wall: matches!(kind, Kind::Thin),
+        fill: if matches!(kind, Kind::Thin) { crate::Fill::ThinWall } else { crate::Fill::Gap },
     };
     gap.reverse();
     Some(gap)
@@ -190,7 +184,7 @@ impl Stage for StartLoops {
             if walls.loops.len() != exits.len() {
                 return Err("Wall exit count mismatch".into());
             }
-            let owner = if !p.thin_wall && index < paths.paths.len() - paths.top_count {
+            let owner = if p.fill != crate::Fill::ThinWall && index < paths.paths.len() - paths.top_count {
                 exterior(ring, walls)
             } else {
                 None
@@ -211,7 +205,7 @@ impl Stage for StartLoops {
             };
             let start = WallStart::new(ring, edge, entry, self.gap_um, self.direction);
             let mut out = GapPath {
-                thin_wall: p.thin_wall,
+                fill: p.fill,
                 from_loop: true,
                 equal_width_breaks: vec![],
                 points: vec![entry],
@@ -272,12 +266,12 @@ fn closed_perimeter_gap_uses_exterior_exit_even_when_hole_is_nearer() {
         loops: vec![square(1200, 8800, true), square(0, 10000, false)],
     });
     let starts = Some((walls.clone(), vec![[8800, 5000], [0, 4000]]));
-    let entry = |thin_wall, top_count| {
+    let entry = |fill, top_count| {
         let mut points = square(900, 9100, false).points;
         points.push(points[0]);
         let gaps = Artifact::new(GapPaths {
             paths: vec![GapPath {
-                thin_wall,
+                fill,
                 from_loop: true,
                 equal_width_breaks: vec![],
                 points,
@@ -292,12 +286,12 @@ fn closed_perimeter_gap_uses_exterior_exit_even_when_hole_is_nearer() {
         };
         stage.run(&(gaps, starts.clone())).unwrap().paths[0].points[0]
     };
-    assert_eq!(entry(false, 0), [900, 4000]);
-    assert_eq!(entry(true, 0), [9100, 5000]); // thin wall
-    assert_eq!(entry(false, 1), [9100, 5000]); // top residual
+    assert_eq!(entry(crate::Fill::Gap, 0), [900, 4000]);
+    assert_eq!(entry(crate::Fill::ThinWall, 0), [9100, 5000]); // thin wall
+    assert_eq!(entry(crate::Fill::Gap, 1), [9100, 5000]); // top residual
     let open = GapPaths {
         paths: vec![GapPath {
-            thin_wall: false,
+            fill: crate::Fill::Gap,
             from_loop: false,
             equal_width_breaks: vec![],
             points: vec![[0, 0], [1000, 0]],
@@ -311,7 +305,7 @@ fn closed_perimeter_gap_uses_exterior_exit_even_when_hole_is_nearer() {
 #[test]
 fn reversed_gap_retains_each_source_width_across_the_clipped_seam() {
     let path = GapPath {
-        thin_wall: false,
+        fill: crate::Fill::Gap,
         from_loop: true,
         equal_width_breaks: vec![],
         points: vec![[0, 0], [2000, 0], [2000, 1000], [0, 1000], [0, 0]],

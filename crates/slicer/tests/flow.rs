@@ -381,7 +381,12 @@ fn disconnected_islands_and_concave_boundaries_clip_lines() {
 #[test]
 fn an_open_surface_is_inspectable_but_has_no_print_paths() {
     let mut sheet = Mesh::new();
-    sheet.push_triangle([0., 0., 0.], [5., 0., 0.], [0., 0., 2.]);
+    // The import drops a facet without neighbours, and joins open edges that
+    // are not much farther apart than the shortest edge.
+    for [low, high] in [[0., 1.], [1., 2.]] {
+        sheet.push_triangle([0., 0., low], [5., 0., low], [0., 0., high]);
+        sheet.push_triangle([5., 0., low], [5., 0., high], [0., 0., high]);
+    }
     let mut p = Plate::default();
     p.add("sheet", sheet).unwrap();
     let r = run(&Slicer::default(), &p, Strength::default(), &HashMap::new());

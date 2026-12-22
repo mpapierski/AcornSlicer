@@ -4,7 +4,7 @@
 //! the pitch used by the raster separate from the snapped XY footprint.
 use crate::{
     BeadShape, Branch, BridgeFit, Fill, InfillPaths, LocalOrder, LocalPath, Move, MoveKind,
-    PrintPlan, Schedule, SolidDraft, SolidPaths, bead::Line, bridge::ExternalFlow,
+    PrintPlan, Schedule, SolidDraft, SolidPaths, bead::Line, bridge::ExternalFlow, native::Strand,
 };
 use pipeline::{Artifact, LayerPort, Port, Result};
 
@@ -61,7 +61,16 @@ pub(crate) struct Run {
     fit: Option<RowFit>,
 }
 type Runs = Vec<Run>;
-pub(crate) type FlowGeometry = (Artifact<PrintPlan>, Artifact<Option<Runs>>);
+
+/// Where the cross-sections of deposits come from.
+#[derive(Hash)]
+pub(crate) enum Fits {
+    /// Widths of fitted rows; other widths are those of the moves.
+    Rows(Runs),
+    /// The material of each deposit.
+    Exact(Vec<Strand>),
+}
+pub(crate) type FlowGeometry = (Artifact<PrintPlan>, Artifact<Option<Fits>>);
 
 fn lookup(draft: Option<&SolidDraft>, pass: usize) -> Option<RowFit> {
     let fits = &draft?.fits;
@@ -149,7 +158,16 @@ pub(crate) fn build(
     branches: &[Branch],
     orders: &[LayerPort<LocalOrder>],
     schedule: &Port<Schedule>,
-) -> Port<Option<Runs>> {
+) -> Port<Option<Fits>> {
+    let strands: Option<Vec<_>> = branches.iter().map(|b| b.strands.as_ref()).collect();
+    if let Some(strands) = strands.filter(|s| !s.is_empty()) {
+        return Port::gather(strands.into_iter().map(LayerPort::all).collect())
+            .zip(schedule)
+            .derive("Scheduled volumes", |(stacks, visits)| {
+                let layers = visits.iter().map(|v| &stacks[v.slot][v.layer.0]);
+                Some(Fits::Exact(layers.flat_map(|layer| layer.iter().copied()).collect()))
+            });
+    }
     // When row fitting is disabled the plan already has every dimension.
     // Avoid pulling any path/order dependencies into the simple graph.
     if branches
@@ -197,21 +215,57 @@ pub(crate) fn build(
     Port::gather(fits)
         .zip(schedule)
         .derive("Scheduled fits", |(stacks, visits)| {
-            Some(
-                visits
-                    .iter()
-                    .flat_map(|v| stacks[v.slot][v.layer.0].iter().copied())
-                    .collect(),
-            )
+            let rows = visits.iter().flat_map(|v| stacks[v.slot][v.layer.0].iter().copied());
+            Some(Fits::Rows(rows.collect()))
         })
 }
 
-pub(crate) fn deposits(runs: &Runs) -> impl Iterator<Item = (Fill, Option<RowFit>)> + '_ {
+fn deposits(runs: &Runs) -> impl Iterator<Item = (Fill, Option<RowFit>)> + '_ {
     runs.iter()
         .flat_map(|r| std::iter::repeat_n((r.role, r.fit), r.segments))
 }
 
-pub(crate) fn dimensions(
+/// The cross-section of one deposit.
+pub(crate) enum Section {
+    /// Measured on the bead, whose size differs from the move if it was fitted.
+    Bead(Option<Dimensions>),
+    Exact(Strand),
+}
+
+/// Follows the moves of a plan.
+pub(crate) struct Sections<'a> {
+    rows: Option<Box<dyn Iterator<Item = (Fill, Option<RowFit>)> + 'a>>,
+    strands: Option<std::slice::Iter<'a, Strand>>,
+}
+
+impl<'a> Sections<'a> {
+    pub fn new(fits: &'a Option<Fits>) -> Self {
+        let (mut rows, mut strands) = (None, None);
+        match fits {
+            Some(Fits::Rows(runs)) => rows = Some(Box::new(deposits(runs)) as Box<_>),
+            Some(Fits::Exact(all)) => strands = Some(all.iter()),
+            None => {}
+        }
+        Self { rows, strands }
+    }
+
+    pub fn next(&mut self, m: &Move, shape: BeadShape, air: ExternalFlow) -> Result<Section> {
+        match &mut self.strands {
+            Some(strands) if m.kind != MoveKind::Travel => {
+                Ok(Section::Exact(*strands.next().ok_or("Missing extruded volume")?))
+            }
+            Some(_) => Ok(Section::Bead(None)),
+            None => dimensions(&mut self.rows, m, shape, air).map(Section::Bead),
+        }
+    }
+
+    pub fn is_finished(&mut self) -> bool {
+        let rows = self.rows.as_mut().is_none_or(|rows| rows.next().is_none());
+        rows && self.strands.as_mut().is_none_or(|strands| strands.next().is_none())
+    }
+}
+
+fn dimensions(
     rows: &mut Option<impl Iterator<Item = (Fill, Option<RowFit>)>>,
     m: &Move,
     shape: BeadShape,
@@ -288,7 +342,7 @@ mod tests {
             external: ExternalFlow::Thin(1000),
             multiplier_permille: 1000,
         }
-        .run(&(Artifact::new(plan), Artifact::new(Some(runs))))
+        .run(&(Artifact::new(plan), Artifact::new(Some(Fits::Rows(runs)))))
     }
 
     #[test]

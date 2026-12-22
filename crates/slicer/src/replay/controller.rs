@@ -69,11 +69,15 @@ fn observe((code, blocks): &(Artifact<Gcode>, Artifact<Blocks<Parsed>>)) -> Obse
     };
     let mut base = 0;
     let mut started = false;
+    let mut feed = None;
     for block in blocks.iter() {
         let kind = section(code, base);
         started |= matches!(kind, Section::Hook(_));
         for (i, op) in block.instructions.iter().enumerate() {
             let at = base + i;
+            if let Instruction::Linear { motion, .. } | Instruction::Arc { motion, .. } = op {
+                feed = motion.feed.or(feed);
+            }
             match op {
                 Instruction::Control(c) => match (kind, *c) {
                     (Section::Header, _) if !started => result.setup.push((at, *c)),
@@ -95,11 +99,16 @@ fn observe((code, blocks): &(Artifact<Gcode>, Artifact<Blocks<Parsed>>)) -> Obse
                             result.first.get_or_insert(at);
                         }
                     } else if motion.e.is_some() {
-                        let feed = motion.feed.map_or(u64::MAX, |v| (v * 1000.).round() as u64);
+                        let feed = feed.map_or(u64::MAX, |v| (v * 1000.).round() as u64);
                         if feed > result.e_feed.0 {
                             result.e_feed = (feed, at);
                         }
                     }
+                }
+                Instruction::Arc { .. } if kind == Section::Body => {
+                    // As many moves as the listing says; their shape is checked elsewhere.
+                    result.moves = code.moves_until(at);
+                    result.first.get_or_insert(at);
                 }
                 Instruction::Invalid(s) | Instruction::Unknown(s) => {
                     let s = s.trim_start().as_bytes();
@@ -121,6 +130,8 @@ fn observe((code, blocks): &(Artifact<Gcode>, Artifact<Blocks<Parsed>>)) -> Obse
 
 #[derive(Hash)]
 struct Audit {
+    /// Studio leaves out a feed in the same whole mm/min as the last.
+    whole_feeds: bool,
     axes: AxisLimits,
     controller: Option<ControllerLimits>,
 }
@@ -165,7 +176,8 @@ impl Stage for Audit {
                     "X1C machine limit preamble differs from profile",
                 );
             }
-            if trace.e_feed.0 > u64::from(c.e_velocity_mm_s) * 60000 {
+            let slack = if self.whole_feeds { 999 } else { 0 };
+            if trace.e_feed.0 > u64::from(c.e_velocity_mm_s) * 60000 + slack {
                 errors.note(
                     trace.e_feed.1,
                     Severity::Error,
@@ -257,6 +269,7 @@ pub(super) fn attach(plan: &Plan, words: &Port<Observed>) -> Option<Port<Control
     let rates = &plan.acceleration.as_ref()?.plan;
     let profile = plan.planning.profile;
     Some(words.zip(rates).then(Audit {
+        whole_feeds: plan.studio.is_some(),
         axes: profile.axes,
         controller: profile.controller,
     }))

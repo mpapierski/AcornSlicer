@@ -493,6 +493,7 @@ impl Slicer {
             MoveKind::Line(Fill::Solid) => "Internal solid infill",
             MoveKind::Line(Fill::VerticalShell) => "Vertical shell",
             MoveKind::Line(Fill::FloatingShell) => "Floating shell · bridge speed",
+            MoveKind::Line(Fill::Brim) => "Brim",
             MoveKind::Line(Fill::Gap) => "Gap infill",
             MoveKind::Line(Fill::ThinWall) => "Outer wall",
             MoveKind::Line(Fill::Sparse) => "Infill",
@@ -631,10 +632,10 @@ pub(super) fn move_readout(machine: &slicer::MachinePlan, index: usize) -> Strin
     }
     if let Ok(i) = machine.retraction.binary_search_by_key(&index, |e| e.before_move) {
         let e = machine.retraction[i];
-        let action = if e.delta_um < 0 { "Retract" } else { "Prime" };
+        let action = if e.delta_nm < 0 { "Retract" } else { "Prime" };
         text = format!(
             "{action} {:.2} mm first  ·  {text}",
-            e.delta_um.unsigned_abs() as f64 / 1000.
+            e.delta_nm.unsigned_abs() as f64 / 1e6
         );
     }
     text

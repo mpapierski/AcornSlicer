@@ -185,10 +185,10 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
                 assert_eq!(e.before_move, count);
                 assert_eq!(
                     r.machine.print.moves[count].kind == MoveKind::Travel,
-                    e.delta_um < 0
+                    e.delta_nm < 0
                 );
                 assert_eq!(e.speed_mm_s, 30);
-                net_e += e.delta_um;
+                net_e += e.delta_nm / 1000;
                 assert!(net_e == -800 || net_e == 0);
                 time += 0.8 / 30.;
             }
@@ -211,7 +211,7 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
                         panic!("Bridges disabled in this fixture")
                     }
                     MoveKind::Line(Fill::Sparse) => (4, 80),
-                    MoveKind::Line(Fill::Gap | Fill::ThinWall) => {
+                    MoveKind::Line(Fill::Brim | Fill::Gap | Fill::ThinWall) => {
                         panic!("Classic disabled in this fixture")
                     }
                     MoveKind::Line(Fill::Solid | Fill::VerticalShell | Fill::FloatingShell) => {
@@ -289,7 +289,7 @@ fn retraction_brackets_a_whole_travel_and_ignores_vertical_distance() {
     assert_eq!(
         events
             .iter()
-            .map(|e| (e.before_move, e.delta_um))
+            .map(|e| (e.before_move, e.delta_nm / 1000))
             .collect::<Vec<_>>(),
         [(1, -800), (4, 800)]
     );
@@ -303,7 +303,7 @@ fn retraction_brackets_a_whole_travel_and_ignores_vertical_distance() {
     assert_eq!(
         changes
             .iter()
-            .map(|e| (e.before_move, e.delta_um))
+            .map(|e| (e.before_move, e.delta_nm / 1000))
             .collect::<Vec<_>>(),
         [(5, -800), (6, 800)]
     );

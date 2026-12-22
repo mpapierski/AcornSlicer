@@ -7,27 +7,42 @@ mod bounds;
 mod plate;
 mod slice;
 mod stl;
+pub mod studio;
 
 pub use bounds::Aabb;
 pub use plate::{ObjectId, Plate, PlateObject};
 pub use slice::{
-    CheckedSections, Contour, GridOrigin, GridSections, Layer, LayerSpan, MeshAudit, OmittedPoint,
+    CheckedSections, Contour, GridSections, Layer, LayerSpan, MeshAudit, MeshHeight, OmittedPoint,
     PlaneSide, Polyline, SliceSettings, SlicedPlate, slice_mesh, slice_mesh_checked,
-    slice_mesh_in_frame, slice_mesh_on, slice_mesh_with_detail, slice_mesh_with_grid,
-    slice_mesh_with_grid_at, slice_plate, slice_plate_with,
+    slice_mesh_in_frame, slice_mesh_on, slice_plate, slice_plate_with,
 };
 pub use stl::{StlError, parse_stl, write_binary_stl};
+pub use studio::{IndexedMesh, ObjectFrame};
+
+use std::sync::Arc;
+
+/// Studio's `coord_t` grid. Section points are whole numbers of 10 nm ticks.
+pub const UNITS_PER_MM: std::num::NonZeroU32 = std::num::NonZeroU32::new(100_000).unwrap();
 
 /// A point or direction in millimetres.
 pub type Vec3 = [f32; 3];
 
 /// A triangle soup: three vertices per triangle, plus one face normal each.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct Mesh {
     /// `3 * triangle_count()` positions.
     pub positions: Vec<Vec3>,
     /// One unit-length normal per triangle (recomputed from the winding).
     pub normals: Vec<Vec3>,
+    /// The connectivity that the import of a file left behind. Positions
+    /// alone do not determine it.
+    imported: Option<Arc<IndexedMesh>>,
+}
+
+impl PartialEq for Mesh {
+    fn eq(&self, other: &Self) -> bool {
+        self.positions == other.positions && self.normals == other.normals
+    }
 }
 
 impl Mesh {
@@ -39,6 +54,32 @@ impl Mesh {
     pub fn push_triangle(&mut self, a: Vec3, b: Vec3, c: Vec3) {
         self.positions.extend_from_slice(&[a, b, c]);
         self.normals.push(face_normal(a, b, c));
+    }
+
+    /// The triangles of a repaired import, with its connectivity.
+    pub(crate) fn from_import(surface: IndexedMesh) -> Self {
+        let mut mesh = Self::new();
+        mesh.positions.reserve_exact(3 * surface.triangles.len());
+        mesh.normals.reserve_exact(surface.triangles.len());
+        for [a, b, c] in surface.positions() {
+            mesh.push_triangle(a, b, c);
+        }
+        mesh.imported = Some(Arc::new(surface));
+        mesh
+    }
+
+    /// The connected surface that an imported file came with, unless the
+    /// positions have changed since.
+    pub fn imported(&self) -> Option<&Arc<IndexedMesh>> {
+        self.imported.as_ref().filter(|s| s.positions().flatten().eq(self.positions.iter().copied()))
+    }
+
+    /// The connected surface to slice. Meshes built in memory pass through
+    /// the same import as files.
+    pub fn surface(&self) -> Arc<IndexedMesh> {
+        self.imported()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(IndexedMesh::import(&self.positions)))
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -56,7 +97,8 @@ impl Mesh {
 
     /// Moves every vertex by `offset`.
     pub fn translate(&mut self, offset: Vec3) {
-        for p in &mut self.positions {
+        let shared = self.imported.as_mut().map(|s| &mut Arc::make_mut(s).vertices);
+        for p in self.positions.iter_mut().chain(shared.into_iter().flatten()) {
             p[0] += offset[0];
             p[1] += offset[1];
             p[2] += offset[2];

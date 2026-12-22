@@ -15,6 +15,11 @@ pub struct WallBeads {
 }
 
 impl WallBeads {
+    /// `segments` are sorted.
+    pub(crate) fn new(segments: Vec<Segment>, width_um: i64) -> Self {
+        Self { segments, width_um, nominal_um: width_um.try_into().unwrap_or_default() }
+    }
+
     pub(crate) fn strand(&self, wall: &Wall, segment: Segment) -> (MoveKind, i64) {
         let depth = wall.depth;
         if self.segments.binary_search(&segment).is_ok() {

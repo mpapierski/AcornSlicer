@@ -6,3 +6,4 @@ license.workspace = true
 description = "STL parsing, mesh bounds and build-plate scene. Pure Rust, no GPU or UI deps (wasm-friendly)."
 
 [dependencies]
+studio = { path = "../studio" }

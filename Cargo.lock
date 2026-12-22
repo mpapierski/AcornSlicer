@@ -2773,6 +2773,9 @@ dependencies = [
 [[package]]
 name = "mesh"
 version = "0.1.0"
+dependencies = [
+ "studio",
+]
 
 [[package]]
 name = "miniz_oxide"
@@ -4440,11 +4443,14 @@ version = "0.1.0"
 dependencies = [
  "boostvoronoi",
  "clipper2-rust",
+ "clipper6",
  "gcode",
  "gcode-template",
  "glam",
  "mesh",
  "pipeline",
+ "rayon",
+ "studio",
 ]
 
 [[package]]
@@ -4572,6 +4578,8 @@ name = "studio"
 version = "0.1.0"
 dependencies = [
  "clipper6",
+ "mesh",
+ "serde_json",
 ]
 
 [[package]]

@@ -572,6 +572,7 @@ impl Reader<'_> {
 
     fn speeds(&mut self, i: usize) -> Result<ProcessSpeeds, String> {
         let d = ProcessSpeeds::default();
+        let bambu = self.vendor == "Bambulab";
         let default_acceleration = self.nonnegative("default_acceleration", i);
         let initial_layer_acceleration = self.nonnegative("initial_layer_acceleration", i);
         let outer_wall_acceleration = self.nonnegative("outer_wall_acceleration", i);
@@ -626,6 +627,13 @@ impl Reader<'_> {
             wall_mm_s: self.positive("outer_wall_speed", i, 1., d.wall_mm_s)?,
             overhang: self.overhang(i, false)?,
             skin_mm_s: self.positive("internal_solid_infill_speed", i, 1., d.skin_mm_s)?,
+            top_mm_s: self.number("top_surface_speed", i, 1.)?.filter(|&v| v != 0),
+            smooth_coefficient_milli: if self.flag("smooth_speed_discontinuity_area").unwrap_or(bambu) {
+                let default = if bambu { 80_000 } else { 0 };
+                self.number("smooth_coefficient", 0, 1000.)?.unwrap_or(default)
+            } else {
+                0
+            },
             gap_mm_s: self
                 .number("gap_infill_speed", i, 1.)?
                 .unwrap_or(d.gap_mm_s),
@@ -673,6 +681,8 @@ impl Reader<'_> {
             (FirstLayerHeight, "initial_layer_print_height"),
             (Walls, "wall_loops"),
             (ElephantFoot, "elefant_foot_compensation"),
+            (AutoBrim, "brim_type"),
+            (BrimGap, "brim_object_gap"),
             (SliceClosingRadius, "slice_closing_radius"),
             (WallResolution, "resolution"),
             (LineWidth, "line_width"),
@@ -876,6 +886,16 @@ impl Reader<'_> {
         }
         p.bridges.thick_external = self.flag("thick_bridges").unwrap_or(false);
         p.elephant_foot_um = self.number("elefant_foot_compensation", 0, 1000.)?.unwrap_or(0);
+        p.brim.gap_um = self.number("brim_object_gap", 0, 1000.)?.unwrap_or(0);
+        p.brim.auto = match self.text("brim_type", 0).as_deref() {
+            Some("auto_brim") => true,
+            Some("no_brim") => false,
+            None => studio,
+            Some(kind) => {
+                self.meta.diagnostics.push(format!("Unsupported brim · {kind}"));
+                false
+            }
+        };
         p.slice_closing_radius_um = self
             .number("slice_closing_radius", 0, 1000.)?
             .unwrap_or(if studio { 49 } else { 0 });

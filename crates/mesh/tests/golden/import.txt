@@ -1,0 +1,150 @@
+# FNV-1a of what Bambu Studio v02.09.02.62 makes of tests/cases. See oracle/golden.sh.
+2c9f6785b31cebed a byte too many
+c244cb76c4488c87 ascii with crlf
+1fec51fec4be505c ascii with mangled normals
+7f5e600ca85a5039 ascii
+cc51d75773ee0399 binary without high bytes
+44b22cbf5b98790a both windings
+2c9f6785b31cebed broken ascii
+bc8f17f9e03bc334 cube cut finely
+d91ed5720c9e4185 cube
+b6401dfd31850843 cubes with a shared membrane
+84086e3020640f37 degenerate facets
+e4482a4fa55f8725 detached facet
+94c7685a51bd7555 fin
+97b6c06b21f83b69 first facet turned
+29d692bb260e506d four facets on one edge
+6b47a097d686849f hollow inside out
+f16ee5dd4d43ff6a hollow
+c4374fdfc559c662 membrane once
+a24ed6dd51e8006c missing facet in a fine wall
+f3a45e14556ecb4d missing facet
+408f2d9a1f2ea520 missing wall
+ed2278e084206878 moebius band and a cube
+7d9a75c31616243c moebius band
+efe65bc21a05c9fc nan facet
+7f5e600ca85a5039 nan normals
+49e692072234d2f3 narrow slit
+442f851ee643a885 nearby vertices
+5c59c69a997e329a normals of any length
+e7892bf646e9098e nothing but degenerate facets
+09dba729b521a725 one facet turned
+7b671151ced5fc96 open box
+4d12fc82f8ef308a overlapping
+e41711fcd1c887e4 part turned
+ee488ef948b681e3 random 0
+01f28a1bde6d8512 random 1
+3137304cc30d1293 random 10
+267ff658b160ec48 random 11
+f621629245604246 random 12
+522ea5963b263b6b random 13
+c42721bbfd2c62ed random 14
+d1f22218b9109cf0 random 15
+c39cca8d5b271589 random 16
+05c352c69184d34d random 17
+a29c7b279e3f8376 random 18
+aa7398de64698f15 random 19
+456be3916da63876 random 2
+717060d659e2e51c random 20
+07e56a497dbbbe8d random 21
+8a1052fb3839ead4 random 22
+8b19f75b85ac2467 random 23
+2751be6331138943 random 24
+dfd711fe3533cec1 random 25
+39faedd32089f5ae random 26
+1937f6aa4b8d8436 random 27
+ed2b2afedbf019a0 random 28
+da13146ed2e21b5f random 29
+b3521eabde4e5171 random 3
+9603a26dd9062eed random 30
+51115fa741e2f0a1 random 31
+18bca1fa1767f064 random 32
+de212592f10baf9d random 33
+fa0ee7563ed856c7 random 34
+790b457103d6d0f5 random 35
+d69696bac2e056dc random 36
+f270f224234a8216 random 37
+02da40e837c76ffd random 38
+e9d3641b7a7bbabe random 39
+94b9d0db9aed2d06 random 4
+ca6e6e6c49befd30 random 40
+da044deb7ce77b8f random 41
+71ae660237780048 random 42
+125ab4d8ff42d985 random 43
+6e7712c35fcc882f random 44
+b3519619a8d7153e random 45
+f821a5fa487e9765 random 46
+1fa4e1d6444bc8d7 random 47
+a387b2aecdd37f6e random 48
+a3172ed76e8edcca random 49
+c0899488fdf2bd00 random 5
+9710349bf34aa0d3 random 50
+4e08925b93767fc6 random 51
+5b582376f7eaba26 random 52
+0406f67c2bcb9b6e random 53
+3d91c7e561cecd27 random 54
+d35364d015d5dd89 random 55
+513a6fc149e22414 random 56
+68d9e8175b1bb3a5 random 57
+cfd1537d1e30aa3f random 58
+5a2b963b58740d78 random 59
+35c87d76b463bc64 random 6
+11cc24e0ace5e361 random 60
+c9f356e19ffc94c7 random 61
+948deb7dd1ec9565 random 62
+66e748acc965aa9a random 63
+8ff9921133576d34 random 64
+c6c5e896d34f39a5 random 65
+37b5c7179017ee44 random 66
+cc919819b9ad7e20 random 67
+43882b37516a3182 random 68
+98bf2e89f5549ea3 random 69
+1757c97210d50bbe random 7
+a05f4f2aa5034a0b random 70
+b5556380898648c6 random 71
+bc1e1ca496f2e001 random 72
+b9b5917f042b94c7 random 73
+10a277fbe8ca6f7a random 74
+e343bc4c2438d8d6 random 75
+31b7795994642063 random 76
+9a6dff1675845285 random 77
+4f21155e6be41273 random 78
+241bf7d29be02a4b random 79
+82504e96c012c073 random 8
+69dac8b449c3913d random 80
+271c423010d96303 random 81
+f6808743d3613618 random 82
+75ebf75923b9d51f random 83
+dbe603f5c20c4daf random 84
+8bc458c55789b56a random 85
+f424169fe8a425dd random 86
+cc6b17d27bb53adf random 87
+db15a10540293d1b random 88
+cc28011013e0aba8 random 89
+ac24ef5ecf71954f random 9
+1bc63695281693a2 random 90
+ddca635c7ca4611b random 91
+bd055d22279178fb random 92
+99479d0f53db5b26 random 93
+d5411f673291b971 random 94
+e6c5356c9851ea9a random 95
+5eb7ba18c93648ac random 96
+4a5cc4d791f748d6 random 97
+85ead155ad3f932d random 98
+e068f3519bc43536 random 99
+ff09caa80ee9fe73 short edges that collapse
+d91ed5720c9e4185 solid in a binary header
+6f34fee393475c71 stored three times
+e2ce576e4a49115b stored twice
+de967bf1044955c2 t junctions turned by 30 degrees
+41c535a365176c98 t junctions turned by 47.3 degrees
+e41deec3611dda81 t junctions
+2c9f6785b31cebed too short
+188a8e45aecbe2f1 turned inside out
+188a8e45aecbe2f1 turned, but with outward normals
+89209a6d8c4c24e7 two walls, one turned
+c7848e84b619029c two walls
+a79ce1f1ed8da639 unconnected walls
+b93d176a5cae1b80 walls only
+13c2363c9163f473 wide slit
+7f5e600ca85a5039 zero normals

@@ -677,7 +677,7 @@ impl Stage for Route {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct WipeMove {
     pub index: usize,
-    pub distance_um: u32,
+    pub distance_nm: u64,
     pub length_nm: u64,
 }
 
@@ -730,11 +730,11 @@ pub(crate) fn materialize(
     let mut events = vec![];
     let mut wipes = vec![];
     let mut skipped = vec![];
-    let mut event = |before_move, delta_um| {
+    let mut event = |before_move, delta_um: i64| {
         if delta_um != 0 {
             events.push(crate::FilamentMove {
                 before_move,
-                delta_um,
+                delta_nm: delta_um * 1000,
                 speed_mm_s: speed,
             });
         }
@@ -770,7 +770,7 @@ pub(crate) fn materialize(
             if delta > 0 {
                 wipes.push(WipeMove {
                     index: t.moves.start + i,
-                    distance_um: delta as u32,
+                    distance_nm: delta as u64 * 1000,
                     length_nm: (d * 1000.).floor() as u64,
                 });
                 used = target;
@@ -798,7 +798,7 @@ impl Stage for LimitWipe {
         let mut out = (**rates).clone();
         for w in wipes.iter() {
             let rate = out.get_mut(w.index).ok_or("Missing wipe motion")?;
-            let cap = f64::from(self.speed_mm_s) * w.length_nm as f64 / (1000. * f64::from(w.distance_um));
+            let cap = f64::from(self.speed_mm_s) * w.length_nm as f64 / w.distance_nm as f64;
             rate.actual_mm_s = rate.actual_mm_s.min(cap);
         }
         Ok(out)
@@ -814,6 +814,8 @@ pub struct TransferBranch {
     pub wipes: Option<Port<WipePaths>>,
     pub routes: Port<TransferPlan>,
     pub retraction: Port<RetractionPlan>,
+    /// Whether they are the moves of Studio's own algorithms.
+    pub(crate) native: bool,
 }
 fn placed<T: pipeline::Data>(
     placements: &Port<Vec<Placement>>,
@@ -838,6 +840,18 @@ impl Planning {
     }
 }
 impl TransferBranch {
+    /// Studio's own moves, which come all at once.
+    pub(crate) fn native(moves: &Port<crate::native::Moves>) -> Self {
+        Self {
+            decisions: moves.select("Retract gaps", |m| &m.decisions),
+            crossings: None,
+            wipes: None,
+            routes: moves.select("Transfers", |m| &m.routes),
+            retraction: moves.select("Retraction", |m| &m.retraction),
+            native: true,
+        }
+    }
+
     pub(crate) fn build(
         p: Planning,
         bed: [f32; 2],
@@ -899,6 +913,7 @@ impl TransferBranch {
             wipes,
             routes,
             retraction,
+            native: false,
         })
     }
 }

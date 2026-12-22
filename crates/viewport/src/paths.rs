@@ -6,7 +6,7 @@ use crate::preview::{PreviewBuffers, VertexChunks};
 use bytemuck::{Pod, Zeroable};
 use mesh::ObjectId;
 use slicer::{
-    Branch, ConnectedInfill, Cuts, Fingerprint, Heights, InfillPaths, LayerId, LayerPort,
+    Branch, ConnectedInfill, Cuts, Fill, Fingerprint, Heights, InfillPaths, LayerId, LayerPort,
     LayerStack, PlacedPaths, Point, Regions, Report, WallPaths,
 };
 use std::collections::HashMap;
@@ -155,7 +155,7 @@ impl Feature {
             | Self::GapPaths
             | Self::GapCoverage
             | Self::GapInterior => b.gap_fill.is_some(),
-            Self::GapStarts => b.gap_fill.is_some() || b.top_raster.is_some(),
+            Self::GapStarts => b.gap_fill.is_some() || b.top_raster.is_some() || b.is_native(),
             Self::TopMaterial | Self::TopResidual | Self::TopGaps => b.top_raster.is_some(),
             Self::VerticalShell => b.vertical_shell.is_some(),
             Self::HopAreas => b.hop_areas.is_some(),
@@ -167,9 +167,12 @@ impl Feature {
             Self::BandInterior => b.solids.band_interior.is_some(),
             Self::NarrowArea | Self::Concentric | Self::SolidContinuity => b.solids.areas.is_some(),
             Self::SolidPaths => {
-                b.solids.rims.is_some() || b.solids.areas.is_some() || b.surfaces.is_some()
+                b.solids.rims.is_some()
+                    || b.solids.areas.is_some()
+                    || b.surfaces.is_some()
+                    || b.is_native()
             }
-            _ => !self.is_bridge() || b.bridges.is_some(),
+            _ => !self.is_bridge() || b.bridge_node(true).is_some(),
         }
     }
 
@@ -251,8 +254,8 @@ impl Feature {
 
     pub fn regions(self, b: &Branch) -> Option<&LayerPort<Regions>> {
         Some(match self {
-            Self::InternalSpan => &b.bridges.as_ref()?.internal_area,
-            Self::ExternalSpan => &b.bridges.as_ref()?.external_area,
+            Self::InternalSpan => b.bridge_areas(true)?,
+            Self::ExternalSpan => b.bridge_areas(false)?,
             Self::SliceClosing | Self::Regions => &b.regions,
             Self::HopAreas => b.hop_areas.as_ref()?,
             Self::InternalRegions => b.internal_regions.as_ref()?,
@@ -371,7 +374,7 @@ impl Motion {
     /// A single instance per move, in absolute plate space. Scrubbing only
     /// changes draw ranges, including when a later object returns to layer 1.
     fn strokes(report: &Report, device: &wgpu::Device, cancel: &AtomicBool) -> Option<VertexChunks> {
-        use slicer::{Fill, MoveKind};
+        use slicer::MoveKind;
         let plan = &report.machine.print;
         let mut strokes = Vec::with_capacity(plan.moves.len());
         for (from, m) in plan.segments() {
@@ -388,6 +391,7 @@ impl Motion {
                 MoveKind::Line(Fill::Bridge) => (Feature::ExternalBridge.color(), 128),
                 MoveKind::Line(Fill::Bottom) => (Feature::BottomSkin.color(), 128),
                 MoveKind::Line(Fill::Top) => (Feature::TopSkin.color(), 128),
+                MoveKind::Line(Fill::Brim) => (Feature::Footprint.color(), 128),
                 MoveKind::Line(Fill::Gap) => (Feature::GapStarts.color(), 128),
                 MoveKind::Line(Fill::ThinWall) => (wall_color(0), 255),
                 MoveKind::Line(Fill::Solid) => (Feature::SolidPaths.color(), 128),
@@ -664,7 +668,7 @@ impl<'a> Geometry<'a> {
                             &edge,
                             false,
                             w as f32 / 1000.,
-                            if p.thin_wall {
+                            if p.fill == Fill::ThinWall {
                                 wall_color(0)
                             } else {
                                 feature.color()
@@ -824,10 +828,11 @@ impl PathCache {
                 }
                 // Original mesh cuts precede the local section transform.
                 // Keep their GPU buffers shareable across both XY frames.
-                if feature == Feature::Contours && placement.source_offset() != part.offset() {
+                let source = placement.source_offset().map(|mm| mm as f32);
+                if feature == Feature::Contours && source != part.offset() {
                     parts.push(PathPart {
                         id: part.id,
-                        xy: placement.source_offset(),
+                        xy: source,
                         features: vec![(feature, buffers)],
                     });
                 } else {

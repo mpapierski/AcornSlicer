@@ -4,6 +4,7 @@ use crate::{
     ExtrusionPlan, FilamentMove, MoveKind, Position, PrintPlan, RetractionPlan, kinematics::Feeds,
 };
 use pipeline::{Artifact, Result, Stage};
+pub use studio::motion::Axes;
 use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, Debug)]
@@ -15,7 +16,7 @@ pub enum Command {
     Wipe {
         to: Position,
         feed_mm_s: f64,
-        distance_um: u32,
+        distance_nm: u64,
     },
     Extrude {
         to: Position,
@@ -24,27 +25,27 @@ pub enum Command {
         volume_mm3: f64,
     },
     Retract {
-        distance_um: u64,
+        distance_nm: u64,
         speed_mm_s: u32,
     },
     Prime {
-        distance_um: u64,
+        distance_nm: u64,
         speed_mm_s: u32,
     },
 }
 
 impl Command {
     fn filament(event: FilamentMove) -> Self {
-        let distance_um = event.delta_um.unsigned_abs();
+        let distance_nm = event.delta_nm.unsigned_abs();
         let speed_mm_s = event.speed_mm_s;
-        if event.delta_um < 0 {
+        if event.delta_nm < 0 {
             Self::Retract {
-                distance_um,
+                distance_nm,
                 speed_mm_s,
             }
         } else {
             Self::Prime {
-                distance_um,
+                distance_nm,
                 speed_mm_s,
             }
         }
@@ -58,8 +59,8 @@ impl Hash for Command {
             Self::Wipe {
                 to,
                 feed_mm_s,
-                distance_um,
-            } => (to, feed_mm_s.to_bits(), distance_um).hash(h),
+                distance_nm,
+            } => (to, feed_mm_s.to_bits(), distance_nm).hash(h),
             Self::Travel { to, feed_mm_s } => (to, feed_mm_s.to_bits()).hash(h),
             Self::Extrude {
                 to,
@@ -67,14 +68,44 @@ impl Hash for Command {
                 volume_mm3,
             } => (to, feed_mm_s.to_bits(), volume_mm3.to_bits()).hash(h),
             Self::Retract {
-                distance_um,
+                distance_nm,
                 speed_mm_s,
             }
             | Self::Prime {
-                distance_um,
+                distance_nm,
                 speed_mm_s,
-            } => (distance_um, speed_mm_s).hash(h),
+            } => (distance_nm, speed_mm_s).hash(h),
         }
+    }
+}
+
+/// Moves that one G2 or G3 covers.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub struct Curve {
+    pub moves: std::ops::Range<usize>,
+    /// From the start of the first move.
+    pub center_um: [i64; 2],
+    pub counterclockwise: bool,
+}
+
+/// How the moves of a plan are written.
+#[derive(Default, Hash)]
+pub struct Notation {
+    /// Coordinates on the line of each move. Without any, every line has all of them, with
+    /// all their decimals and its own feed.
+    pub axes: Vec<Axes>,
+    pub curves: Vec<Curve>,
+}
+
+impl Notation {
+    /// Whether lines leave out what they do not change, as Studio's do.
+    #[must_use]
+    pub fn is_terse(&self) -> bool {
+        !self.axes.is_empty()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.axes.capacity() * size_of::<Axes>() + self.curves.capacity() * size_of::<Curve>()
     }
 }
 
@@ -83,6 +114,7 @@ pub struct CommandStream {
     /// Required position before the first command, in plate micrometres.
     pub start: Option<Position>,
     pub steps: Vec<Command>,
+    pub notation: Artifact<Notation>,
 }
 
 #[derive(Hash)]
@@ -90,7 +122,7 @@ pub(crate) struct BuildCommands;
 impl Stage for BuildCommands {
     type Input = (
         Artifact<(Artifact<PrintPlan>, Artifact<ExtrusionPlan>)>,
-        Artifact<(Artifact<Feeds>, Artifact<RetractionPlan>)>,
+        Artifact<(Artifact<(Artifact<Feeds>, Artifact<RetractionPlan>)>, Artifact<Notation>)>,
     );
     type Output = CommandStream;
     const NAME: &'static str = "Commands";
@@ -100,10 +132,14 @@ impl Stage for BuildCommands {
     }
     fn run(&self, input: &Self::Input) -> Result<CommandStream> {
         let (print, extrusion) = &*input.0;
-        let (feeds, retraction) = &*input.1;
+        let (rates, notation) = &*input.1;
+        let (feeds, retraction) = &**rates;
         let n = print.moves.len();
         if feeds.0.len() != n || extrusion.deposits.len() != n {
             return Err("Command inputs disagree on move count".into());
+        }
+        if notation.is_terse() && notation.axes.len() != n {
+            return Err("The notation does not cover every move".into());
         }
         let mut wipes = retraction.wipes.iter().peekable();
         let moves = print.moves.iter().enumerate().map(|(i, m)| {
@@ -113,7 +149,7 @@ impl Stage for BuildCommands {
                 Command::Wipe {
                     to,
                     feed_mm_s,
-                    distance_um: w.distance_um,
+                    distance_nm: w.distance_nm,
                 }
             } else if m.kind == MoveKind::Travel {
                 Command::Travel { to, feed_mm_s }
@@ -133,6 +169,7 @@ impl Stage for BuildCommands {
         Ok(CommandStream {
             start: print.start,
             steps: commands,
+            notation: notation.clone(),
         })
     }
     fn bytes(p: &CommandStream) -> usize {

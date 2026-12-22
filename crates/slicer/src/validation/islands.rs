@@ -141,7 +141,7 @@ fn collect_paths(paths: &LayerPaths, out: &mut Vec<Stroke>, mut wall_end: impl F
         wall_end(out.len());
     }
     for thin in [true, false] {
-        for path in gaps.paths.iter().filter(|p| p.thin_wall == thin) {
+        for path in gaps.paths.iter().filter(|p| (p.fill == crate::Fill::ThinWall) == thin) {
             out.extend(path.segments().map(|(s, w)| Stroke::new(s, w)));
             if thin {
                 wall_end(out.len());

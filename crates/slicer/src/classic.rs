@@ -535,7 +535,7 @@ impl Stage for Coverage {
     }
     fn run(&self, input: &GapPaths) -> Result<Regions> {
         let mut covered = vec![];
-        for path in input.paths.iter().filter(|p| !p.thin_wall) {
+        for path in input.paths.iter().filter(|p| p.fill != crate::Fill::ThinWall) {
             let mut first = 0;
             for run in path.width_runs() {
                 let end = first + run.len();
@@ -747,14 +747,14 @@ mod gap_coverage_tests {
         let path = GapPath {
             points: vec![[0, 0], [2000, 0], [3000, 0]],
             widths_um: vec![400, 600],
-            thin_wall: false,
+            fill: crate::Fill::Gap,
             from_loop: false,
             equal_width_breaks: vec![],
         };
         let thin = GapPath {
             points: vec![[4000, 0], [5000, 0]],
             widths_um: vec![400],
-            thin_wall: true,
+            fill: crate::Fill::ThinWall,
             from_loop: false,
             equal_width_breaks: vec![],
         };

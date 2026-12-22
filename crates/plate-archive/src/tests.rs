@@ -75,7 +75,7 @@ fn requires_one_finite_grounded_object() {
     assert_eq!(single_object(&p).unwrap().id, id);
     p.get_mut(id).unwrap().offset[2] = 0.1;
     assert!(single_object(&p).is_err());
-    p.get_mut(id).unwrap().offset = [f32::NAN, 0., 0.];
+    p.get_mut(id).unwrap().offset = [f64::NAN, 0., 0.];
     assert!(single_object(&p).is_err());
     p.set_visible(id, false);
     assert!(single_object(&p).is_err());

@@ -152,11 +152,10 @@ fn centered_xy_preserves_translated_source_and_reuses_local_geometry_on_placemen
 }
 
 #[test]
-fn centered_xy_rounds_half_micrometre_ties_in_the_mesh_frame() {
-    // Both sides are exact half-cell ties. Translating through zero before
-    // rounding would change the width by a micrometre on one side.
+fn centered_xy_keeps_the_size_on_the_native_grid() {
+    // Both sides are exact half-cell ties of the micrometre projection. Studio
+    // truncates the centre of the object to a tick of its own grid.
     let s = Slicer::default();
-    let mut previous = None;
     for shift in [0., 2., -2., 1.3, -1.3] {
         let plate = shifted_box(shift, 1.0005);
         let r = slice(&s, &plate, centered_settings(), 15);
@@ -167,16 +166,11 @@ fn centered_xy_rounds_half_micrometre_ties_in_the_mesh_frame() {
         assert_eq!(source.offset_um().unwrap(), [128000; 2]);
         assert_eq!(placed.offset_um(), [128000; 2]);
         let b = &r.plan.branches[0];
-        let regions = r.run.layer_output(&b.regions, LayerId(3)).unwrap();
-        assert_eq!(
-            regions[0],
-            [[-1001, -5000], [1001, -5000], [1001, 5000], [-1001, 5000]]
-        );
-        let walls = placed.walls[3].fingerprint();
-        if let Some(expected) = previous {
-            assert_eq!(walls, expected);
-        }
-        previous = Some(walls);
+        let islands = r.run.layer_output(b.islands.as_ref().unwrap(), LayerId(3)).unwrap();
+        let bounds = islands.0[0].contour.bounding_box();
+        let (size, centre) = (bounds.size(), bounds.center());
+        assert_eq!((size.x, size.y), (200_100, 1_000_050));
+        assert!(centre.x.abs() <= 1 && centre.y.abs() <= 1);
     }
 }
 
@@ -653,7 +647,7 @@ fn small_loops_and_optional_single_tracks_are_distinct_from_gap_fill() {
     assert!(p.walls[1].loops.is_empty());
     let paths = &p.gap_paths[1].paths;
     assert_eq!(paths.len(), 1);
-    assert!(paths[0].thin_wall);
+    assert!(paths[0].fill == Fill::ThinWall);
     assert_eq!(paths[0].widths_um, [343]);
     assert_eq!(paths[0].length_um(), 8000.);
     assert!(
@@ -721,7 +715,7 @@ fn studio_ribs_keep_narrow_loops_thin_lines_and_perimeter_gaps_distinct() {
         };
         assert_eq!(paths.len(), expected.len());
         for (path, &(thin, y, half, width)) in paths.iter().zip(expected) {
-            assert_eq!(path.thin_wall, thin);
+            assert_eq!(path.fill == Fill::ThinWall, thin);
             assert_eq!(path.widths_um, [width]);
             let [a, b] = path.points[..] else {
                 panic!("expected one straight track")
@@ -1270,7 +1264,7 @@ fn studio_routes_tapered_runs_once_without_changing_beads_or_loop_winding() {
         for &piece in order.iter() {
             match piece {
                 LocalPath::GapRun { index: i, from, to } if i == index => {
-                    assert!(!path.from_loop && !path.thin_wall);
+                    assert!(!path.from_loop && path.fill != Fill::ThinWall);
                     assert_ne!(from, to);
                     let range = from.min(to)..from.max(to);
                     assert!(
@@ -1288,7 +1282,7 @@ fn studio_routes_tapered_runs_once_without_changing_beads_or_loop_winding() {
                     index: i,
                     ..
                 } if i == index => {
-                    assert!(path.thin_wall);
+                    assert!(path.fill == Fill::ThinWall);
                     thin = true;
                     for n in &mut edges {
                         *n += 1;
@@ -1332,7 +1326,7 @@ fn opening_a_closed_annular_gap_is_cached_across_all_routes() {
     let mut options = settings();
     let initial = slice(&s, &plate, options, 15);
     let original = &initial.plate.objects[0].gap_paths[4];
-    assert!(original.paths.iter().any(|p| p.from_loop && !p.thin_wall));
+    assert!(original.paths.iter().any(|p| p.from_loop && p.fill != Fill::ThinWall));
     for routing in [Routing::Studio, Routing::Scanlines, Routing::Shorter] {
         options.routing = routing;
         let r = slice(&s, &plate, options, 15);

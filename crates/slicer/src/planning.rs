@@ -33,6 +33,7 @@ pub struct Planning {
     pub bead_shape: crate::BeadShape,
     /// Percentage of the mean adjacent spacing, applied only when walls exist.
     pub infill_overlap_percent: u8,
+    pub brim: crate::BrimSettings,
     /// Inward correction on the bed contact layer. Zero disables it.
     pub elephant_foot_um: u32,
     pub wall_resolution: crate::WallResolution,
@@ -107,6 +108,7 @@ pub const LIFT_UM: i64 = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fill {
+    Brim,
     Gap,
     ThinWall,
     InternalBridge,
@@ -186,7 +188,7 @@ impl LayerPaths {
             ..
         } = self;
         let [a, b] = match fill {
-            Fill::Gap | Fill::ThinWall => {
+            Fill::Brim | Fill::Gap | Fill::ThinWall => {
                 let p = &self.gaps.paths[index].points;
                 [p[0], *p.last().unwrap()]
             }
@@ -314,7 +316,7 @@ impl Stage for OrderPaths {
         let attached = input.gaps.paths.len() - input.gaps.top_count;
         for (index, path) in input.gaps.paths[..attached].iter().enumerate() {
             order.push(LocalPath::Line {
-                fill: path.fill(),
+                fill: path.fill,
                 index,
                 reverse: false,
             });
@@ -420,7 +422,7 @@ impl Candidate {
             } => input.line_ends(fill, index, reverse),
         };
         let fixed_gap = matches!(path,
-            LocalPath::Line { fill: Fill::Gap | Fill::ThinWall, index, .. }
+            LocalPath::Line { fill: Fill::Brim | Fill::Gap | Fill::ThinWall, index, .. }
             if input.gaps.paths[index].from_loop || index >= input.gaps.paths.len() - input.gaps.top_count
         );
         Self {
@@ -744,7 +746,7 @@ impl MoveKind {
         self.wall_depth().is_some() || self == Self::Line(Fill::ThinWall)
     }
     pub fn is_fill(self) -> bool {
-        matches!(self, Self::Line(fill) if fill != Fill::ThinWall)
+        matches!(self, Self::Line(fill) if !matches!(fill, Fill::Brim | Fill::ThinWall))
     }
 }
 pub type Position = [i64; 3];
@@ -854,7 +856,7 @@ impl DepositPlan {
         if looped {
             let range = start..self.deposits.len();
             match path[0].kind {
-                MoveKind::Line(Fill::Gap | Fill::ThinWall) => self.variable_loops.push(range),
+                MoveKind::Line(Fill::Brim | Fill::Gap | Fill::ThinWall) => self.variable_loops.push(range),
                 kind if kind.wall_depth().is_some() => self.wall_loops.push(range),
                 _ => {}
             }
@@ -905,7 +907,7 @@ impl DepositPlan {
 
     pub(crate) fn loop_ending_at(&self, end: usize) -> Option<usize> {
         let loops = match self.deposits.get(end.checked_sub(1)?)?.kind {
-            MoveKind::Line(Fill::Gap | Fill::ThinWall) => &self.variable_loops,
+            MoveKind::Line(Fill::Brim | Fill::Gap | Fill::ThinWall) => &self.variable_loops,
             kind if kind.wall_depth().is_some() => &self.wall_loops,
             _ => return None,
         };
@@ -957,7 +959,7 @@ impl crate::PlacedPaths {
                     }
                 }
                 LocalPath::Line {
-                    fill: fill @ (Fill::Gap | Fill::ThinWall),
+                    fill: fill @ (Fill::Brim | Fill::Gap | Fill::ThinWall),
                     index,
                     reverse,
                 } => {
@@ -1015,7 +1017,7 @@ impl crate::PlacedPaths {
                         Fill::VerticalShell | Fill::FloatingShell | Fill::Solid => {
                             unreachable!("solid paths handled separately")
                         }
-                        Fill::Gap | Fill::ThinWall => {
+                        Fill::Brim | Fill::Gap | Fill::ThinWall => {
                             unreachable!("variable paths handled separately")
                         }
                         Fill::Bottom => unreachable!("bottom runs handled above"),
@@ -1101,7 +1103,7 @@ impl Stage for PlaceDeposits {
                 let looped = match *path {
                     LocalPath::Wall { .. } => true,
                     LocalPath::Line {
-                        fill: Fill::Gap | Fill::ThinWall,
+                        fill: Fill::Brim | Fill::Gap | Fill::ThinWall,
                         index,
                         ..
                     } => part.gap_paths[layer.0].paths[index].from_loop,

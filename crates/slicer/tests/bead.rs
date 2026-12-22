@@ -260,8 +260,9 @@ fn check_classic_contact(precise: bool) {
         assert!(outline[0].contains(&[edge, edge]));
     }
     let keys = original.plan.setting_inputs(footprint, LayerId(0));
-    assert!(keys.bead);
-    assert_eq!(keys.numeric, [ElephantFoot, FirstWidth, FirstLayerHeight]);
+    assert_eq!(keys.bead, precise);
+    let numeric: &[_] = &[ElephantFoot, FirstWidth, FirstLayerHeight];
+    assert_eq!(keys.numeric, &numeric[..if precise { 3 } else { 2 }]);
     assert_eq!(
         original.plan.setting_inputs(footprint, LayerId(1)),
         Default::default()

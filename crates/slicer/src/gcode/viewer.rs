@@ -96,6 +96,7 @@ impl Stage for Annotate {
                     MoveKind::Line(Fill::VerticalShell | Fill::FloatingShell) => {
                         "Floating vertical shell"
                     }
+                    MoveKind::Line(Fill::Brim) => "Brim",
                     MoveKind::Line(Fill::Gap) => "Gap infill",
                     MoveKind::Line(Fill::ThinWall) => "Outer wall",
                     MoveKind::Line(Fill::Sparse) => "Sparse infill",
