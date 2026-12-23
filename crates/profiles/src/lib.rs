@@ -352,6 +352,8 @@ pub struct FirmwareProfile {
     pub heated_bed: Option<bool>,
     pub part_fan: Option<bool>,
     pub auxiliary_fan: Option<bool>,
+    /// Whether its exhaust fan can filter the air.
+    pub air_filtration: Option<bool>,
     pub scan_first_layer: Option<bool>,
     pub relative_e: Option<bool>,
     pub supports_arcs: Option<bool>,

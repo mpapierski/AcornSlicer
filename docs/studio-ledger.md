@@ -77,6 +77,10 @@ file again.
 - **Sums of layer heights.** Studio interpolates each height along a profile,
   which can change the last bit of a `print_z` if the first layer has another
   height than the rest. No printed digit shows it.
+- **After the executable block.** Studio writes the statistics of the filament there
+  and, on printers that filter the air, `complete_print_exhaust_fan_speed`. Our
+  listing ends with the block, so nothing sets this speed. The exhaust fan during
+  the print, `during_print_exhaust_fan_speed`, is in the block.
 - **Places of several parts.** Studio's arranger is ported for one part on a
   rectangular bed that starts at 0, in a print by layers. Missing are round and
   polygonal beds, the smaller bed of a print by objects, with a skirt or with

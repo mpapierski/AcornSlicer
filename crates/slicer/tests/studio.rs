@@ -195,6 +195,34 @@ fn temperatures_change_after_the_scan_of_the_first_layer() {
     assert!(places[0].is_some() && places.is_sorted(), "{places:?}");
 }
 
+/// Studio sets the auxiliary fan only on printers that have one, and the exhaust fan after the
+/// filament's procedure if it filters the air.
+#[test]
+fn a_listing_sets_only_the_fans_of_the_printer() {
+    let engine = Slicer::default();
+    let plate = plate_with("shelf", include_bytes!("studio/shelf.stl"));
+    let listing = |auxiliary: bool, exhaust_percent| {
+        let plan = plan_with_templates(&engine, &plate, standard(), false, |planning| {
+            planning.job.firmware.exhaust_percent = exhaust_percent;
+            planning.job.firmware.auxiliary_fan_p2 = auxiliary;
+            planning.job.auxiliary_fan = planning.job.auxiliary_fan.filter(|_| auxiliary);
+        });
+        let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
+        assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
+        let checks = r.checks().unwrap();
+        assert_eq!(checks.errors(), 0, "{:?}", checks.issues);
+        r.gcode.as_str().to_owned()
+    };
+    let usual = listing(true, None);
+    for lines in ["\nM106 P2 S0\n; FEATURE", "\n;VT0 H-1\nG90\n", "\nM106 S0\nM106 P2 S0\nM981 S0 "] {
+        assert!(usual.contains(lines), "{lines}");
+    }
+    let other = listing(false, Some(70));
+    assert!(!other.contains("M106 P2"));
+    assert!(other.contains("\n;VT0 H-1\nM106 P3 S178\nG90\n"));
+    assert!(other.contains("\nM106 S0\nM981 S0 P20000 ;"));
+}
+
 /// A square tube around a hole that is not in its middle. Its sides have room for one line each,
 /// of another width.
 #[test]

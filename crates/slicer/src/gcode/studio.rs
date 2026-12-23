@@ -35,7 +35,7 @@ impl Stage for Listing {
     type Input = Pair<Pair<Vec<JobEvent>, ComposedJob>, Pair<Written, Pair<ViewerTags, AccelerationPlan>>>;
     type Output = Gcode;
     const NAME: &'static str = "Listing";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         "X1 Carbon · procedures, fans and temperatures between the layers".into()
     }
@@ -47,11 +47,13 @@ impl Stage for Listing {
             return Ok(code);
         }
         let parts = &composed.parts;
-        let Self { first_fan, controller, .. } = *self;
-        let vendor = VendorMotion { parts, rates, viewer, progress: &[], first_fan, controller };
-        code.diagnostics = self.firmware.validate(events);
+        let Self { first_fan, controller, firmware } = *self;
+        let auxiliary_fan = firmware.auxiliary_fan_p2;
+        let vendor =
+            VendorMotion { parts, rates, viewer, progress: &[], first_fan, auxiliary_fan, controller };
+        code.diagnostics = firmware.validate(events);
         code.diagnostics.extend(vendor.validate(written.script.fastest_filament()));
-        if self.firmware.dialect != Dialect::Marlin {
+        if firmware.dialect != Dialect::Marlin {
             code.diagnostics.push(super::MARLIN_ONLY.into());
         }
         code.diagnostics.extend(parts.iter().find_map(moves_nozzle));
@@ -67,6 +69,7 @@ impl Stage for Listing {
             calls: parts.iter().filter_map(rendered).collect::<Vec<_>>().into_iter().peekable(),
             events: between.collect::<Vec<_>>().into_iter().peekable(),
             approach: approach.ok_or("Missing move to the first path")?,
+            firmware,
         };
         writer.start(&vendor, written.script.start)?;
         writer.layers(written)?;
@@ -124,6 +127,7 @@ struct Writer<'a> {
     events: Peekable<std::vec::IntoIter<(usize, usize, JobAction)>>,
     /// The event for the way to the first path.
     approach: usize,
+    firmware: Firmware,
 }
 
 impl Writer<'_> {
@@ -193,8 +197,11 @@ impl Writer<'_> {
             objects.to_string().lines().for_each(|line| self.framed(Frame::Label, line));
         }
         self.of_job(HookKind::FilamentStart)?;
+        self.fixed(&[";VT0 H-1"]);
+        if let Some(percent) = self.firmware.exhaust_percent {
+            self.fixed(&[&super::exhaust_fan(percent)]);
+        }
         self.fixed(&[
-            ";VT0 H-1",
             "G90",
             "G21",
             "M83 ; use relative distances for extrusion",
@@ -272,9 +279,11 @@ impl Writer<'_> {
                 if matches!(command, Command::Label(_)) { Frame::Label } else { Frame::Departure };
             command.to_string().split('\n').for_each(|line| self.framed(frame, line));
         }
+        self.fixed(&["M106 S0"]);
+        if self.firmware.auxiliary_fan_p2 {
+            self.fixed(&[super::AUXILIARY_OFF]);
+        }
         self.fixed(&[
-            "M106 S0",
-            "M106 P2 S0",
             "M981 S0 P20000 ; close spaghetti detector",
             "; FEATURE: Custom",
             "; MACHINE_END_GCODE_START",

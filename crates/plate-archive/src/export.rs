@@ -74,6 +74,7 @@ fn profile(p: Planning, s: Strength) -> Result<()> {
     let slow = p.job.slowdown;
     if [f.first_layers, f.first_percent, f.min_percent, f.max_percent] != [1, 0, 100, 100]
         || (f.keeps_running, f.full_layer) != (true, 0)
+        || p.job.firmware.exhaust_percent.is_some()
         || p.job.auxiliary_fan
             != Some(slicer::AuxiliaryFanSettings {
                 off_layers: 1,

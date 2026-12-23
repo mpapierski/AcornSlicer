@@ -806,7 +806,7 @@ impl Stage for Check {
         let changes = calls.filter(|call| call.kind == HookKind::LayerChange);
         let layers = changes.map(|call| call.occurrence + 1).max().unwrap_or(0);
         let stays = self.studio.as_ref().is_some_and(|studio| !studio.departs);
-        let mut frame = frame::Lines::new(layers, stays, self.firmware.scan_first_layer);
+        let mut frame = frame::Lines::new(layers, stays, self.firmware);
         // Filament of lines without motion, which goes with the next command.
         let mut carried = 0;
         let mut positioned = false;

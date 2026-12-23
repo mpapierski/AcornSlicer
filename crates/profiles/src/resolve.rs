@@ -313,6 +313,8 @@ impl Registry {
         if auxiliary_fan_p2 {
             settings.auxiliary_fan = m.auxiliary_fan;
         }
+        let filters =
+            fw.air_filtration == Some(true) && m.air_filtration.as_ref().is_some_and(|flag| flag.value);
         settings.firmware = slicer::Firmware {
             dialect: match fw.dialect.to_ascii_lowercase().as_str() {
                 "marlin" | "marlin2" | "marlin_legacy" => slicer::Dialect::Marlin,
@@ -324,6 +326,9 @@ impl Registry {
             origin_um: machine.origin_um,
             auxiliary_fan_p2,
             scan_first_layer: x1c && fw.scan_first_layer == Some(true),
+            // Studio's default is 60.
+            exhaust_percent: (x1c && filters)
+                .then(|| m.exhaust_percent.as_ref().map_or(60, |v| v.value.into())),
             tool_offset_um: if x1c && job.overrides.dialect.is_none() {
                 tool.offset_um
             } else {

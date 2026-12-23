@@ -754,6 +754,20 @@ fn reload_preview_uses_the_first_printed_position_and_scoped_filament_settings()
 }
 
 #[test]
+fn the_exhaust_fan_filters_if_the_printer_and_the_filament_ask_for_it() {
+    let exhaust = |filters: &str, filament| {
+        let printer = json!({"printer_model":"Bambu Lab X1 Carbon","support_air_filtration":filters});
+        studio(printer, json!({}), filament).1.options.planning.job.firmware.exhaust_percent
+    };
+    let on = json!({"activate_air_filtration":["1"],"during_print_exhaust_fan_speed":["70"]});
+    assert_eq!(exhaust("1", on.clone()), Some(70));
+    assert_eq!(exhaust("0", on), None);
+    assert_eq!(exhaust("1", json!({"during_print_exhaust_fan_speed":["70"]})), None);
+    // What Studio has without the setting.
+    assert_eq!(exhaust("1", json!({"activate_air_filtration":["1"]})), Some(60));
+}
+
+#[test]
 fn acceleration_preserves_tool_variant_provenance_ratios_and_template_overrides() {
     let r = startup_bundle();
     let mut job = r.job_for(&id("Printer"), None).unwrap();

@@ -1,7 +1,10 @@
-//! The lines around Studio's layers that are the same in every print. They have to be there,
-//! in this order and at these places.
+//! The lines around Studio's layers that belong to neither a procedure nor a path. They have
+//! to be there, in this order and at these places.
+use crate::gcode::{AUXILIARY_OFF, Firmware, exhaust_fan};
 use crate::procedures::{HookKind, ScheduledCall};
+use std::borrow::Cow;
 
+#[derive(Clone, Copy)]
 enum Place {
     After(HookKind, usize),
     /// After the last path. Layers can follow that print nothing.
@@ -10,47 +13,64 @@ enum Place {
     Departure,
 }
 
-const SCRIPT: [(&str, Place); 17] = {
+/// Which lines a listing of so many layers has. All but a few are the same in every print.
+fn script(layers: usize, firmware: Firmware) -> Vec<(Cow<'static, str>, Place)> {
     use HookKind::*;
     use Place::*;
-    [
-        ("; MACHINE_START_GCODE_END", After(MachineStart, 0)),
-        (";VT0 H-1", After(FilamentStart, 0)),
-        ("G90", After(FilamentStart, 0)),
-        ("G21", After(FilamentStart, 0)),
-        ("M83 ; use relative distances for extrusion", After(FilamentStart, 0)),
-        ("M981 S1 P20000 ;open spaghetti detector", After(FilamentStart, 0)),
-        ("; open powerlost recovery", After(LayerChange, 1)),
-        ("M1003 S1", After(LayerChange, 1)),
-        ("M976 S1 P1 ; scan model before printing 2nd layer", After(LayerChange, 1)),
-        ("M400 P100", After(LayerChange, 1)),
-        ("; close powerlost recovery", Body),
-        ("M1003 S0", Body),
-        ("M106 S0", Departure),
-        ("M106 P2 S0", Departure),
-        ("M981 S0 P20000 ; close spaghetti detector", Departure),
-        ("; FEATURE: Custom", Departure),
-        ("; MACHINE_END_GCODE_START", Departure),
-    ]
-};
-/// Those that a single layer does not have.
-const SECOND: std::ops::Range<usize> = 6..12;
-/// Those of the scan.
-const SCAN: std::ops::Range<usize> = 8..10;
+    let mut script = vec![
+        ("; MACHINE_START_GCODE_END".into(), After(MachineStart, 0)),
+        (";VT0 H-1".into(), After(FilamentStart, 0)),
+    ];
+    if let Some(percent) = firmware.exhaust_percent {
+        script.push((exhaust_fan(percent).into(), After(FilamentStart, 0)));
+    }
+    let mut add = |place, lines: &[&'static str]| {
+        script.extend(lines.iter().map(|&line| (Cow::from(line), place)));
+    };
+    add(
+        After(FilamentStart, 0),
+        &[
+            "G90",
+            "G21",
+            "M83 ; use relative distances for extrusion",
+            "M981 S1 P20000 ;open spaghetti detector",
+        ],
+    );
+    if layers > 1 {
+        let second = After(LayerChange, 1);
+        add(second, &["; open powerlost recovery", "M1003 S1"]);
+        if firmware.scan_first_layer {
+            add(second, &["M976 S1 P1 ; scan model before printing 2nd layer", "M400 P100"]);
+        }
+        add(Body, &["; close powerlost recovery", "M1003 S0"]);
+    }
+    add(Departure, &["M106 S0"]);
+    if firmware.auxiliary_fan_p2 {
+        add(Departure, &[AUXILIARY_OFF]);
+    }
+    add(
+        Departure,
+        &[
+            "M981 S0 P20000 ; close spaghetti detector",
+            "; FEATURE: Custom",
+            "; MACHINE_END_GCODE_START",
+        ],
+    );
+    script
+}
 
 pub(super) struct Lines {
-    next: usize,
-    layers: usize,
+    script: std::vec::IntoIter<(Cow<'static, str>, Place)>,
     after: Option<(HookKind, usize)>,
     departed: bool,
     /// Nothing moves after the last path.
     stays: bool,
-    scans: bool,
 }
 
 impl Lines {
-    pub fn new(layers: usize, stays: bool, scans: bool) -> Self {
-        Self { next: 0, layers, after: None, departed: false, stays, scans }
+    pub fn new(layers: usize, stays: bool, firmware: Firmware) -> Self {
+        let script = script(layers, firmware).into_iter();
+        Self { script, after: None, departed: false, stays }
     }
 
     /// The procedure that the listing has last.
@@ -68,30 +88,18 @@ impl Lines {
         !std::mem::replace(&mut self.departed, true)
     }
 
-    fn skip(&mut self) {
-        if self.layers < 2 && self.next == SECOND.start {
-            self.next = SECOND.end;
-        }
-        if !self.scans && self.next == SCAN.start {
-            self.next = SCAN.end;
-        }
-    }
-
     /// Whether the line comes next. `complete` is after all paths.
     pub fn accepts(&mut self, line: &str, complete: bool) -> bool {
-        self.skip();
-        let Some((text, place)) = SCRIPT.get(self.next) else { return false };
-        self.next += 1;
-        *text == line
-            && match *place {
+        let Some((text, place)) = self.script.next() else { return false };
+        text == line
+            && match place {
                 Place::After(kind, i) => self.after == Some((kind, i)) && !self.departed,
                 Place::Body => complete,
                 Place::Departure => complete && self.departed != self.stays,
             }
     }
 
-    pub fn is_complete(&mut self) -> bool {
-        self.skip();
-        self.next == SCRIPT.len()
+    pub fn is_complete(&self) -> bool {
+        self.script.len() == 0
     }
 }

@@ -35,6 +35,9 @@ pub struct Firmware {
     pub auxiliary_fan_p2: bool,
     /// The X1 Carbon looks at the first layer before it prints the second.
     pub scan_first_layer: bool,
+    /// How fast the air is filtered while the job prints, if the printer has the means and the
+    /// filament needs it.
+    pub exhaust_percent: Option<u32>,
     pub relative_e: bool,
     /// Lower left of the local bed in machine coordinates.
     pub origin_um: [i64; 2],
@@ -105,6 +108,7 @@ impl Default for Firmware {
             part_fan: true,
             auxiliary_fan_p2: false,
             scan_first_layer: false,
+            exhaust_percent: None,
             relative_e: true,
             origin_um: [0; 2],
             tool_offset_um: [0; 2],
@@ -364,7 +368,7 @@ impl Stage for Emit {
 #[derive(Hash)]
 pub(crate) struct EmitComposed {
     pub emit: Emit,
-    /// The part fan before the first layer.
+    /// The part fan before the first layer. The auxiliary fan rests then.
     pub first_fan: Option<u32>,
     pub controller: Option<(crate::ControllerLimits, crate::AxisLimits)>,
 }
@@ -375,12 +379,20 @@ struct VendorMotion<'a> {
     viewer: &'a ViewerTags,
     progress: &'a [ProgressUpdate],
     first_fan: Option<u32>,
+    auxiliary_fan: bool,
     controller: Option<(crate::ControllerLimits, crate::AxisLimits)>,
 }
+
+pub(crate) const AUXILIARY_OFF: &str = "M106 P2 S0";
 
 /// `set_fan()`, which takes fractions.
 fn part_fan(percent: u32) -> String {
     format!("M106 S{}", ::studio::motion::General(255. * f64::from(percent) / 100.))
+}
+
+/// `set_exhaust_fan()`, which truncates.
+pub(crate) fn exhaust_fan(percent: u32) -> String {
+    format!("M106 P3 S{}", (f64::from(percent) / 100. * 255.) as i32)
 }
 
 impl VendorMotion<'_> {
@@ -444,8 +456,9 @@ impl VendorMotion<'_> {
             format!("M204 P{print} R{} T{print}", c.retract_mm_s2),
             format!("M205 X{jx:.2} Y{jy:.2} Z{jz:.2} E{je:.2}"),
         ];
-        let fans = self.first_fan.map(|percent| [part_fan(percent), "M106 P2 S0".into()]);
-        for line in limits.into_iter().chain(fans.into_iter().flatten()).chain(["; FEATURE: Custom".into()]) {
+        let auxiliary = self.first_fan.filter(|_| self.auxiliary_fan).map(|_| AUXILIARY_OFF.into());
+        let fans = self.first_fan.map(part_fan).into_iter().chain(auxiliary);
+        for line in limits.into_iter().chain(fans).chain(["; FEATURE: Custom".into()]) {
             code.text.push_str(&line);
             code.end_line();
         }
@@ -461,7 +474,7 @@ impl Stage for EmitComposed {
     );
     type Output = Gcode;
     const NAME: &'static str = "G-code";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         let [x, y] = self
             .emit
@@ -494,6 +507,7 @@ impl Stage for EmitComposed {
                 viewer,
                 progress,
                 first_fan: self.first_fan,
+                auxiliary_fan: self.emit.firmware.auxiliary_fan_p2,
                 controller: self.controller,
             }),
         )
@@ -970,6 +984,7 @@ mod tests {
                         rates,
                         progress: r.x1c_progress().unwrap(),
                         first_fan: Some(0),
+                        auxiliary_fan: false,
                         viewer: r
                             .run
                             .output(r.plan.composition.as_ref().unwrap().viewer.as_ref().unwrap())
@@ -1048,6 +1063,7 @@ mod tests {
                     rates: &Default::default(),
                     progress: r.x1c_progress().unwrap(),
                     first_fan: Some(0),
+                    auxiliary_fan: false,
                     viewer: &Default::default(),
                     controller: None,
                 }),

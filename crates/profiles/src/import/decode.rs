@@ -416,6 +416,7 @@ impl Reader<'_> {
             heated_bed: self.flag("has_heated_bed"),
             part_fan: self.flag("has_part_cooling_fan"),
             auxiliary_fan: self.flag("auxiliary_fan"),
+            air_filtration: self.flag("support_air_filtration"),
             scan_first_layer: self.flag("scan_first_layer"),
             relative_e: self.flag("supports_relative_e"),
             supports_arcs: self.flag("enable_arc_fitting"),
