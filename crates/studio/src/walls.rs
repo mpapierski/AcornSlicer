@@ -16,6 +16,7 @@ use clipper6::{
     offset_ex, opening_ex, union_ex, union_ex_both,
 };
 
+use std::borrow::Cow;
 use std::cell::OnceCell;
 
 /// `INSET_OVERLAP_TOLERANCE`.
@@ -38,22 +39,17 @@ pub enum SingleTopWall {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
+    /// At least one.
     pub walls: u32,
     pub top_one_wall: SingleTopWall,
     /// Percent of half a line width below which a top surface keeps its walls.
     pub top_area_threshold: f64,
     pub only_one_wall_first_layer: bool,
-    pub thin_walls: bool,
     pub detect_overhangs: bool,
     /// Grade walls that are partly over the layer below.
     pub overhang_speeds: bool,
     pub gap_fill: bool,
-    /// Shortest gap fill, mm.
-    pub shortest_gap: f64,
     pub sparse_infill: bool,
-    pub sparse_width: f64,
-    /// `infill_wall_overlap`, percent.
-    pub infill_overlap: f64,
     /// Largest deviation of a path, mm.
     pub resolution: f64,
     pub arcs: bool,
@@ -64,22 +60,91 @@ pub struct Flows {
     pub external: Flow,
     pub inner: Flow,
     pub overhang: Flow,
-    pub solid: Flow,
 }
 
-/// One layer and what is next to it. `None` is the bed or the air.
+/// What is next to a layer, and its lines. `None` is the bed or the air.
 #[derive(Clone, Copy)]
 pub struct Layer<'a> {
-    pub slices: &'a [ExPolygon],
     pub lower: Option<&'a [ExPolygon]>,
     pub upper: Option<&'a [ExPolygon]>,
     pub flows: Flows,
 }
 
+/// The external walls of an island.
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
+pub struct External {
+    /// Those of full width.
+    full: ExPolygons,
+    /// Those of parts too narrow for them.
+    narrow: ExPolygons,
+    /// Single lines where no loop fits.
+    thin: Vec<ThickPolyline>,
+}
+
+impl External {
+    pub fn loops(&self) -> [&ExPolygons; 2] {
+        [&self.full, &self.narrow]
+    }
+
+    pub fn thin(&self) -> &[ThickPolyline] {
+        &self.thin
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Hash)]
 pub struct Walls {
-    /// One collection for each island.
+    /// One collection for each island that has room for them.
     pub loops: Vec<Collection>,
+    /// What they leave of each island.
+    pub rooms: Vec<Room>,
+}
+
+/// What the walls of an island leave.
+#[derive(Clone, Debug, PartialEq, Hash)]
+pub struct Room {
+    /// Middles of the gaps between them.
+    gaps: Vec<ThickPolyline>,
+    /// Number of walls that fit.
+    walls: i32,
+    last: ExPolygons,
+    top_fills: ExPolygons,
+    /// Everything inside the first wall, if there are top fills.
+    opened: ExPolygons,
+}
+
+impl Room {
+    /// Whether the walls leave nothing but gaps.
+    pub fn is_full(&self) -> bool {
+        self.last.is_empty() && self.top_fills.is_empty()
+    }
+
+    /// Whether some of it has a single wall because nothing covers it.
+    pub fn is_open(&self) -> bool {
+        !self.top_fills.is_empty()
+    }
+
+    pub fn gaps(&self) -> &[ThickPolyline] {
+        &self.gaps
+    }
+
+    pub fn areas(&self) -> [&ExPolygons; 3] {
+        [&self.last, &self.top_fills, &self.opened]
+    }
+}
+
+/// The settings for what is inside the walls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InsideSettings {
+    /// `infill_wall_overlap`, percent.
+    pub infill_overlap: f64,
+    /// mm.
+    pub sparse_width: f64,
+    /// Like that of the walls.
+    pub resolution: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
+pub struct Inside {
     pub gap_fill: Vec<Entity>,
     pub fill: ExPolygons,
     /// The fill without its overlap with the walls.
@@ -291,19 +356,26 @@ struct Pitch {
     external_spacing: i32,
     /// Between the external wall and the next.
     first: i32,
-    solid: i32,
+    nozzle: f32,
+    /// External walls of islands too narrow for full ones.
+    smaller: Flow,
 }
 
 impl Pitch {
-    fn new(flows: &Flows) -> Self {
-        let first = 0.5_f32 * (flows.external.spacing + flows.inner.spacing);
+    fn new(external: Flow, inner: Flow) -> Self {
+        let first = 0.5_f32 * (external.spacing + inner.spacing);
+        let [external_width, external_spacing] = [external.scaled_width(), external.scaled_spacing()];
+        let narrower =
+            (0.5 * SMALLER_OVERLAP).mul_add(-f64::from(external_spacing), f64::from(external_width));
+        let smaller = Flow::new((SCALING_FACTOR * narrower) as f32, external.height, 0.);
         Self {
-            width: flows.inner.scaled_width(),
-            spacing: flows.inner.scaled_spacing(),
-            external_width: flows.external.scaled_width(),
-            external_spacing: flows.external.scaled_spacing(),
+            width: inner.scaled_width(),
+            spacing: inner.scaled_spacing(),
+            external_width,
+            external_spacing,
             first: (first / SCALING_FACTOR as f32) as i32,
-            solid: flows.solid.scaled_spacing(),
+            nozzle: external.nozzle,
+            smaller: Flow { nozzle: external.nozzle, ..smaller },
         }
     }
 }
@@ -313,53 +385,63 @@ fn overlapped(spacing: i32, tolerance: f64) -> i32 {
     (f64::from(spacing) * (1. - tolerance)) as i32
 }
 
-/// What the walls of one island leave.
+/// The island as its walls see it, after `resolution` in units.
+fn outline(island: &ExPolygon, resolution: f64) -> ExPolygons {
+    union_ex(&island.simplify_p(resolution))
+}
+
+impl External {
+    fn new(island: &[ExPolygon], pitch: &Pitch, thin_walls: bool) -> Self {
+        let mut out = Self::default();
+        let width = f64::from(pitch.external_width);
+        if thin_walls {
+            let min_spacing = f64::from(overlapped(pitch.external_spacing, OVERLAP));
+            let shrink = -((width / 2. + min_spacing / 2. - 1.) as f32);
+            out.full = offset2_ex(island, shrink, (min_spacing / 2. - 1.) as f32);
+            let min_width = scale(f64::from(pitch.nozzle / 3.)) as i32;
+            let covered = offset(&out.full, (width / 2.) as f32 + SAFETY);
+            let rest = diff_ex(island, &covered, ApplySafetyOffset::No);
+            for area in opening_ex(&rest, (f64::from(min_width) / 2.) as f32) {
+                let max_width = f64::from(pitch.external_width + pitch.first);
+                medial_axis(&area, f64::from(min_width), max_width, &mut out.thin);
+            }
+            return out;
+        }
+        let smaller = scale(f64::from(pitch.smaller.width)) as i32;
+        for part in island {
+            if is_narrow(part, pitch) {
+                out.narrow.extend(offset_ex(part, -((f64::from(smaller) / 2.) as f32)));
+            } else {
+                out.full.extend(offset_ex(part, -((width / 2.) as f32)));
+            }
+        }
+        out
+    }
+}
+
+/// Whether a small island has no room for full external walls.
+fn is_narrow(island: &ExPolygon, pitch: &Pitch) -> bool {
+    let width = f64::from(pitch.external_width);
+    let min_spacing = f64::from(overlapped(pitch.external_spacing, SMALLER_OVERLAP));
+    let shrink = -((width / 2. + min_spacing / 2.) as f32);
+    let island = std::slice::from_ref(island);
+    offset2_ex(island, shrink, (min_spacing / 2.) as f32).is_empty()
+        && island[0].area() < (width + min_spacing) * scale(NARROW_LENGTH)
+}
+
+/// The walls of one island and what they leave.
 struct Onion {
     contours: Vec<Vec<Contour>>,
     holes: Vec<Vec<Contour>>,
-    thin: Vec<ThickPolyline>,
     /// Number of walls that fit.
     walls: i32,
     last: ExPolygons,
     gaps: ExPolygons,
     top_fills: ExPolygons,
-    fill_clip: ExPolygons,
+    opened: ExPolygons,
 }
 
 impl Generator<'_> {
-    /// External walls of an island: those of full width and those of narrow islands.
-    fn external_walls(&self, last: &[ExPolygon], pitch: &Pitch, onion: &mut Onion) -> [ExPolygons; 2] {
-        let width = f64::from(pitch.external_width);
-        if self.settings.thin_walls {
-            let min_spacing = f64::from(overlapped(pitch.external_spacing, OVERLAP));
-            let shrink = -((width / 2. + min_spacing / 2. - 1.) as f32);
-            let offsets = offset2_ex(last, shrink, (min_spacing / 2. - 1.) as f32);
-            let nozzle = f64::from(self.layer.flows.external.nozzle / 3.);
-            let min_width = scale(nozzle) as i32;
-            let covered = offset(&offsets, (width / 2.) as f32 + SAFETY);
-            let rest = diff_ex(last, &covered, ApplySafetyOffset::No);
-            for area in opening_ex(&rest, (f64::from(min_width) / 2.) as f32) {
-                let max_width = f64::from(pitch.external_width + pitch.first);
-                medial_axis(&area, f64::from(min_width), max_width, &mut onion.thin);
-            }
-            return [offsets, Vec::new()];
-        }
-        let min_spacing = f64::from(overlapped(pitch.external_spacing, SMALLER_OVERLAP));
-        let smaller = scale(f64::from(self.smaller.like.width)) as i32;
-        let (mut offsets, mut narrow) = (Vec::new(), Vec::new());
-        for island in last {
-            let shrink = -((width / 2. + min_spacing / 2.) as f32);
-            let island = std::slice::from_ref(island);
-            let collapses = offset2_ex(island, shrink, (min_spacing / 2.) as f32).is_empty();
-            if collapses && island[0].area() < (width + min_spacing) * scale(NARROW_LENGTH) {
-                narrow.extend(offset_ex(&island[0], -((f64::from(smaller) / 2.) as f32)));
-            } else {
-                offsets.extend(offset_ex(&island[0], -((width / 2.) as f32)));
-            }
-        }
-        [offsets, narrow]
-    }
-
     /// Leaves one wall where nothing covers the layer: the rest of it becomes top fill.
     fn open_top(&self, upper: &[ExPolygon], pitch: &Pitch, onion: &mut Onion) {
         let last = std::mem::take(&mut onion.last);
@@ -395,15 +477,16 @@ impl Generator<'_> {
         }
         let top = diff_ex(&second_wall, &inner, ApplySafetyOffset::Yes);
         onion.top_fills = union_ex_both(&onion.top_fills, &top);
-        let clip = half_spacing - scale(self.settings.sparse_width / 2.);
-        onion.fill_clip = offset_ex(&last, clip as f32);
         onion.last = intersection_ex(&inner, &last, ApplySafetyOffset::No);
         if self.settings.gap_fill {
             onion.last = union_ex_both(&onion.last, &gap);
         }
+        if !onion.top_fills.is_empty() {
+            onion.opened = last;
+        }
     }
 
-    fn onion(&self, island: &ExPolygon, pitch: &Pitch) -> Onion {
+    fn onion(&self, external: &External, pitch: &Pitch) -> Onion {
         let Settings { gap_fill, .. } = *self.settings;
         let one = self.settings.top_one_wall != SingleTopWall::Off && self.layer.upper.is_none()
             || self.settings.only_one_wall_first_layer && self.layer.lower.is_none();
@@ -411,22 +494,19 @@ impl Generator<'_> {
         if one {
             walls = walls.min(1);
         }
-        let resolution = self.resolution() * if self.settings.arcs { 0.2 } else { 1. };
         let mut onion = Onion {
             contours: vec![Vec::new(); walls as usize],
             holes: vec![Vec::new(); walls as usize],
-            thin: Vec::new(),
             walls,
-            last: union_ex(&island.simplify_p(resolution)),
+            last: Vec::new(),
             gaps: Vec::new(),
             top_fills: Vec::new(),
-            fill_clip: Vec::new(),
+            opened: Vec::new(),
         };
         // One round more than there are walls finds the gaps after the last.
-        for i in (0..).take_while(|_| walls > 0) {
+        for i in 0.. {
             let offsets = if i == 0 {
-                let last = std::mem::take(&mut onion.last);
-                self.external_walls(&last, pitch, &mut onion)
+                [external.full.clone(), external.narrow.clone()]
             } else {
                 let distance = f64::from(if i == 1 { pitch.first } else { pitch.spacing });
                 let half = f64::from(overlapped(pitch.spacing, OVERLAP)) / 2.;
@@ -470,106 +550,158 @@ impl Generator<'_> {
         onion
     }
 
-    /// `m_scaled_resolution`.
-    fn resolution(&self) -> f64 {
-        let resolution = self.settings.resolution;
-        scale(if resolution > EPSILON { resolution } else { EPSILON })
-    }
-
-    /// Fills the gaps between walls, and takes them from the area left.
-    fn fill_gaps(&self, onion: &mut Onion, pitch: &Pitch) -> Vec<Entity> {
+    /// The middles of the gaps between walls.
+    fn gap_lines(&self, gaps: &ExPolygons, pitch: &Pitch) -> Vec<ThickPolyline> {
+        let mut lines = Vec::new();
+        if gaps.is_empty() {
+            return lines;
+        }
         let min = 0.2 * f64::from(pitch.width) * (1. - OVERLAP);
         let max = 2. * f64::from(pitch.spacing);
-        let wide =
-            offset2_ex(&onion.gaps, -((max / 2.) as f32), (max / 2. + f64::from(SAFETY)) as f32);
-        let narrow = opening_ex(&onion.gaps, (min / 2.) as f32);
-        let mut lines = Vec::new();
+        let wide = offset2_ex(gaps, -((max / 2.) as f32), (max / 2. + f64::from(SAFETY)) as f32);
+        let narrow = opening_ex(gaps, (min / 2.) as f32);
         for mut gap in diff_ex(&narrow, &wide, ApplySafetyOffset::No) {
-            gap.douglas_peucker(self.resolution() * if self.settings.arcs { 0.2 } else { 1. });
+            gap.douglas_peucker(path_resolution(self.settings.resolution, self.settings.arcs));
             medial_axis(&gap, min, max, &mut lines);
         }
-        lines.retain(|l| l.line.length() >= scale(self.settings.shortest_gap));
-        let fill = variable_width(&lines, Role::GapFill, &self.layer.flows.solid);
-        if !lines.is_empty() {
-            let mut covered = Vec::new();
-            fill.iter().for_each(|e| e.covered_by_width(&mut covered, 10.));
-            onion.last = diff_ex(&onion.last, &covered, ApplySafetyOffset::No);
-        }
-        fill
-    }
-
-    /// The area for infill, with and without its overlap with the walls.
-    fn fill_areas(&self, onion: &Onion, pitch: &Pitch) -> [ExPolygons; 2] {
-        let mut inset = match onion.walls {
-            0 => 0,
-            1 => pitch.external_spacing / 2,
-            _ => pitch.spacing / 2,
-        };
-        let mut overlap = 0;
-        if inset > 0 {
-            let over = unscale(f64::from(inset + pitch.solid / 2));
-            overlap = scale(over * self.settings.infill_overlap / 100.) as i32;
-            inset -= overlap;
-        }
-        let rings = |a: &ExPolygon| a.simplify_p(self.resolution());
-        let left = union_ex(&onion.last.iter().flat_map(rings).collect::<Polygons>());
-        let min_spacing = overlapped(pitch.solid, OVERLAP);
-        let half = f64::from(min_spacing) / 2.;
-        let shrink = (f64::from(-inset) - half) as f32;
-        let mut fill = offset2_ex(&left, shrink, half as f32);
-        let mut no_overlap = if min_spacing / 2 > overlap {
-            offset2_ex(&left, shrink, (min_spacing / 2 - overlap) as f32)
-        } else {
-            offset_ex(&left, (-inset - overlap) as f32)
-        };
-        if !onion.top_fills.is_empty() {
-            let grown = offset_ex(&onion.top_fills, (pitch.external_spacing / 2) as f32);
-            let top = intersection_ex(&onion.fill_clip, &grown, ApplySafetyOffset::No);
-            fill = union_ex_both(&fill, &offset_ex(&top, overlap as f32));
-            no_overlap = union_ex_both(&no_overlap, &top);
-        }
-        [fill, no_overlap]
+        lines
     }
 }
 
-/// `PerimeterGenerator::process_classic()`.
-pub fn classic(layer: Layer, settings: &Settings) -> Walls {
-    let Flows { external, inner, overhang, .. } = layer.flows;
-    let pitch = Pitch::new(&layer.flows);
-    let narrower = (0.5 * SMALLER_OVERLAP)
-        .mul_add(-f64::from(pitch.external_spacing), f64::from(pitch.external_width));
-    let smaller = Flow {
-        nozzle: external.nozzle,
-        ..Flow::new((SCALING_FACTOR * narrower) as f32, external.height, 0.)
+/// `m_scaled_resolution`.
+fn scaled_resolution(mm: f64) -> f64 {
+    scale(if mm > EPSILON { mm } else { EPSILON })
+}
+
+/// Finer for paths that arcs are fitted to.
+fn path_resolution(mm: f64, arcs: bool) -> f64 {
+    scaled_resolution(mm) * if arcs { 0.2 } else { 1. }
+}
+
+/// `PerimeterGenerator::process_classic()`: the external walls of each island, in the order of
+/// printing. For `detect_thin_wall` it takes the flow of inner walls. `resolution` is that of
+/// the settings.
+pub fn external(
+    slices: &[ExPolygon],
+    flow: Flow,
+    thin_walls: Option<Flow>,
+    resolution: f64,
+    arcs: bool,
+) -> Vec<External> {
+    let pitch = Pitch::new(flow, thin_walls.unwrap_or(flow));
+    let resolution = path_resolution(resolution, arcs);
+    let walls = |i: usize| {
+        External::new(&outline(&slices[i], resolution), &pitch, thin_walls.is_some())
     };
+    crate::slices::chain_order(slices).into_iter().map(walls).collect()
+}
+
+/// Whether something inside the external walls of a layer is not covered. If not,
+/// `top_area_threshold` does not matter: it only makes what covers them larger.
+pub fn has_open_areas(external: &[External], upper: &[ExPolygon]) -> bool {
+    external.iter().any(|walls| {
+        let bounds = clipper6::ex_polygon::get_extents(&walls.full).inflated(SCALED_EPSILON);
+        let upper = clipper6::clip_clipper_polygons_with_subject_bbox(upper, &bounds, false);
+        !diff_ex(&walls.full, &upper, ApplySafetyOffset::No).is_empty()
+    })
+}
+
+/// `PerimeterGenerator::process_classic()`: all walls. `inside()` does the rest.
+pub fn classic(external: &[External], layer: Layer, settings: &Settings) -> Walls {
+    let Flows { external: outer, inner, overhang } = layer.flows;
+    let pitch = Pitch::new(outer, inner);
     let generator = Generator {
         settings,
         layer,
         inner: Class::new(Role::Perimeter, &inner),
-        external: Class::new(Role::ExternalPerimeter, &external),
-        smaller: Class::new(Role::ExternalPerimeter, &smaller),
+        external: Class::new(Role::ExternalPerimeter, &outer),
+        smaller: Class::new(Role::ExternalPerimeter, &pitch.smaller),
         overhang: Class::new(Role::OverhangPerimeter, &overhang).like,
     };
     let mut out = Walls::default();
-    for i in crate::slices::chain_order(layer.slices) {
-        let mut onion = generator.onion(&layer.slices[i], &pitch);
-        // Where no loop fits there may still be thin walls.
-        if !onion.contours.is_empty() {
-            let contours = std::mem::take(&mut onion.contours);
-            let walls = nest(contours, std::mem::take(&mut onion.holes));
-            let entities = generator.traverse(&walls, &onion.thin);
-            if !entities.is_empty() {
-                out.loops.push(Collection { entities, no_sort: false });
-            }
+    for external in external {
+        let Onion { contours, holes, walls, last, gaps, top_fills, opened } =
+            generator.onion(external, &pitch);
+        let entities = generator.traverse(&nest(contours, holes), &external.thin);
+        if !entities.is_empty() {
+            out.loops.push(Collection { entities, no_sort: false });
         }
-        if !onion.gaps.is_empty() {
-            out.gap_fill.extend(generator.fill_gaps(&mut onion, &pitch));
+        let gaps = generator.gap_lines(&gaps, &pitch);
+        out.rooms.push(Room { gaps, walls, last, top_fills, opened });
+    }
+    out
+}
+
+/// The gaps shorter than `shortest` mm, numbered through all rooms.
+pub fn short_gaps(rooms: &[Room], shortest: f64) -> Vec<usize> {
+    let gaps = rooms.iter().flat_map(|room| &room.gaps).enumerate();
+    gaps.filter(|(_, gap)| gap.line.length() < scale(shortest)).map(|(i, _)| i).collect()
+}
+
+/// The rest of `process_classic()`: fills the gaps except for those in `skipped`, and finds the
+/// area for infill. The flows are those of external and inner walls and solid infill.
+pub fn inside(rooms: &[Room], skipped: &[usize], flows: [Flow; 3], settings: &InsideSettings) -> Inside {
+    let mut out = Inside::default();
+    let mut numbers = 0..;
+    for room in rooms {
+        let gaps = room.gaps.iter().zip(&mut numbers).filter(|(_, i)| !skipped.contains(i));
+        let gaps: Vec<_> = gaps.map(|(gap, _)| gap).collect();
+        let mut last = Cow::Borrowed(&room.last);
+        if !gaps.is_empty() {
+            let fill = variable_width(gaps, Role::GapFill, &flows[2]);
+            let mut covered = Vec::new();
+            fill.iter().for_each(|e| e.covered_by_width(&mut covered, 10.));
+            last = Cow::Owned(diff_ex(&room.last, &covered, ApplySafetyOffset::No));
+            out.gap_fill.extend(fill);
         }
-        let [fill, no_overlap] = generator.fill_areas(&onion, &pitch);
+        let [fill, no_overlap] = fill_areas(room, &last, flows, settings);
         out.fill.extend(fill);
         out.fill_no_overlap.extend(no_overlap);
     }
     out
+}
+
+/// The area for infill, with and without its overlap with the walls. `last` is what the walls
+/// and the gap fill of the room leave.
+fn fill_areas(
+    room: &Room,
+    last: &ExPolygons,
+    flows: [Flow; 3],
+    settings: &InsideSettings,
+) -> [ExPolygons; 2] {
+    let [external, inner, solid] = flows.map(|flow| flow.scaled_spacing());
+    let mut inset = match room.walls {
+        0 => 0,
+        1 => external / 2,
+        _ => inner / 2,
+    };
+    let mut overlap = 0;
+    if inset > 0 {
+        let over = unscale(f64::from(inset + solid / 2));
+        overlap = scale(over * settings.infill_overlap / 100.) as i32;
+        inset -= overlap;
+    }
+    let resolution = scaled_resolution(settings.resolution);
+    let rings = |a: &ExPolygon| a.simplify_p(resolution);
+    let left = union_ex(&last.iter().flat_map(rings).collect::<Polygons>());
+    let min_spacing = overlapped(solid, OVERLAP);
+    let half = f64::from(min_spacing) / 2.;
+    let shrink = (f64::from(-inset) - half) as f32;
+    let mut fill = offset2_ex(&left, shrink, half as f32);
+    let mut no_overlap = if min_spacing / 2 > overlap {
+        offset2_ex(&left, shrink, (min_spacing / 2 - overlap) as f32)
+    } else {
+        offset_ex(&left, (-inset - overlap) as f32)
+    };
+    if !room.top_fills.is_empty() {
+        let clip = f64::from(external / 2) - scale(settings.sparse_width / 2.);
+        let clip = offset_ex(&room.opened, clip as f32);
+        let grown = offset_ex(&room.top_fills, (external / 2) as f32);
+        let top = intersection_ex(&clip, &grown, ApplySafetyOffset::No);
+        fill = union_ex_both(&fill, &offset_ex(&top, overlap as f32));
+        no_overlap = union_ex_both(&no_overlap, &top);
+    }
+    [fill, no_overlap]
 }
 
 #[cfg(test)]
@@ -581,14 +713,10 @@ mod tests {
         top_one_wall: SingleTopWall::Off,
         top_area_threshold: 200.,
         only_one_wall_first_layer: false,
-        thin_walls: true,
         detect_overhangs: false,
         overhang_speeds: false,
         gap_fill: true,
-        shortest_gap: 0.,
         sparse_infill: true,
-        sparse_width: 0.45,
-        infill_overlap: 15.,
         resolution: 0.012,
         arcs: true,
     };
@@ -597,20 +725,35 @@ mod tests {
     #[test]
     fn island_of_one_thin_wall() {
         let flow = |width| Flow::new(width, 0.2, 0.4);
-        let flows = Flows { external: flow(0.42), inner: flow(0.45), overhang: flow(0.45), solid: flow(0.42) };
+        let flows = Flows { external: flow(0.42), inner: flow(0.45), overhang: flow(0.45) };
         let corners = [[0., 0.], [0.29, 0.], [0.29, 20.], [0., 20.]];
         let points: Vec<_> = corners.map(|[x, y]| Point { x: scale(x) as i32, y: scale(y) as i32 }).into();
         let slices = [ExPolygon { contour: points.into(), holes: Vec::new() }];
-        let layer = Layer { slices: &slices, lower: None, upper: None, flows };
-        let walls = |thin_walls| classic(layer, &Settings { thin_walls, ..SETTINGS });
-        let thin = walls(true);
+        let layer = Layer { lower: None, upper: None, flows };
+        let walls = |thin| classic(&external(&slices, flow(0.42), thin, 0.012, true), layer, &SETTINGS);
+        let thin = walls(Some(flows.inner));
         let [Collection { entities, .. }] = &thin.loops[..] else { panic!("{:?}", thin.loops) };
         let [Entity::Path(path)] = &entities[..] else { panic!("{entities:?}") };
         assert_eq!(path.role, Role::ExternalPerimeter);
         assert!((path.polyline.length() - scale(20.)).abs() < scale(0.01));
         assert!((0.29..0.34).contains(&path.width), "{}", path.width);
-        assert!(thin.fill.is_empty());
+        assert!(thin.rooms.iter().all(Room::is_full));
         // Loops do not get that narrow.
-        assert!(walls(false).loops.is_empty());
+        assert!(walls(None).loops.is_empty());
+    }
+
+    #[test]
+    fn covered_walls_have_no_open_areas() {
+        let square = |size: f64| {
+            let corners = [[0., 0.], [size, 0.], [size, size], [0., size]];
+            let points: Vec<_> =
+                corners.map(|[x, y]| Point { x: scale(x) as i32, y: scale(y) as i32 }).into();
+            [ExPolygon { contour: points.into(), holes: Vec::new() }]
+        };
+        let walls = external(&square(10.), Flow::new(0.42, 0.2, 0.4), None, 0.012, true);
+        // The external wall itself may lie open.
+        for (size, open) in [(12., false), (10., false), (9.9, false), (9.5, true), (0., true)] {
+            assert_eq!(has_open_areas(&walls, &square(size)), open, "{size}");
+        }
     }
 }

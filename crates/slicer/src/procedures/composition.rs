@@ -394,8 +394,21 @@ pub struct CompositionPlan {
     pub layout: Option<Port<crate::PlateLayout>>,
 }
 
-/// What the lines before the printer's procedures set, besides the limits of the machine.
-const HEADER: [OptionKey; 2] = [OptionKey::FirstFanLayers, OptionKey::FirstFan];
+/// The limits of the printer's axes.
+const LIMITS: [OptionKey; 6] = [
+    OptionKey::MaxX, OptionKey::MaxY, OptionKey::MaxZ,
+    OptionKey::AccelX, OptionKey::AccelY, OptionKey::AccelZ,
+];
+
+/// What a listing with the printer's procedures reads: the lines before them set the fan and,
+/// with limits for the controller, those of the axes.
+fn listing_keys(controller: bool) -> Vec<OptionKey> {
+    let mut keys = vec![OptionKey::FirstFanLayers, OptionKey::FirstFan, OptionKey::MaxFlow];
+    if controller {
+        keys.extend(LIMITS);
+    }
+    keys
+}
 
 impl Plan {
     pub(super) fn with_composition(mut self, policy: FirmwarePolicy) -> Self {
@@ -469,7 +482,7 @@ impl Plan {
             let frame = written.lines.zip(&tags.zip(&rates));
             let listing =
                 events.zip(&compose).zip(&frame).then(gcode::Listing { emit, first_fan, controller });
-            self.reads.bind(&listing.node, HEADER);
+            self.reads.bind(&listing.node, listing_keys(controller.is_some()));
             // Studio reads the finished listing, with all of its procedures.
             if let Some((controller, axes)) = controller {
                 let read = listing.then(gcode::EstimateTime {
@@ -479,6 +492,8 @@ impl Plan {
                     first_layer_um: written.first_layer_um,
                     tool_offset_um: emit.firmware.tool_offset_um,
                 });
+                self.reads.bind(&read.node, LIMITS);
+                self.reads.also(&read.node, &[OptionKey::FirstLayerHeight]);
                 self.gcode = listing.zip(&read).then(gcode::MarkTime);
                 time.insert(read).select("Progress", |time| &time.updates)
             } else {
@@ -498,7 +513,7 @@ impl Plan {
                 .zip(&compose)
                 .zip(&mapping.zip(&rates).zip(&tags.zip(&progress)))
                 .then(gcode::EmitComposed { emit, first_fan, controller });
-            self.reads.bind(&self.gcode.node, HEADER);
+            self.reads.bind(&self.gcode.node, listing_keys(controller.is_some()));
             progress
         };
         let layout = viewer.as_ref().map(|_| crate::layout::attach(&self));

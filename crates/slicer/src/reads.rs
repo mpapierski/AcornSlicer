@@ -13,12 +13,25 @@ pub struct SettingInputs {
 #[derive(Default)]
 pub(crate) struct Reads(HashMap<u64, [SettingInputs; 2]>);
 impl Reads {
+    /// All that a stage reads at once. Later calls can only add to it.
+    fn insert(&mut self, node: &Node, inputs: [SettingInputs; 2]) {
+        let before = self.0.insert(node.id, inputs);
+        debug_assert!(before.is_none(), "{} has its settings twice", node.name);
+    }
     pub fn bind(&mut self, node: &Node, keys: impl Into<Vec<OptionKey>>) {
         let inputs = SettingInputs {
             numeric: keys.into(),
             bead: false,
         };
-        self.0.insert(node.id, [inputs.clone(), inputs]);
+        self.insert(node, [inputs.clone(), inputs]);
+    }
+    /// What else a stage reads, whether anything is bound to it already or not.
+    pub fn also(&mut self, node: &Node, keys: &[OptionKey]) {
+        for inputs in self.0.entry(node.id).or_default() {
+            let new = keys.iter().filter(|key| !inputs.numeric.contains(key));
+            let new: Vec<_> = new.copied().collect();
+            inputs.numeric.extend(new);
+        }
     }
     pub fn deposition(
         &mut self,
@@ -31,7 +44,7 @@ impl Reads {
             numeric.push(OptionKey::BridgeFlow);
         }
         let inputs = SettingInputs { numeric, bead: true };
-        self.0.insert(node.id, [inputs.clone(), inputs]);
+        self.insert(node, [inputs.clone(), inputs]);
     }
     pub fn first(&mut self, node: &Node, keys: impl Into<Vec<OptionKey>>) {
         self.0.entry(node.id).or_default()[0].numeric = keys.into();
@@ -47,8 +60,8 @@ impl Reads {
         };
     }
     pub fn lines(&mut self, node: &Node, shape: BeadShape, keys: impl Fn(bool) -> Vec<OptionKey>) {
-        self.0.insert(
-            node.id,
+        self.insert(
+            node,
             [true, false].map(|first| {
                 let mut numeric = keys(first);
                 if shape == BeadShape::Rounded {
@@ -67,7 +80,7 @@ impl Reads {
             numeric.push(OptionKey::LayerHeight);
         }
         let inputs = SettingInputs { numeric, bead: true };
-        self.0.insert(node.id, [inputs.clone(), inputs]);
+        self.insert(node, [inputs.clone(), inputs]);
     }
 }
 impl Plan {

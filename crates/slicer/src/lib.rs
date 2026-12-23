@@ -912,7 +912,8 @@ impl Slicer {
                 if planning.elephant_foot_um > 0 {
                     reads.first_line(&branch.footprint, planning.bead_shape, [ElephantFoot, width]);
                 }
-                let mut keys = vec![OuterWidth];
+                // Only layers near the bed can be replaced.
+                let mut keys = vec![OuterWidth, ElephantFoot, LayerHeight, FirstLayerHeight];
                 if width != OuterWidth {
                     keys.push(width);
                 }
@@ -1702,36 +1703,34 @@ impl Slicer {
                     (None, solid(&bottom_area))
                 };
             let exposed_tops = acceleration::classify(&planning, &top_skin, &regions);
-            for node in [&top_skin.node, &bottom_skin.node, &solids.paths.node]
-                .into_iter()
-                .chain(solids.draft.as_ref().map(|d| &d.node))
-                .chain(solids.bands.as_ref().map(|d| &d.node))
-            {
-                reads.lines(node, planning.bead_shape, |first| {
-                    vec![width_key(SolidWidth, first)]
-                });
-            }
-            if surfaces.is_some() {
-                reads.lines(
-                    top_raster.as_ref().map_or(&top_skin.node, |t| &t.rows.node),
-                    planning.bead_shape,
-                    |first| vec![width_key(SolidWidth, first), MonotonicTop, GapSpeed],
-                );
-            }
-            if surfaces.is_some() && strength.walls > 0 {
-                let turn_keys = |first| {
-                    let mut keys = overlap_keys(first);
-                    if !keys.contains(&width_key(SolidWidth, first)) {
-                        keys.push(width_key(SolidWidth, first));
-                    }
-                    keys.push(WallResolution);
-                    keys
-                };
-                reads.lines(&solids.paths.node, planning.bead_shape, turn_keys);
-                if bottom_draft.is_some() {
-                    reads.lines(&bottom_skin.node, planning.bead_shape, turn_keys);
+            let plain_keys = |first| vec![width_key(SolidWidth, first)];
+            let monotonic_keys = |first| vec![width_key(SolidWidth, first), MonotonicTop, GapSpeed];
+            let turn_keys = |first| {
+                let mut keys = overlap_keys(first);
+                if !keys.contains(&width_key(SolidWidth, first)) {
+                    keys.push(width_key(SolidWidth, first));
                 }
+                keys.push(WallResolution);
+                keys
+            };
+            let drafts = [solids.draft.as_ref().map(|d| &d.node), solids.bands.as_ref().map(|d| &d.node)];
+            for node in drafts.into_iter().flatten() {
+                reads.lines(node, planning.bead_shape, plain_keys);
             }
+            if let Some(raster) = &top_raster {
+                reads.lines(&raster.rows.node, planning.bead_shape, monotonic_keys);
+            }
+            let monotonic = surfaces.is_some() && top_raster.is_none();
+            reads.lines(&top_skin.node, planning.bead_shape, |first| {
+                if monotonic { monotonic_keys(first) } else { plain_keys(first) }
+            });
+            let turns = surfaces.is_some() && strength.walls > 0;
+            reads.lines(&solids.paths.node, planning.bead_shape, |first| {
+                if turns { turn_keys(first) } else { plain_keys(first) }
+            });
+            reads.lines(&bottom_skin.node, planning.bead_shape, |first| {
+                if turns && bottom_draft.is_some() { turn_keys(first) } else { plain_keys(first) }
+            });
             let bridges = prepared.map(|prep| {
                 prep.finish(
                     &walls,
@@ -2105,6 +2104,7 @@ impl Slicer {
             heights,
             count: branches.len(),
         });
+        reads.bind(&assembled.node, [LayerHeight, FirstLayerHeight]);
         let deposits = assembled.zip(&schedule).then(planning::PlaceDeposits);
         let gaps = deposits.select("Transfer gaps", |p| &p.gaps);
         let bed_size = plate.bed_size;

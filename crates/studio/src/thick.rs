@@ -7,6 +7,7 @@ use crate::extrusion::{Entity, Loop, Path, Role, loop_role};
 use crate::{Flow, scale};
 use clipper6::{Line, Point, Polyline, SCALED_EPSILON, SCALING_FACTOR};
 use std::f64::consts::PI;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -16,6 +17,13 @@ pub struct ThickPolyline {
     pub width: Vec<f64>,
     /// Whether the first and the last point end the skeleton there.
     pub endpoints: [bool; 2],
+}
+
+impl Hash for ThickPolyline {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        (&self.line, self.endpoints).hash(h);
+        self.width.iter().for_each(|width| width.to_bits().hash(h));
+    }
 }
 
 impl ThickPolyline {
@@ -180,7 +188,11 @@ pub(crate) fn entities(paths: Vec<Path>) -> Vec<Entity> {
 }
 
 /// `variable_width()`: paths of one width each.
-pub fn variable_width(polylines: &[ThickPolyline], role: Role, flow: &Flow) -> Vec<Entity> {
+pub fn variable_width<'a>(
+    polylines: impl IntoIterator<Item = &'a ThickPolyline>,
+    role: Role,
+    flow: &Flow,
+) -> Vec<Entity> {
     let paths = |polyline| paths(polyline, role, flow, tolerance());
-    polylines.iter().flat_map(|polyline| entities(paths(polyline))).collect()
+    polylines.into_iter().flat_map(|polyline| entities(paths(polyline))).collect()
 }

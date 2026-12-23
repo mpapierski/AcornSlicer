@@ -18,7 +18,7 @@ use studio::motion::{self, Inside, Instance, Overhangs, Printer, State};
 use studio::order::{self, Head, Loops, Part};
 use studio::seam::{self, Candidate, LayerSeams, Outline, Point3, Visibility, Wall};
 use studio::speed::{Speeds, WallSpeeds};
-use studio::surfaces::{self, Kind, Shell, ShellLayer, Surface};
+use studio::surfaces::{self, Kind, Shell, Surface};
 use studio::{Flow, arcs, brim, elephant_foot, external, scale, slices, walls};
 
 type Records = BTreeMap<(String, String), BTreeMap<i64, Vec<Value>>>;
@@ -171,17 +171,16 @@ const WALLS: walls::Settings = walls::Settings {
     top_one_wall: walls::SingleTopWall::AllTop,
     top_area_threshold: 200.,
     only_one_wall_first_layer: false,
-    thin_walls: false,
     detect_overhangs: true,
     overhang_speeds: true,
     gap_fill: true,
-    shortest_gap: 0.,
     sparse_infill: true,
-    sparse_width: 0.45,
-    infill_overlap: 15.,
     resolution: 0.012,
     arcs: true,
 };
+
+const INSIDE: walls::InsideSettings =
+    walls::InsideSettings { infill_overlap: 15., sparse_width: 0.45, resolution: 0.012 };
 
 /// Each path on one line.
 fn describe(entities: &[Entity], at: &str, out: &mut Vec<String>) {
@@ -238,22 +237,23 @@ fn check_walls(dump: &Dump, report: &mut Report) {
             external: width(0.42),
             inner: width(0.45),
             overhang: width(0.45),
-            solid: width(0.42),
         };
         let near = |l| islands.get(&l).map(Vec::as_slice);
         let (lower, upper) = (near(layer - 1), near(layer + 1));
-        let ours = walls::classic(walls::Layer { slices: &slices, lower, upper, flows }, &WALLS);
+        let external = walls::external(&slices, width(0.42), None, WALLS.resolution, WALLS.arcs);
+        let ours = walls::classic(&external, walls::Layer { lower, upper, flows }, &WALLS);
+        let inside = walls::inside(&ours.rooms, &[], [0.42, 0.45, 0.42].map(width), &INSIDE);
         let theirs = |kind| dump.at("perimeters", kind, layer).unwrap();
         let loops: Vec<_> = ours.loops.into_iter().map(Entity::Collection).collect();
         let their_loops = entities(theirs("perimeters"));
         show_difference(&format!("{} walls {layer}", report.case), &loops, &their_loops);
         let their_gaps = entities(theirs("thin_fills"));
-        show_difference(&format!("{} gaps {layer}", report.case), &ours.gap_fill, &their_gaps);
+        show_difference(&format!("{} gaps {layer}", report.case), &inside.gap_fill, &their_gaps);
         rows.push((layer, [
             loops == their_loops,
-            ours.gap_fill == their_gaps,
-            ours.fill == surfaces(theirs("fill_surfaces")),
-            ours.fill_no_overlap == expolygons(theirs("fill_no_overlap")),
+            inside.gap_fill == their_gaps,
+            inside.fill == surfaces(theirs("fill_surfaces")),
+            inside.fill_no_overlap == expolygons(theirs("fill_no_overlap")),
         ]));
     }
     for (i, step) in ["walls", "gap_fill", "fill", "no_overlap"].into_iter().enumerate() {
@@ -273,12 +273,11 @@ fn show_surfaces(what: &str, ours: &[Surface], theirs: &[Surface]) {
     eprintln!("  {}\n  {}", cut(ours), cut(theirs));
 }
 
-const SHELLS: surfaces::ShellSettings = surfaces::ShellSettings {
-    top_layers: 5,
-    top_thickness: 1.,
-    bottom_layers: 3,
-    bottom_thickness: 0.,
-};
+/// Those at the top and at the bottom.
+const SHELLS: [surfaces::ShellSettings; 2] = [
+    surfaces::ShellSettings { layers: 5, thickness: 1. },
+    surfaces::ShellSettings { layers: 3, thickness: 0. },
+];
 
 fn bridge_over_infill(layers: &[infill_bridges::Layer], zs: &[[f64; 2]]) -> Vec<Vec<Surface>> {
     let thick = Flow::bridging(NOZZLE, NOZZLE);
@@ -358,7 +357,8 @@ fn check_surfaces(dump: &Dump, report: &mut Report) {
     let prepared = steps("prepare_fill_surfaces");
     if report.wants("prepare_fill_surfaces") {
         for (i, mut ours) in detected.into_iter().enumerate() {
-            surfaces::fill_small_areas(&mut ours, 15.);
+            let small = surfaces::small_areas(&ours, 15.);
+            surfaces::fill_small_areas(&mut ours, &small);
             check(report, "prepare_fill_surfaces", i, &ours, &prepared[i]);
         }
     }
@@ -366,16 +366,22 @@ fn check_surfaces(dump: &Dump, report: &mut Report) {
         let theirs = steps("discover_vertical_shells");
         let cached = |i: usize| Shell::new(&slices[i], &fills[i], flow(i, 0.42));
         let shells: Vec<_> = (0..count).map(cached).collect();
-        let layer = |i: usize| {
-            let [print_z, height] = zs[i];
-            ShellLayer { shell: &shells[i], islands: &islands[i], print_z, height }
+        let near = |settings: &surfaces::ShellSettings, distances: Vec<f64>, layers: Vec<usize>| {
+            let reach = settings.reach(distances.into_iter());
+            surfaces::Near {
+                next: layers.first().map(|&l| islands[l].as_slice()),
+                shells: reach.map(|reach| layers[..reach].iter().map(|&l| &shells[l]).collect()),
+            }
         };
-        let layers: Vec<_> = (0..count).map(layer).collect();
-        let reversed: Vec<_> = layers.iter().rev().copied().collect();
+        let bottom = |i: usize| zs[i][0] - zs[i][1];
         for (i, mut ours) in prepared.into_iter().enumerate() {
-            let (above, below) = (&layers[i + 1..], &reversed[count - i..]);
+            let (above, below): (Vec<_>, Vec<_>) = ((i + 1..count).collect(), (0..i).rev().collect());
+            let up = above.iter().map(|&l| zs[l][0] - zs[i][0]).collect();
+            let down = below.iter().map(|&l| bottom(i) - bottom(l)).collect();
+            let above = near(&SHELLS[0], up, above);
+            let below = near(&SHELLS[1], down, below);
             let flows = [flow(i, 0.42), flow(i, 0.42)];
-            surfaces::vertical_shells(&mut ours, &layers[i], above, below, flows, &SHELLS);
+            surfaces::vertical_shells(&mut ours, &shells[i], &above, &below, flows);
             check(report, "discover_vertical_shells", i, &ours, &theirs[i]);
         }
     }
@@ -388,7 +394,8 @@ fn check_surfaces(dump: &Dump, report: &mut Report) {
                 inner: flow(i, 0.45),
                 solid: flow(i, 0.42),
             };
-            let ours = external::process(surfaces, &flows, 2, Some(15.));
+            let ours = external::process(surfaces, &flows, 2);
+            let ours = external::fill_small_areas(&ours, &surfaces::small_areas(&ours, 15.));
             check(report, "process_external_surfaces", i, &ours, &theirs[i]);
         }
     }

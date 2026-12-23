@@ -1222,6 +1222,9 @@ impl Plan {
             if t.wipes.is_some() || t.native {
                 keys.extend([WipeDistance, BeforeWipe]);
             }
+            if written.is_some() {
+                keys.extend([BedWidth, BedDepth, BuildHeight]);
+            }
             self.reads.bind(&check.node, keys);
             check
         });
@@ -1231,8 +1234,10 @@ impl Plan {
                 Artifact::new(TransferAudit::default()),
             )
         });
-        let mut flow_inputs =
-            vec![Diameter, Multiplier, MaxFlow, MaxX, MaxY, MaxZ, OverhangWallSpeed];
+        let mut flow_inputs = vec![
+            Diameter, Multiplier, MaxFlow, MaxX, MaxY, MaxZ, OverhangWallSpeed, RetractDistance,
+            WipeDistance,
+        ];
         if self.planning.machine.speed.overhang_wall_mm_s.is_some() {
             flow_inputs.extend([
                 BridgeSpeed,
@@ -1301,14 +1306,15 @@ impl Plan {
                 approach: self.composition.as_ref().map(|_| Approach::from(&self.planning)),
                 has_acceleration: controller.is_some(),
             });
-        let mut keys = vec![MaxFlow];
+        // Without acceleration there are no limits to check.
+        let mut keys = vec![MaxFlow, DefaultAccel];
         if written.is_some() {
-            keys.extend([HopHeight, HopAbove, MinTravel, WipeDistance, TravelSpeed]);
-        }
-        if self.composition.is_some() {
-            keys.extend(Approach::KEYS);
+            keys.extend([HopHeight, HopAbove, MinTravel, WipeDistance, TravelSpeed, RetractDistance]);
         }
         self.reads.bind(&check.node, keys);
+        if self.composition.is_some() {
+            self.reads.also(&check.node, &Approach::KEYS);
+        }
         self.replay = Some(ReplayPlan {
             blocks,
             parse,

@@ -9,6 +9,8 @@ use std::sync::atomic::AtomicBool;
 
 #[path = "studio/architecture.rs"]
 mod architecture;
+#[path = "studio/exceptions.rs"]
+mod exceptions;
 #[path = "studio/prints.rs"]
 mod prints;
 use prints::{

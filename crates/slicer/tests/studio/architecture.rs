@@ -2,6 +2,7 @@
 //! What the graph of stages promises, on a small part. The `--architecture` mode of the
 //! `studio_parity` example checks the same on whole prints and explains the rule for runs
 //! that give no other output.
+use super::exceptions::may_repeat;
 use super::{plate_with, standard, x1_carbon};
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::{Action, Event, Fingerprint, LayerId, OptionKey, PrintOptions, Report, Slicer};
@@ -65,28 +66,20 @@ fn ran(r: &Report) -> impl Iterator<Item = &Event> {
     r.run.events.values().filter(|event| event.action != Action::Reused)
 }
 
-/// Stages for one layer that only find out whether a setting matters as they run. The others
-/// have it in their input only if their layer needs it.
-const DECIDE_LATE: [&str; 5] =
-    ["Print order", "Travel moves", "Path speeds", "Layer G-code", "Part fan"];
-
 /// Names of stages that gave the same output again because of a setting that they do not say
-/// they read.
-fn undeclared(before: &Report, now: &Report, key: OptionKey) -> BTreeSet<&'static str> {
-    let declared = |event: &Event| {
-        let named = |layer| now.plan.setting_inputs(&event.node, LayerId(layer)).numeric.contains(&key);
-        named(0) || named(1)
-    };
-    repeated(before, now).into_iter().filter(|(_, e)| !declared(e)).map(|(p, _)| p.0).collect()
-}
-
-/// These, and the stages for one layer that a setting reaches although they do not need it.
+/// they read, or for a layer that does not need it.
 fn needless(before: &Report, now: &Report, key: OptionKey) -> BTreeSet<&'static str> {
-    let late = |place: &Place| place.2.is_none() || DECIDE_LATE.contains(&place.0);
-    let repeated = repeated(before, now).into_iter();
-    let mut out: BTreeSet<_> = repeated.filter(|(p, _)| !late(p)).map(|(p, _)| p.0).collect();
-    out.extend(undeclared(before, now, key));
-    out
+    let old = places(before);
+    let named = |r: &Report, event: &Event| {
+        let read = |layer| r.plan.setting_inputs(&event.node, LayerId(layer)).numeric.contains(&key);
+        read(0) || read(1)
+    };
+    let fine = |place: &Place, event: &Event| {
+        // The edit can switch off what a stage reads.
+        let declared = named(now, event) || named(before, old[place]);
+        declared && (place.2.is_none() || may_repeat(place.0, key))
+    };
+    repeated(before, now).into_iter().filter(|(p, e)| !fine(p, e)).map(|(p, _)| p.0).collect()
 }
 
 /// Runs with the same output as before that only a setting can have caused.
@@ -165,23 +158,45 @@ fn leaning() -> Plate {
 }
 
 /// A key without something that its stage reads would bring back an old result. A stage that
-/// does not say what it reads would run again without a reason.
-#[test]
-fn an_edit_of_any_setting_equals_a_cold_slice() {
+/// does not say what it reads, or that has a setting in its key where it does not matter, would
+/// run again without a reason.
+fn edit_every_setting(edits: &[(OptionKey, f32)]) {
+    let mut start = options();
+    edits.iter().for_each(|&(key, value)| key.set(&mut start, value));
     let (engine, plate) = (Slicer::default(), leaning());
-    let first = slice(&engine, &plate, &options());
+    let first = slice(&engine, &plate, &start);
     // Studio's algorithms have one choice for these.
     let fixed = [OptionKey::InfillConnectionLength, OptionKey::BridgeAngle, OptionKey::BridgeFlow];
     for key in OptionKey::ALL.into_iter().filter(|key| !fixed.contains(key)) {
-        let mut edited = options();
+        let mut edited = start;
         let value = key.get(&edited);
         let other = if value == 0. { 1. } else if value == 1. { 0. } else { value * 0.6 };
         key.set(&mut edited, other);
         assert_ne!(key.get(&edited), value, "{key:?}");
         let warm = slice(&engine, &plate, &edited);
         assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &format!("{key:?}"));
-        assert_eq!(undeclared(&first, &warm, key), BTreeSet::new(), "{key:?}");
+        assert_eq!(needless(&first, &warm, key), BTreeSet::new(), "{key:?}");
     }
+}
+
+#[test]
+fn an_edit_of_any_setting_equals_a_cold_slice() {
+    edit_every_setting(&[]);
+}
+
+#[test]
+fn an_edit_of_a_hollow_part_equals_a_cold_slice() {
+    edit_every_setting(&[(OptionKey::Infill, 0.)]);
+}
+
+#[test]
+fn an_edit_of_turned_gyroids_equals_a_cold_slice() {
+    edit_every_setting(&[(OptionKey::SparsePattern, 2.), (OptionKey::InfillDirection, 45.)]);
+}
+
+#[test]
+fn an_edit_without_top_layers_equals_a_cold_slice() {
+    edit_every_setting(&[(OptionKey::TopLayers, 0.)]);
 }
 
 /// Where stages with this name ran.
@@ -226,6 +241,83 @@ fn stages_do_not_see_settings_of_others() {
     let first = after(&|o| o.planning.widths.first_um = Some(520));
     for name in ["Surface types", "Classic walls", "Shell surfaces"] {
         assert_eq!(runs(&first, name), [bed], "{name}");
+    }
+}
+
+#[test]
+fn settings_reach_only_layers_that_need_them() {
+    let (engine, plate) = (Slicer::default(), part());
+    slice(&engine, &plate, &options());
+    let after = |key: OptionKey, value: f32| {
+        let mut edited = options();
+        key.set(&mut edited, value);
+        slice(&engine, &plate, &edited)
+    };
+    // 1 mm takes five layers of 0.2 mm, however few there have to be.
+    for layers in [4., 3.] {
+        assert_eq!(ran(&after(OptionKey::TopLayers, layers)).count(), 0, "{layers} top layers");
+    }
+    for (key, value, stages) in [
+        (OptionKey::MinimumSparseArea, 10., ["Fill surfaces", "External surfaces"]),
+        (OptionKey::GapFilter, 1., ["Open tops", "Classic walls"]),
+        (OptionKey::InfillOverlap, 25., ["Open tops", "Classic walls"]),
+    ] {
+        let r = after(key, value);
+        stages.iter().for_each(|name| assert_eq!(runs(&r, name), [], "{key:?}: {name}"));
+    }
+    // Only a layer that is not covered everywhere has a single wall on top.
+    let r = after(OptionKey::TopAreaThreshold, 100.);
+    let covered = |layer: &LayerId| {
+        let open = r.run.events.iter().find(|(run, e)| e.node.name == "Open tops" && run.layer == Some(*layer));
+        open.unwrap().1.output == Fingerprint::of(&false)
+    };
+    let walls: Vec<_> = runs(&r, "Classic walls").into_iter().flatten().collect();
+    assert!(!walls.is_empty() && !walls.iter().any(covered), "{walls:?}");
+}
+
+/// Nothing gets sparse infill at 0%.
+#[test]
+fn sparse_infill_of_a_hollow_part_has_no_settings() {
+    let (engine, plate) = (Slicer::default(), part());
+    let mut hollow = options();
+    hollow.strength.density = slicer::Density::new(0).unwrap();
+    slice(&engine, &plate, &hollow);
+    for (key, value) in [
+        (OptionKey::SparsePattern, 2.),
+        (OptionKey::SparseWidth, 0.6),
+        (OptionKey::InfillDirection, 45.),
+    ] {
+        let mut edited = hollow;
+        key.set(&mut edited, value);
+        let r = slice(&engine, &plate, &edited);
+        for name in ["Fill groups", "Infill below bridges"] {
+            assert_eq!(runs(&r, name), [], "{key:?}: {name}");
+        }
+        // Solid infill has a direction as well.
+        assert_eq!(runs(&r, "Fills").is_empty(), key != OptionKey::InfillDirection, "{key:?}");
+    }
+}
+
+#[test]
+fn stages_name_what_they_read_through_others() {
+    let mut o = options();
+    o.strength.sparse_pattern = slicer::SparsePattern::Gyroid;
+    let r = slice(&Slicer::default(), &part(), &o);
+    let mut nodes: Vec<_> = r.run.events.values().map(|event| &event.node).collect();
+    nodes.dedup_by_key(|node| node.id);
+    let keys = |name| {
+        let node = nodes.iter().find(|node| node.name == name).unwrap();
+        r.plan.setting_inputs(node, LayerId(1)).numeric
+    };
+    use OptionKey::*;
+    for (stage, read) in [
+        ("Bottom repair", &[ElephantFoot, FirstLayerHeight][..]),
+        ("Infill below bridges", &[Infill, SparsePattern, SparseWidth, InfillDirection, FirstLayerHeight]),
+        ("Seam candidates", &[OuterWidth, LayerHeight, FirstLayerHeight]),
+        ("Fills", &[InfillDirection, FirstLayerHeight, LayerHeight]),
+    ] {
+        let keys = keys(stage);
+        assert!(read.iter().all(|key| keys.contains(key)), "{stage}: {keys:?}");
     }
 }
 

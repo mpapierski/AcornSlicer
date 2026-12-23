@@ -11,7 +11,7 @@ use clipper6::{
     BoundingBox, ClipperOffset, EPSILON, EndType, ExPolygon, ExPolygons, JoinType, Paths, Point,
     Polygon, Polygons, SCALED_EPSILON, clip_clipper_polygons_with_subject_bbox, closing_ex,
     closing_ex_expolygons, diff, diff_ex, diff_pl, expand, intersection, intersection_ex, union_,
-    union_ex, union_ex_both,
+    union_ex,
 };
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -361,14 +361,8 @@ fn expand_merge(sources: ExPolygons, zones: &mut [Zone], closing_radius: f32) ->
     areas
 }
 
-/// `LayerRegion::process_external_surfaces()` for `walls` walls. Sparse areas up to
-/// `min_sparse_area` mm² become solid.
-pub fn process(
-    surfaces: &[Surface],
-    flows: &Flows,
-    walls: u32,
-    min_sparse_area: Option<f64>,
-) -> Vec<Surface> {
+/// `LayerRegion::process_external_surfaces()` for `walls` walls, before `fill_small_areas()`.
+pub fn process(surfaces: &[Surface], flows: &Flows, walls: u32) -> Vec<Surface> {
     let [outer, inner, solid] =
         [flows.external, flows.inner, flows.solid].map(|flow| flow.scaled_spacing());
     let (shell, inside) = if walls > 0 {
@@ -393,18 +387,27 @@ pub fn process(
     let bottoms = expand_merge(bottoms, &mut zones, closing_radius);
     let tops = expand_merge(tops, &mut zones, closing_radius);
 
-    let [mut shells, sparse] = [0, 1].map(|i| std::mem::take(&mut zones[i].areas));
-    let min_area = min_sparse_area.map(|area| scale(scale(area)));
-    let (small, sparse): (Vec<_>, Vec<_>) =
-        sparse.into_iter().partition(|ex| min_area.is_some_and(|min| ex.area() <= min));
-    if !small.is_empty() {
-        shells = union_ex_both(&shells, &small);
-    }
+    let [shells, sparse] = [0, 1].map(|i| std::mem::take(&mut zones[i].areas));
     let mut out = Vec::new();
     append(&mut out, shells, Kind::InternalSolid);
     append(&mut out, sparse, Kind::Internal);
     out.extend(bridges);
     append(&mut out, bottoms, Kind::Bottom);
     append(&mut out, tops, Kind::Top);
+    out
+}
+
+/// The end of `process_external_surfaces()`: the `small_areas()` join the solid ones, which come
+/// first.
+pub fn fill_small_areas(surfaces: &[Surface], small: &[usize]) -> Vec<Surface> {
+    if small.is_empty() {
+        return surfaces.to_vec();
+    }
+    let mut shells = of_kinds(surfaces, &[Kind::InternalSolid]);
+    shells.extend(small.iter().map(|&i| &surfaces[i].expolygon));
+    let mut out = Vec::new();
+    append(&mut out, union_ex(&shells), Kind::InternalSolid);
+    let rest = surfaces.iter().enumerate().filter(|(i, _)| !small.contains(i));
+    out.extend(rest.map(|(_, s)| s).filter(|s| s.kind != Kind::InternalSolid).cloned());
     out
 }

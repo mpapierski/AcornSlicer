@@ -137,15 +137,17 @@ pub fn clip(typed: &[Surface], fill: &[ExPolygon]) -> Vec<Surface> {
     out
 }
 
-/// `LayerRegion::prepare_fill_surfaces()`: sparse areas up to `min_area` mm² become solid, if
-/// there is any sparse infill.
-pub fn fill_small_areas(surfaces: &mut [Surface], min_area: f64) {
+/// Which surfaces are sparse areas of up to `min_area` mm². They become solid, if there is any
+/// sparse infill.
+pub fn small_areas(surfaces: &[Surface], min_area: f64) -> Vec<usize> {
     let min_area = scale(scale(min_area));
-    for s in surfaces.iter_mut().filter(|s| s.kind == Kind::Internal) {
-        if s.expolygon.area() <= min_area {
-            s.kind = Kind::InternalSolid;
-        }
-    }
+    let small = |s: &Surface| s.kind == Kind::Internal && s.expolygon.area() <= min_area;
+    (0..surfaces.len()).filter(|&i| small(&surfaces[i])).collect()
+}
+
+/// `LayerRegion::prepare_fill_surfaces()` for the `small_areas()`.
+pub fn fill_small_areas(surfaces: &mut [Surface], small: &[usize]) {
+    small.iter().for_each(|&i| surfaces[i].kind = Kind::InternalSolid);
 }
 
 /// What a layer contributes to the solid layers near it.
@@ -169,42 +171,33 @@ impl Shell {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct ShellLayer<'a> {
-    pub shell: &'a Shell,
-    /// `lslices`.
-    pub islands: &'a [ExPolygon],
-    /// Height of its top above the bed, mm.
-    pub print_z: f64,
-    pub height: f64,
-}
-
-impl ShellLayer<'_> {
-    fn bottom_z(&self) -> f64 {
-        self.print_z - self.height
-    }
-}
-
+/// `top_shell_layers` and `top_shell_thickness`, or those at the bottom.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ShellSettings {
-    pub top_layers: usize,
+    pub layers: usize,
     /// mm.
-    pub top_thickness: f64,
-    pub bottom_layers: usize,
-    /// mm.
-    pub bottom_thickness: f64,
+    pub thickness: f64,
 }
 
 impl ShellSettings {
-    /// Whether the layer `distance` above `layer` counts for its top shell.
-    pub fn reaches_up(&self, layer: &ShellLayer, other: &ShellLayer, distance: usize) -> bool {
-        distance < self.top_layers || other.print_z - layer.print_z < self.top_thickness - EPSILON
+    /// How many layers count for the shell of one, None without shells. `distances` are those
+    /// to the next layers, in mm: from its top to theirs for a shell at the top, and from its
+    /// bottom to theirs for one at the bottom.
+    pub fn reach(&self, distances: impl Iterator<Item = f64>) -> Option<usize> {
+        let counts = |&(i, distance): &(usize, f64)| {
+            i + 1 < self.layers || distance < self.thickness - EPSILON
+        };
+        (self.layers > 0).then(|| distances.enumerate().take_while(counts).count())
     }
+}
 
-    pub fn reaches_down(&self, layer: &ShellLayer, other: &ShellLayer, distance: usize) -> bool {
-        distance < self.bottom_layers
-            || layer.bottom_z() - other.bottom_z() < self.bottom_thickness - EPSILON
-    }
+/// What a layer has on one side.
+#[derive(Clone, Debug)]
+pub struct Near<'a> {
+    /// `lslices` of the next layer.
+    pub next: Option<&'a [ExPolygon]>,
+    /// Of the layers that count, the nearest first. None without shells on this side.
+    pub shells: Option<Vec<&'a Shell>>,
 }
 
 /// Collects the shells that a layer needs from those near it.
@@ -239,40 +232,26 @@ impl Projection {
     }
 }
 
-/// `PrintObject::discover_vertical_shells()` for one layer. `above` and `below` start with
-/// the layer next to this one and may contain more layers than the shells need.
+/// `PrintObject::discover_vertical_shells()` for one layer.
 pub fn vertical_shells(
     surfaces: &mut Vec<Surface>,
-    layer: &ShellLayer,
-    above: &[ShellLayer],
-    below: &[ShellLayer],
+    own: &Shell,
+    above: &Near,
+    below: &Near,
     [solid, external]: [Flow; 2],
-    settings: &ShellSettings,
 ) {
-    let mut near = Projection { inside: layer.shell.inside.clone(), shell: Vec::new() };
-    if settings.top_layers > 0 {
-        let reached = |&(i, other): &(usize, &ShellLayer)| settings.reaches_up(layer, other, i + 1);
-        let mut projected = false;
-        for (_, other) in above.iter().enumerate().take_while(reached) {
-            near.add(&other.shell.inside, &other.shell.top);
-            projected = true;
+    let mut near = Projection { inside: own.inside.clone(), shell: Vec::new() };
+    let mut collect = |side: &Near, surface: fn(&Shell) -> &Polygons| {
+        let Some(shells) = &side.shells else { return };
+        for other in shells {
+            near.add(&other.inside, surface(other));
         }
-        if let (false, Some(next)) = (projected, above.first()) {
-            near.anchor(&layer.shell.top, external, next.islands);
+        if let (true, Some(next)) = (shells.is_empty(), side.next) {
+            near.anchor(surface(own), external, next);
         }
-    }
-    if settings.bottom_layers > 0 {
-        let reached =
-            |&(i, other): &(usize, &ShellLayer)| settings.reaches_down(layer, other, i + 1);
-        let mut projected = false;
-        for (_, other) in below.iter().enumerate().take_while(reached) {
-            near.add(&other.shell.inside, &other.shell.bottom);
-            projected = true;
-        }
-        if let (false, Some(next)) = (projected, below.first()) {
-            near.anchor(&layer.shell.bottom, external, next.islands);
-        }
-    }
+    };
+    collect(above, |shell| &shell.top);
+    collect(below, |shell| &shell.bottom);
 
     let internal = [Kind::Internal, Kind::InternalVoid, Kind::InternalSolid];
     let internal = polygons(&of_kinds(surfaces, &internal));
@@ -282,9 +261,7 @@ pub fn vertical_shells(
         return;
     }
     shell.extend(polygons(&of_kinds(surfaces, &[Kind::InternalSolid])));
-    let next = |layers: &[ShellLayer]| -> Polygons {
-        layers.first().map_or(vec![], |l| clipper6::ex_polygon::to_polygons(l.islands))
-    };
+    let next = |side: &Near| side.next.map_or(vec![], clipper6::ex_polygon::to_polygons);
     let shell = regularize(&shell, &internal, &next(below), &next(above), solid);
     if shell.is_empty() {
         return;

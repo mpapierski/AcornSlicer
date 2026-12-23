@@ -90,7 +90,8 @@ impl Fillers {
         let bridge = any(|kind| matches!(kind, Kind::BottomBridge | Kind::InternalBridge));
         let monotonic = self.top == TopPattern::Monotonic;
         Filling {
-            sparse: any(|kind| !kind.is_solid()).then(sparse),
+            // Without infill nothing gets lines there.
+            sparse: (self.density > Density::NONE && any(|kind| !kind.is_solid())).then(sparse),
             solid: any(|kind| kind.is_solid() && kind != Kind::Top)
                 .then(|| w.flow(LineRole::Solid, line)),
             top: top.then(|| w.flow(LineRole::Top, line)),
@@ -158,17 +159,38 @@ impl Fillers {
         format!("Turned by {}°", self.degrees)
     }
 
+    /// Whether there is sparse infill that the pattern matters for.
+    fn has_pattern(&self) -> bool {
+        self.density > Density::NONE && self.density < Density::FULL
+    }
+
     /// Names what a stage reads of its `Phase`.
-    pub fn bind_phase(node: &Node, reads: &mut Reads) {
-        reads.bind(node, [OptionKey::InfillDirection]);
+    pub fn bind_phase(&self, node: &Node, reads: &mut Reads) {
+        reads.also(node, &[OptionKey::InfillDirection]);
+        if self.has_pattern() {
+            reads.also(node, &[OptionKey::SparsePattern]);
+        }
+        // Gyroids change with the height.
+        if self.pattern == SparsePattern::Gyroid && self.density > Density::NONE {
+            reads.also(node, &[OptionKey::FirstLayerHeight, OptionKey::LayerHeight]);
+        }
     }
 
     /// Names what a stage reads of its `Filling`.
     pub fn bind(&self, node: &Node, widths: Widths, shape: BeadShape, reads: &mut Reads) {
         use OptionKey::*;
         reads.lines(node, shape, |first| {
-            let mut keys = vec![Infill, SparsePattern, SparseWidth];
-            keys.extend([MonotonicTop, MonotonicBottom, MonotonicSubTop]);
+            let mut keys = vec![Infill, MonotonicTop, MonotonicBottom, MonotonicSubTop];
+            if self.has_pattern() {
+                keys.push(OptionKey::SparsePattern);
+            }
+            if self.density > Density::NONE {
+                keys.push(SparseWidth);
+                // The distance of the lines is that of a usual layer.
+                if first {
+                    keys.push(LayerHeight);
+                }
+            }
             keys.extend([LineRole::Solid, LineRole::Top].map(|role| widths.key(role, first)));
             keys.dedup();
             keys
@@ -342,7 +364,7 @@ impl FillBranch {
         });
         let phases = fillers.phases(places, &groups);
         let fills = groups.zip(&walls.gaps).zip(&phases.zip(&lower)).map(Fill);
-        Fillers::bind_phase(&fills.node, reads);
+        fillers.bind_phase(&fills.node, reads);
         let paths =
             fills.map(FitArcs { resolution_um: planning.wall_resolution.max_deviation_um });
         reads.bind(&paths.node, [OptionKey::WallResolution]);

@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{Collections, Line, LineRole, Present, Widths, expolygons_bytes};
-use crate::{ClassicSettings, Density, Islands, OptionKey, Planning, Speed, Strength, TopOneWall};
-use clipper6::ExPolygons;
+use crate::{Density, Islands, OptionKey, Planning, Speed, Strength, TopOneWall};
+use clipper6::{ExPolygon, ExPolygons};
 use pipeline::{Artifact, Boundary, LayerPort, Node, Result, Stage, Window};
 use std::sync::Arc;
 use studio::Flow;
 use studio::arcs;
 use studio::extrusion::{Collection, Entity};
-use studio::walls::{self, SingleTopWall};
+use studio::thick::ThickPolyline;
+use studio::walls::{self, Room, SingleTopWall};
 
 /// What is left inside the walls.
 #[derive(Clone, Default, Hash)]
@@ -18,83 +19,214 @@ pub(crate) struct Inside {
     pub within: ExPolygons,
 }
 
-#[derive(Hash)]
-pub(crate) struct Perimeters {
-    /// One collection of loops for each island.
-    pub loops: Artifact<Collections>,
-    /// One collection for each path between walls.
-    pub gaps: Artifact<Collections>,
-    pub inside: Artifact<Inside>,
+fn um_to_mm(um: u32) -> f64 {
+    f64::from(um) / 1000.
 }
 
-/// `PerimeterGenerator::process_classic()`
+/// The islands of the layers around, None at the ends of the object.
+fn island(near: &Window<Present>, offset: i32) -> Option<&[ExPolygon]> {
+    near.at(offset).and_then(|p| Some(p.as_ref()?.0.as_slice()))
+}
+
+fn lines_bytes(lines: &[ThickPolyline]) -> usize {
+    let one = |line: &ThickPolyline| {
+        let points = line.line.points.capacity() * size_of::<clipper6::Point>();
+        size_of::<ThickPolyline>() + points + line.width.capacity() * size_of::<f64>()
+    };
+    lines.iter().map(one).sum()
+}
+
+/// The external walls of each island.
+#[derive(Default, Hash)]
+struct Outer(Vec<walls::External>);
+
+/// `PerimeterGenerator::process_classic()`: the external walls, which are the same whatever is
+/// around the layer or inside of them.
+#[derive(Hash)]
+struct GenerateOuter {
+    resolution_um: u32,
+}
+
+impl Stage for GenerateOuter {
+    /// Slices, the flow of outer walls, and that of inner walls if single lines go where no loop
+    /// fits.
+    type Input = (Artifact<Islands>, Artifact<(Flow, Option<Flow>)>);
+    type Output = Outer;
+    const NAME: &'static str = "External walls";
+    fn settings(&self) -> String {
+        format!("{} µm resolution", self.resolution_um)
+    }
+    fn run(&self, (slices, flows): &Self::Input) -> Result<Outer> {
+        let (flow, thin_walls) = **flows;
+        super::printable([flow].into_iter().chain(thin_walls))?;
+        let resolution = um_to_mm(self.resolution_um);
+        Ok(Outer(walls::external(&slices.0, flow, thin_walls, resolution, true)))
+    }
+    fn bytes(out: &Outer) -> usize {
+        let one = |walls: &walls::External| {
+            let loops = walls.loops().map(expolygons_bytes).iter().sum::<usize>();
+            size_of::<walls::External>() + loops + lines_bytes(walls.thin())
+        };
+        out.0.iter().map(one).sum()
+    }
+}
+
+/// Whether nothing covers a part of the layer inside its external walls.
+#[derive(Hash)]
+struct FindOpen;
+
+impl Stage for FindOpen {
+    /// The islands of the layers around.
+    type Input = (Artifact<Outer>, Artifact<Window<Present>>);
+    type Output = bool;
+    const NAME: &'static str = "Open tops";
+    fn settings(&self) -> String {
+        "Whether anything inside the external walls has no layer above".into()
+    }
+    fn run(&self, (outer, near): &Self::Input) -> Result<bool> {
+        Ok(island(near, 1).is_some_and(|upper| walls::has_open_areas(&outer.0, upper)))
+    }
+    fn bytes(_: &bool) -> usize {
+        size_of::<bool>()
+    }
+}
+
+/// Where a layer has a single wall. Settings that agree on it give the same walls.
+#[derive(Clone, Copy, Hash)]
+enum Single {
+    Nowhere,
+    Everywhere,
+    /// Where nothing covers it, with the top area threshold in percent if there is such a
+    /// place. Without one the walls still go through the same steps, which can move the point
+    /// that a loop starts with.
+    Open(Option<u16>),
+}
+
+/// What the walls leave of each island.
+#[derive(Default, Hash)]
+struct Rooms(Vec<Room>);
+
+#[derive(Hash)]
+struct Perimeters {
+    /// One collection of loops for each island.
+    loops: Artifact<Collections>,
+    rooms: Artifact<Rooms>,
+}
+
+/// `PerimeterGenerator::process_classic()`: all walls.
 #[derive(Clone, Copy, Hash)]
 struct Generate {
     walls: u32,
-    classic: ClassicSettings,
+    detect_overhangs: bool,
     overhang_speeds: bool,
     gap_fill: bool,
     /// Without it a hollow part has no gap fill inside its last wall.
     sparse_infill: bool,
-    overlap_percent: u8,
     resolution_um: u32,
+}
+
+impl Stage for Generate {
+    /// External walls, the islands of the layers around, and flows of outer and inner walls.
+    type Input = (
+        Artifact<(Artifact<Outer>, Artifact<Window<Present>>)>,
+        Artifact<(Artifact<[Flow; 2]>, Artifact<Single>)>,
+    );
+    type Output = Perimeters;
+    const NAME: &'static str = "Classic walls";
+    const VERSION: u32 = 3;
+    fn settings(&self) -> String {
+        format!("{} walls · {} µm resolution", self.walls, self.resolution_um)
+    }
+    fn run(&self, (input, lines): &Self::Input) -> Result<Perimeters> {
+        let ((outer, near), (flows, single)) = (&**input, &**lines);
+        super::printable(**flows)?;
+        let [external, inner] = **flows;
+        let flows = walls::Flows { external, inner, overhang: inner };
+        let settings = walls::Settings {
+            walls: self.walls,
+            top_one_wall: match **single {
+                Single::Nowhere => SingleTopWall::Off,
+                Single::Everywhere => SingleTopWall::Topmost,
+                Single::Open(_) => SingleTopWall::AllTop,
+            },
+            top_area_threshold: match **single {
+                Single::Open(Some(percent)) => percent.into(),
+                _ => 100.,
+            },
+            only_one_wall_first_layer: matches!(**single, Single::Everywhere),
+            detect_overhangs: self.detect_overhangs,
+            overhang_speeds: self.overhang_speeds,
+            gap_fill: self.gap_fill,
+            sparse_infill: self.sparse_infill,
+            resolution: um_to_mm(self.resolution_um),
+            arcs: true,
+        };
+        let layer = walls::Layer { lower: island(near, -1), upper: island(near, 1), flows };
+        let out = walls::classic(&outer.0, layer, &settings);
+        Ok(Perimeters {
+            loops: Artifact::new(Collections(out.loops)),
+            rooms: Artifact::new(Rooms(out.rooms)),
+        })
+    }
+    fn bytes(out: &Perimeters) -> usize {
+        let room = |room: &Room| {
+            let areas = room.areas().map(expolygons_bytes).iter().sum::<usize>();
+            size_of::<Room>() + areas + lines_bytes(room.gaps())
+        };
+        size_of::<Perimeters>() + out.loops.bytes() + out.rooms.0.iter().map(room).sum::<usize>()
+    }
+}
+
+/// The settings that matter for what a layer has inside its walls.
+#[derive(Hash)]
+struct Finish {
+    /// Gaps too short to fill.
+    skipped: Vec<usize>,
+    /// Of infill and walls, if there is room for infill.
+    overlap_percent: Option<u8>,
     /// Width of sparse infill, which decides how far the fill reaches under a single top wall.
     sparse_um: Option<u32>,
 }
 
-impl Stage for Generate {
-    /// Slices, the islands of the layers around, and flows of outer and inner walls and solid
-    /// infill.
-    type Input = (Artifact<(Artifact<Islands>, Artifact<Window<Present>>)>, Artifact<[Flow; 3]>);
-    type Output = Perimeters;
-    const NAME: &'static str = "Classic walls";
-    const VERSION: u32 = 2;
+#[derive(Hash)]
+struct Insides {
+    /// One collection for each path between walls.
+    gaps: Artifact<Collections>,
+    inside: Artifact<Inside>,
+}
+
+/// `PerimeterGenerator::process_classic()`: gap fill and the area for infill.
+#[derive(Hash)]
+struct FillInside {
+    resolution_um: u32,
+}
+
+impl Stage for FillInside {
+    /// The flows are those of outer and inner walls and solid infill.
+    type Input = (Artifact<(Artifact<Rooms>, Artifact<Finish>)>, Artifact<[Flow; 3]>);
+    type Output = Insides;
+    const NAME: &'static str = "Inside walls";
     fn settings(&self) -> String {
-        format!(
-            "{} walls · single top wall {:?} · {} µm resolution · {}% overlap",
-            self.walls, self.classic.top_one_wall, self.resolution_um, self.overlap_percent,
-        )
+        format!("Gap fill and area for infill · {} µm resolution", self.resolution_um)
     }
-    fn run(&self, (input, flows): &Self::Input) -> Result<Perimeters> {
-        let (slices, near) = &**input;
-        let near = |offset| near.at(offset).and_then(|p| Some(p.as_ref()?.0.as_slice()));
+    fn run(&self, (input, flows): &Self::Input) -> Result<Insides> {
         super::printable(**flows)?;
-        let [external, inner, solid] = **flows;
-        let flows = walls::Flows { external, inner, overhang: inner, solid };
-        let mm = |um: u32| f64::from(um) / 1000.;
-        let settings = walls::Settings {
-            walls: self.walls,
-            top_one_wall: match self.classic.top_one_wall {
-                TopOneWall::Off => SingleTopWall::Off,
-                TopOneWall::Topmost => SingleTopWall::Topmost,
-                TopOneWall::All => SingleTopWall::AllTop,
-            },
-            top_area_threshold: f64::from(self.classic.top_area_threshold_percent),
-            only_one_wall_first_layer: self.classic.only_one_wall_first_layer,
-            thin_walls: self.classic.detect_thin_wall,
-            detect_overhangs: self.classic.detect_overhang_wall,
-            overhang_speeds: self.overhang_speeds,
-            gap_fill: self.gap_fill,
-            shortest_gap: mm(self.classic.filter_out_gap_fill_um),
-            sparse_infill: self.sparse_infill,
-            sparse_width: mm(self.sparse_um.unwrap_or(0)),
-            infill_overlap: f64::from(self.overlap_percent),
-            resolution: mm(self.resolution_um),
-            arcs: true,
+        let (rooms, finish) = &**input;
+        let settings = walls::InsideSettings {
+            infill_overlap: finish.overlap_percent.unwrap_or(0).into(),
+            sparse_width: um_to_mm(finish.sparse_um.unwrap_or(0)),
+            resolution: um_to_mm(self.resolution_um),
         };
-        let layer = walls::Layer { slices: &slices.0, lower: near(-1), upper: near(1), flows };
-        let out = walls::classic(layer, &settings);
+        let out = walls::inside(&rooms.0, &finish.skipped, **flows, &settings);
         let alone = |gap: Entity| Collection { entities: vec![gap], no_sort: false };
-        Ok(Perimeters {
-            loops: Artifact::new(Collections(out.loops)),
+        Ok(Insides {
             gaps: Artifact::new(Collections(out.gap_fill.into_iter().map(alone).collect())),
             inside: Artifact::new(Inside { fill: out.fill, within: out.fill_no_overlap }),
         })
     }
-    fn bytes(out: &Perimeters) -> usize {
+    fn bytes(out: &Insides) -> usize {
         let Inside { fill, within } = &*out.inside;
-        let areas = expolygons_bytes(fill) + expolygons_bytes(within);
-        size_of::<Perimeters>() + out.loops.bytes() + out.gaps.bytes() + areas
+        size_of::<Insides>() + out.gaps.bytes() + expolygons_bytes(fill) + expolygons_bytes(within)
     }
 }
 
@@ -146,50 +278,105 @@ impl WallBranch {
         let speed = planning.machine.speed;
         let resolution_um = planning.wall_resolution.max_deviation_um;
         let classic = planning.classic.expect("supported settings have Classic walls");
+        let shape = planning.bead_shape;
+        let own = [LineRole::Outer, LineRole::Inner];
+        let widths_of = |roles: &[LineRole], first| {
+            let mut keys: Vec<_> = roles.iter().map(|&role| widths.key(role, first)).collect();
+            keys.dedup();
+            keys
+        };
+        let thin_walls = classic.detect_thin_wall;
+        let thin = if thin_walls { "Single lines where no loop fits" } else { "" };
+        let flows = lines.derive_with_settings("Flows of external walls", thin.into(), move |line| {
+            let inner = || widths.flow(LineRole::Inner, line);
+            (widths.flow(LineRole::Outer, line), thin_walls.then(inner))
+        });
+        let outer = slices.slices.zip(&flows).map(GenerateOuter { resolution_um });
+        reads.lines(&outer.node, shape, |first| {
+            let roles = if thin_walls { &own[..] } else { &own[..1] };
+            [vec![ThinWalls, WallResolution], widths_of(roles, first)].concat()
+        });
+        let flows = widths.flows(lines, own);
+        let mut stages = vec![outer.node.clone()];
+        let around_walls = outer.zip(&around);
+        let several = strength.walls > 1;
         // `open_top` of the walls.
-        let opens = classic.top_one_wall == TopOneWall::All && strength.walls > 1;
-        let on_bed = Generate {
-            walls: strength.walls.into(),
-            classic: ClassicSettings {
-                top_area_threshold_percent: if opens { classic.top_area_threshold_percent } else { 0 },
-                ..classic
+        let opens = classic.top_one_wall == TopOneWall::All && several;
+        let open = if opens {
+            let open = around_walls.map(FindOpen);
+            stages.push(open.node.clone());
+            open
+        } else {
+            flows.derive("No open tops", |_| false)
+        };
+        let threshold = classic.top_area_threshold_percent;
+        let single = around.zip(&open).derive_with_settings(
+            "Single walls",
+            format!("On top {:?} · threshold {threshold}%", classic.top_one_wall),
+            move |(near, open)| {
+                let on_bed = classic.only_one_wall_first_layer && island(near, -1).is_none();
+                let on_top = classic.top_one_wall != TopOneWall::Off && island(near, 1).is_none();
+                if several && (on_bed || on_top) {
+                    Single::Everywhere
+                } else if opens {
+                    Single::Open(open.then_some(threshold))
+                } else {
+                    Single::Nowhere
+                }
             },
+        );
+        let perimeters = around_walls.zip(&flows.zip(&single)).map(Generate {
+            walls: strength.walls.into(),
+            detect_overhangs: classic.detect_overhang_wall,
             overhang_speeds: speed.overhang_wall_mm_s.is_some(),
             gap_fill: speed.gap_mm_s > Speed::ZERO,
             sparse_infill: strength.density > Density::NONE,
-            overlap_percent: planning.infill_overlap_percent,
             resolution_um,
-            sparse_um: opens.then_some(widths.lines.sparse_um),
-        };
-        let classic = ClassicSettings { only_one_wall_first_layer: false, ..on_bed.classic };
-        let roles = [LineRole::Outer, LineRole::Inner, LineRole::Solid];
-        let flows = widths.flows(lines, roles);
-        let perimeters = slices
-            .slices
-            .zip(&around)
-            .zip(&flows)
-            .map_first(on_bed, Generate { classic, ..on_bed });
-        reads.lines(&perimeters.node, planning.bead_shape, |first| {
-            let mut keys = vec![
-                Walls, SingleTopWall, ThinWalls, GapFilter, GapSpeed, OverhangWallSpeed,
-                InfillOverlap, WallResolution, Infill,
-            ];
-            if opens {
-                keys.extend([TopAreaThreshold, SparseWidth]);
+        });
+        reads.lines(&perimeters.node, shape, |first| {
+            let mut keys = vec![Walls, GapSpeed, OverhangWallSpeed, WallResolution, Infill];
+            if several {
+                keys.push(SingleTopWall);
             }
-            if first {
+            if opens {
+                keys.push(TopAreaThreshold);
+            }
+            if several && first {
                 keys.push(SingleFirstWall);
             }
-            keys.extend(roles.map(|role| widths.key(role, first)));
-            keys.dedup();
+            keys.extend(widths_of(&own, first));
+            keys
+        });
+        let rooms = perimeters.select("Inside of walls", |p| &p.rooms);
+        let (overlap_percent, sparse_um) = (planning.infill_overlap_percent, widths.lines.sparse_um);
+        let shortest_um = classic.filter_out_gap_fill_um;
+        let finish = rooms.derive_with_settings(
+            "Finish inside walls",
+            format!("Gaps from {shortest_um} µm · {overlap_percent}% overlap"),
+            move |Rooms(rooms)| Finish {
+                skipped: walls::short_gaps(rooms, um_to_mm(shortest_um)),
+                overlap_percent: rooms.iter().any(|r| !r.is_full()).then_some(overlap_percent),
+                sparse_um: rooms.iter().any(Room::is_open).then_some(sparse_um),
+            },
+        );
+        let roles = [LineRole::Outer, LineRole::Inner, LineRole::Solid];
+        let insides =
+            rooms.zip(&finish).zip(&widths.flows(lines, roles)).map(FillInside { resolution_um });
+        reads.lines(&insides.node, shape, |first| {
+            let mut keys = vec![GapFilter, InfillOverlap, WallResolution];
+            if opens {
+                keys.push(SparseWidth);
+            }
+            keys.extend(widths_of(&roles, first));
             keys
         });
         let loops = perimeters.select("Wall loops", |p| &p.loops).map(FitArcs { resolution_um });
         reads.bind(&loops.node, [WallResolution]);
+        stages.extend([&perimeters.node, &insides.node, &loops.node].map(Arc::clone));
         Self {
-            gaps: perimeters.select("Gap fill", |p| &p.gaps),
-            inside: perimeters.select("Fill area", |p| &p.inside),
-            stages: [&perimeters.node, &loops.node].map(Arc::clone).into(),
+            gaps: insides.select("Gap fill", |p| &p.gaps),
+            inside: insides.select("Fill area", |p| &p.inside),
+            stages,
             loops,
         }
     }

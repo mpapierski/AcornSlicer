@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{Collections, Line, LineRole, Place, WallBranch, Widths};
 use crate::stages::Source;
-use crate::Islands;
+use crate::{Islands, OptionKey};
 use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Node, Port, Result, Stage};
 use std::sync::Arc;
 use studio::Flow;
@@ -122,11 +122,10 @@ impl SeamBranch {
             .zip(&widths.flows(lines, [LineRole::Outer]))
             .zip_shared(&visibility)
             .map(Gather);
+        // The heights are those of the layer and of its middle above the bed.
         let [first, usual] = [true, false].map(|first| widths.key(LineRole::Outer, first));
-        reads.bind(&candidates.node, [usual]);
-        if first != usual {
-            reads.first(&candidates.node, [first]);
-        }
+        reads.bind(&candidates.node, [usual, OptionKey::LayerHeight, OptionKey::FirstLayerHeight]);
+        reads.first(&candidates.node, [first, OptionKey::FirstLayerHeight]);
         let aligned = candidates.all().zip(&slices.layers).then(Align);
         let stages = [&visibility.node, &candidates.node, &aligned.node].map(Arc::clone).into();
         Self { aligned: aligned.layers(), stages }

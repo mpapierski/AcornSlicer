@@ -1911,7 +1911,8 @@ mod tests {
             Studio(b.studio_stages.iter().position(|s| s.name == name).unwrap())
         };
         let linked = |a, b| wires.iter().any(|(from, to)| from.key == a && to.key == b);
-        assert!(linked(named("Classic walls"), named("Fill groups")));
+        assert!(linked(named("Classic walls"), named("Inside walls")));
+        assert!(linked(named("Inside walls"), named("Fill groups")));
         assert!(linked(named("Fill groups"), named("Fills")));
         assert!(linked(named("Aligned seams"), StudioOrder));
         assert!(linked(StudioBrims, StudioOrder));
