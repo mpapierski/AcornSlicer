@@ -778,7 +778,7 @@ impl Stage for Check {
     );
     type Output = Checks;
     const NAME: &'static str = "Check moves";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         "Body positions, feed, filament, progress and lifecycle transitions".into()
     }
@@ -856,6 +856,13 @@ impl Stage for Check {
             if out.checked_commands == 0 {
                 waited[0] |= state.nozzle_wait;
                 waited[1] |= state.bed_wait;
+            }
+            if let Section::Hook(call) = section
+                && call.kind.is_of_layer()
+                && keeps_fan.contains_key(&call.occurrence)
+            {
+                // It stays as the procedures leave it.
+                auxiliary = block.after.fans[2];
             }
             if let Section::Progress(i) = section {
                 let studio = self.studio.is_some();
@@ -1019,7 +1026,7 @@ impl Stage for Check {
                         if kept && seen[i] {
                             out.note(line, Severity::Error, "Auxiliary fan set against the procedures");
                         }
-                        auxiliary = (!kept).then_some((percent * 255 / 100) as u8);
+                        auxiliary = if kept { state.fans[2] } else { Some((percent * 255 / 100) as u8) };
                     }
                     if let JobAction::Temperature { heater, celsius, .. } = event.action {
                         let i = usize::from(heater == Heater::Bed);

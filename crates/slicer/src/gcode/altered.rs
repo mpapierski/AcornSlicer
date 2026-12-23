@@ -205,6 +205,10 @@ fn the_checks_find_one_wrong_line() {
     keep(&mut kept);
     kept.remove(auxiliary);
     assert_eq!(print.altered(&kept), [""; 0]);
+    // It then stays like that until the plan has another speed.
+    let later = kept.iter().position(|line| line.text.starts_with("; layer 4 of")).unwrap();
+    kept[later].text = "M106 P2 S255".into();
+    assert_eq!(print.altered(&kept), ["Auxiliary fan differs from planned speed"]);
 
     // The fixed lines of a layer change, in the middle of the layer.
     let fixed = find(above, &|line| line.text.starts_with("M976 S1"));

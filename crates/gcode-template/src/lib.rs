@@ -36,7 +36,7 @@ use std::sync::Arc;
 pub type Result<T> = std::result::Result<T, Diagnostic>;
 
 /// Increment when parsing or evaluation semantics change. Rust Hash is process-local.
-pub const LANGUAGE_VERSION: u32 = 3;
+pub const LANGUAGE_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]

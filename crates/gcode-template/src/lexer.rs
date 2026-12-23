@@ -75,13 +75,9 @@ impl<'s> Lexer<'s> {
             Err(Diagnostic::syntax(t.span, format!("Expected {label}")))
         }
     }
-    fn skip_spaces(&mut self) {
-        while self
-            .source
-            .as_bytes()
-            .get(self.pos)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
+    pub fn skip_spaces(&mut self) {
+        let is_space = |b: &u8| b.is_ascii_whitespace() || *b == b'\x0b';
+        while self.source.as_bytes().get(self.pos).is_some_and(is_space) {
             self.pos += 1;
         }
     }

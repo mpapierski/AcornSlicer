@@ -144,7 +144,9 @@ fn evaluation_budgets_are_independent_and_include_inactive_work() {
 
 fn check_source(s: &str) {
     match compile(s).and_then(|t| {
-        let mut start = 0;
+        // White space before the first block belongs to none.
+        let is_space = |c: char| c.is_ascii_whitespace() || c == '\x0b';
+        let mut start = (s.len() - s.trim_start_matches(is_space).len()) as u32;
         for node in t.nodes() {
             assert_eq!(node.span.start, start);
             assert!(s.get(node.span.range()).is_some());

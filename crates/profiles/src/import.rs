@@ -238,7 +238,7 @@ impl<'a> Reader<'a> {
         for (&key, &(origin, v)) in &r.fields {
             if key.ends_with("gcode") || key.ends_with("_g_code") {
                 let body = strings(v).join("\n");
-                if !body.trim().is_empty() {
+                if !body.is_empty() {
                     r.meta.procedures.insert(key.into(), body.into());
                     r.meta.procedure_origins.insert(key.into(), origin.into());
                 }

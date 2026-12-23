@@ -964,6 +964,18 @@ fn main() {
         // We do not turn the slices of a part.
         report.check("placement", 0, ours == theirs && placed.angle == 0.);
     }
+    if report.wants("heights") {
+        let bytes = std::fs::read(std::env::var("PART").unwrap()).unwrap();
+        let bounds = mesh::parse_stl(&bytes).unwrap().bounds().unwrap();
+        let object = mesh::ObjectFrame::new(bounds).height(bounds);
+        let heights = mesh::studio::LayerHeights { first: 0.2, height: 0.2, least: 0.08, object };
+        let mut ours = heights.tops(100_000).into_iter();
+        for (i, layer) in dump.layers("layers", "layer") {
+            let theirs = layer["print_z"].as_f64().map(f64::to_bits);
+            report.check("heights", i, ours.next().map(f64::to_bits) == theirs);
+        }
+        report.check("heights", -1, ours.next().is_none());
+    }
     if report.wants("slice_loops") {
         let bytes = std::fs::read(std::env::var("PART").unwrap()).unwrap();
         let mesh = mesh::parse_stl(&bytes).unwrap();

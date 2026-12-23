@@ -101,6 +101,20 @@ M104 T1 S240
     );
 }
 
+/// Studio's parser skips white space only before the first block.
+#[test]
+fn a_template_begins_with_its_first_visible_character() {
+    let mut ctx = Context::default();
+    ctx.set("n", 1);
+    for (template, expected) in [
+        (" \n\t\r\n\x0b; a  \n ", "; a  \n "),
+        ("\n {if n == 1}  a{endif}  {n} \n", "  a  1 \n"),
+        (" \n", ""),
+    ] {
+        assert_eq!(compile(template).evaluate(&ctx).unwrap().output, expected);
+    }
+}
+
 #[test]
 fn literal_text_and_comments_are_preserved_byte_for_byte() {
     assert_eq!(render(""), "");

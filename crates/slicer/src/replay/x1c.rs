@@ -3,6 +3,7 @@
 //! simulation of undocumented firmware, calibration, sensors or the AMS.
 use super::{Checks, Gcode, HookKind, Instruction, Issue, Mode, Plan, Severity, State, language, nm, xyz};
 use crate::procedures::{ProbeArea, ScheduledCall};
+use ::studio::cooling::leaves_auxiliary_fan;
 use pipeline::{Artifact, Port, Result, Stage};
 
 #[derive(Clone, Copy, Debug, Hash)]
@@ -70,6 +71,7 @@ impl Stage for Extract {
     type Input = Gcode;
     type Output = HookLines;
     const NAME: &'static str = "Hook lines";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Extract executable procedure lines and source positions".into()
     }
@@ -100,7 +102,10 @@ impl Stage for Extract {
 fn commands(code: &Gcode) -> Vec<Line> {
     code.procedure_lines()
         .filter_map(|(index, source)| {
-            let raw = code.line(index)?.split(';').next()?;
+            let line = code.line(index)?;
+            // Studio's cooling also reads one comment, which changes what the program does.
+            let kept = source.call.kind.is_of_layer() && leaves_auxiliary_fan(line);
+            let raw = if kept { line } else { line.split(';').next()? };
             let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
             (!text.is_empty()).then_some(Line {
                 index,

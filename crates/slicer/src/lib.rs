@@ -871,7 +871,6 @@ impl Slicer {
                 section_z,
                 z_bits: z.to_bits(),
             });
-            reads.bind(&cut.node, [FirstLayerHeight, LayerHeight]);
             let contours = cut.project_layers(|batch| &batch.layers);
             let closing_radius_um = planning.slice_closing_radius_um;
             let center = assets[&id].bounds.map_or([0.; 3], |b| b.center());

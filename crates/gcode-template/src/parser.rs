@@ -65,6 +65,8 @@ impl Parser<'_> {
         use NodeKind::*;
         // Opening location and whether an unconditional else was already seen.
         let mut stack: Vec<(Span, bool)> = vec![];
+        // Studio's parser skips white space before the first block, and only there.
+        self.lex.skip_spaces();
         while self.lex.pos < self.lex.source.len() {
             if let Some(span) = self.lex.literal() {
                 self.check_size(span)?;

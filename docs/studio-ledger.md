@@ -83,6 +83,10 @@ file again.
   tool, `M624`, `M625` and Studio's own marks for fans and speeds, such as
   `;_EXTRUDE_END` and `; Slow Down Start`. No layer change of Bambu Lab's presets has
   one of them.
+- **Names in the printer's procedures.** Every procedure can use all values that we
+  give to templates. Studio stops at a name that it gives only to others, such as
+  `current_filament_id` in `before_layer_change_gcode`, and at
+  `current_layer_height`, which it does not have.
 - **After the executable block.** Studio writes the statistics of the filament there
   and, on printers that filter the air, `complete_print_exhaust_fan_speed`. Our
   listing ends with the block, so nothing sets this speed. The exhaust fan during
