@@ -775,7 +775,7 @@ fn check_motion(report: &mut Report, brim: &[order::Stroke], layers: &[PrintedLa
         })
         .collect();
     let mut nozzle = State::default();
-    let filament = 0.98 / (std::f64::consts::PI * 1.75 * 1.75 / 4.);
+    let per_mm3 = 0.98 / (1.75 * 1.75 * 0.25 * std::f64::consts::PI);
     let cooling = cooling::Settings { layer_time: Some(4.), slowest: 20., overhang_fan: Some(3) };
     let mut editor = Editor::new(500.);
     // `process_layer()` leaves out layers where nothing is printed.
@@ -789,14 +789,15 @@ fn check_motion(report: &mut Report, brim: &[order::Stroke], layers: &[PrintedLa
         if i == 0 {
             printer.set_origin(Point::default());
             for s in brim {
-                printer.stroke(s, &inside, filament, |p| SPEEDS.printed(p, true, s.loop_length));
+                printer.stroke(s, &inside, |p| SPEEDS.printed(p, true, s.loop_length));
             }
         }
         printer.set_origin(shift);
         for s in &layer.strokes {
-            printer.stroke(s, &inside, filament, |p| SPEEDS.printed(p, i == 0, s.loop_length));
+            printer.stroke(s, &inside, |p| SPEEDS.printed(p, i == 0, s.loop_length));
         }
-        let commands = std::mem::take(&mut printer.commands);
+        let mut commands = std::mem::take(&mut printer.commands);
+        commands.iter_mut().for_each(|command| command.feed(per_mm3));
         let mut text = editor.layer(&commands, &cooling).write(&commands).text;
         if Some(i) == printed {
             printer.finish(None);

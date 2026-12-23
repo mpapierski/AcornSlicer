@@ -353,11 +353,11 @@ impl Editor {
                 }
                 Command::Line { to, filament } => {
                     [self.at[0], self.at[1]] = to.map(|v| read(v, 3));
-                    self.filament = filament.map_or(self.filament, |e| read(e, 5));
+                    self.filament = filament.map_or(self.filament, |e| read(e.amount(), 5));
                 }
                 Command::Arc { to, center, ccw, filament } => {
                     [self.at[0], self.at[1]] = to.map(|v| read(v, 3));
-                    self.filament = filament.map_or(self.filament, |e| read(e, 5));
+                    self.filament = filament.map_or(self.filament, |e| read(e.amount(), 5));
                     arc = Some((center, ccw));
                 }
                 Command::Filament { amount, speed } => {

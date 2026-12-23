@@ -18,7 +18,8 @@ use studio::extrusion::Path;
 use studio::labels::{self, Label, LayerObjects, Objects};
 use studio::order::Part;
 use studio::motion::{
-    self, Accelerations, Axes, Command, Inside, Instance, Lift, Mark, Overhangs, Printer, State,
+    self, Accelerations, Axes, Command, Inside, Instance, Lift, Mark, Material, Overhangs, Printer,
+    State,
 };
 
 /// `detect_overhangs_for_lift()`
@@ -305,7 +306,7 @@ impl Stage for Travel {
     type Input = (Artifact<Unlinked>, Artifact<State>);
     type Output = Linked;
     const NAME: &'static str = "Travel moves";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         let mm = |um: u32| f64::from(um) / 1000.;
         format!(
@@ -338,7 +339,7 @@ impl Stage for Travel {
                     let on_plate = stroke.part == Part::Brim;
                     printer.set_origin(if on_plate { Default::default() } else { shift });
                     // Neither how much material nor how fast matters here.
-                    printer.stroke(stroke, &inside, 1., |_| 1.);
+                    printer.stroke(stroke, &inside, |_| 1.);
                 }
                 printer.set_origin(shift);
             });
@@ -555,7 +556,7 @@ impl<'a> Binder<'a> {
                 self.leg(to, axes, None);
             }
             Command::Spiral { z, center, .. } => self.spiral(micrometres(z), center),
-            Command::Line { to, filament: Some(amount) } if amount > 0. => {
+            Command::Line { to, filament: Some(Material::Deposit { .. }) } => {
                 let to = self.xy(to);
                 if !self.is_at(to) {
                     self.arrive()?;
@@ -564,7 +565,9 @@ impl<'a> Binder<'a> {
                     }
                 }
             }
-            Command::Line { to, filament } => self.slide(to, filament.map_or(0, filament_nm)),
+            Command::Line { to, filament } => {
+                self.slide(to, filament.map_or(0, |pulled| filament_nm(pulled.amount())));
+            }
             Command::Arc { to, center, ccw, .. } => {
                 let to = self.xy(to);
                 if !self.is_at(to) {
@@ -872,7 +875,8 @@ mod tests {
             speed_mm_s: 30,
             deretract_mm_s: None,
         };
-        let line = |to| Command::Line { to, filament: Some(0.1) };
+        let deposit = Material::Deposit { mm3_per_mm: 0.1, length: 1. };
+        let line = |to| Command::Line { to, filament: Some(deposit) };
         let speed = Command::Speed { speed: 600., pace: Pace::Adjustable, overhang: 0, outer: true };
         let mut commands = vec![Command::Acceleration(5000), speed, line([5., 0.])];
         commands.extend(between);
@@ -889,7 +893,7 @@ mod tests {
         let travel = |to, axes| Command::Travel { to, axes, speed: 30000. };
         let wipe = [
             Command::WipeStart,
-            Command::Line { to: [3., 0.], filament: Some(-0.7) },
+            Command::Line { to: [3., 0.], filament: Some(Material::Filament(-0.7)) },
             Command::WipeEnd,
         ];
         let lifted = [travel([3., 0., 0.6], Axes::Z), travel([5.0004, 0., 0.6], Axes::Xy)];

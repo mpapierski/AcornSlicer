@@ -234,8 +234,8 @@ impl Writer<'_> {
                         let at = self.code.line_count();
                         let moves = of.moves();
                         // The first path can round to a point.
-                        let prints = matches!(of, Command::Line { filament: Some(amount), .. }
-                            | Command::Arc { filament: Some(amount), .. } if *amount > 0.);
+                        let prints = matches!(of, Command::Line { filament: Some(material), .. }
+                            | Command::Arc { filament: Some(material), .. } if material.amount() > 0.);
                         if moves && done == 0 && !prints {
                             self.code.event_lines.push((at, self.approach));
                             self.code.body_start = at + 1;

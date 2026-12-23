@@ -420,8 +420,9 @@ impl FilamentMapping {
         if diameter_nm == 0 {
             return Err("Filament diameter must be positive".into());
         }
-        let radius_mm = f64::from(diameter_nm) / 1e6 / 2.;
-        Ok(Self { area_mm2: std::f64::consts::PI * radius_mm.powi(2) })
+        // `Extruder::filament_crossection()`
+        let diameter = f64::from(diameter_nm) / 1e6;
+        Ok(Self { area_mm2: diameter * diameter * 0.25 * std::f64::consts::PI })
     }
 
     pub fn length_mm(self, volume_mm3: f64) -> f64 {

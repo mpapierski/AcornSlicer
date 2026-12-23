@@ -764,7 +764,7 @@ impl Stage for Check {
     );
     type Output = Checks;
     const NAME: &'static str = "Check moves";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         "Body positions, feed, filament, progress and lifecycle transitions".into()
     }
@@ -1059,7 +1059,14 @@ impl Stage for Check {
                                 out.checked_moves += 1;
                                 material += mapping.length_mm(volume_mm3);
                                 if terse {
-                                    ((material * 1e5).round() as i64 * 10, feed_mm_s)
+                                    // Studio multiplies in another order, so halves go either way.
+                                    let steps = material * 1e5;
+                                    let halfway = |nm: &i64| {
+                                        nm % 10 == 0 && (steps - *nm as f64 / 10.).abs() < 0.500_001
+                                    };
+                                    let spelled = sample.as_ref().and_then(|s| s.delta_nm);
+                                    let spelled = spelled.map(|nm| nm + carried).filter(halfway);
+                                    (spelled.unwrap_or(steps.round() as i64 * 10), feed_mm_s)
                                 } else {
                                     self.encoded(start, end, feed_mm_s, material, mapping, &mut residual)
                                 }

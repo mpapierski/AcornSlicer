@@ -241,3 +241,7 @@ first_x_layer_fan_speed=20.6, fan_max_speed=80.9
 [Bambu Lab X1 Carbon 0.6 nozzle; 0.42mm Standard @BBL X1C 0.6 nozzle; Bambu PLA Glow @BBL X1C 0.6 nozzle] seam_gap=0%
 [Bambu Lab X1 Carbon 0.6 nozzle; 0.42mm Standard @BBL X1C 0.6 nozzle; Bambu PLA Glow @BBL X1C 0.6 nozzle] seam_gap=0%, small_perimeter_speed=100%, z_hop=0
 [Bambu Lab X1 Carbon 0.6 nozzle; 0.42mm Standard @BBL X1C 0.6 nozzle; Bambu PLA Glow @BBL X1C 0.6 nozzle] seam_gap=0%, retract_lift_below=2
+print_in_clockwise=1
+print_in_clockwise=1, small_perimeter_speed=30%, small_perimeter_threshold=5, wall_loops=3
+seam_gap=2000%, wall_loops=1, retract_when_changing_layer=0, wipe_distance=6
+filament_diameter=1.477568, filament_flow_ratio=0.8210

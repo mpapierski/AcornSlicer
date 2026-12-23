@@ -115,6 +115,7 @@ impl Stage for Cool {
     type Input = (Artifact<Unpaced>, Artifact<Nozzle>);
     type Output = Paced;
     const NAME: &'static str = "Layer G-code";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         let Some(ms) = self.layer_ms else { return "Without slowdown".into() };
         let to = self.slowest.map_or(String::new(), |speed| format!(" to {speed} mm/s"));
@@ -126,7 +127,8 @@ impl Stage for Cool {
             slowest: self.slowest.map_or(0., Speed::mm_s) as f32,
             overhang_fan: self.overhang_fan,
         };
-        let filament = FilamentMapping::new(self.extrusion.filament_diameter_nm)?
+        // `Extruder::e_per_mm3()`
+        let per_mm3 = FilamentMapping::new(self.extrusion.filament_diameter_nm)?
             .length_mm(self.extrusion.multiplier());
         let mut speeds = layer.speeds.0.iter();
         let mut commands = layer.commands.to_vec();
@@ -145,13 +147,7 @@ impl Stage for Cool {
                     *speed = end.speed * 60.;
                     printed.push(end.speed);
                 }
-                Command::Line { filament: Some(amount), .. }
-                | Command::Arc { filament: Some(amount), .. }
-                    if *amount > 0. =>
-                {
-                    *amount *= filament;
-                }
-                _ => {}
+                command => command.feed(per_mm3),
             }
         }
         if speeds.next().is_some() {

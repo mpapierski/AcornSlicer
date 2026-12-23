@@ -142,12 +142,33 @@ pub enum Command {
     Travel { to: [f64; 3], axes: Axes, speed: f64 },
     /// One turn around the center, given from the start.
     Spiral { z: f64, center: [f64; 2], speed: f64 },
-    /// Without filament between two lines that belong together; negative while wiping.
-    Line { to: [f64; 2], filament: Option<f64> },
-    Arc { to: [f64; 2], center: [f64; 2], ccw: bool, filament: Option<f64> },
+    /// Without filament between two lines that belong together.
+    Line { to: [f64; 2], filament: Option<Material> },
+    Arc { to: [f64; 2], center: [f64; 2], ccw: bool, filament: Option<Material> },
     Filament { amount: f64, speed: f64 },
     WipeStart,
     WipeEnd,
+}
+
+/// What goes through the nozzle along a line.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Material {
+    /// Plastic of a path along a part of it, in mm. How much filament that takes comes from both
+    /// numbers, since their product is rounded.
+    Deposit { mm3_per_mm: f64, length: f64 },
+    /// In mm, negative while wiping.
+    Filament(f64),
+}
+
+impl Material {
+    /// In mm³ for a deposit, or else in mm of filament.
+    #[must_use]
+    pub fn amount(self) -> f64 {
+        match self {
+            Self::Deposit { mm3_per_mm, length } => mm3_per_mm * length,
+            Self::Filament(mm) => mm,
+        }
+    }
 }
 
 impl Hash for Command {
@@ -170,10 +191,10 @@ impl Hash for Command {
                 bits(&[x, y, z, speed], h);
             }
             Self::Spiral { z, center: [i, j], speed } => bits(&[z, i, j, speed], h),
-            Self::Line { to: [x, y], filament } => bits(&[x, y, filament.unwrap_or(0.)], h),
+            Self::Line { to: [x, y], filament } => (x.to_bits(), y.to_bits(), filament).hash(h),
             Self::Arc { to: [x, y], center: [i, j], ccw, filament } => {
-                ccw.hash(h);
-                bits(&[x, y, i, j, filament.unwrap_or(0.)], h);
+                (ccw, filament).hash(h);
+                bits(&[x, y, i, j], h);
             }
             Self::Filament { amount, speed } => bits(&[amount, speed], h),
             Self::SlowStart | Self::SlowEnd | Self::WipeStart | Self::WipeEnd => {}
@@ -181,7 +202,26 @@ impl Hash for Command {
     }
 }
 
+impl Hash for Material {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        std::mem::discriminant(self).hash(h);
+        match *self {
+            Self::Deposit { mm3_per_mm, length } => (mm3_per_mm.to_bits(), length.to_bits()).hash(h),
+            Self::Filament(mm) => mm.to_bits().hash(h),
+        }
+    }
+}
+
 impl Command {
+    /// `_extrude()`: the filament for a deposit, of which a cubic millimetre takes `per_mm3`.
+    pub fn feed(&mut self, per_mm3: f64) {
+        if let Self::Line { filament: Some(material), .. } | Self::Arc { filament: Some(material), .. } = self
+            && let Material::Deposit { mm3_per_mm, length } = *material
+        {
+            *material = Material::Filament(per_mm3 * mm3_per_mm * length);
+        }
+    }
+
     /// Whether the nozzle or the filament moves.
     #[must_use]
     pub fn moves(&self) -> bool {
@@ -265,8 +305,8 @@ impl Role {
 impl Display for Command {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
         let length = |axis, v| Word(axis, v, 3);
-        let filament = |f: &mut Formatter, amount: Option<f64>| match amount {
-            Some(amount) => write!(f, "{}", Word('E', amount, 5)),
+        let filament = |f: &mut Formatter, material: Option<Material>| match material {
+            Some(material) => write!(f, "{}", Word('E', material.amount(), 5)),
             None => Ok(()),
         };
         match *self {
@@ -707,11 +747,10 @@ impl<'a> Printer<'a> {
         self.commands.extend([stop, start].into_iter().flatten().map(Command::Label));
     }
 
-    /// Paths of a stroke after the move to its start. `speed` is in mm/s, `filament` in mm
-    /// for each mm³.
-    pub fn stroke(&mut self, stroke: &Stroke, inside: &Inside, filament: f64, speed: impl Fn(&Path) -> f64) {
+    /// Paths of a stroke after the move to its start. `speed` is in mm/s.
+    pub fn stroke(&mut self, stroke: &Stroke, inside: &Inside, speed: impl Fn(&Path) -> f64) {
         for path in &stroke.paths {
-            self.path(path, inside, filament, speed(path));
+            self.path(path, inside, speed(path));
         }
         if !stroke.paths.first().is_some_and(|path| path.touches_bed(self.now.layer_z)) {
             self.now.next_acceleration = self.settings.accelerations.default;
@@ -728,7 +767,7 @@ impl<'a> Printer<'a> {
     }
 
     /// `_extrude()`
-    fn path(&mut self, path: &Path, inside: &Inside, filament: f64, speed: f64) {
+    fn path(&mut self, path: &Path, inside: &Inside, speed: f64) {
         let first = path.first_point();
         if self.now.last != first || self.now.layer_changed {
             self.travel_to(first, path.role, inside);
@@ -754,7 +793,6 @@ impl<'a> Printer<'a> {
         let overhang = if path.role.is_perimeter() { path.overhang_degree as i32 } else { 0 };
         let outer = path.role == Role::ExternalPerimeter;
         self.commands.push(Command::Speed { speed: self.now.speed, pace, overhang, outer });
-        let per_mm = filament * path.mm3_per_mm;
         let points = &path.polyline.points;
         let straight = |from: usize, to: usize| (from + 1..=to).map(|i| (i, None));
         let steps: Vec<_> = if path.fitting.is_empty() {
@@ -774,15 +812,16 @@ impl<'a> Printer<'a> {
             if length < EPSILON {
                 continue;
             }
-            let amount = (!path.no_extrusion).then_some(per_mm * length);
+            let deposit = Material::Deposit { mm3_per_mm: path.mm3_per_mm, length };
+            let filament = (!path.no_extrusion).then_some(deposit);
             let end = arc.map_or(points[i], |arc| arc.end);
             let to = self.place(end);
             let command = match arc {
-                None => Command::Line { to, filament: amount },
+                None => Command::Line { to, filament },
                 Some(arc) => {
                     let (center, start) = (self.place(arc.center), self.place(arc.start));
                     let center = std::array::from_fn(|i| center[i] - start[i]);
-                    Command::Arc { to, center, ccw: arc.ccw, filament: amount }
+                    Command::Arc { to, center, ccw: arc.ccw, filament }
                 }
             };
             self.accelerate(self.now.next_acceleration);
@@ -972,7 +1011,7 @@ impl<'a> Printer<'a> {
             let amount = length * (l.length() / distance) * WIPED;
             let to = self.place(l.b);
             self.accelerate(self.now.next_acceleration);
-            self.commands.push(Command::Line { to, filament: Some(-amount) });
+            self.commands.push(Command::Line { to, filament: Some(Material::Filament(-amount)) });
             self.now.retracted += amount;
             [self.now.at[0], self.now.at[1]] = to;
         }
@@ -1113,6 +1152,15 @@ impl<'a> Printer<'a> {
 mod tests {
     use super::*;
     use crate::extrusion::Loop;
+
+    /// The section comes before the length, or the last digit would be a 2.
+    #[test]
+    fn the_order_of_the_product_decides_on_halves() {
+        let deposit = Material::Deposit { mm3_per_mm: 0.0843, length: 0.02984256811545019 };
+        let mut line = Command::Line { to: [1., 2.], filament: Some(deposit) };
+        line.feed(0.98 / (1.75 * 1.75 * 0.25 * std::f64::consts::PI));
+        assert_eq!(line.to_string(), "G1 X1 Y2 E.00103");
+    }
 
     /// Studio drops the last point of each path of a loop, although the next may start elsewhere.
     #[test]
