@@ -418,6 +418,25 @@ impl OptionKey {
         }
     }
 
+    /// Whether the value asks for what only Studio's algorithms do. Where a plate has an
+    /// `Obstacle`, it has no effect.
+    #[must_use]
+    pub fn needs_studio(self, o: &PrintOptions) -> bool {
+        let w = o.planning.widths;
+        match self {
+            Self::SparsePattern => o.strength.sparse_pattern != SparsePattern::default(),
+            Self::InfillDirection => o.strength.infill_degrees != 0,
+            // Other algorithms fill tops like all solid areas, and the first layer like its walls.
+            Self::TopWidth => w.top_um != w.solid_um,
+            Self::FirstFillWidth => w.first_fill_um.is_some_and(|um| Some(um) != w.first_um),
+            Self::MonotonicTop => {
+                o.planning.surfaces.is_some_and(|s| s.top_pattern == TopPattern::Monotonic)
+            }
+            Self::AutoBrim => o.planning.brim.auto,
+            _ => false,
+        }
+    }
+
     pub fn set(self, o: &mut PrintOptions, v: f32) {
         let w = &mut o.planning.widths;
         let m = &mut o.planning.machine;

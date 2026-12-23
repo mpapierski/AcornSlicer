@@ -1,0 +1,259 @@
+//! What a preview has to show depends on the options, and what the inspector says about it on
+//! those of the preview before it. Go through both without a display.
+use super::super::{Previous, detail, obstacle_text, output, setting_sources, stage_detail};
+use super::*;
+use profiles::{OptionKey, PrintOptions};
+use slicer::Overrides;
+use std::sync::atomic::AtomicBool;
+
+#[path = "../../../../slicer/tests/studio/prints.rs"]
+#[allow(dead_code)]
+mod prints;
+
+type Plate = mesh::Plate;
+type Local = HashMap<mesh::ObjectId, Overrides>;
+
+/// A roof over a gap, with a narrow block on top.
+fn bench() -> Plate {
+    let blocks = [
+        ([0., 0., 0.], [16., 10., 0.6]),
+        ([0., 0., 0.4], [4., 10., 1.6]),
+        ([12., 0., 0.4], [16., 10., 1.6]),
+        ([0., 0., 1.4], [16., 10., 2.2]),
+        ([3., 3., 2.], [12., 4.8, 3.]),
+    ];
+    let mut whole = mesh::Mesh::new();
+    for (min, max) in blocks {
+        let block = mesh::Mesh::cuboid(min, max);
+        whole.positions.extend(block.positions);
+        whole.normals.extend(block.normals);
+    }
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("bench", whole).unwrap();
+    plate
+}
+
+/// The options of the X1 Carbon's Standard profile, as far as paths depend on them.
+fn standard() -> PrintOptions {
+    PrintOptions {
+        planning: prints::x1_carbon(),
+        strength: prints::standard(),
+        bed_size: [256.; 2],
+        ..PrintOptions::default()
+    }
+}
+
+fn slice(engine: &slicer::Slicer, plate: &Plate, o: &PrintOptions, local: &Local) -> Report {
+    let plan = engine.plan_with(plate, o.slice, o.strength, local, o.planning);
+    engine.slice(plan, &AtomicBool::new(false)).unwrap()
+}
+
+/// Everything that the inspector says about a preview after another one.
+fn inspect(before: &Report, now: &Report, what: &str) {
+    let registry = profiles::Registry::native();
+    let job = registry.initial_job();
+    let profile = registry.resolve(&job).unwrap();
+    let previous = Previous::capture(Some(before), now);
+    for b in &now.plan.branches {
+        let n = now.run.output(&b.cut).unwrap().layers.len();
+        for f in Feature::ALL {
+            for id in (0..n).map(LayerId) {
+                let Some((hash, _)) = output(now, b, f, id) else {
+                    panic!("{f:?} has no output on layer {}: {what}", id.0 + 1);
+                };
+                if let Some((old, reason)) = previous.compare(now, b, f, id) {
+                    let named = old == hash || reason != "None";
+                    assert!(named, "{f:?} changed on layer {} without a reason: {what}", id.0 + 1);
+                }
+            }
+        }
+        for card in layout_for(now, b, 0).into_iter().filter(|c| c.key != Other) {
+            for i in [0, 1, n / 2, n - 1] {
+                card.key.label(now, b);
+                card.key.status(now, b, LayerId(i));
+                match card.key {
+                    Geometry(f) => detail(now, b, f, i, &previous),
+                    key => stage_detail(now, b, key, LayerId(i)),
+                };
+                setting_sources(card.key, b, i, &job, &profile, now);
+            }
+        }
+    }
+}
+
+const NUMBERS: [(OptionKey, &[f32]); 25] = {
+    use OptionKey::*;
+    [
+        (Walls, &[0., 1., 2., 3.]),
+        (TopLayers, &[0., 1., 4.]),
+        (BottomLayers, &[0., 1., 3.]),
+        (Infill, &[0., 15., 40., 100.]),
+        (SparsePattern, &[0., 1., 2.]),
+        (InfillDirection, &[0., 45.]),
+        (InfillConnectionLength, &[-1., 0., 5.]),
+        (MonotonicTop, &[0., 1., 2.]),
+        (MonotonicBottom, &[0., 1.]),
+        (MonotonicSubTop, &[0., 1.]),
+        (MinimumSparseArea, &[0., 15., 1000.]),
+        (SingleTopWall, &[0., 1., 2.]),
+        (SingleFirstWall, &[0., 1.]),
+        (ThinWalls, &[0., 1.]),
+        (GapFilter, &[0., 2.]),
+        (SliceClosingRadius, &[0., 0.049]),
+        (WallResolution, &[0., 0.012]),
+        (ElephantFoot, &[0., 0.15]),
+        (FirstWidth, &[0., 0.5]),
+        (FirstFillWidth, &[0., 0.6]),
+        (TopWidth, &[0.42, 0.5]),
+        (SparseWidth, &[0.45, 0.6]),
+        (BridgeAngle, &[0., 45.]),
+        (AutoBrim, &[0., 1.]),
+        (GapSpeed, &[0., 250.]),
+    ]
+};
+
+/// Settings that are not numbers, each with one of its values.
+const SWITCHES: [fn(&mut PrintOptions, usize); 17] = {
+    use slicer::*;
+    [
+        |o, n| o.planning.routing = [Routing::Studio, Routing::Shorter, Routing::Scanlines][n % 3],
+        |o, n| o.planning.seam = [Seam::Aligned, Seam::Rear, Seam::Front][n % 3],
+        |o, n| o.planning.seam_placement_away_from_overhangs = n % 2 > 0,
+        |o, n| o.planning.sequence = [Sequence::ByLayer, Sequence::ByObject][n % 2],
+        |o, n| o.planning.travel = [Travel::Direct, Travel::Lift][n % 2],
+        |o, n| o.planning.bead_shape = [BeadShape::Rounded, BeadShape::Rectangular][n % 2],
+        |o, n| {
+            use VerticalShell::*;
+            o.planning.vertical_shell = [Enabled, Partial, Disabled][n % 3];
+        },
+        |o, n| o.planning.detect_narrow_internal_solid_infill = n % 2 > 0,
+        |o, n| o.planning.detect_floating_vertical_shell = n % 2 > 0,
+        |o, n| o.planning.bridges.enabled = n % 2 > 0,
+        |o, n| o.planning.bridges.thick_external = n % 2 > 0,
+        |o, n| o.planning.surfaces = [None, prints::x1_carbon().surfaces][n % 2],
+        |o, n| o.planning.classic = [None, prints::x1_carbon().classic][n % 2],
+        |o, n| o.planning.reduce_infill_retraction = n % 2 > 0,
+        |o, n| o.planning.wipe.enabled = n % 2 > 0,
+        |o, n| {
+            use HopStrategy::*;
+            o.planning.hop.strategy = [Auto, Slope, Spiral, Normal][n % 4];
+        },
+        |o, n| o.planning.support_check = [None, Some(Default::default())][n % 2],
+    ]
+};
+
+/// Settings of one object only.
+const LOCAL: [fn(&mut Overrides, usize); 9] = {
+    use slicer::*;
+    [
+        |o, n| o.walls = [None, Some(0), Some(1), Some(3)][n % 4],
+        |o, n| o.density = [None, Density::new(0), Density::new(100)][n % 3],
+        |o, n| o.top_layers = [None, Some(0), Some(2)][n % 3],
+        |o, n| o.sparse_pattern = [None, Some(SparsePattern::Gyroid)][n % 2],
+        |o, n| o.vertical_shell = [None, Some(VerticalShell::Disabled)][n % 2],
+        |o, n| o.detect_narrow_internal_solid_infill = [None, Some(false), Some(true)][n % 3],
+        |o, n| o.top_pattern = [None, Some(TopPattern::Rectilinear), Some(TopPattern::Monotonic)][n % 3],
+        |o, n| o.monotonic_bottom = [None, Some(false), Some(true)][n % 3],
+        |o, n| o.infill_connections = [None, Some(InfillConnections::Separate)][n % 2],
+    ]
+};
+
+/// Slices of random options, each inspected after the one before.
+fn walk(base: PrintOptions, steps: usize) {
+    let engine = slicer::Slicer::default();
+    let mut plate = bench();
+    let first = plate.objects()[0].id;
+    let second = plate.duplicate(first).unwrap();
+    let mut seed = 1_u64;
+    let mut random = move |n: usize| {
+        seed = seed * 48_271 % 0x7fff_ffff;
+        (seed / 7) as usize % n
+    };
+    let mut before = slice(&engine, &plate, &base, &Local::new());
+    inspect(&before, &before, "nothing changed");
+    let (mut o, mut local) = (base, Local::new());
+    for step in 0..steps {
+        // Start again at times, or hardly any plate would use Studio's algorithms.
+        if step % 8 == 0 {
+            (o, local) = (base, Local::new());
+        }
+        let mut what = format!("step {step}");
+        for _ in 0..=random(2) {
+            match random(NUMBERS.len() + SWITCHES.len() + LOCAL.len()) {
+                i if i < NUMBERS.len() => {
+                    let (key, values) = NUMBERS[i];
+                    let value = values[random(values.len())];
+                    key.set(&mut o, value);
+                    what += &format!(", {key:?} {value}");
+                }
+                i if i < NUMBERS.len() + SWITCHES.len() => {
+                    let n = random(12);
+                    SWITCHES[i - NUMBERS.len()](&mut o, n);
+                    what += &format!(", switch {} at {n}", i - NUMBERS.len());
+                }
+                i => {
+                    let (i, n) = (i - NUMBERS.len() - SWITCHES.len(), random(12));
+                    LOCAL[i](local.entry(second).or_default(), n);
+                    what += &format!(", {i} of an object at {n}");
+                }
+            }
+        }
+        let now = slice(&engine, &plate, &o, &local);
+        inspect(&before, &now, &what);
+        before = now;
+    }
+}
+
+#[test]
+fn any_options_can_be_inspected_after_any_others() {
+    walk(PrintOptions::default(), 60);
+    walk(standard(), 12);
+}
+
+#[test]
+fn a_change_with_studio_names_the_edited_setting() {
+    use OptionKey::*;
+    let (engine, plate, base) = (slicer::Slicer::default(), bench(), standard());
+    let before = slice(&engine, &plate, &base, &Local::new());
+    let after = |edits: &[(OptionKey, f32)]| {
+        let mut o = base;
+        edits.iter().for_each(|&(key, value)| key.set(&mut o, value));
+        slice(&engine, &plate, &o, &Local::new())
+    };
+    // The reasons for the layers with another output than before.
+    let reasons = |now: &Report, f| {
+        let previous = Previous::capture(Some(&before), now);
+        let b = &now.plan.branches[0];
+        let differs = |id| {
+            let (old, reason) = previous.compare(now, b, f, id)?;
+            (old != output(now, b, f, id)?.0).then_some(reason)
+        };
+        let mut all: Vec<_> = (0..now.layers.len()).map(LayerId).filter_map(differs).collect();
+        all.dedup();
+        all
+    };
+    for (key, value, f, reason) in [
+        (SparsePattern, 2., Feature::Infill, "Infill pattern"),
+        (InfillDirection, 45., Feature::Infill, "Infill direction"),
+        (TopWidth, 0.5, Feature::TopSkin, "Top width"),
+        (FirstFillWidth, 0.6, Feature::BottomSkin, "First fill width"),
+        (MonotonicTop, 2., Feature::TopSkin, "Top pattern"),
+        (MonotonicBottom, 0., Feature::BottomSkin, "Monotonic bottom"),
+        (Infill, 0., Feature::SparseArea, "Sparse infill"),
+        (TopLayers, 0., Feature::TopArea, "Top layers"),
+    ] {
+        let now = after(&[(key, value)]);
+        assert!(now.plan.studio.is_some());
+        assert_eq!(reasons(&now, f), [reason], "{key:?}");
+    }
+    let now = after(&[(InfillDirection, 45.), (SparseWidth, 0.6), (FanMax, 50.)]);
+    assert_eq!(reasons(&now, Feature::Infill), ["Sparse width, Infill direction"]);
+    let now = after(&[(InfillConnectionLength, 0.)]);
+    assert!(now.plan.studio.is_none());
+    assert_eq!(reasons(&now, Feature::Infill), ["Studio's path order"]);
+    let obstacle = now.plan.obstacle.unwrap();
+    let mut plate = plate;
+    assert_eq!(obstacle_text(obstacle, &plate), "Max infill turn is not Auto");
+    plate.duplicate(obstacle.object).unwrap();
+    assert_eq!(obstacle_text(obstacle, &plate), "Max infill turn is not Auto (bench)");
+}

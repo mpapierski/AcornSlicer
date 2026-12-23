@@ -679,7 +679,9 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         insert_before(Geometry(SparseArea), Geometry(BridgeRim));
     }
     if b.solids.areas.is_some() {
-        insert_before(Geometry(TopArea), Geometry(NarrowArea));
+        if NarrowArea.enabled(b) {
+            insert_before(Geometry(TopArea), Geometry(NarrowArea));
+        }
         if b.solids.band_interior.is_some() {
             insert_before(Order, Geometry(BandInterior));
         }
@@ -1265,6 +1267,8 @@ impl Slicer {
     }
 }
 
+#[cfg(test)]
+mod combinations;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1887,7 +1891,7 @@ mod tests {
         assert!(b.is_native());
         let cards = layout(&r);
         let layers = r.layers.len();
-        let previous = super::super::Previous::capture(Some(&r));
+        let previous = super::super::Previous::capture(Some(&r), &r);
         for a in &cards {
             let same = cards.iter().filter(|b| (a.row, a.col) == (b.row, b.col));
             assert_eq!(same.map(|c| c.key).collect::<Vec<_>>(), [a.key]);

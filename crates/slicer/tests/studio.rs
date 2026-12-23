@@ -1,7 +1,10 @@
 //! Plans whose paths come from Bambu Studio's own algorithms.
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::procedures::{Expansion, FirmwarePolicy, Procedure, Procedures};
-use slicer::{Action, MoveKind, Planning, Report, Routing, Slicer, SparsePattern, Strength};
+use slicer::{
+    Action, MoveKind, OptionKey, Overrides, Planning, PrintOptions, Report, Routing, Slicer, SparsePattern,
+    Strength,
+};
 use std::sync::atomic::AtomicBool;
 
 #[path = "studio/architecture.rs"]
@@ -257,4 +260,60 @@ fn templates_get_the_values_of_the_objects_and_not_of_the_paths() {
     let moved = templates(&engine, &plate, 25);
     assert_ne!(rendered(&moved, "machine_end_gcode"), area);
     assert!(computed(&moved, "Leveling area") && !computed(&moved, "Fills"));
+}
+
+/// The app shows this. Settings that only Studio's algorithms know do nothing then.
+#[test]
+fn a_plan_says_what_keeps_it_from_studio() {
+    let engine = Slicer::default();
+    let mut plate = plate_with("shelf", include_bytes!("studio/shelf.stl"));
+    let first = plate.objects()[0].id;
+    let second = plate.duplicate(first).unwrap();
+    let base = PrintOptions { planning: x1_carbon(), strength: standard(), ..Default::default() };
+    let slice = |plate: &Plate, o: &PrintOptions, walls| {
+        let of_second = Overrides { walls, ..Default::default() };
+        let local = [(second, of_second)].into();
+        let plan = engine.plan_with(plate, o.slice, o.strength, &local, o.planning);
+        engine.slice(plan, &AtomicBool::new(false)).unwrap()
+    };
+    let r = slice(&plate, &base, None);
+    assert!(r.plan.studio.is_some());
+    assert_eq!(r.plan.obstacle, None);
+
+    let mut rear = base;
+    rear.planning.seam = slicer::Seam::Rear;
+    for (o, walls, object, reason) in [
+        (&base, Some(0), second, "Wall loops is 0"),
+        (&rear, None, first, "Wall seam is not Aligned"),
+        (&rear, Some(0), first, "Wall seam is not Aligned"),
+    ] {
+        let plain = slice(&plate, o, walls);
+        assert!(plain.plan.studio.is_none());
+        assert_eq!(plain.plan.obstacle, Some(slicer::Obstacle { object, reason }));
+        // Rectilinear tops need no surface settings of their own.
+        let unknown = [
+            (OptionKey::SparsePattern, 0., 2.),
+            (OptionKey::InfillDirection, 0., 45.),
+            (OptionKey::TopWidth, 0.42, 0.6),
+            (OptionKey::FirstFillWidth, 0.5, 0.7),
+            (OptionKey::MonotonicTop, 0., 2.),
+            (OptionKey::AutoBrim, 0., 1.),
+        ];
+        for (key, usual, value) in unknown {
+            let listing = |value| {
+                let mut edited = *o;
+                key.set(&mut edited, value);
+                assert_eq!(key.needs_studio(&edited), value != usual, "{key:?} {value}");
+                slice(&plate, &edited, walls).gcode.fingerprint()
+            };
+            assert_eq!(listing(usual), listing(value), "{key:?}");
+        }
+    }
+
+    plate.get_mut(second).unwrap().offset[2] += 0.01;
+    let r = slice(&plate, &base, None);
+    let reason = "The object does not stand on the bed";
+    assert_eq!(r.plan.obstacle, Some(slicer::Obstacle { object: second, reason }));
+    let empty = slice(&Plate::default(), &rear, None);
+    assert!(empty.plan.studio.is_none() && empty.plan.obstacle.is_none());
 }

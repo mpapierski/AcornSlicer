@@ -38,29 +38,64 @@ use studio::Flow;
 use studio::extrusion::{Collection, Entity, Path};
 use studio::surfaces::Surface;
 
-/// Whether an object can go through Studio's algorithms: they cover the settings of its
-/// standard profiles. Everything else keeps the paths of the µm grid.
-pub(crate) fn supports(planning: &Planning, strength: &Strength) -> bool {
-    let p = planning;
+/// Why a plate keeps the paths of the µm grid: the first object that Studio's algorithms do
+/// not cover, and the first of its settings that they do not know.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Obstacle {
+    pub object: mesh::ObjectId,
+    /// In plain words, by the names that the app gives to the settings.
+    pub reason: &'static str,
+}
+
+impl Obstacle {
+    /// The first one in the settings of the visible objects. The arguments are those of a plan.
+    #[must_use]
+    pub fn in_settings(
+        plate: &mesh::Plate,
+        defaults: Strength,
+        overrides: &std::collections::HashMap<mesh::ObjectId, crate::Overrides>,
+        planning: Planning,
+    ) -> Option<Self> {
+        plate.objects().iter().filter(|o| o.visible).find_map(|o| {
+            let overrides = overrides.get(&o.id).copied().unwrap_or_default();
+            let mut planning = planning;
+            overrides.apply_shells(&mut planning);
+            let reason = unsupported(&planning, &overrides.resolve(defaults))?;
+            Some(Self { object: o.id, reason })
+        })
+    }
+}
+
+/// The first setting that keeps an object from Studio's algorithms: they cover the settings of
+/// its standard profiles.
+fn unsupported(p: &Planning, strength: &Strength) -> Option<&'static str> {
     let bridges = p.bridges;
-    p.slice_closing_radius_um > 0
-        && p.wall_resolution.max_deviation_um > 1
-        && p.section_xy == crate::SectionXY::Centered
-        && p.bead_shape == crate::BeadShape::Rounded
-        && p.classic.is_some_and(|c| c.detect_overhang_wall)
-        && p.surfaces.is_some()
-        && p.vertical_shell == crate::VerticalShell::Enabled
-        && p.detect_floating_vertical_shell
-        && bridges.enabled
-        && !bridges.thick_external
-        && (bridges.flow_permille, bridges.angle_degrees) == (1000, 0)
-        && p.seam == crate::Seam::Aligned
-        && !p.seam_placement_away_from_overhangs
-        && p.routing == crate::Routing::Studio
-        && p.sequence == crate::Sequence::ByLayer
-        && p.travel == crate::Travel::Direct
-        && strength.walls > 0
-        && strength.infill_connections == crate::InfillConnections::Studio
+    [
+        (p.routing != crate::Routing::Studio, "Path order is not Studio"),
+        (p.sequence != crate::Sequence::ByLayer, "Print sequence is not By layer"),
+        (p.travel != crate::Travel::Direct, "Travel always lifts"),
+        (p.seam != crate::Seam::Aligned, "Wall seam is not Aligned"),
+        (p.seam_placement_away_from_overhangs, "Seams avoid overhangs"),
+        (p.bead_shape != crate::BeadShape::Rounded, "Bead shape is not Rounded"),
+        (strength.walls == 0, "Wall loops is 0"),
+        (
+            strength.infill_connections != crate::InfillConnections::Studio,
+            "Max infill turn is not Auto",
+        ),
+        (p.vertical_shell != crate::VerticalShell::Enabled, "Vertical shell thickness is not ensured"),
+        (!p.detect_floating_vertical_shell, "Floating vertical shells are not detected"),
+        (!bridges.enabled, "Bridge detection is off"),
+        (bridges.angle_degrees != 0, "Bridge angle is not automatic"),
+        (bridges.flow_permille != 1000, "Bridge flow is not 1"),
+        (bridges.thick_external, "The process has thick bridges"),
+        (p.slice_closing_radius_um == 0, "Slice gap closing radius is 0"),
+        (p.wall_resolution.max_deviation_um <= 1, "Wall resolution is below 0.002 mm"),
+        (p.surfaces.is_none(), "The process has no skin patterns"),
+        (!p.classic.is_some_and(|c| c.detect_overhang_wall), "The process does not detect overhang walls"),
+        (p.section_xy != crate::SectionXY::Centered, "The process cuts from the mesh origin"),
+    ]
+    .into_iter()
+    .find_map(|(rules_out, reason)| rules_out.then_some(reason))
 }
 
 /// Millimetres in the single precision of Studio's flows.

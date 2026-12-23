@@ -402,7 +402,7 @@ impl Slicer {
                     .as_ref()
                     .map_or(sliced.layers.len(), PreviewBuffers::layer_count);
                 Ok::<_, String>(SliceJob {
-                    previous: inspector::Previous::capture(prior.as_deref()),
+                    previous: inspector::Previous::capture(prior.as_deref(), &sliced),
                     sliced,
                     file,
                     buffers,
@@ -1537,6 +1537,8 @@ impl Slicer {
     /// over it to step.
     fn render_settings(&self, group: OptionGroup, cx: &mut Context<Self>) -> impl IntoElement {
         let mut g = settings_group(group.title());
+        let o = &self.options;
+        let obstacle = slicer::Obstacle::in_settings(&self.plate, o.strength, &self.overrides, o.planning);
         for key in group.keys() {
             if matches!(
                 key,
@@ -1673,6 +1675,11 @@ impl Slicer {
                             .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(unit)),
                     ),
             );
+            if let Some(obstacle) = obstacle.filter(|_| key.needs_studio(&options)) {
+                let why = inspector::obstacle_text(obstacle, &self.plate);
+                let note = format!("No effect without Studio's algorithms · {why}");
+                g = g.child(hint(note).text_color(rgb(WARN)));
+            }
         }
         if group == OptionGroup::Strength {
             g = g.child(self.shell_controls(cx));

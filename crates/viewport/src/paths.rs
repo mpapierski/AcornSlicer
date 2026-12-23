@@ -163,9 +163,10 @@ impl Feature {
             Self::SubTop => b.solids.sub_top.is_some(),
             Self::BottomRows => b.bottom_draft.is_some(),
             Self::BridgeRim => b.solids.rims.is_some(),
-            Self::NarrowStrokes => b.solids.bands.is_some(),
+            // Without this detection the split has no narrow areas.
+            Self::NarrowArea | Self::NarrowStrokes => b.solids.bands.is_some(),
             Self::BandInterior => b.solids.band_interior.is_some(),
-            Self::NarrowArea | Self::Concentric | Self::SolidContinuity => b.solids.areas.is_some(),
+            Self::Concentric | Self::SolidContinuity => b.solids.areas.is_some(),
             Self::SolidPaths => {
                 b.solids.rims.is_some()
                     || b.solids.areas.is_some()

@@ -3,6 +3,7 @@
 use crate::{Slicer, widgets::*};
 use gpui::{Context, Div, FontWeight, div, prelude::*, rgb};
 use slicer::{Action, Branch, Dependency, Direction, Event, Fingerprint, LayerId, Report};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use viewport::Feature;
 mod gcode;
 mod graph;
@@ -241,68 +242,150 @@ fn output(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprin
     })
 }
 
+/// An output that nobody evaluated has the digest of one that is off.
+fn digest(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Fingerprint {
+    output(r, b, f, id).map_or_else(|| Fingerprint::of(&()), |(hash, _)| hash)
+}
+
+/// The object of each stage that reads only one of them.
+fn owners(r: &Report) -> HashMap<u64, mesh::ObjectId> {
+    let mut nodes = BTreeMap::new();
+    let mut open: Vec<&slicer::Node> = r.run.events.values().map(|e| &*e.node).collect();
+    while let Some(node) = open.pop() {
+        if nodes.insert(node.id, node).is_none() {
+            open.extend(node.inputs.iter().map(|input| &**input));
+        }
+    }
+    let cuts = r.plan.branches.iter().map(|b| (b.cut.node.id, vec![b.id]));
+    let mut objects: HashMap<u64, Vec<mesh::ObjectId>> = cuts.collect();
+    // By their numbers, inputs come before what reads them.
+    for (id, node) in nodes {
+        let mut all: Vec<_> = node.inputs.iter().flat_map(|input| objects[&input.id].clone()).collect();
+        all.sort_unstable();
+        all.dedup();
+        objects.entry(id).or_insert(all);
+    }
+    objects.into_iter().filter_map(|(id, all)| Some((id, *all.first().filter(|_| all.len() == 1)?))).collect()
+}
+
+/// Labels are unique only among settings of one group.
+fn setting_name(key: profiles::OptionKey) -> String {
+    use crate::options::{OptionEditor, OptionGroup::*};
+    let label = key.spec().label;
+    let label = label.split(" (").next().unwrap_or(label);
+    match key.group() {
+        Strength | Quality => label.to_owned(),
+        group => format!("{}: {label}", group.title()),
+    }
+}
+
 /// Keep only digests for comparison with the previous published preview.
 /// Instance ID and layer index survive rebuilding a plan. Runtime node IDs do not.
 #[derive(Default)]
-pub(super) struct Previous(
-    std::collections::HashMap<mesh::ObjectId, PriorBranch>,
-    procedures::History,
-);
+pub(super) struct Previous {
+    branches: HashMap<mesh::ObjectId, PriorBranch>,
+    procedures: procedures::History,
+    /// Whether Studio's algorithms made the paths.
+    studio: bool,
+    /// The settings that differ in the next preview, for any of the objects.
+    edited: Vec<profiles::OptionKey>,
+    /// Stages of the next preview that ran on something new for a layer of their object.
+    fresh: HashSet<u64>,
+}
 struct PriorBranch {
-    widths: slicer::LineWidths,
-    wall_resolution: slicer::WallResolution,
-    bead_shape: slicer::BeadShape,
-    overlap_percent: u8,
-    elephant_foot_um: u32,
-    bridges: slicer::BridgeSettings,
-    strength: slicer::Strength,
+    options: profiles::PrintOptions,
     cut_key: Fingerprint,
     layers: Vec<[Fingerprint; Feature::ALL.len()]>,
 }
 impl Previous {
-    pub(super) fn capture(previous: Option<&Report>) -> Self {
+    /// What the inspector of the next preview tells about the one before it.
+    pub(super) fn capture(previous: Option<&Report>, next: &Report) -> Self {
         let Some(r) = previous else {
             return Self::default();
         };
-        Self(
-            r.plan
-                .branches
-                .iter()
-                .map(|b| {
-                    let n = r.run.output(&b.cut).unwrap().layers.len();
-                    let layers = (0..n)
-                        .map(|i| Feature::ALL.map(|f| output(r, b, f, LayerId(i)).unwrap().0))
-                        .collect();
-                    (
-                        b.id,
-                        PriorBranch {
-                            widths: r.plan.planning.widths,
-                            wall_resolution: r.plan.planning.wall_resolution,
-                            bead_shape: r.plan.planning.bead_shape,
-                            overlap_percent: r.plan.planning.infill_overlap_percent,
-                            elephant_foot_um: r.plan.planning.elephant_foot_um,
-                            bridges: r.plan.planning.bridges,
-                            strength: b.strength,
-                            cut_key: r.event(&b.cut).unwrap().key,
-                            layers,
-                        },
-                    )
-                })
-                .collect(),
-            procedures::History::capture(r),
-        )
+        let mut out = Self {
+            procedures: procedures::History::capture(r),
+            studio: r.plan.studio.is_some(),
+            ..Self::default()
+        };
+        for b in &r.plan.branches {
+            let n = r.run.output(&b.cut).unwrap().layers.len();
+            let layers = (0..n).map(|i| Feature::ALL.map(|f| digest(r, b, f, LayerId(i))));
+            let prior = PriorBranch {
+                options: r.options(b),
+                cut_key: r.event(&b.cut).unwrap().key,
+                layers: layers.collect(),
+            };
+            out.branches.insert(b.id, prior);
+        }
+        let options = |b: &Branch| Some((out.branches.get(&b.id)?.options, next.options(b)));
+        let options: Vec<_> = next.plan.branches.iter().filter_map(options).collect();
+        let edited = |key: &profiles::OptionKey| options.iter().any(|(a, b)| key.get(a) != key.get(b));
+        out.edited = profiles::OptionKey::ALL.into_iter().filter(edited).collect();
+        // A key covers the algorithm of a run, its settings and its input.
+        let runs = |r: &Report| -> Vec<_> {
+            let owners = owners(r);
+            let of = |node| owners.get(&node).copied();
+            r.run.events.iter().map(|(run, e)| (run.node, (of(run.node), run.layer, e.key))).collect()
+        };
+        let known: HashSet<_> = runs(r).into_iter().map(|(_, run)| run).collect();
+        out.fresh = runs(next).into_iter().filter(|(_, run)| !known.contains(run)).map(|run| run.0).collect();
+        out
     }
 
-    fn compare(
-        &self,
-        r: &Report,
-        b: &Branch,
-        f: Feature,
-        id: LayerId,
-    ) -> Option<(Fingerprint, &'static str)> {
-        let old = self.0.get(&b.id)?;
+    /// The edited settings behind a changed output, or else the first stage that differs.
+    fn cause(&self, r: &Report, b: &Branch, f: Feature) -> (Vec<String>, &'static str) {
+        let from = match f {
+            Feature::Walls => &b.walls.node,
+            _ => f.regions(b).map_or_else(|| node(b, f), |p| &p.node),
+        };
+        // The stage that made the output differs in any case. Projections have no runs.
+        let (mut open, mut seen) = (vec![(from, true)], HashSet::new());
+        let (mut read, mut first) = (HashSet::new(), from);
+        while let Some((node, made_it)) = open.pop() {
+            let ran = r.run.stats(node).logical > 0;
+            if !seen.insert(node.id) || (ran && !made_it && !self.fresh.contains(&node.id)) {
+                continue;
+            }
+            // A stage has a higher number than its inputs.
+            if ran && node.id < first.id {
+                first = node;
+            }
+            for layer in [0, 1] {
+                read.extend(r.plan.setting_inputs(node, LayerId(layer)).numeric);
+            }
+            open.extend(node.inputs.iter().map(|input| (&**input, made_it && !ran)));
+        }
+        let edited = self.edited.iter().filter(|key| read.contains(key));
+        (edited.map(|&key| setting_name(key)).collect(), first.name)
+    }
+
+    /// The digest of the output in the previous preview, and why it differs now.
+    fn compare(&self, r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<(Fingerprint, String)> {
+        let hash = self.branches.get(&b.id)?.layers.get(id.0)?[f as usize];
+        let input = || self.input(r, b, f, id).map(str::to_owned);
+        if digest(r, b, f, id) == hash {
+            return Some((hash, input().unwrap_or_else(|| "None".into())));
+        }
+        if self.studio != r.plan.studio.is_some() {
+            return Some((hash, "Studio's path order".into()));
+        }
+        let (settings, stage) = self.cause(r, b, f);
+        // Another profile can edit most of them.
+        let edited = || match settings.len() {
+            0 => None,
+            1..=3 => Some(settings.join(", ")),
+            n => Some(format!("{} and {} more", settings[..2].join(", "), n - 2)),
+        };
+        let reason = if b.is_native() { edited().or_else(input) } else { input().or_else(edited) };
+        Some((hash, reason.unwrap_or_else(|| stage.into())))
+    }
+
+    /// Which direct input of an output changed.
+    fn input(&self, r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option<&'static str> {
+        let old = self.branches.get(&b.id)?;
         let hashes = old.layers.get(id.0)?;
-        let changed = |input| output(r, b, input, id).unwrap().0 != hashes[input as usize];
+        let changed = |input| digest(r, b, input, id) != hashes[input as usize];
         let width = |w: slicer::LineWidths, value| {
             if id.0 == 0 {
                 w.first_um.unwrap_or(value)
@@ -310,8 +393,11 @@ impl Previous {
                 value
             }
         };
-        let current = r.plan.planning.widths;
-        let prior = old.widths;
+        let planning = &r.plan.planning;
+        let before = &old.options.planning;
+        let strength = old.options.strength;
+        let current = planning.widths;
+        let prior = before.widths;
         let reason = match f {
             Feature::Contours if old.cut_key != r.event(&b.cut)?.key => "Mesh or cut settings",
             Feature::SliceClosing if old.cut_key != r.event(&b.cut)?.key => "Mesh or cut settings",
@@ -337,16 +423,16 @@ impl Previous {
             Feature::Footprint if id.0 == 0 && changed(Feature::SliceClosing) && changed(f) => {
                 "Slice closing"
             }
-            Feature::Footprint if old.elephant_foot_um != r.plan.planning.elephant_foot_um => {
+            Feature::Footprint if before.elephant_foot_um != planning.elephant_foot_um => {
                 "Elephant foot"
             }
             Feature::Footprint if changed(Feature::Footprint) => "First-layer line width",
             Feature::Walls | Feature::Interior
-                if old.strength.walls != b.strength.walls && changed(Feature::Regions) =>
+                if strength.walls != b.strength.walls && changed(Feature::Regions) =>
             {
                 "Regions and walls"
             }
-            Feature::Walls | Feature::Interior if old.strength.walls != b.strength.walls => "Wall count",
+            Feature::Walls | Feature::Interior if strength.walls != b.strength.walls => "Wall count",
             Feature::Walls | Feature::Interior if changed(Feature::Regions) => "Regions",
             Feature::Walls | Feature::Interior if changed(Feature::Footprint) => "Footprint",
             Feature::Walls | Feature::Interior
@@ -357,7 +443,7 @@ impl Previous {
             {
                 "Wall width"
             }
-            Feature::Interior if old.overlap_percent != r.plan.planning.infill_overlap_percent => {
+            Feature::Interior if before.infill_overlap_percent != planning.infill_overlap_percent => {
                 "Infill overlap"
             }
             Feature::Walls
@@ -365,11 +451,11 @@ impl Previous {
             | Feature::TopSkin
             | Feature::BottomSkin
             | Feature::Infill
-                if old.bead_shape != r.plan.planning.bead_shape =>
+                if before.bead_shape != planning.bead_shape =>
             {
                 "Bead shape"
             }
-            Feature::Walls if old.wall_resolution != r.plan.planning.wall_resolution => {
+            Feature::Walls if before.wall_resolution != planning.wall_resolution => {
                 "Wall resolution"
             }
             Feature::SubTop if changed(f) => "Covered islands, solid pitch or next layer's top",
@@ -384,10 +470,13 @@ impl Previous {
             Feature::TopArea | Feature::SparseArea if changed(Feature::VerticalShell) => "Vertical shell",
             // Studio types the slices by the layers right above and below.
             Feature::TopMask | Feature::BottomMask if b.is_native() => {
-                if changed(f) { "Adjacent regions" } else { "None" }
+                if !changed(f) {
+                    return None;
+                }
+                "Adjacent regions"
             }
-            Feature::TopMask if old.strength.top_layers != b.strength.top_layers => "Top layers",
-            Feature::BottomMask if old.strength.bottom_layers != b.strength.bottom_layers => {
+            Feature::TopMask if strength.top_layers != b.strength.top_layers => "Top layers",
+            Feature::BottomMask if strength.bottom_layers != b.strength.bottom_layers => {
                 "Bottom layers"
             }
             Feature::TopMask | Feature::BottomMask => {
@@ -404,15 +493,15 @@ impl Previous {
                 {
                     "Region window"
                 } else {
-                    "None"
+                    return None;
                 }
             }
-            Feature::InternalBridge | Feature::ExternalBridge if old.bridges != r.plan.planning.bridges => {
+            Feature::InternalBridge | Feature::ExternalBridge if before.bridges != planning.bridges => {
                 "Bridge settings"
             }
             Feature::InternalBridge if changed(Feature::InternalSpan) => "Internal span",
             Feature::ExternalBridge if changed(Feature::ExternalSpan) => "Air span",
-            Feature::ExternalBridge if old.wall_resolution != r.plan.planning.wall_resolution => {
+            Feature::ExternalBridge if before.wall_resolution != planning.wall_resolution => {
                 "Wall resolution"
             }
             Feature::InternalBridge | Feature::ExternalBridge if changed(f) => "Bridge landings",
@@ -433,24 +522,24 @@ impl Previous {
                     (false, true, true) => "Both masks",
                     (false, true, false) => "Top mask",
                     (false, false, true) => "Bottom mask",
-                    _ => "None",
+                    _ => return None,
                 }
             }
             Feature::TopSkin if changed(Feature::TopArea) => "Top area",
             Feature::BottomSkin if changed(Feature::BottomArea) => "Bottom area",
             Feature::Infill
-                if old.strength.density != b.strength.density && changed(Feature::SparseArea) =>
+                if strength.density != b.strength.density && changed(Feature::SparseArea) =>
             {
                 "Area and density"
             }
-            Feature::ConnectedInfill if old.strength.infill_connections != b.strength.infill_connections => {
+            Feature::ConnectedInfill if strength.infill_connections != b.strength.infill_connections => {
                 "Turn length limit"
             }
             Feature::ConnectedInfill if changed(Feature::Infill) => "Clipped strokes",
             Feature::ConnectedInfill if changed(Feature::SparseArea) => "Sparse area",
             Feature::ConnectedInfill if changed(Feature::Walls) => "Wall paths",
             Feature::ConnectedInfill if changed(f) => "Bead clearance",
-            Feature::Infill if old.strength.density != b.strength.density => "Density",
+            Feature::Infill if strength.density != b.strength.density => "Density",
             Feature::Infill if changed(Feature::SparseArea) => "Sparse area",
             Feature::Infill if width(prior, prior.sparse_um) != width(current, current.sparse_um) => {
                 "Sparse width"
@@ -460,9 +549,9 @@ impl Previous {
             {
                 "Solid width"
             }
-            _ => "None",
+            _ => return None,
         };
-        Some((hashes[f as usize], reason))
+        Some(reason)
     }
 }
 
@@ -751,7 +840,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 for source in [Feature::SparseArea, Feature::Walls] {
                     info = info.child(prop_row(
                         source.label(),
-                        output(r, b, source, id).unwrap().0.short(),
+                        digest(r, b, source, id).short(),
                     ));
                 }
             }
@@ -785,7 +874,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
                 Feature::BottomSkin => Feature::BottomArea,
                 _ => Feature::SparseArea,
             };
-            let area = output(r, b, source, id).unwrap().0;
+            let area = digest(r, b, source, id);
             info = info.child(prop_row(source.label(), area.short()));
             // Studio turns each pattern on its own.
             if let Some(direction) = r.run.layer_output(&b.direction, id) {
@@ -1042,7 +1131,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
             {
                 info = info.child(prop_row(
                     source.label(),
-                    output(r, b, source, id).unwrap().0.short(),
+                    digest(r, b, source, id).short(),
                 ));
             }
         }
@@ -1160,6 +1249,15 @@ fn warning_text(r: &Report, warning: &slicer::Warning) -> String {
         OutsideToolReach => format!("{part} · path beyond active tool reach"),
         Toolhead { obstacle } => format!("{part} · toolhead may hit {}", name(obstacle)),
         Gantry { obstacle } => format!("{part} · gantry may hit {}", name(obstacle)),
+    }
+}
+
+/// Why Studio's algorithms do not make the paths, with the object if there are others.
+pub(super) fn obstacle_text(o: slicer::Obstacle, plate: &mesh::Plate) -> String {
+    let others = plate.objects().iter().filter(|other| other.visible).count() > 1;
+    match plate.get(o.object).filter(|_| others) {
+        Some(object) => format!("{} ({})", o.reason, object.name),
+        None => o.reason.to_owned(),
     }
 }
 
@@ -1305,6 +1403,10 @@ impl Slicer {
                 })
                 .text_color(rgb(WARN)),
             );
+        }
+        if let Some(obstacle) = r.plan.obstacle {
+            let why = obstacle_text(obstacle, &self.plate);
+            panel = panel.child(hint(format!("Not planned with Studio's algorithms · {why}")));
         }
         if self.slices_current() && !running && r.x1c_viewer_tags().is_some() {
             panel = panel.child(self.export_panel(r, cx));
@@ -1872,8 +1974,7 @@ fn setting_sources(
         lines.push(format!("{} · Tool {}", job.printer.name, job.active_tool + 1));
         lines.extend(profile.warnings.iter().cloned());
     }
-    let mut options = profile.options;
-    options.planning = report.plan.planning;
+    let options = report.options(b);
     let mut bead_source = None;
     if inputs.bead {
         let source = if job.overrides.bead_shape.is_some() {
@@ -1883,8 +1984,6 @@ fn setting_sources(
         };
         bead_source = Some(format!("{:?} bead · {source}", options.planning.bead_shape));
     }
-    options.strength = b.strength;
-    b.overrides.apply_shells(&mut options.planning);
     for field in inputs.numeric {
         let local = match field {
             profiles::OptionKey::Walls => b.overrides.walls.is_some(),
@@ -3312,8 +3411,8 @@ mod tests {
             engine.slice(plan, &AtomicBool::new(false)).unwrap()
         };
         let before = preview(0.);
-        let history = Previous::capture(Some(&before));
         let after = preview(0.00045);
+        let history = Previous::capture(Some(&before), &after);
         let b = &after.plan.branches[0];
         for (i, reason) in [(0, "Slice closing"), (1, "None")] {
             let layer = LayerId(i);
@@ -3398,7 +3497,7 @@ mod tests {
             engine.slice(plan, &AtomicBool::new(false)).unwrap()
         };
         let before = registry.resolve(&job).unwrap();
-        let history = Previous::capture(Some(&build(&before)));
+        let prior = build(&before);
         let mut edit = before.options;
         edit.planning.widths.outer_um = 420;
         job.overrides.capture(profiles::OptionKey::OuterWidth, &edit);
@@ -3406,6 +3505,7 @@ mod tests {
         job.overrides.capture(profiles::OptionKey::SeamGap, &edit);
         let after = registry.resolve(&job).unwrap();
         let report = build(&after);
+        let history = Previous::capture(Some(&prior), &report);
         let b = &report.plan.branches[0];
         assert_eq!(
             history.compare(&report, b, Feature::Walls, LayerId(2)).unwrap().1,
@@ -3448,7 +3548,6 @@ mod tests {
             engine.slice(plan, &AtomicBool::new(false)).unwrap()
         };
         let before = preview(&plate, Strength::default());
-        let history = Previous::capture(Some(&before));
         plate.set_visible(first, false);
         let after = preview(
             &plate,
@@ -3457,6 +3556,7 @@ mod tests {
                 ..Strength::default()
             },
         );
+        let history = Previous::capture(Some(&before), &after);
         let b = &after.plan.branches[0];
         assert_eq!(b.id, before.plan.branches[1].id);
         for id in [LayerId(4), LayerId(5)] {
@@ -3476,6 +3576,7 @@ mod tests {
                 ..Strength::default()
             },
         );
+        let history = Previous::capture(Some(&before), &deeper);
         let b = &deeper.plan.branches[0];
         for (f, expected) in [
             (Feature::TopMask, "Top layers"),

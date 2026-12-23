@@ -140,12 +140,17 @@ of all moves, its times and limits, the listing and the checks.
 
 ## Not ported
 
-These settings keep our own algorithms for the whole plate, without a message:
-print by object, no walls, vertical shells other than **Enabled**, no detection
-of floating shells or of overhang walls, thick external bridges, a bridge flow
-or angle of your own, seams away from overhangs, a slice closing radius of 0
-and a wall resolution of 1 µm or less. `supports()` in
-`crates/slicer/src/native.rs` decides that.
+These settings keep our own algorithms for the whole plate: print by object, no
+walls, vertical shells other than **Enabled**, no detection of floating shells
+or of overhang walls, thick external bridges, a bridge flow or angle of your
+own, a **Max infill turn** other than **Auto**, seams away from overhangs, a
+slice closing radius of 0 and a wall resolution of 1 µm or less.
+`Obstacle::in_settings()` in `crates/slicer/src/native.rs` decides that. The
+plan keeps the first object and setting in the way, and **Slices** names them.
+
+The infill pattern and direction, monotonic tops, the width of tops and of the
+first fill, and brims then have no effect. The app says so below these
+settings.
 
 Settings that the ports do not cover, such as other seams, keep our own
 algorithms for the whole plate.

@@ -688,7 +688,8 @@ the nominal pitch is 3 mm.
 With the **Studio** path order, **Infill pattern** also has Studio's grid and
 gyroid for the sparse areas, and **Infill direction** turns the lines of all
 infill but bridges. Imported processes bring both, with [one
-exception](docs/studio-parity.md#other-settings).
+exception](docs/studio-parity.md#other-settings). Where Studio's algorithms do
+not make the paths, a note below these settings says why they have no effect.
 Zero walls makes the whole region available for fill. Zero sparse density
 keeps walls and skins.
 
@@ -1370,8 +1371,8 @@ for built-in ones. A choice in **Path order** overrides the profile and stays
 when the profile changes. With **Studio**, [Bambu Studio's own algorithms](docs/studio-parity.md)
 make all paths from the slices to the travel moves, if every object uses
 settings that the ports cover. An imported X1C 0.20 mm Standard process
-does. **Slices** shows each algorithm as a stage. With other settings,
-**Studio** uses the [island order](crates/slicer/src/planning/studio.rs)
+does. **Slices** shows each algorithm as a stage, or the first object and
+setting in the way. With other settings, **Studio** uses the [island order](crates/slicer/src/planning/studio.rs)
 of the current object's slice. **Slices → Island order** shows the contour
 points used to chain the islands. The first point is green. The only input
 is the layer's normalized regions, so wall count, seam position, infill,

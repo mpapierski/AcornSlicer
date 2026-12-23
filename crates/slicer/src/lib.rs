@@ -73,7 +73,7 @@ pub use machine::{
 };
 mod mt19937;
 mod native;
-pub use native::BrimSettings;
+pub use native::{BrimSettings, Obstacle};
 mod nesting;
 pub mod seam;
 mod wall_starts;
@@ -685,6 +685,9 @@ pub struct Plan {
     pub replay: Option<replay::ReplayPlan>,
     /// Bambu Studio's algorithms for the whole plate, from brims to the speeds of paths.
     pub studio: Option<StudioStages>,
+    /// What keeps the plate from these algorithms.
+    pub obstacle: Option<Obstacle>,
+    bed_size: [f32; 2],
     /// What only a listing with Studio's own lines needs.
     pub(crate) written: Option<WrittenLayers>,
     pub procedures: Option<procedures::ProcedurePlan>,
@@ -827,16 +830,17 @@ impl Slicer {
         assets.retain(|id, _| plate.get(*id).is_some());
         // Where the nozzle goes next depends on every object, so all of them or none.
         let mut visible = plate.objects().iter().filter(|o| o.visible).peekable();
-        let native = visible.peek().is_some() && visible.all(|o| {
-            let overrides = overrides.get(&o.id).copied().unwrap_or_default();
-            let mut planning = planning;
-            overrides.apply_shells(&mut planning);
-            let known = assets.get(&o.id).filter(|s| Arc::ptr_eq(&s.mesh, &o.mesh));
-            let bounds = known.map_or_else(|| o.mesh.bounds(), |s| s.bounds);
+        let any = visible.peek().is_some();
+        let obstacle = Obstacle::in_settings(plate, defaults, overrides, planning).or_else(|| {
             // Studio puts every object on the bed.
-            bounds.is_some_and(|b| (f64::from(b.min[2]) + o.offset[2]).abs() < 1e-3)
-                && native::supports(&planning, &overrides.resolve(defaults))
+            let above = visible.find(|o| {
+                let known = assets.get(&o.id).filter(|s| Arc::ptr_eq(&s.mesh, &o.mesh));
+                let bounds = known.map_or_else(|| o.mesh.bounds(), |s| s.bounds);
+                !bounds.is_some_and(|b| (f64::from(b.min[2]) + o.offset[2]).abs() < 1e-3)
+            })?;
+            Some(Obstacle { object: above.id, reason: "The object does not stand on the bed" })
         });
+        let native = any && obstacle.is_none();
         let mut natives = vec![];
         for object in plate.objects().iter().filter(|o| o.visible) {
             let id = object.id;
@@ -2102,7 +2106,8 @@ impl Slicer {
         });
         let deposits = assembled.zip(&schedule).then(planning::PlaceDeposits);
         let gaps = deposits.select("Transfer gaps", |p| &p.gaps);
-        let bed_um = plate.bed_size.map(|mm| (f64::from(mm) * 1000.).round() as i64);
+        let bed_size = plate.bed_size;
+        let bed_um = bed_size.map(|mm| (f64::from(mm) * 1000.).round() as i64);
         let travels = travels
             .map(|t| t.travels(&route.layers, &placements, &deposits, &planning, bed_um));
         let moves = travels.as_ref().map(|t| &t.moves);
@@ -2452,6 +2457,8 @@ impl Slicer {
             acceleration,
             replay: None,
             studio,
+            obstacle,
+            bed_size,
             written,
             procedures: None,
             composition: None,
@@ -2621,6 +2628,19 @@ pub struct Report {
     pub truncated: bool,
 }
 impl Report {
+    /// The settings that an object was sliced with, its own included.
+    #[must_use]
+    pub fn options(&self, b: &Branch) -> PrintOptions {
+        let mut planning = self.plan.planning;
+        b.overrides.apply_shells(&mut planning);
+        PrintOptions {
+            slice: self.plate.heights.settings(),
+            strength: b.strength,
+            planning,
+            bed_size: self.plan.bed_size,
+        }
+    }
+
     /// The lines in `Branch::bridge_areas()`.
     pub fn bridge_lines(&self, b: &Branch, internal: bool, id: LayerId) -> Option<&Artifact<BridgeLines>> {
         if let Some(b) = &b.bridges {
