@@ -3,7 +3,7 @@
 //! Studio's, byte for byte. See `docs/studio-parity.md`.
 //!
 //! `studio_parity CORPUS [--only a,b] [--write DIR]`
-//! `studio_parity CORPUS --architecture [--only a,b]`
+//! `studio_parity CORPUS --architecture [--every-setting] [--only a,b]`
 //! `studio_parity CORPUS --settings STUDIO [--edits FILE] [--only a,b] [--parts a,b] [--write DIR]`
 //! `studio_parity CORPUS --settings STUDIO --plates FILE [--edits FILE] [--only a,b] [--write DIR]`
 //!
@@ -172,12 +172,13 @@ fn digest(corpus: &Path, name: &str) -> Result<()> {
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let corpus = PathBuf::from(args.next().ok_or("Pass the corpus directory")?);
-    let (mut only, mut write, mut architecture) = (None, None, false);
+    let (mut only, mut write, mut architecture, mut every_setting) = (None, None, false, false);
     let (mut studio, mut parts, mut plates, mut edits) = (None, None, None, None);
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--architecture" => architecture = true,
+            "--every-setting" => every_setting = true,
             "--digest" => return digest(&corpus, &value()?),
             "--settings" => studio = Some(PathBuf::from(value()?)),
             "--parts" => parts = Some(value()?),
@@ -203,7 +204,7 @@ fn main() -> Result<()> {
     cases.sort();
     let resolved = settings()?;
     if architecture {
-        return architecture::check(&corpus, &resolved, &cases);
+        return architecture::check(&corpus, &resolved, &cases, every_setting);
     }
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(BTreeMap::new());

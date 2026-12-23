@@ -233,11 +233,11 @@ It does not read Studio's listings. It fails if one of these does not hold:
 - The listing and the key and output of every stage are the same with 1, 3
   and all threads, and in a fresh process.
 - After an edit, reused and recomputed stages together equal a cold slice.
-  Undoing the edit recomputes nothing. The edits are 14 settings, a box
+  Undoing the edit recomputes nothing. The edits are 21 settings, a box
   added to the mesh and a move of one of two parts.
 - The move runs none of the stages that make the paths of a part.
-- No stage gives the same output again because of settings that it does not
-  read.
+- No stage gives the same output again because of a setting that it does not
+  read, or that its layer does not need.
 
 For the last point the tool looks at every run that was not reused and gave
 the same output as before the edit. If a stage before it gave another output,
@@ -245,22 +245,48 @@ the run is legitimate: the graph compares contents, and here they changed. If
 not, or if the input has the same fingerprint, only settings can have changed
 the key. A stage for a whole object or plate may do that, if it declares that
 it reads the setting. The table names these stages for each edit. A run for
-one layer must never do it, except in **Print order**, **Travel moves**,
-**Path speeds**, **Layer G-code** and **Part fan**: only while they run do they
-find out whether a layer needs the setting. Cooling, for example, has to add up the
-time of a layer to compare it with the shortest.
+one layer may do it only with the settings below, which
+`crates/slicer/tests/studio/exceptions.rs` lists for the checks. In each case
+the setting takes part in the work, and only the result tells that it made no
+difference:
+
+| Stage | Settings | What only the run finds out |
+|---|---|---|
+| Print order, Travel moves, Path speeds, Layer G-code, Part fan | all that they read | whether a layer needs the setting: cooling, for example, has to add up the time of a layer to compare it with the shortest |
+| Slice closing | closing radius | whether a layer has gaps to close |
+| Footprint | first layer height, elephant foot | how much of the first layer is wide enough to shrink |
+| External walls | thin walls, wall resolution | whether an island has thin parts, or points to remove |
+| Classic walls | number of walls, single walls on top and their area threshold, speed of gap fill and of overhangs, infill, wall resolution | whether another wall fits, whether walls overhang or leave gaps, and how large an open area is |
+| Inside walls | shortest gap fill, infill overlap, wall resolution | whether a short gap would get a line, and whether the area for infill has room for the overlap |
+| Arc fitting | wall resolution | whether other points make other arcs |
+| Surface types | top and bottom layers | whether the layer has such surfaces, once there are shells or none |
+| Vertical shells | top and bottom layers, smallest sparse area, infill | whether another layer within reach covers less than the others, and whether a small area was solid anyway |
+| External surfaces | number of walls | whether the surfaces meet below the walls |
+| Bridge candidates | infill | whether solid infill needs a bridge over the infill below, which holds it at 100% |
+| Fill groups | patterns of top, bottom and the layer below the top | whether an area of that kind has the pattern in any case |
+| Fills | infill direction | whether an area has room for lines |
+
+Classic walls go through all steps for single walls on top even on a layer
+that is covered everywhere. Clipper can give the same loop back with another
+first point, and the seam depends on it. The area threshold does stay away
+from such layers.
 
 Edits of line widths are not part of this. A layer reads its widths before it
 is known whether they make a difference.
 
-All of it holds for the 107 parts. In the median an edit of one of the settings
-costs 3 to 14% of the work of a cold slice and about 0.1 s, the move 8% and the
-box in the mesh 70%. The tool gives the cache 3 GiB, so that it holds two edits
-of the largest part.
+All of it holds for the 107 parts. In the median an edit of a speed, an
+acceleration, a retraction or the seam costs 2 to 10% of the work of a cold
+slice, and one of infill, walls or shells up to 25%, each about 0.1 s. Four top
+layers in place of five cost nothing, as their thickness asks for five anyway.
+The move costs 9% and the box in the mesh 70%. The tool gives the cache 3 GiB,
+so that it holds two edits of the largest part.
 
-`crates/slicer/tests/studio/architecture.rs` makes the same checks on a small
-part, without the fresh process and the mesh edit. It also edits each number
-among the settings once and compares the result with a cold slice.
+With `--every-setting` the tool changes each number among the settings
+instead, to another value and to zero. It starts from the standard
+configuration, 0% infill, gyroids at 45° and no top layers.
+
+`crates/slicer/tests/studio/architecture.rs` makes these checks on a small
+part, without the fresh process and the mesh edit.
 
 ## Done
 

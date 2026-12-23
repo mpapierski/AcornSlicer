@@ -14,14 +14,17 @@
 //! come from settings: its own, or those that a projection mixed into its input. That breaks
 //! the promise, with one exception. A stage for a whole object or plate may name the setting
 //! among those that it reads (`Plan::setting_inputs()`), as one part of its work may need it
-//! even if this part of the corpus does not. So may the stages of `DECIDE_LATE`. Line widths
-//! are not among the edits for the same reason: a layer reads them long before it is known
-//! whether they matter.
+//! even if this part of the corpus does not. A stage for a layer may only do that with the
+//! settings that `exceptions.rs` has for it.
+//!
+//! `EDITS` are few enough for the whole corpus. With `--every-setting` each number among the
+//! settings changes, from each of `STARTS`.
 use crate::{Result, name, plate, slice};
+use exceptions::{WIDTHS, may_repeat};
 use mesh::{Mesh, ObjectId, Plate};
 use profiles::Resolved;
 use slicer::{
-    Action, Event, Fingerprint, LayerId, Node, OptionKey, Plan, PrintOptions, Report, Slicer,
+    Action, Branch, Event, Fingerprint, LayerId, Node, OptionKey, Plan, PrintOptions, Report, Slicer,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
@@ -29,18 +32,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+#[path = "../../../slicer/tests/studio/exceptions.rs"]
+mod exceptions;
+
 /// Room for the largest part twice, before and after an edit. The default of the app has less,
 /// and then drops the results that were not used for the longest time.
 const CACHE_BYTES: usize = 3 << 30;
 
-/// Stages for one layer that only find out whether a setting matters as they run: cooling adds
-/// up the time of a layer to compare it with the shortest. The other stages for a layer have a
-/// setting in their input only if the layer needs it.
-const DECIDE_LATE: [&str; 5] =
-    ["Print order", "Travel moves", "Path speeds", "Layer G-code", "Part fan"];
-
 /// Settings and what they are multiplied by, or their new value if they are zero.
-const EDITS: [(OptionKey, f32); 14] = [
+const EDITS: [(OptionKey, f32); 21] = [
     (OptionKey::WallSpeed, 0.75),
     (OptionKey::InnerWallSpeed, 0.75),
     (OptionKey::InfillSpeed, 0.75),
@@ -55,6 +55,21 @@ const EDITS: [(OptionKey, f32); 14] = [
     (OptionKey::WipeDistance, 0.5),
     (OptionKey::HopHeight, 1.5),
     (OptionKey::SeamGap, 1.5),
+    (OptionKey::TopLayers, 0.8),
+    (OptionKey::BottomLayers, 1.34),
+    (OptionKey::MinimumSparseArea, 0.6),
+    (OptionKey::SingleTopWall, 0.),
+    (OptionKey::TopAreaThreshold, 0.75),
+    (OptionKey::GapFilter, 1.),
+    (OptionKey::InfillOverlap, 1.4),
+];
+
+/// Configurations that `--every-setting` starts from, as edits of the standard one.
+const STARTS: [(&str, &[(OptionKey, f32)]); 4] = [
+    ("Standard", &[]),
+    ("No infill", &[(OptionKey::Infill, 0.)]),
+    ("Gyroids at 45°", &[(OptionKey::SparsePattern, 2.), (OptionKey::InfillDirection, 45.)]),
+    ("No top layers", &[(OptionKey::TopLayers, 0.)]),
 ];
 
 /// One use of a stage: its name, which of the plan's stages with that name it is, and the layer.
@@ -100,6 +115,10 @@ impl Trace {
         let mut places = self.stages.keys().chain(other.stages.keys());
         let stage = places.find(|place| !same(place)).map(show);
         stage.or((self.listing != other.listing).then(|| "listing".to_owned()))
+    }
+
+    fn is_native(&self) -> bool {
+        self.report.plan.branches.iter().all(Branch::is_native)
     }
 
     fn digest(&self) -> Fingerprint {
@@ -193,6 +212,8 @@ impl Warm {
 struct Case<'a> {
     name: &'a str,
     resolved: &'a Resolved,
+    /// Before each edit.
+    start: PrintOptions,
     engine: Slicer,
     broken: Vec<String>,
     /// Stages for the whole plate or an object that ran without another output.
@@ -232,13 +253,17 @@ impl Case<'_> {
         Ok(())
     }
 
-    /// Slices with what is left from before the edit, and compares it with a cold slice.
     fn edit(&mut self, what: String, plate: &Plate, options: &PrintOptions) -> Result<Warm> {
+        let cold = self.cold(plate, options)?;
+        self.warm(what, plate, options, cold)
+    }
+
+    /// Slices with what is left from before the edit, and compares it with a cold slice.
+    fn warm(&mut self, what: String, plate: &Plate, options: &PrintOptions, cold: Trace) -> Result<Warm> {
         let start = Instant::now();
         let report = slice(&self.engine, plate, self.resolved, options)?;
         let time = start.elapsed();
         let trace = Trace::of(report);
-        let cold = self.cold(plate, options)?;
         self.expect_same(&format!("{what}: a cold slice"), &trace, &cold);
         Ok(Warm { what, trace, time, cold })
     }
@@ -250,8 +275,12 @@ impl Case<'_> {
         let plan = &warm.trace.report.plan;
         let read = |place: &&Place| {
             let node = &warm.trace.stages[*place].node;
-            let may = place.2.is_none() || DECIDE_LATE.contains(&place.0);
-            key.is_none_or(|key| may && names(plan, node, key))
+            key.is_none_or(|key| {
+                // The edit can switch off what a stage reads.
+                let before = || names(&before.report.plan, &before.stages[*place].node, key);
+                let declared = names(plan, node, key) || before();
+                declared && (place.2.is_none() || may_repeat(place.0, key))
+            })
         };
         let (read, unread): (Vec<&Place>, Vec<_>) = by_settings.into_iter().partition(read);
         fine.extend(read);
@@ -283,7 +312,7 @@ impl Case<'_> {
 
     /// Back to where everything is known.
     fn undo(&mut self, what: &str, plate: &Plate, first: &Trace) -> Result<()> {
-        let undone = Trace::of(slice(&self.engine, plate, self.resolved, &self.resolved.options)?);
+        let undone = Trace::of(slice(&self.engine, plate, self.resolved, &self.start)?);
         self.expect_same(&format!("{what}, undone,"), &undone, first);
         let ran = list(undone.ran().map(|(place, _)| place));
         if !ran.is_empty() {
@@ -294,7 +323,7 @@ impl Case<'_> {
 
     fn settings(&mut self, plate: &Plate, first: &Trace) -> Result<()> {
         for (key, factor) in EDITS {
-            let mut options = self.resolved.options;
+            let mut options = self.start;
             let from = key.get(&options);
             key.set(&mut options, if from == 0. { factor } else { from * factor });
             let to = key.get(&options);
@@ -304,6 +333,36 @@ impl Case<'_> {
             let warm = self.edit(format!("{key:?} {from} → {to}"), plate, &options)?;
             self.row(first, &warm, Some(key));
             self.undo(&warm.what, plate, first)?;
+        }
+        Ok(())
+    }
+
+    /// Each setting from each of `STARTS`, to another value and to zero.
+    fn every_setting(&mut self, plate: &Plate) -> Result<()> {
+        for (label, edits) in STARTS {
+            self.start = self.resolved.options;
+            edits.iter().for_each(|&(key, value)| key.set(&mut self.start, value));
+            println!(" {label}");
+            let first = Trace::of(slice(&self.engine, plate, self.resolved, &self.start)?);
+            for key in OptionKey::ALL {
+                let from = key.get(&self.start);
+                let zero = (!WIDTHS.contains(&key)).then_some(0.);
+                let other = if from == 0. { 1. } else { 0.6 * from };
+                for value in [Some(other), zero].into_iter().flatten() {
+                    let mut options = self.start;
+                    key.set(&mut options, value);
+                    let to = key.get(&options);
+                    if to == from {
+                        continue;
+                    }
+                    // Some values are not possible, others leave Studio's algorithms.
+                    let cold = self.cold(plate, &options).ok().filter(Trace::is_native);
+                    let Some(cold) = cold else { continue };
+                    let warm = self.warm(format!("{key:?} {from} → {to}"), plate, &options, cold)?;
+                    self.row(&first, &warm, Some(key));
+                    self.undo(&warm.what, plate, &first)?;
+                }
+            }
         }
         Ok(())
     }
@@ -366,7 +425,7 @@ pub fn digest(resolved: &Resolved, case: &Path) -> Result<Fingerprint> {
     Ok(Trace::of(report).digest())
 }
 
-pub fn check(corpus: &Path, resolved: &Resolved, cases: &[PathBuf]) -> Result<()> {
+pub fn check(corpus: &Path, resolved: &Resolved, cases: &[PathBuf], every_setting: bool) -> Result<()> {
     let mut broken = Vec::new();
     let mut whole = BTreeSet::new();
     println!("After each edit: the runs of stages that were not reused, their part of the work,");
@@ -377,6 +436,7 @@ pub fn check(corpus: &Path, resolved: &Resolved, cases: &[PathBuf]) -> Result<()
         let mut case = Case {
             name: name(path)?,
             resolved,
+            start: resolved.options,
             engine: Slicer::with_cache_budget(CACHE_BYTES),
             broken: Vec::new(),
             whole: BTreeSet::new(),
@@ -385,10 +445,14 @@ pub fn check(corpus: &Path, resolved: &Resolved, cases: &[PathBuf]) -> Result<()
         let first = Trace::of(slice(&case.engine, &plate, resolved, &resolved.options)?);
         let (stages, time) = (first.stages.len(), start.elapsed().as_millis());
         println!("{} · {stages} stage runs · {time} ms cold", case.name);
-        case.repeat(corpus, &plate, &first)?;
-        case.settings(&plate, &first)?;
-        case.mesh(&plate, &first)?;
-        case.placement(&plate)?;
+        if every_setting {
+            case.every_setting(&plate)?;
+        } else {
+            case.repeat(corpus, &plate, &first)?;
+            case.settings(&plate, &first)?;
+            case.mesh(&plate, &first)?;
+            case.placement(&plate)?;
+        }
         broken.append(&mut case.broken);
         whole.append(&mut case.whole);
     }
