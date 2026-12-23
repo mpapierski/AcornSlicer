@@ -2480,7 +2480,8 @@ SLICER_TEST_SHORTER=1 SLICER_TEST_STL="$PWD/3DBenchy.stl" \
 ```
 
 The supported slice uses 0.20 mm layers, two classic walls, five top and
-three bottom layers, 15% alternating rectilinear infill, 220 °C nozzle,
+three bottom layers, 15% alternating rectilinear infill with **Max infill
+turn** at **Auto**, 220 °C nozzle,
 55 °C bed and a 21 mm³/s flow ceiling. The single-filament export requires
 the reviewed 0.4 mm Auto lift, 2 mm wipe and 0% pre-retract. It generates no
 supports. The CLI reports why a job failed

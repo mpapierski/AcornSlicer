@@ -257,6 +257,15 @@ fn installed_archive_refuses_unreviewed_profiles_and_placements() {
         modified.overrides.capture(key, &changed);
         assert!(build(&registry, &modified, &plate).contains("rectilinear infill"));
     }
+    for value in [0., 10.] {
+        let mut modified = job.clone();
+        let mut changed = opts;
+        OptionKey::InfillConnectionLength.set(&mut changed, value);
+        modified.overrides.capture(OptionKey::InfillConnectionLength, &changed);
+        assert!(build(&registry, &modified, &plate).contains("infill connection length"));
+        let exported = export_x1c(&slicer, &registry, &modified, &plate, &AtomicBool::new(false));
+        assert!(exported.err().unwrap().contains("infill connection length"));
+    }
     for speed in [0., 11.] {
         let mut unsafe_job = job.clone();
         let mut unsafe_opts = opts;

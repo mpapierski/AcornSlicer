@@ -208,6 +208,9 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
     if (o.strength.sparse_pattern, o.strength.infill_degrees) != Default::default() {
         return Err("The X1C profile requires rectilinear infill along the axes".into());
     }
+    if o.strength.infill_connections != slicer::InfillConnections::Studio {
+        return Err("The X1C profile requires Studio's infill connection length".into());
+    }
     if p.vertical_shell != slicer::VerticalShell::Enabled {
         return Err("The X1C profile requires vertical shell reinforcement".into());
     }
