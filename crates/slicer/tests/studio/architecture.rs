@@ -186,6 +186,10 @@ fn leaning() -> Plate {
 fn edit_every_setting(edits: &[(OptionKey, f32)]) {
     let mut start = options();
     edits.iter().for_each(|&(key, value)| key.set(&mut start, value));
+    edit_every_setting_of(start);
+}
+
+fn edit_every_setting_of(start: PrintOptions) {
     let (engine, plate) = (Slicer::default(), leaning());
     let first = slice(&engine, &plate, &start);
     // Studio's algorithms have one choice for these.
@@ -226,6 +230,13 @@ fn an_edit_without_top_layers_equals_a_cold_slice() {
 #[test]
 fn an_edit_without_hops_equals_a_cold_slice() {
     edit_every_setting(&[(OptionKey::HopHeight, 0.)]);
+}
+
+#[test]
+fn an_edit_without_wipes_equals_a_cold_slice() {
+    let mut start = options();
+    start.planning.wipe.enabled = false;
+    edit_every_setting_of(start);
 }
 
 #[test]

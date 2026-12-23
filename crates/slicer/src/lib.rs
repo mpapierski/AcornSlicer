@@ -861,7 +861,8 @@ impl Slicer {
                 side: planning.plane_side,
                 section_z: planning.section_z,
                 heights,
-                z_bits: (object.offset[2] as f32).to_bits(),
+                // There is one zero, as in the key of the mesh.
+                z_bits: (object.offset[2] as f32 + 0.).to_bits(),
             });
             reads.bind(&cut.node, [FirstLayerHeight, LayerHeight]);
             let contours = cut.project_layers(|batch| &batch.layers);

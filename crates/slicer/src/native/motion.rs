@@ -787,7 +787,7 @@ impl MotionSource {
                 State::default(),
                 Travel {
                     retraction,
-                    wipe: planning.wipe,
+                    wipe: planning.wipe.effective(),
                     hop: planning.hop.effective(),
                     acceleration: planning.acceleration.effective(),
                     ceiling: controller.map_or(0, |c| c.print_mm_s2),

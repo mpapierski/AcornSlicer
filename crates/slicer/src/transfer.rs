@@ -64,6 +64,13 @@ impl Default for WipeSettings {
     }
 }
 
+impl WipeSettings {
+    /// Omit the lengths of a disabled wipe from cache keys.
+    pub(crate) fn effective(self) -> Self {
+        if self.enabled { self } else { Self::default() }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LiftKind {
     Direct,

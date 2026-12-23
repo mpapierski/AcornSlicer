@@ -434,13 +434,16 @@ impl Sweep<'_> {
         let run = run.output().map_err(|e| format!("{} · {e}", self.studio.display()))?;
         if !run.status.success() {
             let text = String::from_utf8_lossy(&run.stderr);
-            let error = text.lines().last().unwrap_or_default();
-            // It says why with status 1. Everything else is a crash or a wrong call, like settings
-            // that it cannot read.
-            let refuses = |why: &&str| run.status.code() == Some(1) && !why.starts_with(UNREADABLE);
-            return Err(match error.strip_prefix(PROGRAM).filter(refuses) {
+            // It says why with status 1, in a line or more. Everything else is a crash or a wrong
+            // call, like settings that it cannot read.
+            let why = text.split_once(PROGRAM).map(|(_, why)| why.trim_end().replace('\n', " "));
+            let refuses = |why: &String| run.status.code() == Some(1) && !why.starts_with(UNREADABLE);
+            return Err(match why.filter(refuses) {
                 Some(reason) => format!("{UNPRINTABLE}{reason}"),
-                None => format!("{} · {} · {error}", self.studio.display(), run.status),
+                None => {
+                    let last = text.lines().last().unwrap_or_default();
+                    format!("{} · {} · {last}", self.studio.display(), run.status)
+                }
             });
         }
         let listing = String::from_utf8(read(gcode)?).map_err(|e| e.to_string())?;

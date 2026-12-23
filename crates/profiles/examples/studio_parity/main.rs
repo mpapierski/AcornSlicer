@@ -75,8 +75,10 @@ fn plate(resolved: &Resolved, case: &Path) -> Result<Plate> {
 
 fn slice(engine: &Slicer, plate: &Plate, resolved: &Resolved, o: &PrintOptions) -> Result<Report> {
     let area = resolved.area.clone();
+    let mut plate = plate.clone();
+    plate.bed_size = o.bed_size;
     let plan = engine
-        .plan_in_area(plate, o.slice, o.strength, &Default::default(), o.planning, area)
+        .plan_in_area(&plate, o.slice, o.strength, &Default::default(), o.planning, area)
         .with_procedures(resolved.procedures.clone())
         .with_replay();
     engine.slice(plan, &AtomicBool::new(false))
