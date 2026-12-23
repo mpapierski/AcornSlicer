@@ -29,7 +29,10 @@ const PART_OF_THE_WORK: [(&str, &[OptionKey]); 14] = [
     ("Vertical shells", &[TopLayers, BottomLayers, MinimumSparseArea, Infill]),
     ("External surfaces", &[Walls]),
     ("Bridge candidates", &[Infill]),
-    ("Infill below bridges", &[Infill, InfillDirection]),
+    (
+        "Infill below bridges",
+        &[Infill, InfillDirection, MonotonicTop, MonotonicBottom, MonotonicSubTop],
+    ),
     ("Fill groups", &[MonotonicTop, MonotonicBottom, MonotonicSubTop]),
     ("Fills", &[InfillDirection]),
 ];

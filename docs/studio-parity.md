@@ -110,13 +110,13 @@ Of the 13 among the shapes at the limits, none passes our checks either.
 ### Other settings
 
 Nor are the ports fitted to the configuration. They read Studio's settings, so
-other ones have to give Studio's listings, too. We [compare](#check-it) 541 of
+other ones have to give Studio's listings, too. We [compare](#check-it) 601 of
 them on five small parts: every process and material that Studio has for the
-X1 Carbon with each of its nozzles, and 176 edits of the configuration, from the
+X1 Carbon with each of its nozzles, and 237 edits of the configuration, from the
 number of walls to the pattern of the infill. Some edits are made to the presets
 instead of the job, so that they pass through the import.
 
-**537 are equal, byte for byte.** The other four do not get as far: our checks
+**597 are equal, byte for byte.** The other four do not get as far: our checks
 refuse to retract as fast as SUNLU Wood PLA wants to, with any of three nozzles,
 and to travel on the first layer with an acceleration of 0. 23 of the edits have
 infill of another pattern, density or direction. Those are equal for all 107
@@ -143,7 +143,7 @@ the way to it, is inside the label of its object.
 
 **160 of 160 random plates are equal, byte for byte.** Each has two to five small
 parts at random places: 60 plates have parts of the corpus, and 100 parts of all
-the sets above. Two more plates are equal with the same 503 of the 507 settings,
+the sets above. Two more plates are equal with the same 597 of the 601 settings,
 and with 40 random combinations of them.
 
 The places are given, because Studio's arranger is
@@ -265,7 +265,7 @@ difference:
 | Vertical shells | top and bottom layers, smallest sparse area, infill | whether another layer within reach covers less than the others, and whether a small area was solid anyway |
 | External surfaces | number of walls | whether the surfaces meet below the walls |
 | Bridge candidates | infill | whether solid infill needs a bridge over the infill below, which holds it at 100% |
-| Infill below bridges | infill, infill direction | whether the area below has room for lines that a bridge can hold on to |
+| Infill below bridges | infill, infill direction, patterns of top, bottom and the layer below the top | whether the area below has room for lines that a bridge can hold on to, and whether another order of the areas changes them |
 | Fill groups | patterns of top, bottom and the layer below the top | whether an area of that kind has the pattern in any case |
 | Fills | infill direction | whether an area has room for lines |
 
@@ -278,10 +278,10 @@ Edits of line widths are not part of this. A layer reads its widths before it
 is known whether they make a difference.
 
 All of it holds for the 107 parts. In the median an edit of a speed, an
-acceleration, a retraction or the seam costs 2 to 10% of the work of a cold
+acceleration, a retraction or the seam costs 3 to 11% of the work of a cold
 slice, and one of infill, walls or shells up to 25%, each about 0.1 s. Four top
 layers in place of five cost nothing, as their thickness asks for five anyway.
-The move costs 9% and the box in the mesh 70%. The tool gives the cache 3 GiB,
+The move costs 10% and the box in the mesh 72%. The tool gives the cache 3 GiB,
 so that it holds two edits of the largest part.
 
 With `--every-setting` the tool changes each number among the settings
