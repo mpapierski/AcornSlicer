@@ -5,7 +5,7 @@
 //! use gcode_template::{Context, Dialect, Template};
 //! let template = Template::compile("M73 L{layer_num + 1}", Dialect::BambuStudio)?;
 //! let mut vars = Context::default();
-//! vars.set("layer_num", 6_i64);
+//! vars.set("layer_num", 6);
 //! let bound = template.bind(&vars.schema())?;
 //! let inputs = bound.project(&vars)?; // hashable before rendering
 //! assert_eq!(inputs.evaluate()?.output, "M73 L7");
@@ -36,7 +36,7 @@ use std::sync::Arc;
 pub type Result<T> = std::result::Result<T, Diagnostic>;
 
 /// Increment when parsing or evaluation semantics change. Rust Hash is process-local.
-pub const LANGUAGE_VERSION: u32 = 2;
+pub const LANGUAGE_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]

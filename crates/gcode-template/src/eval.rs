@@ -301,7 +301,8 @@ impl Projected {
             Read { slot, index } => {
                 let requested = index
                     .map(|id| get(id).integer(template.expressions()[id.0 as usize].span))
-                    .transpose()?;
+                    .transpose()?
+                    .map(i64::from);
                 if legacy && requested.is_some_and(|i| i < 0) {
                     return Err(Diagnostic::new(
                         ErrorCode::InvalidIndex,
@@ -311,6 +312,7 @@ impl Projected {
                 }
                 let read = self.read(slot, requested, state, span)?;
                 let value = read.value.clone();
+                let value = if legacy { value } else { value.plain() };
                 if let Some(t) = &mut scratch.result.trace {
                     t.reads.push(read);
                 }

@@ -157,7 +157,7 @@ impl Parser<'_> {
             let index = self.expression(0, depth + 1)?;
             let end = self.lex.expect(Kind::CloseIndex, "']' after array index")?;
             let access = match self.expr(index).kind {
-                ExprKind::Integer(i) => Access::Constant(i),
+                ExprKind::Integer(i) => Access::Constant(i.into()),
                 _ => Access::Dynamic,
             };
             (Some(index), access, name.through(end))

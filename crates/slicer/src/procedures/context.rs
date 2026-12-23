@@ -215,7 +215,7 @@ impl Fact {
         use DataValue::*;
         let mm = |um: i64| Value::Float(um as f64 / 1000.);
         match self {
-            Self::Count => Scalar((facts.layer_count as i64).into()),
+            Self::Count => Scalar((facts.layer_count as i32).into()),
             Self::Top => Scalar(facts.height_mm.into()),
             Self::Number | Self::Z | Self::Height => {
                 let Some(i) = index else {
@@ -223,7 +223,7 @@ impl Fact {
                 };
                 let layer = &facts.runs[i];
                 Scalar(match self {
-                    Self::Number => (i as i64).into(),
+                    Self::Number => (i as i32).into(),
                     Self::Z => layer.print_z().into(),
                     _ => mm(layer.height_um.into()),
                 })
@@ -284,7 +284,7 @@ pub struct PrintFacts {
     /// `m_layer_count`: also layers on which nothing is printed.
     pub layer_count: usize,
     /// `max_print_z`
-    pub height_mm: i64,
+    pub height_mm: i32,
     pub runs: Vec<PrintedLayer>,
     /// Material of the first printed run.
     pub first_bounds_um: Option<Bounds>,

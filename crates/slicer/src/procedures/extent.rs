@@ -90,7 +90,7 @@ pub(crate) struct Layers {
     /// `m_layer_count`: also layers on which nothing is printed.
     pub count: usize,
     /// `max_print_z`: the top of the highest layer, rounded up to millimetres.
-    pub height_mm: i64,
+    pub height_mm: i32,
 }
 
 impl Hash for Layers {
@@ -108,7 +108,7 @@ impl Layers {
             Sequence::ByLayer => distinct(objects.flat_map(Tops::layers).copied().collect()),
         };
         let print_z = highest.map(|tops| tops.print_z.clone()).unwrap_or_default();
-        let height_mm = print_z.last().map_or(0, |z| z.ceil() as i64);
+        let height_mm = print_z.last().map_or(0, |z| z.ceil() as i32);
         Self { print_z, count, height_mm }
     }
 

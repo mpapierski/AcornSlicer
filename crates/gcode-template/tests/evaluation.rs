@@ -152,6 +152,38 @@ fn numeric_builtins_and_fixed_width_formatting() {
 }
 
 #[test]
+fn integers_have_32_bits_like_studios() {
+    assert_eq!(
+        render("{100000*100000} {2147483647+1} {-2147483647-2} {-(-2147483647-1)}"),
+        "1410065408 -2147483648 2147483647 -2147483648"
+    );
+    // The command for a division of the processors that Studio's build is for.
+    assert_eq!(
+        render("{(-2147483647-1)/-1} {(-2147483647-1)%-1} {-7/2} {-7%3} {7/-2}"),
+        "-2147483648 0 -3 -1 -3"
+    );
+    assert_eq!(
+        render("{int(1e10)} {round(-3e9)} {floor(1e40)} {ceil(-1e40)} {digits(1e10,12)}"),
+        "2147483647 -2147483648 2147483647 -2147483648   2147483647"
+    );
+    assert_eq!(render("{2147483647 + 1.0} {2147483647 < 2147483648.0}"), "2.14748e+09 true");
+}
+
+#[test]
+fn only_the_old_form_shows_a_percentage() {
+    let mut ctx = Context::default();
+    ctx.set("density", Value::Percent(12.5));
+    ctx.set_array("overlaps", [Value::Percent(15.), Value::Percent(1e6)]).unwrap();
+    ctx.set("i", 1);
+    let result = trace("[density] {density} {density/5} {\"at \"+density} {density < 13}", &ctx);
+    assert_eq!(result.output, "12.5% 12.5 2.5 at 12.5 true");
+    let result = trace("[overlaps] [overlaps_1] [overlaps[i]] {overlaps[1]} {overlaps}", &ctx);
+    assert_eq!(result.output, "15% 1e+06% 1e+06% 1e+06 15");
+    let reads = result.trace.unwrap().reads;
+    assert_eq!(reads[0].value.to_string(), "15%");
+}
+
+#[test]
 fn patterns_match_the_whole_string() {
     let t = compile(r#"{"ab" =~ /a|ab/}"#);
     assert_eq!(t.pattern(0), Some("/a|ab/"));
@@ -320,8 +352,8 @@ fn random_calls_share_one_seeded_generator_per_hook() {
     let hook = compile("{random(-10,10)} {random(-10,10)}");
     for _ in 0..2 {
         let mut expected = SmallRng::seed_from_u64(ctx.state.seed.unwrap());
-        let a = expected.random_range(-10_i64..=10);
-        let b = expected.random_range(-10_i64..=10);
+        let a = expected.random_range(-10..=10);
+        let b = expected.random_range(-10..=10);
         let result = hook.evaluate(&ctx).unwrap();
         assert_eq!(result.output, format!("{a} {b}"));
         assert_eq!(result.next_seed, Some(expected.next_u64()));
@@ -334,8 +366,8 @@ fn random_calls_share_one_seeded_generator_per_hook() {
 fn random_accepts_single_values_and_the_full_integer_range() {
     let mut ctx = Context::default();
     ctx.state.seed = Some(0);
-    ctx.set("lo", i64::MIN);
-    ctx.set("hi", i64::MAX);
+    ctx.set("lo", i32::MIN);
+    ctx.set("hi", i32::MAX);
     let result = compile("{random(3,3)} {random(2,2.0)} {random(lo,hi)}")
         .evaluate(&ctx)
         .unwrap();
@@ -344,7 +376,7 @@ fn random_accepts_single_values_and_the_full_integer_range() {
             .output
             .strip_prefix("3 2 ")
             .unwrap()
-            .parse::<i64>()
+            .parse::<i32>()
             .is_ok()
     );
 }

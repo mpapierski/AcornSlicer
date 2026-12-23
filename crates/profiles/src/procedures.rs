@@ -45,7 +45,7 @@ fn set_per_filament<T: Into<Value>>(
 fn reload_example(tool: usize, printer: &Printer, material: &MaterialProfile) -> Variables {
     let mut vars = Variables::default();
     for name in ["previous_extruder", "next_extruder"] {
-        vars.scalar(name, tool as i64, "Sample reload · active filament slot");
+        vars.scalar(name, tool as i32, "Sample reload · active filament slot");
     }
     vars.scalar("toolchange_count", 1, "Sample reload · first change");
     for i in 1..=4 {
@@ -109,7 +109,7 @@ fn filament_settings(
         materials.iter().map(|m| {
             let v = m.data.exhaust_percent.as_ref()?;
             Some((
-                i64::from(v.value) * 255 / 100,
+                i32::from(v.value) * 255 / 100,
                 format!("{} · {}%", v.origin, v.value),
             ))
         }),
@@ -258,13 +258,13 @@ impl Registry {
             "initial_no_support_filament_id",
             "initial_no_support_tool",
         ] {
-            vars.scalar(name, tool as i64, "Active tool · zero based");
+            vars.scalar(name, tool as i32, "Active tool · zero based");
         }
         // One material slot per physical tool in this preview. The Bambu
         // filament_map values are one-based, unlike filament array subscripts.
         vars.array(
             "filament_map",
-            1..=job.materials.len() as i64,
+            1..=job.materials.len() as i32,
             "Tool assignments · one based",
         )?;
         let tools = &printer.data.tools;
@@ -472,10 +472,12 @@ impl Registry {
             ("sparse_infill_speed", InfillSpeed),
             ("gap_infill_speed", GapSpeed),
             ("filter_out_gap_fill", GapFilter),
-            ("sparse_infill_density", Infill),
         ] {
             vars.scalar(name, number(key), origins[&key].clone());
         }
+        // The only one of these settings that Studio keeps in percent.
+        let density = Value::Percent(number(Infill));
+        vars.scalar("sparse_infill_density", density, origins[&Infill].clone());
         for (name, key) in [
             ("inner_wall_speed", InnerWallSpeed),
             ("initial_layer_speed", FirstLayerSpeed),
@@ -499,7 +501,7 @@ impl Registry {
             ("top_shell_layers", TopLayers),
             ("bottom_shell_layers", BottomLayers),
         ] {
-            vars.scalar(name, key.get(options) as i64, origins[&key].clone());
+            vars.scalar(name, key.get(options) as i32, origins[&key].clone());
         }
         for (name, ty, provider, reason) in [
             (

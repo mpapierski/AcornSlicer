@@ -33,7 +33,7 @@ pub struct Expr {
 }
 #[derive(Clone, Copy, Debug)]
 pub enum ExprKind {
-    Integer(i64),
+    Integer(i32),
     Float(f64),
     Bool(bool),
     /// Contents without surrounding quotes.

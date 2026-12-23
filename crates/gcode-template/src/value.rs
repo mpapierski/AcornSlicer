@@ -14,16 +14,21 @@ use std::{
 pub enum ScalarType {
     Int,
     Float,
+    /// A setting in percent, which only the old form `[name]` shows as such.
+    Percent,
     Bool,
     String,
 }
 
 /// Numbers retain their type. In particular 5 / 2 and 5.0 / 2 differ.
+/// Integers have the 32 bits of Studio's `expr` and wrap around like them.
 /// Values are hashed by representation, not by approximate language equality.
 #[derive(Debug, Clone)]
 pub enum Value {
-    Int(i64),
+    Int(i32),
     Float(f64),
+    /// Without the division by 100. Expressions take it for a plain number.
+    Percent(f64),
     Bool(bool),
     String(Arc<str>),
 }
@@ -32,25 +37,21 @@ impl Hash for Value {
         self.ty().hash(state);
         match self {
             Self::Int(i) => i.hash(state),
-            Self::Float(f) => f.to_bits().hash(state),
+            Self::Float(f) | Self::Percent(f) => f.to_bits().hash(state),
             Self::Bool(b) => b.hash(state),
             Self::String(s) => s.hash(state),
         }
     }
 }
-impl From<i64> for Value {
-    fn from(v: i64) -> Self {
+impl From<i32> for Value {
+    fn from(v: i32) -> Self {
         Self::Int(v)
     }
 }
-impl From<i32> for Value {
-    fn from(v: i32) -> Self {
-        Self::Int(v.into())
-    }
-}
+/// Temperatures. Studio has no larger ones than fit.
 impl From<u32> for Value {
     fn from(v: u32) -> Self {
-        Self::Int(v.into())
+        Self::Int(v.try_into().unwrap_or(i32::MAX))
     }
 }
 impl From<bool> for Value {
@@ -85,6 +86,7 @@ impl fmt::Display for Value {
             Self::Int(n) => write!(f, "{n}"),
             Self::Bool(b) => write!(f, "{b}"),
             Self::String(s) => f.write_str(s),
+            Self::Percent(v) => write!(f, "{}%", Self::Float(*v)),
             Self::Float(v) if v.is_finite() => format_number(*v, f),
             Self::Float(v) => write!(f, "{v}"),
         }
@@ -110,20 +112,6 @@ fn format_number(v: f64, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     }
 }
 
-fn overflow(span: Span) -> Diagnostic {
-    Diagnostic::new(
-        ErrorCode::NumericRange,
-        span,
-        "Numeric overflow or non-finite value",
-    )
-}
-fn to_integer(x: f64, span: Span) -> Result<i64> {
-    if x >= i64::MIN as f64 && x < -(i64::MIN as f64) {
-        Ok(x as i64)
-    } else {
-        Err(overflow(span))
-    }
-}
 
 impl Value {
     /// String payload retained by a value, excluding the Arc header.
@@ -137,13 +125,25 @@ impl Value {
         match self {
             Self::Int(_) => ScalarType::Int,
             Self::Float(_) => ScalarType::Float,
+            Self::Percent(_) => ScalarType::Percent,
             Self::Bool(_) => ScalarType::Bool,
             Self::String(_) => ScalarType::String,
         }
     }
+    /// The value of `{name}`, which knows no percent.
+    pub(crate) fn plain(self) -> Self {
+        match self {
+            Self::Percent(x) => Self::Float(x),
+            v => v,
+        }
+    }
     pub(crate) fn validate(&self, span: Span) -> Result<()> {
-        if matches!(self, Self::Float(x) if !x.is_finite()) {
-            return Err(overflow(span));
+        if matches!(self, Self::Float(x) | Self::Percent(x) if !x.is_finite()) {
+            return Err(Diagnostic::new(
+                ErrorCode::NumericRange,
+                span,
+                "Not a finite number",
+            ));
         }
         Ok(())
     }
@@ -154,7 +154,7 @@ impl Value {
             Err(Diagnostic::ty(span, "Expected a boolean"))
         }
     }
-    pub(crate) fn integer(&self, span: Span) -> Result<i64> {
+    pub(crate) fn integer(&self, span: Span) -> Result<i32> {
         if let Self::Int(i) = self {
             Ok(*i)
         } else {
@@ -163,8 +163,8 @@ impl Value {
     }
     fn number(&self, span: Span) -> Result<f64> {
         match self {
-            Self::Int(i) => Ok(*i as f64),
-            Self::Float(x) => Ok(*x),
+            Self::Int(i) => Ok((*i).into()),
+            Self::Float(x) | Self::Percent(x) => Ok(*x),
             _ => Err(Diagnostic::ty(span, "Expected a number")),
         }
     }
@@ -176,7 +176,7 @@ impl Value {
                 self.clone()
             }
             Unary::Negative => match self {
-                Self::Int(n) => Self::Int(n.checked_neg().ok_or_else(|| overflow(span))?),
+                Self::Int(n) => Self::Int(n.wrapping_neg()),
                 _ => Self::Float(-self.number(span)?),
             },
         })
@@ -228,15 +228,14 @@ impl Value {
             _ => {}
         }
         if let (Self::Int(a), Self::Int(b)) = (self, rhs) {
-            let n = match op {
-                Add => a.checked_add(*b),
-                Sub => a.checked_sub(*b),
-                Mul => a.checked_mul(*b),
-                Div => a.checked_div(*b),
-                Rem => a.checked_rem(*b),
+            return Ok(Self::Int(match op {
+                Add => a.wrapping_add(*b),
+                Sub => a.wrapping_sub(*b),
+                Mul => a.wrapping_mul(*b),
+                Div => a.wrapping_div(*b),
+                Rem => a.wrapping_rem(*b),
                 _ => unreachable!(),
-            };
-            return Ok(Self::Int(n.ok_or_else(|| overflow(span))?));
+            }));
         }
         let (a, b) = (self.number(span)?, rhs.number(span)?);
         Ok(Self::Float(match op {
@@ -268,7 +267,9 @@ pub(crate) fn call(
                 })
             } else {
                 let (x, y) = (a.number(span)?, args[1].number(span)?);
-                Value::Float(if function == Min { x.min(y) } else { x.max(y) })
+                // std::min() and std::max() keep the first of two equal numbers.
+                let second = if function == Min { y < x } else { x < y };
+                Value::Float(if second { y } else { x })
             }
         }
         Int | Round | Ceil | Floor => {
@@ -283,7 +284,9 @@ pub(crate) fn call(
                 Floor => x.floor(),
                 _ => unreachable!(),
             };
-            Value::Int(to_integer(n, span)?)
+            // A cast to int stays at the ends of its range, as in Studio's
+            // build for ARM.
+            Value::Int(n as i32)
         }
         Digits | ZDigits => {
             let width = args[1].integer(span)?.clamp(0, 64) as usize;
@@ -300,7 +303,7 @@ pub(crate) fn call(
                 let x = if let Value::Int(n) = a {
                     *n
                 } else {
-                    to_integer(a.number(span)?.round(), span)?
+                    a.number(span)?.round() as i32
                 };
                 if pad {
                     format!("{x:0width$}")

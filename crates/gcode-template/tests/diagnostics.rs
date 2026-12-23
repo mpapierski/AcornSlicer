@@ -22,6 +22,8 @@ fn malformed_syntax_is_rejected_with_a_source_location() {
         (r#"{"text}"#, Syntax),
         ("{7.2e+}", Syntax),
         ("{1e999}", NumericRange),
+        ("{2147483648}", NumericRange),
+        ("{-2147483648}", NumericRange),
         ("{max()}", Arity),
         ("{digits(1)}", Arity),
         ("{round(1,2,3,4)}", Arity),
@@ -60,7 +62,6 @@ fn invalid_operations_do_not_produce_an_expansion() {
     let mut ctx = Context::default();
     ctx.set_array("t", [1, 2]).unwrap();
     ctx.set("inf", f64::INFINITY);
-    ctx.set("min_int", i64::MIN);
     ctx.state.seed = Some(0);
     for (s, code) in [
         ("prefix {if 1}bad{endif}", TypeMismatch),
@@ -69,11 +70,9 @@ fn invalid_operations_do_not_produce_an_expansion() {
         ("{1 =~ /1/}", TypeMismatch),
         ("{1/0}", DivisionByZero),
         ("{1.0%-0.0}", DivisionByZero),
-        ("{9223372036854775807+1}", NumericRange),
-        ("{min_int/-1}", NumericRange),
+        ("{1%0}", DivisionByZero),
         ("{1e308*10}", NumericRange),
         ("{inf}", NumericRange),
-        ("{int(1e40)}", NumericRange),
         ("{random(2,1)}", NumericRange),
         ("{random(2.0,1)}", NumericRange),
         ("{random(-1e308,1e308)}", NumericRange),

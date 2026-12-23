@@ -129,6 +129,17 @@ fn selective_stages_do_not_feed_generic_gcode() {
 }
 
 #[test]
+fn only_the_old_form_shows_the_density_in_percent() {
+    let (s, mut r, j, p) = setup();
+    r.printers.get_mut(&j.printer).unwrap().meta.procedures.insert(
+        "layer_change_gcode".into(),
+        "[sparse_infill_density] {sparse_infill_density} [filament_flow_ratio] [layer_height]".into(),
+    );
+    let report = preview(&s, &r, &j, &p, Sequence::ByLayer);
+    assert_eq!(output(&report, "layer_change_gcode", 0), "15% 15 1 0.2");
+}
+
+#[test]
 fn only_observed_seed_and_schema_changes_invalidate_hooks() {
     let (s, mut r, j, p) = setup();
     let meta = &mut r.printers.get_mut(&j.printer).unwrap().meta;
