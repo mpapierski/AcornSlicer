@@ -265,6 +265,7 @@ difference:
 | Vertical shells | top and bottom layers, smallest sparse area, infill | whether another layer within reach covers less than the others, and whether a small area was solid anyway |
 | External surfaces | number of walls | whether the surfaces meet below the walls |
 | Bridge candidates | infill | whether solid infill needs a bridge over the infill below, which holds it at 100% |
+| Infill below bridges | infill, infill direction | whether the area below has room for lines that a bridge can hold on to |
 | Fill groups | patterns of top, bottom and the layer below the top | whether an area of that kind has the pattern in any case |
 | Fills | infill direction | whether an area has room for lines |
 

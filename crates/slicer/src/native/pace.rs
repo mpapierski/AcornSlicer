@@ -37,7 +37,7 @@ impl Stage for PathSpeeds {
     type Input = Strung;
     type Output = Feeds;
     const NAME: &'static str = "Path speeds";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         let Speeds { walls, sparse, solid, top, small_loop, small_radius, .. } = &self.0;
         format!(

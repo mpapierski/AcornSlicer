@@ -320,7 +320,7 @@ impl Stage for Travel {
     type Input = (Artifact<Unlinked>, Artifact<State>);
     type Output = Linked;
     const NAME: &'static str = "Travel moves";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         let mm = |um: u32| f64::from(um) / 1000.;
         format!(
@@ -381,7 +381,7 @@ impl Stage for Bind {
     type Input = (Artifact<Script>, Artifact<DepositPlan>);
     type Output = Moves;
     const NAME: &'static str = "Moves of the plan";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         "Between deposits, in micrometres".into()
     }

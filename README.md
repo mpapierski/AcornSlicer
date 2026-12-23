@@ -88,7 +88,7 @@ parts and the settings of an X1 Carbon.
 | Case | What the test verifies |
 |---|---|
 | Slice with 1, 3 and 8 threads | Every stage and the G-code are the same. |
-| Edit one of 13 settings: speeds, density, pattern and direction of the infill, acceleration, flow limit, layer time, retraction, wipe or seam gap | The result equals a cold slice. Undo recomputes nothing. |
+| Edit one of 14 settings: speeds, size of small loops, density, pattern and direction of the infill, acceleration, flow limit, layer time, retraction, wipe or seam gap | The result equals a cold slice. Undo recomputes nothing. |
 | The same edits | No stage gives the same output again because of a setting that it does not read. |
 | Edit each number among the settings once, except three that this order does not support | The result equals a cold slice. |
 | Change the density or the width of sparse infill | Fills of a solid layer stay cached. |
@@ -2103,8 +2103,8 @@ and whole-string matches using Rust regex syntax. The evaluator visits both
 arms in source order. Unselected arms can still read inputs, change state or
 raise diagnostics. An out-of-range array index falls back to entry zero.
 A missing value at a valid index produces a diagnostic.
-Negative legacy indices are errors. Numeric values use checked `i64` and
-finite `f64` with six significant digits by default.
+Negative legacy indices are errors. Whole numbers are `i32` and wrap around,
+as in Studio. Others are finite `f64` with six significant digits by default.
 
 Clock fields are caller inputs. `filament_change` updates local state.
 Templates using `random` require an explicit seed. Each evaluation creates
@@ -2178,9 +2178,11 @@ cuts each mesh in one batch, then normalizes only the contact layer.
 It skips walls, infill, ordering and motion.
 
 - `map` runs a typed stage. `map_first` selects a separate stage configuration
-  for layer zero. Only the chosen configuration enters the key for each layer.
+  for the first layer of the schedule. Only the chosen configuration enters the key for each layer.
   `select` exposes one output. `derive` projects a smaller key from a layer.
-  `zip` pairs inputs with matching physical schedules.
+  `zip` pairs inputs with matching physical schedules. `only` leaves out layers
+  at the ends of a schedule, and the others keep their ids. `padded` puts empty
+  ones in their place again.
 - `scan` carries a typed state between adjacent layers. A late request
   evaluates the preceding states in order, while other objects remain
   independent. Only the current input and incoming state enter each key.
