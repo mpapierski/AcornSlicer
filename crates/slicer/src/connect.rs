@@ -15,7 +15,7 @@ pub(crate) use sweep::{
 };
 
 use crate::{
-    InfillPaths, Point, Regions, Segment, WallPaths,
+    Density, InfillPaths, Point, Regions, Segment, WallPaths,
     geometry::{FinePolygons, FineRegions},
     stages::Rectilinear,
 };
@@ -505,7 +505,7 @@ impl ConnectInfill {
         match self.settings {
             // Retain our three-pitch limit. In v02.09.02.62, make_fills
             // computes the cap before assigning the new filler's spacing.
-            InfillConnections::Studio if self.grid.density.percent() > 80 => {
+            InfillConnections::Studio if self.grid.density.percent() > 80. => {
                 Some(3. * self.grid.line.pitch_um as f64)
             }
             cap => cap.limit_um().map(f64::from),
@@ -513,7 +513,7 @@ impl ConnectInfill {
     }
 
     fn walk(&self) -> Walk {
-        let step = if self.grid.density.percent() == 100 {
+        let step = if self.grid.density == Density::FULL {
             (self.grid.step_nm * 6 + 2) / 5
         } else {
             self.grid.step_nm

@@ -67,8 +67,9 @@ pub use validation::{
 mod machine;
 pub use machine::{
     Deposit, Estimate, ExtrusionPlan, ExtrusionSettings, FilamentMapping, FilamentMove,
-    FilamentPlan, FilamentUsage, FlowDemand, MachinePlan, MachineSettings, MachineStep, Rate,
-    RetractionPlan, RetractionSettings, ShellSpeed, SpeedPlan, SpeedSettings, Timing, VolumeStats,
+    FilamentPlan, FilamentUsage, FlowDemand, MachinePlan, MachineSettings, MachineStep, OwnSpeed,
+    Rate, RetractionPlan, RetractionSettings, ShellSpeed, Speed, SpeedPlan, SpeedSettings, Timing,
+    VolumeStats,
 };
 mod mt19937;
 mod native;
@@ -118,14 +119,21 @@ pub use stages::{
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
-pub struct Density(u8);
+/// In hundredths of a percent.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Density(u16);
 impl Density {
+    pub const NONE: Self = Self(0);
+    pub const FULL: Self = Self(10_000);
+
     pub fn new(percent: u8) -> Option<Self> {
-        (percent <= 100).then_some(Self(percent))
+        Self::from_hundredths(100 * u32::from(percent))
     }
-    pub fn percent(self) -> u8 {
-        self.0
+    pub fn from_hundredths(hundredths: u32) -> Option<Self> {
+        u16::try_from(hundredths).ok().map(Self).filter(|&density| density <= Self::FULL)
+    }
+    pub fn percent(self) -> f64 {
+        f64::from(self.0) / 100.
     }
 }
 
@@ -158,7 +166,7 @@ impl Default for Strength {
             walls: 2,
             top_layers: 3,
             bottom_layers: 3,
-            density: Density(15),
+            density: Density(1500),
             sparse_pattern: SparsePattern::default(),
             infill_degrees: 0,
             infill_connections: InfillConnections::default(),
@@ -1035,7 +1043,7 @@ impl Slicer {
                     &regions,
                     detailed.as_ref(),
                     settings,
-                    planning.machine.speed.gap_mm_s > 0,
+                    planning.machine.speed.gap_mm_s > Speed::ZERO,
                     |first| (classic(first), line(first, widths.sparse_um).width_um),
                 );
                 reads.lines(&tops.outer.node, planning.bead_shape, |first| {
@@ -1222,7 +1230,7 @@ impl Slicer {
                 }
             };
             let minimum = planning.surfaces.map(|c| {
-                if strength.density.percent() == 0 {
+                if strength.density == Density::NONE {
                     0
                 } else {
                     c.minimum_sparse_area_milli_mm2
@@ -1369,7 +1377,8 @@ impl Slicer {
             // Fully dense fill fits a different spacing to the fill bounds.
             let sparse_grid = (fit_sparse
                 && studio.is_some()
-                && (1..100).contains(&strength.density.percent()))
+                && strength.density > Density::NONE
+                && strength.density < Density::FULL)
             .then(|| {
                 connect::SparseGrid::build(&grid, section_origin, connect(true), connect(false))
             });
@@ -1472,7 +1481,7 @@ impl Slicer {
                     solid: line(false, widths.solid_um),
                     bead_shape: planning.bead_shape,
                     layer_um: heights.normal_um,
-                    over_sparse: strength.density.percent() < 100,
+                    over_sparse: strength.density < Density::FULL,
                     walls: strength.walls,
                     outer,
                     inner,
@@ -1501,7 +1510,7 @@ impl Slicer {
                 reads.pitch(&prep.candidates.node, planning.bead_shape, keys);
                 if surfaces.is_none()
                     || planning.bridges.thick_external
-                    || strength.density.percent() == 100
+                    || strength.density == Density::FULL
                 {
                     reads.bind(&prep.areas.node, [BridgeAngle, BridgeFlow, LayerHeight]);
                 } else {
@@ -1638,7 +1647,7 @@ impl Slicer {
             let (top_raster, top_skin) = if planning
                 .surfaces
                 .is_some_and(|s| s.top_pattern == TopPattern::MonotonicLines)
-                && planning.machine.speed.gap_mm_s > 0
+                && planning.machine.speed.gap_mm_s > Speed::ZERO
             {
                 let rows = |first| {
                     let line = line(first, widths.solid_um);
@@ -2099,7 +2108,8 @@ impl Slicer {
         let moves = travels.as_ref().map(|t| &t.moves);
         let transfer_policy = match &travels {
             Some(travels) => {
-                let mut keys = vec![RetractDistance, RetractSpeed, MinTravel, TravelSpeed];
+                let mut keys =
+                    vec![RetractDistance, RetractSpeed, DeretractSpeed, MinTravel, TravelSpeed];
                 if planning.wipe.enabled {
                     keys.extend([WipeDistance, BeforeWipe]);
                 }
@@ -2117,7 +2127,10 @@ impl Slicer {
                     keys.extend([InnerWidth, Infill]);
                 }
                 reads.bind(&travels.stage, keys);
-                reads.bind(&travels.moves.node, [RetractDistance, RetractSpeed, MinTravel]);
+                reads.bind(
+                    &travels.moves.node,
+                    [RetractDistance, RetractSpeed, DeretractSpeed, MinTravel],
+                );
                 Some(TransferBranch::native(&travels.moves))
             }
             None => TransferBranch::build(
@@ -2173,7 +2186,7 @@ impl Slicer {
                 }
             }
             reads.bind(&transfers.node, keys);
-            let mut keys = vec![RetractDistance, RetractSpeed];
+            let mut keys = vec![RetractDistance, RetractSpeed, DeretractSpeed];
             if t.wipes.is_some() {
                 keys.extend([BeforeWipe, WipeDistance]);
             }
@@ -2185,7 +2198,7 @@ impl Slicer {
             } else {
                 transfers.then(planning.machine.retraction)
             };
-            reads.bind(&plain.node, [RetractDistance, RetractSpeed, MinTravel]);
+            reads.bind(&plain.node, [RetractDistance, RetractSpeed, DeretractSpeed, MinTravel]);
             plain
         };
         let plate = assembled;
@@ -2198,7 +2211,7 @@ impl Slicer {
         let filament = extrusion
             .select("Volume totals", |p| &p.volumes)
             .then(machine::MapFilament {
-                diameter_um: planning.machine.extrusion.filament_diameter_um,
+                diameter_nm: planning.machine.extrusion.filament_diameter_nm,
             });
         reads.deposition(&extrusion.node, planning.bridges, [Multiplier]);
         reads.bind(&filament.node, [Diameter]);
@@ -2221,6 +2234,7 @@ impl Slicer {
             InfillSpeed,
             GapSpeed,
             SkinSpeed,
+            TopSpeed,
             VerticalShellSpeed,
             BridgeSpeed,
             MaxFlow,
@@ -2236,7 +2250,11 @@ impl Slicer {
             .build(&route.layers, script);
             // The last only moves the nozzle.
             reads.bind(&pace.stage, &speeds[..speeds.len() - 1]);
-            reads.bind(&pace.layers.node, [MinLayerTime, MinPrintSpeed, Diameter, Multiplier]);
+            let mut keys = vec![SlowShortLayers, Diameter, Multiplier];
+            if planning.job.slowdown.enabled {
+                keys.extend([MinLayerTime, MinPrintSpeed]);
+            }
+            reads.bind(&pace.layers.node, keys);
             studio = Some(StudioStages {
                 brims: brims.stage.clone(),
                 order: route.layers.node.clone(),
@@ -2339,7 +2357,7 @@ impl Slicer {
             limits.zip(&printed.zip(cooled)).zip(&stops).then(cooling::Reduced {
                 junction_deviation_um: planning.profile.junction_deviation_um,
             })
-        } else if settings.slowdown.min_layer_ms == 0 {
+        } else if !settings.slowdown.enabled || settings.slowdown.min_layer_ms == 0 {
             nominal.clone()
         } else {
             runs.zip(&nominal)
@@ -2355,7 +2373,7 @@ impl Slicer {
         if paces.is_some() {
             reads.bind(&kinematics.node, [Junction]);
         } else if kinematics.node.id != nominal.node.id {
-            reads.bind(&kinematics.node, [MinLayerTime, MinPrintSpeed, Junction]);
+            reads.bind(&kinematics.node, [SlowShortLayers, MinLayerTime, MinPrintSpeed, Junction]);
         }
         let layer_times = runs
             .zip(&nominal)
@@ -2369,8 +2387,10 @@ impl Slicer {
             fan: written.is_none().then_some(settings.fan),
             auxiliary: settings.auxiliary_fan,
             full_fan_ms: settings.slowdown.min_layer_ms,
+            slows: settings.slowdown.enabled,
         });
         let mut fans = if written.is_some() { vec![MinLayerTime] } else { FAN.to_vec() };
+        fans.push(SlowShortLayers);
         if settings.auxiliary_fan.is_some() {
             fans.extend([AuxiliaryFan, AuxiliaryOffLayers]);
         }

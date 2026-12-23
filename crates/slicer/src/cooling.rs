@@ -1,7 +1,8 @@
 //! Two acyclic passes. First compute uncooled kinematics. Then reduce
 //! extrusion ceilings, re-solve junctions, and account for any residual wait.
 use crate::{
-    FanSettings, KinematicPlan, LayerRun, MotionLimits, RetractionPlan, SpeedPlan, kinematics::Kinematics,
+    FanSettings, KinematicPlan, LayerRun, MotionLimits, RetractionPlan, Speed, SpeedPlan,
+    kinematics::Kinematics,
 };
 use pipeline::{Artifact, Result, Stage};
 use std::fmt::Write;
@@ -18,16 +19,21 @@ pub enum CoolingAtFloor {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SlowdownSettings {
+    /// Whether layers slow down that take less than `min_layer_ms`.
+    pub enabled: bool,
     pub at_floor: CoolingAtFloor,
+    /// Shorter layers also get the fastest fan, whether they slow down or not.
     pub min_layer_ms: u32,
-    pub min_print_mm_s: u32,
+    /// How slow the paths may get. None has no limit.
+    pub min_print_mm_s: Option<Speed>,
 }
 impl Default for SlowdownSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             at_floor: CoolingAtFloor::Dwell,
             min_layer_ms: 0,
-            min_print_mm_s: 10,
+            min_print_mm_s: Some(Speed::new(10)),
         }
     }
 }
@@ -53,6 +59,12 @@ pub(crate) struct Slowdown {
     pub settings: SlowdownSettings,
     pub junction_deviation_um: u32,
 }
+impl Slowdown {
+    /// In mm/s. Without a limit of the settings, paths still have to end.
+    fn floor(&self) -> f64 {
+        self.settings.min_print_mm_s.unwrap_or(Speed::new(1)).mm_s()
+    }
+}
 type LayerMotion = (Artifact<Vec<LayerRun>>, Artifact<KinematicPlan>);
 impl Stage for Slowdown {
     type Input = (
@@ -69,7 +81,7 @@ impl Stage for Slowdown {
         format!(
             "Target {:.3} s · floor {} mm/s · {}",
             self.settings.min_layer_ms as f64 / 1000.,
-            self.settings.min_print_mm_s,
+            self.floor(),
             match self.settings.at_floor {
                 CoolingAtFloor::Dwell => "wait at floor",
                 CoolingAtFloor::Continue => "continue at floor",
@@ -81,7 +93,7 @@ impl Stage for Slowdown {
         let (limits_speed, ret) = &*input.1;
         let (limits, speed) = &**limits_speed;
         let target = self.settings.min_layer_ms as f64 / 1000.;
-        let floor = self.settings.min_print_mm_s as f64;
+        let floor = self.floor();
         if floor == 0. {
             return Err("Minimum print speed must be positive".into());
         }
@@ -364,7 +376,10 @@ pub(crate) struct Cooling {
     /// None if Studio's own durations decide on the part fan.
     pub fan: Option<FanSettings>,
     pub auxiliary: Option<crate::AuxiliaryFanSettings>,
+    /// Shorter layers have the fastest fan.
     pub full_fan_ms: u32,
+    /// Whether they also slow down to take as long.
+    pub slows: bool,
 }
 impl Stage for Cooling {
     type Input = (Artifact<Vec<LayerTime>>, Artifact<Vec<LayerFan>>);
@@ -412,7 +427,11 @@ impl Stage for Cooling {
                     };
                     fan.percent(run.layer.0 as u32)
                 }),
-                shortfall_ms: u64::from(self.full_fan_ms).saturating_sub(layer.duration_ms) as u32,
+                shortfall_ms: if self.slows {
+                    u64::from(self.full_fan_ms).saturating_sub(layer.duration_ms) as u32
+                } else {
+                    0
+                },
                 dwell_ms: layer.dwell_ms,
             });
         }

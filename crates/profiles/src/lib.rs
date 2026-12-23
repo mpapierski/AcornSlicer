@@ -7,7 +7,7 @@ mod resolve;
 
 use mesh::SliceSettings;
 pub use resolve::{Job, JobOverrides, Resolved};
-use slicer::{ExtrusionSettings, LineWidths, RetractionSettings, Ring, Seam, Strength};
+use slicer::{ExtrusionSettings, LineWidths, OwnSpeed, RetractionSettings, Ring, Seam, Speed, Strength};
 pub use slicer::{OptionKey, PrintOptions};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -168,7 +168,7 @@ pub struct MaterialProfile {
     pub extrusion: ExtrusionSettings,
     /// Only a declared positive limit can supply a purge speed. The motion
     /// preview has a separate default for missing or unlimited flow.
-    pub max_flow_hundredths: Option<u32>,
+    pub max_flow_milli: Option<u32>,
     pub nozzle_c: Option<u32>,
     pub first_nozzle_c: Option<u32>,
     pub bed_c: Option<u32>,
@@ -182,8 +182,10 @@ pub struct MaterialProfile {
     pub auxiliary_fan: Option<slicer::AuxiliaryFanSettings>,
     pub first_fan_percent: Option<u32>,
     pub fan_threshold_ms: Option<u32>,
+    pub slow_short_layers: bool,
     pub min_layer_ms: Option<u32>,
-    pub min_print_mm_s: Option<u32>,
+    /// None slows down without a limit.
+    pub min_print_mm_s: Option<Speed>,
     pub fan_min_percent: Option<u32>,
     pub fan_max_percent: Option<u32>,
     /// Whether the fan runs at its minimum on slow layers.
@@ -192,6 +194,8 @@ pub struct MaterialProfile {
     pub overhang_fan: Option<slicer::OverhangFan>,
     pub retract_distance_um: Option<u32>,
     pub retract_speed_mm_s: Option<u32>,
+    /// Zero is as fast as the retraction.
+    pub deretract_speed_mm_s: Option<u32>,
     pub retract_min_travel_um: Option<u32>,
     pub retract_on_layer_change: Option<bool>,
     pub allow_auto_reduction: bool,
@@ -204,6 +208,7 @@ pub struct TransferDefaults {
     pub hop_um: Option<u32>,
     pub strategy: Option<slicer::HopStrategy>,
     pub above_um: Option<u32>,
+    /// Zero lifts nowhere above the bed.
     pub below_um: Option<u32>,
     pub wipe: Option<bool>,
     pub wipe_um: Option<u32>,
@@ -214,25 +219,25 @@ pub struct TransferDefaults {
 /// including its enable switch and bridge speed.
 #[derive(Clone, Copy, Debug)]
 pub struct OverhangSpeeds {
-    pub bridge_mm_s: u32,
-    pub unsupported_mm_s: Option<u32>,
-    pub bands_mm_s: [u32; 4],
+    pub bridge_mm_s: Speed,
+    pub unsupported_mm_s: Option<Speed>,
+    pub bands_mm_s: [Speed; 4],
 }
 
 #[derive(Clone, Debug)]
 pub struct ProcessSpeeds {
-    pub wall_mm_s: u32,
-    pub inner_wall_mm_s: Option<u32>,
-    pub first_layer_mm_s: Option<u32>,
-    pub first_fill_mm_s: Option<u32>,
-    pub infill_mm_s: u32,
-    pub gap_mm_s: u32,
-    pub skin_mm_s: u32,
-    pub top_mm_s: Option<u32>,
+    pub wall_mm_s: Speed,
+    pub inner_wall_mm_s: OwnSpeed,
+    pub first_layer_mm_s: Option<Speed>,
+    pub first_fill_mm_s: Option<Speed>,
+    pub infill_mm_s: Speed,
+    pub gap_mm_s: Speed,
+    pub skin_mm_s: Speed,
+    pub top_mm_s: OwnSpeed,
     pub smooth_coefficient_milli: u32,
     pub vertical_shell: slicer::ShellSpeed,
     pub overhang: OverhangSpeeds,
-    pub travel_mm_s: u32,
+    pub travel_mm_s: Speed,
     pub acceleration: slicer::AccelerationSettings,
     /// Relative presets must follow later edits of the default acceleration.
     pub sparse_percent: Option<f64>,

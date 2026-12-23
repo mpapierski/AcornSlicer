@@ -343,7 +343,7 @@ impl Audit {
             }
             if matches!(item.kind, SampleKind::Filament) {
                 // Studio leaves out a feed in the same whole mm/min as the last.
-                if f / 1000 != i64::from(self.retract.speed_mm_s) * 60 || !retract || e == 0 {
+                if f / 1000 != self.filament_mm_s(e) * 60 || !retract || e == 0 {
                     error(line, "Invalid stationary retraction feed or amount");
                 }
                 continue;
@@ -395,13 +395,17 @@ impl Audit {
 }
 
 impl Audit {
+    /// How fast an amount of filament moves on its own. A negative one is pulled.
+    fn filament_mm_s(&self, amount_nm: i64) -> i64 {
+        let speed = if amount_nm < 0 { self.retract.speed_mm_s } else { self.retract.deretract_speed() };
+        speed.into()
+    }
+
     /// How far the nozzle may rise from a height, in micrometres. There are two answers at a
     /// limit, since Studio adds up the heights of the layers.
     fn lifts(&self, z: i64) -> [i64; 2] {
         [z - 1, z + 1].map(|z| {
-            let within = z >= i64::from(self.hop.above_um)
-                && (self.hop.below_um == 0 || z <= i64::from(self.hop.below_um));
-            if within { self.hop.height_um.into() } else { 0 }
+            if self.hop.lifts_at(z) { self.hop.height_um.into() } else { 0 }
         })
     }
 
@@ -442,7 +446,7 @@ impl Audit {
                 SampleKind::Still => e <= 0,
                 SampleKind::Filament => {
                     let feed = sample.feed_milli.map(|f| f / 1000);
-                    e < 0 && feed == Some(i64::from(self.retract.speed_mm_s) * 60)
+                    e < 0 && feed == Some(self.filament_mm_s(e) * 60)
                 }
                 SampleKind::Spatial if e == 0 => rises,
                 SampleKind::Spatial | SampleKind::Faint => {
@@ -613,7 +617,7 @@ impl Audit {
                 );
             }
             if matches!(item.kind, SampleKind::Filament) {
-                if f != i64::from(self.retract.speed_mm_s) * 60000 || !retract || e == 0 {
+                if f != self.filament_mm_s(e) * 60000 || !retract || e == 0 {
                     errors.note(
                         line,
                         Severity::Error,
@@ -695,8 +699,7 @@ impl Audit {
         let z = departure[2];
         let lift = retract
             && departure[..2] != gap.to[..2]
-            && z >= i64::from(self.hop.above_um)
-            && (self.hop.below_um == 0 || z <= i64::from(self.hop.below_um));
+            && self.hop.lifts_at(z);
         let expected = (z + if lift { i64::from(self.hop.height_um) } else { 0 }).max(gap.to[2]);
         if peak != expected || (t.kind == LiftKind::Direct) != (peak == z.max(gap.to[2])) {
             errors.note(

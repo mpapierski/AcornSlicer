@@ -47,7 +47,95 @@ fn standard_slot(ids: &[String], variants: &[String], tool: usize) -> usize {
         .unwrap_or(tool)
 }
 
+/// Settings that change Studio's listing and have no port, with the value that changes nothing.
+const UNPORTED: [(&str, &str); 53] = [
+    ("alternate_extra_wall", "0"),
+    ("aux_fan_independent_control", "0"),
+    ("bottom_surface_density", "100"),
+    ("conformal_infill", "0"),
+    ("cooling_slowdown_logic", "uniform_cooling"),
+    ("counterbore_hole_bridging", "none"),
+    ("draft_shield", "disabled"),
+    ("enable_arc_fitting", "1"),
+    ("enable_circle_compensation", "0"),
+    ("enable_height_slowdown", "0"),
+    ("enable_support", "0"),
+    ("farthest_point_timelapse", "0"),
+    ("filament_retract_restart_extra", "0"),
+    ("filament_scarf_seam_type", "none"),
+    ("filament_shrink", "100"),
+    ("filament_velocity_adaptation_factor", "1"),
+    ("fill_multiline", "1"),
+    ("fuzzy_skin", "none"),
+    ("infill_combination", "0"),
+    ("initial_layer_flow_ratio", "1"),
+    ("interlocking_beam", "0"),
+    ("internal_solid_infill_pattern", "zig-zag"),
+    ("ironing_type", "no ironing"),
+    ("is_infill_first", "0"),
+    ("machine_min_extruding_rate", "0"),
+    ("machine_min_travel_rate", "0"),
+    ("monotonic_travel_into_wall", "0"),
+    ("no_slow_down_for_cooling_on_outwalls", "0"),
+    ("overhang_threshold_participating_cooling", "95"),
+    ("periodic_modifier", "0"),
+    ("precise_outer_wall", "0"),
+    ("print_flow_ratio", "1"),
+    ("print_sequence", "by layer"),
+    ("raft_layers", "0"),
+    ("reduce_crossing_wall", "0"),
+    ("retract_restart_extra", "0"),
+    ("role_base_wipe_speed", "1"),
+    ("seam_slope_type", "none"),
+    ("silent_mode", "0"),
+    ("skirt_loops", "0"),
+    ("slicing_mode", "regular"),
+    ("small_perimeter_threshold", "0"),
+    ("spiral_mode", "0"),
+    ("sync_auxiliary_fan_to_second_fan", "0"),
+    ("top_solid_infill_flow_ratio", "1"),
+    ("top_surface_density", "100"),
+    ("travel_speed_z", "0"),
+    ("use_relative_e_distances", "1"),
+    ("wall_generator", "classic"),
+    ("wall_sequence", "inner wall/outer wall"),
+    ("xy_contour_compensation", "0"),
+    ("xy_hole_compensation", "0"),
+    ("z_direction_outwall_speed_continuous", "0"),
+];
+
 impl Reader<'_> {
+    /// Name the settings that Studio would print with and we do not.
+    fn unported(&mut self, index: usize) {
+        // Listings for other printers have our own walls, without arcs.
+        let own = |key| matches!(key, "enable_arc_fitting" | "wall_generator");
+        for (key, neutral) in UNPORTED {
+            let Some(value) = self.raw(key, index) else { continue };
+            let plain = match value.trim_end_matches('%') {
+                "true" => "1",
+                "false" => "0",
+                plain => plain,
+            };
+            let same = match (plain.parse::<f64>(), neutral.parse::<f64>()) {
+                (Ok(value), Ok(neutral)) => value == neutral,
+                _ => plain == neutral,
+            };
+            if !same && !matches!(plain, "" | "nil") && (self.vendor == "Bambulab" || !own(key)) {
+                self.note(format!("Unsupported {key} · {value}"));
+            }
+        }
+    }
+
+    /// The pattern of infill if `ported` knows it.
+    fn pattern<T>(&mut self, key: &'static str, ported: impl FnOnce(&str) -> Option<T>) -> Option<T> {
+        let name = self.text(key, 0)?;
+        let pattern = ported(&name);
+        if pattern.is_none() {
+            self.note(format!("Unsupported {key} · {name}"));
+        }
+        pattern
+    }
+
     fn sourced_flag(&mut self, key: &'static str, index: usize) -> Option<Sourced<bool>> {
         let value = match self.text(key, index)?.as_str() {
             "1" | "true" => true,
@@ -95,11 +183,14 @@ impl Reader<'_> {
         if before_percent.is_some_and(|n| n > 100) {
             return Err("Retraction before wipe exceeds 100%".into());
         }
+        // Studio's default is 0, too.
+        let unlimited = filament || self.vendor != "Bambulab";
+        let below_um = self.number(below, i, 1000.)?.or((!unlimited).then_some(0));
         Ok(TransferDefaults {
             strategy,
             hop_um: self.number(hop, i, 1000.)?,
             above_um: self.number(above, i, 1000.)?,
-            below_um: self.number(below, i, 1000.)?,
+            below_um,
             wipe: self.sourced_flag(wipe, i).map(|v| v.value),
             wipe_um: self.number(distance, i, 1000.)?,
             before_percent,
@@ -169,6 +260,7 @@ impl Reader<'_> {
             (Junction, "junction_deviation"),
             (RetractDistance, "retraction_length"),
             (RetractSpeed, "retraction_speed"),
+            (DeretractSpeed, "deretraction_speed"),
             (HopHeight, "z_hop"),
             (HopAbove, "retract_lift_above"),
             (HopBelow, "retract_lift_below"),
@@ -243,6 +335,7 @@ impl Reader<'_> {
         let mut tools = vec![];
         for i in 0..count {
             let slot = standard_slot(&ids, &variants, i);
+            self.unported(slot);
             let nozzle_um = self.positive("nozzle_diameter", i, 1000., 0)?;
             if !(50..=5000).contains(&nozzle_um) {
                 return Err("Implausible nozzle diameter".into());
@@ -251,7 +344,11 @@ impl Reader<'_> {
             r.distance_um = self
                 .number("retraction_length", slot, 1000.)?
                 .unwrap_or(r.distance_um);
-            r.speed_mm_s = self.positive("retraction_speed", slot, 1., r.speed_mm_s)?;
+            r.speed_mm_s = self.rounded("retraction_speed", slot)?.unwrap_or(r.speed_mm_s);
+            if r.speed_mm_s == 0 {
+                return Err("Expected positive retraction_speed".into());
+            }
+            r.deretract_mm_s = self.rounded("deretraction_speed", slot)?.filter(|&v| v != 0);
             r.on_layer_change = self
                 .sourced_flag("retract_when_changing_layer", slot)
                 .is_some_and(|s| s.value);
@@ -359,7 +456,7 @@ impl Reader<'_> {
     }
 
     fn fan_percent(&mut self, key: &'static str) -> Result<Option<u32>, String> {
-        let percent = self.number(key, 0, 1.)?;
+        let percent = self.integer(key, 0)?;
         if percent.is_some_and(|p| p > 100) {
             return Err(format!("Invalid {key} · fan percentage above 100"));
         }
@@ -379,6 +476,7 @@ impl Reader<'_> {
             (AuxiliaryFan, "additional_cooling_fan_speed"),
             (AuxiliaryOffLayers, "close_additional_fan_first_x_layers"),
             (FanThreshold, "fan_cooling_layer_time"),
+            (SlowShortLayers, "slow_down_for_layer_cooling"),
             (MinLayerTime, "slow_down_layer_time"),
             (MinPrintSpeed, "slow_down_min_speed"),
             (Diameter, "filament_diameter"),
@@ -386,6 +484,7 @@ impl Reader<'_> {
             (MaxFlow, "filament_max_volumetric_speed"),
             (RetractDistance, "filament_retraction_length"),
             (RetractSpeed, "filament_retraction_speed"),
+            (DeretractSpeed, "filament_deretraction_speed"),
             (HopHeight, "filament_z_hop"),
             (HopAbove, "filament_retract_lift_above"),
             (HopBelow, "filament_retract_lift_below"),
@@ -397,21 +496,17 @@ impl Reader<'_> {
         }
         let variants = self.values("filament_extruder_variant");
         let i = variants.iter().position(|v| v.contains("Standard")).unwrap_or(0);
-        let flow = self.number("filament_max_volumetric_speed", i, 100.)?;
+        self.unported(i);
+        let flow = self.number("filament_max_volumetric_speed", i, 1000.)?;
         if flow == Some(0) {
             self.meta
                 .diagnostics
                 .push("Unlimited flow replaced with preview default 12 mm³/s".into());
         }
-        let min_layer_ms = self.number("slow_down_layer_time", 0, 1000.)?;
-        let enabled = self.flag("slow_down_for_layer_cooling") != Some(false);
-        if !enabled {
-            self.origin(MinLayerTime, "slow_down_for_layer_cooling");
-        }
-        let first_nozzle_c = self.number("nozzle_temperature_initial_layer", i, 1.)?;
-        let nozzle_c = self.number("nozzle_temperature", i, 1.)?;
-        let first_bed_c = self.number("hot_plate_temp_initial_layer", 0, 1.)?;
-        let bed_c = self.number("hot_plate_temp", 0, 1.)?;
+        let first_nozzle_c = self.integer("nozzle_temperature_initial_layer", i)?;
+        let nozzle_c = self.integer("nozzle_temperature", i)?;
+        let first_bed_c = self.integer("hot_plate_temp_initial_layer", 0)?;
+        let bed_c = self.integer("hot_plate_temp", 0)?;
         if first_nozzle_c.is_none() {
             self.origin(FirstNozzle, "nozzle_temperature");
         }
@@ -431,8 +526,8 @@ impl Reader<'_> {
         // an unknown policy.
         let auxiliary_fan = match (
             self.fan_percent("additional_cooling_fan_speed")?,
-            self.number("close_additional_fan_first_x_layers", 0, 1.)?,
-            self.number("additional_fan_full_speed_layer", 0, 1.)?,
+            self.integer("close_additional_fan_first_x_layers", 0)?,
+            self.integer("additional_fan_full_speed_layer", 0)?,
         ) {
             (Some(percent), Some(off_layers), Some(full_layer)) => Some(slicer::AuxiliaryFanSettings {
                 off_layers,
@@ -442,6 +537,12 @@ impl Reader<'_> {
             }),
             _ => None,
         };
+        let retract_speed_mm_s = self.rounded("filament_retraction_speed", i)?;
+        if retract_speed_mm_s == Some(0) {
+            // Studio rounds less than 0.5, too.
+            let value = self.raw("filament_retraction_speed", i).unwrap_or_default();
+            self.note(format!("Unsupported filament_retraction_speed · {value}"));
+        }
         let overhang_override = if self
             .sourced_flag("override_process_overhang_speed", i)
             .is_some_and(|s| s.value)
@@ -459,10 +560,10 @@ impl Reader<'_> {
             vendor: self.text("filament_vendor", 0),
             kind: self.text("filament_type", 0).unwrap_or_else(|| "Unknown".into()),
             extrusion: ExtrusionSettings {
-                filament_diameter_um: self.positive("filament_diameter", 0, 1000., 1750)?,
+                filament_diameter_nm: self.positive("filament_diameter", 0, 1e6, 1_750_000)?,
                 multiplier_bp: self.positive("filament_flow_ratio", i, 10_000., 10_000)?,
             },
-            max_flow_hundredths: flow.filter(|&v| v != 0),
+            max_flow_milli: flow.filter(|&v| v != 0),
             nozzle_c,
             first_nozzle_c,
             bed_c,
@@ -481,20 +582,21 @@ impl Reader<'_> {
                 fast_temperature_c: self.optional_setting("filament_flush_temp_fast", i, |_| true),
                 nozzle_max_c: self.optional_setting("nozzle_temperature_range_high", 0, |v| *v > 0),
             },
-            first_fan_layers: self.number("close_fan_the_first_x_layers", 0, 1.)?,
+            first_fan_layers: self.integer("close_fan_the_first_x_layers", 0)?,
             first_fan_percent,
-            fan_threshold_ms: self.number("fan_cooling_layer_time", 0, 1000.)?,
-            min_layer_ms: if enabled { min_layer_ms } else { Some(0) },
-            min_print_mm_s: self.number("slow_down_min_speed", i, 1.)?.filter(|v| *v > 0),
+            fan_threshold_ms: self.layer_time("fan_cooling_layer_time")?,
+            slow_short_layers: self.flag("slow_down_for_layer_cooling") != Some(false),
+            min_layer_ms: self.layer_time("slow_down_layer_time")?,
+            min_print_mm_s: Some(self.speed("slow_down_min_speed", i)?.unwrap_or(Speed::new(10)))
+                .filter(|&speed| speed != Speed::ZERO),
             fan_min_percent,
             fan_max_percent,
             fan_keeps_running: self.flag("reduce_fan_stop_start_freq").unwrap_or(false),
-            full_fan_layer: self.number("full_fan_speed_layer", 0, 1.)?,
+            full_fan_layer: self.integer("full_fan_speed_layer", 0)?,
             overhang_fan: self.overhang_fan()?,
             retract_distance_um: self.number("filament_retraction_length", i, 1000.)?,
-            retract_speed_mm_s: self
-                .number("filament_retraction_speed", i, 1.)?
-                .filter(|v| *v > 0),
+            retract_speed_mm_s: retract_speed_mm_s.filter(|&v| v != 0),
+            deretract_speed_mm_s: self.rounded("filament_deretraction_speed", i)?,
             retract_on_layer_change: self
                 .sourced_flag("filament_retract_when_changing_layer", i)
                 .map(|s| s.value),
@@ -559,47 +661,44 @@ impl Reader<'_> {
             "enable_overhang_speed"
         };
         let enabled = self.sourced_flag(switch, i).is_some_and(|s| s.value);
-        let mut read = |field, process_key, material_key| -> Result<Option<u32>, String> {
+        let mut read = |field, process_key, material_key| -> Result<Option<Speed>, String> {
             let key = if filament { material_key } else { process_key };
             self.origin(field, key);
             if self.text(key, i).is_some_and(|s| s.ends_with('%')) {
                 return Err(format!("Expected absolute speed for {key}"));
             }
-            self.number(key, i, 1.)
+            self.speed(key, i)
         };
         let bridge_mm_s = read(BridgeSpeed, "bridge_speed", "filament_bridge_speed")?
             .unwrap_or(slicer::SpeedSettings::default().bridge_mm_s);
-        if bridge_mm_s == 0 {
+        if bridge_mm_s == Speed::ZERO {
             return Err("Expected positive bridge speed".into());
         }
-        let unsupported = read(
-            OverhangWallSpeed,
-            "overhang_totally_speed",
-            "filament_overhang_totally_speed",
-        )?;
+        let open_keys = ["overhang_totally_speed", "filament_overhang_totally_speed"];
+        let unsupported = read(OverhangWallSpeed, open_keys[0], open_keys[1])?;
         let bands_mm_s = [
             read(
                 OverhangQuarter,
                 "overhang_1_4_speed",
                 "filament_overhang_1_4_speed",
             )?
-            .unwrap_or(0),
-            read(OverhangHalf, "overhang_2_4_speed", "filament_overhang_2_4_speed")?.unwrap_or(0),
+            .unwrap_or_default(),
+            read(OverhangHalf, "overhang_2_4_speed", "filament_overhang_2_4_speed")?.unwrap_or_default(),
             read(
                 OverhangThreeQuarters,
                 "overhang_3_4_speed",
                 "filament_overhang_3_4_speed",
             )?
-            .unwrap_or(0),
-            read(OverhangFull, "overhang_4_4_speed", "filament_overhang_4_4_speed")?.unwrap_or(0),
+            .unwrap_or_default(),
+            read(OverhangFull, "overhang_4_4_speed", "filament_overhang_4_4_speed")?.unwrap_or_default(),
         ];
-        if enabled && unsupported == Some(0) {
-            // Studio goes as fast as the filament flows.
-            self.meta.diagnostics.push("Unsupported overhang speed of 0 · no slowdown".into());
+        if enabled && unsupported == Some(Speed::ZERO) {
+            // Studio goes as fast as the filament flows. We do not slow down.
+            self.note(format!("Unsupported {} · 0", open_keys[usize::from(filament)]));
         }
         Ok(OverhangSpeeds {
             bridge_mm_s,
-            unsupported_mm_s: unsupported.filter(|&v| enabled && v > 0),
+            unsupported_mm_s: unsupported.filter(|&v| enabled && v != Speed::ZERO),
             bands_mm_s,
         })
     }
@@ -620,7 +719,7 @@ impl Reader<'_> {
         let sparse = if let Some(pct) = sparse_percent {
             (f64::from(default) * pct / 100.).round() as u32
         } else {
-            self.number(sparse_key, i, 1.)?.unwrap_or(0)
+            self.rounded(sparse_key, i)?.unwrap_or(0)
         };
         let vertical_shell = match self.text("vertical_shell_speed", i).as_deref() {
             Some("nil" | "") | None if self.vendor == "Bambulab" => slicer::ShellSpeed::Percent(80),
@@ -628,13 +727,15 @@ impl Reader<'_> {
             Some(s) if s.ends_with('%') => {
                 slicer::ShellSpeed::Percent(self.positive("vertical_shell_speed", i, 1., 80)?)
             }
-            Some(_) => slicer::ShellSpeed::Absolute(self.positive(
-                "vertical_shell_speed",
-                i,
-                1.,
-                d.skin_mm_s,
-            )?),
+            Some(_) => {
+                slicer::ShellSpeed::Absolute(self.positive_speed("vertical_shell_speed", i, d.skin_mm_s)?)
+            }
         };
+        for key in ["initial_layer_speed", "initial_layer_infill_speed"] {
+            if self.speed(key, i)? == Some(Speed::ZERO) {
+                self.note(format!("Unsupported {key} · 0"));
+            }
+        }
         Ok(ProcessSpeeds {
             vertical_shell,
             acceleration: slicer::AccelerationSettings {
@@ -642,37 +743,31 @@ impl Reader<'_> {
                 first: rate(&initial_layer_acceleration),
                 outer: rate(&outer_wall_acceleration),
                 sparse,
-                inner: self.number("inner_wall_acceleration", i, 1.)?.unwrap_or(0),
-                top: self.number("top_surface_acceleration", i, 1.)?.unwrap_or(0),
-                travel: self.number("travel_acceleration", i, 1.)?.unwrap_or(0),
-                first_travel: self
-                    .number("initial_layer_travel_acceleration", i, 1.)?
-                    .unwrap_or(0),
-                short_travel: self
-                    .number("travel_short_distance_acceleration", i, 1.)?
-                    .unwrap_or(0),
+                inner: self.rounded("inner_wall_acceleration", i)?.unwrap_or(0),
+                top: self.rounded("top_surface_acceleration", i)?.unwrap_or(0),
+                travel: self.rounded("travel_acceleration", i)?.unwrap_or(0),
+                first_travel: self.rounded("initial_layer_travel_acceleration", i)?.unwrap_or(0),
+                short_travel: self.rounded("travel_short_distance_acceleration", i)?.unwrap_or(0),
             },
             sparse_percent,
-            inner_wall_mm_s: self.number("inner_wall_speed", i, 1.)?.filter(|&v| v != 0),
-            first_layer_mm_s: self.number("initial_layer_speed", i, 1.)?.filter(|&v| v != 0),
+            inner_wall_mm_s: self.own_speed("inner_wall_speed", i)?,
+            first_layer_mm_s: self.speed("initial_layer_speed", i)?.filter(|&v| v != Speed::ZERO),
             first_fill_mm_s: self
-                .number("initial_layer_infill_speed", i, 1.)?
-                .filter(|&v| v != 0),
-            wall_mm_s: self.positive("outer_wall_speed", i, 1., d.wall_mm_s)?,
+                .speed("initial_layer_infill_speed", i)?
+                .filter(|&v| v != Speed::ZERO),
+            wall_mm_s: self.positive_speed("outer_wall_speed", i, d.wall_mm_s)?,
             overhang: self.overhang(i, false)?,
-            skin_mm_s: self.positive("internal_solid_infill_speed", i, 1., d.skin_mm_s)?,
-            top_mm_s: self.number("top_surface_speed", i, 1.)?.filter(|&v| v != 0),
+            skin_mm_s: self.positive_speed("internal_solid_infill_speed", i, d.skin_mm_s)?,
+            top_mm_s: self.own_speed("top_surface_speed", i)?,
             smooth_coefficient_milli: if self.flag("smooth_speed_discontinuity_area").unwrap_or(bambu) {
                 let default = if bambu { 80_000 } else { 0 };
                 self.number("smooth_coefficient", 0, 1000.)?.unwrap_or(default)
             } else {
                 0
             },
-            gap_mm_s: self
-                .number("gap_infill_speed", i, 1.)?
-                .unwrap_or(d.gap_mm_s),
-            infill_mm_s: self.positive("sparse_infill_speed", i, 1., d.infill_mm_s)?,
-            travel_mm_s: self.positive("travel_speed", i, 1., d.travel_mm_s)?,
+            gap_mm_s: self.speed("gap_infill_speed", i)?.unwrap_or(d.gap_mm_s),
+            infill_mm_s: self.positive_speed("sparse_infill_speed", i, d.infill_mm_s)?,
+            travel_mm_s: self.positive_speed("travel_speed", i, d.travel_mm_s)?,
             default_acceleration,
             initial_layer_acceleration,
             outer_wall_acceleration,
@@ -702,10 +797,8 @@ impl Reader<'_> {
             .ok_or_else(|| format!("Invalid seam_gap · {value}"))?;
         if studio || percent.is_some() {
             Ok(SeamGap::NozzlePercent(number))
-        } else if number * 1000. <= f64::from(u32::MAX) {
-            Ok(SeamGap::FixedUm((number * 1000.).round() as u32))
         } else {
-            Err(format!("Invalid seam_gap · {value}"))
+            Ok(SeamGap::FixedUm(self.number("seam_gap", 0, 1000.)?.unwrap_or(0)))
         }
     }
 
@@ -744,6 +837,7 @@ impl Reader<'_> {
             (BridgeAngle, "bridge_angle"),
             (BridgeFlow, "bridge_flow"),
             (SkinSpeed, "internal_solid_infill_speed"),
+            (TopSpeed, "top_surface_speed"),
             (VerticalShellSpeed, "vertical_shell_speed"),
             (TravelSpeed, "travel_speed"),
             (DefaultAccel, "default_acceleration"),
@@ -768,25 +862,37 @@ impl Reader<'_> {
         if !self.fields.contains_key("initial_layer_print_height") {
             self.origin(FirstLayerHeight, "layer_height");
         }
+        let infill_degrees = match self.number("infill_direction", 0, 1.)?.unwrap_or(45) {
+            degrees @ 0..=360 => degrees as u16,
+            degrees => return Err(format!("Invalid infill_direction · {degrees}")),
+        };
+        // The stock processes have a grid at 45 degrees. They still get the lines along the axes
+        // that the reference prints were made with.
+        let stock = infill_degrees == 45
+            && self.raw("sparse_infill_pattern", 0).is_none_or(|pattern| pattern == "grid");
+        if stock {
+            for key in [SparsePattern, InfillDirection] {
+                self.meta.origins.insert(key, "Slicer default".into());
+            }
+        }
+        let sparse_pattern = self.pattern("sparse_infill_pattern", |name| match name {
+            "grid" if stock => Some(slicer::SparsePattern::Rectilinear),
+            "grid" => Some(slicer::SparsePattern::Grid),
+            "gyroid" => Some(slicer::SparsePattern::Gyroid),
+            "zig-zag" | "rectilinear" => Some(slicer::SparsePattern::Rectilinear),
+            _ => None,
+        });
         let n = |v: u32| u8::try_from(v).map_err(|_| "Invalid layer or wall count".to_string());
         p.strength = Strength {
-            walls: n(self.number("wall_loops", 0, 1.)?.unwrap_or(2))?,
-            top_layers: n(self.number("top_shell_layers", 0, 1.)?.unwrap_or(3))?,
-            bottom_layers: n(self.number("bottom_shell_layers", 0, 1.)?.unwrap_or(3))?,
-            density: slicer::Density::new(n(self.number("sparse_infill_density", 0, 1.)?.unwrap_or(15))?)
+            walls: n(self.integer("wall_loops", 0)?.unwrap_or(2))?,
+            top_layers: n(self.integer("top_shell_layers", 0)?.unwrap_or(3))?,
+            bottom_layers: n(self.integer("bottom_shell_layers", 0)?.unwrap_or(3))?,
+            density: self
+                .number("sparse_infill_density", 0, 100.)?
+                .map_or(Some(p.strength.density), slicer::Density::from_hundredths)
                 .ok_or("Invalid density")?,
-            // The stock processes have a grid at 45 degrees. They still get the lines along the
-            // axes that the reference prints were made with.
-            sparse_pattern: match self.text("sparse_infill_pattern", 0).as_deref() {
-                Some("gyroid") => slicer::SparsePattern::Gyroid,
-                Some("grid" | "zig-zag" | "rectilinear") | None => slicer::SparsePattern::Rectilinear,
-                Some(pattern) => {
-                    let message = format!("Unsupported sparse infill pattern · {pattern}");
-                    self.meta.diagnostics.push(message);
-                    slicer::SparsePattern::Rectilinear
-                }
-            },
-            infill_degrees: 0,
+            sparse_pattern: sparse_pattern.unwrap_or_default(),
+            infill_degrees: if stock { 0 } else { infill_degrees },
             infill_connections: Default::default(),
         };
         let line_width = self.number("line_width", 0, 1000.)?;
@@ -825,9 +931,7 @@ impl Reader<'_> {
             None if self.vendor == "Bambulab" => slicer::VerticalShell::Enabled,
             None => slicer::VerticalShell::Disabled,
             Some(mode) => {
-                self.meta
-                    .diagnostics
-                    .push(format!("Unsupported vertical shell mode · {mode}"));
+                self.note(format!("Unsupported ensure_vertical_shell_thickness · {mode}"));
                 slicer::VerticalShell::Disabled
             }
         };
@@ -857,19 +961,25 @@ impl Reader<'_> {
             Some(s) => return Err(format!("Invalid print_in_clockwise · {s}")),
         };
         let minimum = self.number("minimum_sparse_infill_area", 0, 1000.)?;
-        let top_pattern = match self.text("top_surface_pattern", 0).as_deref() {
-            Some("monotonicline") => slicer::TopPattern::MonotonicLines,
-            Some("monotonic") => slicer::TopPattern::Monotonic,
-            _ => slicer::TopPattern::Rectilinear,
+        let top_pattern = self.pattern("top_surface_pattern", |name| match name {
+            "monotonicline" => Some(slicer::TopPattern::MonotonicLines),
+            "monotonic" => Some(slicer::TopPattern::Monotonic),
+            "zig-zag" | "rectilinear" => Some(slicer::TopPattern::Rectilinear),
+            _ => None,
+        });
+        let top_pattern = top_pattern.unwrap_or(slicer::TopPattern::Rectilinear);
+        let monotonic = |name: &str| match name {
+            "monotonic" => Some(true),
+            "zig-zag" | "rectilinear" => Some(false),
+            _ => None,
         };
-        let monotonic_bottom = matches!(
-            self.text("bottom_surface_pattern", 0).as_deref(),
-            Some("monotonic")
-        );
+        let monotonic_bottom = self.pattern("bottom_surface_pattern", monotonic).unwrap_or(false);
         // PrintConfig defaults the supporting solid layer to ipMonotonic.
-        let monotonic_sub_top = self
-            .text("sub_top_surface_pattern", 0)
-            .map_or(studio, |pattern| pattern == "monotonic");
+        let monotonic_sub_top = if self.fields.contains_key("sub_top_surface_pattern") {
+            self.pattern("sub_top_surface_pattern", monotonic).unwrap_or(false)
+        } else {
+            studio
+        };
         let patterned = top_pattern != slicer::TopPattern::Rectilinear;
         if studio || minimum.is_some() || patterned || monotonic_bottom || monotonic_sub_top {
             p.surfaces = Some(slicer::SurfaceSettings {
@@ -909,9 +1019,7 @@ impl Reader<'_> {
             None if self.flag("reduce_infill_retraction") == Some(true) => InfillRetraction::Enabled,
             None => InfillRetraction::Disabled,
             Some(mode) => {
-                self.meta
-                    .diagnostics
-                    .push(format!("Unsupported infill retraction mode · {mode}"));
+                self.note(format!("Unsupported reduce_infill_retraction_mode · {mode}"));
                 InfillRetraction::Disabled
             }
         };
@@ -926,9 +1034,7 @@ impl Reader<'_> {
                     .ok_or_else(|| format!("Invalid infill_wall_overlap · {raw}"))?;
             } else if raw != "0" {
                 self.used.remove("infill_wall_overlap");
-                self.meta
-                    .diagnostics
-                    .push(format!("Unsupported absolute infill overlap · {raw}"));
+                self.note(format!("Unsupported infill_wall_overlap · {raw}"));
                 self.meta.origins.insert(InfillOverlap, "Slicer default".into());
             }
         }
@@ -949,7 +1055,7 @@ impl Reader<'_> {
             Some("no_brim") => false,
             None => studio,
             Some(kind) => {
-                self.meta.diagnostics.push(format!("Unsupported brim · {kind}"));
+                self.note(format!("Unsupported brim_type · {kind}"));
                 false
             }
         };
@@ -966,6 +1072,7 @@ impl Reader<'_> {
             solid_um: self.width(SolidWidth, "internal_solid_infill_line_width", base)?,
             top_um: self.width(TopWidth, "top_surface_line_width", base)?,
             sparse_um: self.width(SparseWidth, "sparse_infill_line_width", base)?,
+            inner_unset: self.number("inner_wall_line_width", 0, 1000.)?.unwrap_or(0) == 0,
         };
         p.seam_gap = self.seam_gap()?;
         self.meta.seam_origin = Some(
@@ -988,7 +1095,9 @@ impl Reader<'_> {
         }
         let ids = self.values("print_extruder_id");
         let variants = self.values("print_extruder_variant");
-        p.speeds = self.speeds(standard_slot(&ids, &variants, 0))?;
+        let slot = standard_slot(&ids, &variants, 0);
+        self.unported(slot);
+        p.speeds = self.speeds(slot)?;
         for tool in ids
             .iter()
             .filter_map(|s| s.parse::<usize>().ok())

@@ -382,7 +382,7 @@ fn installed_jobs_inspect_procedures() {
         assert_eq!(a.plan.planning.plane_side, mesh::PlaneSide::Below);
         if model.contains("X1 Carbon") {
             assert_eq!(a.plan.planning.bridges.nozzle_um, 400);
-            assert_eq!(a.plan.planning.machine.speed.bridge_mm_s, 50);
+            assert_eq!(a.plan.planning.machine.speed.bridge_mm_s, slicer::Speed::new(50));
             assert!(!a.plan.planning.bridges.thick_external);
             assert_eq!(a.plan.planning.bridges.flow_permille, 1000);
         }
@@ -395,7 +395,7 @@ fn installed_jobs_inspect_procedures() {
         assert!(flow.max_error_pm <= if native { 5000 } else { 500 });
         assert!(
             flow.peak_encoded_flow_micros
-                <= u64::from(a.plan.planning.machine.speed.max_flow_hundredths) * 10000
+                <= u64::from(a.plan.planning.machine.speed.max_flow_milli) * 1000
         );
         let checks = a.checks().unwrap();
         assert!(!checks.blocked, "{:?}", a.gcode.diagnostics);

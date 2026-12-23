@@ -377,7 +377,7 @@ impl Slicer {
         let mode = if inspecting { Feature } else { self.playback.color };
         let maximum = match mode {
             Feature => None,
-            Speed | Requested => Some(format!("{} mm/s", report.machine.kinematics.max_requested_mm_s)),
+            Speed | Requested => Some(speed_text(report.machine.kinematics.totals.requested_mm_s)),
             Flow => Some(format!("{:.2} mm³/s", peaks.peak_flow_mm3_s)),
             Extrusion => Some(format!("{:.3} mm filament", peaks.peak_filament_mm)),
         };
@@ -599,14 +599,19 @@ impl Slicer {
     }
 }
 
+/// Whole speeds have no decimals.
+pub(super) fn speed_text(mm_s: f64) -> String {
+    format!("{} mm/s", (mm_s * 100.).round() / 100.)
+}
+
 pub(super) fn move_readout(machine: &slicer::MachinePlan, index: usize) -> String {
     let rate = machine.speed[index];
     let deposit = machine.extrusion.deposits[index];
     let motion = machine.kinematics.moves[index];
-    let speed = if rate.actual_mm_s < rate.requested_mm_s as f64 {
+    let speed = if rate.actual_mm_s < rate.requested_mm_s {
         format!(
             "{} → {:.2} mm/s ({} limit)",
-            rate.requested_mm_s,
+            (rate.requested_mm_s * 100.).round() / 100.,
             rate.actual_mm_s,
             if machine.retraction.wipe_at(index).is_some() {
                 "wipe"
@@ -615,7 +620,7 @@ pub(super) fn move_readout(machine: &slicer::MachinePlan, index: usize) -> Strin
             }
         )
     } else {
-        format!("{} mm/s", rate.requested_mm_s)
+        speed_text(rate.requested_mm_s)
     };
     let nominal = rate.actual_mm_s.min(machine.limits[index].velocity_mm_s);
     let mut axis = String::new();
@@ -680,7 +685,7 @@ mod tests {
             .add("part", mesh::Mesh::cuboid([0.; 3], [15., 15., 2.]))
             .unwrap();
         let mut settings = Planning::default();
-        settings.machine.speed.max_flow_hundredths = 300;
+        settings.machine.speed.max_flow_milli = 3000;
         let plan = s.plan_with(
             &plate,
             Default::default(),
@@ -702,7 +707,7 @@ mod tests {
         assert!(travel.contains("0.000 mm filament"));
         let resume = move_readout(m, m.retraction[1].before_move);
         assert!(resume.starts_with("Prime 0.80 mm first"));
-        settings.machine.extrusion.filament_diameter_um *= 2;
+        settings.machine.extrusion.filament_diameter_nm *= 2;
         let plan = s.plan_with(
             &plate,
             Default::default(),

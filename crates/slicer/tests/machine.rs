@@ -1,8 +1,8 @@
 use mesh::{Mesh, Plate, SliceSettings};
 use pipeline::Stage;
 use slicer::{
-    Action, Fill, Gap, MachineStep, MoveKind, Planning, Report, RetractionSettings, Slicer, Strength,
-    Travel,
+    Action, Fill, Gap, MachineStep, MoveKind, OwnSpeed, Planning, Report, RetractionSettings,
+    Slicer, Speed, Strength, Travel,
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
@@ -42,7 +42,7 @@ fn a_nonbinding_material_flow_limit_stops_at_speed() {
     let mut options = Planning::default();
     let base = preview(&s, &plate, options);
     // At 0.45 × 0.20 mm and 80 mm/s even infill only needs 7.2 mm³/s.
-    options.machine.speed.max_flow_hundredths = 1000;
+    options.machine.speed.max_flow_milli = 10_000;
     let changed = preview(&s, &plate, options);
     assert_eq!(ran(&changed), BTreeSet::from(["Speed"]));
     assert_eq!(changed.commands.fingerprint(), base.commands.fingerprint());
@@ -56,7 +56,7 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     let mut options = Planning::default();
     let run = |options| preview(&s, &p, options);
     let initial = run(options);
-    options.machine.extrusion.filament_diameter_um = 3500;
+    options.machine.extrusion.filament_diameter_nm = 3_500_000;
     let diameter = run(options);
     assert_eq!(ran(&diameter), BTreeSet::from(["Filament", "Estimate", "G-code"]));
     let demand = diameter.machine.extrusion.demand.fingerprint();
@@ -65,7 +65,7 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     near(diameter.run.value.filament_mm * 4., initial.run.value.filament_mm);
     near(diameter.run.value.volume_mm3, initial.run.value.volume_mm3);
     near(diameter.run.value.seconds(), initial.run.value.seconds());
-    options.machine.speed.max_flow_hundredths = 300;
+    options.machine.speed.max_flow_milli = 3000;
     let limited = run(options);
     assert_eq!(
         ran(&limited),
@@ -83,7 +83,7 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     );
     assert!(limited.run.value.seconds() > diameter.run.value.seconds());
     assert!(limited.run.value.limited_moves > 0);
-    options.machine.speed.travel_mm_s = 50;
+    options.machine.speed.travel_mm_s = Speed::new(50);
     let slower = run(options);
     assert_eq!(
         ran(&slower),
@@ -159,9 +159,9 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
         travel: Travel::Lift,
         ..Default::default()
     };
-    options.machine.extrusion.filament_diameter_um = 2000;
+    options.machine.extrusion.filament_diameter_nm = 2_000_000;
     options.machine.extrusion.multiplier_bp = 12500;
-    options.machine.speed.max_flow_hundredths = 500;
+    options.machine.speed.max_flow_milli = 5000;
     let plan = s.plan_with(
         &plate(),
         SliceSettings {
@@ -202,15 +202,15 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
             } => {
                 assert_eq!(r.machine.print.start_of(count), Some(from));
                 let (role, requested) = match m.kind {
-                    MoveKind::Travel => (0, 150),
-                    MoveKind::Wall { .. } => (1, 45),
-                    MoveKind::Line(Fill::Bottom) => (2, 35),
-                    MoveKind::Line(Fill::Top) => (3, 35),
+                    MoveKind::Travel => (0, 150.),
+                    MoveKind::Wall { .. } => (1, 45.),
+                    MoveKind::Line(Fill::Bottom) => (2, 35.),
+                    MoveKind::Line(Fill::Top) => (3, 35.),
                     MoveKind::Line(Fill::Bridge | Fill::InternalBridge)
                     | MoveKind::OverhangWall { .. } => {
                         panic!("Bridges disabled in this fixture")
                     }
-                    MoveKind::Line(Fill::Sparse) => (4, 80),
+                    MoveKind::Line(Fill::Sparse) => (4, 80.),
                     MoveKind::Line(Fill::Brim | Fill::Gap | Fill::ThinWall) => {
                         panic!("Classic disabled in this fixture")
                     }
@@ -234,10 +234,10 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
                 };
                 near(deposit.volume_mm3, area * length);
                 near(filament_mm, area * length / std::f64::consts::PI);
-                let speed = (requested as f64).min(5. / area);
+                let speed = requested.min(5. / area);
                 near(rate.actual_mm_s, speed);
                 near(rate.flow_mm3_s, area * speed);
-                limited += usize::from(speed < requested as f64);
+                limited += usize::from(speed < requested);
                 volume += area * length;
                 assert!(motion.feed_mm_s <= speed + 1e-9);
                 assert!(motion.peak_mm_s <= motion.feed_mm_s + 1e-9);
@@ -323,7 +323,7 @@ fn empty_and_invalid_inputs_and_intermediate_requests() {
     let mut options = Planning::default();
     let build = |o| s.plan_with(&p, Default::default(), Default::default(), &Default::default(), o);
     let stop = AtomicBool::new(false);
-    options.machine.extrusion.filament_diameter_um = 0;
+    options.machine.extrusion.filament_diameter_nm = 0;
     let plan = build(options);
     let independent = s.engine.evaluate(&plan.retraction, &stop).unwrap();
     assert!(independent.output(&plan.extrusion).is_none());
@@ -340,7 +340,7 @@ fn empty_and_invalid_inputs_and_intermediate_requests() {
     assert!(s.engine.evaluate(&plan.extrusion, &stop).is_err());
     assert!(s.engine.evaluate(&plan.commands, &stop).is_err());
     options.machine.extrusion = Default::default();
-    options.machine.speed.max_flow_hundredths = 0;
+    options.machine.speed.max_flow_milli = 0;
     assert!(s.slice(build(options), &stop).is_err());
     options.machine.speed = Default::default();
     options.machine.retraction.speed_mm_s = 0;
@@ -360,9 +360,9 @@ fn bed_contact_and_inner_wall_speeds_follow_each_object_and_reuse_geometry() {
         };
         let original = preview(&s, &p, o);
         let speed = &mut o.machine.speed;
-        speed.inner_wall_mm_s = Some(155);
-        speed.first_layer_mm_s = Some(50);
-        speed.first_fill_mm_s = Some(105);
+        speed.inner_wall_mm_s = OwnSpeed::At(Speed::new(155));
+        speed.first_layer_mm_s = Some(Speed::new(50));
+        speed.first_fill_mm_s = Some(Speed::new(105));
         let r = preview(&s, &p, o);
         let computed = ran(&r);
         assert!(computed.contains("Speed"));
@@ -383,23 +383,23 @@ fn bed_contact_and_inner_wall_speeds_follow_each_object_and_reuse_geometry() {
             } = step
             {
                 let expected = match (m.layer.0, m.kind) {
-                    (_, MoveKind::Travel) => 150,
+                    (_, MoveKind::Travel) => 150.,
                     (0, MoveKind::Line(Fill::Bottom)) => {
                         bottom.insert(m.object);
-                        105
+                        105.
                     }
-                    (0, _) => 50,
+                    (0, _) => 50.,
                     (_, MoveKind::OverhangWall { .. }) => {
                         panic!("Bridges disabled in this fixture")
                     }
-                    (_, MoveKind::Wall { depth: 0 }) => 45,
+                    (_, MoveKind::Wall { depth: 0 }) => 45.,
                     (_, MoveKind::Wall { .. }) => {
                         inner.insert(m.object);
                         near(rate.actual_mm_s, 12. / 0.09);
-                        155
+                        155.
                     }
-                    (_, MoveKind::Line(Fill::Sparse)) => 80,
-                    (_, MoveKind::Line(_)) => 35,
+                    (_, MoveKind::Line(Fill::Sparse)) => 80.,
+                    (_, MoveKind::Line(_)) => 35.,
                 };
                 assert_eq!(rate.requested_mm_s, expected);
                 assert!(rate.flow_mm3_s <= 12.);

@@ -79,7 +79,7 @@ impl<'a> Lines<'a> {
         mapping: &'a FilamentMapping,
         position: Position,
     ) -> Self {
-        let max_filament_s = emit.flow_hundredths.map(|v| mapping.length_mm(f64::from(v) / 100.));
+        let max_filament_s = emit.max_flow_milli.map(|v| mapping.length_mm(f64::from(v) / 1000.));
         Self {
             emit,
             stream,

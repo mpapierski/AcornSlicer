@@ -2,7 +2,7 @@
 use mesh::{Mesh, Plate};
 use slicer::{
     Action, Density, Fill, LayerId, LocalPath, MoveKind, Overrides, Planning, Report,
-    RouteCandidates, RouteKind, RouteSelection, Seam, Sequence, Slicer, Strength, Travel,
+    RouteCandidates, RouteKind, RouteSelection, Seam, Sequence, Slicer, Speed, Strength, Travel,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -312,7 +312,7 @@ fn placement_sequence_and_machine_edits_reuse_the_local_search() {
     assert_eq!(selection(&sequential).decisions, selection(&cold).decisions);
     assert_eq!(sequential.gcode.fingerprint(), cold.gcode.fingerprint());
     options.machine.retraction.min_travel_um += 800;
-    options.machine.speed.wall_mm_s += 5;
+    options.machine.speed.wall_mm_s = Speed::new(50);
     options.travel = Travel::Lift;
     let machine = run(&engine, &plate, options, &overrides);
     assert_eq!(action(&machine), Action::Reused);

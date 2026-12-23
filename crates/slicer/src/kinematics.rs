@@ -186,9 +186,12 @@ impl Hash for Feeds {
 pub struct MotionTotals {
     pub seconds: f64,
     pub peak_mm_s: f64,
+    /// Before any limit.
+    pub requested_mm_s: f64,
 }
 impl Hash for MotionTotals {
     fn hash<H: Hasher>(&self, h: &mut H) {
+        self.requested_mm_s.to_bits().hash(h);
         self.seconds.to_bits().hash(h);
         self.peak_mm_s.to_bits().hash(h);
     }
@@ -202,7 +205,6 @@ pub struct KinematicPlan {
     pub axis_limited: usize,
     pub acceleration_limited: usize,
     pub flow_limited: usize,
-    pub max_requested_mm_s: u32,
     pub slowed_moves: usize,
     /// Sorted (move boundary, milliseconds) cooling waits.
     pub waits: Vec<(usize, u32)>,
@@ -301,10 +303,10 @@ impl Kinematics {
                 seconds,
             });
             plan.flow_limited +=
-                usize::from(rate.flow_mm3_s > 0. && rate.actual_mm_s < rate.requested_mm_s as f64);
+                usize::from(rate.flow_mm3_s > 0. && rate.actual_mm_s < rate.requested_mm_s);
             plan.axis_limited += usize::from(limit.velocity_mm_s < rate.actual_mm_s);
             plan.acceleration_limited += usize::from(peak2 < ceiling * ceiling);
-            plan.max_requested_mm_s = plan.max_requested_mm_s.max(rate.requested_mm_s);
+            plan.totals.requested_mm_s = plan.totals.requested_mm_s.max(rate.requested_mm_s);
         }
         plan.feeds = Artifact::new(Feeds(plan.moves.iter().map(|m| m.feed_mm_s).collect()));
         Ok(plan)
@@ -340,7 +342,7 @@ mod tests {
         let limits = axes.run(&print).unwrap();
         let speeds = vec![
             Rate {
-                requested_mm_s: 100,
+                requested_mm_s: 100.,
                 actual_mm_s: 100.,
                 flow_mm3_s: 0.
             };

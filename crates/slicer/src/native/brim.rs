@@ -3,7 +3,7 @@
 use super::{LineRole, Widths, entity_bytes};
 use crate::slices::SliceBranch;
 use crate::stages::Source;
-use crate::{Heights, Islands, OptionKey, Placement, Planning, Ring, SpeedSettings};
+use crate::{Heights, Islands, OptionKey, OwnSpeed, Placement, Planning, Ring, Speed, SpeedSettings};
 use clipper6::ExPolygons;
 use pipeline::{Artifact, LayerId, Node, Port, Result, Stage};
 use std::sync::Arc;
@@ -60,7 +60,7 @@ struct Surrounded {
 struct Automatic {
     gap_um: u32,
     adhesion_permille: u32,
-    fastest_mm_s: u32,
+    fastest_mm_s: Speed,
     flow: Flow,
     /// `resolution`, in micrometres.
     resolution_um: u32,
@@ -69,9 +69,9 @@ struct Automatic {
 }
 
 /// The fastest of the wall, infill and surface speeds, which decides the width of a brim.
-fn fastest(s: &SpeedSettings) -> u32 {
-    let optional = [s.inner_wall_mm_s, s.top_mm_s];
-    optional.into_iter().flatten().fold(s.wall_mm_s.max(s.infill_mm_s).max(s.skin_mm_s), u32::max)
+fn fastest(s: &SpeedSettings) -> Speed {
+    let own = [s.inner_wall_mm_s, s.top_mm_s].into_iter().filter_map(OwnSpeed::set);
+    own.fold(s.wall_mm_s.max(s.infill_mm_s).max(s.skin_mm_s), Speed::max)
 }
 
 /// None makes no brims.
@@ -104,7 +104,7 @@ impl Stage for Surround {
         let settings = brim::Settings {
             auto: AutoWidth {
                 adhesion: f64::from(own.adhesion_permille) / 1000.,
-                max_speed: own.fastest_mm_s.into(),
+                max_speed: own.fastest_mm_s.mm_s(),
             },
             gap: mm(own.gap_um.into()),
             flow: own.flow,

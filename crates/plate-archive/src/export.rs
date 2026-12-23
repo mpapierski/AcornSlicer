@@ -6,8 +6,8 @@ use mesh::Plate;
 use pipeline::{Artifact, Port, Result, Stage, StageStats};
 use profiles::{Job, PrintOptions, Registry, Resolved};
 use slicer::{
-    ExportPlan, Frame, Gcode, IslandAudit, LayerStack, LayerTime, Plan, Planning, PlateLayout, PrintJob,
-    PrintPlan, Report, Slicer, Strength, ViewerTags,
+    ExportPlan, Frame, Gcode, IslandAudit, LayerStack, LayerTime, OwnSpeed, Plan, Planning, PlateLayout,
+    PrintJob, PrintPlan, Report, Slicer, Speed, Strength, ViewerTags,
     replay::{Instruction, Parsed},
 };
 use std::{path::Path, sync::atomic::AtomicBool};
@@ -51,7 +51,7 @@ fn profile(p: Planning, s: Strength) -> Result<()> {
     if s.walls != 2
         || s.top_layers != 5
         || s.bottom_layers != 3
-        || s.density.percent() != 15
+        || s.density.percent() != 15.
         || w.first_um != Some(500)
         || w.first_fill_um != Some(500)
         || [w.outer_um, w.inner_um, w.solid_um, w.top_um, w.sparse_um] != [420, 450, 420, 420, 450]
@@ -82,8 +82,9 @@ fn profile(p: Planning, s: Strength) -> Result<()> {
                 full_layer: 0,
             })
         || slow.at_floor != slicer::CoolingAtFloor::Continue
+        || !slow.enabled
         || slow.min_layer_ms != 4000
-        || slow.min_print_mm_s != 20
+        || slow.min_print_mm_s != Some(Speed::new(20))
     {
         return Err("X1C file export requires the reviewed PLA Basic cooling profile".into());
     }
@@ -94,11 +95,12 @@ fn profile(p: Planning, s: Strength) -> Result<()> {
         v.infill_mm_s,
         v.gap_mm_s,
         v.skin_mm_s,
-        v.vertical_shell.resolve(v.skin_mm_s),
         v.travel_mm_s,
-        v.max_flow_hundredths,
-    ] != [200, 270, 250, 250, 200, 500, 2100]
-        || [v.inner_wall_mm_s, v.first_layer_mm_s, v.first_fill_mm_s] != [Some(300), Some(50), Some(105)]
+    ] != [200, 270, 250, 250, 500].map(Speed::new)
+        || v.vertical_shell.resolve(v.skin_mm_s) != 200.
+        || v.max_flow_milli != 21_000
+        || [v.inner_wall_mm_s, v.top_mm_s] != [300, 200].map(|n| OwnSpeed::At(Speed::new(n)))
+        || [v.first_layer_mm_s, v.first_fill_mm_s] != [50, 105].map(|n| Some(Speed::new(n)))
         || [
             a.default,
             a.first,

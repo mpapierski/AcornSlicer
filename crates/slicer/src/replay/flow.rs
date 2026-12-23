@@ -2,7 +2,7 @@
 //! material settings. This branch deliberately bypasses Commands, Deposition
 //! and FilamentMapping so a shared error in those stages remains visible.
 use super::{Checks, Issue, SampleKind, Severity, body::Body};
-use crate::{BeadShape, ExtrusionSettings, MoveKind, Planning};
+use crate::{BeadShape, ExtrusionSettings, MoveKind, Planning, Speed};
 use pipeline::{Artifact, Result, Stage};
 use std::f64::consts::PI;
 
@@ -22,10 +22,11 @@ pub struct FlowAudit {
 
 #[derive(Hash)]
 struct WallLimits {
-    normal: [u32; 2],
-    bands: [u32; 4],
-    unsupported: u32,
-    bridge: u32,
+    outer: Speed,
+    inner: crate::OwnSpeed,
+    bands: [Speed; 4],
+    unsupported: Speed,
+    bridge: Speed,
 }
 #[derive(Hash)]
 pub(super) struct Audit {
@@ -35,7 +36,7 @@ pub(super) struct Audit {
     axes: [u32; 3],
     e_velocity: Option<u32>,
     coordinated_wipe: bool,
-    flow_hundredths: u32,
+    max_flow_milli: u32,
     wall_limits: Option<WallLimits>,
 }
 
@@ -48,11 +49,12 @@ impl From<&Planning> for Audit {
             material: p.machine.extrusion,
             axes: p.profile.axes.velocity_mm_s,
             e_velocity: p.profile.controller.map(|c| c.e_velocity_mm_s),
-            flow_hundredths: p.machine.speed.max_flow_hundredths,
+            max_flow_milli: p.machine.speed.max_flow_milli,
             wall_limits: p.machine.speed.overhang_wall_mm_s.map(|free| {
                 let v = p.machine.speed;
                 WallLimits {
-                    normal: [v.wall_mm_s, v.inner_wall_mm_s.unwrap_or(v.wall_mm_s)],
+                    outer: v.wall_mm_s,
+                    inner: v.inner_wall_mm_s,
                     bands: v.overhang_bands_mm_s,
                     unsupported: free,
                     bridge: v.bridge_mm_s,
@@ -75,7 +77,7 @@ impl Stage for Audit {
         format!(
             "{:?} bead · XYZ velocity · {:.2} mm³/s · cumulative E",
             self.shape,
-            f64::from(self.flow_hundredths) / 100.
+            f64::from(self.max_flow_milli) / 1000.
         )
     }
 
@@ -89,9 +91,9 @@ impl Stage for Audit {
         }
         let exact_paths = matches!(**fits, Some(crate::fitted::Fits::Exact(_)));
         let mut errors = Checks::default();
-        let filament_area = PI * (f64::from(self.material.filament_diameter_um) / 2000.).powi(2);
+        let filament_area = PI * (f64::from(self.material.filament_diameter_nm) / 2e6).powi(2);
         let multiplier = self.material.multiplier();
-        let max_flow = f64::from(self.flow_hundredths) / 100.;
+        let max_flow = f64::from(self.max_flow_milli) / 1000.;
         let mut discrepancy = 0_f64;
         // Find spatial instructions directly from parsed axis words. Do not
         // trust a move-to-line map or the command builder's E-only indices.
@@ -145,16 +147,16 @@ impl Stage for Audit {
                     (MoveKind::Wall { depth } | MoveKind::OverhangWall { depth, .. }, Some(v))
                         if m.layer.0 > 0 =>
                     {
-                        wall.band.request(
-                            v.normal[usize::from(depth > 0)],
-                            v.bands,
-                            v.unsupported,
-                            v.bridge,
-                        )
+                        // The flow of a wall without a speed of its own is checked below.
+                        let normal = match depth {
+                            0 => v.outer.mm_s(),
+                            _ => Some(v.inner.or(v.outer)).filter(|&v| v > 0.).unwrap_or(f64::INFINITY),
+                        };
+                        wall.band.request(normal, v.bands, v.unsupported, v.bridge)
                     }
-                    _ => 0,
+                    _ => 0.,
                 };
-                if speed > f64::from(limit) + 1e-8 {
+                if speed > limit + 1e-8 {
                     errors.note(line, Severity::Error, "Overhang wall exceeds its feed limit");
                 }
             }

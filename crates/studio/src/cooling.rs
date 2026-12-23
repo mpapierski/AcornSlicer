@@ -15,8 +15,8 @@ use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
-    /// `slow_down_layer_time`, in seconds.
-    pub layer_time: f32,
+    /// `slow_down_layer_time`, in seconds. None without `slow_down_for_layer_cooling`.
+    pub layer_time: Option<f32>,
     /// `slow_down_min_speed`, in mm/s. Zero for any.
     pub slowest: f32,
     /// `overhang_fan_threshold`, with `enable_overhang_bridge_fan`: the fan turns up for paths
@@ -413,6 +413,7 @@ impl Settings {
     fn slow_down(&self, lines: &mut [Timed]) -> f32 {
         let Self { layer_time, slowest, .. } = *self;
         let total: f32 = lines.iter().map(|line| line.time).sum();
+        let Some(layer_time) = layer_time else { return total };
         let longest = |line: &Timed| if line.adjustable() { line.longest } else { line.time };
         let endless = lines.iter().any(|line| longest(line) == f32::MAX);
         let most = if endless { f32::MAX } else { lines.iter().map(longest).sum() };
@@ -615,7 +616,7 @@ mod tests {
     #[test]
     fn the_fan_turns_up_from_the_threshold() {
         let up = |overhang_fan, pace, overhang, outer| {
-            Settings { layer_time: 4., slowest: 20., overhang_fan }.turns_fan_up(pace, overhang, outer)
+            Settings { layer_time: Some(4.), slowest: 20., overhang_fan }.turns_fan_up(pace, overhang, outer)
         };
         for pace in [Pace::Adjustable, Pace::Fixed, Pace::Marked] {
             assert!(up(Some(3), pace, 3, false));

@@ -79,9 +79,16 @@ file again.
   beds, the smaller bed of a print by objects, with a skirt or with supports,
   `best_object_pos`, and the turning of long parts for a printer that moves
   the bed in Y. More parts go on our own grid.
-- **Stock infill.** The processes that come with Studio have a grid at 45°.
-  We import them as lines along the axes, which is what the fixtures have.
-  **Infill pattern** and **Infill direction** give Studio's own.
+- **Stock infill.** Most processes that come with Studio have a grid at 45°.
+  We import that pair as lines along the axes, which is what the fixtures have.
+  **Infill pattern** and **Infill direction** give Studio's own. Any other
+  pattern or direction is imported as it is, such as the gyroids at 45° of the
+  High Quality processes.
+- **Finer numbers.** Studio computes with whatever a preset says. We keep
+  speeds and flows in thousandths, densities in hundredths of a percent, the
+  diameter of the filament in nanometres, lengths in micrometres and
+  directions in whole degrees. The diagnostics of a preset name each value that
+  is finer than that, and what we use for it.
 
 ## What Studio does by accident
 
@@ -141,18 +148,41 @@ and a wall resolution of 1 µm or less. `supports()` in
 `crates/slicer/src/native.rs` decides that.
 
 Settings that the ports do not cover, such as other seams, keep our own
-algorithms for the whole plate. Of some settings below the import only says
-that they are unsupported, and the slice goes on without them: an imported
-honeycomb prints as lines. These parts of Studio have no port:
+algorithms for the whole plate.
 
-- Arachne walls, supports, several materials, painted parts, negative
-  volumes, spiral vase, fuzzy skin and scarf seams
-- Seams other than aligned, wall orders other than inner first
-- Infill patterns other than lines, zig-zag, grid, gyroid, monotonic and
-  concentric, and infill with several lines side by side or combined over layers
-- Brims other than automatic
-- An overhang speed of 0, for which Studio goes as fast as the filament flows
-- Cooling that slows all walls alike
+The settings of presets in this table have no port. The slice goes on without
+them, and an imported honeycomb prints as lines. The diagnostics of the preset
+then name the key and its value, unless that value changes nothing in Studio
+either. `UNPORTED` in `crates/profiles/src/import/decode.rs` has the values that
+change nothing.
+
+| Part of Studio | Settings |
+|---|---|
+| Arachne walls | `wall_generator` |
+| Order of walls and infill | `wall_sequence`, `is_infill_first`, `print_sequence` |
+| Shape of walls | `alternate_extra_wall`, `precise_outer_wall`, `reduce_crossing_wall`, `fuzzy_skin`, `interlocking_beam` |
+| Holes and size | `counterbore_hole_bridging`, `enable_circle_compensation`, `xy_hole_compensation`, `xy_contour_compensation`, `filament_shrink` |
+| Slices | `slicing_mode`, `spiral_mode` |
+| Supports, rafts and skirts | `enable_support`, `raft_layers`, `skirt_loops`, `draft_shield` |
+| Brims other than automatic | `brim_type` |
+| Scarf seams | `seam_slope_type`, `filament_scarf_seam_type` |
+| Patterns other than zig-zag, monotonic for surfaces, monotonic lines for tops, grid and gyroid for sparse infill | `sparse_infill_pattern`, `internal_solid_infill_pattern`, `top_surface_pattern`, `bottom_surface_pattern`, `sub_top_surface_pattern` |
+| Lines of infill | `fill_multiline`, `infill_combination`, `conformal_infill`, `periodic_modifier`, `monotonic_travel_into_wall`, `top_surface_density`, `bottom_surface_density`, an `infill_wall_overlap` in millimetres |
+| Ironing | `ironing_type` |
+| Flow | `print_flow_ratio`, `initial_layer_flow_ratio`, `top_solid_infill_flow_ratio`, `filament_velocity_adaptation_factor` |
+| Speeds | `enable_height_slowdown`, `small_perimeter_threshold`, `z_direction_outwall_speed_continuous`, `travel_speed_z`, `role_base_wipe_speed`, `machine_min_extruding_rate`, `machine_min_travel_rate` |
+| Speeds of 0 | `initial_layer_speed`, `initial_layer_infill_speed`, `overhang_totally_speed`, `filament_retraction_speed` |
+| Cooling | `cooling_slowdown_logic`, `no_slow_down_for_cooling_on_outwalls`, `overhang_threshold_participating_cooling`, `aux_fan_independent_control`, `sync_auxiliary_fan_to_second_fan` |
+| Filament after a retraction | `retract_restart_extra`, `filament_retract_restart_extra` |
+| Listing | `enable_arc_fitting`, `use_relative_e_distances`, `silent_mode`, `farthest_point_timelapse` |
+
+A preset with a speed of 0 for outer walls, sparse infill, solid infill,
+vertical shells, bridges or travel is not loaded at all.
+
+These parts of Studio have no port, either:
+
+- Several materials, painted parts and negative volumes
+- Seams other than aligned
 - Times for the silent mode, for several nozzles, for flavours other than
   Marlin and for `;VG1`, the moves in the filament change of newer printers
   such as the P2S

@@ -5,7 +5,7 @@ use super::route::{Ordered, Strokes, speeds};
 use crate::kinematics::Feeds;
 use crate::machine::{ExtrusionSettings, FilamentMapping, FlowDemand, Rate, SpeedPlan};
 use crate::cooling::Seconds;
-use crate::{SlowdownSettings, SpeedSettings};
+use crate::{SlowdownSettings, Speed, SpeedSettings};
 use pipeline::{Artifact, Node, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -89,7 +89,10 @@ pub(crate) struct Paced {
 /// `CoolingBuffer`, and the lines of `GCodeWriter`.
 #[derive(Hash)]
 struct Cool {
-    slowdown: SlowdownSettings,
+    /// Layers that take less slow down. None slows none down.
+    layer_ms: Option<u32>,
+    /// None is for any speed.
+    slowest: Option<Speed>,
     overhang_fan: Option<u8>,
     extrusion: ExtrusionSettings,
 }
@@ -107,19 +110,17 @@ impl Stage for Cool {
     type Output = Paced;
     const NAME: &'static str = "Layer G-code";
     fn settings(&self) -> String {
-        let SlowdownSettings { min_layer_ms, min_print_mm_s, .. } = self.slowdown;
-        format!(
-            "Layers under {} s slow down to {min_print_mm_s} mm/s, the fastest paths first",
-            f64::from(min_layer_ms) / 1000.
-        )
+        let Some(ms) = self.layer_ms else { return "Without slowdown".into() };
+        let to = self.slowest.map_or(String::new(), |speed| format!(" to {speed} mm/s"));
+        format!("Layers under {} s slow down{to}, the fastest paths first", f64::from(ms) / 1000.)
     }
     fn run(&self, (layer, start): &Self::Input) -> Result<Paced> {
         let settings = cooling::Settings {
-            layer_time: self.slowdown.min_layer_ms as f32 / 1000.,
-            slowest: self.slowdown.min_print_mm_s as f32,
+            layer_time: self.layer_ms.map(|ms| ms as f32 / 1000.),
+            slowest: self.slowest.map_or(0., Speed::mm_s) as f32,
             overhang_fan: self.overhang_fan,
         };
-        let filament = FilamentMapping::new(self.extrusion.filament_diameter_um)?
+        let filament = FilamentMapping::new(self.extrusion.filament_diameter_nm)?
             .length_mm(self.extrusion.multiplier());
         let mut speeds = layer.speeds.0.iter();
         let mut commands = layer.commands.to_vec();
@@ -179,7 +180,7 @@ pub(crate) struct Paces {
 
 impl Pace {
     pub(crate) fn build(self, layers: &Port<Vec<Artifact<Ordered>>>, script: &Port<Script>) -> Paces {
-        let start = Nozzle { editor: Editor::new(self.speed.travel_mm_s.into()), speed: 0. };
+        let start = Nozzle { editor: Editor::new(self.speed.travel_mm_s.mm_s()), speed: 0. };
         let speeds = layers
             .zip(script)
             .derive("Paths of the script", |(layers, script)| {
@@ -191,6 +192,7 @@ impl Pace {
                 script.layers.iter().map(strung).collect::<Vec<_>>()
             })
             .map_items(PathSpeeds(speeds(&self.speed)));
+        let slows = self.slowdown.enabled;
         let layers = script
             .zip(&speeds)
             .derive("Script with speeds", |(script, speeds)| {
@@ -202,7 +204,8 @@ impl Pace {
             .scan_items(
                 start,
                 Cool {
-                    slowdown: self.slowdown,
+                    layer_ms: slows.then_some(self.slowdown.min_layer_ms),
+                    slowest: self.slowdown.min_print_mm_s.filter(|_| slows),
                     overhang_fan: self.overhang_fan,
                     extrusion: self.extrusion,
                 },
@@ -240,11 +243,11 @@ impl Stage for MoveRates {
             return Err("Speeds do not cover every move".into());
         }
         let rate = |(d, pace): (&FlowDemand, &Option<u32>)| {
-            let requested = f64::from(self.0.requested(d));
+            let requested = self.0.requested(d);
             let of = |&i: &u32| speeds.0.get(i as usize).copied().ok_or("Missing speed of a path");
             let actual_mm_s = pace.as_ref().map_or(Ok(requested), of)?;
             Ok(Rate {
-                requested_mm_s: actual_mm_s.max(requested).round() as u32,
+                requested_mm_s: actual_mm_s.max(requested),
                 actual_mm_s,
                 flow_mm3_s: actual_mm_s * d.area_mm2,
             })

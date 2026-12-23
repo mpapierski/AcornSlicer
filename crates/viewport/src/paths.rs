@@ -431,7 +431,7 @@ impl Motion {
     ) -> Option<VertexChunks> {
         let peaks = &report.run.value;
         let machine = &report.machine;
-        let scale = machine.kinematics.max_requested_mm_s as f64;
+        let scale = machine.kinematics.totals.requested_mm_s;
         let mut metrics = Vec::with_capacity(machine.speed.len());
         for (i, motion) in machine.kinematics.moves.iter().enumerate() {
             let rate = machine.speed[i];
@@ -440,7 +440,7 @@ impl Motion {
                 return None;
             }
             metrics.push([
-                encode(rate.requested_mm_s as f64, scale),
+                encode(rate.requested_mm_s, scale),
                 encode(deposit.length_mm / motion.seconds, scale),
                 encode(deposit.volume_mm3 / motion.seconds, peaks.peak_flow_mm3_s),
                 // A single filament area cancels in the ratio. Changing

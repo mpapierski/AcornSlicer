@@ -1,5 +1,7 @@
 use mesh::{Mesh, Plate};
-use slicer::{LayerId, Overrides, Planning, Report, Slicer, SupportSettings, WarningKind};
+use slicer::{
+    LayerId, Overrides, OwnSpeed, Planning, Report, Slicer, Speed, SupportSettings, WarningKind,
+};
 use std::sync::atomic::AtomicBool;
 
 fn combined(parts: impl IntoIterator<Item = Mesh>) -> Mesh {
@@ -165,7 +167,7 @@ fn support_reuses_local_geometry_and_rechecks_only_affected_parts() {
     assert_eq!(computed(&r, 0) + computed(&r, 1), 0);
     assert_eq!(r.run.stats(&r.plan.validation.node).computed, 1);
     p.get_mut(a).unwrap().offset[0] += 1.;
-    options.machine.speed.wall_mm_s += 5;
+    options.machine.speed.wall_mm_s = Speed::new(50);
     let r = preview(&p, options, Default::default());
     assert_eq!(computed(&r, 0) + computed(&r, 1), 0);
     let r = preview(
@@ -213,7 +215,7 @@ fn overhang_speed_uses_direct_contact_and_reuses_geometry_across_feed_changes() 
         s.slice(plan, &AtomicBool::new(false)).unwrap()
     };
     let normal = preview(&p, None, slicer::Seam::Rear);
-    let limited = preview(&p, Some(10), slicer::Seam::Rear);
+    let limited = preview(&p, Some(Speed::new(10)), slicer::Seam::Rear);
     let moves = limited.run.output(&limited.plan.overhangs).unwrap();
     assert_eq!(moves.len(), 19);
     assert_eq!(limited.flow_audit().unwrap().overhang_walls, 19);
@@ -230,14 +232,14 @@ fn overhang_speed_uses_direct_contact_and_reuses_geometry_across_feed_changes() 
         let prior = normal.machine.speed[i].requested_mm_s;
         if moves.iter().any(|w| w.index == i) {
             assert!(limited.machine.print.moves[i].layer.0 > 0);
-            assert_eq!(rate.requested_mm_s, 10);
+            assert_eq!(rate.requested_mm_s, 10.);
             assert!(limited.machine.kinematics.moves[i].feed_mm_s <= 10.);
-            assert!(prior > 10);
+            assert!(prior > 10.);
         } else {
             assert_eq!(rate.requested_mm_s, prior);
         }
     }
-    let slower = preview(&p, Some(8), slicer::Seam::Rear);
+    let slower = preview(&p, Some(Speed::new(8)), slicer::Seam::Rear);
     let branch = &slower.plan.branches[0];
     for node in [
         &branch.cut.node,
@@ -252,16 +254,16 @@ fn overhang_speed_uses_direct_contact_and_reuses_geometry_across_feed_changes() 
     assert!(
         moves
             .iter()
-            .all(|w| slower.machine.speed[w.index].requested_mm_s == 8)
+            .all(|w| slower.machine.speed[w.index].requested_mm_s == 8.)
     );
-    let faster = preview(&p, Some(100), slicer::Seam::Rear);
+    let faster = preview(&p, Some(Speed::new(100)), slicer::Seam::Rear);
     assert_eq!(
         normal.machine.speed.fingerprint(),
         faster.machine.speed.fingerprint()
     );
     p.get_mut(id).unwrap().offset[0] += 1.235;
     p.duplicate(id).unwrap();
-    let other = preview(&p, Some(10), slicer::Seam::Front);
+    let other = preview(&p, Some(Speed::new(10)), slicer::Seam::Front);
     assert_eq!(other.flow_audit().unwrap().overhang_walls, 38);
     assert!(other.flow_audit().unwrap().issues.is_empty());
     for b in &other.plan.branches {
@@ -284,14 +286,14 @@ fn straight_wall_gaps_keep_their_landings_and_reuse_local_classification() {
         Mesh::cuboid([0., 0., 3.], [34., 15., 5.]),
     ]));
     let slicer = Slicer::default();
-    let preview = |plate: &Plate, bands: [u32; 4], bridge| {
+    let preview = |plate: &Plate, bands: [u32; 4], bridge: u32| {
         let mut o = settings();
         let speeds = &mut o.machine.speed;
-        speeds.wall_mm_s = 200;
-        speeds.inner_wall_mm_s = Some(300);
-        speeds.overhang_wall_mm_s = Some(10);
-        speeds.bridge_mm_s = bridge;
-        speeds.overhang_bands_mm_s = bands;
+        speeds.wall_mm_s = Speed::new(200);
+        speeds.inner_wall_mm_s = OwnSpeed::At(Speed::new(300));
+        speeds.overhang_wall_mm_s = Some(Speed::new(10));
+        speeds.bridge_mm_s = Speed::new(bridge);
+        speeds.overhang_bands_mm_s = bands.map(Speed::new);
         let plan = slicer
             .plan_with(
                 plate,
@@ -318,7 +320,7 @@ fn straight_wall_gaps_keep_their_landings_and_reuse_local_classification() {
     assert_eq!(spans.len(), 4);
     for w in &spans {
         assert_eq!(r.machine.print.moves[w.index].layer, LayerId(15));
-        assert_eq!(r.machine.speed[w.index].requested_mm_s, 50);
+        assert_eq!(r.machine.speed[w.index].requested_mm_s, 50.);
         assert!((9.4..9.8).contains(&r.machine.extrusion.deposits[w.index].length_mm));
     }
     let slower = preview(&p, [0, 20, 15, 10], 35);
@@ -336,7 +338,7 @@ fn straight_wall_gaps_keep_their_landings_and_reuse_local_classification() {
     assert!(
         spans
             .iter()
-            .all(|w| slower.machine.speed[w.index].requested_mm_s == 35)
+            .all(|w| slower.machine.speed[w.index].requested_mm_s == 35.)
     );
     assert!(changes.iter().any(|w| matches!(w.band, WallBand::Partial(_))
         && slower.machine.speed[w.index].requested_mm_s < r.machine.speed[w.index].requested_mm_s));
@@ -356,21 +358,24 @@ fn straight_wall_gaps_keep_their_landings_and_reuse_local_classification() {
 
 #[test]
 fn partial_wall_interpolation_inherits_zero_and_only_reduces_the_request() {
-    let rate = |d, normal| slicer::WallBand::Partial(d).request(normal, [0, 50, 30, 10], 10, 50);
-    assert_eq!(rate(1000, 200), 200);
-    assert_eq!(rate(1500, 200), 125);
-    assert_eq!(rate(2500, 200), 40);
-    assert_eq!(rate(3500, 200), 20);
-    assert_eq!(rate(4000, 200), 10);
-    assert_eq!(rate(2000, 20), 20);
-    assert_eq!(rate(4000, 5), 5);
+    let bands = [0, 50, 30, 10].map(Speed::new);
+    let rate = |d, normal| {
+        slicer::WallBand::Partial(d).request(normal, bands, Speed::new(10), Speed::new(50))
+    };
+    assert_eq!(rate(1000, 200.), 200.);
+    assert_eq!(rate(1500, 200.), 125.);
+    assert_eq!(rate(2500, 200.), 40.);
+    assert_eq!(rate(3500, 200.), 20.);
+    assert_eq!(rate(4000, 200.), 10.);
+    assert_eq!(rate(2000, 20.), 20.);
+    assert_eq!(rate(4000, 5.), 5.);
 }
 
 #[test]
 fn slope_changes_only_the_advancing_long_wall_rate() {
     // All six prisms have the same cross-section. Each layer shifts by a
     // different amount in X. Recover the long sides directly in print order.
-    let mut previous = 201;
+    let mut previous = 201.;
     for step in [0.06, 0.13, 0.19, 0.26, 0.36, 0.48] {
         let mut ramp = Mesh::cuboid([0.; 3], [10., 15., 4.]);
         for v in &mut ramp.positions {
@@ -382,9 +387,9 @@ fn slope_changes_only_the_advancing_long_wall_rate() {
         o.widths.outer_um = 420;
         o.widths.inner_um = 450;
         o.bridges.nozzle_um = 400;
-        o.machine.speed.wall_mm_s = 200;
-        o.machine.speed.overhang_wall_mm_s = Some(10);
-        o.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10];
+        o.machine.speed.wall_mm_s = Speed::new(200);
+        o.machine.speed.overhang_wall_mm_s = Some(Speed::new(10));
+        o.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10].map(Speed::new);
         let plan = s.plan_with(&p, Default::default(), Default::default(), &Default::default(), o);
         let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
         let mut sides: Vec<_> = r
@@ -400,17 +405,17 @@ fn slope_changes_only_the_advancing_long_wall_rate() {
             })
             .map(|(i, (_, m))| (m.to[0], r.machine.speed[i].requested_mm_s))
             .collect();
-        sides.sort_unstable();
+        sides.sort_unstable_by_key(|&(x, _)| x);
         assert_eq!(sides.len(), 2);
         let [retreat, advance] = [sides[0].1, sides[1].1];
-        assert_eq!(retreat, 200);
+        assert_eq!(retreat, 200.);
         assert!(advance <= previous);
         match step {
-            x if x < 0.1 => assert!(advance > 150),
-            x if x < 0.15 => assert!((51..100).contains(&advance)),
-            x if x < 0.2 => assert!((31..50).contains(&advance)),
-            x if x < 0.3 => assert!((11..30).contains(&advance)),
-            _ => assert_eq!(advance, 10),
+            x if x < 0.1 => assert!(advance > 150.),
+            x if x < 0.15 => assert!((51. ..100.).contains(&advance)),
+            x if x < 0.2 => assert!((31. ..50.).contains(&advance)),
+            x if x < 0.3 => assert!((11. ..30.).contains(&advance)),
+            _ => assert_eq!(advance, 10.),
         }
         previous = advance;
     }
@@ -493,8 +498,8 @@ fn classic_overhangs_use_nozzle_reach_before_speed_and_actual_beads_after_seams(
     let area = BeadShape::Rounded.area_mm2(450, 200).unwrap();
     verify(&base, 450, area);
     // Feed controls and placement have no effect on local bead identity.
-    o.machine.speed.overhang_wall_mm_s = Some(10);
-    o.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10];
+    o.machine.speed.overhang_wall_mm_s = Some(Speed::new(10));
+    o.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10].map(Speed::new);
     let id = p.objects()[0].id;
     p.get_mut(id).unwrap().offset[0] += 2.;
     let slowed = preview(&p, o);

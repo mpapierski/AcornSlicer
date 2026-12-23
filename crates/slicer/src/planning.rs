@@ -66,6 +66,8 @@ pub struct LineWidths {
     pub first_fill_um: Option<u32>,
     pub outer_um: u32,
     pub inner_um: u32,
+    /// The preset leaves the width of inner walls open, and `inner_um` is that of all lines.
+    pub inner_unset: bool,
     pub solid_um: u32,
     pub top_um: u32,
     pub sparse_um: u32,
@@ -79,6 +81,7 @@ impl Default for LineWidths {
             first_fill_um: None,
             outer_um: width,
             inner_um: width,
+            inner_unset: false,
             solid_um: width,
             top_um: width,
             sparse_um: width,

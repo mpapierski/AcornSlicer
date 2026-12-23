@@ -2,7 +2,7 @@
 use mesh::{Mesh, Plate};
 use slicer::{
     BeadShape, ClassicSettings, Density, Fill, LayerId, LineWidths, LocalPath, MoveKind, OptionKey,
-    Planning, Report, Slicer, Strength,
+    Planning, Report, Slicer, Speed, Strength,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -625,7 +625,7 @@ fn loop_direction_changes_deposits_but_reuses_contours_and_gap_coverage() {
 fn small_loops_and_optional_single_tracks_are_distinct_from_gap_fill() {
     let s = Slicer::default();
     let mut options = settings();
-    options.machine.speed.gap_mm_s = 0;
+    options.machine.speed.gap_mm_s = Speed::new(0);
     let narrow = slice(&s, &block(0.55, 5.), options, 15);
     let wide = slice(&s, &block(0.55, 20.), options, 15);
     for (r, w) in [(&narrow, 379), (&wide, 420)] {
@@ -917,7 +917,7 @@ fn density_filters_and_rates_read_only_the_required_artifacts() {
             assert_eq!(r.run.stats(n).computed, 0, "{}", n.name);
         }
     };
-    p.machine.speed.gap_mm_s = 31;
+    p.machine.speed.gap_mm_s = Speed::new(31);
     let slower = slice(&s, &plate, p, 15);
     reused(&slower);
     assert_ne!(first.gcode.fingerprint(), slower.gcode.fingerprint());
@@ -1086,7 +1086,7 @@ fn narrow_gaps_use_positive_spacing_and_leave_fixed_width_validation_intact() {
     let mut p = settings();
     let s = Slicer::default();
     let plate = block(0.92, 12.);
-    p.machine.speed.gap_mm_s = 47;
+    p.machine.speed.gap_mm_s = Speed::new(47);
     let r = slice(&s, &plate, p, 15);
     let (i, m) = r
         .machine
@@ -1106,9 +1106,9 @@ fn narrow_gaps_use_positive_spacing_and_leave_fixed_width_validation_intact() {
     let d = &r.machine.extrusion.deposits[i];
     assert!(pitch > 0.);
     assert!((d.volume_mm3 - pitch * f64::from(m.height_um) * d.length_mm / 1e6).abs() < 1e-10);
-    assert_eq!(r.machine.speed[i].requested_mm_s, 47);
+    assert_eq!(r.machine.speed[i].requested_mm_s, 47.);
     assert_eq!(r.layers[1].gap_paths, 1);
-    p.machine.speed.gap_mm_s = 0;
+    p.machine.speed.gap_mm_s = Speed::new(0);
     let off = slice(&s, &plate, p, 15);
     let b = &off.plan.branches[0];
     assert_eq!(off.run.stats(&b.perimeters.node).computed, 0);

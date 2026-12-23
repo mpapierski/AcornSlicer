@@ -14,6 +14,7 @@ fn rounded() -> Planning {
             solid_um: 420,
             top_um: 420,
             sparse_um: 450,
+            ..Default::default()
         },
         infill_overlap_percent: 15,
         ..Default::default()
@@ -157,7 +158,7 @@ fn changing_overlap_and_flow_obeys_graph_boundaries() {
         c.event(&c.plan.replay.as_ref().unwrap().flow).unwrap().action,
         Action::Computed
     );
-    options.machine.extrusion.filament_diameter_um = 2850;
+    options.machine.extrusion.filament_diameter_nm = 2_850_000;
     let wider = block(&s, options);
     assert_eq!(wider.commands.fingerprint(), c.commands.fingerprint());
     assert_ne!(wider.gcode.fingerprint(), c.gcode.fingerprint());

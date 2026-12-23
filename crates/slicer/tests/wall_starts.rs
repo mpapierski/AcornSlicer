@@ -1,7 +1,7 @@
 use mesh::{Mesh, Plate};
 use slicer::{
     LayerId, LocalPath, MoveKind, OptionKey, Planning, PrintOptions, Report, Routing, Seam, Slicer,
-    Strength, WallBand,
+    Speed, Strength, WallBand,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -103,7 +103,7 @@ fn gap_is_local_to_wall_starts_and_actual_deposits() {
     assert!(r.flow_audit().unwrap().issues.is_empty());
 
     options.planning.routing = Routing::Scanlines;
-    options.planning.machine.speed.wall_mm_s += 5;
+    options.planning.machine.speed.wall_mm_s = Speed::new(50);
     plate.get_mut(id).unwrap().offset[0] += 1.234;
     plate.duplicate(id).unwrap();
     let moved = preview(&s, &plate, options.planning);
@@ -140,10 +140,10 @@ fn clipping_through_a_span_rekeys_its_survivor_and_loses_the_landing() {
     plate.get_mut(id).unwrap().offset = [1.234, 2.345, 0.];
     let s = Slicer::default();
     let mut options = Planning::default();
-    options.machine.speed.wall_mm_s = 200;
-    options.machine.speed.overhang_wall_mm_s = Some(10);
-    options.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10];
-    options.machine.speed.bridge_mm_s = 50;
+    options.machine.speed.wall_mm_s = Speed::new(200);
+    options.machine.speed.overhang_wall_mm_s = Some(Speed::new(10));
+    options.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10].map(Speed::new);
+    options.machine.speed.bridge_mm_s = Speed::new(50);
     let base = preview(&s, &plate, options);
     // Remove the complete left shoulder plus part of the rear span.
     options.seam_gap_um = 13000;
@@ -194,7 +194,7 @@ fn clipping_through_a_span_rekeys_its_survivor_and_loses_the_landing() {
             {
                 let w = changes.iter().find(|w| w.index == index).unwrap();
                 assert_eq!(w.band, WallBand::Unsupported);
-                assert_eq!(r.machine.speed[index].requested_mm_s, 10);
+                assert_eq!(r.machine.speed[index].requested_mm_s, 10.);
                 clipped += 1;
             }
         }

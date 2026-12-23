@@ -1,7 +1,7 @@
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::{
-    Action, Density, Fill, LIFT_UM, LayerId, MoveKind, Planning, Report, Routing, Seam, Sequence, Slicer,
-    Strength, Travel,
+    Action, Density, Fill, LIFT_UM, LayerId, MoveKind, Planning, Report, Routing, Seam, Sequence,
+    Slicer, Speed, Strength, Travel,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::AtomicBool;
@@ -710,8 +710,8 @@ fn aligned_gapped_islands_preserve_wall_bands_and_reuse_order_after_motion_edits
         support_check: Some(Default::default()),
         ..Default::default()
     };
-    options.machine.speed.overhang_wall_mm_s = Some(10);
-    options.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10];
+    options.machine.speed.overhang_wall_mm_s = Some(Speed::new(10));
+    options.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10].map(Speed::new);
     let scan = preview(
         &s,
         &plate,
@@ -807,7 +807,7 @@ fn aligned_gapped_islands_preserve_wall_bands_and_reuse_order_after_motion_edits
     );
     plate.get_mut(id).unwrap().offset[0] += 1.25;
     options.machine.retraction.min_travel_um += 500;
-    options.machine.speed.wall_mm_s += 5;
+    options.machine.speed.wall_mm_s = Speed::new(50);
     options.travel = Travel::Lift;
     let moved = preview(&s, &plate, options);
     assert!(!ran(&moved).contains("Order paths"));

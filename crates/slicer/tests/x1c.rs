@@ -2,7 +2,7 @@
 //! locally installed Bambu Studio release.
 use mesh::{Mesh, Plate};
 use slicer::{
-    Planning, Report, Sequence, Slicer,
+    Planning, Report, Sequence, Slicer, Speed,
     procedures::{FirmwarePolicy, Procedure, Procedures},
     replay::X1cRequirements,
 };
@@ -151,7 +151,7 @@ fn display_tracks_model_time_independently_of_layer_hooks_and_filament_mapping()
         ));
     }
 
-    options.machine.extrusion.filament_diameter_um = 2850;
+    options.machine.extrusion.filament_diameter_nm = 2_850_000;
     let wider = preview(options);
     valid(&wider);
     assert_eq!(wider.x1c_progress().unwrap(), updates);
@@ -165,7 +165,7 @@ fn display_tracks_model_time_independently_of_layer_hooks_and_filament_mapping()
     assert_ne!(base.gcode.fingerprint(), wider.gcode.fingerprint());
 
     options.job.slowdown.min_layer_ms = 120_000;
-    options.job.slowdown.min_print_mm_s = 15;
+    options.job.slowdown.min_print_mm_s = Some(Speed::new(15));
     let slow = preview(options);
     valid(&slow);
     assert_eq!(

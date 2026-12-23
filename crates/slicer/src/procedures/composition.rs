@@ -156,27 +156,32 @@ pub(crate) struct Approach {
     pub lift_um: u32,
     pub retract_um: u32,
     pub retract_mm_s: u32,
-    pub xy_mm_s: u32,
-    pub z_mm_s: u32,
+    pub deretract_mm_s: u32,
+    pub xy_mm_s: crate::Speed,
+    pub z_mm_s: crate::Speed,
     pub build_height_um: u32,
 }
 
 impl Approach {
-    pub const KEYS: [crate::OptionKey; 8] = {
+    pub const KEYS: [crate::OptionKey; 9] = {
         use crate::OptionKey::*;
-        [ApproachLift, RetractDistance, RetractSpeed, TravelSpeed, MaxX, MaxY, MaxZ, BuildHeight]
+        [
+            ApproachLift, RetractDistance, RetractSpeed, DeretractSpeed, TravelSpeed, MaxX, MaxY, MaxZ,
+            BuildHeight,
+        ]
     };
 }
 
 impl From<&crate::Planning> for Approach {
     fn from(p: &crate::Planning) -> Self {
-        let [x, y, z] = p.profile.axes.velocity_mm_s;
+        let [x, y, z] = p.profile.axes.velocity_mm_s.map(crate::Speed::new);
         let r = p.machine.retraction;
         let travel = p.machine.speed.travel_mm_s;
         Self {
             lift_um: p.job.approach.lift_um,
             retract_um: r.distance_um,
             retract_mm_s: if r.distance_um == 0 { 0 } else { r.speed_mm_s },
+            deretract_mm_s: if r.distance_um == 0 { 0 } else { r.deretract_speed() },
             xy_mm_s: travel.min(x).min(y),
             z_mm_s: travel.min(z),
             build_height_um: p.profile.build_height_um,

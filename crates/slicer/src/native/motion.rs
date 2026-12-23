@@ -6,7 +6,7 @@ use crate::commands::{Curve, Notation};
 use crate::{
     AccelerationPlan, AccelerationSettings, DepositPlan, FilamentMove, Gap, HopSettings,
     HopStrategy, Islands, LiftKind, OptionKey, Placement, Planning, Position, RetractionDecision,
-    RetractionPlan, RetractionSettings, Transfer, TransferPlan, WipeMove, WipeSettings,
+    RetractionPlan, RetractionSettings, Speed, Transfer, TransferPlan, WipeMove, WipeSettings,
     machine::xy_um, reads::Reads, transfer::SPIRAL_LEGS,
 };
 use pipeline::{
@@ -229,7 +229,7 @@ struct Travel {
     acceleration: AccelerationSettings,
     /// Largest acceleration of the machine.
     ceiling: u32,
-    speed_mm_s: u32,
+    speed_mm_s: Speed,
     /// From the coordinates of the machine to those of the plate, in micrometres.
     nozzle: [i64; 2],
     /// Corners of the bed for the machine.
@@ -244,20 +244,19 @@ impl Travel {
     fn settings(&self) -> motion::Settings {
         let mm = |um: u32| f64::from(um) / 1000.;
         let bed = self.bed_um.map(|corner| corner.map(|um| um as f64 / 1000.));
-        let speed = f64::from(self.retraction.speed_mm_s);
         let a = self.acceleration;
         motion::Settings {
             nozzle: self.nozzle.map(|um| um as f64 / 1000.),
             retraction: mm(self.retraction.distance_um),
-            retract_speed: speed,
-            unretract_speed: speed,
+            retract_speed: self.retraction.speed_mm_s.into(),
+            unretract_speed: self.retraction.deretract_speed().into(),
             min_travel: mm(self.retraction.min_travel_um),
             on_layer_change: self.retraction.on_layer_change,
             wipe: self.wipe.enabled.then(|| mm(self.wipe.distance_um)),
             before_wipe: f64::from(self.wipe.before_percent) * 0.01,
             hop: mm(self.hop.height_um),
             hop_above: mm(self.hop.above_um),
-            hop_below: if self.hop.below_um == 0 { f64::INFINITY } else { mm(self.hop.below_um) },
+            hop_below: self.hop.below_um.map_or(f64::INFINITY, mm),
             lift: match self.hop.strategy {
                 HopStrategy::Auto => None,
                 HopStrategy::Normal => Some(Lift::Normal),
@@ -266,7 +265,7 @@ impl Travel {
             },
             bed: Some(bed),
             wall_distance: self.wall_distance_um.map(mm),
-            travel_speed: self.speed_mm_s.into(),
+            travel_speed: self.speed_mm_s.mm_s(),
             accelerations: Accelerations {
                 default: a.default,
                 first_layer: a.first,
@@ -623,7 +622,11 @@ impl<'a> Binder<'a> {
         let events = now.filament.iter().map(|&(legs, delta_nm)| FilamentMove {
             before_move: start + legs,
             delta_nm,
-            speed_mm_s: self.settings.speed_mm_s,
+            speed_mm_s: if delta_nm < 0 {
+                self.settings.speed_mm_s
+            } else {
+                self.settings.deretract_speed()
+            },
         });
         self.events.extend(events);
         if now.legs.is_empty() {

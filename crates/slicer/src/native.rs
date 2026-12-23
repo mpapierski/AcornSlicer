@@ -26,7 +26,7 @@ pub(crate) use seams::SeamBranch;
 pub(crate) use surfaces::SurfaceBranch;
 pub(crate) use walls::WallBranch;
 
-use crate::{Heights, Islands, OptionKey, Planning, Strength};
+use crate::{Density, Heights, Islands, OptionKey, Planning, Strength};
 
 /// The islands of a layer, or none above the top of the object.
 type Present = Option<pipeline::Artifact<Islands>>;
@@ -283,7 +283,7 @@ impl Object {
         );
         let seams = SeamBranch::build(mesh, slices, &walls, &places, &lines, widths, reads);
         let standing = brim::standing(mesh, slices);
-        let sparse = strength.density.percent() > 0;
+        let sparse = strength.density > Density::NONE;
         Self { places, islands: slices.outlines.clone(), walls, surfaces, fills, seams, standing, sparse }
     }
 }

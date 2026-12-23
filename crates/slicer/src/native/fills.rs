@@ -4,7 +4,7 @@ use super::{
     Collections, Line, LineRole, Place, SurfaceBranch, Surfaces, WallBranch, Widths, expolygons_bytes, mm,
 };
 use crate::reads::Reads;
-use crate::{BeadShape, Heights, OptionKey, Planning, SparsePattern, Strength, TopPattern};
+use crate::{BeadShape, Density, Heights, OptionKey, Planning, SparsePattern, Strength, TopPattern};
 use pipeline::{Artifact, Boundary, LayerPort, Node, Result, Stage, Window};
 use std::sync::Arc;
 use studio::extrusion::Entity;
@@ -17,7 +17,7 @@ use studio::{Flow, infill_bridges};
 /// gets its `Filling`.
 #[derive(Clone, Copy)]
 pub(super) struct Fillers {
-    density: u8,
+    density: Density,
     pattern: SparsePattern,
     degrees: u16,
     normal_um: u32,
@@ -30,8 +30,7 @@ pub(super) struct Fillers {
 /// Sparse infill of a layer.
 #[derive(Clone, Copy, Hash)]
 struct Sparse {
-    /// Percent.
-    density: u8,
+    density: Density,
     pattern: SparsePattern,
     flow: Flow,
     /// On a usual layer, so that the lines meet on all layers.
@@ -65,11 +64,11 @@ pub(super) struct Filling {
 impl Fillers {
     pub fn new(planning: &Planning, strength: Strength, heights: Heights) -> Self {
         let surfaces = planning.surfaces.expect("supported settings have typed surfaces");
-        let density = strength.density.percent();
+        let density = strength.density;
         Self {
             density,
             // Studio has no other pattern without gaps.
-            pattern: if density < 100 { strength.sparse_pattern } else { SparsePattern::default() },
+            pattern: if density < Density::FULL { strength.sparse_pattern } else { SparsePattern::default() },
             degrees: strength.infill_degrees,
             normal_um: heights.normal_um,
             top: surfaces.top_pattern,
@@ -180,7 +179,7 @@ impl Fillers {
         let named = |wanted, name| if wanted { name } else { "rectilinear" };
         format!(
             "{}% {} · below top {} · top {} · bottom {}",
-            self.density,
+            self.density.percent(),
             match self.pattern {
                 SparsePattern::Rectilinear => "rectilinear",
                 SparsePattern::Grid => "grid",
@@ -205,7 +204,7 @@ impl Filling {
         // An area that the layer does not have needs lines only to complete the table.
         let Some(any) = self.solid.or(self.top).or(sparse) else { return Ok(None) };
         let pattern = SparsePattern::default();
-        let sparse = self.sparse.unwrap_or(Sparse { density: 0, pattern, flow: any, usual: any });
+        let sparse = self.sparse.unwrap_or(Sparse { density: Density::NONE, pattern, flow: any, usual: any });
         let solid = self.solid.unwrap_or(any);
         let or_lines = |wanted, pattern| if wanted { pattern } else { Pattern::Rectilinear };
         let flows = Flows {
@@ -216,7 +215,7 @@ impl Filling {
         };
         let choice = Choice {
             sparse: sparse.pattern(),
-            density: sparse.density.into(),
+            density: sparse.density.percent() as f32,
             solid: Pattern::Rectilinear,
             sub_top: or_lines(self.monotonic_sub_top, Pattern::Monotonic),
             top: match self.top_pattern {

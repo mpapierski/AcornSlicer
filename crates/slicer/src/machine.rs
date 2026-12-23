@@ -14,9 +14,63 @@ pub struct MachineSettings {
     pub retraction: RetractionSettings,
 }
 
+/// A speed in thousandths of mm/s. Presets have no finer ones, so `mm_s()` is exactly the number
+/// that Studio reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Speed(u32);
+
+impl Speed {
+    pub const ZERO: Self = Self(0);
+
+    pub const fn new(mm_s: u32) -> Self {
+        Self(mm_s * 1000)
+    }
+    pub const fn from_thousandths(thousandths: u32) -> Self {
+        Self(thousandths)
+    }
+    pub fn mm_s(self) -> f64 {
+        f64::from(self.0) / 1000.
+    }
+}
+impl std::fmt::Display for Speed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.mm_s().fmt(f)
+    }
+}
+
+/// The speed of paths that may print like others.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OwnSpeed {
+    /// Outer walls for the other walls, and solid infill for top surfaces.
+    #[default]
+    Shared,
+    At(Speed),
+    /// As fast as the filament flows.
+    FlowLimit,
+}
+impl OwnSpeed {
+    /// In mm/s. Zero stands for the limit of the flow, as in Studio.
+    pub(crate) fn or(self, shared: Speed) -> f64 {
+        match self {
+            Self::Shared => shared.mm_s(),
+            Self::At(speed) => speed.mm_s(),
+            Self::FlowLimit => 0.,
+        }
+    }
+    pub(crate) fn set(self) -> Option<Speed> {
+        if let Self::At(speed) = self { Some(speed) } else { None }
+    }
+    fn describe(self, shared: Speed) -> String {
+        match self {
+            Self::FlowLimit => "as the filament flows".into(),
+            _ => self.or(shared).to_string(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct ExtrusionSettings {
-    pub filament_diameter_um: u32,
+    pub filament_diameter_nm: u32,
     /// How much more filament than the paths hold, in ten-thousandths.
     pub multiplier_bp: u32,
 }
@@ -28,7 +82,7 @@ impl ExtrusionSettings {
 impl Default for ExtrusionSettings {
     fn default() -> Self {
         Self {
-            filament_diameter_um: 1750,
+            filament_diameter_nm: 1_750_000,
             multiplier_bp: 10_000,
         }
     }
@@ -36,17 +90,16 @@ impl Default for ExtrusionSettings {
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ShellSpeed {
+    /// Of the speed of solid infill.
     Percent(u32),
-    Absolute(u32),
+    Absolute(Speed),
 }
 impl ShellSpeed {
-    pub fn resolve(self, solid: u32) -> u32 {
+    /// `get_abs_value()`, in mm/s.
+    pub fn resolve(self, solid: Speed) -> f64 {
         match self {
-            Self::Percent(0) => 0,
-            Self::Percent(n) => {
-                ((u64::from(solid) * u64::from(n) + 50) / 100).clamp(1, u32::MAX.into()) as u32
-            }
-            Self::Absolute(n) => n,
+            Self::Percent(n) => solid.mm_s() * f64::from(n) / 100.,
+            Self::Absolute(speed) => speed.mm_s(),
         }
     }
 }
@@ -54,32 +107,32 @@ impl std::fmt::Display for ShellSpeed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Percent(n) => write!(f, "{n}%"),
-            Self::Absolute(n) => write!(f, "{n}"),
+            Self::Absolute(speed) => write!(f, "{speed}"),
         }
     }
 }
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct SpeedSettings {
     pub vertical_shell: ShellSpeed,
-    pub wall_mm_s: u32,
-    pub inner_wall_mm_s: Option<u32>,
-    pub first_layer_mm_s: Option<u32>,
-    pub first_fill_mm_s: Option<u32>,
-    pub infill_mm_s: u32,
+    pub wall_mm_s: Speed,
+    pub inner_wall_mm_s: OwnSpeed,
+    pub first_layer_mm_s: Option<Speed>,
+    pub first_fill_mm_s: Option<Speed>,
+    pub infill_mm_s: Speed,
     /// Zero disables Classic gap fill.
-    pub gap_mm_s: u32,
-    pub skin_mm_s: u32,
-    /// None prints top surfaces like the other skins.
-    pub top_mm_s: Option<u32>,
-    pub bridge_mm_s: u32,
+    pub gap_mm_s: Speed,
+    /// Solid infill, and bottoms above the bed.
+    pub skin_mm_s: Speed,
+    pub top_mm_s: OwnSpeed,
+    pub bridge_mm_s: Speed,
     /// Process speed controls for the four partial overhang bands.
     /// A zero entry inherits the ordinary wall speed.
-    pub overhang_bands_mm_s: [u32; 4],
+    pub overhang_bands_mm_s: [Speed; 4],
     /// No-contact speed. None disables wall slowdown and splitting.
-    pub overhang_wall_mm_s: Option<u32>,
-    pub travel_mm_s: u32,
-    /// Hundredths of a cubic millimetre per second.
-    pub max_flow_hundredths: u32,
+    pub overhang_wall_mm_s: Option<Speed>,
+    pub travel_mm_s: Speed,
+    /// Thousandths of a cubic millimetre per second.
+    pub max_flow_milli: u32,
     /// How fast a wall may speed up after an overhang: thousandths of mm/s for each square
     /// millimetre behind it. Zero changes the speed at once.
     pub smooth_coefficient_milli: u32,
@@ -87,56 +140,60 @@ pub struct SpeedSettings {
 impl Default for SpeedSettings {
     fn default() -> Self {
         Self {
-            wall_mm_s: 45,
-            inner_wall_mm_s: None,
+            wall_mm_s: Speed::new(45),
+            inner_wall_mm_s: OwnSpeed::Shared,
             first_layer_mm_s: None,
             first_fill_mm_s: None,
-            infill_mm_s: 80,
-            gap_mm_s: 80,
-            skin_mm_s: 35,
-            top_mm_s: None,
-            vertical_shell: ShellSpeed::Absolute(28),
-            bridge_mm_s: 25,
+            infill_mm_s: Speed::new(80),
+            gap_mm_s: Speed::new(80),
+            skin_mm_s: Speed::new(35),
+            top_mm_s: OwnSpeed::Shared,
+            vertical_shell: ShellSpeed::Absolute(Speed::new(28)),
+            bridge_mm_s: Speed::new(25),
             overhang_wall_mm_s: None,
-            overhang_bands_mm_s: [0; 4],
-            travel_mm_s: 150,
-            max_flow_hundredths: 1200,
+            overhang_bands_mm_s: [Speed::ZERO; 4],
+            travel_mm_s: Speed::new(150),
+            max_flow_milli: 12_000,
             smooth_coefficient_milli: 0,
         }
     }
 }
 impl SpeedSettings {
-    pub(crate) fn requested(self, d: &FlowDemand) -> u32 {
-        let regular = match d.kind {
-            MoveKind::Travel => return self.travel_mm_s,
-            MoveKind::Wall { depth: 0 } | MoveKind::OverhangWall { depth: 0, .. } => self.wall_mm_s,
-            MoveKind::Wall { .. } | MoveKind::OverhangWall { .. } => {
-                self.inner_wall_mm_s.unwrap_or(self.wall_mm_s)
+    /// In mm/s.
+    pub(crate) fn requested(self, d: &FlowDemand) -> f64 {
+        let mut regular = match d.kind {
+            MoveKind::Travel => return self.travel_mm_s.mm_s(),
+            MoveKind::Wall { depth: 0 } | MoveKind::OverhangWall { depth: 0, .. } => {
+                self.wall_mm_s.mm_s()
             }
-            MoveKind::Line(Fill::Bridge | Fill::InternalBridge) => self.bridge_mm_s,
+            MoveKind::Wall { .. } | MoveKind::OverhangWall { .. } => {
+                self.inner_wall_mm_s.or(self.wall_mm_s)
+            }
+            MoveKind::Line(Fill::Bridge | Fill::InternalBridge) => self.bridge_mm_s.mm_s(),
             // Only used where the first layer has no speed of its own.
-            MoveKind::Line(Fill::Brim) => self.wall_mm_s,
-            MoveKind::Line(Fill::Gap) => self.gap_mm_s,
-            MoveKind::Line(Fill::ThinWall) => self.wall_mm_s,
-            MoveKind::Line(Fill::Sparse) => self.infill_mm_s,
-            MoveKind::Line(Fill::Top) => self.top_mm_s.unwrap_or(self.skin_mm_s),
-            MoveKind::Line(Fill::Bottom | Fill::Solid) => self.skin_mm_s,
+            MoveKind::Line(Fill::Brim) => self.wall_mm_s.mm_s(),
+            MoveKind::Line(Fill::Gap) => self.gap_mm_s.mm_s(),
+            MoveKind::Line(Fill::ThinWall) => self.wall_mm_s.mm_s(),
+            MoveKind::Line(Fill::Sparse) => self.infill_mm_s.mm_s(),
+            MoveKind::Line(Fill::Top) => self.top_mm_s.or(self.skin_mm_s),
+            MoveKind::Line(Fill::Bottom | Fill::Solid) => self.skin_mm_s.mm_s(),
             MoveKind::Line(Fill::VerticalShell) => self.vertical_shell.resolve(self.skin_mm_s),
-            MoveKind::Line(Fill::FloatingShell) => self.bridge_mm_s,
+            MoveKind::Line(Fill::FloatingShell) => self.bridge_mm_s.mm_s(),
         };
-        if !d.first_layer {
-            return regular;
+        if regular == 0. {
+            regular = self.max_flow_mm3_s() / d.area_mm2;
         }
         // Only bottom surfaces touching the bed get the faster fill setting.
-        if d.kind == MoveKind::Line(Fill::Bottom) {
-            self.first_fill_mm_s.or(self.first_layer_mm_s).unwrap_or(regular)
-        } else {
-            self.first_layer_mm_s.unwrap_or(regular)
-        }
+        let first = match d.kind {
+            _ if !d.first_layer => None,
+            MoveKind::Line(Fill::Bottom) => self.first_fill_mm_s.or(self.first_layer_mm_s),
+            _ => self.first_layer_mm_s,
+        };
+        first.map_or(regular, Speed::mm_s)
     }
 
     pub fn max_flow_mm3_s(self) -> f64 {
-        self.max_flow_hundredths as f64 / 100.
+        f64::from(self.max_flow_milli) / 1000.
     }
 }
 
@@ -149,6 +206,14 @@ pub struct RetractionSettings {
     /// Retract across a change in print Z even for a short or pure Z move.
     pub on_layer_change: bool,
     pub speed_mm_s: u32,
+    /// How fast the filament comes back. None is as fast as it was pulled.
+    pub deretract_mm_s: Option<u32>,
+}
+impl RetractionSettings {
+    /// `deretract_speed()`
+    pub fn deretract_speed(&self) -> u32 {
+        self.deretract_mm_s.unwrap_or(self.speed_mm_s)
+    }
 }
 impl Default for RetractionSettings {
     fn default() -> Self {
@@ -157,6 +222,7 @@ impl Default for RetractionSettings {
             min_travel_um: 2000,
             on_layer_change: false,
             speed_mm_s: 30,
+            deretract_mm_s: None,
         }
     }
 }
@@ -338,13 +404,12 @@ pub struct FilamentMapping {
     area_mm2: f64,
 }
 impl FilamentMapping {
-    pub fn new(diameter_um: u32) -> Result<Self> {
-        if diameter_um == 0 {
+    pub fn new(diameter_nm: u32) -> Result<Self> {
+        if diameter_nm == 0 {
             return Err("Filament diameter must be positive".into());
         }
-        Ok(Self {
-            area_mm2: std::f64::consts::PI * (diameter_um as f64 / 2000.).powi(2),
-        })
+        let radius_mm = f64::from(diameter_nm) / 1e6 / 2.;
+        Ok(Self { area_mm2: std::f64::consts::PI * radius_mm.powi(2) })
     }
 
     pub fn length_mm(self, volume_mm3: f64) -> f64 {
@@ -379,17 +444,17 @@ impl Hash for FilamentUsage {
 
 #[derive(Hash)]
 pub(crate) struct MapFilament {
-    pub diameter_um: u32,
+    pub diameter_nm: u32,
 }
 impl Stage for MapFilament {
     type Input = VolumeStats;
     type Output = FilamentPlan;
     const NAME: &'static str = "Filament";
     fn settings(&self) -> String {
-        format!("Ø {} mm · volume to linear E", self.diameter_um as f64 / 1000.)
+        format!("Ø {} mm · volume to linear E", f64::from(self.diameter_nm) / 1e6)
     }
     fn run(&self, volumes: &VolumeStats) -> Result<FilamentPlan> {
-        let mapping = FilamentMapping::new(self.diameter_um)?;
+        let mapping = FilamentMapping::new(self.diameter_nm)?;
         Ok(FilamentPlan {
             mapping: Artifact::new(mapping),
             usage: Artifact::new(FilamentUsage {
@@ -410,14 +475,14 @@ pub(crate) fn xy_um(from: Position, to: Position) -> f64 {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Rate {
-    pub requested_mm_s: u32,
+    pub requested_mm_s: f64,
     /// After volumetric flow or coordinated wipe limiting. Motion::feed_mm_s also applies axis and cooling limits.
     pub actual_mm_s: f64,
     pub flow_mm3_s: f64,
 }
 impl Hash for Rate {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.requested_mm_s.hash(h);
+        self.requested_mm_s.to_bits().hash(h);
         self.actual_mm_s.to_bits().hash(h);
         self.flow_mm3_s.to_bits().hash(h);
     }
@@ -428,21 +493,22 @@ impl Stage for SpeedSettings {
     type Input = Vec<FlowDemand>;
     type Output = SpeedPlan;
     const NAME: &'static str = "Speed";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        let auto = |speed: Option<u32>| speed.map_or_else(|| "auto".to_owned(), |v| v.to_string());
+        let auto = |speed: Option<Speed>| speed.map_or_else(|| "auto".to_owned(), |v| v.to_string());
         format!(
-            "First layer {} · first bottom {} · outer {} · inner {} · infill {} · gaps {} · skins {} · top {} · vertical shells {} · bridges {} · wall bands {:?} · unsupported walls {} · travel {} mm/s · max {} mm³/s",
+            "First layer {} · first bottom {} · outer {} · inner {} · infill {} · gaps {} · skins {} · top {} · vertical shells {} · bridges {} · wall bands {} · unsupported walls {} · travel {} mm/s · max {} mm³/s",
             auto(self.first_layer_mm_s),
             auto(self.first_fill_mm_s),
             self.wall_mm_s,
-            self.inner_wall_mm_s.unwrap_or(self.wall_mm_s),
+            self.inner_wall_mm_s.describe(self.wall_mm_s),
             self.infill_mm_s,
             self.gap_mm_s,
             self.skin_mm_s,
-            self.top_mm_s.unwrap_or(self.skin_mm_s),
+            self.top_mm_s.describe(self.skin_mm_s),
             self.vertical_shell,
             self.bridge_mm_s,
-            self.overhang_bands_mm_s,
+            self.overhang_bands_mm_s.map(|speed| speed.to_string()).join("/"),
             self.overhang_wall_mm_s
                 .map_or_else(|| "off".to_owned(), |v| v.to_string()),
             self.travel_mm_s,
@@ -469,6 +535,7 @@ impl Stage for FeatureRates {
     );
     type Output = SpeedPlan;
     const NAME: &'static str = SpeedSettings::NAME;
+    const VERSION: u32 = SpeedSettings::VERSION;
     fn settings(&self) -> String {
         self.0.settings()
     }
@@ -517,22 +584,18 @@ fn slow_links(rates: &mut SpeedPlan, demand: &[FlowDemand], links: &[usize]) -> 
 
 impl SpeedSettings {
     fn rates(&self, demand: &[FlowDemand], overhangs: &[crate::WallChange]) -> Result<SpeedPlan> {
-        if [
+        let speeds = [
             self.wall_mm_s,
-            self.inner_wall_mm_s.unwrap_or(self.wall_mm_s),
             self.first_layer_mm_s.unwrap_or(self.wall_mm_s),
             self.first_fill_mm_s.unwrap_or(self.skin_mm_s),
             self.infill_mm_s,
             self.skin_mm_s,
-            self.top_mm_s.unwrap_or(self.skin_mm_s),
-            self.vertical_shell.resolve(self.skin_mm_s),
             self.bridge_mm_s,
             self.overhang_wall_mm_s.unwrap_or(self.wall_mm_s),
             self.travel_mm_s,
-            self.max_flow_hundredths,
-        ]
-        .contains(&0)
-        {
+        ];
+        let shell = self.vertical_shell.resolve(self.skin_mm_s);
+        if speeds.contains(&Speed::ZERO) || shell == 0. || self.max_flow_milli == 0 {
             return Err("Speeds and maximum volumetric flow must be positive".into());
         }
         let max_flow = self.max_flow_mm3_s();
@@ -541,22 +604,20 @@ impl SpeedSettings {
             .iter()
             .enumerate()
             .map(|(i, d)| {
-                let mut requested_mm_s = self.requested(d);
+                let mut requested = self.requested(d);
                 if let Some(cap) = self.overhang_wall_mm_s
                     && let Some(wall) = walls.next_if(|w| w.index == i)
                 {
-                    requested_mm_s =
-                        wall.band
-                            .request(requested_mm_s, self.overhang_bands_mm_s, cap, self.bridge_mm_s);
+                    requested =
+                        wall.band.request(requested, self.overhang_bands_mm_s, cap, self.bridge_mm_s);
                 }
-                let requested = requested_mm_s as f64;
                 let (actual_mm_s, flow_mm3_s) = if requested * d.area_mm2 > max_flow {
                     (max_flow / d.area_mm2, max_flow)
                 } else {
                     (requested, requested * d.area_mm2)
                 };
                 Rate {
-                    requested_mm_s,
+                    requested_mm_s: requested,
                     actual_mm_s,
                     flow_mm3_s,
                 }
@@ -637,9 +698,10 @@ impl Stage for RetractionSettings {
     const VERSION: u32 = 5;
     fn settings(&self) -> String {
         format!(
-            "{} mm at {} mm/s · min XY {} mm{}",
+            "{} mm at {} mm/s · back at {} mm/s · min XY {} mm{}",
             self.distance_um as f64 / 1000.,
             self.speed_mm_s,
+            self.deretract_speed(),
             self.min_travel_um as f64 / 1000.,
             if self.on_layer_change {
                 " · every layer"
@@ -664,7 +726,8 @@ impl RetractionSettings {
         plan: &crate::TransferPlan,
         skip: impl Fn(&crate::Transfer) -> Result<bool>,
     ) -> Result<RetractionPlan> {
-        if self.distance_um > 0 && self.speed_mm_s == 0 {
+        let speeds = [self.speed_mm_s, self.deretract_speed()];
+        if self.distance_um > 0 && speeds.contains(&0) {
             return Err("Retraction speed must be positive".into());
         }
         if plan.iter().any(|t| t.wipe_count != 0) {
@@ -675,7 +738,7 @@ impl RetractionSettings {
             .iter()
             .map(|t| rules.decide(&t.gap, t.is_top_link(), || skip(t)))
             .collect::<Result<Vec<_>>>()?;
-        crate::transfer::materialize(plan, &choices, self.distance_um, self.speed_mm_s, 0, 0)
+        crate::transfer::materialize(plan, &choices, self.distance_um, speeds, 0, 0)
     }
 }
 

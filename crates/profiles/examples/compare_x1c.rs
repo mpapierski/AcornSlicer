@@ -1323,7 +1323,7 @@ fn main() -> Result<(), String> {
         o.planning.classic = None;
     }
     if env::var_os("SLICER_COMPARE_NO_GAP_FILL").is_some() {
-        o.planning.machine.speed.gap_mm_s = 0;
+        o.planning.machine.speed.gap_mm_s = slicer::Speed::ZERO;
     }
     if env::var_os("SLICER_COMPARE_THIN_WALLS").is_some() {
         let classic = o
@@ -1349,7 +1349,7 @@ fn main() -> Result<(), String> {
         o.planning.detect_floating_vertical_shell = false;
     }
     if env::var_os("SLICER_COMPARE_WHOLE_WALLS").is_some() {
-        o.planning.machine.speed.overhang_bands_mm_s = [0; 4];
+        o.planning.machine.speed.overhang_bands_mm_s = [slicer::Speed::ZERO; 4];
     }
     if env::var_os("SLICER_COMPARE_NO_OVERHANG_SPEED").is_some() {
         o.planning.machine.speed.overhang_wall_mm_s = None;
@@ -1690,7 +1690,7 @@ fn main() -> Result<(), String> {
         "classic":o.planning.classic.is_some(),
         "detect_thin_wall":o.planning.classic.is_some_and(|s|s.detect_thin_wall),
         "filter_out_gap_fill_um":o.planning.classic.map(|s|s.filter_out_gap_fill_um),
-        "gap_infill_speed":o.planning.machine.speed.gap_mm_s,
+        "gap_infill_speed":o.planning.machine.speed.gap_mm_s.mm_s(),
         "detect_narrow_internal_solid_infill":o.planning.detect_narrow_internal_solid_infill,
         "vertical_shell_speed":o.planning.machine.speed.vertical_shell.to_string(),
         "reduce_infill_retraction":o.planning.reduce_infill_retraction,
@@ -1698,18 +1698,18 @@ fn main() -> Result<(), String> {
         "bridge_angle": o.planning.bridges.angle_degrees,
         "bridge_flow": o.planning.bridges.flow_permille,
         "thick_bridges": o.planning.bridges.thick_external,
-        "bridge_mm_s": o.planning.machine.speed.bridge_mm_s,
-        "overhang_wall_mm_s": o.planning.machine.speed.overhang_wall_mm_s,
-        "overhang_bands_mm_s": o.planning.machine.speed.overhang_bands_mm_s,
-        "wall_mm_s": o.planning.machine.speed.wall_mm_s,
+        "bridge_mm_s": o.planning.machine.speed.bridge_mm_s.mm_s(),
+        "overhang_wall_mm_s": o.planning.machine.speed.overhang_wall_mm_s.map(slicer::Speed::mm_s),
+        "overhang_bands_mm_s": o.planning.machine.speed.overhang_bands_mm_s.map(slicer::Speed::mm_s),
+        "wall_mm_s": o.planning.machine.speed.wall_mm_s.mm_s(),
         "plane_side": format!("{:?}",o.planning.plane_side),
         "elephant_foot_um": o.planning.elephant_foot_um,
         "infill_overlap_percent": o.planning.infill_overlap_percent,
         "routing": format!("{:?}", o.planning.routing),
         "wall_resolution_um": o.planning.wall_resolution.max_deviation_um,
-        "first_layer_mm_s": o.planning.machine.speed.first_layer_mm_s,
-        "first_fill_mm_s": o.planning.machine.speed.first_fill_mm_s,
-        "inner_wall_mm_s": o.planning.machine.speed.inner_wall_mm_s,
+        "first_layer_mm_s": o.planning.machine.speed.first_layer_mm_s.map(slicer::Speed::mm_s),
+        "first_fill_mm_s": o.planning.machine.speed.first_fill_mm_s.map(slicer::Speed::mm_s),
+        "inner_wall_mm_s": profiles::OptionKey::InnerWallSpeed.get(&o),
         "sparse_percent": o.strength.density.percent(),
         "sparse_pattern": "alternating rectilinear",
         "max_infill_turn_um": o.strength.infill_connections.limit_um(),
@@ -1717,7 +1717,7 @@ fn main() -> Result<(), String> {
         "bottom_layers": o.strength.bottom_layers,
         "layer_height": o.slice.layer_height,
     });
-    ours["settings"]["skin_mm_s"] = json!(o.planning.machine.speed.skin_mm_s);
+    ours["settings"]["skin_mm_s"] = json!(o.planning.machine.speed.skin_mm_s.mm_s());
     ours["settings"]["section_xy"] = json!(format!("{:?}", o.planning.section_xy));
     ours["settings"]["section_z"] = json!(format!("{:?}", o.planning.section_z));
     ours["settings"]["loop_direction"] = json!(format!("{:?}", o.planning.loop_direction));
@@ -1746,7 +1746,7 @@ fn main() -> Result<(), String> {
     ours["cooling"] = json!({
         "floor_policy":format!("{:?}",o.planning.job.slowdown.at_floor),
         "target_ms":o.planning.job.slowdown.min_layer_ms,
-        "floor_mm_s":o.planning.job.slowdown.min_print_mm_s,
+        "floor_mm_s":o.planning.job.slowdown.min_print_mm_s.map(slicer::Speed::mm_s),
         "dwell_ms":report.layer_times.iter().map(|l|u64::from(l.dwell_ms)).sum::<u64>(),
         "below_target":report.cooling.controls.iter().filter(|c|c.shortfall_ms>0).map(|c|json!({
             "layer":c.run.layer.0+1,"shortfall_ms":c.shortfall_ms

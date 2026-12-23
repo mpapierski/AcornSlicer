@@ -294,9 +294,11 @@ Hidden bases and includes participate in resolution. A local field wins over
 an included field, which wins over the inherited base. Cycles, missing
 references and malformed values are reported per preset. **Profile details**
 shows the bundle version, procedure names, unsupported keys and
-diagnostics. The registry lives in memory. The app never writes to the
-vendor installation or fetches updates. Binary Orca archives and Prusa INI
-bundles are outside this importer.
+diagnostics. A diagnostic names each value that Studio would print with and
+we do not: a number finer than ours together with the one that we use, and a
+setting [without a port](docs/studio-ledger.md#not-ported). The registry lives
+in memory. The app never writes to the vendor installation or fetches updates.
+Binary Orca archives and Prusa INI bundles are outside this importer.
 
 A printer change keeps compatible choices, tries the same preset family, then
 uses the printer defaults or another listed compatible preset. Configurations
@@ -321,8 +323,9 @@ flow and reach affect their own downstream stages. Selecting another material
 can change the multiplier, flow limit, retraction, thermal targets or cooling
 policy. The adapter reads initial and regular nozzle and build plate temperatures,
 initial fan layers, fan limits, fan threshold, minimum layer time and minimum
-print speed. Disabling layer slowdown in a preset gives a minimum time of
-zero. Returning to an earlier selection can reuse its cached evaluation.
+print speed. A preset without layer slowdown turns **Slow short layers** off.
+Its minimum layer time still decides which layers get the fastest fan.
+Returning to an earlier selection can reuse its cached evaluation.
 
 **Printer → Build plate** lists surfaces with positive temperature targets
 for the active filament. The two temperatures in the picker apply to the
@@ -353,10 +356,11 @@ let plan = engine.plan_in_area(
 ).with_procedures(resolved.procedures);
 ```
 
-The adapter uses standard-flow entries, one active tool, classic walls and
-rectilinear fill. The process supplies wall resolution, outer and inner
-wall speeds, first-layer speed and first-layer bottom fill speed. Above the
-bed, both skins use the internal solid speed. Imported aligned, back and
+The adapter uses standard-flow entries, one active tool and classic walls.
+The process supplies the pattern and direction of the infill, wall resolution,
+outer and inner wall speeds, first-layer speed and first-layer bottom fill
+speed. Above the bed, bottoms use the internal solid speed, and top surfaces
+have their own. Imported aligned, back and
 front seams map to Aligned, Rear and Front. Other explicit modes produce
 a warning and fall back to Rear. Relative
 role widths use the base process width. Vendor compatibility expressions
@@ -683,7 +687,8 @@ infill alternates X and Y each layer. At 15% with a 0.45 mm sparse width,
 the nominal pitch is 3 mm.
 With the **Studio** path order, **Infill pattern** also has Studio's grid and
 gyroid for the sparse areas, and **Infill direction** turns the lines of all
-infill but bridges.
+infill but bridges. Imported processes bring both, with [one
+exception](docs/studio-parity.md#other-settings).
 Zero walls makes the whole region available for fill. Zero sparse density
 keeps walls and skins.
 
@@ -1606,7 +1611,9 @@ illustrative and have no association with a specific printer.
   A diameter edit needs no pass over the moves to estimate consumption.
   Retracting and restoring the same filament consumes no additional material.
 - **Speed** defaults to 45 mm/s for walls, 80 for sparse infill, 35 for skins
-  and 150 for travel. An optional inner speed overrides the outer speed.
+  and 150 for travel. An optional inner speed overrides the outer speed, and
+  an optional speed of top surfaces that of solid infill. Either can also be
+  **Flow limit**: as fast as the filament flows, like a 0 in Studio's presets.
   On layer zero of each object, the first-layer setting overrides all
   deposition speeds. A separate setting takes priority for bottom fill
   touching the bed, following the [Studio speed selection](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/GCode.cpp#L7099-L7167).
@@ -1649,6 +1656,7 @@ illustrative and have no association with a specific printer.
 - **Retraction** accounts for one withdrawal and one recovery per
   qualifying gap. The default is 0.8 mm each way at 30 mm/s
   for at least 2 mm of XY travel. Zero distance disables retraction.
+  **Prime** sets another speed for the recovery.
   The imported X1C preset uses a 1 mm threshold. **Retract on layer change**
   in **Planning** also covers shorter layer transitions.
 - **Wipe while retracting** splits the withdrawal into a configurable
@@ -1699,16 +1707,16 @@ illustrative and have no association with a specific printer.
   the start, the end and filament-only commands require a stop. A short
   move has a triangular speed profile when its ramps meet before it reaches
   the feed ceiling. Longer moves can cruise at that ceiling.
-- **Slowdown** appears when the minimum layer time is positive. Each short
-  layer gets a common extrusion speed scale. The solver leaves travel feeds
-  alone and respects both the minimum print speed and any lower existing
-  feed limit. A binary search uses a conservative duration bound, then
-  the planner solves junctions and acceleration again. For a layer still
-  short at the speed floor, `CoolingAtFloor::Dwell` plans a real stop and
-  millisecond wait. X1 Carbon profiles select `CoolingAtFloor::Continue`
-  to avoid holding a hot nozzle on the last deposit. Slices reports
-  the number of short layers and the selected layer's time deficit.
-  An unchanged feed projection reuses **Commands**.
+- **Slowdown** appears when **Slow short layers** is on and the minimum layer
+  time is positive. Each short layer gets a common extrusion speed scale. The
+  solver leaves travel feeds alone and respects both the minimum print speed,
+  or 1 mm/s without one, and any lower existing feed limit. A binary search
+  uses a conservative duration bound, then the planner solves junctions and
+  acceleration again. For a layer still short at the speed floor,
+  `CoolingAtFloor::Dwell` plans a real stop and millisecond wait. X1 Carbon
+  profiles select `CoolingAtFloor::Continue` to avoid holding a hot nozzle on
+  the last deposit. Slices reports the number of short layers and the selected
+  layer's time deficit. An unchanged feed projection reuses **Commands**.
 - **Timing** sums modeled XYZ times, retraction and recovery, and cooling
   waits. Heating, homing, initial positioning, startup purge, parking,
   extruder acceleration and firmware overhead are excluded. Material totals

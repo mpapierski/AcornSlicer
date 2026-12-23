@@ -2,7 +2,7 @@
 use super::fills::{Fillers, Filling};
 use super::walls::Inside;
 use super::{Line, LineRole, Place, Present, Surfaces, WallBranch, Widths, polygon_bytes};
-use crate::{Heights, Islands, OptionKey, Planning, Strength};
+use crate::{Density, Heights, Islands, OptionKey, Planning, Strength};
 use clipper6::{Polyline, Polylines};
 use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Node, Result, Stage, Window};
 use std::sync::Arc;
@@ -434,11 +434,11 @@ impl SurfaceBranch {
         let detect = [strength.top_layers > 0, strength.bottom_layers > 0];
         let typed = slices.slices.zip(&around).zip(&outer).map(Classify { detect });
         reads.lines(&typed.node, shape, |first| vec![key(LineRole::Outer, first), TopLayers, BottomLayers]);
-        let density = strength.density.percent();
+        let density = strength.density;
         let smallest_milli_mm2 =
             planning.surfaces.map_or(0, |settings| settings.minimum_sparse_area_milli_mm2);
-        let smallest_milli_mm2 = (density > 0).then_some(smallest_milli_mm2);
-        let dense = density == 100;
+        let smallest_milli_mm2 = (density > Density::NONE).then_some(smallest_milli_mm2);
+        let dense = density == Density::FULL;
         let inside = typed.zip(&walls.inside);
         let prepared = inside.map(Clip { smallest_milli_mm2 });
         reads.bind(&prepared.node, [MinimumSparseArea, Infill]);

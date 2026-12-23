@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{Brims, Collections, Object, path_bytes};
-use crate::{Islands, OptionKey, Placement, Planning, SpeedSettings};
+use crate::{Islands, OptionKey, Placement, Planning, Speed, SpeedSettings};
 use pipeline::{Artifact, LayerPort, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use studio::extrusion::Role;
@@ -47,14 +47,13 @@ impl Hash for Strand {
 
 /// Studio's names for the speeds of walls.
 fn wall_speeds(s: &SpeedSettings) -> WallSpeeds {
-    let [a, b, c, d] = s.overhang_bands_mm_s.map(f64::from);
-    let outer_wall = f64::from(s.wall_mm_s);
+    let [a, b, c, d] = s.overhang_bands_mm_s.map(Speed::mm_s);
     WallSpeeds {
-        inner_wall: s.inner_wall_mm_s.map_or(outer_wall, f64::from),
-        outer_wall,
-        overhangs: s.overhang_wall_mm_s.map(|open| [a, b, c, d, f64::from(open)]),
-        bridge: s.bridge_mm_s.into(),
-        first_layer: s.first_layer_mm_s.map(f64::from),
+        inner_wall: s.inner_wall_mm_s.or(s.wall_mm_s),
+        outer_wall: s.wall_mm_s.mm_s(),
+        overhangs: s.overhang_wall_mm_s.map(|open| [a, b, c, d, open.mm_s()]),
+        bridge: s.bridge_mm_s.mm_s(),
+        first_layer: s.first_layer_mm_s.map(Speed::mm_s),
         flow: s.max_flow_mm3_s(),
         smoothing: s.smooth_coefficient_milli as f32 / 1000.,
     }
@@ -63,14 +62,14 @@ fn wall_speeds(s: &SpeedSettings) -> WallSpeeds {
 /// Studio's names for the speeds of a print.
 pub(crate) fn speeds(s: &SpeedSettings) -> Speeds {
     let walls = wall_speeds(s);
-    let solid = f64::from(s.skin_mm_s);
+    let solid = s.skin_mm_s.mm_s();
     Speeds {
-        sparse: s.infill_mm_s.into(),
+        sparse: s.infill_mm_s.mm_s(),
         solid,
-        vertical_shell: s.vertical_shell.resolve(s.skin_mm_s).into(),
-        top: s.top_mm_s.map_or(solid, f64::from),
-        gap: s.gap_mm_s.into(),
-        first_layer_infill: s.first_fill_mm_s.map(f64::from).or(walls.first_layer).unwrap_or(solid),
+        vertical_shell: s.vertical_shell.resolve(s.skin_mm_s),
+        top: s.top_mm_s.or(s.skin_mm_s),
+        gap: s.gap_mm_s.mm_s(),
+        first_layer_infill: s.first_fill_mm_s.map(Speed::mm_s).or(walls.first_layer).unwrap_or(solid),
         walls,
     }
 }

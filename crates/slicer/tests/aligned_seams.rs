@@ -1,7 +1,7 @@
 use mesh::{Mesh, Plate};
 use slicer::{
-    Density, GcodeStyle, LayerId, Overrides, Planning, Report, Routing, Seam, Slicer, Strength,
-    WallResolution,
+    Density, GcodeStyle, LayerId, Overrides, Planning, Report, Routing, Seam, Slicer, Speed,
+    Strength, WallResolution,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -72,9 +72,9 @@ fn alignment_precedes_band_splits_and_survives_downstream_edits_and_reversion() 
     edited.routing = Routing::Scanlines;
     edited.seam_gap_um = 61;
     edited.gcode = GcodeStyle::Annotated;
-    edited.machine.speed.wall_mm_s = 200;
-    edited.machine.speed.overhang_wall_mm_s = Some(10);
-    edited.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10];
+    edited.machine.speed.wall_mm_s = Speed::new(200);
+    edited.machine.speed.overhang_wall_mm_s = Some(Speed::new(10));
+    edited.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10].map(Speed::new);
     plate.get_mut(id).unwrap().offset[0] += 1.25;
     let strength = Strength {
         density: Density::new(35).unwrap(),
@@ -268,8 +268,8 @@ fn classic_seam_contours_reuse_geometry_across_speed_infill_and_placement_edits(
         [slicer::OptionKey::WallResolution]
     );
     plate.get_mut(id).unwrap().offset[0] += 2.;
-    o.machine.speed.overhang_wall_mm_s = Some(12);
-    o.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10];
+    o.machine.speed.overhang_wall_mm_s = Some(Speed::new(12));
+    o.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10].map(Speed::new);
     let density = Strength {
         density: Density::new(35).unwrap(),
         ..Default::default()

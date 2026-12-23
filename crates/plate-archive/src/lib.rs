@@ -11,7 +11,7 @@ use md5::{Digest, Md5};
 use mesh::{Plate, PlateObject};
 use pipeline::{Artifact, Port, Result, Stage, StageStats};
 use profiles::{BedSurface, Job, Registry, Resolved};
-use slicer::{Gcode, Report, Slicer, procedures::FirmwarePolicy};
+use slicer::{Gcode, Report, Slicer, Speed, procedures::FirmwarePolicy};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -102,7 +102,7 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
         || material.density_g_cm3.as_ref().map(|d| d.value) != Some(1.26)
         || material.vendor.as_deref() != Some("Bambu Lab")
         || p.machine.extrusion.multiplier_bp != 9800
-        || p.machine.extrusion.filament_diameter_um != 1750
+        || p.machine.extrusion.filament_diameter_nm != 1_750_000
         || [thermal.first_bed_c, thermal.bed_c] != [55; 2]
         || [thermal.first_nozzle_c, thermal.nozzle_c] != [220; 2]
     {
@@ -129,6 +129,7 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
         || p.job.firmware.tool_offset_um != printer.tools[0].offset_um
         || p.machine.retraction.distance_um != 800
         || p.machine.retraction.speed_mm_s != 30
+        || p.machine.retraction.deretract_speed() != 30
     {
         return Err("X1C bed, motion limits or retraction differ from the supported profile".into());
     }
@@ -146,11 +147,13 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
     if p.machine
         .speed
         .overhang_wall_mm_s
-        .is_none_or(|v| !(1..=10).contains(&v))
+        .is_none_or(|v| !(Speed::new(1)..=Speed::new(10)).contains(&v))
     {
         return Err("X1C requires unsupported wall slowdown to at most 10 mm/s".into());
     }
-    if p.machine.speed.overhang_bands_mm_s != [0, 50, 30, 10] || p.machine.speed.bridge_mm_s != 50 {
+    if p.machine.speed.overhang_bands_mm_s != [0, 50, 30, 10].map(Speed::new)
+        || p.machine.speed.bridge_mm_s != Speed::new(50)
+    {
         return Err("X1C requires the reviewed wall overhang and bridge speeds".into());
     }
     if p.widths.base_um != 420 {
@@ -161,7 +164,7 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
             height_um: 400,
             strategy: slicer::HopStrategy::Auto,
             above_um: 0,
-            below_um: 249000,
+            below_um: Some(249_000),
         })
         || p.wipe
             != (slicer::WipeSettings {
@@ -188,7 +191,7 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
         top_one_wall: slicer::TopOneWall::All,
         ..Default::default()
     };
-    if p.classic != Some(classic) || p.machine.speed.gap_mm_s != 250 {
+    if p.classic != Some(classic) || p.machine.speed.gap_mm_s != Speed::new(250) {
         return Err("The X1C profile requires Classic walls with gap infill at 250 mm/s, overhang detection on, thin wall detection off and one wall on all tops at 200%".into());
     }
     if p.slice_closing_radius_um != 49 {
@@ -221,7 +224,7 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
         || o.bed_size != resolved.inherited.bed_size
         || p.support_check != Some(slicer::SupportSettings::default())
         || !p.bridges.enabled
-        || p.machine.speed.max_flow_hundredths > 2100
+        || p.machine.speed.max_flow_milli > 21_000
         || o.strength.walls == 0
         || o.strength.top_layers == 0
         || o.strength.bottom_layers == 0

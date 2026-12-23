@@ -1,7 +1,7 @@
 use mesh::{Mesh, Plate};
 use slicer::{
     BeadShape, BridgeDirection, BridgeSettings, Density, Fill, LayerId, MoveKind, Planning, Report,
-    Slicer, Strength,
+    Slicer, Speed, Strength,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -15,7 +15,7 @@ fn settings() -> Planning {
         ..Default::default()
     };
     p.widths.solid_um = 420;
-    p.machine.speed.bridge_mm_s = 50;
+    p.machine.speed.bridge_mm_s = Speed::new(50);
     p
 }
 
@@ -106,7 +106,7 @@ fn only_the_first_solid_layer_over_sparse_uses_round_strands() {
             let volume = d.length_mm * area;
             assert!((r.machine.extrusion.demand[i].area_mm2 - area).abs() < 1e-10);
             assert!((d.volume_mm3 - volume).abs() < 1e-10);
-            assert_eq!(r.machine.speed[i].requested_mm_s, 50);
+            assert_eq!(r.machine.speed[i].requested_mm_s, 50.);
             n += 1;
         }
     }
@@ -205,7 +205,7 @@ fn material_edits_reuse_fitted_bridge_geometry() {
         initial.machine.extrusion.fingerprint(),
         changed.machine.extrusion.fingerprint()
     );
-    p.machine.extrusion.filament_diameter_um = 2850;
+    p.machine.extrusion.filament_diameter_nm = 2_850_000;
     let wider = slice(&slicer, block(), p, 15);
     assert_eq!(wider.run.stats(&wider.plan.extrusion.node).computed, 0);
     assert_eq!(
@@ -460,7 +460,7 @@ fn speed_angle_density_and_undo_stop_at_their_dependencies() {
     let s = Slicer::default();
     let mut p = settings();
     let original = slice(&s, block(), p, 15);
-    p.machine.speed.bridge_mm_s = 18;
+    p.machine.speed.bridge_mm_s = Speed::new(18);
     let slower = slice(&s, block(), p, 15);
     assert_eq!(
         original.machine.print.fingerprint(),

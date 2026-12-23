@@ -114,6 +114,7 @@ mod tests {
             totals: MotionTotals {
                 seconds: seconds.iter().sum(),
                 peak_mm_s: 1.,
+                requested_mm_s: 1.,
             },
             waits,
             ..Default::default()

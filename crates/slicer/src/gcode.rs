@@ -232,7 +232,7 @@ fn xyz(out: &mut String, position: Position) {
 pub(crate) struct Emit {
     pub style: GcodeStyle,
     pub firmware: Firmware,
-    flow_hundredths: Option<u32>,
+    max_flow_milli: Option<u32>,
 }
 
 impl Emit {
@@ -249,26 +249,33 @@ impl Emit {
             .max(w.first_um.unwrap_or(0));
         let height = heights.first_um.max(heights.normal_um);
         let s = p.machine.speed;
+        let inner = match s.inner_wall_mm_s.or(s.wall_mm_s) {
+            // As fast as the filament flows.
+            0. => f64::INFINITY,
+            speed => speed,
+        };
         let speed = s
             .wall_mm_s
-            .max(s.inner_wall_mm_s.unwrap_or(0))
             .max(s.infill_mm_s)
             .max(s.skin_mm_s)
-            .max(s.first_layer_mm_s.unwrap_or(0))
-            .max(s.first_fill_mm_s.unwrap_or(0));
+            .max(s.first_layer_mm_s.unwrap_or_default())
+            .max(s.first_fill_mm_s.unwrap_or_default())
+            .mm_s()
+            .max(inner);
         let m = p.machine.extrusion;
         let area = f64::from(width) * f64::from(height) * m.multiplier() / 1e6;
-        let quantum = std::f64::consts::PI * (f64::from(m.filament_diameter_um) / 2000.).powi(2) * 1e-6;
-        let upper = f64::from(speed) * (area + quantum / 0.001);
+        let radius = f64::from(m.filament_diameter_nm) / 2e6;
+        let quantum = std::f64::consts::PI * radius.powi(2) * 1e-6;
+        let upper = speed * (area + quantum / 0.001);
         Self {
             style: p.gcode,
             firmware: p.job.firmware,
             // Bridges and variable-width beads can exceed the nominal
             // dimensions. Always retain the encoded flow limit for them.
-            flow_hundredths: (p.bridges.enabled
+            max_flow_milli: (p.bridges.enabled
                 || p.classic.is_some()
                 || upper >= s.max_flow_mm3_s())
-            .then_some(s.max_flow_hundredths),
+            .then_some(s.max_flow_milli),
         }
     }
 }
@@ -338,7 +345,7 @@ impl VendorMotion<'_> {
         let fast_approach = self
             .parts
             .iter()
-            .any(|part| matches!(part, Part::Approach(_, a) if a.retract_mm_s > c.e_velocity_mm_s));
+            .any(|part| matches!(part, Part::Approach(_, a) if a.retract_mm_s.max(a.deretract_mm_s) > c.e_velocity_mm_s));
         if fast_approach || filament_mm_s > c.e_velocity_mm_s.into() {
             return Some("Retraction exceeds the X1C extruder speed limit".into());
         }
@@ -451,7 +458,7 @@ impl Firmware {
         Emit {
             firmware: self,
             style,
-            flow_hundredths: Some(speed.max_flow_hundredths),
+            max_flow_milli: Some(speed.max_flow_milli),
         }
         .lower(&job.body, &job.events, mapping, None)
     }
@@ -468,7 +475,7 @@ impl GcodeStyle {
         Emit {
             style: *self,
             firmware: Firmware::default(),
-            flow_hundredths: Some(speed.max_flow_hundredths),
+            max_flow_milli: Some(speed.max_flow_milli),
         }
         .lower(stream, &[], mapping, None)
     }
@@ -596,21 +603,21 @@ impl Emit {
                 let [x, y, z] = self.machine_position(to)?;
                 let clear = z + i64::from(a.lift_um);
                 let retract = a.retract_um as f64 / 1000.;
-                let e_feed = 60 * u64::from(a.retract_mm_s);
-                let z_feed = 60 * u64::from(a.z_mm_s);
+                let feed = |speed: crate::Speed| (60_000. * speed.mm_s()).round() / 1000.;
+                let z_feed = feed(a.z_mm_s);
                 if a.retract_um > 0 {
-                    line(&format!("G1 E-{retract:.3} F{e_feed}"));
+                    line(&format!("G1 E-{retract:.3} F{}", 60 * a.retract_mm_s));
                 }
                 line(&format!("G1 Z{:.3} F{z_feed}", clear as f64 / 1000.));
                 line(&format!(
                     "G1 X{:.3} Y{:.3} F{}",
                     x as f64 / 1000.,
                     y as f64 / 1000.,
-                    60 * u64::from(a.xy_mm_s)
+                    feed(a.xy_mm_s)
                 ));
                 line(&format!("G1 Z{:.3} F{z_feed}", z as f64 / 1000.));
                 if a.retract_um > 0 {
-                    line(&format!("G1 E{retract:.3} F{e_feed}"));
+                    line(&format!("G1 E{retract:.3} F{}", 60 * a.deretract_mm_s));
                 }
             }
             Position { to } | Park { to } => {
@@ -674,7 +681,7 @@ impl Emit {
             return Ok(code);
         }
         let start = stream.start.ok_or("Missing motion body start position")?;
-        if self.flow_hundredths == Some(0) {
+        if self.max_flow_milli == Some(0) {
             return Err("Maximum volumetric flow must be positive".into());
         }
         code.diagnostics = self.validate(events);
@@ -831,7 +838,7 @@ mod tests {
         let mut plate = Plate::default();
         plate.add("block", Mesh::cuboid([0.; 3], [15., 12., 1.])).unwrap();
         let mut o = crate::Planning::default();
-        o.machine.speed.max_flow_hundredths = 301;
+        o.machine.speed.max_flow_milli = 3010;
         let plan = || {
             s.plan_with(
                 &plate,
@@ -855,7 +862,7 @@ mod tests {
 
         // Simulate the original formatter, which only limited nominal flow.
         let unguarded = Emit {
-            flow_hundredths: None,
+            max_flow_milli: None,
             ..r.plan.emit
         }
         .lower(&r.job.body, &r.job.events, &r.machine.filament.mapping, None)

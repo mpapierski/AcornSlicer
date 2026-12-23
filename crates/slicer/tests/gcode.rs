@@ -80,8 +80,8 @@ fn check_body(report: &Report) {
     let mut net_e = 0.;
     let mut events = 0;
     let mut capped = false;
-    let diameter_um = report.plan.planning.machine.extrusion.filament_diameter_um;
-    let area = std::f64::consts::PI * (diameter_um as f64 / 2000.).powi(2);
+    let diameter_nm = report.plan.planning.machine.extrusion.filament_diameter_nm;
+    let area = std::f64::consts::PI * (f64::from(diameter_nm) / 2e6).powi(2);
     for (offset, step) in machine.steps().enumerate() {
         let line = body_lines[offset];
         let text = lines[line];
@@ -178,7 +178,7 @@ fn diameter_edits_only_change_deposited_e_and_material_totals() {
     let initial = preview(&s, &plate, options);
     check_body(&initial);
     let mut wider = options;
-    wider.machine.extrusion.filament_diameter_um = 2850;
+    wider.machine.extrusion.filament_diameter_nm = 2_850_000;
     let changed = preview(&s, &plate, wider);
     check_body(&changed);
     assert_eq!(ran(&changed), ["Estimate", "Filament", "G-code"]);
@@ -247,7 +247,7 @@ fn round_trip_both_schedules_including_lifts_and_filament_only_lines() {
                 travel: Travel::Lift,
                 ..Default::default()
             };
-            options.machine.speed.max_flow_hundredths = 301;
+            options.machine.speed.max_flow_milli = 3010;
             options.profile.axes.velocity_mm_s = [30, 60, 3];
             let report = preview(&s, &plate, options);
             assert!(!report.machine.validation.warnings.is_empty());
@@ -369,7 +369,7 @@ fn geometry_commands_gcode_and_checks_can_be_requested_independently() {
 
 #[test]
 fn small_relative_extrusions_carry_rounding_and_invalid_commands_fail() {
-    let mapping = FilamentMapping::new(2000).unwrap();
+    let mapping = FilamentMapping::new(2_000_000).unwrap();
     let mut body = CommandStream {
         start: Some([-1, 0, 100]),
         steps: (0..1000)

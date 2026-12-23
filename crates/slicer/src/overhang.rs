@@ -8,7 +8,7 @@ pub use seams::WallTransitions;
 pub(crate) use seams::{SeamContours, Transitions};
 mod split;
 pub(crate) mod support;
-use crate::{Branch, MoveKind, PrintPlan, Segment, SpeedSettings};
+use crate::{Branch, MoveKind, PrintPlan, Segment, Speed, SpeedSettings};
 use pipeline::{Artifact, Port, Result, Stage};
 pub use split::WallBands;
 pub(crate) use split::build;
@@ -30,29 +30,26 @@ pub struct WallChange {
 
 impl SpeedSettings {
     pub fn split_overhangs(&self) -> bool {
-        self.overhang_wall_mm_s.is_some() && self.overhang_bands_mm_s != [0; 4]
+        self.overhang_wall_mm_s.is_some() && self.overhang_bands_mm_s != [Speed::ZERO; 4]
     }
 }
 
 impl WallBand {
-    /// A zero band inherits the ordinary wall rate. None of these
+    /// In mm/s. A zero band inherits the ordinary wall rate. None of these
     /// settings can accelerate a wall beyond its ordinary request.
-    pub fn request(self, normal: u32, bands: [u32; 4], unsupported: u32, bridge: u32) -> u32 {
+    pub fn request(self, normal: f64, bands: [Speed; 4], unsupported: Speed, bridge: Speed) -> f64 {
         normal.min(match self {
-            Self::Unsupported => unsupported,
-            Self::Span => bridge,
+            Self::Unsupported => unsupported.mm_s(),
+            Self::Span => bridge.mm_s(),
             Self::Partial(value) => {
                 let degree = usize::from(value.clamp(1000, 4000)) - 1000;
-                let rate = |i: usize| {
-                    match bands[i.min(3)] {
-                        0 => normal,
-                        n => n,
-                    }
-                    .min(normal) as u64
+                let rate = |i: usize| match bands[i.min(3)] {
+                    Speed::ZERO => normal,
+                    band => band.mm_s().min(normal),
                 };
                 let k = degree / 1000;
-                let f = (degree % 1000) as u64;
-                ((rate(k) * (1000 - f) + rate(k + 1) * f) / 1000) as u32
+                let f = (degree % 1000) as f64;
+                (rate(k) * (1000. - f) + rate(k + 1) * f) / 1000.
             }
         })
     }

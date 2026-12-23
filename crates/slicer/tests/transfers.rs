@@ -1,8 +1,8 @@
 //! Exercise the real typed graph, including lazy evaluation and undo.
 use mesh::{Mesh, Plate};
 use slicer::{
-    Action, Crossing, HopSettings, HopStrategy, LayerId, LiftKind, MoveKind, OptionKey, Planning, Report,
-    RetractionDecision, Slicer, Travel, WipeSettings,
+    Action, Crossing, HopSettings, HopStrategy, LayerId, LiftKind, MoveKind, OptionKey, Planning,
+    Report, RetractionDecision, Slicer, Speed, Travel, WipeSettings,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -12,7 +12,7 @@ fn settings() -> Planning {
             height_um: 400,
             strategy: HopStrategy::Auto,
             above_um: 0,
-            below_um: 249000,
+            below_um: Some(249000),
         },
         wipe: WipeSettings {
             enabled: true,
@@ -139,9 +139,9 @@ fn direct_top_links_use_the_surface_feed_and_keep_zero_flow_across_policy_edits(
     let plate = block();
     let mut p = settings();
     p.bead_shape = slicer::BeadShape::Rounded;
-    p.machine.speed.gap_mm_s = 120;
-    p.machine.speed.skin_mm_s = 55;
-    p.machine.speed.travel_mm_s = 150;
+    p.machine.speed.gap_mm_s = Speed::new(120);
+    p.machine.speed.skin_mm_s = Speed::new(55);
+    p.machine.speed.travel_mm_s = Speed::new(150);
     p.machine.retraction.min_travel_um = 200;
     p.reduce_infill_retraction = false;
     p.surfaces = Some(slicer::SurfaceSettings {
@@ -164,13 +164,13 @@ fn direct_top_links_use_the_surface_feed_and_keep_zero_flow_across_policy_edits(
         assert!(t.wipe().is_empty());
         assert_eq!(t.waypoints().collect::<Vec<_>>(), [t.gap.to]);
         assert_eq!(base.machine.print.moves[i].kind, MoveKind::Travel);
-        assert_eq!(base.machine.speed[i].requested_mm_s, 55);
+        assert_eq!(base.machine.speed[i].requested_mm_s, 55.);
         assert_eq!(base.machine.speed[i].flow_mm3_s, 0.);
         assert_eq!(base.machine.extrusion.deposits[i].volume_mm3, 0.);
         assert!(!base.machine.retraction.skipped.contains(&i));
     }
 
-    p.machine.speed.skin_mm_s = 40;
+    p.machine.speed.skin_mm_s = Speed::new(40);
     let edited = preview(&engine, &plate, p);
     for port in [
         &edited.plan.deposits.node,
@@ -182,7 +182,7 @@ fn direct_top_links_use_the_surface_feed_and_keep_zero_flow_across_policy_edits(
     assert!(
         links
             .iter()
-            .all(|(t, _)| edited.machine.speed[t.moves.start].requested_mm_s == 40)
+            .all(|(t, _)| edited.machine.speed[t.moves.start].requested_mm_s == 40.)
     );
 
     // The simple retraction path, with no coordinated lift or wipe,
@@ -211,7 +211,7 @@ fn monotonic_pass_ownership_survives_wipe_edits_and_reuses_clipping() {
     let plate = block();
     let mut p = settings();
     p.bead_shape = slicer::BeadShape::Rounded;
-    p.machine.speed.gap_mm_s = 120;
+    p.machine.speed.gap_mm_s = Speed::new(120);
     p.surfaces = Some(slicer::SurfaceSettings {
         top_pattern: slicer::TopPattern::MonotonicLines,
         ..Default::default()
@@ -327,7 +327,7 @@ fn bounds_disable_and_explicit_modes_match_the_replayed_bytes() {
     ] {
         p.hop.strategy = strategy;
         p.hop.above_um = 400;
-        p.hop.below_um = 800;
+        p.hop.below_um = Some(800);
         let r = preview(&s, &plate, p);
         assert!(r.machine.retraction.wipes.is_empty());
         let routes = r.run.output(&r.plan.transfers).unwrap();
@@ -665,7 +665,7 @@ fn studio_schedules_reused_top_clips_without_changing_the_default_route() {
     let plate = block();
     let mut options = settings();
     options.bead_shape = slicer::BeadShape::Rounded;
-    options.machine.speed.gap_mm_s = 120;
+    options.machine.speed.gap_mm_s = Speed::new(120);
     options.surfaces = Some(slicer::SurfaceSettings {
         top_pattern: slicer::TopPattern::MonotonicLines,
         ..Default::default()

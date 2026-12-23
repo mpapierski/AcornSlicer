@@ -2,7 +2,7 @@
 use mesh::{Mesh, Plate};
 use slicer::{
     Action, Dialect, FanSettings, Firmware, Heater, JobAction, JobPhase, MoveKind, Planning, Report,
-    Sequence, Slicer, ThermalSettings,
+    Sequence, Slicer, Speed, ThermalSettings,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -234,7 +234,7 @@ fn minimum_time_resolves_motion_at_the_floor_then_waits_with_a_real_stop() {
     let mut o = Planning::default();
     let base = preview(&s, &plate, o);
     o.job.slowdown.min_layer_ms = 120_000;
-    o.job.slowdown.min_print_mm_s = 15;
+    o.job.slowdown.min_print_mm_s = Some(Speed::new(15));
     let r = preview(&s, &plate, o);
     assert_eq!(
         computed(&r),
@@ -337,7 +337,7 @@ fn fan_curve_and_moderate_slowdown_reuse_nominal_motion() {
     let unchanged = preview(&s, &plate, o);
     assert_eq!(computed(&unchanged), ["Cooling", "Slowdown"]);
     assert_eq!(unchanged.gcode.fingerprint(), long.gcode.fingerprint());
-    o.job.slowdown.min_print_mm_s = 1;
+    o.job.slowdown.min_print_mm_s = Some(Speed::new(1));
     o.job.slowdown.min_layer_ms = ms * 2;
     let slower = preview(&s, &plate, o);
     assert_eq!(slower.cooling.controls[0].dwell_ms, 0);
@@ -425,7 +425,7 @@ fn continuing_at_the_floor_reports_a_shortfall_without_forcing_a_stop() {
     let plate = fixture(0.6, false);
     let mut options = Planning::default();
     options.job.slowdown.min_layer_ms = 60_000;
-    options.job.slowdown.min_print_mm_s = 20;
+    options.job.slowdown.min_print_mm_s = Some(Speed::new(20));
     let waited = preview(&slicer, &plate, options);
     assert!(
         waited

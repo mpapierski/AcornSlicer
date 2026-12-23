@@ -297,10 +297,10 @@ impl GapBranch {
         let resolution = planning.wall_resolution.max_deviation_um;
         // Only the two zero crossings affect geometry. The actual density
         // belongs to sparse fill and the positive rate belongs to Speed.
-        let enabled = planning.machine.speed.gap_mm_s > 0;
+        let enabled = planning.machine.speed.gap_mm_s > crate::Speed::ZERO;
         let stages = |first| {
             let (outer, inner, correction, height_um) = lines(first);
-            let trial = enabled && density.percent() > 0;
+            let trial = enabled && density > crate::Density::NONE;
             let find = FindGaps {
                 correction: if enabled {
                     correction

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{Collections, Line, LineRole, Present, Widths, expolygons_bytes};
-use crate::{ClassicSettings, Islands, OptionKey, Planning, Strength, TopOneWall};
+use crate::{ClassicSettings, Density, Islands, OptionKey, Planning, Speed, Strength, TopOneWall};
 use clipper6::ExPolygons;
 use pipeline::{Artifact, Boundary, LayerPort, Node, Result, Stage, Window};
 use std::sync::Arc;
@@ -155,8 +155,8 @@ impl WallBranch {
                 ..classic
             },
             overhang_speeds: speed.overhang_wall_mm_s.is_some(),
-            gap_fill: speed.gap_mm_s > 0,
-            sparse_infill: strength.density.percent() > 0,
+            gap_fill: speed.gap_mm_s > Speed::ZERO,
+            sparse_infill: strength.density > Density::NONE,
             overlap_percent: planning.infill_overlap_percent,
             resolution_um,
             sparse_um: opens.then_some(widths.lines.sparse_um),

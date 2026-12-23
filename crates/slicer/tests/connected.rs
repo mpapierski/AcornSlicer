@@ -1,8 +1,8 @@
 //! Trace clipped strokes through the actual layer DAG, ordering and G-code.
 use mesh::{Mesh, Plate};
 use slicer::{
-    BeadShape, Fill, LayerId, LineWidths, LocalPath, MoveKind, OptionKey, Planning, Report,
-    Routing, Slicer,
+    BeadShape, Fill, LayerId, LineWidths, LocalPath, MoveKind, OptionKey, Planning, Report, Routing,
+    Slicer, Speed,
 };
 use std::sync::atomic::AtomicBool;
 
@@ -18,6 +18,7 @@ fn settings() -> Planning {
             solid_um: 420,
             top_um: 420,
             sparse_um: 450,
+            ..Default::default()
         },
         infill_overlap_percent: 15,
         ..Default::default()
@@ -568,7 +569,7 @@ fn solid_continuity_is_local_to_geometry_and_independent_of_routing_and_speeds()
     );
     assert!(inputs.bead);
     p.routing = Routing::Scanlines;
-    p.machine.speed.skin_mm_s += 3;
+    p.machine.speed.skin_mm_s = Speed::new(38);
     p.detect_floating_vertical_shell = false;
     plate.get_mut(id).unwrap().offset[0] += 1.;
     let warm = preview(&s, &plate, p);
@@ -703,7 +704,7 @@ fn studio_bridge_rims_leave_room_for_the_hole_and_the_outer_walls() {
         for (i, m) in r.machine.print.moves.iter().enumerate() {
             if m.layer == layer && m.kind == MoveKind::Line(Fill::VerticalShell) {
                 moves += 1;
-                assert_eq!(r.machine.speed[i].requested_mm_s, 28);
+                assert_eq!(r.machine.speed[i].requested_mm_s, 28.);
             }
         }
         assert_eq!(moves, 8);
@@ -784,7 +785,7 @@ fn shell_edits_only_invalidate_the_consumers_of_each_stage() {
         assert_eq!(raster.run.stats(node).computed, 0, "{}", node.name);
     }
     let mut faster = shell_options();
-    faster.machine.speed.vertical_shell = slicer::ShellSpeed::Absolute(44);
+    faster.machine.speed.vertical_shell = slicer::ShellSpeed::Absolute(Speed::new(44));
     let changed = with_strength(&s, &plate, faster, st);
     let b = &changed.plan.branches[0];
     assert_eq!(changed.run.stats(&b.solids.marked.node).computed, 0);
@@ -820,8 +821,8 @@ fn slope_returns_slow_over_sparse_fill_without_reordering_the_object() {
     p.wall_resolution.max_deviation_um = 12;
     p.plane_side = mesh::PlaneSide::Solid;
     p.support_check = Some(Default::default());
-    p.machine.speed.bridge_mm_s = 50;
-    p.machine.speed.skin_mm_s = 250;
+    p.machine.speed.bridge_mm_s = Speed::new(50);
+    p.machine.speed.skin_mm_s = Speed::new(250);
     let st = slicer::Strength {
         top_layers: 5,
         ..Default::default()
@@ -841,7 +842,7 @@ fn slope_returns_slow_over_sparse_fill_without_reordering_the_object() {
         if m.kind == MoveKind::Line(Fill::FloatingShell) {
             spans += 1;
             assert_eq!(m.layer, LayerId(14));
-            assert_eq!(on.machine.speed[i].requested_mm_s, 50);
+            assert_eq!(on.machine.speed[i].requested_mm_s, 50.);
         }
     }
     assert_eq!(spans, 4);
@@ -867,7 +868,7 @@ fn slope_returns_slow_over_sparse_fill_without_reordering_the_object() {
     );
     for (i, m) in off.machine.print.moves.iter().enumerate() {
         if m.kind == MoveKind::Line(Fill::VerticalShell) {
-            assert_eq!(off.machine.speed[i].requested_mm_s, 200);
+            assert_eq!(off.machine.speed[i].requested_mm_s, 200.);
         }
     }
     assert_ne!(on.gcode.fingerprint(), off.gcode.fingerprint());

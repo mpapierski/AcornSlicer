@@ -2725,7 +2725,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         Selection::Speed => {
             info = info
                 .child(hint("Flow demand uses line area and feature type. Filament diameter only affects feed length."))
-                .child(prop_row("Highest request", format!("{} mm/s", r.machine.kinematics.max_requested_mm_s)))
+                .child(prop_row("Highest request", crate::playback::speed_text(r.machine.kinematics.totals.requested_mm_s)))
                 .child(prop_row(
                     "Flow-limited moves",
                     group_thousands(r.run.value.limited_moves),

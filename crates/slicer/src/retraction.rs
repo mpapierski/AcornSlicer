@@ -22,7 +22,7 @@ impl Planning {
     /// Studio uses the nominal inner width at every perimeter, even on
     /// a layer with only an outer perimeter. Fall back to the nozzle.
     pub fn wall_proximity_um(&self) -> u32 {
-        if self.widths.inner_um == 0 {
+        if self.widths.inner_unset {
             self.bridges.nozzle_um
         } else {
             self.widths.inner_um
@@ -60,7 +60,7 @@ pub(crate) fn build(
         .derive("Fill gaps", |(order, paths)| paths.fill_gaps(order));
     let bounds = regions.zip(walls);
     let crossings = gaps.zip(&bounds).map(CheckCrossings {
-        enabled: strength.density.percent() > 0,
+        enabled: strength.density > crate::Density::NONE,
     });
     reads.bind(&crossings.node, [Infill]);
     let minimum = p.machine.retraction.min_travel_um;

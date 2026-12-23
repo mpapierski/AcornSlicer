@@ -23,11 +23,18 @@ pub struct HopSettings {
     pub height_um: u32,
     pub strategy: HopStrategy,
     pub above_um: u32,
-    /// Zero means no upper cutoff.
-    pub below_um: u32,
+    /// None has no limit. Zero only lifts from the bed, so never after a path.
+    pub below_um: Option<u32>,
 }
 
 impl HopSettings {
+    /// Whether the nozzle lifts from a height.
+    pub(crate) fn lifts_at(self, z_um: i64) -> bool {
+        self.height_um > 0
+            && z_um >= self.above_um.into()
+            && self.below_um.is_none_or(|below| z_um <= below.into())
+    }
+
     /// Omit disabled strategy and bounds from planner and replay cache keys.
     pub(crate) fn effective(self) -> Self {
         if self.height_um == 0 {
@@ -528,11 +535,7 @@ impl Route {
         let to = gap.to;
         let xy = from[..2] != to[..2];
         let h = self.hop;
-        let enabled = lift
-            && xy
-            && h.height_um != 0
-            && from[2] >= i64::from(h.above_um)
-            && (h.below_um == 0 || from[2] <= i64::from(h.below_um));
+        let enabled = lift && xy && h.lifts_at(from[2]);
         let height = if enabled { i64::from(h.height_um) } else { 0 };
         let z = from[2]
             .checked_add(height)
@@ -684,7 +687,8 @@ pub struct WipeMove {
 #[derive(Hash)]
 struct Bind {
     distance_um: u32,
-    speed_mm_s: u32,
+    /// Of pulling the filament and of priming.
+    speeds_mm_s: [u32; 2],
     before_percent: u32,
     wipe_um: u32,
 }
@@ -694,22 +698,22 @@ impl Stage for Bind {
     const NAME: &'static str = "Retraction";
     const VERSION: u32 = 2;
     fn settings(&self) -> String {
+        let [retract, prime] = self.speeds_mm_s;
         format!(
-            "{:.3} mm at {} mm/s · {}% before wipe",
+            "{:.3} mm at {retract} mm/s · back at {prime} mm/s · {}% before wipe",
             self.distance_um as f64 / 1000.,
-            self.speed_mm_s,
             self.before_percent
         )
     }
     fn run(&self, (plan, choices): &Self::Input) -> Result<RetractionPlan> {
-        if self.before_percent > 100 || self.speed_mm_s == 0 || plan.len() != choices.len() {
+        if self.before_percent > 100 || self.speeds_mm_s.contains(&0) || plan.len() != choices.len() {
             return Err("Invalid retraction inputs".into());
         }
         materialize(
             plan,
             choices,
             self.distance_um,
-            self.speed_mm_s,
+            self.speeds_mm_s,
             self.before_percent,
             self.wipe_um,
         )
@@ -723,7 +727,7 @@ pub(crate) fn materialize(
     plan: &[Transfer],
     choices: &[RetractionDecision],
     distance: u32,
-    speed: u32,
+    [retract, prime]: [u32; 2],
     before: u32,
     wipe_um: u32,
 ) -> Result<RetractionPlan> {
@@ -735,7 +739,7 @@ pub(crate) fn materialize(
             events.push(crate::FilamentMove {
                 before_move,
                 delta_nm: delta_um * 1000,
-                speed_mm_s: speed,
+                speed_mm_s: if delta_um < 0 { retract } else { prime },
             });
         }
     };
@@ -903,7 +907,7 @@ impl TransferBranch {
         let routes = decided.zip(&paths.zip(&checks)).then(Route { hop, bed });
         let retraction = routes.zip(&decisions).then(Bind {
             distance_um: r.distance_um,
-            speed_mm_s: r.speed_mm_s,
+            speeds_mm_s: [r.speed_mm_s, r.deretract_speed()],
             before_percent: if wipe { p.wipe.before_percent } else { 0 },
             wipe_um: if wipe { p.wipe.distance_um } else { 0 },
         });

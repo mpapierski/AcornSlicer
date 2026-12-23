@@ -1,5 +1,7 @@
 use mesh::{Mesh, Plate};
-use slicer::{BeadShape, Density, LayerId, Overrides, Planning, Regions, Report, Slicer, Strength};
+use slicer::{
+    BeadShape, Density, LayerId, Overrides, Planning, Regions, Report, Slicer, Speed, Strength,
+};
 use std::sync::atomic::AtomicBool;
 
 fn stepped(tower: bool) -> Plate {
@@ -153,7 +155,7 @@ fn shell_toggle_reuses_exposure_and_geometry_and_stays_local_to_each_object() {
         assert_eq!(r.run.stats(&shell.partition.node).computed, 0);
         assert_eq!(r.run.stats(&shell.areas.node).computed, 0);
     };
-    opts.machine.speed.skin_mm_s += 5;
+    opts.machine.speed.skin_mm_s = Speed::new(40);
     opts.seam = slicer::Seam::Front;
     let mut st = strength();
     st.density = Density::new(23).unwrap();
@@ -296,7 +298,7 @@ fn surface_options() -> Planning {
         monotonic_bottom: true,
         monotonic_sub_top: true,
     });
-    p.machine.speed.gap_mm_s = 250;
+    p.machine.speed.gap_mm_s = Speed::new(250);
     p.detect_narrow_internal_solid_infill = true;
     p
 }

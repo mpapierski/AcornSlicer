@@ -386,7 +386,7 @@ fn metric_layers_follow_machine_edits_and_ignore_object_visit_order() {
     };
     let mut options = slicer::Planning::default();
     let initial = render(1, options, ColorMode::Speed);
-    options.machine.speed.infill_mm_s = 10;
+    options.machine.speed.infill_mm_s = slicer::Speed::new(10);
     let slower = render(2, options, ColorMode::Speed);
     assert!(initial != slower, "cached geometry must receive updated colors");
     let requested = render(3, options, ColorMode::Requested);
@@ -405,7 +405,7 @@ fn metric_layers_follow_machine_edits_and_ignore_object_visit_order() {
     let moved = requested.chunks(4).zip(by_object.chunks(4)).filter(|(a, b)| a != b).count();
     assert!(moved < 8, "the same layers must appear on both objects: {moved} pixels differ");
     let extrusion = render(9, options, ColorMode::Extrusion);
-    options.machine.extrusion.filament_diameter_um = 2850;
+    options.machine.extrusion.filament_diameter_nm = 2_850_000;
     assert!(extrusion == render(10, options, ColorMode::Extrusion),
         "a common filament area cancels in the normalized extrusion colors");
 }

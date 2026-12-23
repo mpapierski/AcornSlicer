@@ -175,7 +175,7 @@ fn replay_accepts_the_feeds_that_studio_leaves_out() {
         plate.add(name, Mesh::cuboid([0.; 3], size)).unwrap();
     }
     let mut planning = x1_carbon();
-    planning.machine.speed.max_flow_hundredths = 142;
+    planning.machine.speed.max_flow_milli = 1420;
     let r = accept(slice_for_x1_carbon(&plate, 0.12, planning));
     let mut feed = "";
     let retracts_at_other_feed = r.gcode.as_str().lines().any(|line| {

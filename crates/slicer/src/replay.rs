@@ -3,7 +3,7 @@
 //! when the checked blocks are assembled into a publication.
 use crate::{
     Command, Curve, Dialect, FilamentMapping, Firmware, Frame, Gcode, Heater, JobAction, JobPhase, Plan,
-    HopStrategy, Position, PrintJob, ProgressUpdate, Report,
+    HopStrategy, Position, PrintJob, ProgressUpdate, Report, Speed,
     procedures::{Approach, HookKind, ScheduledCall},
 };
 pub use ::gcode::{self as language, Instruction, Mode, State, Step};
@@ -489,7 +489,7 @@ impl Stage for Replay {
 #[derive(Hash)]
 struct Check {
     firmware: Firmware,
-    max_flow_hundredths: u32,
+    max_flow_milli: u32,
     approach: Option<Approach>,
     has_acceleration: bool,
     /// The layers are Studio's, with its way to the first of them.
@@ -507,7 +507,7 @@ struct StudioApproach {
     straight: bool,
     /// Shorter travels do not retract.
     min_travel_um: u32,
-    travel_mm_s: u32,
+    travel_mm_s: Speed,
     /// Whether it wipes, retracts or lifts at the end.
     departs: bool,
 }
@@ -600,7 +600,7 @@ impl Check {
                 .sum::<f64>()
                 .sqrt()
                 / 1000.;
-            let max_e = mapping.length_mm(f64::from(self.max_flow_hundredths) / 100.);
+            let max_e = mapping.length_mm(f64::from(self.max_flow_milli) / 1000.);
             feed = feed.min(max_e * d / (rounded as f64 / 1e6));
         }
         (rounded, feed)
@@ -650,18 +650,19 @@ impl Check {
         let retract = 1000 * i64::from(a.retract_um);
         // Studio leaves the limits of the axes to the printer.
         let [z_mm_s, xy_mm_s] = self.studio.as_ref().map_or([a.z_mm_s, a.xy_mm_s], |s| [s.travel_mm_s; 2]);
-        let filament = |nm| (retract != 0 && retracts).then_some(([None; 3], Some(nm), a.retract_mm_s));
+        let filament =
+            |nm, mm_s| (retract != 0 && retracts).then_some(([None; 3], Some(nm), Speed::new(mm_s)));
         let vertical = |z| ([None, None, Some(z)], None, z_mm_s);
         // Studio does not descend to where it is.
         let there = self.studio.is_some() && late.is_none() && before == Some(z);
         let down = (!there).then_some(z);
         let steps = [
-            filament(-retract),
+            filament(-retract, a.retract_mm_s),
             before.map(vertical),
             Some(([Some(x), Some(y), None], None, xy_mm_s)),
             after.map(vertical),
             down.map(vertical),
-            filament(retract),
+            filament(retract, a.deretract_mm_s),
         ];
         let expected: Vec<_> = steps.into_iter().flatten().collect();
         if arrival.lines.len() != expected.len() || arrival.net_e != 0 {
@@ -684,7 +685,7 @@ impl Check {
             // Studio writes a feed only if it changes.
             if motion.xyz.map(|v| v.map(nm)) != axes
                 || motion.e.map(nm) != extrusion
-                || feed != 60_000 * i64::from(speed)
+                || feed != (60_000. * speed.mm_s()).round() as i64
                 || (motion.feed.is_none() && self.studio.is_none())
             {
                 out.note(
@@ -1205,7 +1206,7 @@ impl Plan {
                 .zip(&self.deposits)
                 .zip(&t.decisions.zip(&t.routes))
                 .then(transfers::Audit::new(&self.planning, t.native, written.map(|w| w.bed_um)));
-            let mut keys = vec![RetractDistance, RetractSpeed, MinTravel, HopHeight];
+            let mut keys = vec![RetractDistance, RetractSpeed, DeretractSpeed, MinTravel, HopHeight];
             if self.planning.hop.height_um > 0 {
                 keys.extend([HopAbove, HopBelow]);
             }
@@ -1268,7 +1269,7 @@ impl Plan {
             .then(Check {
                 studio: written.map(|_| {
                     let (hop, retraction) = (self.planning.hop.effective(), self.planning.machine.retraction);
-                    let lifts = hop.height_um > 0 && hop.above_um == 0 && retraction.distance_um > 0;
+                    let lifts = hop.lifts_at(0) && retraction.distance_um > 0;
                     let wipe = self.planning.wipe;
                     StudioApproach {
                         hop_um: lifts.then_some(hop.height_um),
@@ -1280,7 +1281,7 @@ impl Plan {
                     }
                 }),
                 firmware,
-                max_flow_hundredths: self.planning.machine.speed.max_flow_hundredths,
+                max_flow_milli: self.planning.machine.speed.max_flow_milli,
                 approach: self.composition.as_ref().map(|_| Approach::from(&self.planning)),
                 has_acceleration: controller.is_some(),
             });

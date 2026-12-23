@@ -1,6 +1,7 @@
 use mesh::{Mesh, Plate};
 use slicer::{
-    Action, Axis, MachineProfile, MoveKind, Planning, Report, Sequence, Slicer, Travel, WarningKind,
+    Action, Axis, MachineProfile, MoveKind, Planning, Report, Sequence, Slicer, Speed, Travel,
+    WarningKind,
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
@@ -140,7 +141,7 @@ fn validation_is_independent_of_motion_and_unused_clearance() {
             .any(|w| w.kind == WarningKind::ExtrusionOutside(Axis::X))
     );
     options.profile.axes.acceleration_mm_s2[0] = 0;
-    options.machine.speed.travel_mm_s = 0;
+    options.machine.speed.travel_mm_s = Speed::new(0);
     let plan = s.plan_with(
         &plate,
         Default::default(),

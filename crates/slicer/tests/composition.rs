@@ -1,7 +1,7 @@
 //! A portable single-tool profile. No vendor files or installed app needed.
 use mesh::{Mesh, Plate};
 use slicer::{
-    Action, Dialect, GcodeStyle, JobAction, JobPhase, Planning, Report, Sequence, Slicer,
+    Action, Dialect, GcodeStyle, JobAction, JobPhase, Planning, Report, Sequence, Slicer, Speed,
     procedures::{FirmwarePolicy, HookKind::*, Invocation, Procedure, Procedures},
 };
 use std::sync::atomic::AtomicBool;
@@ -86,7 +86,7 @@ fn calls_follow_real_runs_and_their_sources_in_both_print_orders() {
         o.job.thermal.first_nozzle_c = 215;
         o.job.thermal.nozzle_c = 205;
         o.job.slowdown.min_layer_ms = 25_000;
-        o.job.slowdown.min_print_mm_s = 100;
+        o.job.slowdown.min_print_mm_s = Some(Speed::new(100));
         o.job.firmware.origin_um = [-100_000, -101_000];
         let r = preview(&s, &plate(), o, procedures(true));
         let code = &r.gcode;

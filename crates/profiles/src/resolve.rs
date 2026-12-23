@@ -276,6 +276,9 @@ impl Registry {
         if let Some(s) = m.retract_speed_mm_s {
             retraction.speed_mm_s = s;
         }
+        if let Some(s) = m.deretract_speed_mm_s {
+            retraction.deretract_mm_s = Some(s).filter(|&s| s != 0);
+        }
         if let Some(t) = m.retract_min_travel_um {
             retraction.min_travel_um = t;
         }
@@ -296,13 +299,14 @@ impl Registry {
         };
         let x1c = job.single_x1c(config);
         settings.slowdown = slicer::SlowdownSettings {
+            enabled: m.slow_short_layers,
             at_floor: if x1c {
                 slicer::CoolingAtFloor::Continue
             } else {
                 slicer::CoolingAtFloor::Dwell
             },
             min_layer_ms: m.min_layer_ms.unwrap_or(0),
-            min_print_mm_s: m.min_print_mm_s.unwrap_or(10),
+            min_print_mm_s: m.min_print_mm_s,
         };
         let fw = &config.firmware;
         let auxiliary_fan_p2 = x1c && fw.auxiliary_fan == Some(true);
@@ -326,12 +330,20 @@ impl Registry {
             },
             relative_e: fw.relative_e.unwrap_or(true),
         };
+        let seam_gap_um = p.seam_gap.resolve_um(tool.nozzle_um)?;
+        if let SeamGap::NozzlePercent(percent) = p.seam_gap
+            && !job.overrides.contains(OptionKey::SeamGap)
+            && (f64::from(tool.nozzle_um) * percent / 100. - f64::from(seam_gap_um)).abs() > 1e-6
+        {
+            let gap = f64::from(seam_gap_um) / 1000.;
+            warnings.push(format!("Rounded seam_gap · {percent}% of the nozzle to {gap} mm"));
+        }
         let (f, t) = (m.transfers, tool.transfers);
         let hop = slicer::HopSettings {
             height_um: f.hop_um.or(t.hop_um).unwrap_or_default(),
             strategy: f.strategy.or(t.strategy).unwrap_or_default(),
             above_um: f.above_um.or(t.above_um).unwrap_or_default(),
-            below_um: f.below_um.or(t.below_um).unwrap_or_default(),
+            below_um: f.below_um.or(t.below_um),
         };
         let wipe = slicer::WipeSettings {
             enabled: f.wipe.or(t.wipe).unwrap_or(false),
@@ -390,7 +402,7 @@ impl Registry {
                 routing: p.routing,
                 loop_direction: p.loop_direction,
                 seam_placement_away_from_overhangs: p.seam_placement_away_from_overhangs,
-                seam_gap_um: p.seam_gap.resolve_um(tool.nozzle_um)?,
+                seam_gap_um,
                 machine: MachineSettings {
                     speed: SpeedSettings {
                         wall_mm_s: v.wall_mm_s,
@@ -407,9 +419,9 @@ impl Registry {
                         overhang_wall_mm_s: overhang.unsupported_mm_s,
                         overhang_bands_mm_s: overhang.bands_mm_s,
                         travel_mm_s: v.travel_mm_s,
-                        max_flow_hundredths: m
-                            .max_flow_hundredths
-                            .unwrap_or(SpeedSettings::default().max_flow_hundredths),
+                        max_flow_milli: m
+                            .max_flow_milli
+                            .unwrap_or(SpeedSettings::default().max_flow_milli),
                     },
                     retraction,
                     extrusion: m.extrusion,
@@ -423,10 +435,11 @@ impl Registry {
             use OptionKey::*;
             let (id, meta) = match key {
                 FirstNozzle | Nozzle | FirstBed | Bed | FirstFanLayers | FirstFan | FanMin | FanMax
-                | AuxiliaryFan | AuxiliaryOffLayers | FanThreshold | MinLayerTime | MinPrintSpeed
-                | Diameter | Multiplier | MaxFlow => (material, &mat.meta),
+                | AuxiliaryFan | AuxiliaryOffLayers | FanThreshold | SlowShortLayers | MinLayerTime
+                | MinPrintSpeed | Diameter | Multiplier | MaxFlow => (material, &mat.meta),
                 RetractDistance if m.retract_distance_um.is_some() => (material, &mat.meta),
                 RetractSpeed if m.retract_speed_mm_s.is_some() => (material, &mat.meta),
+                DeretractSpeed if m.deretract_speed_mm_s.is_some() => (material, &mat.meta),
                 HopHeight if f.hop_um.is_some() => (material, &mat.meta),
                 HopAbove if f.above_um.is_some() => (material, &mat.meta),
                 HopBelow if f.below_um.is_some() => (material, &mat.meta),
@@ -481,6 +494,7 @@ impl Registry {
                 | FirstFillSpeed
                 | VerticalShellSpeed
                 | SkinSpeed
+                | TopSpeed
                 | InfillSpeed
                 | GapSpeed
                 | GapFilter

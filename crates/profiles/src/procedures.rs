@@ -15,7 +15,7 @@ fn outer_wall_flow(options: &PrintOptions) -> Option<f64> {
     let nozzle = mm(options.planning.bridges.nozzle_um);
     let flow = studio::Flow::new(mm(width_um), mm(height_um), nozzle);
     let speed = options.planning.machine.speed;
-    let volume = (f64::from(speed.wall_mm_s) * flow.mm3_per_mm()) as f32;
+    let volume = (speed.wall_mm_s.mm_s() * flow.mm3_per_mm()) as f32;
     Some(volume.min(speed.max_flow_mm3_s() as f32).into())
 }
 
@@ -324,7 +324,7 @@ impl Registry {
                 if i == tool && job.overrides.contains(MaxFlow) {
                     Some(motion.speed.max_flow_mm3_s()).filter(|v| *v > 0.)
                 } else {
-                    m.data.max_flow_hundredths.map(|v| v as f64 / 100.)
+                    m.data.max_flow_milli.map(|v| v as f64 / 1000.)
                 }
             })
             .collect::<Vec<_>>();
@@ -389,7 +389,7 @@ impl Registry {
             }),
         )?;
         for (name, key, divisor) in [
-            ("filament_diameter", Diameter, 1000.),
+            ("filament_diameter", Diameter, 1e6),
             ("filament_flow_ratio", Multiplier, 10_000.),
             ("retraction_length", RetractDistance, 1000.),
         ] {
@@ -400,7 +400,7 @@ impl Registry {
                     m.data.extrusion
                 };
                 let value = match key {
-                    Diameter => extrusion.filament_diameter_um,
+                    Diameter => extrusion.filament_diameter_nm,
                     Multiplier => extrusion.multiplier_bp,
                     _ if i == tool => motion.retraction.distance_um,
                     _ => m
@@ -460,6 +460,7 @@ impl Registry {
                 sources(Some(key)),
             );
         }
+        let number = |key: OptionKey| (f64::from(key.get(options)) * 1000.).round() / 1000.;
         for (name, key) in [
             ("layer_height", LayerHeight),
             ("initial_layer_print_height", FirstLayerHeight),
@@ -471,17 +472,17 @@ impl Registry {
             ("filter_out_gap_fill", GapFilter),
             ("sparse_infill_density", Infill),
         ] {
-            let value = (key.get(options) as f64 * 1000.).round() / 1000.;
-            vars.scalar(name, value, origins[&key].clone());
+            vars.scalar(name, number(key), origins[&key].clone());
         }
         for (name, key) in [
             ("inner_wall_speed", InnerWallSpeed),
             ("initial_layer_speed", FirstLayerSpeed),
             ("initial_layer_infill_speed", FirstFillSpeed),
         ] {
-            let speed = key.get(options);
-            if speed > 0. {
-                vars.scalar(name, f64::from(speed), origins[&key].clone());
+            let speed = number(key);
+            if speed != 0. {
+                // Less than 0 is the limit of the flow, which is 0 for Studio.
+                vars.scalar(name, speed.max(0.), origins[&key].clone());
             } else {
                 vars.unavailable(
                     name,

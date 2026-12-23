@@ -1,5 +1,7 @@
 //! Typed effective settings shared by native presets, vendor adapters and job overrides.
-use crate::{Density, InfillConnections, Planning, SparsePattern, Strength, TopPattern};
+use crate::{
+    Density, InfillConnections, OwnSpeed, Planning, SparsePattern, Speed, Strength, TopPattern,
+};
 use mesh::SliceSettings;
 
 /// Numeric settings, in slicer units, before per-object overrides.
@@ -35,6 +37,7 @@ pub enum OptionKey {
     FanThreshold,
     AuxiliaryFan,
     AuxiliaryOffLayers,
+    SlowShortLayers,
     MinLayerTime,
     MinPrintSpeed,
     ApproachLift,
@@ -94,6 +97,7 @@ pub enum OptionKey {
     OverhangThreeQuarters,
     OverhangFull,
     SkinSpeed,
+    TopSpeed,
     VerticalShellSpeed,
     TravelSpeed,
     DefaultAccel,
@@ -107,6 +111,7 @@ pub enum OptionKey {
     ShortTravelAccel,
     RetractDistance,
     RetractSpeed,
+    DeretractSpeed,
     HopHeight,
     HopAbove,
     HopBelow,
@@ -125,8 +130,33 @@ pub enum OptionKey {
     GantryHeight,
 }
 
+fn speed(mm_s: f32) -> Speed {
+    Speed::from_thousandths((mm_s * 1000.).round() as u32)
+}
+
+/// Zero stands for no speed.
+fn positive(mm_s: f32) -> Option<Speed> {
+    Some(speed(mm_s)).filter(|&speed| speed > Speed::ZERO)
+}
+
+fn optional(speed: Option<Speed>) -> f32 {
+    speed.unwrap_or_default().mm_s() as f32
+}
+
+/// Zero stands for the speed of the others, and less for the limit of the flow.
+fn own_speed(mm_s: f32) -> OwnSpeed {
+    if mm_s < 0. { OwnSpeed::FlowLimit } else { positive(mm_s).map_or(OwnSpeed::Shared, OwnSpeed::At) }
+}
+
+fn own(speed: OwnSpeed) -> f32 {
+    match speed {
+        OwnSpeed::FlowLimit => -1.,
+        _ => optional(speed.set()),
+    }
+}
+
 impl OptionKey {
-    pub const ALL: [OptionKey; 98] = [
+    pub const ALL: [OptionKey; 101] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -138,6 +168,7 @@ impl OptionKey {
         Self::FanThreshold,
         Self::AuxiliaryFan,
         Self::AuxiliaryOffLayers,
+        Self::SlowShortLayers,
         Self::MinLayerTime,
         Self::MinPrintSpeed,
         Self::ApproachLift,
@@ -196,6 +227,7 @@ impl OptionKey {
         OptionKey::OverhangThreeQuarters,
         OptionKey::OverhangFull,
         OptionKey::SkinSpeed,
+        Self::TopSpeed,
         OptionKey::VerticalShellSpeed,
         OptionKey::TravelSpeed,
         Self::DefaultAccel,
@@ -209,6 +241,7 @@ impl OptionKey {
         Self::ShortTravelAccel,
         OptionKey::RetractDistance,
         OptionKey::RetractSpeed,
+        Self::DeretractSpeed,
         OptionKey::HopHeight,
         OptionKey::HopAbove,
         OptionKey::HopBelow,
@@ -244,7 +277,8 @@ impl OptionKey {
             Self::AuxiliaryFan => o.planning.job.auxiliary_fan.map_or(0, |fan| fan.percent) as f32,
             Self::AuxiliaryOffLayers => o.planning.job.auxiliary_fan.map_or(0, |fan| fan.off_layers) as f32,
             Self::MinLayerTime => o.planning.job.slowdown.min_layer_ms as f32 / 1000.,
-            Self::MinPrintSpeed => o.planning.job.slowdown.min_print_mm_s as f32,
+            Self::SlowShortLayers => u8::from(o.planning.job.slowdown.enabled).into(),
+            Self::MinPrintSpeed => optional(o.planning.job.slowdown.min_print_mm_s),
             Self::ApproachLift => o.planning.job.approach.lift_um as f32 / 1000.,
             Self::StartupPrime => o.planning.job.lifecycle.prime_hundredths as f32 / 100.,
             Self::ParkLift => o.planning.job.lifecycle.park_lift_um as f32 / 1000.,
@@ -279,15 +313,15 @@ impl OptionKey {
             Self::HeadRadius => p.clearance.radius_um as f32 / 1000.,
             Self::GantryHeight => p.clearance.gantry_height_um as f32 / 1000.,
 
-            Self::Diameter => m.extrusion.filament_diameter_um as f32 / 1000.,
+            Self::Diameter => (f64::from(m.extrusion.filament_diameter_nm) / 1e6) as f32,
             Self::Multiplier => m.extrusion.multiplier() as f32,
-            Self::MaxFlow => m.speed.max_flow_hundredths as f32 / 100.,
-            Self::WallSpeed => m.speed.wall_mm_s as f32,
-            Self::InnerWallSpeed => m.speed.inner_wall_mm_s.unwrap_or(0) as f32,
-            Self::FirstLayerSpeed => m.speed.first_layer_mm_s.unwrap_or(0) as f32,
-            Self::FirstFillSpeed => m.speed.first_fill_mm_s.unwrap_or(0) as f32,
-            Self::InfillSpeed => m.speed.infill_mm_s as f32,
-            Self::GapSpeed => m.speed.gap_mm_s as f32,
+            Self::MaxFlow => m.speed.max_flow_mm3_s() as f32,
+            Self::WallSpeed => m.speed.wall_mm_s.mm_s() as f32,
+            Self::InnerWallSpeed => own(m.speed.inner_wall_mm_s),
+            Self::FirstLayerSpeed => optional(m.speed.first_layer_mm_s),
+            Self::FirstFillSpeed => optional(m.speed.first_fill_mm_s),
+            Self::InfillSpeed => m.speed.infill_mm_s.mm_s() as f32,
+            Self::GapSpeed => m.speed.gap_mm_s.mm_s() as f32,
             Self::GapFilter => {
                 o.planning
                     .classic
@@ -334,15 +368,16 @@ impl OptionKey {
             ) as f32,
             Self::BridgeAngle => o.planning.bridges.angle_degrees as f32,
             Self::BridgeFlow => o.planning.bridges.flow_permille as f32 / 1000.,
-            Self::BridgeSpeed => m.speed.bridge_mm_s as f32,
-            Self::OverhangWallSpeed => m.speed.overhang_wall_mm_s.unwrap_or(0) as f32,
-            Self::OverhangQuarter => m.speed.overhang_bands_mm_s[0] as f32,
-            Self::OverhangHalf => m.speed.overhang_bands_mm_s[1] as f32,
-            Self::OverhangThreeQuarters => m.speed.overhang_bands_mm_s[2] as f32,
-            Self::OverhangFull => m.speed.overhang_bands_mm_s[3] as f32,
-            Self::SkinSpeed => m.speed.skin_mm_s as f32,
+            Self::BridgeSpeed => m.speed.bridge_mm_s.mm_s() as f32,
+            Self::OverhangWallSpeed => optional(m.speed.overhang_wall_mm_s),
+            Self::OverhangQuarter => m.speed.overhang_bands_mm_s[0].mm_s() as f32,
+            Self::OverhangHalf => m.speed.overhang_bands_mm_s[1].mm_s() as f32,
+            Self::OverhangThreeQuarters => m.speed.overhang_bands_mm_s[2].mm_s() as f32,
+            Self::OverhangFull => m.speed.overhang_bands_mm_s[3].mm_s() as f32,
+            Self::SkinSpeed => m.speed.skin_mm_s.mm_s() as f32,
+            Self::TopSpeed => own(m.speed.top_mm_s),
             Self::VerticalShellSpeed => m.speed.vertical_shell.resolve(m.speed.skin_mm_s) as f32,
-            Self::TravelSpeed => m.speed.travel_mm_s as f32,
+            Self::TravelSpeed => m.speed.travel_mm_s.mm_s() as f32,
             Self::DefaultAccel => o.planning.acceleration.default as f32,
             Self::FirstAccel => o.planning.acceleration.first as f32,
             Self::OuterAccel => o.planning.acceleration.outer as f32,
@@ -354,9 +389,14 @@ impl OptionKey {
             Self::ShortTravelAccel => o.planning.acceleration.short_travel as f32,
             Self::RetractDistance => m.retraction.distance_um as f32 / 1000.,
             Self::RetractSpeed => m.retraction.speed_mm_s as f32,
+            Self::DeretractSpeed => m.retraction.deretract_mm_s.unwrap_or(0) as f32,
             Self::HopHeight => o.planning.hop.height_um as f32 / 1000.,
             Self::HopAbove => o.planning.hop.above_um as f32 / 1000.,
-            Self::HopBelow => o.planning.hop.below_um as f32 / 1000.,
+            Self::HopBelow => match o.planning.hop.below_um {
+                None => 0.,
+                Some(0) => -1.,
+                Some(um) => um as f32 / 1000.,
+            },
             Self::WipeDistance => o.planning.wipe.distance_um as f32 / 1000.,
             Self::BeforeWipe => o.planning.wipe.before_percent as f32,
             Self::MinTravel => m.retraction.min_travel_um as f32 / 1000.,
@@ -364,7 +404,7 @@ impl OptionKey {
             OptionKey::Walls => f32::from(o.strength.walls),
             OptionKey::TopLayers => f32::from(o.strength.top_layers),
             OptionKey::BottomLayers => f32::from(o.strength.bottom_layers),
-            OptionKey::Infill => f32::from(o.strength.density.percent()),
+            OptionKey::Infill => o.strength.density.percent() as f32,
             Self::SparsePattern => match o.strength.sparse_pattern {
                 SparsePattern::Rectilinear => 0.,
                 SparsePattern::Grid => 1.,
@@ -402,7 +442,8 @@ impl OptionKey {
                 }
             }
             Self::MinLayerTime => o.planning.job.slowdown.min_layer_ms = (v * 1000.).round() as u32,
-            Self::MinPrintSpeed => o.planning.job.slowdown.min_print_mm_s = v as u32,
+            Self::SlowShortLayers => o.planning.job.slowdown.enabled = v != 0.,
+            Self::MinPrintSpeed => o.planning.job.slowdown.min_print_mm_s = positive(v),
             Self::ApproachLift => o.planning.job.approach.lift_um = (v * 1000.).round() as u32,
             Self::StartupPrime => o.planning.job.lifecycle.prime_hundredths = (v * 100.).round() as u32,
             Self::ParkLift => o.planning.job.lifecycle.park_lift_um = (v * 1000.).round() as u32,
@@ -429,7 +470,9 @@ impl OptionKey {
             }
             Self::LineWidth => w.base_um = (v * 1000.).round() as u32,
             Self::OuterWidth => w.outer_um = (v * 1000.).round() as u32,
-            Self::InnerWidth => w.inner_um = (v * 1000.).round() as u32,
+            Self::InnerWidth => {
+                (w.inner_um, w.inner_unset) = ((v * 1000.).round() as u32, false)
+            }
             Self::SolidWidth => w.solid_um = (v * 1000.).round() as u32,
             Self::SparseWidth => w.sparse_um = (v * 1000.).round() as u32,
             Self::TopWidth => w.top_um = (v * 1000.).round() as u32,
@@ -450,15 +493,15 @@ impl OptionKey {
             Self::HeadRadius => p.clearance.radius_um = (v * 1000.).round() as u32,
             Self::GantryHeight => p.clearance.gantry_height_um = (v * 1000.).round() as u32,
 
-            Self::Diameter => m.extrusion.filament_diameter_um = (v * 1000.).round() as u32,
+            Self::Diameter => m.extrusion.filament_diameter_nm = (f64::from(v) * 1e4).round() as u32 * 100,
             Self::Multiplier => m.extrusion.multiplier_bp = (v * 10_000.).round() as u32,
-            Self::MaxFlow => m.speed.max_flow_hundredths = (v * 100.).round() as u32,
-            Self::WallSpeed => m.speed.wall_mm_s = v as u32,
-            Self::InnerWallSpeed => m.speed.inner_wall_mm_s = (v >= 1.).then_some(v as u32),
-            Self::FirstLayerSpeed => m.speed.first_layer_mm_s = (v >= 1.).then_some(v as u32),
-            Self::FirstFillSpeed => m.speed.first_fill_mm_s = (v >= 1.).then_some(v as u32),
-            Self::InfillSpeed => m.speed.infill_mm_s = v as u32,
-            Self::GapSpeed => m.speed.gap_mm_s = v as u32,
+            Self::MaxFlow => m.speed.max_flow_milli = (v * 1000.).round() as u32,
+            Self::WallSpeed => m.speed.wall_mm_s = speed(v),
+            Self::InnerWallSpeed => m.speed.inner_wall_mm_s = own_speed(v),
+            Self::FirstLayerSpeed => m.speed.first_layer_mm_s = positive(v),
+            Self::FirstFillSpeed => m.speed.first_fill_mm_s = positive(v),
+            Self::InfillSpeed => m.speed.infill_mm_s = speed(v),
+            Self::GapSpeed => m.speed.gap_mm_s = speed(v),
             Self::GapFilter => {
                 o.planning
                     .classic
@@ -511,17 +554,18 @@ impl OptionKey {
             }
             Self::BridgeAngle => o.planning.bridges.angle_degrees = v.round() as u16,
             Self::BridgeFlow => o.planning.bridges.flow_permille = (v * 1000.).round() as u32,
-            Self::BridgeSpeed => m.speed.bridge_mm_s = v as u32,
-            Self::OverhangWallSpeed => m.speed.overhang_wall_mm_s = (v >= 1.).then_some(v as u32),
-            Self::OverhangQuarter => m.speed.overhang_bands_mm_s[0] = v as u32,
-            Self::OverhangHalf => m.speed.overhang_bands_mm_s[1] = v as u32,
-            Self::OverhangThreeQuarters => m.speed.overhang_bands_mm_s[2] = v as u32,
-            Self::OverhangFull => m.speed.overhang_bands_mm_s[3] = v as u32,
-            Self::SkinSpeed => m.speed.skin_mm_s = v as u32,
+            Self::BridgeSpeed => m.speed.bridge_mm_s = speed(v),
+            Self::OverhangWallSpeed => m.speed.overhang_wall_mm_s = positive(v),
+            Self::OverhangQuarter => m.speed.overhang_bands_mm_s[0] = speed(v),
+            Self::OverhangHalf => m.speed.overhang_bands_mm_s[1] = speed(v),
+            Self::OverhangThreeQuarters => m.speed.overhang_bands_mm_s[2] = speed(v),
+            Self::OverhangFull => m.speed.overhang_bands_mm_s[3] = speed(v),
+            Self::SkinSpeed => m.speed.skin_mm_s = speed(v),
+            Self::TopSpeed => m.speed.top_mm_s = own_speed(v),
             Self::VerticalShellSpeed => {
-                m.speed.vertical_shell = crate::ShellSpeed::Absolute(v as u32)
+                m.speed.vertical_shell = crate::ShellSpeed::Absolute(speed(v))
             }
-            Self::TravelSpeed => m.speed.travel_mm_s = v as u32,
+            Self::TravelSpeed => m.speed.travel_mm_s = speed(v),
             Self::DefaultAccel => o.planning.acceleration.default = v as u32,
             Self::FirstAccel => o.planning.acceleration.first = v as u32,
             Self::OuterAccel => o.planning.acceleration.outer = v as u32,
@@ -533,9 +577,16 @@ impl OptionKey {
             Self::ShortTravelAccel => o.planning.acceleration.short_travel = v as u32,
             Self::RetractDistance => m.retraction.distance_um = (v * 1000.).round() as u32,
             Self::RetractSpeed => m.retraction.speed_mm_s = v as u32,
+            Self::DeretractSpeed => m.retraction.deretract_mm_s = (v >= 1.).then_some(v as u32),
             Self::HopHeight => o.planning.hop.height_um = (v * 1000.).round() as u32,
             Self::HopAbove => o.planning.hop.above_um = (v * 1000.).round() as u32,
-            Self::HopBelow => o.planning.hop.below_um = (v * 1000.).round() as u32,
+            Self::HopBelow => {
+                o.planning.hop.below_um = if v < 0. {
+                    Some(0)
+                } else {
+                    Some((v * 1000.).round() as u32).filter(|&um| um > 0)
+                }
+            }
             Self::WipeDistance => o.planning.wipe.distance_um = (v * 1000.).round() as u32,
             Self::BeforeWipe => o.planning.wipe.before_percent = (v).round() as u32,
             Self::MinTravel => m.retraction.min_travel_um = (v * 1000.).round() as u32,
@@ -543,7 +594,10 @@ impl OptionKey {
             OptionKey::Walls => o.strength.walls = v as u8,
             OptionKey::TopLayers => o.strength.top_layers = v as u8,
             OptionKey::BottomLayers => o.strength.bottom_layers = v as u8,
-            OptionKey::Infill => o.strength.density = Density::new((v as u8).min(100)).unwrap(),
+            OptionKey::Infill => {
+                let hundredths = ((v * 100.).round() as u32).min(10_000);
+                o.strength.density = Density::from_hundredths(hundredths).expect("at most full");
+            }
             Self::SparsePattern => {
                 o.strength.sparse_pattern = match v.round() as u8 {
                     1 => SparsePattern::Grid,

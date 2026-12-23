@@ -1470,8 +1470,8 @@ mod tests {
             support_check: Some(Default::default()),
             ..Default::default()
         };
-        o.machine.speed.overhang_wall_mm_s = Some(10);
-        o.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10];
+        o.machine.speed.overhang_wall_mm_s = Some(slicer::Speed::new(10));
+        o.machine.speed.overhang_bands_mm_s = [0, 50, 30, 10].map(slicer::Speed::new);
         o.seam = slicer::Seam::Aligned;
         o.wall_resolution.max_deviation_um = 12;
         o.slice_closing_radius_um = 49;
@@ -1488,7 +1488,7 @@ mod tests {
             monotonic_sub_top: true,
             ..Default::default()
         });
-        o.machine.speed.gap_mm_s = 250;
+        o.machine.speed.gap_mm_s = slicer::Speed::new(250);
         o.detect_narrow_internal_solid_infill = true;
         o.detect_floating_vertical_shell = true;
         o.reduce_infill_retraction = true;
@@ -1867,8 +1867,8 @@ mod tests {
         o.wall_resolution.max_deviation_um = 12;
         o.bridges.enabled = true;
         o.bridges.thick_external = false;
-        o.machine.speed.overhang_wall_mm_s = Some(10);
-        o.machine.speed.first_layer_mm_s = Some(50);
+        o.machine.speed.overhang_wall_mm_s = Some(slicer::Speed::new(10));
+        o.machine.speed.first_layer_mm_s = Some(slicer::Speed::new(50));
         o.job.slowdown.min_layer_ms = 8_000;
         o.reduce_infill_retraction = true;
         o.elephant_foot_um = 150;

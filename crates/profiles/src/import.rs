@@ -307,11 +307,19 @@ impl<'a> Reader<'a> {
             .collect()
     }
     fn text(&mut self, key: &'static str, index: usize) -> Option<String> {
-        let mut values = self.values(key);
-        if values.len() == 1 {
-            values.pop()
-        } else {
-            values.get(index).cloned()
+        self.used.insert(key);
+        self.raw(key, index)
+    }
+    /// Lists with one value have it for all extruders.
+    fn raw(&self, key: &str, index: usize) -> Option<String> {
+        let mut values = strings(self.fields.get(key)?.1);
+        let index = if values.len() == 1 { 0 } else { index };
+        (index < values.len()).then(|| values.swap_remove(index))
+    }
+    /// Several extruders may have the same value.
+    fn note(&mut self, message: String) {
+        if !self.meta.diagnostics.contains(&message) {
+            self.meta.diagnostics.push(message);
         }
     }
     fn flag(&mut self, key: &'static str) -> Option<bool> {
@@ -346,18 +354,63 @@ impl<'a> Reader<'a> {
             origin: self.fields[key].0.into(),
         })
     }
-    fn number(&mut self, key: &'static str, index: usize, scale: f64) -> Result<Option<u32>, String> {
-        let Some(s) = self.text(key, index) else {
+    fn scaled(&mut self, key: &'static str, index: usize, scale: f64) -> Result<Option<f64>, String> {
+        let Some(s) = self.text(key, index).filter(|s| s != "nil" && !s.is_empty()) else {
             return Ok(None);
         };
-        if s == "nil" || s.is_empty() {
-            return Ok(None);
-        }
         let n = s.trim_end_matches('%').parse::<f64>().unwrap_or(f64::NAN) * scale;
         if !(0.0..=u32::MAX as f64).contains(&n) {
             return Err(format!("Invalid {key} · {s}"));
         }
-        Ok(Some(n.round() as u32))
+        Ok(Some(n))
+    }
+    /// How many `1 / scale` the value has. A finer value is rounded, with a message.
+    fn number(&mut self, key: &'static str, index: usize, scale: f64) -> Result<Option<u32>, String> {
+        let Some(n) = self.scaled(key, index, scale)? else {
+            return Ok(None);
+        };
+        let whole = n.round();
+        if (n - whole).abs() > 1e-6 {
+            let value = self.raw(key, index).unwrap_or_default();
+            let percent = if value.ends_with('%') { "%" } else { "" };
+            self.note(format!("Rounded {key} · {value} to {}{percent}", whole / scale));
+        }
+        Ok(Some(whole as u32))
+    }
+    /// Of settings that Studio itself rounds before it uses them.
+    fn rounded(&mut self, key: &'static str, index: usize) -> Result<Option<u32>, String> {
+        Ok(self.scaled(key, index, 1.)?.map(|n| n.round() as u32))
+    }
+    /// Of settings that are whole numbers in Studio, which drops the rest.
+    fn integer(&mut self, key: &'static str, index: usize) -> Result<Option<u32>, String> {
+        if self.vendor != "Bambulab" {
+            return self.number(key, index, 1.);
+        }
+        Ok(self.scaled(key, index, 1.)?.map(|n| n as u32))
+    }
+    /// In milliseconds. Studio has whole seconds.
+    fn layer_time(&mut self, key: &'static str) -> Result<Option<u32>, String> {
+        if self.vendor != "Bambulab" {
+            return self.number(key, 0, 1000.);
+        }
+        Ok(self.integer(key, 0)?.map(|seconds| seconds.saturating_mul(1000)))
+    }
+    fn speed(&mut self, key: &'static str, index: usize) -> Result<Option<Speed>, String> {
+        Ok(self.number(key, index, 1000.)?.map(Speed::from_thousandths))
+    }
+    fn positive_speed(&mut self, key: &'static str, index: usize, default: Speed) -> Result<Speed, String> {
+        match self.speed(key, index)? {
+            Some(Speed::ZERO) => Err(format!("Expected positive {key}")),
+            speed => Ok(speed.unwrap_or(default)),
+        }
+    }
+    /// Zero is as fast as the filament flows, and a missing key follows other paths.
+    fn own_speed(&mut self, key: &'static str, index: usize) -> Result<OwnSpeed, String> {
+        Ok(match self.speed(key, index)? {
+            None => OwnSpeed::Shared,
+            Some(Speed::ZERO) => OwnSpeed::FlowLimit,
+            Some(speed) => OwnSpeed::At(speed),
+        })
     }
     fn positive(
         &mut self,

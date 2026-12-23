@@ -90,8 +90,9 @@ impl OptionEditor for OptionKey {
             Self::AuxiliaryFan => field("Auxiliary fan", "%", 5.0, 0.0, 100.0, 0),
             Self::AuxiliaryOffLayers => field("Aux off for layers", "", 1.0, 0.0, 100.0, 0),
             Self::FanThreshold => field("Fan threshold", "s", 1.0, 0.0, 600.0, 2),
+            Self::SlowShortLayers => field("Slow short layers", "", 1.0, 0.0, 1.0, 0),
             Self::MinLayerTime => field("Minimum layer time", "s", 0.5, 0.0, 600.0, 2),
-            Self::MinPrintSpeed => field("Minimum print speed", "mm/s", 1.0, 1.0, 500.0, 0),
+            Self::MinPrintSpeed => field("Minimum print speed (0 = none)", "mm/s", 1.0, 0.0, 500.0, 0),
             Self::ApproachLift => field("X1C approach lift", "mm", 0.05, 0.05, 5.0, 2),
             Self::StartupPrime => field("Startup prime", "mm³", 0.1, 0.0, 100.0, 2),
             Self::ParkLift => field("Park lift", "mm", 0.5, 0.0, 100.0, 2),
@@ -128,11 +129,11 @@ impl OptionEditor for OptionKey {
             Self::RetractDistance => field("Distance", "mm", 0.1, 0.0, 20.0, 2),
             Self::HopHeight => field("Z-hop height", "mm", 0.1, 0., 10.0, 3),
             Self::HopAbove => field("Lift above Z", "mm", 1.0, 0., 2000.0, 3),
-            Self::HopBelow => field("Lift below Z (0 off)", "mm", 1.0, 0., 2000.0, 3),
+            Self::HopBelow => field("Lift below Z (0 = no limit)", "mm", 1.0, -1., 2000.0, 3),
             Self::WipeDistance => field("Wipe distance", "mm", 0.5, 0., 50.0, 3),
             Self::BeforeWipe => field("Retract before wipe", "%", 5.0, 0., 100.0, 0),
             Self::MinTravel => field("Minimum XY travel", "mm", 0.5, 0.0, 500.0, 2),
-            Self::InnerWallSpeed => field("Inner walls (0 = outer)", "mm/s", 5.0, 0.0, 1000.0, 0),
+            Self::InnerWallSpeed => field("Inner walls (0 = outer)", "mm/s", 5.0, -1.0, 1000.0, 0),
             Self::FirstLayerSpeed => field("First layer (0 = auto)", "mm/s", 5.0, 0.0, 1000.0, 0),
             Self::FirstFillSpeed => field("First bottom fill (0 = auto)", "mm/s", 5.0, 0.0, 1000.0, 0),
             Self::WallSpeed => field("Outer walls", "mm/s", 5.0, 1.0, 1000.0, 0),
@@ -159,7 +160,8 @@ impl OptionEditor for OptionKey {
             Self::OverhangThreeQuarters => field("Overhang 75% (0 = normal)", "mm/s", 1., 0., 500., 0),
             Self::OverhangFull => field("Overhang 100% (0 = normal)", "mm/s", 1., 0., 500., 0),
             Self::VerticalShellSpeed => field("Vertical shell speed", "mm/s", 5., 1., 1000., 0),
-            Self::SkinSpeed => field("Top and bottom skins", "mm/s", 5.0, 1.0, 1000.0, 0),
+            Self::SkinSpeed => field("Solid infill and bottoms", "mm/s", 5.0, 1.0, 1000.0, 0),
+            Self::TopSpeed => field("Top surfaces (0 = solid infill)", "mm/s", 5.0, -1.0, 1000.0, 0),
             Self::TravelSpeed => field("Travel", "mm/s", 5.0, 1.0, 1000.0, 0),
             Self::DefaultAccel => field("Default (0 = off)", "mm/s²", 50., 0., 100000., 0),
             Self::FirstAccel => field("First layer", "mm/s²", 50., 0., 100000., 0),
@@ -170,7 +172,8 @@ impl OptionEditor for OptionKey {
             Self::TravelAccel => field("Travel", "mm/s²", 50., 0., 100000., 0),
             Self::FirstTravelAccel => field("First layer travel", "mm/s²", 50., 0., 100000., 0),
             Self::ShortTravelAccel => field("Short trips to outer walls", "mm/s²", 50., 0., 100000., 0),
-            Self::RetractSpeed => field("Retract and prime", "mm/s", 1.0, 1.0, 200.0, 0),
+            Self::RetractSpeed => field("Retract", "mm/s", 1.0, 1.0, 200.0, 0),
+            Self::DeretractSpeed => field("Prime (0 = as retract)", "mm/s", 1.0, 0.0, 200.0, 0),
             OptionKey::Walls | OptionKey::TopLayers | OptionKey::BottomLayers => OptionSpec {
                 label: match self {
                     OptionKey::TopLayers => "Top layers",
@@ -236,6 +239,7 @@ impl OptionEditor for OptionKey {
             | Self::AuxiliaryFan
             | Self::AuxiliaryOffLayers
             | Self::FanThreshold
+            | Self::SlowShortLayers
             | Self::MinLayerTime
             | Self::MinPrintSpeed => OptionGroup::Cooling,
             Self::ApproachLift | Self::StartupPrime | Self::ParkLift => OptionGroup::Lifecycle,
@@ -303,9 +307,11 @@ impl OptionEditor for OptionKey {
             | Self::OverhangFull
             | Self::VerticalShellSpeed
             | Self::SkinSpeed
+            | Self::TopSpeed
             | Self::TravelSpeed => OptionGroup::Speed,
             Self::RetractDistance
             | Self::RetractSpeed
+            | Self::DeretractSpeed
             | Self::HopHeight
             | Self::HopAbove
             | Self::HopBelow
@@ -322,11 +328,7 @@ impl OptionEditor for OptionKey {
     }
 
     fn unit(self, o: &PrintOptions) -> &'static str {
-        if self == Self::InfillConnectionLength && self.get(o) < 0. {
-            ""
-        } else {
-            self.spec().unit
-        }
+        if self.get(o) < 0. { "" } else { self.spec().unit }
     }
 
     fn format(self, o: &PrintOptions) -> String {
@@ -359,6 +361,7 @@ impl OptionEditor for OptionKey {
             Self::SingleFirstWall
                 | Self::MonotonicBottom
                 | Self::MonotonicSubTop
+                | Self::SlowShortLayers
         ) {
             return if self.get(o) > 0. { "On" } else { "Off" }.to_owned();
         }
@@ -367,22 +370,30 @@ impl OptionEditor for OptionKey {
 
     /// The value as typed into its field, without the unit.
     fn value_text(self, o: &PrintOptions) -> String {
-        if self == Self::InfillConnectionLength && self.get(o) < 0. {
-            return "Auto".into();
+        let value = self.get(o);
+        if value < 0. {
+            return match self {
+                Self::InfillConnectionLength => "Auto",
+                Self::HopBelow => "Never",
+                _ => "Flow limit",
+            }
+            .into();
         }
-        format!("{:.*}", self.spec().decimals, self.get(o))
+        let text = format!("{:.*}", self.spec().decimals, value);
+        // Presets may have finer values.
+        if text.parse() == Ok(value) { text } else { value.to_string() }
     }
 
     /// Sets a typed value, rounded to the option's decimals and kept in its
     /// range. Returns whether it changed.
     fn set_value(self, o: &mut PrintOptions, v: f32) -> bool {
         let spec = self.spec();
-        if !v.is_finite() {
+        let old = self.get(o);
+        if !v.is_finite() || v == old {
             return false;
         }
         let scale = 10f32.powi(spec.decimals as i32);
         let v = ((v * scale).round() / scale).clamp(spec.min, spec.max);
-        let old = self.get(o);
         self.set(o, v);
         v != old
     }
@@ -495,7 +506,7 @@ mod tests {
         assert!(OptionKey::Walls.set_value(&mut o, 3.8));
         assert_eq!(o.strength.walls, 4);
         assert!(OptionKey::Infill.set_value(&mut o, 120.));
-        assert_eq!(o.strength.density.percent(), 100);
+        assert_eq!(o.strength.density.percent(), 100.);
         assert!(!OptionKey::Infill.step(&mut o, 1));
         assert!(OptionKey::Walls.set_value(&mut o, 0.));
         assert!(!OptionKey::Walls.step(&mut o, -1));
@@ -532,11 +543,46 @@ mod tests {
         OptionKey::RetractDistance.set_value(&mut o, -1.);
         OptionKey::TravelSpeed.set_value(&mut o, 0.);
         let m = o.planning.machine;
-        assert_eq!(m.extrusion.filament_diameter_um, 2850);
+        assert_eq!(m.extrusion.filament_diameter_nm, 2_850_000);
         assert_eq!(m.extrusion.multiplier_bp, 10_150);
-        assert_eq!(m.speed.max_flow_hundredths, 873);
+        assert_eq!(m.speed.max_flow_milli, 8730);
         assert_eq!(m.retraction.distance_um, 0);
-        assert_eq!(m.speed.travel_mm_s, 1);
+        assert_eq!(m.speed.travel_mm_s, slicer::Speed::new(1));
+    }
+
+    #[test]
+    fn values_below_zero_have_names() {
+        let mut o = PrintOptions::default();
+        for (key, name) in [
+            (OptionKey::InnerWallSpeed, "Flow limit"),
+            (OptionKey::TopSpeed, "Flow limit"),
+            (OptionKey::HopBelow, "Never"),
+        ] {
+            assert_eq!(key.get(&o), 0.);
+            assert!(key.step(&mut o, -1));
+            assert_eq!(key.format(&o), name);
+            assert!(!key.step(&mut o, -1));
+        }
+        let speed = o.planning.machine.speed;
+        assert_eq!([speed.inner_wall_mm_s, speed.top_mm_s], [slicer::OwnSpeed::FlowLimit; 2]);
+        assert_eq!(o.planning.hop.below_um, Some(0));
+        for key in [OptionKey::InnerWallSpeed, OptionKey::TopSpeed, OptionKey::HopBelow] {
+            assert!(key.step(&mut o, 1));
+        }
+        assert_eq!(o, PrintOptions::default());
+    }
+
+    #[test]
+    fn finer_values_of_presets_are_shown_and_kept() {
+        let mut o = PrintOptions::default();
+        o.planning.machine.speed.wall_mm_s = slicer::Speed::from_thousandths(62_500);
+        o.strength.density = slicer::Density::from_hundredths(1250).unwrap();
+        let before = o;
+        for (key, text) in [(OptionKey::WallSpeed, "62.5"), (OptionKey::Infill, "12.5")] {
+            assert_eq!(key.value_text(&o), text);
+            assert!(!key.set_value(&mut o, text.parse().unwrap()));
+        }
+        assert_eq!(o, before);
     }
 
     #[test]

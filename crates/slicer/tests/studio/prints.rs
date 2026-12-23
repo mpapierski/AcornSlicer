@@ -3,8 +3,8 @@
 use mesh::{Plate, PlaneSide, SliceSettings};
 use slicer::procedures::{FirmwarePolicy, Procedure, Procedures};
 use slicer::{
-    ClassicSettings, Density, InfillConnections, Plan, Planning, Routing, Seam, Slicer, Strength,
-    VerticalShell,
+    ClassicSettings, Density, InfillConnections, OwnSpeed, Plan, Planning, Routing, Seam, Slicer,
+    Speed, Strength, VerticalShell,
 };
 
 pub fn planning() -> Planning {
@@ -59,6 +59,7 @@ pub fn x1_carbon() -> Planning {
         solid_um: 420,
         top_um: 420,
         sparse_um: 450,
+        inner_unset: false,
     };
     p.infill_overlap_percent = 15;
     p.brim = slicer::BrimSettings { auto: true, gap_um: 100, adhesion_permille: 1000 };
@@ -66,7 +67,7 @@ pub fn x1_carbon() -> Planning {
     p.seam_gap_um = 60;
     p.hop.height_um = 400;
     p.hop.strategy = slicer::HopStrategy::Auto;
-    p.hop.below_um = 249_000;
+    p.hop.below_um = Some(249_000);
     p.wipe.enabled = true;
     p.acceleration = slicer::AccelerationSettings {
         default: 10_000,
@@ -85,28 +86,30 @@ pub fn x1_carbon() -> Planning {
         min_travel_um: 1000,
         on_layer_change: true,
         speed_mm_s: 30,
+        deretract_mm_s: None,
     };
     p.machine.speed = slicer::SpeedSettings {
         vertical_shell: slicer::ShellSpeed::Percent(80),
-        wall_mm_s: 200,
-        inner_wall_mm_s: Some(300),
-        first_layer_mm_s: Some(50),
-        first_fill_mm_s: Some(105),
-        infill_mm_s: 270,
-        gap_mm_s: 250,
-        skin_mm_s: 250,
-        top_mm_s: Some(200),
-        bridge_mm_s: 50,
-        overhang_bands_mm_s: [0, 50, 30, 10],
-        overhang_wall_mm_s: Some(10),
-        travel_mm_s: 500,
-        max_flow_hundredths: 2100,
+        wall_mm_s: Speed::new(200),
+        inner_wall_mm_s: OwnSpeed::At(Speed::new(300)),
+        first_layer_mm_s: Some(Speed::new(50)),
+        first_fill_mm_s: Some(Speed::new(105)),
+        infill_mm_s: Speed::new(270),
+        gap_mm_s: Speed::new(250),
+        skin_mm_s: Speed::new(250),
+        top_mm_s: OwnSpeed::At(Speed::new(200)),
+        bridge_mm_s: Speed::new(50),
+        overhang_bands_mm_s: [0, 50, 30, 10].map(Speed::new),
+        overhang_wall_mm_s: Some(Speed::new(10)),
+        travel_mm_s: Speed::new(500),
+        max_flow_milli: 21_000,
         smooth_coefficient_milli: 150_000,
     };
     p.job.slowdown = slicer::SlowdownSettings {
+        enabled: true,
         at_floor: slicer::CoolingAtFloor::Continue,
         min_layer_ms: 4000,
-        min_print_mm_s: 20,
+        min_print_mm_s: Some(Speed::new(20)),
     };
     p.job.firmware.tool_offset_um = [0, 2000];
     let axes = slicer::AxisLimits {

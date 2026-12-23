@@ -620,7 +620,7 @@ impl Rectilinear {
     pub fn new(density: Density, line: crate::bead::Line, pitch_um: f64) -> Self {
         // Studio casts the scanline spacing to coord_t at 10 nm resolution
         // before multiplying by the row index. Early µm rounding drifts.
-        let fraction = f64::from(f32::from(density.percent()) / 100.);
+        let fraction = f64::from(density.percent() as f32 / 100.);
         let step_nm = if fraction == 0. {
             0
         } else {
@@ -646,7 +646,7 @@ impl Stage for Rectilinear {
             geometry::Pattern::Sparse {
                 center_nm: direction.1,
                 step_nm: self.step_nm,
-                full: self.density.percent() == 100,
+                full: self.density == Density::FULL,
             },
         )?;
         Ok(InfillPaths {

@@ -13,7 +13,7 @@ impl Registry {
     pub fn native() -> Self {
         let mut r = Self::default();
         let id = |name: &str| Id::new("Built-in", name);
-        for (kind, max_flow_hundredths, nozzle, bed) in [("PLA", 1200, 210, 55), ("PETG", 850, 240, 75)] {
+        for (kind, max_flow_milli, nozzle, bed) in [("PLA", 12_000, 210, 55), ("PETG", 8500, 240, 75)] {
             r.materials.insert(
                 id(kind),
                 native(MaterialProfile {
@@ -23,7 +23,7 @@ impl Registry {
                     density_g_cm3: None,
                     vendor: None,
                     kind: kind.into(),
-                    max_flow_hundredths: Some(max_flow_hundredths),
+                    max_flow_milli: Some(max_flow_milli),
                     extrusion: Default::default(),
                     nozzle_c: Some(nozzle),
                     first_nozzle_c: Some(nozzle),
@@ -38,8 +38,9 @@ impl Registry {
                     auxiliary_fan: None,
                     first_fan_percent: Some(0),
                     fan_threshold_ms: Some(0),
+                    slow_short_layers: true,
                     min_layer_ms: Some(0),
-                    min_print_mm_s: Some(10),
+                    min_print_mm_s: Some(Speed::new(10)),
                     fan_min_percent: Some(0),
                     fan_max_percent: Some(if kind == "PLA" { 100 } else { 40 }),
                     fan_keeps_running: true,
@@ -47,6 +48,7 @@ impl Registry {
                     overhang_fan: None,
                     retract_distance_um: None,
                     retract_speed_mm_s: None,
+                    deretract_speed_mm_s: None,
                     retract_min_travel_um: None,
                     retract_on_layer_change: None,
                     allow_auto_reduction: false,
@@ -70,6 +72,7 @@ impl Registry {
                     solid_um: 650,
                     top_um: 650,
                     sparse_um: 650,
+                    inner_unset: false,
                 };
             }
             let mut preset = native(profile);
