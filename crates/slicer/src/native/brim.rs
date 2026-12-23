@@ -156,7 +156,7 @@ pub(super) fn standing(mesh: &Port<Source>, slices: &SliceBranch) -> Port<Standi
         Bottom { islands: islands.first().cloned(), volume: first.cloned().unwrap_or_default() }
     });
     let height = mesh.derive("Height of the object", |mesh| {
-        mesh.bounds.map_or(0., |b| f64::from(b.max[2] - b.min[2])).to_bits()
+        mesh.bounds.map_or(0., |b| mesh::ObjectFrame::new(b).depth(b)).to_bits()
     });
     bottom.zip(&height)
 }

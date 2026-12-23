@@ -170,6 +170,17 @@ fn the_fastest_speed_of_a_brim_may_be_that_of_supports() {
     assert_eq!(brim(&plate, p), None);
 }
 
+/// Studio takes a volume's height from its ends in doubles. Here that is just enough for one
+/// more pair of loops than the difference of the ends in single precision.
+#[test]
+fn a_brim_has_as_many_loops_as_the_height_in_doubles_asks_for() {
+    let mut plate = Plate::new([256.; 2]);
+    let (bottom, top) = (-61.603_386, 15.190_493);
+    plate.add("post", Mesh::cuboid([0., 0., bottom], [12., 12., top])).unwrap();
+    // Studio's brim starts at 115.501 mm, half a line before.
+    assert_eq!(brim(&plate, x1_carbon()), Some([[115_730; 2], [140_270; 2]]));
+}
+
 /// Everything that the printer runs.
 fn executable(name: &str, plate: &Plate, strength: Strength) -> String {
     let engine = Slicer::default();

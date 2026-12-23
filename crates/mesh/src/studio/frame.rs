@@ -79,6 +79,13 @@ impl ObjectFrame {
         f64::from(bounds.max[2] - center as f32) + center + self.to_layers[2]
     }
 
+    /// The size in Z of `transformed_bounding_box()`, whose ends move to the frame of the layers
+    /// before one is taken from the other.
+    pub fn depth(&self, bounds: Aabb) -> f64 {
+        let place = |v: f32| f64::from(v - self.center[2] as f32) + self.translation[2];
+        place(bounds.max[2]) - place(bounds.min[2])
+    }
+
     /// `PrintObject::trafo_centered`: moves placed vertices to the frame of the layers.
     pub fn to_layers(&self) -> [f64; 3] {
         self.to_layers
