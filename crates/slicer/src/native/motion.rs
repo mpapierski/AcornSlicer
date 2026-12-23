@@ -218,6 +218,8 @@ pub(crate) struct LayerMarks {
     pub layer: LayerId,
     /// The profile's lines for a new layer, then the fans.
     pub change: usize,
+    /// The nozzle can go up and down in between, for the scan of the first layer.
+    pub temperatures: usize,
     /// The picture for a time lapse.
     pub picture: usize,
 }
@@ -364,7 +366,7 @@ impl Stage for Bind {
     type Input = (Artifact<Script>, Artifact<DepositPlan>);
     type Output = Moves;
     const NAME: &'static str = "Moves of the plan";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         "Between deposits, in micrometres".into()
     }
@@ -474,7 +476,7 @@ impl<'a> Binder<'a> {
     }
 
     fn layer(&mut self, layer: usize, commands: &[Command]) -> Result<()> {
-        self.marks.push(LayerMarks { layer: LayerId(layer), change: 0, picture: 0 });
+        self.marks.push(LayerMarks { layer: LayerId(layer), change: 0, temperatures: 0, picture: 0 });
         let after = |&command: &Command| {
             self.command(command)?;
             u32::try_from(self.complete()).map_err(|_| "Too many moves".to_owned())
@@ -523,9 +525,10 @@ impl<'a> Binder<'a> {
                 let at = self.complete();
                 let layer = self.marks.last_mut().ok_or("A mark before the first layer")?;
                 match mark {
-                    Mark::LayerChange => layer.change = at,
+                    Mark::LayerChange => (layer.change, layer.temperatures) = (at, at),
+                    Mark::Temperatures => layer.temperatures = at,
                     Mark::Picture => layer.picture = at,
-                    Mark::Fans | Mark::Recovery | Mark::Scan | Mark::Temperatures => {}
+                    Mark::Fans | Mark::Recovery | Mark::Scan => {}
                 }
             }
             Command::Layer { .. }
@@ -717,8 +720,9 @@ impl<'a> Binder<'a> {
         // The plan ends with its last deposit, but layers can follow that print nothing.
         let end = self.moves;
         for layer in &mut self.marks {
-            layer.change = layer.change.min(end);
-            layer.picture = layer.picture.min(end);
+            for at in [&mut layer.change, &mut layer.temperatures, &mut layer.picture] {
+                *at = end.min(*at);
+            }
         }
         let last = u32::try_from(end).map_err(|_| "Too many moves")?;
         self.done.iter_mut().flatten().for_each(|done| *done = last.min(*done));

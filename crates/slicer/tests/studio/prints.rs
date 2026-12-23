@@ -182,6 +182,7 @@ pub fn plan_with_templates(
     plate: &Plate,
     strength: Strength,
     time_lapse: bool,
+    edit: impl FnOnce(&mut Planning),
 ) -> Plan {
     let mut planning = x1_carbon();
     let job = &mut planning.job;
@@ -217,6 +218,7 @@ pub fn plan_with_templates(
              M140 S0\nM106 S0\nM104 S0\nM400\nM18 X Y Z",
         ),
     ];
+    edit(&mut planning);
     let procedures = Procedures {
         policy: FirmwarePolicy::X1Carbon { time_lapse },
         hooks: hooks.map(|(name, source)| Procedure::new(name, "Test", source)).into(),

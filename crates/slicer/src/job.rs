@@ -302,6 +302,7 @@ impl Stage for AssembleJob {
     );
     type Output = PrintJob;
     const NAME: &'static str = "Print job";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Single active tool · indexed machine events + motion body".into()
     }
@@ -326,7 +327,8 @@ impl Stage for AssembleJob {
         use JobPhase::*;
         for (i, (&target, control)) in targets.iter().zip(controls.iter()).enumerate() {
             let studio = marks.get(i);
-            let at = studio.map_or(control.run.moves.start, |marks| marks.change);
+            let start = control.run.moves.start;
+            let [at, heats] = studio.map_or([start; 2], |marks| [marks.change, marks.temperatures]);
             let phase_at = |at| if at == 0 { Startup } else { Layer };
             let mut heat = Vec::new();
             for (heater, celsius, old) in [
@@ -337,7 +339,7 @@ impl Stage for AssembleJob {
                 if old != Some(celsius) && (heater == Heater::Nozzle || old.is_some() || celsius > 0) {
                     // Wait at startup. Later setpoint changes are non-blocking.
                     let wait = at == 0 && celsius > 0;
-                    heat.push((at, JobAction::Temperature { heater, celsius, wait }));
+                    heat.push((heats, JobAction::Temperature { heater, celsius, wait }));
                 }
             }
             let fan = |moment| {

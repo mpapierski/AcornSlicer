@@ -115,7 +115,7 @@ fn listing_equals_that_of_bambu_studio() {
 /// Everything that the printer runs.
 fn executable(name: &str, plate: &Plate, strength: Strength) -> String {
     let engine = Slicer::default();
-    let plan = plan_with_templates(&engine, plate, strength, true);
+    let plan = plan_with_templates(&engine, plate, strength, true, |_| {});
     let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
     assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
     let checks = r.checks().unwrap();
@@ -142,6 +142,25 @@ fn executable_part_equals_that_of_bambu_studio() {
     let sparse = plate_with("sparse", include_bytes!("studio/sparse.stl"));
     same("sparse", &sparse, include_str!("studio/sparse.gcode"));
     same("plate", &plate_with_several(), include_str!("studio/plate.gcode"));
+}
+
+/// The nozzle goes up and down for the scan of the first layer, if no retraction has lifted it
+/// before. The temperatures of the other layers come after that, and the fans before.
+#[test]
+fn temperatures_change_after_the_scan_of_the_first_layer() {
+    let engine = Slicer::default();
+    let joint = plate_with("joint", include_bytes!("studio/joint.stl"));
+    let plan = plan_with_templates(&engine, &joint, standard(), true, |planning| {
+        planning.machine.retraction.on_layer_change = false;
+        planning.job.thermal.nozzle_c = 210;
+        planning.job.thermal.bed_c = 50;
+    });
+    let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
+    assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
+    let listing = r.gcode.as_str();
+    let layer = &listing[listing.find("; layer 2 of").unwrap()..];
+    let places = ["M106 P2 S178", "M976 S1 P1", "M140 S50 ", "M104 M S210 "].map(|line| layer.find(line));
+    assert!(places[0].is_some() && places.is_sorted(), "{places:?}");
 }
 
 /// `studio/grid.gcode` and `studio/gyroid.gcode` have the sparse infill that Bambu Studio

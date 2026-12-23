@@ -79,7 +79,7 @@ impl Print {
     }
 
     fn plan(&self) -> Plan {
-        prints::plan_with_templates(&self.engine, &self.plate, prints::standard(), self.time_lapse)
+        prints::plan_with_templates(&self.engine, &self.plate, prints::standard(), self.time_lapse, |_| {})
     }
 
     fn get<T: Send + Sync + 'static>(&self, port: &Port<T>) -> Artifact<T> {

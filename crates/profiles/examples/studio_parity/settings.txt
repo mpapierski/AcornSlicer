@@ -1,6 +1,7 @@
 # Edits of the corpus' settings that Studio has to answer in the same way:
 # our options | Studio's settings
-# or only Studio's settings, in presets to import.
+# or only Studio's settings, in presets to import. These can edit other presets than those of
+# the corpus: [printer; process; filament] Studio's settings
 Walls=1 | wall_loops=1
 Walls=3 | wall_loops=3
 Walls=6 | wall_loops=6
@@ -185,9 +186,9 @@ machine_max_acceleration_x=5000
 machine_max_acceleration_z=300
 machine_max_jerk_x=5
 machine_max_jerk_z=1
-machine_max_speed_e=20
+machine_max_speed_e=40
 machine_max_acceleration_e=3000
-machine_max_acceleration_extruding=8000
+machine_max_acceleration_extruding=12000
 machine_max_acceleration_retracting=2000
 machine_max_acceleration_travel=3000
 
@@ -212,9 +213,12 @@ outer_wall_speed=63.899
 outer_wall_speed=150.7, inner_wall_speed=200.1
 inner_wall_speed=123.456, travel_speed=333.3, overhang_3_4_speed=22.5, bridge_speed=37.5
 retraction_speed=20.5, deretraction_speed=30.4, travel_acceleration=8000.5
-default_acceleration=1000.6, sparse_infill_acceleration=50%, outer_wall_acceleration=1000.4
+default_acceleration=1000.6, sparse_infill_acceleration=50%
 retract_lift_below=8.85, filament_retract_lift_below=0.5
 scan_first_layer=0
 filament_max_volumetric_speed=1.815
 filament_diameter=1.7513
 first_x_layer_fan_speed=20.6, fan_max_speed=80.9
+
+[Bambu Lab X1 Carbon 0.8 nozzle; 0.40mm Standard @BBL X1C 0.8 nozzle; Bambu ABS-GF @BBL X1C] retract_when_changing_layer=0
+[Bambu Lab X1 Carbon 0.2 nozzle; 0.10mm Standard @BBL X1C 0.2 nozzle; Bambu PETG Basic @BBL X1C 0.2 nozzle] retract_when_changing_layer=0

@@ -186,7 +186,10 @@ cargo run --release -p profiles --example studio_parity -- CORPUS --settings STU
 ```
 
 compares combinations of two to seven random settings in place of those edits.
-What Studio refuses to slice is counted apart.
+What Studio refuses to slice is counted apart. The script gives them as our
+options and as Studio's. With `--presets` it gives only Studio's, which then
+pass through our import, and with `--bases BBL.json` each combination edits
+another nozzle, process and material for the X1 Carbon.
 
 ```sh
 scripts/random-studio-plates.py CORPUS SEED COUNT > FILE

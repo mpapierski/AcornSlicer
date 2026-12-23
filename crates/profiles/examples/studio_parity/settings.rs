@@ -82,8 +82,8 @@ impl Vendor {
             }
         }
         for (i, edit) in edits.iter().enumerate() {
-            let bases = [("machine", PRINTER), ("process", PROCESS), ("filament", MATERIAL)];
-            for ((kind, base), name) in bases.into_iter().zip(&edit.presets) {
+            let bases = ["machine", "process", "filament"].into_iter().zip(&edit.bases);
+            for ((kind, base), name) in bases.zip(&edit.presets) {
                 let mut preset = json!({"type":kind,"name":name,"inherits":base,"instantiation":"true"});
                 // Those of an edit fit each other.
                 preset["compatible_printers"] = json!([]);
@@ -176,6 +176,8 @@ fn setting(key: &str, values: &[String], like: &str) -> String {
 #[derive(Clone)]
 struct Variation {
     name: String,
+    /// A printer, a process and a material that come with Studio.
+    bases: [String; 3],
     presets: [String; 3],
     /// Ours and Studio's. Without ours, those are in presets of their own.
     edits: [Vec<(String, String)>; 2],
@@ -186,10 +188,16 @@ impl Variation {
         let base = [PRINTER, PROCESS, MATERIAL];
         let differ: Vec<_> = presets.into_iter().zip(base).filter(|(a, b)| a != b).map(|(a, _)| a).collect();
         let name = if differ.is_empty() { "Corpus".into() } else { differ.join(" · ") };
-        Self { name, presets: presets.map(str::to_owned), edits: Default::default() }
+        let presets = presets.map(str::to_owned);
+        Self { name, bases: presets.clone(), presets, edits: Default::default() }
     }
 
+    /// The edit of a line. It can start with the presets to edit, as `[printer; process; material]`.
     fn edit(line: &str) -> Result<Self> {
+        let base = line.strip_prefix('[').and_then(|line| line.split_once(']'));
+        let (bases, line) = base.unwrap_or(("", line));
+        let mut names = bases.split(';').map(|name| name.trim().to_owned()).filter(|name| !name.is_empty());
+        let bases = [PRINTER, PROCESS, MATERIAL].map(|usual| names.next().unwrap_or_else(|| usual.into()));
         let (ours, theirs) = line.split_once('|').unwrap_or(("", line));
         let edits = |text: &str| {
             let pairs = text.split(',').map(|pair| {
@@ -199,16 +207,18 @@ impl Variation {
             pairs.collect::<Result<Vec<_>>>()
         };
         if ours.is_empty() {
-            let preset = |base: &str| format!("{base} · {line}");
+            let presets = bases.each_ref().map(|base| format!("{base} · {line}"));
             return Ok(Self {
                 name: line.into(),
-                presets: [PRINTER, PROCESS, MATERIAL].map(preset),
+                bases,
+                presets,
                 edits: [Vec::new(), edits(theirs)?],
             });
         }
         Ok(Self {
             name: ours.trim().into(),
-            presets: [PRINTER, PROCESS, MATERIAL].map(str::to_owned),
+            presets: bases.clone(),
+            bases,
             edits: [edits(ours)?, edits(theirs)?],
         })
     }
@@ -259,9 +269,6 @@ impl Variation {
         let stock_grid = INFILL.iter().all(|&key| normal.get(key) == changed.get(key));
         changed.retain(|key, value| normal.get(key) != Some(value) || INFILL.contains(&key.as_str()) && !stock_grid);
         let imported = self.edits[0].is_empty();
-        if imported && !self.edits[1].is_empty() && changed.is_empty() {
-            return Err("The presets have these settings already".into());
-        }
         if !imported {
             changed.extend(self.edits[1].iter().map(|(k, v)| (k.clone(), vec![v.clone()])));
         }

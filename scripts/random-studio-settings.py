@@ -2,13 +2,15 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Writes random combinations of settings for `studio_parity --edits`.
 
-random-studio-settings.py SEED COUNT [--presets] > FILE
+random-studio-settings.py SEED COUNT [--presets] [--bases MANIFEST] > FILE
 
 Each line sets two to seven settings, first as our options, then as Bambu Studio has them. With
---presets only Studio's are given, so that they pass through our import. A seed always gives the
-same lines.
+--presets only Studio's are given, so that they pass through our import. With --bases each line
+edits another process and material for the X1 Carbon from Studio's own, such as
+/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json. A seed always gives the same
+lines.
 """
-import random, sys
+import argparse, json, pathlib, random
 
 
 def number(low, high, decimals=0, unit=""):
@@ -111,17 +113,46 @@ SETTINGS = {
 }
 
 
+def presets(manifest):
+    """Printers, each with the processes and materials that fit."""
+    entries = json.loads(manifest.read_text())
+    folder = manifest.with_suffix("")
+    docs = {}
+    for kind in ("process", "filament"):
+        for entry in entries[f"{kind}_list"]:
+            docs[entry["name"]] = kind, json.loads((folder / entry["sub_path"]).read_text())
+
+    def printers(name):
+        doc = docs[name][1]
+        own = doc.get("compatible_printers")
+        return own if own is not None else printers(doc["inherits"]) if doc.get("inherits") else []
+
+    names = [f"Bambu Lab X1 Carbon {nozzle} nozzle" for nozzle in ("0.2", "0.4", "0.6", "0.8")]
+    shown = sorted(name for name, (_, doc) in docs.items() if doc.get("instantiation") == "true")
+    fits = {printer: [name for name in shown if printer in printers(name)] for printer in names}
+    kinds = "process", "filament"
+    return {p: [[name for name in fits[p] if docs[name][0] == kind] for kind in kinds] for p in names}
+
+
 def main():
-    if len(sys.argv) not in (3, 4) or sys.argv[3:] not in ([], ["--presets"]):
-        sys.exit(__doc__)
-    rng, lines = random.Random(int(sys.argv[1])), []
-    while len(lines) < int(sys.argv[2]):
+    parser = argparse.ArgumentParser(usage=__doc__)
+    parser.add_argument("seed", type=int)
+    parser.add_argument("count", type=int)
+    parser.add_argument("--presets", action="store_true")
+    parser.add_argument("--bases", type=pathlib.Path)
+    args = parser.parse_args()
+    rng, lines = random.Random(args.seed), []
+    printers = presets(args.bases) if args.bases else {}
+    while len(lines) < args.count:
         ours, theirs = [], []
         for our_name, studio_name in rng.sample(list(SETTINGS), rng.randint(2, 7)):
             our_value, studio_value = SETTINGS[our_name, studio_name](rng)
             ours.append(f"{our_name}={our_value}")
             theirs.append(f"{studio_name}={studio_value}")
-        line = ", ".join(theirs) if sys.argv[3:] else f"{', '.join(ours)} | {', '.join(theirs)}"
+        line = ", ".join(theirs) if args.presets else f"{', '.join(ours)} | {', '.join(theirs)}"
+        if printers:
+            printer = rng.choice(list(printers))
+            line = f"[{'; '.join([printer, *map(rng.choice, printers[printer])])}] {line}"
         if line not in lines:
             lines.append(line)
     print("\n".join(lines))
