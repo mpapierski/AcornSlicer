@@ -344,6 +344,8 @@ pub struct ProcessProfile {
     pub speeds: ProcessSpeeds,
     /// Optional per-extruder overrides, indexed by zero-based physical tool.
     pub tool_speeds: BTreeMap<usize, ProcessSpeeds>,
+    /// Less than zero for one that is rounded to whole layers.
+    pub raft_gap_um: i32,
 }
 
 #[derive(Clone, Debug)]

@@ -963,6 +963,21 @@ fn speed_of_supports_has_the_default_of_studio() {
     }
 }
 
+/// Studio has no gap to a raft if there is none to supports either, and can round it to layers.
+#[test]
+fn gap_to_a_raft_goes_by_that_to_supports_and_by_layers() {
+    for (process, um) in [
+        (json!({}), 100),
+        (json!({"raft_contact_distance":"0.25"}), 250),
+        (json!({"support_top_z_distance":"0"}), 0),
+        (json!({"independent_support_layer_height":"0"}), -100),
+    ] {
+        let (r, a) = studio(json!({}), process, json!({}));
+        assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
+        assert_eq!(a.options.planning.raft_gap_um, um);
+    }
+}
+
 #[test]
 fn fractions_are_kept_or_rounded_with_a_message() {
     let (r, a) = studio(

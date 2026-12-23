@@ -868,6 +868,7 @@ impl Reader<'_> {
             (FirstTravelAccel, "initial_layer_travel_acceleration"),
             (ShortTravelAccel, "travel_short_distance_acceleration"),
             (SupportSpeed, "support_speed"),
+            (RaftGap, "raft_contact_distance"),
         ] {
             self.origin(field, key);
         }
@@ -1080,6 +1081,15 @@ impl Reader<'_> {
         };
         let supports = if studio { Speed::new(80) } else { Speed::ZERO };
         p.brim.support_mm_s = self.speed("support_speed", 0)?.unwrap_or(supports);
+        // Studio has no gap to a raft either if there is none to supports.
+        let soluble = self.number("support_top_z_distance", 0, 1000.)? == Some(0);
+        let gap = self.number("raft_contact_distance", 0, 1000.)?.unwrap_or(if studio { 100 } else { 0 });
+        let free = self.flag("independent_support_layer_height").unwrap_or(true);
+        p.raft_gap_um = match i32::try_from(gap).map_err(|_| "Invalid raft_contact_distance")? {
+            _ if soluble => 0,
+            gap if free => gap,
+            gap => -gap,
+        };
         p.slice_closing_radius_um = self
             .number("slice_closing_radius", 0, 1000.)?
             .unwrap_or(if studio { 49 } else { 0 });

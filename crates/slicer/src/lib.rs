@@ -2257,6 +2257,7 @@ impl Slicer {
         let paces = travels.as_ref().map(|native::Travels { stage, script, moves }| {
             let pace = native::Pace {
                 speed: planning.machine.speed,
+                gap: planning.raft_gap(heights.normal_um),
                 slowdown: planning.job.slowdown,
                 overhang_fan: planning.job.fan.overhang.and_then(|overhang| overhang.degree),
                 extrusion: planning.machine.extrusion,
@@ -2264,6 +2265,10 @@ impl Slicer {
             .build(&route.layers, script);
             // The last only moves the nozzle.
             reads.bind(&pace.stage, &speeds[..speeds.len() - 1]);
+            reads.also(&pace.stage, &[RaftGap]);
+            if planning.raft_gap_um < 0 {
+                reads.also(&pace.stage, &[LayerHeight]);
+            }
             let mut keys = vec![SlowShortLayers, Diameter, Multiplier];
             if planning.job.slowdown.enabled {
                 keys.extend([MinLayerTime, MinPrintSpeed]);

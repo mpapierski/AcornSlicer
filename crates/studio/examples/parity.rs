@@ -621,6 +621,7 @@ const SPEEDS: Speeds = Speeds {
     first_layer_infill: 105.,
     small_loop: 100.,
     small_radius: 0.,
+    base: 50.,
 };
 
 /// Every path in the order of printing, over the whole print, with the walls and fills that

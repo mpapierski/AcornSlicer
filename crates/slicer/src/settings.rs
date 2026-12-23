@@ -131,6 +131,7 @@ pub enum OptionKey {
     HeadRadius,
     GantryHeight,
     SupportSpeed,
+    RaftGap,
 }
 
 fn speed(mm_s: f32) -> Speed {
@@ -159,7 +160,7 @@ fn own(speed: OwnSpeed) -> f32 {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 104] = [
+    pub const ALL: [OptionKey; 105] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -264,6 +265,7 @@ impl OptionKey {
         OptionKey::HeadRadius,
         OptionKey::GantryHeight,
         OptionKey::SupportSpeed,
+        OptionKey::RaftGap,
     ];
 
     pub fn get(self, o: &PrintOptions) -> f32 {
@@ -292,6 +294,7 @@ impl OptionKey {
             Self::AutoBrim => u8::from(o.planning.brim.auto).into(),
             Self::BrimGap => o.planning.brim.gap_um as f32 / 1000.,
             Self::SupportSpeed => o.planning.brim.support_mm_s.mm_s() as f32,
+            Self::RaftGap => o.planning.raft_gap_um as f32 / 1000.,
             Self::InfillConnectionLength => match o.strength.infill_connections {
                 InfillConnections::Studio => -1.,
                 InfillConnections::Separate => 0.,
@@ -491,6 +494,7 @@ impl OptionKey {
             Self::AutoBrim => o.planning.brim.auto = v != 0.,
             Self::BrimGap => o.planning.brim.gap_um = (v * 1000.).round() as u32,
             Self::SupportSpeed => o.planning.brim.support_mm_s = speed(v),
+            Self::RaftGap => o.planning.raft_gap_um = (v * 1000.).round() as i32,
             Self::SeamGap => o.planning.seam_gap_um = (v * 1000.).round() as u32,
             Self::SliceClosingRadius => {
                 o.planning.slice_closing_radius_um = (v * 1000.).round() as u32

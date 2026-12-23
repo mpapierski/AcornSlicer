@@ -59,8 +59,8 @@ fn wall_speeds(s: &SpeedSettings) -> WallSpeeds {
     }
 }
 
-/// Studio's names for the speeds of a print.
-pub(crate) fn speeds(s: &SpeedSettings) -> Speeds {
+/// Studio's names for the speeds of a print. An object above the bed may have a gap below it.
+pub(crate) fn speeds(s: &SpeedSettings, gap: bool) -> Speeds {
     let walls = wall_speeds(s);
     let solid = s.skin_mm_s.mm_s();
     Speeds {
@@ -72,6 +72,7 @@ pub(crate) fn speeds(s: &SpeedSettings) -> Speeds {
         first_layer_infill: s.first_fill_mm_s.map(Speed::mm_s).or(walls.first_layer).unwrap_or(solid),
         small_loop: s.small_loop.resolve(s.wall_mm_s),
         small_radius: f64::from(s.small_loop_um) / 1000.,
+        base: if gap { walls.bridge } else { solid },
         walls,
     }
 }

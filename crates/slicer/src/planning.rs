@@ -55,6 +55,20 @@ pub struct Planning {
     pub machine: crate::MachineSettings,
     pub profile: crate::MachineProfile,
     pub gcode: crate::GcodeStyle,
+    /// Between a raft and the object. Studio also counts on it below an object that starts above
+    /// the bed without a raft. Less than zero for one that is rounded to whole layers.
+    pub raft_gap_um: i32,
+}
+
+impl Planning {
+    /// `gap_raft_object`, whether there is one.
+    pub(crate) fn raft_gap(&self, layer_um: u32) -> bool {
+        let gap = f64::from(self.raft_gap_um.abs()) / 1000.;
+        if self.raft_gap_um < 0 {
+            return (gap / (f64::from(layer_um) / 1000.) + 1e-4).round() > 0.;
+        }
+        gap > 0.
+    }
 }
 
 /// Resolved physical widths in micrometres. A first-layer override

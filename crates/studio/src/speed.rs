@@ -54,6 +54,8 @@ pub struct Speeds {
     pub small_loop: f64,
     /// `small_perimeter_threshold`: the radius of the largest circle that is a small loop, in mm.
     pub small_radius: f64,
+    /// Of the bottom of an object that starts above the bed.
+    pub base: f64,
 }
 
 impl Hash for Speeds {
@@ -68,9 +70,11 @@ impl Hash for Speeds {
             first_layer_infill,
             small_loop,
             small_radius,
+            base,
         } = self;
         walls.hash(h);
-        for speed in [sparse, solid, vertical_shell, top, gap, first_layer_infill, small_loop, small_radius] {
+        let first = [sparse, solid, vertical_shell, top, gap, first_layer_infill];
+        for speed in first.into_iter().chain([small_loop, small_radius, base]) {
             speed.to_bits().hash(h);
         }
     }
@@ -337,7 +341,9 @@ impl Speeds {
             Role::FloatingVerticalShell => self.vertical_shell,
             Role::TopSolidInfill => self.top,
             Role::BottomSurface if on_bed => self.first_layer_infill,
-            Role::SolidInfill | Role::BottomSurface => self.solid,
+            // Any other bottom above the bed is a bridge.
+            Role::BottomSurface => self.base,
+            Role::SolidInfill => self.solid,
             Role::GapFill => self.gap,
             role => self.walls.by_role(role, path.overhang_degree),
         };

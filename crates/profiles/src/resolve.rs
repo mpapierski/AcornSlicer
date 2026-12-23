@@ -413,6 +413,7 @@ impl Registry {
                 loop_direction: p.loop_direction,
                 seam_placement_away_from_overhangs: p.seam_placement_away_from_overhangs,
                 seam_gap_um,
+                raft_gap_um: p.raft_gap_um,
                 machine: MachineSettings {
                     speed: SpeedSettings {
                         wall_mm_s: v.wall_mm_s,
@@ -530,7 +531,8 @@ impl Registry {
                 | TravelAccel
                 | FirstTravelAccel
                 | ShortTravelAccel
-                | SupportSpeed => (&job.process, &process.meta),
+                | SupportSpeed
+                | RaftGap => (&job.process, &process.meta),
                 _ => (&job.printer, &printer.meta),
             };
             let origin = if let Some(value) = job.overrides.fields.get(&key) {

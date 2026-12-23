@@ -114,6 +114,7 @@ SETTINGS = {
     ("AccelY", "machine_max_acceleration_y"): number(1000, 20000),
     ("AccelZ", "machine_max_acceleration_z"): number(100, 500),
     ("SupportSpeed", "support_speed"): number(0, 500),
+    ("RaftGap", "raft_contact_distance"): one_of("0", "0.2"),
 }
 # Only presets have speeds as a share of others.
 PERCENTAGES = {

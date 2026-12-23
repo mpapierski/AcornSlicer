@@ -106,6 +106,8 @@ struct Cool {
 /// What decides on the speeds.
 pub(crate) struct Pace {
     pub speed: SpeedSettings,
+    /// Below an object that starts above the bed.
+    pub gap: bool,
     pub slowdown: SlowdownSettings,
     pub overhang_fan: Option<u8>,
     pub extrusion: ExtrusionSettings,
@@ -193,7 +195,7 @@ impl Pace {
                 };
                 script.layers.iter().map(strung).collect::<Vec<_>>()
             })
-            .map_items(PathSpeeds(speeds(&self.speed)));
+            .map_items(PathSpeeds(speeds(&self.speed, self.gap)));
         let slows = self.slowdown.enabled;
         let layers = script
             .zip(&speeds)
