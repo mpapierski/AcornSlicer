@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{Collections, Line, LineRole, Present, Widths, expolygons_bytes};
 use crate::{Density, Islands, OptionKey, Planning, Speed, Strength, TopOneWall};
-use clipper6::{ExPolygon, ExPolygons};
+use clipper6::ExPolygons;
 use pipeline::{Artifact, Boundary, LayerPort, Node, Result, Stage, Window};
 use std::sync::Arc;
 use studio::Flow;
 use studio::arcs;
 use studio::extrusion::{Collection, Entity};
 use studio::thick::ThickPolyline;
-use studio::walls::{self, Room, SingleTopWall};
+use studio::walls::{self, OpenTops, Room, SingleWall};
 
 /// What is left inside the walls.
 #[derive(Clone, Default, Hash)]
@@ -23,9 +23,9 @@ fn um_to_mm(um: u32) -> f64 {
     f64::from(um) / 1000.
 }
 
-/// The islands of the layers around, None at the ends of the object.
-fn island(near: &Window<Present>, offset: i32) -> Option<&[ExPolygon]> {
-    near.at(offset).and_then(|p| Some(p.as_ref()?.0.as_slice()))
+/// The islands of a layer around, None past the ends of the object.
+fn island(near: &Window<Present>, offset: i32) -> Present {
+    near.at(offset).and_then(|p| (**p).clone())
 }
 
 fn lines_bytes(lines: &[ThickPolyline]) -> usize {
@@ -71,35 +71,39 @@ impl Stage for GenerateOuter {
     }
 }
 
-/// Whether nothing covers a part of the layer inside its external walls.
+/// `PerimeterGenerator::process_classic()`: what the layer above leaves open.
 #[derive(Hash)]
-struct FindOpen;
+struct FindOpen {
+    threshold_percent: u16,
+}
 
 impl Stage for FindOpen {
-    /// The islands of the layers around.
-    type Input = (Artifact<Outer>, Artifact<Window<Present>>);
-    type Output = bool;
+    /// External walls, the islands of the layer above, and flows of outer and inner walls.
+    type Input = (Artifact<(Artifact<Outer>, Artifact<Present>)>, Artifact<[Flow; 2]>);
+    type Output = OpenTops;
     const NAME: &'static str = "Open tops";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        "Whether anything inside the external walls has no layer above".into()
+        format!("Inside the external walls · threshold {}%", self.threshold_percent)
     }
-    fn run(&self, (outer, near): &Self::Input) -> Result<bool> {
-        Ok(island(near, 1).is_some_and(|upper| walls::has_open_areas(&outer.0, upper)))
+    fn run(&self, (input, flows): &Self::Input) -> Result<OpenTops> {
+        let (outer, above) = &**input;
+        let Some(above) = &**above else { return Ok(OpenTops::default()) };
+        super::printable(**flows)?;
+        Ok(walls::open_tops(&outer.0, &above.0, **flows, self.threshold_percent.into()))
     }
-    fn bytes(_: &bool) -> usize {
-        size_of::<bool>()
+    fn bytes(out: &OpenTops) -> usize {
+        size_of::<OpenTops>() + out.areas().iter().map(expolygons_bytes).sum::<usize>()
     }
 }
 
 /// Where a layer has a single wall. Settings that agree on it give the same walls.
-#[derive(Clone, Copy, Hash)]
+#[derive(Clone, Hash)]
 enum Single {
     Nowhere,
     Everywhere,
-    /// Where nothing covers it, with the top area threshold in percent if there is such a
-    /// place. Without one the walls still go through the same steps, which can move the point
-    /// that a loop starts with.
-    Open(Option<u16>),
+    /// Where nothing covers it.
+    Open(Artifact<OpenTops>),
 }
 
 /// What the walls leave of each island.
@@ -126,34 +130,24 @@ struct Generate {
 }
 
 impl Stage for Generate {
-    /// External walls, the islands of the layers around, and flows of outer and inner walls.
+    /// External walls, the islands of the layer below, and flows of outer and inner walls.
     type Input = (
-        Artifact<(Artifact<Outer>, Artifact<Window<Present>>)>,
+        Artifact<(Artifact<Outer>, Artifact<Present>)>,
         Artifact<(Artifact<[Flow; 2]>, Artifact<Single>)>,
     );
     type Output = Perimeters;
     const NAME: &'static str = "Classic walls";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         format!("{} walls · {} µm resolution", self.walls, self.resolution_um)
     }
     fn run(&self, (input, lines): &Self::Input) -> Result<Perimeters> {
-        let ((outer, near), (flows, single)) = (&**input, &**lines);
+        let ((outer, below), (flows, single)) = (&**input, &**lines);
         super::printable(**flows)?;
         let [external, inner] = **flows;
         let flows = walls::Flows { external, inner, overhang: inner };
         let settings = walls::Settings {
             walls: self.walls,
-            top_one_wall: match **single {
-                Single::Nowhere => SingleTopWall::Off,
-                Single::Everywhere => SingleTopWall::Topmost,
-                Single::Open(_) => SingleTopWall::AllTop,
-            },
-            top_area_threshold: match **single {
-                Single::Open(Some(percent)) => percent.into(),
-                _ => 100.,
-            },
-            only_one_wall_first_layer: matches!(**single, Single::Everywhere),
             detect_overhangs: self.detect_overhangs,
             overhang_speeds: self.overhang_speeds,
             gap_fill: self.gap_fill,
@@ -161,7 +155,13 @@ impl Stage for Generate {
             resolution: um_to_mm(self.resolution_um),
             arcs: true,
         };
-        let layer = walls::Layer { lower: island(near, -1), upper: island(near, 1), flows };
+        let single = match &**single {
+            Single::Nowhere => SingleWall::Nowhere,
+            Single::Everywhere => SingleWall::Everywhere,
+            Single::Open(tops) => SingleWall::Open(tops),
+        };
+        let lower = below.as_ref().as_ref().map(|islands| islands.0.as_slice());
+        let layer = walls::Layer { lower, single, flows };
         let out = walls::classic(&outer.0, layer, &settings);
         Ok(Perimeters {
             loops: Artifact::new(Collections(out.loops)),
@@ -298,34 +298,38 @@ impl WallBranch {
         });
         let flows = widths.flows(lines, own);
         let mut stages = vec![outer.node.clone()];
-        let around_walls = outer.zip(&around);
         let several = strength.walls > 1;
         // `open_top` of the walls.
         let opens = classic.top_one_wall == TopOneWall::All && several;
         let open = if opens {
-            let open = around_walls.map(FindOpen);
+            let above = around.derive("Islands above", |near| island(near, 1));
+            let threshold_percent = classic.top_area_threshold_percent;
+            let open = outer.zip(&above).zip(&flows).map(FindOpen { threshold_percent });
+            reads.lines(&open.node, shape, |first| {
+                [vec![TopAreaThreshold], widths_of(&own, first)].concat()
+            });
             stages.push(open.node.clone());
             open
         } else {
-            flows.derive("No open tops", |_| false)
+            flows.derive("No open tops", |_| OpenTops::default())
         };
-        let threshold = classic.top_area_threshold_percent;
         let single = around.zip(&open).derive_with_settings(
             "Single walls",
-            format!("On top {:?} · threshold {threshold}%", classic.top_one_wall),
+            format!("On top {:?}", classic.top_one_wall),
             move |(near, open)| {
                 let on_bed = classic.only_one_wall_first_layer && island(near, -1).is_none();
                 let on_top = classic.top_one_wall != TopOneWall::Off && island(near, 1).is_none();
                 if several && (on_bed || on_top) {
                     Single::Everywhere
                 } else if opens {
-                    Single::Open(open.then_some(threshold))
+                    Single::Open(open.clone())
                 } else {
                     Single::Nowhere
                 }
             },
         );
-        let perimeters = around_walls.zip(&flows.zip(&single)).map(Generate {
+        let below = around.derive("Islands below", |near| island(near, -1));
+        let perimeters = outer.zip(&below).zip(&flows.zip(&single)).map(Generate {
             walls: strength.walls.into(),
             detect_overhangs: classic.detect_overhang_wall,
             overhang_speeds: speed.overhang_wall_mm_s.is_some(),
@@ -337,9 +341,6 @@ impl WallBranch {
             let mut keys = vec![Walls, GapSpeed, OverhangWallSpeed, WallResolution, Infill];
             if several {
                 keys.push(SingleTopWall);
-            }
-            if opens {
-                keys.push(TopAreaThreshold);
             }
             if several && first {
                 keys.push(SingleFirstWall);

@@ -236,15 +236,16 @@ It does not read Studio's listings. It fails if one of these does not hold:
   Undoing the edit recomputes nothing. The edits are 21 settings, a box
   added to the mesh and a move of one of two parts.
 - The move runs none of the stages that make the paths of a part.
-- No stage gives the same output again because of a setting that it does not
-  read, or that its layer does not need.
+- A stage only runs after an edit if something before it gave another output,
+  or if it declares that it reads the setting.
+- No stage gives the same output again because of a setting that its layer does
+  not need.
 
 For the last point the tool looks at every run that was not reused and gave
 the same output as before the edit. If a stage before it gave another output,
 the run is legitimate: the graph compares contents, and here they changed. If
 not, or if the input has the same fingerprint, only settings can have changed
-the key. A stage for a whole object or plate may do that, if it declares that
-it reads the setting. The table names these stages for each edit. A run for
+the key. A stage for a whole object or plate may do that. The table names these stages for each edit. A run for
 one layer may do it only with the settings below, which
 `crates/slicer/tests/studio/exceptions.rs` lists for the checks. In each case
 the setting takes part in the work, and only the result tells that it made no
@@ -256,7 +257,8 @@ difference:
 | Slice closing | closing radius | whether a layer has gaps to close |
 | Footprint | first layer height, elephant foot | how much of the first layer is wide enough to shrink |
 | External walls | thin walls, wall resolution | whether an island has thin parts, or points to remove |
-| Classic walls | number of walls, single walls on top and their area threshold, speed of gap fill and of overhangs, infill, wall resolution | whether another wall fits, whether walls overhang or leave gaps, and how large an open area is |
+| Open tops | area threshold | whether the layer above leaves something open |
+| Classic walls | number of walls, single walls on top, speed of gap fill and of overhangs, infill, wall resolution | whether another wall fits, and whether walls overhang or leave gaps |
 | Inside walls | shortest gap fill, infill overlap, wall resolution | whether a short gap would get a line, and whether the area for infill has room for the overlap |
 | Arc fitting | wall resolution | whether other points make other arcs |
 | Surface types | top and bottom layers | whether the layer has such surfaces, once there are shells or none |
@@ -268,8 +270,8 @@ difference:
 
 Classic walls go through all steps for single walls on top even on a layer
 that is covered everywhere. Clipper can give the same loop back with another
-first point, and the seam depends on it. The area threshold does stay away
-from such layers.
+first point, and the seam depends on it. The walls do not read the area
+threshold, but the areas that **Open tops** finds with it.
 
 Edits of line widths are not part of this. A layer reads its widths before it
 is known whether they make a difference.

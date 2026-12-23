@@ -18,6 +18,7 @@ use clipper6::{
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
+use std::hash::{Hash, Hasher};
 
 /// `INSET_OVERLAP_TOLERANCE`.
 const OVERLAP: f64 = 0.4;
@@ -28,23 +29,40 @@ const NARROW_LENGTH: f64 = 10.;
 /// `ClipperSafetyOffset`.
 const SAFETY: f32 = 10.;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum SingleTopWall {
-    Off,
-    /// Only on the last layer.
-    Topmost,
-    /// On every surface that nothing covers.
-    AllTop,
+/// Where a layer has one wall in place of several.
+#[derive(Clone, Copy, Debug)]
+pub enum SingleWall<'a> {
+    Nowhere,
+    Everywhere,
+    /// Where nothing covers it.
+    Open(&'a OpenTops),
+}
+
+/// The areas inside the external walls of each island that nothing covers.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OpenTops {
+    areas: Vec<ExPolygons>,
+    /// `min_width_top_surface`, by which they are smaller than they seem. Zero if there are none.
+    min_width: f64,
+}
+
+impl Hash for OpenTops {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.areas.hash(h);
+        self.min_width.to_bits().hash(h);
+    }
+}
+
+impl OpenTops {
+    pub fn areas(&self) -> &[ExPolygons] {
+        &self.areas
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
     /// At least one.
     pub walls: u32,
-    pub top_one_wall: SingleTopWall,
-    /// Percent of half a line width below which a top surface keeps its walls.
-    pub top_area_threshold: f64,
-    pub only_one_wall_first_layer: bool,
     pub detect_overhangs: bool,
     /// Grade walls that are partly over the layer below.
     pub overhang_speeds: bool,
@@ -62,11 +80,11 @@ pub struct Flows {
     pub overhang: Flow,
 }
 
-/// What is next to a layer, and its lines. `None` is the bed or the air.
 #[derive(Clone, Copy)]
 pub struct Layer<'a> {
+    /// The islands of the layer below. `None` is the bed.
     pub lower: Option<&'a [ExPolygon]>,
-    pub upper: Option<&'a [ExPolygon]>,
+    pub single: SingleWall<'a>,
     pub flows: Flows,
 }
 
@@ -441,9 +459,22 @@ struct Onion {
     opened: ExPolygons,
 }
 
+/// `min_width_top_surface` for `top_area_threshold` in percent.
+fn min_width(threshold: f64, pitch: &Pitch) -> f64 {
+    threshold / 100. * f64::max(f64::from(pitch.external_spacing) / 2., f64::from(pitch.width) / 2.)
+}
+
+/// `clip_clipper_polygons_with_subject_bbox()` for what is around the external walls.
+fn near(walls: &ExPolygons, areas: &[ExPolygon]) -> Polygons {
+    let bounds = clipper6::ex_polygon::get_extents(walls).inflated(SCALED_EPSILON);
+    clipper6::clip_clipper_polygons_with_subject_bbox(areas, &bounds, false)
+}
+
 impl Generator<'_> {
-    /// Leaves one wall where nothing covers the layer: the rest of it becomes top fill.
-    fn open_top(&self, upper: &[ExPolygon], pitch: &Pitch, onion: &mut Onion) {
+    /// Leaves one wall where nothing covers the layer, which is `top`: the rest of it becomes
+    /// top fill. Without such a place this is still not without effect, since a loop can come
+    /// back with another first point.
+    fn open_top(&self, top: &ExPolygons, min_width: f64, pitch: &Pitch, onion: &mut Onion) {
         let last = std::mem::take(&mut onion.last);
         let walls = self.settings.walls as i32;
         let inner_walls = f64::from(pitch.spacing * (walls - 1));
@@ -453,21 +484,13 @@ impl Generator<'_> {
         anchor = if f64::from(anchor) > within { anchor - within as i32 } else { 0 };
         let spacing = f64::from(pitch.external_spacing);
         let half_spacing = f64::from(pitch.external_spacing / 2);
-        let min_width =
-            self.settings.top_area_threshold / 100. * f64::max(spacing / 2., f64::from(pitch.width) / 2.);
-        let bounds = clipper6::ex_polygon::get_extents(&last).inflated(SCALED_EPSILON);
-        let near = |areas: &[ExPolygon]| {
-            clipper6::clip_clipper_polygons_with_subject_bbox(areas, &bounds, false)
-        };
-        let upper = offset(&near(upper), min_width as f32);
         let second_wall = offset_ex(&last, -spacing as f32);
-        let top = diff_ex(&last, &upper, ApplySafetyOffset::Yes);
-        let gap = diff_ex(&top, &second_wall, ApplySafetyOffset::No);
+        let gap = diff_ex(top, &second_wall, ApplySafetyOffset::No);
         let margin = f64::from(anchor) + min_width - half_spacing;
-        let mut inner = diff_ex(&last, &offset_ex(&top, margin as f32), ApplySafetyOffset::Yes);
+        let mut inner = diff_ex(&last, &offset_ex(top, margin as f32), ApplySafetyOffset::Yes);
         if let Some(lower) = self.layer.lower {
             let by = 1.5 * f64::max(spacing, f64::from(pitch.width));
-            let bridges = diff_ex(&last, &near(lower), ApplySafetyOffset::Yes);
+            let bridges = diff_ex(&last, &near(&last, lower), ApplySafetyOffset::Yes);
             let bridges = offset_ex(&bridges, by as f32);
             if !bridges.is_empty()
                 && !intersection_ex(&bridges, &inner, ApplySafetyOffset::No).is_empty()
@@ -486,12 +509,11 @@ impl Generator<'_> {
         }
     }
 
-    fn onion(&self, external: &External, pitch: &Pitch) -> Onion {
+    /// The walls of an island by its number.
+    fn onion(&self, island: usize, external: &External, pitch: &Pitch) -> Onion {
         let Settings { gap_fill, .. } = *self.settings;
-        let one = self.settings.top_one_wall != SingleTopWall::Off && self.layer.upper.is_none()
-            || self.settings.only_one_wall_first_layer && self.layer.lower.is_none();
         let mut walls = self.settings.walls as i32;
-        if one {
+        if matches!(self.layer.single, SingleWall::Everywhere) {
             walls = walls.min(1);
         }
         let mut onion = Onion {
@@ -536,12 +558,11 @@ impl Generator<'_> {
                 }
             }
             [onion.last, _] = offsets;
-            if let Some(upper) = self.layer.upper
+            if let SingleWall::Open(tops) = self.layer.single
                 && i == 0
                 && walls > 1
-                && self.settings.top_one_wall == SingleTopWall::AllTop
             {
-                self.open_top(upper, pitch, &mut onion);
+                self.open_top(&tops.areas[island], tops.min_width, pitch, &mut onion);
             }
             if i + 1 == walls && !(gap_fill && self.settings.sparse_infill) {
                 break;
@@ -596,14 +617,18 @@ pub fn external(
     crate::slices::chain_order(slices).into_iter().map(walls).collect()
 }
 
-/// Whether something inside the external walls of a layer is not covered. If not,
-/// `top_area_threshold` does not matter: it only makes what covers them larger.
-pub fn has_open_areas(external: &[External], upper: &[ExPolygon]) -> bool {
-    external.iter().any(|walls| {
-        let bounds = clipper6::ex_polygon::get_extents(&walls.full).inflated(SCALED_EPSILON);
-        let upper = clipper6::clip_clipper_polygons_with_subject_bbox(upper, &bounds, false);
-        !diff_ex(&walls.full, &upper, ApplySafetyOffset::No).is_empty()
-    })
+/// The first step of `process_classic()` with a single wall on top: what the islands of the layer
+/// above leave open, with the flows of external and inner walls. `threshold` is
+/// `top_area_threshold`, in percent.
+pub fn open_tops(external: &[External], upper: &[ExPolygon], flows: [Flow; 2], threshold: f64) -> OpenTops {
+    let min_width = min_width(threshold, &Pitch::new(flows[0], flows[1]));
+    let top = |walls: &External| {
+        let upper = offset(&near(&walls.full, upper), min_width as f32);
+        diff_ex(&walls.full, &upper, ApplySafetyOffset::Yes)
+    };
+    let areas: Vec<_> = external.iter().map(top).collect();
+    let min_width = if areas.iter().all(Vec::is_empty) { 0. } else { min_width };
+    OpenTops { areas, min_width }
 }
 
 /// `PerimeterGenerator::process_classic()`: all walls. `inside()` does the rest.
@@ -619,9 +644,9 @@ pub fn classic(external: &[External], layer: Layer, settings: &Settings) -> Wall
         overhang: Class::new(Role::OverhangPerimeter, &overhang).like,
     };
     let mut out = Walls::default();
-    for external in external {
+    for (island, external) in external.iter().enumerate() {
         let Onion { contours, holes, walls, last, gaps, top_fills, opened } =
-            generator.onion(external, &pitch);
+            generator.onion(island, external, &pitch);
         let entities = generator.traverse(&nest(contours, holes), &external.thin);
         if !entities.is_empty() {
             out.loops.push(Collection { entities, no_sort: false });
@@ -710,9 +735,6 @@ mod tests {
 
     const SETTINGS: Settings = Settings {
         walls: 2,
-        top_one_wall: SingleTopWall::Off,
-        top_area_threshold: 200.,
-        only_one_wall_first_layer: false,
         detect_overhangs: false,
         overhang_speeds: false,
         gap_fill: true,
@@ -729,7 +751,7 @@ mod tests {
         let corners = [[0., 0.], [0.29, 0.], [0.29, 20.], [0., 20.]];
         let points: Vec<_> = corners.map(|[x, y]| Point { x: scale(x) as i32, y: scale(y) as i32 }).into();
         let slices = [ExPolygon { contour: points.into(), holes: Vec::new() }];
-        let layer = Layer { lower: None, upper: None, flows };
+        let layer = Layer { lower: None, single: SingleWall::Nowhere, flows };
         let walls = |thin| classic(&external(&slices, flow(0.42), thin, 0.012, true), layer, &SETTINGS);
         let thin = walls(Some(flows.inner));
         let [Collection { entities, .. }] = &thin.loops[..] else { panic!("{:?}", thin.loops) };
@@ -742,18 +764,47 @@ mod tests {
         assert!(walls(None).loops.is_empty());
     }
 
+    fn area(corners: &[[f64; 2]]) -> ExPolygon {
+        let points: Vec<_> =
+            corners.iter().map(|&[x, y]| Point { x: scale(x) as i32, y: scale(y) as i32 }).collect();
+        ExPolygon { contour: points.into(), holes: Vec::new() }
+    }
+
     #[test]
     fn covered_walls_have_no_open_areas() {
-        let square = |size: f64| {
-            let corners = [[0., 0.], [size, 0.], [size, size], [0., size]];
-            let points: Vec<_> =
-                corners.map(|[x, y]| Point { x: scale(x) as i32, y: scale(y) as i32 }).into();
-            [ExPolygon { contour: points.into(), holes: Vec::new() }]
-        };
-        let walls = external(&square(10.), Flow::new(0.42, 0.2, 0.4), None, 0.012, true);
-        // The external wall itself may lie open.
-        for (size, open) in [(12., false), (10., false), (9.9, false), (9.5, true), (0., true)] {
-            assert_eq!(has_open_areas(&walls, &square(size)), open, "{size}");
+        let square = |size: f64| [area(&[[0., 0.], [size, 0.], [size, size], [0., size]])];
+        let flows = [0.42, 0.45].map(|width| Flow::new(width, 0.2, 0.4));
+        let walls = external(&square(10.), flows[0], None, 0.012, true);
+        // The external wall itself may lie open, and with 200% the width of a line inside of it.
+        for (size, narrow, wide) in
+            [(12., false, false), (9.9, false, false), (9.5, true, false), (9., true, true), (0., true, true)]
+        {
+            for (threshold, open) in [(0., narrow), (200., wide)] {
+                let tops = open_tops(&walls, &square(size), flows, threshold);
+                assert_eq!(!tops.areas()[0].is_empty(), open, "{size} {threshold}");
+                assert_eq!(tops.min_width > 0., open && threshold > 0., "{size} {threshold}");
+            }
+        }
+    }
+
+    /// Clipping leaves out corners of a cover that goes around the island far away. What is
+    /// left of it can turn the other way and then covers less.
+    #[test]
+    fn a_bent_cover_can_leave_a_covered_area_open() {
+        let island = area(&[
+            [0., 0.], [5., 0.], [5., 2.85], [5.4, 2.85], [5.4, 0.], [10.4, 0.], [10.4, 6.], [5.4, 6.],
+            [5.4, 3.15], [5., 3.15], [5., 6.], [0., 6.],
+        ]);
+        let bent = area(&[
+            [5.05, -60.], [5.05, 7.], [-1.5, 7.], [-1.5, -0.8], [0.5, -70.], [23., -70.], [25., -0.8],
+            [23., 5.5], [20., 5.5], [20., -60.],
+        ]);
+        let cover = [bent, area(&[[5.36, -0.5], [11., -0.5], [11., 6.5], [5.36, 6.5]])];
+        let flows = [0.42, 0.45].map(|width| Flow::new(width, 0.2, 0.4));
+        let walls = external(&[island], flows[0], None, 0.012, true);
+        assert!(diff_ex(&walls[0].full, &near(&walls[0].full, &cover), ApplySafetyOffset::No).is_empty());
+        for threshold in [50., 200.] {
+            assert!(!open_tops(&walls, &cover, flows, threshold).areas()[0].is_empty(), "{threshold}");
         }
     }
 }

@@ -156,6 +156,25 @@ impl Trace {
         out
     }
 
+    /// Runs without another output of a stage before them that do not name the setting among
+    /// those that they read.
+    fn undeclared(&self, before: &Self, key: OptionKey) -> Vec<&Place> {
+        let new = self.new_outputs(before);
+        let named = |trace: &Self, place: &Place| {
+            let (plan, node) = (&trace.report.plan, &trace.stages[place].node);
+            let read = |layer: usize| plan.setting_inputs(node, LayerId(layer)).numeric.contains(&key);
+            place.2.map_or_else(|| names(plan, node, key), |layer| read(layer.min(1)))
+        };
+        let silent = |&(place, event): &(&Place, &Event)| {
+            let sources = self.report.run.sources(&event.node, place.2.map(LayerId));
+            !sources.iter().any(|run| new.contains(&(run.node, run.layer)))
+                && before.stages.contains_key(place)
+                && !named(self, place)
+                && !named(before, place)
+        };
+        self.ran().filter(silent).map(|(place, _)| place).collect()
+    }
+
     /// The stages of these nodes that ran.
     fn ran_of(&self, nodes: &HashSet<u64>) -> Vec<&Place> {
         let ran = self.ran().filter(|(_, event)| nodes.contains(&event.node.id));
@@ -307,6 +326,11 @@ impl Case<'_> {
         if !unread.is_empty() {
             let stages = list(unread);
             self.broke(&format!("{}: ran because of settings they do not read: {stages}", warm.what));
+        }
+        let undeclared = key.map_or_else(Vec::new, |key| warm.trace.undeclared(before, key));
+        if !undeclared.is_empty() {
+            let stages = list(undeclared);
+            self.broke(&format!("{}: do not name the setting that they read: {stages}", warm.what));
         }
     }
 

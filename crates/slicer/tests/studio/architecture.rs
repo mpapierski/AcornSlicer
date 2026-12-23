@@ -5,7 +5,7 @@
 use super::exceptions::may_repeat;
 use super::{plate_with, standard, x1_carbon};
 use mesh::{Mesh, Plate, SliceSettings};
-use slicer::{Action, Event, Fingerprint, LayerId, OptionKey, PrintOptions, Report, Slicer};
+use slicer::{Action, Address, Event, Fingerprint, LayerId, OptionKey, PrintOptions, Report, Slicer};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::AtomicBool;
 
@@ -82,12 +82,34 @@ fn needless(before: &Report, now: &Report, key: OptionKey) -> BTreeSet<&'static 
     repeated(before, now).into_iter().filter(|(p, e)| !fine(p, e)).map(|(p, _)| p.0).collect()
 }
 
+/// Names of stages that ran without another output of a stage before them, and do not say that
+/// they read the setting.
+fn undeclared(before: &Report, now: &Report, key: OptionKey) -> BTreeSet<&'static str> {
+    let (old, runs) = (places(before), places(now));
+    let new = new_outputs(&old, &runs);
+    let named = |r: &Report, event: &Event, layer: Option<LayerId>| {
+        let read = |layer| r.plan.setting_inputs(&event.node, LayerId(layer)).numeric.contains(&key);
+        layer.map_or_else(|| read(0) || read(1), |layer| read(layer.0.min(1)))
+    };
+    let silent = |place: &Place, event: &Event| {
+        event.action != Action::Reused
+            && !now.run.sources(&event.node, place.2).iter().any(|run| new.contains(run))
+            && old.get(place).is_some_and(|o| !named(before, o, place.2) && !named(now, event, place.2))
+    };
+    runs.iter().filter(|&(p, e)| silent(p, e)).map(|(p, _)| p.0).collect()
+}
+
+/// The runs that gave another output than before.
+fn new_outputs(old: &BTreeMap<Place, &Event>, runs: &BTreeMap<Place, &Event>) -> HashSet<Address> {
+    let same = |place: &Place, event: &Event| old.get(place).is_some_and(|o| o.output == event.output);
+    runs.iter().filter(|(p, e)| !same(p, e)).map(|(p, e)| e.node.address(p.2)).collect()
+}
+
 /// Runs with the same output as before that only a setting can have caused.
 fn repeated<'a>(before: &'a Report, now: &'a Report) -> Vec<(Place, &'a Event)> {
     let (old, runs) = (places(before), places(now));
     let same = |place: &Place, event: &Event| old.get(place).is_some_and(|o| o.output == event.output);
-    let new: HashSet<_> =
-        runs.iter().filter(|(p, e)| !same(p, e)).map(|(p, e)| e.node.address(p.2)).collect();
+    let new = new_outputs(&old, &runs);
     let by_settings = |place: &Place, event: &Event| {
         let fed = now.run.sources(&event.node, place.2).iter().any(|run| new.contains(run));
         !fed || old[place].input == event.input
@@ -142,6 +164,7 @@ fn edits_run_what_reads_them_and_undoing_them_runs_nothing() {
         assert!(ran(&warm).next().is_some(), "{key:?} changes nothing");
         assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &format!("{key:?}"));
         assert_eq!(needless(&first, &warm, key), BTreeSet::new(), "{key:?}");
+        assert_eq!(undeclared(&first, &warm, key), BTreeSet::new(), "{key:?}");
         let undone = slice(&engine, &plate, &options());
         assert_eq!(ran(&undone).count(), 0, "{key:?}");
         assert_same(&first, &undone, &format!("{key:?}, undone"));
@@ -176,6 +199,7 @@ fn edit_every_setting(edits: &[(OptionKey, f32)]) {
         let warm = slice(&engine, &plate, &edited);
         assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &format!("{key:?}"));
         assert_eq!(needless(&first, &warm, key), BTreeSet::new(), "{key:?}");
+        assert_eq!(undeclared(&first, &warm, key), BTreeSet::new(), "{key:?}");
     }
 }
 
@@ -247,7 +271,7 @@ fn stages_do_not_see_settings_of_others() {
 #[test]
 fn settings_reach_only_layers_that_need_them() {
     let (engine, plate) = (Slicer::default(), part());
-    slice(&engine, &plate, &options());
+    let first = slice(&engine, &plate, &options());
     let after = |key: OptionKey, value: f32| {
         let mut edited = options();
         key.set(&mut edited, value);
@@ -265,14 +289,16 @@ fn settings_reach_only_layers_that_need_them() {
         let r = after(key, value);
         stages.iter().for_each(|name| assert_eq!(runs(&r, name), [], "{key:?}: {name}"));
     }
-    // Only a layer that is not covered everywhere has a single wall on top.
+    // The walls only depend on what the layer above leaves open.
     let r = after(OptionKey::TopAreaThreshold, 100.);
-    let covered = |layer: &LayerId| {
-        let open = r.run.events.iter().find(|(run, e)| e.node.name == "Open tops" && run.layer == Some(*layer));
-        open.unwrap().1.output == Fingerprint::of(&false)
+    let tops = |r: &Report| {
+        let tops = r.run.events.iter().filter(|(_, event)| event.node.name == "Open tops");
+        tops.map(|(run, event)| (run.layer, event.output)).collect::<BTreeMap<_, _>>()
     };
-    let walls: Vec<_> = runs(&r, "Classic walls").into_iter().flatten().collect();
-    assert!(!walls.is_empty() && !walls.iter().any(covered), "{walls:?}");
+    let (old, new) = (tops(&first), tops(&r));
+    let open: Vec<_> = new.keys().copied().filter(|layer| old[layer] != new[layer]).collect();
+    assert_eq!(runs(&r, "Classic walls"), open);
+    assert!(!open.is_empty() && open.len() < new.len() / 2, "{open:?}");
 }
 
 /// Nothing gets sparse infill at 0%.

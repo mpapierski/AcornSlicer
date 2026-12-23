@@ -168,9 +168,6 @@ fn entities(value: &Value) -> Vec<Entity> {
 /// The settings of every fixture.
 const WALLS: walls::Settings = walls::Settings {
     walls: 2,
-    top_one_wall: walls::SingleTopWall::AllTop,
-    top_area_threshold: 200.,
-    only_one_wall_first_layer: false,
     detect_overhangs: true,
     overhang_speeds: true,
     gap_fill: true,
@@ -241,7 +238,10 @@ fn check_walls(dump: &Dump, report: &mut Report) {
         let near = |l| islands.get(&l).map(Vec::as_slice);
         let (lower, upper) = (near(layer - 1), near(layer + 1));
         let external = walls::external(&slices, width(0.42), None, WALLS.resolution, WALLS.arcs);
-        let ours = walls::classic(&external, walls::Layer { lower, upper, flows }, &WALLS);
+        let tops = upper.map(|upper| walls::open_tops(&external, upper, [0.42, 0.45].map(width), 200.));
+        // Nothing covers the last layer.
+        let single = tops.as_ref().map_or(walls::SingleWall::Everywhere, walls::SingleWall::Open);
+        let ours = walls::classic(&external, walls::Layer { lower, single, flows }, &WALLS);
         let inside = walls::inside(&ours.rooms, &[], [0.42, 0.45, 0.42].map(width), &INSIDE);
         let theirs = |kind| dump.at("perimeters", kind, layer).unwrap();
         let loops: Vec<_> = ours.loops.into_iter().map(Entity::Collection).collect();

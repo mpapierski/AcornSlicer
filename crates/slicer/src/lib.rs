@@ -2342,7 +2342,8 @@ impl Slicer {
         } else {
             print.then(planning.profile.axes)
         };
-        reads.bind(&limits.node, [MaxX, MaxY, MaxZ, AccelX, AccelY, AccelZ]);
+        // The default also decides whether moves have accelerations of their own.
+        reads.bind(&limits.node, [MaxX, MaxY, MaxZ, AccelX, AccelY, AccelZ, DefaultAccel]);
         let stops = retraction.select("XYZ stops", |r| &r.stops);
         let runs = match (&written, planning.sequence) {
             (Some(written), _) => {
