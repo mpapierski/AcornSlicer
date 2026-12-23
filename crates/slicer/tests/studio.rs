@@ -195,6 +195,51 @@ fn temperatures_change_after_the_scan_of_the_first_layer() {
     assert!(places[0].is_some() && places.is_sorted(), "{places:?}");
 }
 
+/// `before_layer_change_gcode` comes before the nozzle leaves the last layer, inside the label of
+/// its last object, with the values of the next layer.
+#[test]
+fn a_layer_can_begin_with_a_procedure_before_its_first_move() {
+    let engine = Slicer::default();
+    let sparse = plate_with("sparse", include_bytes!("studio/sparse.stl"));
+    for plate in [sparse, plate_with_several()] {
+        let listing = |text: Option<&str>| {
+            let mut procedures = prints::templates(true);
+            let before = text.map(|text| Procedure::new("before_layer_change_gcode", "Test", text));
+            procedures.hooks.extend(before);
+            let plan = plan_with_templates(&engine, &plate, standard(), true, |_| {});
+            let plan = plan.with_procedures(procedures).with_replay();
+            let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
+            assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
+            let checks = r.checks().unwrap();
+            assert_eq!(checks.errors(), 0, "{:?}", checks.issues);
+            r.gcode.as_str().to_owned()
+        };
+        let with = listing(Some("; before {layer_num} at {layer_z} of {max_layer_z}"));
+        let mut lines = with.lines();
+        let mut height = "";
+        let mut number = 0;
+        while let Some(line) = lines.next() {
+            if let Some(z) = line.strip_prefix("; Z_HEIGHT: ") {
+                height = z;
+            }
+            if line.starts_with("; before") {
+                assert_eq!(line, format!("; before {number} at {height} of {height}"));
+                number += 1;
+            } else if line == "; CHANGE_LAYER" {
+                let next: Vec<_> = lines.clone().take(3).collect();
+                assert!(next[1].starts_with("; LAYER_HEIGHT") && next[2].starts_with("; before"));
+            }
+        }
+        assert_eq!(number, with.matches("; CHANGE_LAYER\n").count());
+        let rest = with.split_inclusive('\n').filter(|line| !line.starts_with("; before"));
+        assert_eq!(rest.collect::<String>(), listing(None));
+        // A template without a line for a layer still ends one.
+        let empty = listing(Some("{if layer_num == 2}; two{endif}"));
+        assert_eq!(empty.matches("\n; two\n").count(), 1);
+        assert_eq!(empty.lines().count(), with.lines().count());
+    }
+}
+
 /// Studio sets the auxiliary fan only on printers that have one, and the exhaust fan after the
 /// filament's procedure if it filters the air.
 #[test]

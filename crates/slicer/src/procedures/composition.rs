@@ -21,6 +21,7 @@ pub enum FirmwarePolicy {
 pub enum HookKind {
     MachineStart,
     FilamentStart,
+    BeforeLayerChange,
     LayerChange,
     TimeLapse,
     FilamentEnd,
@@ -33,6 +34,7 @@ impl HookKind {
         match self {
             MachineStart => "machine_start_gcode",
             FilamentStart => "filament_start_gcode",
+            BeforeLayerChange => "before_layer_change_gcode",
             LayerChange => "layer_change_gcode",
             TimeLapse => "time_lapse_gcode",
             FilamentEnd => "filament_end_gcode",
@@ -41,7 +43,7 @@ impl HookKind {
     }
 
     pub(crate) fn is_of_layer(self) -> bool {
-        matches!(self, LayerChange | TimeLapse)
+        matches!(self, BeforeLayerChange | LayerChange | TimeLapse)
     }
 
     fn accepts(self, h: &ProcedurePorts) -> bool {
@@ -106,6 +108,8 @@ impl Report {
 
 #[derive(Hash)]
 struct ScheduleCalls {
+    /// Most printers have no procedure for the end of a layer.
+    before: bool,
     time_lapse: bool,
 }
 impl Stage for ScheduleCalls {
@@ -113,6 +117,7 @@ impl Stage for ScheduleCalls {
     type Input = (Artifact<Vec<LayerRun>>, Artifact<Vec<LayerMarks>>);
     type Output = Vec<ScheduledCall>;
     const NAME: &'static str = "Hook schedule";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "X1 Carbon · single filament · time-lapse {}",
@@ -123,7 +128,8 @@ impl Stage for ScheduleCalls {
         let Some(last) = runs.last() else {
             return Ok(vec![]);
         };
-        let mut calls = Vec::with_capacity(4 + runs.len() * (1 + usize::from(self.time_lapse)));
+        let of_layer = 1 + usize::from(self.before) + usize::from(self.time_lapse);
+        let mut calls = Vec::with_capacity(4 + runs.len() * of_layer);
         let mut add = |kind, occurrence, before_move| {
             calls.push(ScheduledCall {
                 kind,
@@ -135,6 +141,9 @@ impl Stage for ScheduleCalls {
         add(FilamentStart, 0, 0);
         for (i, run) in runs.iter().enumerate() {
             let marks = marks.get(i);
+            if self.before {
+                add(BeforeLayerChange, i, marks.map_or(run.moves.start, |marks| marks.before));
+            }
             add(LayerChange, i, marks.map_or(run.moves.start, |marks| marks.change));
             if self.time_lapse {
                 add(TimeLapse, i, marks.map_or(run.moves.end, |marks| marks.picture));
@@ -214,21 +223,23 @@ impl Part {
         let priority = match self {
             Self::Event(i) if matches!(events[*i].action, JobAction::Dwell { .. }) => 0,
             Self::Procedure(call, _) => match call.kind {
-                LayerChange | TimeLapse if studio => {
-                    let place = 2 * call.occurrence + usize::from(call.kind == TimeLapse);
-                    return (self.before_move(events), 8, place);
+                BeforeLayerChange | LayerChange | TimeLapse if studio => {
+                    let place = [BeforeLayerChange, LayerChange, TimeLapse];
+                    let place = place.iter().position(|kind| *kind == call.kind).unwrap_or(0);
+                    return (self.before_move(events), 9, 3 * call.occurrence + place);
                 }
-                FilamentEnd if studio => 9,
-                MachineEnd if studio => 10,
+                FilamentEnd if studio => 10,
+                MachineEnd if studio => 11,
                 TimeLapse => 1,
                 FilamentEnd => 2,
                 MachineEnd => 3,
                 MachineStart => 4,
                 FilamentStart => 5,
-                LayerChange => 8,
+                BeforeLayerChange => 7,
+                LayerChange => 9,
             },
             Self::BodyModes => 6,
-            Self::Event(_) | Self::Approach(..) => 7,
+            Self::Event(_) | Self::Approach(..) => 8,
         };
         (self.before_move(events), priority, 0)
     }
@@ -296,6 +307,7 @@ impl Stage for Compose {
     );
     type Output = ComposedJob;
     const NAME: &'static str = "Compose";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         let a = self.approach;
         format!(
@@ -424,7 +436,6 @@ impl Plan {
             || Port::source("Layers start after their moves", Artifact::default()),
             |written| written.marks.clone(),
         );
-        let schedule = self.runs.zip(&marks).then(ScheduleCalls { time_lapse });
         // Only these ports feed composition. Other previews are evaluated
         // independently for inspection and cannot invalidate the listing.
         let mut kinds = vec![];
@@ -432,6 +443,7 @@ impl Plan {
         for kind in [
             MachineStart,
             FilamentStart,
+            BeforeLayerChange,
             LayerChange,
             TimeLapse,
             FilamentEnd,
@@ -447,6 +459,8 @@ impl Plan {
                 }
             }
         }
+        let before = kinds.contains(&BeforeLayerChange);
+        let schedule = self.runs.zip(&marks).then(ScheduleCalls { before, time_lapse });
         // The sparse overlay only needs boundary events. Keep the much
         // larger motion body out of every cached policy or template variant.
         let events = self.job.derive("Job events", |job| job.events.clone());

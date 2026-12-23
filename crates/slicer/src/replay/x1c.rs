@@ -443,7 +443,8 @@ impl Stage for Audit {
                 }
                 HookKind::MachineStart | HookKind::FilamentStart => start.extend(ops),
                 HookKind::MachineEnd | HookKind::FilamentEnd => end.extend(ops),
-                HookKind::TimeLapse => (),
+                // Nothing is known about their commands, which nobody has reviewed.
+                HookKind::BeforeLayerChange | HookKind::TimeLapse => (),
             }
         }
         if audit.layers != expected.layers {

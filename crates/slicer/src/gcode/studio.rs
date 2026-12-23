@@ -227,6 +227,9 @@ impl Writer<'_> {
                 self.fan(&mut turns, command)?;
                 let (of, done) = (&layer.commands[command as usize], done[command as usize] as usize);
                 match of {
+                    Command::Mark(Mark::BeforeLayerChange) => {
+                        self.of_layer(HookKind::BeforeLayerChange, ordinal);
+                    }
                     Command::Mark(Mark::LayerChange) => self.of_layer(HookKind::LayerChange, ordinal),
                     Command::Mark(Mark::Picture) => self.of_layer(HookKind::TimeLapse, ordinal),
                     Command::Mark(Mark::Fans) => {

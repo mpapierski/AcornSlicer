@@ -178,7 +178,35 @@ pub fn plate_with_several() -> Plate {
     plate
 }
 
-/// With short templates around the layers.
+/// Short templates around the layers.
+pub fn templates(time_lapse: bool) -> Procedures {
+    let hooks = [
+        (
+            "machine_start_gcode",
+            "; {total_layer_count} layers up to {max_print_z} mm\n\
+             M140 S55\nG28\nM190 S55\n\
+             G29 A X{first_layer_print_min[0]} Y{first_layer_print_min[1]} \
+             I{first_layer_print_size[0]} J{first_layer_print_size[1]}\n\
+             M109 S220\nG90\nM83\nG1 X18 Y3 Z0.8 F18000\nG1 Z0.2\nG1 X60 E4 F3000",
+        ),
+        ("filament_start_gcode", "; filament start\nM106 P3 S150"),
+        ("layer_change_gcode", "; layer {layer_num+1} of [total_layer_count]\nM73 L{layer_num+1}"),
+        ("time_lapse_gcode", "; picture at {layer_z} below {max_layer_z} mm"),
+        ("filament_end_gcode", "; filament end"),
+        (
+            "machine_end_gcode",
+            "M400\nG92 E0\nG1 E-0.8 F1800\nG1 Z{max_layer_z + 0.5} F900\nG1 X65 Y245 F12000\n\
+             M140 S0\nM106 S0\nM104 S0\nM400\nM18 X Y Z",
+        ),
+    ];
+    Procedures {
+        policy: FirmwarePolicy::X1Carbon { time_lapse },
+        hooks: hooks.map(|(name, source)| Procedure::new(name, "Test", source)).into(),
+        ..Default::default()
+    }
+}
+
+/// With these templates.
 pub fn plan_with_templates(
     engine: &Slicer,
     plate: &Plate,
@@ -201,30 +229,6 @@ pub fn plan_with_templates(
     job.auxiliary_fan =
         Some(slicer::AuxiliaryFanSettings { off_layers: 1, percent: 70, ..Default::default() });
     job.firmware.auxiliary_fan_p2 = true;
-    let hooks = [
-        (
-            "machine_start_gcode",
-            "; {total_layer_count} layers up to {max_print_z} mm\n\
-             M140 S55\nG28\nM190 S55\n\
-             G29 A X{first_layer_print_min[0]} Y{first_layer_print_min[1]} \
-             I{first_layer_print_size[0]} J{first_layer_print_size[1]}\n\
-             M109 S220\nG90\nM83\nG1 X18 Y3 Z0.8 F18000\nG1 Z0.2\nG1 X60 E4 F3000",
-        ),
-        ("filament_start_gcode", "; filament start\nM106 P3 S150"),
-        ("layer_change_gcode", "; layer {layer_num+1} of [total_layer_count]\nM73 L{layer_num+1}"),
-        ("time_lapse_gcode", "; picture at {layer_z} below {max_layer_z} mm"),
-        ("filament_end_gcode", "; filament end"),
-        (
-            "machine_end_gcode",
-            "M400\nG92 E0\nG1 E-0.8 F1800\nG1 Z{max_layer_z + 0.5} F900\nG1 X65 Y245 F12000\n\
-             M140 S0\nM106 S0\nM104 S0\nM400\nM18 X Y Z",
-        ),
-    ];
     edit(&mut planning);
-    let procedures = Procedures {
-        policy: FirmwarePolicy::X1Carbon { time_lapse },
-        hooks: hooks.map(|(name, source)| Procedure::new(name, "Test", source)).into(),
-        ..Default::default()
-    };
-    plan_for_x1_carbon(engine, plate, strength, 0.2, planning).with_procedures(procedures)
+    plan_for_x1_carbon(engine, plate, strength, 0.2, planning).with_procedures(templates(time_lapse))
 }

@@ -330,6 +330,14 @@ fn installed_archive_refuses_unreviewed_profiles_and_placements() {
     assert_ne!(&**end, changed);
     procedures.insert("machine_end_gcode".into(), changed.into());
     assert!(build(&registry, &job, &plate).contains("parking height"));
+    let procedures = &mut registry.printers.get_mut(&job.printer).unwrap().meta.procedures;
+    procedures.insert("before_layer_change_gcode".into(), "M400 S1".into());
+    assert!(build(&registry, &job, &plate).contains("Unreviewed X1C filament or camera commands"));
+    registry.printers.get_mut(&job.printer).unwrap().data.firmware.air_filtration = Some(true);
+    let filtered = Some(profiles::Sourced { value: true, origin: "Test".into() });
+    let material = &mut registry.materials.get_mut(&job.materials[0]).unwrap().data;
+    material.air_filtration = filtered;
+    assert!(build(&registry, &job, &plate).contains("does not filter the air"));
     registry
         .materials
         .get_mut(&job.materials[0])

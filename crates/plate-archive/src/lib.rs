@@ -144,6 +144,9 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
     {
         return Err("Requires X1C auxiliary cooling with the first layer off".into());
     }
+    if p.job.firmware.exhaust_percent.is_some() {
+        return Err("The reviewed X1C program does not filter the air".into());
+    }
     if p.machine
         .speed
         .overhang_wall_mm_s

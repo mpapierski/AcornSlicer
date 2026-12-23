@@ -159,8 +159,13 @@ impl Stage for Audit {
                     }
                 }
                 Section::Hook(call) if has_labels => {
-                    let picture = call.kind == HookKind::TimeLapse;
-                    if !matches!((open, picture), (None, false) | (Some(Label::LayerStart(..)), true)) {
+                    // The label of the last object goes on until the nozzle leaves it.
+                    let fits = match call.kind {
+                        HookKind::TimeLapse => matches!(open, Some(Label::LayerStart(..))),
+                        HookKind::BeforeLayerChange => matches!(open, None | Some(Label::Start(_))),
+                        _ => open.is_none(),
+                    };
+                    if !fits {
                         note(line, "Procedure with a wrong label");
                     }
                     still = false;

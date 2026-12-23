@@ -885,7 +885,7 @@ impl Stage for Check {
                 setup.relative_e |= block.setup.relative_e;
             }
             if let Section::Hook(call) = section
-                && matches!(call.kind, HookKind::LayerChange | HookKind::TimeLapse)
+                && call.kind.is_of_layer()
             {
                 // A long hook may temporarily change state across a block
                 // boundary. Compare only once at the end of the invocation.

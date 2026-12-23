@@ -24,7 +24,10 @@ fn commands(lines: &[VendorLine]) -> Commands {
             HookKind::MachineStart => &mut result.start,
             HookKind::FilamentStart => &mut result.filament,
             HookKind::MachineEnd => &mut result.end,
-            HookKind::LayerChange | HookKind::TimeLapse | HookKind::FilamentEnd => {
+            HookKind::BeforeLayerChange
+            | HookKind::LayerChange
+            | HookKind::TimeLapse
+            | HookKind::FilamentEnd => {
                 result.unexpected = true;
                 continue;
             }

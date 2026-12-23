@@ -105,6 +105,8 @@ pub enum Pace {
 /// What `process_layer()` writes besides the paths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mark {
+    /// `before_layer_change_gcode`
+    BeforeLayerChange,
     /// `layer_change_gcode`
     LayerChange,
     /// `;_SET_FAN_SPEED_CHANGING_LAYER`
@@ -670,6 +672,7 @@ impl<'a> Printer<'a> {
         let top = print_z as f32;
         let height = if first { top } else { top - self.now.top };
         self.commands.push(Command::Layer { z: print_z, height });
+        self.mark(Mark::BeforeLayerChange);
         self.now.top = top;
         self.now.shown.2 = height;
         if self.settings.on_layer_change && self.moves_z(print_z) {

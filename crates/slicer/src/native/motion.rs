@@ -217,7 +217,9 @@ impl Script {
 #[derive(Clone, Copy, Debug, Hash)]
 pub(crate) struct LayerMarks {
     pub layer: LayerId,
-    /// The profile's lines for a new layer, then the fans.
+    /// The profile's lines at the end of the last layer.
+    pub before: usize,
+    /// Those for a new layer, then the fans.
     pub change: usize,
     /// The nozzle can go up and down in between, for the scan of the first layer.
     pub temperatures: usize,
@@ -479,7 +481,8 @@ impl<'a> Binder<'a> {
     }
 
     fn layer(&mut self, layer: usize, commands: &[Command]) -> Result<()> {
-        self.marks.push(LayerMarks { layer: LayerId(layer), change: 0, temperatures: 0, picture: 0 });
+        let layer = LayerId(layer);
+        self.marks.push(LayerMarks { layer, before: 0, change: 0, temperatures: 0, picture: 0 });
         let after = |&command: &Command| {
             self.command(command)?;
             u32::try_from(self.complete()).map_err(|_| "Too many moves".to_owned())
@@ -528,6 +531,7 @@ impl<'a> Binder<'a> {
                 let at = self.complete();
                 let layer = self.marks.last_mut().ok_or("A mark before the first layer")?;
                 match mark {
+                    Mark::BeforeLayerChange => layer.before = at,
                     Mark::LayerChange => (layer.change, layer.temperatures) = (at, at),
                     Mark::Temperatures => layer.temperatures = at,
                     Mark::Picture => layer.picture = at,
@@ -742,7 +746,8 @@ impl<'a> Binder<'a> {
         // The plan ends with its last deposit, but layers can follow that print nothing.
         let end = self.moves;
         for layer in &mut self.marks {
-            for at in [&mut layer.change, &mut layer.temperatures, &mut layer.picture] {
+            let LayerMarks { before, change, temperatures, picture, .. } = layer;
+            for at in [before, change, temperatures, picture] {
                 *at = end.min(*at);
             }
         }

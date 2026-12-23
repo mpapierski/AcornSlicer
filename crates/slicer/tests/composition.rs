@@ -192,6 +192,21 @@ fn calls_follow_real_runs_and_their_sources_in_both_print_orders() {
 }
 
 #[test]
+fn a_procedure_before_a_layer_follows_all_of_the_last_one() {
+    let mut spec = procedures(true);
+    spec.hooks.push(Procedure::new("before_layer_change_gcode", "Test", "; before {layer_num+1}"));
+    let r = preview(&Slicer::default(), &plate(), Planning::default(), spec);
+    assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
+    let text = r.gcode.as_str();
+    let places = [
+        "; load", "G90\nM83\n; before 1\n", "; layer 1 of", "; photo 1", "; before 2\n",
+        "; layer 2 of", "; photo 2", "; before 3\n", "; layer 3 of", "; photo 3", "; unload",
+    ];
+    let places = places.map(|line| text.find(line));
+    assert!(places[0].is_some() && places.is_sorted(), "{places:?}");
+}
+
+#[test]
 fn only_required_calls_can_block_and_no_partial_listing_escapes() {
     let s = Slicer::default();
     let p = plate();
