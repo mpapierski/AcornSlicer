@@ -527,9 +527,8 @@ fn chain(regions: &[Region], columns: &[Column]) -> Vec<(usize, bool)> {
     best.into_iter().map(|(region, _)| region).collect()
 }
 
-/// `polylines_from_paths()`.
-fn draw(path: &[(usize, bool)], regions: &[Region], outlines: &Outlines, columns: &[Column]) -> Polylines {
-    let mut out = Polylines::new();
+/// `polylines_from_paths()`. The first line can go on from the last one that is there already.
+fn draw(path: &[(usize, bool)], regions: &[Region], outlines: &Outlines, columns: &[Column], out: &mut Polylines) {
     let mut open = false;
     // Ends the last line at the outer outline of `column`.
     let finish = |out: &mut Polylines, c: usize, end: usize| {
@@ -567,7 +566,7 @@ fn draw(path: &[(usize, bool)], regions: &[Region], outlines: &Outlines, columns
                 let line = out.last_mut().expect("a line is open");
                 outlines.trace_across(&mut line.points, columns, [c, end, start], RIGHT);
             } else {
-                finish(&mut out, c, end);
+                finish(out, c, end);
                 open = false;
             }
         }
@@ -600,7 +599,7 @@ fn draw(path: &[(usize, bool)], regions: &[Region], outlines: &Outlines, columns
             if along {
                 outlines.trace_across(&mut out[line].points, columns, [c, end, to], RIGHT);
             } else {
-                finish(&mut out, c, end);
+                finish(out, c, end);
                 open = false;
             }
             start = to;
@@ -608,19 +607,19 @@ fn draw(path: &[(usize, bool)], regions: &[Region], outlines: &Outlines, columns
     }
     if let Some(&(region, flipped)) = path.last() {
         let region = &regions[region];
-        finish(&mut out, region.right.0, region.end(flipped));
+        finish(out, region.right.0, region.end(flipped));
     }
-    out
 }
 
-/// The part of `fill_surface_by_lines()` for monotonic infill.
-pub fn sweep(outlines: &Outlines, columns: &mut [Column]) -> Polylines {
+/// The part of `fill_surface_by_lines()` for monotonic infill. Adds the lines to those of
+/// other areas.
+pub fn sweep(outlines: &Outlines, columns: &mut [Column], out: &mut Polylines) {
     scan::split_pinched(columns);
     let mut regions = regions(columns);
     if regions.is_empty() {
-        return Polylines::new();
+        return;
     }
     connect(&mut regions, outlines, columns);
     let path = chain(&regions, columns);
-    draw(&path, &regions, outlines, columns)
+    draw(&path, &regions, outlines, columns, out);
 }

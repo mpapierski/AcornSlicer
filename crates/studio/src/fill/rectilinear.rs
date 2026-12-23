@@ -90,11 +90,12 @@ pub fn fill(area: &ExPolygon, lines: &Lines) -> Result<(Polylines, f64), Failed>
     let x0 = x0 as f32 as i32;
     let mut columns = scan::scan(&outlines, count, x0, step)?;
     scan::link(&outlines, &mut columns, lines.connect);
-    let mut out = if lines.monotonic {
-        monotonic::sweep(&outlines, &mut columns)
+    let mut out = Polylines::new();
+    if lines.monotonic {
+        monotonic::sweep(&outlines, &mut columns, &mut out);
     } else {
-        traverse(&outlines, &mut columns)
-    };
+        out = traverse(&outlines, &mut columns);
+    }
     for line in &mut out {
         rotate(&mut line.points, f64::from(lines.angle));
         remove_duplicate_points(&mut line.points);

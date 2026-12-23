@@ -23,8 +23,11 @@ const TOLERANCE: f64 = 0.4;
 /// `SCALED_RESOLUTION`.
 const RESOLUTION: f64 = 0.0125 / SCALING_FACTOR;
 
-/// `fill_surface_by_lines()` of this filler: lines at the spacing of the flow.
-fn lines(area: &ExPolygon, angle: f32, origin: Point, flow: &Flow) -> Result<Polylines, Failed> {
+/// `fill_surface_by_lines()` of this filler: lines at the spacing of the flow. They are added to
+/// those of the islands before. Studio takes two lines for one if the first ends where the
+/// second starts. It looks at the lines before too, although it has turned these back already,
+/// and leaves what it adds to them unturned.
+fn lines(area: &ExPolygon, angle: f32, origin: Point, flow: &Flow, out: &mut Polylines) -> Result<(), Failed> {
     let step = flow.scaled_spacing();
     let outlines = Outlines::new(
         area,
@@ -33,7 +36,7 @@ fn lines(area: &ExPolygon, angle: f32, origin: Point, flow: &Flow) -> Result<Pol
         scale(f64::from(-0.5 * flow.spacing)) as f32,
     );
     if outlines.is_empty() {
-        return Ok(Polylines::new());
+        return Ok(());
     }
     let bounds = outlines.bounding_box();
     let back = f64::from(-angle);
@@ -41,12 +44,13 @@ fn lines(area: &ExPolygon, angle: f32, origin: Point, flow: &Flow) -> Result<Pol
     let count = ((bounds.max.x - x0 + step - 1) / step) as usize;
     let mut columns = scan::scan(&outlines, count, x0 + (step + SCALED_EPSILON as i32) / 2, step)?;
     scan::link(&outlines, &mut columns, false);
-    let mut out = monotonic::sweep(&outlines, &mut columns);
-    for line in &mut out {
+    let first = out.len();
+    monotonic::sweep(&outlines, &mut columns, out);
+    for line in &mut out[first..] {
         rotate(&mut line.points, f64::from(angle));
         remove_duplicate_points(&mut line.points);
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `extrusion_entities_append_paths_with_wipe()`: lines that end close to the next one are
@@ -79,8 +83,8 @@ pub fn fill(islands: &[ExPolygon], area: &Area) -> Option<Collection> {
     // Where the lines of each island end in `rows`.
     let mut ends = Vec::with_capacity(islands.len());
     for island in islands {
-        let lines = lines(island, angle, origin, &flow).ok()?;
-        rows.extend(lines.into_iter().filter(|line| line.points.len() >= 2));
+        lines(island, angle, origin, &flow, &mut rows).ok()?;
+        rows.retain(|line| line.points.len() >= 2);
         ends.push(rows.len());
     }
     let new_flow = if rows.is_empty() { flow } else { flow.with_spacing(area.spacing as f32) };
@@ -386,5 +390,33 @@ fn orient(route: &Route, rows: &[Polyline], gaps: &mut [ThickPolyline], reach: f
             gaps[g].reverse();
         }
         previous = Some((gaps[g].last_point(), true));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two islands of a layer that Studio turns by half a turn. The last line of the first one is
+    /// where the first line of the second one would be without the turn.
+    #[test]
+    fn a_line_goes_on_in_the_next_island() {
+        let island = |[left, right]: [i32; 2]| {
+            let corners = [(right, 288651), (left, 288651), (left, -288651), (right, -288651)];
+            let points: Vec<_> = corners.map(|(x, y)| Point { x, y }).into();
+            ExPolygon { contour: points.into(), holes: Vec::new() }
+        };
+        let flow = Flow::new(0.22, 0.14, 0.2);
+        let mut rows = Polylines::new();
+        let mut ends = Vec::new();
+        for sides in [[-199738, -3626], [3626, 199738]] {
+            let angle = std::f32::consts::PI;
+            assert!(lines(&island(sides), angle, Point::default(), &flow, &mut rows).is_ok());
+            ends.push(rows.len());
+        }
+        assert_eq!(ends, [9, 17]);
+        let points = [(-180457, -287702), (-180452, 287702), (-180448, -287702)];
+        assert_eq!(rows[8].points, points.map(|(x, y)| Point { x, y }));
+        assert_eq!(rows[9].points[0], Point { x: 161453, y: 287702 });
     }
 }

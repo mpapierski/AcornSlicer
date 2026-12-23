@@ -306,7 +306,7 @@ impl Stage for Fill {
     type Input = (Artifact<(Artifact<Groups>, Artifact<Collections>)>, Artifact<Under>);
     type Output = Collections;
     const NAME: &'static str = "Fills";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         "Lines of each area".into()
     }
