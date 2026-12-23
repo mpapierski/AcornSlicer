@@ -66,20 +66,53 @@ struct Print {
     engine: Slicer,
     plate: mesh::Plate,
     time_lapse: bool,
+    seam_gap_um: u32,
+    edit: fn(&mut crate::Planning),
 }
 
 impl Print {
+    fn of(plate: mesh::Plate, time_lapse: bool) -> Self {
+        Self { engine: Slicer::default(), plate, time_lapse, seam_gap_um: 60, edit: |_| {} }
+    }
+
     fn new() -> Self {
-        let plate = prints::plate_with("joint", include_bytes!("../../tests/studio/joint.stl"));
-        Self { engine: Slicer::default(), plate, time_lapse: false }
+        Self::of(prints::plate_with("joint", include_bytes!("../../tests/studio/joint.stl")), false)
     }
 
     fn several() -> Self {
-        Self { engine: Slicer::default(), plate: prints::plate_with_several(), time_lapse: true }
+        Self::of(prints::plate_with_several(), true)
+    }
+
+    /// Pyramids, given where they are, how high, and how wide at the bottom and at the top.
+    fn pyramids(shapes: &[[f32; 4]]) -> Self {
+        let mut pyramids = mesh::Mesh::new();
+        for &[x, height, bottom, top] in shapes {
+            let corner = |i: usize, half: f32, z| {
+                let [dx, y] = [[half, 0.], [0., half], [-half, 0.], [0., -half]][i % 4];
+                [x + dx, y, z]
+            };
+            for i in 0..4 {
+                let [a, b] = [i, i + 1].map(|i| corner(i, bottom / 2., 0.));
+                let [c, d] = [i + 1, i].map(|i| corner(i, top / 2., height));
+                pyramids.push_triangle(b, a, [x, 0., 0.]);
+                pyramids.push_triangle(a, b, c);
+                if top > 0. {
+                    pyramids.push_triangle(a, c, d);
+                    pyramids.push_triangle(d, c, [x, 0., height]);
+                }
+            }
+        }
+        let mut plate = mesh::Plate::new([256.; 2]);
+        plate.add("pyramids", pyramids).unwrap();
+        Self { seam_gap_um: 0, ..Self::of(plate, false) }
     }
 
     fn plan(&self) -> Plan {
-        prints::plan_with_templates(&self.engine, &self.plate, prints::standard(), self.time_lapse, |_| {})
+        let edit = |planning: &mut crate::Planning| {
+            planning.seam_gap_um = self.seam_gap_um;
+            (self.edit)(planning);
+        };
+        prints::plan_with_templates(&self.engine, &self.plate, prints::standard(), self.time_lapse, edit)
     }
 
     fn get<T: Send + Sync + 'static>(&self, port: &Port<T>) -> Artifact<T> {
@@ -264,4 +297,85 @@ fn the_checks_find_a_wrong_plan() {
     policy.decisions = Port::source("Altered decisions", Artifact::new(decisions));
     let errors = print.errors(plan);
     assert!(errors.iter().any(|e| e.contains("Invalid retraction decision")), "{errors:?}");
+}
+
+/// Without a gap at the seam the last loops of a pyramid can round to a point. They print nothing,
+/// but the nozzle goes there and leaves again as from any other path.
+#[test]
+fn the_checks_follow_the_nozzle_to_paths_without_length() {
+    let pyramid = |x: f32, height: f32| [x, height, 0.56 * height, 0.];
+    // Where the filament comes back and is pulled again without a line in between that needs it.
+    let empty = |lines: &[Line]| -> Vec<usize> {
+        let uses = |line: &Line| line.text.starts_with('G') && line.text.contains('E');
+        let next = |i: usize| lines[i + 1..].iter().find(|line| uses(line));
+        let stops = |i: &usize| {
+            lines[*i].text == "G1 E.8 F1800" && next(*i).is_some_and(|line| line.text.starts_with("G1 E-"))
+        };
+        (0..lines.len()).filter(stops).collect()
+    };
+    let edits: [fn(&mut crate::Planning); 3] = [
+        |_| {},
+        |p| p.machine.retraction.min_travel_um = 0,
+        |p| p.machine.retraction.min_travel_um = 30_000,
+    ];
+    // The first two end on the same layer, far apart or a short way from each other.
+    for (apart, edit) in [12., 0.9].into_iter().flat_map(|apart| edits.map(|edit| (apart, edit))) {
+        let mut print = Print::pyramids(&[pyramid(0., 3.06), pyramid(apart, 3.06), pyramid(24., 3.46)]);
+        print.edit = edit;
+        let good = lines(&print.get(&print.plan().gcode));
+        assert!(!empty(&good).is_empty());
+        assert_eq!(print.altered(&good), [""; 0]);
+    }
+
+    // Those of a needle are above each other, with nothing but a step up in between.
+    let mut print = Print::pyramids(&[[0., 0.7, 6., 5.], [0., 2., 0.56, 0.54]]);
+    print.edit = |p| p.hop.below_um = Some(1000);
+    let good = lines(&print.get(&print.plan().gcode));
+    let last = good.iter().rposition(|line| line.moves > 0).unwrap();
+    assert_eq!(empty(&good).iter().filter(|&&stop| stop > last).count(), 4);
+    assert_eq!(print.altered(&good), [""; 0]);
+
+    let print = Print::pyramids(&[pyramid(0., 3.06), pyramid(12., 3.06), pyramid(24., 3.46)]);
+    let good = lines(&print.get(&print.plan().gcode));
+    let [_, way, end] = empty(&good)[..] else { panic!("other paths without length") };
+    let last = good.iter().rposition(|line| line.moves > 0).unwrap();
+    assert!(way < last && last < end);
+    let find = |from: usize, start: &str| {
+        from + good[from..].iter().position(|line| line.text.starts_with(start)).expect("no such line")
+    };
+    let altered = |change: &dyn Fn(&mut Vec<Line>)| {
+        let mut lines = good.clone();
+        change(&mut lines);
+        print.altered(&lines)
+    };
+    let lower = |line: &mut Line, by: f64| line.text = with_word(&line.text, 'Z', |z| z - by);
+
+    let lift = find(way, "G3 Z");
+    let errors = altered(&|lines| lower(&mut lines[lift], 0.2));
+    assert!(errors.iter().any(|e| e.contains("Transfer clearance differs")), "{errors:?}");
+
+    const UNEXPECTED: &str = "Unexpected motion after the last path";
+    const INCOMPLETE: &str = "Incomplete retraction or lift after the last path";
+    let check = |what: &str, messages: &[&str], change: &dyn Fn(&mut Vec<Line>)| {
+        assert_eq!(altered(change), messages, "{what}");
+    };
+    let to = find(last + 1, "G1 X139.945 Y126");
+    check("Beside the bed", &[UNEXPECTED], &|lines| {
+        lines[to].text = with_word(&lines[to].text, 'X', |x| x + 200.);
+    });
+    assert_eq!(good[end - 1].text, "G1 Z2.6");
+    check("Into the print", &[INCOMPLETE, UNEXPECTED], &|lines| lower(&mut lines[end - 1], 0.4));
+    check("Some of the filament", &[INCOMPLETE, UNEXPECTED], &|lines| {
+        lines[end].text = "G1 E.5 F1800".into();
+    });
+    let pull = find(last, "G1 E-");
+    check("Under pressure", &[INCOMPLETE, UNEXPECTED], &|lines| {
+        lines.remove(end);
+        lines.remove(pull);
+    });
+    let (pull, lift) = (find(end, "G1 E-"), find(end, "G3 Z"));
+    check("No retraction in the end", &[INCOMPLETE, UNEXPECTED], &|lines| {
+        lines.remove(pull);
+    });
+    check("Too low in the end", &[INCOMPLETE], &|lines| lower(&mut lines[lift], 0.2));
 }

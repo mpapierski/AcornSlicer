@@ -48,7 +48,7 @@ impl Stage for Audit {
     type Input = Pair<Pair<Body, DepositPlan>, Pair<Vec<RetractionDecision>, TransferPlan>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 11;
+    const VERSION: u32 = 13;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
@@ -325,35 +325,34 @@ impl Audit {
         let &ObservedGap { plan, gaps, k, start, line, motion, .. } = observed;
         let mut error = |line, message: &str| errors.note(line, Severity::Error, message);
         let gap = &gaps[k];
-        let changed = gap.from[2] != gap.to[2];
-        let length = xy_um(gap.from, gap.to);
-        let shortest = f64::from(self.retract.min_travel_um);
         let retract = choice == RetractionDecision::Retract;
-        // The decision is made before the ends are rounded.
-        let has_to = (changed && self.retract.on_layer_change) || length > shortest + 2.;
-        // On the way there can be a path that rounds to a point.
-        let dot = |s: &Sample| matches!(s.kind, SampleKind::Still) && s.delta_nm > Some(0);
-        let may = changed || length > shortest - 2. || motion.iter().any(|(_, s)| dot(s));
-        // Studio only goes on to fills without it, and to the next layer if it does not have
-        // to retract for that.
-        let decides = !changed || !self.retract.on_layer_change;
-        let skips = decides && !plan.deposits[gap.before_deposit].kind.is_wall();
-        if (retract && !may)
-            || (!retract && has_to && !skips && self.retract.distance_um > 0)
-        {
-            error(line, "Invalid retraction decision for original gap");
-        }
         let budget = i64::from(self.retract.distance_um) * 1000;
         let near = |pulled: i64, wanted: i64| (pulled - wanted).abs() <= E_STEP_NM * 64;
+        let fill = !plan.deposits[gap.before_deposit].kind.is_wall();
         let (mut pulled, mut legs) = (0, 0);
-        let (mut from, mut peak, mut departure) = (gap.from, gap.from[2], gap.from);
-        // For the scan of the first layer it retracts and primes on the spot. It may be done then.
-        let mut primed = false;
+        let mut from = gap.from;
+        let mut way = Way::new(gap.from);
+        // On the way there can be paths that round to a point, which it reaches and leaves as any
+        // other. One without any length shows only by what comes next, since the nozzle does not
+        // turn on a way without retraction.
+        let mut dots = false;
         for &(line, item) in motion {
             let (Some(e), Some(f)) = (item.delta_nm, item.feed_milli) else {
                 error(line, "Incomplete transfer sample");
                 continue;
             };
+            let to = t.points.get(legs).copied();
+            let next = match item.kind {
+                SampleKind::Still => e != 0,
+                SampleKind::Filament => e < 0,
+                _ => !way.direct || to.is_some_and(|to| to[..2] != from[..2]),
+            };
+            let ends = way.legs > 0 && near(pulled, 0) && next;
+            dots |= ends || matches!(item.kind, SampleKind::Still) && e > 0;
+            if ends {
+                self.check_way(&way, from, retract, dots, fill, |message| error(line, message));
+                way = Way::new(from);
+            }
             pulled -= e;
             if matches!(item.kind, SampleKind::Still) {
                 continue;
@@ -365,7 +364,7 @@ impl Audit {
                 }
                 continue;
             }
-            let Some(to) = t.points.get(legs).copied() else {
+            let Some(to) = to else {
                 error(line, "Extra transfer leg");
                 continue;
             };
@@ -377,32 +376,26 @@ impl Audit {
                 if !retract || e > 0 || to[2] != from[2] || !on_last_stroke(plan, gaps, k, to) {
                     error(line, "Invalid wipe trajectory");
                 }
-                departure = to;
+                way.from = to;
             } else {
-                let short = xy_um(departure, gap.to) <= shortest + 2.;
-                primed |= changed && decides && legs == t.wipe_count && near(pulled, 0) && (short || skips);
-                if e != 0 || !near(pulled, if retract && !primed { budget } else { 0 }) {
+                way.direct = near(pulled, 0);
+                way.legs += 1;
+                if e != 0 || !way.direct && !(retract && near(pulled, budget)) {
                     error(line, "Incomplete retraction or E during lifted travel");
                 }
             }
-            peak = peak.max(to[2]);
+            way.peak = way.peak.max(to[2]);
             legs += 1;
             from = to;
         }
         if from != gap.to || legs != t.moves.len() || !near(pulled, 0) {
             error(line, "Unbalanced transfer or missing endpoint");
         }
-        let z = departure[2];
-        // Studio may also lift where a wipe has already come back.
-        let moves = changed || departure[..2] != gap.to[..2];
-        let lifts = |lift: bool| self.lifts(z).map(|by| (z + if lift { by } else { 0 }).max(gap.to[2]));
-        // It can print a path that rounds to a point on the way, and leave that as any other.
-        let from_dot = retract && budget > 0 && motion.iter().any(|(_, sample)| dot(sample));
-        let above_dot = self.lifts(gap.to[2]).map(|by| gap.to[2] + by);
-        let lifted = lifts(retract && !primed && budget > 0).contains(&peak)
-            || from_dot && above_dot.contains(&peak);
-        if !lifted && (moves || !lifts(false).contains(&peak)) {
-            error(line, "Transfer clearance differs from configured lift");
+        self.check_way(&way, gap.to, retract, dots, fill, |message| error(line, message));
+        // The decision is made before the ends are rounded.
+        let long = xy_um(gap.from, gap.to) > f64::from(self.retract.min_travel_um) - 2.;
+        if retract && !long && !dots && gap.from[2] == gap.to[2] {
+            error(line, "Invalid retraction decision for original gap");
         }
         audit.wipes += usize::from(t.wipe_count > 0);
         audit.pairs += usize::from(retract);
@@ -416,6 +409,38 @@ impl Audit {
 }
 
 impl Audit {
+    /// Whether the nozzle leaves without pressure and at the planned height. Even with a
+    /// retraction in the gap it can keep its filament for a part of the way, from or to a path
+    /// that rounds to a point, or after the scan of the first layer.
+    fn check_way(
+        &self,
+        way: &Way,
+        to: Position,
+        retract: bool,
+        dots: bool,
+        fill: bool,
+        mut error: impl FnMut(&str),
+    ) {
+        let changed = way.from[2] != to[2];
+        if (way.direct || !retract) && self.retract.distance_um > 0 {
+            // The decision is made before the ends are rounded. Studio only goes on to fills
+            // without it, and to the next layer if it does not have to retract for that.
+            let long = xy_um(way.from, to) > f64::from(self.retract.min_travel_um) + 2.;
+            let has_to = changed && self.retract.on_layer_change || long && !fill;
+            if has_to || retract && !changed && !dots {
+                error("Invalid retraction decision for original gap");
+            }
+        }
+        // Studio may also lift where a wipe has already come back.
+        let moves = changed || way.from[..2] != to[..2];
+        let z = way.from[2];
+        let lifts = |lift: bool| self.lifts(z).map(|by| (z + if lift { by } else { 0 }).max(to[2]));
+        let lifted = lifts(retract && !way.direct && self.retract.distance_um > 0).contains(&way.peak);
+        if !lifted && (moves || !lifts(false).contains(&way.peak)) {
+            error("Transfer clearance differs from configured lift");
+        }
+    }
+
     /// How fast an amount of filament moves on its own. A negative one is pulled.
     fn filament_mm_s(&self, amount_nm: i64) -> i64 {
         let speed = if amount_nm < 0 { self.retract.speed_mm_s } else { self.retract.deretract_speed() };
@@ -431,7 +456,7 @@ impl Audit {
     }
 
     /// The nozzle wipes over what it has printed last, pulls its filament and then rises
-    /// without leaving the bed.
+    /// without leaving the bed. Before that it can go on to paths that round to a point.
     fn check_departure(
         &self,
         body: &Body,
@@ -453,8 +478,12 @@ impl Audit {
         };
         let inside = |axis: usize, nm: i64| (low[axis] * 1000..=high[axis] * 1000).contains(&nm);
         let budget = i64::from(self.retract.distance_um) * 1000;
-        let near = |pulled: i64| (pulled - budget).abs() <= E_STEP_NM * 64;
+        let shortest = f64::from(self.retract.min_travel_um);
+        let near = |pulled: i64, wanted: i64| (pulled - wanted).abs() <= E_STEP_NM * 64;
         let (mut pulled, mut at) = (0, start);
+        // Where the last path was, whether the nozzle has left it, and not only upwards. Then it
+        // has to arrive at another one.
+        let (mut path, mut left, mut away) = (start, false, false);
         for (line, sample) in lines {
             let known = sample.as_ref().and_then(|s| Some((s, s.xyz_nm?, s.delta_nm?)));
             let Some((sample, to, e)) = known else {
@@ -462,23 +491,41 @@ impl Audit {
                 continue;
             };
             pulled -= e;
-            let rises = e == 0 && near(pulled) && to[..2] == at[..2] && to[2] > at[2] && inside(2, to[2]);
+            let empty = near(pulled, budget);
+            let rises = e == 0 && empty && to[..2] == at[..2] && to[2] > at[2] && inside(2, to[2]);
             let expected = match sample.kind {
                 SampleKind::Comment | SampleKind::Acceleration | SampleKind::Feed => true,
-                SampleKind::Still => e <= 0,
+                SampleKind::Still => e <= 0 || near(e, 0) && near(pulled, 0),
                 SampleKind::Filament => {
                     let feed = sample.feed_milli.map(|f| f / 1000);
-                    e < 0 && feed == Some(self.filament_mm_s(e) * 60)
+                    let arrives = left && e > 0 && near(pulled, 0);
+                    if arrives {
+                        (path, left, away) = (at, false, false);
+                    }
+                    (e < 0 || arrives) && feed == Some(self.filament_mm_s(e) * 60)
                 }
-                SampleKind::Spatial if e == 0 => rises,
+                SampleKind::Spatial if e == 0 => {
+                    let above = to[2] >= path[2] && (0..3).all(|i| inside(i, to[i]));
+                    let length = (0..2).map(|i| (to[i] - path[i]) as f64 / 1000.).fold(0., f64::hypot);
+                    let decides = to[2] == path[2] || !self.retract.on_layer_change;
+                    let direct = near(pulled, 0) && (budget == 0 || length <= shortest + 2. && decides);
+                    if direct {
+                        path = to;
+                    } else {
+                        (left, away) = (true, away || !rises);
+                    }
+                    rises || above && (empty || direct)
+                }
                 SampleKind::Spatial | SampleKind::Faint => {
                     let on = std::array::from_fn(|i| last.to[i] + (to[i] - start[i]) / 1000);
-                    e <= 0 && to[2] == at[2] && on_last_stroke(plan, gaps, gaps.len(), on)
+                    let wipes = e <= 0 && to[2] == at[2] && path == start && !away;
+                    wipes && on_last_stroke(plan, gaps, gaps.len(), on)
                 }
                 SampleKind::Arc { center_nm, .. } => {
                     let radius = (0..2).map(|i| (center_nm[i] - at[i]) as f64).fold(0., f64::hypot);
                     let radius = radius.ceil() as i64;
                     let fits = |i| inside(i, center_nm[i] - radius) && inside(i, center_nm[i] + radius);
+                    left = true;
                     rises && (0..2).all(fits)
                 }
             };
@@ -487,10 +534,25 @@ impl Audit {
             }
             at = to;
         }
-        let lifts = if budget > 0 { self.lifts(last.to[2]) } else { [0; 3] };
-        if !near(pulled) || !lifts.contains(&((at[2] - start[2]) / 1000)) {
+        let height = last.to[2] + (path[2] - start[2]) / 1000;
+        let lifts = if budget > 0 { self.lifts(height) } else { [0; 3] };
+        if away || !near(pulled, budget) || !lifts.contains(&((at[2] - path[2]) / 1000)) {
             error(first, "Incomplete retraction or lift after the last path");
         }
+    }
+}
+
+/// The way from the end of a path, or of the wipe after it, to the next path.
+struct Way {
+    from: Position,
+    peak: i64,
+    legs: usize,
+    /// The filament stays in the nozzle.
+    direct: bool,
+}
+impl Way {
+    fn new(from: Position) -> Self {
+        Self { from, peak: from[2], legs: 0, direct: false }
     }
 }
 
