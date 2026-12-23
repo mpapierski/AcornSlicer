@@ -11,31 +11,47 @@ pub struct LayerId(pub usize);
 /// Physical top heights, in integer micrometres above the build plane.
 /// Keeping this outside the individual artifacts permits reuse at different Z.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct LayerSchedule(Arc<[u64]>);
+pub struct LayerSchedule {
+    tops_um: Arc<[u64]>,
+    /// The layers that there are. Others keep only their heights.
+    ids: Range<usize>,
+}
 
 impl LayerSchedule {
     pub fn new(tops_um: Vec<u64>) -> Result<Self> {
         if tops_um.first() == Some(&0) || tops_um.windows(2).any(|p| p[0] >= p[1]) {
             return Err("Layer tops must be positive and strictly increasing".into());
         }
-        Ok(Self(tops_um.into()))
+        Ok(Self { ids: 0..tops_um.len(), tops_um: tops_um.into() })
+    }
+    /// These layers without the others. They keep their ids and heights.
+    #[must_use]
+    pub fn only(&self, ids: &Range<usize>) -> Self {
+        let start = ids.start.clamp(self.ids.start, self.ids.end);
+        let ids = start..ids.end.clamp(start, self.ids.end);
+        Self { tops_um: self.tops_um.clone(), ids }
+    }
+    pub fn ids(&self) -> Range<usize> {
+        self.ids.clone()
     }
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.ids.len()
     }
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.ids.is_empty()
     }
+    /// Also of a layer at either end that is left out.
     pub fn span_um(&self, id: LayerId) -> Option<Range<u64>> {
-        let top = *self.0.get(id.0)?;
-        let bottom = id.0.checked_sub(1).map_or(0, |i| self.0[i]);
+        let top = *self.tops_um.get(id.0)?;
+        let bottom = id.0.checked_sub(1).map_or(0, |i| self.tops_um[i]);
         Some(bottom..top)
     }
 }
 
 /// A materialized stack can come from one batched calculation or from
 /// independently computed artifacts. Its order and physical schedule matter
-/// for the full result, even if every layer has identical geometry.
+/// for the full result, even if every layer has identical geometry. As a slice
+/// it starts with the first layer that there is.
 pub struct LayerStack<T> {
     schedule: LayerSchedule,
     layers: Vec<Artifact<T>>,
@@ -51,7 +67,7 @@ impl<T> LayerStack<T> {
         &self.schedule
     }
     pub fn at(&self, id: LayerId) -> Option<&Artifact<T>> {
-        self.layers.get(id.0)
+        self.layers.get(id.0.checked_sub(self.schedule.ids.start)?)
     }
 }
 impl<T> Deref for LayerStack<T> {
@@ -98,20 +114,22 @@ impl WindowSpec {
     }
     /// Real input indices, excluding empty padding.
     pub fn inputs(self, output: LayerId, len: usize) -> Range<usize> {
-        self.interval(output, len, false)
+        self.interval(output, 0..len, false)
     }
     /// Candidate output indices for an edit to one input. No reverse edges
     /// are allocated, and actual reuse still depends on the content hashes.
     pub fn affected(self, input: LayerId, len: usize) -> Range<usize> {
-        self.interval(input, len, true)
+        self.interval(input, 0..len, true)
     }
-    fn interval(self, index: LayerId, len: usize, reverse: bool) -> Range<usize> {
-        if index.0 >= len {
+    fn interval(self, index: LayerId, ids: Range<usize>, reverse: bool) -> Range<usize> {
+        if !ids.contains(&index.0) {
             return 0..0;
         }
         let (a, b) = (i128::from(self.first), i128::from(self.last));
         let (a, b) = if reverse { (-b, -a) } else { (a, b) };
-        let bound = |delta: i128| (index.0 as i128 + delta).clamp(0, len as i128) as usize;
+        let bound = |delta: i128| {
+            (index.0 as i128 + delta).clamp(ids.start as i128, ids.end as i128) as usize
+        };
         bound(a)..bound(b + 1)
     }
 }
@@ -181,7 +199,9 @@ impl<B: Data> Port<B> {
                 Dependency::Batch,
             ),
             schedule: Arc::new(move |r| Ok(stack(&*schedule.get(r)?).schedule.clone())),
-            read: Arc::new(move |r, _, _, id| Ok(stack(&*data.get(r)?)[id.0].clone())),
+            read: Arc::new(move |r, _, _, id| {
+                Ok(stack(&*data.get(r)?).at(id).expect("a layer of the schedule").clone())
+            }),
         }
     }
 }
@@ -191,12 +211,8 @@ impl<T: Data> LayerPort<T> {
         if run.superseded.load(Ordering::Relaxed) {
             return Err("Request superseded".into());
         }
-        if id.0 >= schedule.len() {
-            return Err(format!(
-                "Layer {} outside schedule of {} layers",
-                id.0,
-                schedule.len()
-            ));
+        if !schedule.ids.contains(&id.0) {
+            return Err(format!("Layer {} outside schedule of layers {:?}", id.0, schedule.ids));
         }
         // Neighbouring windows and branches may visit the same address.
         // Never hold the map lock while following an edge.
@@ -229,8 +245,45 @@ impl<T: Data> LayerPort<T> {
             read: Arc::new(move |r, node, s, id| r.compute(node, Some(id), &stage, &input.get(r, s, id)?)),
         }
     }
+    /// Only the layers that another artifact names, with their ids. The first
+    /// of them has none below, and the last none above. That enters no key.
+    pub fn only(&self, ids: &Port<Range<usize>>) -> Self {
+        let (input, ids) = (self.clone(), ids.clone());
+        let schedule = self.schedule.clone();
+        LayerPort {
+            node: Node::new(
+                "Layers",
+                String::new(),
+                vec![self.node.clone(), ids.node.clone()],
+                Dependency::Shared,
+            ),
+            schedule: Arc::new(move |r| Ok(schedule(r)?.only(&*ids.get(r)?))),
+            // The input has its own neighbours.
+            read: Arc::new(move |r, _, _, id| input.get(r, &(input.schedule)(r)?, id)),
+        }
+    }
+    /// With an empty value for each layer that only another port has.
+    pub fn padded<U: Data>(&self, all: &LayerPort<U>) -> Self
+    where
+        T: Default + Hash,
+    {
+        let input = self.clone();
+        LayerPort {
+            node: Node::new(
+                "All layers",
+                String::new(),
+                vec![self.node.clone()],
+                Dependency::SameLayer,
+            ),
+            schedule: all.schedule.clone(),
+            read: Arc::new(move |r, _, _, id| {
+                let schedule = (input.schedule)(r)?;
+                if schedule.ids.contains(&id.0) { input.get(r, &schedule, id) } else { Ok(Artifact::default()) }
+            }),
+        }
+    }
     /// Select a typed stage by layer. Only the selected stage's effective
-    /// settings enter the key, so editing layer zero leaves other layers hot.
+    /// settings enter the key, so editing the first layer leaves others hot.
     pub fn map_first<S: Stage<Input = T>>(&self, first: S, rest: S) -> LayerPort<S::Output> {
         let input = self.clone();
         let mut settings = rest.settings();
@@ -241,12 +294,12 @@ impl<T: Data> LayerPort<T> {
             node: Node::new(S::NAME, settings, vec![self.node.clone()], Dependency::SameLayer),
             schedule: self.schedule.clone(),
             read: Arc::new(move |r, node, s, id| {
-                let stage = if id.0 == 0 { &first } else { &rest };
+                let stage = if id.0 == s.ids.start { &first } else { &rest };
                 r.compute(node, Some(id), stage, &input.get(r, s, id)?)
             }),
         }
     }
-    /// Apply a same-type transform at schedule index zero. Later layers
+    /// Apply a same-type transform to the first layer. Later layers
     /// forward the original artifact, without new stage keys or copies.
     pub fn map_first_only<S: Stage<Input = T, Output = T>>(&self, first: S) -> Self {
         let input = self.clone();
@@ -260,7 +313,7 @@ impl<T: Data> LayerPort<T> {
             schedule: self.schedule.clone(),
             read: Arc::new(move |r, node, s, id| {
                 let source = input.get(r, s, id)?;
-                if id.0 == 0 {
+                if id.0 == s.ids.start {
                     r.compute(node, Some(id), &first, &source)
                 } else {
                     Ok(source)
@@ -292,7 +345,7 @@ impl<T: Data> LayerPort<T> {
                 // missing prefix in order. Never recurse on the layer count.
                 let mut missing = Vec::new();
                 let mut state = initial.clone();
-                for i in (0..id.0).rev() {
+                for i in (s.ids.start..id.0).rev() {
                     let slot = r
                         .layers
                         .lock()
@@ -441,7 +494,7 @@ impl<T: Data> LayerPort<T> {
             ),
             schedule: self.schedule.clone(),
             read: Arc::new(move |r, _, s, id| {
-                let indices = spec.inputs(id, s.len());
+                let indices = spec.interval(id, s.ids(), false);
                 let width = i64::from(spec.last) - i64::from(spec.first) + 1;
                 if boundary == Boundary::RequireFull && indices.len() as i64 != width {
                     return Err("Window extends beyond the layer schedule".into());
@@ -474,7 +527,9 @@ impl<T: Data> LayerPort<T> {
             Dependency::At(id),
             move |r, _| {
                 let schedule = (input.schedule)(r)?;
-                let value = (id.0 < schedule.len())
+                let value = schedule
+                    .ids
+                    .contains(&id.0)
                     .then(|| input.get(r, &schedule, id))
                     .transpose()?;
                 Ok(Artifact::new(value))
@@ -493,7 +548,8 @@ impl<T: Data> LayerPort<T> {
         )
     }
     fn collect(&self, r: &Run, s: &LayerSchedule, range: Range<usize>) -> Result<Vec<Artifact<T>>> {
-        if range.start > range.end || range.end > s.len() {
+        let ids = s.ids();
+        if range.start > range.end || range.start < ids.start || range.end > ids.end {
             return Err("Invalid layer range".into());
         }
         super::parallel(range, |i| self.get(r, s, LayerId(i)))
@@ -525,7 +581,7 @@ impl<T: Data> LayerPort<T> {
             Dependency::AllLayers,
             move |r, _| {
                 let schedule = (input.schedule)(r)?;
-                let layers = input.collect(r, &schedule, 0..schedule.len())?;
+                let layers = input.collect(r, &schedule, schedule.ids())?;
                 LayerStack::new(schedule, layers).map(Artifact::new)
             },
         )

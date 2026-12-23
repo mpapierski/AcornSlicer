@@ -359,6 +359,49 @@ fn warm_edit_affects_exactly_the_reverse_window() {
     assert!(restored.events.values().all(|e| e.action == Action::Reused));
 }
 
+/// An object can lose layers at both ends. The others keep their ids, but not their neighbours.
+#[test]
+fn layers_that_are_left_out_are_no_neighbours_and_change_no_key() {
+    let engine = Engine::new(1 << 20);
+    let whole = data(1..=6, 200).map(Double);
+    let sums = |ids| {
+        let some = whole.only(&Port::source("Layers", Artifact::new(ids)));
+        (some.window(-1..=1, Boundary::Empty).unwrap().map(Sum), some)
+    };
+    let (sum, some) = sums(2..5);
+    assert_eq!(some.node.dependency, Dependency::Shared);
+    let out = engine.evaluate(&sum.all(), &ACTIVE).unwrap();
+    assert_eq!(out.value.iter().map(|n| **n).collect::<Vec<_>>(), [14, 24, 18]);
+    let schedule = out.value.schedule();
+    assert_eq!((schedule.ids(), schedule.len()), (2..5, 3));
+    assert_eq!(schedule.span_um(LayerId(1)), Some(200..400));
+    assert_eq!(out.value.at(LayerId(4)).map(|n| **n), Some(18));
+    assert!(out.value.at(LayerId(1)).is_none() && out.value.at(LayerId(5)).is_none());
+    assert_eq!(out.stats(&whole.node).logical, 3);
+    assert_eq!(out.sources(&sum.node, Some(LayerId(2))).len(), 2);
+
+    // Layers in the middle have the same neighbours as before.
+    let other = engine.evaluate(&sums(0..6).0.all(), &ACTIVE).unwrap();
+    assert_eq!(other.value.at(LayerId(3)).unwrap().fingerprint(), out.value[1].fingerprint());
+    assert_eq!(other.stats(&other.event(&whole.node, Some(LayerId(3))).unwrap().node).computed, 3);
+
+    let starts = some.scan(Artifact::new(0), RunningSum, |v| &v.sum);
+    let run = engine.evaluate(&starts.at(LayerId(3)), &ACTIVE).unwrap();
+    assert_eq!((*run.value.sum, run.stats(&starts.node).logical), (14, 2));
+    for missing in [1, 5] {
+        assert!(engine.evaluate(&some.at(LayerId(missing)), &ACTIVE).is_err());
+        let none = engine.evaluate(&some.get_optional(LayerId(missing)), &ACTIVE).unwrap();
+        assert!(none.value.is_none());
+    }
+    assert!(engine.evaluate(&some.zip(&whole).all(), &ACTIVE).is_err());
+    let padded = some.padded(&whole).zip(&whole).derive("Left", |(n, _)| **n);
+    let out = engine.evaluate(&padded.all(), &ACTIVE).unwrap();
+    assert_eq!(out.value.iter().map(|n| **n).collect::<Vec<_>>(), [0, 0, 6, 8, 10, 0]);
+
+    let none = engine.evaluate(&sums(6..6).0.all(), &ACTIVE).unwrap();
+    assert!(none.value.is_empty() && none.value.schedule().ids().is_empty());
+}
+
 #[test]
 fn optional_projection_only_requests_the_selected_layer() {
     let engine = Engine::new(4096);
