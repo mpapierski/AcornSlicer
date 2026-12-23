@@ -1268,7 +1268,7 @@ impl Slicer {
 }
 
 #[cfg(test)]
-mod combinations;
+pub(super) mod combinations;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1899,7 +1899,7 @@ mod tests {
             a.key.status(&r, b, LayerId(0));
             match a.key {
                 Geometry(f) => (0..layers).for_each(|i| {
-                    super::super::detail(&r, b, f, i, &previous);
+                    super::super::detail(&r, b, f, i, Some(&previous));
                 }),
                 key => (0..layers).for_each(|i| {
                     super::super::stage_detail(&r, b, key, LayerId(i));

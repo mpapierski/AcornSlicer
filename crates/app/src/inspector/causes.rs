@@ -6,9 +6,12 @@ use slicer::{Address, Branch, Fingerprint, LayerId, Node, Report};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use viewport::Feature;
 
+#[cfg(test)]
+mod tests;
+
 /// Edited settings that runs behind an output read, and the first stage that ran on something
 /// new without one of them. Others are the mesh, for example, and switches.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Cause {
     /// One bit for each of `OptionKey::ALL`.
     edited: u128,
@@ -49,7 +52,7 @@ struct Stages<'a> {
 }
 
 /// A run without the numbers of its preview. A key covers its algorithm, settings and input.
-type Run = (Vec<mesh::ObjectId>, Option<LayerId>, Fingerprint);
+type Run<'a> = (&'a [mesh::ObjectId], Option<LayerId>, Fingerprint);
 
 impl<'a> Stages<'a> {
     fn new(report: &'a Report) -> Self {
@@ -71,68 +74,70 @@ impl<'a> Stages<'a> {
         Self { report, nodes, objects }
     }
 
-    fn run(&self, at: Address, key: Fingerprint) -> Run {
-        (self.objects[&at.node].clone(), at.layer, key)
+    fn run(&self, at: Address, key: Fingerprint) -> Run<'_> {
+        (&self.objects[&at.node], at.layer, key)
     }
 
-    fn runs(&self) -> HashSet<Run> {
+    fn runs(&self) -> HashSet<Run<'_>> {
         self.report.run.events.iter().map(|(&at, event)| self.run(at, event.key)).collect()
+    }
+}
+
+/// None for runs that the other preview has, too, and for those of other objects.
+type Found = Option<Cause>;
+type Behind<'a> = slicer::Behind<'a, slicer::Estimate, Found>;
+
+fn join(all: &mut Found, other: &Found) {
+    #[cfg(test)]
+    tests::JOINS.set(tests::JOINS.get() + 1);
+    if let Some(other) = other {
+        all.get_or_insert_default().join(other);
     }
 }
 
 /// Goes back from an output of one object through the runs that the other preview does not have.
 struct Trace<'a> {
     stages: &'a Stages<'a>,
-    others: &'a HashSet<Run>,
+    others: &'a HashSet<Run<'a>>,
     object: mesh::ObjectId,
     edited: u128,
-    /// None for runs that are the same in both.
-    found: HashMap<Address, Option<Cause>>,
 }
 
 impl Trace<'_> {
-    fn output(&mut self, node: &Node, layer: LayerId) -> Cause {
-        let run = &self.stages.report.run;
+    fn output(&self, behind: &mut Behind, node: &Node, layer: LayerId) -> Cause {
         let own = [Some(layer), None].map(|layer| node.address(layer));
+        let ask = |behind: &mut Behind, at| self.run(behind, at);
         // Projections have no runs.
-        let made = own.into_iter().find(|at| run.events.contains_key(at));
-        let runs = made.map_or_else(|| run.sources(node, Some(layer)), |at| vec![at]);
-        let mut cause = Cause::default();
-        for at in runs {
-            cause.join(&self.run(at).unwrap_or_default());
-        }
-        cause
+        let made = own.into_iter().find(|at| self.stages.report.run.events.contains_key(at));
+        let found = match made {
+            Some(at) => behind.run(at, &ask),
+            None => behind.sources(node, Some(layer), &ask),
+        };
+        found.unwrap_or_default()
     }
 
-    fn run(&mut self, at: Address) -> Option<Cause> {
-        if let Some(found) = self.found.get(&at) {
-            return found.clone();
-        }
+    fn run(&self, behind: &mut Behind, at: Address) -> Found {
+        let (node, edited) = self.new_run(at)?;
+        let sources = behind.sources(node, at.layer, &|behind, at| self.run(behind, at));
+        let first = edited == 0 && sources.is_none();
+        let mut cause = Cause { edited, stage: first.then_some((node.id, node.name)) };
+        cause.join(&sources.unwrap_or_default());
+        Some(cause)
+    }
+
+    /// The stage of a run that the other preview does not have, and which edited settings it
+    /// reads.
+    fn new_run(&self, at: Address) -> Option<(&Node, u128)> {
         let Stages { report, nodes, objects } = self.stages;
         let (node, event) = (nodes[&at.node], &report.run.events[&at]);
         let owners = &objects[&at.node];
         let foreign = !owners.is_empty() && !owners.contains(&self.object);
-        let new = !foreign && !self.others.contains(&self.stages.run(at, event.key));
-        let cause = new.then(|| {
-            let mut cause = Cause::default();
-            let layers = at.layer.map_or_else(|| vec![LayerId(0), LayerId(1)], |layer| vec![layer]);
-            for key in layers.iter().flat_map(|&layer| report.plan.setting_inputs(node, layer).numeric) {
-                cause.edited |= self.edited & bit(key);
-            }
-            let mut known = cause.edited != 0;
-            for source in report.run.sources(node, at.layer) {
-                if let Some(of_source) = self.run(source) {
-                    cause.join(&of_source);
-                    known = true;
-                }
-            }
-            if !known {
-                cause.stage = Some((node.id, node.name));
-            }
-            cause
-        });
-        self.found.insert(at, cause.clone());
-        cause
+        if foreign || self.others.contains(&self.stages.run(at, event.key)) {
+            return None;
+        }
+        let layers = at.layer.map_or_else(|| vec![LayerId(0), LayerId(1)], |layer| vec![layer]);
+        let keys = layers.iter().flat_map(|&layer| report.plan.setting_inputs(node, layer).numeric);
+        Some((node, keys.fold(0, |all, key| all | self.edited & bit(key))))
     }
 }
 
@@ -157,16 +162,16 @@ impl Causes {
                 others: &runs[1 - i],
                 object: branch.id,
                 edited,
-                found: HashMap::new(),
             };
-            let mut traces = [trace(0), trace(1)];
+            let traces = [trace(0), trace(1)];
+            let mut behind = [before, now].map(|r| Behind::new(&r.run, join));
             let layers = [(before, old), (now, branch)].map(|(r, b)| r.run.output(&b.cut).unwrap().layers.len());
             for f in Feature::ALL {
                 for id in (0..layers[0].min(layers[1])).map(LayerId) {
                     if digest(before, old, f, id) != digest(now, branch, f, id) {
                         // A stage that an edit turns off is only in the first preview.
-                        let mut cause = traces[0].output(maker(old, f), id);
-                        cause.join(&traces[1].output(maker(branch, f), id));
+                        let mut cause = traces[0].output(&mut behind[0], maker(old, f), id);
+                        cause.join(&traces[1].output(&mut behind[1], maker(branch, f), id));
                         outputs.insert((branch.id, f as usize, id), cause);
                     }
                 }

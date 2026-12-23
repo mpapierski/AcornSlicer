@@ -11,10 +11,10 @@ use std::sync::atomic::AtomicBool;
 mod prints;
 
 type Plate = mesh::Plate;
-type Local = HashMap<mesh::ObjectId, Overrides>;
+pub type Local = HashMap<mesh::ObjectId, Overrides>;
 
 /// A roof over a gap, with a narrow block on top.
-fn bench() -> Plate {
+pub fn bench() -> Plate {
     let blocks = [
         ([0., 0., 0.], [16., 10., 0.6]),
         ([0., 0., 0.4], [4., 10., 1.6]),
@@ -34,7 +34,7 @@ fn bench() -> Plate {
 }
 
 /// The options of the X1 Carbon's Standard profile, as far as paths depend on them.
-fn standard() -> PrintOptions {
+pub fn standard() -> PrintOptions {
     PrintOptions {
         planning: prints::x1_carbon(),
         strength: prints::standard(),
@@ -43,7 +43,7 @@ fn standard() -> PrintOptions {
     }
 }
 
-fn slice(engine: &slicer::Slicer, plate: &Plate, o: &PrintOptions, local: &Local) -> Report {
+pub fn slice(engine: &slicer::Slicer, plate: &Plate, o: &PrintOptions, local: &Local) -> Report {
     let plan = engine.plan_with(plate, o.slice, o.strength, local, o.planning);
     engine.slice(plan, &AtomicBool::new(false)).unwrap()
 }
@@ -72,7 +72,7 @@ fn inspect(before: &Report, now: &Report, what: &str) {
                 card.key.label(now, b);
                 card.key.status(now, b, LayerId(i));
                 match card.key {
-                    Geometry(f) => detail(now, b, f, i, &previous),
+                    Geometry(f) => detail(now, b, f, i, Some(&previous)),
                     key => stage_detail(now, b, key, LayerId(i)),
                 };
                 setting_sources(card.key, b, i, &job, &profile, now);

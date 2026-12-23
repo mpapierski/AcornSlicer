@@ -104,7 +104,10 @@ struct Slices {
     /// this is the previous, stale result.
     result: Option<Arc<Report>>,
     profiles: Option<(profiles::Job, Arc<profiles::Resolved>)>,
-    previous: inspector::Previous,
+    /// What the inspector says about the preview before this one. None while `comparing` still
+    /// works it out.
+    previous: Option<inspector::Previous>,
+    comparing: Option<Task<()>>,
     /// Key of `result`.
     key: Option<SliceKey>,
     /// Bumped with every new `result`; the GPU copy is tagged with it.
@@ -129,7 +132,6 @@ struct Slices {
 struct SliceJob {
     sliced: Report,
     file: Option<Arc<plate_archive::LocalGcode>>,
-    previous: inspector::Previous,
     /// The preview, already in GPU buffers (none without a GPU).
     buffers: Option<PreviewBuffers>,
     /// Layers the preview holds.
@@ -348,7 +350,6 @@ impl Slicer {
         let overrides = self.overrides.clone();
         let slicer = self.slicer.clone();
         let cache = self.path_cache.clone();
-        let prior = self.slices.result.clone();
         self.slices.error = None;
         #[cfg(target_os = "macos")]
         let device = self.gpu.as_ref().map(GpuViewport::device);
@@ -402,7 +403,6 @@ impl Slicer {
                     .as_ref()
                     .map_or(sliced.layers.len(), PreviewBuffers::layer_count);
                 Ok::<_, String>(SliceJob {
-                    previous: inspector::Previous::capture(prior.as_deref(), &sliced),
                     sliced,
                     file,
                     buffers,
@@ -490,24 +490,28 @@ impl Slicer {
         .detach();
     }
 
-    /// Large layer traces can own many allocations. Release them off the UI thread.
-    fn replace_report(
-        &mut self,
-        next: Option<Arc<Report>>,
-        previous: inspector::Previous,
-        cx: &mut Context<Self>,
-    ) {
-        let old = std::mem::replace(&mut self.slices.result, next);
-        let history = std::mem::replace(&mut self.slices.previous, previous);
-        cx.background_executor()
-            .spawn(async move { drop((old, history)) })
-            .detach();
+    /// The preview does not wait for its comparison with the one before. Large layer traces can
+    /// own many allocations, so they are released off the UI thread, too.
+    fn replace_report(&mut self, next: Option<Arc<Report>>, cx: &mut Context<Self>) {
+        let old = std::mem::replace(&mut self.slices.result, next.clone());
+        let history = self.slices.previous.take();
+        let compared = cx.background_executor().spawn(async move {
+            drop(history);
+            next.map(|next| inspector::Previous::capture(old.as_deref(), &next))
+        });
+        self.slices.comparing = Some(cx.spawn(async move |this, cx| {
+            let previous = compared.await;
+            let _ = this.update(cx, |this, cx| {
+                this.slices.previous = previous;
+                cx.notify();
+            });
+        }));
     }
 
     /// Frees the slices and their GPU copy.
     fn drop_slices(&mut self, cx: &mut Context<Self>) {
         self.slices.anchor_z = self.viewed_z();
-        self.replace_report(None, inspector::Previous::default(), cx);
+        self.replace_report(None, cx);
         self.slices.file = None;
         self.slices.profiles = None;
         self.slices.key = None;
@@ -538,7 +542,6 @@ impl Slicer {
         let SliceJob {
             file,
             sliced,
-            previous,
             buffers,
             shown_layers: shown,
             elapsed,
@@ -595,7 +598,7 @@ impl Slicer {
         }
         self.refresh_procedure_selection(&sliced);
         self.slices.file = file;
-        self.replace_report(Some(Arc::new(sliced)), previous, cx);
+        self.replace_report(Some(Arc::new(sliced)), cx);
         self.slices.profiles = Some((self.profiles.job.clone(), self.profiles.resolved.clone()));
         self.slices.key = Some(key);
         self.slices.shown_layers = shown;

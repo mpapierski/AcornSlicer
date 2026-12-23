@@ -516,7 +516,7 @@ fn flow_range(values: impl Iterator<Item = i64> + Clone) -> String {
     }
 }
 
-fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous) -> Div {
+fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: Option<&Previous>) -> Div {
     let id = LayerId(layer);
     let mut info = div()
         .flex()
@@ -1132,7 +1132,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
             e.key.short(),
         ))
         .child(prop_row("Layer output", hash.short()));
-    if let Some((prior, reason)) = previous.compare(r, b, f, id) {
+    if let Some((prior, reason)) = previous.and_then(|p| p.compare(r, b, f, id)) {
         let diff = if prior == hash { "Same" } else { "Changed" };
         info = info
             .child(prop_row("Previous output", format!("{diff} · {}", prior.short())))
@@ -1634,7 +1634,7 @@ impl Slicer {
         let panel = match self.inspection {
             Some(Selection::Hook(i, step)) => panel.child(self.procedure_detail(r, b, i, step, cx)),
             Some(Selection::Geometry(f)) => {
-                panel.child(detail(r, b, f, self.top_layer, &self.slices.previous))
+                panel.child(detail(r, b, f, self.top_layer, self.slices.previous.as_ref()))
             }
             Some(key) => panel
                 .child(stage_detail(r, b, key, LayerId(self.top_layer)))

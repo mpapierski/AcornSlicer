@@ -367,7 +367,9 @@ impl Slicer {
                     ),
                 ));
             }
-            info = info.child(hint(self.slices.previous.procedures.reason(r, h, i, call, input)));
+            let previous = self.slices.previous.as_ref();
+            let reason = previous.map(|p| p.procedures.reason(r, h, i, call, input));
+            info = info.children(reason.map(hint));
         } else {
             info = info.child(hint("No printed layer at this selection").text_color(rgb(WARN)));
         }
