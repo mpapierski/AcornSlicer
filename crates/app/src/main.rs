@@ -502,6 +502,7 @@ impl Slicer {
         self.slices.comparing = Some(cx.spawn(async move |this, cx| {
             let previous = compared.await;
             let _ = this.update(cx, |this, cx| {
+                this.keep_end_of_inspector();
                 this.slices.previous = previous;
                 cx.notify();
             });
@@ -619,15 +620,18 @@ impl Slicer {
         let layer = layer.min(self.layer_count().saturating_sub(1));
         if self.playback.current.take().is_some() || layer != self.top_layer {
             self.code_inspector.clear_event();
-            // Keep the bottom of an open inspector visible as its rows change.
-            if self.inspection.is_some()
-                && self.summary_scroll.offset().y <= -self.summary_scroll.max_offset().y + px(1.)
-            {
-                self.summary_scroll.scroll_to_bottom();
-            }
+            self.keep_end_of_inspector();
             self.top_layer = layer;
             self.route_index = None;
             self.changed(cx);
+        }
+    }
+
+    /// Before its rows change: if the end of an open inspector is visible, it stays so.
+    fn keep_end_of_inspector(&self) {
+        let scroll = &self.summary_scroll;
+        if self.inspection.is_some() && scroll.offset().y <= -scroll.max_offset().y + px(1.) {
+            scroll.scroll_to_bottom();
         }
     }
 
