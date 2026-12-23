@@ -72,6 +72,12 @@ struct Edge<'a> {
     volume: f64,
 }
 
+impl Edge<'_> {
+    fn over_air(&self) -> bool {
+        self.path.role == Role::OverhangPerimeter
+    }
+}
+
 fn millimetres(a: clipper6::Point, b: clipper6::Point) -> f64 {
     studio::unscale(clipper6::Line::new(a, b).length())
 }
@@ -196,7 +202,16 @@ impl Sorter {
         match first.path.role {
             // Studio sometimes jumps within a loop.
             _ if stroke.part == Part::Wall && stroke.closed => {
-                edges.chunk_by(|a, b| a.to == b.from).for_each(|run| self.wall(run));
+                for run in edges.chunk_by(|a, b| a.to == b.from) {
+                    let mut widths = run.iter().filter(|e| !e.over_air()).map(|e| micrometres(e.path.width));
+                    let first = widths.next();
+                    if widths.all(|width| Some(width) == first) {
+                        self.wall(run);
+                    } else {
+                        // Around a hole that leaves no room for a loop.
+                        self.thin(run, Fill::ThinWall, true);
+                    }
+                }
             }
             Role::TopSolidInfill => self.rows(stroke, &edges),
             Role::BottomSurface => {
@@ -241,20 +256,25 @@ impl Sorter {
                     _ if role.is_perimeter() => Fill::ThinWall,
                     _ => Fill::Gap,
                 };
-                self.line(fill, self.gaps.paths.len());
-                let same = |i: usize| {
-                    let (a, b) = (edges[i - 1].path, edges[i].path);
-                    !std::ptr::eq(a, b) && micrometres(a.width) == micrometres(b.width)
-                };
-                self.gaps.paths.push(GapPath {
-                    fill,
-                    from_loop: stroke.closed,
-                    points: points(&edges),
-                    widths_um: edges.iter().map(|e| micrometres(e.path.width)).collect(),
-                    equal_width_breaks: (1..edges.len()).filter(|&i| same(i)).collect(),
-                });
+                self.thin(&edges, fill, stroke.closed);
             }
         }
+    }
+
+    /// A line whose width can change.
+    fn thin(&mut self, edges: &[Edge], fill: Fill, from_loop: bool) {
+        self.line(fill, self.gaps.paths.len());
+        let same = |i: usize| {
+            let (a, b) = (edges[i - 1].path, edges[i].path);
+            !std::ptr::eq(a, b) && micrometres(a.width) == micrometres(b.width)
+        };
+        self.gaps.paths.push(GapPath {
+            fill,
+            from_loop,
+            points: points(edges),
+            widths_um: edges.iter().map(|e| micrometres(e.path.width)).collect(),
+            equal_width_breaks: (1..edges.len()).filter(|&i| same(i)).collect(),
+        });
     }
 
     fn wall(&mut self, edges: &[Edge]) {
@@ -263,10 +283,9 @@ impl Sorter {
         if entry == exit {
             points.pop();
         }
-        let over_air = |e: &&Edge| e.path.role == Role::OverhangPerimeter;
-        let supported = edges.iter().find(|e| !over_air(e));
+        let supported = edges.iter().find(|e| !e.over_air());
         let inner = supported.is_some_and(|e| e.path.role == Role::Perimeter);
-        for edge in edges.iter().filter(over_air) {
+        for edge in edges.iter().filter(|e| e.over_air()) {
             self.bead_width = Some(micrometres(edge.path.width));
             self.beads.push([edge.from, edge.to]);
         }
@@ -349,7 +368,7 @@ impl Stage for Project {
     type Input = (Artifact<Strokes>, Artifact<Placement>);
     type Output = Projected;
     const NAME: &'static str = "Deposited paths";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         "Rounded to 1 µm on the plate".into()
     }

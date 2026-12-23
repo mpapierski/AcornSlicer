@@ -388,6 +388,7 @@ impl Sweep<'_> {
     /// What is different, if anything.
     fn compare(&self, registry: &Registry, listing: &Path, v: &Variation, bed: &Bed, out: &Path) -> Result<Vec<String>> {
         let resolved = registry.resolve(&v.job(registry)?)?;
+        let theirs = self.studio(listing, bed, &out.with_extension("gcode"))?;
         let report = slice(&Slicer::default(), &bed.plate(&resolved)?, &resolved, &resolved.options)?;
         let refusals = &report.gcode.diagnostics;
         if !refusals.is_empty() {
@@ -404,9 +405,22 @@ impl Sweep<'_> {
             let line = report.gcode.line(issue.line).unwrap_or_default();
             problems.push(format!("{} at line {} ×{}: `{line}`", issue.message, issue.line + 1, issue.count));
         }
-        let gcode = out.with_extension("gcode");
+        let (ours, theirs) = (executable(report.gcode.as_str())?, executable(&theirs)?);
+        if ours != theirs {
+            problems.push(super::difference(ours, theirs));
+        }
+        if self.write.is_some() {
+            for (side, text) in [("ours", ours), ("studio", theirs)] {
+                fs::write(out.with_extension(side), text).map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(problems)
+    }
+
+    /// Studio's listing for the settings of another listing.
+    fn studio(&self, settings: &Path, bed: &Bed, gcode: &Path) -> Result<String> {
         let mut run = Command::new(self.studio);
-        run.args(["--config".as_ref(), listing.as_os_str(), "--gcode".as_ref(), gcode.as_os_str()]);
+        run.args(["--config".as_ref(), settings.as_os_str(), "--gcode".as_ref(), gcode.as_os_str()]);
         run.args(["--threads", "1"]);
         for (part, place) in &bed.parts {
             run.arg(part);
@@ -419,18 +433,9 @@ impl Sweep<'_> {
             let error = String::from_utf8_lossy(&run.stderr).lines().last().unwrap_or_default().to_owned();
             return Err(format!("{UNPRINTABLE}{error}"));
         }
-        let theirs = String::from_utf8(read(&gcode)?).map_err(|e| e.to_string())?;
-        fs::remove_file(&gcode).map_err(|e| e.to_string())?;
-        let (ours, theirs) = (executable(report.gcode.as_str())?, executable(&theirs)?);
-        if ours != theirs {
-            problems.push(super::difference(ours, theirs));
-        }
-        if self.write.is_some() {
-            for (side, text) in [("ours", ours), ("studio", theirs)] {
-                fs::write(out.with_extension(side), text).map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(problems)
+        let listing = String::from_utf8(read(gcode)?).map_err(|e| e.to_string())?;
+        fs::remove_file(gcode).map_err(|e| e.to_string())?;
+        Ok(listing)
     }
 
     pub fn run(&self) -> Result<()> {

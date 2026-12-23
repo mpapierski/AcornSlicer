@@ -2,9 +2,10 @@
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::procedures::{Expansion, FirmwarePolicy, Procedure, Procedures};
 use slicer::{
-    Action, MoveKind, OptionKey, Overrides, Planning, PrintOptions, Report, Routing, Slicer, SparsePattern,
+    Action, Fill, MoveKind, OptionKey, Overrides, Planning, PrintOptions, Report, Routing, Slicer, SparsePattern,
     Strength,
 };
+use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
 #[path = "studio/architecture.rs"]
@@ -163,6 +164,43 @@ fn temperatures_change_after_the_scan_of_the_first_layer() {
     let layer = &listing[listing.find("; layer 2 of").unwrap()..];
     let places = ["M106 P2 S178", "M976 S1 P1", "M140 S50 ", "M104 M S210 "].map(|line| layer.find(line));
     assert!(places[0].is_some() && places.is_sorted(), "{places:?}");
+}
+
+/// A square tube around a hole that is not in its middle. Its sides have room for one line each,
+/// of another width.
+#[test]
+fn loops_of_thin_walls_keep_their_widths() {
+    let square = |[x, y]: [f32; 2], size: f32| {
+        [[x, y], [x + size, y], [x + size, y + size], [x, y + size]]
+    };
+    let (outer, inner) = (square([0., 0.], 10.), square([0.45, 0.5], 8.95));
+    let mut tube = Mesh::default();
+    let mut face = |a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3]| {
+        tube.push_triangle(a, b, c);
+        tube.push_triangle(a, c, d);
+    };
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        let at = |[x, y]: [f32; 2], z| [x, y, z];
+        face(at(outer[i], 0.), at(outer[j], 0.), at(outer[j], 2.), at(outer[i], 2.));
+        face(at(inner[j], 0.), at(inner[i], 0.), at(inner[i], 2.), at(inner[j], 2.));
+        face(at(outer[i], 2.), at(outer[j], 2.), at(inner[j], 2.), at(inner[i], 2.));
+        face(at(outer[j], 0.), at(outer[i], 0.), at(inner[i], 0.), at(inner[j], 0.));
+    }
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("tube", tube).unwrap();
+    let engine = Slicer::default();
+    let plan = plan_with_templates(&engine, &plate, standard(), false, |planning| {
+        planning.classic.as_mut().unwrap().detect_thin_wall = true;
+    });
+    let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
+    assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
+    let checks = r.checks().unwrap();
+    assert_eq!(checks.errors(), 0, "{:?}", checks.issues);
+    let print = r.run.output(&r.plan.print).unwrap();
+    let thin = print.moves.iter().filter(|m| m.kind == MoveKind::Line(Fill::ThinWall));
+    let widths: BTreeSet<_> = thin.map(|m| m.width_um).collect();
+    assert!(widths.len() > 1, "{widths:?}");
 }
 
 /// `studio/grid.gcode` and `studio/gyroid.gcode` have the sparse infill that Bambu Studio

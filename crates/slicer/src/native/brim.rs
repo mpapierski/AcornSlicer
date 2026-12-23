@@ -5,7 +5,7 @@ use crate::slices::SliceBranch;
 use crate::stages::Source;
 use crate::{Heights, Islands, OptionKey, OwnSpeed, Placement, Planning, Ring, Speed, SpeedSettings};
 use clipper6::ExPolygons;
-use pipeline::{Artifact, LayerId, Node, Port, Result, Stage};
+use pipeline::{Artifact, Node, Port, Result, Stage};
 use std::sync::Arc;
 use studio::Flow;
 use studio::brim::{self, AutoWidth};
@@ -32,7 +32,8 @@ impl Default for Settings {
 /// The bottom of an object.
 #[derive(Hash)]
 pub(crate) struct Bottom {
-    islands: Artifact<Islands>,
+    /// None if the object has no layers.
+    islands: Option<Artifact<Islands>>,
     /// Cut from the mesh, on the first layer that was not repaired.
     volume: Artifact<Islands>,
 }
@@ -82,7 +83,7 @@ impl Stage for Surround {
     type Input = (Artifact<Vec<Artifact<Standing>>>, Artifact<Vec<Placement>>);
     type Output = Surrounded;
     const NAME: &'static str = "Brims";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         let Some(brim) = &self.0 else { return "Off".into() };
         format!(
@@ -95,6 +96,10 @@ impl Stage for Surround {
         let finish = |loops, areas| {
             let (loops, areas) = (Artifact::new(Brims(loops)), Artifact::new(BrimAreas(areas)));
             Ok(Surrounded { loops, areas })
+        };
+        // Studio prints nothing at all then.
+        let Some(islands) = objects.iter().map(|o| o.0.islands.clone()).collect::<Option<Vec<_>>>() else {
+            return Err("An object is too thin for the first layer".into());
         };
         let Some(own) = &self.0 else {
             return finish(vec![Vec::new(); objects.len()], None);
@@ -111,9 +116,9 @@ impl Stage for Surround {
             bed: vec![[0., 0.], [x, 0.], [x, y], [0., y]],
             excluded: own.excluded.iter().flatten().map(|corner| corner.map(mm)).collect(),
         };
-        let object = |(standing, placement): (&Artifact<Standing>, &Placement)| {
+        let object = |((standing, islands), placement): ((&Artifact<Standing>, &Artifact<Islands>), &Placement)| {
             let (bottom, height) = &**standing;
-            let islands = bottom.islands.0.clone();
+            let islands = islands.0.clone();
             let resolution = mm(own.resolution_um.into());
             Ok(brim::Object {
                 brimmed: brim::brimmed_islands(&islands, &bottom.volume.0, resolution),
@@ -122,7 +127,7 @@ impl Stage for Surround {
                 shifts: vec![placement.shift()?],
             })
         };
-        let objects = objects.iter().zip(placements.iter()).map(object).collect::<Result<Vec<_>>>()?;
+        let objects = objects.iter().zip(&islands).zip(placements.iter()).map(object).collect::<Result<Vec<_>>>()?;
         let (mm3_per_mm, Flow { width, height, .. }) = (own.flow.mm3_per_mm(), own.flow);
         let entity = |ring| {
             let path = Path::new(Role::Brim, ring, mm3_per_mm, width, height);
@@ -141,11 +146,10 @@ impl Stage for Surround {
 /// What the brim of an object depends on.
 pub(super) fn standing(mesh: &Port<Source>, slices: &SliceBranch) -> Port<Standing> {
     let closed = slices.closed.all().zip(&slices.replaced);
-    let islands = slices.outlines.at(LayerId(0));
-    let bottom = islands.zip(&closed).derive("Bottom of the object", |(islands, closed)| {
+    let bottom = slices.outlines.all().zip(&closed).derive("Bottom of the object", |(islands, closed)| {
         let (layers, replaced) = &**closed;
         let first = layers.get(usize::from(**replaced > 0)).or(layers.first());
-        Bottom { islands: islands.clone(), volume: first.cloned().unwrap_or_default() }
+        Bottom { islands: islands.first().cloned(), volume: first.cloned().unwrap_or_default() }
     });
     let height = mesh.derive("Height of the object", |mesh| {
         mesh.bounds.map_or(0., |b| f64::from(b.max[2] - b.min[2])).to_bits()
