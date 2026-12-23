@@ -845,6 +845,24 @@ pub struct Gap {
     pub top_link: bool,
 }
 
+impl Gap {
+    /// Between the end of one deposit and the start of the next. Links of top rows are found
+    /// later.
+    pub(crate) fn new(before_deposit: usize, [prev, next]: [&Move; 2], to: Position) -> Self {
+        let fills = prev.kind.is_fill()
+            && next.kind.is_fill()
+            && (prev.object, prev.layer) == (next.object, next.layer)
+            && prev.to[2] == to[2];
+        Self {
+            before_deposit,
+            from: prev.to,
+            to,
+            fill_pair: fills.then_some((next.object, next.layer)),
+            top_link: false,
+        }
+    }
+}
+
 #[derive(Default, Hash)]
 pub struct DepositPlan {
     pub start: Option<Position>,
@@ -1106,19 +1124,7 @@ impl Stage for PlaceDeposits {
                     if let Some(prev) = plan.deposits.last()
                         && prev.to != start
                     {
-                        let fill_pair = (prev.kind.is_fill()
-                            && m.kind.is_fill()
-                            && prev.object == m.object
-                            && prev.layer == layer
-                            && prev.to[2] == start[2])
-                            .then_some((m.object, layer));
-                        gaps.push(Gap {
-                            before_deposit: plan.deposits.len(),
-                            from: prev.to,
-                            to: start,
-                            fill_pair,
-                            top_link: false,
-                        });
+                        gaps.push(Gap::new(plan.deposits.len(), [prev, &m], start));
                     }
                     plan.deposits.push(m);
                 };

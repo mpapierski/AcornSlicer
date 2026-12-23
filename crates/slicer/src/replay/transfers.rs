@@ -63,6 +63,11 @@ impl Stage for Audit {
             return Ok(audit);
         }
         let mut errors = Checks::default();
+        let filled: Vec<_> = routes.iter().map(|t| t.gap).collect();
+        let gaps = if self.native { &filled } else { &*plan.gaps };
+        if !fills_gaps(plan, gaps) {
+            errors.note(0, Severity::Error, "Transfers do not fill the gaps of the plan");
+        }
         let mut count = 0;
         let mut pending: Vec<(usize, &Sample)> = vec![];
         let mut last = None;
@@ -77,7 +82,7 @@ impl Stage for Audit {
                     let pulled = pending.iter().filter_map(|(_, s)| s.delta_nm).sum::<i64>();
                     let goes = |s: &Sample| !matches!(s.kind, SampleKind::Still | SampleKind::Filament);
                     let legs = pending.iter().filter(|(_, s)| goes(s)).count();
-                    let way = plan.gaps.get(audit.gaps).filter(|gap| gap.before_deposit == count);
+                    let way = gaps.get(audit.gaps).filter(|gap| gap.before_deposit == count);
                     let arrived = way.is_none() || routes.get(audit.gaps).is_none_or(|t| legs >= t.points.len());
                     self.native && arrived && pulled.abs() <= E_STEP_NM * 64
                 }
@@ -94,11 +99,7 @@ impl Stage for Audit {
             let index = count;
             count += 1;
             let start = last.replace(s.xyz_nm).flatten();
-            if plan
-                .gaps
-                .get(audit.gaps)
-                .is_none_or(|g| g.before_deposit != index)
-            {
+            if gaps.get(audit.gaps).is_none_or(|g| g.before_deposit != index) {
                 if moves(&pending) {
                     errors.note(line, Severity::Error, "Unexpected motion within a stroke");
                 }
@@ -114,6 +115,7 @@ impl Stage for Audit {
             };
             let observed = ObservedGap {
                 plan,
+                gaps,
                 choices,
                 k,
                 start,
@@ -128,16 +130,32 @@ impl Stage for Audit {
             pending.clear();
         }
         if pending.iter().any(|(_, s)| !self.native || !matches!(s.kind, SampleKind::Still))
-            || audit.gaps != plan.gaps.len()
+            || audit.gaps != gaps.len()
             || audit.gaps != routes.len()
             || count != plan.deposits.len()
         {
             errors.note(line, Severity::Error, "Incomplete travel audit");
         }
-        self.check_departure(body, plan, last.flatten(), &mut errors);
+        self.check_departure(body, plan, gaps, last.flatten(), &mut errors);
         audit.issues = errors.issues;
         Ok(audit)
     }
+}
+
+/// Whether transfers have the gaps of the plan in their order. Studio can also leave the end of a
+/// path for the next one in the same micrometre, which is no gap of the plan.
+fn fills_gaps(plan: &DepositPlan, gaps: &[Gap]) -> bool {
+    let mut planned = plan.gaps.iter().peekable();
+    let fits = |gap: &Gap| {
+        planned.next_if_eq(&gap).is_some() || {
+            let end = gap.before_deposit.checked_sub(1).and_then(|last| plan.deposits.get(last));
+            gap.from == gap.to
+                && end.is_some_and(|last| last.to == gap.from)
+                && plan.extrusion_starts.binary_search(&gap.before_deposit).is_ok()
+        }
+    };
+    let ordered = gaps.is_sorted_by(|a, b| a.before_deposit < b.before_deposit);
+    ordered && gaps.iter().all(fits) && planned.next().is_none()
 }
 
 /// Rebuild the eligible stroke from deposits, independently of the
@@ -304,9 +322,9 @@ impl Audit {
         audit: &mut TransferAudit,
         errors: &mut Checks,
     ) {
-        let &ObservedGap { plan, k, start, line, motion, .. } = observed;
+        let &ObservedGap { plan, gaps, k, start, line, motion, .. } = observed;
         let mut error = |line, message: &str| errors.note(line, Severity::Error, message);
-        let gap = &plan.gaps[k];
+        let gap = &gaps[k];
         let changed = gap.from[2] != gap.to[2];
         let length = xy_um(gap.from, gap.to);
         let shortest = f64::from(self.retract.min_travel_um);
@@ -320,8 +338,7 @@ impl Audit {
         // to retract for that.
         let decides = !changed || !self.retract.on_layer_change;
         let skips = decides && !plan.deposits[gap.before_deposit].kind.is_wall();
-        if t.gap != *gap
-            || (retract && !may)
+        if (retract && !may)
             || (!retract && has_to && !skips && self.retract.distance_um > 0)
         {
             error(line, "Invalid retraction decision for original gap");
@@ -357,7 +374,7 @@ impl Audit {
                 error(line, "Transfer leaves planned route");
             }
             if legs < t.wipe_count {
-                if !retract || e > 0 || to[2] != from[2] || !on_last_stroke(plan, k, to) {
+                if !retract || e > 0 || to[2] != from[2] || !on_last_stroke(plan, gaps, k, to) {
                     error(line, "Invalid wipe trajectory");
                 }
                 departure = to;
@@ -419,6 +436,7 @@ impl Audit {
         &self,
         body: &Body,
         plan: &DepositPlan,
+        gaps: &[Gap],
         start: Option<[i64; 3]>,
         errors: &mut Checks,
     ) {
@@ -455,7 +473,7 @@ impl Audit {
                 SampleKind::Spatial if e == 0 => rises,
                 SampleKind::Spatial | SampleKind::Faint => {
                     let on = std::array::from_fn(|i| last.to[i] + (to[i] - start[i]) / 1000);
-                    e <= 0 && to[2] == at[2] && on_last_stroke(plan, plan.gaps.len(), on)
+                    e <= 0 && to[2] == at[2] && on_last_stroke(plan, gaps, gaps.len(), on)
                 }
                 SampleKind::Arc { center_nm, .. } => {
                     let radius = (0..2).map(|i| (center_nm[i] - at[i]) as f64).fold(0., f64::hypot);
@@ -478,14 +496,14 @@ impl Audit {
 
 /// Whether a point is on the material of the stroke before a gap, or on a link between its
 /// rows. The one after the last gap ends the print.
-fn on_last_stroke(plan: &DepositPlan, k: usize, to: Position) -> bool {
-    let before = |k: usize| plan.gaps.get(k).map_or(plan.deposits.len(), |gap| gap.before_deposit);
+fn on_last_stroke(plan: &DepositPlan, all: &[Gap], k: usize, to: Position) -> bool {
+    let before = |k: usize| all.get(k).map_or(plan.deposits.len(), |gap| gap.before_deposit);
     let last = plan.deposits[before(k) - 1];
     let reach = (last.width_um / 2 + 2) as f64;
     // Studio wipes from the end of a loop to the second of its points, past the first. It
     // sometimes jumps within a loop, which then has several open runs.
     let mut end = before(k);
-    let mut gaps = plan.gaps[..k].iter().rev();
+    let mut gaps = all[..k].iter().rev();
     while let Some(start) = plan.loop_ending_at(end) {
         let first = plan.deposits[start];
         if (first.object, first.layer) != (last.object, last.layer) {
@@ -500,9 +518,9 @@ fn on_last_stroke(plan: &DepositPlan, k: usize, to: Position) -> bool {
         }
         end = start;
     }
-    let mut links = plan.gaps[..k].iter().rev();
+    let mut links = all[..k].iter().rev();
     let mut rows = (0..=k).rev().map(|k| {
-        let start = k.checked_sub(1).map(|k| &plan.gaps[k]);
+        let start = k.checked_sub(1).map(|k| &all[k]);
         let first = start.map_or(0, |gap| gap.before_deposit);
         let from = start.map(|gap| gap.to).or(plan.start).unwrap_or(plan.deposits[first].to);
         (first..before(k), from, start.is_some_and(|gap| gap.top_link))
@@ -539,6 +557,7 @@ fn distance_um(p: crate::Position, [a, b]: [crate::Position; 2]) -> f64 {
 
 struct ObservedGap<'a> {
     plan: &'a DepositPlan,
+    gaps: &'a [Gap],
     choices: &'a [RetractionDecision],
     k: usize,
     start: [i64; 3],
@@ -556,13 +575,14 @@ impl Audit {
     ) {
         let ObservedGap {
             plan,
+            gaps,
             choices,
             k,
             start,
             line,
             motion,
         } = observed;
-        let gap = &plan.gaps[k];
+        let gap = &gaps[k];
         let d = xy_um(gap.from, gap.to);
         let changed = gap.from[2] != gap.to[2];
         let required = (changed && self.retract.on_layer_change)
@@ -732,5 +752,42 @@ impl Audit {
             LiftKind::Slope => audit.slopes += 1,
             LiftKind::Spiral => audit.spirals += 1,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Fill, Move, MoveKind};
+
+    #[test]
+    fn transfers_fill_the_gaps_of_the_plan_and_may_return_to_the_same_micrometre() {
+        let deposit = |x| Move {
+            to: [x, 0, 200],
+            kind: MoveKind::Line(Fill::Solid),
+            width_um: 420,
+            height_um: 200,
+            object: mesh::ObjectId(1),
+            layer: pipeline::LayerId(0),
+        };
+        let deposits = [1000, 2000, 3000, 5000].map(deposit).to_vec();
+        let gap = |before: usize, to: i64| {
+            Gap::new(before, [&deposits[before - 1], &deposits[before]], [to, 0, 200])
+        };
+        let planned = gap(3, 4000);
+        let plan = DepositPlan {
+            gaps: Artifact::new(vec![planned]),
+            extrusion_starts: vec![0, 2, 3],
+            deposits: deposits.clone(),
+            ..Default::default()
+        };
+        let fills = |gaps: &[Gap]| fills_gaps(&plan, gaps);
+        assert!(fills(&[planned]) && fills(&[gap(2, 2000), planned]));
+        // None can be missing, twice, elsewhere, or in place of the planned one.
+        assert!(!fills(&[]) && !fills(&[gap(2, 2000)]) && !fills(&[planned, planned]));
+        assert!(!fills(&[planned, gap(2, 2000)]) && !fills(&[gap(2, 2001), planned]));
+        assert!(!fills(&[gap(3, 3000)]) && !fills(&[gap(3, 3000), planned]));
+        // Nor is there one within a path.
+        assert!(!fills(&[gap(1, 1000), planned]));
     }
 }

@@ -222,3 +222,4 @@ first_x_layer_fan_speed=20.6, fan_max_speed=80.9
 
 [Bambu Lab X1 Carbon 0.8 nozzle; 0.40mm Standard @BBL X1C 0.8 nozzle; Bambu ABS-GF @BBL X1C] retract_when_changing_layer=0
 [Bambu Lab X1 Carbon 0.2 nozzle; 0.10mm Standard @BBL X1C 0.2 nozzle; Bambu PETG Basic @BBL X1C 0.2 nozzle] retract_when_changing_layer=0
+[Bambu Lab X1 Carbon 0.8 nozzle; 0.32mm Standard @BBL X1C 0.8 nozzle; Bambu PET-CF @BBL X1C] wall_loops=3, retraction_minimum_travel=0

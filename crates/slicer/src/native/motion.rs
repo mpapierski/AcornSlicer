@@ -366,7 +366,7 @@ impl Stage for Bind {
     type Input = (Artifact<Script>, Artifact<DepositPlan>);
     type Output = Moves;
     const NAME: &'static str = "Moves of the plan";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         "Between deposits, in micrometres".into()
     }
@@ -414,6 +414,7 @@ struct Binder<'a> {
     settings: RetractionSettings,
     /// The next deposit and gap, and the number of moves so far.
     deposit: usize,
+    gap: usize,
     moves: usize,
     at: Option<Position>,
     rate: u32,
@@ -453,6 +454,7 @@ impl<'a> Binder<'a> {
             nozzle,
             settings,
             deposit: 0,
+            gap: 0,
             moves: 0,
             at: None,
             rate: 0,
@@ -654,15 +656,7 @@ impl<'a> Binder<'a> {
             },
         });
         self.events.extend(events);
-        if now.legs.is_empty() {
-            return Ok(());
-        }
-        let gap = self.plan.gaps.get(self.routes.len()).copied();
-        let gap = gap.filter(|gap| {
-            let ends = (Some(gap.from), Some(&gap.to));
-            gap.before_deposit == self.deposit && ends == (self.at, now.legs.last())
-        });
-        let gap = gap.ok_or("Moves between strokes do not fill the gaps of the plan")?;
+        let Some(gap) = self.fill(&now)? else { return Ok(()) };
         self.decisions.push(self.decide(&gap, &now));
         if self.decisions.last() == Some(&RetractionDecision::Infill) {
             self.skipped.push(start);
@@ -699,6 +693,31 @@ impl<'a> Binder<'a> {
         Ok(())
     }
 
+    /// The gap that these moves fill, if there is one.
+    fn fill(&mut self, now: &Transition) -> Result<Option<Gap>> {
+        let next = self.plan.gaps.get(self.gap).filter(|gap| gap.before_deposit == self.deposit);
+        let to = now.legs.last().copied().or(self.at);
+        let gap = match next {
+            Some(gap) => {
+                self.gap += 1;
+                Some(*gap)
+            }
+            None if now.legs.is_empty() && now.filament.is_empty() => None,
+            // The next path can start in the micrometre where the last one ended. For Studio
+            // these are two points, and on the way it may wipe, retract and lift.
+            None => {
+                let near = [self.deposit.checked_sub(1), Some(self.deposit)];
+                let near = near.map(|i| self.plan.deposits.get(i?));
+                let [Some(last), Some(next)] = near else { return Err("No deposit after moves".into()) };
+                Some(Gap::new(self.deposit, [last, next], last.to))
+            }
+        };
+        if gap.is_some_and(|gap| (Some(gap.from), Some(gap.to)) != (self.at, to)) {
+            return Err("Moves between strokes do not fill the gaps of the plan".into());
+        }
+        Ok(gap)
+    }
+
     fn decide(&self, gap: &Gap, now: &Transition) -> RetractionDecision {
         let changed = gap.from[2] != gap.to[2] && self.settings.on_layer_change;
         let long = xy_um(gap.from, gap.to) >= f64::from(self.settings.min_travel_um);
@@ -714,7 +733,7 @@ impl<'a> Binder<'a> {
     }
 
     fn finish(mut self) -> Result<Moves> {
-        if self.deposit != self.plan.deposits.len() || self.routes.len() != self.plan.gaps.len() {
+        if self.deposit != self.plan.deposits.len() || self.gap != self.plan.gaps.len() {
             return Err("Strokes do not reach every deposit of the plan".into());
         }
         // The plan ends with its last deposit, but layers can follow that print nothing.
@@ -814,4 +833,94 @@ pub(crate) struct Travels {
     pub stage: Arc<Node>,
     pub script: Port<Script>,
     pub moves: Port<Moves>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Move, MoveKind};
+    use studio::motion::Pace;
+
+    /// Two strokes, the second from where the first ends or from another point.
+    fn plan(from: Position) -> DepositPlan {
+        let deposit = |to| Move {
+            to,
+            kind: MoveKind::Wall { depth: 0 },
+            width_um: 420,
+            height_um: 200,
+            object: mesh::ObjectId(1),
+            layer: LayerId(0),
+        };
+        let deposits = [[5000, 0, 200], [5000, 5000, 200]].map(deposit);
+        let last = deposits[0].to;
+        let gap = Gap::new(1, [&deposits[0], &deposits[1]], from);
+        let gaps = if last == from { vec![] } else { vec![gap] };
+        DepositPlan {
+            start: Some([0, 0, 200]),
+            deposits: deposits.to_vec(),
+            gaps: Artifact::new(gaps),
+            extrusion_starts: vec![0, 1],
+            ..Default::default()
+        }
+    }
+
+    fn bind(plan: &DepositPlan, between: &[Command]) -> Result<Moves> {
+        let settings = RetractionSettings {
+            distance_um: 800,
+            min_travel_um: 0,
+            on_layer_change: true,
+            speed_mm_s: 30,
+            deretract_mm_s: None,
+        };
+        let line = |to| Command::Line { to, filament: Some(0.1) };
+        let speed = Command::Speed { speed: 600., pace: Pace::Adjustable, overhang: 0, outer: true };
+        let mut commands = vec![Command::Acceleration(5000), speed, line([5., 0.])];
+        commands.extend(between);
+        commands.push(line([5., 5.]));
+        let mut binder = Binder::new(plan, [0, 0], settings);
+        binder.layer(0, &commands)?;
+        binder.finish()
+    }
+
+    #[test]
+    fn a_path_can_start_in_the_micrometre_where_the_last_one_ended() {
+        let plan = plan([5000, 0, 200]);
+        let filament = |amount| Command::Filament { amount, speed: 1800. };
+        let travel = |to, axes| Command::Travel { to, axes, speed: 30000. };
+        let wipe = [
+            Command::WipeStart,
+            Command::Line { to: [3., 0.], filament: Some(-0.7) },
+            Command::WipeEnd,
+        ];
+        let lifted = [travel([3., 0., 0.6], Axes::Z), travel([5.0004, 0., 0.6], Axes::Xy)];
+        let down = [travel([5.0004, 0., 0.2], Axes::Z), filament(0.7)];
+        let moves = bind(&plan, &[&wipe[..], &lifted, &down].concat()).unwrap();
+        let [route] = moves.routes.as_slice() else { panic!("{:?}", *moves.routes) };
+        assert_eq!((route.gap.before_deposit, route.gap.from), (1, route.gap.to));
+        assert_eq!(route.points, [[3000, 0, 200], [3000, 0, 600], [5000, 0, 600], [5000, 0, 200]]);
+        assert_eq!((route.moves.clone(), route.wipe_count, route.lift_um), (1..5, 1, 400));
+        assert_eq!(*moves.decisions, [RetractionDecision::Retract]);
+
+        // Without a wipe and a lift only the filament moves.
+        let still = [filament(-0.8), travel([5.0004, 0., 0.2], Axes::Xy), filament(0.8)];
+        let moves = bind(&plan, &still).unwrap();
+        let [route] = moves.routes.as_slice() else { panic!("{:?}", *moves.routes) };
+        assert_eq!((route.moves.clone(), route.points.len()), (1..1, 0));
+        assert_eq!(*moves.decisions, [RetractionDecision::Retract]);
+
+        assert!(bind(&plan, &[]).unwrap().routes.is_empty());
+    }
+
+    #[test]
+    fn moves_have_to_fill_the_gaps_of_the_plan() {
+        let away = Command::Travel { to: [7., 0., 0.2], axes: Axes::Xy, speed: 30000. };
+        let refused = |from, between: &[Command]| {
+            bind(&plan(from), between).err().expect("no error")
+        };
+        let message = "Moves between strokes do not fill the gaps of the plan";
+        assert_eq!(refused([5000, 0, 200], &[away]), message);
+        assert_eq!(refused([5001, 0, 200], &[away]), message);
+        assert_eq!(refused([5001, 0, 200], &[]), message);
+        assert_eq!(bind(&plan([7000, 0, 200]), &[away]).unwrap().routes.len(), 1);
+    }
 }
