@@ -48,7 +48,7 @@ impl Stage for Audit {
     type Input = Pair<Pair<Body, DepositPlan>, Pair<Vec<RetractionDecision>, TransferPlan>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 10;
+    const VERSION: u32 = 11;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
@@ -406,9 +406,9 @@ impl Audit {
     }
 
     /// How far the nozzle may rise from a height, in micrometres. There are two answers at a
-    /// limit, since Studio adds up the heights of the layers.
-    fn lifts(&self, z: i64) -> [i64; 2] {
-        [z - 1, z + 1].map(|z| {
+    /// limit, since Studio adds up the heights of the layers. Both limits may be the same.
+    fn lifts(&self, z: i64) -> [i64; 3] {
+        [z - 1, z, z + 1].map(|z| {
             if self.hop.lifts_at(z) { self.hop.height_um.into() } else { 0 }
         })
     }
@@ -469,7 +469,7 @@ impl Audit {
             }
             at = to;
         }
-        let lifts = if budget > 0 { self.lifts(last.to[2]) } else { [0; 2] };
+        let lifts = if budget > 0 { self.lifts(last.to[2]) } else { [0; 3] };
         if !near(pulled) || !lifts.contains(&((at[2] - start[2]) / 1000)) {
             error(first, "Incomplete retraction or lift after the last path");
         }

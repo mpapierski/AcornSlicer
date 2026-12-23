@@ -253,6 +253,19 @@ fn replay_accepts_the_feeds_that_studio_leaves_out() {
     assert!(retracts_at_other_feed);
 }
 
+/// Studio's limits are both part of the range. This one has a single height.
+#[test]
+fn replay_accepts_lifts_from_a_single_height() {
+    let mut planning = x1_carbon();
+    (planning.hop.above_um, planning.hop.below_um) = (400, Some(400));
+    let joint = plate_with("joint", include_bytes!("studio/joint.stl"));
+    let r = slice_for_x1_carbon(&joint, 0.2, planning);
+    let checks = r.checks().unwrap();
+    assert_eq!(checks.errors(), 0, "{:?}", checks.issues);
+    let routes = r.run.output(&r.plan.transfers).unwrap();
+    assert!(routes.iter().any(|route| route.lift_um > 0));
+}
+
 /// A post in two pieces, with nothing between 1 and 1.6 mm.
 fn post(size: f32) -> Mesh {
     let mut mesh = Mesh::cuboid([0.; 3], [size, size, 1.]);
