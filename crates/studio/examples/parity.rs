@@ -624,7 +624,7 @@ const SPEEDS: Speeds = Speeds {
 /// Every path in the order of printing, over the whole print, with the walls and fills that
 /// Studio had.
 fn check_order(dump: &Dump, report: &mut Report, seams: &[Seams]) {
-    let loops = |on_bed| Loops { gap: 40000. * 0.15, smooth: Some(&SPEEDS.walls), on_bed };
+    let loops = |on_bed| Loops { clockwise: false, gap: 40000. * 0.15, smooth: Some(&SPEEDS.walls), on_bed };
     let shift = polygon(&serde_json::json!([dump.at("object", "object", -1).unwrap()["shift"]]));
     let mut head = Head::new(Point::default());
     let mut brim = Vec::new();

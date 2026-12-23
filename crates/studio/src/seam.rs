@@ -260,7 +260,7 @@ impl Seams {
         self.wall_of.is_empty()
     }
 
-    /// `place_seam()`: starts a counterclockwise loop at the seam of its outer wall.
+    /// `place_seam()`: starts a loop at the seam of its outer wall.
     pub fn place(&self, l: &mut Loop) {
         let Some(first) = l.paths.first() else { return };
         let start = first.first_point();

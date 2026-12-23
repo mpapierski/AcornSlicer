@@ -28,6 +28,11 @@ impl Planning {
             self.widths.inner_um
         }
     }
+
+    /// Whether the printer looks at the first layer before it starts the second.
+    pub(crate) fn scans_first_layer(&self) -> bool {
+        self.profile.controller.is_some() && self.job.firmware.scan_first_layer
+    }
 }
 
 pub(crate) fn build(

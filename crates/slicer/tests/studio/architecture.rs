@@ -251,6 +251,14 @@ fn an_edit_without_wipes_equals_a_cold_slice() {
     edit_every_setting_of(start);
 }
 
+/// The nozzle then wipes only once between layers, for the scan of the first.
+#[test]
+fn an_edit_without_retraction_between_layers_equals_a_cold_slice() {
+    let mut start = options();
+    start.planning.machine.retraction.on_layer_change = false;
+    edit_every_setting_of(start);
+}
+
 #[test]
 fn an_edit_without_a_default_acceleration_equals_a_cold_slice() {
     edit_every_setting(&[(OptionKey::DefaultAccel, 0.)]);

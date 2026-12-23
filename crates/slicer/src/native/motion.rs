@@ -798,7 +798,7 @@ impl MotionSource {
                         [origin, std::array::from_fn(|i| origin[i] + bed_um[i])]
                     }),
                     wall_distance_um: planning.reduce_infill_retraction.then(|| planning.wall_proximity_um()),
-                    scan: controller.is_some() && firmware.scan_first_layer,
+                    scan: planning.scans_first_layer(),
                 },
                 |layer| layer.left.clone(),
             );

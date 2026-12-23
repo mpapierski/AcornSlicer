@@ -41,9 +41,11 @@ pub struct Layer<'a> {
     pub fills: &'a [Collection],
 }
 
-/// How loops end and change speed.
+/// How loops run, end and change speed.
 #[derive(Clone, Copy)]
 pub struct Loops<'a> {
+    /// `print_in_clockwise`
+    pub clockwise: bool,
     /// Left open at the end of a loop, in units.
     pub gap: f64,
     /// `smooth_speed_discontinuity_area`
@@ -151,7 +153,7 @@ fn print(
         Entity::Path(path) => (vec![path], false),
         Entity::Multi(paths) => (paths, false),
         Entity::Loop(mut l) => {
-            l.orient(true);
+            l.orient(!loops.clockwise);
             start(&mut l, head.at);
             let wall = l.paths.first().is_some_and(|path| path.role.is_perimeter());
             let paths = l.clipped(loops.gap);

@@ -2,8 +2,8 @@
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::procedures::{Expansion, FirmwarePolicy, Procedure, Procedures};
 use slicer::{
-    Action, Fill, MoveKind, OptionKey, Overrides, Planning, PrintOptions, Report, Routing, Slicer, SparsePattern,
-    Strength,
+    Action, Fill, LoopDirection, MoveKind, OptionKey, Overrides, Planning, PrintOptions, Report,
+    Routing, Slicer, SparsePattern, Strength,
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
@@ -113,6 +113,35 @@ fn listing_equals_that_of_bambu_studio() {
     }
     assert_eq!(ours.len(), theirs.len());
     assert_eq!(r.checks().unwrap().errors(), 0);
+}
+
+/// `print_in_clockwise`
+#[test]
+fn walls_and_brims_run_in_the_direction_of_the_settings() {
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("block", Mesh::cuboid([0.; 3], [12., 9., 3.])).unwrap();
+    for (direction, sign) in [(LoopDirection::CounterClockwise, 1.), (LoopDirection::Clockwise, -1.)] {
+        let engine = Slicer::default();
+        let plan = plan_with_templates(&engine, &plate, standard(), false, |p| p.loop_direction = direction);
+        let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(r.checks().unwrap().errors(), 0);
+        let mut outer = false;
+        let (mut from, mut areas) = ([0.; 2], Vec::new());
+        for line in r.gcode.as_str().lines() {
+            if let Some(feature) = line.strip_prefix("; FEATURE: ") {
+                outer = feature == "Outer wall";
+                areas.extend(outer.then_some(0.));
+            }
+            let word = |axis: char| line.split(' ').find_map(|w| w.strip_prefix(axis)?.parse::<f64>().ok());
+            let (Some(x), Some(y)) = (word('X'), word('Y')) else { continue };
+            if outer && word('E').is_some_and(|e| e > 0.) {
+                *areas.last_mut().unwrap() += (from[0] - 128.) * (y - 128.) - (x - 128.) * (from[1] - 128.);
+            }
+            from = [x, y];
+        }
+        assert_eq!(areas.len(), 15);
+        assert!(areas.iter().all(|area| area * sign > 100.), "{direction:?}: {areas:?}");
+    }
 }
 
 /// Everything that the printer runs.

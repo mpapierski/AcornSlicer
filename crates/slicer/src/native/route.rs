@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{Brims, Collections, Object, path_bytes};
-use crate::{Islands, OptionKey, Placement, Planning, Speed, SpeedSettings};
+use crate::{Islands, LoopDirection, OptionKey, Placement, Planning, Speed, SpeedSettings};
 use clipper6::Point;
 use clipper6::shortest_path::chain_points;
 use pipeline::{Artifact, LayerPort, LayerStack, Port, Result, Stage};
@@ -139,6 +139,8 @@ struct Left {
     origin: Point,
     /// Whether anything has been printed.
     started: bool,
+    /// `m_second_layer_things_done`: whether a layer above the bed has begun.
+    above_bed: bool,
 }
 
 /// A layer of the plate, with the strokes of each object up to its top.
@@ -168,8 +170,11 @@ struct Print {
     seam_gap_um: u32,
     /// Studio has the gap as a part of it, which decides how the gap is rounded.
     nozzle_um: u32,
-    /// Distance of the wipe before the nozzle rises to a new layer.
+    clockwise: bool,
+    /// Distance of the wipe where the nozzle leaves the paths of the layer below.
     wipe_um: Option<u32>,
+    /// It retracts, and so wipes, for each new layer. Else only for the scan of the first layer.
+    each_layer: bool,
     /// Loops are cut where these make them speed up gradually. A wipe goes back over the cuts,
     /// and what comes next starts from its end. None cuts no loops.
     speeds: Option<WallSpeeds>,
@@ -179,7 +184,7 @@ impl Stage for Print {
     type Input = (Artifact<Unordered>, Artifact<Left>);
     type Output = Ordered;
     const NAME: &'static str = "Print order";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         format!(
             "Walls, then fills of each island · nearest first · {} µm seam gap",
@@ -189,8 +194,9 @@ impl Stage for Print {
     fn run(&self, (layer, left): &Self::Input) -> Result<Ordered> {
         let units = |um: u32| studio::scale(f64::from(um) / 1000.);
         let gap = units(self.nozzle_um) * (f64::from(self.seam_gap_um) / f64::from(self.nozzle_um));
-        let loops = Loops { gap, smooth: self.speeds.as_ref(), on_bed: layer.brims.is_some() };
-        let Left { mut head, mut origin, mut started } = Left::clone(left);
+        let on_bed = layer.brims.is_some();
+        let loops = Loops { clockwise: self.clockwise, gap, smooth: self.speeds.as_ref(), on_bed };
+        let Left { mut head, mut origin, mut started, mut above_bed } = Left::clone(left);
         let mut printed = Vec::with_capacity(layer.objects.len());
         for (slot, object) in layer.objects.iter().enumerate() {
             if let Some(object) = object.as_ref().filter(|object| object.prints()) {
@@ -199,7 +205,8 @@ impl Stage for Print {
         }
         // Studio leaves out a layer that has no paths.
         if !printed.is_empty() {
-            if let (Some(um), true) = (self.wipe_um, started) {
+            let second = !on_bed && !std::mem::replace(&mut above_bed, true);
+            if let Some(um) = self.wipe_um.filter(|_| started && (self.each_layer || second)) {
                 head.wipe(units(um));
             }
             started = true;
@@ -232,7 +239,7 @@ impl Stage for Print {
             }
             strokes[slot] = Some(Artifact::new(Strokes { strokes: own }));
         }
-        Ok(Ordered { strokes, order, left: Left { head, origin, started } })
+        Ok(Ordered { strokes, order, left: Left { head, origin, started, above_bed } })
     }
     fn bytes(out: &Ordered) -> usize {
         out.order.capacity() * size_of::<usize>()
@@ -260,13 +267,15 @@ impl RouteBranch {
             let shapes = o.islands.all().zip(&o.fills.paths.all());
             shapes.zip(&o.walls.loops.all().zip(&o.seams.aligned.all()))
         };
-        let wipes = planning.wipe.enabled && planning.machine.retraction.on_layer_change;
+        let each_layer = planning.machine.retraction.on_layer_change;
+        let wipes = planning.wipe.enabled && (each_layer || planning.scans_first_layer());
         let speed = &planning.machine.speed;
         let eased = speed.smooth_coefficient_milli > 0;
         let start = Left {
             head: Head::new(Point::default()),
             origin: Point::default(),
             started: false,
+            above_bed: false,
         };
         let layers = Port::gather(objects.iter().map(contents).collect())
             .zip(&placements.zip(brims))
@@ -278,7 +287,9 @@ impl RouteBranch {
                 Print {
                     seam_gap_um: planning.seam_gap_um,
                     nozzle_um: planning.bridges.nozzle_um,
+                    clockwise: planning.loop_direction == LoopDirection::Clockwise,
                     wipe_um: wipes.then_some(planning.wipe.distance_um),
+                    each_layer: wipes && each_layer,
                     speeds: eased.then(|| wall_speeds(speed)),
                 },
                 |layer| layer.left.clone(),
