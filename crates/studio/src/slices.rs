@@ -83,6 +83,8 @@ pub fn chain_order(islands: &[ExPolygon]) -> Vec<usize> {
 pub enum Repair {
     /// The layer stays as it is.
     Keep,
+    /// The layer keeps its slices, but its outline is made again from them.
+    Outline,
     /// The layer takes the slices of another one, unioned.
     CopyFrom(usize),
 }
@@ -108,15 +110,21 @@ pub fn bottom_repairs<'a>(
         slices.iter().any(|island| !offset_ex(island, -threshold as f32).is_empty())
     };
     let mut bad = 0;
+    let mut good = None;
     for slices in layers {
         if has_room(slices) {
-            // The search stops at a bad layer that is not low.
-            let repair = if bad <= low { Repair::CopyFrom(bad) } else { Repair::Keep };
-            return vec![repair; bad];
+            good = Some(bad);
+            break;
         }
         bad += 1;
     }
-    vec![Repair::Keep; bad]
+    let repair = |i: usize| match good {
+        _ if i >= low => Repair::Keep,
+        // The search stops at a bad layer that is not low.
+        Some(good) if bad <= low => Repair::CopyFrom(good),
+        _ => Repair::Outline,
+    };
+    (0..bad).map(repair).collect()
 }
 
 /// The slices of a layer repaired with those of another.
@@ -177,7 +185,9 @@ mod tests {
         assert_eq!(repairs(2, 0.2), [Repair::CopyFrom(2); 2]);
         // The first layer at 1 mm may still donate, those above it do not.
         assert_eq!(repairs(4, 0.2), [Repair::CopyFrom(4); 4]);
-        assert_eq!(repairs(5, 0.2), [Repair::Keep; 5]);
+        let [outline, keep] = [Repair::Outline, Repair::Keep];
+        assert_eq!(repairs(5, 0.2), [outline, outline, outline, outline, keep]);
+        assert_eq!(repairs(1, 1.2), [keep]);
         // Added up, ten layers of 0.1 mm stay below 1 mm.
         let sum = |top: &mut f64, height| {
             *top += height;

@@ -36,7 +36,7 @@ impl Default for Settings {
 pub(crate) struct Bottom {
     /// None if the object has no layers.
     islands: Option<Artifact<Islands>>,
-    /// Cut from the mesh, on the first layer that was not repaired.
+    /// Cut from the mesh, on the second layer if the first has no room for a line.
     volume: Artifact<Islands>,
 }
 
@@ -149,10 +149,10 @@ impl Stage for Surround {
 
 /// What the brim of an object depends on.
 pub(super) fn standing(mesh: &Port<Source>, slices: &SliceBranch) -> Port<Standing> {
-    let closed = slices.closed.all().zip(&slices.replaced);
+    let closed = slices.closed.all().zip(&slices.bed);
     let bottom = slices.outlines.all().zip(&closed).derive("Bottom of the object", |(islands, closed)| {
-        let (layers, replaced) = &**closed;
-        let first = layers.get(usize::from(**replaced > 0)).or(layers.first());
+        let (layers, bed) = &**closed;
+        let first = layers.get(**bed).or(layers.first());
         Bottom { islands: islands.first().cloned(), volume: first.cloned().unwrap_or_default() }
     });
     let height = mesh.derive("Height of the object", |mesh| {

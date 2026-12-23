@@ -181,6 +181,27 @@ fn a_brim_has_as_many_loops_as_the_height_in_doubles_asks_for() {
     assert_eq!(brim(&plate, x1_carbon()), Some([[115_730; 2], [140_270; 2]]));
 }
 
+/// Studio gives brims to the islands that touch the volume's second layer if no line fits in
+/// the first, whether or not another layer replaces it.
+#[test]
+fn islands_of_a_thin_first_layer_need_a_second_layer_for_a_brim() {
+    let mut mesh = Mesh::cuboid([0.; 3], [10., 0.45, 50.]);
+    let sides = [([0., 9.55, 0.], [10., 10., 50.]), ([0.; 3], [0.45, 10., 50.]), ([9.55, 0., 0.], [10., 10., 50.])];
+    let strip = ([30., 0., 0.], [30.45, 12., 0.25]);
+    for (min, max) in sides.into_iter().chain([strip]) {
+        for &[a, b, c] in Mesh::cuboid(min, max).positions.as_chunks().0 {
+            mesh.push_triangle(a, b, c);
+        }
+    }
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("tube and strip", mesh).unwrap();
+    let mut p = x1_carbon();
+    p.classic.as_mut().unwrap().detect_thin_wall = true;
+    p.elephant_foot_um = 0;
+    // The strip is at 142.775 mm.
+    assert_eq!(brim(&plate, p), Some([[103_762, 112_987], [131_788, 141_013]]));
+}
+
 /// Everything that the printer runs.
 fn executable(name: &str, plate: &Plate, strength: Strength) -> String {
     let engine = Slicer::default();

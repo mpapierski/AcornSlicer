@@ -125,6 +125,9 @@ The ports keep these, because they decide paths.
   not move.
 - The width of a brim follows the fastest speed of the print. The speed of
   supports counts even if there are none.
+- If no line fits in the first layer, only its islands above which the second
+  layer has material get a brim. That is so even if the first layer has not
+  taken the shape of a later one.
 - The repair of a Voronoi diagram examines the defective one again after
   its first attempt, and so goes on to the second angle.
 - On the plate, a lone part is off the centre: by up to one unit, and by more

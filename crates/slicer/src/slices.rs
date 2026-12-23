@@ -100,6 +100,8 @@ pub(crate) struct Repaired {
     exists: LayerStack<bool>,
     layers: usize,
     replaced: usize,
+    /// `firstLayerReplacedBy`: whose islands the volume has at the bed, for the brim.
+    bed: usize,
 }
 
 /// `fix_slicing_errors()`: layers near the bed that have no room for a line take the shape
@@ -135,12 +137,15 @@ impl Stage for RepairBottom {
         let repairs = slices::bottom_repairs(islands, **low, self.external_width);
         let mut replaced = 0;
         for (i, repair) in repairs.iter().enumerate() {
-            if let slices::Repair::CopyFrom(donor) = *repair {
-                let copy = Artifact::new(Islands(slices::replaced(&compensated[donor].0)));
-                slices[i] = copy.clone();
-                outlines[i] = copy;
-                replaced += 1;
+            match *repair {
+                slices::Repair::Keep => continue,
+                slices::Repair::Outline => {}
+                slices::Repair::CopyFrom(donor) => {
+                    slices[i] = Artifact::new(Islands(slices::replaced(&compensated[donor].0)));
+                    replaced += 1;
+                }
             }
+            outlines[i] = slices[i].clone();
         }
         Ok(Repaired {
             slices: LayerStack::new(schedule.clone(), slices)?,
@@ -148,6 +153,7 @@ impl Stage for RepairBottom {
             exists: LayerStack::new(schedule.clone(), exists)?,
             layers,
             replaced,
+            bed: usize::from(!repairs.is_empty() && layers > 1),
         })
     }
     fn bytes(out: &Repaired) -> usize {
@@ -206,8 +212,8 @@ pub(crate) struct SliceBranch {
     pub closed: LayerPort<Islands>,
     pub footprint: Arc<pipeline::Node>,
     pub repaired: Arc<pipeline::Node>,
-    /// How many layers near the bed took the shape of a later one.
-    pub replaced: Port<usize>,
+    /// The layer whose closed slices decide which islands get a brim.
+    pub bed: Port<usize>,
     pub slices: LayerPort<Islands>,
     pub outlines: LayerPort<Islands>,
     /// The outlines, or none above the top of the object.
@@ -236,7 +242,7 @@ impl SliceBranch {
             tops,
             footprint: compensated.node.clone(),
             repaired: repaired.node.clone(),
-            replaced: repaired.derive("Repaired layers", |r| r.replaced),
+            bed: repaired.derive("Layer at the bed", |r| r.bed),
             slices: repaired.project_layers(|r| &r.slices),
             present: outlines.zip(&exists).derive("Islands of the object", |(islands, exists)| {
                 exists.then(|| islands.clone())
@@ -244,6 +250,37 @@ impl SliceBranch {
             layers: repaired.derive("Layers of the object", |r| r.layers),
             outlines,
             closed,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clipper6::Point;
+    use pipeline::LayerSchedule;
+
+    fn square(size: i32) -> Islands {
+        let points = [[0, 0], [size, 0], [size, size], [0, size]].map(|[x, y]| Point { x, y });
+        Islands(vec![Polygon::from(points.to_vec()).into()])
+    }
+
+    /// Studio outlines a low layer without room for a line again even if it finds no better one.
+    #[test]
+    fn a_first_layer_without_room_has_the_outline_of_its_slices() {
+        let repair = |first_um: u64, compensated: i32| {
+            let schedule = LayerSchedule::new(vec![first_um, first_um + 200, first_um + 400]).unwrap();
+            let layers = |first| {
+                let layers = [first, 40_000, 40_000].map(|size| Artifact::new(square(size)));
+                Artifact::new(LayerStack::new(schedule.clone(), layers.to_vec()).unwrap())
+            };
+            let input = (layers(80_000), layers(compensated));
+            RepairBottom { external_width: 50_000 }.run(&input).unwrap()
+        };
+        let thin = repair(200, 45_000);
+        assert_eq!((&*thin.outlines[0], thin.bed), (&square(45_000), 1));
+        for kept in [repair(200, 70_000), repair(1000, 45_000)] {
+            assert_eq!(*kept.outlines[0], square(80_000));
         }
     }
 }
