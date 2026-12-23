@@ -157,6 +157,14 @@ with those of `--parts`. `STUDIO_DEFINED` is the program that wrote the
 reference. `--only` picks settings by a part of their name. The edits are in
 `crates/profiles/examples/studio_parity/settings.txt`.
 
+```sh
+scripts/random-studio-settings.py SEED COUNT > FILE
+cargo run --release -p profiles --example studio_parity -- CORPUS --settings STUDIO_DEFINED --edits FILE --parts A,B
+```
+
+compares combinations of two to seven random settings in place of those edits.
+What Studio refuses to slice is counted apart.
+
 `scripts/compare-studio-templates.py DIR` compares only the lines that the
 printer's G-code templates give, in the listings that `--write DIR` saved. It
 expects all 221,627 of them to be the same and leaves out the progress of the

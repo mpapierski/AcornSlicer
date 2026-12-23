@@ -239,7 +239,7 @@ impl Travel {
             min_travel: mm(self.retraction.min_travel_um),
             on_layer_change: self.retraction.on_layer_change,
             wipe: self.wipe.enabled.then(|| mm(self.wipe.distance_um)),
-            before_wipe: f64::from(self.wipe.before_percent) / 100.,
+            before_wipe: f64::from(self.wipe.before_percent) * 0.01,
             hop: mm(self.hop.height_um),
             hop_above: mm(self.hop.above_um),
             hop_below: if self.hop.below_um == 0 { f64::INFINITY } else { mm(self.hop.below_um) },
@@ -272,6 +272,7 @@ impl Stage for Travel {
     type Input = (Artifact<Unlinked>, Artifact<State>);
     type Output = Linked;
     const NAME: &'static str = "Travel moves";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         let mm = |um: u32| f64::from(um) / 1000.;
         format!(
@@ -329,6 +330,7 @@ impl Stage for Bind {
     type Input = (Artifact<Script>, Artifact<DepositPlan>);
     type Output = Moves;
     const NAME: &'static str = "Moves of the plan";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Between deposits, in micrometres".into()
     }
@@ -381,6 +383,7 @@ struct Binder<'a> {
     /// How many speeds were set.
     speeds: u32,
     now: Transition,
+    wiping: bool,
     /// Filament pulled during wipes too short to be moves.
     carried_nm: i64,
     approach: u32,
@@ -418,6 +421,7 @@ impl<'a> Binder<'a> {
             rate: 0,
             speeds: 0,
             now: Transition::default(),
+            wiping: false,
             carried_nm: 0,
             approach: 0,
             decisions: Vec::new(),
@@ -495,9 +499,9 @@ impl<'a> Binder<'a> {
             | Command::Width(_)
             | Command::Height(_)
             | Command::SlowStart
-            | Command::SlowEnd
-            | Command::WipeStart
-            | Command::WipeEnd => {}
+            | Command::SlowEnd => {}
+            Command::WipeStart => self.wiping = true,
+            Command::WipeEnd => self.wiping = false,
             Command::Filament { amount, .. } => {
                 let amount = filament_nm(amount) + std::mem::take(&mut self.carried_nm);
                 self.now.filament.push((self.now.legs.len(), amount));
@@ -539,7 +543,7 @@ impl<'a> Binder<'a> {
 
     fn is_at(&self, [x, y]: [i64; 2]) -> bool {
         let [u, v, _] = self.here();
-        self.at.is_some() && [u, v] == [x, y]
+        [u, v] == [x, y]
     }
 
     /// Wipes, and links between rows, which are not filled.
@@ -548,7 +552,8 @@ impl<'a> Binder<'a> {
         let [x, y] = self.xy(to);
         let to = [x, y, from[2]];
         self.carried_nm += amount_nm;
-        if self.leg(to, Axes::Xy, self.pace()) && amount_nm != 0 {
+        // With all of the filament pulled before, a wipe has none left to pull.
+        if self.leg(to, Axes::Xy, self.pace()) && self.wiping {
             self.now.wipes.push(WipeMove {
                 index: self.now.legs.len() - 1,
                 distance_nm: std::mem::take(&mut self.carried_nm).unsigned_abs(),

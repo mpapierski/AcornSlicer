@@ -48,7 +48,7 @@ impl Stage for Audit {
     type Input = Pair<Pair<Body, DepositPlan>, Pair<Vec<RetractionDecision>, TransferPlan>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
@@ -474,6 +474,12 @@ fn on_last_stroke(plan: &DepositPlan, k: usize, to: Position) -> bool {
     let before = |k: usize| plan.gaps.get(k).map_or(plan.deposits.len(), |gap| gap.before_deposit);
     let last = plan.deposits[before(k) - 1];
     let reach = (last.width_um / 2 + 2) as f64;
+    // Studio wipes from the end of a loop to the second of its points, past the first.
+    if let Some(start) = plan.loop_ending_at(before(k))
+        && distance_um(to, [last.to, plan.deposits[start].to]) <= reach
+    {
+        return true;
+    }
     let mut links = plan.gaps[..k].iter().rev();
     let mut rows = (0..=k).rev().map(|k| {
         let start = k.checked_sub(1).map(|k| &plan.gaps[k]);

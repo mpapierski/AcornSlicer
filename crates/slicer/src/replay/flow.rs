@@ -69,7 +69,7 @@ impl Stage for Audit {
     );
     type Output = FlowAudit;
     const NAME: &'static str = "Check flow";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
 
     fn settings(&self) -> String {
         format!(

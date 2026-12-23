@@ -257,13 +257,20 @@ impl Stage for Audit {
             self.native && trace.still.iter().any(|line| (from..to).contains(line))
         };
         let mut current = approach;
+        // Studio sets the acceleration of a short move after that of the lift or descent, but
+        // writes it before them. So it takes the first for the active one, and may repeat the other.
+        let mut swapped = false;
+        let mut last = None;
         let mut mismatch = None;
         for (i, &expected) in plan.mm_s2.iter().enumerate() {
             let mut changed = false;
             while let Some((line, _, rate)) = changes.next_if(|&(_, at, _)| at == i) {
-                if current.is_some_and(|p| p.1 == rate || changed && !prints(p.0, line)) {
+                let again = current.is_some_and(|p| p.1 == rate);
+                let unused = changed && current.is_some_and(|p| !prints(p.0, line));
+                if again && !swapped || unused {
                     errors.note(line, Severity::Error, "Redundant acceleration change");
                 }
+                swapped = self.native && !again && last.replace(i).is_some_and(|at| at + 1 >= i);
                 current = Some((line, rate));
                 changed = true;
             }

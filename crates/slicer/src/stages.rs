@@ -246,7 +246,9 @@ impl InfillPaths {
         })
     }
     pub(crate) fn stroke(&self, index: usize) -> (&[Point], i64) {
-        (&self.segments[index], self.width_um)
+        // Areas of one layer may have lines of their own width.
+        let run = self.runs.partition_point(|run| run.end <= index);
+        (&self.segments[index], self.runs.get(run).map_or(self.width_um, |run| run.width_um))
     }
 }
 #[derive(Hash)]
@@ -667,7 +669,7 @@ pub fn path_bytes(p: &WallPaths) -> usize {
 }
 
 #[cfg(test)]
-mod cut_tests {
+mod tests {
     use super::*;
     use crate::slices::{CloseCuts, Rings};
 
@@ -904,5 +906,15 @@ mod cut_tests {
                 [-30, 20]
             ]]
         );
+    }
+
+    /// Studio adapts the width of top lines to each area.
+    #[test]
+    fn strokes_have_the_width_of_their_run() {
+        let runs = [(1, 426), (3, 430)];
+        let runs = runs.map(|(end, width_um)| SkinRun { pass: 0, end, width_um }).into();
+        let segments = vec![[[0, 0], [1, 0]]; 4];
+        let paths = InfillPaths { runs, width_um: 420, segments };
+        assert_eq!([0, 1, 2, 3].map(|i| paths.stroke(i).1), [426, 430, 430, 420]);
     }
 }

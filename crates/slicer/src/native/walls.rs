@@ -48,6 +48,7 @@ impl Stage for Generate {
     type Input = (Artifact<(Artifact<Islands>, Artifact<Window<Present>>)>, Artifact<[Flow; 3]>);
     type Output = Perimeters;
     const NAME: &'static str = "Classic walls";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "{} walls · single top wall {:?} · {} µm resolution · {}% overlap",

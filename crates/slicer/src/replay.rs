@@ -322,9 +322,14 @@ pub struct Replayed {
 }
 impl Replayed {
     /// Whether nothing here moves the nozzle or the filament, or changes where the nozzle is.
-    fn is_still(&self) -> bool {
-        use SampleKind::{Acceleration, Comment, Feed};
-        let still = |s: &Sample| matches!(s.kind, Comment | Acceleration | Feed);
+    /// `ends` allows for lines too short for their decimals at the end of the last path.
+    fn is_still(&self, ends: bool) -> bool {
+        use SampleKind::{Acceleration, Comment, Feed, Still};
+        let still = |s: &Sample| match s.kind {
+            Comment | Acceleration | Feed => true,
+            Still => ends && s.delta_nm.is_some_and(|e| (0..=STILL_NM).contains(&e)),
+            _ => false,
+        };
         self.samples.iter().flatten().all(still)
             && (self.before.xyz, self.before.offset) == (self.after.xyz, self.after.offset)
     }
@@ -727,6 +732,7 @@ impl Stage for Check {
     );
     type Output = Checks;
     const NAME: &'static str = "Check moves";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Body positions, feed, filament, progress and lifecycle transitions".into()
     }
@@ -830,7 +836,10 @@ impl Stage for Check {
                 }
                 _ => false,
             };
-            if still && !block.is_still() {
+            let ends = section == Section::Header
+                && self.studio.is_some()
+                && out.checked_commands == job.body.steps.len();
+            if still && !block.is_still(ends) {
                 out.note(line, Severity::Error, "Motion that no command of the plan has");
             }
             // Do not mistake interpreter defaults for explicit body setup.

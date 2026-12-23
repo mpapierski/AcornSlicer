@@ -80,18 +80,24 @@ fn millimetres(a: clipper6::Point, b: clipper6::Point) -> f64 {
 /// G-code writer prints. Studio has lines for the others, but they do not move and are too
 /// short to count. Within an arc they go to its other edges. An arc that ends where it starts
 /// is such a line too.
-fn edges<'a>(stroke: &'a Stroke, grid: &Grid) -> Vec<Edge<'a>> {
+///
+/// `end` is where the paths before end and where that was printed. An arc may end a unit away
+/// from the last of its points, but the next path goes on from there if it starts at that point.
+fn edges<'a>(
+    stroke: &'a Stroke,
+    grid: &Grid,
+    end: &mut Option<(clipper6::Point, Point)>,
+) -> Vec<Edge<'a>> {
     let mut out: Vec<Edge> = Vec::new();
-    let mut last = None;
-    let mut at = Point::default();
+    let (mut last, mut at) = end.map_or_else(Default::default, |(last, at)| (Some(last), at));
     for path in &stroke.paths {
         let points = &path.polyline.points;
-        if last != points.first() {
+        if last != points.first().copied() {
             at = points.first().map_or(at, |&p| grid.point(p));
         }
-        last = points.last();
+        last = points.last().copied();
         if path.no_extrusion {
-            at = last.map_or(at, |&p| grid.point(p));
+            at = last.map_or(at, |p| grid.point(p));
             continue;
         }
         for fit in parts(path) {
@@ -126,6 +132,7 @@ fn edges<'a>(stroke: &'a Stroke, grid: &Grid) -> Vec<Edge<'a>> {
             }
         }
     }
+    *end = last.map(|last| (last, at));
     out
 }
 
@@ -166,6 +173,8 @@ struct Sorter {
     bridges: [BridgeLines; 2],
     order: LocalOrder,
     strands: Vec<Strand>,
+    /// Where the last stroke ended.
+    end: Option<(clipper6::Point, Point)>,
 }
 
 impl Sorter {
@@ -174,7 +183,7 @@ impl Sorter {
     }
 
     fn stroke(&mut self, stroke: &Stroke, layer_height: f32, grid: &Grid) {
-        let edges = edges(stroke, grid);
+        let edges = edges(stroke, grid, &mut self.end);
         let Some(first) = edges.first() else { return };
         self.strands.extend(edges.iter().map(|e| Strand {
             role: e.path.role,
@@ -337,6 +346,7 @@ impl Stage for Project {
     type Input = (Artifact<(Artifact<Strokes>, Artifact<super::Line>)>, Artifact<Placement>);
     type Output = Projected;
     const NAME: &'static str = "Deposited paths";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Rounded to 1 µm on the plate".into()
     }
@@ -345,9 +355,13 @@ impl Stage for Project {
         let grid = Grid::new(placement, self.nozzle)?;
         let plate = Grid { origin: [0.; 2], ..grid };
         let mut out = Sorter::default();
+        let mut on_plate = false;
         for stroke in &strokes.strokes {
-            let grid = if stroke.part == Part::Brim { &plate } else { &grid };
-            out.stroke(stroke, line.height, grid);
+            let brim = stroke.part == Part::Brim;
+            if std::mem::replace(&mut on_plate, brim) != brim {
+                out.end = None;
+            }
+            out.stroke(stroke, line.height, if brim { &plate } else { &grid });
         }
         Ok(out.finish())
     }
@@ -621,8 +635,39 @@ mod tests {
         path.fitting = vec![arc(0, 2, 220_000.), arc(2, 3, 30.), arc(3, 4, 110_000.)];
         let stroke = Stroke { part: Part::Infill, paths: vec![path], closed: false };
         let grid = Grid { origin: [0.; 2], nozzle: [0.; 2], offset: [0; 2] };
-        let printed = edges(&stroke, &grid);
+        let printed = edges(&stroke, &grid, &mut None);
         let volumes: Vec<_> = printed.iter().map(|e| (e.to, (e.volume * 1e9).round())).collect();
         assert_eq!(volumes, [([1000, 0], 2.2e9), ([2000, 0], 2.2e9), ([2000, 1000], 2.2e9)]);
+    }
+
+    #[test]
+    fn strokes_start_where_the_arc_before_them_ended() {
+        let grid = Grid { origin: [0.; 2], nozzle: [0.; 2], offset: [0; 2] };
+        let stroke = |points: [[i32; 2]; 2], end: Option<[i32; 2]>| {
+            let fine = |[x, y]: [i32; 2]| Fine { x, y };
+            let points = points.map(fine).to_vec();
+            let mut path =
+                Path::new(Role::ExternalPerimeter, Polyline { points: points.clone() }, 2., 0.45, 0.2);
+            let arc = end.map(|end| Arc {
+                center: Fine::default(),
+                radius: 0.,
+                length: 110_000.,
+                angle: 0.,
+                polar_start: 0.,
+                polar_end: 0.,
+                start: points[0],
+                end: fine(end),
+                ccw: true,
+            });
+            path.fitting = vec![Fit { start: 0, end: 1, arc }];
+            Stroke { part: Part::Infill, paths: vec![path], closed: false }
+        };
+        // The end of an arc may be a unit away from the last of its points.
+        let first = stroke([[0, 0], [100_050, 0]], Some([100_049, 0]));
+        let second = stroke([[100_050, 0], [200_000, 0]], None);
+        let mut end = None;
+        assert_eq!(points(&edges(&first, &grid, &mut end)), [[0, 0], [1000, 0]]);
+        assert_eq!(points(&edges(&second, &grid, &mut end)), [[1000, 0], [2000, 0]]);
+        assert_eq!(points(&edges(&second, &grid, &mut None)), [[1001, 0], [2000, 0]]);
     }
 }

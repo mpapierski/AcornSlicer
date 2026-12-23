@@ -90,7 +90,10 @@ impl Plan<'_> {
         [i, j]: [i64; 2],
         clockwise: bool,
     ) -> Vec<Sample> {
-        let points = from.and_then(|from| self.follow(from, arc.xyz_nm?, [i, j], clockwise));
+        let points = from.and_then(|from| {
+            let end = arc.xyz_nm?;
+            self.follow(from, end, [i, j], clockwise).or_else(|| self.beside(from, end, [i, j]))
+        });
         let points = points.unwrap_or_else(|| arc.xyz_nm.map(|end| (end, 1.)).into_iter().collect());
         self.next += points.len().max(1);
         let total = arc.delta_nm.unwrap_or(0) as f64;
@@ -106,6 +109,36 @@ impl Plan<'_> {
             }
         };
         points.into_iter().map(sample).collect()
+    }
+
+    /// The planned moves up to the end of an arc that is so small that it stays on the line,
+    /// whatever way it takes. Studio sometimes turns such arcs the other way.
+    fn beside(
+        &self,
+        from: [i64; 3],
+        end: [i64; 3],
+        [i, j]: [i64; 2],
+    ) -> Option<Vec<([i64; 3], f64)>> {
+        let radius = ((from[0] - i) as f64).hypot((from[1] - j) as f64);
+        if radius > super::STILL_RADIUS_NM.max(4. * self.tolerance_nm) {
+            return None;
+        }
+        let start = self.print.start_of(self.next)?;
+        let mut out = Vec::new();
+        for m in &self.print.moves[self.next..] {
+            let to: [i64; 3] = std::array::from_fn(|k| from[k] + (m.to[k] - start[k]) * 1000);
+            let away = ((to[0] - i) as f64).hypot((to[1] - j) as f64) - radius;
+            if away.abs() > self.tolerance_nm || to[2] != from[2] {
+                return None;
+            }
+            out.push(to);
+            if to == end {
+                let count = out.len() as f64;
+                let share = |(n, to)| (to, (n + 1) as f64 / count);
+                return Some(out.into_iter().enumerate().map(share).collect());
+            }
+        }
+        None
     }
 
     /// Ends of the moves and the shares of the turn that they complete.
@@ -148,7 +181,7 @@ impl Plan<'_> {
             out.push((to, turned));
             if to == end {
                 out.iter_mut().for_each(|(_, turn)| *turn /= turned);
-                return Some(out);
+                return (turned > 0.).then_some(out);
             }
         }
         None

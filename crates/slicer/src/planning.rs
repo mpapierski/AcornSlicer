@@ -1068,7 +1068,7 @@ impl Stage for PlaceDeposits {
     type Input = (Artifact<PlatePaths>, Artifact<Schedule>);
     type Output = DepositPlan;
     const NAME: &'static str = "Deposits";
-    const VERSION: u32 = 12;
+    const VERSION: u32 = 13;
     fn settings(&self) -> String {
         "Ordered deposits and transfer endpoints in plate coordinates".into()
     }

@@ -553,7 +553,8 @@ pub fn classic(layer: Layer, settings: &Settings) -> Walls {
     let mut out = Walls::default();
     for i in crate::slices::chain_order(layer.slices) {
         let mut onion = generator.onion(&layer.slices[i], &pitch);
-        if onion.walls > 0 {
+        // Where no loop fits there may still be thin walls.
+        if !onion.contours.is_empty() {
             let contours = std::mem::take(&mut onion.contours);
             let walls = nest(contours, std::mem::take(&mut onion.holes));
             let entities = generator.traverse(&walls, &onion.thin);
@@ -569,4 +570,47 @@ pub fn classic(layer: Layer, settings: &Settings) -> Walls {
         out.fill_no_overlap.extend(no_overlap);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SETTINGS: Settings = Settings {
+        walls: 2,
+        top_one_wall: SingleTopWall::Off,
+        top_area_threshold: 200.,
+        only_one_wall_first_layer: false,
+        thin_walls: true,
+        detect_overhangs: false,
+        overhang_speeds: false,
+        gap_fill: true,
+        shortest_gap: 0.,
+        sparse_infill: true,
+        sparse_width: 0.45,
+        infill_overlap: 15.,
+        resolution: 0.012,
+        arcs: true,
+    };
+
+    /// An island without room for any loop still gets its thin wall, as wide as it is.
+    #[test]
+    fn island_of_one_thin_wall() {
+        let flow = |width| Flow::new(width, 0.2, 0.4);
+        let flows = Flows { external: flow(0.42), inner: flow(0.45), overhang: flow(0.45), solid: flow(0.42) };
+        let corners = [[0., 0.], [0.29, 0.], [0.29, 20.], [0., 20.]];
+        let points: Vec<_> = corners.map(|[x, y]| Point { x: scale(x) as i32, y: scale(y) as i32 }).into();
+        let slices = [ExPolygon { contour: points.into(), holes: Vec::new() }];
+        let layer = Layer { slices: &slices, lower: None, upper: None, flows };
+        let walls = |thin_walls| classic(layer, &Settings { thin_walls, ..SETTINGS });
+        let thin = walls(true);
+        let [Collection { entities, .. }] = &thin.loops[..] else { panic!("{:?}", thin.loops) };
+        let [Entity::Path(path)] = &entities[..] else { panic!("{entities:?}") };
+        assert_eq!(path.role, Role::ExternalPerimeter);
+        assert!((path.polyline.length() - scale(20.)).abs() < scale(0.01));
+        assert!((0.29..0.34).contains(&path.width), "{}", path.width);
+        assert!(thin.fill.is_empty());
+        // Loops do not get that narrow.
+        assert!(walls(false).loops.is_empty());
+    }
 }

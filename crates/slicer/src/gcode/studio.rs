@@ -34,6 +34,7 @@ impl Stage for Listing {
     type Input = Pair<Pair<Vec<JobEvent>, ComposedJob>, Pair<Written, Pair<ViewerTags, AccelerationPlan>>>;
     type Output = Gcode;
     const NAME: &'static str = "Listing";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "X1 Carbon · procedures, fans and temperatures between the layers".into()
     }
@@ -225,7 +226,10 @@ impl Writer<'_> {
                     _ => {
                         let at = self.code.line_count();
                         let moves = of.moves();
-                        if moves && done == 0 {
+                        // The first path can round to a point.
+                        let prints = matches!(of, Command::Line { filament: Some(amount), .. }
+                            | Command::Arc { filament: Some(amount), .. } if *amount > 0.);
+                        if moves && done == 0 && !prints {
                             self.code.event_lines.push((at, self.approach));
                             self.code.body_start = at + 1;
                         } else if leaves {

@@ -23,6 +23,8 @@ const MATERIAL: &str = "Bambu PLA Basic @BBL X1C";
 const EDITS: &str = include_str!("settings.txt");
 /// Before the reasons why there is no listing of ours.
 const REFUSED: &str = "refused: ";
+/// Before the reasons why there is no listing of Studio's.
+const UNPRINTABLE: &str = "Studio · ";
 
 /// The settings of a material that go before those of the printer.
 const OVERRIDES: [&str; 15] = [
@@ -282,11 +284,20 @@ pub struct Sweep<'a> {
     /// Cases of the corpus in place of the parts of the slicer's tests.
     pub parts: Option<&'a str>,
     pub only: Option<&'a str>,
+    /// Edits in place of all the presets and those of `settings.txt`.
+    pub edits: Option<&'a Path>,
     pub write: Option<&'a Path>,
 }
 
 impl Sweep<'_> {
     fn variations(&self, registry: &Registry) -> Result<Vec<Variation>> {
+        let of = |text: &str| {
+            let lines = text.lines().filter(|line| !line.is_empty() && !line.starts_with('#'));
+            lines.map(Variation::edit).collect::<Result<Vec<_>>>()
+        };
+        if let Some(path) = self.edits {
+            return of(&String::from_utf8_lossy(&read(path)?));
+        }
         let mut out = vec![Variation::preset([PRINTER, PROCESS, MATERIAL])];
         for nozzle in ["0.2", "0.4", "0.6", "0.8"] {
             let printer = Id::new("Bambulab", &format!("Bambu Lab X1 Carbon {nozzle} nozzle"));
@@ -297,8 +308,7 @@ impl Sweep<'_> {
             let all = processes.chain(materials);
             out.extend(all.map(|[a, b]| Variation::preset([&printer.name, &a.name, &b.name])));
         }
-        let edits = EDITS.lines().filter(|line| !line.is_empty() && !line.starts_with('#'));
-        out.extend(edits.map(Variation::edit).collect::<Result<Vec<_>>>()?);
+        out.extend(of(EDITS)?);
         let mut names = BTreeSet::new();
         out.retain(|v| names.insert(v.name.clone()));
         out.retain(|v| self.only.is_none_or(|list| list.split(',').any(|w| v.name.contains(w))));
@@ -321,7 +331,8 @@ impl Sweep<'_> {
         let known = "Approach does not clear the end of the purge procedure";
         let issues = &report.checks().ok_or("Missing replay")?.issues;
         for issue in issues.iter().filter(|i| i.severity == Severity::Error && i.message != known) {
-            problems.push(format!("{} at line {} ×{}", issue.message, issue.line + 1, issue.count));
+            let line = report.gcode.line(issue.line).unwrap_or_default();
+            problems.push(format!("{} at line {} ×{}: `{line}`", issue.message, issue.line + 1, issue.count));
         }
         let gcode = out.with_extension("gcode");
         let run = Command::new(self.studio)
@@ -332,7 +343,7 @@ impl Sweep<'_> {
             .map_err(|e| format!("{} · {e}", self.studio.display()))?;
         if !run.status.success() {
             let error = String::from_utf8_lossy(&run.stderr).lines().last().unwrap_or_default().to_owned();
-            return Err(format!("Studio · {error}"));
+            return Err(format!("{UNPRINTABLE}{error}"));
         }
         let theirs = String::from_utf8(read(&gcode)?).map_err(|e| e.to_string())?;
         fs::remove_file(&gcode).map_err(|e| e.to_string())?;
@@ -380,7 +391,7 @@ impl Sweep<'_> {
                             fs::remove_file(&listing).map_err(|e| e.to_string())?;
                             outcome
                         });
-                        let problems = outcome.unwrap_or_else(|e| vec![format!("failed: {e}")]);
+                        let problems = outcome.unwrap_or_else(|e| vec![if e.starts_with(UNPRINTABLE) { e } else { format!("failed: {e}") }]);
                         results.lock().unwrap().insert((v, p), problems);
                     }
                 });
@@ -390,9 +401,13 @@ impl Sweep<'_> {
             fs::remove_dir_all(&own).map_err(|e| e.to_string())?;
         }
         let results = results.into_inner().unwrap();
+        let unprintable = |problems: &[String]| problems.iter().any(|p| p.starts_with(UNPRINTABLE));
         let [mut equal, mut refused] = [0; 2];
         for (v, variation) in variations.iter().enumerate() {
-            let bad: Vec<_> = (0..parts.len()).map(|p| (p, &results[&(v, p)])).filter(|(_, r)| !r.is_empty()).collect();
+            let bad: Vec<_> = (0..parts.len())
+                .map(|p| (p, &results[&(v, p)]))
+                .filter(|(_, r)| !r.is_empty() && !unprintable(r))
+                .collect();
             equal += usize::from(bad.is_empty());
             refused += usize::from(bad.iter().any(|(_, r)| r[0].starts_with(REFUSED)));
             for (p, problems) in &bad {
@@ -403,6 +418,10 @@ impl Sweep<'_> {
             }
         }
         println!("{equal} of {} settings equal Bambu Studio byte for byte, with {} parts each; our checks refuse {refused}", variations.len(), parts.len());
+        let without = results.values().filter(|r| unprintable(r)).count();
+        if without > 0 {
+            println!("Not compared: {without} prints that Bambu Studio refuses");
+        }
         if equal == variations.len() { Ok(()) } else { Err("Some settings do not match".into()) }
     }
 }

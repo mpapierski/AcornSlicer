@@ -594,8 +594,8 @@ impl<'a> Printer<'a> {
     /// `set_origin()`, with the shift of the instance.
     pub fn set_origin(&mut self, shift: Point) {
         let origin = [shift.x, shift.y].map(|v| unscale(v.into()));
-        let by: [i32; 2] = std::array::from_fn(|i| scale(self.now.origin[i] - origin[i]) as i32);
-        let by = Point { x: by[0], y: by[1] };
+        let [x, y] = std::array::from_fn(|i| scale(self.now.origin[i] - origin[i]));
+        let by = Point::lrint(x, y);
         self.now.last = self.now.last + by;
         self.now.wipe.iter_mut().for_each(|p| *p = *p + by);
         self.now.origin = origin;

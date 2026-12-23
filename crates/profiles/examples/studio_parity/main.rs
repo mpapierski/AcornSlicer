@@ -4,7 +4,7 @@
 //!
 //! `studio_parity CORPUS [--only a,b] [--write DIR]`
 //! `studio_parity CORPUS --architecture [--only a,b]`
-//! `studio_parity CORPUS --settings STUDIO [--only a,b] [--parts a,b] [--write DIR]`
+//! `studio_parity CORPUS --settings STUDIO [--edits FILE] [--only a,b] [--parts a,b] [--write DIR]`
 //!
 //! `CORPUS/cases/NAME` has the model `part.stl` and Studio's listing `reference.gcode`. Their
 //! digests are in `docs/studio-corpus.sha256`. With `--write` both executable parts are saved
@@ -12,7 +12,7 @@
 //!
 //! With `--architecture` it checks what the graph of stages promises instead: see
 //! `architecture.rs`. With `--settings` it compares other presets and settings with what
-//! `studio-defined` writes: see `settings.rs`.
+//! `studio-defined` writes: see `settings.rs`. `--edits` has other settings than `settings.txt`.
 mod architecture;
 mod settings;
 
@@ -169,7 +169,7 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let corpus = PathBuf::from(args.next().ok_or("Pass the corpus directory")?);
     let (mut only, mut write, mut architecture) = (None, None, false);
-    let (mut studio, mut parts) = (None, None);
+    let (mut studio, mut parts, mut edits) = (None, None, None);
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
@@ -177,6 +177,7 @@ fn main() -> Result<()> {
             "--digest" => return digest(&corpus, &value()?),
             "--settings" => studio = Some(PathBuf::from(value()?)),
             "--parts" => parts = Some(value()?),
+            "--edits" => edits = Some(PathBuf::from(value()?)),
             "--only" => only = Some(value()?),
             "--write" => write = Some(PathBuf::from(value()?)),
             _ => return Err(format!("Unknown option {flag}")),
@@ -187,7 +188,8 @@ fn main() -> Result<()> {
     }
     if let Some(studio) = studio {
         let (parts, only, write) = (parts.as_deref(), only.as_deref(), write.as_deref());
-        return settings::Sweep { corpus: &corpus, studio: &studio, parts, only, write }.run();
+        let edits = edits.as_deref();
+        return settings::Sweep { corpus: &corpus, studio: &studio, parts, only, edits, write }.run();
     }
     let wanted = |name: &str| only.as_ref().is_none_or(|list| list.split(',').any(|w| name.contains(w)));
     let entries = fs::read_dir(corpus.join("cases")).map_err(|e| e.to_string())?;
