@@ -99,17 +99,19 @@ impl Unlinked {
         let all = Objects::all(count);
         // Studio says it on the next layer if an object is finished.
         let left = |layer: usize| {
-            let lasts = |&slot: &u32| objects[slot as usize].places.len() > layer;
+            let lasts = |&slot: &u32| objects[slot as usize].places.schedule().ids().end > layer;
             all.map(|all| all.only((0..count).filter(lasts)))
         };
         let layer = |(ordinal, &layer): (usize, &usize)| {
+            let id = LayerId(layer);
+            let has = "an object that prints has the layer";
             let of_object = |(slot, strokes): (usize, &Artifact<Strokes>)| Contents {
                 id: labels::label(count, slot as u32),
                 label: all.map(|all| all.only([slot as u32])),
                 placement: placements[slot],
                 strokes: strokes.clone(),
-                slices: objects[slot].slices[layer].clone(),
-                walls: objects[slot].walls[layer].clone(),
+                slices: objects[slot].slices.at(id).expect(has).clone(),
+                walls: objects[slot].walls.at(id).expect(has).clone(),
                 sparse: objects[slot].sparse,
             };
             let order = &layers[layer].order;
@@ -160,6 +162,8 @@ struct Linked {
 pub(crate) struct ScriptLayer {
     /// Its place among all layers.
     pub layer: usize,
+    /// Its place in the first object of the plate that has it, which is what the fans go by.
+    pub number: u32,
     pub commands: Artifact<Vec<Command>>,
 }
 
@@ -191,11 +195,18 @@ pub(crate) struct Script {
 
 impl Script {
     fn new(layers: &[Artifact<Ordered>], linked: &[Artifact<Linked>]) -> Self {
-        let layer = |(layer, linked): (usize, &Artifact<Linked>)| ScriptLayer {
-            layer,
-            commands: linked.commands.clone(),
-        };
         let count = layers.first().map_or(0, |layer| layer.strokes.len());
+        let has = |layer: usize, slot: usize| layers[layer].strokes[slot].is_some();
+        let below = |slot| (0..layers.len()).take_while(|&layer| !has(layer, slot)).count();
+        let below: Vec<_> = (0..count).map(below).collect();
+        let layer = |(layer, linked): (usize, &Artifact<Linked>)| {
+            let slot = (0..count).find(|&slot| has(layer, slot));
+            ScriptLayer {
+                layer,
+                number: (layer - slot.map_or(0, |slot| below[slot])) as u32,
+                commands: linked.commands.clone(),
+            }
+        };
         Self {
             start: Objects::all(count as u32).map(Label::Remaining),
             layers: started(layers).zip(linked).map(layer).collect(),

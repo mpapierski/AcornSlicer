@@ -13,7 +13,7 @@
 //! for, and it only gets counted. Or nothing before it changed, so that the new key can only
 //! come from settings: its own, or those that a projection mixed into its input. That breaks
 //! the promise, with one exception. A stage for a whole object or plate may name the setting
-//! among those that it reads (`Plan::setting_inputs()`), as one part of its work may need it
+//! among those that it reads (`Report::setting_inputs()`), as one part of its work may need it
 //! even if this part of the corpus does not. A stage for a layer may only do that with the
 //! settings that `exceptions.rs` has for it.
 //!
@@ -172,9 +172,9 @@ impl Trace {
     fn undeclared(&self, before: &Self, key: OptionKey) -> Vec<&Place> {
         let new = self.new_outputs(before);
         let named = |trace: &Self, place: &Place| {
-            let (plan, node) = (&trace.report.plan, &trace.stages[place].node);
-            let read = |layer: usize| plan.setting_inputs(node, LayerId(layer)).numeric.contains(&key);
-            place.2.map_or_else(|| names(plan, node, key), |layer| read(layer.min(1)))
+            let (report, node) = (&trace.report, &trace.stages[place].node);
+            let read = |layer| report.setting_inputs(node, LayerId(layer)).numeric.contains(&key);
+            place.2.map_or_else(|| names(&report.plan, node, key), read)
         };
         let mut fed = self.fed(&new);
         let silent = |&(place, event): &(&Place, &Event)| {

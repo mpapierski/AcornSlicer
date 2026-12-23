@@ -28,11 +28,11 @@ pub(crate) use walls::WallBranch;
 
 use crate::{Density, Heights, Islands, OptionKey, Planning, Strength};
 
-/// The islands of a layer, or none above the top of the object.
+/// The islands of a layer, or none past the ends of the object.
 type Present = Option<pipeline::Artifact<Islands>>;
 use clipper6::{ExPolygons, Polygon};
 use crate::stages::Tops;
-use pipeline::{LayerId, LayerPort, Node, Port, Result};
+use pipeline::{LayerPort, Node, Port, Result};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use studio::Flow;
@@ -190,6 +190,7 @@ impl Hash for Line {
 /// Where a layer is, in millimetres.
 #[derive(Clone, Copy)]
 pub(crate) struct Place {
+    /// Studio counts from the first layer of the object, even if that is not on the bed.
     pub index: usize,
     pub bottom: f64,
     pub print_z: f64,
@@ -202,9 +203,10 @@ impl Hash for Place {
 }
 
 impl Place {
-    fn new(tops: &Tops, layer: LayerId) -> Self {
-        let [bottom, print_z] = tops.span(layer.0).unwrap_or_default();
-        Self { index: layer.0, bottom, print_z }
+    /// The number counts from the first layer of the object, `layer` from the bed.
+    fn new(tops: &Tops, [index, layer]: [usize; 2]) -> Self {
+        let [bottom, print_z] = tops.span(layer).unwrap_or_default();
+        Self { index, bottom, print_z }
     }
 
     pub fn height(&self) -> f64 {
@@ -302,10 +304,13 @@ impl Object {
         reads: &mut crate::reads::Reads,
     ) -> Self {
         let widths = Widths::new(planning);
-        let numbers = slices.outlines.context("Layer number", |_, layer| layer);
+        let slices = &slices.of_object();
+        let numbers = slices.outlines.context("Layer number", |schedule, layer| {
+            [layer.0 - schedule.ids().start, layer.0]
+        });
         let places = numbers
             .zip_shared(&slices.tops)
-            .derive("Place of the layer", |(layer, tops)| Place::new(tops, **layer));
+            .derive("Place of the layer", |(number, tops)| Place::new(tops, **number));
         let lines = places.derive("Line heights", Place::line);
         let walls = WallBranch::build(slices, &lines, widths, planning, strength, reads);
         let surfaces = SurfaceBranch::build(
@@ -317,6 +322,9 @@ impl Object {
         let seams = SeamBranch::build(mesh, slices, &walls, &places, &lines, widths, reads);
         let standing = brim::standing(mesh, slices);
         let sparse = strength.density > Density::NONE;
-        Self { places, islands: slices.outlines.clone(), walls, surfaces, fills, seams, standing, sparse }
+        let islands = slices.outlines.clone();
+        let object = Self { places, islands, walls, surfaces, fills, seams, standing, sparse };
+        reads.within(&slices.kept, &object.stages());
+        object
     }
 }

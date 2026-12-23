@@ -447,7 +447,9 @@ pub(crate) fn branch(
     planning: &crate::Planning,
 ) -> (crate::Branch, crate::ObjectPaths) {
     let studio_stages = object.stages();
+    // The rest of the plan also has the layers that Studio deletes.
     let paths = strokes
+        .padded(&source.regions)
         .zip_shared(placement)
         .map(Project { nozzle: planning.job.firmware.tool_offset_um });
     let walls = paths.select("Printed walls", |p| &p.walls);
@@ -480,14 +482,13 @@ pub(crate) fn branch(
         });
         crate::SupportBranch::build(settings, &source.cut, &source.regions, &checked)
     });
-    let interior = object.walls.inside.derive("Fill area", |inside| areas(&inside.fill));
-    let raw_interior = object.walls.inside.derive("Within walls", |inside| areas(&inside.within));
-    let typed = |label, kinds: &'static [Kind]| {
-        object.surfaces.typed.derive(label, move |s| of_kinds(s, kinds))
-    };
-    let filled = |label, kinds: &'static [Kind]| {
-        object.surfaces.fill.derive(label, move |s| of_kinds(s, kinds))
-    };
+    let inside = object.walls.inside.padded(&source.regions);
+    let interior = inside.derive("Fill area", |inside| areas(&inside.fill));
+    let raw_interior = inside.derive("Within walls", |inside| areas(&inside.within));
+    let [typed, fill] =
+        [&object.surfaces.typed, &object.surfaces.fill].map(|all| all.padded(&source.regions));
+    let typed = |label, kinds: &'static [Kind]| typed.derive(label, move |s| of_kinds(s, kinds));
+    let filled = |label, kinds: &'static [Kind]| fill.derive(label, move |s| of_kinds(s, kinds));
     let top_area = filled("Top area", &[Kind::Top]);
     let bottom_area = filled("Bottom area", &[Kind::Bottom, Kind::BottomBridge]);
     let sparse_area = filled("Sparse area", &[Kind::Internal]);
@@ -548,7 +549,7 @@ pub(crate) fn branch(
         cut: source.cut,
         contours: source.contours,
         slice_closing: source.slice_closing,
-        islands: Some(object.islands),
+        islands: Some(object.islands.padded(&source.regions)),
         footprint: source.footprint,
         footprint_stage: source.footprint_stage,
         perimeters,

@@ -12,7 +12,7 @@ use studio::motion::{Command, Mark};
 /// What decides on the fan of a layer.
 #[derive(Hash)]
 struct Timed {
-    layer: u32,
+    number: u32,
     seconds: Seconds,
     steps: Artifact<Vec<Step>>,
 }
@@ -43,9 +43,9 @@ impl Stage for Blow {
     fn run(&self, (layer, before): &Self::Input) -> Result<Blown> {
         let fan = self.fan.checked()?.of_studio(self.full_fan_ms);
         let mut left = **before;
-        let Timed { layer, seconds: Seconds(seconds), ref steps } = **layer;
-        let turns = Artifact::new(fan.turns(layer, seconds, steps, &mut left));
-        Ok(Blown { percent: fan.percent(layer, seconds).0, turns, left })
+        let Timed { number, seconds: Seconds(seconds), ref steps } = **layer;
+        let turns = Artifact::new(fan.turns(number, seconds, steps, &mut left));
+        Ok(Blown { percent: fan.percent(number, seconds).0, turns, left })
     }
     fn bytes(out: &Blown) -> usize {
         size_of::<Blown>() + out.turns.capacity() * size_of::<Turn>()
@@ -77,7 +77,7 @@ fn place(blown: &[Artifact<Blown>], script: &Script, moves: &Moves) -> Vec<Layer
         };
         let turns = blown.turns.iter().map(place).collect();
         complete = done.last().map_or(complete, |&done| done as usize);
-        LayerFan { percent: blown.percent, turns }
+        LayerFan { number: layer.number, percent: blown.percent, turns }
     };
     layers.map(layer).collect()
 }
@@ -101,7 +101,7 @@ impl Fan {
             .derive("Times of layers", |(script, layers)| {
                 let layer = |(layer, paced): (&super::motion::ScriptLayer, &Artifact<Paced>)| {
                     Artifact::new(Timed {
-                        layer: layer.layer as u32,
+                        number: layer.number,
                         seconds: paced.seconds,
                         steps: paced.steps.clone(),
                     })

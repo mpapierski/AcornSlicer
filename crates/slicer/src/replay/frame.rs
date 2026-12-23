@@ -13,8 +13,9 @@ enum Place {
     Departure,
 }
 
-/// Which lines a listing of so many layers has. All but a few are the same in every print.
-fn script(layers: usize, firmware: Firmware) -> Vec<(Cow<'static, str>, Place)> {
+/// Which lines a listing of so many layers has, and of so many on the bed. All but a few are the
+/// same in every print.
+fn script(layers: usize, on_bed: usize, firmware: Firmware) -> Vec<(Cow<'static, str>, Place)> {
     use HookKind::*;
     use Place::*;
     let mut script = vec![
@@ -36,8 +37,9 @@ fn script(layers: usize, firmware: Firmware) -> Vec<(Cow<'static, str>, Place)> 
             "M981 S1 P20000 ;open spaghetti detector",
         ],
     );
-    if layers > 1 {
-        let second = After(LayerChange, 1);
+    if layers > on_bed {
+        // The first one above the bed.
+        let second = After(LayerChange, on_bed);
         add(second, &["; open powerlost recovery", "M1003 S1"]);
         if firmware.scan_first_layer {
             add(second, &["M976 S1 P1 ; scan model before printing 2nd layer", "M400 P100"]);
@@ -68,8 +70,8 @@ pub(super) struct Lines {
 }
 
 impl Lines {
-    pub fn new(layers: usize, stays: bool, firmware: Firmware) -> Self {
-        let script = script(layers, firmware).into_iter();
+    pub fn new(layers: usize, on_bed: usize, stays: bool, firmware: Firmware) -> Self {
+        let script = script(layers, on_bed, firmware).into_iter();
         Self { script, after: None, departed: false, stays }
     }
 

@@ -90,8 +90,8 @@ fn undeclared(before: &Report, now: &Report, key: OptionKey) -> BTreeSet<&'stati
     let (old, runs) = (places(before), places(now));
     let new = new_outputs(&old, &runs);
     let named = |r: &Report, event: &Event, layer: Option<LayerId>| {
-        let read = |layer| r.plan.setting_inputs(&event.node, LayerId(layer)).numeric.contains(&key);
-        layer.map_or_else(|| read(0) || read(1), |layer| read(layer.0.min(1)))
+        let read = |layer| r.setting_inputs(&event.node, layer).numeric.contains(&key);
+        layer.map_or_else(|| read(LayerId(0)) || read(LayerId(1)), read)
     };
     let mut fed = fed(now, &new);
     let mut silent = |place: &Place, event: &Event| {

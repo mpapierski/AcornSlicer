@@ -274,6 +274,8 @@ pub struct FanTurn {
 /// The part fan of a layer that Studio wrote.
 #[derive(Hash)]
 pub(crate) struct LayerFan {
+    /// Studio's number of the layer.
+    pub number: u32,
     pub percent: u32,
     pub turns: Vec<FanTurn>,
 }
@@ -425,7 +427,7 @@ impl Stage for Cooling {
                         full_layer: aux.full_layer,
                         percent: aux.percent,
                     };
-                    fan.percent(run.layer.0 as u32)
+                    fan.percent(studio.get(i).map_or(run.layer.0 as u32, |fan| fan.number))
                 }),
                 shortfall_ms: if self.slows {
                     u64::from(self.full_fan_ms).saturating_sub(layer.duration_ms) as u32

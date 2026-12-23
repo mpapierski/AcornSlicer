@@ -294,7 +294,11 @@ pub struct PrintJob {
 type CoolingAndMarks = (Artifact<crate::CoolingPlan>, Artifact<Vec<crate::native::LayerMarks>>);
 
 #[derive(Hash)]
-pub(crate) struct AssembleJob;
+pub(crate) struct AssembleJob {
+    /// Studio heats for the first layer, also if nothing is on the bed. Without this, the job
+    /// begins with the temperatures of the first path.
+    pub start: Option<Targets>,
+}
 impl Stage for AssembleJob {
     type Input = (
         Artifact<(Artifact<CommandStream>, Artifact<Lifecycle>)>,
@@ -302,7 +306,7 @@ impl Stage for AssembleJob {
     );
     type Output = PrintJob;
     const NAME: &'static str = "Print job";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         "Single active tool · indexed machine events + motion body".into()
     }
@@ -322,45 +326,56 @@ impl Stage for AssembleJob {
                 action,
             })
         };
-        let mut previous = None::<Targets>;
+        // Heaters with other targets than before, if any.
+        let changes = |old: Option<Targets>, new: Targets| {
+            let all = [
+                (Heater::Bed, new.bed_c, old.map(|t| t.bed_c)),
+                (Heater::Nozzle, new.nozzle_c, old.map(|t| t.nozzle_c)),
+            ];
+            // Preserve missing nozzle targets for capability diagnostics.
+            let differs = |&(heater, celsius, old): &(Heater, u32, Option<u32>)| {
+                old != Some(celsius) && (heater == Heater::Nozzle || old.is_some() || celsius > 0)
+            };
+            // Wait at startup. Later setpoint changes are non-blocking.
+            let wait = old.is_none();
+            all.into_iter().filter(differs).map(move |(heater, celsius, _)| {
+                JobAction::Temperature { heater, celsius, wait: wait && celsius > 0 }
+            })
+        };
+        let mut previous = self.start.filter(|_| !targets.is_empty());
         let mut auxiliary = None;
         use JobPhase::*;
+        previous.into_iter().flat_map(|start| changes(None, start)).for_each(|action| add(Startup, 0, action));
         for (i, (&target, control)) in targets.iter().zip(controls.iter()).enumerate() {
             let studio = marks.get(i);
             let start = control.run.moves.start;
             let [at, heats] = studio.map_or([start; 2], |marks| [marks.change, marks.temperatures]);
             let phase_at = |at| if at == 0 { Startup } else { Layer };
-            let mut heat = Vec::new();
-            for (heater, celsius, old) in [
-                (Heater::Bed, target.bed_c, previous.map(|t| t.bed_c)),
-                (Heater::Nozzle, target.nozzle_c, previous.map(|t| t.nozzle_c)),
-            ] {
-                // Preserve missing nozzle targets for capability diagnostics.
-                if old != Some(celsius) && (heater == Heater::Nozzle || old.is_some() || celsius > 0) {
-                    // Wait at startup. Later setpoint changes are non-blocking.
-                    let wait = at == 0 && celsius > 0;
-                    heat.push((heats, JobAction::Temperature { heater, celsius, wait }));
-                }
-            }
+            let phase = if previous.is_some() { Layer } else { Startup };
+            let heat: Vec<_> =
+                changes(previous, target).map(|action| (phase, heats, action)).collect();
             let fan = |moment| {
                 let turns = control.fan_turns.iter().filter(move |turn| turn.moment == moment);
-                turns.map(|turn| (turn.before_move, JobAction::Fan { percent: turn.percent }))
+                turns.map(move |turn| {
+                    let at = turn.before_move;
+                    (phase_at(at), at, JobAction::Fan { percent: turn.percent })
+                })
             };
             let mut air: Vec<_> = fan(Moment::Start).collect();
             if let Some(percent) = control.auxiliary_percent
                 && auxiliary.replace(percent) != Some(percent)
             {
-                air.push((at, JobAction::AuxiliaryFan { percent }));
+                air.push((phase_at(at), at, JobAction::AuxiliaryFan { percent }));
             }
             air.extend(fan(Moment::BeforeTemperatures));
             let order = if studio.is_some() { [air, heat] } else { [heat, air] };
-            order.into_iter().flatten().for_each(|(at, action)| add(phase_at(at), at, action));
+            order.into_iter().flatten().for_each(|(phase, at, action)| add(phase, at, action));
             if at == 0 {
                 for &action in &life.startup {
                     add(Startup, 0, action);
                 }
             }
-            fan(Moment::Layer).for_each(|(at, action)| add(phase_at(at), at, action));
+            fan(Moment::Layer).for_each(|(phase, at, action)| add(phase, at, action));
             if control.dwell_ms > 0 {
                 add(
                     Layer,

@@ -2,7 +2,7 @@
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::procedures::{Expansion, FirmwarePolicy, Procedure, Procedures};
 use slicer::{
-    Action, Fill, LoopDirection, MoveKind, OptionKey, Overrides, Planning, PrintOptions, Report,
+    Action, Fill, LayerId, LoopDirection, MoveKind, OptionKey, Overrides, Planning, PrintOptions, Report,
     Routing, Slicer, SparsePattern, Strength,
 };
 use std::collections::BTreeSet;
@@ -373,6 +373,94 @@ fn procedures_of_layers_can_only_keep_the_auxiliary_fan() {
             assert_eq!(r.gcode.line_count(), 0);
         }
     }
+}
+
+/// A low box without half of its front. Only the layers from 4.4 mm have contours.
+fn torn() -> Mesh {
+    let mut mesh = Mesh::new();
+    let faces = Mesh::cuboid([0.; 3], [13., 4.3, 5.]);
+    for (_, &[a, b, c]) in faces.positions.as_chunks().0.iter().enumerate().filter(|&(i, _)| i != 4) {
+        mesh.push_triangle(a, b, c);
+    }
+    mesh
+}
+
+/// What a layer prints, how wide and fast, and what it does before that, as in Studio's listing.
+fn beginning(plate: &Plate, edit: impl FnOnce(&mut Planning)) -> Vec<String> {
+    let engine = Slicer::default();
+    let plan = plan_with_templates(&engine, plate, standard(), true, |planning| {
+        planning.job.thermal.nozzle_c = 210;
+        edit(planning);
+    });
+    let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
+    assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
+    let checks = r.checks().unwrap();
+    assert_eq!(checks.errors(), 0, "{:?}", checks.issues);
+    let listing = r.gcode.as_str();
+    let layers = &listing[listing.find("; CHANGE_LAYER").unwrap()..listing.find("; close powerlost").unwrap()];
+    let tells = ["; Z_HEIGHT", "; FEATURE", "; LINE_WIDTH", "G1 F", "M106", "M10", "M97"];
+    let told = layers.lines().filter(|line| tells.iter().any(|start| line.starts_with(start)));
+    told.map(str::to_owned).collect()
+}
+
+/// Studio deletes the empty layers below an object. The first one left has the lines, surfaces
+/// and fans of a first layer, but nothing holds it, so that its bottom prints as a bridge. The
+/// printer does before it what it does before the second layer.
+#[test]
+fn the_first_layer_with_contours_is_the_first_of_the_object() {
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("torn", torn()).unwrap();
+    let theirs = [
+        "; Z_HEIGHT: 4.4", "M106 S0", "M106 P2 S0", "M1003 S1",
+        "M976 S1 P1 ; scan model before printing 2nd layer", "M104 M S210 ; set nozzle temperature",
+        "; FEATURE: Inner wall", "; LINE_WIDTH: 0.5", "G1 F2076", "; FEATURE: Outer wall", "G1 F2076",
+        "G1 F12000", "; FEATURE: Bottom surface", "; LINE_WIDTH: 0.5561", "G1 F2076",
+        "; Z_HEIGHT: 4.6", "G1 F3000", "M106 S255", "M106 P2 S178",
+        "; FEATURE: Inner wall", "; LINE_WIDTH: 0.45", "G1 F2246", "; FEATURE: Outer wall", "; LINE_WIDTH: 0.42",
+    ];
+    let ours = beginning(&plate, |planning| planning.raft_gap_um = 100);
+    assert_eq!(ours[..theirs.len()], theirs);
+    // Without a gap to a raft it is solid infill. The gap can be rounded to whole layers.
+    for (gap, feed) in [(0, "G1 F12276.394"), (-99, "G1 F12276.394"), (-100, "G1 F3000")] {
+        assert_eq!(beginning(&plate, |planning| planning.raft_gap_um = gap)[16], feed);
+    }
+}
+
+/// The settings of first layers belong to the first one that the object has.
+#[test]
+fn a_run_tells_the_settings_of_the_first_layer_of_an_object() {
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("torn", torn()).unwrap();
+    let r = slice_for_x1_carbon(&plate, 0.2, x1_carbon());
+    let stages = &r.plan.branches[0].studio_stages;
+    let walls = stages.iter().find(|stage| stage.name == "Classic walls").unwrap();
+    let wide = |layer| r.setting_inputs(walls, LayerId(layer)).numeric.contains(&OptionKey::FirstWidth);
+    assert_eq!([21, 22].map(wide), [true, false]);
+}
+
+/// Fans go by the layers of the first object on the plate that has the height.
+#[test]
+fn fans_count_the_layers_that_an_object_still_has() {
+    let fans = |boxes: [Mesh; 2]| {
+        let mut plate = Plate::new([256.; 2]);
+        for (mesh, x) in boxes.into_iter().zip([100., 130.]) {
+            let id = plate.add("box", mesh).unwrap();
+            plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[x, 100.]);
+        }
+        let mut at = String::new();
+        let mut turns = Vec::new();
+        for line in beginning(&plate, |_| {}) {
+            match line.split_once(": ") {
+                Some(("; Z_HEIGHT", z)) => at = z.to_owned(),
+                _ if line.starts_with("M106 S") => turns.push(format!("{at} {}", &line[5..])),
+                _ => {}
+            }
+        }
+        turns
+    };
+    let whole = Mesh::cuboid([0.; 3], [13., 4.3, 5.]);
+    assert_eq!(fans([torn(), whole.clone()]), ["0.2 S0", "0.4 S255", "4.4 S0", "4.6 S255"]);
+    assert_eq!(fans([whole, torn()]), ["0.2 S0", "0.4 S255"]);
 }
 
 /// A square tube around a hole that is not in its middle. Its sides have room for one line each,

@@ -136,7 +136,7 @@ impl Trace<'_> {
             return None;
         }
         let layers = at.layer.map_or_else(|| vec![LayerId(0), LayerId(1)], |layer| vec![layer]);
-        let keys = layers.iter().flat_map(|&layer| report.plan.setting_inputs(node, layer).numeric);
+        let keys = layers.iter().flat_map(|&layer| report.setting_inputs(node, layer).numeric);
         Some((node, keys.fold(0, |all, key| all | self.edited & bit(key))))
     }
 }

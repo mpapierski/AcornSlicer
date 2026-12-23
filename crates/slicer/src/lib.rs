@@ -701,6 +701,7 @@ pub struct Plan {
     pub placements: Port<Vec<Placement>>,
     pub plate: Port<PlatePaths>,
     pub planning: Planning,
+    heights: Heights,
     pub schedule: Port<Schedule>,
     pub route_selection: Option<Port<RouteSelection>>,
     pub deposits: Port<DepositPlan>,
@@ -2467,7 +2468,15 @@ impl Slicer {
         let job = commands
             .zip(&lifecycle)
             .zip(&thermal.zip(&cooling.zip(&marks)))
-            .then(job::AssembleJob);
+            .then(job::AssembleJob {
+                start: written.is_some().then_some(Targets {
+                    nozzle_c: settings.thermal.first_nozzle_c,
+                    bed_c: settings.thermal.first_bed_c,
+                }),
+            });
+        if written.is_some() {
+            reads.bind(&job.node, [FirstNozzle, FirstBed]);
+        }
         let emit = gcode::Emit::planned(&planning, heights);
         let gcode = job.zip(&filament.select("Linear E", |f| &f.mapping)).then(emit);
         Plan {
@@ -2488,6 +2497,7 @@ impl Slicer {
             placements,
             plate,
             planning,
+            heights,
             schedule,
             route_selection,
             deposits,

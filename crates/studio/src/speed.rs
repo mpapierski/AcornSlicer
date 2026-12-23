@@ -395,6 +395,7 @@ mod tests {
             first_layer_infill: 105.,
             small_loop,
             small_radius,
+            base: 50.,
         }
     }
 

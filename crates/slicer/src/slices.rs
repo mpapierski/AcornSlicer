@@ -5,6 +5,7 @@ use crate::stages::{CutDetails, SectionFrame, Tops};
 use crate::{Contours, geometry};
 use clipper6::{ExPolygons, Polygon};
 use pipeline::{Artifact, LayerPort, LayerStack, Port, Result, Stage};
+use std::ops::Range;
 use std::sync::Arc;
 use studio::{Flow, elephant_foot, slices};
 
@@ -96,9 +97,9 @@ pub(crate) struct Repaired {
     slices: LayerStack<Islands>,
     /// The same without elephant-foot compensation, for contact between layers.
     outlines: LayerStack<Islands>,
-    /// Whether the layer is part of the object: `slice_volumes()` removes empty ones at the top.
-    exists: LayerStack<bool>,
-    layers: usize,
+    /// Those that are part of the object. Studio deletes empty ones at the top and, after the
+    /// repairs, at the bottom.
+    kept: Range<usize>,
     replaced: usize,
     /// `firstLayerReplacedBy`: whose islands the volume has at the bed, for the brim.
     bed: usize,
@@ -118,7 +119,7 @@ impl Stage for RepairBottom {
         (Artifact<(Artifact<LayerStack<Islands>>, Artifact<LayerStack<Islands>>)>, Artifact<usize>);
     type Output = Repaired;
     const NAME: &'static str = "Bottom repair";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         let width = f64::from(self.external_width) / 100_000.;
         format!("Replace layers below 1 mm without room for a {width:.3} mm line")
@@ -126,8 +127,7 @@ impl Stage for RepairBottom {
     fn run(&self, (layers, low): &Self::Input) -> Result<Repaired> {
         let (closed, compensated) = &**layers;
         let schedule = closed.schedule();
-        let layers = closed.iter().rposition(|layer| !layer.0.is_empty()).map_or(0, |top| top + 1);
-        let exists = (0..closed.len()).map(|i| Artifact::new(i < layers)).collect();
+        let top = closed.iter().rposition(|layer| !layer.0.is_empty()).map_or(0, |top| top + 1);
         let mut slices = compensated.to_vec();
         let mut outlines = slices.clone();
         if let (Some(first), Some(closed)) = (outlines.first_mut(), closed.first()) {
@@ -147,18 +147,19 @@ impl Stage for RepairBottom {
             }
             outlines[i] = slices[i].clone();
         }
+        let empty = |&i: &usize| slices[i].0.is_empty() || outlines[i].0.is_empty();
+        let kept = (0..top).take_while(empty).count()..top;
         Ok(Repaired {
             slices: LayerStack::new(schedule.clone(), slices)?,
             outlines: LayerStack::new(schedule.clone(), outlines)?,
-            exists: LayerStack::new(schedule.clone(), exists)?,
-            layers,
+            bed: usize::from(!repairs.is_empty() && kept.len() > 1),
+            kept,
             replaced,
-            bed: usize::from(!repairs.is_empty() && layers > 1),
         })
     }
     fn bytes(out: &Repaired) -> usize {
         // The other layers are shared with the stages before.
-        let shared = 3 * out.slices.len() * size_of::<Artifact<Islands>>();
+        let shared = 2 * out.slices.len() * size_of::<Artifact<Islands>>();
         shared + 2 * out.slices.iter().take(out.replaced).map(|layer| layer.bytes()).sum::<usize>()
     }
 }
@@ -206,6 +207,7 @@ impl Stage for Rings {
 }
 
 /// Ports of one object.
+#[derive(Clone)]
 pub(crate) struct SliceBranch {
     /// Of all layers that get cut, also above the top of the object.
     pub tops: Port<Tops>,
@@ -216,10 +218,8 @@ pub(crate) struct SliceBranch {
     pub bed: Port<usize>,
     pub slices: LayerPort<Islands>,
     pub outlines: LayerPort<Islands>,
-    /// The outlines, or none above the top of the object.
-    pub present: LayerPort<Option<Artifact<Islands>>>,
-    /// Up to the top of the object.
-    pub layers: Port<usize>,
+    /// The layers that Studio does not delete.
+    pub kept: Port<Range<usize>>,
 }
 
 impl SliceBranch {
@@ -237,19 +237,25 @@ impl SliceBranch {
         let layers = closed.all().zip(&compensated.all());
         let repaired = layers.zip(&low).then(RepairBottom { external_width });
         let outlines = repaired.project_layers(|r| &r.outlines).map(Outlines);
-        let exists = repaired.project_layers(|r| &r.exists);
         Self {
             tops,
             footprint: compensated.node.clone(),
             repaired: repaired.node.clone(),
             bed: repaired.derive("Layer at the bed", |r| r.bed),
             slices: repaired.project_layers(|r| &r.slices),
-            present: outlines.zip(&exists).derive("Islands of the object", |(islands, exists)| {
-                exists.then(|| islands.clone())
-            }),
-            layers: repaired.derive("Layers of the object", |r| r.layers),
+            kept: repaired.derive("Layers of the object", |r| r.kept.clone()),
             outlines,
             closed,
+        }
+    }
+
+    /// With the slices and outlines of only those layers that Studio keeps. For all of its
+    /// steps they start with the first layer of the object, whatever its height.
+    pub(crate) fn of_object(&self) -> Self {
+        Self {
+            slices: self.slices.only(&self.kept),
+            outlines: self.outlines.only(&self.kept),
+            ..self.clone()
         }
     }
 }
@@ -265,16 +271,29 @@ mod tests {
         Islands(vec![Polygon::from(points.to_vec()).into()])
     }
 
+    #[test]
+    fn empty_layers_at_the_ends_do_not_belong_to_the_object() {
+        let schedule = LayerSchedule::new((1..=6).map(|i| 2000 * i).collect()).unwrap();
+        let sizes = [0, 0, 80_000, 0, 80_000, 0];
+        let islands = sizes.map(|size| Artifact::new(if size > 0 { square(size) } else { Islands::default() }));
+        let layers = Artifact::new(LayerStack::new(schedule, islands.to_vec()).unwrap());
+        let input = (Artifact::new((layers.clone(), layers)), Artifact::new(0));
+        assert_eq!(RepairBottom { external_width: 50_000 }.run(&input).unwrap().kept, 2..5);
+    }
+
     /// Studio outlines a low layer without room for a line again even if it finds no better one.
     #[test]
     fn a_first_layer_without_room_has_the_outline_of_its_slices() {
         let repair = |first_um: u64, compensated: i32| {
-            let schedule = LayerSchedule::new(vec![first_um, first_um + 200, first_um + 400]).unwrap();
+            let tops_um = [first_um, first_um + 200, first_um + 400];
+            let schedule = LayerSchedule::new(tops_um.to_vec()).unwrap();
             let layers = |first| {
                 let layers = [first, 40_000, 40_000].map(|size| Artifact::new(square(size)));
                 Artifact::new(LayerStack::new(schedule.clone(), layers.to_vec()).unwrap())
             };
-            let input = (layers(80_000), layers(compensated));
+            let tops: Vec<_> = tops_um.iter().map(|&um| um as f64 / 1000.).collect();
+            let low = Artifact::new(slices::low_layers(&tops));
+            let input = (Artifact::new((layers(80_000), layers(compensated))), low);
             RepairBottom { external_width: 50_000 }.run(&input).unwrap()
         };
         let thin = repair(200, 45_000);

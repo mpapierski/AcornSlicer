@@ -290,7 +290,8 @@ impl Writer<'_> {
     }
 
     fn end(&mut self, written: &Written) -> Result<()> {
-        if written.script.layers.len() > 1 {
+        let mut commands = written.script.layers.iter().flat_map(|layer| &**layer.commands);
+        if commands.any(|command| matches!(command, Command::Mark(Mark::Recovery))) {
             self.fixed(&["; close powerlost recovery", "M1003 S0"]);
         }
         let last = written.layers.last().map_or(0., |layer| layer.end.speed);

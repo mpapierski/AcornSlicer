@@ -21,12 +21,14 @@ pub(super) struct Audit {
 fn expected(layers: &[Artifact<Ordered>]) -> Option<(Vec<Label>, Vec<usize>)> {
     let all = Objects::all(layers.first()?.strokes.len() as u32)?;
     let mut labels = vec![Label::Remaining(all)];
+    // An object is left until its last layer, also before its first.
+    let last_layer = |slot: usize| layers.iter().rposition(|layer| layer.strokes[slot].is_some());
+    let last_layers: Vec<_> = (0..all.count as usize).map(last_layer).collect();
     let (mut started, mut left, mut last) = (Vec::new(), all, None);
     for (i, layer) in layers.iter().enumerate().filter(|(_, layer)| !layer.order.is_empty()) {
         started.push(i);
         labels.extend(last.take().map(Label::Stop));
-        let has_layer = |&slot: &u32| layer.strokes[slot as usize].is_some();
-        let now = all.only((0..all.count).filter(has_layer));
+        let now = all.only((0..all.count).filter(|&slot| last_layers[slot as usize] >= Some(i)));
         if std::mem::replace(&mut left, now) != now {
             labels.push(Label::Remaining(now));
         }
@@ -91,7 +93,7 @@ impl Stage for Audit {
     type Input = Pair<Pair<Gcode, Blocks<Parsed>>, Pair<PrintPlan, Vec<Artifact<Ordered>>>>;
     type Output = Vec<Issue>;
     const NAME: &'static str = "Check labels";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         "Every path, and the way to it, inside the label of its object".into()
     }

@@ -24,8 +24,8 @@ fn um_to_mm(um: u32) -> f64 {
 }
 
 /// The islands of a layer around, None past the ends of the object.
-fn island(near: &Window<Present>, offset: i32) -> Present {
-    near.at(offset).and_then(|p| (**p).clone())
+fn island(near: &Window<Islands>, offset: i32) -> Present {
+    near.at(offset).cloned()
 }
 
 fn lines_bytes(lines: &[ThickPolyline]) -> usize {
@@ -274,7 +274,7 @@ impl WallBranch {
         reads: &mut crate::reads::Reads,
     ) -> Self {
         use OptionKey::*;
-        let around = slices.present.window(-1..=1, Boundary::Empty).expect("fixed window");
+        let around = slices.outlines.window(-1..=1, Boundary::Empty).expect("fixed window");
         let speed = planning.machine.speed;
         let resolution_um = planning.wall_resolution.max_deviation_um;
         let classic = planning.classic.expect("supported settings have Classic walls");

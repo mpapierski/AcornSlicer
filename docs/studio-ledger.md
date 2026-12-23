@@ -128,6 +128,12 @@ The ports keep these, because they decide paths.
 - If no line fits in the first layer, only its islands above which the second
   layer has material get a brim. That is so even if the first layer has not
   taken the shape of a later one.
+- An object can lose its lowest layers, for example if its mesh has a hole near
+  the bed. The first layer that has contours then counts as the first of the
+  object. It has the widths, walls, solid bottom and fans of one, high above the
+  bed. Only its speeds are those of other layers. Its bottom prints as fast as a
+  bridge, because Studio counts on the gap to a raft (`raft_contact_distance`),
+  also without a raft.
 - The repair of a Voronoi diagram examines the defective one again after
   its first attempt, and so goes on to the second angle.
 - On the plate, a lone part is off the centre: by up to one unit, and by more
@@ -156,7 +162,7 @@ of all moves, its times and limits, the listing and the checks.
 
 - The heights of the layers. They read only the top of the object.
 - The visibility of seams, and their alignment along the object
-- The repair of the first layers and the empty layers at the top
+- The repair of the first layers, and the empty layers at the top and the bottom
 - Which layers have bridges over infill that build on each other. The bridges
   themselves run cluster by cluster.
 - Brims, and the place of a part on the bed

@@ -1806,7 +1806,7 @@ fn setting_sources(
         Shells => &b.cut.node,
         _ => key.port(report, b),
     };
-    let inputs = report.plan.setting_inputs(producer, LayerId(layer));
+    let inputs = report.setting_inputs(producer, LayerId(layer));
     let mut lines = vec![];
     if key == WallStarts || key == SeamAlignment {
         lines.push(format!("Seam · {:?} · {}", report.plan.planning.seam, profile.seam_origin));

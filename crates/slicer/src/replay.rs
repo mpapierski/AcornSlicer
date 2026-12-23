@@ -519,6 +519,8 @@ struct StudioApproach {
     travel_mm_s: Speed,
     /// Whether it wipes, retracts or lifts at the end.
     departs: bool,
+    /// Paths that start higher are not on the bed.
+    first_um: u32,
 }
 
 /// The way to the first path. Studio writes other lines between those that move.
@@ -615,6 +617,12 @@ impl Check {
         (rounded, feed)
     }
 
+    /// Whether Studio prints nothing on the bed. It does then what comes before the second layer
+    /// already on the way to the first path.
+    fn starts_above_bed(&self, to: Position) -> bool {
+        self.studio.as_ref().is_some_and(|studio| to[2] > i64::from(studio.first_um))
+    }
+
     // Check axis words as well as endpoints. A diagonal move straight to the
     // first path has the correct endpoint and net E but can drag the nozzle.
     fn check_approach(&self, out: &mut Checks, code: &Gcode, arrival: &Arrival<'_>, to: Position) {
@@ -659,19 +667,23 @@ impl Check {
         let retract = 1000 * i64::from(a.retract_um);
         // Studio leaves the limits of the axes to the printer.
         let [z_mm_s, xy_mm_s] = self.studio.as_ref().map_or([a.z_mm_s, a.xy_mm_s], |s| [s.travel_mm_s; 2]);
-        let filament =
-            |nm, mm_s| (retract != 0 && retracts).then_some(([None; 3], Some(nm), Speed::new(mm_s)));
+        let filament = |nm, mm_s, moves| {
+            (retract != 0 && moves).then_some(([None; 3], Some(nm), Speed::new(mm_s)))
+        };
+        let scans = self.firmware.scan_first_layer && self.starts_above_bed(to);
         let vertical = |z| ([None, None, Some(z)], None, z_mm_s);
         // Studio does not descend to where it is.
         let there = self.studio.is_some() && late.is_none() && before == Some(z);
         let down = (!there).then_some(z);
         let steps = [
-            filament(-retract, a.retract_mm_s),
+            filament(-retract, a.retract_mm_s, scans),
+            filament(retract, a.deretract_mm_s, scans),
+            filament(-retract, a.retract_mm_s, retracts),
             before.map(vertical),
             Some(([Some(x), Some(y), None], None, xy_mm_s)),
             after.map(vertical),
             down.map(vertical),
-            filament(retract, a.deretract_mm_s),
+            filament(retract, a.deretract_mm_s, retracts),
         ];
         let expected: Vec<_> = steps.into_iter().flatten().collect();
         if arrival.lines.len() != expected.len() || arrival.net_e != 0 {
@@ -766,7 +778,7 @@ impl Stage for Check {
     );
     type Output = Checks;
     const NAME: &'static str = "Check moves";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         "Body positions, feed, filament, progress and lifecycle transitions".into()
     }
@@ -797,6 +809,8 @@ impl Stage for Check {
         }
         let mut expected_at = job.body.start.map(|p| self.machine(p));
         let mut targets = [None; 2];
+        // Heaters that were waited for, and those that change after that before the first path.
+        let (mut waited, mut late) = ([false; 2], [false; 2]);
         let mut events = job.events.iter().enumerate().peekable();
         let mut seen = vec![false; job.events.len()];
         let mut fan = None;
@@ -820,7 +834,8 @@ impl Stage for Check {
             .filter_map(|(_, source)| changes.get_key_value(&source.call.occurrence))
             .collect();
         let stays = self.studio.as_ref().is_some_and(|studio| !studio.departs);
-        let mut frame = frame::Lines::new(layers, stays, self.firmware);
+        let on_bed = usize::from(!job.body.start.is_some_and(|to| self.starts_above_bed(to)));
+        let mut frame = frame::Lines::new(layers, on_bed, stays, self.firmware);
         // Filament of lines without motion, which goes with the next command.
         let mut carried = 0;
         let mut positioned = false;
@@ -838,6 +853,10 @@ impl Stage for Check {
             }
             let section = section(code, line);
             let state = &block.before;
+            if out.checked_commands == 0 {
+                waited[0] |= state.nozzle_wait;
+                waited[1] |= state.bed_wait;
+            }
             if let Section::Progress(i) = section {
                 let studio = self.studio.is_some();
                 if i != out.checked_progress
@@ -1003,7 +1022,8 @@ impl Stage for Check {
                         auxiliary = (!kept).then_some((percent * 255 / 100) as u8);
                     }
                     if let JobAction::Temperature { heater, celsius, .. } = event.action {
-                        targets[usize::from(heater == Heater::Bed)] = Some(f64::from(celsius));
+                        let i = usize::from(heater == Heater::Bed);
+                        (targets[i], late[i]) = (Some(f64::from(celsius)), event.phase == JobPhase::Layer);
                     }
                 }
                 if out.checked_commands == 0 {
@@ -1019,7 +1039,9 @@ impl Stage for Check {
                     if !state.homed.iter().all(|v| *v) {
                         out.note(line, Severity::Error, "Missing startup homing (G28)");
                     }
-                    if !state.nozzle_wait || (targets[1].is_some_and(|t| t > 0.) && !state.bed_wait) {
+                    let ready = |i: usize, now| now || (late[i] && waited[i]);
+                    let bed = targets[1].is_some_and(|t| t > 0.);
+                    if !ready(0, state.nozzle_wait) || (bed && !ready(1, state.bed_wait)) {
                         out.note(line, Severity::Error, "Missing startup temperature wait");
                     }
                 }
@@ -1328,6 +1350,7 @@ impl Plan {
                         min_travel_um: retraction.min_travel_um,
                         travel_mm_s: self.planning.machine.speed.travel_mm_s,
                         departs: retraction.distance_um > 0 || wipe.enabled && wipe.distance_um > 0,
+                        first_um: self.heights.first_um,
                     }
                 }),
                 firmware,
@@ -1338,7 +1361,9 @@ impl Plan {
         // Without acceleration there are no limits to check.
         let mut keys = vec![MaxFlow, DefaultAccel];
         if written.is_some() {
-            keys.extend([HopHeight, HopAbove, MinTravel, WipeDistance, TravelSpeed, RetractDistance]);
+            keys.extend([
+                HopHeight, HopAbove, MinTravel, WipeDistance, TravelSpeed, RetractDistance, FirstLayerHeight,
+            ]);
         }
         self.reads.bind(&check.node, keys);
         if self.composition.is_some() {

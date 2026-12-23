@@ -3,7 +3,7 @@ use super::{Brims, Collections, Object, path_bytes};
 use crate::{Islands, LoopDirection, OptionKey, Placement, Planning, Speed, SpeedSettings};
 use clipper6::Point;
 use clipper6::shortest_path::chain_points;
-use pipeline::{Artifact, LayerPort, LayerStack, Port, Result, Stage};
+use pipeline::{Artifact, LayerId, LayerPort, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use studio::extrusion::Role;
 use studio::order::{self, Head, Loops, Stroke};
@@ -95,7 +95,7 @@ impl Contents {
     }
 }
 
-/// A layer of the plate. Its objects are in the order of the plate, up to their tops.
+/// A layer of the plate. Its objects are in the order of the plate, if they have the layer.
 #[derive(Hash)]
 struct Unordered {
     /// On the bed, of each object.
@@ -113,16 +113,17 @@ impl Unordered {
         placements: &[Placement],
         brims: &Artifact<Brims>,
     ) -> Vec<Artifact<Self>> {
-        let count = objects.iter().map(|o| o.0.0.len()).max().unwrap_or(0);
+        let count = objects.iter().map(|o| o.0.0.schedule().ids().end).max().unwrap_or(0);
         let layer = |layer: usize| {
+            let id = LayerId(layer);
             let of_object = |(object, &placement): (&Artifact<Paths>, &Placement)| {
                 let ((islands, fills), (walls, seams)) = (&*object.0, &*object.1);
                 Some(Contents {
                     placement,
-                    islands: islands.get(layer)?.clone(),
-                    walls: walls[layer].clone(),
-                    fills: fills[layer].clone(),
-                    seams: seams[layer].clone(),
+                    islands: islands.at(id)?.clone(),
+                    walls: walls.at(id)?.clone(),
+                    fills: fills.at(id)?.clone(),
+                    seams: seams.at(id)?.clone(),
                 })
             };
             Artifact::new(Self {
@@ -146,9 +147,10 @@ struct Left {
     above_bed: bool,
 }
 
-/// A layer of the plate, with the strokes of each object up to its top.
+/// A layer of the plate.
 #[derive(Hash)]
 pub(crate) struct Ordered {
+    /// Of each object that has the layer.
     pub strokes: Vec<Option<Artifact<Strokes>>>,
     /// `has_extrusions()`: places on the plate of the objects that print here, in the order of
     /// printing. Studio also goes to those whose paths the seam gap uses up.

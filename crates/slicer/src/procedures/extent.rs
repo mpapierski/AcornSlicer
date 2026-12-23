@@ -9,6 +9,7 @@ use clipper6::EPSILON;
 use mesh::{Aabb, ObjectFrame};
 use pipeline::{Artifact, LayerId, LayerPort, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
 /// The rectangle of the leveling placeholders in millimetres, in the doubles that Studio
 /// computes. The last printed digit depends on them.
@@ -49,16 +50,15 @@ impl ProbeArea {
 struct Stack {
     /// Empty layers at the top are not part of the object.
     tops: Tops,
-    /// Layers at the bottom that `fix_slicing_errors()` deletes, because they stay empty.
+    /// Layers at the bottom that are not, either.
     deleted: usize,
 }
 
 impl Stack {
-    /// Of the first `layers`.
-    fn new(tops: &Tops, layers: usize, empty: impl FnMut(&usize) -> bool) -> Self {
+    fn new(tops: &Tops, kept: &Range<usize>) -> Self {
         Self {
-            tops: Tops { print_z: tops.print_z[..layers].to_vec(), truncated: tops.truncated },
-            deleted: (0..layers).take_while(empty).count(),
+            tops: Tops { print_z: tops.print_z[..kept.end].to_vec(), truncated: tops.truncated },
+            deleted: kept.start,
         }
     }
 
@@ -156,23 +156,22 @@ impl Extent {
         let Some(slices) = islands else {
             return Self {
                 layers: regions.all().zip(tops).derive("Layers of the object", |(layers, tops)| {
-                    let top = layers.iter().rposition(|layer| !layer.is_empty());
-                    let count = top.map_or(0, |top| top + 1);
-                    Stack::new(tops, count, |&i| layers[i].is_empty())
+                    let filled = |layer: &Artifact<Regions>| !layer.is_empty();
+                    let top = layers.iter().rposition(filled).map_or(0, |top| top + 1);
+                    Stack::new(tops, &(layers.iter().position(filled).unwrap_or(top)..top))
                 }),
                 foot: mesh.derive("Model on the bed", |mesh| Foot { bounds: mesh.bounds, islands: None }),
             };
         };
-        let islands = slices.outlines.all();
+        let islands = slices.of_object().outlines.all();
         Self {
-            layers: islands
-                .zip(&slices.layers.zip(tops))
-                .derive("Layers of the object", |(layers, own)| {
-                    Stack::new(&own.1, *own.0, |&i| layers[i].0.is_empty())
-                }),
+            layers: slices
+                .kept
+                .zip(tops)
+                .derive("Layers of the object", |(kept, tops)| Stack::new(tops, kept)),
             foot: mesh.zip(&islands).derive("Model on the bed", |(mesh, layers)| Foot {
                 bounds: mesh.bounds,
-                islands: layers.iter().find(|layer| !layer.0.is_empty()).cloned(),
+                islands: layers.first().cloned(),
             }),
         }
     }
@@ -249,32 +248,25 @@ mod tests {
     use clipper6::{ExPolygon, ExPolygons, Point};
     use mesh::ObjectId;
 
-    /// Layers of an object of 1.6 mm and some more, a few of them without a contour.
-    fn stack(layers: usize, empty: &[usize], more: f64) -> Artifact<Stack> {
-        let top = Some((1.6 + more).to_bits());
+    /// Some layers of an object of 1.6 mm.
+    fn tops(kept: Range<usize>) -> Artifact<Stack> {
+        let top = Some(1.6_f64.to_bits());
         let heights = mesh::SliceSettings::default().into();
         let section_z = crate::SectionZ::Centered;
         let tops = MakeLayers { section_z, heights, least_um: 80 }.run(&top).unwrap();
-        Artifact::new(Stack::new(&tops, layers, |i| empty.contains(i)))
-    }
-
-    fn tops(layers: usize, empty: &[usize]) -> Artifact<Stack> {
-        stack(layers, empty, 0.)
+        Artifact::new(Stack::new(&tops, &kept))
     }
 
     #[test]
-    fn layer_count_includes_empty_layers_above_the_first_contour() {
+    fn layer_count_leaves_out_what_studio_deletes() {
         let layers = Layers::new;
         let one = |tops| layers(&[tops], Sequence::ByLayer);
-        assert_eq!(one(tops(6, &[])).count, 6);
-        // A gap between two bodies, and a last layer without room for a line.
-        assert_eq!(one(tops(6, &[2, 3, 5])).count, 6);
-        // Studio deletes only the empty layers at the bottom.
-        assert_eq!(one(tops(6, &[0, 1, 4])).count, 4);
-        assert_eq!(one(tops(3, &[0, 1, 2])).count, 0);
+        assert_eq!(one(tops(0..6)).count, 6);
+        assert_eq!(one(tops(2..6)).count, 4);
+        assert_eq!(one(tops(3..3)).count, 0);
 
         // Layers at the same height are one, unless each object has its own.
-        let two = [tops(6, &[4]), tops(4, &[0])];
+        let two = [tops(0..6), tops(1..4)];
         assert_eq!(layers(&two, Sequence::ByLayer).count, 6);
         assert_eq!(layers(&two, Sequence::ByObject).count, 9);
         assert_eq!(layers(&[], Sequence::ByLayer).count, 0);
@@ -282,7 +274,7 @@ mod tests {
 
     #[test]
     fn heights_are_added_up_in_doubles() {
-        let layers = Layers::new(&[tops(6, &[2])], Sequence::ByLayer);
+        let layers = Layers::new(&[tops(0..6)], Sequence::ByLayer);
         assert_eq!(layers.print_z(LayerId(2)).unwrap(), 0.6000000000000001);
         assert!(layers.print_z(LayerId(6)).is_err());
         assert_eq!(layers.plane_um(LayerId(2)), Ok((600, 200)));
