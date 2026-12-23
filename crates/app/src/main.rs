@@ -1677,7 +1677,8 @@ impl Slicer {
             );
             if let Some(obstacle) = obstacle.filter(|_| key.needs_studio(&options)) {
                 let why = inspector::obstacle_text(obstacle, &self.plate);
-                let note = format!("No effect without Studio's algorithms · {why}");
+                let effect = if key == OptionKey::MonotonicTop { "Rectilinear" } else { "No effect" };
+                let note = format!("{effect} without Studio's algorithms · {why}");
                 g = g.child(hint(note).text_color(rgb(WARN)));
             }
         }

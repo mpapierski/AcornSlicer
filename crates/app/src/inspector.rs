@@ -3,8 +3,9 @@
 use crate::{Slicer, widgets::*};
 use gpui::{Context, Div, FontWeight, div, prelude::*, rgb};
 use slicer::{Action, Branch, Dependency, Direction, Event, Fingerprint, LayerId, Report};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashMap;
 use viewport::Feature;
+mod causes;
 mod gcode;
 mod graph;
 mod procedures;
@@ -247,27 +248,6 @@ fn digest(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Fingerprint {
     output(r, b, f, id).map_or_else(|| Fingerprint::of(&()), |(hash, _)| hash)
 }
 
-/// The object of each stage that reads only one of them.
-fn owners(r: &Report) -> HashMap<u64, mesh::ObjectId> {
-    let mut nodes = BTreeMap::new();
-    let mut open: Vec<&slicer::Node> = r.run.events.values().map(|e| &*e.node).collect();
-    while let Some(node) = open.pop() {
-        if nodes.insert(node.id, node).is_none() {
-            open.extend(node.inputs.iter().map(|input| &**input));
-        }
-    }
-    let cuts = r.plan.branches.iter().map(|b| (b.cut.node.id, vec![b.id]));
-    let mut objects: HashMap<u64, Vec<mesh::ObjectId>> = cuts.collect();
-    // By their numbers, inputs come before what reads them.
-    for (id, node) in nodes {
-        let mut all: Vec<_> = node.inputs.iter().flat_map(|input| objects[&input.id].clone()).collect();
-        all.sort_unstable();
-        all.dedup();
-        objects.entry(id).or_insert(all);
-    }
-    objects.into_iter().filter_map(|(id, all)| Some((id, *all.first().filter(|_| all.len() == 1)?))).collect()
-}
-
 /// Labels are unique only among settings of one group.
 fn setting_name(key: profiles::OptionKey) -> String {
     use crate::options::{OptionEditor, OptionGroup::*};
@@ -285,12 +265,7 @@ fn setting_name(key: profiles::OptionKey) -> String {
 pub(super) struct Previous {
     branches: HashMap<mesh::ObjectId, PriorBranch>,
     procedures: procedures::History,
-    /// Whether Studio's algorithms made the paths.
-    studio: bool,
-    /// The settings that differ in the next preview, for any of the objects.
-    edited: Vec<profiles::OptionKey>,
-    /// Stages of the next preview that ran on something new for a layer of their object.
-    fresh: HashSet<u64>,
+    causes: causes::Causes,
 }
 struct PriorBranch {
     options: profiles::PrintOptions,
@@ -305,7 +280,7 @@ impl Previous {
         };
         let mut out = Self {
             procedures: procedures::History::capture(r),
-            studio: r.plan.studio.is_some(),
+            causes: causes::Causes::new(r, next),
             ..Self::default()
         };
         for b in &r.plan.branches {
@@ -318,46 +293,7 @@ impl Previous {
             };
             out.branches.insert(b.id, prior);
         }
-        let options = |b: &Branch| Some((out.branches.get(&b.id)?.options, next.options(b)));
-        let options: Vec<_> = next.plan.branches.iter().filter_map(options).collect();
-        let edited = |key: &profiles::OptionKey| options.iter().any(|(a, b)| key.get(a) != key.get(b));
-        out.edited = profiles::OptionKey::ALL.into_iter().filter(edited).collect();
-        // A key covers the algorithm of a run, its settings and its input.
-        let runs = |r: &Report| -> Vec<_> {
-            let owners = owners(r);
-            let of = |node| owners.get(&node).copied();
-            r.run.events.iter().map(|(run, e)| (run.node, (of(run.node), run.layer, e.key))).collect()
-        };
-        let known: HashSet<_> = runs(r).into_iter().map(|(_, run)| run).collect();
-        out.fresh = runs(next).into_iter().filter(|(_, run)| !known.contains(run)).map(|run| run.0).collect();
         out
-    }
-
-    /// The edited settings behind a changed output, or else the first stage that differs.
-    fn cause(&self, r: &Report, b: &Branch, f: Feature) -> (Vec<String>, &'static str) {
-        let from = match f {
-            Feature::Walls => &b.walls.node,
-            _ => f.regions(b).map_or_else(|| node(b, f), |p| &p.node),
-        };
-        // The stage that made the output differs in any case. Projections have no runs.
-        let (mut open, mut seen) = (vec![(from, true)], HashSet::new());
-        let (mut read, mut first) = (HashSet::new(), from);
-        while let Some((node, made_it)) = open.pop() {
-            let ran = r.run.stats(node).logical > 0;
-            if !seen.insert(node.id) || (ran && !made_it && !self.fresh.contains(&node.id)) {
-                continue;
-            }
-            // A stage has a higher number than its inputs.
-            if ran && node.id < first.id {
-                first = node;
-            }
-            for layer in [0, 1] {
-                read.extend(r.plan.setting_inputs(node, LayerId(layer)).numeric);
-            }
-            open.extend(node.inputs.iter().map(|input| (&**input, made_it && !ran)));
-        }
-        let edited = self.edited.iter().filter(|key| read.contains(key));
-        (edited.map(|&key| setting_name(key)).collect(), first.name)
     }
 
     /// The digest of the output in the previous preview, and why it differs now.
@@ -367,18 +303,14 @@ impl Previous {
         if digest(r, b, f, id) == hash {
             return Some((hash, input().unwrap_or_else(|| "None".into())));
         }
-        if self.studio != r.plan.studio.is_some() {
-            return Some((hash, "Studio's path order".into()));
-        }
-        let (settings, stage) = self.cause(r, b, f);
-        // Another profile can edit most of them.
-        let edited = || match settings.len() {
-            0 => None,
-            1..=3 => Some(settings.join(", ")),
-            n => Some(format!("{} and {} more", settings[..2].join(", "), n - 2)),
+        let causes::Names { settings, other, of_order } = self.causes.names(b.id, f, id);
+        let reason = match (settings, other) {
+            _ if !b.is_native() && !of_order && input().is_some() => input(),
+            (Some(settings), Some(other)) => Some(format!("{settings}, {other}")),
+            (None, other) if !of_order => input().or(other),
+            (settings, other) => settings.or(other),
         };
-        let reason = if b.is_native() { edited().or_else(input) } else { input().or_else(edited) };
-        Some((hash, reason.unwrap_or_else(|| stage.into())))
+        Some((hash, reason.unwrap_or_else(|| "None".into())))
     }
 
     /// Which direct input of an output changed.
@@ -1169,8 +1101,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: &Previous)
         Feature::BridgeRim => "Sparse area and solid fill",
         Feature::SubTop => "Monotonic turns in solid continuity",
         Feature::BandInterior => "Narrow strokes",
-        Feature::NarrowArea if b.solids.bands.is_some() => "Narrow strokes and remaining skins",
-        Feature::NarrowArea => "Solid strokes and remaining skins",
+        Feature::NarrowArea => "Narrow strokes and remaining skins",
         Feature::NarrowStrokes => "Solid strokes",
         Feature::BottomRows => "Monotonic bottom turns",
         Feature::Concentric if r.plan.planning.routing == slicer::Routing::Studio => {

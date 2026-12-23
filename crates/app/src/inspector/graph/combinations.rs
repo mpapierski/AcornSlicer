@@ -1,6 +1,6 @@
 //! What a preview has to show depends on the options, and what the inspector says about it on
 //! those of the preview before it. Go through both without a display.
-use super::super::{Previous, detail, obstacle_text, output, setting_sources, stage_detail};
+use super::super::{Previous, detail, digest, obstacle_text, output, setting_name, setting_sources, stage_detail};
 use super::*;
 use profiles::{OptionKey, PrintOptions};
 use slicer::Overrides;
@@ -250,10 +250,69 @@ fn a_change_with_studio_names_the_edited_setting() {
     assert_eq!(reasons(&now, Feature::Infill), ["Sparse width, Infill direction"]);
     let now = after(&[(InfillConnectionLength, 0.)]);
     assert!(now.plan.studio.is_none());
-    assert_eq!(reasons(&now, Feature::Infill), ["Studio's path order"]);
+    assert_eq!(reasons(&now, Feature::Infill), ["Max infill turn, Studio's path order (Max infill turn is not Auto)"]);
+    let contours = after(&[(LayerHeight, 0.16), (InfillConnectionLength, 0.)]);
+    assert_eq!(reasons(&contours, Feature::Contours), ["Layer height"]);
     let obstacle = now.plan.obstacle.unwrap();
     let mut plate = plate;
     assert_eq!(obstacle_text(obstacle, &plate), "Max infill turn is not Auto");
     plate.duplicate(obstacle.object).unwrap();
     assert_eq!(obstacle_text(obstacle, &plate), "Max infill turn is not Auto (bench)");
+}
+
+#[test]
+fn reasons_name_every_edit_that_changes_an_output_of_the_object() {
+    use OptionKey::*;
+    let (engine, mut plate, base) = (slicer::Slicer::default(), bench(), standard());
+    let before = slice(&engine, &plate, &base, &Local::new());
+    // Some turn a stage off, so that only the preview before reads the setting.
+    let edits = [
+        (ElephantFoot, 0.),
+        (FirstWidth, 0.),
+        (FirstFillWidth, 0.6),
+        (TopWidth, 0.5),
+        (Walls, 3.),
+        (SparsePattern, 2.),
+        (InfillDirection, 45.),
+        (WallResolution, 0.05),
+    ];
+    let after = |edits: &[(OptionKey, f32)]| {
+        let mut o = base;
+        edits.iter().for_each(|&(key, value)| key.set(&mut o, value));
+        slice(&engine, &plate, &o, &Local::new())
+    };
+    let alone = edits.map(|edit| after(&[edit]));
+    let of = |r: &Report, f, id| digest(r, &r.plan.branches[0], f, LayerId(id));
+    for i in 0..edits.len() {
+        for j in 0..i {
+            let now = after(&[edits[i], edits[j]]);
+            let previous = Previous::capture(Some(&before), &now);
+            for f in Feature::ALL {
+                for id in 0..now.layers.len() {
+                    let output = of(&now, f, id);
+                    if output == of(&before, f, id) {
+                        continue;
+                    }
+                    let reason = previous.compare(&now, &now.plan.branches[0], f, LayerId(id)).unwrap().1;
+                    for (edit, other) in [(i, j), (j, i)] {
+                        let name = setting_name(edits[edit].0);
+                        let matters = output != of(&alone[other], f, id);
+                        let what = || format!("{f:?} on layer {} after {:?}: {reason}", id + 1, [edits[i], edits[j]]);
+                        assert!(!matters || reason.contains(&name), "{}", what());
+                    }
+                }
+            }
+        }
+    }
+
+    let first = plate.objects()[0].id;
+    let second = plate.duplicate(first).unwrap();
+    let before = slice(&engine, &plate, &base, &Local::new());
+    let mut o = base;
+    SparsePattern.set(&mut o, 2.);
+    let more_walls = Overrides { walls: Some(3), ..Default::default() };
+    let now = slice(&engine, &plate, &o, &[(second, more_walls)].into());
+    let previous = Previous::capture(Some(&before), &now);
+    let reason = |i: usize| previous.compare(&now, &now.plan.branches[i], Feature::Infill, LayerId(5)).unwrap().1;
+    assert_eq!([reason(0), reason(1)], ["Infill pattern", "Wall loops, Infill pattern"]);
 }

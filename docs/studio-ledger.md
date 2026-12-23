@@ -156,9 +156,9 @@ slice closing radius of 0 and a wall resolution of 1 µm or less.
 `Obstacle::in_settings()` in `crates/slicer/src/native.rs` decides that. The
 plan keeps the first object and setting in the way, and **Slices** names them.
 
-The infill pattern and direction, monotonic tops, the width of tops and of the
-first fill, and brims then have no effect. The app says so below these
-settings.
+The infill pattern and direction, the width of tops and of the first fill, and
+brims then have no effect, and **Monotonic** tops are rectilinear. Monotonic
+lines are ours as well. The app says so below these settings.
 
 Settings that the ports do not cover, such as other seams, keep our own
 algorithms for the whole plate.
