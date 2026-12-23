@@ -40,6 +40,10 @@ mod exceptions;
 /// and then drops the results that were not used for the longest time.
 const CACHE_BYTES: usize = 3 << 30;
 
+/// More uses of stages than the cache has room for. The thinnest layers give a tall part
+/// hundreds of thousands, while the largest one of the corpus has 23,000.
+const TOO_MANY_RUNS: usize = 150_000;
+
 /// Settings and what they are multiplied by, or their new value if they are zero.
 const EDITS: [(OptionKey, f32); 22] = [
     (OptionKey::WallSpeed, 0.75),
@@ -393,7 +397,13 @@ impl Case<'_> {
                     // Some values are not possible, others leave Studio's algorithms.
                     let cold = self.cold(plate, &options).ok().filter(Trace::is_native);
                     let Some(cold) = cold else { continue };
-                    let warm = self.warm(format!("{key:?} {from} → {to}"), plate, &options, cold)?;
+                    let what = format!("{key:?} {from} → {to}");
+                    let runs = cold.stages.len();
+                    if runs > TOO_MANY_RUNS {
+                        println!("  {what:<30} not checked, the cache has no room for {runs} runs");
+                        continue;
+                    }
+                    let warm = self.warm(what, plate, &options, cold)?;
                     self.row(&first, &warm, Some(key));
                     self.undo(&warm.what, plate, &first)?;
                 }

@@ -122,6 +122,10 @@ and to travel on the first layer with an acceleration of 0. 23 of the edits have
 infill of another pattern, density or direction. Those are equal for all 107
 parts of the corpus, too.
 
+75 random combinations of such edits were compared on six parts and two plates
+each, every time other ones of the sets above. 74 are equal, byte for byte, and
+our checks refuse the other one, again for SUNLU Wood PLA.
+
 One thing differs on purpose: most of Studio's processes have a grid at 45° for
 sparse infill, and the fixtures were made with lines along the axes. The import
 turns exactly this pair into those lines, and the comparison gives them to Studio
@@ -143,8 +147,7 @@ the way to it, is inside the label of its object.
 
 **160 of 160 random plates are equal, byte for byte.** Each has two to five small
 parts at random places: 60 plates have parts of the corpus, and 100 parts of all
-the sets above. Two more plates are equal with the same 597 of the 601 settings,
-and with 40 random combinations of them.
+the sets above. Two more plates are equal with the same 597 of the 601 settings.
 
 The places are given, because Studio's arranger is
 [ported for a single part only](studio-ledger.md#differences-that-remain).
@@ -287,7 +290,10 @@ so that it holds two edits of the largest part.
 With `--every-setting` the tool changes each number among the settings
 instead, to another value and to zero. It starts from the standard
 configuration, 0% infill, gyroids at 45°, no top layers, no hops and no default
-acceleration.
+acceleration. These are almost 1,000 edits for each part, and hours for a large
+one. So we ran it for 28 small parts, 24 of them from the corpus, and all of
+them keep the promises. A layer height of 0 gives a tall part more layers than
+this cache can hold, so the tool names that edit and leaves it out.
 
 `crates/slicer/tests/studio/architecture.rs` makes these checks on a small
 part, without the fresh process and the mesh edit.
