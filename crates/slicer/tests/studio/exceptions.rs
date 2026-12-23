@@ -17,7 +17,10 @@ const PART_OF_THE_WORK: [(&str, &[OptionKey]); 13] = [
     ("External walls", &[ThinWalls, WallResolution]),
     (
         "Classic walls",
-        &[Walls, SingleTopWall, GapSpeed, OverhangWallSpeed, Infill, WallResolution],
+        &[
+            Walls, SingleFirstWall, SingleTopWall, GapSpeed, OverhangWallSpeed, Infill,
+            WallResolution,
+        ],
     ),
     ("Open tops", &[TopAreaThreshold]),
     ("Inside walls", &[GapFilter, InfillOverlap, WallResolution]),

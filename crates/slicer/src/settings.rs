@@ -294,7 +294,7 @@ impl OptionKey {
             Self::AutoBrim => u8::from(o.planning.brim.auto).into(),
             Self::BrimGap => o.planning.brim.gap_um as f32 / 1000.,
             Self::SupportSpeed => o.planning.brim.support_mm_s.mm_s() as f32,
-            Self::RaftGap => o.planning.raft_gap_um as f32 / 1000.,
+            Self::RaftGap => (f64::from(o.planning.raft_gap_nm) / 1e6) as f32,
             Self::InfillConnectionLength => match o.strength.infill_connections {
                 InfillConnections::Studio => -1.,
                 InfillConnections::Separate => 0.,
@@ -494,7 +494,7 @@ impl OptionKey {
             Self::AutoBrim => o.planning.brim.auto = v != 0.,
             Self::BrimGap => o.planning.brim.gap_um = (v * 1000.).round() as u32,
             Self::SupportSpeed => o.planning.brim.support_mm_s = speed(v),
-            Self::RaftGap => o.planning.raft_gap_um = (v * 1000.).round() as i32,
+            Self::RaftGap => o.planning.raft_gap_nm = (f64::from(v) * 1e6).round() as i32,
             Self::SeamGap => o.planning.seam_gap_um = (v * 1000.).round() as u32,
             Self::SliceClosingRadius => {
                 o.planning.slice_closing_radius_um = (v * 1000.).round() as u32

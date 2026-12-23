@@ -387,6 +387,7 @@ impl Stage for Cooling {
     type Input = (Artifact<Vec<LayerTime>>, Artifact<Vec<LayerFan>>);
     type Output = CoolingPlan;
     const NAME: &'static str = "Cooling";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         let fan = self.fan.map(|fan| fan.description());
         let auxiliary = self.auxiliary.map(|aux| {

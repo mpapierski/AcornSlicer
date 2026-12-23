@@ -448,11 +448,39 @@ fn the_first_layer_with_contours_is_the_first_of_the_object() {
         "; Z_HEIGHT: 4.6", "G1 F3000", "M106 S255", "M106 P2 S178",
         "; FEATURE: Inner wall", "; LINE_WIDTH: 0.45", "G1 F2246", "; FEATURE: Outer wall", "; LINE_WIDTH: 0.42",
     ];
-    let ours = beginning(&plate, |planning| planning.raft_gap_um = 100);
+    let ours = beginning(&plate, |planning| planning.raft_gap_nm = 100_000);
     assert_eq!(ours[..theirs.len()], theirs);
     // Without a gap to a raft it is solid infill. The gap can be rounded to whole layers.
-    for (gap, feed) in [(0, "G1 F12276.394"), (-99, "G1 F12276.394"), (-100, "G1 F3000")] {
-        assert_eq!(beginning(&plate, |planning| planning.raft_gap_um = gap)[16], feed);
+    for (gap, feed) in [(0, "G1 F12276.394"), (-99_900, "G1 F12276.394"), (-100_000, "G1 F3000")] {
+        assert_eq!(beginning(&plate, |planning| planning.raft_gap_nm = gap)[16], feed);
+    }
+}
+
+/// On the way to a first path above the bed the nozzle gets another temperature, for which Studio
+/// does not wait. It has to be as hot as the first layer wants it before that.
+#[test]
+fn a_print_that_starts_above_the_bed_waits_for_the_heaters() {
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("torn", torn()).unwrap();
+    let moves = "G1 X20 Y20 F9000\nG1 X30 Y20 F9000\n".repeat(200);
+    let start = |heat: &str| {
+        let engine = Slicer::default();
+        let mut procedures = prints::templates(true);
+        let start = &mut procedures.hooks[0];
+        let source = start.source.replace("M109 S220\n", &heat.replace("..", &moves));
+        *start = Procedure::new("machine_start_gcode", "Test", source);
+        let plan = plan_with_templates(&engine, &plate, standard(), true, |planning| {
+            planning.job.thermal.nozzle_c = 210;
+        });
+        let plan = plan.with_procedures(procedures).with_replay();
+        let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
+        let checks = r.checks().unwrap();
+        let errors = checks.issues.iter().filter(|issue| issue.severity == slicer::replay::Severity::Error);
+        errors.map(|issue| issue.message.to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(start("M109 S220\n..G90\n"), [""; 0]);
+    for heat in ["M109 S140\n..M104 S220\n", "M109 S140\n..", "M104 S220\n.."] {
+        assert_eq!(start(heat), ["Missing startup temperature wait"], "{heat}");
     }
 }
 

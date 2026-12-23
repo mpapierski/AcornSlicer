@@ -258,7 +258,7 @@ difference:
 | Footprint | first layer height, elephant foot | how much of the first layer is wide enough to shrink |
 | External walls | thin walls, wall resolution | whether an island has thin parts, or points to remove |
 | Open tops | area threshold | whether the layer above leaves something open |
-| Classic walls | number of walls, single walls on top, speed of gap fill and of overhangs, infill, wall resolution | whether another wall fits, and whether walls overhang or leave gaps |
+| Classic walls | number of walls, single walls on the first layer and on top, speed of gap fill and of overhangs, infill, wall resolution | whether another wall fits, and whether walls overhang or leave gaps |
 | Inside walls | shortest gap fill, infill overlap, wall resolution | whether a short gap would get a line, and whether the area for infill has room for the overlap |
 | Arc fitting | wall resolution | whether other points make other arcs |
 | Surface types | top and bottom layers | whether the layer has such surfaces, once there are shells or none |

@@ -2266,7 +2266,7 @@ impl Slicer {
             // The last only moves the nozzle.
             reads.bind(&pace.stage, &speeds[..speeds.len() - 1]);
             reads.also(&pace.stage, &[RaftGap]);
-            if planning.raft_gap_um < 0 {
+            if planning.raft_gap_nm < 0 {
                 reads.also(&pace.stage, &[LayerHeight]);
             }
             let mut keys = vec![SlowShortLayers, Diameter, Multiplier];

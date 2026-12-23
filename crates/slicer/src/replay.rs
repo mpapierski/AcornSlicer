@@ -49,6 +49,14 @@ pub struct ReplayPlan {
     pub check: Port<Checks>,
 }
 
+/// The target of a heater and whether the printer waited for it.
+fn heating(state: &State, heater: Heater) -> (Option<f64>, bool) {
+    match heater {
+        Heater::Nozzle => (state.nozzle, state.nozzle_wait),
+        Heater::Bed => (state.bed, state.bed_wait),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section {
     Body,
@@ -733,11 +741,7 @@ impl Check {
                 celsius,
                 wait,
             } => {
-                let (target, waited) = if heater == Heater::Nozzle {
-                    (end.nozzle, end.nozzle_wait)
-                } else {
-                    (end.bed, end.bed_wait)
-                };
+                let (target, waited) = heating(end, heater);
                 target == Some(f64::from(celsius)) && (!wait || waited)
             }
             // The way to the first path has several parts.
@@ -778,7 +782,7 @@ impl Stage for Check {
     );
     type Output = Checks;
     const NAME: &'static str = "Check moves";
-    const VERSION: u32 = 8;
+    const VERSION: u32 = 9;
     fn settings(&self) -> String {
         "Body positions, feed, filament, progress and lifecycle transitions".into()
     }
@@ -809,8 +813,8 @@ impl Stage for Check {
         }
         let mut expected_at = job.body.start.map(|p| self.machine(p));
         let mut targets = [None; 2];
-        // Heaters that were waited for, and those that change after that before the first path.
-        let (mut waited, mut late) = ([false; 2], [false; 2]);
+        // Whether the heaters that change on the way to the first path were ready before that.
+        let mut warmed = [None; 2];
         let mut events = job.events.iter().enumerate().peekable();
         let mut seen = vec![false; job.events.len()];
         let mut fan = None;
@@ -853,9 +857,20 @@ impl Stage for Check {
             }
             let section = section(code, line);
             let state = &block.before;
-            if out.checked_commands == 0 {
-                waited[0] |= state.nozzle_wait;
-                waited[1] |= state.bed_wait;
+            if let Section::Event(i) = section
+                && out.checked_commands == 0
+                && job.events[i].phase == JobPhase::Layer
+                && let JobAction::Temperature { heater, .. } = job.events[i].action
+            {
+                let planned = job.events[..i].iter().rev().find_map(|event| match event.action {
+                    JobAction::Temperature { heater: other, celsius, .. } if other == heater => {
+                        Some(f64::from(celsius))
+                    }
+                    _ => None,
+                });
+                let (target, waited) = heating(state, heater);
+                warmed[usize::from(heater == Heater::Bed)]
+                    .get_or_insert(waited && planned.is_some() && target == planned);
             }
             if let Section::Hook(call) = section
                 && call.kind.is_of_layer()
@@ -1029,8 +1044,7 @@ impl Stage for Check {
                         auxiliary = if kept { state.fans[2] } else { Some((percent * 255 / 100) as u8) };
                     }
                     if let JobAction::Temperature { heater, celsius, .. } = event.action {
-                        let i = usize::from(heater == Heater::Bed);
-                        (targets[i], late[i]) = (Some(f64::from(celsius)), event.phase == JobPhase::Layer);
+                        targets[usize::from(heater == Heater::Bed)] = Some(f64::from(celsius));
                     }
                 }
                 if out.checked_commands == 0 {
@@ -1046,7 +1060,7 @@ impl Stage for Check {
                     if !state.homed.iter().all(|v| *v) {
                         out.note(line, Severity::Error, "Missing startup homing (G28)");
                     }
-                    let ready = |i: usize, now| now || (late[i] && waited[i]);
+                    let ready = |i: usize, now: bool| warmed[i].unwrap_or(now);
                     let bed = targets[1].is_some_and(|t| t > 0.);
                     if !ready(0, state.nozzle_wait) || (bed && !ready(1, state.bed_wait)) {
                         out.note(line, Severity::Error, "Missing startup temperature wait");

@@ -413,7 +413,7 @@ impl Registry {
                 loop_direction: p.loop_direction,
                 seam_placement_away_from_overhangs: p.seam_placement_away_from_overhangs,
                 seam_gap_um,
-                raft_gap_um: p.raft_gap_um,
+                raft_gap_nm: p.raft_gap_nm,
                 machine: MachineSettings {
                     speed: SpeedSettings {
                         wall_mm_s: v.wall_mm_s,

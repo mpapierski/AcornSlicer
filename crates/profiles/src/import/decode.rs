@@ -1081,11 +1081,12 @@ impl Reader<'_> {
         };
         let supports = if studio { Speed::new(80) } else { Speed::ZERO };
         p.brim.support_mm_s = self.speed("support_speed", 0)?.unwrap_or(supports);
-        // Studio has no gap to a raft either if there is none to supports.
-        let soluble = self.number("support_top_z_distance", 0, 1000.)? == Some(0);
-        let gap = self.number("raft_contact_distance", 0, 1000.)?.unwrap_or(if studio { 100 } else { 0 });
+        // Studio has no gap to a raft either if there is none to supports. It takes any number.
+        let mut distance = |key| self.optional_setting(key, 0, |mm: &f64| mm.is_finite()).map(|mm| mm.value);
+        let soluble = distance("support_top_z_distance") == Some(0.);
+        let gap = distance("raft_contact_distance").unwrap_or(if studio { 0.1 } else { 0. });
         let free = self.flag("independent_support_layer_height").unwrap_or(true);
-        p.raft_gap_um = match i32::try_from(gap).map_err(|_| "Invalid raft_contact_distance")? {
+        p.raft_gap_nm = match (gap.max(0.) * 1e6).round() as i32 {
             _ if soluble => 0,
             gap if free => gap,
             gap => -gap,

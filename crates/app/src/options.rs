@@ -106,7 +106,7 @@ impl OptionEditor for OptionKey {
             }
             Self::InfillOverlap => field("Infill/wall overlap", "%", 1., 0., 50., 0),
             Self::WallResolution => field("Wall resolution (0 = off)", "mm", 0.001, 0., 0.1, 3),
-            Self::RaftGap => field("Gap to a raft (below 0 = whole layers)", "mm", 0.05, -10., 10., 3),
+            Self::RaftGap => field("Gap to a raft (below 0 = whole layers)", "mm", 0.05, -10., 10., 4),
             Self::SeamGap => field("Wall seam gap (0 = closed)", "mm", 0.005, 0., 1., 3),
             Self::LineWidth => field("Base line width (Auto lift)", "mm", 0.01, 0., 3., 3),
             Self::OuterWidth => field("Outer wall width", "mm", 0.01, 0.05, 3., 3),
