@@ -30,6 +30,8 @@ makes the comparison.
 | `FillGrid`, `FillGyroid`, `connect_infill`, `EdgeGrid` | `studio/fill/{grid,gyroid,connect}.rs`, `studio/edge_grid.rs` | [other settings](studio-parity.md#other-settings) |
 | `SeamPlacer`: visibility, candidates, alignment, placement | `studio/seam.rs` | 8,533 of 8,533 |
 | `process_layer`, `extrude_loop`, `extrude_infill`: order | `studio/order.rs` | 8,533 of 8,533 |
+| `chain_print_object_instances` | `slicer/src/native/route.rs` | [several parts](studio-parity.md#several-parts) |
+| `set_object_info`, `get_labeled_id`: `M624`, `M625`, `M639` | `studio/labels.rs`, `studio/motion.rs` | [several parts](studio-parity.md#several-parts) |
 | `travel_to`, `needs_retraction`, `retract`, `Wipe`, lifts | `studio/motion.rs` | 8,524 of 8,524 |
 | `_extrude`: speeds, `smooth_speed_discontinuity_area` | `studio/speed.rs` | 8,524 of 8,524 |
 | `CoolingBuffer` | `studio/cooling.rs` | 8,524 of 8,524 |
@@ -55,7 +57,8 @@ file again.
   run. Ours is always the same, and equal to `studio-defined`. The installed
   Studio and `studio-oracle` can differ in 20 of the 4,136 fills.
 - **Time-lapse.** Studio always writes the printer's hook for it. We do only
-  with **Time-lapse** on, which the X1C export refuses.
+  with **Time-lapse** on, which the X1C export refuses. On a plate with several
+  parts Studio's labels around the hook are always there.
 - **Turned parts.** If the outline of a part, made 1 mm wider all around, is
   more than 2 mm longer than the bed, Studio also tries the part turned, with
   the smallest box around it upright. It keeps that if the part then comes
@@ -74,11 +77,16 @@ file again.
 - **Sums of layer heights.** Studio interpolates each height along a profile,
   which can change the last bit of a `print_z` if the first layer has another
   height than the rest. No printed digit shows it.
-- **Several parts.** Studio's arranger is ported for one part on a rectangular
-  bed that starts at 0, in a print by layers. Missing are round and polygonal
-  beds, the smaller bed of a print by objects, with a skirt or with supports,
-  `best_object_pos`, and the turning of long parts for a printer that moves
-  the bed in Y. More parts go on our own grid.
+- **Places of several parts.** Studio's arranger is ported for one part on a
+  rectangular bed that starts at 0, in a print by layers. Missing are round and
+  polygonal beds, the smaller bed of a print by objects, with a skirt or with
+  supports, `best_object_pos`, and the turning of long parts for a printer that
+  moves the bed in Y. More parts go on our own grid. At the same places they
+  [print as in Studio](studio-parity.md#several-parts).
+- **Numbers of labels.** Studio counts everything that a session creates and
+  labels an object with the count. Ours are the numbers that its command line
+  gives to the same files, each an object of its own. In a window of Studio they
+  depend on what it did before.
 - **Stock infill.** Most processes that come with Studio have a grid at 45°.
   We import that pair as lines along the axes, which is what the fixtures have.
   **Infill pattern** and **Infill direction** give Studio's own. Any other

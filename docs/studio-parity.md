@@ -134,6 +134,21 @@ Settings without a port are not part of this. The import
 [names](studio-ledger.md#not-ported) those that change what Studio prints, and
 the numbers that it has to round.
 
+### Several parts
+
+On a plate with more parts, printed by layer, Studio finds a new order for the
+objects of each layer. It also labels them, so that the printer can leave out one
+that failed. We do the same, and **Check labels** makes sure that every path, and
+the way to it, is inside the label of its object.
+
+**160 of 160 random plates are equal, byte for byte.** Each has two to five small
+parts at random places: 60 plates have parts of the corpus, and 100 parts of all
+the sets above. Two more plates are equal with the same 503 of the 507 settings,
+and with 40 random combinations of them.
+
+The places are given, because Studio's arranger is
+[ported for a single part only](studio-ledger.md#differences-that-remain).
+
 ### Check it
 
 ```sh
@@ -173,15 +188,25 @@ cargo run --release -p profiles --example studio_parity -- CORPUS --settings STU
 compares combinations of two to seven random settings in place of those edits.
 What Studio refuses to slice is counted apart.
 
+```sh
+scripts/random-studio-plates.py CORPUS SEED COUNT > FILE
+cargo run --release -p profiles --example studio_parity -- CORPUS --settings STUDIO_DEFINED --only Corpus --plates FILE
+```
+
+compares [plates of two to five parts](#several-parts). A line of the file has
+the names of the parts and where the origin of each goes:
+`joint@80.5,120 shelf@140,120.25`. With `--edits` each plate is also printed with
+those settings.
+
 `scripts/compare-studio-templates.py DIR` compares only the lines that the
 printer's G-code templates give, in the listings that `--write DIR` saved. It
 expects all 221,627 of them to be the same and leaves out the progress of the
 time estimator.
 
-`crates/slicer/tests/studio.rs` slices three small parts of our own and
-expects what Studio wrote for them. For two of them, with short templates,
-that is the whole executable block. One also has the sparse infill of a grid and
-of gyroids.
+`crates/slicer/tests/studio.rs` slices three small parts of our own and a plate
+with three objects, and expects what Studio wrote for them. For two of the parts
+and the plate, with short templates, that is the whole executable block. One also
+has the sparse infill of a grid and of gyroids.
 
 `crates/studio/examples/parity.rs` gives each algorithm the state that
 Studio had and compares the results bit by bit. It reads the dumps that

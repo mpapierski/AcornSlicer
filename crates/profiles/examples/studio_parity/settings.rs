@@ -4,9 +4,10 @@
 //! Needs `studio-defined`, see `crates/studio/oracle/README.md`. The parts are those of the
 //! slicer's tests, or cases of the corpus. Each is sliced with every process and material for
 //! the X1 Carbon, and with the edits in `settings.txt`: of our options, or of Studio's presets
-//! to import.
-use super::{Result, executable, plate, read, registry, slice};
-use profiles::{BedSurface, Id, Job, OptionKey, Registry};
+//! to import. A plate can have several parts at given places instead.
+use super::{Result, executable, mesh, read, registry, slice};
+use mesh::Plate;
+use profiles::{BedSurface, Id, Job, OptionKey, Registry, Resolved};
 use serde_json::{Value, json};
 use slicer::replay::Severity;
 use slicer::{HopStrategy, Slicer};
@@ -285,12 +286,48 @@ impl Variation {
     }
 }
 
+/// What is on the bed.
+struct Bed {
+    name: String,
+    /// Each part where Studio has the origin of its file. A single one can be without a place.
+    parts: Vec<(PathBuf, Option<[f64; 2]>)>,
+}
+
+impl Bed {
+    /// A line like `joint@80.5,120 shelf@140,120.25`.
+    fn read(line: &str, find: impl Fn(&str) -> PathBuf) -> Result<Self> {
+        let part = |text: &str| {
+            let place = text.split_once('@').and_then(|(name, at)| {
+                let (x, y) = at.split_once(',')?;
+                Some((find(name), Some([x.parse().ok()?, y.parse().ok()?])))
+            });
+            place.ok_or(format!("No place for {text}"))
+        };
+        Ok(Self { name: line.into(), parts: line.split_whitespace().map(part).collect::<Result<_>>()? })
+    }
+
+    fn plate(&self, resolved: &Resolved) -> Result<Plate> {
+        let mut plate = Plate::default();
+        resolved.update_plate(&mut plate);
+        let add = |(part, _): &(PathBuf, _)| Ok(plate.add("part", mesh(part)?).ok_or("Empty mesh")?);
+        let ids = self.parts.iter().map(add).collect::<Result<Vec<_>>>()?;
+        for (id, (_, place)) in ids.into_iter().zip(&self.parts) {
+            if let (Some(object), Some(place)) = (plate.get_mut(id), place) {
+                object.offset[..2].copy_from_slice(place);
+            }
+        }
+        Ok(plate)
+    }
+}
+
 pub struct Sweep<'a> {
     pub corpus: &'a Path,
     /// `studio-defined`
     pub studio: &'a Path,
     /// Cases of the corpus in place of the parts of the slicer's tests.
     pub parts: Option<&'a str>,
+    /// Or plates with parts of both.
+    pub plates: Option<&'a Path>,
     pub only: Option<&'a str>,
     /// Edits in place of all the presets and those of `settings.txt`.
     pub edits: Option<&'a Path>,
@@ -323,10 +360,26 @@ impl Sweep<'_> {
         Ok(out)
     }
 
+    fn beds(&self) -> Result<Vec<Bed>> {
+        let case = |name: &str| self.corpus.join("cases").join(name).join("part.stl");
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("../slicer/tests/studio");
+        let own = |name: &str| tests.join(name).with_extension("stl");
+        if let Some(path) = self.plates {
+            let find = |name: &str| Some(own(name)).filter(|part| part.exists()).unwrap_or_else(|| case(name));
+            let text = String::from_utf8_lossy(&read(path)?).into_owned();
+            return text.lines().map(|line| Bed::read(line, find)).collect();
+        }
+        let one = |name: &str, part| Bed { name: name.into(), parts: vec![(part, None)] };
+        Ok(match self.parts {
+            Some(names) => names.split(',').map(|name| one(name, case(name))).collect(),
+            None => ["joint", "sparse", "shelf", "collar", "plate"].map(|name| one(name, own(name))).into(),
+        })
+    }
+
     /// What is different, if anything.
-    fn compare(&self, registry: &Registry, listing: &Path, v: &Variation, part: &Path, out: &Path) -> Result<Vec<String>> {
+    fn compare(&self, registry: &Registry, listing: &Path, v: &Variation, bed: &Bed, out: &Path) -> Result<Vec<String>> {
         let resolved = registry.resolve(&v.job(registry)?)?;
-        let report = slice(&Slicer::default(), &plate(&resolved, part)?, &resolved, &resolved.options)?;
+        let report = slice(&Slicer::default(), &bed.plate(&resolved)?, &resolved, &resolved.options)?;
         let refusals = &report.gcode.diagnostics;
         if !refusals.is_empty() {
             return Ok(vec![format!("{REFUSED}{}", refusals.join(" · "))]);
@@ -343,12 +396,16 @@ impl Sweep<'_> {
             problems.push(format!("{} at line {} ×{}: `{line}`", issue.message, issue.line + 1, issue.count));
         }
         let gcode = out.with_extension("gcode");
-        let run = Command::new(self.studio)
-            .args(["--config".as_ref(), listing.as_os_str(), "--gcode".as_ref(), gcode.as_os_str()])
-            .args(["--threads", "1"])
-            .arg(part)
-            .output()
-            .map_err(|e| format!("{} · {e}", self.studio.display()))?;
+        let mut run = Command::new(self.studio);
+        run.args(["--config".as_ref(), listing.as_os_str(), "--gcode".as_ref(), gcode.as_os_str()]);
+        run.args(["--threads", "1"]);
+        for (part, place) in &bed.parts {
+            run.arg(part);
+            if let Some([x, y]) = place {
+                run.args(["--offset", &format!("{x},{y}")]);
+            }
+        }
+        let run = run.output().map_err(|e| format!("{} · {e}", self.studio.display()))?;
         if !run.status.success() {
             let error = String::from_utf8_lossy(&run.stderr).lines().last().unwrap_or_default().to_owned();
             return Err(format!("{UNPRINTABLE}{error}"));
@@ -374,17 +431,13 @@ impl Sweep<'_> {
         let manifest = Vendor::edited(&super::manifest(), &imported, &presets)?;
         let (registry, vendor) = (registry(&manifest)?, Vendor::load(&manifest)?);
         fs::remove_dir_all(&presets).map_err(|e| e.to_string())?;
-        let cases = self.corpus.join("cases");
-        let base = String::from_utf8(read(&cases.join("development-cube/reference.gcode"))?).map_err(|e| e.to_string())?;
-        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("../slicer/tests/studio");
-        let parts: Vec<PathBuf> = match self.parts {
-            Some(names) => names.split(',').map(|name| cases.join(name).join("part.stl")).collect(),
-            None => ["joint", "sparse", "shelf", "collar", "plate"].map(|name| tests.join(name).with_extension("stl")).into(),
-        };
+        let base = self.corpus.join("cases/development-cube/reference.gcode");
+        let base = String::from_utf8(read(&base)?).map_err(|e| e.to_string())?;
+        let beds = self.beds()?;
         let own = env::temp_dir().join(format!("studio-settings-{}", std::process::id()));
         let dir = self.write.unwrap_or(&own);
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let jobs: Vec<_> = (0..variations.len()).flat_map(|v| (0..parts.len()).map(move |p| (v, p))).collect();
+        let jobs: Vec<_> = (0..variations.len()).flat_map(|v| (0..beds.len()).map(move |p| (v, p))).collect();
         let (next, results) = (AtomicUsize::new(0), Mutex::new(BTreeMap::new()));
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
         std::thread::scope(|scope| {
@@ -395,7 +448,7 @@ impl Sweep<'_> {
                         let listing = out.with_extension("settings");
                         let outcome = variations[v].listing(&vendor, &base).and_then(|text| {
                             fs::write(&listing, text).map_err(|e| e.to_string())?;
-                            let outcome = self.compare(&registry, &listing, &variations[v], &parts[p], &out);
+                            let outcome = self.compare(&registry, &listing, &variations[v], &beds[p], &out);
                             fs::remove_file(&listing).map_err(|e| e.to_string())?;
                             outcome
                         });
@@ -412,20 +465,17 @@ impl Sweep<'_> {
         let unprintable = |problems: &[String]| problems.iter().any(|p| p.starts_with(UNPRINTABLE));
         let [mut equal, mut refused] = [0; 2];
         for (v, variation) in variations.iter().enumerate() {
-            let bad: Vec<_> = (0..parts.len())
+            let bad: Vec<_> = (0..beds.len())
                 .map(|p| (p, &results[&(v, p)]))
                 .filter(|(_, r)| !r.is_empty() && !unprintable(r))
                 .collect();
             equal += usize::from(bad.is_empty());
             refused += usize::from(bad.iter().any(|(_, r)| r[0].starts_with(REFUSED)));
             for (p, problems) in &bad {
-                let part = parts[*p].with_extension("");
-                let part = if part.ends_with("part") { part.parent().unwrap() } else { &part };
-                let part = part.file_name().unwrap().to_string_lossy();
-                println!("{v:03}-{p} {} · {part} · {}", variation.name, problems.join(" · "));
+                println!("{v:03}-{p} {} · {} · {}", variation.name, beds[*p].name, problems.join(" · "));
             }
         }
-        println!("{equal} of {} settings equal Bambu Studio byte for byte, with {} parts each; our checks refuse {refused}", variations.len(), parts.len());
+        println!("{equal} of {} settings equal Bambu Studio byte for byte, with {} plates each; our checks refuse {refused}", variations.len(), beds.len());
         let without = results.values().filter(|r| unprintable(r)).count();
         if without > 0 {
             println!("Not compared: {without} prints that Bambu Studio refuses");

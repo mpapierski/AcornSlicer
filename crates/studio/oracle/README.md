@@ -1,7 +1,7 @@
 # Studio oracle
 
 A headless program around the untouched slicing code of Bambu Studio
-v02.09.02.62. It slices one STL with the
+v02.09.02.62. It slices STLs with the
 configuration recorded in a Studio listing, writes Studio's G-code, and dumps
 the intermediate state of every step as JSON lines. Ports are compared with
 these dumps by equality.
@@ -69,6 +69,13 @@ optional. Layers count from 0 and equal `Layer::id()`. `--threads N` limits TBB;
 **use `--threads 1` when comparing a port** (see Repeatability). `--offset X,Y`
 skips the arranger. `--allow-rotations 1` is Studio's flag; every fixture,
 3DBenchy included, was sliced with 0. The placement goes to stderr.
+
+A plate of several parts takes all their models, each with an `--offset` of its
+own, in the order in which Studio would load them:
+`joint.stl --offset 80.5,120 shelf.stl --offset 140,120.25`. The offsets are
+where the origins of the files go. The parts become objects of one model as in
+Studio's own command line, so their labels have the numbers that it gives them.
+Those go to stderr, too.
 
 With the [parity corpus](../../../docs/studio-parity.md#check-it):
 

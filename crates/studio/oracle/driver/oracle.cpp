@@ -2,8 +2,8 @@
 // Headless slicer around the pinned Studio sources. Follows the path CLI::run
 // (src/BambuStudio.cpp) takes for
 //   --load-settings ... --load-filaments ... --arrange 1 --orient 0 --slice 0
-//   [--allow-rotations=0] model.stl
-// with one STL, one filament and a Bambu Lab printer. Line numbers below refer
+//   [--allow-rotations=0] model.stl [model.stl ...]
+// with STLs, one filament and a Bambu Lab printer. Line numbers below refer
 // to that file at v02.09.02.62. The plate geometry comes from
 // src/slic3r/GUI/PartPlate.cpp, which cannot be built without wxWidgets.
 #include <cstdlib>
@@ -40,18 +40,17 @@ constexpr float GROUND_Z = -0.03f;
 
 struct Options
 {
-    std::string model;
+    std::vector<std::string> models;
     std::string config;
     std::string gcode;
     std::string dump;
     std::string resources = "/Applications/BambuStudio.app/Contents/Resources";
     std::string steps;
     std::string layers;
-    bool        rotations   = false;
-    unsigned    threads     = 0;
-    unsigned    log         = 1;
-    bool        have_offset = false;
-    Vec2d       offset      = Vec2d::Zero();
+    bool        rotations = false;
+    unsigned    threads   = 0;
+    unsigned    log       = 1;
+    std::vector<Vec2d> offsets;
 };
 
 [[noreturn]] void usage(const char *problem)
@@ -59,14 +58,15 @@ struct Options
     if (problem)
         std::cerr << "studio-oracle: " << problem << "\n\n";
     std::cerr <<
-        "studio-oracle --config LISTING_OR_CONFIG --gcode OUT MODEL.stl [options]\n"
+        "studio-oracle --config LISTING_OR_CONFIG --gcode OUT MODEL.stl [MODEL.stl ...] [options]\n"
         "  --config FILE      Studio listing; its CONFIG_BLOCK is the configuration\n"
         "  --gcode FILE       write Studio's G-code here\n"
         "  --dump FILE        write intermediates as JSON lines\n"
         "  --steps a,b,...    dump only these steps (see README.md)\n"
         "  --layers 1-20      dump only these layers, counted from 0\n"
         "  --allow-rotations 0|1  Studio's flag of the same name, default 0\n"
-        "  --offset X,Y       place the instance here instead of arranging it\n"
+        "  --offset X,Y       place the object here instead of arranging it; one for each\n"
+        "                     model, in their order\n"
         "  --threads N        limit TBB's parallelism\n"
         "  --schedule SEED    studio-defined only: slice the triangles in an order that threads\n"
         "                     could have taken; 0 or absent is the order of the mesh\n"
@@ -100,16 +100,18 @@ Options parse(int argc, char **argv)
         else if (a == "--log") o.log = unsigned(std::stoul(value(i)));
         else if (a == "--offset") {
             const std::string v = value(i);
-            if (std::sscanf(v.c_str(), "%lf,%lf", &o.offset.x(), &o.offset.y()) != 2)
+            Vec2d             offset;
+            if (std::sscanf(v.c_str(), "%lf,%lf", &offset.x(), &offset.y()) != 2)
                 usage("--offset wants X,Y");
-            o.have_offset = true;
+            o.offsets.push_back(offset);
         } else if (a.rfind("--", 0) == 0)
             usage(("unknown option " + a).c_str());
-        else if (o.model.empty()) o.model = a;
-        else usage("more than one model");
+        else o.models.push_back(a);
     }
-    if (o.model.empty() || o.config.empty())
+    if (o.models.empty() || o.config.empty())
         usage("a model and --config are required");
+    if (!o.offsets.empty() && o.offsets.size() != o.models.size())
+        usage("--offset is for every model or for none");
     return o;
 }
 
@@ -241,15 +243,31 @@ int run(const Options &o)
     if (!config.has("extruder_printable_height"))
         config.option<ConfigOptionFloatsNullable>("extruder_printable_height", true)->values.clear();
 
-    // 2107-2440
-    Model model;
-    {
+    // 2107-2440. The labels of objects are the ids of their instances, which come from one
+    // counter for all that a Model owns, so that the order of these steps shows in a listing.
+    std::vector<Model> models;
+    for (const std::string &file : o.models) {
+        Model                     model;
         DynamicPrintConfig        ignored;
         ConfigSubstitutionContext context(ForwardCompatibilitySubstitutionRule::Enable);
-        model = Model::read_from_file(o.model, &ignored, &context, LoadStrategy::LoadModel | LoadStrategy::AddDefaultInstances);
+        model = Model::read_from_file(file, &ignored, &context, LoadStrategy::LoadModel | LoadStrategy::AddDefaultInstances);
+        if (model.objects.size() != 1)
+            throw Slic3r::RuntimeError(file + " has not one object");
+        for (ModelObject *mo : model.objects)
+            mo->ensure_on_bed();
+        models.push_back(std::move(model));
     }
-    for (ModelObject *mo : model.objects)
-        mo->ensure_on_bed();
+    // 4613-4630
+    if (models.size() > 1) {
+        Model m;
+        for (Model &model : models)
+            for (ModelObject *mo : model.objects)
+                m.add_object(*mo);
+        m.add_default_instances();
+        models.clear();
+        models.emplace_back(std::move(m));
+    }
+    Model &model = models[0];
 
     // 4767-4800
     config.normalize_fdm();
@@ -274,15 +292,16 @@ int run(const Options &o)
 
     // 6266
     Model::setExtruderParams(config, filament_count);
-    if (o.have_offset) {
-        for (ModelObject *mo : model.objects)
-            for (ModelInstance *mi : mo->instances) {
-                mi->set_offset(X, o.offset.x());
-                mi->set_offset(Y, o.offset.y());
-                mo->invalidate_bounding_box();
-            }
-    } else
+    if (o.offsets.empty())
         arrange_model(model, config, o.rotations);
+    for (size_t i = 0; i < o.offsets.size(); ++i) {
+        ModelObject *mo = model.objects[i];
+        for (ModelInstance *mi : mo->instances) {
+            mi->set_offset(X, o.offsets[i].x());
+            mi->set_offset(Y, o.offsets[i].y());
+        }
+        mo->invalidate_bounding_box();
+    }
 
     // 7330-7550
     model.curr_plate_index = 0;
@@ -296,7 +315,7 @@ int run(const Options &o)
             if (mi->print_volume_state != ModelInstancePVS_Inside)
                 throw Slic3r::RuntimeError("the object is not inside the print volume");
             const Vec3d off = mi->get_offset();
-            std::fprintf(stderr, "placement %s instance %.17g %.17g %.17g\n", mo->name.c_str(), off.x(), off.y(), off.z());
+            std::fprintf(stderr, "placement %s instance %zu %.17g %.17g %.17g\n", mo->name.c_str(), mi->get_labeled_id(), off.x(), off.y(), off.z());
         }
 
     // 7889-8010; the plate has no settings of its own.
