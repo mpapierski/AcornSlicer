@@ -12,6 +12,7 @@ use std::sync::Arc;
 use studio::cooling::{self, Editor, Step, Text};
 use studio::extrusion::Path;
 use studio::motion::Command;
+use studio::order::Stroke;
 use studio::speed::Speeds;
 
 /// The paths of a layer that Studio starts.
@@ -22,8 +23,10 @@ struct Strung {
     strokes: Vec<Artifact<Strokes>>,
 }
 
-fn paths(strokes: &[Artifact<Strokes>]) -> impl Iterator<Item = &Path> {
-    strokes.iter().flat_map(|s| &s.strokes).flat_map(|stroke| &stroke.paths)
+/// Each path with its stroke.
+fn paths(strokes: &[Artifact<Strokes>]) -> impl Iterator<Item = (&Stroke, &Path)> {
+    let strokes = strokes.iter().flat_map(|s| &s.strokes);
+    strokes.flat_map(|stroke| stroke.paths.iter().map(move |path| (stroke, path)))
 }
 
 /// `GCode::_extrude()`: the speed of each path, in mm/s.
@@ -34,17 +37,20 @@ impl Stage for PathSpeeds {
     type Input = Strung;
     type Output = Feeds;
     const NAME: &'static str = "Path speeds";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
-        let Speeds { walls, sparse, solid, top, .. } = &self.0;
+        let Speeds { walls, sparse, solid, top, small_loop, small_radius, .. } = &self.0;
         format!(
-            "Outer walls {} · inner walls {} · sparse fill {sparse} · solid fill {solid} · top {top} mm/s",
+            "Outer walls {} · inner walls {} · loops up to {small_radius} mm radius {small_loop} · sparse fill {sparse} · solid fill {solid} · top {top} mm/s",
             walls.outer_wall, walls.inner_wall
         )
     }
     fn run(&self, layer: &Strung) -> Result<Feeds> {
         let paths = paths(&layer.strokes).zip(&layer.on_bed);
-        Ok(Feeds(paths.map(|(path, &on_bed)| self.0.printed(path, on_bed)).collect()))
+        let speed = |((stroke, path), &on_bed): ((&Stroke, &Path), &bool)| {
+            self.0.printed(path, on_bed, stroke.loop_length)
+        };
+        Ok(Feeds(paths.map(speed).collect()))
     }
     fn bytes(out: &Feeds) -> usize {
         out.0.capacity() * size_of::<f64>()
@@ -187,7 +193,7 @@ impl Pace {
                 let strung = |layer: &ScriptLayer| {
                     let printed = layers[layer.layer].printed();
                     let strokes: Vec<_> = printed.map(|(_, strokes)| strokes.clone()).collect();
-                    Artifact::new(Strung { on_bed: layer.on_bed(paths(&strokes)), strokes })
+                    Artifact::new(Strung { on_bed: layer.on_bed(paths(&strokes).map(|(_, path)| path)), strokes })
                 };
                 script.layers.iter().map(strung).collect::<Vec<_>>()
             })

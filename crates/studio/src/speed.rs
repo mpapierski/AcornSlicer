@@ -6,6 +6,7 @@ use crate::extrusion::{Path, Role};
 use crate::track::Track;
 use crate::{scale, unscale};
 use clipper6::{Line, Point};
+use std::f64::consts::PI;
 use std::hash::{Hash, Hasher};
 
 /// `smooth_speed_step`, in mm/s: smaller jumps stay.
@@ -49,13 +50,27 @@ pub struct Speeds {
     pub gap: f64,
     /// Of the bottom on the bed.
     pub first_layer_infill: f64,
+    /// `small_perimeter_speed`: walls of small loops are not faster. Zero is no limit.
+    pub small_loop: f64,
+    /// `small_perimeter_threshold`: the radius of the largest circle that is a small loop, in mm.
+    pub small_radius: f64,
 }
 
 impl Hash for Speeds {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        let Self { walls, sparse, solid, vertical_shell, top, gap, first_layer_infill } = self;
+        let Self {
+            walls,
+            sparse,
+            solid,
+            vertical_shell,
+            top,
+            gap,
+            first_layer_infill,
+            small_loop,
+            small_radius,
+        } = self;
         walls.hash(h);
-        for speed in [sparse, solid, vertical_shell, top, gap, first_layer_infill] {
+        for speed in [sparse, solid, vertical_shell, top, gap, first_layer_infill, small_loop, small_radius] {
             speed.to_bits().hash(h);
         }
     }
@@ -86,8 +101,9 @@ impl WallSpeeds {
         self.at(path.role, path.overhang_degree, path.mm3_per_mm, on_bed)
     }
 
-    pub fn at(&self, role: Role, overhang_degree: f64, mm3_per_mm: f64, on_bed: bool) -> f64 {
-        let mut speed = match role {
+    /// Zero is as fast as the filament melts.
+    fn by_role(&self, role: Role, overhang_degree: f64) -> f64 {
+        match role {
             Role::Perimeter => self.overhang(self.inner_wall, overhang_degree),
             Role::ExternalPerimeter => self.overhang(self.outer_wall, overhang_degree),
             Role::OverhangPerimeter => match &self.overhangs {
@@ -96,7 +112,11 @@ impl WallSpeeds {
             },
             Role::BridgeInfill => self.bridge,
             _ => 0.,
-        };
+        }
+    }
+
+    pub fn at(&self, role: Role, overhang_degree: f64, mm3_per_mm: f64, on_bed: bool) -> f64 {
+        let mut speed = self.by_role(role, overhang_degree);
         let fastest = self.flow / mm3_per_mm;
         if speed == 0. && mm3_per_mm > 0. {
             speed = fastest;
@@ -302,8 +322,13 @@ impl WallSpeeds {
 }
 
 impl Speeds {
-    /// `_extrude()`: the speed of any path.
-    pub fn printed(&self, path: &Path, on_bed: bool) -> f64 {
+    /// `SMALL_PERIMETER_LENGTH`: up to this many units a loop is small.
+    fn small_length(&self) -> f64 {
+        scale(self.small_radius) * 2. * PI
+    }
+
+    /// `_extrude()`: the speed of any path, with the length of its loop as in `Stroke`.
+    pub fn printed(&self, path: &Path, on_bed: bool, loop_length: Option<f64>) -> f64 {
         let eased = path.smooth_speed != 0.;
         let mut speed = match path.role {
             Role::Perimeter | Role::ExternalPerimeter if eased => path.smooth_speed,
@@ -314,8 +339,14 @@ impl Speeds {
             Role::BottomSurface if on_bed => self.first_layer_infill,
             Role::SolidInfill | Role::BottomSurface => self.solid,
             Role::GapFill => self.gap,
-            _ => return self.walls.of(path, on_bed),
+            role => self.walls.by_role(role, path.overhang_degree),
         };
+        // `extrude_loop()`. A wall as fast as the filament melts keeps its zero.
+        let wall = path.role.is_perimeter() && !path.role.is_bridge();
+        let small = loop_length.is_some_and(|length| length <= self.small_length());
+        if wall && small && self.small_loop > 0. {
+            speed = speed.min(self.small_loop);
+        }
         let WallSpeeds { flow, first_layer, .. } = self.walls;
         let fastest = flow / path.mm3_per_mm;
         if speed == 0. {
@@ -331,4 +362,58 @@ impl Speeds {
 /// `Point * double`
 fn scaled(point: Point, by: f64) -> Point {
     (point.cast() * by).trunc()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clipper6::Polyline;
+
+    fn speeds(small_loop: f64, small_radius: f64) -> Speeds {
+        let walls = WallSpeeds {
+            inner_wall: 0.,
+            outer_wall: 200.,
+            overhangs: Some([0., 50., 30., 10., 10.]),
+            bridge: 50.,
+            first_layer: Some(40.),
+            flow: 20.,
+            smoothing: 0.,
+        };
+        Speeds {
+            walls,
+            sparse: 270.,
+            solid: 250.,
+            vertical_shell: 200.,
+            top: 200.,
+            gap: 250.,
+            first_layer_infill: 105.,
+            small_loop,
+            small_radius,
+        }
+    }
+
+    fn path(role: Role) -> Path {
+        Path::new(role, Polyline::default(), 0.08, 0.42, 0.2)
+    }
+
+    #[test]
+    fn walls_of_small_loops_are_limited_before_the_first_layer_and_the_flow() {
+        let limited = speeds(60., 1.);
+        let outer = path(Role::ExternalPerimeter);
+        let printed = |path: &Path, length| limited.printed(path, false, length);
+        let turn = scale(1.) * 2. * PI;
+        assert_eq!(printed(&outer, Some(turn)), 60.);
+        assert_eq!(printed(&outer, Some(turn + 0.1)), 200.);
+        assert_eq!(printed(&outer, None), 200., "an open line");
+        assert_eq!(printed(&path(Role::GapFill), Some(0.)), 250.);
+        assert_eq!(printed(&path(Role::OverhangPerimeter), Some(0.)), 50.);
+        // An overhang can be slower, and the speed of a smooth one is not above the limit either.
+        assert_eq!(printed(&Path { overhang_degree: 2., ..outer.clone() }, Some(0.)), 50.);
+        assert_eq!(printed(&Path { smooth_speed: 70., ..outer.clone() }, Some(0.)), 60.);
+        // As fast as the filament melts, which Studio writes as zero.
+        assert_eq!(printed(&path(Role::Perimeter), Some(0.)), 20. / 0.08);
+        assert_eq!(limited.printed(&outer, true, Some(0.)), 40.);
+        assert_eq!(speeds(60., 0.).printed(&outer, false, Some(0.)), 60.);
+        assert_eq!(speeds(0., 1.).printed(&outer, false, Some(0.)), 200., "no limit");
+    }
 }

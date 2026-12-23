@@ -405,6 +405,7 @@ fn a_plan_says_what_keeps_it_from_studio() {
             (OptionKey::FirstFillWidth, 0.5, 0.7),
             (OptionKey::MonotonicTop, 0., 2.),
             (OptionKey::AutoBrim, 0., 1.),
+            (OptionKey::SmallLoopRadius, 0., 50.),
         ];
         for (key, usual, value) in unknown {
             let listing = |value| {

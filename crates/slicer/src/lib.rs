@@ -68,7 +68,7 @@ mod machine;
 pub use machine::{
     Deposit, Estimate, ExtrusionPlan, ExtrusionSettings, FilamentMapping, FilamentMove,
     FilamentPlan, FilamentUsage, FlowDemand, MachinePlan, MachineSettings, MachineStep, OwnSpeed,
-    Rate, RetractionPlan, RetractionSettings, ShellSpeed, Speed, SpeedPlan, SpeedSettings, Timing,
+    Rate, RetractionPlan, RetractionSettings, Speed, SpeedOrPercent, SpeedPlan, SpeedSettings, Timing,
     VolumeStats,
 };
 mod mt19937;
@@ -2237,6 +2237,8 @@ impl Slicer {
             OverhangFull,
             WallSpeed,
             InnerWallSpeed,
+            SmallLoopSpeed,
+            SmallLoopRadius,
             InfillSpeed,
             GapSpeed,
             SkinSpeed,

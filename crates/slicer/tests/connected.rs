@@ -440,7 +440,7 @@ fn shell_options() -> Planning {
     p.detect_narrow_internal_solid_infill = true;
     p.detect_floating_vertical_shell = true;
     p.bridges.enabled = true;
-    p.machine.speed.vertical_shell = slicer::ShellSpeed::Percent(80);
+    p.machine.speed.vertical_shell = slicer::SpeedOrPercent::percent(80);
     p
 }
 
@@ -785,7 +785,7 @@ fn shell_edits_only_invalidate_the_consumers_of_each_stage() {
         assert_eq!(raster.run.stats(node).computed, 0, "{}", node.name);
     }
     let mut faster = shell_options();
-    faster.machine.speed.vertical_shell = slicer::ShellSpeed::Absolute(Speed::new(44));
+    faster.machine.speed.vertical_shell = slicer::SpeedOrPercent::Absolute(Speed::new(44));
     let changed = with_strength(&s, &plate, faster, st);
     let b = &changed.plan.branches[0];
     assert_eq!(changed.run.stats(&b.solids.marked.node).computed, 0);

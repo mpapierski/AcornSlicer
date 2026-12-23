@@ -404,6 +404,17 @@ impl<'a> Reader<'a> {
             speed => Ok(speed.unwrap_or(default)),
         }
     }
+    fn speed_or_percent(
+        &mut self,
+        key: &'static str,
+        index: usize,
+    ) -> Result<Option<SpeedOrPercent>, String> {
+        Ok(if self.text(key, index).is_some_and(|value| value.ends_with('%')) {
+            self.number(key, index, 100.)?.map(SpeedOrPercent::Percent)
+        } else {
+            self.speed(key, index)?.map(SpeedOrPercent::Absolute)
+        })
+    }
     /// Zero is as fast as the filament flows, and a missing key follows other paths.
     fn own_speed(&mut self, key: &'static str, index: usize) -> Result<OwnSpeed, String> {
         Ok(match self.speed(key, index)? {

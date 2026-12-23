@@ -70,6 +70,7 @@ struct Automatic {
 }
 
 /// The fastest of the wall, infill and surface speeds, which decides the width of a brim.
+/// Studio adds that of small loops only for objects with a value of their own.
 fn fastest(s: &SpeedSettings) -> Speed {
     let own = [s.inner_wall_mm_s, s.top_mm_s].into_iter().filter_map(OwnSpeed::set);
     own.fold(s.wall_mm_s.max(s.infill_mm_s).max(s.skin_mm_s), Speed::max)

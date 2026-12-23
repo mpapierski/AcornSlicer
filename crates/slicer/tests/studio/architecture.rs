@@ -156,6 +156,7 @@ fn edits_run_what_reads_them_and_undoing_them_runs_nothing() {
     for (key, factor) in [
         (OptionKey::WallSpeed, 0.75),
         (OptionKey::InnerWallSpeed, 0.75),
+        (OptionKey::SmallLoopRadius, 8.),
         (OptionKey::InfillSpeed, 0.75),
         (OptionKey::TravelSpeed, 0.8),
         (OptionKey::Infill, 2.),
@@ -289,6 +290,10 @@ fn stages_do_not_see_settings_of_others() {
             assert_eq!(runs(&r, name), [], "{key:?}: {name}");
         }
     }
+    // Which loops are small only matters after that.
+    let r = after(&|o| OptionKey::SmallLoopRadius.set(o, 8.));
+    assert_eq!(runs(&r, "Print order"), []);
+    assert!(!runs(&r, "Path speeds").is_empty());
     // Only layers with sparse infill read its density and width. The first one is solid.
     let bed = Some(LayerId(0));
     let sparse = after(&|o| o.planning.widths.sparse_um = 480);

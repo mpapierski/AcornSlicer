@@ -134,6 +134,8 @@ impl OptionEditor for OptionKey {
             Self::BeforeWipe => field("Retract before wipe", "%", 5.0, 0., 100.0, 0),
             Self::MinTravel => field("Minimum XY travel", "mm", 0.5, 0.0, 500.0, 2),
             Self::InnerWallSpeed => field("Inner walls (0 = outer)", "mm/s", 5.0, -1.0, 1000.0, 0),
+            Self::SmallLoopSpeed => field("Small wall loops (0 = normal)", "mm/s", 5.0, 0.0, 1000.0, 0),
+            Self::SmallLoopRadius => field("Small loops up to radius", "mm", 0.5, 0.0, 1000.0, 2),
             Self::FirstLayerSpeed => field("First layer (0 = auto)", "mm/s", 5.0, 0.0, 1000.0, 0),
             Self::FirstFillSpeed => field("First bottom fill (0 = auto)", "mm/s", 5.0, 0.0, 1000.0, 0),
             Self::WallSpeed => field("Outer walls", "mm/s", 5.0, 1.0, 1000.0, 0),
@@ -295,6 +297,8 @@ impl OptionEditor for OptionKey {
             Self::Diameter | Self::Multiplier | Self::MaxFlow => OptionGroup::Filament,
             Self::WallSpeed
             | Self::InnerWallSpeed
+            | Self::SmallLoopSpeed
+            | Self::SmallLoopRadius
             | Self::FirstLayerSpeed
             | Self::FirstFillSpeed
             | Self::InfillSpeed

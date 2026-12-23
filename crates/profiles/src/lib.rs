@@ -7,7 +7,9 @@ mod resolve;
 
 use mesh::SliceSettings;
 pub use resolve::{Job, JobOverrides, Resolved};
-use slicer::{ExtrusionSettings, LineWidths, OwnSpeed, RetractionSettings, Ring, Seam, Speed, Strength};
+use slicer::{
+    ExtrusionSettings, LineWidths, OwnSpeed, RetractionSettings, Ring, Seam, Speed, SpeedOrPercent, Strength,
+};
 pub use slicer::{OptionKey, PrintOptions};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -228,6 +230,8 @@ pub struct OverhangSpeeds {
 pub struct ProcessSpeeds {
     pub wall_mm_s: Speed,
     pub inner_wall_mm_s: OwnSpeed,
+    pub small_loop: SpeedOrPercent,
+    pub small_loop_um: u32,
     pub first_layer_mm_s: Option<Speed>,
     pub first_fill_mm_s: Option<Speed>,
     pub infill_mm_s: Speed,
@@ -235,7 +239,7 @@ pub struct ProcessSpeeds {
     pub skin_mm_s: Speed,
     pub top_mm_s: OwnSpeed,
     pub smooth_coefficient_milli: u32,
-    pub vertical_shell: slicer::ShellSpeed,
+    pub vertical_shell: SpeedOrPercent,
     pub overhang: OverhangSpeeds,
     pub travel_mm_s: Speed,
     pub acceleration: slicer::AccelerationSettings,
@@ -251,6 +255,8 @@ impl Default for ProcessSpeeds {
         Self {
             wall_mm_s: v.wall_mm_s,
             inner_wall_mm_s: v.inner_wall_mm_s,
+            small_loop: v.small_loop,
+            small_loop_um: v.small_loop_um,
             first_layer_mm_s: v.first_layer_mm_s,
             first_fill_mm_s: v.first_fill_mm_s,
             infill_mm_s: v.infill_mm_s,

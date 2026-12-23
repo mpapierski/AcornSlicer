@@ -214,6 +214,8 @@ pub(super) fn parts(
         "detect_floating_vertical_shell":if p.detect_floating_vertical_shell {"1"} else {"0"},
         "detect_narrow_internal_solid_infill":if p.detect_narrow_internal_solid_infill {"1"} else {"0"},
         "vertical_shell_speed":[p.machine.speed.vertical_shell.to_string()],
+        "small_perimeter_speed":[p.machine.speed.small_loop.to_string()],
+        "small_perimeter_threshold":[mm(p.machine.speed.small_loop_um).to_string()],
         "top_shell_thickness":mm(p.top_shell_thickness_um).to_string(),
         "bottom_shell_thickness":mm(p.bottom_shell_thickness_um).to_string(),
         "enable_support":"0","enable_arc_fitting":"0",

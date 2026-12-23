@@ -201,7 +201,7 @@ impl Sorter {
         let width = micrometres(first.path.width);
         match first.path.role {
             // Studio sometimes jumps within a loop.
-            _ if stroke.part == Part::Wall && stroke.closed => {
+            _ if stroke.part == Part::Wall && stroke.is_loop() => {
                 for run in edges.chunk_by(|a, b| a.to == b.from) {
                     let mut widths = run.iter().filter(|e| !e.over_air()).map(|e| micrometres(e.path.width));
                     let first = widths.next();
@@ -245,7 +245,7 @@ impl Sorter {
                     pass: self.solids.paths.len(),
                     vertical: first.path.role == Role::FloatingVerticalShell,
                     monotonic: false,
-                    from_loop: stroke.closed,
+                    from_loop: stroke.is_loop(),
                     floating: edges.iter().map(|e| e.path.floating).collect(),
                 });
             }
@@ -256,7 +256,7 @@ impl Sorter {
                     _ if role.is_perimeter() => Fill::ThinWall,
                     _ => Fill::Gap,
                 };
-                self.thin(&edges, fill, stroke.closed);
+                self.thin(&edges, fill, stroke.is_loop());
             }
         }
     }
@@ -653,7 +653,7 @@ mod tests {
         let mut path =
             Path::new(Role::InternalInfill, Polyline { points: points.clone() }, 2., 0.45, 0.2);
         path.fitting = vec![arc(0, 2, 220_000.), arc(2, 3, 30.), arc(3, 4, 110_000.)];
-        let stroke = Stroke { part: Part::Infill, paths: vec![path], closed: false };
+        let stroke = Stroke { part: Part::Infill, paths: vec![path], loop_length: None };
         let grid = Grid { origin: [0.; 2], nozzle: [0.; 2], offset: [0; 2] };
         let printed = edges(&stroke, &grid, &mut None);
         let volumes: Vec<_> = printed.iter().map(|e| (e.to, (e.volume * 1e9).round())).collect();
@@ -680,7 +680,7 @@ mod tests {
                 ccw: true,
             });
             path.fitting = vec![Fit { start: 0, end: 1, arc }];
-            Stroke { part: Part::Infill, paths: vec![path], closed: false }
+            Stroke { part: Part::Infill, paths: vec![path], loop_length: None }
         };
         // The end of an arc may be a unit away from the last of its points.
         let first = stroke([[0, 0], [100_050, 0]], Some([100_049, 0]));

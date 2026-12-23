@@ -56,6 +56,8 @@ SETTINGS = {
     ("Multiplier", "filament_flow_ratio"): number(.9, 1.1, 2),
     ("WallSpeed", "outer_wall_speed"): number(20, 300),
     ("InnerWallSpeed", "inner_wall_speed"): number(20, 350),
+    ("SmallLoopSpeed", "small_perimeter_speed"): number(0, 250),
+    ("SmallLoopRadius", "small_perimeter_threshold"): one_of("0.5", "1.5", "3", "4.25", "6.5", "10", "25", "1000"),
     ("InfillSpeed", "sparse_infill_speed"): number(20, 350),
     ("SkinSpeed", "internal_solid_infill_speed"): number(20, 300),
     ("TopSpeed", "top_surface_speed"): one_of("30", "120", "250", ("-1", "0")),
@@ -90,7 +92,8 @@ SETTINGS = {
     ("DeretractSpeed", "deretraction_speed"): number(0, 30),
     ("RetractOnLayerChange", "retract_when_changing_layer"): one_of("0"),
     ("ReduceInfillRetraction", "reduce_infill_retraction_mode"): one_of(("0", "Disabled")),
-    ("MinTravel", "retraction_minimum_travel"): number(0, 10, 1),
+    ("MinTravel", "retraction_minimum_travel"): one_of("0", "0.2", "0.8", "1.5", "3", "10"),
+    ("SeamGap", "seam_gap"): one_of(("0", "0%"), ("0.02", "5%"), ("0.16", "40%")),
     ("Hop", "z_hop_types"): one_of(("Normal", "Normal Lift"), ("Slope", "Slope Lift"), ("Spiral", "Spiral Lift")),
     ("HopHeight", "z_hop"): number(0, 1, 1),
     ("HopAbove", "retract_lift_above"): number(0, 5, 1),
@@ -110,6 +113,11 @@ SETTINGS = {
     ("MaxZ", "machine_max_speed_z"): number(5, 20),
     ("AccelY", "machine_max_acceleration_y"): number(1000, 20000),
     ("AccelZ", "machine_max_acceleration_z"): number(100, 500),
+}
+# Only presets have speeds as a share of others.
+PERCENTAGES = {
+    ("SmallLoopSpeed", "small_perimeter_speed"): number(10, 130, 1, "%"),
+    ("VerticalShellSpeed", "vertical_shell_speed"): number(20, 130, 1, "%"),
 }
 
 
@@ -146,7 +154,9 @@ def main():
     while len(lines) < args.count:
         ours, theirs = [], []
         for our_name, studio_name in rng.sample(list(SETTINGS), rng.randint(2, 7)):
-            our_value, studio_value = SETTINGS[our_name, studio_name](rng)
+            key = our_name, studio_name
+            shares = args.presets and key in PERCENTAGES and rng.random() < .5
+            our_value, studio_value = (PERCENTAGES if shares else SETTINGS)[key](rng)
             ours.append(f"{our_name}={our_value}")
             theirs.append(f"{studio_name}={studio_value}")
         line = ", ".join(theirs) if args.presets else f"{', '.join(ours)} | {', '.join(theirs)}"

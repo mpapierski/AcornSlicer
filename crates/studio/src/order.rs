@@ -7,6 +7,7 @@ use crate::scale;
 use crate::speed::WallSpeeds;
 use clipper6::sort::std_sort;
 use clipper6::{ExPolygon, Point, Polyline};
+use std::hash::{Hash, Hasher};
 
 /// What a stroke belongs to: `description` of `_extrude()`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -17,12 +18,25 @@ pub enum Part {
 }
 
 /// Paths printed without lifting the nozzle between them, in the direction of printing.
-#[derive(Clone, Debug, PartialEq, Hash)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Stroke {
     pub part: Part,
     pub paths: Vec<Path>,
-    /// From a loop, which ends a gap before its start.
-    pub closed: bool,
+    /// How long the whole loop is, in units, if the paths are one that ends a gap before its
+    /// start.
+    pub loop_length: Option<f64>,
+}
+
+impl Hash for Stroke {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        (self.part, &self.paths, self.loop_length.map(f64::to_bits)).hash(h);
+    }
+}
+
+impl Stroke {
+    pub fn is_loop(&self) -> bool {
+        self.loop_length.is_some()
+    }
 }
 
 /// Nozzle position in object coordinates and what was printed there last.
@@ -98,7 +112,7 @@ impl Head {
             let repeats = !points.is_empty() && self.wipe.last() == points.first();
             self.wipe.extend_from_slice(&points[usize::from(repeats)..]);
         }
-        if !stroke.closed {
+        if !stroke.is_loop() {
             self.wipe.reverse();
         }
         out.push(stroke);
@@ -149,23 +163,24 @@ fn print(
     start: &mut impl FnMut(&mut Loop, Point),
     out: &mut Vec<Stroke>,
 ) {
-    let (paths, closed) = match entity {
-        Entity::Path(path) => (vec![path], false),
-        Entity::Multi(paths) => (paths, false),
+    let (paths, loop_length) = match entity {
+        Entity::Path(path) => (vec![path], None),
+        Entity::Multi(paths) => (paths, None),
         Entity::Loop(mut l) => {
             l.orient(!loops.clockwise);
             start(&mut l, head.at);
+            let length = l.length();
             let wall = l.paths.first().is_some_and(|path| path.role.is_perimeter());
             let paths = l.clipped(loops.gap);
             let paths = match loops.smooth {
                 Some(speeds) if wall => speeds.smooth(paths, loops.on_bed),
                 _ => paths,
             };
-            (paths, true)
+            (paths, Some(length))
         }
         Entity::Collection(_) => unreachable!("Studio does not print nested collections"),
     };
-    head.print(Stroke { part, paths, closed }, out);
+    head.print(Stroke { part, paths, loop_length }, out);
 }
 
 /// Loops of the brim, each started next to the current position.

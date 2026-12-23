@@ -75,6 +75,8 @@ pub enum OptionKey {
     MaxFlow,
     WallSpeed,
     InnerWallSpeed,
+    SmallLoopSpeed,
+    SmallLoopRadius,
     FirstLayerSpeed,
     FirstFillSpeed,
     InfillSpeed,
@@ -156,7 +158,7 @@ fn own(speed: OwnSpeed) -> f32 {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 101] = [
+    pub const ALL: [OptionKey; 103] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -205,6 +207,8 @@ impl OptionKey {
         OptionKey::MaxFlow,
         OptionKey::WallSpeed,
         OptionKey::InnerWallSpeed,
+        Self::SmallLoopSpeed,
+        Self::SmallLoopRadius,
         OptionKey::FirstLayerSpeed,
         OptionKey::FirstFillSpeed,
         OptionKey::InfillSpeed,
@@ -318,6 +322,8 @@ impl OptionKey {
             Self::MaxFlow => m.speed.max_flow_mm3_s() as f32,
             Self::WallSpeed => m.speed.wall_mm_s.mm_s() as f32,
             Self::InnerWallSpeed => own(m.speed.inner_wall_mm_s),
+            Self::SmallLoopSpeed => m.speed.small_loop.resolve(m.speed.wall_mm_s) as f32,
+            Self::SmallLoopRadius => m.speed.small_loop_um as f32 / 1000.,
             Self::FirstLayerSpeed => optional(m.speed.first_layer_mm_s),
             Self::FirstFillSpeed => optional(m.speed.first_fill_mm_s),
             Self::InfillSpeed => m.speed.infill_mm_s.mm_s() as f32,
@@ -433,6 +439,7 @@ impl OptionKey {
                 o.planning.surfaces.is_some_and(|s| s.top_pattern == TopPattern::Monotonic)
             }
             Self::AutoBrim => o.planning.brim.auto,
+            Self::SmallLoopRadius => o.planning.machine.speed.small_loop_um > 0,
             _ => false,
         }
     }
@@ -517,6 +524,10 @@ impl OptionKey {
             Self::MaxFlow => m.speed.max_flow_milli = (v * 1000.).round() as u32,
             Self::WallSpeed => m.speed.wall_mm_s = speed(v),
             Self::InnerWallSpeed => m.speed.inner_wall_mm_s = own_speed(v),
+            Self::SmallLoopSpeed => {
+                m.speed.small_loop = crate::SpeedOrPercent::Absolute(speed(v))
+            }
+            Self::SmallLoopRadius => m.speed.small_loop_um = (v * 1000.).round() as u32,
             Self::FirstLayerSpeed => m.speed.first_layer_mm_s = positive(v),
             Self::FirstFillSpeed => m.speed.first_fill_mm_s = positive(v),
             Self::InfillSpeed => m.speed.infill_mm_s = speed(v),
@@ -582,7 +593,7 @@ impl OptionKey {
             Self::SkinSpeed => m.speed.skin_mm_s = speed(v),
             Self::TopSpeed => m.speed.top_mm_s = own_speed(v),
             Self::VerticalShellSpeed => {
-                m.speed.vertical_shell = crate::ShellSpeed::Absolute(speed(v))
+                m.speed.vertical_shell = crate::SpeedOrPercent::Absolute(speed(v))
             }
             Self::TravelSpeed => m.speed.travel_mm_s = speed(v),
             Self::DefaultAccel => o.planning.acceleration.default = v as u32,

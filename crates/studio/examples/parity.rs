@@ -619,6 +619,8 @@ const SPEEDS: Speeds = Speeds {
     top: 200.,
     gap: 250.,
     first_layer_infill: 105.,
+    small_loop: 100.,
+    small_radius: 0.,
 };
 
 /// Every path in the order of printing, over the whole print, with the walls and fills that
@@ -786,11 +788,14 @@ fn check_motion(report: &mut Report, brim: &[order::Stroke], layers: &[PrintedLa
         let inside = Inside::new(&layer.slices, &layer.walls);
         if i == 0 {
             printer.set_origin(Point::default());
-            brim.iter().for_each(|s| printer.stroke(s, &inside, filament, |p| SPEEDS.printed(p, true)));
+            for s in brim {
+                printer.stroke(s, &inside, filament, |p| SPEEDS.printed(p, true, s.loop_length));
+            }
         }
         printer.set_origin(shift);
-        let speed = |p: &Path| SPEEDS.printed(p, i == 0);
-        layer.strokes.iter().for_each(|s| printer.stroke(s, &inside, filament, speed));
+        for s in &layer.strokes {
+            printer.stroke(s, &inside, filament, |p| SPEEDS.printed(p, i == 0, s.loop_length));
+        }
         let commands = std::mem::take(&mut printer.commands);
         let mut text = editor.layer(&commands, &cooling).write(&commands).text;
         if Some(i) == printed {

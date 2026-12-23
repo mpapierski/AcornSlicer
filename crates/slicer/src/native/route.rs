@@ -70,6 +70,8 @@ pub(crate) fn speeds(s: &SpeedSettings) -> Speeds {
         top: s.top_mm_s.or(s.skin_mm_s),
         gap: s.gap_mm_s.mm_s(),
         first_layer_infill: s.first_fill_mm_s.map(Speed::mm_s).or(walls.first_layer).unwrap_or(solid),
+        small_loop: s.small_loop.resolve(s.wall_mm_s),
+        small_radius: f64::from(s.small_loop_um) / 1000.,
         walls,
     }
 }

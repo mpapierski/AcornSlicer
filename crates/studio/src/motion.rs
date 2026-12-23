@@ -722,7 +722,7 @@ impl<'a> Printer<'a> {
             let repeats = !points.is_empty() && self.now.wipe.last() == points.first();
             self.now.wipe.extend_from_slice(&points[usize::from(repeats)..]);
         }
-        if !stroke.closed {
+        if !stroke.is_loop() {
             self.now.wipe.reverse();
         }
     }

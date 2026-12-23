@@ -231,7 +231,7 @@ def main():
                   "retract_lift_above", "retract_lift_below", "retract_when_changing_layer", "retraction_minimum_travel", "retraction_length",
                   "retraction_speed", "enable_overhang_speed", "overhang_1_4_speed", "overhang_2_4_speed",
                   "overhang_3_4_speed", "overhang_4_4_speed", "overhang_totally_speed", "bridge_speed",
-                  "vertical_shell_speed"):
+                  "vertical_shell_speed", "small_perimeter_speed", "small_perimeter_threshold"):
         check(profile[field] == [studio[field][slot]], "Different Standard tool " + field)
     check(layers == planes, "Different layer planes")
     check(procedures == expected, "Different machine procedures including dynamic coordinates")

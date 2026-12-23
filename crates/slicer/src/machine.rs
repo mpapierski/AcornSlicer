@@ -88,34 +88,44 @@ impl Default for ExtrusionSettings {
     }
 }
 
+/// `FloatOrPercent`: a speed that can follow another one.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub enum ShellSpeed {
-    /// Of the speed of solid infill.
+pub enum SpeedOrPercent {
+    /// In hundredths of a percent.
     Percent(u32),
     Absolute(Speed),
 }
-impl ShellSpeed {
+impl SpeedOrPercent {
+    pub const fn percent(whole: u32) -> Self {
+        Self::Percent(whole * 100)
+    }
     /// `get_abs_value()`, in mm/s.
-    pub fn resolve(self, solid: Speed) -> f64 {
+    pub fn resolve(self, of: Speed) -> f64 {
         match self {
-            Self::Percent(n) => solid.mm_s() * f64::from(n) / 100.,
+            Self::Percent(n) => of.mm_s() * (f64::from(n) / 100.) / 100.,
             Self::Absolute(speed) => speed.mm_s(),
         }
     }
 }
-impl std::fmt::Display for ShellSpeed {
+impl std::fmt::Display for SpeedOrPercent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Percent(n) => write!(f, "{n}%"),
+            Self::Percent(n) => write!(f, "{}%", f64::from(*n) / 100.),
             Self::Absolute(speed) => write!(f, "{speed}"),
         }
     }
 }
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct SpeedSettings {
-    pub vertical_shell: ShellSpeed,
+    /// Of narrow solid infill that thickens walls. A percentage is of the solid infill.
+    pub vertical_shell: SpeedOrPercent,
     pub wall_mm_s: Speed,
     pub inner_wall_mm_s: OwnSpeed,
+    /// Walls of small loops are not faster. A percentage is of the outer walls, and zero is no
+    /// limit.
+    pub small_loop: SpeedOrPercent,
+    /// Loops as long as a circle with this radius are small, and shorter ones.
+    pub small_loop_um: u32,
     pub first_layer_mm_s: Option<Speed>,
     pub first_fill_mm_s: Option<Speed>,
     pub infill_mm_s: Speed,
@@ -142,13 +152,15 @@ impl Default for SpeedSettings {
         Self {
             wall_mm_s: Speed::new(45),
             inner_wall_mm_s: OwnSpeed::Shared,
+            small_loop: SpeedOrPercent::Absolute(Speed::new(23)),
+            small_loop_um: 0,
             first_layer_mm_s: None,
             first_fill_mm_s: None,
             infill_mm_s: Speed::new(80),
             gap_mm_s: Speed::new(80),
             skin_mm_s: Speed::new(35),
             top_mm_s: OwnSpeed::Shared,
-            vertical_shell: ShellSpeed::Absolute(Speed::new(28)),
+            vertical_shell: SpeedOrPercent::Absolute(Speed::new(28)),
             bridge_mm_s: Speed::new(25),
             overhang_wall_mm_s: None,
             overhang_bands_mm_s: [Speed::ZERO; 4],

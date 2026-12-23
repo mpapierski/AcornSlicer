@@ -51,7 +51,7 @@ fn standard_slot(ids: &[String], variants: &[String], tool: usize) -> usize {
 const STANDARD_WIDTH_UM: u32 = 450;
 
 /// Settings that change Studio's listing and have no port, with the value that changes nothing.
-const UNPORTED: [(&str, &str); 59] = [
+const UNPORTED: [(&str, &str); 58] = [
     ("alternate_extra_wall", "0"),
     ("aux_fan_independent_control", "0"),
     ("bottom_surface_density", "100"),
@@ -97,7 +97,6 @@ const UNPORTED: [(&str, &str); 59] = [
     ("silent_mode", "0"),
     ("skirt_loops", "0"),
     ("slicing_mode", "regular"),
-    ("small_perimeter_threshold", "0"),
     ("sparse_infill_anchor", "400"),
     ("sparse_infill_anchor_max", "20"),
     ("spiral_mode", "0"),
@@ -734,15 +733,13 @@ impl Reader<'_> {
         } else {
             self.rounded(sparse_key, i)?.unwrap_or(0)
         };
-        let vertical_shell = match self.text("vertical_shell_speed", i).as_deref() {
-            Some("nil" | "") | None if self.vendor == "Bambulab" => slicer::ShellSpeed::Percent(80),
-            Some("nil" | "") | None => d.vertical_shell,
-            Some(s) if s.ends_with('%') => {
-                slicer::ShellSpeed::Percent(self.positive("vertical_shell_speed", i, 1., 80)?)
+        let vertical_shell = match self.speed_or_percent("vertical_shell_speed", i)? {
+            None if bambu => SpeedOrPercent::percent(80),
+            None => d.vertical_shell,
+            Some(SpeedOrPercent::Percent(0) | SpeedOrPercent::Absolute(Speed::ZERO)) => {
+                return Err("Expected positive vertical_shell_speed".into());
             }
-            Some(_) => {
-                slicer::ShellSpeed::Absolute(self.positive_speed("vertical_shell_speed", i, d.skin_mm_s)?)
-            }
+            Some(speed) => speed,
         };
         for key in ["initial_layer_speed", "initial_layer_infill_speed"] {
             if self.speed(key, i)? == Some(Speed::ZERO) {
@@ -764,6 +761,10 @@ impl Reader<'_> {
             },
             sparse_percent,
             inner_wall_mm_s: self.own_speed("inner_wall_speed", i)?,
+            small_loop: self
+                .speed_or_percent("small_perimeter_speed", i)?
+                .unwrap_or(SpeedOrPercent::percent(50)),
+            small_loop_um: self.number("small_perimeter_threshold", i, 1000.)?.unwrap_or(0),
             first_layer_mm_s: self.speed("initial_layer_speed", i)?.filter(|&v| v != Speed::ZERO),
             first_fill_mm_s: self
                 .speed("initial_layer_infill_speed", i)?
@@ -834,6 +835,8 @@ impl Reader<'_> {
             (InfillDirection, "infill_direction"),
             (WallSpeed, "outer_wall_speed"),
             (InnerWallSpeed, "inner_wall_speed"),
+            (SmallLoopSpeed, "small_perimeter_speed"),
+            (SmallLoopRadius, "small_perimeter_threshold"),
             (FirstLayerSpeed, "initial_layer_speed"),
             (FirstFillSpeed, "initial_layer_infill_speed"),
             (InfillSpeed, "sparse_infill_speed"),

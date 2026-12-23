@@ -233,7 +233,7 @@ It does not read Studio's listings. It fails if one of these does not hold:
 - The listing and the key and output of every stage are the same with 1, 3
   and all threads, and in a fresh process.
 - After an edit, reused and recomputed stages together equal a cold slice.
-  Undoing the edit recomputes nothing. The edits are 21 settings, a box
+  Undoing the edit recomputes nothing. The edits are 22 settings, a box
   added to the mesh and a move of one of two parts.
 - The move runs none of the stages that make the paths of a part.
 - A stage only runs after an edit if something before it gave another output,

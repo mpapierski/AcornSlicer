@@ -33,7 +33,7 @@ makes the comparison.
 | `chain_print_object_instances` | `slicer/src/native/route.rs` | [several parts](studio-parity.md#several-parts) |
 | `set_object_info`, `get_labeled_id`: `M624`, `M625`, `M639` | `studio/labels.rs`, `studio/motion.rs` | [several parts](studio-parity.md#several-parts) |
 | `travel_to`, `needs_retraction`, `retract`, `Wipe`, lifts | `studio/motion.rs` | 8,524 of 8,524 |
-| `_extrude`: speeds, `smooth_speed_discontinuity_area` | `studio/speed.rs` | 8,524 of 8,524 |
+| `_extrude`: speeds, those of small loops, `smooth_speed_discontinuity_area` | `studio/speed.rs` | 8,524 of 8,524 |
 | `CoolingBuffer` | `studio/cooling.rs` | 8,524 of 8,524 |
 | `_do_export`: `m_layer_count` | `slicer/src/procedures/extent.rs` | all |
 | `first_layer_projection`, `m_first_layer_convex_hull` | `slicer/src/procedures/extent.rs`, `studio/brim.rs` | all |
@@ -93,10 +93,10 @@ file again.
   pattern or direction is imported as it is, such as the gyroids at 45° of the
   High Quality processes.
 - **Finer numbers.** Studio computes with whatever a preset says. We keep
-  speeds and flows in thousandths, densities in hundredths of a percent, the
-  diameter of the filament in nanometres, lengths in micrometres and
-  directions in whole degrees. The diagnostics of a preset name each value that
-  is finer than that, and what we use for it.
+  speeds and flows in thousandths, densities and shares of another speed in
+  hundredths of a percent, the diameter of the filament in nanometres, lengths
+  in micrometres and directions in whole degrees. The diagnostics of a preset
+  name each value that is finer than that, and what we use for it.
 
 ## What Studio does by accident
 
@@ -156,9 +156,10 @@ slice closing radius of 0 and a wall resolution of 1 µm or less.
 `Obstacle::in_settings()` in `crates/slicer/src/native.rs` decides that. The
 plan keeps the first object and setting in the way, and **Slices** names them.
 
-The infill pattern and direction, the width of tops and of the first fill, and
-brims then have no effect, and **Monotonic** tops are rectilinear. Monotonic
-lines are ours as well. The app says so below these settings.
+The infill pattern and direction, the width of tops and of the first fill, the
+slower walls of small loops, and brims then have no effect, and **Monotonic**
+tops are rectilinear. Monotonic lines are ours as well. The app says so below
+these settings.
 
 Settings that the ports do not cover, such as other seams, keep our own
 algorithms for the whole plate.
@@ -184,7 +185,7 @@ change nothing.
 | Lines of infill | `sparse_infill_anchor`, `sparse_infill_anchor_max`, `fill_multiline`, `infill_combination`, `conformal_infill`, `periodic_modifier`, `monotonic_travel_into_wall`, `top_surface_density`, `bottom_surface_density`, an `infill_wall_overlap` in millimetres |
 | Ironing | `ironing_type` |
 | Flow | `print_flow_ratio`, `initial_layer_flow_ratio`, `top_solid_infill_flow_ratio`, `filament_velocity_adaptation_factor` |
-| Speeds | `filament_adaptive_volumetric_speed`, `enable_height_slowdown`, `small_perimeter_threshold`, `z_direction_outwall_speed_continuous`, `travel_speed_z`, `role_base_wipe_speed`, `machine_min_extruding_rate`, `machine_min_travel_rate` |
+| Speeds | `filament_adaptive_volumetric_speed`, `enable_height_slowdown`, `z_direction_outwall_speed_continuous`, `travel_speed_z`, `role_base_wipe_speed`, `machine_min_extruding_rate`, `machine_min_travel_rate` |
 | Speeds of 0 | `initial_layer_speed`, `initial_layer_infill_speed`, `overhang_totally_speed`, `filament_retraction_speed` |
 | Cooling | `cooling_slowdown_logic`, `no_slow_down_for_cooling_on_outwalls`, `overhang_threshold_participating_cooling`, `aux_fan_independent_control`, `sync_auxiliary_fan_to_second_fan` |
 | Filament after a retraction | `retract_restart_extra`, `filament_retract_restart_extra` |

@@ -150,6 +150,10 @@ impl Loop {
         self.paths.iter().flat_map(points).collect::<Vec<_>>().into()
     }
 
+    pub fn length(&self) -> f64 {
+        self.paths.iter().map(Path::length).sum()
+    }
+
     fn reverse(&mut self) {
         self.paths.iter_mut().for_each(Path::reverse);
         self.paths.reverse();

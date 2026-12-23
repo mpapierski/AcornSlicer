@@ -1,7 +1,7 @@
 //! Small synthetic bundle. No vendor installation or network required.
 use profiles::{Id, OptionKey, Registry};
 use serde_json::{Value, json};
-use slicer::{OwnSpeed, Speed};
+use slicer::{OwnSpeed, Speed, SpeedOrPercent};
 use std::fs;
 use std::path::PathBuf;
 
@@ -349,7 +349,7 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(a.options.planning.bottom_shell_thickness_um, 400);
     assert!(a.options.planning.detect_narrow_internal_solid_infill);
     assert!(a.options.planning.detect_floating_vertical_shell);
-    assert_eq!(speed.vertical_shell, slicer::ShellSpeed::Percent(75));
+    assert_eq!(speed.vertical_shell, SpeedOrPercent::percent(75));
     assert_eq!(speed.vertical_shell.resolve(Speed::new(120)), 90.);
     assert_eq!(&*a.origins[&OptionKey::VerticalShellSpeed], "Foundation");
     assert!(a.options.planning.reduce_infill_retraction);
@@ -910,7 +910,7 @@ fn zeros_keep_their_meaning_in_studio() {
     let (r, a) = studio(
         json!({"retract_lift_below":"0","retraction_speed":"30","deretraction_speed":"25"}),
         json!({"outer_wall_speed":"100","inner_wall_speed":"0","top_surface_speed":["0","0"],
-            "line_width":"0.42","inner_wall_line_width":"0"}),
+            "small_perimeter_speed":["0","50%"],"line_width":"0.42","inner_wall_line_width":"0"}),
         json!({"slow_down_min_speed":"0","slow_down_layer_time":"8","filament_retraction_speed":"20"}),
     );
     assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
@@ -919,6 +919,7 @@ fn zeros_keep_their_meaning_in_studio() {
     assert_eq!(p.job.slowdown.min_print_mm_s, None, "no limit");
     let speed = p.machine.speed;
     assert_eq!([speed.inner_wall_mm_s, speed.top_mm_s], [OwnSpeed::FlowLimit; 2]);
+    assert_eq!(speed.small_loop, SpeedOrPercent::Absolute(Speed::ZERO), "no limit");
     assert_eq!((p.widths.inner_um, p.wall_proximity_um()), (420, 400));
     assert_eq!((p.machine.retraction.speed_mm_s, p.machine.retraction.deretract_speed()), (20, 25));
     assert_eq!(&*a.origins[&OptionKey::RetractSpeed], "filament");
@@ -943,7 +944,8 @@ fn fractions_are_kept_or_rounded_with_a_message() {
     let (r, a) = studio(
         json!({"retraction_speed":"30.4"}),
         json!({"outer_wall_speed":"62.5","sparse_infill_density":"12.5%","travel_acceleration":"999.5",
-            "wall_loops":"3.9"}),
+            "small_perimeter_speed":["33.3%","50%"],"small_perimeter_threshold":["3.25","0"],
+            "vertical_shell_speed":"62.5%","wall_loops":"3.9"}),
         json!({"filament_max_volumetric_speed":"1.815","filament_diameter":"1.7513",
             "slow_down_min_speed":"12.5","fan_max_speed":"80.9","additional_cooling_fan_speed":"70",
             "close_additional_fan_first_x_layers":"1","additional_fan_full_speed_layer":"0",
@@ -953,6 +955,9 @@ fn fractions_are_kept_or_rounded_with_a_message() {
     let (strength, p) = (a.options.strength, a.options.planning);
     let speed = p.machine.speed;
     assert_eq!((speed.wall_mm_s.mm_s(), speed.max_flow_mm3_s()), (62.5, 1.815));
+    assert_eq!((speed.small_loop.resolve(speed.wall_mm_s), speed.small_loop_um), (62.5 * 33.3 / 100., 3250));
+    assert_eq!(&*a.origins[&OptionKey::SmallLoopRadius], "process");
+    assert_eq!(speed.vertical_shell, SpeedOrPercent::Percent(6250));
     assert_eq!((strength.density.percent(), p.machine.extrusion.filament_diameter_nm), (12.5, 1_751_300));
     assert_eq!(p.job.slowdown.min_print_mm_s.unwrap().mm_s(), 12.5);
     // Studio rounds these.
@@ -976,6 +981,8 @@ fn fractions_are_kept_or_rounded_with_a_message() {
         ]
     );
     assert!(a.warnings.contains(&"Rounded seam_gap · 12.3% of the nozzle to 0.049 mm".into()));
+    let speed = a.options.planning.machine.speed;
+    assert_eq!((speed.small_loop, speed.small_loop_um), (SpeedOrPercent::percent(50), 0), "no such keys");
 }
 
 #[test]

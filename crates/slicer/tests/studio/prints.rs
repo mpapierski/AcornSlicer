@@ -89,9 +89,11 @@ pub fn x1_carbon() -> Planning {
         deretract_mm_s: None,
     };
     p.machine.speed = slicer::SpeedSettings {
-        vertical_shell: slicer::ShellSpeed::Percent(80),
+        vertical_shell: slicer::SpeedOrPercent::percent(80),
         wall_mm_s: Speed::new(200),
         inner_wall_mm_s: OwnSpeed::At(Speed::new(300)),
+        small_loop: slicer::SpeedOrPercent::percent(50),
+        small_loop_um: 0,
         first_layer_mm_s: Some(Speed::new(50)),
         first_fill_mm_s: Some(Speed::new(105)),
         infill_mm_s: Speed::new(270),

@@ -408,6 +408,8 @@ impl Registry {
                     speed: SpeedSettings {
                         wall_mm_s: v.wall_mm_s,
                         inner_wall_mm_s: v.inner_wall_mm_s,
+                        small_loop: v.small_loop,
+                        small_loop_um: v.small_loop_um,
                         first_layer_mm_s: v.first_layer_mm_s,
                         first_fill_mm_s: v.first_fill_mm_s,
                         infill_mm_s: v.infill_mm_s,
@@ -491,6 +493,8 @@ impl Registry {
                 | InfillDirection
                 | WallSpeed
                 | InnerWallSpeed
+                | SmallLoopSpeed
+                | SmallLoopRadius
                 | FirstLayerSpeed
                 | FirstFillSpeed
                 | VerticalShellSpeed

@@ -98,6 +98,7 @@ fn profile(p: Planning, s: Strength) -> Result<()> {
         v.travel_mm_s,
     ] != [200, 270, 250, 250, 500].map(Speed::new)
         || v.vertical_shell.resolve(v.skin_mm_s) != 200.
+        || (v.small_loop.resolve(v.wall_mm_s), v.small_loop_um) != (100., 0)
         || v.max_flow_milli != 21_000
         || [v.inner_wall_mm_s, v.top_mm_s] != [300, 200].map(|n| OwnSpeed::At(Speed::new(n)))
         || [v.first_layer_mm_s, v.first_fill_mm_s] != [50, 105].map(|n| Some(Speed::new(n)))

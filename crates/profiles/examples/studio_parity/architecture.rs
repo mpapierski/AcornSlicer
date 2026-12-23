@@ -41,9 +41,10 @@ mod exceptions;
 const CACHE_BYTES: usize = 3 << 30;
 
 /// Settings and what they are multiplied by, or their new value if they are zero.
-const EDITS: [(OptionKey, f32); 21] = [
+const EDITS: [(OptionKey, f32); 22] = [
     (OptionKey::WallSpeed, 0.75),
     (OptionKey::InnerWallSpeed, 0.75),
+    (OptionKey::SmallLoopRadius, 8.),
     (OptionKey::InfillSpeed, 0.75),
     (OptionKey::TravelSpeed, 0.8),
     (OptionKey::Infill, 2.),
