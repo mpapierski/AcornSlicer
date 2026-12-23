@@ -428,7 +428,7 @@ fn beginning(plate: &Plate, edit: impl FnOnce(&mut Planning)) -> Vec<String> {
     assert_eq!(checks.errors(), 0, "{:?}", checks.issues);
     let listing = r.gcode.as_str();
     let layers = &listing[listing.find("; CHANGE_LAYER").unwrap()..listing.find("; close powerlost").unwrap()];
-    let tells = ["; Z_HEIGHT", "; FEATURE", "; LINE_WIDTH", "G1 F", "M106", "M10", "M97"];
+    let tells = ["; Z_HEIGHT", "; FEATURE", "; LINE_WIDTH", "G1 F", "M10", "M14", "M97"];
     let told = layers.lines().filter(|line| tells.iter().any(|start| line.starts_with(start)));
     told.map(str::to_owned).collect()
 }
@@ -482,6 +482,22 @@ fn a_print_that_starts_above_the_bed_waits_for_the_heaters() {
     for heat in ["M109 S140\n..M104 S220\n", "M109 S140\n..", "M104 S220\n.."] {
         assert_eq!(start(heat), ["Missing startup temperature wait"], "{heat}");
     }
+}
+
+/// A bed that is cold in the first layer needs no wait, also if it heats up on the way to the
+/// first path.
+#[test]
+fn a_print_that_starts_above_a_cold_bed_does_not_wait_for_it() {
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("torn", torn()).unwrap();
+    let heats = |bed_c| {
+        let lines = beginning(&plate, |planning| {
+            planning.job.thermal.first_bed_c = 0;
+            planning.job.thermal.bed_c = bed_c;
+        });
+        lines.iter().any(|line| line.starts_with("M140 S60"))
+    };
+    assert_eq!([0, 60].map(heats), [false, true]);
 }
 
 /// The settings of first layers belong to the first one that the object has.

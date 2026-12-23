@@ -869,8 +869,10 @@ impl Stage for Check {
                     _ => None,
                 });
                 let (target, waited) = heating(state, heater);
+                // The job says nothing of a cold bed.
+                let cold = heater == Heater::Bed && planned.is_none_or(|celsius| celsius == 0.);
                 warmed[usize::from(heater == Heater::Bed)]
-                    .get_or_insert(waited && planned.is_some() && target == planned);
+                    .get_or_insert(cold || waited && planned.is_some() && target == planned);
             }
             if let Section::Hook(call) = section
                 && call.kind.is_of_layer()
@@ -894,10 +896,6 @@ impl Stage for Check {
             }
             if let Section::Hook(call) = section {
                 frame.after(call);
-                if call.kind.is_of_layer() && keeps_fan.contains_key(&call.occurrence) {
-                    // The procedures can set it to anything.
-                    auxiliary = None;
-                }
             }
             match section {
                 Section::Frame(Frame::Fixed) => {
@@ -1292,7 +1290,7 @@ impl Plan {
                 keys.extend([HopAbove, HopBelow]);
             }
             if t.wipes.is_some() || t.native {
-                keys.extend([WipeDistance, BeforeWipe]);
+                keys.extend([WipeDistance, BeforeWipe, SeamGap]);
             }
             if written.is_some() {
                 keys.extend([BedWidth, BedDepth, BuildHeight]);
@@ -1327,7 +1325,7 @@ impl Plan {
         let controller = controller::attach(&self, &words);
         if let Some(port) = &controller {
             self.reads
-                .bind(&port.node, [MaxX, MaxY, MaxZ, AccelX, AccelY, AccelZ]);
+                .bind(&port.node, [MaxX, MaxY, MaxZ, AccelX, AccelY, AccelZ, ShortTravelAccel]);
         }
         let control_check = controller.clone().unwrap_or_else(|| {
             Port::source("No controller overlay", Artifact::new(ControllerAudit::default()))

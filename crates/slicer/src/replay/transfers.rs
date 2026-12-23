@@ -24,6 +24,7 @@ pub(super) struct Audit {
     retract: RetractionSettings,
     hop: HopSettings,
     wipe: Option<WipeSettings>,
+    seam_gap_um: u32,
     /// Studio's own moves are not derived again, but have to be safe.
     native: bool,
     /// Where the nozzle may go after the last path, if Studio wrote the way.
@@ -39,6 +40,7 @@ impl Audit {
             retract: p.machine.retraction,
             hop: p.hop.effective(),
             wipe: p.coordinated_wipe().then_some(p.wipe),
+            seam_gap_um: p.seam_gap_um,
         }
     }
 }
@@ -374,7 +376,7 @@ impl Audit {
                 error(line, "Transfer leaves planned route");
             }
             if legs < t.wipe_count {
-                if !retract || e > 0 || to[2] != from[2] || !on_last_stroke(plan, gaps, k, to) {
+                if !retract || e > 0 || to[2] != from[2] || !on_last_stroke(plan, gaps, k, to, self.seam_gap_um) {
                     error(line, "Invalid wipe trajectory");
                 }
                 way.from = to;
@@ -522,7 +524,7 @@ impl Audit {
                 SampleKind::Spatial | SampleKind::Faint => {
                     let on = std::array::from_fn(|i| last.to[i] + (to[i] - start[i]) / 1000);
                     let wipes = e <= 0 && to[2] == at[2] && path == start && !away;
-                    wipes && on_last_stroke(plan, gaps, gaps.len(), on)
+                    wipes && on_last_stroke(plan, gaps, gaps.len(), on, self.seam_gap_um)
                 }
                 SampleKind::Arc { center_nm, .. } => {
                     let radius = (0..2).map(|i| (center_nm[i] - at[i]) as f64).fold(0., f64::hypot);
@@ -561,13 +563,14 @@ impl Way {
 
 /// Whether a point is on the material of the stroke before a gap, or on a link between its
 /// rows. The one after the last gap ends the print.
-fn on_last_stroke(plan: &DepositPlan, all: &[Gap], k: usize, to: Position) -> bool {
+fn on_last_stroke(plan: &DepositPlan, all: &[Gap], k: usize, to: Position, seam_gap_um: u32) -> bool {
     let before = |k: usize| all.get(k).map_or(plan.deposits.len(), |gap| gap.before_deposit);
     let last = plan.deposits[before(k) - 1];
     let reach = (last.width_um / 2 + 2) as f64;
     // Studio wipes from the end of a loop to the second of its points, past the first, and on
     // along the loop. It sometimes jumps within a loop, which then has several open runs. The
-    // first of them starts where the last one ends.
+    // first of them starts where the last one ends, but for the gap at the seam.
+    let closed = (f64::from(seam_gap_um) + 2.).max(2. * reach);
     let mut end = before(k);
     let mut gaps = all[..k].iter().rev();
     while let Some(start) = plan.loop_ending_at(end) {
@@ -575,7 +578,6 @@ fn on_last_stroke(plan: &DepositPlan, all: &[Gap], k: usize, to: Position) -> bo
         if (run[0].object, run[0].layer) != (last.object, last.layer) {
             break;
         }
-        // The gap at the seam can be long.
         if distance_um(to, [last.to, run[0].to]) <= reach {
             return true;
         }
@@ -587,7 +589,7 @@ fn on_last_stroke(plan: &DepositPlan, all: &[Gap], k: usize, to: Position) -> bo
             }
             from = m.to;
         }
-        if gap.is_none_or(|gap| xy_um(gap.to, last.to) <= 2. * reach) {
+        if gap.is_none_or(|gap| xy_um(gap.to, last.to) <= closed) {
             break;
         }
         end = start;
@@ -893,14 +895,15 @@ mod tests {
             deposits: deposits.clone(),
             ..Default::default()
         };
-        let on = |at| on_last_stroke(&plan, &gaps, gaps.len(), to(at));
+        let on = |at| on_last_stroke(&plan, &gaps, gaps.len(), to(at), 60);
         // Back along the last run, over the seam, and along the first run.
         assert!(on([0, 500]) && on([0, 0]) && on([1000, 0]) && on([1000, 1000]) && on([2000, 1000]));
         // Neither over the jump nor back to the loop before.
         assert!(!on([7000, 9000]) && !on([3000, 5000]) && !on([500, 500]));
         assert!(!on([-5000, 0]) && !on([-9000, 9000]));
         // Before the jump it is like the end of a loop with a long gap at the seam. The wipe goes
-        // over it to the second point.
-        assert!(on_last_stroke(&plan, &gaps, 1, to([5000, 4500])));
+        // over it to the second point, and not to the loop before either.
+        let over = |at| on_last_stroke(&plan, &gaps, 1, to(at), 13_000);
+        assert!(over([5000, 4500]) && !over([-9000, 5000]));
     }
 }

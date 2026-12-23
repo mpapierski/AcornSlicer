@@ -174,6 +174,8 @@ struct Audit {
     /// Studio leaves out a feed in the same whole mm/min as the last, and has lines that are
     /// too short for their decimals.
     native: bool,
+    /// Of short travels, if Studio gives them another one.
+    short_mm_s2: Option<u32>,
     axes: AxisLimits,
     controller: Option<ControllerLimits>,
 }
@@ -182,7 +184,7 @@ impl Stage for Audit {
     type Input = (Artifact<Observed>, Artifact<AccelerationPlan>);
     type Output = ControllerAudit;
     const NAME: &'static str = "Check limits";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         "X1C · XYZE maxima, jerk, E-only feeds and per-move acceleration".into()
     }
@@ -291,7 +293,9 @@ impl Stage for Audit {
                 })
         };
         // The short move has no line at all if it ends in the micrometre where it starts.
-        let after_short = |change: &Change| self.native && change.next == Some([false, false, true]);
+        let after_short = |change: &Change, unused: u32| {
+            self.native && change.next == Some([false, false, true]) && self.short_mm_s2 == Some(unused)
+        };
         let mut last = None;
         let mut mismatch = None;
         for (i, &expected) in plan.mm_s2.iter().enumerate() {
@@ -300,8 +304,8 @@ impl Stage for Audit {
                 let Change { line, mm_s2: rate, .. } = change;
                 let repeats = current.is_some_and(|p| p.1 == rate);
                 let again = repeats && !before_descent(&change, changes.peek());
-                let unused =
-                    changed && !after_short(&change) && current.is_some_and(|p| !prints(p.0, line));
+                let unused = changed
+                    && current.is_some_and(|p| !after_short(&change, p.1) && !prints(p.0, line));
                 if again && !swapped || unused {
                     errors.note(line, Severity::Error, "Redundant acceleration change");
                 }
@@ -342,8 +346,11 @@ pub(super) fn attach(plan: &Plan, words: &Port<Observed>) -> Option<Port<Control
     plan.composition.as_ref()?;
     let rates = &plan.acceleration.as_ref()?.plan;
     let profile = plan.planning.profile;
+    let limit = profile.controller.map_or(u32::MAX, |limits| limits.print_mm_s2);
+    let short = plan.planning.acceleration.short_travel;
     Some(words.zip(rates).then(Audit {
         native: plan.studio.is_some(),
+        short_mm_s2: (short > 0).then_some(short.min(limit)),
         axes: profile.axes,
         controller: profile.controller,
     }))
@@ -368,7 +375,7 @@ mod tests {
         };
         let plan = AccelerationPlan { approach_mm_s2: 6000, mm_s2: rates.to_vec() };
         let axes = AxisLimits { velocity_mm_s: [500; 3], acceleration_mm_s2: [20_000; 3] };
-        let audit = Audit { native, axes, controller: None };
+        let audit = Audit { native, short_mm_s2: Some(250), axes, controller: None };
         let issues = audit.run(&(Artifact::new(trace), Artifact::new(plan))).unwrap().issues;
         let redundant = issues.iter().find(|issue| issue.message.starts_with("Redundant"));
         redundant.map(|issue| (issue.line, issue.count))
@@ -407,5 +414,8 @@ mod tests {
         for next in [XY, None, Some([true; 3])] {
             assert_eq!(redundant(true, &left(next), &rates), Some((3, 1)), "{next:?}");
         }
+        // Only a short move has this one.
+        let other = [(0, 5000, XY), (1, 300, None), (1, 10_000, Z), (2, 5000, XY)];
+        assert_eq!(redundant(true, &other, &rates), Some((3, 1)));
     }
 }

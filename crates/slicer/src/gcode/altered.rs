@@ -210,6 +210,18 @@ fn the_checks_find_one_wrong_line() {
     kept[later].text = "M106 P2 S255".into();
     assert_eq!(print.altered(&kept), ["Auxiliary fan differs from planned speed"]);
 
+    // Also if the plan has no other.
+    let mut kept = good.clone();
+    let layer = |lines: &[Line], i: usize| {
+        lines.iter().position(|line| line.text.starts_with(&format!("; layer {i} of"))).unwrap()
+    };
+    let third = layer(&kept, 3);
+    kept[third].text = "  ;not reset fan".into();
+    assert_eq!(print.altered(&kept), [""; 0]);
+    let tenth = layer(&kept, 10);
+    kept[tenth].text = "M106 P2 S0".into();
+    assert_eq!(print.altered(&kept), ["Auxiliary fan differs from planned speed"]);
+
     // The fixed lines of a layer change, in the middle of the layer.
     let fixed = find(above, &|line| line.text.starts_with("M976 S1"));
     assert_eq!(good[fixed + 1].text, "M400 P100");
@@ -298,6 +310,22 @@ fn an_object_can_end_on_the_way_to_its_last_path() {
     let other = (*print.plate.objects()[0].mesh).clone();
     let other = print.plate.add("other", other).unwrap();
     print.plate.get_mut(other).unwrap().offset[0] += 12.;
+    let good = lines(&print.get(&print.plan().gcode));
+    // The label of the object goes on until the nozzle is on its way to the next one.
+    let too_long = |print: &Print, good: &[Line], messages: &[&str]| {
+        let starts = (0..good.len()).filter(|&i| good[i].text.starts_with("; start printing object"));
+        let stops = starts.filter(|&i| good[i - 2].text.starts_with("; stop printing object"));
+        for stop in stops.map(|start| start - 2) {
+            let way = stop + good[stop..].iter().position(|line| line.text.starts_with("G1 X")).unwrap();
+            let mut lines = good.to_vec();
+            lines[stop..=way].rotate_left(4);
+            assert_eq!(print.altered(&lines), messages, "from line {stop}");
+        }
+    };
+    const FOREIGN: &str = "Label with motion for another object";
+    assert_eq!(print.altered(&good), [""; 0]);
+    too_long(&print, &good, &[FOREIGN]);
+
     print.edit = |p| p.machine.retraction.distance_um = 0;
     let good = lines(&print.get(&print.plan().gcode));
     let ends_with_travel = |line: usize| {
@@ -307,7 +335,35 @@ fn an_object_can_end_on_the_way_to_its_last_path() {
     let stops = (0..good.len()).filter(|&i| good[i].text.starts_with("; stop printing object"));
     assert!(stops.filter(|&i| ends_with_travel(i)).count() > 0);
     // Without retraction the nozzle does not rise on its way from the purge line either.
-    assert_eq!(print.altered(&good), ["Approach does not clear the end of the purge procedure"]);
+    const APPROACH: &str = "Approach does not clear the end of the purge procedure";
+    assert_eq!(print.altered(&good), [APPROACH]);
+    too_long(&print, &good, &[APPROACH, FOREIGN]);
+}
+
+/// Studio refuses an object with a first layer that is too thin for any path, also if others print
+/// on the bed.
+#[test]
+fn the_checks_find_an_object_that_starts_in_the_air() {
+    let foot = |depth: f32| {
+        let mut foot = mesh::Mesh::cuboid([0.; 3], [10., depth, 1.5]);
+        for [a, b, c] in mesh::Mesh::cuboid([0., 0., 1.5], [10., 8., 1.]).positions.as_chunks().0 {
+            foot.push_triangle(*a, *b, *c);
+        }
+        foot
+    };
+    let errors = |depths: &[f32]| {
+        let mut plate = mesh::Plate::new([256.; 2]);
+        for (i, &depth) in depths.iter().enumerate() {
+            let id = plate.add("foot", foot(depth)).unwrap();
+            plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[100. + 20. * i as f64, 100.]);
+        }
+        let print = Print::of(plate, false);
+        print.errors(print.plan())
+    };
+    let message = "An object has no paths on its first layer";
+    assert_eq!(errors(&[0.2]), [message]);
+    assert_eq!(errors(&[0.2, 3.]), [message]);
+    assert_eq!(errors(&[3., 3.]), [""; 0]);
 }
 
 #[test]

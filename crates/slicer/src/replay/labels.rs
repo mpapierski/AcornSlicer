@@ -1,6 +1,6 @@
 //! The labels of a plate with several objects. The printer skips what is inside the label of an
 //! object that it leaves out, so that this has to be all that belongs to the object, and
-//! nothing that the others need.
+//! nothing that the others need. This also finds objects that start in the air.
 use super::{
     Blocks, Checks, Frame, Gcode, HookKind, Instruction, Issue, Parsed, Section, Severity, language,
     section,
@@ -46,10 +46,13 @@ fn expected(layers: &[Artifact<Ordered>]) -> Option<(Vec<Label>, Vec<usize>)> {
     Some((labels, started))
 }
 
-/// Whether Studio goes to the last path of an object without printing any of it.
-fn ends_in_a_point(strokes: &Artifact<Strokes>) -> bool {
-    let last = strokes.strokes.last().and_then(|stroke| stroke.paths.last());
-    last.is_some_and(|path| path.polyline.lines().iter().all(|line| studio::unscale(line.length()) < EPSILON))
+/// To how many paths at the end of an object Studio goes without printing any of them.
+fn points_at_end(strokes: &Artifact<Strokes>) -> usize {
+    let paths = strokes.strokes.iter().rev().flat_map(|stroke| stroke.paths.iter().rev());
+    let is_point = |path: &&studio::extrusion::Path| {
+        path.polyline.lines().iter().all(|line| studio::unscale(line.length()) < EPSILON)
+    };
+    paths.take_while(is_point).count()
 }
 
 /// Whether a comment and the command after it are the label.
@@ -88,14 +91,22 @@ fn act(instruction: &Instruction, wipes: bool) -> Option<Act> {
     }
 }
 
+fn pulls(instruction: &Instruction) -> bool {
+    let (Instruction::Linear { motion, .. } | Instruction::Arc { motion, .. }) = instruction else {
+        return false;
+    };
+    motion.e.is_some_and(|e| e < 0.)
+}
+
 type Pair<A, B> = (Artifact<A>, Artifact<B>);
 impl Stage for Audit {
     type Input = Pair<Pair<Gcode, Blocks<Parsed>>, Pair<PrintPlan, Vec<Artifact<Ordered>>>>;
     type Output = Vec<Issue>;
     const NAME: &'static str = "Check labels";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
-        "Every path, and the way to it, inside the label of its object".into()
+        "Every path, and the way to it, inside the label of its object. Each object starts with its \
+         first layer".into()
     }
     fn run(&self, (listing, planned): &Self::Input) -> Result<Vec<Issue>> {
         let ((code, blocks), (print, layers)) = (&**listing, &**planned);
@@ -107,10 +118,21 @@ impl Stage for Audit {
         let (labels, started) = expected.unwrap_or_default();
         let mut out = Checks::default();
         let mut note = |line, message: &str| out.note(line, Severity::Error, message);
+        // `collect_layers_to_print()`: Studio refuses these.
+        for slot in 0..self.objects.len() {
+            let first = |has: &dyn Fn(&Ordered) -> bool| layers.iter().position(|layer| has(layer));
+            let prints = first(&|layer| layer.order.contains(&slot));
+            if prints.is_none() || prints != first(&|layer| layer.strokes[slot].is_some()) {
+                note(0, "An object has no paths on its first layer");
+            }
+        }
         let mut next = 0;
         let mut open = None;
         // What is first and last in the open label.
         let mut ends: Option<[Act; 2]> = None;
+        // How often the nozzle has gone somewhere since the last path of the open label, and whether
+        // it goes there without its filament.
+        let (mut ways, mut pulled) = (0_usize, false);
         // Nothing has moved since a label.
         let mut still = false;
         let (mut pictures, mut moves, mut wipes, mut line) = (0_usize, 0, false, 0);
@@ -140,24 +162,26 @@ impl Stage for Audit {
                             note(at, "Motion between the labels of two objects");
                         }
                         // An object takes its filament first and gives it back last, unless its
-                        // last path rounds to a point.
-                        let to_a_point = || match (open, pictures.checked_sub(1)) {
+                        // last paths round to points, where it goes and no further.
+                        let points = || match (open, pictures.checked_sub(1)) {
                             (Some(Label::Start(o)), Some(picture)) => {
                                 let strokes = &layers[started[picture]].strokes;
-                                o.slots().any(|slot| strokes[slot as usize].as_ref().is_some_and(ends_in_a_point))
+                                let own = o.slots().filter_map(|slot| strokes[slot as usize].as_ref());
+                                own.map(points_at_end).sum()
                             }
-                            _ => false,
+                            _ => 0,
                         };
+                        let at_a_point = || !pulled && ways.max(1) <= points();
                         if let Some([first, last]) = ends.take()
                             && (first == Act::Pull
-                                || matches!(last, Act::Push | Act::Travel) && !to_a_point())
+                                || matches!(last, Act::Push | Act::Travel) && !at_a_point())
                         {
                             note(at, "Label with motion for another object");
                         }
                         open = matches!(label, Label::Start(_) | Label::LayerStart(..)).then_some(label);
                         pictures += usize::from(matches!(label, Label::LayerStart(..)));
                         next += 1;
-                        still = true;
+                        (still, ways) = (true, 0);
                     }
                 }
                 Section::Hook(call) if has_labels => {
@@ -190,6 +214,13 @@ impl Stage for Audit {
                             }
                         }
                         let Some(act) = act(instruction, wipes) else { continue };
+                        match act {
+                            // A wipe can do without filament.
+                            Act::Pull => pulled |= pulls(instruction),
+                            Act::Travel => ways += usize::from(!pulled),
+                            Act::Push => ways += usize::from(std::mem::take(&mut pulled)),
+                            Act::Print => (ways, pulled) = (0, false),
+                        }
                         let done = std::mem::replace(&mut moves, code.moves_until(at));
                         let paths = print.moves.get(done..moves).unwrap_or_default();
                         let layer = pictures.checked_sub(1).map(|picture| started[picture]);

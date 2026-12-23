@@ -108,9 +108,13 @@ file again.
   High Quality processes.
 - **Finer numbers.** Studio computes with whatever a preset says. We keep
   speeds and flows in thousandths, densities and shares of another speed in
-  hundredths of a percent, the diameter of the filament in nanometres, lengths
-  in micrometres and directions in whole degrees. The diagnostics of a preset
+  hundredths of a percent, the diameter of the filament and the gap to a raft in
+  nanometres, other lengths in micrometres and directions in whole degrees. The diagnostics of a preset
   name each value that is finer than that, and what we use for it.
+
+- **An object without a first layer.** Studio refuses one whose first layer is too
+  thin for any path. We slice it, so that **Slices** can show the reason, and
+  **Check labels** reports an error.
 
 ## What Studio does by accident
 
