@@ -153,6 +153,7 @@ impl Stage for Parse {
     type Input = SourceBlock;
     type Output = Parsed;
     const NAME: &'static str = "Parse G-code";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!("Up to {BLOCK} lines · split at procedure and job boundaries")
     }

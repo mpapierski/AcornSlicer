@@ -5,6 +5,7 @@ use crate::{Flow, scale};
 use clipper6::ex_polygon::get_extents;
 use clipper6::point::{Vec2d, cross2};
 use clipper6::polygon::to_polylines;
+use clipper6::shortest_path::chain_points;
 use clipper6::{
     BoundingBox, ExPolygon, ExPolygons, JoinType, Point, Polygon, Polygons, Polylines,
     SCALING_FACTOR, diff_ex, intersection_ex, offset_ex, offset_ex_with, offset_with, offset2_ex,
@@ -181,7 +182,21 @@ fn translated(islands: &ExPolygons, shift: Point) -> ExPolygons {
     islands
 }
 
-/// `outer_inner_brim_area()` for automatic brims of objects without rafts or supports.
+/// `objPrintVec`: the objects in the order of `chain_print_object_instances()`.
+fn chained(objects: &[Object]) -> Vec<usize> {
+    let places = objects.iter().enumerate().flat_map(|(i, o)| o.shifts.iter().map(move |&at| (i, at)));
+    let (owners, shifts): (Vec<_>, Vec<_>) = places.unzip();
+    let mut order = Vec::with_capacity(objects.len());
+    for i in chain_points(&shifts, None) {
+        if !order.contains(&owners[i]) {
+            order.push(owners[i]);
+        }
+    }
+    order
+}
+
+/// `outer_inner_brim_area()` for automatic brims of objects without rafts or supports. A brim
+/// leaves out where one before it already is.
 pub fn areas(objects: &[Object], settings: &Settings) -> Vec<ExPolygons> {
     let no = clipper6::ApplySafetyOffset::No;
     let spacing = settings.flow.scaled_spacing();
@@ -191,8 +206,9 @@ pub fn areas(objects: &[Object], settings: &Settings) -> Vec<ExPolygons> {
     let mut all = ExPolygons::new();
     let mut forbidden = ExPolygons::new();
     let mut object_islands = ExPolygons::new();
-    let mut result = Vec::with_capacity(objects.len());
-    for object in objects {
+    let mut result = vec![ExPolygons::new(); objects.len()];
+    for i in chained(objects) {
+        let object = &objects[i];
         let holes: Polygons = object.islands.iter().flat_map(|i| i.holes.clone()).collect();
         let raw = settings.auto.width(&object.brimmed, object.height);
         let width = scale((raw / loop_mm / 2.).floor() * loop_mm * 2.) as f32;
@@ -230,7 +246,7 @@ pub fn areas(objects: &[Object], settings: &Settings) -> Vec<ExPolygons> {
             object_islands.extend(translated(&island, shift));
         }
         all.extend(brim.iter().cloned());
-        result.push(brim);
+        result[i] = brim;
     }
     for corners in settings.excluded.as_chunks::<4>().0 {
         forbidden.push(new_scale(corners).into());
@@ -299,4 +315,21 @@ pub fn bounds(object: &Object, area: &ExPolygons) -> BoundingBox {
     }
     bounds.merge(&get_extents(area));
     bounds
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The one in the middle comes last on the plate, but its brim comes second.
+    #[test]
+    fn brims_follow_the_chain_of_the_objects() {
+        let post = |x| Object {
+            islands: ExPolygons::new(),
+            brimmed: ExPolygons::new(),
+            height: 30.,
+            shifts: vec![Point { x, y: 0 }],
+        };
+        assert_eq!(chained(&[post(0), post(200), post(100)]), [1, 2, 0]);
+    }
 }

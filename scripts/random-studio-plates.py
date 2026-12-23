@@ -15,8 +15,8 @@ LEFT, FRONT = 22, 32
 LARGEST = 60
 # Bytes of Studio's listing, so that a plate takes seconds.
 LONGEST = 6_000_000
-# Room for brims.
-GAP = 16
+# Between two parts. The brims of close ones meet.
+GAPS = 2, 5, 16
 
 
 def bounds(path):
@@ -43,7 +43,7 @@ def main():
                 parts[case.name] = box
     rng = random.Random(int(sys.argv[2]))
     for _ in range(int(sys.argv[3])):
-        plate, taken = [], []
+        plate, taken, gap = [], [], rng.choice(GAPS)
         while len(plate) < 2 or len(plate) < 5 and rng.random() < .7:
             name = rng.choice(list(parts))
             decimals = rng.randint(0, 5)
@@ -51,7 +51,7 @@ def main():
             for (low, high), first in zip(parts[name], (LEFT, FRONT)):
                 at = round(rng.uniform(first, BED - 6 - (high - low)) - low, decimals)
                 place.append(f"{at:.{decimals}f}")
-                room.append((at + low, at + high + GAP))
+                room.append((at + low, at + high + gap))
             if all(any(a[1] < b[0] or b[1] < a[0] for a, b in zip(room, other)) for other in taken):
                 plate.append(f"{name}@{','.join(place)}")
                 taken.append(room)
