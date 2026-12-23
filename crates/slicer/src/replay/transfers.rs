@@ -48,7 +48,7 @@ impl Stage for Audit {
     type Input = Pair<Pair<Body, DepositPlan>, Pair<Vec<RetractionDecision>, TransferPlan>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 14;
+    const VERSION: u32 = 15;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
@@ -565,20 +565,26 @@ fn on_last_stroke(plan: &DepositPlan, all: &[Gap], k: usize, to: Position) -> bo
     let before = |k: usize| all.get(k).map_or(plan.deposits.len(), |gap| gap.before_deposit);
     let last = plan.deposits[before(k) - 1];
     let reach = (last.width_um / 2 + 2) as f64;
-    // Studio wipes from the end of a loop to the second of its points, past the first. It
-    // sometimes jumps within a loop, which then has several open runs.
+    // Studio wipes from the end of a loop to the second of its points, past the first, and on
+    // along the loop. It sometimes jumps within a loop, which then has several open runs. The
+    // first of them starts where the last one ends.
     let mut end = before(k);
     let mut gaps = all[..k].iter().rev();
     while let Some(start) = plan.loop_ending_at(end) {
-        let first = plan.deposits[start];
-        if (first.object, first.layer) != (last.object, last.layer) {
+        let run = &plan.deposits[start..end];
+        if (run[0].object, run[0].layer) != (last.object, last.layer) {
             break;
         }
-        if distance_um(to, [last.to, first.to]) <= reach {
-            return true;
+        let gap = gaps.next().filter(|gap| gap.before_deposit == start);
+        let jump = gap.map(|gap| gap.to).filter(|&start| xy_um(start, last.to) > 2. * reach);
+        let mut from = jump.unwrap_or(last.to);
+        for m in run {
+            if distance_um(to, [from, m.to]) <= reach {
+                return true;
+            }
+            from = m.to;
         }
-        let open = |gap: &&Gap| xy_um(gap.to, plan.deposits[end - 1].to) > 2. * reach;
-        if gaps.next().filter(|gap| gap.before_deposit == start).filter(open).is_none() {
+        if jump.is_none() {
             break;
         }
         end = start;
@@ -854,5 +860,40 @@ mod tests {
         assert!(!fills(&[gap(3, 3000)]) && !fills(&[gap(3, 3000), planned]));
         // Nor is there one within a path.
         assert!(!fills(&[gap(1, 1000), planned]));
+    }
+
+    /// Studio wipes on along a loop from its first point, also when it jumps on its way there.
+    #[test]
+    fn a_wipe_may_follow_the_start_of_a_loop_with_a_jump() {
+        let to = |[x, y]: [i64; 2]| [x, y, 200];
+        let deposit = |at| Move {
+            to: to(at),
+            kind: MoveKind::Wall { depth: 0 },
+            width_um: 420,
+            height_um: 200,
+            object: mesh::ObjectId(1),
+            layer: pipeline::LayerId(0),
+        };
+        // Another loop, and one with a jump along its far side.
+        let deposits = [[-9000, 0], [-9000, 9000], [-5000, 0]]
+            .into_iter()
+            .chain([[1000, 0], [1000, 1000], [9000, 1000], [9000, 9000], [0, 9000], [0, 60]])
+            .map(deposit)
+            .collect::<Vec<_>>();
+        let gap = |before: usize, at| {
+            Gap::new(before, [&deposits[before - 1], &deposits[before]], to(at))
+        };
+        let gaps = [gap(3, [0, 0]), gap(7, [5000, 9000])];
+        let plan = DepositPlan {
+            start: Some(to([-5000, 0])),
+            wall_loops: vec![0..3, 3..7, 7..9],
+            deposits: deposits.clone(),
+            ..Default::default()
+        };
+        let on = |at| on_last_stroke(&plan, &gaps, gaps.len(), to(at));
+        // Back along the last run, over the seam, and along the first run.
+        assert!(on([0, 500]) && on([0, 0]) && on([1000, 0]) && on([1000, 1000]) && on([2000, 1000]));
+        // Neither over the jump nor back to the loop before.
+        assert!(!on([7000, 9000]) && !on([3000, 5000]) && !on([500, 500]) && !on([-5000, 0]) && !on([-9000, 9000]));
     }
 }
