@@ -16,13 +16,24 @@ pub struct ControllerAudit {
     pub issues: Vec<Issue>,
 }
 
+/// A new acceleration between two paths or travels.
+#[derive(Clone, Copy, Debug, Hash)]
+struct Change {
+    line: usize,
+    /// How many moves come before it.
+    moves: usize,
+    mm_s2: u32,
+    /// Which axes the next line has, if no other change comes first. An arc has all of them.
+    next: Option<[bool; 3]>,
+}
+
 #[derive(Default, Hash)]
 pub struct Observed {
     blocked: bool,
     setup: Vec<(usize, Control)>,
     startup: Vec<(usize, u32)>,
     approach: Vec<(usize, u32)>,
-    changes: Vec<(usize, usize, u32)>,
+    changes: Vec<Change>,
     /// After the last path.
     departure: Vec<(usize, u32)>,
     unexpected: Vec<usize>,
@@ -52,6 +63,7 @@ impl Stage for Observe {
     type Input = (Artifact<Gcode>, Artifact<Blocks<Parsed>>);
     type Output = Observed;
     const NAME: &'static str = "Control words";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Read controller limits, modal changes and E-only feeds".into()
     }
@@ -62,7 +74,7 @@ impl Stage for Observe {
         o.setup.capacity() * size_of::<(usize, Control)>()
             + (o.startup.capacity() + o.approach.capacity() + o.departure.capacity())
                 * size_of::<(usize, u32)>()
-            + o.changes.capacity() * size_of::<(usize, usize, u32)>()
+            + o.changes.capacity() * size_of::<Change>()
             + (o.unexpected.capacity() + o.still.capacity()) * size_of::<usize>()
     }
 }
@@ -89,6 +101,11 @@ fn observe((code, blocks): &(Artifact<Gcode>, Artifact<Blocks<Parsed>>)) -> Obse
                     let to = std::array::from_fn(|i| motion.xyz[i].map(nm).or(at_nm[i]));
                     moved = std::mem::replace(&mut at_nm, to) != to;
                 }
+                let arc = matches!(op, Instruction::Arc { .. });
+                let axes = motion.xyz.map(|word| arc || word.is_some());
+                if let Some(last) = result.changes.last_mut().filter(|_| axes != [false; 3]) {
+                    last.next.get_or_insert(axes);
+                }
             }
             match op {
                 Instruction::Control(c) => match (kind, *c) {
@@ -100,7 +117,8 @@ fn observe((code, blocks): &(Artifact<Gcode>, Artifact<Blocks<Parsed>>)) -> Obse
                     }
                     (Section::Header, Control::SharedAcceleration(s)) => result.approach.push((at, s)),
                     (Section::Body, Control::SharedAcceleration(s)) => {
-                        result.changes.push((at, result.moves, s))
+                        let moves = result.moves;
+                        result.changes.push(Change { line: at, moves, mm_s2: s, next: None })
                     }
                     (Section::Frame(Frame::Departure), Control::SharedAcceleration(s)) => {
                         result.departure.push((at, s))
@@ -164,6 +182,7 @@ impl Stage for Audit {
     type Input = (Artifact<Observed>, Artifact<AccelerationPlan>);
     type Output = ControllerAudit;
     const NAME: &'static str = "Check limits";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "X1C · XYZE maxima, jerk, E-only feeds and per-move acceleration".into()
     }
@@ -217,7 +236,7 @@ impl Stage for Audit {
                     );
                 }
             }
-            let body = trace.changes.iter().map(|&(line, _, value)| (line, value));
+            let body = trace.changes.iter().map(|change| (change.line, change.mm_s2));
             for (line, value) in body.chain(trace.departure.iter().copied()) {
                 if value > c.print_mm_s2 {
                     errors.note(line, Severity::Error, "Body acceleration exceeds machine maximum");
@@ -260,12 +279,25 @@ impl Stage for Audit {
         // Studio sets the acceleration of a short move after that of the lift or descent, but
         // writes it before them. So it takes the first for the active one, and may repeat the other.
         let mut swapped = false;
+        // It also writes the first again if nothing else has set one since such a move, because
+        // it has already set the other.
+        let before_descent = |change: &Change, next: Option<&Change>| {
+            self.native
+                && change.next == Some([true, true, false])
+                && next.is_some_and(|next| {
+                    next.next == Some([false, false, true])
+                        && next.moves <= change.moves + 1
+                        && next.mm_s2 != change.mm_s2
+                })
+        };
         let mut last = None;
         let mut mismatch = None;
         for (i, &expected) in plan.mm_s2.iter().enumerate() {
             let mut changed = false;
-            while let Some((line, _, rate)) = changes.next_if(|&(_, at, _)| at == i) {
-                let again = current.is_some_and(|p| p.1 == rate);
+            while let Some(change) = changes.next_if(|change| change.moves == i) {
+                let Change { line, mm_s2: rate, .. } = change;
+                let repeats = current.is_some_and(|p| p.1 == rate);
+                let again = repeats && !before_descent(&change, changes.peek());
                 let unused = changed && current.is_some_and(|p| !prints(p.0, line));
                 if again && !swapped || unused {
                     errors.note(line, Severity::Error, "Redundant acceleration change");
@@ -284,8 +316,8 @@ impl Stage for Audit {
             }
             mismatch = wrong;
         }
-        if let Some((at, _, _)) = changes.next() {
-            errors.note(at, Severity::Error, "Extra or misplaced acceleration change");
+        if let Some(change) = changes.next() {
+            errors.note(change.line, Severity::Error, "Extra or misplaced acceleration change");
         }
         if trace.moves != plan.mm_s2.len() {
             errors.note(
@@ -312,4 +344,53 @@ pub(super) fn attach(plan: &Plan, words: &Port<Observed>) -> Option<Port<Control
         axes: profile.axes,
         controller: profile.controller,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const XY: Option<[bool; 3]> = Some([true, true, false]);
+    const Z: Option<[bool; 3]> = Some([false, false, true]);
+
+    /// The first line with a change that the check calls redundant, and how many there are.
+    fn redundant(native: bool, changes: &[(usize, u32, Option<[bool; 3]>)], rates: &[u32]) -> Option<(usize, usize)> {
+        let changes = changes.iter().enumerate();
+        let changes = changes.map(|(line, &(moves, mm_s2, next))| Change { line: line + 1, moves, mm_s2, next });
+        let trace = Observed {
+            approach: vec![(0, 6000)],
+            changes: changes.collect(),
+            moves: rates.len(),
+            ..Default::default()
+        };
+        let plan = AccelerationPlan { approach_mm_s2: 6000, mm_s2: rates.to_vec() };
+        let axes = AxisLimits { velocity_mm_s: [500; 3], acceleration_mm_s2: [20_000; 3] };
+        let audit = Audit { native, axes, controller: None };
+        let issues = audit.run(&(Artifact::new(trace), Artifact::new(plan))).unwrap().issues;
+        let redundant = issues.iter().find(|issue| issue.message.starts_with("Redundant"));
+        redundant.map(|issue| (issue.line, issue.count))
+    }
+
+    /// After a loop that writes nothing, a short move sets its acceleration again if it changes
+    /// the height, too.
+    #[test]
+    fn a_short_move_may_repeat_its_acceleration_before_a_descent_with_another_one() {
+        let rates = [250, 250, 250, 10_000];
+        let short = [(0, 250, XY), (2, 250, XY), (3, 10_000, Z)];
+        assert_eq!(redundant(true, &short, &rates), None);
+        // Studio takes the first of the two for the active one.
+        let after = [&short[..], &[(4, 10_000, XY)]].concat();
+        assert_eq!(redundant(true, &after, &[250, 250, 250, 10_000, 10_000]), None);
+
+        assert_eq!(redundant(false, &short, &rates), Some((2, 1)));
+        // Nothing else explains a repeated one.
+        for next in [vec![], vec![(3, 10_000, XY)], vec![(3, 10_000, None)], vec![(4, 10_000, Z)]] {
+            let changes = [&short[..2], &next].concat();
+            assert_eq!(redundant(true, &changes, &rates), Some((2, 1)), "{next:?}");
+        }
+        let up = [(0, 250, XY), (2, 250, Z), (3, 10_000, Z)];
+        assert_eq!(redundant(true, &up, &rates), Some((2, 1)));
+        let same = [(0, 250, XY), (2, 250, XY), (3, 250, Z)];
+        assert_eq!(redundant(true, &same, &[250; 4]), Some((2, 2)));
+    }
 }
