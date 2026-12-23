@@ -38,10 +38,15 @@ pub struct Cell {
 pub struct Edge {
     pub cell: usize,
     pub vertex0: Option<usize>,
+    /// Around the cell, or `OPEN`.
     pub next: usize,
     pub prev: usize,
     pub primary: bool,
 }
+
+/// Boost leaves out links of cells between lines that cross. Studio finds such a diagram to be
+/// defective without following them.
+pub const OPEN: usize = usize::MAX;
 
 #[derive(Clone, Debug, Default)]
 pub struct Diagram {

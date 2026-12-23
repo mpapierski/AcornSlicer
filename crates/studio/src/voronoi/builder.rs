@@ -4,7 +4,7 @@
 use super::circle::{Circle, circle};
 use super::site::{Bisector, Site, ULPS, compare, point_before, site_before};
 use super::tree::{END, Tree};
-use super::{Cell, Diagram, Edge, Source};
+use super::{Cell, Diagram, Edge, OPEN, Source};
 use clipper6::point::Vec2d;
 use clipper6::sort::{pop_heap, push_heap, std_sort};
 use clipper6::{Line, Point};
@@ -379,8 +379,8 @@ impl Draft {
         let edge = |e: &Half| Edge {
             cell: e.cell,
             vertex0: e.vertex0,
-            next: e.next.expect("closed"),
-            prev: e.prev.expect("closed"),
+            next: e.next.unwrap_or(OPEN),
+            prev: e.prev.unwrap_or(OPEN),
             primary: e.primary,
         };
         let edges = self.edges.iter().map(edge).collect();
@@ -418,5 +418,20 @@ impl Draft {
             }
             self.link(right, left);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crossing_lines_can_leave_a_cell_open() {
+        let points = [(0, 0), (0, 35), (38, 2), (0, 43)].map(|(x, y)| Point { x, y });
+        let lines: Vec<_> = (0..4).map(|i| Line::new(points[i], points[(i + 1) % 4])).collect();
+        let is_open = |d: &Diagram| d.edges.iter().any(|e| [e.next, e.prev].contains(&OPEN));
+        assert!(is_open(&Diagram::of_segments(&lines)));
+        // The defect is found, and the last attempt stays as it is.
+        assert!(!Diagram::repaired(&lines).edges.is_empty());
     }
 }
