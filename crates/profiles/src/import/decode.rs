@@ -51,7 +51,7 @@ fn standard_slot(ids: &[String], variants: &[String], tool: usize) -> usize {
 const STANDARD_WIDTH_UM: u32 = 450;
 
 /// Settings that change Studio's listing and have no port, with the value that changes nothing.
-const UNPORTED: [(&str, &str); 57] = [
+const UNPORTED: [(&str, &str); 59] = [
     ("alternate_extra_wall", "0"),
     ("aux_fan_independent_control", "0"),
     ("bottom_surface_density", "100"),
@@ -64,6 +64,7 @@ const UNPORTED: [(&str, &str); 57] = [
     ("enable_height_slowdown", "0"),
     ("enable_support", "0"),
     ("farthest_point_timelapse", "0"),
+    ("filament_adaptive_volumetric_speed", "0"),
     ("filament_retract_restart_extra", "0"),
     ("filament_scarf_seam_type", "none"),
     ("filament_shrink", "100"),
@@ -72,6 +73,7 @@ const UNPORTED: [(&str, &str); 57] = [
     ("fuzzy_skin", "none"),
     ("infill_combination", "0"),
     ("initial_layer_flow_ratio", "1"),
+    ("interface_shells", "0"),
     ("interlocking_beam", "0"),
     ("internal_solid_infill_pattern", "zig-zag"),
     ("ironing_type", "no ironing"),

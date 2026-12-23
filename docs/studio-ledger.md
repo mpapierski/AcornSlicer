@@ -173,7 +173,7 @@ change nothing.
 |---|---|
 | Arachne walls | `wall_generator` |
 | Order of walls and infill | `wall_sequence`, `is_infill_first`, `print_sequence` |
-| Shape of walls | `alternate_extra_wall`, `precise_outer_wall`, `reduce_crossing_wall`, `fuzzy_skin`, `interlocking_beam` |
+| Shape of walls | `alternate_extra_wall`, `precise_outer_wall`, `reduce_crossing_wall`, `fuzzy_skin`, `interface_shells`, `interlocking_beam` |
 | Holes and size | `counterbore_hole_bridging`, `enable_circle_compensation`, `xy_hole_compensation`, `xy_contour_compensation`, `filament_shrink` |
 | Slices | `slicing_mode`, `spiral_mode`, `precise_z_height` |
 | Supports, rafts and skirts | `enable_support`, `raft_layers`, `skirt_loops`, `draft_shield` |
@@ -184,7 +184,7 @@ change nothing.
 | Lines of infill | `sparse_infill_anchor`, `sparse_infill_anchor_max`, `fill_multiline`, `infill_combination`, `conformal_infill`, `periodic_modifier`, `monotonic_travel_into_wall`, `top_surface_density`, `bottom_surface_density`, an `infill_wall_overlap` in millimetres |
 | Ironing | `ironing_type` |
 | Flow | `print_flow_ratio`, `initial_layer_flow_ratio`, `top_solid_infill_flow_ratio`, `filament_velocity_adaptation_factor` |
-| Speeds | `enable_height_slowdown`, `small_perimeter_threshold`, `z_direction_outwall_speed_continuous`, `travel_speed_z`, `role_base_wipe_speed`, `machine_min_extruding_rate`, `machine_min_travel_rate` |
+| Speeds | `filament_adaptive_volumetric_speed`, `enable_height_slowdown`, `small_perimeter_threshold`, `z_direction_outwall_speed_continuous`, `travel_speed_z`, `role_base_wipe_speed`, `machine_min_extruding_rate`, `machine_min_travel_rate` |
 | Speeds of 0 | `initial_layer_speed`, `initial_layer_infill_speed`, `overhang_totally_speed`, `filament_retraction_speed` |
 | Cooling | `cooling_slowdown_logic`, `no_slow_down_for_cooling_on_outwalls`, `overhang_threshold_participating_cooling`, `aux_fan_independent_control`, `sync_auxiliary_fan_to_second_fan` |
 | Filament after a retraction | `retract_restart_extra`, `filament_retract_restart_extra` |
