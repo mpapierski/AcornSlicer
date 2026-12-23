@@ -167,9 +167,19 @@ pub struct Settings {
     pub excluded: Vec<[f64; 2]>,
 }
 
+/// `Polygon::new_scale()`, which truncates.
 fn new_scale(points: &[[f64; 2]]) -> Polygon {
     let scaled = |&[x, y]: &[f64; 2]| Point { x: scale(x) as i32, y: scale(y) as i32 };
     points.iter().map(scaled).collect::<Vec<_>>().into()
+}
+
+/// `Point(double, double)` for each corner, which rounds.
+fn rounded(corners: &[[f64; 2]]) -> Polygon {
+    let point = |corner: &[f64; 2]| {
+        let [x, y] = corner.map(|mm| scale(mm).round_ties_even() as i32);
+        Point { x, y }
+    };
+    corners.iter().map(point).collect::<Vec<_>>().into()
 }
 
 fn translated(islands: &ExPolygons, shift: Point) -> ExPolygons {
@@ -249,7 +259,7 @@ pub fn areas(objects: &[Object], settings: &Settings) -> Vec<ExPolygons> {
         result[i] = brim;
     }
     for corners in settings.excluded.as_chunks::<4>().0 {
-        forbidden.push(new_scale(corners).into());
+        forbidden.push(rounded(corners).into());
     }
     forbidden = offset2_ex(&forbidden, loop_width, -loop_width);
     let bed = [new_scale(&settings.bed)];
@@ -331,5 +341,27 @@ mod tests {
             shifts: vec![Point { x, y: 0 }],
         };
         assert_eq!(chained(&[post(0), post(200), post(100)]), [1, 2, 0]);
+    }
+
+    /// 18 mm are a little less than 1.8 million units before Studio rounds them.
+    #[test]
+    fn a_brim_ends_where_the_rounded_corner_of_an_excluded_area_does() {
+        let rectangle = |x: f64, y: f64| vec![[0., 0.], [x, 0.], [x, y], [0., y]];
+        let foot: ExPolygons = vec![rounded(&rectangle(8., 8.)).into()];
+        let post = Object {
+            islands: foot.clone(),
+            brimmed: foot,
+            height: 60.,
+            shifts: vec![Point { x: 2_000_000, y: 1_000_000 }],
+        };
+        let settings = Settings {
+            auto: AutoWidth { adhesion: 1., max_speed: 300. },
+            gap: 0.1,
+            flow: Flow::new(0.5, 0.2, 0.4),
+            bed: rectangle(256., 256.),
+            excluded: rectangle(18., 28.),
+        };
+        let brims = areas(&[post], &settings);
+        assert_eq!(get_extents(&brims[0]).min.x, 1_800_000);
     }
 }
