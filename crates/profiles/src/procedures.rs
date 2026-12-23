@@ -242,8 +242,10 @@ impl Registry {
                 &speeds.outer_wall_acceleration,
             ),
         ] {
-            if setting.is_some() || job.overrides.contains(key) {
-                vars.scalar(name, f64::from(key.get(options)), origins[&key].clone());
+            let own = setting.as_ref().filter(|_| !job.overrides.contains(key)).map(|s| s.value);
+            let edited = || job.overrides.contains(key).then(|| f64::from(key.get(options)));
+            if let Some(value) = own.or_else(edited) {
+                vars.scalar(name, value, origins[&key].clone());
             }
         }
         for name in [

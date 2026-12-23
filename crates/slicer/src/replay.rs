@@ -388,13 +388,16 @@ impl Stage for Replay {
                     notes.push((i, Severity::Unknown, "Arc length unavailable".into()));
                     None
                 }
-                Instruction::Arc { arc, motion: _ } if arc.turns == 1 => {
+                Instruction::Arc { arc, motion } if arc.turns == 1 => {
                     let start = xyz(&step.before);
                     let center = arc.center_offset.map(nm);
                     let radius = (center[0] as f64).hypot(center[1] as f64);
+                    let wide = radius > STILL_RADIUS_NM;
+                    // Procedures have circles, too, but do not print them.
                     let still = start == xyz(&state)
-                        && step.delta_e.is_some_and(|e| nm(e) <= STILL_NM);
-                    if still && radius > STILL_RADIUS_NM {
+                        && step.delta_e.is_some_and(|e| nm(e) <= STILL_NM)
+                        && (!wide || motion.e.is_some());
+                    if still && wide {
                         let circle = "The printer turns once around the centre of a tiny arc";
                         notes.push((i, Severity::Unknown, circle.into()));
                     }
@@ -802,7 +805,7 @@ impl Stage for Check {
         let changes = calls.filter(|call| call.kind == HookKind::LayerChange);
         let layers = changes.map(|call| call.occurrence + 1).max().unwrap_or(0);
         let stays = self.studio.as_ref().is_some_and(|studio| !studio.departs);
-        let mut frame = frame::Lines::new(layers, stays);
+        let mut frame = frame::Lines::new(layers, stays, self.firmware.scan_first_layer);
         // Filament of lines without motion, which goes with the next command.
         let mut carried = 0;
         let mut positioned = false;

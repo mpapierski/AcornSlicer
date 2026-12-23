@@ -47,8 +47,11 @@ fn standard_slot(ids: &[String], variants: &[String], tool: usize) -> usize {
         .unwrap_or(tool)
 }
 
+/// Of lines if a preset leaves it open.
+const STANDARD_WIDTH_UM: u32 = 450;
+
 /// Settings that change Studio's listing and have no port, with the value that changes nothing.
-const UNPORTED: [(&str, &str); 53] = [
+const UNPORTED: [(&str, &str); 57] = [
     ("alternate_extra_wall", "0"),
     ("aux_fan_independent_control", "0"),
     ("bottom_surface_density", "100"),
@@ -80,8 +83,10 @@ const UNPORTED: [(&str, &str); 53] = [
     ("overhang_threshold_participating_cooling", "95"),
     ("periodic_modifier", "0"),
     ("precise_outer_wall", "0"),
+    ("precise_z_height", "0"),
     ("print_flow_ratio", "1"),
     ("print_sequence", "by layer"),
+    ("printer_structure", "corexy"),
     ("raft_layers", "0"),
     ("reduce_crossing_wall", "0"),
     ("retract_restart_extra", "0"),
@@ -91,6 +96,8 @@ const UNPORTED: [(&str, &str); 53] = [
     ("skirt_loops", "0"),
     ("slicing_mode", "regular"),
     ("small_perimeter_threshold", "0"),
+    ("sparse_infill_anchor", "400"),
+    ("sparse_infill_anchor_max", "20"),
     ("spiral_mode", "0"),
     ("sync_auxiliary_fan_to_second_fan", "0"),
     ("top_solid_infill_flow_ratio", "1"),
@@ -108,7 +115,7 @@ impl Reader<'_> {
     /// Name the settings that Studio would print with and we do not.
     fn unported(&mut self, index: usize) {
         // Listings for other printers have our own walls, without arcs.
-        let own = |key| matches!(key, "enable_arc_fitting" | "wall_generator");
+        let own = |key| matches!(key, "enable_arc_fitting" | "wall_generator" | "printer_structure");
         for (key, neutral) in UNPORTED {
             let Some(value) = self.raw(key, index) else { continue };
             let plain = match value.trim_end_matches('%') {
@@ -408,6 +415,7 @@ impl Reader<'_> {
             heated_bed: self.flag("has_heated_bed"),
             part_fan: self.flag("has_part_cooling_fan"),
             auxiliary_fan: self.flag("auxiliary_fan"),
+            scan_first_layer: self.flag("scan_first_layer"),
             relative_e: self.flag("supports_relative_e"),
             supports_arcs: self.flag("enable_arc_fitting"),
             firmware_retraction: self.flag("use_firmware_retraction"),
@@ -608,16 +616,21 @@ impl Reader<'_> {
         })
     }
 
-    fn width(&mut self, k: OptionKey, key: &'static str, base: u32) -> Result<u32, String> {
+    /// The base is None if `line_width` is 0, too.
+    fn width(&mut self, k: OptionKey, key: &'static str, base: Option<u32>) -> Result<u32, String> {
         let raw = self.text(key, 0).unwrap_or_default();
         let value = if raw.ends_with('%') {
-            self.number(key, 0, base as f64 / 100.)?
+            self.number(key, 0, f64::from(base.unwrap_or(STANDARD_WIDTH_UM)) / 100.)?
         } else {
             self.number(key, 0, 1000.)?
         };
         let explicit = value.filter(|v| *v != 0);
         self.origin(k, if explicit.is_some() { key } else { "line_width" });
-        let width = explicit.unwrap_or(base);
+        if explicit.or(base).is_none() {
+            // Studio then derives a width from the nozzle.
+            self.note("Unsupported line_width · 0".into());
+        }
+        let width = explicit.or(base).unwrap_or(STANDARD_WIDTH_UM);
         if !(10..=10_000).contains(&width) {
             return Err(format!("Invalid {key}"));
         }
@@ -707,15 +720,15 @@ impl Reader<'_> {
         let default_acceleration = self.nonnegative("default_acceleration", i);
         let initial_layer_acceleration = self.nonnegative("initial_layer_acceleration", i);
         let outer_wall_acceleration = self.nonnegative("outer_wall_acceleration", i);
-        let rate = |a: &Option<Sourced<f64>>| a.as_ref().map_or(0, |v| v.value.round() as u32);
-        let default = rate(&default_acceleration);
+        let exact = |a: &Option<Sourced<f64>>| a.as_ref().map_or(0., |v| v.value);
+        let rate = |a| exact(a).round() as u32;
         let sparse_key = "sparse_infill_acceleration";
         let sparse_percent = self
             .text(sparse_key, i)
             .and_then(|v| v.strip_suffix('%')?.parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.);
         let sparse = if let Some(pct) = sparse_percent {
-            (f64::from(default) * pct / 100.).round() as u32
+            (exact(&default_acceleration) * pct / 100.).round() as u32
         } else {
             self.rounded(sparse_key, i)?.unwrap_or(0)
         };
@@ -737,7 +750,7 @@ impl Reader<'_> {
         Ok(ProcessSpeeds {
             vertical_shell,
             acceleration: slicer::AccelerationSettings {
-                default,
+                default: rate(&default_acceleration),
                 first: rate(&initial_layer_acceleration),
                 outer: rate(&outer_wall_acceleration),
                 sparse,
@@ -896,7 +909,7 @@ impl Reader<'_> {
         let line_width = self.number("line_width", 0, 1000.)?;
         // Studio uses the absolute process value for single-nozzle lift
         // detection, including an explicit zero. Preserve our role defaults.
-        let base = line_width.filter(|v| *v != 0).unwrap_or(450);
+        let base = line_width.or(Some(STANDARD_WIDTH_UM)).filter(|&v| v != 0);
         let first_um = if self.number("initial_layer_line_width", 0, 1000.)?.unwrap_or(0) > 0 {
             Some(self.width(FirstWidth, "initial_layer_line_width", base)?)
         } else {
@@ -1062,7 +1075,7 @@ impl Reader<'_> {
             .unwrap_or(if studio { 49 } else { 0 });
         p.wall_resolution.max_deviation_um = self.number("resolution", 0, 1000.)?.unwrap_or(0);
         p.widths = LineWidths {
-            base_um: line_width.unwrap_or(if self.vendor == "Bambulab" { 400 } else { base }),
+            base_um: line_width.unwrap_or(if self.vendor == "Bambulab" { 400 } else { STANDARD_WIDTH_UM }),
             first_um,
             first_fill_um,
             outer_um: self.width(OuterWidth, "outer_wall_line_width", base)?,

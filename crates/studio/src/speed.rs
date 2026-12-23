@@ -65,18 +65,19 @@ impl WallSpeeds {
     /// `get_overhang_degree_corr_speed()`
     fn overhang(&self, normal: f64, degree: f64) -> f64 {
         let Some(overhangs) = &self.overhangs else { return normal };
-        let normal = f64::from(normal as f32);
+        // Studio passes the speed on as a `float`, but the caller keeps its own if there is none.
+        let float = f64::from(normal as f32);
         if degree <= 0. {
-            return normal;
+            return float;
         }
         let lower = degree as usize;
-        let or_normal = |speed: f64| if speed == 0. { normal } else { speed };
+        let or = |speed: f64, other: f64| if speed == 0. { other } else { speed };
         if degree >= 4. || degree == lower as f64 {
-            return or_normal(overhangs[lower - 1]);
+            return or(overhangs[lower - 1], normal);
         }
-        let low = if lower == 0 { normal } else { or_normal(overhangs[lower - 1]) };
-        let high = or_normal(overhangs[lower]);
-        or_normal((high - low).mul_add(degree - lower as f64, low))
+        let low = if lower == 0 { float } else { or(overhangs[lower - 1], float) };
+        let high = or(overhangs[lower], float);
+        or((high - low).mul_add(degree - lower as f64, low), normal)
     }
 
     /// `get_path_speed()`: walls and bridges have their own, the rest prints as fast as the

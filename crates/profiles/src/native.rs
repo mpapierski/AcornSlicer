@@ -111,6 +111,7 @@ impl Registry {
                             heated_bed: Some(true),
                             part_fan: Some(true),
                             auxiliary_fan: None,
+                            scan_first_layer: None,
                             relative_e: Some(true),
                             supports_arcs: None,
                             firmware_retraction: Some(false),

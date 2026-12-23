@@ -112,6 +112,7 @@ pub fn x1_carbon() -> Planning {
         min_print_mm_s: Some(Speed::new(20)),
     };
     p.job.firmware.tool_offset_um = [0, 2000];
+    p.job.firmware.scan_first_layer = true;
     let axes = slicer::AxisLimits {
         velocity_mm_s: [500, 500, 20],
         acceleration_mm_s2: [20_000, 20_000, 500],

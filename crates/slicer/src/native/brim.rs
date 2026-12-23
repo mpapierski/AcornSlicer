@@ -190,7 +190,7 @@ impl BrimBranch {
         if planning.brim.auto {
             keys.extend([
                 BrimGap, width, FirstLayerHeight, WallResolution, BedWidth, BedDepth, WallSpeed,
-                InnerWallSpeed, InfillSpeed, SkinSpeed,
+                InnerWallSpeed, InfillSpeed, SkinSpeed, TopSpeed,
             ]);
         }
         reads.bind(&brims.node, keys);

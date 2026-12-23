@@ -13,6 +13,8 @@ type Place = (&'static str, usize, Option<LayerId>);
 
 fn options() -> PrintOptions {
     let mut planning = x1_carbon();
+    // Without the channel there is no listing.
+    planning.job.firmware.auxiliary_fan_p2 = true;
     planning.job.auxiliary_fan =
         Some(slicer::AuxiliaryFanSettings { off_layers: 1, percent: 70, ..Default::default() });
     PrintOptions {
@@ -29,6 +31,7 @@ fn slice(engine: &Slicer, plate: &Plate, o: &PrintOptions) -> Report {
     let plan = engine.plan_with(&plate, o.slice, o.strength, &Default::default(), o.planning);
     let report = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
     assert!(report.plan.branches.iter().all(slicer::Branch::is_native));
+    assert!(!report.gcode.as_str().is_empty(), "{:?}", report.gcode.diagnostics);
     report
 }
 

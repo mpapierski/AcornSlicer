@@ -175,19 +175,20 @@ change nothing.
 | Order of walls and infill | `wall_sequence`, `is_infill_first`, `print_sequence` |
 | Shape of walls | `alternate_extra_wall`, `precise_outer_wall`, `reduce_crossing_wall`, `fuzzy_skin`, `interlocking_beam` |
 | Holes and size | `counterbore_hole_bridging`, `enable_circle_compensation`, `xy_hole_compensation`, `xy_contour_compensation`, `filament_shrink` |
-| Slices | `slicing_mode`, `spiral_mode` |
+| Slices | `slicing_mode`, `spiral_mode`, `precise_z_height` |
 | Supports, rafts and skirts | `enable_support`, `raft_layers`, `skirt_loops`, `draft_shield` |
 | Brims other than automatic | `brim_type` |
 | Scarf seams | `seam_slope_type`, `filament_scarf_seam_type` |
 | Patterns other than zig-zag, monotonic for surfaces, monotonic lines for tops, grid and gyroid for sparse infill | `sparse_infill_pattern`, `internal_solid_infill_pattern`, `top_surface_pattern`, `bottom_surface_pattern`, `sub_top_surface_pattern` |
-| Lines of infill | `fill_multiline`, `infill_combination`, `conformal_infill`, `periodic_modifier`, `monotonic_travel_into_wall`, `top_surface_density`, `bottom_surface_density`, an `infill_wall_overlap` in millimetres |
+| Widths from the nozzle | a `line_width` of 0, for lines that have no width of their own |
+| Lines of infill | `sparse_infill_anchor`, `sparse_infill_anchor_max`, `fill_multiline`, `infill_combination`, `conformal_infill`, `periodic_modifier`, `monotonic_travel_into_wall`, `top_surface_density`, `bottom_surface_density`, an `infill_wall_overlap` in millimetres |
 | Ironing | `ironing_type` |
 | Flow | `print_flow_ratio`, `initial_layer_flow_ratio`, `top_solid_infill_flow_ratio`, `filament_velocity_adaptation_factor` |
 | Speeds | `enable_height_slowdown`, `small_perimeter_threshold`, `z_direction_outwall_speed_continuous`, `travel_speed_z`, `role_base_wipe_speed`, `machine_min_extruding_rate`, `machine_min_travel_rate` |
 | Speeds of 0 | `initial_layer_speed`, `initial_layer_infill_speed`, `overhang_totally_speed`, `filament_retraction_speed` |
 | Cooling | `cooling_slowdown_logic`, `no_slow_down_for_cooling_on_outwalls`, `overhang_threshold_participating_cooling`, `aux_fan_independent_control`, `sync_auxiliary_fan_to_second_fan` |
 | Filament after a retraction | `retract_restart_extra`, `filament_retract_restart_extra` |
-| Listing | `enable_arc_fitting`, `use_relative_e_distances`, `silent_mode`, `farthest_point_timelapse` |
+| Listing | `enable_arc_fitting`, `use_relative_e_distances`, `silent_mode`, `farthest_point_timelapse`, `printer_structure` |
 
 A preset with a speed of 0 for outer walls, sparse infill, solid infill,
 vertical shells, bridges or travel is not loaded at all.

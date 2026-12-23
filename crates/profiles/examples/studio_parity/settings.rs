@@ -87,7 +87,9 @@ impl Vendor {
                 let mut preset = json!({"type":kind,"name":name,"inherits":base,"instantiation":"true"});
                 // Those of an edit fit each other.
                 preset["compatible_printers"] = json!([]);
-                for (key, value) in &edit.edits[1] {
+                // Studio would take those of the printer from a filament, too, before the filament's own.
+                let fits = |key: &str| kind != "filament" || !OVERRIDES.contains(&key);
+                for (key, value) in edit.edits[1].iter().filter(|(key, _)| fits(key)) {
                     preset[key] = json!(value);
                 }
                 let path = format!("{kind}/edited-{i}.json");

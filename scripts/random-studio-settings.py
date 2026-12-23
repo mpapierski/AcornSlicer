@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 """Writes random combinations of settings for `studio_parity --edits`.
 
-random-studio-settings.py SEED COUNT > FILE
+random-studio-settings.py SEED COUNT [--presets] > FILE
 
-Each line sets two to seven settings, first as our options, then as Bambu Studio has them. A seed
-always gives the same lines.
+Each line sets two to seven settings, first as our options, then as Bambu Studio has them. With
+--presets only Studio's are given, so that they pass through our import. A seed always gives the
+same lines.
 """
 import random, sys
 
@@ -53,6 +54,7 @@ SETTINGS = {
     ("Multiplier", "filament_flow_ratio"): number(.9, 1.1, 2),
     ("WallSpeed", "outer_wall_speed"): number(20, 300),
     ("InnerWallSpeed", "inner_wall_speed"): number(20, 350),
+    ("InfillSpeed", "sparse_infill_speed"): number(20, 350),
     ("SkinSpeed", "internal_solid_infill_speed"): number(20, 300),
     ("TopSpeed", "top_surface_speed"): one_of("30", "120", "250", ("-1", "0")),
     ("FirstLayerSpeed", "initial_layer_speed"): number(15, 80),
@@ -71,6 +73,7 @@ SETTINGS = {
     ("OverhangWallSpeed", "overhang_totally_speed"): number(5, 60),
     ("OverhangQuarter", "overhang_1_4_speed"): number(0, 100),
     ("OverhangHalf", "overhang_2_4_speed"): number(0, 100),
+    ("OverhangThreeQuarters", "overhang_3_4_speed"): number(0, 80),
     ("OverhangFull", "overhang_4_4_speed"): number(0, 60),
     ("VerticalShellSpeed", "vertical_shell_speed"): number(30, 250),
     ("TravelSpeed", "travel_speed"): number(100, 500),
@@ -99,11 +102,17 @@ SETTINGS = {
     ("MinPrintSpeed", "slow_down_min_speed"): number(0, 60),
     ("FanMin", "fan_min_speed"): number(0, 100),
     ("FirstFanLayers", "close_fan_the_first_x_layers"): number(0, 6),
+    ("Nozzle", "nozzle_temperature"): number(200, 240),
+    ("FirstNozzle", "nozzle_temperature_initial_layer"): number(200, 240),
+    ("MaxX", "machine_max_speed_x"): number(100, 500),
+    ("MaxZ", "machine_max_speed_z"): number(5, 20),
+    ("AccelY", "machine_max_acceleration_y"): number(1000, 20000),
+    ("AccelZ", "machine_max_acceleration_z"): number(100, 500),
 }
 
 
 def main():
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 4) or sys.argv[3:] not in ([], ["--presets"]):
         sys.exit(__doc__)
     rng, lines = random.Random(int(sys.argv[1])), []
     while len(lines) < int(sys.argv[2]):
@@ -112,7 +121,7 @@ def main():
             our_value, studio_value = SETTINGS[our_name, studio_name](rng)
             ours.append(f"{our_name}={our_value}")
             theirs.append(f"{studio_name}={studio_value}")
-        line = f"{', '.join(ours)} | {', '.join(theirs)}"
+        line = ", ".join(theirs) if sys.argv[3:] else f"{', '.join(ours)} | {', '.join(theirs)}"
         if line not in lines:
             lines.append(line)
     print("\n".join(lines))

@@ -35,6 +35,8 @@ const SCRIPT: [(&str, Place); 17] = {
 };
 /// Those that a single layer does not have.
 const SECOND: std::ops::Range<usize> = 6..12;
+/// Those of the scan.
+const SCAN: std::ops::Range<usize> = 8..10;
 
 pub(super) struct Lines {
     next: usize,
@@ -43,11 +45,12 @@ pub(super) struct Lines {
     departed: bool,
     /// Nothing moves after the last path.
     stays: bool,
+    scans: bool,
 }
 
 impl Lines {
-    pub fn new(layers: usize, stays: bool) -> Self {
-        Self { next: 0, layers, after: None, departed: false, stays }
+    pub fn new(layers: usize, stays: bool, scans: bool) -> Self {
+        Self { next: 0, layers, after: None, departed: false, stays, scans }
     }
 
     /// The procedure that the listing has last.
@@ -68,6 +71,9 @@ impl Lines {
     fn skip(&mut self) {
         if self.layers < 2 && self.next == SECOND.start {
             self.next = SECOND.end;
+        }
+        if !self.scans && self.next == SCAN.start {
+            self.next = SCAN.end;
         }
     }
 

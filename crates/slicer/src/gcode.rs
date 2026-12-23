@@ -33,6 +33,8 @@ pub struct Firmware {
     pub part_fan: bool,
     /// Explicit channel mapping, independent of the selected procedure set.
     pub auxiliary_fan_p2: bool,
+    /// The X1 Carbon looks at the first layer before it prints the second.
+    pub scan_first_layer: bool,
     pub relative_e: bool,
     /// Lower left of the local bed in machine coordinates.
     pub origin_um: [i64; 2],
@@ -48,6 +50,7 @@ impl Default for Firmware {
             heated_bed: true,
             part_fan: true,
             auxiliary_fan_p2: false,
+            scan_first_layer: false,
             relative_e: true,
             origin_um: [0; 2],
             tool_offset_um: [0; 2],
@@ -251,11 +254,9 @@ impl Emit {
             .max(w.first_um.unwrap_or(0));
         let height = heights.first_um.max(heights.normal_um);
         let s = p.machine.speed;
-        let inner = match s.inner_wall_mm_s.or(s.wall_mm_s) {
-            // As fast as the filament flows.
-            0. => f64::INFINITY,
-            speed => speed,
-        };
+        let own = [s.inner_wall_mm_s.or(s.wall_mm_s), s.top_mm_s.or(s.skin_mm_s)];
+        // Zero is as fast as the filament flows.
+        let own = own.map(|speed| if speed == 0. { f64::INFINITY } else { speed });
         let speed = s
             .wall_mm_s
             .max(s.infill_mm_s)
@@ -263,7 +264,8 @@ impl Emit {
             .max(s.first_layer_mm_s.unwrap_or_default())
             .max(s.first_fill_mm_s.unwrap_or_default())
             .mm_s()
-            .max(inner);
+            .max(own[0])
+            .max(own[1]);
         let m = p.machine.extrusion;
         let area = f64::from(width) * f64::from(height) * m.multiplier() / 1e6;
         let radius = f64::from(m.filament_diameter_nm) / 2e6;

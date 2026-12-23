@@ -992,7 +992,8 @@ fn settings_without_a_port_are_named_unless_they_change_nothing() {
         json!({"retract_restart_extra":"0.1"}),
         json!({"top_surface_pattern":"concentric","bottom_surface_pattern":"monotonicline",
             "sub_top_surface_pattern":"concentric","sparse_infill_pattern":"honeycomb",
-            "enable_arc_fitting":"0","initial_layer_flow_ratio":"0.95","custom_option":"1"}),
+            "enable_arc_fitting":"0","initial_layer_flow_ratio":"0.95","custom_option":"1",
+            "line_width":"0","sparse_infill_anchor_max":"5","precise_z_height":"1"}),
         json!({"filament_shrink":["99%"]}),
     );
     let mut found = diagnostics(&r);
@@ -1004,7 +1005,10 @@ fn settings_without_a_port_are_named_unless_they_change_nothing() {
             "Unsupported enable_arc_fitting · 0",
             "Unsupported filament_shrink · 99%",
             "Unsupported initial_layer_flow_ratio · 0.95",
+            "Unsupported line_width · 0",
+            "Unsupported precise_z_height · 1",
             "Unsupported retract_restart_extra · 0.1",
+            "Unsupported sparse_infill_anchor_max · 5",
             "Unsupported sparse_infill_pattern · honeycomb",
             "Unsupported sub_top_surface_pattern · concentric",
             "Unsupported top_surface_pattern · concentric",

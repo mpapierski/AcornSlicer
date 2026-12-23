@@ -323,6 +323,7 @@ impl Registry {
             part_fan: fw.part_fan.unwrap_or(true),
             origin_um: machine.origin_um,
             auxiliary_fan_p2,
+            scan_first_layer: x1c && fw.scan_first_layer == Some(true),
             tool_offset_um: if x1c && job.overrides.dialect.is_none() {
                 tool.offset_um
             } else {
@@ -544,7 +545,9 @@ impl Registry {
             && !job.overrides.contains(OptionKey::SparseAccel)
         {
             let a = &mut options.planning.acceleration;
-            a.sparse = (f64::from(a.default) * pct / 100.).round() as u32;
+            let own = v.default_acceleration.as_ref().filter(|_| !job.overrides.contains(OptionKey::DefaultAccel));
+            let default = own.map_or(f64::from(a.default), |own| own.value);
+            a.sparse = (default * pct / 100.).round() as u32;
         }
         if let Some(v) = job.overrides.hop_strategy {
             options.planning.hop.strategy = v;
