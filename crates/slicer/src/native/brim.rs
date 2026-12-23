@@ -21,11 +21,13 @@ pub struct Settings {
     pub gap_um: u32,
     /// How well the material sticks to the bed: 1000 for PLA.
     pub adhesion_permille: u32,
+    /// Counts as one of the speeds of a print even though it has no supports.
+    pub support_mm_s: Speed,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { auto: false, gap_um: 0, adhesion_permille: 1000 }
+        Self { auto: false, gap_um: 0, adhesion_permille: 1000, support_mm_s: Speed::ZERO }
     }
 }
 
@@ -69,11 +71,12 @@ struct Automatic {
     excluded: Vec<Ring>,
 }
 
-/// The fastest of the wall, infill and surface speeds, which decides the width of a brim.
-/// Studio adds that of small loops only for objects with a value of their own.
-fn fastest(s: &SpeedSettings) -> Speed {
+/// `setPrintSpeedTable()`: the fastest of the wall, infill, surface and support speeds, which
+/// decides the width of a brim. Studio adds that of small loops only for objects with a value of
+/// their own.
+fn fastest(s: &SpeedSettings, support_mm_s: Speed) -> Speed {
     let own = [s.inner_wall_mm_s, s.top_mm_s].into_iter().filter_map(OwnSpeed::set);
-    own.fold(s.wall_mm_s.max(s.infill_mm_s).max(s.skin_mm_s), Speed::max)
+    own.chain([s.wall_mm_s, s.infill_mm_s, s.skin_mm_s]).fold(support_mm_s, Speed::max)
 }
 
 /// None makes no brims.
@@ -84,7 +87,7 @@ impl Stage for Surround {
     type Input = (Artifact<Vec<Artifact<Standing>>>, Artifact<Vec<Placement>>);
     type Output = Surrounded;
     const NAME: &'static str = "Brims";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         let Some(brim) = &self.0 else { return "Off".into() };
         format!(
@@ -178,11 +181,11 @@ impl BrimBranch {
         use OptionKey::*;
         let widths = Widths::new(planning);
         let first = super::Line { first: true, height: super::mm(heights.first_um) };
-        let Settings { auto, gap_um, adhesion_permille } = planning.brim;
+        let Settings { auto, gap_um, adhesion_permille, support_mm_s } = planning.brim;
         let automatic = || Automatic {
             gap_um,
             adhesion_permille,
-            fastest_mm_s: fastest(&planning.machine.speed),
+            fastest_mm_s: fastest(&planning.machine.speed, support_mm_s),
             flow: widths.flow(LineRole::Inner, &first),
             resolution_um: planning.wall_resolution.max_deviation_um,
             bed_um: bed_mm.map(|mm| (f64::from(mm) * 1000.).round() as i64),
@@ -195,7 +198,7 @@ impl BrimBranch {
         if planning.brim.auto {
             keys.extend([
                 BrimGap, width, FirstLayerHeight, WallResolution, BedWidth, BedDepth, WallSpeed,
-                InnerWallSpeed, InfillSpeed, SkinSpeed, TopSpeed,
+                InnerWallSpeed, InfillSpeed, SkinSpeed, TopSpeed, SupportSpeed,
             ]);
         }
         reads.bind(&brims.node, keys);

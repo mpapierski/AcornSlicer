@@ -123,6 +123,8 @@ The ports keep these, because they decide paths.
   closest to that.
 - Cooling takes the last extruded amount for the length of a line that does
   not move.
+- The width of a brim follows the fastest speed of the print. The speed of
+  supports counts even if there are none.
 - The repair of a Voronoi diagram examines the defective one again after
   its first attempt, and so goes on to the second angle.
 - On the plate, a lone part is off the centre: by up to one unit, and by more

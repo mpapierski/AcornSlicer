@@ -62,7 +62,12 @@ pub fn x1_carbon() -> Planning {
         inner_unset: false,
     };
     p.infill_overlap_percent = 15;
-    p.brim = slicer::BrimSettings { auto: true, gap_um: 100, adhesion_permille: 1000 };
+    p.brim = slicer::BrimSettings {
+        auto: true,
+        gap_um: 100,
+        adhesion_permille: 1000,
+        support_mm_s: Speed::new(150),
+    };
     p.elephant_foot_um = 150;
     p.seam_gap_um = 60;
     p.hop.height_um = 400;

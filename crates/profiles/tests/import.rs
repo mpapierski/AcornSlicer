@@ -953,6 +953,16 @@ fn zeros_keep_their_meaning_in_studio() {
     assert_eq!(&*a.origins[&OptionKey::DeretractSpeed], "filament");
 }
 
+/// Studio's default counts for a brim, too, and always the first of several values.
+#[test]
+fn speed_of_supports_has_the_default_of_studio() {
+    for (process, mm_s) in [(json!({}), 80), (json!({"support_speed":["150","60"]}), 150)] {
+        let (r, a) = studio(json!({}), process, json!({}));
+        assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
+        assert_eq!(a.options.planning.brim.support_mm_s, Speed::new(mm_s));
+    }
+}
+
 #[test]
 fn fractions_are_kept_or_rounded_with_a_message() {
     let (r, a) = studio(

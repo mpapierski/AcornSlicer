@@ -113,6 +113,7 @@ SETTINGS = {
     ("MaxZ", "machine_max_speed_z"): number(5, 20),
     ("AccelY", "machine_max_acceleration_y"): number(1000, 20000),
     ("AccelZ", "machine_max_acceleration_z"): number(100, 500),
+    ("SupportSpeed", "support_speed"): number(0, 500),
 }
 # Only presets have speeds as a share of others.
 PERCENTAGES = {

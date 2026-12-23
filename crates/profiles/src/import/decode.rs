@@ -867,6 +867,7 @@ impl Reader<'_> {
             (TravelAccel, "travel_acceleration"),
             (FirstTravelAccel, "initial_layer_travel_acceleration"),
             (ShortTravelAccel, "travel_short_distance_acceleration"),
+            (SupportSpeed, "support_speed"),
         ] {
             self.origin(field, key);
         }
@@ -1077,6 +1078,8 @@ impl Reader<'_> {
                 false
             }
         };
+        let supports = if studio { Speed::new(80) } else { Speed::ZERO };
+        p.brim.support_mm_s = self.speed("support_speed", 0)?.unwrap_or(supports);
         p.slice_closing_radius_um = self
             .number("slice_closing_radius", 0, 1000.)?
             .unwrap_or(if studio { 49 } else { 0 });

@@ -165,6 +165,7 @@ impl OptionEditor for OptionKey {
             Self::SkinSpeed => field("Solid infill and bottoms", "mm/s", 5.0, 1.0, 1000.0, 0),
             Self::TopSpeed => field("Top surfaces (0 = solid infill)", "mm/s", 5.0, -1.0, 1000.0, 0),
             Self::TravelSpeed => field("Travel", "mm/s", 5.0, 1.0, 1000.0, 0),
+            Self::SupportSpeed => field("Supports (width of brims)", "mm/s", 5., 0., 1000., 0),
             Self::DefaultAccel => field("Default (0 = off)", "mm/s²", 50., 0., 100000., 0),
             Self::FirstAccel => field("First layer", "mm/s²", 50., 0., 100000., 0),
             Self::OuterAccel => field("Outer walls", "mm/s²", 50., 0., 100000., 0),
@@ -312,7 +313,8 @@ impl OptionEditor for OptionKey {
             | Self::VerticalShellSpeed
             | Self::SkinSpeed
             | Self::TopSpeed
-            | Self::TravelSpeed => OptionGroup::Speed,
+            | Self::TravelSpeed
+            | Self::SupportSpeed => OptionGroup::Speed,
             Self::RetractDistance
             | Self::RetractSpeed
             | Self::DeretractSpeed

@@ -529,7 +529,8 @@ impl Registry {
                 | SparseAccel
                 | TravelAccel
                 | FirstTravelAccel
-                | ShortTravelAccel => (&job.process, &process.meta),
+                | ShortTravelAccel
+                | SupportSpeed => (&job.process, &process.meta),
                 _ => (&job.printer, &printer.meta),
             };
             let origin = if let Some(value) = job.overrides.fields.get(&key) {

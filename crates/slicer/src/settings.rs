@@ -130,6 +130,7 @@ pub enum OptionKey {
     Junction,
     HeadRadius,
     GantryHeight,
+    SupportSpeed,
 }
 
 fn speed(mm_s: f32) -> Speed {
@@ -158,7 +159,7 @@ fn own(speed: OwnSpeed) -> f32 {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 103] = [
+    pub const ALL: [OptionKey; 104] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -262,6 +263,7 @@ impl OptionKey {
         OptionKey::Junction,
         OptionKey::HeadRadius,
         OptionKey::GantryHeight,
+        OptionKey::SupportSpeed,
     ];
 
     pub fn get(self, o: &PrintOptions) -> f32 {
@@ -289,6 +291,7 @@ impl OptionKey {
             Self::ElephantFoot => o.planning.elephant_foot_um as f32 / 1000.,
             Self::AutoBrim => u8::from(o.planning.brim.auto).into(),
             Self::BrimGap => o.planning.brim.gap_um as f32 / 1000.,
+            Self::SupportSpeed => o.planning.brim.support_mm_s.mm_s() as f32,
             Self::InfillConnectionLength => match o.strength.infill_connections {
                 InfillConnections::Studio => -1.,
                 InfillConnections::Separate => 0.,
@@ -487,6 +490,7 @@ impl OptionKey {
             Self::ElephantFoot => o.planning.elephant_foot_um = (v * 1000.).round() as u32,
             Self::AutoBrim => o.planning.brim.auto = v != 0.,
             Self::BrimGap => o.planning.brim.gap_um = (v * 1000.).round() as u32,
+            Self::SupportSpeed => o.planning.brim.support_mm_s = speed(v),
             Self::SeamGap => o.planning.seam_gap_um = (v * 1000.).round() as u32,
             Self::SliceClosingRadius => {
                 o.planning.slice_closing_radius_um = (v * 1000.).round() as u32

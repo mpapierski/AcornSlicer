@@ -144,6 +144,32 @@ fn walls_and_brims_run_in_the_direction_of_the_settings() {
     }
 }
 
+/// The corners of the brim, if there is one.
+fn brim(plate: &Plate, planning: Planning) -> Option<[[i64; 2]; 2]> {
+    let r = slice_for_x1_carbon(plate, 0.2, planning);
+    let print = r.run.output(&r.plan.print).unwrap();
+    let moves = print.moves.iter().filter(|m| m.kind == MoveKind::Line(Fill::Brim));
+    let corners = moves.map(|m| [[m.to[0], m.to[1]]; 2]);
+    corners.reduce(|[low, high], [_, p]| {
+        [[0, 1].map(|i| low[i].min(p[i])), [0, 1].map(|i| high[i].max(p[i]))]
+    })
+}
+
+/// Studio takes the speed of supports for one of the print, which has none.
+#[test]
+fn the_fastest_speed_of_a_brim_may_be_that_of_supports() {
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("post", Mesh::cuboid([0.; 3], [8., 8., 60.])).unwrap();
+    let mut p = x1_carbon();
+    let slow = slicer::Speed::new(60);
+    let s = &mut p.machine.speed;
+    (s.wall_mm_s, s.infill_mm_s, s.skin_mm_s) = (slow, slow, slow);
+    (s.inner_wall_mm_s, s.top_mm_s) = (slicer::OwnSpeed::At(slow), slicer::OwnSpeed::At(slow));
+    assert!(brim(&plate, p).is_some());
+    p.brim.support_mm_s = slow;
+    assert_eq!(brim(&plate, p), None);
+}
+
 /// Everything that the printer runs.
 fn executable(name: &str, plate: &Plate, strength: Strength) -> String {
     let engine = Slicer::default();
