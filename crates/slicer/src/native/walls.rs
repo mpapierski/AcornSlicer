@@ -58,6 +58,7 @@ impl Stage for Generate {
     fn run(&self, (input, flows): &Self::Input) -> Result<Perimeters> {
         let (slices, near) = &**input;
         let near = |offset| near.at(offset).and_then(|p| Some(p.as_ref()?.0.as_slice()));
+        super::printable(**flows)?;
         let [external, inner, solid] = **flows;
         let flows = walls::Flows { external, inner, overhang: inner, solid };
         let mm = |um: u32| f64::from(um) / 1000.;

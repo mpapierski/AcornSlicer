@@ -31,7 +31,7 @@ use crate::{Heights, Islands, OptionKey, Planning, Strength};
 /// The islands of a layer, or none above the top of the object.
 type Present = Option<pipeline::Artifact<Islands>>;
 use clipper6::{ExPolygons, Polygon};
-use pipeline::{LayerId, LayerPort, LayerSchedule, Node, Port};
+use pipeline::{LayerId, LayerPort, LayerSchedule, Node, Port, Result};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use studio::Flow;
@@ -124,6 +124,16 @@ impl Widths {
     /// The flows of each layer for some of the lines.
     fn flows<const N: usize>(self, lines: &LayerPort<Line>, of: [LineRole; N]) -> LayerPort<[Flow; N]> {
         lines.derive("Flows", move |line| of.map(|role| self.flow(role, line)))
+    }
+}
+
+/// `Flow::rounded_rectangle_extrusion_spacing()` refuses lines that have no distance left.
+fn printable(flows: impl IntoIterator<Item = Flow>) -> Result<()> {
+    match flows.into_iter().find(|flow| flow.spacing <= 0.) {
+        Some(Flow { width, height, .. }) => {
+            Err(format!("Lines of {width} mm are too narrow for layers of {height} mm"))
+        }
+        None => Ok(()),
     }
 }
 

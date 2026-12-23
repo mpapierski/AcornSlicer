@@ -6,7 +6,7 @@ use crate::arcs::Fit;
 use crate::track::{Track, find_near};
 use crate::{Flow, scale};
 use clipper6::shortest_path::{chain_segments_greedy, chain_segments_greedy_constrained_reversals};
-use clipper6::{Line, Point, Polygon, Polygons, Polyline, Polylines, offset_polylines};
+use clipper6::{EPSILON, Line, Point, Polygon, Polygons, Polyline, Polylines, offset_polylines};
 use std::hash::{Hash, Hasher};
 
 /// `ExtrusionRole`, in Studio's order.
@@ -52,6 +52,8 @@ pub struct Path {
     pub no_extrusion: bool,
     /// `cfFloatingVerticalShell`: hangs over sparse infill.
     pub floating: bool,
+    /// Whether it is a bridge as thick as the nozzle, with a round section.
+    pub round: bool,
     /// Whether it may be printed from its end on.
     pub can_reverse: bool,
     /// In mm/s where `speed` has eased a jump, or zero.
@@ -63,7 +65,7 @@ pub struct Path {
 impl Hash for Path {
     fn hash<H: Hasher>(&self, h: &mut H) {
         (&self.polyline, self.role, &self.fitting).hash(h);
-        [self.no_extrusion, self.floating, self.can_reverse].hash(h);
+        [self.no_extrusion, self.floating, self.round, self.can_reverse].hash(h);
         [self.mm3_per_mm, self.overhang_degree, self.smooth_speed].map(f64::to_bits).hash(h);
         [self.width, self.height].map(f32::to_bits).hash(h);
     }
@@ -80,10 +82,16 @@ impl Path {
             overhang_degree: 0.,
             no_extrusion: false,
             floating: false,
+            round: false,
             can_reverse: true,
             smooth_speed: 0.,
             fitting: Vec::new(),
         }
+    }
+
+    /// `path_touches_bed()`: whether it is as thick as everything up to the top of its layer.
+    pub fn touches_bed(&self, print_z: f64) -> bool {
+        print_z - f64::from(self.height) <= EPSILON
     }
 
     pub fn first_point(&self) -> Point {

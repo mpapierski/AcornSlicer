@@ -199,9 +199,11 @@ impl Fillers {
 
 impl Filling {
     /// Studio's names for the lines and patterns; None without anything to fill.
-    pub fn lines(&self) -> Option<(Flows, Choice)> {
+    pub fn lines(&self) -> Result<Option<(Flows, Choice)>> {
+        let sparse = self.sparse.map(|sparse| sparse.flow);
+        super::printable([self.solid, self.top, sparse].into_iter().flatten())?;
         // An area that the layer does not have needs lines only to complete the table.
-        let any = self.solid.or(self.top).or(self.sparse.map(|sparse| sparse.flow))?;
+        let Some(any) = self.solid.or(self.top).or(sparse) else { return Ok(None) };
         let pattern = SparsePattern::default();
         let sparse = self.sparse.unwrap_or(Sparse { density: 0, pattern, flow: any, usual: any });
         let solid = self.solid.unwrap_or(any);
@@ -225,7 +227,7 @@ impl Filling {
             bottom: or_lines(self.monotonic_bottom, Pattern::Monotonic),
             narrow: self.narrow,
         };
-        Some((flows, choice))
+        Ok(Some((flows, choice)))
     }
 }
 
@@ -248,7 +250,7 @@ impl Stage for GroupFills {
         let (near, inside) = &**input;
         let surfaces = |offset| near.at(offset).map(|s| s.0.as_slice());
         let own = surfaces(0).ok_or("Missing fill surfaces")?;
-        let Some((flows, choice)) = filling.lines() else { return Ok(Groups(Vec::new())) };
+        let Some((flows, choice)) = filling.lines()? else { return Ok(Groups(Vec::new())) };
         Ok(Groups(groups(own, surfaces(-1), &inside.within, &flows, &choice)))
     }
     fn bytes(out: &Groups) -> usize {
@@ -280,6 +282,7 @@ impl Stage for Fill {
     type Input = (Artifact<(Artifact<Groups>, Artifact<Collections>)>, Artifact<Under>);
     type Output = Collections;
     const NAME: &'static str = "Fills";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Lines of each area".into()
     }

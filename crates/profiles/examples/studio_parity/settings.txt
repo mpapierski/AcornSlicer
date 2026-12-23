@@ -9,6 +9,7 @@ TopLayers=1 | top_shell_layers=1
 BottomLayers=0 | bottom_shell_layers=0
 BottomLayers=1 | bottom_shell_layers=1
 TopLayers=0, BottomLayers=0 | top_shell_layers=0, bottom_shell_layers=0
+BottomLayers=0, BridgeSpeed=20, FirstLayerSpeed=35 | bottom_shell_layers=0, bridge_speed=20, initial_layer_speed=35
 Infill=5 | sparse_infill_density=5%
 Infill=40 | sparse_infill_density=40%
 Infill=80 | sparse_infill_density=80%
@@ -31,6 +32,7 @@ FirstLayerHeight=0.28 | initial_layer_print_height=0.28
 FirstLayerHeight=0.1 | initial_layer_print_height=0.1
 LayerHeight=0.1 | layer_height=0.1
 LayerHeight=0.17 | layer_height=0.17
+LayerHeight=0.4 | layer_height=0.4
 ElephantFoot=0 | elefant_foot_compensation=0
 ElephantFoot=0.3 | elefant_foot_compensation=0.3
 AutoBrim=0 | brim_type=no_brim
@@ -119,6 +121,11 @@ RetractOnLayerChange=0, HopHeight=0 | retract_when_changing_layer=0, z_hop=0
 RetractOnLayerChange=0, Wipe=0 | retract_when_changing_layer=0, wipe=0
 RetractOnLayerChange=0, HopAbove=1 | retract_when_changing_layer=0, retract_lift_above=1
 RetractOnLayerChange=0, RetractDistance=0 | retract_when_changing_layer=0, retraction_length=0
+RetractDistance=0, Wipe=0 | retraction_length=0, wipe=0
+RetractOnLayerChange=0, Hop=Normal | retract_when_changing_layer=0, z_hop_types=Normal Lift
+RetractOnLayerChange=0, Hop=Normal, HopHeight=0.1 | retract_when_changing_layer=0, z_hop_types=Normal Lift, z_hop=0.1
+RetractOnLayerChange=0, MinTravel=200 | retract_when_changing_layer=0, retraction_minimum_travel=200
+BeforeWipe=100, Hop=Spiral | retract_before_wipe=100%, z_hop_types=Spiral Lift
 ReduceInfillRetraction=0 | reduce_infill_retraction_mode=Disabled
 DetectNarrow=0 | detect_narrow_internal_solid_infill=0
 

@@ -41,11 +41,13 @@ pub(super) struct Lines {
     layers: usize,
     after: Option<(HookKind, usize)>,
     departed: bool,
+    /// Nothing moves after the last path.
+    stays: bool,
 }
 
 impl Lines {
-    pub fn new(layers: usize) -> Self {
-        Self { next: 0, layers, after: None, departed: false }
+    pub fn new(layers: usize, stays: bool) -> Self {
+        Self { next: 0, layers, after: None, departed: false, stays }
     }
 
     /// The procedure that the listing has last.
@@ -78,7 +80,7 @@ impl Lines {
             && match *place {
                 Place::After(kind, i) => self.after == Some((kind, i)) && !self.departed,
                 Place::Body => complete,
-                Place::Departure => complete && self.departed,
+                Place::Departure => complete && self.departed != self.stays,
             }
     }
 

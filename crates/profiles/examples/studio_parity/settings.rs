@@ -371,7 +371,7 @@ impl Sweep<'_> {
         let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("../slicer/tests/studio");
         let parts: Vec<PathBuf> = match self.parts {
             Some(names) => names.split(',').map(|name| cases.join(name).join("part.stl")).collect(),
-            None => ["joint", "sparse", "shelf", "collar"].map(|name| tests.join(name).with_extension("stl")).into(),
+            None => ["joint", "sparse", "shelf", "collar", "plate"].map(|name| tests.join(name).with_extension("stl")).into(),
         };
         let own = env::temp_dir().join(format!("studio-settings-{}", std::process::id()));
         let dir = self.write.unwrap_or(&own);

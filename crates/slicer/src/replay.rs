@@ -3,7 +3,7 @@
 //! when the checked blocks are assembled into a publication.
 use crate::{
     Command, Curve, Dialect, FilamentMapping, Firmware, Frame, Gcode, Heater, JobAction, JobPhase, Plan,
-    Position, PrintJob, ProgressUpdate, Report,
+    HopStrategy, Position, PrintJob, ProgressUpdate, Report,
     procedures::{Approach, HookKind, ScheduledCall},
 };
 pub use ::gcode::{self as language, Instruction, Mode, State, Step};
@@ -23,8 +23,9 @@ pub use flow::FlowAudit;
 pub use x1c::{HookLines, VendorLine, X1cAudit, X1cRequirements};
 
 const BLOCK: usize = 256;
-/// The most filament that Studio may write for a line too short for its three decimals.
-const STILL_NM: i64 = 100;
+/// The most filament that Studio may write for a line too short for its three decimals: 1.4 µm of
+/// the thickest bead that a nozzle of 0.8 mm prints.
+const STILL_NM: i64 = 400;
 /// The largest radius of an arc too short for its decimals. The printer may turn once around
 /// its centre, which has to stay on the line.
 const STILL_RADIUS_NM: f64 = 200_000.;
@@ -491,14 +492,20 @@ struct Check {
     studio: Option<StudioApproach>,
 }
 
-/// `GCode::change_layer()` before the first layer, where the nozzle is still at zero.
+/// What Studio does before the first path, where the nozzle is still at zero, and after the last.
 #[derive(Hash)]
 struct StudioApproach {
     /// None if it does not lift.
     hop_um: Option<u32>,
-    /// Whether it retracts and lifts before it leaves for the part.
+    /// Whether `GCode::change_layer()` retracts and lifts before it leaves for the part.
     on_layer_change: bool,
+    /// Whether it lifts straight up.
+    straight: bool,
+    /// Shorter travels do not retract.
+    min_travel_um: u32,
     travel_mm_s: u32,
+    /// Whether it wipes, retracts or lifts at the end.
+    departs: bool,
 }
 
 /// The way to the first path. Studio writes other lines between those that move.
@@ -606,10 +613,22 @@ impl Check {
             Some(studio) => studio.hop_um.map(|um| 1000 * i64::from(um)),
             None => Some(z + 1000 * i64::from(a.lift_um)),
         };
-        // Without a retraction at the layer change, Studio retracts for this travel, but
-        // does not lift until it is there, and only if that is above the path.
-        let late = self.studio.as_ref().is_some_and(|studio| !studio.on_layer_change);
-        let (before, after) = if late { (None, high.filter(|&high| high > z)) } else { (high, None) };
+        // Without a retraction at the layer change, Studio retracts for this travel if that is
+        // long enough. Only a straight lift comes before it, at least to the path, and all of
+        // them have the nozzle above the path once it is there.
+        let late = self.studio.as_ref().filter(|studio| !studio.on_layer_change);
+        let near = |studio: &StudioApproach| {
+            (to[0] as f64).hypot(to[1] as f64) < f64::from(studio.min_travel_um)
+        };
+        let retracts = !late.is_some_and(near);
+        let high = high.filter(|_| retracts);
+        let (before, after) = match late {
+            Some(studio) => {
+                let lift = high.map(|high| high.max(z));
+                (lift.filter(|_| studio.straight), high.filter(|&high| high > z))
+            }
+            None => (high, None),
+        };
         if xyz(arrival.before).is_none() {
             out.note(
                 line,
@@ -627,10 +646,11 @@ impl Check {
         let retract = 1000 * i64::from(a.retract_um);
         // Studio leaves the limits of the axes to the printer.
         let [z_mm_s, xy_mm_s] = self.studio.as_ref().map_or([a.z_mm_s, a.xy_mm_s], |s| [s.travel_mm_s; 2]);
-        let filament = |nm| (retract != 0).then_some(([None; 3], Some(nm), a.retract_mm_s));
+        let filament = |nm| (retract != 0 && retracts).then_some(([None; 3], Some(nm), a.retract_mm_s));
         let vertical = |z| ([None, None, Some(z)], None, z_mm_s);
         // Studio does not descend to where it is.
-        let down = (self.studio.is_none() || before != Some(z)).then_some(z);
+        let there = self.studio.is_some() && late.is_none() && before == Some(z);
+        let down = (!there).then_some(z);
         let steps = [
             filament(-retract),
             before.map(vertical),
@@ -732,7 +752,7 @@ impl Stage for Check {
     );
     type Output = Checks;
     const NAME: &'static str = "Check moves";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         "Body positions, feed, filament, progress and lifecycle transitions".into()
     }
@@ -770,7 +790,9 @@ impl Stage for Check {
         // The schedule of the calls has its own check.
         let calls = code.procedure_lines().map(|(_, p)| p.call);
         let changes = calls.filter(|call| call.kind == HookKind::LayerChange);
-        let mut frame = frame::Lines::new(changes.map(|call| call.occurrence + 1).max().unwrap_or(0));
+        let layers = changes.map(|call| call.occurrence + 1).max().unwrap_or(0);
+        let stays = self.studio.as_ref().is_some_and(|studio| !studio.departs);
+        let mut frame = frame::Lines::new(layers, stays);
         // Filament of lines without motion, which goes with the next command.
         let mut carried = 0;
         let mut positioned = false;
@@ -1243,10 +1265,14 @@ impl Plan {
                 studio: written.map(|_| {
                     let (hop, retraction) = (self.planning.hop.effective(), self.planning.machine.retraction);
                     let lifts = hop.height_um > 0 && hop.above_um == 0 && retraction.distance_um > 0;
+                    let wipe = self.planning.wipe;
                     StudioApproach {
                         hop_um: lifts.then_some(hop.height_um),
                         on_layer_change: retraction.on_layer_change,
+                        straight: hop.strategy == HopStrategy::Normal,
+                        min_travel_um: retraction.min_travel_um,
                         travel_mm_s: self.planning.machine.speed.travel_mm_s,
+                        departs: retraction.distance_um > 0 || wipe.enabled && wipe.distance_um > 0,
                     }
                 }),
                 firmware,
@@ -1256,7 +1282,7 @@ impl Plan {
             });
         let mut keys = vec![MaxFlow];
         if written.is_some() {
-            keys.extend([HopHeight, HopAbove, TravelSpeed]);
+            keys.extend([HopHeight, HopAbove, MinTravel, WipeDistance, TravelSpeed]);
         }
         if self.composition.is_some() {
             keys.extend(Approach::KEYS);

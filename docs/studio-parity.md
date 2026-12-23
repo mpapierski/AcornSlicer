@@ -111,7 +111,7 @@ Of the 13 among the shapes at the limits, none passes our checks either.
 
 Nor are the ports fitted to the configuration. They read Studio's settings, so
 other ones have to give Studio's listings, too. We [compare](#check-it) 507 of
-them on four small parts: every process and material that Studio has for the
+them on five small parts: every process and material that Studio has for the
 X1 Carbon with each of its nozzles, and 142 edits of the configuration, from the
 number of walls to the pattern of the infill.
 
@@ -152,7 +152,7 @@ patches, the build and `corpus.py`, which checks both statements.
 cargo run --release -p profiles --example studio_parity -- CORPUS --settings STUDIO_DEFINED
 ```
 
-makes the sweep over [other settings](#other-settings) with four small parts, or
+makes the sweep over [other settings](#other-settings) with five small parts, or
 with those of `--parts`. `STUDIO_DEFINED` is the program that wrote the
 reference. `--only` picks settings by a part of their name. The edits are in
 `crates/profiles/examples/studio_parity/settings.txt`.

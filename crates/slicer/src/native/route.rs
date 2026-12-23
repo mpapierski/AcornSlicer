@@ -166,6 +166,7 @@ impl Stage for Print {
     type Input = (Artifact<Unordered>, Artifact<Left>);
     type Output = Ordered;
     const NAME: &'static str = "Print order";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "Walls, then fills of each island · nearest first · {} µm seam gap",

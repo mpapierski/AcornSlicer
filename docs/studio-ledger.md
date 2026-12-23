@@ -92,6 +92,10 @@ The ports keep these, because they decide paths.
 - A string of seams leaves out the layer below its start if the way up ends
   before the top.
 - Collapsing edges of the visibility mesh never updates triangle 0.
+- The seam of an inner wall moves into its corner. If the sides of the corner lie
+  on each other, that point is too far away for a coordinate. Studio's program
+  then keeps the lower half of the number, and the wall starts at the point
+  closest to that.
 - Cooling takes the last extruded amount for the length of a line that does
   not move.
 - The repair of a Voronoi diagram examines the defective one again after

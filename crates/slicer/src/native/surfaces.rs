@@ -244,7 +244,7 @@ impl Stage for FindAnchors {
     fn run(&self, below: &Self::Input) -> Result<Anchors> {
         let Some(below) = below else { return Ok(Anchors::default()) };
         let ((surfaces, filling), (first, phase)) = (&*below.0, &*below.1);
-        let Some((flows, choice)) = filling.lines() else { return Ok(Anchors::default()) };
+        let Some((flows, choice)) = filling.lines()? else { return Ok(Anchors::default()) };
         // What is further down only splits narrow solid infill.
         let lower = (!**first).then_some([].as_slice());
         Ok(Anchors(infill_bridges::sparse_lines(&surfaces.0, lower, &flows, &choice, phase)))

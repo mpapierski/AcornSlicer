@@ -141,7 +141,8 @@ fn lines(expolygon: &ExPolygon, group: &Group, phase: &Phase) -> Option<Collecti
         flow.width,
         group.flow.height,
     );
-    let like = Path { can_reverse: group.pattern != Pattern::Grid, ..like };
+    let like =
+        Path { can_reverse: group.pattern != Pattern::Grid, round: group.flow.bridge, ..like };
     let mut paths = Vec::new();
     crate::extrusion::append_paths(&mut paths, polylines, &like);
     let entities = paths.into_iter().map(Entity::Path).collect();

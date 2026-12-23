@@ -607,8 +607,8 @@ impl<'a> Printer<'a> {
         std::array::from_fn(|i| p[i] + self.now.origin[i] - self.settings.nozzle[i])
     }
 
-    /// `process_layer()` until the first object: retracts, wipes and lifts. `scan` inspects the
-    /// first layer, so the filament goes back and forth on the second.
+    /// `process_layer()` until the first object: retracts, wipes and lifts. With `scan` the printer
+    /// inspects the first layer before the next, so the filament goes back and forth.
     pub fn change_layer(&mut self, print_z: f64, first: bool, scan: bool) {
         let top = print_z as f32;
         let height = if first { top } else { top - self.now.top };
@@ -665,7 +665,7 @@ impl<'a> Printer<'a> {
         for path in &stroke.paths {
             self.path(path, inside, filament, speed(path));
         }
-        if !self.now.first_layer {
+        if !stroke.paths.first().is_some_and(|path| path.touches_bed(self.now.layer_z)) {
             self.now.next_acceleration = self.settings.accelerations.default;
         }
         self.now.wipe.clear();
@@ -688,7 +688,7 @@ impl<'a> Printer<'a> {
         }
         self.unlift();
         self.unretract();
-        self.now.next_acceleration = self.path_acceleration(path.role);
+        self.now.next_acceleration = self.path_acceleration(path);
         self.now.last_role = path.role;
         self.now.speed = speed * 60.;
         if path.floating {
@@ -763,10 +763,10 @@ impl<'a> Printer<'a> {
         self.now.shown = now;
     }
 
-    fn path_acceleration(&self, role: Role) -> u32 {
+    fn path_acceleration(&self, path: &Path) -> u32 {
         let of = &self.settings.accelerations;
-        let own = match role {
-            _ if self.now.first_layer && of.first_layer > 0 => of.first_layer,
+        let own = match path.role {
+            _ if path.touches_bed(self.now.layer_z) && of.first_layer > 0 => of.first_layer,
             Role::ExternalPerimeter | Role::OverhangPerimeter => of.outer_wall,
             Role::TopSolidInfill => of.top,
             Role::Perimeter => of.inner_wall,

@@ -182,7 +182,7 @@ impl Sorter {
         self.order.push(LocalPath::Line { fill, index, reverse: false });
     }
 
-    fn stroke(&mut self, stroke: &Stroke, layer_height: f32, grid: &Grid) {
+    fn stroke(&mut self, stroke: &Stroke, grid: &Grid) {
         let edges = edges(stroke, grid, &mut self.end);
         let Some(first) = edges.first() else { return };
         self.strands.extend(edges.iter().map(|e| Strand {
@@ -208,8 +208,8 @@ impl Sorter {
                 self.sparse.push(points(&edges));
             }
             Role::BridgeInfill => {
-                // Bridges over sparse infill are as thick as the nozzle.
-                let internal = first.path.height > layer_height * 1.01;
+                // Only bridges over sparse infill are as thick as the nozzle.
+                let internal = first.path.round;
                 let fill = if internal { Fill::InternalBridge } else { Fill::Bridge };
                 let bridges = &mut self.bridges[usize::from(internal)];
                 bridges.paths.push(BridgePath { points: points(&edges), width_um: width });
@@ -343,15 +343,14 @@ struct Project {
 }
 
 impl Stage for Project {
-    type Input = (Artifact<(Artifact<Strokes>, Artifact<super::Line>)>, Artifact<Placement>);
+    type Input = (Artifact<Strokes>, Artifact<Placement>);
     type Output = Projected;
     const NAME: &'static str = "Deposited paths";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         "Rounded to 1 µm on the plate".into()
     }
-    fn run(&self, (input, placement): &Self::Input) -> Result<Projected> {
-        let (strokes, line) = &**input;
+    fn run(&self, (strokes, placement): &Self::Input) -> Result<Projected> {
         let grid = Grid::new(placement, self.nozzle)?;
         let plate = Grid { origin: [0.; 2], ..grid };
         let mut out = Sorter::default();
@@ -361,7 +360,7 @@ impl Stage for Project {
             if std::mem::replace(&mut on_plate, brim) != brim {
                 out.end = None;
             }
-            out.stroke(stroke, line.height, if brim { &plate } else { &grid });
+            out.stroke(stroke, if brim { &plate } else { &grid });
         }
         Ok(out.finish())
     }
@@ -426,10 +425,9 @@ pub(crate) fn branch(
     planning: &crate::Planning,
 ) -> (crate::Branch, crate::ObjectPaths) {
     let studio_stages = object.stages();
-    let lines = object.places.derive("Line heights", super::Place::line);
-    let paths = strokes.zip(&lines).zip_shared(placement).map(Project {
-        nozzle: planning.job.firmware.tool_offset_um,
-    });
+    let paths = strokes
+        .zip_shared(placement)
+        .map(Project { nozzle: planning.job.firmware.tool_offset_um });
     let walls = paths.select("Printed walls", |p| &p.walls);
     let starts = paths.select("Wall starts", |p| &p.starts);
     let beads = paths.select("Overhang beads", |p| &p.beads);

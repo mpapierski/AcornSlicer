@@ -14,6 +14,7 @@ use pipeline::{
 };
 use std::f64::consts::TAU;
 use std::sync::Arc;
+use studio::extrusion::Path;
 use studio::order::Part;
 use studio::motion::{
     self, Accelerations, Axes, Command, Inside, Instance, Lift, Mark, Overhangs, Printer, State,
@@ -73,7 +74,6 @@ type Curls = Vec<(Placement, Vec<Artifact<Overhangs>>)>;
 struct Unlinked {
     /// Its place on the plate decides on accelerations and on what the printer does besides.
     on_bed: bool,
-    second: bool,
     last: bool,
     /// In millimetres, as bits.
     print_z: u64,
@@ -112,7 +112,6 @@ impl Unlinked {
             let curls = placements.iter().copied().zip(objects.iter().map(near));
             Artifact::new(Self {
                 on_bed: layer == 0,
-                second: layer == 1,
                 last: Some(&layer) == numbers.last(),
                 print_z: print_z.to_bits(),
                 objects: contents,
@@ -147,6 +146,22 @@ pub(crate) struct ScriptLayer {
     /// Its place among all layers.
     pub layer: usize,
     pub commands: Artifact<Vec<Command>>,
+}
+
+impl ScriptLayer {
+    fn print_z(&self) -> f64 {
+        let top = |command: &Command| match command {
+            Command::Layer { z, .. } => Some(*z),
+            _ => None,
+        };
+        self.commands.iter().find_map(top).unwrap_or(f64::INFINITY)
+    }
+
+    /// Which of these paths are as thick as everything up to the top of the layer.
+    pub fn on_bed<'a>(&self, paths: impl Iterator<Item = &'a Path>) -> Vec<bool> {
+        let print_z = self.print_z();
+        paths.map(|path| path.touches_bed(print_z)).collect()
+    }
 }
 
 /// Everything the printer does. Speeds are left open, and the filament of extrusions is in mm³.
@@ -272,7 +287,7 @@ impl Stage for Travel {
     type Input = (Artifact<Unlinked>, Artifact<State>);
     type Output = Linked;
     const NAME: &'static str = "Travel moves";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         let mm = |um: u32| f64::from(um) / 1000.;
         format!(
@@ -294,7 +309,7 @@ impl Stage for Travel {
         }
         let settings = self.settings();
         let mut printer = Printer::new(&settings, &instances, State::clone(left));
-        printer.change_layer(f64::from_bits(layer.print_z), layer.on_bed, self.scan && layer.second);
+        printer.change_layer(f64::from_bits(layer.print_z), layer.on_bed, self.scan);
         for object in &layer.objects {
             printer.commands.push(Command::Object(FIRST_LABEL + object.slot));
             let shift = object.placement.shift()?;

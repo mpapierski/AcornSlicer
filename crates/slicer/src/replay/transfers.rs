@@ -48,7 +48,7 @@ impl Stage for Audit {
     type Input = Pair<Pair<Body, DepositPlan>, Pair<Vec<RetractionDecision>, TransferPlan>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
@@ -379,7 +379,7 @@ impl Audit {
         // Studio may also lift where a wipe has already come back.
         let moves = changed || departure[..2] != gap.to[..2];
         let lifts = |lift: bool| self.lifts(z).map(|by| (z + if lift { by } else { 0 }).max(gap.to[2]));
-        let lifted = lifts(retract && !primed).contains(&peak);
+        let lifted = lifts(retract && !primed && budget > 0).contains(&peak);
         if !lifted && (moves || !lifts(false).contains(&peak)) {
             error(line, "Transfer clearance differs from configured lift");
         }

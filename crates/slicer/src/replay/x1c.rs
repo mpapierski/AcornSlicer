@@ -329,6 +329,8 @@ impl Audit {
         };
         let mut last = 0;
         let mut parked = false;
+        // Bambu Lab's template lifts by half a millimetre from any height that can be printed.
+        let highest = 1000 * i64::from(self.height_um) + 500_000;
         let mut capture_end = 0;
         for op in ops.iter().filter(|o| o.active(flags)) {
             last = op.line.index;
@@ -339,11 +341,11 @@ impl Audit {
             match op.instruction {
                 Instruction::Linear { motion, .. } if motion.xyz.iter().any(Option::is_some) => {
                     let xy = motion.xyz[..2].iter().any(Option::is_some);
+                    // Beside the part, the nozzle may go down below its top.
+                    let lowest = if parked && !xy { 0 } else { top_um * 1000 };
                     if !state.millimetres
                         || state.xyz_mode != Mode::Absolute
-                        || state.xyz[2].is_none_or(|z| {
-                            nm(z) <= top_um * 1000 || nm(z) > i64::from(self.height_um) * 1000
-                        })
+                        || state.xyz[2].is_none_or(|z| nm(z) <= lowest || nm(z) > highest)
                         || (!parked && xy && motion.xyz[2].is_some())
                     {
                         return Err((
@@ -380,7 +382,7 @@ impl Stage for Audit {
     type Input = (Artifact<HookLines>, Artifact<Expected>);
     type Output = X1cAudit;
     const NAME: &'static str = "Check X1C";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         format!(
             "0.4 mm · {} · startup, notifications and parking",

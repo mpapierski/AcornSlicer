@@ -203,7 +203,7 @@ impl LayerSeams {
         let wall = &self.walls[self.candidates[self.tree.closest([x, y, self.z])].wall];
         let corner = &self.candidates[wall.seam];
         let position = wall.aligned.unwrap_or(corner.position);
-        let point = |x: f64, y: f64| Vec2d::new(scale(x), scale(y)).trunc();
+        let point = |x: f64, y: f64| Point { x: wrapped(scale(x)), y: wrapped(scale(y)) };
         let mut seam = point(position[0].into(), position[1].into());
         let offset = sub(position, corner.position);
         if role == Role::Perimeter && dot(offset, offset) < 4. && f64::from(corner.angle) < -EPSILON {
@@ -231,6 +231,12 @@ impl LayerSeams {
             l.split_at(seam, true, scale(0.001));
         }
     }
+}
+
+/// What `coord_t()` gives in Studio's binary, also for a point that is too far away: the sides of
+/// a corner may lie on each other.
+fn wrapped(v: f64) -> i32 {
+    v as i64 as i32
 }
 
 /// `unscaled<float>()`
@@ -392,4 +398,14 @@ fn without_spikes(ring: &[Point]) -> Vec<Point> {
         points = kept;
     }
     ring.to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn points_too_far_away_wrap_around() {
+        assert_eq!([4_294_967_297.9, -2_147_483_649.].map(wrapped), [1, i32::MAX]);
+    }
 }

@@ -10,14 +10,20 @@ use pipeline::{Artifact, Node, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use studio::cooling::{self, Editor, Step, Text};
+use studio::extrusion::Path;
 use studio::motion::Command;
 use studio::speed::Speeds;
 
 /// The paths of a layer that Studio starts.
 #[derive(Hash)]
 struct Strung {
-    on_bed: bool,
+    /// For each path.
+    on_bed: Vec<bool>,
     strokes: Vec<Artifact<Strokes>>,
+}
+
+fn paths(strokes: &[Artifact<Strokes>]) -> impl Iterator<Item = &Path> {
+    strokes.iter().flat_map(|s| &s.strokes).flat_map(|stroke| &stroke.paths)
 }
 
 /// `GCode::_extrude()`: the speed of each path, in mm/s.
@@ -28,6 +34,7 @@ impl Stage for PathSpeeds {
     type Input = Strung;
     type Output = Feeds;
     const NAME: &'static str = "Path speeds";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         let Speeds { walls, sparse, solid, top, .. } = &self.0;
         format!(
@@ -36,8 +43,8 @@ impl Stage for PathSpeeds {
         )
     }
     fn run(&self, layer: &Strung) -> Result<Feeds> {
-        let paths = layer.strokes.iter().flat_map(|s| &s.strokes).flat_map(|stroke| &stroke.paths);
-        Ok(Feeds(paths.map(|path| self.0.printed(path, layer.on_bed)).collect()))
+        let paths = paths(&layer.strokes).zip(&layer.on_bed);
+        Ok(Feeds(paths.map(|(path, &on_bed)| self.0.printed(path, on_bed)).collect()))
     }
     fn bytes(out: &Feeds) -> usize {
         out.0.capacity() * size_of::<f64>()
@@ -176,10 +183,11 @@ impl Pace {
         let speeds = layers
             .zip(script)
             .derive("Paths of the script", |(layers, script)| {
-                let strung = |layer: &ScriptLayer| Artifact::new(Strung {
-                    on_bed: layer.layer == 0,
-                    strokes: layers[layer.layer].strokes.iter().flatten().cloned().collect(),
-                });
+                let strung = |layer: &ScriptLayer| {
+                    let strokes: Vec<_> =
+                        layers[layer.layer].strokes.iter().flatten().cloned().collect();
+                    Artifact::new(Strung { on_bed: layer.on_bed(paths(&strokes)), strokes })
+                };
                 script.layers.iter().map(strung).collect::<Vec<_>>()
             })
             .map_items(PathSpeeds(speeds(&self.speed)));
