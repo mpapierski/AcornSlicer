@@ -191,6 +191,21 @@ fn the_checks_find_one_wrong_line() {
         lines.insert(fan + 1, moving("G1 E3 F1800", class, true));
     });
 
+    // The auxiliary fan of the second layer, which only its procedures can keep as it was.
+    let auxiliary = find(fan, &|line| line.text == "M106 P2 S178");
+    check("No auxiliary fan", "Auxiliary fan differs from planned speed", &|lines| {
+        lines.remove(auxiliary);
+    });
+    let keep = |lines: &mut Vec<Line>| {
+        let layer = lines[..auxiliary].iter().rposition(|line| line.text.starts_with("; layer 2 of"));
+        lines[layer.unwrap()].text = "  ;not reset fan".into();
+    };
+    check("An auxiliary fan to keep", "Auxiliary fan set against the procedures", &keep);
+    let mut kept = good.clone();
+    keep(&mut kept);
+    kept.remove(auxiliary);
+    assert_eq!(print.altered(&kept), [""; 0]);
+
     // The fixed lines of a layer change, in the middle of the layer.
     let fixed = find(above, &|line| line.text.starts_with("M976 S1"));
     assert_eq!(good[fixed + 1].text, "M400 P100");

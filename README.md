@@ -1950,7 +1950,8 @@ indices. The following order applies to a nonempty, single-filament job.
    relative E, then apply the initial fan setting and position at the start
    of the first path.
 2. Run the layer-change hook before each nonempty run, including its initial
-   travel and any filament-only commands. Keep fan changes, subsequent
+   travel and any filament-only commands. A printer's
+   `before_layer_change_gcode` comes before it. Keep fan changes, subsequent
    temperature targets and cooling waits. **Time-lapse** is off by default.
    When enabled, its hook follows each completed run and any cooling wait,
    before the next run's controls. The final run gets a snapshot too. With

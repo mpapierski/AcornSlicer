@@ -75,6 +75,14 @@ file again.
   44,000 rounded bodies made for this they do not, by corners that stand out
   by less than 1e-6 mm. All of these still go to the same place, but such a
   corner could move a part by one unit of 1e-5 mm.
+- **Marks in the printer's procedures.** Studio's cooling reads the procedures of
+  a layer as if it had written them itself. The line `;not reset fan`, which the
+  P2S has in its layer change, works as in Studio: the listing leaves the
+  auxiliary fan alone on that layer. We refuse the other lines that the cooling
+  understands, because the layer does not know them: moves, waits, changes of the
+  tool, `M624`, `M625` and Studio's own marks for fans and speeds, such as
+  `;_EXTRUDE_END` and `; Slow Down Start`. No layer change of Bambu Lab's presets has
+  one of them.
 - **After the executable block.** Studio writes the statistics of the filament there
   and, on printers that filter the air, `complete_print_exhaust_fan_speed`. Our
   listing ends with the block, so nothing sets this speed. The exhaust fan during
@@ -141,6 +149,7 @@ that differs. Not ports, but whole as well, are the cut of the mesh, which runs
 once for an object, and what puts the layers together for the plate: the plan
 of all moves, its times and limits, the listing and the checks.
 
+- The heights of the layers. They read only the top of the object.
 - The visibility of seams, and their alignment along the object
 - The repair of the first layers and the empty layers at the top
 - Which layers have bridges over infill that build on each other. The bridges

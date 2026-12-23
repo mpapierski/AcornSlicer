@@ -80,6 +80,35 @@ impl AuxiliaryFan {
     }
 }
 
+/// What `parse_layer_gcode()` understands in a line of the printer's procedures as if Studio
+/// had written it. The words of the nozzle and the tool are not among it.
+#[must_use]
+pub fn mark(line: &str) -> Option<&'static str> {
+    const STARTS: [&str; 10] = [
+        "; Slow Down Start",
+        ";_EXTRUDE_END",
+        ";_OVERHANG_FAN_START",
+        ";_OVERHANG_FAN_END",
+        ";_IRONING_FAN_START",
+        ";_IRONING_FAN_END",
+        ";_FORCE_RESUME_FAN_SPEED",
+        ";_SET_FAN_SPEED_CHANGING_LAYER",
+        "M624",
+        "M625",
+    ];
+    const ANYWHERE: [&str; 2] = [";set fan changing filament", ";not set fan changing filament"];
+    let starts = STARTS.into_iter().find(|mark| line.starts_with(mark));
+    starts.or_else(|| ANYWHERE.into_iter().find(|mark| line.contains(mark)))
+}
+
+/// `not_set_additional_fan`: after such a line anywhere in a layer, Studio does not set the
+/// auxiliary fan for it.
+#[must_use]
+pub fn leaves_auxiliary_fan(line: &str) -> bool {
+    let read_before = ["; OBJECT_ID: ", "; COOLING_NODE: "];
+    line.contains(";not reset fan") && !read_before.iter().any(|start| line.starts_with(start))
+}
+
 /// How fast the fan is before a layer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Running {
@@ -630,6 +659,21 @@ fn feed_to_stretch(paths: &[Timed], mut slowest: f32, by: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Studio looks at the start of a line for most of its marks, and anywhere for a few.
+    #[test]
+    fn some_lines_of_procedures_are_marks() {
+        assert_eq!(mark(";_EXTRUDE_END; wall"), Some(";_EXTRUDE_END"));
+        assert_eq!(mark("M106 S0 ;set fan changing filament"), Some(";set fan changing filament"));
+        assert_eq!(mark("M625"), Some("M625"));
+        for line in [" ;_EXTRUDE_END", "; Slow Down End", "M106 P2 S0", "M622 J1", "; OBJECT_ID: 5"] {
+            assert_eq!(mark(line), None, "{line}");
+        }
+        assert!(leaves_auxiliary_fan("    ;not reset fan"));
+        assert!(!leaves_auxiliary_fan("; not reset fan"));
+        assert!(!leaves_auxiliary_fan(";not reset filter fan in first layer"));
+        assert!(!leaves_auxiliary_fan("; OBJECT_ID: 5 ;not reset fan"));
+    }
 
     #[test]
     fn the_fan_turns_up_from_the_threshold() {

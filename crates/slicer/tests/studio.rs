@@ -268,6 +268,55 @@ fn a_listing_sets_only_the_fans_of_the_printer() {
     assert!(other.contains("\nM106 S0\nM981 S0 P20000 ;"));
 }
 
+/// Studio's cooling reads the procedures of a layer with the rest of it. One of them can keep the
+/// auxiliary fan as it is, and what else the cooling would understand is not for them to write.
+#[test]
+fn procedures_of_layers_can_only_keep_the_auxiliary_fan() {
+    let engine = Slicer::default();
+    let plate = plate_with("shelf", include_bytes!("studio/shelf.stl"));
+    let print = |hook: &str, text: &str| {
+        let mut procedures = prints::templates(true);
+        procedures.hooks.retain(|procedure| *procedure.name != *hook);
+        procedures.hooks.push(Procedure::new(hook, "Test", text));
+        let plan = plan_with_templates(&engine, &plate, standard(), true, |_| {});
+        engine.slice(plan.with_procedures(procedures).with_replay(), &AtomicBool::new(false)).unwrap()
+    };
+    // The lines for the fan, each with the number of the layer.
+    let fans = |hook: &str, layer: Option<usize>| {
+        let mark = layer.map_or(String::new(), |i| {
+            format!("{{if layer_num == {i}}}M106 P2 S9\n  ;not reset fan{{endif}}")
+        });
+        let r = print(hook, &format!("; {{layer_num}}\n{mark}"));
+        assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
+        let checks = r.checks().unwrap();
+        assert_eq!(checks.errors(), 0, "{:?}", checks.issues);
+        let mut layer = 0;
+        let mut fans = vec![];
+        for line in r.gcode.as_str().lines() {
+            layer += usize::from(line == "; CHANGE_LAYER");
+            if line.starts_with("M106 P2") {
+                fans.push((layer, line.strip_prefix("M106 P2 S").unwrap().to_owned()));
+            }
+        }
+        let at_last = fans.pop().unwrap();
+        assert_eq!((at_last.0, &*at_last.1), (layer, "0"));
+        fans
+    };
+    let fan = |layer: usize, speed: &str| (layer, speed.to_owned());
+    for hook in ["before_layer_change_gcode", "layer_change_gcode", "time_lapse_gcode"] {
+        assert_eq!(fans(hook, None), [fan(0, "0"), fan(1, "0"), fan(2, "178")]);
+        assert_eq!(fans(hook, Some(0))[1..], [fan(1, "9"), fan(2, "178")]);
+        // Later layers do not make up for it.
+        assert_eq!(fans(hook, Some(1)), [fan(0, "0"), fan(1, "0"), fan(2, "9")]);
+        for mark in [";_EXTRUDE_END", ";_FORCE_RESUME_FAN_SPEED", "; Slow Down Start", "M624 AQAAAAAAAAA="] {
+            let r = print(hook, &format!("; {{layer_num}}\n{mark}"));
+            let [error] = &r.gcode.diagnostics[..] else { panic!("{:?}", r.gcode.diagnostics) };
+            assert!(error.contains(hook) && error.contains(mark.split(' ').next().unwrap()), "{error}");
+            assert_eq!(r.gcode.line_count(), 0);
+        }
+    }
+}
+
 /// A square tube around a hole that is not in its middle. Its sides have room for one line each,
 /// of another width.
 #[test]

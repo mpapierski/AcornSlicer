@@ -3,12 +3,14 @@
 //! when the checked blocks are assembled into a publication.
 use crate::{
     Command, Curve, Dialect, FilamentMapping, Firmware, Frame, Gcode, Heater, JobAction, JobPhase, Plan,
-    HopStrategy, Position, PrintJob, ProgressUpdate, Report, Speed,
+    HopStrategy, Position, PrintJob, ProcedureLine, ProgressUpdate, Report, Speed,
     procedures::{Approach, HookKind, ScheduledCall},
 };
 pub use ::gcode::{self as language, Instruction, Mode, State, Step};
 use pipeline::{Artifact, Fingerprint, Port, Result, Stage};
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
+use ::studio::cooling::leaves_auxiliary_fan;
 
 mod controller;
 pub mod coverage;
@@ -764,7 +766,7 @@ impl Stage for Check {
     );
     type Output = Checks;
     const NAME: &'static str = "Check moves";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         "Body positions, feed, filament, progress and lifecycle transitions".into()
     }
@@ -803,8 +805,20 @@ impl Stage for Check {
         let mut arrival: Option<Arrival<'_>> = None;
         // The schedule of the calls has its own check.
         let calls = code.procedure_lines().map(|(_, p)| p.call);
-        let changes = calls.filter(|call| call.kind == HookKind::LayerChange);
-        let layers = changes.map(|call| call.occurrence + 1).max().unwrap_or(0);
+        let changes: BTreeMap<_, _> = calls
+            .filter(|call| call.kind == HookKind::LayerChange)
+            .map(|call| (call.occurrence, call.before_move))
+            .collect();
+        let layers = changes.keys().next_back().map_or(0, |last| last + 1);
+        // Layers whose procedures keep Studio from setting the auxiliary fan, and where each of
+        // them begins.
+        let keeps_fan = |&(at, source): &(usize, ProcedureLine)| {
+            source.call.kind.is_of_layer() && code.line(at).is_some_and(leaves_auxiliary_fan)
+        };
+        let keeps_fan = code.procedure_lines().filter(|_| self.studio.is_some()).filter(keeps_fan);
+        let keeps_fan: BTreeMap<_, _> = keeps_fan
+            .filter_map(|(_, source)| changes.get_key_value(&source.call.occurrence))
+            .collect();
         let stays = self.studio.as_ref().is_some_and(|studio| !studio.departs);
         let mut frame = frame::Lines::new(layers, stays, self.firmware);
         // Filament of lines without motion, which goes with the next command.
@@ -839,6 +853,10 @@ impl Stage for Check {
             }
             if let Section::Hook(call) = section {
                 frame.after(call);
+                if call.kind.is_of_layer() && keeps_fan.contains_key(&call.occurrence) {
+                    // The procedures can set it to anything.
+                    auxiliary = None;
+                }
             }
             match section {
                 Section::Frame(Frame::Fixed) => {
@@ -969,7 +987,7 @@ impl Stage for Check {
                     )
                 }
                 // Studio pulls filament between the last move of a layer and its events.
-                while let Some((_, event)) = events.next_if(|&(i, e)| {
+                while let Some((i, event)) = events.next_if(|&(i, e)| {
                     e.before_move <= out.checked_moves
                         && e.phase != JobPhase::Shutdown
                         && (seen[i] || code.line_for_event(i).is_none())
@@ -978,7 +996,11 @@ impl Stage for Check {
                         fan = Some(self.fan(percent));
                     }
                     if let JobAction::AuxiliaryFan { percent } = event.action {
-                        auxiliary = Some((percent * 255 / 100) as u8);
+                        let kept = keeps_fan.values().any(|&&at| at == event.before_move);
+                        if kept && seen[i] {
+                            out.note(line, Severity::Error, "Auxiliary fan set against the procedures");
+                        }
+                        auxiliary = (!kept).then_some((percent * 255 / 100) as u8);
                     }
                     if let JobAction::Temperature { heater, celsius, .. } = event.action {
                         targets[usize::from(heater == Heater::Bed)] = Some(f64::from(celsius));

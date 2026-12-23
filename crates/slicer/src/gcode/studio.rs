@@ -6,8 +6,9 @@ use crate::native::{Blown, Paced, Script};
 use crate::procedures::{ComposedJob, Expansion, HookKind, Part, ScheduledCall};
 use crate::{AccelerationPlan, AxisLimits, ControllerLimits, Heater, JobAction, JobEvent};
 use pipeline::{Artifact, Result, Stage};
+use std::collections::BTreeSet;
 use std::iter::Peekable;
-use studio::cooling::Turn;
+use studio::cooling::{self, Turn};
 use studio::labels::Label;
 use studio::motion::{Command, Mark};
 
@@ -35,7 +36,7 @@ impl Stage for Listing {
     type Input = Pair<Pair<Vec<JobEvent>, ComposedJob>, Pair<Written, Pair<ViewerTags, AccelerationPlan>>>;
     type Output = Gcode;
     const NAME: &'static str = "Listing";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         "X1 Carbon · procedures, fans and temperatures between the layers".into()
     }
@@ -56,7 +57,7 @@ impl Stage for Listing {
         if firmware.dialect != Dialect::Marlin {
             code.diagnostics.push(super::MARLIN_ONLY.into());
         }
-        code.diagnostics.extend(parts.iter().find_map(moves_nozzle));
+        code.diagnostics.extend(parts.iter().find_map(changes_layer));
         if !code.diagnostics.is_empty() {
             return Ok(code);
         }
@@ -64,8 +65,10 @@ impl Stage for Listing {
         let positions = |&(_, _, action): &_| matches!(action, JobAction::Position { .. });
         let approach = retained.clone().find(positions).map(|(i, ..)| i);
         let between = retained.filter(|event| !positions(event));
+        let leave_fan = parts.iter().filter_map(rendered).filter(leaves_auxiliary_fan);
         let mut writer = Writer {
             code,
+            leave_fan: leave_fan.map(|(call, _)| call.occurrence).collect(),
             calls: parts.iter().filter_map(rendered).collect::<Vec<_>>().into_iter().peekable(),
             events: between.collect::<Vec<_>>().into_iter().peekable(),
             approach: approach.ok_or("Missing move to the first path")?,
@@ -81,17 +84,25 @@ impl Stage for Listing {
     }
 }
 
-/// Studio's cooling reads the lines of the layer's procedures as if they were its own. They
-/// have none that it understands on this printer, and may not, because layers do not know them.
-fn moves_nozzle(part: &Part) -> Option<String> {
-    let (call, text) = rendered(part)?;
-    let reads = |line: &str| {
+/// Studio's cooling reads the lines of the layer's procedures as if they were its own. What it
+/// understands would change the layer, which does not know them. The only line that it may
+/// understand here is about the auxiliary fan, which the listing sets.
+fn changes_layer(part: &Part) -> Option<String> {
+    let (call, text) = rendered(part).filter(|(call, _)| call.kind.is_of_layer())?;
+    let moves = |line: &str| {
         let word = line.split_whitespace().next().unwrap_or_default();
         matches!(word, "G0" | "G1" | "G2" | "G3" | "G4" | "G92") || word.starts_with('T')
     };
-    (call.kind.is_of_layer() && text.lines().any(reads)).then(|| {
-        format!("{} moves the nozzle, waits or changes the tool between layers", call.kind.name())
-    })
+    let name = call.kind.name();
+    if text.lines().any(moves) {
+        return Some(format!("{name} moves the nozzle, waits or changes the tool between layers"));
+    }
+    let mark = text.lines().find_map(cooling::mark)?;
+    Some(format!("{name} has a line that Studio's cooling takes for its own: {mark}"))
+}
+
+fn leaves_auxiliary_fan((call, text): &(ScheduledCall, &str)) -> bool {
+    call.kind.is_of_layer() && text.lines().any(cooling::leaves_auxiliary_fan)
 }
 
 fn rendered(part: &Part) -> Option<(ScheduledCall, &str)> {
@@ -123,6 +134,8 @@ struct Writer<'a> {
     code: Gcode,
     /// In the order of the listing.
     calls: Peekable<std::vec::IntoIter<(ScheduledCall, &'a str)>>,
+    /// Layers that leave the auxiliary fan to the printer's procedures.
+    leave_fan: BTreeSet<usize>,
     /// Fans and temperatures with their index and place in the job.
     events: Peekable<std::vec::IntoIter<(usize, usize, JobAction)>>,
     /// The event for the way to the first path.
@@ -172,6 +185,16 @@ impl Writer<'_> {
                 self.code.event_lines.push((self.code.line_count(), i));
                 self.line(&text);
             }
+        }
+    }
+
+    /// The auxiliary fan before a move. Studio takes it for set where it leaves it alone.
+    fn auxiliary_fan(&mut self, before_move: usize, layer: usize) {
+        let sets = |action| matches!(action, JobAction::AuxiliaryFan { .. });
+        if self.leave_fan.contains(&layer) {
+            while self.events.next_if(|&(_, at, action)| at == before_move && sets(action)).is_some() {}
+        } else {
+            self.events(before_move, sets);
         }
     }
 
@@ -232,9 +255,7 @@ impl Writer<'_> {
                     }
                     Command::Mark(Mark::LayerChange) => self.of_layer(HookKind::LayerChange, ordinal),
                     Command::Mark(Mark::Picture) => self.of_layer(HookKind::TimeLapse, ordinal),
-                    Command::Mark(Mark::Fans) => {
-                        self.events(done, |action| matches!(action, JobAction::AuxiliaryFan { .. }));
-                    }
+                    Command::Mark(Mark::Fans) => self.auxiliary_fan(done, ordinal),
                     Command::Mark(Mark::Temperatures) => {
                         self.events(done, |action| matches!(action, JobAction::Temperature { .. }));
                     }
