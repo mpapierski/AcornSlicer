@@ -272,6 +272,25 @@ fn the_checks_find_wrong_labels() {
     });
 }
 
+/// Studio goes to a path that rounds to a point and starts the next object from there.
+#[test]
+fn an_object_can_end_on_the_way_to_its_last_path() {
+    let mut print = Print::pyramids(&[[0., 3.06, 0.56 * 3.06, 0.]]);
+    let other = (*print.plate.objects()[0].mesh).clone();
+    let other = print.plate.add("other", other).unwrap();
+    print.plate.get_mut(other).unwrap().offset[0] += 12.;
+    print.edit = |p| p.machine.retraction.distance_um = 0;
+    let good = lines(&print.get(&print.plan().gcode));
+    let ends_with_travel = |line: usize| {
+        let before = good[..line].iter().rev().find(|line| line.text.starts_with("G1 X"));
+        before.is_some_and(|line| !line.text.contains(" E"))
+    };
+    let stops = (0..good.len()).filter(|&i| good[i].text.starts_with("; stop printing object"));
+    assert!(stops.filter(|&i| ends_with_travel(i)).count() > 0);
+    // Without retraction the nozzle does not rise on its way from the purge line either.
+    assert_eq!(print.altered(&good), ["Approach does not clear the end of the purge procedure"]);
+}
+
 #[test]
 fn the_checks_find_a_wrong_plan() {
     let print = Print::new();

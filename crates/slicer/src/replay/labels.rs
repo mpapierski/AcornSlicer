@@ -5,8 +5,9 @@ use super::{
     Blocks, Checks, Frame, Gcode, HookKind, Instruction, Issue, Parsed, Section, Severity, language,
     section,
 };
-use crate::native::Ordered;
+use crate::native::{Ordered, Strokes};
 use crate::{MoveKind, ObjectId, PrintPlan};
+use clipper6::EPSILON;
 use pipeline::{Artifact, Result, Stage};
 use studio::labels::{Label, Objects};
 
@@ -41,6 +42,12 @@ fn expected(layers: &[Artifact<Ordered>]) -> Option<(Vec<Label>, Vec<usize>)> {
     labels.extend(last.map(Label::Stop));
     labels.push(Label::Remaining(all.none()));
     Some((labels, started))
+}
+
+/// Whether Studio goes to the last path of an object without printing any of it.
+fn ends_in_a_point(strokes: &Artifact<Strokes>) -> bool {
+    let last = strokes.strokes.last().and_then(|stroke| stroke.paths.last());
+    last.is_some_and(|path| path.polyline.lines().iter().all(|line| studio::unscale(line.length()) < EPSILON))
 }
 
 /// Whether a comment and the command after it are the label.
@@ -84,6 +91,7 @@ impl Stage for Audit {
     type Input = Pair<Pair<Gcode, Blocks<Parsed>>, Pair<PrintPlan, Vec<Artifact<Ordered>>>>;
     type Output = Vec<Issue>;
     const NAME: &'static str = "Check labels";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Every path, and the way to it, inside the label of its object".into()
     }
@@ -103,7 +111,7 @@ impl Stage for Audit {
         let mut ends: Option<[Act; 2]> = None;
         // Nothing has moved since a label.
         let mut still = false;
-        let (mut pictures, mut moves, mut wipes, mut line) = (0, 0, false, 0);
+        let (mut pictures, mut moves, mut wipes, mut line) = (0_usize, 0, false, 0);
         for block in blocks.iter() {
             let section = section(code, line);
             let mut lines = (line..).zip(&block.instructions);
@@ -129,9 +137,18 @@ impl Stage for Audit {
                         if ended && !still && matches!(label, Label::Start(_) | Label::Remaining(_)) {
                             note(at, "Motion between the labels of two objects");
                         }
-                        // An object takes its filament first and gives it back last.
+                        // An object takes its filament first and gives it back last, unless its
+                        // last path rounds to a point.
+                        let to_a_point = || match (open, pictures.checked_sub(1)) {
+                            (Some(Label::Start(o)), Some(picture)) => {
+                                let strokes = &layers[started[picture]].strokes;
+                                o.slots().any(|slot| strokes[slot as usize].as_ref().is_some_and(ends_in_a_point))
+                            }
+                            _ => false,
+                        };
                         if let Some([first, last]) = ends.take()
-                            && (first == Act::Pull || matches!(last, Act::Push | Act::Travel))
+                            && (first == Act::Pull
+                                || matches!(last, Act::Push | Act::Travel) && !to_a_point())
                         {
                             note(at, "Label with motion for another object");
                         }
