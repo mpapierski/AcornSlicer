@@ -21,6 +21,9 @@ const PRINTER: &str = "Bambu Lab X1 Carbon 0.4 nozzle";
 const PROCESS: &str = "0.20mm Standard @BBL X1C";
 const MATERIAL: &str = "Bambu PLA Basic @BBL X1C";
 const EDITS: &str = include_str!("settings.txt");
+/// Our lines along the axes stand for the stock grid at 45 degrees, in the corpus and here.
+/// Studio gets the infill of any other preset.
+const INFILL: [&str; 2] = ["sparse_infill_pattern", "infill_direction"];
 /// Before the reasons why there is no listing of ours.
 const REFUSED: &str = "refused: ";
 /// Before the reasons why there is no listing of Studio's.
@@ -64,7 +67,8 @@ impl Vendor {
         Ok(Self(docs))
     }
 
-    /// A copy of the installed presets with one process and material for each of the edits.
+    /// A copy of the installed presets with those of each edit. Which setting belongs to which kind
+    /// does not matter, since readers pass over the others.
     fn edited(manifest: &Path, edits: &[Variation], dir: &Path) -> Result<PathBuf> {
         let error = |e: std::io::Error| e.to_string();
         let mut list: Value = serde_json::from_slice(&read(manifest)?).map_err(|e| e.to_string())?;
@@ -77,8 +81,11 @@ impl Vendor {
             }
         }
         for (i, edit) in edits.iter().enumerate() {
-            for (kind, base, name) in [("process", PROCESS, &edit.presets[1]), ("filament", MATERIAL, &edit.presets[2])] {
+            let bases = [("machine", PRINTER), ("process", PROCESS), ("filament", MATERIAL)];
+            for ((kind, base), name) in bases.into_iter().zip(&edit.presets) {
                 let mut preset = json!({"type":kind,"name":name,"inherits":base,"instantiation":"true"});
+                // Those of an edit fit each other.
+                preset["compatible_printers"] = json!([]);
                 for (key, value) in &edit.edits[1] {
                     preset[key] = json!(value);
                 }
@@ -189,10 +196,10 @@ impl Variation {
             pairs.collect::<Result<Vec<_>>>()
         };
         if ours.is_empty() {
-            let preset = |base| format!("{base} · {line}");
+            let preset = |base: &str| format!("{base} · {line}");
             return Ok(Self {
                 name: line.into(),
-                presets: [PRINTER.to_owned(), preset(PROCESS), preset(MATERIAL)],
+                presets: [PRINTER, PROCESS, MATERIAL].map(preset),
                 edits: [Vec::new(), edits(theirs)?],
             });
         }
@@ -246,7 +253,8 @@ impl Variation {
     fn listing(&self, vendor: &Vendor, base: &str) -> Result<String> {
         let normal = vendor.config([PRINTER, PROCESS, MATERIAL])?;
         let mut changed = vendor.config(self.presets.each_ref().map(String::as_str))?;
-        changed.retain(|key, value| normal.get(key) != Some(value));
+        let stock_grid = INFILL.iter().all(|&key| normal.get(key) == changed.get(key));
+        changed.retain(|key, value| normal.get(key) != Some(value) || INFILL.contains(&key.as_str()) && !stock_grid);
         let imported = self.edits[0].is_empty();
         if imported && !self.edits[1].is_empty() && changed.is_empty() {
             return Err("The presets have these settings already".into());

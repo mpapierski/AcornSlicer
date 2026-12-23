@@ -62,6 +62,12 @@ Diameter=2.85 | filament_diameter=2.85
 
 WallSpeed=60 | outer_wall_speed=60
 InnerWallSpeed=100 | inner_wall_speed=100
+InnerWallSpeed=0 | inner_wall_speed=200
+InnerWallSpeed=-1 | inner_wall_speed=0
+SkinSpeed=60 | internal_solid_infill_speed=60
+TopSpeed=100 | top_surface_speed=100
+TopSpeed=0 | top_surface_speed=250
+TopSpeed=-1 | top_surface_speed=0
 FirstLayerSpeed=20 | initial_layer_speed=20
 FirstFillSpeed=20 | initial_layer_infill_speed=20
 GapSpeed=30 | gap_infill_speed=30
@@ -99,13 +105,17 @@ SparseAccel=3000 | sparse_infill_acceleration=3000
 
 RetractDistance=0 | retraction_length=0
 RetractDistance=2 | retraction_length=2
-RetractSpeed=20 | retraction_speed=20, deretraction_speed=20
+RetractSpeed=20 | retraction_speed=20
+RetractSpeed=20, DeretractSpeed=0 | retraction_speed=20, deretraction_speed=0
+DeretractSpeed=15 | deretraction_speed=15
 HopHeight=0 | z_hop=0
 HopHeight=1 | z_hop=1
 HopHeight=0.2 | z_hop=0.2
 HopHeight=0.1 | z_hop=0.1
 HopAbove=2 | retract_lift_above=2
 HopBelow=2 | retract_lift_below=2
+HopBelow=0 | retract_lift_below=1000
+HopBelow=-1 | retract_lift_below=0
 Hop=Normal | z_hop_types=Normal Lift
 Hop=Slope | z_hop_types=Slope Lift
 Hop=Spiral | z_hop_types=Spiral Lift
@@ -133,6 +143,8 @@ MinLayerTime=0 | slow_down_layer_time=0
 MinLayerTime=30 | slow_down_layer_time=30
 MinPrintSpeed=5 | slow_down_min_speed=5
 MinPrintSpeed=60 | slow_down_min_speed=60
+MinPrintSpeed=0, MinLayerTime=60 | slow_down_min_speed=0, slow_down_layer_time=60
+SlowShortLayers=0, FanMin=30 | slow_down_for_layer_cooling=0, fan_min_speed=30
 FanMin=20, FanMax=60 | fan_min_speed=20, fan_max_speed=60
 FanMin=30, FanThreshold=30, MinLayerTime=8 | fan_min_speed=30, fan_cooling_layer_time=30, slow_down_layer_time=8
 FirstFanLayers=3, FirstFan=30 | close_fan_the_first_x_layers=3, first_x_layer_part_fan_speed=30
@@ -153,3 +165,26 @@ filament_metal_stickiness=High
 FirstNozzle=230 | nozzle_temperature_initial_layer=230
 FirstBed=65 | textured_plate_temp_initial_layer=65
 Plate=High Temp Plate | curr_bed_type=High Temp Plate
+
+retract_lift_below=0
+filament_retract_lift_below=0
+filament_retraction_speed=20
+filament_retraction_speed=20, filament_deretraction_speed=0
+filament_deretraction_speed=20
+slow_down_for_layer_cooling=0, fan_min_speed=30
+slow_down_layer_time=60, slow_down_min_speed=0
+slow_down_layer_time=60, slow_down_min_speed=12.5
+inner_wall_speed=0
+top_surface_speed=0
+inner_wall_line_width=0
+sparse_infill_pattern=gyroid, infill_direction=30
+sparse_infill_pattern=zig-zag, infill_direction=45
+sparse_infill_pattern=grid, infill_direction=60
+sparse_infill_density=12.5%
+sparse_infill_density=33.33%
+outer_wall_speed=62.5
+inner_wall_speed=123.456, travel_speed=333.3, overhang_3_4_speed=22.5, bridge_speed=37.5
+retraction_speed=20.5, deretraction_speed=30.4, travel_acceleration=8000.5
+filament_max_volumetric_speed=1.815
+filament_diameter=1.7513
+first_x_layer_fan_speed=20.6, fan_max_speed=80.9

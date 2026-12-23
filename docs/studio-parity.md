@@ -110,21 +110,29 @@ Of the 13 among the shapes at the limits, none passes our checks either.
 ### Other settings
 
 Nor are the ports fitted to the configuration. They read Studio's settings, so
-other ones have to give Studio's listings, too. We [compare](#check-it) 507 of
+other ones have to give Studio's listings, too. We [compare](#check-it) 541 of
 them on five small parts: every process and material that Studio has for the
-X1 Carbon with each of its nozzles, and 142 edits of the configuration, from the
-number of walls to the pattern of the infill.
+X1 Carbon with each of its nozzles, and 176 edits of the configuration, from the
+number of walls to the pattern of the infill. Some edits are made to the presets
+instead of the job, so that they pass through the import.
 
-**503 are equal, byte for byte.** The other four do not get as far: our checks
+**537 are equal, byte for byte.** The other four do not get as far: our checks
 refuse to retract as fast as SUNLU Wood PLA wants to, with any of three nozzles,
-and to travel on the first layer with an acceleration of 0. 18 of the 507 have
+and to travel on the first layer with an acceleration of 0. 23 of the edits have
 infill of another pattern, density or direction. Those are equal for all 107
 parts of the corpus, too.
 
-One thing differs on purpose: Studio's processes have a grid at 45° for sparse
-infill, and the fixtures were made with lines along the axes. Imported processes
-give those lines. **Infill pattern** and **Infill direction** in the settings of
-the job or of an object give the grid, and it equals Studio's.
+One thing differs on purpose: most of Studio's processes have a grid at 45° for
+sparse infill, and the fixtures were made with lines along the axes. The import
+turns exactly this pair into those lines, and the comparison gives them to Studio
+as well. **Infill pattern** and **Infill direction** in the settings of
+the job or of an object give the grid, and it equals Studio's. Presets with any
+other pattern or direction keep it, on both sides of the comparison. So the High
+Quality processes print their gyroids at 45°, like in Studio.
+
+Settings without a port are not part of this. The import
+[names](studio-ledger.md#not-ported) those that change what Studio prints, and
+the numbers that it has to round.
 
 ### Check it
 
