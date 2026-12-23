@@ -575,16 +575,19 @@ fn on_last_stroke(plan: &DepositPlan, all: &[Gap], k: usize, to: Position) -> bo
         if (run[0].object, run[0].layer) != (last.object, last.layer) {
             break;
         }
+        // The gap at the seam can be long.
+        if distance_um(to, [last.to, run[0].to]) <= reach {
+            return true;
+        }
         let gap = gaps.next().filter(|gap| gap.before_deposit == start);
-        let jump = gap.map(|gap| gap.to).filter(|&start| xy_um(start, last.to) > 2. * reach);
-        let mut from = jump.unwrap_or(last.to);
+        let mut from = gap.map_or(last.to, |gap| gap.to);
         for m in run {
             if distance_um(to, [from, m.to]) <= reach {
                 return true;
             }
             from = m.to;
         }
-        if jump.is_none() {
+        if gap.is_none_or(|gap| xy_um(gap.to, last.to) <= 2. * reach) {
             break;
         }
         end = start;
@@ -894,6 +897,10 @@ mod tests {
         // Back along the last run, over the seam, and along the first run.
         assert!(on([0, 500]) && on([0, 0]) && on([1000, 0]) && on([1000, 1000]) && on([2000, 1000]));
         // Neither over the jump nor back to the loop before.
-        assert!(!on([7000, 9000]) && !on([3000, 5000]) && !on([500, 500]) && !on([-5000, 0]) && !on([-9000, 9000]));
+        assert!(!on([7000, 9000]) && !on([3000, 5000]) && !on([500, 500]));
+        assert!(!on([-5000, 0]) && !on([-9000, 9000]));
+        // Before the jump it is like the end of a loop with a long gap at the seam. The wipe goes
+        // over it to the second point.
+        assert!(on_last_stroke(&plan, &gaps, 1, to([5000, 4500])));
     }
 }
