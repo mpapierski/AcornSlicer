@@ -232,7 +232,7 @@ def check_walls(number, current, previous, offset, limits, settings):
                     normal = settings["inner_wall_mm_s"] or normal
                 rates = [min(v or normal, normal) for v in bands]
                 k, f = divmod(band - 1000, 1000)
-                ceiling = (rates[k] * (1000 - f) + rates[min(3, k + 1)] * f) // 1000
+                ceiling = (rates[k] * (1000 - f) + rates[min(3, k + 1)] * f) / 1000
                 if requested != ceiling:
                     raise ValueError(f"Wrong interpolated speed at {label}")
             if band != "span":
