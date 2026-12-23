@@ -287,7 +287,7 @@ impl Stage for Travel {
     type Input = (Artifact<Unlinked>, Artifact<State>);
     type Output = Linked;
     const NAME: &'static str = "Travel moves";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         let mm = |um: u32| f64::from(um) / 1000.;
         format!(

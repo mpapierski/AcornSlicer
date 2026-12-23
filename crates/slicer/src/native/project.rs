@@ -194,7 +194,10 @@ impl Sorter {
         }));
         let width = micrometres(first.path.width);
         match first.path.role {
-            _ if stroke.part == Part::Wall && stroke.closed => self.wall(&edges),
+            // Studio sometimes jumps within a loop.
+            _ if stroke.part == Part::Wall && stroke.closed => {
+                edges.chunk_by(|a, b| a.to == b.from).for_each(|run| self.wall(run));
+            }
             Role::TopSolidInfill => self.rows(stroke, &edges),
             Role::BottomSurface => {
                 self.line(Fill::Bottom, self.bottom_runs.len());
@@ -346,7 +349,7 @@ impl Stage for Project {
     type Input = (Artifact<Strokes>, Artifact<Placement>);
     type Output = Projected;
     const NAME: &'static str = "Deposited paths";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         "Rounded to 1 µm on the plate".into()
     }

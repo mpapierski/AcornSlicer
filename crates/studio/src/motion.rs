@@ -490,16 +490,23 @@ impl<'a> Inside<'a> {
     }
 }
 
-/// Lines of `collect_polylines()`.
+/// Lines of `collect_polylines()`. It takes the paths of a loop as one, also where one does not
+/// start at the end of the last.
 fn wall_lines(entities: &[Entity], out: &mut Vec<Line>) {
-    let paths = |paths: &[Path], out: &mut Vec<Line>| {
-        out.extend(paths.iter().flat_map(|p| p.polyline.lines()));
-    };
     for entity in entities {
         match entity {
-            Entity::Path(path) => paths(std::slice::from_ref(path), out),
-            Entity::Multi(parts) => paths(parts, out),
-            Entity::Loop(l) => paths(&l.paths, out),
+            Entity::Path(path) => out.extend(path.polyline.lines()),
+            Entity::Multi(parts) => {
+                let first = parts.first().and_then(|path| path.polyline.points.first());
+                let others = parts.iter().flat_map(|path| path.polyline.points.iter().skip(1));
+                let points = first.into_iter().chain(others).copied().collect();
+                out.extend(Polyline { points }.lines());
+            }
+            Entity::Loop(l) => {
+                let mut points = l.polygon().points;
+                points.extend(points.first().copied());
+                out.extend(Polyline { points }.lines());
+            }
             Entity::Collection(c) => wall_lines(&c.entities, out),
         }
     }
@@ -1056,5 +1063,40 @@ impl<'a> Printer<'a> {
             self.commands.push(Command::Travel { to: self.now.at, axes: Axes::Xy, speed });
             self.move_z(to[2]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extrusion::Loop;
+
+    /// Studio drops the last point of each path of a loop, although the next may start elsewhere.
+    #[test]
+    fn walls_of_a_loop_with_a_jump() {
+        let path = |points: &[[i32; 2]]| Path {
+            polyline: Polyline { points: points.iter().map(|&[x, y]| Point { x, y }).collect() },
+            role: Role::Perimeter,
+            mm3_per_mm: 0.1,
+            width: 0.4,
+            height: 0.2,
+            overhang_degree: 0.,
+            no_extrusion: false,
+            floating: false,
+            round: false,
+            can_reverse: false,
+            smooth_speed: 0.,
+            fitting: vec![],
+        };
+        let paths = vec![path(&[[0, 0], [9, 0], [9, 9]]), path(&[[5, 9], [0, 9], [0, 0]])];
+        let ends = |entity| {
+            let mut lines = vec![];
+            wall_lines(&[entity], &mut lines);
+            lines.iter().map(|line| [line.a.x, line.a.y, line.b.x, line.b.y]).collect::<Vec<_>>()
+        };
+        let looped = [[0, 0, 9, 0], [9, 0, 5, 9], [5, 9, 0, 9], [0, 9, 0, 0]];
+        assert_eq!(ends(Entity::Loop(Loop { paths: paths.clone(), role: 0 })), looped);
+        let several = [[0, 0, 9, 0], [9, 0, 9, 9], [9, 9, 0, 9], [0, 9, 0, 0]];
+        assert_eq!(ends(Entity::Multi(paths)), several);
     }
 }

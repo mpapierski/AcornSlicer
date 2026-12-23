@@ -353,6 +353,7 @@ impl Stage for Replay {
     type Input = (Artifact<Parsed>, Artifact<State>);
     type Output = Replayed;
     const NAME: &'static str = "Replay";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Ordered blocks · modal state, motion, filament and targets".into()
     }
@@ -389,8 +390,11 @@ impl Stage for Replay {
                     let center = arc.center_offset.map(nm);
                     let radius = (center[0] as f64).hypot(center[1] as f64);
                     let still = start == xyz(&state)
-                        && radius <= STILL_RADIUS_NM
                         && step.delta_e.is_some_and(|e| nm(e) <= STILL_NM);
+                    if still && radius > STILL_RADIUS_NM {
+                        let circle = "The printer turns once around the centre of a tiny arc";
+                        notes.push((i, Severity::Unknown, circle.into()));
+                    }
                     start.map(|[x, y, _]| Sample {
                         kind: if still {
                             SampleKind::Still

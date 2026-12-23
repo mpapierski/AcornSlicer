@@ -2,7 +2,7 @@
 //! relying on command indices, the filament side table or preview line maps.
 use super::{Checks, Issue, Sample, SampleKind, Severity, body::Body};
 use crate::{
-    DepositPlan, HopSettings, LiftKind, Planning, Position, RetractionDecision, RetractionSettings, TransferPlan,
+    DepositPlan, Gap, HopSettings, LiftKind, Planning, Position, RetractionDecision, RetractionSettings, TransferPlan,
     WipeSettings, machine::xy_um,
 };
 use pipeline::{Artifact, Result, Stage};
@@ -48,7 +48,7 @@ impl Stage for Audit {
     type Input = Pair<Pair<Body, DepositPlan>, Pair<Vec<RetractionDecision>, TransferPlan>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 8;
+    const VERSION: u32 = 9;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
@@ -474,11 +474,23 @@ fn on_last_stroke(plan: &DepositPlan, k: usize, to: Position) -> bool {
     let before = |k: usize| plan.gaps.get(k).map_or(plan.deposits.len(), |gap| gap.before_deposit);
     let last = plan.deposits[before(k) - 1];
     let reach = (last.width_um / 2 + 2) as f64;
-    // Studio wipes from the end of a loop to the second of its points, past the first.
-    if let Some(start) = plan.loop_ending_at(before(k))
-        && distance_um(to, [last.to, plan.deposits[start].to]) <= reach
-    {
-        return true;
+    // Studio wipes from the end of a loop to the second of its points, past the first. It
+    // sometimes jumps within a loop, which then has several open runs.
+    let mut end = before(k);
+    let mut gaps = plan.gaps[..k].iter().rev();
+    while let Some(start) = plan.loop_ending_at(end) {
+        let first = plan.deposits[start];
+        if (first.object, first.layer) != (last.object, last.layer) {
+            break;
+        }
+        if distance_um(to, [last.to, first.to]) <= reach {
+            return true;
+        }
+        let open = |gap: &&Gap| xy_um(gap.to, plan.deposits[end - 1].to) > 2. * reach;
+        if gaps.next().filter(|gap| gap.before_deposit == start).filter(open).is_none() {
+            break;
+        }
+        end = start;
     }
     let mut links = plan.gaps[..k].iter().rev();
     let mut rows = (0..=k).rev().map(|k| {
