@@ -48,7 +48,7 @@ impl Stage for Audit {
     type Input = Pair<Pair<Body, DepositPlan>, Pair<Vec<RetractionDecision>, TransferPlan>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 13;
+    const VERSION: u32 = 14;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
@@ -334,8 +334,9 @@ impl Audit {
         let mut way = Way::new(gap.from);
         // On the way there can be paths that round to a point, which it reaches and leaves as any
         // other. One without any length shows only by what comes next, since the nozzle does not
-        // turn on a way without retraction.
+        // turn on a way without retraction. None is above both ends of the gap, as a lift is.
         let mut dots = false;
+        let heights = gap.from[2].min(gap.to[2])..=gap.from[2].max(gap.to[2]);
         for &(line, item) in motion {
             let (Some(e), Some(f)) = (item.delta_nm, item.feed_milli) else {
                 error(line, "Incomplete transfer sample");
@@ -347,7 +348,7 @@ impl Audit {
                 SampleKind::Filament => e < 0,
                 _ => !way.direct || to.is_some_and(|to| to[..2] != from[..2]),
             };
-            let ends = way.legs > 0 && near(pulled, 0) && next;
+            let ends = way.legs > 0 && near(pulled, 0) && next && heights.contains(&from[2]);
             dots |= ends || matches!(item.kind, SampleKind::Still) && e > 0;
             if ends {
                 self.check_way(&way, from, retract, dots, fill, |message| error(line, message));
@@ -378,9 +379,11 @@ impl Audit {
                 }
                 way.from = to;
             } else {
-                way.direct = near(pulled, 0);
+                let direct = near(pulled, 0);
+                let kept = way.legs == 0 || way.direct == direct;
+                way.direct = direct;
                 way.legs += 1;
-                if e != 0 || !way.direct && !(retract && near(pulled, budget)) {
+                if e != 0 || !kept || !direct && !(retract && near(pulled, budget)) {
                     error(line, "Incomplete retraction or E during lifted travel");
                 }
             }

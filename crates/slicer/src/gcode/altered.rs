@@ -413,3 +413,24 @@ fn the_checks_follow_the_nozzle_to_paths_without_length() {
     });
     check("Too low in the end", &[INCOMPLETE], &|lines| lower(&mut lines[lift], 0.2));
 }
+
+/// Nor does a path without length explain filament that comes back above the print.
+#[test]
+fn the_checks_find_filament_that_comes_back_before_the_descent() {
+    let mut print = Print::new();
+    print.edit = |p| p.machine.retraction.on_layer_change = false;
+    let good = lines(&print.get(&print.plan().gcode));
+    // Without a retraction at the first layer the nozzle does not rise from the purge line either.
+    assert_eq!(print.altered(&good), ["Approach does not clear the end of the purge procedure"]);
+    let descends = |pair: &[Line]| pair[0].text.starts_with("G1 Z") && pair[1].text == "G1 E.8 F1800";
+    let early: Vec<_> = (0..good.len() - 1).filter(|&i| good[i].moves > 0 && descends(&good[i..])).collect();
+    // Also where the nozzle goes on to the next layer.
+    let height = |i: usize| good[i].text.strip_prefix("G1 Z").unwrap().parse::<f64>().unwrap();
+    assert!(early.windows(2).any(|pair| height(pair[0]) < height(pair[1])));
+    for i in early {
+        let mut lines = good.clone();
+        lines.swap(i, i + 1);
+        let errors = print.altered(&lines);
+        assert!(errors.iter().any(|e| e.contains("E during lifted travel")), "{i}: {errors:?}");
+    }
+}

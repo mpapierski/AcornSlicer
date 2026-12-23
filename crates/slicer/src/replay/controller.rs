@@ -182,7 +182,7 @@ impl Stage for Audit {
     type Input = (Artifact<Observed>, Artifact<AccelerationPlan>);
     type Output = ControllerAudit;
     const NAME: &'static str = "Check limits";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         "X1C · XYZE maxima, jerk, E-only feeds and per-move acceleration".into()
     }
@@ -290,6 +290,8 @@ impl Stage for Audit {
                         && next.mm_s2 != change.mm_s2
                 })
         };
+        // The short move has no line at all if it ends in the micrometre where it starts.
+        let after_short = |change: &Change| self.native && change.next == Some([false, false, true]);
         let mut last = None;
         let mut mismatch = None;
         for (i, &expected) in plan.mm_s2.iter().enumerate() {
@@ -298,7 +300,8 @@ impl Stage for Audit {
                 let Change { line, mm_s2: rate, .. } = change;
                 let repeats = current.is_some_and(|p| p.1 == rate);
                 let again = repeats && !before_descent(&change, changes.peek());
-                let unused = changed && current.is_some_and(|p| !prints(p.0, line));
+                let unused =
+                    changed && !after_short(&change) && current.is_some_and(|p| !prints(p.0, line));
                 if again && !swapped || unused {
                     errors.note(line, Severity::Error, "Redundant acceleration change");
                 }
@@ -392,5 +395,17 @@ mod tests {
         assert_eq!(redundant(true, &up, &rates), Some((2, 1)));
         let same = [(0, 250, XY), (2, 250, XY), (3, 250, Z)];
         assert_eq!(redundant(true, &same, &[250; 4]), Some((2, 2)));
+    }
+
+    /// A wipe around a small loop can end where the next path starts.
+    #[test]
+    fn a_short_move_without_a_line_leaves_its_acceleration_before_a_descent() {
+        let rates = [5000, 10_000, 5000];
+        let left = |next| [(0, 5000, XY), (1, 250, None), (1, 10_000, next), (2, 5000, XY)];
+        assert_eq!(redundant(true, &left(Z), &rates), None);
+        assert_eq!(redundant(false, &left(Z), &rates), Some((3, 1)));
+        for next in [XY, None, Some([true; 3])] {
+            assert_eq!(redundant(true, &left(next), &rates), Some((3, 1)), "{next:?}");
+        }
     }
 }
