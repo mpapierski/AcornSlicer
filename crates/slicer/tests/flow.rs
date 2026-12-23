@@ -61,6 +61,7 @@ fn three_instances_two_slices_and_undo() {
             "Infill",
             "Infill",
             "Kinematics",
+            "Layer heights",
             "Layer times",
             "Lifecycle",
             "Motion limits",
@@ -343,7 +344,7 @@ fn thin_features_stop_and_inspection_is_lazy() {
         .engine
         .evaluate(&plan.branches[0].cut, &AtomicBool::new(false))
         .unwrap();
-    assert_eq!(r.events.len(), 1);
+    assert_eq!(r.events.len(), 2);
     let first = run(&s, &p, d, &HashMap::new());
     assert_eq!(first.layers[0].walls, 2);
     assert_eq!(first.layers[0].infill, 0);
@@ -421,6 +422,7 @@ fn independent_imports_share_content_but_z_changes_recut() {
             "Infill",
             "Infill",
             "Kinematics",
+            "Layer heights",
             "Layer times",
             "Lifecycle",
             "Motion limits",
@@ -642,6 +644,7 @@ fn recutting_at_new_heights_preserves_identical_local_paths() {
             "Filament",
             "G-code",
             "Kinematics",
+            "Layer heights",
             "Lifecycle",
             "Motion limits",
             "Plate",
@@ -839,7 +842,7 @@ fn indexed_infill_request_skips_unrelated_layers_objects_and_assembly() {
         .engine
         .evaluate(&b.infill.at(id), &AtomicBool::new(false))
         .unwrap();
-    assert_eq!(result.events.len(), 7);
+    assert_eq!(result.events.len(), 8);
     assert_eq!(result.output(&b.cut).unwrap().layers.len(), 10);
     assert!(result.output(&plan.branches[1].cut).is_none());
     assert!(result.output(&plan.plate).is_none());

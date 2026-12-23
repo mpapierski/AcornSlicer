@@ -363,7 +363,8 @@ impl Reader<'_> {
             r.min_travel_um = self
                 .number("retraction_minimum_travel", slot, 1000.)?
                 .unwrap_or(r.min_travel_um);
-            let min = self.number("min_layer_height", i, 1000.)?.unwrap_or(10);
+            // Studio takes this height if the preset has none, or zero.
+            let min = self.number("min_layer_height", i, 1000.)?.filter(|v| *v != 0).unwrap_or(70);
             let max = self
                 .number("max_layer_height", i, 1000.)?
                 .filter(|v| *v != 0)

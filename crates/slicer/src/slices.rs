@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Bambu Studio's islands on its own 10 nm grid, from the loops of the mesh to the layers
 //! that walls start from. The algorithms are in the `studio` crate.
-use crate::stages::{CutDetails, SectionFrame};
+use crate::stages::{CutDetails, SectionFrame, Tops};
 use crate::{Contours, geometry};
 use clipper6::{ExPolygons, Polygon};
 use pipeline::{Artifact, LayerPort, LayerStack, Port, Result, Stage};
@@ -111,16 +111,18 @@ pub(crate) struct RepairBottom {
 }
 
 impl Stage for RepairBottom {
-    /// Slices before and after elephant-foot compensation.
-    type Input = (Artifact<LayerStack<Islands>>, Artifact<LayerStack<Islands>>);
+    /// Slices before and after elephant-foot compensation, and how many layers are low.
+    type Input =
+        (Artifact<(Artifact<LayerStack<Islands>>, Artifact<LayerStack<Islands>>)>, Artifact<usize>);
     type Output = Repaired;
     const NAME: &'static str = "Bottom repair";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         let width = f64::from(self.external_width) / 100_000.;
         format!("Replace layers below 1 mm without room for a {width:.3} mm line")
     }
-    fn run(&self, (closed, compensated): &Self::Input) -> Result<Repaired> {
+    fn run(&self, (layers, low): &Self::Input) -> Result<Repaired> {
+        let (closed, compensated) = &**layers;
         let schedule = closed.schedule();
         let layers = closed.iter().rposition(|layer| !layer.0.is_empty()).map_or(0, |top| top + 1);
         let exists = (0..closed.len()).map(|i| Artifact::new(i < layers)).collect();
@@ -129,13 +131,10 @@ impl Stage for RepairBottom {
         if let (Some(first), Some(closed)) = (outlines.first_mut(), closed.first()) {
             *first = closed.clone();
         }
-        let heights = (0..schedule.len()).map(|i| {
-            let top = schedule.span_um(pipeline::LayerId(i)).map_or(0, |span| span.end);
-            top as f64 / 1000.
-        });
-        let islands = heights.zip(compensated.iter().map(|layer| &layer.0));
+        let islands = compensated.iter().map(|layer| &layer.0);
+        let repairs = slices::bottom_repairs(islands, **low, self.external_width);
         let mut replaced = 0;
-        for (i, repair) in slices::bottom_repairs(islands, self.external_width).iter().enumerate() {
+        for (i, repair) in repairs.iter().enumerate() {
             if let slices::Repair::CopyFrom(donor) = *repair {
                 let copy = Artifact::new(Islands(slices::replaced(&compensated[donor].0)));
                 slices[i] = copy.clone();
@@ -202,6 +201,8 @@ impl Stage for Rings {
 
 /// Ports of one object.
 pub(crate) struct SliceBranch {
+    /// Of all layers that get cut, also above the top of the object.
+    pub tops: Port<Tops>,
     pub closed: LayerPort<Islands>,
     pub footprint: Arc<pipeline::Node>,
     pub repaired: Arc<pipeline::Node>,
@@ -217,6 +218,7 @@ pub(crate) struct SliceBranch {
 
 impl SliceBranch {
     pub(crate) fn build(
+        tops: Port<Tops>,
         closed: LayerPort<Islands>,
         compensate: Option<Compensate>,
         external_width: i32,
@@ -225,10 +227,13 @@ impl SliceBranch {
             Some(stage) => closed.map_first_only(stage),
             None => closed.clone(),
         };
-        let repaired = closed.all().zip(&compensated.all()).then(RepairBottom { external_width });
+        let low = tops.derive("Low layers", |tops| slices::low_layers(&tops.print_z));
+        let layers = closed.all().zip(&compensated.all());
+        let repaired = layers.zip(&low).then(RepairBottom { external_width });
         let outlines = repaired.project_layers(|r| &r.outlines).map(Outlines);
         let exists = repaired.project_layers(|r| &r.exists);
         Self {
+            tops,
             footprint: compensated.node.clone(),
             repaired: repaired.node.clone(),
             replaced: repaired.derive("Repaired layers", |r| r.replaced),

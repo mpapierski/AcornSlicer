@@ -881,7 +881,7 @@ fn check_seams(dump: &Dump, report: &mut Report) -> Vec<Seams> {
         let number = |k: &str| place[k].as_f64().unwrap();
         let (slice_z, height) = (number("slice_z"), number("height"));
         let width = if layer == 0 { 0.5 } else { 0.42 };
-        let input = seam::Layer { walls: &walls, slice_z, width, nozzle: NOZZLE };
+        let input = seam::Layer { walls: &walls, slice_z: slice_z as f32, width, nozzle: NOZZLE };
         let mut ours = LayerSeams::new(&input, |position| visibility.at(position));
         check(report, "seam_candidates", layer, &ours);
         if let Some(below) = &below {
@@ -1009,7 +1009,8 @@ fn main() {
         let before: Vec<_> =
             dump.layers("elephant_foot", "surfaces").map(|(_, value)| surfaces(value)).collect();
         let heights = dump.layers("layers", "layer").map(|(_, l)| l["print_z"].as_f64().unwrap());
-        let repairs = slices::bottom_repairs(heights.zip(&before), external(true).scaled_width());
+        let low = slices::low_layers(&heights.collect::<Vec<_>>());
+        let repairs = slices::bottom_repairs(&before, low, external(true).scaled_width());
         for (layer, after) in dump.layers("fix_slicing_errors", "surfaces") {
             let i = layer as usize;
             let (ours, islands) = match repairs.get(i) {
@@ -1038,7 +1039,7 @@ fn main() {
         let shift = polygon(&serde_json::json!([object["shift"]])).points;
         let before = dump.layers("elephant_foot", "surfaces").map(|(_, value)| surfaces(value));
         let first: Vec<_> = before.take(1).collect();
-        let repaired = slices::bottom_repairs([(0.2, &first[0])], external(true).scaled_width());
+        let repaired = slices::bottom_repairs(&first, 1, external(true).scaled_width());
         let layer = i64::from(!repaired.is_empty());
         let volume = dump.at("slices_closed", "expolygons", layer).map(expolygons).unwrap();
         let height = std::env::var("HEIGHT").unwrap().parse().unwrap();

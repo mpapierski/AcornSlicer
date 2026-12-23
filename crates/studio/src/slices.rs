@@ -87,34 +87,36 @@ pub enum Repair {
     CopyFrom(usize),
 }
 
+/// How many layers `fix_slicing_errors()` may repair, those that end below 1 mm. `print_z` is
+/// in millimetres, from the bed up.
+pub fn low_layers(print_z: &[f64]) -> usize {
+    const REPLACED_BELOW: f64 = 1.;
+    print_z.partition_point(|&z| z < REPLACED_BELOW)
+}
+
 /// `fix_slicing_errors()`: from the bed up, layers without room for a line of
-/// `external_width` units take the slices of the first good layer above. `print_z` is in
-/// millimetres. The list ends with the first layer that needs no repair. A layer that stays
-/// empty at the bottom is one that Studio deletes.
+/// `external_width` units take the slices of the first good layer above. Only the first `low`
+/// ones do. The list ends with the first layer that needs no repair. A layer that stays empty
+/// at the bottom is one that Studio deletes.
 pub fn bottom_repairs<'a>(
-    layers: impl IntoIterator<Item = (f64, &'a ExPolygons)>,
+    layers: impl IntoIterator<Item = &'a ExPolygons>,
+    low: usize,
     external_width: i32,
 ) -> Vec<Repair> {
-    const REPLACED_BELOW: f64 = 1.;
     let threshold = (f64::from(external_width) * 0.5) as i32;
-    let mut heights = Vec::new();
-    let mut good = None;
-    for (i, (print_z, slices)) in layers.into_iter().enumerate() {
-        if slices.iter().any(|island| !offset_ex(island, -threshold as f32).is_empty()) {
-            good = Some(i);
-            break;
-        }
-        heights.push(print_z);
-    }
-    let repair = |i: usize| {
-        // The search passes the first layer that reaches the height, but no other.
-        let last = heights.iter().skip(i + 1).position(|&z| z >= REPLACED_BELOW);
-        match good {
-            Some(good) if heights[i] < REPLACED_BELOW && last.is_none() => Repair::CopyFrom(good),
-            _ => Repair::Keep,
-        }
+    let has_room = |slices: &ExPolygons| {
+        slices.iter().any(|island| !offset_ex(island, -threshold as f32).is_empty())
     };
-    (0..heights.len()).map(repair).collect()
+    let mut bad = 0;
+    for slices in layers {
+        if has_room(slices) {
+            // The search stops at a bad layer that is not low.
+            let repair = if bad <= low { Repair::CopyFrom(bad) } else { Repair::Keep };
+            return vec![repair; bad];
+        }
+        bad += 1;
+    }
+    vec![Repair::Keep; bad]
 }
 
 /// The slices of a layer repaired with those of another.
@@ -168,13 +170,20 @@ mod tests {
         let (thin, good) = (square(40_000), square(60_000));
         let repairs = |thin_layers: usize, height: f64| {
             let layers: Vec<_> = (0..thin_layers).map(|_| &thin).chain([&good, &thin]).collect();
-            let heights = (1..).map(|i| f64::from(i) * height);
-            bottom_repairs(heights.zip(layers), 50_000)
+            let heights: Vec<_> = (1..20).map(|i| f64::from(i) * height).collect();
+            bottom_repairs(layers, low_layers(&heights), 50_000)
         };
         assert_eq!(repairs(0, 0.2), []);
         assert_eq!(repairs(2, 0.2), [Repair::CopyFrom(2); 2]);
         // The first layer at 1 mm may still donate, those above it do not.
         assert_eq!(repairs(4, 0.2), [Repair::CopyFrom(4); 4]);
         assert_eq!(repairs(5, 0.2), [Repair::Keep; 5]);
+        // Added up, ten layers of 0.1 mm stay below 1 mm.
+        let sum = |top: &mut f64, height| {
+            *top += height;
+            Some(*top)
+        };
+        let heights: Vec<_> = [0.1; 12].into_iter().scan(0., sum).collect();
+        assert_eq!(low_layers(&heights), 10);
     }
 }

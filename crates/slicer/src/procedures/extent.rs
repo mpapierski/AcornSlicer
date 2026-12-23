@@ -3,11 +3,11 @@
 //! have, and which part of the bed the printer has to probe.
 use crate::native::BrimAreas;
 use crate::slices::SliceBranch;
-use crate::stages::Source;
+use crate::stages::{Source, Tops};
 use crate::{Islands, Placement, Regions, Sequence};
 use clipper6::EPSILON;
 use mesh::{Aabb, ObjectFrame};
-use pipeline::{Artifact, LayerId, LayerPort, LayerSchedule, Port, Result, Stage};
+use pipeline::{Artifact, LayerId, LayerPort, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 
 /// The rectangle of the leveling placeholders in millimetres, in the doubles that Studio
@@ -45,82 +45,74 @@ impl ProbeArea {
 }
 
 /// The layers of one object.
-#[derive(Clone, Debug, Default)]
-struct Tops {
-    /// `print_z` in millimetres, as Studio adds up the heights. Empty layers at the top are
-    /// not part of the object.
-    print_z: Vec<f64>,
+#[derive(Clone, Debug, Default, Hash)]
+struct Stack {
+    /// Empty layers at the top are not part of the object.
+    tops: Tops,
     /// Layers at the bottom that `fix_slicing_errors()` deletes, because they stay empty.
     deleted: usize,
 }
 
-impl Hash for Tops {
-    fn hash<H: Hasher>(&self, h: &mut H) {
-        self.deleted.hash(h);
-        self.print_z.len().hash(h);
-        self.print_z.iter().for_each(|z| z.to_bits().hash(h));
-    }
-}
-
-impl Tops {
+impl Stack {
     /// Of the first `layers`.
-    fn new(schedule: &LayerSchedule, layers: usize, empty: impl FnMut(&usize) -> bool) -> Self {
-        let mut top = 0.;
-        let spans = (0..layers).filter_map(|i| schedule.span_um(LayerId(i)));
-        let print_z = spans.map(|span| {
-            top += (span.end - span.start) as f64 / 1000.;
-            top
-        });
+    fn new(tops: &Tops, layers: usize, empty: impl FnMut(&usize) -> bool) -> Self {
         Self {
-            print_z: print_z.collect(),
+            tops: Tops { print_z: tops.print_z[..layers].to_vec(), truncated: tops.truncated },
             deleted: (0..layers).take_while(empty).count(),
         }
     }
 
     fn layers(&self) -> &[f64] {
-        &self.print_z[self.deleted..]
+        &self.tops.print_z[self.deleted..]
+    }
+
+    fn print_z(&self, layer: usize) -> Option<f64> {
+        self.layers().get(layer.checked_sub(self.deleted)?).copied()
     }
 }
 
 /// The layers of the plate.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Hash)]
 pub(crate) struct Layers {
-    /// `print_z` by layer. All objects have the same heights, but not as many of them.
-    print_z: Vec<f64>,
+    /// Objects of different height can have other last bits in the same layer. A layer of the
+    /// plate has the `print_z` of the first object that reaches it.
+    tops: Tops,
     /// `m_layer_count`: also layers on which nothing is printed.
     pub count: usize,
     /// `max_print_z`: the top of the highest layer, rounded up to millimetres.
     pub height_mm: i32,
 }
 
-impl Hash for Layers {
-    fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.count, self.height_mm, self.print_z.len()).hash(h);
-        self.print_z.iter().for_each(|z| z.to_bits().hash(h));
-    }
-}
-
 impl Layers {
-    fn new<'a>(objects: impl Iterator<Item = &'a Tops> + Clone, sequence: Sequence) -> Self {
-        let highest = objects.clone().max_by_key(|tops| tops.print_z.len());
+    fn new(objects: &[Artifact<Stack>], sequence: Sequence) -> Self {
         let count = match sequence {
-            Sequence::ByObject => objects.map(|tops| distinct(tops.layers().to_vec())).sum(),
-            Sequence::ByLayer => distinct(objects.flat_map(Tops::layers).copied().collect()),
+            Sequence::ByObject => objects.iter().map(|own| distinct(own.layers().to_vec())).sum(),
+            Sequence::ByLayer => {
+                distinct(objects.iter().flat_map(|own| own.layers()).copied().collect())
+            }
         };
-        let print_z = highest.map(|tops| tops.print_z.clone()).unwrap_or_default();
-        let height_mm = print_z.last().map_or(0, |z| z.ceil() as i32);
-        Self { print_z, count, height_mm }
+        let highest = objects.iter().map(|own| own.tops.print_z.len()).max().unwrap_or(0);
+        // A layer that no object has is not printed.
+        let print_z = |layer| objects.iter().find_map(|own| own.print_z(layer)).unwrap_or(0.);
+        let tops = Tops { print_z: (0..highest).map(print_z).collect(), truncated: false };
+        let ends = objects.iter().filter_map(|own| own.layers().last().copied());
+        Self { tops, count, height_mm: ends.fold(0., f64::max).ceil() as i32 }
+    }
+
+    /// The `print_z` of each layer.
+    pub(crate) fn tops(&self) -> &[f64] {
+        &self.tops.print_z
     }
 
     pub(super) fn print_z(&self, layer: LayerId) -> Result<f64> {
-        self.print_z.get(layer.0).copied().ok_or_else(|| "A printed layer has no height".into())
+        let print_z = self.tops().get(layer.0).copied();
+        print_z.ok_or_else(|| "A printed layer has no height".into())
     }
 
     /// The top of a layer and its height in micrometres.
     pub(crate) fn plane_um(&self, layer: LayerId) -> Result<(i64, u32)> {
-        let um = |z: f64| (z * 1000.).round() as i64;
-        let top = um(self.print_z(layer)?);
-        let below = layer.0.checked_sub(1).map_or(0, |i| um(self.print_z[i]));
+        let [below, top] = self.tops.span(layer.0).ok_or("A printed layer has no height")?;
+        let [below, top] = [below, top].map(|z| (z * 1000.).round() as i64);
         Ok((top, (top - below) as u32))
     }
 }
@@ -149,7 +141,7 @@ impl Hash for Foot {
 
 /// The two inputs of an object.
 pub(crate) struct Extent {
-    tops: Port<Tops>,
+    layers: Port<Stack>,
     foot: Port<Foot>,
 }
 
@@ -157,24 +149,27 @@ impl Extent {
     /// `islands` are missing on the coarse grid, where the model's own box has to do.
     pub(crate) fn new(
         mesh: &Port<Source>,
+        tops: &Port<Tops>,
         islands: Option<&SliceBranch>,
         regions: &LayerPort<Regions>,
     ) -> Self {
         let Some(slices) = islands else {
             return Self {
-                tops: regions.all().derive("Layer heights", |layers| {
+                layers: regions.all().zip(tops).derive("Layers of the object", |(layers, tops)| {
                     let top = layers.iter().rposition(|layer| !layer.is_empty());
                     let count = top.map_or(0, |top| top + 1);
-                    Tops::new(layers.schedule(), count, |&i| layers[i].is_empty())
+                    Stack::new(tops, count, |&i| layers[i].is_empty())
                 }),
                 foot: mesh.derive("Model on the bed", |mesh| Foot { bounds: mesh.bounds, islands: None }),
             };
         };
         let islands = slices.outlines.all();
         Self {
-            tops: islands.zip(&slices.layers).derive("Layer heights", |(layers, count)| {
-                Tops::new(layers.schedule(), **count, |&i| layers[i].0.is_empty())
-            }),
+            layers: islands
+                .zip(&slices.layers.zip(tops))
+                .derive("Layers of the object", |(layers, own)| {
+                    Stack::new(&own.1, *own.0, |&i| layers[i].0.is_empty())
+                }),
             foot: mesh.zip(&islands).derive("Model on the bed", |(mesh, layers)| Foot {
                 bounds: mesh.bounds,
                 islands: layers.iter().find(|layer| !layer.0.is_empty()).cloned(),
@@ -227,7 +222,7 @@ impl Stage for Project {
 
 /// Values of the whole plate.
 pub(crate) struct PlateExtent {
-    pub(super) layers: Port<Layers>,
+    pub(crate) layers: Port<Layers>,
     pub(super) leveling: Port<Option<ProbeArea>>,
 }
 
@@ -238,11 +233,10 @@ impl PlateExtent {
         brims: &Port<BrimAreas>,
         sequence: Sequence,
     ) -> Self {
-        let (tops, feet) = objects.into_iter().map(|o| (o.tops, o.foot)).unzip();
+        let (stacks, feet) = objects.into_iter().map(|o| (o.layers, o.foot)).unzip();
         Self {
-            layers: Port::gather(tops).derive("Layers of the plate", move |objects| {
-                Layers::new(objects.iter().map(|tops| &**tops), sequence)
-            }),
+            layers: Port::gather(stacks)
+                .derive("Layers of the plate", move |objects| Layers::new(objects, sequence)),
             leveling: Port::gather(feet).zip(placements).zip(brims).then(Project),
         }
     }
@@ -251,18 +245,26 @@ impl PlateExtent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stages::MakeLayers;
     use clipper6::{ExPolygon, ExPolygons, Point};
     use mesh::ObjectId;
 
-    /// Layers of 0.2 mm, some of them without a contour.
-    fn tops(layers: usize, empty: &[usize]) -> Tops {
-        let schedule = LayerSchedule::new((1..=8).map(|i| i * 200).collect()).unwrap();
-        Tops::new(&schedule, layers, |i| empty.contains(i))
+    /// Layers of an object of 1.6 mm and some more, a few of them without a contour.
+    fn stack(layers: usize, empty: &[usize], more: f64) -> Artifact<Stack> {
+        let top = Some((1.6 + more).to_bits());
+        let heights = mesh::SliceSettings::default().into();
+        let section_z = crate::SectionZ::Centered;
+        let tops = MakeLayers { section_z, heights, least_um: 80 }.run(&top).unwrap();
+        Artifact::new(Stack::new(&tops, layers, |i| empty.contains(i)))
+    }
+
+    fn tops(layers: usize, empty: &[usize]) -> Artifact<Stack> {
+        stack(layers, empty, 0.)
     }
 
     #[test]
     fn layer_count_includes_empty_layers_above_the_first_contour() {
-        let layers = |objects: &[Tops], sequence| Layers::new(objects.iter(), sequence);
+        let layers = Layers::new;
         let one = |tops| layers(&[tops], Sequence::ByLayer);
         assert_eq!(one(tops(6, &[])).count, 6);
         // A gap between two bodies, and a last layer without room for a line.
@@ -280,7 +282,7 @@ mod tests {
 
     #[test]
     fn heights_are_added_up_in_doubles() {
-        let layers = Layers::new([tops(6, &[2])].iter(), Sequence::ByLayer);
+        let layers = Layers::new(&[tops(6, &[2])], Sequence::ByLayer);
         assert_eq!(layers.print_z(LayerId(2)).unwrap(), 0.6000000000000001);
         assert!(layers.print_z(LayerId(6)).is_err());
         assert_eq!(layers.plane_um(LayerId(2)), Ok((600, 200)));

@@ -3,6 +3,7 @@ use super::{Collections, Line, LineRole, Place, WallBranch, Widths};
 use crate::stages::Source;
 use crate::{Islands, OptionKey};
 use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Node, Port, Result, Stage};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use studio::Flow;
 use studio::seam::{self, Candidate, LayerSeams, Outline, Seams, Visibility};
@@ -30,7 +31,19 @@ impl Stage for See {
     }
 }
 
-type WallsInPlace = (Artifact<(Artifact<Collections>, Artifact<Place>)>, Artifact<Option<Artifact<Islands>>>);
+/// What the seams need to know of the place of a layer.
+struct Heights {
+    middle: f32,
+    height: f64,
+}
+
+impl Hash for Heights {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        (self.middle.to_bits(), self.height.to_bits()).hash(h);
+    }
+}
+
+type WallsInPlace = (Artifact<(Artifact<Collections>, Artifact<Heights>)>, Artifact<Option<Artifact<Islands>>>);
 
 /// `gather_seam_candidates()` and `calculate_overhangs_and_layer_embedding()`
 #[derive(Hash)]
@@ -47,16 +60,16 @@ impl Stage for Gather {
     fn run(&self, (input, visibility): &Self::Input) -> Result<LayerSeams> {
         let (layer, flow) = &**input;
         let (walls, below) = &**layer;
-        let ((walls, place), [outer]) = (&**walls, **flow);
+        let ((walls, heights), [outer]) = (&**walls, **flow);
         let input = seam::Layer {
             walls: &walls.0,
-            slice_z: place.middle(),
+            slice_z: heights.middle,
             width: outer.width,
             nozzle: outer.nozzle,
         };
         let mut out = LayerSeams::new(&input, |position| visibility.at(position));
         if let Some(below) = &**below {
-            out.add_overhangs(&Outline::new(&below.0), place.height());
+            out.add_overhangs(&Outline::new(&below.0), heights.height);
         }
         Ok(out)
     }
@@ -114,9 +127,13 @@ impl SeamBranch {
             .window(-1..=-1, Boundary::Empty)
             .expect("fixed window")
             .derive("Islands below", |near| near.at(-1).cloned());
+        let heights = places.derive("Heights for seams", |place| Heights {
+            middle: place.middle() as f32,
+            height: place.height(),
+        });
         let candidates = walls
             .loops
-            .zip(places)
+            .zip(&heights)
             .zip(&below)
             .zip(&widths.flows(lines, [LineRole::Outer]))
             .zip_shared(&visibility)

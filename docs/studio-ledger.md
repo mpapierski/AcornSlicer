@@ -10,6 +10,7 @@ makes the comparison.
 |---|---|---:|
 | Clipper 6, `ClipperUtils`, `ShortestPath` | `clipper6` | golden data |
 | `TriangleMesh`, admesh | `mesh/src/studio/{admesh,its}.rs` | golden data |
+| `layer_height_profile_from_ranges`, `generate_object_layers` | `mesh/src/studio/layers.rs` | 8,533 of 8,533 |
 | `slice_mesh`: planes, chaining, loops | `mesh/src/studio/sections.rs` | 8,533 of 8,533 |
 | `slice_mesh_ex`, closing, simplification | `studio/slices.rs` | 8,533 of 8,533 |
 | `elephant_foot_compensation` | `studio/elephant_foot.rs` | 107 of 107 |
@@ -74,9 +75,6 @@ file again.
   44,000 rounded bodies made for this they do not, by corners that stand out
   by less than 1e-6 mm. All of these still go to the same place, but such a
   corner could move a part by one unit of 1e-5 mm.
-- **Sums of layer heights.** Studio interpolates each height along a profile,
-  which can change the last bit of a `print_z` if the first layer has another
-  height than the rest. No printed digit shows it.
 - **After the executable block.** Studio writes the statistics of the filament there
   and, on printers that filter the air, `complete_print_exhaust_fan_speed`. Our
   listing ends with the block, so nothing sets this speed. The exhaust fan during

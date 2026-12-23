@@ -16,7 +16,7 @@ mod sort;
 pub use admesh::{Facet, ImportStats, Neighbors, StlFile};
 pub use frame::ObjectFrame;
 pub use its::{IndexedMesh, SurfaceStats};
-pub use layers::layer_tops;
+pub use layers::LayerHeights;
 pub use sections::{Line, Ring, Section, cut_lines, make_loops};
 pub use sort::sort_by;
 

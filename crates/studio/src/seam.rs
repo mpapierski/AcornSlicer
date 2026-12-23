@@ -141,7 +141,7 @@ impl Hash for Seams {
 pub struct Layer<'a> {
     pub walls: &'a [Collection],
     /// Middle of the layer in millimetres.
-    pub slice_z: f64,
+    pub slice_z: f32,
     /// Width of the outer walls.
     pub width: f32,
     pub nozzle: f32,
@@ -153,7 +153,7 @@ impl LayerSeams {
         let mut out = Self {
             walls: Vec::new(),
             candidates: Vec::new(),
-            z: layer.slice_z as f32,
+            z: layer.slice_z,
             tree: PointTree::new(Vec::new()),
         };
         let outlines = outlines(layer.walls);

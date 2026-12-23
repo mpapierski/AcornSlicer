@@ -112,7 +112,7 @@ pub use pipeline::{
 use pipeline::{Artifact, Evaluation, Port, Result, Stage};
 pub use skin::FillAreas;
 use skin::{Side, SolidLines, SplitFill};
-use stages::{Classic, Cut, Normalize, Rectilinear, Source};
+use stages::{Classic, Cut, MakeLayers, Normalize, Rectilinear, Source, Tops};
 pub use stages::{
     Contour, Contours, Cuts, Direction, InfillPaths, LINE_WIDTH_UM, Perimeters, Regions, SectionXY,
     SectionZ, SkinRun, Wall, WallPaths,
@@ -858,12 +858,17 @@ impl Slicer {
                 );
             }
             let mesh = Port::source("Mesh", assets[&id].clone());
-            let cut = mesh.then(Cut {
+            let section_z = planning.section_z;
+            // There is one zero, as in the key of the mesh.
+            let z = object.offset[2] as f32 + 0.;
+            let tops = mesh
+                .derive("Top of the object", move |mesh| MakeLayers::object(mesh, section_z, z))
+                .then(MakeLayers { section_z, heights, least_um: planning.min_layer_um });
+            reads.bind(&tops.node, [FirstLayerHeight, LayerHeight]);
+            let cut = mesh.zip(&tops.derive("Planes", Tops::planes)).then(Cut {
                 side: planning.plane_side,
-                section_z: planning.section_z,
-                heights,
-                // There is one zero, as in the key of the mesh.
-                z_bits: (object.offset[2] as f32 + 0.).to_bits(),
+                section_z,
+                z_bits: z.to_bits(),
             });
             reads.bind(&cut.node, [FirstLayerHeight, LayerHeight]);
             let contours = cut.project_layers(|batch| &batch.layers);
@@ -903,6 +908,7 @@ impl Slicer {
                     first_mm
                 };
                 let branch = slices::SliceBranch::build(
+                    tops.clone(),
                     closed,
                     (planning.elephant_foot_um > 0).then_some(slices::Compensate {
                         distance_um: planning.elephant_foot_um,
@@ -934,7 +940,7 @@ impl Slicer {
                 }
                 (regions, None)
             };
-            extents.push(procedures::Extent::new(&mesh, islands.as_ref(), &regions));
+            extents.push(procedures::Extent::new(&mesh, &tops, islands.as_ref(), &regions));
             let slice_closing = islands.as_ref().map(|p| p.closed.node.clone());
             let hop_areas = transfer::areas(planning, &regions);
             if let Some(areas) = &hop_areas {
@@ -2112,7 +2118,7 @@ impl Slicer {
         let bed_size = plate.bed_size;
         let bed_um = bed_size.map(|mm| (f64::from(mm) * 1000.).round() as i64);
         let travels = travels
-            .map(|t| t.travels(&route.layers, &placements, &deposits, &planning, bed_um));
+            .map(|t| t.travels(&route.layers, &placements, &extent.layers, &deposits, &planning, bed_um));
         let moves = travels.as_ref().map(|t| &t.moves);
         let transfer_policy = match &travels {
             Some(travels) => {

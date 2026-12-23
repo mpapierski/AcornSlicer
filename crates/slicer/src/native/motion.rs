@@ -91,6 +91,7 @@ impl Unlinked {
         layers: &[Artifact<Ordered>],
         objects: &[Artifact<Layers>],
         placements: &[Placement],
+        tops: &[f64],
     ) -> Vec<Artifact<Self>> {
         // `process_layer()` leaves out layers that have no paths.
         let numbers: Vec<_> = started(layers).collect();
@@ -112,7 +113,7 @@ impl Unlinked {
                 sparse: objects[slot].sparse,
             };
             let order = &layers[layer].order;
-            let print_z = objects[order[0]].places[layer].print_z;
+            let print_z = tops[layer];
             let before = ordinal.checked_sub(1).map_or(all, |before| left(numbers[before]));
             let labels = all.map(|all| LayerObjects {
                 number: ordinal as u32 + 1,
@@ -797,6 +798,7 @@ impl MotionSource {
         &self,
         layers: &Port<Vec<Artifact<Ordered>>>,
         placements: &Port<Vec<Placement>>,
+        plate: &Port<crate::procedures::Layers>,
         deposits: &Port<DepositPlan>,
         planning: &Planning,
         bed_um: [i64; 2],
@@ -806,9 +808,10 @@ impl MotionSource {
         let nozzle = std::array::from_fn(|i| firmware.tool_offset_um[i] - firmware.origin_um[i]);
         let retraction = planning.machine.retraction;
         let linked = layers
-            .zip(&self.0.zip(placements))
-            .derive("Strokes of each layer", |(layers, objects)| {
-                Unlinked::all(layers, &objects.0, &objects.1)
+            .zip(&self.0.zip(&placements.zip(plate)))
+            .derive("Strokes of each layer", |(layers, own)| {
+                let (objects, plate) = &**own;
+                Unlinked::all(layers, objects, &plate.0, plate.1.tops())
             })
             .scan_items(
                 State::default(),

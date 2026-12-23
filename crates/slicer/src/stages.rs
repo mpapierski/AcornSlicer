@@ -2,7 +2,7 @@ use crate::{
     Density, Heights,
     geometry::{self, Point, Ring, Segment},
 };
-use mesh::studio::layer_tops;
+use mesh::studio::LayerHeights;
 use mesh::{Mesh, SliceSettings};
 use pipeline::{Artifact, LayerSchedule, LayerStack, Result, Stage};
 use std::hash::{Hash, Hasher};
@@ -290,60 +290,140 @@ pub enum SectionZ {
     Centered,
 }
 
+/// Where layers of an object end above the bed, in millimetres. All bits are those of Studio.
+#[derive(Clone, Debug, Default)]
+pub struct Tops {
+    pub print_z: Vec<f64>,
+    /// The object is higher than all layers that we make.
+    pub truncated: bool,
+}
+
+impl Hash for Tops {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.truncated.hash(h);
+        self.print_z.len().hash(h);
+        self.print_z.iter().for_each(|z| z.to_bits().hash(h));
+    }
+}
+
+impl Tops {
+    /// Where the layer below ends, and the layer itself.
+    pub(crate) fn span(&self, layer: usize) -> Option<[f64; 2]> {
+        let below = layer.checked_sub(1).map_or(0., |below| self.print_z[below]);
+        self.print_z.get(layer).map(|&top| [below, top])
+    }
+
+    pub(crate) fn planes(&self) -> Planes {
+        // PrintObjectSlice.cpp, new_layers(). Round the middle once when handing it to the mesh
+        // slicer. Averaging two f32 layer boundaries can put a coplanar face on the wrong side
+        // before the configured vertex tie policy even sees it.
+        let middle = |layer| self.span(layer).map(|[below, top]| 0.5 * (below + top));
+        Planes {
+            middles: (0..).map_while(middle).map(|z| (z as f32).to_bits()).collect(),
+            tops_um: self.print_z.iter().map(|z| (z * 1000.).round() as u64).collect(),
+            truncated: self.truncated,
+        }
+    }
+}
+
+/// Where a mesh gets cut. The last bits of the heights do not matter here.
+#[derive(Clone, Debug, Hash)]
+pub struct Planes {
+    middles: Vec<u32>,
+    tops_um: Vec<u64>,
+    truncated: bool,
+}
+
+/// Which layers an object has.
+#[derive(Hash)]
+pub struct MakeLayers {
+    pub section_z: SectionZ,
+    pub heights: Heights,
+    /// `min_layer_height`, or zero for Studio's default.
+    pub least_um: u32,
+}
+
+impl MakeLayers {
+    /// The input: the top of the object above the bed as bits of millimetres, or none without
+    /// a mesh.
+    pub(crate) fn object(source: &Source, section_z: SectionZ, z: f32) -> Option<u64> {
+        let bounds = source.bounds?;
+        let top = match section_z {
+            SectionZ::Direct => f64::from(bounds.max[2] + z),
+            SectionZ::Centered => {
+                let rise = f64::from(z) + f64::from(bounds.min[2]);
+                mesh::ObjectFrame::new(bounds).height(bounds) + rise
+            }
+        };
+        Some(top.to_bits())
+    }
+}
+
+impl Stage for MakeLayers {
+    type Input = Option<u64>;
+    type Output = Tops;
+    const NAME: &'static str = "Layer heights";
+    fn settings(&self) -> String {
+        let mm = |um: u32| f64::from(um) / 1000.;
+        let Heights { first_um, normal_um } = self.heights;
+        let least = match self.section_z {
+            SectionZ::Direct => String::new(),
+            SectionZ::Centered => format!(" · nozzle from {:.2} mm", mm(self.least_um)),
+        };
+        format!("{:.2} mm · first {:.2} mm{least}", mm(normal_um), mm(first_um))
+    }
+    fn run(&self, top: &Option<u64>) -> Result<Tops> {
+        let object = f64::from_bits(top.ok_or("Empty mesh")?);
+        let limit = SliceSettings::MAX_LAYERS;
+        let Heights { first_um, normal_um } = self.heights;
+        let print_z = match self.section_z {
+            SectionZ::Direct => {
+                let count = self.heights.settings().layers(object as f32).len() as u64;
+                let um = |i: u64| u64::from(first_um) + i * u64::from(normal_um);
+                (0..count).map(|i| um(i) as f64 / 1000.).collect()
+            }
+            SectionZ::Centered => {
+                let mm = |um: u32| f64::from(um) / 1000.;
+                // min_layer_height_from_nozzle()
+                let least = if self.least_um == 0 { 0.07 } else { mm(self.least_um).max(0.01) };
+                let [first, height] = [first_um, normal_um].map(mm);
+                LayerHeights { first, height, least: least.min(height), object }.tops(limit)
+            }
+        };
+        let truncated = !object.is_finite() || print_z.len() == limit;
+        Ok(Tops { print_z, truncated })
+    }
+    fn bytes(out: &Tops) -> usize {
+        size_of::<Tops>() + out.print_z.capacity() * size_of::<f64>()
+    }
+}
+
 #[derive(Hash)]
 pub struct Cut {
     pub side: mesh::PlaneSide,
     pub section_z: SectionZ,
-    pub heights: Heights,
     pub z_bits: u32,
 }
 impl Stage for Cut {
-    type Input = Source;
+    type Input = (Artifact<Source>, Artifact<Planes>);
     type Output = Cuts;
     const NAME: &'static str = "Contours";
-    const VERSION: u32 = 12;
+    const VERSION: u32 = 13;
     fn settings(&self) -> String {
         format!(
-            "{:.2} mm · first {:.2} mm · {:?} Z · {:?} at ties · mesh-centred 10 nm detail",
-            self.heights.normal_um as f32 / 1000.,
-            self.heights.first_um as f32 / 1000.,
-            self.section_z,
-            self.side
+            "{:?} Z · {:?} at ties · mesh-centred 10 nm detail",
+            self.section_z, self.side
         )
     }
-    fn run(&self, source: &Source) -> Result<Cuts> {
+    fn run(&self, (source, planes): &Self::Input) -> Result<Cuts> {
         let z = f32::from_bits(self.z_bits);
         let mesh = &source.mesh;
         let bounds = source.bounds.ok_or("Empty mesh")?;
-        let height = bounds.max[2] + z;
-        let limit = SliceSettings::MAX_LAYERS;
-        let count = match self.section_z {
-            SectionZ::Direct => self.heights.settings().layers(height).len(),
-            SectionZ::Centered => {
-                let mm = |um: u32| f64::from(um) / 1000.;
-                let rise = f64::from(z) + f64::from(bounds.min[2]);
-                let top = mesh::ObjectFrame::new(bounds).height(bounds) + rise;
-                let Heights { first_um, normal_um } = self.heights;
-                layer_tops(mm(first_um), mm(normal_um), top, limit).len()
-            }
-        };
-        let truncated = !height.is_finite() || count == limit;
-        // Studio v02.09.02.62, PrintObjectSlice.cpp::new_layers. Round the
-        // midpoint once when handing it to the mesh slicer. Averaging two
-        // f32 layer boundaries can put a coplanar face on the wrong side
-        // before the configured vertex tie policy even sees it.
-        let top = |i: usize| {
-            u64::from(self.heights.first_um) + i as u64 * u64::from(self.heights.normal_um)
-        };
-        let planes: Vec<_> = (0..count)
-            .map(|i| {
-                let bottom = i.checked_sub(1).map_or(0, top);
-                ((bottom + top(i)) as f64 / 2000.) as f32
-            })
-            .collect();
+        let Planes { middles, tops_um, truncated } = &**planes;
+        let planes: Vec<_> = middles.iter().copied().map(f32::from_bits).collect();
         let mut open = 0;
-        let mut layers = Vec::with_capacity(count);
-        let mut detail = Vec::with_capacity(count);
+        let mut layers = Vec::with_capacity(planes.len());
+        let mut detail = Vec::with_capacity(planes.len());
         // Keep the plate's Z registration, but all paths use object-local XY.
         // Bambu Studio v02.09.02.62, ModelVolume::center_geometry_after_creation
         // and TriangleMeshSlicer::transform_mesh_vertices_for_slicing. A
@@ -410,15 +490,14 @@ impl Stage for Cut {
             layers.pop();
             detail.pop();
         }
-        let tops = (0..layers.len()).map(top).collect();
-        let schedule = LayerSchedule::new(tops)?;
+        let schedule = LayerSchedule::new(tops_um[..layers.len()].to_vec())?;
         Ok(Cuts {
             source_bounds: [bounds.min, bounds.max].map(|p| p.map(f32::to_bits)),
             mesh: Artifact::new(audit),
             detail: LayerStack::new(schedule.clone(), detail)?,
             layers: LayerStack::new(schedule, layers.into_iter().map(Artifact::new).collect())?,
             open,
-            truncated,
+            truncated: *truncated,
         })
     }
     fn bytes(o: &Cuts) -> usize {
@@ -679,17 +758,20 @@ mod tests {
     use crate::slices::{CloseCuts, Rings};
     use pipeline::Fingerprint;
 
+    /// Layers of the default heights, with the mesh on the bed.
+    fn cut(mesh: Mesh, side: mesh::PlaneSide, section_z: SectionZ) -> Cuts {
+        let source = Source::new(Arc::new(mesh));
+        let top = MakeLayers::object(&source, section_z, 0.);
+        let heights = mesh::SliceSettings::default().into();
+        let tops = MakeLayers { section_z, heights, least_um: 80 }.run(&top).unwrap();
+        let input = (Artifact::new(source), Artifact::new(tops.planes()));
+        Cut { side, section_z, z_bits: 0_f32.to_bits() }.run(&input).unwrap()
+    }
+
     #[test]
     fn fine_cut_restores_the_original_frame_of_an_off_centre_mesh() {
         let mesh = Mesh::cuboid([8192.25, -16384.125, 0.], [8194.25, -16383.125, 0.2]);
-        let cuts = Cut {
-            side: mesh::PlaneSide::default(),
-            section_z: SectionZ::default(),
-            heights: mesh::SliceSettings::default().into(),
-            z_bits: 0_f32.to_bits(),
-        }
-        .run(&Source::new(Arc::new(mesh)))
-        .unwrap();
+        let cuts = cut(mesh, mesh::PlaneSide::default(), SectionZ::default());
         let rings = cuts.detail[0].rings(&cuts.layers[0]);
         assert_eq!(rings.len(), 1);
         // Scaling before centring loses several 10 nm units here.
@@ -708,14 +790,7 @@ mod tests {
             let bar = Mesh::cuboid([2. + gap, 0., 0.], [4., 4., 0.2]);
             mesh.positions.extend(bar.positions);
             mesh.normals.extend(bar.normals);
-            Cut {
-                side: mesh::PlaneSide::default(),
-                section_z: SectionZ::default(),
-                heights: mesh::SliceSettings::default().into(),
-                z_bits: 0_f32.to_bits(),
-            }
-            .run(&Source::new(Arc::new(mesh)))
-            .unwrap()
+            cut(mesh, mesh::PlaneSide::default(), SectionZ::default())
         };
         let narrow = slots(0.0977);
         let wide = slots(0.0983);
@@ -737,18 +812,13 @@ mod tests {
 
     #[test]
     fn meshes_with_one_key_have_the_same_cuts() {
-        let cut = |zero: f32| {
-            let source = Source::new(Arc::new(Mesh::cuboid([zero; 3], [2., 4., 0.2])));
-            let cut = Cut {
-                side: mesh::PlaneSide::default(),
-                section_z: SectionZ::default(),
-                heights: mesh::SliceSettings::default().into(),
-                z_bits: 0_f32.to_bits(),
-            };
-            let cuts = cut.run(&source).unwrap();
-            [Fingerprint::of(&source), Fingerprint::of(&cuts)]
+        let keys = |zero: f32| {
+            let mesh = Mesh::cuboid([zero; 3], [2., 4., 0.2]);
+            let source = Fingerprint::of(&Source::new(Arc::new(mesh.clone())));
+            let cuts = cut(mesh, mesh::PlaneSide::default(), SectionZ::default());
+            [source, Fingerprint::of(&cuts)]
         };
-        assert_eq!(cut(0.), cut(-0.));
+        assert_eq!(keys(0.), keys(-0.));
     }
 
     /// The import turns a mesh as a whole, so one of its bodies can stay
@@ -762,14 +832,7 @@ mod tests {
         }
         mesh.normals
             .extend(small.normals.iter().map(|n| n.map(|v| -v)));
-        let cuts = Cut {
-            side: mesh::PlaneSide::default(),
-            section_z: SectionZ::default(),
-            heights: mesh::SliceSettings::default().into(),
-            z_bits: 0_f32.to_bits(),
-        }
-        .run(&Source::new(Arc::new(mesh)))
-        .unwrap();
+        let cuts = cut(mesh, mesh::PlaneSide::default(), SectionZ::default());
         let regions = |rings: &[Ring]| {
             let mut areas: Vec<_> = rings.iter().map(|r| geometry::twice_area(r) / 2).collect();
             areas.sort();
@@ -825,15 +888,8 @@ mod tests {
         );
 
         // A cuboid still has a single reusable closure input across heights.
-        let source = Source::new(Arc::new(Mesh::cuboid([0.; 3], [8., 4., 1.])));
-        let cuts = Cut {
-            side: mesh::PlaneSide::default(),
-            section_z: SectionZ::default(),
-            heights: mesh::SliceSettings::default().into(),
-            z_bits: 0_f32.to_bits(),
-        }
-        .run(&source)
-        .unwrap();
+        let mesh = Mesh::cuboid([0.; 3], [8., 4., 1.]);
+        let cuts = cut(mesh, mesh::PlaneSide::default(), SectionZ::default());
         assert_eq!(cuts.layers.len(), 5);
         assert!(
             cuts.layers
@@ -857,15 +913,7 @@ mod tests {
         let splinter = Mesh::cuboid([5., 0., 0.], [5.0004, 3., 3.]);
         mesh.positions.extend(splinter.positions);
         mesh.normals.extend(splinter.normals);
-        let heights = Heights::from(mesh::SliceSettings::default());
-        let cuts = Cut {
-            side: mesh::PlaneSide::Below,
-            section_z: SectionZ::Centered,
-            heights,
-            z_bits: 0_f32.to_bits(),
-        }
-        .run(&Source::new(Arc::new(mesh.clone())))
-        .unwrap();
+        let cuts = cut(mesh.clone(), mesh::PlaneSide::Below, SectionZ::Centered);
         let planes: Vec<f32> = (0..cuts.layers.len())
             .map(|i| ((400 * i + 200) as f64 / 2000.) as f32)
             .collect();

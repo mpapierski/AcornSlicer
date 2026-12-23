@@ -16,6 +16,9 @@ pub struct Planning {
     pub plane_side: mesh::PlaneSide,
     pub section_xy: crate::SectionXY,
     pub section_z: crate::SectionZ,
+    /// `min_layer_height` of the nozzle, or zero for Studio's default. With centred sections it
+    /// decides on the last bits of the heights of layers.
+    pub min_layer_um: u32,
     /// Per-layer morphological closing after cutting. Zero leaves open cracks.
     pub slice_closing_radius_um: u32,
     pub bridges: crate::BridgeSettings,

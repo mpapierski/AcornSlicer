@@ -373,6 +373,10 @@ impl Registry {
                 plane_side: p.plane_side,
                 section_xy: p.section_xy,
                 section_z: p.section_z,
+                min_layer_um: match p.section_z {
+                    slicer::SectionZ::Direct => 0,
+                    slicer::SectionZ::Centered => tool.layer_range_um[0],
+                },
                 slice_closing_radius_um: p.slice_closing_radius_um,
                 vertical_shell: p.vertical_shell,
                 classic: p.classic,

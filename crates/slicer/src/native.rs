@@ -31,7 +31,8 @@ use crate::{Density, Heights, Islands, OptionKey, Planning, Strength};
 /// The islands of a layer, or none above the top of the object.
 type Present = Option<pipeline::Artifact<Islands>>;
 use clipper6::{ExPolygons, Polygon};
-use pipeline::{LayerId, LayerPort, LayerSchedule, Node, Port, Result};
+use crate::stages::Tops;
+use pipeline::{LayerId, LayerPort, Node, Port, Result};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use studio::Flow;
@@ -186,7 +187,7 @@ impl Hash for Line {
     }
 }
 
-/// A layer as Studio adds up its height, in millimetres.
+/// Where a layer is, in millimetres.
 #[derive(Clone, Copy)]
 pub(crate) struct Place {
     pub index: usize,
@@ -201,15 +202,9 @@ impl Hash for Place {
 }
 
 impl Place {
-    /// `generate_object_layers()`
-    fn new(schedule: &LayerSchedule, id: LayerId) -> Self {
-        let mut out = Self { index: id.0, bottom: 0., print_z: 0. };
-        for i in 0..=id.0 {
-            let span = schedule.span_um(LayerId(i)).unwrap_or_default();
-            out.bottom = out.print_z;
-            out.print_z += (span.end - span.start) as f64 / 1000.;
-        }
-        out
+    fn new(tops: &Tops, layer: LayerId) -> Self {
+        let [bottom, print_z] = tops.span(layer.0).unwrap_or_default();
+        Self { index: layer.0, bottom, print_z }
     }
 
     pub fn height(&self) -> f64 {
@@ -307,7 +302,10 @@ impl Object {
         reads: &mut crate::reads::Reads,
     ) -> Self {
         let widths = Widths::new(planning);
-        let places = slices.outlines.context("Layer heights", Place::new);
+        let numbers = slices.outlines.context("Layer number", |_, layer| layer);
+        let places = numbers
+            .zip_shared(&slices.tops)
+            .derive("Place of the layer", |(layer, tops)| Place::new(tops, **layer));
         let lines = places.derive("Line heights", Place::line);
         let walls = WallBranch::build(slices, &lines, widths, planning, strength, reads);
         let surfaces = SurfaceBranch::build(
