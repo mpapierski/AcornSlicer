@@ -25,6 +25,7 @@ pub mod extrusion;
 pub mod fill;
 pub mod flow;
 pub mod infill_bridges;
+pub mod labels;
 pub mod medial_axis;
 pub mod motion;
 pub mod order;

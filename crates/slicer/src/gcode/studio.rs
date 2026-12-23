@@ -8,6 +8,7 @@ use crate::{AccelerationPlan, AxisLimits, ControllerLimits, Heater, JobAction, J
 use pipeline::{Artifact, Result, Stage};
 use std::iter::Peekable;
 use studio::cooling::Turn;
+use studio::labels::Label;
 use studio::motion::{Command, Mark};
 
 /// What the printer does, and the lines for it.
@@ -34,7 +35,7 @@ impl Stage for Listing {
     type Input = Pair<Pair<Vec<JobEvent>, ComposedJob>, Pair<Written, Pair<ViewerTags, AccelerationPlan>>>;
     type Output = Gcode;
     const NAME: &'static str = "Listing";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         "X1 Carbon · procedures, fans and temperatures between the layers".into()
     }
@@ -67,7 +68,7 @@ impl Stage for Listing {
             events: between.collect::<Vec<_>>().into_iter().peekable(),
             approach: approach.ok_or("Missing move to the first path")?,
         };
-        writer.start(&vendor)?;
+        writer.start(&vendor, written.script.start)?;
         writer.layers(written)?;
         writer.end(written)?;
         Ok(writer.code)
@@ -131,12 +132,14 @@ impl Writer<'_> {
         self.code.end_line();
     }
 
+    fn framed(&mut self, frame: Frame, line: &str) {
+        self.code.frame_lines.push((self.code.line_count(), frame));
+        self.line(line);
+    }
+
     /// Lines that are the same in every print.
     fn fixed(&mut self, lines: &[&str]) {
-        for line in lines {
-            self.code.frame_lines.push((self.code.line_count(), Frame::Fixed));
-            self.line(line);
-        }
+        lines.iter().for_each(|line| self.framed(Frame::Fixed, line));
     }
 
     /// `writeln()`: a procedure of the job ends its last line.
@@ -181,11 +184,14 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn start(&mut self, vendor: &VendorMotion) -> Result<()> {
+    fn start(&mut self, vendor: &VendorMotion, objects: Option<Label>) -> Result<()> {
         self.line(super::INSPECTION_ONLY);
         vendor.header(&mut self.code, None);
         self.of_job(HookKind::MachineStart)?;
         self.fixed(&["; MACHINE_START_GCODE_END"]);
+        if let Some(objects) = objects {
+            objects.to_string().lines().for_each(|line| self.framed(Frame::Label, line));
+        }
         self.of_job(HookKind::FilamentStart)?;
         self.fixed(&[
             ";VT0 H-1",
@@ -223,6 +229,7 @@ impl Writer<'_> {
                         self.events(done, |action| matches!(action, JobAction::Temperature { .. }));
                     }
                     Command::Mark(Mark::Recovery | Mark::Scan) => self.fixed(&[line]),
+                    Command::Label(_) => self.framed(Frame::Label, line),
                     _ => {
                         let at = self.code.line_count();
                         let moves = of.moves();
@@ -261,10 +268,9 @@ impl Writer<'_> {
             if let Command::Speed { speed, .. } = &mut command {
                 *speed = last * 60.;
             }
-            for line in command.to_string().split('\n') {
-                self.code.frame_lines.push((self.code.line_count(), Frame::Departure));
-                self.line(line);
-            }
+            let frame =
+                if matches!(command, Command::Label(_)) { Frame::Label } else { Frame::Departure };
+            command.to_string().split('\n').for_each(|line| self.framed(frame, line));
         }
         self.fixed(&[
             "M106 S0",

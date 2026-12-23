@@ -92,6 +92,8 @@ pub enum Frame {
     Fixed,
     /// Away from the last path.
     Departure,
+    /// Tells the printer which object the next lines print, and which are left.
+    Label,
 }
 
 /// The first line of listings that nobody should print.

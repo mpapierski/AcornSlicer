@@ -435,10 +435,8 @@ impl Reader<'_> {
     }
 
     /// `overhang_fan_threshold` by its place in Studio's list. All have Studio's defaults.
-    fn overhang_fan(&mut self) -> Result<Option<slicer::OverhangFan>, String> {
-        if self.flag("enable_overhang_bridge_fan") == Some(false) {
-            return Ok(None);
-        }
+    fn overhang_fan(&mut self) -> Result<slicer::OverhangFan, String> {
+        let enabled = self.flag("enable_overhang_bridge_fan") != Some(false);
         let degree = match self.text("overhang_fan_threshold", 0).as_deref() {
             Some("0%") => 0,
             // Studio reads the 5% of old profiles as 10%.
@@ -448,11 +446,11 @@ impl Reader<'_> {
             Some("75%") => 4,
             _ => 5,
         };
-        Ok(Some(slicer::OverhangFan {
-            degree,
+        Ok(slicer::OverhangFan {
+            degree: enabled.then_some(degree),
             percent: self.fan_percent("overhang_fan_speed")?.unwrap_or(100),
             lead_ms: self.number("pre_start_fan_time", 0, 1000.)?.unwrap_or(0),
-        }))
+        })
     }
 
     fn fan_percent(&mut self, key: &'static str) -> Result<Option<u32>, String> {
@@ -593,7 +591,7 @@ impl Reader<'_> {
             fan_max_percent,
             fan_keeps_running: self.flag("reduce_fan_stop_start_freq").unwrap_or(false),
             full_fan_layer: self.integer("full_fan_speed_layer", 0)?,
-            overhang_fan: self.overhang_fan()?,
+            overhang_fan: Some(self.overhang_fan()?),
             retract_distance_um: self.number("filament_retraction_length", i, 1000.)?,
             retract_speed_mm_s: retract_speed_mm_s.filter(|&v| v != 0),
             deretract_speed_mm_s: self.rounded("filament_deretraction_speed", i)?,

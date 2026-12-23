@@ -52,6 +52,28 @@ fn compact_words_comments_and_opaque_firmware_keep_line_identity() {
 }
 
 #[test]
+fn objects_that_the_printer_can_leave_out_have_bits() {
+    use gcode::Objects::*;
+    for (line, objects) in [
+        ("M624 AwAAAAAAAAA=", Start(3)),
+        ("M624 AAAAAAAAAIA= ; last", Start(1 << 63)),
+        ("M625", Stop),
+        ("M639 AAAAAAAAAAA=", Remaining(0)),
+        ("M639 //////////8=", Remaining(u64::MAX)),
+    ] {
+        let op = parse(line);
+        assert_eq!(op, Instruction::Objects(objects));
+        let mut state = execute("M83\nG1 X0 Y5 Z9");
+        let step = state.apply(&op);
+        assert_eq!(step.before, step.after);
+    }
+    // Other numbers of bytes, no padding, or bits after the last byte.
+    for line in ["M624", "M624 S1", "M624 AwAAAA==", "M624 AwAAAAAAAAAA", "M639 AwAAAAAAAAB=", "M625 S1"] {
+        assert_eq!(parse(line), Instruction::Unknown(line.into()), "{line}");
+    }
+}
+
+#[test]
 fn relative_and_absolute_moves_handle_partial_home_and_physical_offsets() {
     let mut state = execute("G28 X Y\nG1 X2 Y3 Z4 F60\nG92 X-2 E4");
     assert_eq!(state.homed, [true, true, false]);

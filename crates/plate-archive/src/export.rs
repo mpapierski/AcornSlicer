@@ -365,7 +365,9 @@ impl Instructions {
                 {
                     opaque += 1;
                 }
-                Instruction::Unknown(_) | Instruction::Invalid(_) => {
+                // Replay requires those of the plate, in the form that the listing has.
+                Instruction::Objects(_) if code.frame_for_line(i) == Some(Frame::Label) => {}
+                Instruction::Objects(_) | Instruction::Unknown(_) | Instruction::Invalid(_) => {
                     return Err(format!("Unreviewed instruction on line {}", i + 1));
                 }
                 _ => {}

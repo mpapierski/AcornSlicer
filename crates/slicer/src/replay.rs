@@ -16,6 +16,7 @@ pub use controller::{ControllerAudit, Observed as ControllerWords};
 mod body;
 mod flow;
 mod frame;
+mod labels;
 mod transfers;
 pub use transfers::TransferAudit;
 mod x1c;
@@ -41,6 +42,8 @@ pub struct ReplayPlan {
     pub hook_lines: Option<Port<HookLines>>,
     pub controller: Option<Port<ControllerAudit>>,
     pub x1c: Option<Port<X1cAudit>>,
+    /// What is wrong with the labels of objects.
+    pub labels: Option<Port<Vec<Issue>>>,
     pub check: Port<Checks>,
 }
 
@@ -740,7 +743,7 @@ impl Check {
 }
 
 type Audits = (
-    Artifact<(Artifact<FlowAudit>, Artifact<TransferAudit>)>,
+    Artifact<(Artifact<(Artifact<FlowAudit>, Artifact<TransferAudit>)>, Artifact<Vec<Issue>>)>,
     Artifact<(Artifact<X1cAudit>, Artifact<ControllerAudit>)>,
 );
 type Expected = (
@@ -757,7 +760,7 @@ impl Stage for Check {
     );
     type Output = Checks;
     const NAME: &'static str = "Check moves";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         "Body positions, feed, filament, progress and lifecycle transitions".into()
     }
@@ -766,7 +769,8 @@ impl Stage for Check {
         let (inputs, audits) = &**expected;
         let (commands, progress) = &**inputs;
         let (physical, vendor) = &**audits;
-        let (flow, travel) = &**physical;
+        let (material, labels) = &**physical;
+        let (flow, travel) = &**material;
         let (x1c, controller) = &**vendor;
         let (job, mapping) = &**commands;
         let mut out = Checks {
@@ -775,6 +779,7 @@ impl Stage for Check {
                 .issues
                 .iter()
                 .chain(&travel.issues)
+                .chain(&**labels)
                 .chain(&x1c.issues)
                 .chain(&controller.issues)
                 .cloned()
@@ -856,7 +861,7 @@ impl Stage for Check {
                 _ => {}
             }
             let still = match section {
-                Section::Header | Section::Progress(_) | Section::Frame(Frame::Fixed) => true,
+                Section::Header | Section::Progress(_) | Section::Frame(Frame::Fixed | Frame::Label) => true,
                 Section::Event(i) => {
                     use JobAction::{Home, Park, Position, Prime};
                     !matches!(job.events[i].action, Home | Park { .. } | Position { .. } | Prime { .. })
@@ -1254,6 +1259,13 @@ impl Plan {
         let audit = x1c
             .clone()
             .unwrap_or_else(|| Port::source("No X1C contract", Artifact::new(X1cAudit::default())));
+        let labels = written.map(|written| {
+            let objects = self.branches.iter().map(|branch| branch.id).collect();
+            let listing = self.gcode.zip(&parse);
+            listing.zip(&self.print.zip(&written.order)).then(labels::Audit { objects })
+        });
+        let label_check =
+            labels.clone().unwrap_or_else(|| Port::source("No labels", Artifact::default()));
         let progress = self.composition.as_ref().map_or_else(
             || Port::source("No progress commands", Artifact::default()),
             |plan| plan.progress.clone(),
@@ -1264,7 +1276,7 @@ impl Plan {
                     .job
                     .zip(&self.filament.select("Linear E", |f| &f.mapping))
                     .zip(&progress)
-                    .zip(&flow.zip(&travel_check).zip(&audit.zip(&control_check))),
+                    .zip(&flow.zip(&travel_check).zip(&label_check).zip(&audit.zip(&control_check))),
             )
             .then(Check {
                 studio: written.map(|_| {
@@ -1303,6 +1315,7 @@ impl Plan {
             hook_lines: x1c.as_ref().map(|_| lines),
             controller,
             x1c,
+            labels,
             check,
         });
         self

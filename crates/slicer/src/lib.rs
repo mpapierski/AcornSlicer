@@ -655,6 +655,7 @@ const FAN: [OptionKey; 6] = {
 /// The layers that Studio's algorithms wrote, for a listing with the printer's procedures.
 pub(crate) struct WrittenLayers {
     lines: Port<gcode::Written>,
+    order: Port<Vec<Artifact<native::Ordered>>>,
     marks: Port<Vec<native::LayerMarks>>,
     /// The part fan of each layer.
     fan: Port<Vec<cooling::LayerFan>>,
@@ -2090,7 +2091,7 @@ impl Slicer {
             branches.push(branch);
             parts.push(paths);
         }
-        let schedule = planning::routes::schedule(&branches, planning.sequence);
+        let schedule = planning::routes::schedule(&branches, native.then_some(&route), planning.sequence);
         let (route_selection, orders) = planning::routes::build(&branches, &placements, &schedule);
         let fitted = fitted::build(&branches, &orders, &schedule);
         let mut ordered = Vec::with_capacity(parts.len());
@@ -2249,7 +2250,7 @@ impl Slicer {
             let pace = native::Pace {
                 speed: planning.machine.speed,
                 slowdown: planning.job.slowdown,
-                overhang_fan: planning.job.fan.overhang.map(|overhang| overhang.degree),
+                overhang_fan: planning.job.fan.overhang.and_then(|overhang| overhang.degree),
                 extrusion: planning.machine.extrusion,
             }
             .build(&route.layers, script);
@@ -2266,11 +2267,16 @@ impl Slicer {
                 travels: stage.clone(),
                 speeds: pace.layers.node.clone(),
             });
+            let mut turning = planning.job.fan;
+            if branches.len() < 2 {
+                // Without a turn for overhangs the rest matters only to labels.
+                turning.overhang = turning.overhang.filter(|overhang| overhang.degree.is_some());
+            }
             let fan = native::Fan::new(
                 &pace.layers,
                 script,
                 moves,
-                planning.job.fan,
+                turning,
                 planning.job.slowdown.min_layer_ms,
             );
             reads.bind(&fan.layers.node, FAN);
@@ -2287,6 +2293,7 @@ impl Slicer {
             let marks = moves.select("Marks of layers", |m| &m.marks);
             written = Some(WrittenLayers {
                 lines,
+                order: route.layers.clone(),
                 marks,
                 fan: fan.plan,
                 bed_um,

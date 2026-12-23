@@ -775,7 +775,7 @@ fn check_motion(report: &mut Report, brim: &[order::Stroke], layers: &[PrintedLa
         let near = overhangs.iter().filter(|(z, _)| motion::is_near(*z, layer.print_z));
         let instances = [Instance { shift, overhangs: near.map(|(_, o)| o).collect() }];
         let mut printer = Printer::new(&MOTION, &instances, nozzle);
-        printer.change_layer(layer.print_z, i == 0, i == 1);
+        printer.change_layer(layer.print_z, i == 0, i == 1, None);
         let inside = Inside::new(&layer.slices, &layer.walls);
         if i == 0 {
             printer.set_origin(Point::default());
@@ -787,7 +787,7 @@ fn check_motion(report: &mut Report, brim: &[order::Stroke], layers: &[PrintedLa
         let commands = std::mem::take(&mut printer.commands);
         let mut text = editor.layer(&commands, &cooling).write(&commands).text;
         if Some(i) == printed {
-            printer.finish();
+            printer.finish(None);
             for command in std::mem::take(&mut printer.commands) {
                 text += &format!("{command}\n");
             }

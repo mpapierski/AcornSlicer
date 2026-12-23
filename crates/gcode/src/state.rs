@@ -190,7 +190,7 @@ impl State {
         let mut delta_e = Some(0.);
         let mut distance = Some(0.);
         match *instruction {
-            Empty | Finish | Progress | DwellMs(_) => {}
+            Empty | Finish | Progress | DwellMs(_) | Objects(_) => {}
             Control(c) => self.controller.apply(c),
             Invalid(_) | Unknown(_) => {
                 distance = None;

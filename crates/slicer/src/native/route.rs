@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{Brims, Collections, Object, path_bytes};
 use crate::{Islands, OptionKey, Placement, Planning, Speed, SpeedSettings};
+use clipper6::Point;
+use clipper6::shortest_path::chain_points;
 use pipeline::{Artifact, LayerPort, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use studio::extrusion::Role;
@@ -12,8 +14,6 @@ use studio::speed::{Speeds, WallSpeeds};
 /// in the object's coordinates, and those of its brim in the coordinates of the plate.
 #[derive(Clone, Default, Hash)]
 pub(crate) struct Strokes {
-    /// `has_extrusions()`: Studio also starts the layer for paths that the seam gap uses up.
-    pub started: bool,
     pub strokes: Vec<Stroke>,
 }
 
@@ -92,7 +92,7 @@ impl Contents {
     }
 }
 
-/// A layer of the plate. Its objects are in the order of printing, up to their tops.
+/// A layer of the plate. Its objects are in the order of the plate, up to their tops.
 #[derive(Hash)]
 struct Unordered {
     /// On the bed, of each object.
@@ -136,7 +136,7 @@ impl Unordered {
 struct Left {
     /// In the coordinates of the object there.
     head: Head,
-    origin: clipper6::Point,
+    origin: Point,
     /// Whether anything has been printed.
     started: bool,
 }
@@ -145,10 +145,24 @@ struct Left {
 #[derive(Hash)]
 pub(crate) struct Ordered {
     pub strokes: Vec<Option<Artifact<Strokes>>>,
+    /// `has_extrusions()`: places on the plate of the objects that print here, in the order of
+    /// printing. Studio also goes to those whose paths the seam gap uses up.
+    pub order: Vec<usize>,
     left: Left,
 }
 
-/// `GCode::process_layer()`, for all objects in the order of the plate.
+impl Ordered {
+    /// In the order of printing.
+    pub fn printed(&self) -> impl Iterator<Item = (usize, &Artifact<Strokes>)> {
+        self.order.iter().filter_map(|&slot| Some((slot, self.strokes[slot].as_ref()?)))
+    }
+}
+
+/// `wipe_tower_x` and `wipe_tower_y`. Studio looks for the objects from there, also without a
+/// tower, and takes the millimetres for its own units.
+const WIPE_TOWER: Point = Point { x: 15, y: 220 };
+
+/// `GCode::process_layer()`, for all objects.
 #[derive(Hash)]
 struct Print {
     seam_gap_um: u32,
@@ -165,7 +179,7 @@ impl Stage for Print {
     type Input = (Artifact<Unordered>, Artifact<Left>);
     type Output = Ordered;
     const NAME: &'static str = "Print order";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         format!(
             "Walls, then fills of each island · nearest first · {} µm seam gap",
@@ -177,29 +191,35 @@ impl Stage for Print {
         let gap = units(self.nozzle_um) * (f64::from(self.seam_gap_um) / f64::from(self.nozzle_um));
         let loops = Loops { gap, smooth: self.speeds.as_ref(), on_bed: layer.brims.is_some() };
         let Left { mut head, mut origin, mut started } = Left::clone(left);
+        let mut printed = Vec::with_capacity(layer.objects.len());
+        for (slot, object) in layer.objects.iter().enumerate() {
+            if let Some(object) = object.as_ref().filter(|object| object.prints()) {
+                printed.push((slot, object, object.placement.shift()?));
+            }
+        }
         // Studio leaves out a layer that has no paths.
-        if layer.objects.iter().flatten().any(Contents::prints) {
+        if !printed.is_empty() {
             if let (Some(um), true) = (self.wipe_um, started) {
                 head.wipe(units(um));
             }
             started = true;
         }
-        let mut strokes = Vec::with_capacity(layer.objects.len());
-        for (slot, object) in layer.objects.iter().enumerate() {
-            let Some(object) = object else {
-                strokes.push(None);
-                continue;
-            };
+        let none = |object: &Option<Contents>| object.as_ref().map(|_| Artifact::default());
+        let mut strokes: Vec<_> = layer.objects.iter().map(none).collect();
+        let mut order = Vec::with_capacity(printed.len());
+        // `chain_print_object_instances()`, which starts at the tower. Studio ends there.
+        let shifts: Vec<_> = printed.iter().map(|&(.., shift)| shift).collect();
+        for i in chain_points(&shifts, Some(WIPE_TOWER)).into_iter().rev() {
+            let (slot, object, shift) = printed[i];
+            order.push(slot);
             let mut own = Vec::new();
-            let brim = layer.brims.as_ref().and_then(|brims| brims.0.get(slot));
-            if let (true, Some(brim)) = (object.prints(), brim) {
+            if let Some(brim) = layer.brims.as_ref().and_then(|brims| brims.0.get(slot)) {
                 if !brim.is_empty() {
-                    head = head.moved_to(clipper6::Point::default() - origin);
-                    origin = clipper6::Point::default();
+                    head = head.moved_to(Point::default() - origin);
+                    origin = Point::default();
                 }
                 own = order::brim(&mut head, brim.clone(), loops);
             }
-            let shift = object.placement.shift()?;
             head = head.moved_to(shift - origin);
             origin = shift;
             let input = order::Layer {
@@ -210,12 +230,13 @@ impl Stage for Print {
             for island in order::islands(&input) {
                 own.extend(order::island(&mut head, island, loops, |l, _| object.seams.place(l)));
             }
-            strokes.push(Some(Artifact::new(Strokes { started: object.prints(), strokes: own })));
+            strokes[slot] = Some(Artifact::new(Strokes { strokes: own }));
         }
-        Ok(Ordered { strokes, left: Left { head, origin, started } })
+        Ok(Ordered { strokes, order, left: Left { head, origin, started } })
     }
     fn bytes(out: &Ordered) -> usize {
-        out.strokes.iter().flatten().map(|layer| layer.bytes()).sum()
+        out.order.capacity() * size_of::<usize>()
+            + out.strokes.iter().flatten().map(|layer| layer.bytes()).sum::<usize>()
     }
 }
 
@@ -243,8 +264,8 @@ impl RouteBranch {
         let speed = &planning.machine.speed;
         let eased = speed.smooth_coefficient_milli > 0;
         let start = Left {
-            head: Head::new(clipper6::Point::default()),
-            origin: clipper6::Point::default(),
+            head: Head::new(Point::default()),
+            origin: Point::default(),
             started: false,
         };
         let layers = Port::gather(objects.iter().map(contents).collect())

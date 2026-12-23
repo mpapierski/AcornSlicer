@@ -33,6 +33,17 @@ pub enum Control {
     SharedAcceleration(u32),
 }
 
+/// What Bambu Lab's printers have to know to leave out objects that failed. Each object of the
+/// plate has a bit. The lines do nothing else.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum Objects {
+    /// `M624` and `M625`, around what is printed for some of them.
+    Start(u64),
+    Stop,
+    /// `M639`
+    Remaining(u64),
+}
+
 /// One entry per physical source line, including blank lines and comments.
 /// Opaque and malformed instructions keep the original text for diagnostics.
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +66,7 @@ pub enum Instruction {
     Control(Control),
     Motors(bool),
     Plane(u8),
+    Objects(Objects),
     Unknown(String),
     Invalid(String),
 }
@@ -130,6 +142,24 @@ impl Words {
     }
 }
 
+/// Eight bytes, the lowest first.
+fn base64(text: &str) -> Option<u64> {
+    let digits = text.strip_suffix('=').filter(|digits| digits.len() == 11)?;
+    let mut bits = 0u128;
+    for digit in digits.bytes() {
+        let value = match digit {
+            b'A'..=b'Z' => digit - b'A',
+            b'a'..=b'z' => digit - b'a' + 26,
+            b'0'..=b'9' => digit - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        bits = bits << 6 | u128::from(value);
+    }
+    (bits & 3 == 0).then_some(((bits >> 2) as u64).swap_bytes())
+}
+
 fn klipper(code: &str) -> Option<Instruction> {
     let mut heater = None;
     let mut target = None;
@@ -185,6 +215,11 @@ fn decode(code: &str) -> Option<Instruction> {
     match command {
         (b'T', 0..=254) if rest.is_empty() => return Some(Tool(number)),
         (b'M', 17 | 18 | 84) if rest.is_empty() => return Some(Motors(number == 17)),
+        (b'M', 625) if rest.is_empty() => return Some(Objects(self::Objects::Stop)),
+        (b'M', 624 | 639) => {
+            let of = if number == 624 { self::Objects::Start } else { self::Objects::Remaining };
+            return Some(base64(rest).map_or_else(unknown, |bits| Objects(of(bits))));
+        }
         (b'G', 0..=4 | 17..=21 | 28 | 90..=92)
         | (b'M', 73 | 82 | 83 | 104 | 106 | 107 | 109 | 140 | 190 | 201 | 203..=205 | 400) => {}
         _ => return Some(unknown()),

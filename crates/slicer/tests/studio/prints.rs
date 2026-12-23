@@ -161,6 +161,20 @@ pub fn plate_with(name: &str, stl: &[u8]) -> Plate {
     plate
 }
 
+/// Two parts that skip some heights, around one that ends below them. The way from part to part
+/// turns around where it ends.
+pub fn plate_with_several() -> Plate {
+    let mut plate = plate_with("sparse", include_bytes!("sparse.stl"));
+    for (name, stl) in [("shelf", &include_bytes!("shelf.stl")[..]), ("sparse", include_bytes!("sparse.stl"))] {
+        plate.add(name, mesh::parse_stl(stl).unwrap()).unwrap();
+    }
+    let ids: Vec<_> = plate.objects().iter().map(|object| object.id).collect();
+    for (id, place) in ids.into_iter().zip([[60., 120.], [60.3, 60.], [110., 90.25]]) {
+        plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&place);
+    }
+    plate
+}
+
 /// With short templates around the layers.
 pub fn plan_with_templates(
     engine: &Slicer,
@@ -177,7 +191,7 @@ pub fn plan_with_templates(
         min_percent: 100,
         max_percent: 100,
         threshold_ms: 100_000,
-        overhang: Some(slicer::OverhangFan { degree: 3, percent: 100, lead_ms: 0 }),
+        overhang: Some(slicer::OverhangFan { degree: Some(3), percent: 100, lead_ms: 0 }),
         ..Default::default()
     };
     job.auxiliary_fan =

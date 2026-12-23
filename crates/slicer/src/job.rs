@@ -99,8 +99,9 @@ pub struct FanSettings {
 /// The part fan may turn up for overhangs and bridges.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct OverhangFan {
-    /// From this degree of Studio's, 1 to 5, or 0 for all outer walls.
-    pub degree: u8,
+    /// From this degree of Studio's, 1 to 5, or 0 for all outer walls. Without one it does not
+    /// turn up, but Studio still goes by the rest where it repeats the fan for each object.
+    pub degree: Option<u8>,
     pub percent: u32,
     /// How much earlier it starts to.
     pub lead_ms: u32,

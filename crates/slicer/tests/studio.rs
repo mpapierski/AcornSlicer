@@ -12,7 +12,8 @@ mod architecture;
 #[path = "studio/prints.rs"]
 mod prints;
 use prints::{
-    plan_for_x1_carbon, plan_with_templates, planning, plate_with, standard, strength, x1_carbon,
+    plan_for_x1_carbon, plan_with_templates, planning, plate_with, plate_with_several, standard,
+    strength, x1_carbon,
 };
 
 /// The motion from the first deposit to the last, each line with the feed that it has.
@@ -112,9 +113,9 @@ fn listing_equals_that_of_bambu_studio() {
 }
 
 /// Everything that the printer runs.
-fn executable(name: &str, stl: &[u8], strength: Strength) -> String {
+fn executable(name: &str, plate: &Plate, strength: Strength) -> String {
     let engine = Slicer::default();
-    let plan = plan_with_templates(&engine, &plate_with(name, stl), strength, true);
+    let plan = plan_with_templates(&engine, plate, strength, true);
     let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
     assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
     let checks = r.checks().unwrap();
@@ -125,18 +126,22 @@ fn executable(name: &str, stl: &[u8], strength: Strength) -> String {
 
 /// The `.gcode` files have what Bambu Studio 02.09.02.62 writes for the same parts, settings
 /// and templates. `joint` has all kinds of paths except brims. `sparse` has layers that are
-/// empty or print nothing, below other layers and at the top.
+/// empty or print nothing, below other layers and at the top. `plate` has several parts with
+/// labels for the printer, and their order changes.
 #[test]
 fn executable_part_equals_that_of_bambu_studio() {
-    let same = |name: &str, stl: &[u8], theirs: &str| {
-        let ours = executable(name, stl, standard());
+    let same = |name: &str, plate: &Plate, theirs: &str| {
+        let ours = executable(name, plate, standard());
         for (i, (ours, theirs)) in ours.lines().zip(theirs.lines()).enumerate() {
             assert_eq!(ours, theirs, "{name}, line {}", i + 1);
         }
         assert_eq!(ours, theirs, "{name}");
     };
-    same("joint", include_bytes!("studio/joint.stl"), include_str!("studio/joint.gcode"));
-    same("sparse", include_bytes!("studio/sparse.stl"), include_str!("studio/sparse.gcode"));
+    let joint = plate_with("joint", include_bytes!("studio/joint.stl"));
+    same("joint", &joint, include_str!("studio/joint.gcode"));
+    let sparse = plate_with("sparse", include_bytes!("studio/sparse.stl"));
+    same("sparse", &sparse, include_str!("studio/sparse.gcode"));
+    same("plate", &plate_with_several(), include_str!("studio/plate.gcode"));
 }
 
 /// `studio/grid.gcode` and `studio/gyroid.gcode` have the sparse infill that Bambu Studio
@@ -145,7 +150,8 @@ fn executable_part_equals_that_of_bambu_studio() {
 fn patterns_equal_those_of_bambu_studio() {
     let same = |sparse_pattern, theirs: &str| {
         let strength = Strength { sparse_pattern, infill_degrees: 45, ..standard() };
-        let listing = executable("joint", include_bytes!("studio/joint.stl"), strength);
+        let plate = plate_with("joint", include_bytes!("studio/joint.stl"));
+        let listing = executable("joint", &plate, strength);
         let mut sparse = false;
         let ours = listing.lines().filter(|line| {
             if line.starts_with("; FEATURE: ") || line.starts_with("; CHANGE_LAYER") {

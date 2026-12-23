@@ -346,10 +346,25 @@ impl RouteSelection {
 type LayerPrices = Vec<Artifact<Vec<RouteCost>>>;
 
 // A schedule needs membership only. Candidate geometry, prices and
-// XY placement can all change without changing this projection.
-pub(crate) fn schedule(branches: &[crate::Branch], sequence: super::Sequence) -> Port<Schedule> {
-    Port::gather(branches.iter().map(|b| b.order.all()).collect())
-        .derive("Visits", |stacks| {
+// XY placement can all change without changing this projection, unless
+// Studio's route decides on the order of the objects.
+pub(crate) fn schedule(
+    branches: &[crate::Branch],
+    route: Option<&crate::native::RouteBranch>,
+    sequence: super::Sequence,
+) -> Port<Schedule> {
+    let orders = Port::gather(branches.iter().map(|b| b.order.all()).collect());
+    let visits = if let Some(route) = route {
+        orders.zip(&route.layers).derive("Visits", |(stacks, layers)| {
+            let layers = layers.iter().enumerate();
+            let visits = layers.flat_map(|(layer, printed)| {
+                let layer = crate::LayerId(layer);
+                printed.order.iter().map(move |&slot| Visit { slot, layer })
+            });
+            visits.filter(|visit| !stacks[visit.slot][visit.layer.0].is_empty()).collect()
+        })
+    } else {
+        orders.derive("Visits", |stacks| {
             let mut visits = Schedule::new();
             for (slot, orders) in stacks.iter().enumerate() {
                 for (i, order) in orders.iter().enumerate() {
@@ -363,7 +378,8 @@ pub(crate) fn schedule(branches: &[crate::Branch], sequence: super::Sequence) ->
             }
             visits
         })
-        .then(sequence)
+    };
+    visits.then(sequence)
 }
 
 // Omit physical heights, object IDs and absolute origin from the search.

@@ -1478,7 +1478,8 @@ Both **Local routes** and **Select routes** show how the order was built.
 Only the endpoint coordinates and costs enter the plate search.
 
 **Schedule** reads just the nonempty object and layer addresses. By layer
-visits objects in plate order at each height. By object exhausts each
+visits objects in plate order at each height, or with **Path order** on
+**Studio** in the order that Studio finds anew for each layer. By object exhausts each
 object’s layers before starting the next. **Select routes** then minimizes
 the sum of internal XY gaps and straight exit-to-entry distances between
 consecutive visits. It uses dynamic programming over the fixed schedule,

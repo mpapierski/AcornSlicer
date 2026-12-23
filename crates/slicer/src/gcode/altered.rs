@@ -65,16 +65,21 @@ fn listing(lines: &[Line]) -> Gcode {
 struct Print {
     engine: Slicer,
     plate: mesh::Plate,
+    time_lapse: bool,
 }
 
 impl Print {
     fn new() -> Self {
         let plate = prints::plate_with("joint", include_bytes!("../../tests/studio/joint.stl"));
-        Self { engine: Slicer::default(), plate }
+        Self { engine: Slicer::default(), plate, time_lapse: false }
+    }
+
+    fn several() -> Self {
+        Self { engine: Slicer::default(), plate: prints::plate_with_several(), time_lapse: true }
     }
 
     fn plan(&self) -> Plan {
-        prints::plan_with_templates(&self.engine, &self.plate, prints::standard(), false)
+        prints::plan_with_templates(&self.engine, &self.plate, prints::standard(), self.time_lapse)
     }
 
     fn get<T: Send + Sync + 'static>(&self, port: &Port<T>) -> Artifact<T> {
@@ -159,6 +164,78 @@ fn the_checks_find_one_wrong_line() {
     check("The camera's lines too late", "Unexpected line around the layers", &|lines| {
         let moved: Vec<_> = lines.drain(fixed..fixed + 2).collect();
         lines.splice(fixed + 30..fixed + 30, moved);
+    });
+}
+
+/// Each label has to be there once, around all that belongs to its object and nothing else.
+#[test]
+fn the_checks_find_wrong_labels() {
+    let print = Print::several();
+    let good = lines(&print.get(&print.plan().gcode));
+    assert_eq!(print.altered(&good), [""; 0]);
+    let find = |from: usize, start: &str| {
+        from + good[from..].iter().position(|line| line.text.starts_with(start)).expect("no such line")
+    };
+    let check = |what: &str, messages: &[&str], change: &dyn Fn(&mut Vec<Line>)| {
+        let mut lines = good.clone();
+        change(&mut lines);
+        assert_eq!(print.altered(&lines), messages, "{what}");
+    };
+    const DIFFERS: &str = "Label differs from the objects of the plate";
+    const FOREIGN: &str = "Label with motion for another object";
+    const OUTSIDE: &str = "Motion outside the labels of objects";
+    const LOST: &str = "Path outside the label of its object";
+    const MISSING: &str = "Missing label of an object";
+    const UNEXPECTED: &str = "Unexpected label of an object";
+
+    // Between the first two objects of the second layer.
+    let layer = find(find(0, "; object ids of this layer1 end"), "; object ids of layer 2 start");
+    let wipe = find(layer, "; WIPE_START");
+    let stop = find(wipe, "; stop printing object");
+    let start = stop + 2;
+    assert_eq!(good[start].text, "; start printing object, unique label id: 88");
+    check("Another object for the printer", &[DIFFERS], &|lines| {
+        lines[start + 1].text = "M624 AQAAAAAAAAA=".into();
+    });
+    check("Another object for a reader", &[DIFFERS], &|lines| {
+        lines[start].text = "; start printing object, unique label id: 77".into();
+    });
+    check("The wipe of the object before", &[FOREIGN], &|lines| {
+        lines[wipe..start + 2].rotate_right(4);
+    });
+    check("The way to the next object", &[FOREIGN], &|lines| {
+        assert_eq!(lines[start + 3].moves, 1);
+        lines[stop..start + 4].rotate_left(4);
+    });
+    check("Too early an end", &[OUTSIDE, "Motion between the labels of two objects"], &|lines| {
+        lines[wipe..stop + 2].rotate_right(2);
+    });
+    check("Paths of the next object", &[LOST], &|lines| {
+        let wipe = find(start, "; WIPE_START");
+        let print = find(wipe, "; FEATURE: ") + 3;
+        assert!(lines[print].moves == 1 && lines[print].text.contains(" E"));
+        let next = find(wipe, "; stop printing object");
+        lines[next..print + 1].rotate_left(4);
+    });
+    check("No label", &[OUTSIDE, LOST, MISSING], &|lines| {
+        lines.drain(start..start + 2);
+    });
+
+    let picture = find(layer, "; picture at");
+    check("The camera of a single object", &["Procedure with a wrong label"], &|lines| {
+        let label = find(picture, "M625") + 1;
+        lines[picture..label].rotate_left(label - picture - 2);
+    });
+    check("A label in a procedure", &[UNEXPECTED], &|lines| {
+        lines[picture].text = "M625".into();
+    });
+    check("Another label at the end", &[UNEXPECTED], &|lines| {
+        let last = lines.iter().rposition(|line| line.text.starts_with("M639")).unwrap();
+        lines.splice(last + 1..last + 1, good[last - 1..last + 1].iter().cloned());
+    });
+    check("No last label", &[MISSING], &|lines| {
+        let last = lines.iter().rposition(|line| line.text.starts_with("M639")).unwrap();
+        lines.drain(last - 1..last + 1);
     });
 }
 

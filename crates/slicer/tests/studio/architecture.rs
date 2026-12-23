@@ -237,7 +237,7 @@ fn moving_a_part_keeps_its_paths() {
     for stage in moved.plan.branches.iter().flat_map(|b| &b.studio_stages) {
         assert_eq!(moved.run.stats(stage).computed, 0, "{}", stage.name);
     }
-    // It still prints first on every layer, and the box after it only on the lowest.
+    // The box is only on the lowest layers. The part above it prints as before.
     let order = runs(&moved, "Print order");
     assert!(!order.is_empty() && order.iter().all(|layer| layer.is_some_and(|l| l.0 <= 10)));
     assert_same(&moved, &slice(&Slicer::default(), &plate, &options()), "moved");

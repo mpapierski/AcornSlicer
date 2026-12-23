@@ -195,7 +195,7 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert!(printer.meta.unsupported.iter().any(|k| &**k == "custom_option"));
     assert_eq!(r.processes_for(&job.printer).count(), 1);
     assert_eq!(r.materials[&job.materials[0]].data.fan_max_percent, Some(87));
-    let degree = |name| r.materials[&id(name)].data.overhang_fan.map(|fan| fan.degree);
+    let degree = |name| r.materials[&id(name)].data.overhang_fan.and_then(|fan| fan.degree);
     assert_eq!(degree("PLA"), Some(2));
     assert_eq!(degree("PETG"), Some(5), "Studio's default is 95%");
     let a = r.resolve(&job).unwrap();
@@ -538,7 +538,7 @@ fn imported_thermal_cooling_and_firmware_reach_the_job_without_templates() {
             threshold_ms: 13500,
             keeps_running: true,
             full_layer: 4,
-            overhang: Some(slicer::OverhangFan { degree: 1, percent: 90, lead_ms: 500 }),
+            overhang: Some(slicer::OverhangFan { degree: Some(1), percent: 90, lead_ms: 500 }),
         }
     );
     assert_eq!(settings.slowdown.min_layer_ms, 7250);

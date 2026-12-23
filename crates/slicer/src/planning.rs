@@ -689,18 +689,19 @@ pub struct Visit {
 pub type Schedule = Vec<Visit>;
 
 impl Sequence {
+    /// The objects of a layer may come in any order.
     fn key(self, visit: Visit) -> (usize, usize) {
         match self {
-            Self::ByLayer => (visit.layer.0, visit.slot),
+            Self::ByLayer => (visit.layer.0, 0),
             Self::ByObject => (visit.slot, visit.layer.0),
         }
     }
 
     /// Find a visit without scanning the entire schedule on every frame.
     pub fn index_of(self, schedule: &[Visit], visit: Visit) -> Option<usize> {
-        schedule
-            .binary_search_by_key(&self.key(visit), |&v| self.key(v))
-            .ok()
+        let first = schedule.partition_point(|&v| self.key(v) < self.key(visit));
+        let mut near = schedule[first..].iter().take_while(|&&v| self.key(v) == self.key(visit));
+        near.position(|&v| v == visit).map(|i| first + i)
     }
 }
 
@@ -708,18 +709,19 @@ impl Stage for Sequence {
     type Input = Schedule;
     type Output = Schedule;
     const NAME: &'static str = "Schedule";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         match self {
-            Self::ByLayer => "By layer · plate order at each height",
+            Self::ByLayer => "By layer · every object at each height",
             Self::ByObject => "By object · finish each in plate order",
         }
         .into()
     }
     fn run(&self, visits: &Schedule) -> Result<Schedule> {
-        // The visit projection is object-major with ascending layers.
+        // The visits come object by object or in the order of printing, with ascending layers.
         let mut order = visits.clone();
         if *self == Self::ByLayer {
-            order.sort_unstable_by_key(|&v| self.key(v));
+            order.sort_by_key(|&v| self.key(v));
         }
         Ok(order)
     }

@@ -185,8 +185,8 @@ impl Pace {
             .zip(script)
             .derive("Paths of the script", |(layers, script)| {
                 let strung = |layer: &ScriptLayer| {
-                    let strokes: Vec<_> =
-                        layers[layer.layer].strokes.iter().flatten().cloned().collect();
+                    let printed = layers[layer.layer].printed();
+                    let strokes: Vec<_> = printed.map(|(_, strokes)| strokes.clone()).collect();
                     Artifact::new(Strung { on_bed: layer.on_bed(paths(&strokes)), strokes })
                 };
                 script.layers.iter().map(strung).collect::<Vec<_>>()

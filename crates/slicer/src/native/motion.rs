@@ -15,6 +15,7 @@ use pipeline::{
 use std::f64::consts::TAU;
 use std::sync::Arc;
 use studio::extrusion::Path;
+use studio::labels::{self, Label, LayerObjects, Objects};
 use studio::order::Part;
 use studio::motion::{
     self, Accelerations, Axes, Command, Inside, Instance, Lift, Mark, Overhangs, Printer, State,
@@ -57,8 +58,9 @@ struct Layers {
 /// What moves over an object on one layer depend on.
 #[derive(Hash)]
 struct Contents {
-    /// Its number on the plate.
-    slot: u32,
+    id: u32,
+    /// The object itself, on a plate with labels.
+    label: Option<Objects>,
     placement: Placement,
     strokes: Artifact<Strokes>,
     slices: Artifact<Surfaces>,
@@ -77,6 +79,8 @@ struct Unlinked {
     last: bool,
     /// In millimetres, as bits.
     print_z: u64,
+    labels: Option<LayerObjects>,
+    /// In the order of printing.
     objects: Vec<Contents>,
     curls: Curls,
 }
@@ -89,19 +93,31 @@ impl Unlinked {
     ) -> Vec<Artifact<Self>> {
         // `process_layer()` leaves out layers that have no paths.
         let numbers: Vec<_> = started(layers).collect();
-        let layer = |&layer: &usize| {
-            let printed = layers[layer].strokes.iter().enumerate();
-            let printed = printed.filter_map(|(slot, s)| Some((slot, s.clone().filter(|s| s.started)?)));
-            let of_object = |(slot, strokes): (usize, Artifact<Strokes>)| Contents {
-                slot: slot as u32,
+        let count = objects.len() as u32;
+        let all = Objects::all(count);
+        // Studio says it on the next layer if an object is finished.
+        let left = |layer: usize| {
+            let lasts = |&slot: &u32| objects[slot as usize].places.len() > layer;
+            all.map(|all| all.only((0..count).filter(lasts)))
+        };
+        let layer = |(ordinal, &layer): (usize, &usize)| {
+            let of_object = |(slot, strokes): (usize, &Artifact<Strokes>)| Contents {
+                id: labels::label(count, slot as u32),
+                label: all.map(|all| all.only([slot as u32])),
                 placement: placements[slot],
-                strokes,
+                strokes: strokes.clone(),
                 slices: objects[slot].slices[layer].clone(),
                 walls: objects[slot].walls[layer].clone(),
                 sparse: objects[slot].sparse,
             };
-            let contents: Vec<_> = printed.map(of_object).collect();
-            let print_z = objects[contents[0].slot as usize].places[layer].print_z;
+            let order = &layers[layer].order;
+            let print_z = objects[order[0]].places[layer].print_z;
+            let before = ordinal.checked_sub(1).map_or(all, |before| left(numbers[before]));
+            let labels = all.map(|all| LayerObjects {
+                number: ordinal as u32 + 1,
+                printed: all.only(order.iter().map(|&slot| slot as u32)),
+                remaining: left(layer).filter(|now| Some(*now) != before),
+            });
             let near = |object: &Artifact<Layers>| -> Vec<_> {
                 let layers = object.places.iter().zip(object.overhangs.iter());
                 let near = |(place, curls): &(&Artifact<Place>, &Artifact<Overhangs>)| {
@@ -114,18 +130,18 @@ impl Unlinked {
                 on_bed: layer == 0,
                 last: Some(&layer) == numbers.last(),
                 print_z: print_z.to_bits(),
-                objects: contents,
+                labels,
+                objects: layers[layer].printed().map(of_object).collect(),
                 curls: curls.filter(|(_, curls)| !curls.is_empty()).collect(),
             })
         };
-        numbers.iter().map(layer).collect()
+        numbers.iter().enumerate().map(layer).collect()
     }
 }
 
 /// The layers that have paths.
 fn started(layers: &[Artifact<Ordered>]) -> impl Iterator<Item = usize> {
-    let starts = |layer: &Artifact<Ordered>| layer.strokes.iter().flatten().any(|s| s.started);
-    layers.iter().enumerate().filter(move |(_, layer)| starts(layer)).map(|(i, _)| i)
+    layers.iter().enumerate().filter(|(_, layer)| !layer.order.is_empty()).map(|(i, _)| i)
 }
 
 /// A layer with all its moves.
@@ -136,9 +152,6 @@ struct Linked {
     end: Artifact<Vec<Command>>,
     left: State,
 }
-
-/// `get_labeled_id()` of the first object that Studio loads. The others follow.
-const FIRST_LABEL: u32 = 15;
 
 /// A layer that Studio starts.
 #[derive(Hash)]
@@ -167,6 +180,8 @@ impl ScriptLayer {
 /// Everything the printer does. Speeds are left open, and the filament of extrusions is in mm³.
 #[derive(Hash)]
 pub(crate) struct Script {
+    /// Before the filament's procedure, on a plate with labels.
+    pub start: Option<Label>,
     pub layers: Vec<ScriptLayer>,
     /// After the last layer.
     pub end: Artifact<Vec<Command>>,
@@ -178,7 +193,9 @@ impl Script {
             layer,
             commands: linked.commands.clone(),
         };
+        let count = layers.first().map_or(0, |layer| layer.strokes.len());
         Self {
+            start: Objects::all(count as u32).map(Label::Remaining),
             layers: started(layers).zip(linked).map(layer).collect(),
             end: linked.last().map(|linked| linked.end.clone()).unwrap_or_default(),
         }
@@ -286,7 +303,7 @@ impl Stage for Travel {
     type Input = (Artifact<Unlinked>, Artifact<State>);
     type Output = Linked;
     const NAME: &'static str = "Travel moves";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         let mm = |um: u32| f64::from(um) / 1000.;
         format!(
@@ -308,23 +325,26 @@ impl Stage for Travel {
         }
         let settings = self.settings();
         let mut printer = Printer::new(&settings, &instances, State::clone(left));
-        printer.change_layer(f64::from_bits(layer.print_z), layer.on_bed, self.scan);
+        let print_z = f64::from_bits(layer.print_z);
+        printer.change_layer(print_z, layer.on_bed, self.scan, layer.labels);
         for object in &layer.objects {
-            printer.commands.push(Command::Object(FIRST_LABEL + object.slot));
             let shift = object.placement.shift()?;
             let slices = if object.sparse { object.slices.0.as_slice() } else { &[] };
             let inside = Inside::new(slices, &object.walls.0);
-            for stroke in &object.strokes.strokes {
-                let on_plate = stroke.part == Part::Brim;
-                printer.set_origin(if on_plate { Default::default() } else { shift });
-                // Neither how much material nor how fast matters here.
-                printer.stroke(stroke, &inside, 1., |_| 1.);
-            }
+            printer.object(object.id, object.label, shift, |printer| {
+                for stroke in &object.strokes.strokes {
+                    let on_plate = stroke.part == Part::Brim;
+                    printer.set_origin(if on_plate { Default::default() } else { shift });
+                    // Neither how much material nor how fast matters here.
+                    printer.stroke(stroke, &inside, 1., |_| 1.);
+                }
+                printer.set_origin(shift);
+            });
         }
         let commands = std::mem::take(&mut printer.commands);
         let left = printer.now.clone();
         if layer.last {
-            printer.finish();
+            printer.finish(layer.labels.map(|labels| labels.printed));
         }
         Ok(Linked { commands: Artifact::new(commands), end: Artifact::new(printer.commands), left })
     }
@@ -344,7 +364,7 @@ impl Stage for Bind {
     type Input = (Artifact<Script>, Artifact<DepositPlan>);
     type Output = Moves;
     const NAME: &'static str = "Moves of the plan";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         "Between deposits, in micrometres".into()
     }
@@ -379,7 +399,8 @@ struct Transition {
     /// How many legs come before each, and nanometres of filament.
     filament: Vec<(usize, i64)>,
     wipes: Vec<WipeMove>,
-    spiral: Option<Curve>,
+    /// More than one, if a path between them is too short to be a deposit.
+    spirals: Vec<Curve>,
     slope: bool,
 }
 
@@ -509,6 +530,7 @@ impl<'a> Binder<'a> {
             }
             Command::Layer { .. }
             | Command::Object(_)
+            | Command::Label(_)
             | Command::Role(_)
             | Command::Width(_)
             | Command::Height(_)
@@ -591,7 +613,7 @@ impl<'a> Binder<'a> {
             ];
             self.leg(to, Axes::Xyz, None);
         }
-        self.now.spiral = Some(Curve {
+        self.now.spirals.push(Curve {
             moves: first..self.now.legs.len(),
             center_um: center.map(micrometres),
             counterclockwise: true,
@@ -650,13 +672,16 @@ impl<'a> Binder<'a> {
         self.rates.extend(now.rates);
         self.paces.extend(now.paces);
         self.axes.extend(now.axes);
-        let kind = match &now.spiral {
-            _ if top <= base => LiftKind::Direct,
-            Some(_) => LiftKind::Spiral,
-            None if now.slope => LiftKind::Slope,
-            None => LiftKind::Normal,
+        let kind = if top <= base {
+            LiftKind::Direct
+        } else if !now.spirals.is_empty() {
+            LiftKind::Spiral
+        } else if now.slope {
+            LiftKind::Slope
+        } else {
+            LiftKind::Normal
         };
-        self.curves.extend(now.spiral.map(|curve| Curve {
+        self.curves.extend(now.spirals.into_iter().map(|curve| Curve {
             moves: start + curve.moves.start..start + curve.moves.end,
             ..curve
         }));

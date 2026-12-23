@@ -21,7 +21,7 @@ pub(crate) use fills::FillBranch;
 pub(crate) use motion::{LayerMarks, MotionSource, Moves, Script, Travels};
 pub(crate) use pace::{MoveRates, Pace, Paced};
 pub(crate) use project::{Source, branch};
-pub(crate) use route::{RouteBranch, Strand};
+pub(crate) use route::{Ordered, RouteBranch, Strand};
 pub(crate) use seams::SeamBranch;
 pub(crate) use surfaces::SurfaceBranch;
 pub(crate) use walls::WallBranch;

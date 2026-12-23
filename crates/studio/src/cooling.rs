@@ -6,6 +6,7 @@
 //!
 //! Studio reads its own G-code back, so lengths and times are those of the rounded numbers, in
 //! single precision.
+use crate::labels::Label;
 use crate::motion::{Axes, Command, Mark, Pace, Word};
 use clipper6::EPSILON;
 use clipper6::sort::std_sort;
@@ -155,6 +156,10 @@ impl Fan {
                     fan.now = Some(usual);
                     turns.push(Turn { command: step.end, percent: usual });
                 }
+                // The printer may leave the object before out, with where the fan turned up.
+                (Some(FanMark::Object), Some(_)) if self.lead > 0. => {
+                    turns.extend(fan.now.map(|percent| Turn { command: step.end, percent }));
+                }
                 (Some(FanMark::Layer), _) if std::mem::take(&mut changes) => {
                     turns.push(Turn { command: step.end - 1, percent: fan.now.unwrap_or(usual) });
                 }
@@ -173,6 +178,8 @@ pub enum FanMark {
     /// `;_OVERHANG_FAN_START` and `;_OVERHANG_FAN_END`
     Up,
     Down,
+    /// `M624`, the start of a label
+    Object,
 }
 
 /// A line, or a path with all its lines, for the fan.
@@ -220,8 +227,8 @@ impl Timed {
         order: 0,
     };
 
-    /// `;_EXTRUDE_END` and the marks for fans. They take no time, but decide with the others how
-    /// Studio's sort leaves paths of the same speed.
+    /// `;_EXTRUDE_END`, the marks for fans and the labels of objects. They take no time, but
+    /// decide with the others how Studio's sort leaves paths of the same speed.
     fn mark(fan: Option<FanMark>, end: usize) -> Self {
         Self { fan, end: end as u32, ..Self::DEFAULT }
     }
@@ -293,6 +300,15 @@ impl Editor {
             match *command {
                 Command::Mark(Mark::Fans) => {
                     lines.push(Timed::mark(Some(FanMark::Layer), i + 1));
+                    continue;
+                }
+                Command::Label(label) => {
+                    let fan = match label {
+                        Label::Remaining(_) => continue,
+                        Label::Start(_) | Label::LayerStart(..) => Some(FanMark::Object),
+                        Label::Stop(_) | Label::LayerStop(..) => None,
+                    };
+                    lines.push(Timed::mark(fan, i + 1));
                     continue;
                 }
                 Command::Layer { .. }
@@ -445,7 +461,9 @@ impl Settings {
 fn steps(lines: &[Timed]) -> Vec<Step> {
     let step = |line: &Timed| Step { fan: line.fan, seconds: line.time, end: line.end };
     if !lines.iter().any(|line| line.fan == Some(FanMark::Up)) {
-        return lines.iter().filter(|line| line.fan.is_some()).map(step).collect();
+        let mut marks: Vec<_> = lines.iter().filter(|line| line.fan.is_some()).collect();
+        marks.sort_unstable_by_key(|line| line.order);
+        return marks.into_iter().map(step).collect();
     }
     let mut steps = vec![step(&Timed::DEFAULT); lines.len()];
     for line in lines {

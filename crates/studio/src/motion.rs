@@ -6,6 +6,7 @@
 //! (Prusa Research, Bambu Lab and contributors).
 use crate::aabb_lines::LineTree;
 use crate::extrusion::{Collection, Entity, Path, Role};
+use crate::labels::{Label, LayerObjects, Objects};
 use crate::order::Stroke;
 use crate::surfaces::{Kind, Surface};
 use crate::{scale, unscale};
@@ -126,6 +127,7 @@ pub enum Command {
     Mark(Mark),
     /// `; OBJECT_ID`
     Object(u32),
+    Label(Label),
     Role(Role),
     Width(f32),
     Height(f32),
@@ -156,6 +158,7 @@ impl Hash for Command {
             Self::Layer { z, height } => (z.to_bits(), height.to_bits()).hash(h),
             Self::Mark(mark) => mark.hash(h),
             Self::Object(id) => id.hash(h),
+            Self::Label(label) => label.hash(h),
             Self::Role(role) => role.hash(h),
             Self::Width(mm) | Self::Height(mm) => mm.to_bits().hash(h),
             Self::Acceleration(a) => a.hash(h),
@@ -277,6 +280,7 @@ impl Display for Command {
             }
             Self::Mark(_) => Ok(()),
             Self::Object(id) => write!(f, "; OBJECT_ID: {id}"),
+            Self::Label(label) => write!(f, "{label}"),
             Self::Role(role) => write!(f, "; FEATURE: {}", role.name()),
             Self::Width(mm) => write!(f, "; LINE_WIDTH: {}", General(mm.into())),
             Self::Height(mm) => write!(f, "; LAYER_HEIGHT: {}", General(mm.into())),
@@ -542,6 +546,8 @@ pub struct State {
     second_layer_done: bool,
     /// Role, width and height that the viewer knows.
     shown: (Option<Role>, f32, f32),
+    /// `m_gcode_label_objects_end`: the object whose label ends before the next travel.
+    labelled: Option<Objects>,
 }
 
 impl Default for State {
@@ -565,6 +571,7 @@ impl Default for State {
             top: 0.,
             second_layer_done: false,
             shown: (None, 0., 0.),
+            labelled: None,
         }
     }
 }
@@ -580,7 +587,7 @@ impl Hash for State {
         [self.top, width, height].map(f32::to_bits).hash(h);
         [self.known, self.first_layer, self.layer_changed, self.second_layer_done].hash(h);
         (pending, self.acceleration, self.next_acceleration, self.last).hash(h);
-        (wipe, self.last_role, role).hash(h);
+        (wipe, self.last_role, role, self.labelled).hash(h);
     }
 }
 
@@ -589,13 +596,15 @@ pub struct Printer<'a> {
     settings: &'a Settings,
     /// Copies of objects that a travel could hit.
     instances: &'a [Instance<'a>],
+    /// `m_gcode_label_objects_start`: the object whose label starts before the next travel.
+    label: Option<Objects>,
     pub commands: Vec<Command>,
     pub now: State,
 }
 
 impl<'a> Printer<'a> {
     pub fn new(settings: &'a Settings, instances: &'a [Instance<'a>], now: State) -> Self {
-        Self { settings, instances, commands: Vec::new(), now }
+        Self { settings, instances, label: None, commands: Vec::new(), now }
     }
 
     /// `set_origin()`, with the shift of the instance.
@@ -615,8 +624,9 @@ impl<'a> Printer<'a> {
     }
 
     /// `process_layer()` until the first object: retracts, wipes and lifts. With `scan` the printer
-    /// inspects the first layer before the next, so the filament goes back and forth.
-    pub fn change_layer(&mut self, print_z: f64, first: bool, scan: bool) {
+    /// inspects the first layer before the next, so the filament goes back and forth. `objects` is
+    /// for a plate with labels.
+    pub fn change_layer(&mut self, print_z: f64, first: bool, scan: bool, objects: Option<LayerObjects>) {
         let top = print_z as f32;
         let height = if first { top } else { top - self.now.top };
         self.commands.push(Command::Layer { z: print_z, height });
@@ -624,6 +634,10 @@ impl<'a> Printer<'a> {
         self.now.shown.2 = height;
         if self.settings.on_layer_change && self.moves_z(print_z) {
             self.retract(self.settings.lift.unwrap_or(Lift::Spiral), false);
+        }
+        self.change_labels();
+        if let Some(remaining) = objects.and_then(|objects| objects.remaining) {
+            self.commands.push(Command::Label(Label::Remaining(remaining)));
         }
         self.now.layer_changed = true;
         self.now.layer_z = print_z;
@@ -652,7 +666,12 @@ impl<'a> Printer<'a> {
             let straight = self.settings.lift == Some(Lift::Normal);
             self.retract(if straight { Lift::Normal } else { Lift::Spiral }, true);
         }
+        let around = objects.map(|LayerObjects { number, printed, .. }| {
+            [Label::LayerStart(number, printed), Label::LayerStop(number, printed)].map(Command::Label)
+        });
+        self.commands.extend(around.map(|[start, _]| start));
         self.mark(Mark::Picture);
+        self.commands.extend(around.map(|[_, stop]| stop));
         // The camera may need the nozzle elsewhere.
         self.now.known = false;
     }
@@ -661,9 +680,31 @@ impl<'a> Printer<'a> {
         self.commands.push(Command::Mark(mark));
     }
 
-    /// What `_do_export()` moves after the last layer.
-    pub fn finish(&mut self) {
+    /// What `_do_export()` moves after the last layer, and that no object is left to skip.
+    pub fn finish(&mut self, objects: Option<Objects>) {
         self.retract(Lift::Spiral, true);
+        self.change_labels();
+        let none = objects.map(|objects| Command::Label(Label::Remaining(objects.none())));
+        self.commands.extend(none);
+    }
+
+    /// An object of `process_layer()` at its place on the plate, whose paths `print` adds. It
+    /// has no label without them.
+    pub fn object(&mut self, id: u32, label: Option<Objects>, shift: Point, print: impl FnOnce(&mut Self)) {
+        self.commands.push(Command::Object(id));
+        self.label = label;
+        self.set_origin(shift);
+        print(self);
+        if self.label.take().is_none() {
+            self.now.labelled = label;
+        }
+    }
+
+    /// `add_object_change_labels()`
+    fn change_labels(&mut self) {
+        let stop = self.now.labelled.take().map(Label::Stop);
+        let start = self.label.take().map(Label::Start);
+        self.commands.extend([stop, start].into_iter().flatten().map(Command::Label));
     }
 
     /// Paths of a stroke after the move to its start. `speed` is in mm/s, `filament` in mm
@@ -693,6 +734,7 @@ impl<'a> Printer<'a> {
             self.travel_to(first, path.role, inside);
             self.now.layer_changed = false;
         }
+        self.change_labels();
         self.unlift();
         self.unretract();
         self.now.next_acceleration = self.path_acceleration(path);
@@ -817,6 +859,7 @@ impl<'a> Printer<'a> {
         let outer = matches!(role, Role::ExternalPerimeter | Role::OverhangPerimeter);
         let short = outer && !self.now.first_layer && unscale(travel.length()) < self.settings.min_travel;
         let [x, y] = self.place(point);
+        self.change_labels();
         self.travel([x, y, self.now.layer_z], short);
         self.now.last = point;
     }
