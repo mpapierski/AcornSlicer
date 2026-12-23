@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+mod behind;
 mod layers;
+pub use behind::Behind;
 pub use layers::{Boundary, LayerId, LayerPort, LayerSchedule, LayerStack, Window, WindowSpec};
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -163,24 +165,24 @@ impl Node {
         Address { node: self.id, layer }
     }
 
-    /// The immediate inputs of one run, each with the layer that it reads, or None for all.
+    /// The immediate inputs of one run, each with the layers that it reads, or None for all.
     /// No schedule has more layers than `count`.
-    fn reads(&self, layer: Option<LayerId>, count: usize) -> Vec<(&Self, Option<LayerId>)> {
-        let layers: Vec<_> = match (self.dependency, layer) {
-            (Dependency::SameLayer | Dependency::Shared, _) => vec![layer],
-            (Dependency::At(id), _) => vec![Some(id)],
-            (Dependency::Scan, Some(id)) => (0..=id.0).map(|i| Some(LayerId(i))).collect(),
-            (Dependency::Window(spec), Some(id)) => {
-                spec.inputs(id, count).map(|i| Some(LayerId(i))).collect()
-            }
-            _ => vec![None],
+    fn reads(
+        &self,
+        layer: Option<LayerId>,
+        count: usize,
+    ) -> impl Iterator<Item = (&Self, Option<Range<usize>>)> {
+        let one = |id: LayerId| id.0..id.0 + 1;
+        let layers = match (self.dependency, layer) {
+            (Dependency::SameLayer | Dependency::Shared, _) => layer.map(one),
+            (Dependency::At(id), _) => Some(one(id)),
+            (Dependency::Scan, Some(id)) => Some(0..id.0 + 1),
+            (Dependency::Window(spec), Some(id)) => Some(spec.inputs(id, count)),
+            _ => None,
         };
         let shared = self.dependency == Dependency::Shared;
-        let of = |(i, input)| {
-            let layers = if shared && i > 0 { vec![None] } else { layers.clone() };
-            layers.into_iter().map(move |layer| (input, layer))
-        };
-        self.inputs.iter().map(|input| &**input).enumerate().flat_map(of).collect()
+        let of = move |i| if shared && i > 0 { None } else { layers.clone() };
+        self.inputs.iter().enumerate().map(move |(i, input)| (&**input, of(i)))
     }
 }
 
@@ -436,6 +438,20 @@ struct Visited {
     count: usize,
 }
 
+/// A layer of a node, or all of it.
+type Place<'a> = (&'a Node, Option<LayerId>);
+
+/// What stands behind a read.
+enum Origin<'a> {
+    Run(Address),
+    /// The node has no run for all layers, only for each of these.
+    Layers(&'a [LayerId]),
+    /// A projection.
+    Inputs,
+    /// Nobody asked for it. An object can have fewer layers than another.
+    Nothing,
+}
+
 impl<T> Evaluation<T> {
     pub fn stage_stats(&self) -> impl Iterator<Item = &StageStats> {
         self.stats.values()
@@ -461,27 +477,49 @@ impl<T> Evaluation<T> {
         })
     }
 
+    fn origin(&self, node: &Node, layer: Option<LayerId>) -> Origin<'_> {
+        let (address, whole) = (node.address(layer), node.address(None));
+        if self.events.contains_key(&address) {
+            Origin::Run(address)
+        } else if self.layers.contains_key(&address) {
+            Origin::Inputs
+        } else if self.events.contains_key(&whole) {
+            Origin::Run(whole)
+        } else if let (None, Some(layers)) = (layer, self.visited().layers.get(&node.id)) {
+            Origin::Layers(layers)
+        } else if self.outputs.contains_key(&node.id) {
+            Origin::Inputs
+        } else {
+            Origin::Nothing
+        }
+    }
+
     /// The runs of stages whose outputs a run of this node reads. Projections have no runs of
     /// their own, so those behind them count. What reads the heights of layers counts as
-    /// reading the layers.
+    /// reading the layers. `Behind` goes the same ways, but only once for many runs.
     pub fn sources(&self, node: &Node, layer: Option<LayerId>) -> Vec<Address> {
-        let Visited { layers, count } = self.visited();
-        let (mut out, mut seen) = (Vec::new(), HashSet::new());
-        let mut open = node.reads(layer, *count);
-        while let Some((node, layer)) = open.pop() {
-            let whole = node.address(None);
-            let address = if self.events.contains_key(&whole) { whole } else { node.address(layer) };
-            if !seen.insert(address) {
+        fn open<'a>(node: &'a Node, layer: Option<LayerId>, count: usize, all: &mut Vec<Place<'a>>) {
+            for (input, layers) in node.reads(layer, count) {
+                match layers {
+                    Some(layers) => all.extend(layers.map(|i| (input, Some(LayerId(i))))),
+                    None => all.push((input, None)),
+                }
+            }
+        }
+        let count = self.visited().count;
+        let (mut out, mut seen, mut places) = (Vec::new(), HashSet::new(), Vec::new());
+        open(node, layer, count, &mut places);
+        while let Some((node, layer)) = places.pop() {
+            let place = node.address(layer);
+            if !seen.insert(place) {
                 continue;
             }
-            if self.events.contains_key(&address) {
-                out.push(address);
-            } else if let (None, Some(layers)) = (layer, layers.get(&node.id)) {
-                open.extend(layers.iter().map(|&layer| (node, Some(layer))));
-            } else if self.layers.contains_key(&address) || self.outputs.contains_key(&node.id) {
-                open.extend(node.reads(layer, *count));
+            match self.origin(node, layer) {
+                Origin::Run(run) if run == place || seen.insert(run) => out.push(run),
+                Origin::Layers(layers) => places.extend(layers.iter().map(|&id| (node, Some(id)))),
+                Origin::Inputs => open(node, layer, count, &mut places),
+                Origin::Run(_) | Origin::Nothing => {}
             }
-            // Nobody asked for the rest. An object can have fewer layers than another.
         }
         out
     }

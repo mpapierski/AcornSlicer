@@ -24,7 +24,8 @@ use exceptions::{WIDTHS, may_repeat};
 use mesh::{Mesh, ObjectId, Plate};
 use profiles::Resolved;
 use slicer::{
-    Action, Branch, Event, Fingerprint, LayerId, Node, OptionKey, Plan, PrintOptions, Report, Slicer,
+    Action, Address, Behind, Branch, Event, Fingerprint, LayerId, Node, OptionKey, Plan, PrintOptions,
+    Report, Slicer,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
@@ -133,25 +134,32 @@ impl Trace {
     }
 
     /// The runs that gave another output than before.
-    fn new_outputs(&self, before: &Self) -> HashSet<(u64, Option<LayerId>)> {
+    fn new_outputs(&self, before: &Self) -> HashSet<Address> {
         let new = |(place, event): &(&Place, &Event)| {
             before.stages.get(place).is_none_or(|old| old.output != event.output)
         };
-        let run = |(place, event): (&Place, &Event)| (event.node.id, place.2.map(LayerId));
+        let run = |(place, event): (&Place, &Event)| event.node.address(place.2.map(LayerId));
         self.stages.iter().filter(new).map(run).collect()
+    }
+
+    /// Whether a stage before a run gave another output than before.
+    fn fed<'a>(&'a self, new: &'a HashSet<Address>) -> impl FnMut(&Place, &Event) -> bool + 'a {
+        let mut behind = Behind::new(&self.report.run, |any, other| *any |= other);
+        move |place, event| {
+            let layer = place.2.map(LayerId);
+            behind.sources(&event.node, layer, &|_, run| new.contains(&run))
+        }
     }
 
     /// Runs that gave what they gave before, by their cause: another output of a stage before
     /// them, or else settings.
     fn needless(&self, before: &Self) -> [Vec<&Place>; 2] {
         let new = self.new_outputs(before);
+        let mut fed = self.fed(&new);
         let mut out = [Vec::new(), Vec::new()];
         for (place, event) in self.ran() {
-            let layer = place.2.map(LayerId);
-            if !new.contains(&(event.node.id, layer)) {
-                let sources = self.report.run.sources(&event.node, layer);
-                let fed = sources.iter().any(|run| new.contains(&(run.node, run.layer)));
-                let settings = !fed || before.stages[place].input == event.input;
+            if !new.contains(&event.node.address(place.2.map(LayerId))) {
+                let settings = !fed(place, event) || before.stages[place].input == event.input;
                 out[usize::from(settings)].push(place);
             }
         }
@@ -167,9 +175,9 @@ impl Trace {
             let read = |layer: usize| plan.setting_inputs(node, LayerId(layer)).numeric.contains(&key);
             place.2.map_or_else(|| names(plan, node, key), |layer| read(layer.min(1)))
         };
+        let mut fed = self.fed(&new);
         let silent = |&(place, event): &(&Place, &Event)| {
-            let sources = self.report.run.sources(&event.node, place.2.map(LayerId));
-            !sources.iter().any(|run| new.contains(&(run.node, run.layer)))
+            !fed(place, event)
                 && before.stages.contains_key(place)
                 && !named(self, place)
                 && !named(before, place)

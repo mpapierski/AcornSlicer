@@ -5,7 +5,9 @@
 use super::exceptions::may_repeat;
 use super::{plate_with, standard, x1_carbon};
 use mesh::{Mesh, Plate, SliceSettings};
-use slicer::{Action, Address, Event, Fingerprint, LayerId, OptionKey, PrintOptions, Report, Slicer};
+use slicer::{
+    Action, Address, Behind, Event, Fingerprint, LayerId, OptionKey, PrintOptions, Report, Slicer,
+};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::AtomicBool;
 
@@ -91,9 +93,10 @@ fn undeclared(before: &Report, now: &Report, key: OptionKey) -> BTreeSet<&'stati
         let read = |layer| r.plan.setting_inputs(&event.node, LayerId(layer)).numeric.contains(&key);
         layer.map_or_else(|| read(0) || read(1), |layer| read(layer.0.min(1)))
     };
-    let silent = |place: &Place, event: &Event| {
+    let mut fed = fed(now, &new);
+    let mut silent = |place: &Place, event: &Event| {
         event.action != Action::Reused
-            && !now.run.sources(&event.node, place.2).iter().any(|run| new.contains(run))
+            && !fed(event, place.2)
             && old.get(place).is_some_and(|o| !named(before, o, place.2) && !named(now, event, place.2))
     };
     runs.iter().filter(|&(p, e)| silent(p, e)).map(|(p, _)| p.0).collect()
@@ -105,14 +108,23 @@ fn new_outputs(old: &BTreeMap<Place, &Event>, runs: &BTreeMap<Place, &Event>) ->
     runs.iter().filter(|(p, e)| !same(p, e)).map(|(p, e)| e.node.address(p.2)).collect()
 }
 
+/// Whether a stage before a run gave another output than before.
+fn fed<'a>(
+    now: &'a Report,
+    new: &'a HashSet<Address>,
+) -> impl FnMut(&Event, Option<LayerId>) -> bool + 'a {
+    let mut behind = Behind::new(&now.run, |any, other| *any |= other);
+    move |event, layer| behind.sources(&event.node, layer, &|_, run| new.contains(&run))
+}
+
 /// Runs with the same output as before that only a setting can have caused.
 fn repeated<'a>(before: &'a Report, now: &'a Report) -> Vec<(Place, &'a Event)> {
     let (old, runs) = (places(before), places(now));
     let same = |place: &Place, event: &Event| old.get(place).is_some_and(|o| o.output == event.output);
     let new = new_outputs(&old, &runs);
-    let by_settings = |place: &Place, event: &Event| {
-        let fed = now.run.sources(&event.node, place.2).iter().any(|run| new.contains(run));
-        !fed || old[place].input == event.input
+    let mut fed = fed(now, &new);
+    let mut by_settings = |place: &Place, event: &Event| {
+        !fed(event, place.2) || old[place].input == event.input
     };
     let again = |place: &Place, event: &Event| event.action != Action::Reused && same(place, event);
     let runs = runs.iter().filter(|&(p, e)| again(p, e) && by_settings(p, e));

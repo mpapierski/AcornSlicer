@@ -1,7 +1,9 @@
 use pipeline::{
-    Action, Artifact, Boundary, Dependency, Engine, LayerId, LayerPort, LayerSchedule, LayerStack, Port,
-    Result, Stage, Window, WindowSpec,
+    Action, Address, Artifact, Behind, Boundary, Dependency, Engine, Evaluation, LayerId, LayerPort,
+    LayerSchedule, LayerStack, Port, Result, Stage, Window, WindowSpec,
 };
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -181,6 +183,75 @@ impl Stage for Add {
     fn bytes(_: &i32) -> usize {
         4
     }
+}
+
+type Both = (Artifact<LayerStack<i32>>, Artifact<Vec<Artifact<i32>>>);
+
+/// Stages that read others layer by layer, up to a layer, around it and as a whole.
+fn many_ways_to_read(layers: usize) -> Evaluation<Both> {
+    let doubles = data(std::iter::repeat_n(1, layers), 200).map(Double);
+    let first = doubles.context("First", |_, id| i32::from(id.0 == 0));
+    let placed = doubles.zip(&first).derive("Placed", |(n, first)| **n + **first).map(Double);
+    let below = placed.scan(Artifact::new(0), RunningSum, |v| &v.sum).select("Sum", |v| &v.sum);
+    let above = below.window(0..=i32::MAX, Boundary::Empty).unwrap().map(Sum);
+    let near = above.map_first_only(Double).window(-1..=2, Boundary::Empty).unwrap().map(Sum);
+    let total = near.all().derive("Total", |all| all.iter().map(|n| **n / 9).sum::<i32>()).then(Double);
+    let top = near.at(LayerId(layers - 1)).zip(&total).derive("Top", |(a, b)| **a / 9 + **b / 9);
+    let layers = near.zip_shared(&top).derive("Shared", |(n, top)| **n / 9 + **top / 9).map(Double);
+    let list = doubles.all().derive("List", |all| all.to_vec());
+    let steps = list.scan_items(0, Add, |sum| *sum).map_items(Double);
+    Engine::new(1 << 24).evaluate(&layers.all().zip(&steps), &ACTIVE).unwrap()
+}
+
+type Runs = HashSet<Address>;
+
+#[test]
+fn behind_joins_the_answers_of_all_sources() {
+    let run = many_ways_to_read(37);
+    let join = |all: &mut Runs, other: &Runs| all.extend(other);
+    let (mut near, mut far) = (Behind::new(&run, join), Behind::new(&run, join));
+    for (&at, event) in &run.events {
+        let sources = run.sources(&event.node, at.layer).into_iter().collect::<Runs>();
+        assert_eq!(near.sources(&event.node, at.layer, &|_, source| [source].into()), sources, "{at:?}");
+        // The answer of a run can depend on the runs behind it.
+        let (mut all, mut open) = (Runs::from([at]), vec![at]);
+        while let Some(at) = open.pop() {
+            let sources = run.sources(&run.events[&at].node, at.layer);
+            open.extend(sources.into_iter().filter(|&source| all.insert(source)));
+        }
+        assert_eq!(far.run(at, &|far, at| with_all_behind(&run, far, at)), all, "{at:?}");
+    }
+}
+
+fn with_all_behind(run: &Evaluation<Both>, behind: &mut Behind<Both, Runs>, at: Address) -> Runs {
+    let ask = |behind: &mut Behind<_, _>, at| with_all_behind(run, behind, at);
+    let mut all = behind.sources(&run.events[&at].node, at.layer, &ask);
+    all.insert(at);
+    all
+}
+
+/// Four times as many layers make all lists of sources together 16 times as long.
+#[test]
+fn work_behind_all_runs_follows_the_number_of_layers() {
+    thread_local!(static JOINS: Cell<usize> = const { Cell::new(0) });
+    let work = |layers| {
+        let run = many_ways_to_read(layers);
+        let mut behind = Behind::new(&run, |any: &mut bool, other| {
+            JOINS.set(JOINS.get() + 1);
+            *any |= other;
+        });
+        JOINS.set(0);
+        let mut listed = 0;
+        for (at, event) in &run.events {
+            let sources = run.sources(&event.node, at.layer).len();
+            assert_eq!(behind.sources(&event.node, at.layer, &|_, _| true), sources > 0);
+            listed += sources;
+        }
+        (JOINS.get(), listed)
+    };
+    let (few, many) = (work(100), work(400));
+    assert!(many.1 > 14 * few.1, "{few:?} {many:?}");
+    assert!(many.0 < 5 * few.0, "{few:?} {many:?}");
 }
 
 #[test]

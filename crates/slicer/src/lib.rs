@@ -106,7 +106,8 @@ mod stages;
 pub use geometry::{Point, Ring, Segment, area_mm2};
 use mesh::{LayerSpan, ObjectId, Plate, SliceSettings};
 pub use pipeline::{
-    Action, Address, Dependency, Event, Fingerprint, LayerId, LayerPort, LayerSchedule, LayerStack, Node, StageStats,
+    Action, Address, Behind, Dependency, Event, Fingerprint, LayerId, LayerPort, LayerSchedule, LayerStack, Node,
+    StageStats,
 };
 use pipeline::{Artifact, Evaluation, Port, Result, Stage};
 pub use skin::FillAreas;
