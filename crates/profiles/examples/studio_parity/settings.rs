@@ -27,8 +27,11 @@ const EDITS: &str = include_str!("settings.txt");
 const INFILL: [&str; 2] = ["sparse_infill_pattern", "infill_direction"];
 /// Before the reasons why there is no listing of ours.
 const REFUSED: &str = "refused: ";
-/// Before the reasons why there is no listing of Studio's.
+/// Before the reasons why Studio does not print something.
 const UNPRINTABLE: &str = "Studio · ";
+/// Before what the reference program says when it ends with an error of its own or Studio's.
+const PROGRAM: &str = "studio-oracle: ";
+const UNREADABLE: &str = "the configuration block";
 
 /// The settings of a material that go before those of the printer.
 const OVERRIDES: [&str; 15] = [
@@ -430,8 +433,15 @@ impl Sweep<'_> {
         }
         let run = run.output().map_err(|e| format!("{} · {e}", self.studio.display()))?;
         if !run.status.success() {
-            let error = String::from_utf8_lossy(&run.stderr).lines().last().unwrap_or_default().to_owned();
-            return Err(format!("{UNPRINTABLE}{error}"));
+            let text = String::from_utf8_lossy(&run.stderr);
+            let error = text.lines().last().unwrap_or_default();
+            // It says why with status 1. Everything else is a crash or a wrong call, like settings
+            // that it cannot read.
+            let refuses = |why: &&str| run.status.code() == Some(1) && !why.starts_with(UNREADABLE);
+            return Err(match error.strip_prefix(PROGRAM).filter(refuses) {
+                Some(reason) => format!("{UNPRINTABLE}{reason}"),
+                None => format!("{} · {} · {error}", self.studio.display(), run.status),
+            });
         }
         let listing = String::from_utf8(read(gcode)?).map_err(|e| e.to_string())?;
         fs::remove_file(gcode).map_err(|e| e.to_string())?;
@@ -477,23 +487,32 @@ impl Sweep<'_> {
         }
         let results = results.into_inner().unwrap();
         let unprintable = |problems: &[String]| problems.iter().any(|p| p.starts_with(UNPRINTABLE));
-        let [mut equal, mut refused] = [0; 2];
+        let [mut equal, mut refused, mut unknown] = [0; 3];
         for (v, variation) in variations.iter().enumerate() {
             let bad: Vec<_> = (0..beds.len())
                 .map(|p| (p, &results[&(v, p)]))
                 .filter(|(_, r)| !r.is_empty() && !unprintable(r))
                 .collect();
-            equal += usize::from(bad.is_empty());
+            // A setting that Studio refuses on every plate says nothing about ours.
+            let none = (0..beds.len()).all(|p| unprintable(&results[&(v, p)]));
+            unknown += usize::from(none);
+            equal += usize::from(bad.is_empty() && !none);
             refused += usize::from(bad.iter().any(|(_, r)| r[0].starts_with(REFUSED)));
             for (p, problems) in &bad {
                 println!("{v:03}-{p} {} · {} · {}", variation.name, beds[*p].name, problems.join(" · "));
             }
         }
-        println!("{equal} of {} settings equal Bambu Studio byte for byte, with {} plates each; our checks refuse {refused}", variations.len(), beds.len());
-        let without = results.values().filter(|r| unprintable(r)).count();
-        if without > 0 {
-            println!("Not compared: {without} prints that Bambu Studio refuses");
+        let compared = variations.len() - unknown;
+        println!("{equal} of {compared} settings equal Bambu Studio byte for byte, with {} plates each; our checks refuse {refused}", beds.len());
+        let mut reasons = BTreeMap::<_, usize>::new();
+        for problem in results.values().flatten().filter(|p| p.starts_with(UNPRINTABLE)) {
+            *reasons.entry(&problem[UNPRINTABLE.len()..]).or_default() += 1;
         }
-        if equal == variations.len() { Ok(()) } else { Err("Some settings do not match".into()) }
+        if !reasons.is_empty() {
+            let prints: usize = reasons.values().sum();
+            println!("Bambu Studio refuses {prints} prints, and {unknown} settings on every plate:");
+            reasons.iter().for_each(|(reason, prints)| println!("  {prints} × {reason}"));
+        }
+        if equal == compared && equal > 0 { Ok(()) } else { Err("Some settings do not match".into()) }
     }
 }
