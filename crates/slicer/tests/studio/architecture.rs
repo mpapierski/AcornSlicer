@@ -223,6 +223,16 @@ fn an_edit_without_top_layers_equals_a_cold_slice() {
     edit_every_setting(&[(OptionKey::TopLayers, 0.)]);
 }
 
+#[test]
+fn an_edit_without_hops_equals_a_cold_slice() {
+    edit_every_setting(&[(OptionKey::HopHeight, 0.)]);
+}
+
+#[test]
+fn an_edit_without_a_default_acceleration_equals_a_cold_slice() {
+    edit_every_setting(&[(OptionKey::DefaultAccel, 0.)]);
+}
+
 /// Where stages with this name ran.
 fn runs(r: &Report, name: &str) -> Vec<Option<LayerId>> {
     let all: Vec<_> = r.run.events.iter().filter(|(_, event)| event.node.name == name).collect();

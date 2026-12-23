@@ -1,7 +1,7 @@
 //! The listing of a print with Studio's moves on an X1 Carbon: `GCode::_do_export()` around the
 //! layers, whose text is ready. Only the places of the printer's procedures and of the job's
 //! events are empty in it, so that no layer is written again for either of them.
-use super::{Dialect, Emit, Frame, Gcode, VendorMotion, ViewerTags};
+use super::{Dialect, Emit, Firmware, Frame, Gcode, VendorMotion, ViewerTags};
 use crate::native::{Blown, Paced, Script};
 use crate::procedures::{ComposedJob, Expansion, HookKind, Part, ScheduledCall};
 use crate::{AccelerationPlan, AxisLimits, ControllerLimits, Heater, JobAction, JobEvent};
@@ -23,7 +23,7 @@ pub(crate) struct Written {
 
 #[derive(Hash)]
 pub(crate) struct Listing {
-    pub emit: Emit,
+    pub firmware: Firmware,
     /// The part fan before the first layer.
     pub first_fan: Option<u32>,
     pub controller: Option<(ControllerLimits, AxisLimits)>,
@@ -49,9 +49,9 @@ impl Stage for Listing {
         let parts = &composed.parts;
         let Self { first_fan, controller, .. } = *self;
         let vendor = VendorMotion { parts, rates, viewer, progress: &[], first_fan, controller };
-        code.diagnostics = self.emit.validate(events);
+        code.diagnostics = self.firmware.validate(events);
         code.diagnostics.extend(vendor.validate(written.script.fastest_filament()));
-        if self.emit.firmware.dialect != Dialect::Marlin {
+        if self.firmware.dialect != Dialect::Marlin {
             code.diagnostics.push(super::MARLIN_ONLY.into());
         }
         code.diagnostics.extend(parts.iter().find_map(moves_nozzle));

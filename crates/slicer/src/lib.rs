@@ -2123,11 +2123,9 @@ impl Slicer {
                 if planning.hop.height_um > 0 {
                     keys.extend([HopAbove, HopBelow, BedWidth, BedDepth]);
                 }
+                keys.extend([DefaultAccel, TravelAccel, FirstTravelAccel, ShortTravelAccel]);
                 if planning.acceleration.default > 0 {
-                    keys.extend([
-                        DefaultAccel, FirstAccel, InnerAccel, OuterAccel, TopAccel, SparseAccel,
-                        TravelAccel, FirstTravelAccel, ShortTravelAccel,
-                    ]);
+                    keys.extend([FirstAccel, InnerAccel, OuterAccel, TopAccel, SparseAccel]);
                 }
                 if planning.reduce_infill_retraction {
                     keys.extend([InnerWidth, Infill]);

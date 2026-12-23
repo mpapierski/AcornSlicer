@@ -403,7 +403,7 @@ const LIMITS: [OptionKey; 6] = [
 /// What a listing with the printer's procedures reads: the lines before them set the fan and,
 /// with limits for the controller, those of the axes.
 fn listing_keys(controller: bool) -> Vec<OptionKey> {
-    let mut keys = vec![OptionKey::FirstFanLayers, OptionKey::FirstFan, OptionKey::MaxFlow];
+    let mut keys = vec![OptionKey::FirstFanLayers, OptionKey::FirstFan];
     if controller {
         keys.extend(LIMITS);
     }
@@ -480,8 +480,9 @@ impl Plan {
         let mut time = None;
         let progress = if let Some(written) = &self.written {
             let frame = written.lines.zip(&tags.zip(&rates));
+            let firmware = emit.firmware;
             let listing =
-                events.zip(&compose).zip(&frame).then(gcode::Listing { emit, first_fan, controller });
+                events.zip(&compose).zip(&frame).then(gcode::Listing { firmware, first_fan, controller });
             self.reads.bind(&listing.node, listing_keys(controller.is_some()));
             // Studio reads the finished listing, with all of its procedures.
             if let Some((controller, axes)) = controller {
@@ -490,7 +491,7 @@ impl Plan {
                     axes,
                     procedures: profile.procedures,
                     first_layer_um: written.first_layer_um,
-                    tool_offset_um: emit.firmware.tool_offset_um,
+                    tool_offset_um: firmware.tool_offset_um,
                 });
                 self.reads.bind(&read.node, LIMITS);
                 self.reads.also(&read.node, &[OptionKey::FirstLayerHeight]);
@@ -513,7 +514,9 @@ impl Plan {
                 .zip(&compose)
                 .zip(&mapping.zip(&rates).zip(&tags.zip(&progress)))
                 .then(gcode::EmitComposed { emit, first_fan, controller });
-            self.reads.bind(&self.gcode.node, listing_keys(controller.is_some()));
+            let mut keys = listing_keys(controller.is_some());
+            keys.push(OptionKey::MaxFlow);
+            self.reads.bind(&self.gcode.node, keys);
             progress
         };
         let layout = viewer.as_ref().map(|_| crate::layout::attach(&self));

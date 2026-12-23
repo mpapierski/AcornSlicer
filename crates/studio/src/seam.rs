@@ -103,6 +103,39 @@ impl Hash for LayerSeams {
     }
 }
 
+/// Where the loops of a layer start: what is left of `LayerSeams` when all seams are chosen.
+#[derive(Clone)]
+pub struct Seams {
+    walls: Vec<Chosen>,
+    /// For each candidate, the index of its wall.
+    wall_of: Vec<usize>,
+    /// `slice_z`
+    z: f32,
+    /// The positions of the candidates.
+    tree: PointTree,
+}
+
+/// The seam of a wall.
+#[derive(Clone, Copy)]
+struct Chosen {
+    seam: usize,
+    /// The candidates of the wall before and after it.
+    around: [usize; 2],
+    angle: f32,
+    /// Where it is aligned with the layers around, or its own position.
+    position: Point3,
+}
+
+impl Hash for Seams {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        (self.walls.len(), &self.wall_of, self.z.to_bits()).hash(h);
+        for wall in &self.walls {
+            (wall.seam, wall.around, wall.angle.to_bits(), wall.position.map(f32::to_bits)).hash(h);
+        }
+        self.tree.points().iter().for_each(|p| p.map(f32::to_bits).hash(h));
+    }
+}
+
 /// What the placement needs to know of a layer.
 #[derive(Clone, Copy)]
 pub struct Layer<'a> {
@@ -194,37 +227,67 @@ impl LayerSeams {
         }
     }
 
+    /// The seams, without what they were chosen by.
+    pub fn chosen(self) -> Seams {
+        let chosen = |wall: &Wall| {
+            let last = wall.end - 1;
+            let before = if wall.seam == wall.start { last } else { wall.seam - 1 };
+            let after = if wall.seam == last { wall.start } else { wall.seam + 1 };
+            let corner = &self.candidates[wall.seam];
+            Chosen {
+                seam: wall.seam,
+                around: [before, after],
+                angle: corner.angle,
+                position: wall.aligned.unwrap_or(corner.position),
+            }
+        };
+        Seams {
+            walls: self.walls.iter().map(chosen).collect(),
+            wall_of: self.candidates.iter().map(|c| c.wall).collect(),
+            z: self.z,
+            tree: self.tree,
+        }
+    }
+}
+
+impl Seams {
+    /// How many candidates there are.
+    pub fn len(&self) -> usize {
+        self.wall_of.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.wall_of.is_empty()
+    }
+
     /// `place_seam()`: starts a counterclockwise loop at the seam of its outer wall.
     pub fn place(&self, l: &mut Loop) {
         let Some(first) = l.paths.first() else { return };
         let start = first.first_point();
         let role = first.role;
         let [x, y] = [start.x, start.y].map(unscaled);
-        let wall = &self.walls[self.candidates[self.tree.closest([x, y, self.z])].wall];
-        let corner = &self.candidates[wall.seam];
-        let position = wall.aligned.unwrap_or(corner.position);
+        let points = self.tree.points();
+        let wall = &self.walls[self.wall_of[self.tree.closest([x, y, self.z])]];
+        let (corner, position) = (points[wall.seam], wall.position);
         let point = |x: f64, y: f64| Point { x: wrapped(scale(x)), y: wrapped(scale(y)) };
         let mut seam = point(position[0].into(), position[1].into());
-        let offset = sub(position, corner.position);
-        if role == Role::Perimeter && dot(offset, offset) < 4. && f64::from(corner.angle) < -EPSILON {
+        let offset = sub(position, corner);
+        if role == Role::Perimeter && dot(offset, offset) < 4. && f64::from(wall.angle) < -EPSILON {
             // Into the corner, not to the closest point of a side.
-            let last = wall.end - 1;
-            let before = if wall.seam == wall.start { last } else { wall.seam - 1 };
-            let after = if wall.seam == last { wall.start } else { wall.seam + 1 };
             let from = |i: usize| {
-                let [x, y, _] = sub(corner.position, self.candidates[i].position);
+                let [x, y, _] = sub(corner, points[i]);
                 let squared = x * x + y * y;
                 if squared > 0. { [x, y].map(|v| v / squared.sqrt()) } else { [x, y] }
             };
-            let (a, b) = (from(before), from(after));
+            let [a, b] = wall.around.map(from);
             let middle = [0, 1].map(|i| (a[i] + b[i]) * 0.5);
             let (_, _, foot) = l.closest(seam, true);
             let away = (seam - foot).cast();
             let depth = Vec2d::new(unscale(away.x), unscale(away.y)).norm() as f32;
-            let factor = (-corner.angle / 2.).cos();
+            let factor = (-wall.angle / 2.).cos();
             #[allow(clippy::approx_constant)] // As in Studio.
             let overshoot = (1.4142 * f64::from(depth) / f64::from(factor)) as f32;
-            let [x, y] = [0, 1].map(|i| corner.position[i] + overshoot * middle[i]);
+            let [x, y] = [0, 1].map(|i| corner[i] + overshoot * middle[i]);
             seam = point(x.into(), y.into());
         }
         if !l.split_at_vertex(seam, scale(0.0015)) {
@@ -403,6 +466,28 @@ fn without_spikes(ring: &[Point]) -> Vec<Point> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The order of a print depends on where seams are, not on how they were found.
+    #[test]
+    fn chosen_seams_do_not_keep_their_scores() {
+        use crate::extrusion::Path;
+        use clipper6::Polyline;
+        use std::hash::DefaultHasher;
+        fn hash(value: &impl Hash) -> u64 {
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
+        }
+        let side = 1_000_000;
+        let corners = [(0, 0), (side, 0), (side, side), (0, side), (0, 0)];
+        let points = corners.map(|(x, y)| Point { x, y }).into();
+        let wall = Path::new(Role::ExternalPerimeter, Polyline { points }, 0.08, 0.42, 0.2);
+        let walls = [Collection { entities: vec![Entity::Path(wall)], no_sort: false }];
+        let layer = Layer { walls: &walls, slice_z: 0.1, width: 0.42, nozzle: 0.4 };
+        let [seen, hidden] = [1., 0.].map(|visibility| LayerSeams::new(&layer, |_| visibility));
+        assert_ne!(hash(&seen), hash(&hidden));
+        assert_eq!(hash(&seen.chosen()), hash(&hidden.chosen()));
+    }
 
     #[test]
     fn points_too_far_away_wrap_around() {

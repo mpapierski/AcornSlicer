@@ -20,6 +20,18 @@ pub struct AccelerationSettings {
     pub short_travel: u32,
 }
 
+impl AccelerationSettings {
+    /// Those that count in Studio's order, for the key of a stage: without a default to go back
+    /// to, paths do not have their own.
+    pub(crate) fn effective(self) -> Self {
+        let Self { travel, first_travel, short_travel, .. } = self;
+        match self.default {
+            0 => Self { travel, first_travel, short_travel, ..Self::default() },
+            _ => self,
+        }
+    }
+}
+
 /// The X1C legacy Marlin profile uses the printing maximum for both P
 /// and T. Keep the preset's physical XYZ ceilings separate from overrides.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]

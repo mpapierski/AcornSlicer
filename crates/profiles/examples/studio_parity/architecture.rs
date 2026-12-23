@@ -65,11 +65,13 @@ const EDITS: [(OptionKey, f32); 21] = [
 ];
 
 /// Configurations that `--every-setting` starts from, as edits of the standard one.
-const STARTS: [(&str, &[(OptionKey, f32)]); 4] = [
+const STARTS: [(&str, &[(OptionKey, f32)]); 6] = [
     ("Standard", &[]),
     ("No infill", &[(OptionKey::Infill, 0.)]),
     ("Gyroids at 45°", &[(OptionKey::SparsePattern, 2.), (OptionKey::InfillDirection, 45.)]),
     ("No top layers", &[(OptionKey::TopLayers, 0.)]),
+    ("No hops", &[(OptionKey::HopHeight, 0.)]),
+    ("No default acceleration", &[(OptionKey::DefaultAccel, 0.)]),
 ];
 
 /// One use of a stage: its name, which of the plan's stages with that name it is, and the layer.

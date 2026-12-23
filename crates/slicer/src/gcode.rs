@@ -43,6 +43,60 @@ pub struct Firmware {
     /// probing and plate metadata stay in their original coordinate frames.
     pub tool_offset_um: [i64; 2],
 }
+impl Firmware {
+    /// What of a job it cannot do.
+    fn validate(&self, events: &[JobEvent]) -> Vec<String> {
+        let mut issues = vec![];
+        let f = self;
+        if f.dialect == Dialect::Unsupported {
+            issues.push("No emitter for this firmware dialect".into());
+        }
+        if !f.relative_e {
+            issues.push("The emitter requires relative extrusion".into());
+        }
+        if !f.heated_bed
+            && events.iter().any(|e| {
+                matches!(
+                    e.action,
+                    JobAction::Temperature {
+                        heater: Heater::Bed,
+                        celsius: 1..,
+                        ..
+                    }
+                )
+            })
+        {
+            issues.push("This job requests a heated bed".into());
+        }
+        if !f.part_fan
+            && events
+                .iter()
+                .any(|e| matches!(e.action, JobAction::Fan { percent: 1.. }))
+        {
+            issues.push("This job requests a part cooling fan".into());
+        }
+        if (!f.auxiliary_fan_p2 || f.dialect != Dialect::Marlin)
+            && events
+                .iter()
+                .any(|e| matches!(e.action, JobAction::AuxiliaryFan { .. }))
+        {
+            issues.push("Auxiliary cooling requires a configured Marlin P2 channel".into());
+        }
+        if events.iter().any(|e| {
+            matches!(
+                e.action,
+                JobAction::Temperature {
+                    heater: Heater::Nozzle,
+                    celsius: 0,
+                    ..
+                }
+            )
+        }) {
+            issues.push("A positive nozzle target is required".into());
+        }
+        issues
+    }
+}
 impl Default for Firmware {
     fn default() -> Self {
         Self {
@@ -495,57 +549,6 @@ impl Emit {
         }
         Ok(p)
     }
-    fn validate(&self, events: &[JobEvent]) -> Vec<String> {
-        let mut issues = vec![];
-        let f = self.firmware;
-        if f.dialect == Dialect::Unsupported {
-            issues.push("No emitter for this firmware dialect".into());
-        }
-        if !f.relative_e {
-            issues.push("The emitter requires relative extrusion".into());
-        }
-        if !f.heated_bed
-            && events.iter().any(|e| {
-                matches!(
-                    e.action,
-                    JobAction::Temperature {
-                        heater: Heater::Bed,
-                        celsius: 1..,
-                        ..
-                    }
-                )
-            })
-        {
-            issues.push("This job requests a heated bed".into());
-        }
-        if !f.part_fan
-            && events
-                .iter()
-                .any(|e| matches!(e.action, JobAction::Fan { percent: 1.. }))
-        {
-            issues.push("This job requests a part cooling fan".into());
-        }
-        if (!f.auxiliary_fan_p2 || f.dialect != Dialect::Marlin)
-            && events
-                .iter()
-                .any(|e| matches!(e.action, JobAction::AuxiliaryFan { .. }))
-        {
-            issues.push("Auxiliary cooling requires a configured Marlin P2 channel".into());
-        }
-        if events.iter().any(|e| {
-            matches!(
-                e.action,
-                JobAction::Temperature {
-                    heater: Heater::Nozzle,
-                    celsius: 0,
-                    ..
-                }
-            )
-        }) {
-            issues.push("A positive nozzle target is required".into());
-        }
-        issues
-    }
     fn event(
         &self,
         code: &mut Gcode,
@@ -688,7 +691,7 @@ impl Emit {
         if self.max_flow_milli == Some(0) {
             return Err("Maximum volumetric flow must be positive".into());
         }
-        code.diagnostics = self.validate(events);
+        code.diagnostics = self.firmware.validate(events);
         if let Some(vendor) = &vendor {
             let speed = |step: &Command| match *step {
                 Command::Retract { speed_mm_s, .. } | Command::Prime { speed_mm_s, .. } => speed_mm_s,

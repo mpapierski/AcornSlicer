@@ -251,8 +251,8 @@ struct Travel {
     speed_mm_s: Speed,
     /// From the coordinates of the machine to those of the plate, in micrometres.
     nozzle: [i64; 2],
-    /// Corners of the bed for the machine.
-    bed_um: [[i64; 2]; 2],
+    /// Corners of the bed for the machine, if the nozzle hops.
+    bed_um: Option<[[i64; 2]; 2]>,
     /// Travels between fills stay this far from walls or retract.
     wall_distance_um: Option<u32>,
     /// The printer looks at the first layer before it starts the second.
@@ -262,7 +262,7 @@ struct Travel {
 impl Travel {
     fn settings(&self) -> motion::Settings {
         let mm = |um: u32| f64::from(um) / 1000.;
-        let bed = self.bed_um.map(|corner| corner.map(|um| um as f64 / 1000.));
+        let bed = self.bed_um.map(|bed| bed.map(|corner| corner.map(|um| um as f64 / 1000.)));
         let a = self.acceleration;
         motion::Settings {
             nozzle: self.nozzle.map(|um| um as f64 / 1000.),
@@ -282,7 +282,7 @@ impl Travel {
                 HopStrategy::Slope => Some(Lift::Slope),
                 HopStrategy::Spiral => Some(Lift::Spiral),
             },
-            bed: Some(bed),
+            bed,
             wall_distance: self.wall_distance_um.map(mm),
             travel_speed: self.speed_mm_s.mm_s(),
             accelerations: Accelerations {
@@ -789,11 +789,14 @@ impl MotionSource {
                     retraction,
                     wipe: planning.wipe,
                     hop: planning.hop.effective(),
-                    acceleration: planning.acceleration,
+                    acceleration: planning.acceleration.effective(),
                     ceiling: controller.map_or(0, |c| c.print_mm_s2),
                     speed_mm_s: planning.machine.speed.travel_mm_s,
                     nozzle,
-                    bed_um: [firmware.origin_um, std::array::from_fn(|i| firmware.origin_um[i] + bed_um[i])],
+                    bed_um: (planning.hop.height_um > 0).then(|| {
+                        let origin = firmware.origin_um;
+                        [origin, std::array::from_fn(|i| origin[i] + bed_um[i])]
+                    }),
                     wall_distance_um: planning.reduce_infill_retraction.then(|| planning.wall_proximity_um()),
                     scan: controller.is_some() && firmware.scan_first_layer,
                 },

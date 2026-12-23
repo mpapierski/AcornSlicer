@@ -5,7 +5,7 @@ use crate::{Islands, OptionKey};
 use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Node, Port, Result, Stage};
 use std::sync::Arc;
 use studio::Flow;
-use studio::seam::{self, Candidate, LayerSeams, Outline, Visibility};
+use studio::seam::{self, Candidate, LayerSeams, Outline, Seams, Visibility};
 
 /// `SeamPlacer::init()`: how well the parts of the surface are seen from outside.
 #[derive(Hash)]
@@ -61,14 +61,11 @@ impl Stage for Gather {
         Ok(out)
     }
     fn bytes(out: &LayerSeams) -> usize {
-        bytes(out)
+        // The tree holds each position once more.
+        size_of::<LayerSeams>()
+            + out.walls.capacity() * size_of::<seam::Wall>()
+            + out.candidates.capacity() * (size_of::<Candidate>() + 32)
     }
-}
-
-fn bytes(seams: &LayerSeams) -> usize {
-    size_of::<LayerSeams>()
-        + seams.walls.capacity() * size_of::<seam::Wall>()
-        + seams.candidates.capacity() * (size_of::<Candidate>() + 32)
 }
 
 /// `align_seam_points()`
@@ -78,24 +75,26 @@ struct Align;
 impl Stage for Align {
     /// The seams, and how many layers the object has.
     type Input = (Artifact<LayerStack<LayerSeams>>, Artifact<usize>);
-    type Output = LayerStack<LayerSeams>;
+    type Output = LayerStack<Seams>;
     const NAME: &'static str = "Aligned seams";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Along smooth curves through the layers".into()
     }
     fn run(&self, (layers, top): &Self::Input) -> Result<Self::Output> {
         let mut seams: Vec<LayerSeams> = layers.iter().map(|layer| (**layer).clone()).collect();
         seam::align(&mut seams[..**top]);
-        let seams = seams.into_iter().map(Artifact::new).collect();
+        let seams = seams.into_iter().map(|layer| Artifact::new(layer.chosen())).collect();
         LayerStack::new(layers.schedule().clone(), seams)
     }
     fn bytes(out: &Self::Output) -> usize {
-        out.iter().map(|layer| bytes(layer)).sum()
+        // A position, its place in the tree and its wall, or a seam, which has few of them.
+        out.iter().map(|layer| size_of::<Seams>() + layer.len() * 48).sum()
     }
 }
 
 pub(crate) struct SeamBranch {
-    pub aligned: LayerPort<LayerSeams>,
+    pub aligned: LayerPort<Seams>,
     pub stages: Vec<Arc<Node>>,
 }
 

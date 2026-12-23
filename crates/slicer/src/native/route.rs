@@ -7,7 +7,7 @@ use pipeline::{Artifact, LayerPort, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use studio::extrusion::Role;
 use studio::order::{self, Head, Loops, Stroke};
-use studio::seam::LayerSeams;
+use studio::seam::Seams;
 use studio::speed::{Speeds, WallSpeeds};
 
 /// The strokes of an object on one layer, in the order and direction of printing. They are
@@ -81,7 +81,7 @@ struct Contents {
     islands: Artifact<Islands>,
     walls: Artifact<Collections>,
     fills: Artifact<Collections>,
-    seams: Artifact<LayerSeams>,
+    seams: Artifact<Seams>,
 }
 
 impl Contents {
@@ -101,7 +101,7 @@ struct Unordered {
 }
 
 type Shapes = (Artifact<LayerStack<Islands>>, Artifact<LayerStack<Collections>>);
-type Walls = (Artifact<LayerStack<Collections>>, Artifact<LayerStack<LayerSeams>>);
+type Walls = (Artifact<LayerStack<Collections>>, Artifact<LayerStack<Seams>>);
 type Paths = (Artifact<Shapes>, Artifact<Walls>);
 
 impl Unordered {

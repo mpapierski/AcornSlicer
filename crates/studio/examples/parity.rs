@@ -16,7 +16,7 @@ use studio::infill_bridges::{self, Bridge};
 use studio::cooling::{self, Editor};
 use studio::motion::{self, Inside, Instance, Overhangs, Printer, State};
 use studio::order::{self, Head, Loops, Part};
-use studio::seam::{self, Candidate, LayerSeams, Outline, Point3, Visibility, Wall};
+use studio::seam::{self, Candidate, LayerSeams, Outline, Point3, Seams, Visibility, Wall};
 use studio::speed::{Speeds, WallSpeeds};
 use studio::surfaces::{self, Kind, Shell, Surface};
 use studio::{Flow, arcs, brim, elephant_foot, external, scale, slices, walls};
@@ -623,7 +623,7 @@ const SPEEDS: Speeds = Speeds {
 
 /// Every path in the order of printing, over the whole print, with the walls and fills that
 /// Studio had.
-fn check_order(dump: &Dump, report: &mut Report, seams: &[LayerSeams]) {
+fn check_order(dump: &Dump, report: &mut Report, seams: &[Seams]) {
     let loops = |on_bed| Loops { gap: 40000. * 0.15, smooth: Some(&SPEEDS.walls), on_bed };
     let shift = polygon(&serde_json::json!([dump.at("object", "object", -1).unwrap()["shift"]]));
     let mut head = Head::new(Point::default());
@@ -858,7 +858,7 @@ fn visibility() -> Visibility {
 }
 
 /// The seams of an object.
-fn check_seams(dump: &Dump, report: &mut Report) -> Vec<LayerSeams> {
+fn check_seams(dump: &Dump, report: &mut Report) -> Vec<Seams> {
     let mut seams = Vec::new();
     let check = |report: &mut Report, step, layer, ours: &LayerSeams| {
         let same = same_seams(ours, dump.at(step, "seams", layer).unwrap(), step);
@@ -890,7 +890,7 @@ fn check_seams(dump: &Dump, report: &mut Report) -> Vec<LayerSeams> {
     for (&layer, ours) in layers.iter().zip(&seams) {
         check(report, "seam_aligned", layer, ours);
     }
-    seams
+    seams.into_iter().map(LayerSeams::chosen).collect()
 }
 
 #[derive(Default)]

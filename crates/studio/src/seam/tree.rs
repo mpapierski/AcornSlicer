@@ -25,6 +25,10 @@ impl PointTree {
         tree
     }
 
+    pub fn points(&self) -> &[Point3] {
+        &self.points
+    }
+
     fn build(&mut self, input: &mut [usize], node: usize, axis: usize, left: usize, right: usize) {
         if left == right {
             self.nodes[node] = input[left];

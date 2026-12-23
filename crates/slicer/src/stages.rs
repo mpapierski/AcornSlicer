@@ -18,7 +18,12 @@ pub struct Source {
 }
 impl Source {
     pub fn new(mesh: Arc<Mesh>) -> Self {
-        Self { bounds: mesh.bounds(), mesh }
+        let bounds = mesh.bounds().map(|mesh::Aabb { min, max }| {
+            // There is one zero, as in the hash.
+            let [min, max] = [min, max].map(|corner| corner.map(|v| v + 0.));
+            mesh::Aabb { min, max }
+        });
+        Self { bounds, mesh }
     }
 }
 impl Hash for Source {
@@ -296,7 +301,7 @@ impl Stage for Cut {
     type Input = Source;
     type Output = Cuts;
     const NAME: &'static str = "Contours";
-    const VERSION: u32 = 11;
+    const VERSION: u32 = 12;
     fn settings(&self) -> String {
         format!(
             "{:.2} mm · first {:.2} mm · {:?} Z · {:?} at ties · mesh-centred 10 nm detail",
@@ -672,6 +677,7 @@ pub fn path_bytes(p: &WallPaths) -> usize {
 mod tests {
     use super::*;
     use crate::slices::{CloseCuts, Rings};
+    use pipeline::Fingerprint;
 
     #[test]
     fn fine_cut_restores_the_original_frame_of_an_off_centre_mesh() {
@@ -727,6 +733,22 @@ mod tests {
         };
         assert_eq!(close(&narrow).len(), 1);
         assert_eq!(close(&wide).len(), 2);
+    }
+
+    #[test]
+    fn meshes_with_one_key_have_the_same_cuts() {
+        let cut = |zero: f32| {
+            let source = Source::new(Arc::new(Mesh::cuboid([zero; 3], [2., 4., 0.2])));
+            let cut = Cut {
+                side: mesh::PlaneSide::default(),
+                section_z: SectionZ::default(),
+                heights: mesh::SliceSettings::default().into(),
+                z_bits: 0_f32.to_bits(),
+            };
+            let cuts = cut.run(&source).unwrap();
+            [Fingerprint::of(&source), Fingerprint::of(&cuts)]
+        };
+        assert_eq!(cut(0.), cut(-0.));
     }
 
     /// The import turns a mesh as a whole, so one of its bodies can stay

@@ -285,7 +285,8 @@ so that it holds two edits of the largest part.
 
 With `--every-setting` the tool changes each number among the settings
 instead, to another value and to zero. It starts from the standard
-configuration, 0% infill, gyroids at 45° and no top layers.
+configuration, 0% infill, gyroids at 45°, no top layers, no hops and no default
+acceleration.
 
 `crates/slicer/tests/studio/architecture.rs` makes these checks on a small
 part, without the fresh process and the mesh edit.

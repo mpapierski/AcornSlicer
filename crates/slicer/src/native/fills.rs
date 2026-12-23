@@ -5,12 +5,12 @@ use super::{
 };
 use crate::reads::Reads;
 use crate::{BeadShape, Density, Heights, OptionKey, Planning, SparsePattern, Strength, TopPattern};
-use pipeline::{Artifact, Boundary, LayerPort, Node, Result, Stage, Window};
+use pipeline::{Artifact, Boundary, LayerPort, Node, Result, Stage};
 use std::sync::Arc;
 use studio::extrusion::Entity;
 use studio::fill::group::{Choice, Flows, groups};
 use studio::fill::{self, Below, Group, Pattern, Phase};
-use studio::surfaces::Kind;
+use studio::surfaces::{Kind, Surface};
 use studio::{Flow, infill_bridges};
 
 /// The patterns of an object and its sparse infill. They are not part of any key: each layer
@@ -260,19 +260,22 @@ pub(crate) struct Groups(Vec<Group>);
 #[derive(Hash)]
 struct GroupFills;
 
+/// The surfaces of a layer, and of the one below the sparse infill, which narrow areas hold on
+/// to. The first layer has none below.
+type Near = (Artifact<Surfaces>, Artifact<Option<Surfaces>>);
+
 impl Stage for GroupFills {
-    type Input = (Artifact<(Artifact<Window<Surfaces>>, Artifact<Inside>)>, Artifact<Filling>);
+    type Input = (Artifact<(Artifact<Near>, Artifact<Inside>)>, Artifact<Filling>);
     type Output = Groups;
     const NAME: &'static str = "Fill groups";
     fn settings(&self) -> String {
         "Areas with the same lines".into()
     }
     fn run(&self, (input, filling): &Self::Input) -> Result<Groups> {
-        let (near, inside) = &**input;
-        let surfaces = |offset| near.at(offset).map(|s| s.0.as_slice());
-        let own = surfaces(0).ok_or("Missing fill surfaces")?;
+        let ((own, below), inside) = (&*input.0, &input.1);
+        let below = (**below).as_ref().map(|below| below.0.as_slice());
         let Some((flows, choice)) = filling.lines()? else { return Ok(Groups(Vec::new())) };
-        Ok(Groups(groups(own, surfaces(-1), &inside.within, &flows, &choice)))
+        Ok(Groups(groups(&own.0, below, &inside.within, &flows, &choice)))
     }
     fn bytes(out: &Groups) -> usize {
         let one = |g: &Group| {
@@ -352,7 +355,16 @@ impl FillBranch {
     ) -> Self {
         let fillers = Fillers::new(planning, strength, heights);
         let filling = fillers.of(&surfaces.fill, lines, widths);
-        let near = surfaces.fill.window(-1..=0, Boundary::Empty).expect("fixed window");
+        let below = surfaces.fill.window(-1..=-1, Boundary::Empty).expect("fixed window");
+        let below = below.zip(&filling).derive("Sparse infill below", |(near, filling)| {
+            let sparse = |s: &&Surface| matches!(s.kind, Kind::Internal | Kind::InternalVoid);
+            let of = |below: &Artifact<Surfaces>| match filling.narrow {
+                true => Surfaces(below.0.iter().filter(sparse).cloned().collect()),
+                false => Surfaces(Vec::new()),
+            };
+            near.at(-1).map(of)
+        });
+        let near = surfaces.fill.zip(&below);
         let groups = near.zip(&walls.inside).zip(&filling).map(GroupFills);
         fillers.bind(&groups.node, widths, planning.bead_shape, reads);
         let sparse_phases = fillers.sparse_phases(places, &filling);
