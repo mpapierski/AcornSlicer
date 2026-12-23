@@ -375,6 +375,36 @@ fn procedures_of_layers_can_only_keep_the_auxiliary_fan() {
     }
 }
 
+/// Studio cuts the layer below a tip, but nothing is left of it, and the object is one layer lower.
+/// The other object is then alone on that layer already.
+#[test]
+fn an_object_ends_below_a_layer_that_stays_empty() {
+    let mut pyramid = Mesh::new();
+    let base = [[5., 0., 0.], [0., 5., 0.], [-5., 0., 0.], [0., -5., 0.]];
+    for i in 0..4 {
+        let [a, b] = [base[i], base[(i + 1) % 4]];
+        pyramid.push_triangle(b, a, [0.; 3]);
+        pyramid.push_triangle(a, b, [0., 0., 3.1005]);
+    }
+    let mut plate = Plate::new([256.; 2]);
+    for (mesh, x) in [(pyramid, 100.), (Mesh::cuboid([0.; 3], [12., 9., 4.]), 130.)] {
+        let id = plate.add("object", mesh).unwrap();
+        plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[x, 100.]);
+    }
+    let engine = Slicer::default();
+    let plan = plan_with_templates(&engine, &plate, standard(), true, |_| {}).with_replay();
+    let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
+    assert_eq!(r.checks().unwrap().errors(), 0, "{:?}", r.checks().unwrap().issues);
+    assert_eq!(r.run.output(&r.plan.branches[0].cut).unwrap().layers.len(), 16);
+    let mut height = "";
+    let mut left = Vec::new();
+    for line in r.gcode.as_str().lines() {
+        height = line.strip_prefix("; Z_HEIGHT: ").unwrap_or(height);
+        left.extend(line.strip_prefix("; remaining object ids: ").map(|ids| (height, ids)));
+    }
+    assert_eq!(left, [("", "47,58"), ("3.2", "58"), ("4", "")]);
+}
+
 /// A low box without half of its front. Only the layers from 4.4 mm have contours.
 fn torn() -> Mesh {
     let mut mesh = Mesh::new();
