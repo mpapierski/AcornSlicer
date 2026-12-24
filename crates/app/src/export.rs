@@ -29,10 +29,14 @@ impl Slicer {
         if self.slices.exporting {
             return panel.child(hint("Saving X1C export…"));
         }
-        if let Err(reason) = checked_file(report, self.slices.file.as_deref()) {
-            return panel.child(hint(format!("X1C export blocked · {reason}")).text_color(rgb(WARN)));
-        }
+        let warning = match checked_file(report, self.slices.file.as_deref()) {
+            Ok(file) => file.warning.clone(),
+            Err(reason) => {
+                return panel.child(hint(format!("X1C export blocked · {reason}")).text_color(rgb(WARN)));
+            }
+        };
         panel = panel
+            .children(warning.map(|text| hint(format!("Check first · {text}")).text_color(rgb(WARN))))
             .child(
                 button("export-x1c", "Export X1C G-code…", false)
                     .on_click(cx.listener(|s, _, _, cx| s.export_file(cx))),

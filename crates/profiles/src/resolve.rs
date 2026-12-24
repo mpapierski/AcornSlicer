@@ -19,8 +19,9 @@ pub struct JobOverrides {
     pub hop_strategy: Option<slicer::HopStrategy>,
     pub wipe: Option<bool>,
     pub dialect: Option<slicer::Dialect>,
-    /// Include the printer's time-lapse hook in compatible vendor previews.
-    pub time_lapse: bool,
+    /// Write the printer's time-lapse hook, as Studio always does. The printer skips it unless
+    /// it records the print. On by default.
+    pub time_lapse: Option<bool>,
     pub bed_surface: Option<BedSurface>,
 }
 impl JobOverrides {
@@ -48,7 +49,7 @@ impl JobOverrides {
             && self.hop_strategy.is_none()
             && self.wipe.is_none()
             && self.dialect.is_none()
-            && !self.time_lapse
+            && self.time_lapse.is_none()
             && self.bed_surface.is_none()
     }
 }

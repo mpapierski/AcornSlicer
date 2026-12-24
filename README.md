@@ -95,7 +95,7 @@ parts and the settings of an X1 Carbon.
 | Move one of two parts | None of Studio's algorithms that make the paths of a part run again. The result equals a cold slice. |
 
 The [`--architecture`](docs/studio-parity.md#check-the-graph) mode of the
-parity tool makes these checks on the prints of the parity corpus. It also
+parity tool makes these checks on the parts of the parity corpus. It also
 edits a mesh and compares the result with that of a fresh process.
 
 Seam visibility sampling and monotonic region ordering use fixed seeds
@@ -687,8 +687,7 @@ infill alternates X and Y each layer. At 15% with a 0.45 mm sparse width,
 the nominal pitch is 3 mm.
 With the **Studio** path order, **Infill pattern** also has Studio's grid and
 gyroid for the sparse areas, and **Infill direction** turns the lines of all
-infill but bridges. Imported processes bring both, with [one
-exception](docs/studio-parity.md#other-settings). Where Studio's algorithms do
+infill but bridges. Imported processes bring both. Where Studio's algorithms do
 not make the paths, a note below these settings says why they have no effect.
 Zero walls makes the whole region available for fill. Zero sparse density
 keeps walls and skins.
@@ -1952,11 +1951,12 @@ indices. The following order applies to a nonempty, single-filament job.
 2. Run the layer-change hook before each nonempty run, including its initial
    travel and any filament-only commands. A printer's
    `before_layer_change_gcode` comes before it. Keep fan changes, subsequent
-   temperature targets and cooling waits. **Time-lapse** is off by default.
-   When enabled, its hook follows each completed run and any cooling wait,
-   before the next run's controls. The final run gets a snapshot too. With
-   the **Studio** path order the hook comes before the paths of each layer, as
-   in Studio, so the picture shows the layers below.
+   temperature targets and cooling waits. **Time-lapse** is on by default, as
+   Studio always writes this hook. The printer skips it unless it records the
+   print, which you choose when you start it. The hook follows each completed
+   run and any cooling wait, before the next run's controls. The final run gets
+   a snapshot too. With the **Studio** path order the hook comes before the
+   paths of each layer, as in Studio, so the picture shows the layers below.
 3. Run filament shutdown followed by machine shutdown. These replace all
    generic shutdown events. Pause and sample reload hooks remain unscheduled.
 
@@ -1970,7 +1970,8 @@ It does not plan an AMS swap or a wipe tower. Keep preview files offline.
 Headless clients attach `resolved.procedures` with `Plan::with_procedures`.
 The registry chooses `FirmwarePolicy::X1Carbon` for the supported model
 unless `job.overrides.dialect` selects generic output. Set
-`job.overrides.time_lapse` before resolving the job. Inspect the ports in
+`job.overrides.time_lapse` to `Some(false)` before resolving the job to leave
+out the pictures. Inspect the ports in
 `plan.composition`, use `gcode.procedure_for_line` for the call and byte
 offset, or use `report.procedure_source` for the hook and zero-based source
 line. The direct `Firmware::emit` API always emits the generic job.
@@ -2306,6 +2307,8 @@ synthetic procedure faults, placement, both print orders and cache reuse.
 For a comparison of model motion and scheduled procedures, slice the same unscaled
 STL in Bambu Studio with its X1 Carbon 0.4 mm, 0.20 mm Standard and PLA
 Basic presets. Use a single filament, textured PEI and the same orientation.
+Set the sparse infill to **Rectilinear** at 0°, which the example uses on our
+side in place of the preset's grid. It leaves out the time-lapse hook.
 Pass the plate G-code from the sliced 3MF and optional one-based layers
 to the comparison example.
 
@@ -2458,7 +2461,8 @@ which have different accounting boundaries. See the [Benchy comparison](docs/ben
 
 Select **Bambu Lab X1 Carbon 0.4 nozzle**, **0.20mm Standard @BBL X1C**,
 **Bambu PLA Basic @BBL X1C** and **Textured PEI Plate**. Use one grounded
-object with the stock settings, time-lapse off and no object overrides.
+object with the stock settings and no object overrides. **Time-lapse** can be
+on or off.
 Slice it, then use **Preview → Slices → Export X1C G-code…** and choose a
 new `.gcode` name. The app checks that the result still matches the
 displayed slice before saving. To center and slice an upright STL from
@@ -2471,8 +2475,10 @@ cargo run --locked -p plate-archive -- --shorter --export-x1c 3DBenchy.stl targe
 ```
 
 `--shorter` stands for **Path order → Shorter travel**. Without it the paths
-are Studio's own, which for the Benchy
-[fail the bridge check](docs/studio-parity.md#safety-checks).
+are Studio's own. `--no-time-lapse` leaves out the pictures. Lines of bridges
+that end without support below [do not block the export](docs/studio-parity.md#safety-checks).
+The app and the command line warn of them, as the Benchy has some with Studio's
+paths.
 
 To compare the desktop save code with these exact bytes, use absolute paths
 for both inputs. This test exercises profile selection, replay, saving and
@@ -2485,11 +2491,12 @@ SLICER_TEST_SHORTER=1 SLICER_TEST_STL="$PWD/3DBenchy.stl" \
 ```
 
 The supported slice uses 0.20 mm layers, two classic walls, five top and
-three bottom layers, 15% alternating rectilinear infill with **Max infill
-turn** at **Auto**, 220 °C nozzle,
+three bottom layers, 15% infill with **Max infill turn** at **Auto**, 220 °C
+nozzle,
 55 °C bed and a 21 mm³/s flow ceiling. The single-filament export requires
 the reviewed 0.4 mm Auto lift, 2 mm wipe and 0% pre-retract. It generates no
-supports. The CLI reports why a job failed
+supports. The infill is the profile's grid at 45°, or rectilinear at 0°, which
+**Shorter travel** always has. The CLI reports why a job failed
 and refuses existing files, preview filenames and unsupported profiles.
 
 Desktop slicing and the CLI's `plate_archive::export_x1c` both use
@@ -2530,7 +2537,8 @@ listing under `target/x1c/inspection`. Use letters, digits, hyphens and
 underscores. The example refuses to replace an existing file.
 `Report::checked_x1c_preview()` requires complete, unchanged replay,
 positive deposition, passing motion and procedure checks, closed contours
-and no geometry warnings. Unknown vendor effects can still be present.
+and no geometry warnings but those of bridges that end without support below.
+Unknown vendor effects can still be present.
 **Keep this diagnostic file offline. Do not send it to a printer.**
 
 To cross-check the paths with [GCode Preview](https://github.com/xyz-tools/gcode-preview),
@@ -2583,11 +2591,14 @@ It uses the installed Bambu Studio profile directory on macOS, or the
 inspection archive. **Keep it offline. Do not send it to a printer.**
 
 ```sh
-cargo run -p plate-archive -- --shorter 3DBenchy.stl target/boat.preview.gcode.3mf
+cargo run -p plate-archive -- --shorter --no-time-lapse 3DBenchy.stl target/boat.preview.gcode.3mf
+cargo run -p plate-archive -- --shorter --no-time-lapse --export-x1c 3DBenchy.stl target/boat-check.gcode
 python3 scripts/check-x1c-plate.py target/boat.preview.gcode.3mf \
   studio-boat.gcode.3mf --listing target/x1c/inspection/boat.preview.gcode \
-  --exported target/boat.gcode
+  --exported target/boat-check.gcode
 ```
+
+The check knows only files without the time-lapse hook.
 
 Use the listing from the independent reader check above and a sliced-only
 Studio export of the same model with matching presets. The Python check uses
@@ -2602,9 +2613,10 @@ Studio CLI settings and the limits of this check.
 
 `plate_archive::inspect` resolves a typed job and slices it on the supplied
 `Slicer`. The current scope is one visible grounded object, X1 Carbon 0.4 mm,
-0.20 mm Standard, textured PEI, Bambu PLA Basic and time-lapse off. Strength,
+0.20 mm Standard, textured PEI and Bambu PLA Basic. Strength, **Time-lapse**,
 auxiliary fan and **Shorter travel** overrides are allowed with positive wall
-and skin counts and auxiliary cooling off on the first layer. **Plate layout** in Slices
+and skin counts and auxiliary cooling off on the first layer. The infill has to
+be one of the two that the export supports. **Plate layout** in Slices
 shows the uncorrected contact bounds and area including islands and holes.
 The reviewed profile requires full vertical shell reinforcement and both
 detectors. The standalone export also checks the effective shell speed
@@ -2618,7 +2630,8 @@ section planes. **Check islands** compares each material region to the
 local paths, groups overlapping beads and measures support from the layer
 below. **Validation** links a warning to the first affected object and layer.
 The X1C writer blocks these warnings even if a different region on the same
-layer printed successfully. Small omitted details on a single shell remain
+layer printed successfully. Only for ends of bridges without support below it
+warns. Small omitted details on a single shell remain
 visible in the inspector. See the [limits and control cases](docs/benchy-x1c.md#shells-and-layer-support)
 for the thresholds and known gaps. These checks do not generate supports.
 

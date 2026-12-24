@@ -226,7 +226,7 @@ fn installed_archive_round_trip_cache_and_no_clobber() {
 
 #[test]
 fn installed_archive_refuses_unreviewed_profiles_and_placements() {
-    let Some((mut registry, mut job)) = installed() else {
+    let Some((mut registry, job)) = installed() else {
         return;
     };
     let slicer = Slicer::default();
@@ -250,12 +250,18 @@ fn installed_archive_refuses_unreviewed_profiles_and_placements() {
         modified.overrides.capture(key, &changed);
         assert!(build(&registry, &modified, &plate).contains("monotonic bottom"));
     }
-    for (key, value) in [(OptionKey::SparsePattern, 1.), (OptionKey::InfillDirection, 45.)] {
+    // Neither pattern has the direction of the other one.
+    for (key, value) in [
+        (OptionKey::SparsePattern, 0.),
+        (OptionKey::SparsePattern, 2.),
+        (OptionKey::InfillDirection, 0.),
+        (OptionKey::InfillDirection, 30.),
+    ] {
         let mut modified = job.clone();
         let mut changed = opts;
         key.set(&mut changed, value);
         modified.overrides.capture(key, &changed);
-        assert!(build(&registry, &modified, &plate).contains("rectilinear infill"));
+        assert!(build(&registry, &modified, &plate).contains("requires a grid at 45°"));
     }
     for value in [0., 10.] {
         let mut modified = job.clone();
@@ -305,9 +311,6 @@ fn installed_archive_refuses_unreviewed_profiles_and_placements() {
     OptionKey::AuxiliaryOffLayers.set(&mut opts, 0.);
     invalid.overrides.capture(OptionKey::AuxiliaryOffLayers, &opts);
     assert!(build(&registry, &invalid, &plate).contains("first layer off"));
-    job.overrides.time_lapse = true;
-    assert!(build(&registry, &job, &plate).contains("time-lapse"));
-    job.overrides.time_lapse = false;
     let id = plate.objects()[0].id;
     plate.get_mut(id).unwrap().offset[1] = 7.;
     assert!(build(&registry, &job, &plate).contains("purge strip"));
@@ -325,11 +328,36 @@ fn installed_archive_refuses_unreviewed_profiles_and_placements() {
     assert!(build(&registry, &job, &plate).contains("Unreviewed X1C startup command"));
     let procedures = &mut registry.printers.get_mut(&job.printer).unwrap().meta.procedures;
     procedures.insert("machine_start_gcode".into(), start);
-    let end = &procedures["machine_end_gcode"];
+    let end = procedures["machine_end_gcode"].clone();
     let changed = end.replacen("max_layer_z + 0.5", "max_layer_z + 0.6", 1);
-    assert_ne!(&**end, changed);
+    assert_ne!(&*end, changed);
     procedures.insert("machine_end_gcode".into(), changed.into());
     assert!(build(&registry, &job, &plate).contains("parking height"));
+    let procedures = &mut registry.printers.get_mut(&job.printer).unwrap().meta.procedures;
+    procedures.insert("machine_end_gcode".into(), end);
+    // Neither another command for the picture, nor one more or less, nor all on one layer.
+    let picture = procedures["time_lapse_gcode"].clone();
+    for changed in [
+        picture.replacen("M971 S11", "M971 S12", 1),
+        picture.replacen("M971 S11", "M400\nM971 S11", 1),
+        picture.replacen("M1004 S5 P1", ";", 1),
+        format!("{{if layer_num == 0}}{}{{endif}}", format!("\n{picture}\n").repeat(25)),
+        format!("{{if layer_num != 1}}\n{picture}\n{{endif}}"),
+    ] {
+        assert_ne!(&*picture, changed);
+        let procedures = &mut registry.printers.get_mut(&job.printer).unwrap().meta.procedures;
+        procedures.insert("time_lapse_gcode".into(), changed.into());
+        assert!(build(&registry, &job, &plate).contains("Unreviewed X1C filament or camera commands"));
+        let mut without = job.clone();
+        without.overrides.time_lapse = Some(false);
+        inspect(&slicer, &registry, &without, &plate, Appearance::default(), &AtomicBool::new(false)).unwrap();
+    }
+    // A printer without pictures needs no such setting.
+    let procedures = &mut registry.printers.get_mut(&job.printer).unwrap().meta.procedures;
+    procedures.remove("time_lapse_gcode");
+    export_x1c(&slicer, &registry, &job, &plate, &AtomicBool::new(false)).unwrap();
+    let procedures = &mut registry.printers.get_mut(&job.printer).unwrap().meta.procedures;
+    procedures.insert("time_lapse_gcode".into(), picture);
     // Studio's cooling reads the second one, which has no command.
     for text in ["M400 S1", ";not reset fan"] {
         let procedures = &mut registry.printers.get_mut(&job.printer).unwrap().meta.procedures;
@@ -423,6 +451,100 @@ fn installed_local_gcode_uses_the_reviewed_executable_and_refuses_stale_or_unsaf
             .contains("Unreviewed")
     );
     assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+}
+
+#[test]
+fn installed_export_has_the_infill_and_the_pictures_of_studio_unless_the_job_differs() {
+    let Some((registry, job)) = installed() else {
+        return;
+    };
+    let engine = Slicer::default();
+    let cancel = AtomicBool::new(false);
+    let export = |job: &Job| {
+        let file = export_x1c(&engine, &registry, job, &block(), &cancel).unwrap();
+        assert_eq!((file.layers, &file.warning), (25, &None));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("part.gcode");
+        file.save(&path).unwrap();
+        std::fs::read_to_string(path).unwrap()
+    };
+    let count = |text: &str, line: &str| text.lines().filter(|l| *l == line).count();
+    let picture = "M971 S11 C10 O0";
+
+    let stock = export(&job);
+    assert_eq!(count(&stock, "; sparse_infill_pattern = grid"), 1);
+    assert_eq!(count(&stock, "; infill_direction = 45"), 1);
+    assert_eq!(count(&stock, picture), 25);
+    // Only the pictures go.
+    let mut without = job.clone();
+    without.overrides.time_lapse = Some(false);
+    let without = export(&without);
+    assert_eq!(count(&without, picture), 0);
+    let moves = |text: &str| {
+        let lines = text.lines().filter(|line| line.starts_with("G1 ") || line.starts_with("G3 "));
+        lines.map(str::to_owned).collect::<Vec<_>>()
+    };
+    assert_eq!(moves(&stock), moves(&without));
+
+    let mut lines = job.clone();
+    let mut options = registry.resolve(&job).unwrap().options;
+    for key in [OptionKey::SparsePattern, OptionKey::InfillDirection] {
+        key.set(&mut options, 0.);
+        lines.overrides.capture(key, &options);
+    }
+    // Our own order has these lines whatever the settings say.
+    let mut shorter = job.clone();
+    shorter.overrides.routing = Some(slicer::Routing::Shorter);
+    for job in [lines, shorter] {
+        let file = export(&job);
+        assert_eq!(count(&file, "; sparse_infill_pattern = rectilinear"), 1);
+        assert_eq!(count(&file, "; infill_direction = 0"), 1);
+        assert_eq!(count(&file, picture), 25);
+        assert_ne!(moves(&stock), moves(&file));
+    }
+}
+
+#[test]
+fn installed_export_warns_of_bridges_that_end_in_the_air() {
+    let Some((registry, job)) = installed() else {
+        return;
+    };
+    let shelf = mesh::parse_stl(include_bytes!("../../slicer/tests/studio/shelf.stl")).unwrap();
+    let slice = |part: &Mesh| {
+        let mut plate = Plate::default();
+        registry.resolve(&job).unwrap().update_plate(&mut plate);
+        plate.add("part", part.clone()).unwrap();
+        let (engine, cancel) = (Slicer::default(), AtomicBool::new(false));
+        slice_preview(&engine, &registry, &job, &plate, None, &Default::default(), &cancel).unwrap()
+    };
+    let kinds = |preview: &Preview| {
+        let warnings = &preview.report.machine.validation.warnings;
+        warnings.iter().map(|warning| warning.kind).collect::<Vec<_>>()
+    };
+    let preview = slice(&shelf);
+    assert_eq!(kinds(&preview), [slicer::WarningKind::UnsupportedBridge]);
+    let landings = preview.report.run.output(&preview.report.plan.landings).unwrap();
+    let file = preview.file.unwrap();
+    let moves = landings.unsupported_moves.len();
+    assert!(moves > 1);
+    assert_eq!(file.warning, Some(format!("{moves} bridge moves have an end without support below")));
+    preview.report.checked_x1c_preview().unwrap();
+
+    // The other warnings still block it.
+    let mut floating = shelf;
+    let bounds = floating.bounds().unwrap();
+    // The infill starts from the middle of the part, which has to stay where it is.
+    for x in [bounds.min[0] - 12., bounds.max[0] + 5.] {
+        let y = bounds.max[1];
+        let island = Mesh::cuboid([x, y - 7., 2.], [x + 7., y, 4.]);
+        floating.positions.extend(island.positions);
+        floating.normals.extend(island.normals);
+    }
+    let floating = slice(&floating);
+    let kinds = kinds(&floating);
+    assert!(kinds.contains(&slicer::WarningKind::UnsupportedBridge));
+    assert!(kinds.contains(&slicer::WarningKind::DetachedIsland));
+    assert!(floating.file.err().unwrap().contains("DetachedIsland on layer 11"));
 }
 
 #[test]

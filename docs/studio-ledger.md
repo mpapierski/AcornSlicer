@@ -57,9 +57,9 @@ file again.
   points the result depends on a memory address and changes from run to
   run. Ours is always the same, and equal to `studio-defined`. The installed
   Studio and `studio-oracle` can differ in 20 of the 4,136 fills.
-- **Time-lapse.** Studio always writes the printer's hook for it. We do only
-  with **Time-lapse** on, which the X1C export refuses. On a plate with several
-  parts Studio's labels around the hook are always there.
+- **Time-lapse.** Studio always writes the printer's hook for it. So do we,
+  unless **Time-lapse** is off. On a plate with several parts Studio's labels
+  around the hook are always there.
 - **Turned parts.** If the outline of a part, made 1 mm wider all around, is
   more than 2 mm longer than the bed, Studio also tries the part turned, with
   the smallest box around it upright. It keeps that if the part then comes
@@ -101,11 +101,6 @@ file again.
   labels an object with the count. Ours are the numbers that its command line
   gives to the same files, each an object of its own. In a window of Studio they
   depend on what it did before.
-- **Stock infill.** Most processes that come with Studio have a grid at 45°.
-  We import that pair as lines along the axes, which is what the fixtures have.
-  **Infill pattern** and **Infill direction** give Studio's own. Any other
-  pattern or direction is imported as it is, such as the gyroids at 45° of the
-  High Quality processes.
 - **Finer numbers.** Studio computes with whatever a preset says. We keep
   speeds and flows in thousandths, densities and shares of another speed in
   hundredths of a percent, the diameter of the filament and the gap to a raft in

@@ -49,6 +49,8 @@ struct Line {
 #[derive(Hash)]
 pub struct VendorLine {
     pub kind: HookKind,
+    /// The layer, for a hook that runs on each.
+    pub occurrence: usize,
     pub text: String,
     pub invalid_ascii: bool,
 }
@@ -71,7 +73,7 @@ impl Stage for Extract {
     type Input = Gcode;
     type Output = HookLines;
     const NAME: &'static str = "Hook lines";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         "Extract executable procedure lines and source positions".into()
     }
@@ -82,6 +84,7 @@ impl Stage for Extract {
             .filter(|l| l.call.kind != HookKind::LayerChange)
             .map(|l| VendorLine {
                 kind: l.call.kind,
+                occurrence: l.call.occurrence,
                 text: l.text.clone(),
                 invalid_ascii: l.invalid_ascii,
             })
@@ -448,7 +451,8 @@ impl Stage for Audit {
                 }
                 HookKind::MachineStart | HookKind::FilamentStart => start.extend(ops),
                 HookKind::MachineEnd | HookKind::FilamentEnd => end.extend(ops),
-                // Nothing is known about their commands, which nobody has reviewed.
+                // Their commands are not read here. The export refuses the first kind, and takes
+                // only the reviewed lines of the second.
                 HookKind::BeforeLayerChange | HookKind::TimeLapse => (),
             }
         }

@@ -7,14 +7,16 @@ use std::{env, fs, path::PathBuf, sync::atomic::AtomicBool};
 
 fn main() -> Result<(), String> {
     let mut args: Vec<_> = env::args_os().skip(1).map(PathBuf::from).collect();
-    let shorter = args.first().is_some_and(|flag| flag.as_os_str() == "--shorter");
-    if shorter {
-        args.remove(0);
-    }
+    let mut flag = |name| {
+        let at = args.iter().position(|arg| arg.as_os_str() == name);
+        at.map(|i| args.remove(i)).is_some()
+    };
+    let shorter = flag("--shorter");
+    let time_lapse = !flag("--no-time-lapse");
     let (input,output,export) = match args.as_slice() {
         [input,output] => (input,output,false),
         [flag,input,output] if flag.as_os_str() == "--export-x1c" => (input,output,true),
-        _ => return Err("Usage · plate-archive [--shorter] object.stl output.preview.gcode.3mf or plate-archive [--shorter] --export-x1c object.stl output.gcode".into()),
+        _ => return Err("Usage · plate-archive [--shorter] [--no-time-lapse] object.stl output.preview.gcode.3mf or plate-archive [--shorter] [--no-time-lapse] --export-x1c object.stl output.gcode".into()),
     };
     let manifest = env::var_os("SLICER_BBL_MANIFEST")
         .map(PathBuf::from)
@@ -23,6 +25,7 @@ fn main() -> Result<(), String> {
     registry.import_manifest(&manifest)?;
     let mut job = registry.job_for(&Id::new("Bambulab", "Bambu Lab X1 Carbon 0.4 nozzle"), None)?;
     job.overrides.routing = shorter.then_some(Routing::Shorter);
+    job.overrides.time_lapse = Some(time_lapse);
     let mut plate = Plate::default();
     registry.resolve(&job)?.update_plate(&mut plate);
     let stl = fs::read(input).map_err(|e| e.to_string())?;
@@ -48,6 +51,9 @@ fn main() -> Result<(), String> {
             "Offline checks only · {} vendor commands with opaque effects · printer acceptance and physical print unverified",
             file.opaque_commands
         );
+        if let Some(warning) = file.warning {
+            println!("Warning · {warning}");
+        }
         return Ok(());
     }
     let archive = inspect(
@@ -65,5 +71,8 @@ fn main() -> Result<(), String> {
         archive.report.layer_times.len(),
         archive.report.checks().unwrap().unknowns()
     );
+    if let Some(warning) = archive.warning {
+        println!("Warning · {warning}");
+    }
     Ok(())
 }

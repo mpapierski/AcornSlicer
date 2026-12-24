@@ -8,31 +8,43 @@ use std::fmt::Write;
 
 const START: &str = "59035f0c92ea0f6f6f0154d33cee17d150b74ca12886af4658e8bfb2a9648dde";
 const END: &str = "425ecd20d0c3a2d0531b511b3b35ed51fb7312b1418f9baba2358f1818103ff9";
+/// The printer passes over it unless it records the print. Nothing in it moves the head.
+const PICTURE: [&str; 6] = [
+    "M622.1 S1",
+    "M1002 judge_flag timelapse_record_flag",
+    "M622 J1",
+    "M971 S11 C10 O0",
+    "M1004 S5 P1",
+    "M623",
+];
 
 #[derive(Default)]
 struct Commands {
     start: Vec<String>,
     filament: Vec<String>,
     end: Vec<String>,
+    /// With the layer of each line.
+    pictures: Vec<(usize, String)>,
     unexpected: bool,
 }
 
 fn commands(lines: &[VendorLine]) -> Commands {
     let mut result = Commands::default();
     for line in lines {
+        result.unexpected |= line.invalid_ascii;
         let group = match line.kind {
             HookKind::MachineStart => &mut result.start,
             HookKind::FilamentStart => &mut result.filament,
             HookKind::MachineEnd => &mut result.end,
-            HookKind::BeforeLayerChange
-            | HookKind::LayerChange
-            | HookKind::TimeLapse
-            | HookKind::FilamentEnd => {
+            HookKind::TimeLapse => {
+                result.pictures.push((line.occurrence, line.text.clone()));
+                continue;
+            }
+            HookKind::BeforeLayerChange | HookKind::LayerChange | HookKind::FilamentEnd => {
                 result.unexpected = true;
                 continue;
             }
         };
-        result.unexpected |= line.invalid_ascii;
         group.push(line.text.clone());
     }
     result
@@ -40,16 +52,16 @@ fn commands(lines: &[VendorLine]) -> Commands {
 
 pub(super) fn review(plan: &Plan) -> Option<Port<Result<()>>> {
     let lines = plan.replay.as_ref()?.hook_lines.as_ref()?;
-    let top = plan
+    let height = plan
         .composition
         .as_ref()?
         .viewer
         .as_ref()?
-        .derive("Parking height", |t| t.max_z_um);
+        .derive("Layers and height", |t| (t.layers, t.max_z_um));
     Some(
         lines
             .select("Vendor commands", |lines| &lines.fixed)
-            .zip(&top)
+            .zip(&height)
             .then(Review),
     )
 }
@@ -70,22 +82,30 @@ fn stamp(lines: &[String]) -> String {
 #[derive(Hash)]
 struct Review;
 impl Stage for Review {
-    type Input = (Artifact<Vec<VendorLine>>, Artifact<i64>);
+    type Input = (Artifact<Vec<VendorLine>>, Artifact<(usize, i64)>);
     type Output = Result<()>;
     const NAME: &'static str = "Vendor policy";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "X1 Carbon · Studio 02.09.02.62 · single filament".into()
     }
-    fn run(&self, (lines, top): &Self::Input) -> Result<Self::Output> {
-        Ok(verify(commands(lines), **top))
+    fn run(&self, (lines, height): &Self::Input) -> Result<Self::Output> {
+        let (layers, top_um) = **height;
+        Ok(verify(commands(lines), layers, top_um))
     }
     fn bytes(out: &Self::Output) -> usize {
         out.as_ref().err().map_or(0, String::capacity)
     }
 }
 
-fn verify(c: Commands, top_um: i64) -> Result<()> {
-    if c.unexpected || c.filament != ["M106 P3 S150", "M142 P1 R35 S40"] {
+fn verify(c: Commands, layers: usize, top_um: i64) -> Result<()> {
+    // One picture on each layer, or none at all.
+    let pictures = (0..layers).flat_map(|layer| PICTURE.map(|line| (layer, line)));
+    let taken = c.pictures.iter().map(|(layer, line)| (*layer, line.as_str()));
+    if c.unexpected
+        || c.filament != ["M106 P3 S150", "M142 P1 R35 S40"]
+        || !(c.pictures.is_empty() || taken.eq(pictures))
+    {
         return Err("Unreviewed X1C filament or camera commands".into());
     }
     let mut start = c.start;

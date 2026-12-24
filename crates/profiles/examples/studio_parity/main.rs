@@ -19,7 +19,7 @@ mod architecture;
 mod settings;
 
 use mesh::{Mesh, Plate, parse_stl};
-use profiles::{Registry, Resolved};
+use profiles::{Job, OptionKey, Registry, Resolved};
 use slicer::{PrintOptions, Report, Slicer};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -47,14 +47,36 @@ fn registry(manifest: &Path) -> Result<Registry> {
     Ok(registry)
 }
 
-/// Those of the reference, from the installed profiles.
-fn settings() -> Result<Resolved> {
+/// The installed profiles of the reference. Studio always writes the time-lapse hook, and so do
+/// they.
+fn job() -> Result<(Registry, Job)> {
     let registry = registry(&manifest())?;
     let name = "Bambu Lab X1 Carbon 0.4 nozzle";
     let id = registry.printers.keys().find(|id| id.name.as_ref() == name);
-    let mut job = registry.job_for(&id.ok_or("Missing X1C 0.4 preset")?.clone(), None)?;
-    // Studio always writes the hook. The printer skips it unless it records.
-    job.overrides.time_lapse = true;
+    let job = registry.job_for(&id.ok_or("Missing X1C 0.4 preset")?.clone(), None)?;
+    Ok((registry, job))
+}
+
+/// The references have lines along the axes, while the profile has a grid at 45 degrees.
+fn along_the_axes(registry: &Registry, job: &mut Job) -> Result<()> {
+    let mut options = registry.resolve(job)?.options;
+    for key in [OptionKey::SparsePattern, OptionKey::InfillDirection] {
+        key.set(&mut options, 0.);
+        job.overrides.capture(key, &options);
+    }
+    Ok(())
+}
+
+/// The settings of the reference.
+fn settings() -> Result<Resolved> {
+    let (registry, mut job) = job()?;
+    along_the_axes(&registry, &mut job)?;
+    registry.resolve(&job)
+}
+
+/// The settings that the profiles have.
+fn stock() -> Result<Resolved> {
+    let (registry, job) = job()?;
     registry.resolve(&job)
 }
 
@@ -167,7 +189,7 @@ fn compare(resolved: &Resolved, case: &Path, write: Option<&Path>) -> Result<Opt
 
 /// What another process compares with its own result.
 fn digest(corpus: &Path, name: &str) -> Result<()> {
-    println!("{}", architecture::digest(&settings()?, &corpus.join("cases").join(name))?);
+    println!("{}", architecture::digest(&stock()?, &corpus.join("cases").join(name))?);
     Ok(())
 }
 
@@ -204,10 +226,10 @@ fn main() -> Result<()> {
     let mut cases: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
     cases.retain(|case| case.file_name().and_then(|n| n.to_str()).is_some_and(wanted));
     cases.sort();
-    let resolved = settings()?;
     if architecture {
-        return architecture::check(&corpus, &resolved, &cases, every_setting);
+        return architecture::check(&corpus, &stock()?, &cases, every_setting);
     }
+    let resolved = settings()?;
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(BTreeMap::new());
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));

@@ -1,7 +1,9 @@
 //! An opt-in local file for the single reviewed X1C configuration. All
 //! executable bytes come from the replayed listing, including the vendor
 //! procedures. Inspection archives and generic jobs cannot be converted.
-use crate::{check_envelope, check_profile, manifest, procedures, publish, single_placement};
+use crate::{
+    check_envelope, check_profile, manifest, open_bridges, printed_infill, procedures, publish, single_placement,
+};
 use mesh::Plate;
 use pipeline::{Artifact, Port, Result, Stage, StageStats};
 use profiles::{Job, PrintOptions, Registry, Resolved};
@@ -20,6 +22,8 @@ pub struct LocalGcode {
     pub layers: usize,
     pub deposits: usize,
     pub opaque_commands: usize,
+    /// What to look at before the print.
+    pub warning: Option<String>,
     pub procedures: StageStats,
     pub formatting: StageStats,
 }
@@ -195,6 +199,7 @@ fn local_file(report: &Report, review: Option<&Port<Result<()>>>) -> Result<Loca
     }
     Ok(LocalGcode {
         data: data.clone(),
+        warning: open_bridges(report),
         source: checked.fingerprint(),
         layers: report.layer_times.len(),
         deposits: report.flow_audit().ok_or("Missing X1C flow checks")?.deposits,
@@ -416,19 +421,23 @@ impl Stage for Approve {
 }
 
 #[derive(Hash)]
-struct Format;
+struct Format {
+    /// Pattern and direction in degrees.
+    infill: (&'static str, u16),
+}
 impl Stage for Format {
     type Input = Result<Artifact<Gcode>>;
     type Output = Result<Artifact<String>>;
     const NAME: &'static str = "X1C file";
     fn settings(&self) -> String {
-        "Wrap verified executable bytes in the local file header".into()
+        let (pattern, degrees) = self.infill;
+        format!("Wrap verified executable bytes in the local file header · {pattern} infill at {degrees}°")
     }
     fn run(&self, checked: &Self::Input) -> Result<Self::Output> {
         Ok(checked
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|code| wrap(code))
+            .and_then(|code| wrap(code, self.infill))
             .map(Artifact::new))
     }
     fn bytes(out: &Self::Output) -> usize {
@@ -506,7 +515,7 @@ fn attach(
         instructions,
     ];
     let checked = plan.gcode.zip(&Port::gather(gates.clone())).then(Approve);
-    let file = checked.then(Format);
+    let file = checked.then(Format { infill: printed_infill(plan) });
     Some(ExportPlan { gates, checked, file })
 }
 
@@ -544,12 +553,12 @@ const CONFIG: &str = "; HEADER_BLOCK_END
 ; sub_top_surface_pattern = monotonic
 ; minimum_sparse_infill_area = 15
 ; only_one_wall_first_layer = 0
-; sparse_infill_pattern = rectilinear
 ; sparse_infill_density = 15%
 ; top_shell_layers = 5
 ; bottom_shell_layers = 3
 ; use_relative_e_distances = 1
-; CONFIG_BLOCK_END
+";
+const BEGIN: &str = "; CONFIG_BLOCK_END
 
 ; EXECUTABLE_BLOCK_START
 ";
@@ -557,7 +566,7 @@ const END: &str = "; EXECUTABLE_BLOCK_END\n";
 
 // Replace only the reader preamble. Never rewrite a command, coordinate,
 // inline comment or vendor block. Keep source names out of machine code.
-fn wrap(code: &Gcode) -> Result<String> {
+fn wrap(code: &Gcode, (pattern, degrees): (&str, u16)) -> Result<String> {
     let first = code.line_for_progress(0).ok_or("Missing initial X1C progress")?;
     let checked = code.as_str();
     let header_len = checked.split_inclusive('\n').take(first).map(str::len).sum();
@@ -575,7 +584,8 @@ fn wrap(code: &Gcode) -> Result<String> {
     {
         return Err("Unexpected X1C reader metadata".into());
     }
-    let result = format!("{HEADER}{layers}{CONFIG}{body}{END}");
+    let infill = format!("; sparse_infill_pattern = {pattern}\n; infill_direction = {degrees}\n");
+    let result = format!("{HEADER}{layers}{CONFIG}{infill}{BEGIN}{body}{END}");
     let executable = |line: &&str| !line.trim().is_empty() && !line.trim_start().starts_with(';');
     if !result
         .lines()

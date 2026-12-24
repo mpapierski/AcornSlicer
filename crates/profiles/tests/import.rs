@@ -1068,10 +1068,10 @@ fn settings_without_a_port_are_named_unless_they_change_nothing() {
 }
 
 #[test]
-fn infill_follows_the_preset_except_for_the_stock_grid() {
+fn infill_follows_the_preset() {
     use slicer::SparsePattern::*;
     for (pattern, direction, expected) in [
-        ("grid", "45", (Rectilinear, 0)),
+        ("grid", "45", (Grid, 45)),
         ("grid", "30", (Grid, 30)),
         ("gyroid", "45", (Gyroid, 45)),
         ("zig-zag", "45", (Rectilinear, 45)),
@@ -1082,9 +1082,8 @@ fn infill_follows_the_preset_except_for_the_stock_grid() {
         assert!(diagnostics(&r).is_empty());
         let strength = a.options.strength;
         assert_eq!((strength.sparse_pattern, strength.infill_degrees), expected, "{pattern} {direction}");
-        let origin = if expected == (Rectilinear, 0) && pattern == "grid" { "Slicer default" } else { "process" };
         for key in [OptionKey::SparsePattern, OptionKey::InfillDirection] {
-            assert_eq!(&*a.origins[&key], origin);
+            assert_eq!(&*a.origins[&key], "process");
         }
     }
 }

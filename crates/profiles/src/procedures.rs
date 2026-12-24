@@ -175,7 +175,7 @@ impl Registry {
         if job.single_x1c(&printer.data) {
             if job.overrides.dialect.is_none() {
                 result.policy = FirmwarePolicy::X1Carbon {
-                    time_lapse: job.overrides.time_lapse,
+                    time_lapse: job.overrides.time_lapse.unwrap_or(true),
                 };
             }
             if printer.data.tools[0].nozzle_um == 400 {

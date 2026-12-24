@@ -1291,6 +1291,13 @@ fn main() -> Result<(), String> {
         .find(|id| id.name.as_ref() == "Bambu Lab X1 Carbon 0.4 nozzle")
         .ok_or("Missing X1C 0.4 preset")?;
     let mut job = registry.job_for(id, None)?;
+    // The references have lines along the axes. The hook is not part of the comparison.
+    job.overrides.time_lapse = Some(false);
+    let mut options = registry.resolve(&job)?.options;
+    (options.strength.sparse_pattern, options.strength.infill_degrees) = Default::default();
+    for key in [profiles::OptionKey::SparsePattern, profiles::OptionKey::InfillDirection] {
+        job.overrides.capture(key, &options);
+    }
     if env::var_os("SLICER_COMPARE_RAW_WALLS").is_some() {
         let mut options = registry.resolve(&job)?.options;
         options.planning.wall_resolution.max_deviation_um = 0;

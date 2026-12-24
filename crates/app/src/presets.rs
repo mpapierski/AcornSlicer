@@ -397,7 +397,7 @@ impl Slicer {
                     toggle = toggle.child(scope_pill(id, label, time_lapse == enabled).px_2().on_click(
                         cx.listener(move |s, _, _, cx| {
                             let mut job = s.profiles.job.clone();
-                            job.overrides.time_lapse = enabled;
+                            job.overrides.time_lapse = (!enabled).then_some(false);
                             s.set_job(Ok(job), cx);
                         }),
                     ));
@@ -549,9 +549,7 @@ impl Slicer {
                     config.firmware.dialect
                 )))
                 .when(&*job.printer.vendor != "Built-in", |d| {
-                    d.child(hint(
-                        "Standard-flow settings · classic walls · rectilinear infill",
-                    ))
+                    d.child(hint("Standard-flow settings · classic walls"))
                 })
                 .child(hint(format!(
                     "{} · nozzle {} · bed {}",

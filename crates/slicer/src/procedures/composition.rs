@@ -459,7 +459,8 @@ impl Plan {
                 }
             }
         }
-        let before = kinds.contains(&BeforeLayerChange);
+        // Those that a printer can go without. Studio writes nothing for them then.
+        let [before, time_lapse] = [BeforeLayerChange, TimeLapse].map(|kind| kinds.contains(&kind));
         let schedule = self.runs.zip(&marks).then(ScheduleCalls { before, time_lapse });
         // The sparse overlay only needs boundary events. Keep the much
         // larger motion body out of every cached policy or template variant.

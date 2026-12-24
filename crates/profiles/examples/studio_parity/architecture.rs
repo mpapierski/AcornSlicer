@@ -53,7 +53,7 @@ const EDITS: [(OptionKey, f32); 22] = [
     (OptionKey::TravelSpeed, 0.8),
     (OptionKey::Infill, 2.),
     (OptionKey::SparsePattern, 2.),
-    (OptionKey::InfillDirection, 45.),
+    (OptionKey::InfillDirection, 0.6),
     (OptionKey::OuterAccel, 0.8),
     (OptionKey::TravelAccel, 0.8),
     (OptionKey::MinLayerTime, 2.),
@@ -71,10 +71,11 @@ const EDITS: [(OptionKey, f32); 22] = [
 ];
 
 /// Configurations that `--every-setting` starts from, as edits of the standard one.
-const STARTS: [(&str, &[(OptionKey, f32)]); 6] = [
+const STARTS: [(&str, &[(OptionKey, f32)]); 7] = [
     ("Standard", &[]),
     ("No infill", &[(OptionKey::Infill, 0.)]),
-    ("Gyroids at 45°", &[(OptionKey::SparsePattern, 2.), (OptionKey::InfillDirection, 45.)]),
+    ("Gyroids", &[(OptionKey::SparsePattern, 2.)]),
+    ("Lines along the axes", &[(OptionKey::SparsePattern, 0.), (OptionKey::InfillDirection, 0.)]),
     ("No top layers", &[(OptionKey::TopLayers, 0.)]),
     ("No hops", &[(OptionKey::HopHeight, 0.)]),
     ("No default acceleration", &[(OptionKey::DefaultAccel, 0.)]),

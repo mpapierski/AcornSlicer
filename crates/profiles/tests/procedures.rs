@@ -375,6 +375,7 @@ fn installed_jobs_inspect_procedures() {
             continue;
         };
         let mut j = r.job_for(id, None).unwrap();
+        j.overrides.time_lapse = Some(false);
         j.overrides.routing = order;
         let p = if let Some(path) = std::env::var_os("SLICER_TEST_STL") {
             let mesh = mesh::parse_stl(&std::fs::read(path).unwrap()).unwrap();
@@ -506,7 +507,7 @@ fn installed_jobs_inspect_procedures() {
                 a.gcode.line_count()
             );
             let mut capture = j.clone();
-            capture.overrides.time_lapse = true;
+            capture.overrides.time_lapse = None;
             let t = preview(&s, &r, &capture, &p, Sequence::ByLayer);
             let timed = t.plan.composition.as_ref().unwrap();
             let checks = t.checks().unwrap();

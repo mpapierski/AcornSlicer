@@ -22,8 +22,7 @@ const PRINTER: &str = "Bambu Lab X1 Carbon 0.4 nozzle";
 const PROCESS: &str = "0.20mm Standard @BBL X1C";
 const MATERIAL: &str = "Bambu PLA Basic @BBL X1C";
 const EDITS: &str = include_str!("settings.txt");
-/// Our lines along the axes stand for the stock grid at 45 degrees, in the corpus and here.
-/// Studio gets the infill of any other preset.
+/// The corpus has lines along the axes, unlike the preset that it comes from.
 const INFILL: [&str; 2] = ["sparse_infill_pattern", "infill_direction"];
 /// Before the reasons why there is no listing of ours.
 const REFUSED: &str = "refused: ";
@@ -226,13 +225,21 @@ impl Variation {
         })
     }
 
+    /// Whether it starts from the infill of the corpus. The other ones, as well as presets of an
+    /// edit, have that of their presets.
+    fn along_the_axes(&self) -> bool {
+        self.presets == [PRINTER, PROCESS, MATERIAL]
+    }
+
     fn job(&self, registry: &Registry) -> Result<Job> {
         let [printer, process, material] = self.presets.each_ref().map(|name| Id::new("Bambulab", name));
         let mut job = registry.job_for(&printer, None)?;
         job.process = process;
         let tool = job.active_tool;
         job.materials[tool] = material;
-        job.overrides.time_lapse = true;
+        if self.along_the_axes() {
+            super::along_the_axes(registry, &mut job)?;
+        }
         let mut options = registry.resolve(&job)?.options;
         for (name, value) in &self.edits[0] {
             let on = Some(value == "1");
@@ -269,8 +276,10 @@ impl Variation {
     fn listing(&self, vendor: &Vendor, base: &str) -> Result<String> {
         let normal = vendor.config([PRINTER, PROCESS, MATERIAL])?;
         let mut changed = vendor.config(self.presets.each_ref().map(String::as_str))?;
-        let stock_grid = INFILL.iter().all(|&key| normal.get(key) == changed.get(key));
-        changed.retain(|key, value| normal.get(key) != Some(value) || INFILL.contains(&key.as_str()) && !stock_grid);
+        changed.retain(|key, value| match INFILL.contains(&key.as_str()) {
+            true => !self.along_the_axes(),
+            false => normal.get(key) != Some(value),
+        });
         let imported = self.edits[0].is_empty();
         if !imported {
             changed.extend(self.edits[1].iter().map(|(k, v)| (k.clone(), vec![v.clone()])));
@@ -367,7 +376,7 @@ impl Sweep<'_> {
         }
         out.extend(of(EDITS)?);
         let mut names = BTreeSet::new();
-        out.retain(|v| names.insert(v.name.clone()));
+        out.retain(|v| names.insert((v.presets.clone(), v.name.clone())));
         out.retain(|v| self.only.is_none_or(|list| list.split(',').any(|w| v.name.contains(w))));
         Ok(out)
     }

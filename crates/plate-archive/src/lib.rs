@@ -11,7 +11,7 @@ use md5::{Digest, Md5};
 use mesh::{Plate, PlateObject};
 use pipeline::{Artifact, Port, Result, Stage, StageStats};
 use profiles::{BedSurface, Job, Registry, Resolved};
-use slicer::{Gcode, Report, Slicer, Speed, procedures::FirmwarePolicy};
+use slicer::{Gcode, Plan, Report, Slicer, SparsePattern, Speed, WarningKind, procedures::FirmwarePolicy};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
@@ -32,6 +32,8 @@ impl Default for Appearance {
 pub struct InspectionPlate {
     data: Artifact<Vec<u8>>,
     pub report: Report,
+    /// What a print of this plate would have to look at.
+    pub warning: Option<String>,
     pub thumbnails: StageStats,
     pub procedures: StageStats,
     pub packing: StageStats,
@@ -88,9 +90,9 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
         || machine.bed_um != [256000; 2]
         || machine.origin_um != [0, 0]
         || resolved.bed_surface != Some(BedSurface::TexturedPei)
-        || resolved.procedures.policy != (FirmwarePolicy::X1Carbon { time_lapse: false })
+        || !matches!(resolved.procedures.policy, FirmwarePolicy::X1Carbon { .. })
     {
-        return Err("Requires X1 Carbon 0.4 mm, textured PEI, one filament and time-lapse off".into());
+        return Err("Requires X1 Carbon 0.4 mm, textured PEI and one filament".into());
     }
     let material = &registry.materials[&job.materials[0]].data;
     let o = &resolved.options;
@@ -208,8 +210,10 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
     }) {
         return Err("The X1C profile requires monotonic bottom and sub-top fill, monotonic top lines and a minimum sparse infill area of 15 mm²".into());
     }
-    if (o.strength.sparse_pattern, o.strength.infill_degrees) != Default::default() {
-        return Err("The X1C profile requires rectilinear infill along the axes".into());
+    // The one of the preset, and the one of the fixtures.
+    let infill = (o.strength.sparse_pattern, o.strength.infill_degrees);
+    if ![(SparsePattern::Grid, 45), (SparsePattern::Rectilinear, 0)].contains(&infill) {
+        return Err("The X1C profile requires a grid at 45°, or rectilinear infill along the axes".into());
     }
     if o.strength.infill_connections != slicer::InfillConnections::Studio {
         return Err("The X1C profile requires Studio's infill connection length".into());
@@ -238,6 +242,29 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
         return Err("Requires the X1C 0.20 mm Standard preset with walls and closed skins. Only strength, auxiliary fan and Shorter travel overrides are supported".into());
     }
     Ok(())
+}
+
+/// How many moves of bridges start or end beyond their support, as in Studio's own files.
+fn open_bridges(report: &Report) -> Option<String> {
+    let warnings = report.machine.validation.warnings.iter();
+    let bridges = warnings.filter(|warning| warning.kind == WarningKind::UnsupportedBridge);
+    let moves = match bridges.map(|warning| warning.occurrences).sum() {
+        0 => return None,
+        1 => "1 bridge move has".to_owned(),
+        n => format!("{n} bridge moves have"),
+    };
+    Some(format!("{moves} an end without support below"))
+}
+
+/// The sparse infill that is printed. Only Studio's order follows the settings.
+fn printed_infill(plan: &Plan) -> (&'static str, u16) {
+    let native = plan.branches.iter().find(|branch| branch.is_native());
+    match native.map(|branch| (branch.strength.sparse_pattern, branch.strength.infill_degrees)) {
+        Some((SparsePattern::Grid, degrees)) => ("grid", degrees),
+        Some((SparsePattern::Gyroid, degrees)) => ("gyroid", degrees),
+        Some((SparsePattern::Rectilinear, degrees)) => ("rectilinear", degrees),
+        None => ("rectilinear", 0),
+    }
 }
 
 fn single_object(plate: &Plate) -> Result<&PlateObject> {
@@ -433,6 +460,7 @@ pub fn inspect(
         procedures: run.stats(&review.node),
         packing: run.stats(&archive.node),
         data: run.value,
+        warning: open_bridges(&report),
         report,
     })
 }

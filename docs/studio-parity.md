@@ -67,17 +67,23 @@ differs. Keep the port, record the change and port the neighbour.
 
 ## Safety checks
 
-The checks for bridge landings, islands, cantilevers, wall deviation,
+The checks for islands, cantilevers, long lines over air, wall deviation,
 clearance and replay stay in place and still block export. They report on
 the geometry. They should not reshape it. Where one of our stages trims,
 moves or rejects a Studio result to satisfy a check, the ledger lists it as
 a deviation with the reason **gate**.
 
-Studio does not make these checks, and some of its paths fail them. Of the
-107 fixtures, 45 pass the X1C export with **Studio** and 56 with **Shorter
-travel**, which trims bridges to their landings. The difference is ten models
-with ends of internal bridges beyond their support, the Benchy among them,
-and `nineteenth-flared-bore` with a line of 30.5 mm over air.
+The check for bridge landings only warns. Studio itself ends lines of bridges
+beyond their support, and a file with its paths has to have them. The app and
+the command line say how many moves have such an end.
+
+Studio does not make these checks, and some of its paths fail them. With the
+stock preset, 72 of the 107 fixtures pass the X1C export with **Studio**, 18 of
+them with a warning of bridges, the Benchy among them. Each of the 72 files has
+the executable block of Studio, byte for byte. The other 35 are blocked: 14
+have a wall of more than 19 mm or a line of more than 14 mm over air, 10 a
+cantilever of more than 3 mm, 8 a region too small for a path and 3 a part that
+starts in the air. 66 pass with **Shorter travel**.
 
 ## State
 
@@ -88,11 +94,10 @@ paths when **Path order** is **Studio**, the default for imported Bambu
 processes, and every object uses settings that the ports cover. The
 [port ledger](studio-ledger.md) lists each port and what is left.
 
-Studio always writes the printer's time-lapse hook, which the printer skips
-unless it records. We write it only with **Time-lapse** on, and the comparison
-turns it on. It is off by default and the X1C export refuses it. So an exported
-file has every line of Studio's block except these hooks, 13 lines for each
-layer.
+Studio always writes the printer's time-lapse hook, 13 lines for each layer. The
+printer skips it unless it records, which is a choice at the start of a print,
+like **Timelapse** in the window that sends a plate from Studio. We write it,
+too, also into exported files, unless **Time-lapse** is off.
 
 The ports have never been fitted to the fixtures, so other models with the same
 settings have to be equal as well. These sets are not part of the repository
@@ -110,15 +115,15 @@ Of the 13 among the shapes at the limits, none passes our checks either.
 ### Other settings
 
 Nor are the ports fitted to the configuration. They read Studio's settings, so
-other ones have to give Studio's listings, too. We [compare](#check-it) 601 of
+other ones have to give Studio's listings, too. We [compare](#check-it) 603 of
 them on five small parts: every process and material that Studio has for the
-X1 Carbon with each of its nozzles, and 237 edits of the configuration, from the
+X1 Carbon with each of its nozzles, and 238 edits of the configuration, from the
 number of walls to the pattern of the infill. Some edits are made to the presets
 instead of the job, so that they pass through the import.
 
-**597 are equal, byte for byte.** The other four do not get as far: our checks
+**599 are equal, byte for byte.** The other four do not get as far: our checks
 refuse to retract as fast as SUNLU Wood PLA wants to, with any of three nozzles,
-and to travel on the first layer with an acceleration of 0. 23 of the edits have
+and to travel on the first layer with an acceleration of 0. 24 of the edits have
 infill of another pattern, density or direction. Those are equal for all 107
 parts of the corpus, too.
 
@@ -126,13 +131,12 @@ parts of the corpus, too.
 each, every time other ones of the sets above. 74 are equal, byte for byte, and
 our checks refuse the other one, again for SUNLU Wood PLA.
 
-One thing differs on purpose: most of Studio's processes have a grid at 45° for
-sparse infill, and the fixtures were made with lines along the axes. The import
-turns exactly this pair into those lines, and the comparison gives them to Studio
-as well. **Infill pattern** and **Infill direction** in the settings of
-the job or of an object give the grid, and it equals Studio's. Presets with any
-other pattern or direction keep it, on both sides of the comparison. So the High
-Quality processes print their gyroids at 45°, like in Studio.
+Most of Studio's processes have a grid at 45° for sparse infill, and the
+fixtures were made with lines along the axes. The import takes the infill of the
+preset, so these lines are an edit of our options in the comparison with the
+fixtures. **With the grid of the preset the 107 parts are equal, too.** The
+comparisons of other presets have the infill of these, such as the gyroids at 45°
+of the High Quality processes.
 
 Settings without a port are not part of this. The import
 [names](studio-ledger.md#not-ported) those that change what Studio prints, and
@@ -147,7 +151,7 @@ the way to it, is inside the label of its object.
 
 **160 of 160 random plates are equal, byte for byte.** Each has two to five small
 parts at random places: 60 plates have parts of the corpus, and 100 parts of all
-the sets above. Two more plates are equal with the same 597 of the 601 settings.
+the sets above. Two more plates are equal with the same 599 of the 603 settings.
 
 The places are given, because Studio's arranger is
 [ported for a single part only](studio-ledger.md#differences-that-remain).
@@ -232,7 +236,8 @@ cargo run --release -p profiles --example studio_parity -- CORPUS --architecture
 ```
 
 checks what the graph of stages promises, for all parts or those of `--only`.
-It does not read Studio's listings. It fails if one of these does not hold:
+It slices them with the stock preset and its grid, and does not read Studio's
+listings. It fails if one of these does not hold:
 
 - The listing and the key and output of every stage are the same with 1, 3
   and all threads, and in a fresh process.
@@ -282,16 +287,16 @@ Edits of line widths are not part of this. A layer reads its widths before it
 is known whether they make a difference.
 
 All of it holds for the 107 parts. In the median an edit of a speed, an
-acceleration, a retraction or the seam costs 3 to 11% of the work of a cold
-slice, and one of infill, walls or shells up to 25%, each about 0.1 s. Four top
+acceleration, a retraction or the seam costs 3 to 12% of the work of a cold
+slice, and one of infill, walls or shells up to 26%, each 0.1 to 0.3 s. Four top
 layers in place of five cost nothing, as their thickness asks for five anyway.
-The move costs 10% and the box in the mesh 72%. The tool gives the cache 3 GiB,
+The move costs 11% and the box in the mesh 68%. The tool gives the cache 3 GiB,
 so that it holds two edits of the largest part.
 
-With `--every-setting` the tool changes each number among the settings
-instead, to another value and to zero. It starts from the standard
-configuration, 0% infill, gyroids at 45°, no top layers, no hops and no default
-acceleration. These are almost 1,000 edits for each part, and hours for a large
+With `--every-setting` the tool changes each number among the settings instead,
+to another value and to zero. It starts from the standard configuration, 0%
+infill, gyroids, lines along the axes, no top layers, no hops and no default
+acceleration. These are almost 1,200 edits for each part, and hours for a large
 one. So we ran it for 28 small parts, 24 of them from the corpus, and all of
 them keep the promises. A layer height of 0 gives a tall part more layers than
 this cache can hold, so the tool names that edit and leaves it out.

@@ -38,6 +38,13 @@ pub enum WarningKind {
     Toolhead { obstacle: ObjectId },
     Gantry { obstacle: ObjectId },
 }
+impl WarningKind {
+    /// Whether it only informs. Studio also ends lines of bridges beyond their support.
+    #[must_use]
+    pub const fn permits_export(self) -> bool {
+        matches!(self, Self::UnsupportedBridge)
+    }
+}
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Warning {

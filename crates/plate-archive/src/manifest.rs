@@ -182,6 +182,7 @@ pub(super) fn parts(
         slicer::HopStrategy::Slope => "Slope Lift",
         slicer::HopStrategy::Normal => "Normal Lift",
     };
+    let (pattern, degrees) = crate::printed_infill(&report.plan);
     let process = json!({
         "auxiliary_fan":"1","additional_cooling_fan_speed":[auxiliary.percent.to_string()],
         "close_additional_fan_first_x_layers":[auxiliary.off_layers.to_string()],
@@ -209,7 +210,7 @@ pub(super) fn parts(
         "detect_thin_wall":if p.classic.is_some_and(|s|s.detect_thin_wall) {"1"} else {"0"},
         "wall_loops":o.strength.walls.to_string(),"top_shell_layers":o.strength.top_layers.to_string(),
         "bottom_shell_layers":o.strength.bottom_layers.to_string(),
-        "sparse_infill_density":format!("{}%",o.strength.density.percent()),"sparse_infill_pattern":"rectilinear",
+        "sparse_infill_density":format!("{}%",o.strength.density.percent()),"sparse_infill_pattern":pattern,"infill_direction":degrees.to_string(),
         "ensure_vertical_shell_thickness":p.vertical_shell.as_str(),
         "detect_floating_vertical_shell":if p.detect_floating_vertical_shell {"1"} else {"0"},
         "detect_narrow_internal_solid_infill":if p.detect_narrow_internal_solid_infill {"1"} else {"0"},

@@ -192,7 +192,7 @@ impl PreviewEvidence {
         if !self.support {
             return Err("X1C preview requires shell and layer support checks".into());
         }
-        if let Some(first) = validation.warnings.first() {
+        if let Some(first) = validation.warnings.iter().find(|w| !w.kind.permits_export()) {
             let at = first
                 .first_layer
                 .map(|i| format!(" on layer {}", i.0 + 1))
@@ -238,6 +238,7 @@ impl Stage for CheckPreview {
     >;
     type Output = Result<()>;
     const NAME: &'static str = "Check preview";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Complete contours, replay, geometry and motion coverage".into()
     }

@@ -17,6 +17,8 @@ Infill=80 | sparse_infill_density=80%
 Infill=99 | sparse_infill_density=99%
 Infill=0 | sparse_infill_density=0%
 Infill=100 | sparse_infill_density=100%
+# The infill of the presets themselves.
+sparse_infill_pattern=grid
 SparsePattern=1 | sparse_infill_pattern=grid
 SparsePattern=1, InfillDirection=45 | sparse_infill_pattern=grid, infill_direction=45
 SparsePattern=1, InfillDirection=30, Infill=60 | sparse_infill_pattern=grid, infill_direction=30, sparse_infill_density=60%

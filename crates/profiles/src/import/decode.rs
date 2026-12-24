@@ -886,17 +886,7 @@ impl Reader<'_> {
             degrees @ 0..=360 => degrees as u16,
             degrees => return Err(format!("Invalid infill_direction · {degrees}")),
         };
-        // The stock processes have a grid at 45 degrees. They still get the lines along the axes
-        // that the reference prints were made with.
-        let stock = infill_degrees == 45
-            && self.raw("sparse_infill_pattern", 0).is_none_or(|pattern| pattern == "grid");
-        if stock {
-            for key in [SparsePattern, InfillDirection] {
-                self.meta.origins.insert(key, "Slicer default".into());
-            }
-        }
         let sparse_pattern = self.pattern("sparse_infill_pattern", |name| match name {
-            "grid" if stock => Some(slicer::SparsePattern::Rectilinear),
             "grid" => Some(slicer::SparsePattern::Grid),
             "gyroid" => Some(slicer::SparsePattern::Gyroid),
             "zig-zag" | "rectilinear" => Some(slicer::SparsePattern::Rectilinear),
@@ -912,7 +902,7 @@ impl Reader<'_> {
                 .map_or(Some(p.strength.density), slicer::Density::from_hundredths)
                 .ok_or("Invalid density")?,
             sparse_pattern: sparse_pattern.unwrap_or_default(),
-            infill_degrees: if stock { 0 } else { infill_degrees },
+            infill_degrees,
             infill_connections: Default::default(),
         };
         let line_width = self.number("line_width", 0, 1000.)?;
