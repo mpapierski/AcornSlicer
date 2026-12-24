@@ -4,7 +4,8 @@
 //! the pitch used by the raster separate from the snapped XY footprint.
 use crate::{
     BeadShape, Branch, BridgeFit, Fill, InfillPaths, LocalOrder, LocalPath, Move, MoveKind,
-    PrintPlan, Schedule, SolidDraft, SolidPaths, bead::Line, bridge::ExternalFlow, native::Strand,
+    PrintPlan, Schedule, SolidDraft, SolidPaths, bead::Line, bridge::ExternalFlow,
+    native::{Start, Strand},
 };
 use pipeline::{Artifact, LayerPort, Port, Result};
 
@@ -69,6 +70,15 @@ pub(crate) enum Fits {
     Rows(Runs),
     /// The material of each deposit.
     Exact(Vec<Strand>),
+}
+impl Fits {
+    /// How the nozzle gets to each deposit, if Studio says so.
+    pub fn starts(&self) -> Vec<Start> {
+        match self {
+            Self::Rows(_) => Vec::new(),
+            Self::Exact(strands) => strands.iter().map(|strand| strand.start).collect(),
+        }
+    }
 }
 pub(crate) type FlowGeometry = (Artifact<PrintPlan>, Artifact<Option<Fits>>);
 

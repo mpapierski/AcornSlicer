@@ -24,9 +24,21 @@ impl Strokes {
     }
 }
 
+/// How the nozzle gets to where a strand starts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Start {
+    /// It is there already.
+    On,
+    /// Without extruding, to another path of the stroke, or to one without length and back.
+    Jump,
+    /// The strand is the first of a stroke.
+    Stroke,
+}
+
 /// What Studio extrudes on the way to one point.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Strand {
+    pub start: Start,
     pub role: Role,
     /// Of the line, not of its rounded end points.
     pub volume_mm3: f64,
@@ -38,7 +50,7 @@ pub(crate) struct Strand {
 
 impl Hash for Strand {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.role.hash(h);
+        (self.start, self.role).hash(h);
         [self.volume_mm3, self.mm3_per_mm, self.overhang_degree, self.smooth_speed]
             .map(f64::to_bits)
             .hash(h);

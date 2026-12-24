@@ -3,7 +3,7 @@
 use super::{Checks, Issue, Sample, SampleKind, Severity, body::Body};
 use crate::{
     DepositPlan, Gap, HopSettings, LiftKind, Planning, Position, RetractionDecision, RetractionSettings, TransferPlan,
-    WipeSettings, machine::xy_um,
+    WipeSettings, machine::xy_um, native::Start,
 };
 use pipeline::{Artifact, Result, Stage};
 
@@ -24,7 +24,6 @@ pub(super) struct Audit {
     retract: RetractionSettings,
     hop: HopSettings,
     wipe: Option<WipeSettings>,
-    seam_gap_um: u32,
     /// Studio's own moves are not derived again, but have to be safe.
     native: bool,
     /// Where the nozzle may go after the last path, if Studio wrote the way.
@@ -40,24 +39,26 @@ impl Audit {
             retract: p.machine.retraction,
             hop: p.hop.effective(),
             wipe: p.coordinated_wipe().then_some(p.wipe),
-            seam_gap_um: p.seam_gap_um,
         }
     }
 }
 
 type Pair<A, B> = (Artifact<A>, Artifact<B>);
+type Moves = Pair<Pair<Body, DepositPlan>, Pair<Vec<RetractionDecision>, TransferPlan>>;
 impl Stage for Audit {
-    type Input = Pair<Pair<Body, DepositPlan>, Pair<Vec<RetractionDecision>, TransferPlan>>;
+    /// The last are those of Studio's strands, one for each deposit.
+    type Input = Pair<Moves, Vec<Start>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 15;
+    const VERSION: u32 = 16;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
     fn bytes(out: &TransferAudit) -> usize {
         size_of::<TransferAudit>() + out.issues.capacity() * size_of::<Issue>()
     }
-    fn run(&self, (data, routes): &Self::Input) -> Result<TransferAudit> {
+    fn run(&self, (moves, starts): &Self::Input) -> Result<TransferAudit> {
+        let (data, routes) = &**moves;
         let (body, plan) = &**data;
         let (choices, routes) = &**routes;
         let mut audit = TransferAudit::default();
@@ -67,7 +68,8 @@ impl Stage for Audit {
         let mut errors = Checks::default();
         let filled: Vec<_> = routes.iter().map(|t| t.gap).collect();
         let gaps = if self.native { &filled } else { &*plan.gaps };
-        if !fills_gaps(plan, gaps) {
+        let printed = Printed { plan, gaps, starts };
+        if !printed.fills_gaps() || self.native && starts.len() != plan.deposits.len() {
             errors.note(0, Severity::Error, "Transfers do not fill the gaps of the plan");
         }
         let mut count = 0;
@@ -116,8 +118,7 @@ impl Stage for Audit {
                 continue;
             };
             let observed = ObservedGap {
-                plan,
-                gaps,
+                printed,
                 choices,
                 k,
                 start,
@@ -138,26 +139,53 @@ impl Stage for Audit {
         {
             errors.note(line, Severity::Error, "Incomplete travel audit");
         }
-        self.check_departure(body, plan, gaps, last.flatten(), &mut errors);
+        self.check_departure(body, printed, last.flatten(), &mut errors);
         audit.issues = errors.issues;
         Ok(audit)
     }
 }
 
-/// Whether transfers have the gaps of the plan in their order. Studio can also leave the end of a
-/// path for the next one in the same micrometre, which is no gap of the plan.
-fn fills_gaps(plan: &DepositPlan, gaps: &[Gap]) -> bool {
-    let mut planned = plan.gaps.iter().peekable();
-    let fits = |gap: &Gap| {
-        planned.next_if_eq(&gap).is_some() || {
-            let end = gap.before_deposit.checked_sub(1).and_then(|last| plan.deposits.get(last));
-            gap.from == gap.to
-                && end.is_some_and(|last| last.to == gap.from)
-                && plan.extrusion_starts.binary_search(&gap.before_deposit).is_ok()
-        }
-    };
-    let ordered = gaps.is_sorted_by(|a, b| a.before_deposit < b.before_deposit);
-    ordered && gaps.iter().all(fits) && planned.next().is_none()
+/// What is printed, and the gaps in between that the transfers fill.
+#[derive(Clone, Copy)]
+struct Printed<'a> {
+    plan: &'a DepositPlan,
+    gaps: &'a [Gap],
+    /// Empty if the plan is not Studio's.
+    starts: &'a [Start],
+}
+
+impl Printed<'_> {
+    /// Whether transfers have the gaps of the plan in their order. Studio can also leave the end
+    /// of a path and come back to the same micrometre, which is no gap of the plan. It only does
+    /// so where another path starts.
+    fn fills_gaps(self) -> bool {
+        let Self { plan, gaps, starts } = self;
+        let mut planned = plan.gaps.iter().peekable();
+        let fits = |gap: &Gap| {
+            planned.next_if_eq(&gap).is_some() || {
+                let end = gap.before_deposit.checked_sub(1).and_then(|last| plan.deposits.get(last));
+                gap.from == gap.to
+                    && end.is_some_and(|last| last.to == gap.from)
+                    && starts.get(gap.before_deposit).is_some_and(|&start| start != Start::On)
+            }
+        };
+        let ordered = gaps.is_sorted_by(|a, b| a.before_deposit < b.before_deposit);
+        ordered && gaps.iter().all(fits) && planned.next().is_none()
+    }
+
+    /// The deposit after a gap. The one after the last gap ends the print.
+    fn after(self, k: usize) -> usize {
+        self.gaps.get(k).map_or(self.plan.deposits.len(), |gap| gap.before_deposit)
+    }
+
+    /// The deposits of the loop that ends before a gap, also if the nozzle jumps within it.
+    fn loop_before(self, k: usize) -> Option<std::ops::Range<usize>> {
+        let end = self.after(k);
+        self.plan.loop_ending_at(end)?;
+        let over = self.starts.get(end).is_none_or(|&start| start != Start::Jump);
+        let start = self.starts.get(..end)?.iter().rposition(|&start| start == Start::Stroke)?;
+        over.then_some(start..end)
+    }
 }
 
 /// Rebuild the eligible stroke from deposits, independently of the
@@ -324,7 +352,8 @@ impl Audit {
         audit: &mut TransferAudit,
         errors: &mut Checks,
     ) {
-        let &ObservedGap { plan, gaps, k, start, line, motion, .. } = observed;
+        let &ObservedGap { printed, k, start, line, motion, .. } = observed;
+        let Printed { plan, gaps, .. } = printed;
         let mut error = |line, message: &str| errors.note(line, Severity::Error, message);
         let gap = &gaps[k];
         let retract = choice == RetractionDecision::Retract;
@@ -376,7 +405,7 @@ impl Audit {
                 error(line, "Transfer leaves planned route");
             }
             if legs < t.wipe_count {
-                if !retract || e > 0 || to[2] != from[2] || !on_last_stroke(plan, gaps, k, to, self.seam_gap_um) {
+                if !retract || e > 0 || to[2] != from[2] || !printed.on_last_stroke(k, to) {
                     error(line, "Invalid wipe trajectory");
                 }
                 way.from = to;
@@ -465,8 +494,7 @@ impl Audit {
     fn check_departure(
         &self,
         body: &Body,
-        plan: &DepositPlan,
-        gaps: &[Gap],
+        printed: Printed<'_>,
         start: Option<[i64; 3]>,
         errors: &mut Checks,
     ) {
@@ -474,7 +502,7 @@ impl Audit {
         let first = lines.peek().map_or(0, |line| line.0);
         let mut error = |line, message: &str| errors.note(line, Severity::Error, message);
         let (Some([low, high]), Some(last), Some(start)) =
-            (self.departure, plan.deposits.last(), start)
+            (self.departure, printed.plan.deposits.last(), start)
         else {
             if lines.next().is_some() || self.departure.is_some() {
                 error(first, "Unexpected departure");
@@ -524,7 +552,7 @@ impl Audit {
                 SampleKind::Spatial | SampleKind::Faint => {
                     let on = std::array::from_fn(|i| last.to[i] + (to[i] - start[i]) / 1000);
                     let wipes = e <= 0 && to[2] == at[2] && path == start && !away;
-                    wipes && on_last_stroke(plan, gaps, gaps.len(), on, self.seam_gap_um)
+                    wipes && printed.on_last_stroke(printed.gaps.len(), on)
                 }
                 SampleKind::Arc { center_nm, .. } => {
                     let radius = (0..2).map(|i| (center_nm[i] - at[i]) as f64).fold(0., f64::hypot);
@@ -561,60 +589,55 @@ impl Way {
     }
 }
 
-/// Whether a point is on the material of the stroke before a gap, or on a link between its
-/// rows. The one after the last gap ends the print.
-fn on_last_stroke(plan: &DepositPlan, all: &[Gap], k: usize, to: Position, seam_gap_um: u32) -> bool {
-    let before = |k: usize| all.get(k).map_or(plan.deposits.len(), |gap| gap.before_deposit);
-    let last = plan.deposits[before(k) - 1];
-    let reach = (last.width_um / 2 + 2) as f64;
-    // Studio wipes from the end of a loop to the second of its points, past the first, and on
-    // along the loop. It sometimes jumps within a loop, which then has several open runs. The
-    // first of them starts where the last one ends, but for the gap at the seam.
-    let closed = (f64::from(seam_gap_um) + 2.).max(2. * reach);
-    let mut end = before(k);
-    let mut gaps = all[..k].iter().rev();
-    while let Some(start) = plan.loop_ending_at(end) {
-        let run = &plan.deposits[start..end];
-        if (run[0].object, run[0].layer) != (last.object, last.layer) {
-            break;
-        }
-        if distance_um(to, [last.to, run[0].to]) <= reach {
-            return true;
-        }
-        let gap = gaps.next().filter(|gap| gap.before_deposit == start);
-        let mut from = gap.map_or(last.to, |gap| gap.to);
-        for m in run {
-            if distance_um(to, [from, m.to]) <= reach {
+impl Printed<'_> {
+    /// Whether a point is on the material of the stroke before a gap, or on a link between its
+    /// rows.
+    fn on_last_stroke(self, k: usize, to: Position) -> bool {
+        let Self { plan, gaps: all, .. } = self;
+        let last = plan.deposits[self.after(k) - 1];
+        let reach = (last.width_um / 2 + 2) as f64;
+        // Studio wipes from the end of a loop to the second of its points, past the first, and on
+        // along the loop. Both can be in one micrometre, where the plan only has the first.
+        if let Some(run) = self.loop_before(k) {
+            let before = run.start.checked_sub(1).map(|i| plan.deposits[i].to);
+            let first = all.partition_point(|gap| gap.before_deposit < run.start);
+            let mut gaps = all[first..k].iter().peekable();
+            let gap = gaps.next_if(|gap| gap.before_deposit == run.start).map(|gap| gap.to);
+            let mut from = gap.or(before).or(plan.start).unwrap_or(last.to);
+            let second = plan.deposits[run.start].to;
+            if [from, second].iter().any(|&point| distance_um(to, [last.to, point]) <= reach) {
                 return true;
             }
-            from = m.to;
+            for (i, m) in run.clone().zip(&plan.deposits[run]) {
+                from = gaps.next_if(|gap| gap.before_deposit == i).map_or(from, |gap| gap.to);
+                if distance_um(to, [from, m.to]) <= reach {
+                    return true;
+                }
+                from = m.to;
+            }
         }
-        if gap.is_none_or(|gap| xy_um(gap.to, last.to) <= closed) {
-            break;
-        }
-        end = start;
-    }
-    let mut links = all[..k].iter().rev();
-    let mut rows = (0..=k).rev().map(|k| {
-        let start = k.checked_sub(1).map(|k| &all[k]);
-        let first = start.map_or(0, |gap| gap.before_deposit);
-        let from = start.map(|gap| gap.to).or(plan.start).unwrap_or(plan.deposits[first].to);
-        (first..before(k), from, start.is_some_and(|gap| gap.top_link))
-    });
-    loop {
-        let Some((row, mut from, linked)) = rows.next() else { return false };
-        for m in &plan.deposits[row] {
-            let on = (m.object, m.layer) == (last.object, last.layer)
-                && distance_um(to, [from, m.to]) <= reach;
-            if on {
+        let mut links = all[..k].iter().rev();
+        let mut rows = (0..=k).rev().map(|k| {
+            let start = k.checked_sub(1).map(|k| &all[k]);
+            let first = start.map_or(0, |gap| gap.before_deposit);
+            let from = start.map(|gap| gap.to).or(plan.start).unwrap_or(plan.deposits[first].to);
+            (first..self.after(k), from, start.is_some_and(|gap| gap.top_link))
+        });
+        loop {
+            let Some((row, mut from, linked)) = rows.next() else { return false };
+            for m in &plan.deposits[row] {
+                let on = (m.object, m.layer) == (last.object, last.layer)
+                    && distance_um(to, [from, m.to]) <= reach;
+                if on {
+                    return true;
+                }
+                from = m.to;
+            }
+            let link = links.next().filter(|_| linked);
+            let Some(link) = link else { return false };
+            if distance_um(to, [link.from, link.to]) <= reach {
                 return true;
             }
-            from = m.to;
-        }
-        let link = links.next().filter(|_| linked);
-        let Some(link) = link else { return false };
-        if distance_um(to, [link.from, link.to]) <= reach {
-            return true;
         }
     }
 }
@@ -632,8 +655,7 @@ fn distance_um(p: crate::Position, [a, b]: [crate::Position; 2]) -> f64 {
 }
 
 struct ObservedGap<'a> {
-    plan: &'a DepositPlan,
-    gaps: &'a [Gap],
+    printed: Printed<'a>,
     choices: &'a [RetractionDecision],
     k: usize,
     start: [i64; 3],
@@ -650,8 +672,7 @@ impl Audit {
         errors: &mut Checks,
     ) {
         let ObservedGap {
-            plan,
-            gaps,
+            printed: Printed { plan, gaps, .. },
             choices,
             k,
             start,
@@ -853,18 +874,19 @@ mod tests {
         let planned = gap(3, 4000);
         let plan = DepositPlan {
             gaps: Artifact::new(vec![planned]),
-            extrusion_starts: vec![0, 2, 3],
             deposits: deposits.clone(),
             ..Default::default()
         };
-        let fills = |gaps: &[Gap]| fills_gaps(&plan, gaps);
+        let starts = [Start::Stroke, Start::On, Start::Jump, Start::Stroke];
+        let fills = |gaps: &[Gap]| Printed { plan: &plan, gaps, starts: &starts }.fills_gaps();
         assert!(fills(&[planned]) && fills(&[gap(2, 2000), planned]));
         // None can be missing, twice, elsewhere, or in place of the planned one.
         assert!(!fills(&[]) && !fills(&[gap(2, 2000)]) && !fills(&[planned, planned]));
         assert!(!fills(&[planned, gap(2, 2000)]) && !fills(&[gap(2, 2001), planned]));
         assert!(!fills(&[gap(3, 3000)]) && !fills(&[gap(3, 3000), planned]));
-        // Nor is there one within a path.
+        // Nor is there one within a path, or at all if the plan is not Studio's.
         assert!(!fills(&[gap(1, 1000), planned]));
+        assert!(!Printed { plan: &plan, gaps: &[gap(2, 2000), planned], starts: &[] }.fills_gaps());
     }
 
     /// Studio wipes on along a loop from its first point, also when it jumps on its way there.
@@ -880,30 +902,57 @@ mod tests {
             layer: pipeline::LayerId(0),
         };
         // Another loop, and one with a jump along its far side.
-        let deposits = [[-9000, 0], [-9000, 9000], [-5000, 0]]
-            .into_iter()
-            .chain([[1000, 0], [1000, 1000], [9000, 1000], [9000, 9000], [0, 9000], [0, 60]])
-            .map(deposit)
-            .collect::<Vec<_>>();
-        let gap = |before: usize, at| {
-            Gap::new(before, [&deposits[before - 1], &deposits[before]], to(at))
-        };
-        let gaps = [gap(3, [0, 0]), gap(7, [5000, 9000])];
-        let plan = DepositPlan {
+        let first = [[-9000, 0], [-9000, 9000], [-5000, 0]];
+        let around = [[1000, 0], [1000, 1000], [9000, 1000], [9000, 9000], [0, 9000]];
+        let plan = |end: &[[i64; 2]], wall_loops| DepositPlan {
             start: Some(to([-5000, 0])),
-            wall_loops: vec![0..3, 3..7, 7..9],
-            deposits: deposits.clone(),
+            wall_loops,
+            deposits: [&first[..], &around, end].concat().into_iter().map(deposit).collect(),
             ..Default::default()
         };
-        let on = |at| on_last_stroke(&plan, &gaps, gaps.len(), to(at), 60);
+        let wall = deposit([0, 0]);
+        let gap = |before: usize, at| Gap::new(before, [&wall, &wall], to(at));
+        let starts = |jumps: std::ops::Range<usize>| -> Vec<_> {
+            let start = |i| match i {
+                0 | 3 => Start::Stroke,
+                _ if jumps.contains(&i) => Start::Jump,
+                _ => Start::On,
+            };
+            (0..12).map(start).collect()
+        };
+
+        let once = plan(&[[0, 60]], vec![0..3, 3..7, 7..9]);
+        let gaps = [gap(3, [0, 0]), gap(7, [5000, 9000])];
+        let jumps = starts(7..8);
+        let printed = Printed { plan: &once, gaps: &gaps, starts: &jumps[..9] };
+        let on = |at| printed.on_last_stroke(gaps.len(), to(at));
         // Back along the last run, over the seam, and along the first run.
         assert!(on([0, 500]) && on([0, 0]) && on([1000, 0]) && on([1000, 1000]) && on([2000, 1000]));
         // Neither over the jump nor back to the loop before.
         assert!(!on([7000, 9000]) && !on([3000, 5000]) && !on([500, 500]));
         assert!(!on([-5000, 0]) && !on([-9000, 9000]));
-        // Before the jump it is like the end of a loop with a long gap at the seam. The wipe goes
-        // over it to the second point, and not to the loop before either.
-        let over = |at| on_last_stroke(&plan, &gaps, 1, to(at), 13_000);
-        assert!(over([5000, 4500]) && !over([-9000, 5000]));
+        // At the jump the loop is not over, and there is only the way back.
+        let on = |at| printed.on_last_stroke(1, to(at));
+        assert!(on([9000, 5000]) && on([1000, 500]));
+        assert!(!on([5000, 4500]) && !on([-9000, 5000]) && !on([-5000, 0]));
+        // A loop that is over there has a long gap at its seam, which the wipe crosses to the
+        // second point, or to the first if the second is too close for the plan.
+        let over = [&jumps[..7], &[Start::Stroke, Start::On]].concat();
+        let on = |at| Printed { starts: &over, ..printed }.on_last_stroke(1, to(at));
+        assert!(on([5000, 4500]) && on([4500, 4500]) && !on([4000, 4500]) && !on([-9000, 5000]));
+
+        // It can jump just before its end, and also come back to where it was. Then the plan has
+        // one loop, as it has no gap there.
+        let end = [[0, 400], [0, 300], [0, 60]];
+        let real = (vec![0..3, 3..9, 9..10, 10..11], [[200, 400], [200, 300]]);
+        let none = (vec![0..3, 3..11], [[0, 400], [0, 300]]);
+        for (loops, [a, b]) in [real, none] {
+            let gaps = [gap(3, [0, 0]), gap(9, a), gap(10, b)];
+            let (twice, jumps) = (plan(&end, loops), starts(9..11));
+            let printed = Printed { plan: &twice, gaps: &gaps, starts: &jumps[..11] };
+            let on = |at| printed.on_last_stroke(gaps.len(), to(at));
+            assert!(on([0, 500]) && on([1000, 0]) && on([1000, 1000]) && on([2000, 1000]));
+            assert!(!on([500, 700]) && !on([5000, 4500]) && !on([-5000, 0]) && !on([-9000, 9000]));
+        }
     }
 }

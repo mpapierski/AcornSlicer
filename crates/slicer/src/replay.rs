@@ -1281,16 +1281,24 @@ impl Plan {
             .then(flow::Audit::from(&self.planning));
         use crate::OptionKey::*;
         let travel = self.transfer_policy.as_ref().map(|t| {
+            let starts = if t.native {
+                self.flow_geometry.derive("Starts of strands", |(_, fits)| {
+                    (**fits).as_ref().map_or_else(Vec::new, crate::fitted::Fits::starts)
+                })
+            } else {
+                Port::source("Gaps of the plan", Artifact::default())
+            };
             let check = body
                 .zip(&self.deposits)
                 .zip(&t.decisions.zip(&t.routes))
+                .zip(&starts)
                 .then(transfers::Audit::new(&self.planning, t.native, written.map(|w| w.bed_um)));
             let mut keys = vec![RetractDistance, RetractSpeed, DeretractSpeed, MinTravel, HopHeight];
             if self.planning.hop.height_um > 0 {
                 keys.extend([HopAbove, HopBelow]);
             }
             if t.wipes.is_some() || t.native {
-                keys.extend([WipeDistance, BeforeWipe, SeamGap]);
+                keys.extend([WipeDistance, BeforeWipe]);
             }
             if written.is_some() {
                 keys.extend([BedWidth, BedDepth, BuildHeight]);

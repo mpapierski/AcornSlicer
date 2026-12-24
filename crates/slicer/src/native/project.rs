@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Strokes in whole micrometres, sorted by what they are, as the rest of the plan reads them.
-use super::route::{Strand, Strokes};
+use super::route::{Start, Strand, Strokes};
 use super::{Object, Surfaces};
 use crate::stages::Wall;
 use crate::{
@@ -66,6 +66,7 @@ impl Grid {
 
 /// One edge of a stroke and the path that it belongs to.
 struct Edge<'a> {
+    start: Start,
     from: Point,
     to: Point,
     path: &'a Path,
@@ -96,10 +97,15 @@ fn edges<'a>(
 ) -> Vec<Edge<'a>> {
     let mut out: Vec<Edge> = Vec::new();
     let (mut last, mut at) = end.map_or_else(Default::default, |(last, at)| (Some(last), at));
+    let mut start = Start::Stroke;
     for path in &stroke.paths {
         let points = &path.polyline.points;
-        if last != points.first().copied() {
+        let jumps = last != points.first().copied();
+        if jumps {
             at = points.first().map_or(at, |&p| grid.point(p));
+        }
+        if start == Start::On && (jumps || path.no_extrusion) {
+            start = Start::Jump;
         }
         last = points.last().copied();
         if path.no_extrusion {
@@ -133,7 +139,9 @@ fn edges<'a>(
                     }
                     continue;
                 }
-                out.push(Edge { from: at, to, path, volume: volume + std::mem::take(&mut lost) });
+                let start = std::mem::replace(&mut start, Start::On);
+                let volume = volume + std::mem::take(&mut lost);
+                out.push(Edge { start, from: at, to, path, volume });
                 at = to;
             }
         }
@@ -192,6 +200,7 @@ impl Sorter {
         let edges = edges(stroke, grid, &mut self.end);
         let Some(first) = edges.first() else { return };
         self.strands.extend(edges.iter().map(|e| Strand {
+            start: e.start,
             role: e.path.role,
             volume_mm3: e.volume,
             mm3_per_mm: e.path.mm3_per_mm,
@@ -368,7 +377,7 @@ impl Stage for Project {
     type Input = (Artifact<Strokes>, Artifact<Placement>);
     type Output = Projected;
     const NAME: &'static str = "Deposited paths";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         "Rounded to 1 µm on the plate".into()
     }
@@ -690,5 +699,34 @@ mod tests {
         assert_eq!(points(&edges(&first, &grid, &mut end)), [[0, 0], [1000, 0]]);
         assert_eq!(points(&edges(&second, &grid, &mut end)), [[1000, 0], [2000, 0]]);
         assert_eq!(points(&edges(&second, &grid, &mut None)), [[1001, 0], [2000, 0]]);
+    }
+
+    /// Studio's smoothing of the speed can leave a path without length away from its place.
+    #[test]
+    fn strands_say_where_the_nozzle_jumps() {
+        use Start::{Jump, On, Stroke as First};
+        let grid = Grid { origin: [0.; 2], nozzle: [0.; 2], offset: [0; 2] };
+        let around = |paths: &[&[[i32; 2]]]| {
+            let path = |points: &&[[i32; 2]]| {
+                let points = points.iter().map(|&[x, y]| Fine { x, y }).collect();
+                Path::new(Role::ExternalPerimeter, Polyline { points }, 2., 0.45, 0.2)
+            };
+            let paths = paths.iter().map(path).collect();
+            let mut out = Sorter::default();
+            out.stroke(&Stroke { part: Part::Wall, paths, loop_length: Some(4.) }, &grid);
+            let edges: Vec<_> = out.starts.iter().map(|start| start.segments).collect();
+            (out.strands.iter().map(|strand| strand.start).collect::<Vec<_>>(), edges)
+        };
+        let [a, b, c, d] = [[0, 0], [100_000, 0], [100_000, 100_000], [0, 100_000]];
+        let whole = |starts: [Start; 4]| (starts.to_vec(), vec![4]);
+        assert_eq!(around(&[&[a, b], &[b, c], &[c, d, a]]), whole([First, On, On, On]));
+        // One in its place takes the nozzle nowhere.
+        assert_eq!(around(&[&[a, b], &[b, b], &[b, c, d, a]]), whole([First, On, On, On]));
+        assert_eq!(around(&[&[a, b, c], &[b, b], &[c, d, a]]), whole([First, On, Jump, On]));
+        // Studio's points are finer than the plan's.
+        assert_eq!(around(&[&[a, b, c], &[[100_030, 100_000], d, a]]), whole([First, On, Jump, On]));
+        // Before the loop there is always a way.
+        assert_eq!(around(&[&[c, c], &[a, b, c, d, a]]), whole([First, On, On, On]));
+        assert_eq!(around(&[&[a, b], &[c, d, a]]), (vec![First, Jump, On], vec![1, 2]));
     }
 }
