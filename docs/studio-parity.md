@@ -180,7 +180,8 @@ cargo run --release -p profiles --example studio_parity -- CORPUS --settings STU
 
 makes the sweep over [other settings](#other-settings) with five small parts, or
 with those of `--parts`. `STUDIO_DEFINED` is the program that wrote the
-reference. `--only` picks settings by a part of their name. The edits are in
+reference, or [the same one built for Linux](../crates/studio/oracle/README.md#on-linux)
+if this runs there. `--only` picks settings by a part of their name. The edits are in
 `crates/profiles/examples/studio_parity/settings.txt`.
 
 ```sh

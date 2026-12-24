@@ -3,7 +3,18 @@ cmake_minimum_required(VERSION 3.20)
 set(CMAKE_OSX_SYSROOT /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk CACHE PATH "")
 set(CMAKE_OSX_DEPLOYMENT_TARGET 11.0 CACHE STRING "")
 set(CMAKE_OSX_ARCHITECTURES arm64 CACHE STRING "")
-project(studio_oracle LANGUAGES C CXX OBJCXX)
+project(studio_oracle LANGUAGES C CXX)
+if(APPLE)
+    enable_language(OBJCXX)
+else()
+    # As on arm64: libc++, whose sort decides ties, the same fused operations and no wider vectors in
+    # Eigen, which would add in another order.
+    add_compile_options(-stdlib=libc++ -mfma -U__AVX__ "SHELL:-include immintrin.h")
+    add_link_options(-stdlib=libc++ -static-libstdc++ -fuse-ld=lld)
+    # The programs share the precompiled header of the library.
+    set(CMAKE_C_COMPILE_OPTIONS_PIE -fPIC)
+    set(CMAKE_CXX_COMPILE_OPTIONS_PIE -fPIC)
+endif()
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
@@ -28,7 +39,37 @@ include_directories(BEFORE ${CMAKE_SOURCE_DIR}/stubs/include)
 include_directories(${SRC} ${SRC}/libigl ${SRC}/libslic3r ${SRC}/qhull/src ${SRC}/miniz
     ${SRC}/libnest2d/include ${SRC}/clipper2/Clipper2Lib/include ${SRC}/glu-libtess/include
     ${CMAKE_BINARY_DIR}/generated)
-include_directories(BEFORE SYSTEM ${SRC}/eigen)
+set(CHANGED ${SRC})
+if(NOT APPLE)
+    # Copies of Eigen and Clipper that compute like on arm64.
+    set(CHANGED ${CMAKE_BINARY_DIR}/changed)
+    file(COPY ${SRC}/eigen ${SRC}/clipper DESTINATION ${CHANGED})
+    function(change file from to)
+        file(READ ${SRC}/${file} before)
+        string(REPLACE "${from}" "${to}" after "${before}")
+        if(after STREQUAL before)
+            message(FATAL_ERROR "${file} has no such lines")
+        endif()
+        file(WRITE ${CHANGED}/${file} "${after}")
+    endfunction()
+    # The order in which it adds the four floats of a vector.
+    change(eigen/Eigen/src/Core/arch/SSE/PacketMath.h
+        "Packet4f tmp = _mm_add_ps(a, _mm_movehl_ps(a,a));
+  return pfirst<Packet4f>(_mm_add_ss(tmp, _mm_shuffle_ps(tmp,tmp, 1)));"
+        "Packet4f tmp = _mm_hadd_ps(a, a);
+  return pfirst<Packet4f>(_mm_hadd_ps(tmp, tmp));")
+    # Numbers too large for an integer, as horizontal edges give. C++ leaves open what they become, and
+    # arm64 takes the nearest one.
+    change(clipper/clipper.cpp
+        "return static_cast<cInt>((val < 0) ? (val - 0.5) : (val + 0.5));"
+        "using Limits = std::numeric_limits<cInt>;
+  val = (val < 0) ? (val - 0.5) : (val + 0.5);
+  if (val >= double(Limits::max())) return Limits::max();
+  if (val <= double(Limits::min())) return Limits::min();
+  return val == val ? static_cast<cInt>(val) : 0;")
+    include_directories(BEFORE ${CHANGED})
+endif()
+include_directories(BEFORE SYSTEM ${CHANGED}/eigen)
 include_directories(SYSTEM ${DEPS}/include ${DEPS}/include/libnoise)
 
 set(SLIC3R_APP_NAME "BambuStudio")
@@ -47,8 +88,16 @@ find_package(Boost 1.84.0 EXACT REQUIRED CONFIG PATHS ${DEPS} NO_DEFAULT_PATH
     COMPONENTS filesystem thread log locale regex chrono atomic date_time iostreams)
 find_package(PNG REQUIRED)
 # Exact integers for CGAL and MD5 for the 3MF exporter; their versions cannot change a result.
-find_library(GMP_LIBRARY libgmp.a PATHS /opt/homebrew/opt/gmp/lib NO_DEFAULT_PATH REQUIRED)
-find_library(CRYPTO_LIBRARY libcrypto.a PATHS /opt/homebrew/opt/openssl@3/lib NO_DEFAULT_PATH REQUIRED)
+if(APPLE)
+    find_library(GMP_LIBRARY libgmp.a PATHS /opt/homebrew/opt/gmp/lib NO_DEFAULT_PATH REQUIRED)
+    find_library(CRYPTO_LIBRARY libcrypto.a PATHS /opt/homebrew/opt/openssl@3/lib NO_DEFAULT_PATH REQUIRED)
+    set(SYSTEM_LIBRARIES iconv "-framework Foundation" "-framework ModelIO" "-framework CoreFoundation"
+        "-framework IOKit" "-framework AppKit")
+else()
+    find_library(GMP_LIBRARY libgmp.a REQUIRED)
+    find_library(CRYPTO_LIBRARY libcrypto.a REQUIRED)
+    set(SYSTEM_LIBRARIES pthread dl)
+endif()
 
 # --- Bundled libraries -------------------------------------------------------
 file(GLOB admesh_src ${SRC}/admesh/*.cpp)
@@ -59,14 +108,21 @@ file(GLOB clipper2_src ${SRC}/clipper2/Clipper2Lib/src/*.cpp)
 # priorityq-heap.c is included by priorityq.c, usermem is replaced, tests excluded.
 list(FILTER tess_src EXCLUDE REGEX "priorityq-heap\\.c$")
 list(FILTER qhull_src EXCLUDE REGEX "(qt-qhull|usermem_r-cpp|_test)\\.")
+if(NOT APPLE)
+    # QhullQh.cpp replaces the function in it, which lld takes for an error.
+    list(FILTER qhull_src EXCLUDE REGEX "userprintf_r\\.c$")
+endif()
 add_library(bundled STATIC ${admesh_src} ${tess_src} ${qhull_src} ${clipper2_src}
-    ${SRC}/clipper/clipper_z.cpp ${SRC}/miniz/miniz.c ${SRC}/semver/semver.c
+    ${CHANGED}/clipper/clipper_z.cpp ${SRC}/miniz/miniz.c ${SRC}/semver/semver.c
     ${SRC}/boost/nowide/iostream.cpp)
 target_include_directories(bundled PRIVATE ${SRC}/glu-libtess ${SRC}/qhull/src)
 target_link_libraries(bundled PUBLIC Boost::headers)
 
 # --- libslic3r ---------------------------------------------------------------
 file(STRINGS sources.txt slic3r_names)
+if(NOT APPLE)
+    list(FILTER slic3r_names EXCLUDE REGEX "\\.mm$")
+endif()
 list(TRANSFORM slic3r_names PREPEND ${SRC}/libslic3r/)
 file(GLOB stub_src ${CMAKE_SOURCE_DIR}/stubs/*.cpp)
 add_library(slic3r STATIC ${slic3r_names} ${stub_src}
@@ -89,8 +145,7 @@ target_link_libraries(slic3r PUBLIC bundled TBB::tbb TBB::tbbmalloc
     Boost::atomic Boost::date_time Boost::iostreams PNG::PNG
     ${DEPS}/lib/libnlopt.a ${DEPS}/lib/liblibnoise_static.a
     ${GMP_LIBRARY} ${CRYPTO_LIBRARY}
-    expat z iconv "-framework Foundation" "-framework ModelIO" "-framework CoreFoundation"
-    "-framework IOKit" "-framework AppKit")
+    expat z ${SYSTEM_LIBRARIES})
 
 # The untouched sources only; its G-code is the reference for the dumping build.
 add_executable(studio-pristine driver/oracle.cpp)

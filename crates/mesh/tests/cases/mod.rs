@@ -409,7 +409,9 @@ pub fn random(seed: u64) -> Vec<u8> {
         }
     }
     if r.below(3) == 0 {
-        let (s, c) = (r.below(360) as f32).to_radians().sin_cos();
+        // In double precision, as the single one gives another part with another libm.
+        let (s, c) = f64::from((r.below(360) as f32).to_radians()).sin_cos();
+        let (s, c) = (s as f32, c as f32);
         t = moved(&t, |[x, y, z]| {
             [x * c - y * s, x * s + y * c, z * 0.97 + x * 0.1]
         });

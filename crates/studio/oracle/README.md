@@ -56,6 +56,29 @@ Boost 1.84.0, oneTBB 2021.5.0, NLopt 2.5.0, CGAL 5.4 with the tag's patch, cerea
 1.3.0 and bambulab/libnoise 1.0.0 are the versions `deps/` pins. GMP (exact
 integers for CGAL), libcrypto (MD5) and libpng come from Homebrew.
 
+### On Linux
+
+The references come from the build above. One for x86-64 Linux is good for
+comparisons between our program and Studio on the same machine, as both then
+take the functions of its C library, whose sines can differ from Apple's in the
+last bit. The [`Dockerfile`](Dockerfile) has clang 21 and libc++, whose `sort`
+decides ties:
+
+```sh
+docker build -t studio-oracle - < Dockerfile
+run() { docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -v "$DIR:$DIR" -w "$PWD" studio-oracle "$@"; }
+```
+
+`DIR` holds this directory and that of the sources. The rest is the same, with
+`run` before `./build-deps.sh`, `cmake` and `ninja`. `CMakeLists.txt` makes the
+slicer compute like on arm64: clang fuses the same operations, Eigen adds four
+floats in the same order, and in Clipper a number too large for an integer
+becomes the largest one, where x86 takes the smallest.
+
+With these, all 107 parts of the corpus are equal on Linux, too. This Studio can
+still differ from the one on a Mac in a last digit, which our program does not.
+So a difference on Linux only counts if the Mac has it, too.
+
 ## Run
 
 ```sh
