@@ -76,8 +76,11 @@ floats in the same order, and in Clipper a number too large for an integer
 becomes the largest one, where x86 takes the smallest.
 
 With these, all 107 parts of the corpus are equal on Linux, too. This Studio can
-still differ from the one on a Mac in a last digit, which our program does not.
-So a difference on Linux only counts if the Mac has it, too.
+still differ from the one on a Mac, as angles of the arcs it fits and the curve
+through its seams are not the same in the last bits. For one part, which is on 2 of
+100 random plates, that changed about ten commands in the last digit. There, our
+program gave the same on both systems, and that is what Studio gives on a Mac. So a
+difference on Linux only counts if the Mac has it, too.
 
 ## Run
 
