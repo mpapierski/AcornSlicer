@@ -6,8 +6,11 @@ root="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$root/dl" "$root/deps"
 get() { # name url sha256
     local out="$root/dl/$1"
-    [ -f "$out" ] || curl -fsSL --retry 3 -o "$out" "$2"
-    echo "$3  $out" | shasum -a 256 -c -
+    if [ ! -f "$out" ]; then
+        curl -fsSL --retry 3 -o "$out.part" "$2"
+        mv "$out.part" "$out"
+    fi
+    echo "$3  $out" | shasum -a 256 -c - || { rm "$out"; exit 1; }
 }
 get boost.tar.gz https://github.com/boostorg/boost/releases/download/boost-1.84.0/boost-1.84.0.tar.gz 4d27e9efed0f6f152dc28db6430b9d3dfb40c0345da7342eaa5a987dde57bd95
 get cgal.zip https://github.com/CGAL/cgal/archive/refs/tags/v5.4.zip d7605e0a5a5ca17da7547592f6f6e4a59430a0bc861948974254d0de43eab4c0

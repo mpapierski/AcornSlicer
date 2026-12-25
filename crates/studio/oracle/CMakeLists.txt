@@ -45,7 +45,7 @@ if(NOT APPLE)
     set(CHANGED ${CMAKE_BINARY_DIR}/changed)
     file(COPY ${SRC}/eigen ${SRC}/clipper DESTINATION ${CHANGED})
     function(change file from to)
-        file(READ ${SRC}/${file} before)
+        file(READ ${CHANGED}/${file} before)
         string(REPLACE "${from}" "${to}" after "${before}")
         if(after STREQUAL before)
             message(FATAL_ERROR "${file} has no such lines")
@@ -58,6 +58,12 @@ if(NOT APPLE)
   return pfirst<Packet4f>(_mm_add_ss(tmp, _mm_shuffle_ps(tmp,tmp, 1)));"
         "Packet4f tmp = _mm_hadd_ps(a, a);
   return pfirst<Packet4f>(_mm_hadd_ps(tmp, tmp));")
+    # On arm64 it only fuses vectors, not the single numbers left over.
+    change(eigen/Eigen/src/Core/arch/SSE/PacketMath.h
+        "#ifdef __FMA__
+template<> EIGEN_STRONG_INLINE float pmadd(const float& a,"
+        "#if 0
+template<> EIGEN_STRONG_INLINE float pmadd(const float& a,")
     # Numbers too large for an integer, as horizontal edges give. C++ leaves open what they become, and
     # arm64 takes the nearest one.
     change(clipper/clipper.cpp

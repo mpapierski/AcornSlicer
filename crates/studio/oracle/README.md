@@ -62,25 +62,33 @@ The references come from the build above. One for x86-64 Linux is good for
 comparisons between our program and Studio on the same machine, as both then
 take the functions of its C library, whose sines can differ from Apple's in the
 last bit. The [`Dockerfile`](Dockerfile) has clang 21 and libc++, whose `sort`
-decides ties:
+decides ties. One command does everything above with it, from the download of the
+source on, but builds only `studio-defined`:
 
 ```sh
-docker build -t studio-oracle - < Dockerfile
-run() { docker run --rm -u $(id -u):$(id -g) -e HOME=/tmp -v "$DIR:$DIR" -w "$PWD" studio-oracle "$@"; }
+./build-linux.sh DIR
 ```
 
-`DIR` holds this directory and that of the sources. The rest is the same, with
-`run` before `./build-deps.sh`, `cmake` and `ninja`. `CMakeLists.txt` makes the
-slicer compute like on arm64: clang fuses the same operations, Eigen adds four
-floats in the same order, and in Clipper a number too large for an integer
+It leaves `DIR/studio-defined` and Studio's presets in `DIR/profiles`. The
+[checks on GitHub](../../../docs/studio-parity.md#in-ci) use both. For the other
+programs, run `ninja -C build` in `DIR/work/oracle` with the same image:
+
+```sh
+docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" studio-oracle ninja -C build
+```
+
+`CMakeLists.txt` makes the slicer compute like on arm64: clang fuses the same
+operations, Eigen adds four floats in the same order and only fuses vectors, not
+the single numbers left over, and in Clipper a number too large for an integer
 becomes the largest one, where x86 takes the smallest.
 
-With these, all 107 parts of the corpus are equal on Linux, too. This Studio can
-still differ from the one on a Mac, as angles of the arcs it fits and the curve
-through its seams are not the same in the last bits. For one part, which is on 2 of
-100 random plates, that changed about ten commands in the last digit. There, our
-program gave the same on both systems, and that is what Studio gives on a Mac. So a
-difference on Linux only counts if the Mac has it, too.
+With these, our program and this Studio are equal on Linux wherever they are on a
+Mac: for all 1,190 parts, all settings and all plates that
+[we compare](../../../docs/studio-parity.md#state). A sine of the C library can
+still differ in the last bit from Apple's, as in the angle of an arc, but none of
+that has shown in a listing. The checks on GitHub fail for any difference. If only a
+last digit differs there, compare the same print on a Mac, where the references
+come from.
 
 ## Run
 

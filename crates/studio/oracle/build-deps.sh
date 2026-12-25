@@ -21,7 +21,7 @@ else
 fi
 unpack() { # archive dir
     [ -d "$src/$2" ] && return
-    mkdir -p "$src/$2.tmp"
+    rm -rf "$src/$2.tmp"; mkdir -p "$src/$2.tmp"
     case "$1" in
         *.zip) unzip -q "$root/dl/$1" -d "$src/$2.tmp" ;;
         *) tar xf "$root/dl/$1" -C "$src/$2.tmp" ;;
@@ -47,12 +47,10 @@ stage cereal -DJUST_INSTALL_CEREAL=ON -DSKIP_PERFORMANCE_COMPARISON=ON -DBUILD_T
 unpack boost.tar.gz boost
 stage boost '-DBOOST_INCLUDE_LIBRARIES=system;filesystem;thread;log;locale;regex;chrono;atomic;date_time;iostreams;nowide;geometry;polygon;multi_array;property_tree;foreach;format;bind;container;uuid;beast;asio;dll;process;multiprecision;graph;property_map;heap;functional;assign;bimap;circular_buffer;dynamic_bitset;any;variant;optional;math;random;rational;spirit;phoenix;interprocess;endian;crc;program_options;serialization;stacktrace;signals2;unordered;pool;ptr_container;tti;hana;parameter;coroutine;gil;icl;iterator;range;tokenizer;units;scope_exit;local_function;convert;lexical_cast;numeric/interval;numeric/ublas;compute' \
     -DBOOST_LOCALE_ENABLE_ICU=OFF -DBOOST_IOSTREAMS_ENABLE_ZSTD=OFF -DBOOST_IOSTREAMS_ENABLE_LZMA=OFF -DBUILD_TESTING=OFF "${context[@]}"
-if [ ! -d "$src/cgal" ]; then
-    unpack cgal.zip cgal
-    (cd "$src/cgal" && patch -p1 -s --ignore-whitespace < "$repo/deps/CGAL/0001-clang19.patch")
-fi
 # CGAL is header only; collect the per-package include trees.
 if [ ! -f "$bld/cgal.done" ]; then
+    rm -rf "$src/cgal"; unpack cgal.zip cgal
+    (cd "$src/cgal" && patch -p1 -s --ignore-whitespace < "$repo/deps/CGAL/0001-clang19.patch")
     mkdir -p "$pfx/include"
     for d in "$src"/cgal/*/include/CGAL; do rsync -a "$d" "$pfx/include/"; done
     touch "$bld/cgal.done"
