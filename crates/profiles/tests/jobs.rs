@@ -82,12 +82,16 @@ fn native_overrides_round_trip_and_cache_by_value() {
 
 #[test]
 fn optional_installed_bambu_round_trip() {
-    let path = std::path::Path::new("/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json");
-    if !path.is_file() {
+    let supplied = std::env::var_os("SLICER_BBL_MANIFEST");
+    let path = supplied
+        .as_ref()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json".into());
+    if !path.is_file() && supplied.is_none() {
         return;
     }
     let mut r = Registry::default();
-    r.import_manifest(path).unwrap();
+    r.import_manifest(&path).unwrap();
     eprintln!(
         "{} printers, {} processes, {} materials, {} diagnostics · {:?}",
         r.printers.len(),

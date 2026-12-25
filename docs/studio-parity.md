@@ -260,6 +260,35 @@ cargo run --release -p studio --example estimate -- CORPUS
 
 estimates the times of the 107 listings and compares the marks with Studio's.
 
+### In CI
+
+`.github/workflows/studio-parity.yml` makes these comparisons on GitHub for each
+push to `master` and each pull request, and fails if anything differs:
+
+| Job | Compares |
+|---|---|
+| Options | all presets and edits of the sweep, with our six small parts |
+| Corpus, every part | the 107 parts with the presets as they come and with the settings of the corpus |
+| Corpus, every option | all presets and edits again, each with one of the 107 parts |
+| Corpus, several parts | the 60 plates of `plates.txt` with the presets as they come and with the settings of the corpus |
+| Tests | the tests of the workspace. Some have listings of Studio that were recorded on a Mac. Those of the app run on a Mac |
+
+Studio is [built from its source](../crates/studio/oracle/README.md#on-linux) for
+that, in about 12 minutes with four CPUs, and kept in the cache of GitHub's actions.
+It is only built again after a change in `crates/studio/oracle`, once in the pull
+request and once in `master`, or if there was no run for a week. The presets come
+from the same commit. They are those of the installed app, byte for byte.
+
+The corpus is in the private repository `acornslicer-corpus` of the owner of this
+one, as `cases/NAME/part.stl`, and is checked against `docs/studio-corpus.sha256`.
+The secret `CORPUS_KEY` has a read-only deploy key for it. Without the key these
+jobs fail. Pull requests from forks do not get it, so GitHub skips the jobs of the
+corpus there.
+
+Logs are public. With `--private`, the jobs of the corpus name the part, the setting
+and the number of lines that differ, but quote no G-code, and they upload nothing. If
+an option differs with one of our own parts, both listings are attached to the run.
+
 ### Check the graph
 
 ```sh
