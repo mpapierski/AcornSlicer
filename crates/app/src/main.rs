@@ -694,62 +694,8 @@ impl Slicer {
             if self.plate.get(id).is_none() {
                 return;
             }
-            let local = self.overrides.entry(id).or_default();
-            match key {
-                OptionKey::Walls => local.walls = Some(options.strength.walls),
-                OptionKey::TopLayers => local.top_layers = Some(options.strength.top_layers),
-                OptionKey::BottomLayers => local.bottom_layers = Some(options.strength.bottom_layers),
-                OptionKey::Infill => local.density = Some(options.strength.density),
-                OptionKey::SingleTopWall => {
-                    local.top_one_wall = options.planning.classic.map(|c| c.top_one_wall);
-                }
-                OptionKey::SingleFirstWall => {
-                    local.only_one_wall_first_layer = options
-                        .planning
-                        .classic
-                        .map(|c| c.only_one_wall_first_layer);
-                }
-                OptionKey::MonotonicSubTop => {
-                    local.monotonic_sub_top = options.planning.surfaces.map(|c| c.monotonic_sub_top)
-                }
-                OptionKey::MonotonicBottom => {
-                    local.monotonic_bottom = options.planning.surfaces.map(|c| c.monotonic_bottom)
-                }
-                OptionKey::MonotonicTop => {
-                    local.top_pattern = options.planning.surfaces.map(|c| c.top_pattern)
-                }
-                OptionKey::SliceClosingRadius => {
-                    local.slice_closing_radius_um = Some(options.planning.slice_closing_radius_um)
-                }
-                OptionKey::MinimumSparseArea => {
-                    local.minimum_sparse_area_milli_mm2 = options
-                        .planning
-                        .surfaces
-                        .map(|c| c.minimum_sparse_area_milli_mm2)
-                }
-                OptionKey::TopAreaThreshold => {
-                    local.top_area_threshold_percent = options
-                        .planning
-                        .classic
-                        .map(|c| c.top_area_threshold_percent);
-                }
-                OptionKey::ThinWalls => {
-                    local.detect_thin_wall = options.planning.classic.map(|c| c.detect_thin_wall)
-                }
-                OptionKey::GapFilter => {
-                    local.filter_out_gap_fill_um =
-                        options.planning.classic.map(|c| c.filter_out_gap_fill_um)
-                }
-                OptionKey::SparsePattern => {
-                    local.sparse_pattern = Some(options.strength.sparse_pattern)
-                }
-                OptionKey::InfillDirection => {
-                    local.infill_degrees = Some(options.strength.infill_degrees)
-                }
-                OptionKey::InfillConnectionLength => {
-                    local.infill_connections = Some(options.strength.infill_connections)
-                }
-                _ => unreachable!(),
+            if !self.overrides.entry(id).or_default().capture(key, &options) {
+                unreachable!("Objects have no {key:?} of their own");
             }
             self.plate_changed(cx);
         } else {

@@ -246,6 +246,42 @@ impl Overrides {
             planning.detect_floating_vertical_shell = value;
         }
     }
+    /// Take the value of an option. False if objects have none of their own.
+    pub fn capture(&mut self, key: OptionKey, options: &PrintOptions) -> bool {
+        let PrintOptions { strength, planning, .. } = options;
+        let (classic, surfaces) = (planning.classic, planning.surfaces);
+        match key {
+            OptionKey::Walls => self.walls = Some(strength.walls),
+            OptionKey::TopLayers => self.top_layers = Some(strength.top_layers),
+            OptionKey::BottomLayers => self.bottom_layers = Some(strength.bottom_layers),
+            OptionKey::Infill => self.density = Some(strength.density),
+            OptionKey::SparsePattern => self.sparse_pattern = Some(strength.sparse_pattern),
+            OptionKey::InfillDirection => self.infill_degrees = Some(strength.infill_degrees),
+            OptionKey::InfillConnectionLength => self.infill_connections = Some(strength.infill_connections),
+            OptionKey::SliceClosingRadius => {
+                self.slice_closing_radius_um = Some(planning.slice_closing_radius_um);
+            }
+            OptionKey::SingleTopWall => self.top_one_wall = classic.map(|c| c.top_one_wall),
+            OptionKey::TopAreaThreshold => {
+                self.top_area_threshold_percent = classic.map(|c| c.top_area_threshold_percent);
+            }
+            OptionKey::SingleFirstWall => {
+                self.only_one_wall_first_layer = classic.map(|c| c.only_one_wall_first_layer);
+            }
+            OptionKey::ThinWalls => self.detect_thin_wall = classic.map(|c| c.detect_thin_wall),
+            OptionKey::GapFilter => {
+                self.filter_out_gap_fill_um = classic.map(|c| c.filter_out_gap_fill_um);
+            }
+            OptionKey::MonotonicBottom => self.monotonic_bottom = surfaces.map(|s| s.monotonic_bottom),
+            OptionKey::MonotonicSubTop => self.monotonic_sub_top = surfaces.map(|s| s.monotonic_sub_top),
+            OptionKey::MonotonicTop => self.top_pattern = surfaces.map(|s| s.top_pattern),
+            OptionKey::MinimumSparseArea => {
+                self.minimum_sparse_area_milli_mm2 = surfaces.map(|s| s.minimum_sparse_area_milli_mm2);
+            }
+            _ => return false,
+        }
+        true
+    }
     pub fn resolve(self, default: Strength) -> Strength {
         Strength {
             walls: self.walls.unwrap_or(default.walls),
