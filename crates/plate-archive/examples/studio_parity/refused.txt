@@ -1,0 +1,6 @@
+# Settings that Studio prints and our checks refuse, on every part, and why.
+SUNLU Wood PLA @BBL X1C | Retraction exceeds the X1C extruder speed limit
+Bambu Lab X1 Carbon 0.6 nozzle · 0.30mm Standard @BBL X1C 0.6 nozzle · SUNLU Wood PLA @BBL X1C | Retraction exceeds the X1C extruder speed limit
+Bambu Lab X1 Carbon 0.8 nozzle · 0.40mm Standard @BBL X1C 0.8 nozzle · SUNLU Wood PLA @BBL X1C | Retraction exceeds the X1C extruder speed limit
+FirstTravelAccel=0 | X1C motion requires positive default acceleration
+initial_layer_travel_acceleration=0 | X1C motion requires positive default acceleration

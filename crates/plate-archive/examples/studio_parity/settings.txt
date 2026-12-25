@@ -2,13 +2,16 @@
 # our options | Studio's settings
 # or only Studio's settings, in presets to import. These can edit other presets than those of
 # the corpus: [printer; process; filament] Studio's settings
+# Studio's settings on the right are imported in presets once more, so they need no line of their
+# own. Each has to change what Studio prints of one of the small parts, or it would show nothing.
 Walls=1 | wall_loops=1
 Walls=3 | wall_loops=3
 Walls=6 | wall_loops=6
 TopLayers=0 | top_shell_layers=0
-TopLayers=1 | top_shell_layers=1
+TopLayers=8 | top_shell_layers=8
 BottomLayers=0 | bottom_shell_layers=0
 BottomLayers=1 | bottom_shell_layers=1
+TopLayers=1, BottomLayers=1 | top_shell_layers=1, bottom_shell_layers=1
 TopLayers=0, BottomLayers=0 | top_shell_layers=0, bottom_shell_layers=0
 BottomLayers=0, BridgeSpeed=20, FirstLayerSpeed=35 | bottom_shell_layers=0, bridge_speed=20, initial_layer_speed=35
 Infill=5 | sparse_infill_density=5%
@@ -16,11 +19,8 @@ Infill=40 | sparse_infill_density=40%
 Infill=80 | sparse_infill_density=80%
 Infill=99 | sparse_infill_density=99%
 Infill=0 | sparse_infill_density=0%
-Infill=100 | sparse_infill_density=100%
-# The infill of the presets themselves.
-sparse_infill_pattern=grid
+Infill=100, SparsePattern=0 | sparse_infill_density=100%, sparse_infill_pattern=zig-zag
 SparsePattern=1 | sparse_infill_pattern=grid
-SparsePattern=1, InfillDirection=45 | sparse_infill_pattern=grid, infill_direction=45
 SparsePattern=1, InfillDirection=30, Infill=60 | sparse_infill_pattern=grid, infill_direction=30, sparse_infill_density=60%
 SparsePattern=1, Infill=5 | sparse_infill_pattern=grid, sparse_infill_density=5%
 SparsePattern=2 | sparse_infill_pattern=gyroid
@@ -53,8 +53,8 @@ FirstWidth=0.4, FirstFillWidth=0.4 | initial_layer_line_width=0.4, initial_layer
 FirstWidth=0, FirstFillWidth=0 | initial_layer_line_width=0, initial_layer_infill_line_width=0
 FirstWidth=0.42 | initial_layer_line_width=0.42
 FirstFillWidth=0.6 | initial_layer_infill_line_width=0.6
-FirstFillWidth=0 | initial_layer_infill_line_width=0
-LineWidth=0.6 | line_width=0.6
+FirstWidth=0.42, FirstFillWidth=0 | initial_layer_line_width=0.42, initial_layer_infill_line_width=0
+LineWidth=0.6, FirstWidth=0, FirstFillWidth=0 | line_width=0.6, initial_layer_line_width=0, initial_layer_infill_line_width=0
 WallResolution=0.05 | resolution=0.05
 WallResolution=0.1 | resolution=0.1
 WallResolution=0.002 | resolution=0.002
@@ -70,13 +70,13 @@ OverhangThreeQuarters=15 | overhang_3_4_speed=15
 OverhangThreeQuarters=0 | overhang_3_4_speed=0
 InnerWallSpeed=100 | inner_wall_speed=100
 InnerWallSpeed=0 | inner_wall_speed=200
-InnerWallSpeed=-1 | inner_wall_speed=0
+[Bambu Lab X1 Carbon 0.4 nozzle; 0.12mm Fine @BBL X1C; Bambu PLA Basic @BBL X1C] InnerWallSpeed=-1 | inner_wall_speed=0
 SmallLoopRadius=1.5 | small_perimeter_threshold=1.5
 SmallLoopRadius=4 | small_perimeter_threshold=4
 SmallLoopRadius=1000 | small_perimeter_threshold=1000
 SmallLoopRadius=6, SmallLoopSpeed=30 | small_perimeter_threshold=6, small_perimeter_speed=30
 SmallLoopRadius=1000, SmallLoopSpeed=250 | small_perimeter_threshold=1000, small_perimeter_speed=250
-SmallLoopRadius=1000, SmallLoopSpeed=0 | small_perimeter_threshold=1000, small_perimeter_speed=0
+SmallLoopRadius=1000, SmallLoopSpeed=0, WallSpeed=90 | small_perimeter_threshold=1000, small_perimeter_speed=0, outer_wall_speed=90
 SmallLoopRadius=1000, SmallLoopSpeed=40, InnerWallSpeed=-1 | small_perimeter_threshold=1000, small_perimeter_speed=40, inner_wall_speed=0
 SmallLoopRadius=8, WallSpeed=90, OverhangWallSpeed=0 | small_perimeter_threshold=8, outer_wall_speed=90, enable_overhang_speed=0
 SmallLoopRadius=5, SmallLoopSpeed=60, ThinWalls=1 | small_perimeter_threshold=5, small_perimeter_speed=60, detect_thin_wall=1
@@ -117,6 +117,7 @@ ShortTravelAccel=0 | travel_short_distance_acceleration=0
 TravelAccel=0 | travel_acceleration=0
 FirstAccel=0 | initial_layer_acceleration=0
 FirstTravelAccel=0 | initial_layer_travel_acceleration=0
+FirstTravelAccel=3000 | initial_layer_travel_acceleration=3000
 SparseAccel=3000 | sparse_infill_acceleration=3000
 
 RetractDistance=0 | retraction_length=0
@@ -130,7 +131,7 @@ HopHeight=0.2 | z_hop=0.2
 HopHeight=0.1 | z_hop=0.1
 HopAbove=2 | retract_lift_above=2
 HopBelow=2 | retract_lift_below=2
-HopBelow=0 | retract_lift_below=1000
+HopBelow=0, HopHeight=1 | retract_lift_below=1000, z_hop=1
 HopBelow=-1 | retract_lift_below=0
 Hop=Normal | z_hop_types=Normal Lift
 Hop=Slope | z_hop_types=Slope Lift
@@ -184,6 +185,10 @@ Nozzle=240, FirstNozzle=210 | nozzle_temperature=240, nozzle_temperature_initial
 FirstBed=65 | textured_plate_temp_initial_layer=65
 Bed=60 | textured_plate_temp=60
 Plate=High Temp Plate | curr_bed_type=High Temp Plate
+Plate=Cool Plate | curr_bed_type=Cool Plate
+Plate=Engineering Plate | curr_bed_type=Engineering Plate
+Plate=Supertack Plate | curr_bed_type=Supertack Plate
+Plate=3D Effect Plate | curr_bed_type=3D Effect Plate
 
 MaxX=300 | machine_max_speed_x=300
 MaxY=300 | machine_max_speed_y=300
@@ -191,28 +196,24 @@ MaxZ=10 | machine_max_speed_z=10
 AccelX=5000 | machine_max_acceleration_x=5000
 AccelY=5000 | machine_max_acceleration_y=5000
 AccelZ=300 | machine_max_acceleration_z=300
-machine_max_speed_x=300
-machine_max_speed_z=10
-machine_max_acceleration_x=5000
-machine_max_acceleration_z=300
 machine_max_jerk_x=5
 machine_max_jerk_z=1
 machine_max_speed_e=40
 machine_max_acceleration_e=3000
 machine_max_acceleration_extruding=12000
 machine_max_acceleration_retracting=2000
-machine_max_acceleration_travel=3000
+machine_max_jerk_y=5
+machine_max_jerk_e=1
+machine_load_filament_time=60
+machine_prepare_compensation_time=60
+machine_max_acceleration_travel=3000, machine_max_acceleration_extruding=12000
 
-retract_lift_below=0
 filament_retract_lift_below=0
 filament_retraction_speed=20
 filament_retraction_speed=20, filament_deretraction_speed=0
 filament_deretraction_speed=20
-slow_down_for_layer_cooling=0, fan_min_speed=30
 slow_down_layer_time=60, slow_down_min_speed=0
 slow_down_layer_time=60, slow_down_min_speed=12.5
-inner_wall_speed=0
-top_surface_speed=0
 inner_wall_line_width=0
 sparse_infill_pattern=gyroid, infill_direction=30
 sparse_infill_pattern=zig-zag, infill_direction=45
@@ -223,7 +224,6 @@ small_perimeter_threshold=3.25, small_perimeter_speed=33.3%
 small_perimeter_threshold=1000, small_perimeter_speed=120%
 small_perimeter_threshold=10, small_perimeter_speed=62.5, outer_wall_speed=150.7
 small_perimeter_threshold=2, small_perimeter_speed=12.34%, seam_gap=0%
-seam_gap=0%
 vertical_shell_speed=62.5%
 outer_wall_speed=62.5
 outer_wall_speed=63.899
@@ -247,3 +247,26 @@ print_in_clockwise=1
 print_in_clockwise=1, small_perimeter_speed=30%, small_perimeter_threshold=5, wall_loops=3
 seam_gap=2000%, wall_loops=1, retract_when_changing_layer=0, wipe_distance=6
 filament_diameter=1.477568, filament_flow_ratio=0.8210
+
+top_shell_layers=1, top_shell_thickness=0
+bottom_shell_thickness=1
+smooth_coefficient=10
+smooth_speed_discontinuity_area=0
+filament_retract_when_changing_layer=0
+filament_retraction_minimum_travel=5
+filament_retract_lift_above=2
+filament_z_hop=1
+filament_z_hop_types=Normal Lift
+filament_z_hop_types=Spiral Lift
+filament_wipe=0
+filament_wipe_distance=0
+filament_retract_before_wipe=50%
+override_process_overhang_speed=1
+override_process_overhang_speed=1, filament_enable_overhang_speed=0
+override_process_overhang_speed=1, filament_overhang_1_4_speed=33, filament_overhang_2_4_speed=22, filament_overhang_3_4_speed=11, filament_overhang_4_4_speed=9, filament_overhang_totally_speed=7, filament_bridge_speed=17
+auxiliary_fan=0
+support_air_filtration=1, activate_air_filtration=1, during_print_exhaust_fan_speed=30
+nozzle_temperature_range_high=250
+filament_flush_volumetric_speed=5
+filament_flush_temp=250
+filament_type=PETG

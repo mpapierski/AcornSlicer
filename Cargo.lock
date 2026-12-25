@@ -3585,6 +3585,7 @@ dependencies = [
  "pipeline",
  "png",
  "profiles",
+ "rayon",
  "serde_json",
  "sha2",
  "slicer",
@@ -3696,7 +3697,6 @@ version = "0.1.0"
 dependencies = [
  "gcode-template",
  "mesh",
- "rayon",
  "serde_json",
  "slicer",
  "studio",

@@ -1,0 +1,228 @@
+# What the X1C export says to a setting and a part, of the tests or of the corpus. With another
+# setting, or with several parts, it never has a file.
+Corpus | benchy | Unsupported fill run of 19.661 mm on layer 75 exceeds the reviewed 14 mm span
+Corpus | collar | exported
+Corpus | development-bracket | exported
+Corpus | development-cone | Geometry warning MissingIsland on layer 124 (count 2)
+Corpus | development-cube | Unsupported fill run of 15.376 mm on layer 14 exceeds the reviewed 14 mm span
+Corpus | development-gear | exported · 4 bridge moves have an end without support below
+Corpus | development-holder | Unsupported fill run of 15.591 mm on layer 11 exceeds the reviewed 14 mm span
+Corpus | development-posts | exported
+Corpus | development-torus | Unsupported wall run of 78.241 mm on layer 2 exceeds the reviewed 19 mm span
+Corpus | eighteenth-offset-slots | exported
+Corpus | eighteenth-paired-risers | exported · 21 bridge moves have an end without support below
+Corpus | eighteenth-skewed-terrace | Unsupported fill run of 16.234 mm on layer 22 exceeds the reviewed 14 mm span
+Corpus | eighth-connector | Unsupported wall run of 78.079 mm on layer 33 exceeds the reviewed 19 mm span
+Corpus | eighth-fit | Geometry warning Cantilever on layer 46 (count 1)
+Corpus | eighth-power | exported · 28 bridge moves have an end without support below
+Corpus | eighth-siren | exported · 11 bridge moves have an end without support below
+Corpus | eighth-tube | exported
+Corpus | eleventh-axletool | Geometry warning Cantilever on layer 15 (count 1)
+Corpus | eleventh-clip | exported · 2 bridge moves have an end without support below
+Corpus | eleventh-cover | Unsupported fill run of 65.581 mm on layer 21 exceeds the reviewed 14 mm span
+Corpus | eleventh-frame | Geometry warning DetachedIsland on layer 25 (count 8)
+Corpus | eleventh-shell | Unsupported fill run of 19.012 mm on layer 31 exceeds the reviewed 14 mm span
+Corpus | fifteenth-double-window | exported
+Corpus | fifteenth-offset-neck | exported
+Corpus | fifteenth-stepped-rib | exported
+Corpus | fifteenth-tilted-collar | exported
+Corpus | fifth-cable | exported
+Corpus | fifth-pin | exported · 4 bridge moves have an end without support below
+Corpus | fifth-slot | exported · 4 bridge moves have an end without support below
+Corpus | fourteenth-cross-drilled | Unsupported fill run of 27.174 mm on layer 27 exceeds the reviewed 14 mm span
+Corpus | fourteenth-diagonal-port | exported
+Corpus | fourteenth-inclined-strut | Geometry warning MissingIsland on layer 174 (count 2)
+Corpus | fourteenth-perforated | Unsupported wall run of 22.183 mm on layer 24 exceeds the reviewed 19 mm span
+Corpus | fourteenth-triple-arch | exported · 15 bridge moves have an end without support below
+Corpus | fourth-junction | Unsupported fill run of 18.562 mm on layer 62 exceeds the reviewed 14 mm span
+Corpus | fourth-wheel | exported
+Corpus | fourth-wing | exported
+Corpus | fresh-controller | Unsupported fill run of 69.372 mm on layer 32 exceeds the reviewed 14 mm span
+Corpus | fresh-countersink | exported
+Corpus | fresh-display | Geometry warning Cantilever on layer 9 (count 1)
+Corpus | held-out-clip | exported · 1 bridge move has an end without support below
+Corpus | held-out-knob | Unsupported wall run of 26.882 mm on layer 148 exceeds the reviewed 19 mm span
+Corpus | held-out-rounded | exported
+Corpus | held-out-spacer | Geometry warning MissingIsland on layer 228 (count 4)
+Corpus | held-out-teardrop | Unsupported wall run of 27.035 mm on layer 2 exceeds the reviewed 19 mm span
+Corpus | held-out-torture | Geometry warning MissingIsland on layer 54 (count 9)
+Corpus | held-out-washer | Geometry warning Cantilever on layer 26 (count 1)
+Corpus | joint | exported
+Corpus | new-diamond | Geometry warning MissingIsland on layer 42 (count 1)
+Corpus | new-disc | exported
+Corpus | new-mount | Geometry warning Cantilever on layer 20 (count 1)
+Corpus | new-sensor | exported
+Corpus | nineteenth-bevelled-rim | exported
+Corpus | nineteenth-flared-bore | Unsupported fill run of 30.545 mm on layer 30 exceeds the reviewed 14 mm span
+Corpus | ninth-catch | Unsupported wall run of 41.537 mm on layer 16 exceeds the reviewed 19 mm span
+Corpus | ninth-fixture | Unsupported wall run of 31.283 mm on layer 2 exceeds the reviewed 19 mm span
+Corpus | ninth-housing | exported
+Corpus | ninth-hub | Geometry warning MissingIsland on layer 155 (count 1)
+Corpus | ninth-splitter | exported
+Corpus | plate | exported
+Corpus | post | exported
+Corpus | reserve-cap | Unsupported wall run of 118.250 mm on layer 2 exceeds the reviewed 19 mm span
+Corpus | reserve-coupling | Geometry warning Cantilever on layer 61 (count 1)
+Corpus | reserve-cover | Geometry warning Cantilever on layer 51 (count 1)
+Corpus | reserve-screw | exported · 3 bridge moves have an end without support below
+Corpus | seventeenth-open-sector | exported
+Corpus | seventeenth-punched-link | exported
+Corpus | seventeenth-stepped-bushing | exported
+Corpus | seventeenth-twin-pier-shelf | exported
+Corpus | seventh-bolt | exported
+Corpus | seventh-gauge | exported · 5 bridge moves have an end without support below
+Corpus | seventh-tester | Geometry warning DetachedIsland on layer 6 (count 1)
+Corpus | seventh-track | Unsupported fill run of 28.100 mm on layer 26 exceeds the reviewed 14 mm span
+Corpus | shelf | exported
+Corpus | sixteenth-cam-sleeve | exported
+Corpus | sixteenth-sinuous-rib | exported
+Corpus | sixth-clamp | Geometry warning Cantilever on layer 9 (count 1)
+Corpus | sixth-fitting | exported
+Corpus | sixth-sample | Unsupported fill run of 36.811 mm on layer 6 exceeds the reviewed 14 mm span
+Corpus | sixth-tire | Geometry warning DetachedIsland on layer 5 (count 9)
+Corpus | sparse | Geometry warning DetachedIsland on layer 9 (count 2)
+Corpus | tenth-baseplate | exported · 72 bridge moves have an end without support below
+Corpus | tenth-gasket | Geometry warning Cantilever on layer 26 (count 1)
+Corpus | tenth-hook | exported
+Corpus | tenth-rail | Geometry warning MissingIsland on layer 65 (count 1)
+Corpus | tenth-shim | exported
+Corpus | third-enclosure | Unsupported wall run of 32.685 mm on layer 2 exceeds the reviewed 19 mm span
+Corpus | third-magnet | exported · 50 bridge moves have an end without support below
+Corpus | third-stage | exported
+Corpus | thirteenth-recessed-strip | exported · 31 bridge moves have an end without support below
+Corpus | thirteenth-sloped-body | Geometry warning MissingIsland on layer 143 (count 1)
+Corpus | thirteenth-taper | exported
+Corpus | thirteenth-thin-rim | exported
+Corpus | thirteenth-upright-panel | exported
+Corpus | twelfth-button | exported
+Corpus | twelfth-lightmount | Unsupported wall run of 27.102 mm on layer 5 exceeds the reviewed 19 mm span
+Corpus | twelfth-oring | exported
+Corpus | twelfth-pulley | Geometry warning Cantilever on layer 120 (count 2)
+Corpus | twelfth-tolerance | exported
+Corpus | twentieth-blind-pockets | exported · 42 bridge moves have an end without support below
+Corpus | twentieth-port-wedge | Unsupported fill run of 15.451 mm on layer 20 exceeds the reviewed 14 mm span
+Corpus | twentieth-tiered-weir | exported · 40 bridge moves have an end without support below
+Corpus | twenty-first-leaning-bezel | exported
+Corpus | twenty-first-lobed-seal | exported
+Corpus | twenty-fourth-stair-notch | exported
+Corpus | twenty-fourth-tapered-flexure | exported
+Corpus | twenty-second-dogleg-shelf | exported
+Corpus | twenty-second-notched-window | exported
+Corpus | twenty-third-switchback-roof | Unsupported fill run of 31.694 mm on layer 16 exceeds the reviewed 14 mm span
+Corpus | twenty-third-terraced-court | Unsupported fill run of 21.480 mm on layer 26 exceeds the reviewed 14 mm span
+Corpus | unseen-adapter | exported
+Corpus | unseen-latch | exported
+Corpus | unseen-lock | exported
+Stock | benchy | exported · 8 bridge moves have an end without support below
+Stock | collar | exported
+Stock | development-bracket | exported
+Stock | development-cone | Geometry warning MissingIsland on layer 124 (count 2)
+Stock | development-cube | Unsupported fill run of 15.562 mm on layer 86 exceeds the reviewed 14 mm span
+Stock | development-gear | exported
+Stock | development-holder | exported · 4 bridge moves have an end without support below
+Stock | development-posts | exported
+Stock | development-torus | Unsupported wall run of 78.241 mm on layer 2 exceeds the reviewed 19 mm span
+Stock | eighteenth-offset-slots | exported
+Stock | eighteenth-paired-risers | exported
+Stock | eighteenth-skewed-terrace | exported · 5 bridge moves have an end without support below
+Stock | eighth-connector | Unsupported wall run of 78.079 mm on layer 33 exceeds the reviewed 19 mm span
+Stock | eighth-fit | Geometry warning Cantilever on layer 46 (count 1)
+Stock | eighth-power | exported
+Stock | eighth-siren | exported · 15 bridge moves have an end without support below
+Stock | eighth-tube | exported
+Stock | eleventh-axletool | Geometry warning Cantilever on layer 15 (count 1)
+Stock | eleventh-clip | exported
+Stock | eleventh-cover | Unsupported fill run of 65.581 mm on layer 21 exceeds the reviewed 14 mm span
+Stock | eleventh-frame | Geometry warning DetachedIsland on layer 25 (count 8)
+Stock | eleventh-shell | exported · 11 bridge moves have an end without support below
+Stock | fifteenth-double-window | exported
+Stock | fifteenth-offset-neck | exported
+Stock | fifteenth-stepped-rib | exported · 10 bridge moves have an end without support below
+Stock | fifteenth-tilted-collar | exported
+Stock | fifth-cable | exported
+Stock | fifth-pin | exported
+Stock | fifth-slot | exported
+Stock | fourteenth-cross-drilled | exported
+Stock | fourteenth-diagonal-port | exported
+Stock | fourteenth-inclined-strut | Geometry warning MissingIsland on layer 174 (count 2)
+Stock | fourteenth-perforated | Unsupported wall run of 22.183 mm on layer 24 exceeds the reviewed 19 mm span
+Stock | fourteenth-triple-arch | exported · 8 bridge moves have an end without support below
+Stock | fourth-junction | Unsupported fill run of 18.562 mm on layer 62 exceeds the reviewed 14 mm span
+Stock | fourth-wheel | exported
+Stock | fourth-wing | exported
+Stock | fresh-controller | exported · 14 bridge moves have an end without support below
+Stock | fresh-countersink | exported
+Stock | fresh-display | Geometry warning Cantilever on layer 9 (count 1)
+Stock | held-out-clip | exported · 1 bridge move has an end without support below
+Stock | held-out-knob | Unsupported wall run of 26.882 mm on layer 148 exceeds the reviewed 19 mm span
+Stock | held-out-rounded | exported
+Stock | held-out-spacer | Geometry warning MissingIsland on layer 228 (count 4)
+Stock | held-out-teardrop | Unsupported wall run of 27.035 mm on layer 2 exceeds the reviewed 19 mm span
+Stock | held-out-torture | Geometry warning MissingIsland on layer 54 (count 9)
+Stock | held-out-washer | Geometry warning Cantilever on layer 26 (count 1)
+Stock | joint | exported
+Stock | new-diamond | Geometry warning MissingIsland on layer 42 (count 1)
+Stock | new-disc | exported
+Stock | new-mount | Geometry warning Cantilever on layer 20 (count 1)
+Stock | new-sensor | exported
+Stock | nineteenth-bevelled-rim | exported
+Stock | nineteenth-flared-bore | exported
+Stock | ninth-catch | Unsupported wall run of 41.537 mm on layer 16 exceeds the reviewed 19 mm span
+Stock | ninth-fixture | Unsupported wall run of 31.283 mm on layer 2 exceeds the reviewed 19 mm span
+Stock | ninth-housing | exported
+Stock | ninth-hub | Geometry warning MissingIsland on layer 155 (count 1)
+Stock | ninth-splitter | exported
+Stock | plate | exported
+Stock | post | exported
+Stock | reserve-cap | Unsupported wall run of 118.250 mm on layer 2 exceeds the reviewed 19 mm span
+Stock | reserve-coupling | Geometry warning Cantilever on layer 61 (count 1)
+Stock | reserve-cover | Geometry warning Cantilever on layer 51 (count 1)
+Stock | reserve-screw | exported
+Stock | seventeenth-open-sector | exported
+Stock | seventeenth-punched-link | exported
+Stock | seventeenth-stepped-bushing | exported
+Stock | seventeenth-twin-pier-shelf | exported · 1 bridge move has an end without support below
+Stock | seventh-bolt | exported
+Stock | seventh-gauge | exported
+Stock | seventh-tester | Geometry warning DetachedIsland on layer 6 (count 1)
+Stock | seventh-track | Unsupported fill run of 28.100 mm on layer 26 exceeds the reviewed 14 mm span
+Stock | shelf | exported · 5 bridge moves have an end without support below
+Stock | sixteenth-cam-sleeve | exported
+Stock | sixteenth-sinuous-rib | exported
+Stock | sixth-clamp | Geometry warning Cantilever on layer 9 (count 1)
+Stock | sixth-fitting | exported
+Stock | sixth-sample | exported
+Stock | sixth-tire | Geometry warning DetachedIsland on layer 5 (count 9)
+Stock | sparse | Geometry warning DetachedIsland on layer 9 (count 2)
+Stock | tenth-baseplate | exported · 21 bridge moves have an end without support below
+Stock | tenth-gasket | Geometry warning Cantilever on layer 26 (count 1)
+Stock | tenth-hook | exported
+Stock | tenth-rail | Geometry warning MissingIsland on layer 65 (count 1)
+Stock | tenth-shim | exported
+Stock | third-enclosure | Unsupported wall run of 32.685 mm on layer 2 exceeds the reviewed 19 mm span
+Stock | third-magnet | exported · 21 bridge moves have an end without support below
+Stock | third-stage | exported
+Stock | thirteenth-recessed-strip | exported · 60 bridge moves have an end without support below
+Stock | thirteenth-sloped-body | Geometry warning MissingIsland on layer 143 (count 1)
+Stock | thirteenth-taper | exported
+Stock | thirteenth-thin-rim | exported
+Stock | thirteenth-upright-panel | exported
+Stock | twelfth-button | exported
+Stock | twelfth-lightmount | Unsupported wall run of 27.102 mm on layer 5 exceeds the reviewed 19 mm span
+Stock | twelfth-oring | exported
+Stock | twelfth-pulley | Geometry warning Cantilever on layer 120 (count 2)
+Stock | twelfth-tolerance | exported
+Stock | twentieth-blind-pockets | exported · 8 bridge moves have an end without support below
+Stock | twentieth-port-wedge | exported · 9 bridge moves have an end without support below
+Stock | twentieth-tiered-weir | exported · 8 bridge moves have an end without support below
+Stock | twenty-first-leaning-bezel | exported
+Stock | twenty-first-lobed-seal | exported
+Stock | twenty-fourth-stair-notch | exported
+Stock | twenty-fourth-tapered-flexure | exported
+Stock | twenty-second-dogleg-shelf | exported · 5 bridge moves have an end without support below
+Stock | twenty-second-notched-window | exported
+Stock | twenty-third-switchback-roof | exported · 2 bridge moves have an end without support below
+Stock | twenty-third-terraced-court | exported
+Stock | unseen-adapter | exported
+Stock | unseen-latch | exported
+Stock | unseen-lock | exported

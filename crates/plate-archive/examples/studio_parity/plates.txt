@@ -1,0 +1,63 @@
+# Plates of two to five parts of the corpus, made by scripts/random-studio-plates.py. A line has
+# the parts and where the origin of the file of each goes.
+
+eighteenth-skewed-terrace@136.21041,193.34766 twentieth-tiered-weir@126.86569,60.17245 held-out-knob@67.4163,116.0731 twelfth-pulley@195,141
+twenty-second-notched-window@39.61771,68.37173 eighth-connector@12.74202,-64.59960
+fourth-wheel@125.0,65.3 development-cube@23.2,124.5
+seventeenth-stepped-bushing@83.660,116.846 eighth-tube@139.03279,75.33053
+sixth-tire@137.5,78.6 development-cone@49.550,113.589 twelfth-lightmount@214.768,24.210
+sixth-fitting@202.071,240.053 eleventh-shell@227.7062,130.0670
+new-diamond@48.9,94.4 seventeenth-twin-pier-shelf@147.7,211.4 seventeenth-punched-link@144.75149,179.24514
+development-cube@215.765,153.144 development-bracket@58.409,236.848 new-sensor@155,-44 twenty-second-dogleg-shelf@28.256,55.553
+development-torus@144.11,216.17 twenty-first-leaning-bezel@52.130,191.915
+fresh-display@88.620,27.883 twelfth-pulley@164.9460,194.6326 held-out-teardrop@-12.81957,90.99915
+ninth-splitter@161.748,191.849 held-out-knob@47.3460,35.2386 thirteenth-thin-rim@91.87931,79.59619 seventh-bolt@114.50841,177.99469 thirteenth-thin-rim@216.01296,107.28037
+seventh-tester@205.57,158.88 eleventh-shell@90.60884,142.27411 fifteenth-double-window@154.05339,119.78774 twenty-third-switchback-roof@61.143,215.943
+fifth-cable@83.1628,190.3304 eighth-siren@218.2741,122.2107 eleventh-axletool@65.1,121.0 thirteenth-thin-rim@200.6857,201.8029
+unseen-lock@76.69,121.23 twenty-third-switchback-roof@163.69291,114.89711
+twentieth-port-wedge@54.99571,130.58855 twelfth-oring@155.0573,46.6662
+twenty-first-lobed-seal@97.031,52.270 twelfth-button@184.9626,179.0182
+eighth-tube@197.24992,108.21921 development-posts@50.18,130.04 development-posts@92.89,200.10
+fifteenth-double-window@213.388,173.155 ninth-splitter@226.4635,238.4267
+new-disc@69,-32 twentieth-blind-pockets@207.48749,185.16422
+thirteenth-taper@156,163 development-torus@105.9396,168.7078
+tenth-shim@101.564,25.531 eighteenth-paired-risers@60.77014,221.65719 twelfth-button@222.91,176.24
+sixth-tire@210.6319,177.9757 development-posts@84.86792,195.94215 twenty-fourth-stair-notch@166.9938,218.7976
+development-torus@166.2916,202.8742 twentieth-port-wedge@53.349,128.284 held-out-knob@99.159,126.793 seventeenth-open-sector@220.9884,127.8749 fourteenth-diagonal-port@119.0210,206.0747
+fourth-wheel@201.0,172.4 fifteenth-offset-neck@138.90,125.79
+seventeenth-stepped-bushing@193.7,137.4 thirteenth-sloped-body@202.4576,53.4349
+new-diamond@221,121 ninth-housing@93.61803,115.88713 seventeenth-stepped-bushing@40.680,147.435 twentieth-blind-pockets@42.1,203.6 twenty-third-switchback-roof@224.610,53.423
+eighth-siren@136.3145,153.7370 development-cube@212.114,199.039 unseen-latch@34,92
+twelfth-tolerance@30.35,120.32 fourth-wing@167.08007,104.75576
+fresh-display@45.58698,136.06811 third-magnet@223.1,115.2
+twenty-first-lobed-seal@155.064,107.064 tenth-shim@227.4109,7.4267 nineteenth-bevelled-rim@99.0602,43.5697
+development-torus@146.249,166.360 fresh-display@150.7491,37.1154 fifth-slot@84.5199,199.4986
+eleventh-frame@214,189 eleventh-frame@71.73,120.82
+seventeenth-twin-pier-shelf@80.34,163.26 twelfth-button@70.38,106.66 sixth-fitting@113,189 fourth-wheel@168.6,213.7 seventeenth-twin-pier-shelf@113,109
+seventeenth-stepped-bushing@102.15912,83.15984 sixth-tire@194.48,152.52 eleventh-frame@109,178
+ninth-housing@118.136,115.345 eleventh-shell@204.14,100.12 third-magnet@208.97170,218.55845
+development-cube@103.00526,74.73589 thirteenth-sloped-body@103.0,212.1 sixth-fitting@160.4,167.8 held-out-knob@-30.17,15.88 ninth-splitter@228,194
+fresh-countersink@81,56 fresh-countersink@75.7219,35.3351 fifth-slot@199.45717,235.93223 unseen-latch@-67,146
+nineteenth-bevelled-rim@131.24210,47.72749 development-posts@192.4445,206.9918 new-diamond@142.86127,109.42365 eighteenth-paired-risers@75.84,100.60 twenty-first-leaning-bezel@77.43876,199.01979
+seventh-track@74.832,200.716 third-magnet@69.96981,218.61964
+seventeenth-twin-pier-shelf@163.102,52.592 eighteenth-skewed-terrace@104.7,90.0 tenth-shim@132,85 seventh-gauge@154.96296,138.96701
+twelfth-lightmount@104.435,115.578 ninth-splitter@169.6367,97.5118 fourteenth-cross-drilled@222.77,247.14 twelfth-button@123.30,153.82 eighth-connector@109.6164,20.3623
+held-out-washer@179.9549,100.2888 eleventh-clip@100.2,32.1 eleventh-axletool@187,206
+tenth-shim@159.664,-55.616 fifteenth-double-window@158.8119,55.3712
+eighth-siren@156.805,199.297 new-sensor@142.320,4.773
+fourth-wing@217.37822,117.66144 held-out-knob@77,23 eighth-siren@81.522,110.607 fourth-wheel@191.197,216.704
+held-out-teardrop@28.355,109.624 ninth-hub@159.227,101.026
+eighth-connector@-19.06,-12.97 fourteenth-perforated@208.96761,93.20383
+development-cone@235.13,183.36 eleventh-clip@90.56,203.91 development-posts@165.11631,240.71140
+eighth-tube@179.129,76.697 twenty-fourth-stair-notch@141.8081,223.7308
+eleventh-clip@156.65,129.96 seventh-bolt@123,90 nineteenth-flared-bore@116,163 twenty-third-switchback-roof@101.843,200.939
+eighth-fit@-145.8,517.7 new-disc@9.768,-52.088
+fourteenth-perforated@167,179 development-cone@119.1123,145.9774
+new-diamond@191.2353,40.5509 sixteenth-sinuous-rib@54.675,79.558
+held-out-washer@147.6149,98.3550 ninth-hub@239.57,208.21 reserve-screw@230.92,114.34 eleventh-clip@43.582,91.261
+eighth-tube@124.07655,224.38689 twelfth-oring@135.1,105.3 nineteenth-flared-bore@196.3655,64.7885 unseen-lock@133,127 new-diamond@227.2641,219.4275
+twenty-second-dogleg-shelf@157.228,201.714 tenth-hook@39.59,175.89 twentieth-blind-pockets@154,107 held-out-washer@98.8,154.0
+twenty-fourth-stair-notch@39.1492,84.8626 eighteenth-skewed-terrace@87.68674,67.18305 twenty-first-leaning-bezel@54.45850,171.80829
+twenty-third-terraced-court@84.74440,150.81354 nineteenth-flared-bore@51.80599,100.39070 ninth-hub@263,121 sixth-clamp@213,165
+twelfth-pulley@79.6953,102.3848 new-diamond@223.90368,93.35040 development-torus@224,174 development-torus@155.1559,174.5848
+twelfth-oring@205.8645,150.7243 eighth-siren@204.3098,199.2876

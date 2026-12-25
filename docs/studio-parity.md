@@ -115,15 +115,19 @@ Of the 13 among the shapes at the limits, none passes our checks either.
 ### Other settings
 
 Nor are the ports fitted to the configuration. They read Studio's settings, so
-other ones have to give Studio's listings, too. We [compare](#check-it) 603 of
-them on five small parts: every process and material that Studio has for the
-X1 Carbon with each of its nozzles, and 238 edits of the configuration, from the
-number of walls to the pattern of the infill. Some edits are made to the presets
-instead of the job, so that they pass through the import.
+other ones have to give Studio's listings, too. We [compare](#check-it) 793 of
+them on six small parts:
 
-**599 are equal, byte for byte.** The other four do not get as far: our checks
+- every process and material that Studio has for the X1 Carbon, with each of its
+  nozzles,
+- 175 edits of our options, from the number of walls to the type of the plate.
+  Those that an object can have for itself are also set for the object alone,
+- 252 edits of Studio's presets, which then pass through the import. 168 of them
+  are Studio's half of the edits above.
+
+**788 are equal, byte for byte.** The other five do not get as far: our checks
 refuse to retract as fast as SUNLU Wood PLA wants to, with any of three nozzles,
-and to travel on the first layer with an acceleration of 0. 24 of the edits have
+and to travel on the first layer with an acceleration of 0. 22 of the edits have
 infill of another pattern, density or direction. Those are equal for all 107
 parts of the corpus, too.
 
@@ -151,7 +155,7 @@ the way to it, is inside the label of its object.
 
 **160 of 160 random plates are equal, byte for byte.** Each has two to five small
 parts at random places: 60 plates have parts of the corpus, and 100 parts of all
-the sets above. Two more plates are equal with the same 599 of the 603 settings.
+the sets above. Two more plates are equal with the same 788 of the 793 settings.
 
 The places are given, because Studio's arranger is
 [ported for a single part only](studio-ledger.md#differences-that-remain).
@@ -159,7 +163,7 @@ The places are given, because Studio's arranger is
 ### Check it
 
 ```sh
-cargo run --release -p profiles --example studio_parity -- CORPUS
+cargo run --release -p plate-archive --example studio_parity -- CORPUS
 ```
 
 slices all 107 parts and compares the executable part of each listing with
@@ -179,35 +183,62 @@ installed app wrote. The [oracle](../crates/studio/oracle/README.md) has the
 patches, the build and `corpus.py`, which checks both statements.
 
 ```sh
-cargo run --release -p profiles --example studio_parity -- CORPUS --settings STUDIO_DEFINED
+cargo run --release -p plate-archive --example studio_parity -- --settings STUDIO_DEFINED
 ```
 
-makes the sweep over [other settings](#other-settings) with five small parts, or
-with those of `--parts`. `STUDIO_DEFINED` is the program that wrote the
-reference, or [the same one built for Linux](../crates/studio/oracle/README.md#on-linux)
-if this runs there. `--only` picks settings by a part of their name. The edits are in
-`crates/profiles/examples/studio_parity/settings.txt`.
+makes the sweep over [other settings](#other-settings) with six small parts of
+our own. `STUDIO_DEFINED` is the program that wrote the reference, or
+[the same one built for Linux](../crates/studio/oracle/README.md#on-linux) if
+this runs there. `CORPUS --parts A,B` takes parts of the corpus, and `--parts all`
+all of them. With `--spread` each setting gets one of the parts. `--only` picks
+settings by a part of their name, and `--write DIR` saves both listings of each
+print that differs.
+
+Every print goes through the X1C export of the app, and a file that this gives
+has to have Studio's executable block, too. Three files in
+`crates/plate-archive/examples/studio_parity` say what to expect:
+
+| File | Content |
+|---|---|
+| `settings.txt` | the edits |
+| `refused.txt` | the settings that our checks refuse, and why |
+| `exports.txt` | what the export says to each part with the presets as they come and with the settings of the corpus: that there is a file, with what warning, or why not. The export has no file for any other setting |
+
+Besides a difference, these make the sweep fail:
+
+- Our checks or the export refuse something else, or let something of these
+  through. If a change of the checks is meant to do that, change the files with it.
+  `--write DIR` saves the new `exports.txt`.
+- Studio refuses to slice something.
+- We do not offer the same presets for the X1 Carbon as Studio.
+- An option or a type of plate has no edit, or a setting that the import reads has
+  the same value everywhere. Two lists in `settings.rs` name the exceptions: what
+  Studio does not have, what has no port and what describes the machine.
+- An edit changes nothing in Studio's listings of our small parts, so that nobody
+  would notice if we ignored it.
 
 ```sh
 scripts/random-studio-settings.py SEED COUNT > FILE
-cargo run --release -p profiles --example studio_parity -- CORPUS --settings STUDIO_DEFINED --edits FILE --parts A,B
+cargo run --release -p plate-archive --example studio_parity -- CORPUS --settings STUDIO_DEFINED --edits FILE --parts A,B --explore
 ```
 
 compares combinations of two to seven random settings in place of those edits.
-What Studio refuses to slice is counted apart. The script gives them as our
-options and as Studio's. With `--presets` it gives only Studio's, which then
-pass through our import, and with `--bases BBL.json` each combination edits
-another nozzle, process and material for the X1 Carbon.
+With `--explore`, what Studio refuses to slice is counted apart, and `exports.txt`
+does not matter. The script gives them as our options and as Studio's. With
+`--presets` it gives only Studio's, which then pass through our import, and with
+`--bases BBL.json` each combination edits another nozzle, process and material for
+the X1 Carbon.
 
 ```sh
 scripts/random-studio-plates.py CORPUS SEED COUNT > FILE
-cargo run --release -p profiles --example studio_parity -- CORPUS --settings STUDIO_DEFINED --only Corpus --plates FILE
+cargo run --release -p plate-archive --example studio_parity -- CORPUS --settings STUDIO_DEFINED --only Corpus --plates FILE --explore
 ```
 
 compares [plates of two to five parts](#several-parts). A line of the file has
 the names of the parts and where the origin of each goes:
 `joint@80.5,120 shelf@140,120.25`. With `--edits` each plate is also printed with
-those settings.
+those settings. `plates.txt`, next to `settings.txt`, has the 60 plates with parts
+of the corpus.
 
 `scripts/compare-studio-templates.py DIR` compares only the lines that the
 printer's G-code templates give, in the listings that `--write DIR` saved. It
@@ -232,7 +263,7 @@ estimates the times of the 107 listings and compares the marks with Studio's.
 ### Check the graph
 
 ```sh
-cargo run --release -p profiles --example studio_parity -- CORPUS --architecture
+cargo run --release -p plate-archive --example studio_parity -- CORPUS --architecture
 ```
 
 checks what the graph of stages promises, for all parts or those of `--only`.

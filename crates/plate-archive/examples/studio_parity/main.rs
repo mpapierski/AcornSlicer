@@ -4,8 +4,8 @@
 //!
 //! `studio_parity CORPUS [--only a,b] [--write DIR]`
 //! `studio_parity CORPUS --architecture [--every-setting] [--only a,b]`
-//! `studio_parity CORPUS --settings STUDIO [--edits FILE] [--only a,b] [--parts a,b] [--write DIR]`
-//! `studio_parity CORPUS --settings STUDIO --plates FILE [--edits FILE] [--only a,b] [--write DIR]`
+//! `studio_parity [CORPUS] --settings STUDIO [--parts a,b|all [--spread] | --plates FILE]
+//! [--edits FILE] [--only a,b] [--share I/N] [--explore] [--private] [--write DIR]`
 //!
 //! `CORPUS/cases/NAME` has the model `part.stl` and Studio's listing `reference.gcode`. Their
 //! digests are in `docs/studio-corpus.sha256`. With `--write` both executable parts are saved
@@ -14,7 +14,10 @@
 //! With `--architecture` it checks what the graph of stages promises instead: see
 //! `architecture.rs`. With `--settings` it compares other presets and settings with what
 //! `studio-defined` writes: see `settings.rs`. `--edits` has other settings than `settings.txt`,
-//! and `--plates` has plates of several parts, like those of `scripts/random-studio-plates.py`.
+//! and `--plates` has plates of several parts, like `plates.txt` or those of
+//! `scripts/random-studio-plates.py`. With `--spread` each setting gets one of the parts, and
+//! `--share 2/3` takes the second third of the settings. `--explore` is for settings and parts that
+//! nobody has seen before: it leaves out what Studio refuses. `--private` does not quote G-code.
 mod architecture;
 mod settings;
 
@@ -145,7 +148,7 @@ impl Extra {
     }
 }
 
-fn difference(ours: &str, theirs: &str) -> String {
+fn difference(ours: &str, theirs: &str, quote: bool) -> String {
     let [a, b] = Extra::between(ours, theirs);
     // The progress follows from the rest.
     let numbered = |text| {
@@ -155,7 +158,8 @@ fn difference(ours: &str, theirs: &str) -> String {
     let first = numbered(ours).zip(numbered(theirs)).find(|((_, a), (_, b))| a != b);
     let first = first.map_or("only in length or progress".into(), |((i, a), (_, b))| {
         let cut = |line: &str| line.chars().take(60).collect::<String>();
-        format!("line {}: `{}` for `{}`", i + 1, cut(a), cut(b))
+        let quoted = if quote { format!(": `{}` for `{}`", cut(a), cut(b)) } else { String::new() };
+        format!("line {}{quoted}", i + 1)
     });
     format!(
         "commands +{} -{} · progress +{} -{} · comments +{} -{} · {first}",
@@ -184,7 +188,7 @@ fn compare(resolved: &Resolved, case: &Path, write: Option<&Path>) -> Result<Opt
     if ours == theirs {
         return Ok(None);
     }
-    Ok(Some(difference(ours, theirs)))
+    Ok(Some(difference(ours, theirs, true)))
 }
 
 /// What another process compares with its own result.
@@ -193,21 +197,33 @@ fn digest(corpus: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// `2/3`
+fn shares(text: &str) -> Result<[usize; 2]> {
+    let numbers = text.split_once('/').and_then(|(share, of)| Some([share.parse().ok()?, of.parse().ok()?]));
+    numbers.filter(|[share, of]| (1..=*of).contains(share)).ok_or(format!("No share {text}"))
+}
+
 fn main() -> Result<()> {
-    let mut args = env::args().skip(1);
-    let corpus = PathBuf::from(args.next().ok_or("Pass the corpus directory")?);
+    let mut args = env::args().skip(1).peekable();
+    let corpus = args.next_if(|arg| !arg.starts_with("--")).map(PathBuf::from);
+    let needed = || corpus.clone().ok_or("Pass the corpus directory");
     let (mut only, mut write, mut architecture, mut every_setting) = (None, None, false, false);
     let (mut studio, mut parts, mut plates, mut edits) = (None, None, None, None);
+    let (mut spread, mut share, mut explore, mut private) = (false, None, false, false);
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--architecture" => architecture = true,
             "--every-setting" => every_setting = true,
-            "--digest" => return digest(&corpus, &value()?),
+            "--digest" => return digest(&needed()?, &value()?),
             "--settings" => studio = Some(PathBuf::from(value()?)),
             "--parts" => parts = Some(value()?),
             "--plates" => plates = Some(PathBuf::from(value()?)),
             "--edits" => edits = Some(PathBuf::from(value()?)),
+            "--spread" => spread = true,
+            "--share" => share = Some(shares(&value()?)?),
+            "--explore" => explore = true,
+            "--private" => private = true,
             "--only" => only = Some(value()?),
             "--write" => write = Some(PathBuf::from(value()?)),
             _ => return Err(format!("Unknown option {flag}")),
@@ -218,9 +234,13 @@ fn main() -> Result<()> {
     }
     if let Some(studio) = studio {
         let (parts, only, write) = (parts.as_deref(), only.as_deref(), write.as_deref());
-        let (plates, edits) = (plates.as_deref(), edits.as_deref());
-        return settings::Sweep { corpus: &corpus, studio: &studio, parts, plates, only, edits, write }.run();
+        let (corpus, plates, edits) = (corpus.as_deref(), plates.as_deref(), edits.as_deref());
+        let studio = &studio;
+        let sweep =
+            settings::Sweep { corpus, studio, parts, plates, only, edits, spread, share, explore, private, write };
+        return sweep.run();
     }
+    let corpus = needed()?;
     let wanted = |name: &str| only.as_ref().is_none_or(|list| list.split(',').any(|w| name.contains(w)));
     let entries = fs::read_dir(corpus.join("cases")).map_err(|e| e.to_string())?;
     let mut cases: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
