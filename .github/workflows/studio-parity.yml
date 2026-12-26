@@ -152,12 +152,39 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-  # The models are not ours to publish: they come from a private repository, which pull requests from
-  # forks cannot read, and nothing made of them is uploaded or quoted.
+  models:
+    name: Models of the corpus
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: key
+        env:
+          HASH: ${{ hashFiles('scripts/fetch-corpus.sh', 'docs/studio-corpus.sha256', 'crates/plate-archive/examples/studio_parity/models.txt', 'crates/plate-archive/examples/studio_parity/models/*') }}
+        run: echo "key=corpus-$HASH" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: corpus
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+      - name: Get them from where they were published
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: scripts/fetch-corpus.sh corpus
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: corpus
+          key: ${{ steps.key.outputs.key }}
+
+  # Not all of the models may be published again, so nothing made of them is uploaded or quoted.
   corpus:
     name: Corpus, ${{ matrix.name }}
-    needs: [studio, program]
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [studio, program, models]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     strategy:
@@ -175,22 +202,15 @@ jobs:
           - name: several parts
             arguments: --only Stock,Corpus --plates crates/plate-archive/examples/studio_parity/plates.txt
     steps:
-      - name: Look for the key of the corpus
-        env:
-          KEY: ${{ secrets.CORPUS_KEY }}
-        run: |
-          [ -n "$KEY" ] || { echo "::error::The secret CORPUS_KEY is missing, see docs/studio-parity.md"; exit 1; }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          repository: ${{ github.repository_owner }}/acornslicer-corpus
-          ssh-key: ${{ secrets.CORPUS_KEY }}
-          persist-credentials: false
           path: corpus
-      - name: Verify the corpus
-        run: grep '/part\.stl$' docs/studio-corpus.sha256 | (cd corpus && sha256sum --check --strict --quiet)
+          key: ${{ needs.models.outputs.key }}
+      # Only downloads what the cache did not have.
+      - run: scripts/fetch-corpus.sh corpus
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: studio

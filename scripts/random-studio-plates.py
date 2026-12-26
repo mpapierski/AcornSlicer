@@ -13,7 +13,8 @@ BED = 256
 # The printer needs the corner at the front.
 LEFT, FRONT = 22, 32
 LARGEST = 60
-# Bytes of Studio's listing, so that a plate takes seconds.
+# Bytes of Studio's listing, so that a plate takes seconds. The parts that fetch-corpus.sh gets have
+# none, and are all below that.
 LONGEST = 6_000_000
 # Between two parts. The brims of close ones meet.
 GAPS = 2, 5, 16
@@ -37,7 +38,8 @@ def main():
         sys.exit(__doc__)
     parts = {}
     for case in sorted((pathlib.Path(sys.argv[1]) / "cases").iterdir()):
-        if (case / "reference.gcode").stat().st_size <= LONGEST:
+        listing = case / "reference.gcode"
+        if not listing.exists() or listing.stat().st_size <= LONGEST:
             box = bounds(case / "part.stl")
             if all(high - low <= LARGEST for low, high in box):
                 parts[case.name] = box

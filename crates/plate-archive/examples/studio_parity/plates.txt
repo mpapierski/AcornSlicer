@@ -1,63 +1,63 @@
-# Plates of two to five parts of the corpus, made by scripts/random-studio-plates.py. A line has
-# the parts and where the origin of the file of each goes.
+# Plates of two to five public parts of the corpus, made by scripts/random-studio-plates.py. A line
+# has the parts and where the origin of the file of each goes.
 
-eighteenth-skewed-terrace@136.21041,193.34766 twentieth-tiered-weir@126.86569,60.17245 held-out-knob@67.4163,116.0731 twelfth-pulley@195,141
-twenty-second-notched-window@39.61771,68.37173 eighth-connector@12.74202,-64.59960
-fourth-wheel@125.0,65.3 development-cube@23.2,124.5
-seventeenth-stepped-bushing@83.660,116.846 eighth-tube@139.03279,75.33053
-sixth-tire@137.5,78.6 development-cone@49.550,113.589 twelfth-lightmount@214.768,24.210
-sixth-fitting@202.071,240.053 eleventh-shell@227.7062,130.0670
-new-diamond@48.9,94.4 seventeenth-twin-pier-shelf@147.7,211.4 seventeenth-punched-link@144.75149,179.24514
-development-cube@215.765,153.144 development-bracket@58.409,236.848 new-sensor@155,-44 twenty-second-dogleg-shelf@28.256,55.553
-development-torus@144.11,216.17 twenty-first-leaning-bezel@52.130,191.915
-fresh-display@88.620,27.883 twelfth-pulley@164.9460,194.6326 held-out-teardrop@-12.81957,90.99915
-ninth-splitter@161.748,191.849 held-out-knob@47.3460,35.2386 thirteenth-thin-rim@91.87931,79.59619 seventh-bolt@114.50841,177.99469 thirteenth-thin-rim@216.01296,107.28037
-seventh-tester@205.57,158.88 eleventh-shell@90.60884,142.27411 fifteenth-double-window@154.05339,119.78774 twenty-third-switchback-roof@61.143,215.943
-fifth-cable@83.1628,190.3304 eighth-siren@218.2741,122.2107 eleventh-axletool@65.1,121.0 thirteenth-thin-rim@200.6857,201.8029
-unseen-lock@76.69,121.23 twenty-third-switchback-roof@163.69291,114.89711
-twentieth-port-wedge@54.99571,130.58855 twelfth-oring@155.0573,46.6662
-twenty-first-lobed-seal@97.031,52.270 twelfth-button@184.9626,179.0182
-eighth-tube@197.24992,108.21921 development-posts@50.18,130.04 development-posts@92.89,200.10
-fifteenth-double-window@213.388,173.155 ninth-splitter@226.4635,238.4267
-new-disc@69,-32 twentieth-blind-pockets@207.48749,185.16422
-thirteenth-taper@156,163 development-torus@105.9396,168.7078
-tenth-shim@101.564,25.531 eighteenth-paired-risers@60.77014,221.65719 twelfth-button@222.91,176.24
-sixth-tire@210.6319,177.9757 development-posts@84.86792,195.94215 twenty-fourth-stair-notch@166.9938,218.7976
-development-torus@166.2916,202.8742 twentieth-port-wedge@53.349,128.284 held-out-knob@99.159,126.793 seventeenth-open-sector@220.9884,127.8749 fourteenth-diagonal-port@119.0210,206.0747
-fourth-wheel@201.0,172.4 fifteenth-offset-neck@138.90,125.79
-seventeenth-stepped-bushing@193.7,137.4 thirteenth-sloped-body@202.4576,53.4349
-new-diamond@221,121 ninth-housing@93.61803,115.88713 seventeenth-stepped-bushing@40.680,147.435 twentieth-blind-pockets@42.1,203.6 twenty-third-switchback-roof@224.610,53.423
-eighth-siren@136.3145,153.7370 development-cube@212.114,199.039 unseen-latch@34,92
-twelfth-tolerance@30.35,120.32 fourth-wing@167.08007,104.75576
-fresh-display@45.58698,136.06811 third-magnet@223.1,115.2
-twenty-first-lobed-seal@155.064,107.064 tenth-shim@227.4109,7.4267 nineteenth-bevelled-rim@99.0602,43.5697
-development-torus@146.249,166.360 fresh-display@150.7491,37.1154 fifth-slot@84.5199,199.4986
-eleventh-frame@214,189 eleventh-frame@71.73,120.82
-seventeenth-twin-pier-shelf@80.34,163.26 twelfth-button@70.38,106.66 sixth-fitting@113,189 fourth-wheel@168.6,213.7 seventeenth-twin-pier-shelf@113,109
-seventeenth-stepped-bushing@102.15912,83.15984 sixth-tire@194.48,152.52 eleventh-frame@109,178
-ninth-housing@118.136,115.345 eleventh-shell@204.14,100.12 third-magnet@208.97170,218.55845
-development-cube@103.00526,74.73589 thirteenth-sloped-body@103.0,212.1 sixth-fitting@160.4,167.8 held-out-knob@-30.17,15.88 ninth-splitter@228,194
-fresh-countersink@81,56 fresh-countersink@75.7219,35.3351 fifth-slot@199.45717,235.93223 unseen-latch@-67,146
-nineteenth-bevelled-rim@131.24210,47.72749 development-posts@192.4445,206.9918 new-diamond@142.86127,109.42365 eighteenth-paired-risers@75.84,100.60 twenty-first-leaning-bezel@77.43876,199.01979
-seventh-track@74.832,200.716 third-magnet@69.96981,218.61964
-seventeenth-twin-pier-shelf@163.102,52.592 eighteenth-skewed-terrace@104.7,90.0 tenth-shim@132,85 seventh-gauge@154.96296,138.96701
-twelfth-lightmount@104.435,115.578 ninth-splitter@169.6367,97.5118 fourteenth-cross-drilled@222.77,247.14 twelfth-button@123.30,153.82 eighth-connector@109.6164,20.3623
-held-out-washer@179.9549,100.2888 eleventh-clip@100.2,32.1 eleventh-axletool@187,206
-tenth-shim@159.664,-55.616 fifteenth-double-window@158.8119,55.3712
-eighth-siren@156.805,199.297 new-sensor@142.320,4.773
-fourth-wing@217.37822,117.66144 held-out-knob@77,23 eighth-siren@81.522,110.607 fourth-wheel@191.197,216.704
-held-out-teardrop@28.355,109.624 ninth-hub@159.227,101.026
-eighth-connector@-19.06,-12.97 fourteenth-perforated@208.96761,93.20383
-development-cone@235.13,183.36 eleventh-clip@90.56,203.91 development-posts@165.11631,240.71140
-eighth-tube@179.129,76.697 twenty-fourth-stair-notch@141.8081,223.7308
-eleventh-clip@156.65,129.96 seventh-bolt@123,90 nineteenth-flared-bore@116,163 twenty-third-switchback-roof@101.843,200.939
-eighth-fit@-145.8,517.7 new-disc@9.768,-52.088
-fourteenth-perforated@167,179 development-cone@119.1123,145.9774
-new-diamond@191.2353,40.5509 sixteenth-sinuous-rib@54.675,79.558
-held-out-washer@147.6149,98.3550 ninth-hub@239.57,208.21 reserve-screw@230.92,114.34 eleventh-clip@43.582,91.261
-eighth-tube@124.07655,224.38689 twelfth-oring@135.1,105.3 nineteenth-flared-bore@196.3655,64.7885 unseen-lock@133,127 new-diamond@227.2641,219.4275
-twenty-second-dogleg-shelf@157.228,201.714 tenth-hook@39.59,175.89 twentieth-blind-pockets@154,107 held-out-washer@98.8,154.0
-twenty-fourth-stair-notch@39.1492,84.8626 eighteenth-skewed-terrace@87.68674,67.18305 twenty-first-leaning-bezel@54.45850,171.80829
-twenty-third-terraced-court@84.74440,150.81354 nineteenth-flared-bore@51.80599,100.39070 ninth-hub@263,121 sixth-clamp@213,165
-twelfth-pulley@79.6953,102.3848 new-diamond@223.90368,93.35040 development-torus@224,174 development-torus@155.1559,174.5848
-twelfth-oring@205.8645,150.7243 eighth-siren@204.3098,199.2876
+twenty-second-dogleg-shelf@197.76164,196.25360 sixteenth-sinuous-rib@188.77,229.67 fifth-cable@96,200 development-posts@128.9292,122.7711
+development-cone@221.600,154.058 eighteenth-offset-slots@75.9741,211.2345 fifteenth-stepped-rib@142.8117,146.6966 eleventh-frame@53.5161,61.2482
+held-out-rounded@-87,-85 twentieth-blind-pockets@208.77740,90.67180 unseen-lock@29.22741,97.27836 twenty-first-leaning-bezel@82.41943,157.85445 unseen-lock@27.595,155.473
+tenth-shim@253.0342,1.2023 new-diamond@83.069,216.197 nineteenth-bevelled-rim@201.5396,101.3421
+twenty-fourth-stair-notch@165,47 fifth-cable@167.142,226.082 twenty-fourth-tapered-flexure@97,134 tenth-shim@170.9,57.2
+held-out-teardrop@-48.41,79.26 seventeenth-stepped-bushing@61.5026,124.8770 nineteenth-bevelled-rim@129.82,140.07
+seventeenth-punched-link@123.7492,61.9209 seventeenth-open-sector@194.685,91.827 eighteenth-offset-slots@148,183
+new-diamond@86.0425,243.3084 development-cube@46.2,32.0 twenty-second-notched-window@142.8,147.8
+development-torus@122.097,83.329 reserve-screw@205.22575,150.66775 sixteenth-sinuous-rib@205.5,53.9
+development-torus@217.60,181.51 third-magnet@157.5,72.5 development-posts@211,70 seventeenth-open-sector@42,142 twentieth-tiered-weir@60.459,85.910
+fifteenth-double-window@101.278,230.455 twenty-fourth-tapered-flexure@87.49,87.10 new-diamond@167.699,132.305
+development-torus@73.97562,150.41300 thirteenth-taper@203.26120,75.79986 twenty-first-lobed-seal@164.12140,179.74775 seventeenth-stepped-bushing@39.4,75.6
+held-out-teardrop@89.2832,46.6630 thirteenth-taper@108.9,98.1
+seventeenth-twin-pier-shelf@57.25,153.89 twenty-fourth-tapered-flexure@63.57261,123.53951 development-cube@153,208
+sixteenth-sinuous-rib@177.238,131.140 fifteenth-double-window@202,199
+new-mount@207.534,41.083 sixteenth-sinuous-rib@105.076,53.547 fifteenth-offset-neck@227.21,229.31 twenty-first-leaning-bezel@158.655,82.657 unseen-lock@171.837,143.191
+twenty-second-notched-window@210.7613,51.4178 twelfth-pulley@163.16818,38.28507 reserve-screw@217.80837,92.58374 eleventh-clip@117,169 fifteenth-stepped-rib@142.929,110.795
+seventeenth-punched-link@82.830,211.198 held-out-teardrop@14.8972,7.6280 twenty-fourth-tapered-flexure@206,136 nineteenth-flared-bore@230.881,92.513 development-torus@87.35,136.78
+development-cube@104.335,34.258 fifth-cable@152,159 twenty-first-lobed-seal@59.8,235.8
+sixth-clamp@218.36689,201.73894 eleventh-clip@37,163 thirteenth-taper@221.4801,156.0892 eighteenth-skewed-terrace@145.47,196.75 sixteenth-cam-sleeve@48.98625,87.96478
+fifteenth-double-window@178.647,85.550 twenty-third-switchback-roof@215.7735,194.9696 twenty-second-notched-window@213.234,134.188 seventeenth-stepped-bushing@103,174 eighteenth-skewed-terrace@52.89963,75.88065
+development-torus@168.59,145.68 development-cone@87.14581,124.62839
+sixth-clamp@87.10,138.51 development-posts@209,177 eleventh-frame@206,129 fifth-cable@22.784,226.637 twenty-second-notched-window@99.2933,115.1956
+seventeenth-twin-pier-shelf@167.102,105.393 development-cube@72.92482,208.75767 sixth-tire@200.3779,170.8089 thirteenth-taper@211.7,149.4 fifteenth-offset-neck@187,80
+third-magnet@130.397,167.839 seventeenth-punched-link@148.211,226.707 development-torus@186.0040,103.5505 thirteenth-taper@212.65,181.84 new-diamond@167.6816,181.6025
+sixteenth-sinuous-rib@219.5137,85.1190 sixteenth-cam-sleeve@93,111 twenty-second-notched-window@215.8462,132.5785
+tenth-shim@193.9,84.9 twenty-second-notched-window@92.229,169.455
+twentieth-blind-pockets@43,59 twentieth-port-wedge@92.8623,189.2011 fifteenth-double-window@163.1,143.8
+twenty-fourth-stair-notch@98.7420,163.8979 development-torus@52.22122,84.73663
+fifteenth-double-window@224.0,168.3 twenty-third-switchback-roof@158.62741,150.00104
+twenty-third-terraced-court@113.8,152.8 twenty-fourth-tapered-flexure@166,238 seventeenth-stepped-bushing@90.997,227.384
+thirteenth-taper@35.9666,74.1927 seventeenth-punched-link@217.1324,238.3585 twenty-fourth-tapered-flexure@54.4853,142.6179 development-cone@165.0146,113.2161 sixteenth-sinuous-rib@128.163,218.627
+sixth-clamp@112.1,208.4 eleventh-clip@40.746,62.619 twenty-second-dogleg-shelf@39,133 eighteenth-skewed-terrace@217.273,131.071 sixth-clamp@125.12890,178.36626
+nineteenth-bevelled-rim@136.42,108.72 nineteenth-flared-bore@148.27,192.10
+thirteenth-taper@235.8701,202.8250 sixteenth-sinuous-rib@220.957,143.873
+twentieth-tiered-weir@61,106 twenty-fourth-stair-notch@151.0619,84.2523 new-diamond@197.7,147.3 fifteenth-double-window@65.35872,168.58716
+sixth-tire@218.55587,171.66347 unseen-lock@105.87,45.23
+twentieth-port-wedge@69.3,202.4 fifteenth-double-window@210.1329,78.7491
+eighteenth-offset-slots@148.56,64.09 eleventh-frame@189.7956,135.2213 twenty-third-terraced-court@88.43,131.07 development-posts@82.08,39.92
+fifteenth-tilted-collar@235.9451,186.0872 new-diamond@118.1,91.8 twentieth-tiered-weir@171.8080,71.9541
+twenty-second-dogleg-shelf@185.335,34.481 nineteenth-flared-bore@177.6296,226.2579
+twentieth-tiered-weir@188.0589,167.0463 reserve-screw@228.3219,47.1727 sixteenth-sinuous-rib@127.5,229.0
+development-cone@85.83,137.44 nineteenth-flared-bore@180.1,176.6 sixth-tire@115.033,153.225 twenty-fourth-stair-notch@115.5,49.5 twenty-first-leaning-bezel@210,59
+seventeenth-open-sector@56.230,96.056 fifteenth-tilted-collar@138.71,178.36 fifteenth-offset-neck@55,233 seventeenth-punched-link@110.756,98.978
+tenth-shim@142,-40 fifteenth-offset-neck@167.311,201.646
+eighteenth-skewed-terrace@55.8428,99.8039 unseen-lock@205.892,166.455 held-out-rounded@111,32 new-diamond@200,114 sixth-tire@96.302,191.880
+twenty-first-lobed-seal@178.2976,150.6326 reserve-screw@214.2152,48.8813 seventeenth-stepped-bushing@126.49,111.33 sixteenth-sinuous-rib@115.958,47.650 unseen-lock@113.8,59.3
+held-out-teardrop@-41.79,-46.83 sixteenth-cam-sleeve@132.70,238.02
+twenty-third-terraced-court@133,59 unseen-lock@184.74258,106.99225
+twenty-second-notched-window@178.188,223.158 reserve-screw@221.917,221.662 sixteenth-cam-sleeve@234.73107,47.27497
+seventeenth-open-sector@220.86196,55.34296 seventeenth-punched-link@55.9,178.4
+fifteenth-stepped-rib@62.5,76.1 fifth-cable@190,141
+sixteenth-sinuous-rib@150.2,198.2 third-magnet@80.75533,162.61709 fifth-cable@168.6985,147.9019 development-posts@69.741,78.454
+twentieth-port-wedge@80.1578,172.6629 twenty-second-dogleg-shelf@65.95,121.67
+nineteenth-bevelled-rim@174.485,133.330 sixth-clamp@211.4,104.0
+new-disc@-66.53,97.59 seventeenth-open-sector@100.59233,167.00485
+seventeenth-open-sector@64.95950,144.88524 twentieth-blind-pockets@220.9651,95.7013
+reserve-screw@187,223 eighteenth-skewed-terrace@140.04,181.95
+unseen-lock@138.6662,116.2810 seventeenth-twin-pier-shelf@213.86,48.22 fifteenth-double-window@108.3852,170.0914
+seventeenth-open-sector@202.7366,185.6768 eighteenth-offset-slots@99,105 development-posts@44.462,156.304 reserve-screw@57.5,92.2 fifth-cable@162.0511,209.9353

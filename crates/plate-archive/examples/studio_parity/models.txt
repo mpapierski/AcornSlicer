@@ -1,0 +1,30 @@
+# The parts of the corpus that others made and that anyone can download: the name, the file, its page,
+# the licence and the author. scripts/fetch-corpus.sh gets them.
+
+benchy https://raw.githubusercontent.com/CreativeTools/3DBenchy/b542785f9642ab39db8a778a0ccc934b3ebd829a/Single-part/3DBenchy.stl https://github.com/CreativeTools/3DBenchy - CreativeTools
+development-cone https://raw.githubusercontent.com/bambulab/BambuStudio/23a33758933e712c6041e1f8f135f7d6b50004aa/resources/model/cone.stl https://github.com/bambulab/BambuStudio AGPL-3.0 Bambu Lab
+development-cube https://raw.githubusercontent.com/bambulab/BambuStudio/23a33758933e712c6041e1f8f135f7d6b50004aa/resources/model/Bambu_Cube.stl https://github.com/bambulab/BambuStudio AGPL-3.0 Bambu Lab
+development-posts https://raw.githubusercontent.com/bambulab/BambuStudio/23a33758933e712c6041e1f8f135f7d6b50004aa/resources/calib/retraction/retraction_tower.stl https://github.com/bambulab/BambuStudio AGPL-3.0 Bambu Lab
+development-torus https://raw.githubusercontent.com/bambulab/BambuStudio/23a33758933e712c6041e1f8f135f7d6b50004aa/resources/model/torus.stl https://github.com/bambulab/BambuStudio AGPL-3.0 Bambu Lab
+eleventh-clip https://files.printables.com/media/prints/64242/stls/669417_f429156d-b80b-4315-a62f-fedefd98feeb/dins_clip.stl https://www.printables.com/model/64242 CC0-1.0 Bryan
+eleventh-frame https://files.printables.com/media/prints/51083/stls/518168_4f86c6e1-f1c7-4e8b-812b-08fa6532e9d5/frame_for_flex.stl https://www.printables.com/model/51083 CC-BY-NC Order Of Cybernated Technocracy
+fifth-cable https://files.printables.com/media/prints/359285/stls/3363186_64e89c78-6730-49ff-8071-7053aafcc818/klamma-cable-clip-small.stl https://www.printables.com/model/359285 CC-BY-SA FH
+held-out-rounded https://raw.githubusercontent.com/bambulab/BambuStudio/23a33758933e712c6041e1f8f135f7d6b50004aa/resources/model/rounded_rectangle.stl https://github.com/bambulab/BambuStudio AGPL-3.0 Bambu Lab
+held-out-spacer https://files.printables.com/media/prints/851149/stls/6547719_c7b3e69a-857b-431f-a241-24b2ebf98700_c1242e38-f512-4454-a830-1b01390c528f/gridfinity-spacer-1x2x6.stl https://www.printables.com/model/851149 CC-BY-NC-SA Patrik
+held-out-teardrop https://raw.githubusercontent.com/bambulab/BambuStudio/23a33758933e712c6041e1f8f135f7d6b50004aa/resources/model/TearDrop.stl https://github.com/bambulab/BambuStudio AGPL-3.0 Bambu Lab
+held-out-torture https://raw.githubusercontent.com/bambulab/BambuStudio/23a33758933e712c6041e1f8f135f7d6b50004aa/resources/model/ksr_FDMTest.stl https://github.com/bambulab/BambuStudio AGPL-3.0 Bambu Lab
+new-diamond https://raw.githubusercontent.com/bambulab/BambuStudio/23a33758933e712c6041e1f8f135f7d6b50004aa/resources/model/double_tear_romboid_cylinder.stl https://github.com/bambulab/BambuStudio AGPL-3.0 Bambu Lab
+new-disc https://raw.githubusercontent.com/bambulab/BambuStudio/23a33758933e712c6041e1f8f135f7d6b50004aa/resources/model/Disc.stl https://github.com/bambulab/BambuStudio AGPL-3.0 Bambu Lab
+new-mount https://files.printables.com/media/prints/369813/stls/3130830_96746ae2-a577-43ab-8aa9-ebd94ae8d46e/2x3-b-inner-topplate-axis-mount-x2.stl https://www.printables.com/model/369813 CC-BY-NC Lennard Hoting
+reserve-screw https://files.printables.com/media/prints/100216/stls/1010090_bb837da7-bb99-45a0-9e9e-47a6352da4e1/screw-long.stl https://www.printables.com/model/100216 CC-BY-NC markus_m83
+sixth-clamp https://files.printables.com/media/prints/337757/stls/2889131_e2f693ff-43be-4438-967a-c12ff18231ff/wago2clip.stl https://www.printables.com/model/337757 CC-BY-NC-SA Jarda Linek
+sixth-sample https://files.printables.com/media/prints/212195/stls/1944457_811266ef-51c9-4d6d-8f6a-7822ca95d261/sample.stl https://www.printables.com/model/212195 CC-BY-NC-SA Extrutim
+sixth-tire https://files.printables.com/media/prints/51083/stls/504712_8fba5623-7d7b-4cc0-804c-fff05f7da9f5/tire.stl https://www.printables.com/model/51083 CC-BY-NC Order Of Cybernated Technocracy
+tenth-baseplate https://files.printables.com/media/prints/326881/stls/6091299_1b1d951d-4dea-4532-9b9a-040c4e5c060c_6e8ebc2f-96eb-42e1-99ad-fdbdfa7d41e6/wago-221-5x-inline-bottom.stl https://www.printables.com/model/326881 CC-BY-NC-SA Per Mejdal Rasmussen
+tenth-rail https://files.printables.com/media/prints/1014734/stls/7711076_d1d59b28-5517-4c38-9063-b787df19bf61_304452bf-c075-4e6e-b176-8910167cff07/dinrailkeystone.stl https://www.printables.com/model/1014734 CC-BY-SA smlimbach
+tenth-shim https://wiki.bambulab.com/knowledge-sharing/print-volume-limitations/bambulab_spool_spacing_shim.stl https://wiki.bambulab.com/en/knowledge-sharing/bambu-reusable-spool - Bambu Lab
+third-enclosure https://files.printables.com/media/prints/24942/stls/1335273_207d9423-2189-429a-91e3-29d017b2a66c/rpi-3-case.stl https://www.printables.com/model/24942 CC-BY-NC-SA Stamos
+third-magnet https://files.printables.com/media/prints/551482/stls/4428619_6695905b-6d8e-4938-b8d9-1dd14f0e62b3/wago-221-pd-magnet-mount-412.stl https://www.printables.com/model/551482 CC-BY 6d6178
+thirteenth-taper https://files.printables.com/media/prints/486081/stls/4046013_0c384bb6-40ea-41e3-8f7e-27ade7b83245/nerf-target-stand-v2.stl https://www.printables.com/model/486081 CC-BY-NC-SA ConnorPrints
+twelfth-pulley https://files.printables.com/media/prints/208014/stls/1910853_94f9afcf-fe83-44af-88d5-a1b4a19fce58/duplo_pulley_2x2_v22.stl https://www.printables.com/model/208014 CC-BY-NC-SA Timbo
+unseen-lock https://files.printables.com/media/prints/369813/stls/3130830_96746ae2-a577-43ab-8aa9-ebd94ae8d46e/2x3-locking_bracket-x8.stl https://www.printables.com/model/369813 CC-BY-NC Lennard Hoting

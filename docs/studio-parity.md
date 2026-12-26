@@ -172,9 +172,19 @@ that differ and fails if there are any. `--only NAME` picks cases and
 `--write DIR` saves both sides for `diff`.
 
 `CORPUS/cases/NAME` has `part.stl`, `app.gcode`, which the installed Bambu
-Studio wrote, and `reference.gcode`. The models are not ours to publish, so the
+Studio wrote, and `reference.gcode`. Most models are not ours to publish, so the
 corpus is not part of the repository. In its directory
 `shasum -a 256 -c docs/studio-corpus.sha256` verifies a copy.
+
+```sh
+scripts/fetch-corpus.sh DIR
+```
+
+gets the `part.stl` of the 53 parts that are public. That is enough for the sweep
+below. In `crates/plate-archive/examples/studio_parity`, `models` has the 26 that we
+made, and `models.txt` says where the script downloads the other 27: from Studio's
+repository, Printables, Bambu Lab's wiki and the repository of 3DBenchy. The script
+only accepts the files that the corpus has.
 
 **The reference** is written by `studio-defined`, a build of the pinned source
 that repeats every listing byte for byte. Studio itself does not: it reads
@@ -237,7 +247,7 @@ cargo run --release -p plate-archive --example studio_parity -- CORPUS --setting
 compares [plates of two to five parts](#several-parts). A line of the file has
 the names of the parts and where the origin of each goes:
 `joint@80.5,120 shelf@140,120.25`. With `--edits` each plate is also printed with
-those settings. `plates.txt`, next to `settings.txt`, has the 60 plates with parts
+those settings. `plates.txt`, next to `settings.txt`, has 60 plates with public parts
 of the corpus.
 
 `scripts/compare-studio-templates.py DIR` compares only the lines that the
@@ -268,8 +278,8 @@ push to `master` and each pull request, and fails if anything differs:
 | Job | Compares |
 |---|---|
 | Options | all presets and edits of the sweep, with our six small parts |
-| Corpus, every part | the 107 parts with the presets as they come and with the settings of the corpus |
-| Corpus, every option | all presets and edits again, each with one of the 107 parts |
+| Corpus, every part | the 53 public parts with the presets as they come and with the settings of the corpus |
+| Corpus, every option | all presets and edits again, each with one of the public parts |
 | Corpus, several parts | the 60 plates of `plates.txt` with the presets as they come and with the settings of the corpus |
 | Tests | the tests of the workspace. Some have listings of Studio that were recorded on a Mac. Those of the app run on a Mac |
 
@@ -279,15 +289,15 @@ It is only built again after a change in `crates/studio/oracle`, once in the pul
 request and once in `master`, or if there was no run for a week. The presets come
 from the same commit. They are those of the installed app, byte for byte.
 
-The corpus is in the private repository `acornslicer-corpus` of the owner of this
-one, as `cases/NAME/part.stl`, and is checked against `docs/studio-corpus.sha256`.
-The secret `CORPUS_KEY` has a read-only deploy key for it. Without the key these
-jobs fail. Pull requests from forks do not get it, so GitHub skips the jobs of the
-corpus there.
+`fetch-corpus.sh` gets the models. They are kept in the cache, too, so that their
+authors' sites are only asked after a change of the list or a week without a run. If
+a model is gone or has changed, the job fails and names the page it came from. The
+other 54 parts of the corpus are only compared [by hand](#check-it).
 
-Logs are public. With `--private`, the jobs of the corpus name the part, the setting
-and the number of lines that differ, but quote no G-code, and they upload nothing. If
-an option differs with one of our own parts, both listings are attached to the run.
+Logs are public, and some licences do not allow publishing what is made of a model.
+With `--private`, the jobs of the corpus name the part, the setting and the number of
+lines that differ, but quote no G-code, and they upload nothing. If an option differs
+with one of the six small parts, both listings are attached to the run.
 
 ### Check the graph
 
