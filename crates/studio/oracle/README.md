@@ -10,7 +10,7 @@ these dumps by equality.
 |---|---|---|
 | `build/studio-oracle` | tag + `patches/oracle.patch` (inserted dump calls only) | the reference |
 | `build/studio-pristine` | tag, no edits | shows that the dump calls change nothing |
-| `build/studio-defined` | `studio-oracle` + `patches/defined.patch` | the same slicer without its two reads of freed memory; repeatable |
+| `build/studio-defined` | `studio-oracle` + `patches/defined.patch` | the same slicer without its two reads of freed memory and with a fixed result for a number too large for its type; repeatable |
 | `build/studio-kernel` | tag, with the `FillFloatingConcentric.cpp` of `studio-defined` | single functions over stdin and stdout |
 
 ## Build
@@ -95,7 +95,9 @@ the commit and these two.
 `CMakeLists.txt` makes the slicer compute like on arm64: clang fuses the same
 operations, Eigen adds four floats in the same order and only fuses vectors, not
 the single numbers left over, and in Clipper a number too large for an integer
-becomes the largest one, where x86 takes the smallest.
+becomes the largest one, where x86 takes the smallest. One more such number is in
+`patches/defined.patch`: if the sides of a corner lie on each other, Studio looks
+for the seam up to kilometres away, and on a Mac keeps the low 32 bits of the place.
 
 With these, our program and this Studio are equal on Linux wherever they are on a
 Mac: for all 1,190 parts, all settings and all plates that

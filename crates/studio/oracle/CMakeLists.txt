@@ -170,10 +170,11 @@ target_precompile_headers(studio-kernel REUSE_FROM slic3r)
 target_include_directories(studio-kernel PRIVATE ${SRC}/libslic3r/Fill)
 target_link_libraries(studio-kernel PRIVATE slic3r)
 
-# studio-oracle with Studio's two reads of freed memory replaced by what macOS leaves there
-# (patches/defined.patch), for a reference that repeats exactly with --threads 1.
+# studio-oracle with Studio's two reads of freed memory replaced by what macOS leaves there, and a
+# number too large for its type by what it becomes there (patches/defined.patch), for a reference that
+# repeats exactly with --threads 1.
 set(defined_src ${patched_src})
-list(TRANSFORM defined_src REPLACE "/patched/(Fill/FillFloatingConcentric.cpp|TriangleMeshSlicer.cpp)$" "/defined/\\1")
+list(TRANSFORM defined_src REPLACE "/patched/(Fill/FillFloatingConcentric.cpp|GCode/SeamPlacer.cpp|TriangleMeshSlicer.cpp)$" "/defined/\\1")
 add_executable(studio-defined driver/oracle.cpp ${defined_src})
 target_precompile_headers(studio-defined REUSE_FROM slic3r)
 target_include_directories(studio-defined PRIVATE ${SRC}/libslic3r/Fill ${SRC}/libslic3r/GCode)

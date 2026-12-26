@@ -59,6 +59,21 @@
  // ORACLE_DUMP begin
              // Formatted after the read above, so that the freed block is still as Studio left it.
              if (oracle::on("floating_loops", int(this->layer_id)))
+--- a/src/libslic3r/GCode/SeamPlacer.cpp
++++ b/src/libslic3r/GCode/SeamPlacer.cpp
+@@ -1878,7 +1878,11 @@
+         float angle_factor = cos(-perimeter_point.local_ccw_angle / 2.0f); // There are some nice geometric identities in determination of the correct depth of new seam point.
+         // overshoot the target depth, in concave angles it will correctly snap to the corner; TODO: find out why such big overshoot is needed.
+         Vec2f final_pos = perimeter_point.position.head<2>() + (1.4142 * depth / angle_factor) * dir_to_middle;
+-        seam_point      = Point::new_scale(final_pos.x(), final_pos.y());
++        // ORACLE_DEFINED begin
++        // If the sides of the corner lie on each other, this is too far away for a coord_t. C++ leaves
++        // open what it becomes, and Studio for macOS takes the low 32 bits.
++        seam_point      = Point(coord_t(int64_t(scale_(final_pos.x()))), coord_t(int64_t(scale_(final_pos.y()))));
++        // ORACLE_DEFINED end
+     }
+ 
+     // Because the G-code export has 1um resolution, don't generate segments shorter than 1.5 microns,
 --- a/src/libslic3r/TriangleMeshSlicer.cpp
 +++ b/src/libslic3r/TriangleMeshSlicer.cpp
 @@ -5,6 +5,7 @@
