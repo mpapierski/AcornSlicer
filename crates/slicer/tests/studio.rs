@@ -405,6 +405,28 @@ fn an_object_ends_below_a_layer_that_stays_empty() {
     assert_eq!(left, [("", "47,58"), ("3.2", "58"), ("4", "")]);
 }
 
+/// The splinter on this block is a line in micrometres. Studio prints nothing for it, but has a layer
+/// there, which the listing counts and the seams see.
+#[test]
+fn a_splinter_that_is_a_line_in_micrometres_makes_a_layer() {
+    let mut block = Mesh::cuboid([-5., -5., 0.], [5., 5., 1.]);
+    let ring = [[0., 0.], [0.14, -0.112], [0.0702, -0.056]];
+    let [a, b, c] = ring.map(|[x, y]| [x, y, 1.]);
+    let [d, e, f] = ring.map(|[x, y]| [x, y, 1.2]);
+    for [a, b, c] in [[a, c, b], [d, e, f], [a, b, e], [a, e, d], [b, c, f], [b, f, e], [c, a, d], [c, d, f]] {
+        block.push_triangle(a, b, c);
+    }
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("block", block).unwrap();
+    let engine = Slicer::default();
+    let plan = plan_with_templates(&engine, &plate, standard(), false, |_| {});
+    let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
+    assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
+    assert_eq!(r.checks().unwrap().errors(), 0, "{:?}", r.checks().unwrap().issues);
+    assert_eq!(r.gcode.as_str().matches("; CHANGE_LAYER").count(), 5);
+    assert_eq!(r.gcode.as_str().matches("; 6 layers up to ").count(), 1);
+}
+
 /// A low box without half of its front. Only the layers from 4.4 mm have contours.
 fn torn() -> Mesh {
     let mut mesh = Mesh::new();

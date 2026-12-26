@@ -408,7 +408,7 @@ impl Stage for Cut {
     type Input = (Artifact<Source>, Artifact<Planes>);
     type Output = Cuts;
     const NAME: &'static str = "Contours";
-    const VERSION: u32 = 13;
+    const VERSION: u32 = 14;
     fn settings(&self) -> String {
         format!(
             "{:?} Z · {:?} at ties · mesh-centred 10 nm detail",
@@ -486,7 +486,10 @@ impl Stage for Cut {
             layers.push(contours);
             detail.push(Artifact::new(offsets));
         }
-        while layers.last().is_some_and(Vec::is_empty) {
+        // A ring that is a line in micrometres can still have an area. Whether it makes a layer
+        // is up to Studio's closing.
+        let fine = |rings: &Artifact<CutDetails>| self.section_z == SectionZ::Centered && !rings.0.is_empty();
+        while layers.last().is_some_and(Vec::is_empty) && !detail.last().is_some_and(fine) {
             layers.pop();
             detail.pop();
         }
