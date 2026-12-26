@@ -77,6 +77,21 @@ programs, run `ninja -C build` in `DIR/work/oracle` with the same image:
 docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:$PWD" -w "$PWD" studio-oracle ninja -C build
 ```
 
+Everything that decides what Studio prints has a fixed version, so that a new
+build gives the same listings:
+
+| What | Where | How |
+|---|---|---|
+| Studio's source, version and presets | `fetch-source.sh` | the commit of v02.09.02.62. Git checks the files against it |
+| Its libraries | `fetch-deps.sh` | version and SHA-256 |
+| Linux and its C library | `Dockerfile` | digest of the image |
+| clang and libc++ | `Dockerfile` | version of the package. Without that package the build fails |
+
+GMP, libcrypto and libpng are Ubuntu's latest, since they cannot change a listing.
+The comparison tool names Studio's version and that of its presets once more, and
+fails if the program or the presets have another. To move to another Studio, change
+the commit and these two.
+
 `CMakeLists.txt` makes the slicer compute like on arm64: clang fuses the same
 operations, Eigen adds four floats in the same order and only fuses vectors, not
 the single numbers left over, and in Clipper a number too large for an integer

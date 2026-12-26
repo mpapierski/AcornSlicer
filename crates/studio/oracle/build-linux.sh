@@ -14,7 +14,7 @@ out="$(cd "$1" && pwd)"
 work="$out/work"; repo="$work/studio-src/repo"
 export JOBS="${JOBS:-$(nproc)}"
 
-"$here/fetch-source.sh" "$repo" /src/ /deps/CGAL/ /resources/profiles/BBL/ /resources/profiles/BBL.json
+"$here/fetch-source.sh" "$repo" /version.inc /src/ /deps/CGAL/ /resources/profiles/BBL/ /resources/profiles/BBL.json
 cd "$work/oracle"
 cp -R "$here"/. .
 ./fetch-deps.sh

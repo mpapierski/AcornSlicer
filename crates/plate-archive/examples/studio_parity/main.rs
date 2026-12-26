@@ -32,6 +32,10 @@ use std::{env, fs};
 
 type Result<T> = std::result::Result<T, String>;
 
+/// The Bambu Studio that we compare with, as its listings and its presets name it.
+/// `crates/studio/oracle/fetch-source.sh` has the commit.
+const STUDIO: &str = "BambuStudio 02.09.02.62";
+const PRESETS: &str = "02.09.00.89";
 const BEGIN: &str = "; EXECUTABLE_BLOCK_START\n";
 const END: &str = "; EXECUTABLE_BLOCK_END\n";
 
@@ -44,7 +48,22 @@ fn manifest() -> PathBuf {
     env::var_os("SLICER_BBL_MANIFEST").map_or_else(|| installed.into(), PathBuf::from)
 }
 
+/// A listing of that Studio.
+fn listing(path: &Path) -> Result<String> {
+    let text = String::from_utf8(read(path)?).map_err(|e| e.to_string())?;
+    let writer = text.lines().nth(1).unwrap_or_default().trim_start_matches("; ");
+    if writer != STUDIO {
+        return Err(format!("{} is from `{writer}`, not from {STUDIO}", path.display()));
+    }
+    Ok(text)
+}
+
 fn registry(manifest: &Path) -> Result<Registry> {
+    let list: serde_json::Value = serde_json::from_slice(&read(manifest)?).map_err(|e| e.to_string())?;
+    if list["version"] != PRESETS {
+        let (path, version) = (manifest.display(), &list["version"]);
+        return Err(format!("{path} has version {version}, but {STUDIO} comes with {PRESETS}"));
+    }
     let mut registry = Registry::default();
     registry.import_manifest(manifest)?;
     Ok(registry)
@@ -174,7 +193,7 @@ fn compare(resolved: &Resolved, case: &Path, write: Option<&Path>) -> Result<Opt
     if !report.gcode.diagnostics.is_empty() {
         return Err(report.gcode.diagnostics.join(" · "));
     }
-    let reference = String::from_utf8(read(&case.join("reference.gcode"))?).map_err(|e| e.to_string())?;
+    let reference = listing(&case.join("reference.gcode"))?;
     let (ours, theirs) = (executable(report.gcode.as_str())?, executable(&reference)?);
     if let Some(dir) = write {
         for (side, text) in [("ours", ours), ("studio", theirs)] {

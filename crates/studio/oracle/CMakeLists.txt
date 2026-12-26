@@ -78,9 +78,8 @@ endif()
 include_directories(BEFORE SYSTEM ${CHANGED}/eigen)
 include_directories(SYSTEM ${DEPS}/include ${DEPS}/include/libnoise)
 
-set(SLIC3R_APP_NAME "BambuStudio")
-set(SLIC3R_APP_KEY "BambuStudio")
-set(SLIC3R_VERSION "02.09.02.62")
+# SLIC3R_VERSION and the names of the app, as the pinned source has them.
+include(../studio-src/repo/version.inc)
 set(BBL_RELEASE_TO_PUBLIC 1)
 set(BBL_INTERNAL_TESTING 0)
 set(SLIC3R_BUILD_TIME "oracle")

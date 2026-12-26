@@ -839,7 +839,7 @@ impl Sweep<'_> {
                 }
             });
         }
-        let listing = String::from_utf8(read(gcode)?).map_err(|e| e.to_string())?;
+        let listing = super::listing(gcode)?;
         fs::remove_file(gcode).map_err(|e| e.to_string())?;
         Ok(listing)
     }
