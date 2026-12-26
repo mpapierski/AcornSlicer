@@ -427,6 +427,23 @@ fn a_splinter_that_is_a_line_in_micrometres_makes_a_layer() {
     assert_eq!(r.gcode.as_str().matches("; 6 layers up to ").count(), 1);
 }
 
+/// The ridge of this roof is as high as the middle of layer 14. The cut goes there and back on it.
+#[test]
+fn a_ridge_at_the_height_of_a_cut_makes_no_layer() {
+    let mut house = Mesh::new();
+    let [a, b, c, d] = [[-5., -5.], [5., -5.], [5., 5.], [-5., 5.]].map(|[x, y]| [x, y, 0.]);
+    let (p, q) = ([-5., 0., 2.7], [5., 0., 2.7]);
+    for [a, b, c] in [[a, c, b], [a, d, c], [a, b, q], [a, q, p], [c, d, p], [c, p, q], [d, a, p], [b, c, q]] {
+        house.push_triangle(a, b, c);
+    }
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("house", house).unwrap();
+    let plan = plan_with_templates(&Slicer::default(), &plate, standard(), false, |_| {});
+    let r = Slicer::default().slice(plan, &AtomicBool::new(false)).unwrap();
+    assert_eq!(r.layers.len(), 13);
+    assert_eq!(r.gcode.as_str().matches("; 13 layers up to ").count(), 1);
+}
+
 /// A low box without half of its front. Only the layers from 4.4 mm have contours.
 fn torn() -> Mesh {
     let mut mesh = Mesh::new();

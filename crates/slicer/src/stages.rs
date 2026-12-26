@@ -176,6 +176,16 @@ impl CutDetails {
         self.0.iter().filter_map(restore).collect()
     }
 
+    /// Whether rings without a contour enclose something. A ridge at the height of the cut goes there
+    /// and back on the same line.
+    fn has_area(&self) -> bool {
+        let point = |[x, y]: Point| Some(clipper6::Point { x: x.try_into().ok()?, y: y.try_into().ok()? });
+        let ring = |ring: Ring| Some(clipper6::Polygon { points: ring.into_iter().map(point).collect::<Option<_>>()? });
+        let rings: Option<Vec<_>> = self.rings(&Contours::new()).into_iter().map(ring).collect();
+        // The closing refuses those that are too far away.
+        rings.is_none_or(|rings| !clipper6::union_ex_fill(&rings, clipper6::PolyFillType::NonZero).is_empty())
+    }
+
     fn bytes(&self) -> usize {
         self.0.capacity() * size_of::<CutRing>() + self.0.iter().map(CutRing::bytes).sum::<usize>()
     }
@@ -408,7 +418,7 @@ impl Stage for Cut {
     type Input = (Artifact<Source>, Artifact<Planes>);
     type Output = Cuts;
     const NAME: &'static str = "Contours";
-    const VERSION: u32 = 14;
+    const VERSION: u32 = 15;
     fn settings(&self) -> String {
         format!(
             "{:?} Z · {:?} at ties · mesh-centred 10 nm detail",
@@ -488,8 +498,9 @@ impl Stage for Cut {
         }
         // A ring that is a line in micrometres can still have an area. Whether it makes a layer
         // is up to Studio's closing.
-        let fine = |rings: &Artifact<CutDetails>| self.section_z == SectionZ::Centered && !rings.0.is_empty();
-        while layers.last().is_some_and(Vec::is_empty) && !detail.last().is_some_and(fine) {
+        while layers.last().is_some_and(Vec::is_empty)
+            && !(self.section_z == SectionZ::Centered && detail.last().is_some_and(|d| d.has_area()))
+        {
             layers.pop();
             detail.pop();
         }

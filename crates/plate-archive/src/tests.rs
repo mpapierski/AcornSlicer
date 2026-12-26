@@ -547,6 +547,37 @@ fn installed_export_warns_of_bridges_that_end_in_the_air() {
     assert!(floating.file.err().unwrap().contains("DetachedIsland on layer 11"));
 }
 
+/// What is above the last path: nothing of the object, or something without room for a line.
+#[test]
+fn installed_export_needs_paths_on_every_layer_with_something_to_print() {
+    let Some((registry, job)) = installed() else {
+        return;
+    };
+    let slice = |top: &[[[f32; 3]; 3]]| {
+        let mut part = Mesh::cuboid([-10., -10., 0.], [10., 10., 3.]);
+        top.iter().for_each(|&[a, b, c]| part.push_triangle(a, b, c));
+        let mut plate = Plate::default();
+        registry.resolve(&job).unwrap().update_plate(&mut plate);
+        plate.add("part", part).unwrap();
+        let (engine, cancel) = (Slicer::default(), AtomicBool::new(false));
+        slice_preview(&engine, &registry, &job, &plate, None, &Default::default(), &cancel).unwrap()
+    };
+    // A column on the block.
+    let column = |ring: [[f32; 2]; 3]| {
+        let [a, b, c] = ring.map(|[x, y]| [x, y, 3.]);
+        let [d, e, f] = ring.map(|[x, y]| [x, y, 3.2]);
+        [[a, c, b], [d, e, f], [a, b, e], [a, e, d], [b, c, f], [b, f, e], [c, a, d], [c, d, f]]
+    };
+    let splinter = slice(&column([[0., 0.], [0.14, -0.112], [0.0702, -0.056]]));
+    assert_eq!(splinter.report.layers.len(), 16);
+    assert!(splinter.file.is_ok());
+    let line = slice(&column([[0., 0.], [1., 0.], [2., 0.]]));
+    assert_eq!(line.report.layers.len(), 15);
+    assert!(line.file.is_ok());
+    let needle = slice(&column([[0., 0.], [0.1, 0.], [0., 0.1]]));
+    assert!(needle.file.err().unwrap().contains("MissingIsland on layer 16"));
+}
+
 #[test]
 fn installed_air_span_must_fit_the_checked_envelope_and_follow_the_banks() {
     let Some((registry, job)) = installed() else {

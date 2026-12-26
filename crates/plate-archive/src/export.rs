@@ -303,7 +303,10 @@ impl Coverage {
         let [stack] = spans.as_slice() else {
             return Err("Expected one support audit".into());
         };
-        if stack.len() != layers.len() || layers.iter().enumerate().any(|(i, l)| l.run.layer.0 != i) {
+        // Studio closes gaps between slices, which can leave nothing of a tip, and counts a splinter
+        // thinner than a micrometre as a layer. Such layers have nothing to print.
+        let printed = stack.iter().rposition(|layer| layer.regions > 0).map_or(0, |top| top + 1);
+        if printed != layers.len() || layers.iter().enumerate().any(|(i, l)| l.run.layer.0 != i) {
             return Err("One or more model layers have no paths".into());
         }
         if top != 200 * layers.len() as i64 || layers.iter().any(|l| l.duration_ms == 0) {
@@ -331,6 +334,7 @@ impl Stage for Coverage {
     type Input = Pair<Pair<Vec<LayerTime>, ViewerTags>, Pair<PrintJob, Spans>>;
     type Output = Decision;
     const NAME: &'static str = "Coverage";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!(
             "Reviewed spans · walls {} mm · fill {} mm",
