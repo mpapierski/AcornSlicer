@@ -67,12 +67,14 @@ struct Print {
     plate: mesh::Plate,
     time_lapse: bool,
     seam_gap_um: u32,
+    strength: crate::Strength,
     edit: fn(&mut crate::Planning),
 }
 
 impl Print {
     fn of(plate: mesh::Plate, time_lapse: bool) -> Self {
-        Self { engine: Slicer::default(), plate, time_lapse, seam_gap_um: 60, edit: |_| {} }
+        let (engine, strength) = (Slicer::default(), prints::standard());
+        Self { engine, plate, time_lapse, seam_gap_um: 60, strength, edit: |_| {} }
     }
 
     fn new() -> Self {
@@ -112,7 +114,7 @@ impl Print {
             planning.seam_gap_um = self.seam_gap_um;
             (self.edit)(planning);
         };
-        prints::plan_with_templates(&self.engine, &self.plate, prints::standard(), self.time_lapse, edit)
+        prints::plan_with_templates(&self.engine, &self.plate, self.strength, self.time_lapse, edit)
     }
 
     fn get<T: Send + Sync + 'static>(&self, port: &Port<T>) -> Artifact<T> {
@@ -493,4 +495,22 @@ fn the_checks_find_filament_that_comes_back_before_the_descent() {
         let errors = print.altered(&lines);
         assert!(errors.iter().any(|e| e.contains("E during lifted travel")), "{i}: {errors:?}");
     }
+}
+
+/// A line of infill can round to a point as well. Studio does not pull the filament on the way to
+/// infill, however long it is, but always does before a wall.
+#[test]
+fn the_checks_know_what_a_path_without_length_is() {
+    let mut print = Print::of(prints::plate_with("rib", include_bytes!("../../tests/studio/rib.stl")), false);
+    let grid = crate::SparsePattern::Grid;
+    print.strength = crate::Strength { sparse_pattern: grid, infill_degrees: 45, ..print.strength };
+    let mut lines = lines(&print.get(&print.plan().gcode));
+    assert_eq!(print.altered(&lines), [""; 0]);
+
+    let dot = lines.iter().position(|line| line.text == "G1 X137.28 Y119.928 E.00002").unwrap();
+    let feature = lines[..dot].iter().rposition(|line| line.text.starts_with("; FEATURE: ")).unwrap();
+    assert_eq!(lines[feature].text, "; FEATURE: Sparse infill");
+    assert_eq!(lines[feature - 1].text, "G1 X137.28 Y119.928 F30000");
+    lines[feature].text = "; FEATURE: Inner wall".into();
+    assert_eq!(print.altered(&lines), ["Invalid retraction decision for original gap"]);
 }

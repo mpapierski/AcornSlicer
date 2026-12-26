@@ -50,7 +50,7 @@ impl Stage for Audit {
     type Input = Pair<Moves, Vec<Start>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 16;
+    const VERSION: u32 = 17;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
@@ -118,6 +118,7 @@ impl Stage for Audit {
                 continue;
             };
             let observed = ObservedGap {
+                body,
                 printed,
                 choices,
                 k,
@@ -352,7 +353,7 @@ impl Audit {
         audit: &mut TransferAudit,
         errors: &mut Checks,
     ) {
-        let &ObservedGap { printed, k, start, line, motion, .. } = observed;
+        let &ObservedGap { body, printed, k, start, line, motion, .. } = observed;
         let Printed { plan, gaps, .. } = printed;
         let mut error = |line, message: &str| errors.note(line, Severity::Error, message);
         let gap = &gaps[k];
@@ -382,6 +383,8 @@ impl Audit {
             let ends = way.legs > 0 && near(pulled, 0) && next && heights.contains(&from[2]);
             dots |= ends || matches!(item.kind, SampleKind::Still) && e > 0;
             if ends {
+                // Only the listing says what the path is that rounds to a point.
+                let fill = !body.is_wall(line);
                 self.check_way(&way, from, retract, dots, fill, |message| error(line, message));
                 way = Way::new(from);
             }
@@ -655,6 +658,7 @@ fn distance_um(p: crate::Position, [a, b]: [crate::Position; 2]) -> f64 {
 }
 
 struct ObservedGap<'a> {
+    body: &'a Body,
     printed: Printed<'a>,
     choices: &'a [RetractionDecision],
     k: usize,
@@ -678,6 +682,7 @@ impl Audit {
             start,
             line,
             motion,
+            ..
         } = observed;
         let gap = &gaps[k];
         let d = xy_um(gap.from, gap.to);

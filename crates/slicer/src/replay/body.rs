@@ -16,6 +16,8 @@ pub(super) struct Body {
     blocks: Vec<Block>,
     /// Studio's way from the last path, which is not in the plan.
     departure: Vec<(usize, Artifact<Replayed>)>,
+    /// The lines that name another feature, and whether it is a wall.
+    features: Vec<(usize, bool)>,
 }
 
 #[derive(Hash)]
@@ -44,7 +46,7 @@ pub(super) fn expand(
 ) -> Body {
     let (code, replayed) = &**listing;
     let mut line = 0;
-    let (mut blocks, mut departure) = (Vec::new(), Vec::new());
+    let (mut blocks, mut departure, mut features) = (Vec::new(), Vec::new(), Vec::new());
     let tolerance_nm = f64::from(1000 * (resolution_um.max(SPARSE_FIT_UM) + ROUNDING_UM));
     let mut plan = Plan { print, next: 0, tolerance_nm };
     for block in replayed.iter() {
@@ -58,6 +60,10 @@ pub(super) fn expand(
             for (i, sample) in block.samples.iter().enumerate() {
                 let Some(sample) = sample else { continue };
                 match sample.kind {
+                    SampleKind::Comment => {
+                        let feature = code.line(line + i).and_then(|line| line.strip_prefix("; FEATURE: "));
+                        features.extend(feature.map(|name| (line + i, name.ends_with(" wall"))));
+                    }
                     SampleKind::Spatial | SampleKind::Faint => plan.next += 1,
                     SampleKind::Arc { center_nm, clockwise } => {
                         arcs.push((i, plan.along(at, sample, center_nm, clockwise)));
@@ -70,7 +76,7 @@ pub(super) fn expand(
         }
         line += block.samples.len();
     }
-    Body { blocked: !code.diagnostics.is_empty(), blocks, departure }
+    Body { blocked: !code.diagnostics.is_empty(), blocks, departure, features }
 }
 
 struct Plan<'a> {
@@ -189,6 +195,12 @@ impl Plan<'_> {
 }
 
 impl Body {
+    /// Whether a line belongs to a wall, by what the listing says before it.
+    pub fn is_wall(&self, line: usize) -> bool {
+        let before = self.features.partition_point(|&(at, _)| at < line);
+        self.features[..before].last().is_some_and(|&(_, wall)| wall)
+    }
+
     /// The lines after the last deposit.
     pub fn departure(&self) -> impl Iterator<Item = (usize, &Option<Sample>)> {
         self.departure.iter().flat_map(|(line, block)| (*line..).zip(&block.samples))
