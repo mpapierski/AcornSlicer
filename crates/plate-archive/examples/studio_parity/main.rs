@@ -5,7 +5,7 @@
 //! `studio_parity CORPUS [--only a,b] [--write DIR]`
 //! `studio_parity CORPUS --architecture [--every-setting] [--only a,b]`
 //! `studio_parity [CORPUS] --settings STUDIO [--parts a,b|all [--spread] | --plates FILE]
-//! [--edits FILE] [--only a,b] [--share I/N] [--explore] [--private] [--write DIR]`
+//! [--edits FILE] [--only a,b] [--share I/N] [--explore] [--refused N] [--private] [--write DIR]`
 //!
 //! `CORPUS/cases/NAME` has the model `part.stl` and Studio's listing `reference.gcode`. Their
 //! digests are in `docs/studio-corpus.sha256`. With `--write` both executable parts are saved
@@ -17,7 +17,8 @@
 //! and `--plates` has plates of several parts, like `plates.txt` or those of
 //! `scripts/random-studio-plates.py`. With `--spread` each setting gets one of the parts, and
 //! `--share 2/3` takes the second third of the settings. `--explore` is for settings and parts that
-//! nobody has seen before: it leaves out what Studio refuses. `--private` does not quote G-code.
+//! nobody has seen before: it leaves out what Studio refuses. If it is known how many prints that
+//! are, `--refused` fails for another number. `--private` does not quote G-code.
 mod architecture;
 mod settings;
 
@@ -228,7 +229,8 @@ fn main() -> Result<()> {
     let needed = || corpus.clone().ok_or("Pass the corpus directory");
     let (mut only, mut write, mut architecture, mut every_setting) = (None, None, false, false);
     let (mut studio, mut parts, mut plates, mut edits) = (None, None, None, None);
-    let (mut spread, mut share, mut explore, mut private) = (false, None, false, false);
+    let (mut spread, mut share, mut private) = (false, None, false);
+    let (mut explore, mut refused) = (false, None);
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
@@ -242,6 +244,7 @@ fn main() -> Result<()> {
             "--spread" => spread = true,
             "--share" => share = Some(shares(&value()?)?),
             "--explore" => explore = true,
+            "--refused" => refused = Some(value()?.parse().map_err(|e| format!("--refused: {e}"))?),
             "--private" => private = true,
             "--only" => only = Some(value()?),
             "--write" => write = Some(PathBuf::from(value()?)),
@@ -255,8 +258,20 @@ fn main() -> Result<()> {
         let (parts, only, write) = (parts.as_deref(), only.as_deref(), write.as_deref());
         let (corpus, plates, edits) = (corpus.as_deref(), plates.as_deref(), edits.as_deref());
         let studio = &studio;
-        let sweep =
-            settings::Sweep { corpus, studio, parts, plates, only, edits, spread, share, explore, private, write };
+        let sweep = settings::Sweep {
+            corpus,
+            studio,
+            parts,
+            plates,
+            only,
+            edits,
+            spread,
+            share,
+            explore,
+            refused,
+            private,
+            write,
+        };
         return sweep.run();
     }
     let corpus = needed()?;

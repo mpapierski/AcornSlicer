@@ -164,7 +164,7 @@ jobs:
           persist-credentials: false
       - id: key
         env:
-          HASH: ${{ hashFiles('scripts/fetch-corpus.sh', 'docs/studio-corpus.sha256', 'crates/plate-archive/examples/studio_parity/models.txt', 'crates/plate-archive/examples/studio_parity/models/*') }}
+          HASH: ${{ hashFiles('scripts/fetch-corpus.sh', 'scripts/more-studio-parts.py', 'crates/studio/oracle/fetch-source.sh', 'docs/studio-corpus.sha256', 'crates/plate-archive/examples/studio_parity/models.txt', 'crates/plate-archive/examples/studio_parity/models/*') }}
         run: echo "key=corpus-$HASH" >> "$GITHUB_OUTPUT"
       - id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -172,7 +172,7 @@ jobs:
           path: corpus
           key: ${{ steps.key.outputs.key }}
           lookup-only: true
-      - name: Get them from where they were published
+      - name: Get them from where they were published, and make more
         if: steps.cache.outputs.cache-hit != 'true'
         run: scripts/fetch-corpus.sh corpus
       - if: steps.cache.outputs.cache-hit != 'true'
@@ -192,15 +192,20 @@ jobs:
       matrix:
         include:
           - name: every part
-            arguments: --only Stock,Corpus --parts all
+            arguments: corpus --only Stock,Corpus --parts all
           - name: every option 1/3
-            arguments: --parts all --spread --share 1/3
+            arguments: corpus --parts all --spread --share 1/3
           - name: every option 2/3
-            arguments: --parts all --spread --share 2/3
+            arguments: corpus --parts all --spread --share 2/3
           - name: every option 3/3
-            arguments: --parts all --spread --share 3/3
+            arguments: corpus --parts all --spread --share 3/3
           - name: several parts
-            arguments: --only Stock,Corpus --plates crates/plate-archive/examples/studio_parity/plates.txt
+            arguments: corpus --only Stock,Corpus --plates crates/plate-archive/examples/studio_parity/plates.txt
+          # Studio refuses 46 of these.
+          - name: more parts with the presets
+            arguments: corpus/more --only Stock --parts all --explore --refused 46
+          - name: more parts with the settings of the corpus
+            arguments: corpus/more --only Corpus --parts all --explore --refused 46
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -226,4 +231,4 @@ jobs:
         run: |
           chmod +x bin/studio_parity
           # shellcheck disable=SC2086 # several arguments
-          bin/studio_parity corpus --settings studio/studio-defined --private $ARGUMENTS | tee -a "$GITHUB_STEP_SUMMARY"
+          bin/studio_parity $ARGUMENTS --settings studio/studio-defined --private | tee -a "$GITHUB_STEP_SUMMARY"

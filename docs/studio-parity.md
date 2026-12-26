@@ -99,18 +99,23 @@ printer skips it unless it records, which is a choice at the start of a print,
 like **Timelapse** in the window that sends a plate from Studio. We write it,
 too, also into exported files, unless **Time-lapse** is off.
 
-The ports have never been fitted to the fixtures, so other models with the same
-settings have to be equal as well. These sets are not part of the repository
-either:
+The ports have never been fitted to the fixtures, so other models have to be equal
+as well.
 
-| Parts | Equal |
+### Other parts
+
+[`scripts/fetch-corpus.sh`](#check-it) makes 1,152 more, always the same ones:
+
+| Parts | |
 |---|---:|
-| 34 models that no port was checked with before | 34 |
-| 944 parts made from both sets, turned, tilted, laid on another side or stretched at random | 944 |
-| 105 shapes at the limits of a nozzle: needles, necks, thin walls, gaps, nested and inverted solids, and one as large as the bed | 105 |
+| Models in Studio's repository, from its calibration prints and tests | 34 |
+| Shapes at the limits of a nozzle: needles, necks, thin walls, gaps, nested and inverted solids, and one of 230 × 230 mm | 118 |
+| These models and the public parts of the corpus, turned, tilted, laid on another side or stretched at random | 1,000 |
 
-Studio refuses to slice some parts of the last two sets. These do not count.
-Of the 13 among the shapes at the limits, none passes our checks either.
+Studio refuses to slice 46 of them. **The other 1,106 are equal, byte for byte**, with
+the presets as they come and with the settings of the corpus. With five other seeds of
+`scripts/more-studio-parts.py`, which makes them, 4,775 more parts were equal, too, and
+before that 944 made from all 107 parts of the corpus.
 
 ### Other settings
 
@@ -132,7 +137,7 @@ infill of another pattern, density or direction. Those are equal for all 107
 parts of the corpus, too.
 
 75 random combinations of such edits were compared on six parts and two plates
-each, every time other ones of the sets above. 74 are equal, byte for byte, and
+each, every time other ones of all these parts. 74 are equal, byte for byte, and
 our checks refuse the other one, again for SUNLU Wood PLA.
 
 Most of Studio's processes have a grid at 45° for sparse infill, and the
@@ -154,8 +159,8 @@ that failed. We do the same, and **Check labels** makes sure that every path, an
 the way to it, is inside the label of its object.
 
 **160 of 160 random plates are equal, byte for byte.** Each has two to five small
-parts at random places: 60 plates have parts of the corpus, and 100 parts of all
-the sets above. Two more plates are equal with the same 788 of the 793 settings.
+parts at random places: 60 plates have parts of the corpus, and 100 have others,
+too. Two more plates are equal with the same 788 of the 793 settings.
 
 The places are given, because Studio's arranger is
 [ported for a single part only](studio-ledger.md#differences-that-remain).
@@ -180,11 +185,12 @@ corpus is not part of the repository. In its directory
 scripts/fetch-corpus.sh DIR
 ```
 
-gets the `part.stl` of the 53 parts that are public. That is enough for the sweep
-below. In `crates/plate-archive/examples/studio_parity`, `models` has the 26 that we
-made, and `models.txt` says where the script downloads the other 27: from Studio's
-repository, Printables, Bambu Lab's wiki and the repository of 3DBenchy. The script
-only accepts the files that the corpus has.
+gets the `part.stl` of the 53 parts that are public, and in `DIR/more` the [1,152
+others](#other-parts). That is enough for the sweep below. In
+`crates/plate-archive/examples/studio_parity`, `models` has the 26 that we made, and
+`models.txt` says where the script downloads the other 27: from Studio's repository,
+Printables, Bambu Lab's wiki and the repository of 3DBenchy. The script only accepts
+the files that the corpus has.
 
 **The reference** is written by `studio-defined`, a build of the pinned source
 that repeats every listing byte for byte. Studio itself does not: it reads
@@ -281,18 +287,21 @@ push to `master` and each pull request, and fails if anything differs:
 | Corpus, every part | the 53 public parts with the presets as they come and with the settings of the corpus |
 | Corpus, every option | all presets and edits again, each with one of the public parts |
 | Corpus, several parts | the 60 plates of `plates.txt` with the presets as they come and with the settings of the corpus |
+| Corpus, more parts | the [1,152 others](#other-parts), also with both. Studio has to refuse 46, no more and no fewer |
 | Tests | the tests of the workspace. Some have listings of Studio that were recorded on a Mac. Those of the app run on a Mac |
 
 Studio is [built from its source](../crates/studio/oracle/README.md#on-linux) for
-that, in about 12 minutes with four CPUs, and kept in the cache of GitHub's actions.
+that, always v02.09.02.62 with the same compiler and libraries. It takes about 12
+minutes with four CPUs, and the cache of GitHub's actions keeps it.
 It is only built again after a change in `crates/studio/oracle`, once in the pull
 request and once in `master`, or if there was no run for a week. The presets come
 from the same commit. They are those of the installed app, byte for byte.
 
 `fetch-corpus.sh` gets the models. They are kept in the cache, too, so that their
-authors' sites are only asked after a change of the list or a week without a run. If
-a model is gone or has changed, the job fails and names the page it came from. The
-other 54 parts of the corpus are only compared [by hand](#check-it).
+authors' sites are only asked after a change of the list or of the scripts that get
+and make the parts, or a week without a run. If a model is gone or has changed, the
+job fails and names the page it came from. The other 54 parts of the corpus are only
+compared [by hand](#check-it).
 
 Logs are public, and some licences do not allow publishing what is made of a model.
 With `--private`, the jobs of the corpus name the part, the setting and the number of

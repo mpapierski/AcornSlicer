@@ -553,6 +553,8 @@ pub struct Sweep<'a> {
     /// For settings, parts or plates that nobody has seen before: leave out what Studio refuses,
     /// and do not ask what `exports.txt` says.
     pub explore: bool,
+    /// How many prints Studio has to refuse. Otherwise, a reference that fails would look like that.
+    pub refused: Option<usize>,
     /// Do not quote G-code.
     pub private: bool,
     /// Where to save the listings that differ, and what the export says.
@@ -963,10 +965,14 @@ impl Sweep<'_> {
         for problem in results.values().flat_map(|o| &o.problems).filter(|p| p.starts_with(UNPRINTABLE)) {
             *reasons.entry(&problem[UNPRINTABLE.len()..]).or_default() += 1;
         }
+        let prints: usize = reasons.values().sum();
         if !reasons.is_empty() {
-            let prints: usize = reasons.values().sum();
             println!("Bambu Studio refuses {prints} prints, and {unknown} settings on every plate:");
             reasons.iter().for_each(|(reason, prints)| println!("  {prints} × {reason}"));
+        }
+        if let Some(known) = self.refused.filter(|&known| known != prints) {
+            println!("Bambu Studio has to refuse {known} prints");
+            wrong += 1;
         }
         let exports = self.exports(variations, beds, results)?;
         Ok(wrong == 0 && equal > 0 && exports)
