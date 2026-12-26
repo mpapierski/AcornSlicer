@@ -121,7 +121,9 @@ fn path(value: &Value) -> Path {
     let no_extrusion = value["no_extrusion"].as_bool().unwrap();
     let floating = value["customize_flag"].as_u64().unwrap() == 2;
     let (overhang_degree, smooth_speed) = (number("overhang_degree"), number("smooth_speed"));
-    Path { overhang_degree, no_extrusion, floating, smooth_speed, fitting, ..path }
+    // The dump does not say it: only bridges over infill are as high as the nozzle is wide.
+    let round = path.role == Role::BridgeInfill && height == NOZZLE;
+    Path { overhang_degree, no_extrusion, floating, round, smooth_speed, fitting, ..path }
 }
 
 fn fit(value: &Value) -> arcs::Fit {
@@ -184,8 +186,8 @@ fn describe(entities: &[Entity], at: &str, out: &mut Vec<String>) {
     let path = |p: &Path| {
         let points: Vec<_> = p.polyline.points.iter().map(|p| (p.x, p.y)).collect();
         let Path { role, width, height, mm3_per_mm, overhang_degree, floating, fitting, .. } = p;
-        let speed = p.smooth_speed;
-        format!("{role:?} {floating} {width} {height} {mm3_per_mm} {overhang_degree} {speed} {points:?} {fitting:?}")
+        let (speed, flags) = (p.smooth_speed, [p.no_extrusion, p.round, p.can_reverse]);
+        format!("{role:?} {floating} {width} {height} {mm3_per_mm} {overhang_degree} {speed} {flags:?} {points:?} {fitting:?}")
     };
     for (i, entity) in entities.iter().enumerate() {
         match entity {
