@@ -411,13 +411,14 @@ impl FillBranch {
         let areas = groups.zip(&surfaces.fill).zip(&sparse_phases);
         let near = areas.window(-1..=0, Boundary::Empty).expect("fixed window");
         let mark = planning.detect_floating_vertical_shell;
-        let shown = if mark { "Parts without support are marked" } else { "Not marked" };
-        let lower = near.derive_with_settings("Layer below floating lines", shown.into(), move |near| {
+        let lower = near.derive("Layer below floating lines", move |near| {
             let floats = near.at(0).is_some_and(|own| own.0.0.float());
             floats.then(|| near.at(-1).map(|lower| (lower.clone(), mark))).flatten()
         });
         let phases = fillers.phases(places, &groups);
-        let fills = groups.zip(&walls.gaps).zip(&phases.zip(&lower)).map(Fill(Told(fillers.turned())));
+        let told = format!("{} · marks lines without support {}", fillers.turned(), on(mark));
+        let fills = groups.zip(&walls.gaps).zip(&phases.zip(&lower)).map(Fill(Told(told)));
+        reads.switches(&fills.node, &[Switch::FloatingShells]);
         fillers.bind_phase(&fills.node, reads);
         let paths =
             fills.map(FitArcs { resolution_um: super::resolution_um(planning) });

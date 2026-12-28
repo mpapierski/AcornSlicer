@@ -200,6 +200,17 @@ pub fn leaning() -> Plate {
     plate
 }
 
+/// The same with a part whose narrow solid infill lies partly on sparse infill, along two slopes.
+pub fn sloped() -> Plate {
+    let mut mesh = mesh::Mesh::cuboid([0.; 3], [22., 24., 3.]);
+    let above = mesh.positions.iter_mut().filter(|p| p[2] > 0.);
+    above.for_each(|p| p[0] += if p[0] > 0. { -6. } else { 6. });
+    let mut plate = leaning();
+    let id = plate.add("sloped", mesh).unwrap();
+    plate.get_mut(id).unwrap().offset[1] += 50.;
+    plate
+}
+
 /// Short templates around the layers.
 pub fn templates(time_lapse: bool) -> Procedures {
     let hooks = [

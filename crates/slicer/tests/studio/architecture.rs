@@ -3,7 +3,7 @@
 //! `studio_parity` example checks the same on whole prints and explains the rule for runs
 //! that give no other output.
 use super::exceptions::may_repeat;
-use super::prints::{templates, x1_carbon_job};
+use super::prints::{sloped, templates, x1_carbon_job};
 use super::{leaning, plan_for_x1_carbon, plate_with, standard, x1_carbon};
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::{
@@ -552,6 +552,8 @@ type Edit = fn(&mut PrintOptions);
 
 /// The switches of these prints with another value for each.
 const SWITCHES: [(Switch, Edit); Switch::ALL.len()] = [
+    (Switch::VerticalShells, |o| o.planning.vertical_shell = VerticalShell::Partial),
+    (Switch::FloatingShells, |o| o.planning.detect_floating_vertical_shell = false),
     (Switch::NarrowFill, |o| o.planning.detect_narrow_internal_solid_infill = false),
     (Switch::LoopDirection, |o| o.planning.loop_direction = slicer::LoopDirection::Clockwise),
     (Switch::SmoothSpeeds, |o| o.planning.machine.speed.smooth_coefficient_milli = 0),
@@ -571,7 +573,7 @@ const SWITCHES: [(Switch, Edit); Switch::ALL.len()] = [
 #[test]
 fn an_edit_of_any_switch_equals_a_cold_slice() {
     assert_eq!(SWITCHES.map(|(switch, _)| switch), Switch::ALL);
-    let (engine, plate, base) = (Slicer::default(), leaning(), options());
+    let (engine, plate, base) = (Slicer::default(), sloped(), options());
     let first = slice(&engine, &plate, &base);
     for (switch, edit) in SWITCHES {
         let mut edited = base;
@@ -588,14 +590,16 @@ fn an_edit_of_any_switch_equals_a_cold_slice() {
 /// A stage of Studio's algorithms that ran because of a switch has another text than before.
 #[test]
 fn texts_of_stages_name_the_switches_in_their_keys() {
-    let (engine, plate, base) = (Slicer::default(), leaning(), options());
+    let (engine, plate, base) = (Slicer::default(), sloped(), options());
     let first = slice(&engine, &plate, &base);
     let texts = |r: &Report, name: &str| -> BTreeSet<String> {
         let events = r.run.events.values().filter(|event| event.node.name == name);
         events.map(|event| event.node.settings.clone()).collect()
     };
     let stages = [
-        ("Fill groups", &[Switch::NarrowFill][..]),
+        ("Vertical shells", &[Switch::VerticalShells][..]),
+        ("Fill groups", &[Switch::NarrowFill]),
+        ("Fills", &[Switch::FloatingShells]),
         ("Print order", &[
             Switch::LoopDirection, Switch::SmoothSpeeds, Switch::LayerRetraction, Switch::Wipe,
         ]),

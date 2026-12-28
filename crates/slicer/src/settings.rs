@@ -727,6 +727,8 @@ impl Planning {
 /// or one of its own. A stage that reads one names it, like a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Switch {
+    VerticalShells,
+    FloatingShells,
     NarrowFill,
     LoopDirection,
     SmoothSpeeds,
@@ -746,7 +748,9 @@ pub(crate) const fn on(value: bool) -> &'static str {
 }
 
 impl Switch {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 13] = [
+        Self::VerticalShells,
+        Self::FloatingShells,
         Self::NarrowFill,
         Self::LoopDirection,
         Self::SmoothSpeeds,
@@ -763,6 +767,8 @@ impl Switch {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::VerticalShells => "Vertical shell",
+            Self::FloatingShells => "Floating detection",
             Self::NarrowFill => "Narrow fill",
             Self::LoopDirection => "Loop direction",
             Self::SmoothSpeeds => "Smooth speeds",
@@ -782,6 +788,8 @@ impl Switch {
     pub fn value(self, p: &Planning) -> String {
         let fan = &p.job.fan;
         match self {
+            Self::VerticalShells => p.vertical_shell.as_str().into(),
+            Self::FloatingShells => on(p.detect_floating_vertical_shell).into(),
             Self::NarrowFill => on(p.detect_narrow_internal_solid_infill).into(),
             Self::LoopDirection => match p.loop_direction {
                 crate::LoopDirection::Source => "original",

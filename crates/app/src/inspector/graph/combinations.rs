@@ -286,7 +286,7 @@ fn a_change_with_studio_names_the_edited_setting() {
 fn a_preview_names_the_settings_that_need_studio() {
     let (engine, mut plate, mut o) = (slicer::Slicer::default(), bench(), standard());
     let second = plate.duplicate(plate.objects()[0].id).unwrap();
-    o.planning.seam = slicer::Seam::Rear;
+    o.planning.seam = slicer::Seam::Front;
     let names = |o: &PrintOptions, local: &Local| {
         let r = slice(&engine, &plate, o, local);
         assert!(r.plan.obstacle.is_some());
@@ -382,7 +382,9 @@ fn result_reasons(previous: &Previous, now: &Report, b: &Branch, view: &StageVie
 #[test]
 fn a_changed_result_has_the_edited_setting_as_its_reason() {
     type Edit = fn(&mut PrintOptions);
-    let switches: [(Switch, Edit, &str); 9] = [
+    let switches: [(Switch, Edit, &str); 11] = [
+        (Switch::VerticalShells, |o| o.planning.vertical_shell = slicer::VerticalShell::Partial, "Vertical shells"),
+        (Switch::FloatingShells, |o| o.planning.detect_floating_vertical_shell = false, "Fills"),
         (Switch::NarrowFill, |o| o.planning.detect_narrow_internal_solid_infill = false, "Fill groups"),
         (Switch::LoopDirection, |o| o.planning.loop_direction = slicer::LoopDirection::Clockwise, "Print order"),
         (Switch::SmoothSpeeds, |o| o.planning.machine.speed.smooth_coefficient_milli = 0, "Path speeds"),
@@ -401,11 +403,13 @@ fn a_changed_result_has_the_edited_setting_as_its_reason() {
     let named = switches.map(|(switch, edit, stage)| (switch.label().to_owned(), edit, stage));
     let edits = named.into_iter().chain(numbers.map(|(key, edit, stage)| (setting_name(key), edit, stage)));
     let engine = slicer::Slicer::default();
-    // Its narrow top has fills for narrow areas, and the side of the other slows down gradually.
+    // Its narrow top has fills for narrow areas. The side of the second one slows down gradually,
+    // and the third one has narrow fills on sparse infill.
     let mut plate = prints::plate_with("shelf", include_bytes!("../../../../slicer/tests/studio/shelf.stl"));
-    let leaning = prints::leaning().objects()[0].mesh.as_ref().clone();
-    let id = plate.add("leaning", leaning).unwrap();
-    plate.get_mut(id).unwrap().offset[1] += 60.;
+    for (i, other) in prints::sloped().objects().iter().enumerate() {
+        let id = plate.add(&*other.name, other.mesh.as_ref().clone()).unwrap();
+        plate.get_mut(id).unwrap().offset[1] += [60., -60.][i];
+    }
     let mut base = standard();
     // Slow layers have a fan speed of their own.
     base.planning.job.fan = slicer::FanSettings { min_percent: 30, threshold_ms: 1, ..Default::default() };

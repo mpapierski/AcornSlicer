@@ -1859,10 +1859,18 @@ fn switch_source<'a>(switch: slicer::Switch, b: &Branch, job: &'a profiles::Job)
     use slicer::Switch::*;
     let process = job.process.name.as_ref();
     let own = &job.overrides;
+    let of_object = match switch {
+        VerticalShells => b.overrides.vertical_shell.is_some(),
+        FloatingShells => b.overrides.detect_floating_vertical_shell.is_some(),
+        NarrowFill => b.overrides.detect_narrow_internal_solid_infill.is_some(),
+        _ => false,
+    };
+    if of_object {
+        return "Object override";
+    }
     let (of_job, else_from) = match switch {
-        NarrowFill if b.overrides.detect_narrow_internal_solid_infill.is_some() => {
-            return "Object override";
-        }
+        VerticalShells => (own.vertical_shell.is_some(), process),
+        FloatingShells => (own.detect_floating_vertical_shell.is_some(), process),
         NarrowFill => (own.detect_narrow_internal_solid_infill.is_some(), process),
         LoopDirection | SmoothSpeeds => (false, process),
         LayerRetraction => (own.retract_on_layer_change.is_some(), "Tool and filament"),

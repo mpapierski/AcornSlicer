@@ -6,7 +6,7 @@ use super::{
     Drawing, Facts, Line, LineRole, Look, Place, Results, Run, Show, StageResult, StageView,
     Surfaces, Told, WallBranch, Widths, polygon_bytes, shells,
 };
-use crate::{Density, Fingerprint, Heights, Islands, OptionKey, Planning, Strength, VerticalShell};
+use crate::{Density, Fingerprint, Heights, Islands, OptionKey, Planning, Strength, Switch, VerticalShell};
 use clipper6::{Polyline, Polylines};
 use pipeline::{
     Artifact, Boundary, LayerId, LayerPort, LayerStack, Port, Result, Stage, Window,
@@ -675,6 +675,7 @@ impl SurfaceBranch {
         let shelled = if planning.vertical_shell == VerticalShell::Disabled {
             let prepared = small.map(Prepare(Told(limit.clone())));
             reads.bind(&prepared.node, [MinimumSparseArea, Infill]);
+            reads.switches(&prepared.node, &[Switch::VerticalShells]);
             stages.push(StageView::layers(&prepared));
             prepared.select("Fill surfaces", |surfaces| surfaces)
         } else {
@@ -702,6 +703,7 @@ impl SurfaceBranch {
             reads.also(&shelled.node, &[
                 TopLayers, BottomLayers, LayerHeight, FirstLayerHeight, MinimumSparseArea, Infill,
             ]);
+            reads.switches(&shelled.node, &[Switch::VerticalShells]);
             stages.extend([StageView::layers(&shells), StageView::layers(&shelled)]);
             shelled
         };
@@ -735,6 +737,7 @@ impl SurfaceBranch {
                 let solid = [true, false].map(|first| key(LineRole::Solid, first));
                 reads.also(node, &solid);
                 reads.also(node, &[layers, LayerHeight, FirstLayerHeight, Infill]);
+                reads.switches(node, &[Switch::VerticalShells]);
             }
             stages.extend(scans);
             spread
