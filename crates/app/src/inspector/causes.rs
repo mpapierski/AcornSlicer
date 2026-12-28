@@ -30,8 +30,30 @@ impl Cause {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Place {
     Feature(mesh::ObjectId, usize),
-    /// A stage for an object, or for the plate. Another stage before it can have its name.
-    Stage(Option<mesh::ObjectId>, &'static str, usize),
+    /// A stage for an object. Another stage before it can have its name.
+    Stage(mesh::ObjectId, &'static str, usize),
+    /// A stage for the plate, for the layers of this object if each is printed by itself.
+    Plate(Option<mesh::ObjectId>, &'static str, usize),
+}
+
+impl Place {
+    /// The same stage of the plate, for the layers of an object or for those of the plate.
+    pub fn for_layers_of(self, object: Option<mesh::ObjectId>) -> Self {
+        match self {
+            Self::Plate(_, name, nth) => Self::Plate(object, name, nth),
+            other => other,
+        }
+    }
+
+    /// Where the difference from the output of another preview belongs, if it is the same one.
+    /// Only one of the two previews can print each object by itself.
+    pub fn compared(self, other: Self) -> Option<Self> {
+        match (self, other) {
+            (Self::Plate(None, ..), Self::Plate(Some(_), ..)) => (self == other.for_layers_of(None)).then_some(other),
+            (Self::Plate(Some(_), ..), Self::Plate(None, ..)) => (other == self.for_layers_of(None)).then_some(self),
+            _ => (self == other).then_some(self),
+        }
+    }
 }
 
 type Outputs = HashMap<(Place, LayerId), Cause>;
@@ -196,8 +218,10 @@ impl Causes {
         let results = |traces: &[Trace; 2], behind: &mut [Behind; 2], object: Option<_>, count| {
             let all = reports.map(|r| views(r, object));
             let mut found = Vec::new();
-            for &(place, view) in &all[1] {
-                let Some(&(_, old)) = all[0].iter().find(|(other, _)| *other == place) else { continue };
+            let pairs = all[1].iter().flat_map(|&(place, view)| {
+                all[0].iter().filter_map(move |&(other, old)| Some((place.compared(other)?, old, view)))
+            });
+            for (place, old, view) in pairs {
                 for id in (0..count).map(LayerId) {
                     if old.digest(&before.run, id) != view.digest(&now.run, id) {
                         let mut cause = traces[0].result(&mut behind[0], old, id);

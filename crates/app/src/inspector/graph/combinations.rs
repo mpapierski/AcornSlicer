@@ -6,7 +6,7 @@ use super::super::{
 };
 use super::*;
 use profiles::{OptionKey, PrintOptions};
-use slicer::{Overrides, Switch};
+use slicer::{Fingerprint, Overrides, Switch};
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
@@ -433,18 +433,20 @@ fn result_reasons(previous: &Previous, now: &Report, b: &Branch, view: &StageVie
         let (old, reason) = previous.compare_result(now, b, view, id)?;
         (old != result_digest(now, view, id)).then_some(reason)
     };
-    (0..now.layers.len()).map(LayerId).filter_map(changed).collect()
+    let layers = if view.object().is_some() { layers_of(now, b) } else { now.layers.len() };
+    (0..layers).map(LayerId).filter_map(changed).collect()
 }
 
 #[test]
 fn a_changed_result_has_the_edited_setting_as_its_reason() {
     type Edit = fn(&mut PrintOptions);
-    let switches: [(Switch, Edit, &str); 12] = [
+    let switches: [(Switch, Edit, &str); 13] = [
         (Switch::VerticalShells, |o| o.planning.vertical_shell = slicer::VerticalShell::Partial, "Vertical shells"),
         // That takes some stages away.
         (Switch::VerticalShells, |o| o.planning.vertical_shell = slicer::VerticalShell::Disabled, "Fill groups"),
         (Switch::FloatingShells, |o| o.planning.detect_floating_vertical_shell = false, "Fills"),
         (Switch::NarrowFill, |o| o.planning.detect_narrow_internal_solid_infill = false, "Fill groups"),
+        (Switch::PrintSequence, |o| o.planning.sequence = slicer::Sequence::ByObject, "Print order"),
         (Switch::LoopDirection, |o| o.planning.loop_direction = slicer::LoopDirection::Clockwise, "Print order"),
         (Switch::SmoothSpeeds, |o| o.planning.machine.speed.smooth_coefficient_milli = 0, "Path speeds"),
         (Switch::LayerRetraction, |o| o.planning.machine.retraction.on_layer_change = false, "Travel moves"),
@@ -482,7 +484,8 @@ fn a_changed_result_has_the_edited_setting_as_its_reason() {
         let previous = Previous::capture(Some(&before), &now);
         let mut changed = BTreeSet::new();
         for b in &now.plan.branches {
-            for (_, view) in [Some(b.id), None].into_iter().flat_map(|object| views(&now, object)) {
+            let all = [Some(b.id), None].into_iter().flat_map(|object| views(&now, object));
+            for (_, view) in all.filter(|(_, view)| view.object().is_none_or(|object| object == b.id)) {
                 let reasons = result_reasons(&previous, &now, b, view);
                 if !reasons.is_empty() {
                     changed.insert(view.name);
@@ -537,6 +540,105 @@ fn the_print_sequence_has_a_source_if_there_are_several_objects() {
     }
     job.overrides.sequence = Some(slicer::Sequence::ByLayer);
     assert_eq!(sources(&r, StudioOrder, &job), ["Print sequence by layer · Job override"]);
+}
+
+/// The cards of the plate's stages for an object, each with what it says about the preview before:
+/// the digest, and the reason if there is another one now.
+fn on_plate<'a>(
+    now: &'a Report,
+    previous: &'a Previous,
+    b: &'a Branch,
+) -> impl Iterator<Item = (&'a StageView, LayerId, Option<(Fingerprint, Option<String>)>)> {
+    let stages = now.plan.studio.as_ref().unwrap().of(b.id).unwrap().all();
+    let layers = layers_of(now, b);
+    let all = stages.into_iter().flat_map(move |view| (0..layers).map(move |i| (view, LayerId(i))));
+    all.map(move |(view, id)| {
+        let told = previous.compare_result(now, b, view, id);
+        let told = told.map(|(old, reason)| (old, (old != result_digest(now, view, id)).then_some(reason)));
+        (view, id, told)
+    })
+}
+
+/// What a stage of the plate gave for an object.
+fn gave(r: &Report, b: &Branch, name: &str, id: LayerId) -> Fingerprint {
+    let stages = r.plan.studio.as_ref().unwrap().of(b.id).unwrap().all();
+    result_digest(r, stages.into_iter().find(|view| view.name == name).unwrap(), id)
+}
+
+/// Every object has its own stages then, so another number of objects does not change whose they are.
+#[test]
+fn objects_printed_one_by_one_are_compared_with_themselves() {
+    let (engine, plate) = (slicer::Slicer::default(), prints::plate_for_one_by_one());
+    let mut o = standard();
+    o.planning.sequence = slicer::Sequence::ByObject;
+    let before = slice(&engine, &plate, &o, &Local::new());
+    let [first, second, third] = [0, 1, 2].map(|i| plate.objects()[i].id);
+    // The last one alone is printed by layer.
+    for gone in [&[first][..], &[second], &[third], &[first, second]] {
+        for removed in [true, false] {
+            let mut fewer = plate.clone();
+            for &id in gone {
+                if removed {
+                    fewer.remove(id);
+                } else {
+                    fewer.set_visible(id, false);
+                }
+            }
+            let now = slice(&engine, &fewer, &o, &Local::new());
+            assert_eq!(now.plan.branches.len(), 3 - gone.len());
+            let previous = Previous::capture(Some(&before), &now);
+            for b in &now.plan.branches {
+                for (view, id, told) in on_plate(&now, &previous, b) {
+                    let what = format!("{} of {:?} on layer {} without {gone:?}", view.name, b.id, id.0);
+                    let (old, reason) = told.unwrap_or_else(|| panic!("{what} has no digest"));
+                    assert_eq!(old, gave(&before, b, view.name, id), "{what}");
+                    // Whatever is gone, the speeds of an object are its own.
+                    assert!(view.name != "Path speeds" || reason.is_none(), "{what}: {reason:?}");
+                    assert_ne!(reason.as_deref(), Some("None"), "{what}");
+                }
+            }
+            // An object that comes back has nothing to compare with.
+            let previous = Previous::capture(Some(&now), &before);
+            for b in &before.plan.branches {
+                let known = !gone.contains(&b.id);
+                assert!(on_plate(&before, &previous, b).all(|(_, _, told)| told.is_some() == known), "{gone:?}");
+            }
+        }
+    }
+}
+
+/// The plate has stages for each object in one of the two previews, and the same for all in the other.
+#[test]
+fn every_object_tells_that_the_print_sequence_changed() {
+    let (engine, plate) = (slicer::Slicer::default(), prints::plate_for_one_by_one());
+    let [by_layer, by_object] = [slicer::Sequence::ByLayer, slicer::Sequence::ByObject].map(|sequence| {
+        let mut o = standard();
+        o.planning.sequence = sequence;
+        slice(&engine, &plate, &o, &Local::new())
+    });
+    for (before, now) in [(&by_layer, &by_object), (&by_object, &by_layer)] {
+        let previous = Previous::capture(Some(before), now);
+        for b in &now.plan.branches {
+            let mut changed = BTreeSet::new();
+            for (view, id, told) in on_plate(now, &previous, b) {
+                let what = format!("{} of {:?} on layer {}", view.name, b.id, id.0);
+                let (old, reason) = told.unwrap_or_else(|| panic!("{what} has no digest"));
+                assert_eq!(old, gave(before, b, view.name, id), "{what}");
+                if let Some(reason) = reason {
+                    assert_eq!(reason, "Print sequence", "{what}");
+                    changed.insert(view.name);
+                }
+            }
+            assert!(changed.contains("Print order") && changed.contains("Layer G-code"), "{changed:?}");
+            assert!(!changed.contains("Brims"), "The brims are the same");
+            // Above the object there are only the layers of others, which it had nothing to do with.
+            for view in now.plan.studio.as_ref().unwrap().of(b.id).unwrap().all() {
+                let mut above = (layers_of(now, b)..now.layers.len()).map(LayerId);
+                let told = |id| view.object().is_none() && previous.compare_result(now, b, view, id).is_some();
+                assert!(!above.any(told), "{}", view.name);
+            }
+        }
+    }
 }
 
 /// Four sides and a point, whose highest layers are too small for a wall.

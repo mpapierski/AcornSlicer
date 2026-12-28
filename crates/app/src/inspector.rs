@@ -265,9 +265,12 @@ fn views(r: &Report, object: Option<mesh::ObjectId>) -> Vec<(causes::Place, &Sta
     };
     let mut seen = HashMap::new();
     let place = |view: &StageView| {
-        let nth = seen.entry(view.name).or_insert(0);
+        let nth = seen.entry((view.name, view.object())).or_insert(0);
         *nth += 1;
-        causes::Place::Stage(object, view.name, *nth)
+        match object {
+            Some(id) => causes::Place::Stage(id, view.name, *nth),
+            None => causes::Place::Plate(view.object(), view.name, *nth),
+        }
     };
     views.iter().copied().map(place).zip(views.iter().copied()).collect()
 }
@@ -335,14 +338,18 @@ impl Previous {
                 layers: layers.collect(),
             };
             out.branches.insert(b.id, prior);
-            out.keep_results(r, Some(b.id), n);
+            out.keep_results(r, Some(b.id));
         }
-        out.keep_results(r, None, r.layers.len());
+        out.keep_results(r, None);
         out
     }
 
-    fn keep_results(&mut self, r: &Report, object: Option<mesh::ObjectId>, layers: usize) {
+    fn keep_results(&mut self, r: &Report, object: Option<mesh::ObjectId>) {
         for (place, view) in views(r, object) {
+            // Others can be higher.
+            let own = object.or(view.object());
+            let own = own.and_then(|id| r.plan.branches.iter().find(|b| b.id == id));
+            let layers = own.map_or(r.layers.len(), |b| r.run.output(&b.cut).unwrap().layers.len());
             let digests = (0..layers).map(|i| result_digest(r, view, LayerId(i))).collect();
             self.results.insert(place, digests);
         }
@@ -352,7 +359,13 @@ impl Previous {
     fn compare_result(&self, r: &Report, b: &Branch, view: &StageView, id: LayerId) -> Option<(Fingerprint, String)> {
         let mut all = [Some(b.id), None].into_iter().flat_map(|object| views(r, object));
         let (place, _) = all.find(|(_, other)| other.is(view))?;
-        let hash = *self.results.get(&place)?.get(id.0)?;
+        // Else only one of the two previews printed each object by itself.
+        let object = view.object().unwrap_or(b.id);
+        let turned = [Some(object), None].map(|layers| place.for_layers_of(layers));
+        let turned = turned.into_iter().filter(|_| self.branches.contains_key(&object));
+        let (&old, digests) = [place].into_iter().chain(turned).find_map(|place| self.results.get_key_value(&place))?;
+        let place = place.compared(old)?;
+        let hash = *digests.get(id.0)?;
         if result_digest(r, view, id) == hash {
             return Some((hash, "None".into()));
         }
