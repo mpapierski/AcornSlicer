@@ -109,7 +109,7 @@ struct Written {
 
 /// What the settings of an object make its bridges of, for paths that bring their own volume.
 #[derive(Hash)]
-struct Bridges {
+pub(super) struct Bridges {
     object: mesh::ObjectId,
     nozzle_um: u32,
     flow_permille: u32,
@@ -117,6 +117,8 @@ struct Bridges {
     thick: bool,
     /// Solid infill and inner walls, whose lines the others start from.
     widths_um: [u32; 2],
+    /// The speed of the first layer, if bridges are higher than their layer.
+    on_bed: Option<Speed>,
 }
 
 /// The section of a bridge, in millimetres.
@@ -135,7 +137,22 @@ impl Bridges {
             flow_permille: own.bridges.flow_permille,
             thick: own.bridges.thick_external,
             widths_um: [own.widths.solid_um, own.widths.inner_um],
+            on_bed: own.machine.speed.first_layer_mm_s.filter(|_| Self::are_high(own.bridges)),
         }
+    }
+
+    /// Those over air can be higher than their layer, and then touch the bed from above the first.
+    pub(super) const fn are_high(own: crate::BridgeSettings) -> bool {
+        own.thick_external || own.flow_permille > 1000
+    }
+
+    /// `path_touches_bed()`: Studio gives a wall the speed of the first layer wherever its line
+    /// reaches down to the bed.
+    fn speed_on_bed(&self, m: &Move, role: Role) -> Option<f64> {
+        let speed = self.on_bed?;
+        let Span { height, widths } = self.span(m, role)?;
+        let height = height.unwrap_or(*widths.start());
+        (m.to[2] as f64 / 1000. - height <= 1e-4).then(|| speed.mm_s())
     }
 
     /// `LayerRegion::bridging_flow()`. None for lines that are no bridges.
@@ -228,7 +245,7 @@ impl Stage for Audit {
     );
     type Output = FlowAudit;
     const NAME: &'static str = "Check flow";
-    const VERSION: u32 = 8;
+    const VERSION: u32 = 9;
 
     fn settings(&self) -> String {
         format!(
@@ -316,10 +333,12 @@ impl Stage for Audit {
                     errors.note(line, Severity::Error, OVERHANG_FEED);
                 }
             }
+            let own = self.bridges.iter().find(|bridges| exact.is_some() && bridges.object == m.object);
             if let (Some(strand), Some(limits)) = (exact.filter(Strand::is_overhang), &self.wall_limits) {
                 audit.overhang_walls += 1;
+                let on_bed = own.and_then(|bridges| bridges.speed_on_bed(m, strand.role));
                 // The flow of the others is checked below.
-                if limits.of(&strand).is_some_and(|limit| speed > limit + FEED_STEP) {
+                if on_bed.or(limits.of(&strand)).is_some_and(|limit| speed > limit + FEED_STEP) {
                     errors.note(line, Severity::Error, OVERHANG_FEED);
                 }
             }
@@ -368,9 +387,7 @@ impl Stage for Audit {
             } / 1000.;
             let h = f64::from(m.height_um) / 1000.;
             let (w, h) = fitted.map_or((w, h), |d| (d.width, d.height));
-            let bridge = exact.and_then(|strand| {
-                self.bridges.iter().find(|bridges| bridges.object == m.object)?.span(m, strand.role)
-            });
+            let bridge = own.zip(exact).and_then(|(own, strand)| own.span(m, strand.role));
             // Widths of exact paths are rounded to a micrometre.
             if bridge.as_ref().is_some_and(|Span { widths, .. }| {
                 w < widths.start() - 1e-3 || w > widths.end() + 1e-3
@@ -520,7 +537,7 @@ mod tests {
             let ratio = f64::from(flow_permille) / 1000.;
             for thick in [false, true] {
                 let (object, widths_um) = (mesh::ObjectId(1), [420, 450]);
-                let bridges = Bridges { object, nozzle_um: 400, flow_permille, thick, widths_um };
+                let bridges = Bridges { object, nozzle_um: 400, flow_permille, thick, widths_um, on_bed: None };
                 let thread = studio::Flow::bridging(ratio.sqrt() as f32 * 0.4, 0.4);
                 let over_air = |width| match thick {
                     true => thread,

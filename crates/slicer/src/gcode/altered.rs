@@ -877,6 +877,37 @@ fn the_checks_know_the_limits_over_air_from_the_settings() {
     }
 }
 
+/// A thread as thick as the nozzle reaches down to the bed from the second layer. Studio prints a
+/// wall like that as fast as the first layer, whatever the speed over air is.
+#[test]
+fn the_checks_know_the_speed_of_bridges_that_touch_the_bed() {
+    use crate::Speed;
+    let print = |edit| {
+        let mut plate = mesh::Plate::new([256.; 2]);
+        plate.add("low table", prints::table_of(0.2, 0.4)).unwrap();
+        Print { edit, ..Print::of(plate, false) }
+    };
+    let good: [fn(&mut crate::Planning); 3] = [
+        |p| p.bridges.thick_external = true,
+        |p| p.bridges.flow_permille = 2000,
+        // These end above the bed.
+        |_| {},
+    ];
+    for edit in good {
+        let print = print(edit);
+        assert_eq!(print.errors(print.plan()), [""; 0]);
+    }
+    let checked = |edit, first| {
+        let mut plan = print(edit).plan();
+        plan.planning.machine.speed.first_layer_mm_s = Some(Speed::new(first));
+        print(edit).errors(plan)
+    };
+    for edit in &good[..2] {
+        assert_eq!(checked(*edit, 49), ["Overhang wall exceeds its feed limit"]);
+    }
+    assert_eq!(checked(good[2], 49), [""; 0]);
+}
+
 /// A print with the volumes of its paths.
 struct Extruded<'a> {
     print: &'a Print,

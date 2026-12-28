@@ -1362,6 +1362,10 @@ impl Plan {
             .deposition(&flow.node, self.planning.bridges, flow_inputs);
         if self.branches.iter().any(crate::Branch::is_native) {
             self.reads.also(&flow.node, &[BridgeFlow, ThickBridges, SolidWidth, InnerWidth]);
+            let own = |branch: &crate::Branch| branch.overrides.planning(self.planning, true).bridges;
+            if self.branches.iter().any(|branch| flow::Bridges::are_high(own(branch))) {
+                self.reads.also(&flow.node, &[FirstLayerSpeed]);
+            }
         }
         let words = self.gcode.zip(&parse).then(controller::Observe);
         let controller = controller::attach(&self, &words);
