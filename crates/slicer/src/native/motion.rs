@@ -505,8 +505,9 @@ struct Travel {
     /// Largest acceleration of the machine.
     ceiling: u32,
     speed_mm_s: Speed,
-    /// From the coordinates of the machine to those of the plate, in micrometres.
+    /// Offset of the nozzle and where the bed starts for the machine, in micrometres.
     nozzle: [i64; 2],
+    origin_um: [i64; 2],
     /// Corners of the bed for the machine, if the nozzle hops.
     bed_um: Option<[[i64; 2]; 2]>,
     /// Travels between fills stay this far from walls or retract.
@@ -589,19 +590,20 @@ impl Stage for Travel {
         let mut instances = Vec::with_capacity(layer.curls.len());
         for (placement, curls) in &layer.curls {
             let overhangs = curls.iter().map(|curls| &**curls).collect();
-            instances.push(Instance { shift: placement.shift()?, overhangs });
+            instances.push(Instance { shift: placement.shift_on(self.origin_um)?, overhangs });
         }
         let settings = self.settings();
+        let bed = super::on_bed(self.origin_um);
         let mut printer = Printer::new(&settings, &instances, State::clone(left));
         let print_z = f64::from_bits(layer.print_z);
         printer.change_layer(print_z, layer.on_bed, self.scan, layer.labels);
         for object in &layer.objects {
-            let shift = object.placement.shift()?;
+            let shift = object.placement.shift_on(self.origin_um)?;
             let inside = object.inside();
             printer.object(object.id, object.label, shift, |printer| {
                 for stroke in &object.strokes.strokes {
                     let on_plate = stroke.part == Part::Brim;
-                    printer.set_origin(if on_plate { Default::default() } else { shift });
+                    printer.set_origin(if on_plate { bed } else { shift });
                     // Neither how much material nor how fast matters here.
                     printer.stroke(stroke, &inside, |_| 1.);
                 }
@@ -615,7 +617,9 @@ impl Stage for Travel {
             Then::Object { left, next } => {
                 printer.finish_object(left);
                 match (next, layer.objects.last()) {
-                    (Some(next), Some(last)) => printer.next_object(next.shift()?, &last.inside()),
+                    (Some(next), Some(last)) => {
+                        printer.next_object(next.shift_on(self.origin_um)?, &last.inside());
+                    }
                     _ => end(&mut printer),
                 }
             }
@@ -1096,7 +1100,9 @@ impl MotionSource {
     ) -> Travels {
         let controller = planning.profile.controller;
         let firmware = planning.job.firmware;
-        let nozzle = std::array::from_fn(|i| firmware.tool_offset_um[i] - firmware.origin_um[i]);
+        let origin_um = firmware.origin_um;
+        // From the coordinates of the machine to those of the plate.
+        let nozzle = std::array::from_fn(|i| firmware.tool_offset_um[i] - origin_um[i]);
         let retraction = planning.machine.retraction;
         let linked = layers
             .zip(&self.layers.zip(&placements.zip(plate)))
@@ -1113,11 +1119,10 @@ impl MotionSource {
                     acceleration: planning.acceleration.effective(),
                     ceiling: controller.map_or(0, |c| c.print_mm_s2),
                     speed_mm_s: planning.machine.speed.travel_mm_s,
-                    nozzle,
-                    bed_um: (planning.hop.height_um > 0).then(|| {
-                        let origin = firmware.origin_um;
-                        [origin, std::array::from_fn(|i| origin[i] + bed_um[i])]
-                    }),
+                    nozzle: firmware.tool_offset_um,
+                    origin_um,
+                    bed_um: (planning.hop.height_um > 0)
+                        .then(|| [origin_um, std::array::from_fn(|i| origin_um[i] + bed_um[i])]),
                     wall_distance_um: planning.reduce_infill_retraction.then(|| planning.wall_proximity_um()),
                     scan: planning.scans_first_layer(),
                 },

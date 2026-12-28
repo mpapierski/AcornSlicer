@@ -386,6 +386,8 @@ struct Print {
     wipe_um: Option<u32>,
     /// It retracts, and so wipes, for each new layer. Else only for the scan of the first layer.
     each_layer: bool,
+    /// Where the bed starts for the machine, from whose zero the nozzle comes. In micrometres.
+    bed_um: crate::Point,
     /// Loops are cut where these make them speed up gradually, if their object wants that. A wipe
     /// goes back over the cuts, and what comes next starts from its end. None cuts no loops.
     speeds: Option<WallSpeeds>,
@@ -418,18 +420,19 @@ impl Stage for Print {
         let on_bed = layer.brims.is_some();
         let loops =
             Loops { clockwise: self.clockwise, gap, smooth: None, on_bed, bridges_on_bed: false };
+        let bed = super::on_bed(self.bed_um);
         let mut left = Left::clone(left);
         if layer.step.follows {
             // The nozzle has wiped already, and gone to the origin of the object.
             let slot = layer.objects.iter().flatten().next().ok_or("An object without a layer")?;
-            let origin = slot.placement.shift()?;
+            let origin = slot.placement.shift_on(self.bed_um)?;
             left = Left { head: Head::new(Point::default()), origin, above_bed: false, ..left };
         }
         let Left { mut head, mut origin, mut started, mut above_bed } = left;
         let mut printed = Vec::with_capacity(layer.objects.len());
         for (slot, object) in layer.objects.iter().enumerate() {
             if let Some(object) = object.as_ref().filter(|object| object.prints()) {
-                printed.push((slot, object, object.placement.shift()?));
+                printed.push((slot, object, object.placement.shift_on(self.bed_um)?));
             }
         }
         // Studio leaves out a layer that has no paths.
@@ -451,8 +454,8 @@ impl Stage for Print {
             let mut own = Vec::new();
             if let Some(brim) = layer.brims.as_ref().and_then(|brims| brims.0.get(slot)) {
                 if !brim.is_empty() {
-                    head = head.moved_to(Point::default() - origin);
-                    origin = Point::default();
+                    head = head.moved_to(bed - origin);
+                    origin = bed;
                 }
                 own = order::brim(&mut head, brim.clone(), loops);
             }
@@ -536,6 +539,7 @@ impl RouteBranch {
                     clockwise: planning.loop_direction == LoopDirection::Clockwise,
                     wipe_um: wipes.then_some(planning.wipe.distance_um),
                     each_layer: wipes && each_layer,
+                    bed_um: planning.job.firmware.origin_um,
                     speeds: eased.then(|| wall_speeds(speed)),
                     one_by_one,
                 },

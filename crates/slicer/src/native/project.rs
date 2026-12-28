@@ -36,17 +36,19 @@ pub(crate) struct Projected {
 /// From the coordinates of an object to micrometres on the plate and back to those of the
 /// object, so that every point is rounded where it is printed.
 struct Grid {
-    /// `m_origin`, which is zero for brims, and the offset of the nozzle, in millimetres.
+    /// `m_origin`, which is where the bed starts for brims, and the offset of the nozzle, in
+    /// millimetres.
     origin: [f64; 2],
     nozzle: [f64; 2],
     offset: Point,
 }
 
 impl Grid {
-    fn new(placement: &Placement, nozzle: Point) -> Result<Self> {
-        let shift = placement.shift()?;
+    fn new(placement: &Placement, nozzle: Point, bed: Point) -> Result<Self> {
+        let shift = placement.shift_on(bed)?;
         let origin = [shift.x, shift.y].map(|v| studio::unscale(v.into()));
         let [x, y] = placement.offset_um()?;
+        let [x, y] = [x + bed[0], y + bed[1]];
         Ok(Self {
             origin,
             nozzle: nozzle.map(|um| um as f64 / 1000.),
@@ -369,8 +371,9 @@ impl Sorter {
 /// Strokes on the grid of the rest of the plan.
 #[derive(Hash)]
 struct Project {
-    /// Offset of the nozzle, in micrometres.
+    /// Offset of the nozzle and where the bed starts, in micrometres.
     nozzle: Point,
+    bed: Point,
 }
 
 impl Stage for Project {
@@ -382,8 +385,8 @@ impl Stage for Project {
         "Rounded to 1 µm on the plate".into()
     }
     fn run(&self, (strokes, placement): &Self::Input) -> Result<Projected> {
-        let grid = Grid::new(placement, self.nozzle)?;
-        let plate = Grid { origin: [0.; 2], ..grid };
+        let grid = Grid::new(placement, self.nozzle, self.bed)?;
+        let plate = Grid { origin: self.bed.map(|um| um as f64 / 1000.), ..grid };
         let mut out = Sorter::default();
         let mut on_plate = false;
         for stroke in &strokes.strokes {
@@ -551,11 +554,12 @@ pub(crate) fn branch(
     planning: &crate::Planning,
 ) -> (crate::Branch, crate::ObjectPaths) {
     let studio_stages = object.stages();
+    let firmware = &planning.job.firmware;
     // The rest of the plan also has the layers that Studio deletes.
     let paths = strokes
         .padded(&source.regions)
         .zip_shared(placement)
-        .map(Project { nozzle: planning.job.firmware.tool_offset_um });
+        .map(Project { nozzle: firmware.tool_offset_um, bed: firmware.origin_um });
     let walls = paths.select("Printed walls", |p| &p.walls);
     let starts = paths.select("Wall starts", |p| &p.starts);
     let beads = paths.select("Overhang beads", |p| &p.beads);

@@ -975,6 +975,24 @@ fn round_walls_are_arcs_only_if_the_process_fits_them() {
     assert!(events.peek().is_some() && events.all(|e| e.action == Action::Reused));
 }
 
+/// The bed of many printers does not start at zero, or has zero in its middle. What is printed and
+/// the way there have to agree on every half of a micrometre.
+#[test]
+fn a_bed_can_start_anywhere() {
+    let engine = Slicer::default();
+    let plate = plate_with("collar", include_bytes!("studio/collar.stl"));
+    for origin_um in [[5_000, 0], [-110_000, -110_000], [-7_300, 1_700]] {
+        let mut planning = Planning { curves: slicer::Curves::Lines, ..x1_carbon() };
+        planning.wall_resolution.max_deviation_um = 1;
+        planning.job.firmware.origin_um = origin_um;
+        let plan = plan_for_x1_carbon(&engine, &plate, standard(), 0.2, planning).with_replay();
+        let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
+        assert!(r.plan.branches.iter().all(slicer::Branch::is_native));
+        let checks = r.checks().unwrap();
+        assert_eq!(checks.errors(), 0, "{origin_um:?} {:?}", checks.issues);
+    }
+}
+
 /// Where walls start: each deposit after a move without one.
 fn wall_starts(listing: &str) -> Vec<String> {
     let (mut at, mut wall, mut deposits) = ([""; 2], false, false);

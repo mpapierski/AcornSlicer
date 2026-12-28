@@ -582,8 +582,16 @@ impl Placement {
 
     /// `PrintInstance::shift` in Studio's units, to which `Point::new_scale()` truncates.
     pub(crate) fn shift(&self) -> Result<clipper6::Point> {
+        self.shift_on([0; 2])
+    }
+
+    /// The same for a bed that starts there for the machine, from where Studio measures. A point
+    /// is only rounded as it does if this is part of the shift.
+    pub(crate) fn shift_on(&self, bed_um: Point) -> Result<clipper6::Point> {
         self.offset_um()?;
-        let [x, y] = self.source_offset().map(|mm| studio::scale(mm) as i64);
+        let offset: [f64; 2] =
+            std::array::from_fn(|i| self.source_offset()[i] + bed_um[i] as f64 / 1000.);
+        let [x, y] = offset.map(|mm| studio::scale(mm) as i64);
         let [dx, dy] = self.frame.origin();
         let unit = |v: i64| i32::try_from(v).map_err(|_| "Object is too far from the origin");
         Ok(clipper6::Point { x: unit(x + dx)?, y: unit(y + dy)? })
