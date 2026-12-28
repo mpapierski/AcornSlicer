@@ -64,10 +64,24 @@ pub struct Path {
 
 impl Hash for Path {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (&self.polyline, self.role, &self.fitting).hash(h);
-        [self.no_extrusion, self.floating, self.round, self.can_reverse].hash(h);
-        [self.mm3_per_mm, self.overhang_degree, self.smooth_speed].map(f64::to_bits).hash(h);
-        [self.width, self.height].map(f32::to_bits).hash(h);
+        let Self {
+            ref polyline,
+            role,
+            mm3_per_mm,
+            width,
+            height,
+            overhang_degree,
+            no_extrusion,
+            floating,
+            round,
+            can_reverse,
+            smooth_speed,
+            ref fitting,
+        } = *self;
+        (polyline, role, fitting).hash(h);
+        [no_extrusion, floating, round, can_reverse].hash(h);
+        [mm3_per_mm, overhang_degree, smooth_speed].map(f64::to_bits).hash(h);
+        [width, height].map(f32::to_bits).hash(h);
     }
 }
 

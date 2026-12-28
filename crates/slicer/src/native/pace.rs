@@ -74,7 +74,8 @@ pub(crate) struct Nozzle {
 
 impl Hash for Nozzle {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.editor, self.speed.to_bits()).hash(h);
+        let Self { editor, speed } = self;
+        (editor, speed.to_bits()).hash(h);
     }
 }
 

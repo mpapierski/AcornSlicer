@@ -36,16 +36,16 @@ pub struct Score {
 
 impl Hash for Score {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        [
-            self.visibility,
-            self.outline_distance_mm,
-            self.overhang_mm,
-            self.overhang_degree,
-            self.extra_overhang,
-            self.penalty,
-        ]
-        .map(super::bits)
-        .hash(state);
+        let Self {
+            visibility,
+            outline_distance_mm,
+            overhang_mm,
+            overhang_degree,
+            extra_overhang,
+            penalty,
+        } = *self;
+        [visibility, outline_distance_mm, overhang_mm].map(super::bits).hash(state);
+        [overhang_degree, extra_overhang, penalty].map(super::bits).hash(state);
     }
 }
 

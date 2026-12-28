@@ -309,7 +309,8 @@ impl CoolingPlan {
 pub(crate) struct Seconds(pub f32);
 impl std::hash::Hash for Seconds {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        self.0.to_bits().hash(h);
+        let Self(seconds) = self;
+        seconds.to_bits().hash(h);
     }
 }
 

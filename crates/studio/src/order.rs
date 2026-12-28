@@ -29,7 +29,8 @@ pub struct Stroke {
 
 impl Hash for Stroke {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.part, &self.paths, self.loop_length.map(f64::to_bits)).hash(h);
+        let Self { part, paths, loop_length } = self;
+        (part, paths, loop_length.map(f64::to_bits)).hash(h);
     }
 }
 

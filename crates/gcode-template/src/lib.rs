@@ -71,7 +71,18 @@ pub struct Template(Arc<Program>);
 
 impl Hash for Template {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        (LANGUAGE_VERSION, self.0.dialect, &self.0.source).hash(state);
+        // The rest is what the language makes of the source.
+        let Program {
+            source,
+            dialect,
+            nodes: _,
+            expressions: _,
+            symbols: _,
+            dependencies: _,
+            effects: _,
+            patterns: _,
+        } = &*self.0;
+        (LANGUAGE_VERSION, dialect, source).hash(state);
     }
 }
 

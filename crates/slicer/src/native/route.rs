@@ -50,10 +50,9 @@ pub(crate) struct Strand {
 
 impl Hash for Strand {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.start, self.role).hash(h);
-        [self.volume_mm3, self.mm3_per_mm, self.overhang_degree, self.smooth_speed]
-            .map(f64::to_bits)
-            .hash(h);
+        let Self { start, role, volume_mm3, mm3_per_mm, overhang_degree, smooth_speed } = *self;
+        (start, role).hash(h);
+        [volume_mm3, mm3_per_mm, overhang_degree, smooth_speed].map(f64::to_bits).hash(h);
     }
 }
 

@@ -371,7 +371,9 @@ pub struct Overhangs {
 
 impl std::hash::Hash for Overhangs {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
-        self.areas.hash(h);
+        // The bounds are those of the areas.
+        let Self { areas, bounds: _ } = self;
+        areas.hash(h);
     }
 }
 
@@ -620,16 +622,33 @@ impl Default for State {
 
 impl Hash for State {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        let Self { at: [x, y, z], origin: [i, j], ref pending, ref wipe, .. } = *self;
+        let Self {
+            at: [x, y, z],
+            known,
+            lifted,
+            pending,
+            retracted,
+            speed,
+            acceleration,
+            next_acceleration,
+            last,
+            origin: [i, j],
+            ref wipe,
+            last_role,
+            first_layer,
+            layer_z,
+            layer_changed,
+            top,
+            second_layer_done,
+            shown: (role, width, height),
+            labelled,
+        } = *self;
         let pending = pending.map(|(hop, lift)| (hop.to_bits(), lift));
-        let (role, width, height) = self.shown;
-        [x, y, z, i, j, self.lifted, self.retracted, self.speed, self.layer_z]
-            .map(f64::to_bits)
-            .hash(h);
-        [self.top, width, height].map(f32::to_bits).hash(h);
-        [self.known, self.first_layer, self.layer_changed, self.second_layer_done].hash(h);
-        (pending, self.acceleration, self.next_acceleration, self.last).hash(h);
-        (wipe, self.last_role, role, self.labelled).hash(h);
+        [x, y, z, i, j, lifted, retracted, speed, layer_z].map(f64::to_bits).hash(h);
+        [top, width, height].map(f32::to_bits).hash(h);
+        [known, first_layer, layer_changed, second_layer_done].hash(h);
+        (pending, acceleration, next_acceleration, last).hash(h);
+        (wipe, last_role, role, labelled).hash(h);
     }
 }
 

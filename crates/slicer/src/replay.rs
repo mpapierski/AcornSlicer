@@ -143,7 +143,9 @@ struct SourceBlock {
 }
 impl Hash for SourceBlock {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.range.digest.hash(state)
+        // The digest is that of the lines, wherever they are in the listing.
+        let Self { code: _, range: BlockRange { bytes: _, digest } } = self;
+        digest.hash(state)
     }
 }
 
@@ -153,7 +155,9 @@ pub struct Parsed {
 }
 impl Hash for Parsed {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.digest.hash(state)
+        // That of the lines that the instructions come from.
+        let Self { digest, instructions: _ } = self;
+        digest.hash(state)
     }
 }
 

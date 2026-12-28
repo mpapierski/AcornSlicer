@@ -47,7 +47,8 @@ pub struct Surface {
 
 impl Hash for Surface {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.kind, &self.expolygon, self.bridge_angle.to_bits()).hash(h);
+        let Self { kind, expolygon, bridge_angle } = self;
+        (kind, expolygon, bridge_angle.to_bits()).hash(h);
     }
 }
 

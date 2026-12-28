@@ -35,10 +35,8 @@ pub struct Candidate {
 
 impl Hash for Candidate {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.perimeter.hash(state);
-        self.xy_mm.map(super::bits).hash(state);
-        super::bits(self.angle_rad).hash(state);
-        self.midpoint.hash(state);
+        let Self { perimeter, xy_mm, angle_rad, midpoint } = *self;
+        (perimeter, xy_mm.map(super::bits), super::bits(angle_rad), midpoint).hash(state);
     }
 }
 

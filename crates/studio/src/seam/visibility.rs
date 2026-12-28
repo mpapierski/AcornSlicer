@@ -48,8 +48,10 @@ pub struct Visibility {
 
 impl Hash for Visibility {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.radius.to_bits().hash(h);
-        for Sample { position, normal, visibility } in &self.samples {
+        // The tree is that of the samples.
+        let Self { samples, tree: _, radius } = self;
+        radius.to_bits().hash(h);
+        for Sample { position, normal, visibility } in samples {
             (position.map(f32::to_bits), normal.map(f32::to_bits), visibility.to_bits()).hash(h);
         }
     }

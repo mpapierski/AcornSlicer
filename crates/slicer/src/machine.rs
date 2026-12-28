@@ -249,9 +249,8 @@ pub struct FlowDemand {
 }
 impl Hash for FlowDemand {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.kind.hash(h);
-        self.first_layer.hash(h);
-        self.area_mm2.to_bits().hash(h);
+        let Self { kind, area_mm2, first_layer } = *self;
+        (kind, area_mm2.to_bits(), first_layer).hash(h);
     }
 }
 
@@ -263,8 +262,8 @@ pub struct Deposit {
 }
 impl Hash for Deposit {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.length_mm.to_bits().hash(h);
-        self.volume_mm3.to_bits().hash(h);
+        let Self { length_mm, volume_mm3 } = *self;
+        [length_mm, volume_mm3].map(f64::to_bits).hash(h);
     }
 }
 
@@ -276,8 +275,8 @@ pub struct VolumeStats {
 }
 impl Hash for VolumeStats {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.total_mm3.to_bits().hash(h);
-        self.peak_mm3.to_bits().hash(h);
+        let Self { total_mm3, peak_mm3 } = *self;
+        [total_mm3, peak_mm3].map(f64::to_bits).hash(h);
     }
 }
 
@@ -431,7 +430,8 @@ impl FilamentMapping {
 }
 impl Hash for FilamentMapping {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.area_mm2.to_bits().hash(h);
+        let Self { area_mm2 } = self;
+        area_mm2.to_bits().hash(h);
     }
 }
 
@@ -449,9 +449,8 @@ pub struct FilamentUsage {
 }
 impl Hash for FilamentUsage {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.volume_mm3.to_bits().hash(h);
-        self.filament_mm.to_bits().hash(h);
-        self.peak_filament_mm.to_bits().hash(h);
+        let Self { volume_mm3, filament_mm, peak_filament_mm } = *self;
+        [volume_mm3, filament_mm, peak_filament_mm].map(f64::to_bits).hash(h);
     }
 }
 
@@ -495,9 +494,8 @@ pub struct Rate {
 }
 impl Hash for Rate {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.requested_mm_s.to_bits().hash(h);
-        self.actual_mm_s.to_bits().hash(h);
-        self.flow_mm3_s.to_bits().hash(h);
+        let Self { requested_mm_s, actual_mm_s, flow_mm3_s } = *self;
+        [requested_mm_s, actual_mm_s, flow_mm3_s].map(f64::to_bits).hash(h);
     }
 }
 pub type SpeedPlan = Vec<Rate>;
@@ -787,13 +785,18 @@ impl Timing {
 }
 impl Hash for Timing {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.motion_seconds.to_bits().hash(h);
-        self.retraction_seconds.to_bits().hash(h);
-        self.cooling_seconds.to_bits().hash(h);
-        self.peak_speed_mm_s.to_bits().hash(h);
-        self.max_average_mm_s.to_bits().hash(h);
-        self.peak_flow_mm3_s.to_bits().hash(h);
-        self.limited_moves.hash(h);
+        let Self {
+            motion_seconds,
+            retraction_seconds,
+            cooling_seconds,
+            peak_speed_mm_s,
+            max_average_mm_s,
+            peak_flow_mm3_s,
+            limited_moves,
+        } = *self;
+        [motion_seconds, retraction_seconds, cooling_seconds].map(f64::to_bits).hash(h);
+        [peak_speed_mm_s, max_average_mm_s, peak_flow_mm3_s].map(f64::to_bits).hash(h);
+        limited_moves.hash(h);
     }
 }
 
@@ -841,10 +844,9 @@ impl std::ops::Deref for Estimate {
 }
 impl Hash for Estimate {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.timing.hash(h);
-        self.volume_mm3.to_bits().hash(h);
-        self.filament_mm.to_bits().hash(h);
-        self.peak_filament_mm.to_bits().hash(h);
+        let Self { ref timing, volume_mm3, filament_mm, peak_filament_mm } = *self;
+        timing.hash(h);
+        [volume_mm3, filament_mm, peak_filament_mm].map(f64::to_bits).hash(h);
     }
 }
 

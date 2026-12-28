@@ -21,8 +21,9 @@ pub struct ThickPolyline {
 
 impl Hash for ThickPolyline {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (&self.line, self.endpoints).hash(h);
-        self.width.iter().for_each(|width| width.to_bits().hash(h));
+        let Self { line, width, endpoints } = self;
+        (line, endpoints).hash(h);
+        width.iter().for_each(|width| width.to_bits().hash(h));
     }
 }
 

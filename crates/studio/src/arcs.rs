@@ -33,9 +33,9 @@ pub struct Arc {
 
 impl Hash for Arc {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.center, self.start, self.end, self.ccw).hash(h);
-        let numbers = [self.radius, self.length, self.angle, self.polar_start, self.polar_end];
-        numbers.map(f64::to_bits).hash(h);
+        let Self { center, radius, length, angle, polar_start, polar_end, start, end, ccw } = *self;
+        (center, start, end, ccw).hash(h);
+        [radius, length, angle, polar_start, polar_end].map(f64::to_bits).hash(h);
     }
 }
 

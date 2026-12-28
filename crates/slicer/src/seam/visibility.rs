@@ -101,13 +101,14 @@ pub struct Visibility {
 
 impl Hash for Visibility {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.origin.to_array().map(f64::to_bits).hash(state);
-        self.radius_mm.to_bits().hash(state);
-        self.samples.len().hash(state);
-        for s in &self.samples {
-            s.position.to_array().map(super::bits).hash(state);
-            s.normal.to_array().map(super::bits).hash(state);
-            s.visibility.to_bits().hash(state);
+        let Self { samples, origin, radius_mm } = self;
+        origin.to_array().map(f64::to_bits).hash(state);
+        radius_mm.to_bits().hash(state);
+        samples.len().hash(state);
+        for Sample { position, normal, visibility } in samples {
+            position.to_array().map(super::bits).hash(state);
+            normal.to_array().map(super::bits).hash(state);
+            visibility.to_bits().hash(state);
         }
     }
 }

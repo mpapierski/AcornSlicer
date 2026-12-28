@@ -28,11 +28,13 @@ impl Source {
 }
 impl Hash for Source {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        for p in &self.mesh.positions {
+        // The bounds are those of the mesh.
+        let Self { mesh, bounds: _ } = self;
+        for p in &mesh.positions {
             p.map(|v| if v == 0. { 0 } else { v.to_bits() }).hash(h)
         }
         // The repaired connectivity of a file selects its loops.
-        let surface = self.mesh.imported();
+        let surface = mesh.imported();
         surface.map(|surface| &surface.triangles).hash(h);
     }
 }
@@ -310,9 +312,9 @@ pub struct Tops {
 
 impl Hash for Tops {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.truncated.hash(h);
-        self.print_z.len().hash(h);
-        self.print_z.iter().for_each(|z| z.to_bits().hash(h));
+        let Self { print_z, truncated } = self;
+        (truncated, print_z.len()).hash(h);
+        print_z.iter().for_each(|z| z.to_bits().hash(h));
     }
 }
 

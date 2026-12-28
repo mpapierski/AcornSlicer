@@ -60,7 +60,8 @@ pub struct Bridge {
 
 impl Hash for Bridge {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.surface, &self.area, self.angle.to_bits()).hash(h);
+        let Self { surface, area, angle } = self;
+        (surface, area, angle.to_bits()).hash(h);
     }
 }
 

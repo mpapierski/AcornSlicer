@@ -20,8 +20,9 @@ pub struct Flow {
 
 impl Hash for Flow {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        [self.width, self.height, self.spacing, self.nozzle].map(f32::to_bits).hash(h);
-        self.bridge.hash(h);
+        let Self { width, height, spacing, nozzle, bridge } = *self;
+        [width, height, spacing, nozzle].map(f32::to_bits).hash(h);
+        bridge.hash(h);
     }
 }
 

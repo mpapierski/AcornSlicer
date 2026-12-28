@@ -56,9 +56,21 @@ pub struct Group {
 
 impl Hash for Group {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.kind, &self.areas, &self.within_walls, self.pattern).hash(h);
-        (self.flow, self.role, self.bridge, self.density.to_bits()).hash(h);
-        [self.bridge_angle, self.spacing].map(f64::to_bits).hash(h);
+        let Self {
+            kind,
+            areas,
+            within_walls,
+            pattern,
+            flow,
+            role,
+            bridge_angle,
+            bridge,
+            spacing,
+            density,
+        } = self;
+        (kind, areas, within_walls, pattern).hash(h);
+        (flow, role, bridge, density.to_bits()).hash(h);
+        (bridge_angle.to_bits(), spacing.to_bits()).hash(h);
     }
 }
 
@@ -95,7 +107,8 @@ pub struct Phase {
 
 impl Hash for Phase {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.angle.to_bits(), self.origin, self.odd, self.print_z.to_bits()).hash(h);
+        let Self { angle, origin, odd, print_z } = self;
+        (angle.to_bits(), origin, odd, print_z.to_bits()).hash(h);
     }
 }
 

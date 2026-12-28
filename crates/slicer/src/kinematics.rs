@@ -85,10 +85,8 @@ pub struct SegmentLimits {
 }
 impl Hash for SegmentLimits {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.length_mm.to_bits().hash(h);
-        self.velocity_mm_s.to_bits().hash(h);
-        self.acceleration_mm_s2.to_bits().hash(h);
-        self.turn.to_bits().hash(h);
+        let Self { length_mm, velocity_mm_s, acceleration_mm_s2, turn } = *self;
+        [length_mm, velocity_mm_s, acceleration_mm_s2, turn].map(f64::to_bits).hash(h);
     }
 }
 pub type MotionLimits = Vec<SegmentLimits>;
@@ -160,11 +158,8 @@ pub struct Motion {
 }
 impl Hash for Motion {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.feed_mm_s.to_bits().hash(h);
-        self.entry_mm_s.to_bits().hash(h);
-        self.peak_mm_s.to_bits().hash(h);
-        self.exit_mm_s.to_bits().hash(h);
-        self.seconds.to_bits().hash(h);
+        let Self { feed_mm_s, entry_mm_s, peak_mm_s, exit_mm_s, seconds } = *self;
+        [feed_mm_s, entry_mm_s, peak_mm_s, exit_mm_s, seconds].map(f64::to_bits).hash(h);
     }
 }
 
@@ -174,8 +169,9 @@ impl Hash for Motion {
 pub(crate) struct Feeds(pub Vec<f64>);
 impl Hash for Feeds {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.0.len().hash(h);
-        for feed in &self.0 {
+        let Self(feeds) = self;
+        feeds.len().hash(h);
+        for feed in feeds {
             feed.to_bits().hash(h);
         }
     }
@@ -191,9 +187,8 @@ pub struct MotionTotals {
 }
 impl Hash for MotionTotals {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.requested_mm_s.to_bits().hash(h);
-        self.seconds.to_bits().hash(h);
-        self.peak_mm_s.to_bits().hash(h);
+        let Self { seconds, peak_mm_s, requested_mm_s } = *self;
+        [seconds, peak_mm_s, requested_mm_s].map(f64::to_bits).hash(h);
     }
 }
 

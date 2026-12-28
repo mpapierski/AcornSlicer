@@ -48,8 +48,8 @@ pub struct OpenTops {
 
 impl Hash for OpenTops {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.areas.hash(h);
-        self.min_width.to_bits().hash(h);
+        let Self { areas, min_width } = self;
+        (areas, min_width.to_bits()).hash(h);
     }
 }
 

@@ -32,9 +32,10 @@ pub struct WallSpeeds {
 
 impl Hash for WallSpeeds {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        [self.inner_wall, self.outer_wall, self.bridge, self.flow].map(f64::to_bits).hash(h);
-        self.overhangs.map(|speeds| speeds.map(f64::to_bits)).hash(h);
-        (self.first_layer.map(f64::to_bits), self.smoothing.to_bits()).hash(h);
+        let Self { inner_wall, outer_wall, overhangs, bridge, first_layer, flow, smoothing } = *self;
+        [inner_wall, outer_wall, bridge, flow].map(f64::to_bits).hash(h);
+        overhangs.map(|speeds| speeds.map(f64::to_bits)).hash(h);
+        (first_layer.map(f64::to_bits), smoothing.to_bits()).hash(h);
     }
 }
 

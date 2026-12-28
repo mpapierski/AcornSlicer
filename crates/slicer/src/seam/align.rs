@@ -25,9 +25,8 @@ pub struct AlignedSeam {
 
 impl Hash for AlignedSeam {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.candidate.hash(state);
-        self.position_mm.map(super::bits).hash(state);
-        self.chain.hash(state);
+        let Self { candidate, position_mm, chain } = *self;
+        (candidate, position_mm.map(super::bits), chain).hash(state);
     }
 }
 

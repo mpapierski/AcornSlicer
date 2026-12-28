@@ -39,7 +39,8 @@ struct Heights {
 
 impl Hash for Heights {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.middle.to_bits(), self.height.to_bits()).hash(h);
+        let Self { middle, height } = self;
+        (middle.to_bits(), height.to_bits()).hash(h);
     }
 }
 

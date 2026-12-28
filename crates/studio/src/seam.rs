@@ -62,8 +62,9 @@ pub struct Candidate {
 
 impl Hash for Candidate {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.wall, self.position.map(f32::to_bits)).hash(h);
-        [self.angle, self.visibility, self.overhang].map(f32::to_bits).hash(h);
+        let Self { position, wall, angle, visibility, overhang } = *self;
+        (wall, position.map(f32::to_bits)).hash(h);
+        [angle, visibility, overhang].map(f32::to_bits).hash(h);
     }
 }
 
@@ -82,8 +83,9 @@ pub struct Wall {
 
 impl Hash for Wall {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.start, self.end, self.seam, self.width.to_bits()).hash(h);
-        self.aligned.map(|at| at.map(f32::to_bits)).hash(h);
+        let Self { start, end, seam, width, aligned } = self;
+        (start, end, seam, width.to_bits()).hash(h);
+        aligned.map(|at| at.map(f32::to_bits)).hash(h);
     }
 }
 
@@ -99,7 +101,9 @@ pub struct LayerSeams {
 
 impl Hash for LayerSeams {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (&self.walls, &self.candidates, self.z.to_bits()).hash(h);
+        // The tree is that of the candidates.
+        let Self { walls, candidates, z, tree: _ } = self;
+        (walls, candidates, z.to_bits()).hash(h);
     }
 }
 
@@ -128,11 +132,12 @@ struct Chosen {
 
 impl Hash for Seams {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.walls.len(), &self.wall_of, self.z.to_bits()).hash(h);
-        for wall in &self.walls {
-            (wall.seam, wall.around, wall.angle.to_bits(), wall.position.map(f32::to_bits)).hash(h);
+        let Self { walls, wall_of, z, tree } = self;
+        (walls.len(), wall_of, z.to_bits()).hash(h);
+        for Chosen { seam, around, angle, position } in walls {
+            (seam, around, angle.to_bits(), position.map(f32::to_bits)).hash(h);
         }
-        self.tree.points().iter().for_each(|p| p.map(f32::to_bits).hash(h));
+        tree.points().iter().for_each(|p| p.map(f32::to_bits).hash(h));
     }
 }
 

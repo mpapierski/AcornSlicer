@@ -222,7 +222,8 @@ pub struct Step {
 
 impl Hash for Step {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.fan, self.seconds.to_bits(), self.end).hash(h);
+        let Self { fan, seconds, end } = self;
+        (fan, seconds.to_bits(), end).hash(h);
     }
 }
 
@@ -278,8 +279,8 @@ pub struct Editor {
 
 impl Hash for Editor {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        let [x, y, z] = self.at;
-        [x, y, z, self.filament, self.feed].map(f32::to_bits).hash(h);
+        let Self { at: [x, y, z], filament, feed } = *self;
+        [x, y, z, filament, feed].map(f32::to_bits).hash(h);
     }
 }
 

@@ -84,7 +84,9 @@ impl<T> Clone for Artifact<T> {
 }
 impl<T> Hash for Artifact<T> {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.fingerprint.hash(state);
+        // The digest stands for the value.
+        let Self { value: _, fingerprint } = self;
+        fingerprint.hash(state);
     }
 }
 impl<T> Deref for Artifact<T> {

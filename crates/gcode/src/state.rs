@@ -78,27 +78,30 @@ pub struct State {
 
 impl Hash for State {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.controller.hash(h);
-        (
-            self.dialect,
-            self.millimetres,
-            self.plane,
-            self.motors,
-            self.nozzle_wait,
-            self.bed_wait,
-            self.xyz_mode,
-            self.e_mode,
-            self.fans,
-            self.tool,
-            self.homed,
-        )
-            .hash(h);
-        for value in
-            self.xyz
-                .into_iter()
-                .chain(self.offset)
-                .chain([self.e, self.feed, self.nozzle, self.bed])
-        {
+        let Self {
+            dialect,
+            ref controller,
+            millimetres,
+            plane,
+            motors,
+            xyz_mode,
+            e_mode,
+            xyz,
+            e,
+            feed,
+            nozzle,
+            bed,
+            nozzle_wait,
+            bed_wait,
+            fans,
+            tool,
+            homed,
+            offset,
+        } = *self;
+        controller.hash(h);
+        (dialect, millimetres, plane, motors, nozzle_wait, bed_wait).hash(h);
+        (xyz_mode, e_mode, fans, tool, homed).hash(h);
+        for value in xyz.into_iter().chain(offset).chain([e, feed, nozzle, bed]) {
             value.map(|v| if v == 0. { 0 } else { v.to_bits() }).hash(h);
         }
     }

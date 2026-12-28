@@ -21,7 +21,8 @@ pub struct ProbeArea {
 
 impl Hash for ProbeArea {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        [self.min, self.max].map(|p| p.map(f64::to_bits)).hash(h);
+        let Self { min, max } = *self;
+        [min, max].map(|p| p.map(f64::to_bits)).hash(h);
     }
 }
 
@@ -134,8 +135,9 @@ struct Foot {
 
 impl Hash for Foot {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.bounds.map(|b| [b.min, b.max].map(|p| p.map(f32::to_bits))).hash(h);
-        self.islands.hash(h);
+        let Self { bounds, islands } = self;
+        bounds.map(|Aabb { min, max }| [min, max].map(|p| p.map(f32::to_bits))).hash(h);
+        islands.hash(h);
     }
 }
 

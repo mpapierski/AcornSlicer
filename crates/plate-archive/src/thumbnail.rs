@@ -9,7 +9,8 @@ use std::sync::Arc;
 pub(super) struct Shape(pub Arc<Mesh>);
 impl Hash for Shape {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        for p in &self.0.positions {
+        let Self(mesh) = self;
+        for p in &mesh.positions {
             p.map(f32::to_bits).hash(state);
         }
     }

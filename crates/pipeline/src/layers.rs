@@ -78,8 +78,8 @@ impl<T> Deref for LayerStack<T> {
 }
 impl<T> Hash for LayerStack<T> {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.schedule.hash(h);
-        self.layers.hash(h);
+        let Self { schedule, layers } = self;
+        (schedule, layers).hash(h);
     }
 }
 
@@ -143,9 +143,8 @@ pub struct Window<T> {
 }
 impl<T> Hash for Window<T> {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        self.offsets.hash(h);
-        self.first_real.hash(h);
-        self.values.hash(h);
+        let Self { offsets, first_real, values } = self;
+        (offsets, first_real, values).hash(h);
     }
 }
 impl<T> Window<T> {

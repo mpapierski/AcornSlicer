@@ -183,7 +183,8 @@ pub(crate) struct Line {
 
 impl Hash for Line {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.first, self.height.to_bits()).hash(h);
+        let Self { first, height } = self;
+        (first, height.to_bits()).hash(h);
     }
 }
 
@@ -198,7 +199,8 @@ pub(crate) struct Place {
 
 impl Hash for Place {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        (self.index, self.bottom.to_bits(), self.print_z.to_bits()).hash(h);
+        let Self { index, bottom, print_z } = self;
+        (index, bottom.to_bits(), print_z.to_bits()).hash(h);
     }
 }
 
