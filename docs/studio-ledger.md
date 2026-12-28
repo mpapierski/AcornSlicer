@@ -261,11 +261,12 @@ change nothing. The X1C export refuses a preset with such a diagnostic.
 | Brims other than automatic | `brim_type` |
 | Search for clumps at the nozzle, and its area without brims | `enable_wrapping_detection` |
 | Scarf seams | `seam_slope_type`, `filament_scarf_seam_type` |
-| Patterns other than zig-zag, monotonic for surfaces, monotonic lines for tops, grid and gyroid for sparse infill | `sparse_infill_pattern`, `internal_solid_infill_pattern`, `top_surface_pattern`, `bottom_surface_pattern`, `sub_top_surface_pattern` |
+| Patterns other than zig-zag, monotonic for tops, bottoms and the layer below tops, monotonic lines for tops, and grid and gyroid for sparse infill. Solid infill inside the part has only zig-zag | `sparse_infill_pattern`, `internal_solid_infill_pattern`, `top_surface_pattern`, `bottom_surface_pattern`, `sub_top_surface_pattern` |
 | Widths from the nozzle | a `line_width` of 0, for lines that have no width of their own |
 | Lines of infill | `sparse_infill_anchor`, `sparse_infill_anchor_max`, `fill_multiline`, `infill_combination`, `conformal_infill`, `periodic_modifier`, `monotonic_travel_into_wall`, `top_surface_density`, `bottom_surface_density`, an `infill_wall_overlap` in millimetres |
 | Ironing | `ironing_type` |
 | Flow | `print_flow_ratio`, `initial_layer_flow_ratio`, `top_solid_infill_flow_ratio`, `filament_velocity_adaptation_factor` |
+| Unlimited flow | a `filament_max_volumetric_speed` of 0, for which we take 12 mm³/s |
 | Speeds | `filament_adaptive_volumetric_speed`, `enable_height_slowdown`, `z_direction_outwall_speed_continuous`, `travel_speed_z`, `role_base_wipe_speed`, `machine_min_extruding_rate`, `machine_min_travel_rate` |
 | Speeds of 0 | `initial_layer_speed`, `initial_layer_infill_speed`, `overhang_totally_speed`, `filament_retraction_speed` |
 | Cooling | `cooling_slowdown_logic`, `no_slow_down_for_cooling_on_outwalls`, `overhang_threshold_participating_cooling`, `aux_fan_independent_control`, `sync_auxiliary_fan_to_second_fan` |
@@ -279,7 +280,8 @@ change nothing. The X1C export refuses a preset with such a diagnostic.
 | What only OrcaSlicer has | `bridge_density`, `extra_perimeters_on_overhangs`, `hole_to_polyhole`, `internal_bridge_density`, `internal_bridge_flow`, `overhang_reverse`, `staggered_inner_seams`, `wall_direction` |
 
 A preset with a speed of 0 for outer walls, sparse infill, solid infill,
-vertical shells, bridges or travel is not loaded at all.
+vertical shells, bridges or travel is not loaded at all, nor is a printer with a
+`retraction_speed` of 0.
 
 These parts of Studio have no port, either:
 
@@ -322,9 +324,13 @@ These settings then have no effect:
 
 **Monotonic** tops are rectilinear, and monotonic lines are ours as well. **Nearest**
 and **Random** seams are at the rear, and seams at the rear do not avoid overhangs.
-Bridges take an angle above 180° without that half turn. The app says
-below a setting that it has no effect. `OptionKey::needs_studio()` and
-`Planning::needs_studio()` in `crates/slicer/src/settings.rs` decide that.
+Bridges take an angle above 180° without that half turn.
+
+**Slices** lists the settings without effect, also the three that have no field, and the
+app says it below the field of each of the others. `OptionKey::needs_studio()` and, for
+those without a field, `Planning::needs_studio()` in `crates/slicer/src/settings.rs`
+decide that. The bridges of a single object are not in that list. They have only the note
+below the field, which `crates/app/src/main.rs` decides on.
 
 The older algorithms are frozen. They get no more work, and each part of them goes
 once nothing needs it.

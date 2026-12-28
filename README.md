@@ -98,8 +98,8 @@ parts and the settings of an X1 Carbon.
 | Edit one of 14 settings: speeds, size of small loops, density, pattern and direction of the infill, acceleration, flow limit, layer time, retraction, wipe or seam gap | The result equals a cold slice. Undo recomputes nothing. |
 | The same edits | No stage gives the same output again because of a setting that it does not read. |
 | Edit one of 10 settings with **Shorter travel** | The result equals a cold slice. Undo recomputes nothing. Stages declare what they read. |
-| Change one of 13 other settings, among them narrow solid infill, thin walls, retraction on layer change, loop direction, wipes, hops, shells and the path order. The first five also with **Shorter travel** | The result equals a cold slice. Undo recomputes nothing. |
-| The listing with the printer's start, layer and end procedures: 14 edits, the same 13 changes, and none for the time-lapse | The result equals a cold slice. Undo recomputes nothing. |
+| Change one of 13 other settings, among them narrow solid infill, thin walls, retraction on layer change, reduced infill retraction, loop direction, wipes, hops, shells and the path order. The first five also with **Shorter travel** | The result equals a cold slice. Undo recomputes nothing. |
+| The listing with the printer's start, layer and end procedures: 14 edits, the same 13 changes, and a print without the time-lapse procedure | The result equals a cold slice. Undo recomputes nothing. Without the time-lapse the G-code of the layers is not written again. |
 | Edit each number among the settings once, except **Max infill turn**, for which this order has one choice. Start from many configurations, such as no walls, thick bridges, other seams, and two objects printed one after the other | The result equals a cold slice. Stages only run if they declare the setting, or if something before them changed. |
 | Change each setting that is no number once, such as vertical shells, arcs, the print sequence or the fan for overhangs | The same. |
 | Change the density or the width of sparse infill | Fills of a solid layer stay cached. |
@@ -344,9 +344,13 @@ importer neither reads nor names, unless there is a reason why Studio prints the
 same. The registry lives in memory. The app never writes to the vendor installation or fetches updates.
 Binary Orca archives and Prusa INI bundles are outside this importer.
 
-The importer treats all vendors alike. A setting that a process leaves open has
-Studio's default, and OrcaSlicer's names and old ones are read as Studio reads
-them. So the processes of other vendors use Studio's algorithms, too.
+The processes of all vendors use Studio's algorithms. A setting that a process
+leaves open has Studio's default, except line widths, which follow `line_width`,
+or are 0.45 mm without it. If the default has no port, such as Arachne walls, the
+diagnostics name it, too. OrcaSlicer's names and old ones are read as well. That
+includes two switches that Studio ignores, `only_one_wall_top` and
+`reduce_infill_retraction`, if they are off. For vendors other than Bambu Lab,
+layer times may have fractions and `seam_gap` may be in millimetres.
 
 A printer change keeps compatible choices, tries the same preset family, then
 uses the printer defaults or another listed compatible preset. Configurations
@@ -431,11 +435,14 @@ Other models use generic machine actions with independent template previews.
 
 ### Which algorithms make the paths
 
-**Bambu Studio's algorithms** make the paths of every plate whose settings they
-know. They are [ports](docs/studio-ledger.md) of Bambu Studio 02.09.02.62 that
-run as [stages of their own](crates/slicer/src/native), and give the printer
-[the same program](docs/studio-parity.md), byte for byte. They are the default
-for the built-in processes and for imported ones of all vendors.
+**Bambu Studio's algorithms** make the paths of every plate without one of the
+options below. They are [ports](docs/studio-ledger.md) of Bambu Studio 02.09.02.62
+that run as [stages of their own](crates/slicer/src/native), and the default for
+the built-in processes and for imported ones of all vendors. For an X1 Carbon
+they give the printer [the same program](docs/studio-parity.md), byte for byte,
+unless a setting has [no port](docs/studio-ledger.md#not-ported). Other printers
+use the same algorithms for the paths, but their G-code is our own generic
+listing, as it is with **Marlin** or **Klipper** as the firmware.
 
 **Our older algorithms** make the paths of the whole plate if one object asks
 for something that Studio does not have:
@@ -450,12 +457,13 @@ for something that Studio does not have:
 
 A Rust caller can also leave out the skin patterns or the Classic walls, or cut
 from the origin of the mesh. No profile does. **Slices** names the first object
-and setting in the way, and all settings that [have no effect](docs/studio-ledger.md#options-of-our-own)
+and setting in the way, and settings that [have no effect](docs/studio-ledger.md#options-of-our-own)
 then, also those of a profile that have no field.
 
 The older algorithms are frozen: they get no more work, and each is removed once
 nothing needs it. These parts of the page describe them, and Studio's only where
-they say so: the first four diagrams below,
+they say so: the first four collapsed sections of
+[the graph of stages](#the-graph-of-stages),
 [top and bottom skins](#top-and-bottom-skins),
 [vertical shells](#vertical-shell-reinforcement), [bridges](#bridges) and
 [print planning](#print-planning).
@@ -490,14 +498,18 @@ Up to **Fills** and the seams the stages run layer by layer for one object,
 except [those that need all layers](docs/studio-ledger.md#stages-for-a-whole-object-or-plate).
 From **Print order** on they are about the plate, and each layer reads what the
 layer before it left. If objects are printed one after another, the layers of
-the first object come before those of the next.
+the first object come before those of the next. **Listing** and **Print time**
+exist only in an X1 Carbon print.
 
 Each of these stages has a card in **Slices**. It counts what the stage gave for
 the layer, says whether that differs from the previous preview and names the
 setting behind the change, also if the layer has nothing left. Select it to see
-its areas, lines or points in place of the paths. In an X1 Carbon print every
-stage that runs has a card, with Studio's algorithms and without. The few
-without one are listed with the reason in `WITHOUT_CARD` in
+its areas, lines or points in place of the paths. **Layer heights**, **Layer
+G-code** and **Part fan** have only text. **Listing**, **Print time** and
+**G-code** are about the whole print and have no result for a layer.
+
+In an X1 Carbon print every stage that runs has a card, with Studio's algorithms
+and without. The few without one are listed with the reason in `WITHOUT_CARD` in
 [`combinations.rs`](crates/app/src/inspector/graph/combinations.rs), and a test
 checks the list with several settings.
 
@@ -530,7 +542,7 @@ where other settings enter the graph. The diagrams group related stages
 and include optional branches. **Slices → Pipeline** shows the actual
 graph for the selected object and profile.
 
-The next four diagrams show the older algorithms.
+The next four sections show the older algorithms.
 
 <details>
 <summary>Object geometry, walls and skin masks</summary>
@@ -713,10 +725,10 @@ flowchart TD
 
 Overhangs can limit speed. Travel distance and exposed tops can change
 acceleration.
-With the **Studio** path order the speeds and accelerations come from **Path
-speeds** and **Layer G-code**, after Studio's cooling, and there is one motion
-solve. In an X1 Carbon print the time of the estimate comes from **Print time**,
-which reads the finished listing.
+With the **Studio** path order the accelerations come from **Travel moves** and
+the speeds from **Path speeds** and **Layer G-code**, after Studio's cooling, and
+there is one motion solve. In an X1 Carbon print the time of the estimate comes
+from **Print time**, which reads the finished listing.
 Validation checks the plan against bed and motion constraints, with
 optional shell, island and span checks. It can run independently of the
 estimate.
@@ -821,12 +833,12 @@ infill alternates X and Y each layer. At 15% with a 0.45 mm sparse width,
 the nominal pitch is 3 mm.
 With the **Studio** path order, **Infill pattern** also has Studio's grid and
 gyroid for the sparse areas, and **Infill direction** turns the lines of all
-infill but bridges. **Bridge angle** turns those over air. 0 leaves the direction
-to Studio's rules, and 180 is along X. Imported processes bring all of them.
-Where Studio's algorithms do
-not make the paths, a note below these settings says why they have no effect.
-**Slices** then lists all settings without effect, also those of a profile that
-have no field.
+infill but bridges. Where Studio's algorithms do not make the paths, these two have
+no effect, and a note below them says why.
+**Bridge angle** turns the lines over air. 0 leaves the direction to Studio's
+rules, and 180 is along X. The older algorithms use the job's **Bridge angle** for
+all objects. Only the angle of a single object has no effect there, and a note says
+so. Imported processes bring all three settings.
 With **0 wall loops** the infill reaches the edge of the part. There are no
 seams, no gap fill and no overlap with walls. Zero sparse density
 keeps walls and skins.
@@ -2070,12 +2082,13 @@ typed plan. No replay stage feeds the emitter or changes the print job.
   minimum travel without a retraction has to lead to a fill and not away from an
   outer wall. It needs **Reduce infill retraction** and a sparse infill, has to
   stay inside one internal area of the object on that layer, and may cross no
-  wall nor follow one for long. The listing rounds the ends of a way to a
-  micrometre, so the check reports only what no rounding explains. `direct`
-  counts these ways. Failures reach the
-  preview and export checks. `report.transfer_audit()` exposes counts,
-  including forward loop wipes, and issues when profile lifts or wipes
-  are active.
+  wall nor follow one for long. Rows of a top surface that end within three line
+  widths of each other are one path for Studio, so the ways between them need none
+  of this. The listing rounds the ends of a way to a micrometre, so the check
+  reports only what no rounding explains. `direct` counts all long ways without a
+  retraction. Failures reach the preview and export checks.
+  `report.transfer_audit()` exposes counts, including forward loop wipes, and
+  issues when profile lifts or wipes are active.
 - **Check limits** compares the parsed X1C `M201`, `M203`, `M204` and
   `M205` setup with the selected machine, checks E-only feeds and verifies
   the active `M204 S` on every model XYZ move. It counts spatial moves

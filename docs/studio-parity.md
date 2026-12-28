@@ -37,8 +37,19 @@ none, the resolution of slices, curves as lines, and a print by layer or by obje
 Plates can have [several parts](#several-parts).
 
 **Vendors.** Our built-in processes and those of all other vendors have the same
-ports. What a process leaves open has Studio's default. The comparisons on this page
-are all for the X1 Carbon, although other printers use the ports as well.
+ports. What a process leaves open has Studio's default. Only widths go by `line_width`,
+which is 0.45 mm if it is open, too. An open width of the first layer is that of the
+other layers. Three of the defaults have no port: `wall_generator` is Arachne,
+`sparse_infill_pattern` cubic and `skirt_loops` 1.
+
+Every process of another vendor that comes with Studio needs something without a port.
+Most leave `wall_generator` open, and the others ask for `monotonic` as their
+`internal_solid_infill_pattern`. We print Classic walls, no skirt, and zig-zag lines in
+place of a pattern without a port. The diagnostics name each of these settings. So the
+listings of these processes are not Studio's, unless such settings are changed.
+
+The comparisons on this page are all for the X1 Carbon. Other printers use the ports as
+well, but their G-code is our own generic listing.
 
 **Not in scope** are Arachne perimeters, supports, scarf seams and several
 materials. Arachne is in scope where Studio uses it to fill narrow solids. The
@@ -119,7 +130,9 @@ starts in the air. 66 pass with **Shorter travel**.
 
 The files also have the lines that the printer needs around the layers: the
 spaghetti detector, the power loss recovery, the scan of the first layer and the
-exhaust fan. The checks demand them with every path order.
+exhaust fan. The checks demand them with every path order. The writer and the checks
+take these lines from the same stage, though, so only a comparison with Studio finds a
+wrong one.
 
 ## State
 
@@ -177,12 +190,15 @@ equal:
 
 | Settings | Edits |
 |---|---:|
-| Infill of another pattern, density or direction | 28 |
+| Infill of another pattern, density or direction | 22 |
 | Seams near the nozzle, at the back, at random and away from overhangs | 23 |
 | No walls, walls that ignore overhangs, slices without closing or with every corner | 30 |
 | Vertical shells and floating ones | 32 |
 | Bridges of another angle, flow or thickness | 26 |
 | Print by object, of a part alone on the plate | 15 |
+
+Each edit counts once: one that changes the infill together with walls, shells or bridges
+is in the row of these.
 
 So were random combinations of settings, on small parts and on parts of the corpus:
 
@@ -253,6 +269,11 @@ Linux. So on Linux five of them differ from ours in the last digit of a few comm
 `development-gear`, `held-out-spacer`, `reserve-cap`, `seventh-gauge` and
 `twelfth-tolerance`. Compare with the reference program on the same machine there, by
 `CORPUS --settings STUDIO_DEFINED --only Stock,Corpus --parts all`.
+
+The tool reads Studio's presets from the app in /Applications. If there is none, as on
+Linux, `SLICER_BBL_MANIFEST` has to name them for every command on this page that runs
+`studio_parity`. The [build for Linux](../crates/studio/oracle/README.md#on-linux) leaves
+them next to the program: `SLICER_BBL_MANIFEST=STUDIO/profiles/BBL.json cargo run …`.
 
 `CORPUS/cases/NAME` has `part.stl`, `app.gcode`, which the installed Bambu
 Studio wrote, and `reference.gcode`. Most models are not ours to publish, so the
@@ -341,9 +362,17 @@ the X1 Carbon. With `--refused N` the run also fails if Studio refuses another n
 of prints.
 
 An edit can start from any process that comes with Studio, also from one of another
-vendor, as in `[; Qidi: 0.20mm Standard @Qidi XPlus3] wall_loops=3`, or from one of ours,
-as in `[; Built-in: 0.20 mm Standard]`. Studio then has its own defaults for what the
-process leaves open.
+vendor, as in
+`[; Qidi: 0.20mm Standard @Qidi XPlus3] internal_solid_infill_pattern=zig-zag, wall_loops=3`.
+Studio then has its own defaults for what the process leaves open. A setting
+[without a port](studio-ledger.md#not-ported) needs another value, like the pattern here.
+The JSON file and the folder of that vendor have to be next to `BBL.json`. The build for
+Linux has only those of Bambu Lab.
+
+An edit can also start from one of our processes, as in
+`[; Built-in: 0.20 mm Standard] ours | Studio's`. Studio does not know these. So the edit
+needs both sides, and Studio's has to name every setting of the process that is not
+Studio's default, as the last two lines of `settings.txt` do.
 
 ```sh
 scripts/random-studio-plates.py CORPUS SEED COUNT [--by-object] > FILE
@@ -365,7 +394,8 @@ time estimator.
 several objects and one whose objects are printed one after another, and expects what
 Studio wrote for them. For two of the parts and both plates, with short templates, that
 is the whole executable block. One part also has the sparse infill of a grid and of
-gyroids, and the walls start where Studio starts them with each place for seams.
+gyroids, and the walls start where Studio starts them with each place for seams. Random
+seams are compared on Linux only.
 
 `crates/studio/examples/parity.rs` gives each algorithm the state that
 Studio had and compares the results bit by bit. It reads the dumps that
