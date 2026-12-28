@@ -19,16 +19,16 @@
 //! even if this part of the corpus does not. A stage for a layer may only do that with the
 //! settings that `exceptions.rs` has for it.
 //!
-//! `EDITS` are few enough for the whole corpus. With `--every-setting` each number among the
-//! settings changes, from each of `STARTS`. With `--undo` only the last promise is checked, with three
-//! slices, or five if a part is too large.
+//! `EDITS` and `SWITCHES` are few enough for the whole corpus. With `--every-setting` each number
+//! among the settings changes, from each of `STARTS`. `--from` takes one of these in both cases.
+//! With `--undo` only the last promise is checked, with three slices, or five if a part is too large.
 use crate::{Result, name, plate, slice};
 use exceptions::{WIDTHS, may_repeat};
 use mesh::{Mesh, ObjectId, Plate};
 use profiles::Resolved;
 use slicer::{
     Action, Address, Behind, Branch, DEFAULT_CACHE_BYTES, Event, Fingerprint, LayerId, Node, OptionKey, Plan,
-    PrintOptions, Report, Slicer,
+    PrintOptions, Report, Slicer, VerticalShell,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
@@ -53,8 +53,12 @@ const TOO_LARGE: [&str; 3] = ["development-gear", "held-out-torture", "reserve-c
 /// hundreds of thousands, while the largest one of the corpus has 23,000.
 const TOO_MANY_RUNS: usize = 150_000;
 
+type Edit = (OptionKey, f32);
+/// An edit of settings that are not numbers.
+type Switch = fn(&mut PrintOptions);
+
 /// Settings and what they are multiplied by, or their new value if they are zero.
-const EDITS: [(OptionKey, f32); 24] = [
+const EDITS: [Edit; 24] = [
     (OptionKey::WallSpeed, 0.75),
     (OptionKey::InnerWallSpeed, 0.75),
     (OptionKey::SmallLoopRadius, 8.),
@@ -81,23 +85,53 @@ const EDITS: [(OptionKey, f32); 24] = [
     (OptionKey::InfillOverlap, 1.4),
 ];
 
-/// Configurations that `--every-setting` starts from, as edits of the standard one.
-const STARTS: [(&str, &[(OptionKey, f32)]); 14] = [
-    ("Standard", &[]),
-    ("No infill", &[(OptionKey::Infill, 0.)]),
-    ("Gyroids", &[(OptionKey::SparsePattern, 2.)]),
-    ("Lines along the axes", &[(OptionKey::SparsePattern, 0.), (OptionKey::InfillDirection, 0.)]),
-    ("No top layers", &[(OptionKey::TopLayers, 0.)]),
-    ("No hops", &[(OptionKey::HopHeight, 0.)]),
-    ("No walls", &[(OptionKey::Walls, 0.)]),
-    ("Walls that ignore overhangs", &[(OptionKey::OverhangWalls, 0.)]),
-    ("Slices with every corner", &[(OptionKey::SliceClosingRadius, 0.), (OptionKey::WallResolution, 0.)]),
-    ("No default acceleration", &[(OptionKey::DefaultAccel, 0.)]),
-    ("Seams near the nozzle", &[(OptionKey::WallSeam, 1.), (OptionKey::SeamsAvoidOverhangs, 1.)]),
-    ("Seams at the back", &[(OptionKey::WallSeam, 2.)]),
-    ("Random seams", &[(OptionKey::WallSeam, 3.)]),
-    ("Seams away from overhangs", &[(OptionKey::SeamsAvoidOverhangs, 1.)]),
+const STANDARD: &str = "Standard";
+
+/// Edits of settings that are no numbers.
+const SWITCHES: [(&str, Switch); 5] = [
+    ("Vertical shells: enabled", |o| o.planning.vertical_shell = VerticalShell::Enabled),
+    ("Vertical shells: partial", |o| o.planning.vertical_shell = VerticalShell::Partial),
+    ("Vertical shells: disabled", |o| o.planning.vertical_shell = VerticalShell::Disabled),
+    ("Floating shells not detected", |o| o.planning.detect_floating_vertical_shell = false),
+    ("Narrow infill not detected", |o| o.planning.detect_narrow_internal_solid_infill = false),
 ];
+
+/// Configurations to start from, as edits of the standard one.
+const STARTS: [(&str, &[Edit], Switch); 19] = [
+    (STANDARD, &[], |_| {}),
+    ("No infill", &[(OptionKey::Infill, 0.)], |_| {}),
+    ("Gyroids", &[(OptionKey::SparsePattern, 2.)], |_| {}),
+    ("Lines along the axes", &[(OptionKey::SparsePattern, 0.), (OptionKey::InfillDirection, 0.)], |_| {}),
+    ("No top layers", &[(OptionKey::TopLayers, 0.)], |_| {}),
+    ("No hops", &[(OptionKey::HopHeight, 0.)], |_| {}),
+    ("No walls", &[(OptionKey::Walls, 0.)], |_| {}),
+    ("Walls that ignore overhangs", &[(OptionKey::OverhangWalls, 0.)], |_| {}),
+    ("Slices with every corner", &[(OptionKey::SliceClosingRadius, 0.), (OptionKey::WallResolution, 0.)], |_| {}),
+    ("No default acceleration", &[(OptionKey::DefaultAccel, 0.)], |_| {}),
+    ("Seams near the nozzle", &[(OptionKey::WallSeam, 1.), (OptionKey::SeamsAvoidOverhangs, 1.)], |_| {}),
+    ("Seams at the back", &[(OptionKey::WallSeam, 2.)], |_| {}),
+    ("Random seams", &[(OptionKey::WallSeam, 3.)], |_| {}),
+    ("Seams away from overhangs", &[(OptionKey::SeamsAvoidOverhangs, 1.)], |_| {}),
+    ("Partial vertical shells", &[], |o| o.planning.vertical_shell = VerticalShell::Partial),
+    ("No vertical shells", &[], |o| o.planning.vertical_shell = VerticalShell::Disabled),
+    ("No vertical shells and no infill", &[(OptionKey::Infill, 0.)], |o| {
+        o.planning.vertical_shell = VerticalShell::Disabled;
+    }),
+    ("Floating shells not detected", &[], |o| o.planning.detect_floating_vertical_shell = false),
+    ("Partial vertical shells, not detected", &[], |o| {
+        o.planning.vertical_shell = VerticalShell::Partial;
+        o.planning.detect_floating_vertical_shell = false;
+    }),
+];
+
+/// These options with those of one of `STARTS`.
+fn start(resolved: &Resolved, name: &str) -> Result<PrintOptions> {
+    let (_, edits, switch) = STARTS.iter().find(|start| start.0 == name).ok_or(format!("No start {name}"))?;
+    let mut options = resolved.options;
+    edits.iter().for_each(|&(key, value)| key.set(&mut options, value));
+    switch(&mut options);
+    Ok(options)
+}
 
 /// One use of a stage: its name, which of the plan's stages with that name it is, and the layer.
 type Place = (&'static str, usize, Option<usize>);
@@ -265,7 +299,8 @@ impl Warm {
 struct Case<'a> {
     name: &'a str,
     resolved: &'a Resolved,
-    /// Before each edit.
+    /// The one of `STARTS` before each edit.
+    from: &'a str,
     start: PrintOptions,
     engine: Slicer,
     broken: Vec<String>,
@@ -293,12 +328,13 @@ impl Case<'_> {
     fn repeat(&mut self, corpus: &Path, plate: &Plate, first: &Trace) -> Result<()> {
         for threads in [1, 3] {
             let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build();
-            let slice = || self.cold(plate, &self.resolved.options);
+            let slice = || self.cold(plate, &self.start);
             let other = pool.map_err(|e| e.to_string())?.install(slice)?;
             self.expect_same(&format!("a slice with {threads} threads"), first, &other);
         }
         let program = env::current_exe().map_err(|e| e.to_string())?;
-        let other = Command::new(program).arg(corpus).args(["--digest", self.name]).output();
+        let other =
+            Command::new(program).arg(corpus).args(["--digest", self.name, "--from", self.from]).output();
         let other = other.map_err(|e| e.to_string())?;
         if String::from_utf8_lossy(&other.stdout).trim() != first.digest().to_string() {
             self.broke("a slice in another process differs");
@@ -386,6 +422,15 @@ impl Case<'_> {
             self.row(first, &warm, Some(key));
             self.undo(&warm.what, plate, first)?;
         }
+        for (what, switch) in SWITCHES {
+            let mut options = self.start;
+            switch(&mut options);
+            if options.planning != self.start.planning {
+                let warm = self.edit(what.into(), plate, &options)?;
+                self.row(first, &warm, None);
+                self.undo(what, plate, first)?;
+            }
+        }
         Ok(())
     }
 
@@ -436,10 +481,9 @@ impl Case<'_> {
     }
 
     /// Each setting from each of `STARTS`, to another value and to zero.
-    fn every_setting(&mut self, plate: &Plate) -> Result<()> {
-        for (label, edits) in STARTS {
-            self.start = self.resolved.options;
-            edits.iter().for_each(|&(key, value)| key.set(&mut self.start, value));
+    fn every_setting(&mut self, plate: &Plate, from: Option<&str>) -> Result<()> {
+        for (label, ..) in STARTS.into_iter().filter(|start| from.is_none_or(|from| from == start.0)) {
+            self.start = start(self.resolved, label)?;
             println!(" {label}");
             let first = Trace::of(slice(&self.engine, plate, self.resolved, &self.start)?);
             for key in OptionKey::ALL {
@@ -484,7 +528,7 @@ impl Case<'_> {
         let mut edited = Plate::default();
         self.resolved.update_plate(&mut edited);
         edited.add(part.name.clone(), mesh).ok_or("Empty mesh")?;
-        let warm = self.edit("A box inside the part".into(), &edited, &self.resolved.options)?;
+        let warm = self.edit("A box inside the part".into(), &edited, &{ self.start })?;
         self.row(first, &warm, None);
         self.undo(&warm.what, plate, first)
     }
@@ -508,8 +552,9 @@ impl Case<'_> {
         }
         let mut moved = two.clone();
         place(&mut moved, part.id, [x - 3.7, y + 2.3, z]);
-        let before = Trace::of(slice(&self.engine, &two, self.resolved, &self.resolved.options)?);
-        let warm = self.edit("One of two parts moved".into(), &moved, &self.resolved.options)?;
+        let start = self.start;
+        let before = Trace::of(slice(&self.engine, &two, self.resolved, &start)?);
+        let warm = self.edit("One of two parts moved".into(), &moved, &start)?;
         self.row(&before, &warm, None);
         let stages = object_stages(&warm.trace.report.plan);
         if stages.is_empty() {
@@ -524,8 +569,9 @@ impl Case<'_> {
 }
 
 /// The digest of a case, for a process that compares it with its own.
-pub fn digest(resolved: &Resolved, case: &Path) -> Result<Fingerprint> {
-    let report = slice(&Slicer::default(), &plate(resolved, case)?, resolved, &resolved.options)?;
+pub fn digest(resolved: &Resolved, case: &Path, from: Option<&str>) -> Result<Fingerprint> {
+    let options = start(resolved, from.unwrap_or(STANDARD))?;
+    let report = slice(&Slicer::default(), &plate(resolved, case)?, resolved, &options)?;
     Ok(Trace::of(report).digest())
 }
 
@@ -537,7 +583,15 @@ pub enum Extent {
     Undo,
 }
 
-pub fn check(corpus: &Path, resolved: &Resolved, cases: &[PathBuf], extent: Extent) -> Result<()> {
+pub fn check(
+    corpus: &Path,
+    resolved: &Resolved,
+    cases: &[PathBuf],
+    extent: Extent,
+    from: Option<&str>,
+) -> Result<()> {
+    let label = from.unwrap_or(STANDARD);
+    let options = start(resolved, label)?;
     let mut broken = Vec::new();
     let mut whole = BTreeSet::new();
     if extent != Extent::Undo {
@@ -550,7 +604,8 @@ pub fn check(corpus: &Path, resolved: &Resolved, cases: &[PathBuf], extent: Exte
         let mut case = Case {
             name: name(path)?,
             resolved,
-            start: resolved.options,
+            from: label,
+            start: options,
             engine: Slicer::with_cache_budget(CACHE_BYTES),
             broken: Vec::new(),
             whole: BTreeSet::new(),
@@ -562,11 +617,11 @@ pub fn check(corpus: &Path, resolved: &Resolved, cases: &[PathBuf], extent: Exte
             continue;
         }
         let start = Instant::now();
-        let first = Trace::of(slice(&case.engine, &plate, resolved, &resolved.options)?);
+        let first = Trace::of(slice(&case.engine, &plate, resolved, &options)?);
         let (stages, time) = (first.stages.len(), start.elapsed().as_millis());
         println!("{} · {stages} stage runs · {time} ms cold", case.name);
         if extent == Extent::EverySetting {
-            case.every_setting(&plate)?;
+            case.every_setting(&plate, from)?;
         } else {
             case.repeat(corpus, &plate, &first)?;
             case.settings(&plate, &first)?;

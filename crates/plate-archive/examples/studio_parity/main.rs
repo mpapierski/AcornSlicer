@@ -3,7 +3,7 @@
 //! Studio's, byte for byte. See `docs/studio-parity.md`.
 //!
 //! `studio_parity CORPUS [--only a,b] [--write DIR]`
-//! `studio_parity CORPUS --architecture [--every-setting | --undo] [--only a,b]`
+//! `studio_parity CORPUS --architecture [--every-setting | --undo] [--from START] [--only a,b]`
 //! `studio_parity [CORPUS] --settings STUDIO [--parts a,b|all [--spread] | --plates FILE]
 //! [--edits FILE] [--only a,b] [--share I/N] [--explore] [--refused N] [--private] [--write DIR]`
 //!
@@ -214,8 +214,8 @@ fn compare(resolved: &Resolved, case: &Path, write: Option<&Path>) -> Result<Opt
 }
 
 /// What another process compares with its own result.
-fn digest(corpus: &Path, name: &str) -> Result<()> {
-    println!("{}", architecture::digest(&stock()?, &corpus.join("cases").join(name))?);
+fn digest(corpus: &Path, name: &str, from: Option<&str>) -> Result<()> {
+    println!("{}", architecture::digest(&stock()?, &corpus.join("cases").join(name), from)?);
     Ok(())
 }
 
@@ -234,13 +234,15 @@ fn main() -> Result<()> {
     let (mut studio, mut parts, mut plates, mut edits) = (None, None, None, None);
     let (mut spread, mut share, mut private) = (false, None, false);
     let (mut explore, mut refused) = (false, None);
+    let (mut other, mut from) = (None, None);
     while let Some(flag) = args.next() {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--architecture" => architecture = true,
             "--every-setting" => extent = architecture::Extent::EverySetting,
             "--undo" => extent = architecture::Extent::Undo,
-            "--digest" => return digest(&needed()?, &value()?),
+            "--from" => from = Some(value()?),
+            "--digest" => other = Some(value()?),
             "--settings" => studio = Some(PathBuf::from(value()?)),
             "--parts" => parts = Some(value()?),
             "--plates" => plates = Some(PathBuf::from(value()?)),
@@ -279,13 +281,17 @@ fn main() -> Result<()> {
         return sweep.run();
     }
     let corpus = needed()?;
+    let from = from.as_deref();
+    if let Some(name) = other {
+        return digest(&corpus, &name, from);
+    }
     let wanted = |name: &str| only.as_ref().is_none_or(|list| list.split(',').any(|w| name.contains(w)));
     let entries = fs::read_dir(corpus.join("cases")).map_err(|e| e.to_string())?;
     let mut cases: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
     cases.retain(|case| case.file_name().and_then(|n| n.to_str()).is_some_and(wanted));
     cases.sort();
     if architecture {
-        return architecture::check(&corpus, &stock()?, &cases, extent);
+        return architecture::check(&corpus, &stock()?, &cases, extent, from);
     }
     let resolved = settings()?;
     let next = AtomicUsize::new(0);
