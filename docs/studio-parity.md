@@ -476,9 +476,9 @@ listings. It fails if one of these does not hold:
 - Undoing an edit of a speed also recomputes nothing with the cache of the app, 384 MiB.
   For each part the tool prints how much the slices before and after the edit need, and
   how much ran again. Three parts are too large, and `TOO_LARGE` in `architecture.rs`
-  names them: `held-out-torture` needs 567 MiB, `reserve-cap` 432 and
-  `development-gear` 408. The tool fails if the undo runs anything for another part, or if
-  one of the three fits. The largest part that fits needs 301 MiB. If a part outgrows the
+  names them: `held-out-torture` needs 560 MiB, `reserve-cap` 442 and
+  `development-gear` 414. The tool fails if the undo runs anything for another part, or if
+  one of the three fits. The largest part that fits needs 315 MiB. If a part outgrows the
   cache, make `Stage::bytes()` smaller or the cache larger, and leave the list as it is.
 - The move runs none of the stages that make the paths of a part.
 - A stage only runs after an edit if something before it gave another output,
@@ -535,12 +535,11 @@ Edits of line widths are not part of this. A layer reads its widths before it
 is known whether they make a difference.
 
 All of it holds for the 107 parts. In the median an edit of a speed, an
-acceleration, a retraction or the seam costs {{GRAPH_SPEED_EDITS}} of the work of a cold
-slice, and one of infill, walls or shells up to {{GRAPH_SHELL_EDITS}}, each
-{{GRAPH_EDIT_TIME}}. Four top layers in place of five cost nothing, as their thickness asks
-for five anyway. The move costs {{GRAPH_MOVE}} and the box in the mesh {{GRAPH_MESH}}. The
-tool gives the cache 3 GiB, so that it holds two edits of the largest part. Only the undo
-with the cache of the app has less.
+acceleration, a retraction or the seam costs 3 to 13% of the work of a cold
+slice, and one of infill, walls, shells or bridges up to 28%, each 0.1 to 0.4 s. Four top
+layers in place of five cost nothing, as their thickness asks for five anyway. The move
+costs 12% and the box in the mesh 68%. The tool gives the cache 3 GiB, so that it holds
+two edits of the largest part. Only the undo with the cache of the app has less.
 
 With `--every-setting` the tool changes each number among the settings instead,
 to another value and to zero. It starts from 20 configurations:
