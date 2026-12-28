@@ -102,10 +102,9 @@ for the seam up to kilometres away, and on a Mac keeps the low 32 bits of the pl
 With these, our program and this Studio are equal on Linux wherever they are on a
 Mac: for all parts, settings and plates that
 [we compare](../../../docs/studio-parity.md#state). A sine of the C library can
-still differ in the last bit from Apple's, as in the angle of an arc, but none of
-that has shown in a listing. The checks on GitHub fail for any difference. If only a
-last digit differs there, compare the same print on a Mac, where the references
-come from.
+still differ in the last bit from Apple's, as in the angle of an arc. So a listing
+from Linux can have another last digit than one from a Mac, as five parts of the
+corpus do. Always compare both programs on the same machine.
 
 ## Run
 

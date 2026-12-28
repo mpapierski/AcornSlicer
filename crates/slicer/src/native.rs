@@ -71,8 +71,8 @@ impl Obstacle {
     }
 }
 
-/// The first setting that keeps an object from Studio's algorithms: they cover the settings of
-/// its standard profiles.
+/// The first setting that keeps an object from Studio's algorithms, because Studio has nothing like
+/// it. See "Options of our own" in `docs/studio-ledger.md`.
 fn unsupported(p: &Planning, strength: &Strength) -> Option<&'static str> {
     [
         (p.routing != crate::Routing::Studio, "Path order is not Studio"),

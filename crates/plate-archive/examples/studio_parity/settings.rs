@@ -53,7 +53,7 @@ const MODELS: &str = include_str!("models.txt");
 const REFERENCES_ARE_FROM_HERE: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
 /// The one public part where that shows, so that the reference recorded on a Mac is another one.
 const OTHER_SINE: &str = "held-out-spacer";
-/// Options that Studio does not have, or that keep our own algorithms: see "Not ported" in
+/// Options that Studio does not have, or that keep our own algorithms: see "Options of our own" in
 /// `docs/studio-ledger.md`. All other ones need an edit in `settings.txt`.
 const OWN: [&str; 16] = [
     "ApproachLift",
