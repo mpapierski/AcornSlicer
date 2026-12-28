@@ -8,7 +8,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 /// `BRIDGE_EXTRA_SPACING`.
-const BRIDGE_EXTRA_SPACING: f32 = 0.05;
+const BRIDGE_EXTRA_SPACING: f64 = 0.05;
 
 /// Millimetres, in the single precision that Studio keeps.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -61,7 +61,7 @@ impl Flow {
 
     /// `Flow::bridging_flow()`.
     pub fn bridging(diameter: f32, nozzle: f32) -> Self {
-        let spacing = diameter + BRIDGE_EXTRA_SPACING;
+        let spacing = (f64::from(diameter) + BRIDGE_EXTRA_SPACING) as f32;
         Self { width: diameter, height: diameter, spacing, nozzle, bridge: true }
     }
 
@@ -177,5 +177,13 @@ mod tests {
         let thread = Flow::bridging(0.4, 0.4);
         let thinner = thread.with_spacing(0.4).unwrap();
         assert_eq!(thinner.width, thinner.height);
+    }
+
+    /// Studio adds the gap in double precision. A sum in single precision is one step higher here,
+    /// which changes the last digit of some extrusions.
+    #[test]
+    fn the_distance_of_threads_is_rounded_once() {
+        let of_flow = |ratio: f64| Flow::bridging(ratio.sqrt() as f32 * 0.2, 0.2).spacing;
+        assert_eq!([0.12, 0.13, 0.137].map(of_flow), [0.11928203, 0.12211103, 0.12402702]);
     }
 }
