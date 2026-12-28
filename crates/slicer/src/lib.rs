@@ -199,6 +199,7 @@ pub struct Overrides {
     pub monotonic_sub_top: Option<bool>,
     pub only_one_wall_first_layer: Option<bool>,
     pub detect_thin_wall: Option<bool>,
+    pub detect_overhang_wall: Option<bool>,
     pub filter_out_gap_fill_um: Option<u32>,
     pub seam: Option<Seam>,
     pub seam_placement_away_from_overhangs: Option<bool>,
@@ -221,6 +222,9 @@ impl Overrides {
             }
             if let Some(thin) = self.detect_thin_wall {
                 classic.detect_thin_wall = thin;
+            }
+            if let Some(overhangs) = self.detect_overhang_wall {
+                classic.detect_overhang_wall = overhangs;
             }
             if let Some(min) = self.filter_out_gap_fill_um {
                 classic.filter_out_gap_fill_um = min;
@@ -280,6 +284,9 @@ impl Overrides {
                 self.only_one_wall_first_layer = classic.map(|c| c.only_one_wall_first_layer);
             }
             OptionKey::ThinWalls => self.detect_thin_wall = classic.map(|c| c.detect_thin_wall),
+            OptionKey::OverhangWalls => {
+                self.detect_overhang_wall = classic.map(|c| c.detect_overhang_wall);
+            }
             OptionKey::GapFilter => {
                 self.filter_out_gap_fill_um = classic.map(|c| c.filter_out_gap_fill_um);
             }

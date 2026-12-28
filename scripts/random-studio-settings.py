@@ -66,6 +66,7 @@ SETTINGS = {
     ("GapSpeed", "gap_infill_speed"): number(0, 250),
     ("GapFilter", "filter_out_gap_fill"): number(0, 5, 1),
     ("ThinWalls", "detect_thin_wall"): one_of("1"),
+    ("OverhangWalls", "detect_overhang_wall"): one_of("0"),
     ("SingleTopWall", "top_one_wall_type"): one_of(("0", "not apply"), ("2", "topmost")),
     ("SingleFirstWall", "only_one_wall_first_layer"): one_of("1"),
     ("TopAreaThreshold", "top_area_threshold"): number(0, 500, unit="%"),

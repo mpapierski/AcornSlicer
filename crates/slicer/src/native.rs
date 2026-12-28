@@ -91,7 +91,7 @@ fn unsupported(p: &Planning, strength: &Strength) -> Option<&'static str> {
         (bridges.flow_permille != 1000, "Bridge flow is not 1"),
         (bridges.thick_external, "The process has thick bridges"),
         (p.surfaces.is_none(), "The process has no skin patterns"),
-        (!p.classic.is_some_and(|c| c.detect_overhang_wall), "The process does not detect overhang walls"),
+        (p.classic.is_none(), "The process has no Classic walls"),
         (p.section_xy != crate::SectionXY::Centered, "The process cuts from the mesh origin"),
     ]
     .into_iter()

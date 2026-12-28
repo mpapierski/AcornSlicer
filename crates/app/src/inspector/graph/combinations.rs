@@ -96,7 +96,7 @@ fn inspect(before: &Report, now: &Report, what: &str) {
     }
 }
 
-const NUMBERS: [(OptionKey, &[f32]); 27] = {
+const NUMBERS: [(OptionKey, &[f32]); 28] = {
     use OptionKey::*;
     [
         (Walls, &[0., 1., 2., 3.]),
@@ -113,6 +113,7 @@ const NUMBERS: [(OptionKey, &[f32]); 27] = {
         (SingleTopWall, &[0., 1., 2.]),
         (SingleFirstWall, &[0., 1.]),
         (ThinWalls, &[0., 1.]),
+        (OverhangWalls, &[0., 1.]),
         (GapFilter, &[0., 2.]),
         (SliceClosingRadius, &[0., 0.049]),
         (WallResolution, &[0., 0.012]),

@@ -725,6 +725,7 @@ impl Slicer {
                 OptionKey::MonotonicTop => local.top_pattern = None,
                 OptionKey::TopAreaThreshold => local.top_area_threshold_percent = None,
                 OptionKey::ThinWalls => local.detect_thin_wall = None,
+                OptionKey::OverhangWalls => local.detect_overhang_wall = None,
                 OptionKey::GapFilter => local.filter_out_gap_fill_um = None,
                 OptionKey::InfillConnectionLength => local.infill_connections = None,
                 OptionKey::WallSeam => local.seam = None,
@@ -1501,6 +1502,7 @@ impl Slicer {
             if matches!(
                 key,
                 OptionKey::ThinWalls
+                    | OptionKey::OverhangWalls
                     | OptionKey::GapFilter
                     | OptionKey::GapSpeed
                     | OptionKey::SingleTopWall
@@ -1557,6 +1559,7 @@ impl Slicer {
                     OptionKey::MonotonicTop => o.top_pattern.is_some(),
                     OptionKey::TopAreaThreshold => o.top_area_threshold_percent.is_some(),
                     OptionKey::ThinWalls => o.detect_thin_wall.is_some(),
+                    OptionKey::OverhangWalls => o.detect_overhang_wall.is_some(),
                     OptionKey::GapFilter => o.filter_out_gap_fill_um.is_some(),
                     OptionKey::InfillConnectionLength => o.infill_connections.is_some(),
                     OptionKey::WallSeam => o.seam.is_some(),

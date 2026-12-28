@@ -18,8 +18,8 @@ const PART_OF_THE_WORK: [(&str, &[OptionKey]); 16] = [
     (
         "Classic walls",
         &[
-            Walls, SingleFirstWall, SingleTopWall, GapSpeed, OverhangWallSpeed, Infill,
-            WallResolution,
+            Walls, SingleFirstWall, SingleTopWall, GapSpeed, OverhangWalls, OverhangWallSpeed,
+            Infill, WallResolution,
         ],
     ),
     ("Islands without walls", &[WallResolution]),

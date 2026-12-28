@@ -136,6 +136,13 @@ GapSpeed=30 | gap_infill_speed=30
 GapSpeed=0 | gap_infill_speed=0
 GapFilter=2 | filter_out_gap_fill=2
 ThinWalls=1 | detect_thin_wall=1
+OverhangWalls=0 | detect_overhang_wall=0
+OverhangWalls=0, OverhangWallSpeed=0 | detect_overhang_wall=0, enable_overhang_speed=0
+OverhangWalls=0, SmallLoopRadius=8, WallSpeed=90 | detect_overhang_wall=0, small_perimeter_threshold=8, outer_wall_speed=90
+OverhangWalls=0, ThinWalls=1, MaxFlow=4 | detect_overhang_wall=0, detect_thin_wall=1, filament_max_volumetric_speed=4
+OverhangWalls=0, SingleTopWall=0 | detect_overhang_wall=0, top_one_wall_type=not apply
+OverhangWalls=0, Walls=1 | detect_overhang_wall=0, wall_loops=1
+OverhangWalls=0, SliceClosingRadius=0, WallResolution=0 | detect_overhang_wall=0, slice_closing_radius=0, resolution=0
 SingleTopWall=0 | top_one_wall_type=not apply
 SingleTopWall=2 | top_one_wall_type=topmost
 TopAreaThreshold=0 | top_area_threshold=0%

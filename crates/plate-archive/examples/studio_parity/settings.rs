@@ -94,12 +94,11 @@ const DECODER: &str = include_str!("../../../profiles/src/import/decode.rs");
 /// Has the names of the templates that we print.
 const TEMPLATES: &str = include_str!("../../../slicer/src/procedures/composition.rs");
 /// Settings that the import reads and nothing here varies.
-const FIXED: [&str; 39] = [
+const FIXED: [&str; 38] = [
     // With another value the import names it, we do not take Studio's algorithms, or refuse to print.
     "bridge_angle",
     "bridge_flow",
     "detect_floating_vertical_shell",
-    "detect_overhang_wall",
     "ensure_vertical_shell_thickness",
     "gcode_flavor",
     "thick_bridges",

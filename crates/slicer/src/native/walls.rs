@@ -361,6 +361,8 @@ pub(crate) struct WallBranch {
     pub inside: LayerPort<Inside>,
     /// Loops with their arcs.
     pub loops: LayerPort<Collections>,
+    /// Whether the loops change their speed gradually where the support from below changes.
+    pub eased: bool,
     pub stages: Vec<StageView>,
 }
 
@@ -446,18 +448,27 @@ impl Outline<'_> {
         };
         let on_bed = if classic.only_one_wall_first_layer { " · one on the bed" } else { "" };
         let told = if several { format!("{on_top}{on_bed}") } else { String::new() };
-        let below = around.derive("Islands below", |near| island(near, -1));
+        // Tops look for bridges, too.
+        let detect_overhangs = classic.detect_overhang_wall;
+        let below = if detect_overhangs || opens {
+            around.derive("Islands below", |near| island(near, -1))
+        } else {
+            around.derive("No islands below", |_| None)
+        };
         let perimeters = outer.zip(&below).zip(&flows.zip(&single)).map(Generate {
             walls: strength.walls.into(),
-            detect_overhangs: classic.detect_overhang_wall,
-            overhang_speeds: speed.overhang_wall_mm_s.is_some(),
+            detect_overhangs,
+            overhang_speeds: detect_overhangs && speed.overhang_wall_mm_s.is_some(),
             gap_fill: speed.gap_mm_s > Speed::ZERO,
             sparse_infill: strength.density > Density::NONE,
             resolution_um,
             single: Told(told),
         });
         reads.lines(&perimeters.node, shape, |first| {
-            let mut keys = vec![Walls, GapSpeed, OverhangWallSpeed, WallResolution, Infill];
+            let mut keys = vec![Walls, GapSpeed, OverhangWalls, WallResolution, Infill];
+            if detect_overhangs {
+                keys.push(OverhangWallSpeed);
+            }
             if several {
                 keys.push(SingleTopWall);
             }
@@ -543,6 +554,7 @@ impl WallBranch {
             gaps: insides.select("Gap fill", |p| &p.gaps),
             inside: insides.select("Fill area", |p| &p.inside),
             loops: paths,
+            eased: walled && classic.detect_overhang_wall,
             stages,
         }
     }

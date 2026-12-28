@@ -86,6 +86,7 @@ pub enum OptionKey {
     GapSpeed,
     GapFilter,
     ThinWalls,
+    OverhangWalls,
     SingleTopWall,
     TopAreaThreshold,
     MinimumSparseArea,
@@ -163,7 +164,7 @@ fn own(speed: OwnSpeed) -> f32 {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 107] = [
+    pub const ALL: [OptionKey; 108] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -222,6 +223,7 @@ impl OptionKey {
         Self::GapSpeed,
         Self::GapFilter,
         Self::ThinWalls,
+        Self::OverhangWalls,
         Self::SingleTopWall,
         Self::TopAreaThreshold,
         Self::MinimumSparseArea,
@@ -356,6 +358,9 @@ impl OptionKey {
             }
             Self::ThinWalls => {
                 u8::from(o.planning.classic.is_some_and(|s| s.detect_thin_wall)) as f32
+            }
+            Self::OverhangWalls => {
+                u8::from(o.planning.classic.is_some_and(|s| s.detect_overhang_wall)) as f32
             }
             Self::SingleTopWall => match o.planning.classic.unwrap_or_default().top_one_wall {
                 crate::TopOneWall::Off => 0.,
@@ -577,6 +582,9 @@ impl OptionKey {
             }
             Self::ThinWalls => {
                 o.planning.classic.get_or_insert_default().detect_thin_wall = v != 0.
+            }
+            Self::OverhangWalls => {
+                o.planning.classic.get_or_insert_default().detect_overhang_wall = v != 0.
             }
             Self::SingleTopWall => {
                 o.planning.classic.get_or_insert_default().top_one_wall = match v.round() as u8 {

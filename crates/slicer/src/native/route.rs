@@ -110,6 +110,8 @@ struct Contents {
     walls: Artifact<Collections>,
     fills: Artifact<Collections>,
     starts: Artifact<Starts>,
+    /// `detect_overhang_wall`: whether its loops speed up gradually.
+    eased: bool,
 }
 
 impl Contents {
@@ -135,13 +137,14 @@ type Paths = (Artifact<Shapes>, Artifact<Walls>);
 impl Unordered {
     fn all(
         objects: &[Artifact<Paths>],
+        eased: &[bool],
         placements: &[Placement],
         brims: &Artifact<Brims>,
     ) -> Vec<Artifact<Self>> {
         let count = objects.iter().map(|o| o.0.0.schedule().ids().end).max().unwrap_or(0);
         let layer = |layer: usize| {
             let id = LayerId(layer);
-            let of_object = |(object, &placement): (&Artifact<Paths>, &Placement)| {
+            let of_object = |((object, &eased), &placement): ((&Artifact<Paths>, &bool), &Placement)| {
                 let ((islands, fills), (walls, starts)) = (&*object.0, &*object.1);
                 Some(Contents {
                     placement,
@@ -149,11 +152,12 @@ impl Unordered {
                     walls: walls.at(id)?.clone(),
                     fills: fills.at(id)?.clone(),
                     starts: starts.at(id)?.clone(),
+                    eased,
                 })
             };
             Artifact::new(Self {
                 brims: (layer == 0).then(|| brims.clone()),
-                objects: objects.iter().zip(placements).map(of_object).collect(),
+                objects: objects.iter().zip(eased).zip(placements).map(of_object).collect(),
             })
         };
         (0..count).map(layer).collect()
@@ -309,8 +313,8 @@ struct Print {
     wipe_um: Option<u32>,
     /// It retracts, and so wipes, for each new layer. Else only for the scan of the first layer.
     each_layer: bool,
-    /// Loops are cut where these make them speed up gradually. A wipe goes back over the cuts,
-    /// and what comes next starts from its end. None cuts no loops.
+    /// Loops are cut where these make them speed up gradually, if their object wants that. A wipe
+    /// goes back over the cuts, and what comes next starts from its end. None cuts no loops.
     speeds: Option<WallSpeeds>,
 }
 
@@ -336,7 +340,7 @@ impl Stage for Print {
         let units = |um: u32| studio::scale(f64::from(um) / 1000.);
         let gap = units(self.nozzle_um) * (f64::from(self.seam_gap_um) / f64::from(self.nozzle_um));
         let on_bed = layer.brims.is_some();
-        let loops = Loops { clockwise: self.clockwise, gap, smooth: self.speeds.as_ref(), on_bed };
+        let loops = Loops { clockwise: self.clockwise, gap, smooth: None, on_bed };
         let Left { mut head, mut origin, mut started, mut above_bed } = Left::clone(left);
         let mut printed = Vec::with_capacity(layer.objects.len());
         for (slot, object) in layer.objects.iter().enumerate() {
@@ -375,8 +379,9 @@ impl Stage for Print {
                 walls: &object.walls.0,
                 fills: &object.fills.0,
             };
+            let walls = Loops { smooth: self.speeds.as_ref().filter(|_| object.eased), ..loops };
             for island in order::islands(&input) {
-                own.extend(order::island(&mut head, island, loops, |l, at| object.starts.place(l, at)));
+                own.extend(order::island(&mut head, island, walls, |l, at| object.starts.place(l, at)));
             }
             strokes[slot] = Some(Artifact::new(Strokes { strokes: own }));
         }
@@ -413,7 +418,9 @@ impl RouteBranch {
         let each_layer = planning.machine.retraction.on_layer_change;
         let wipes = planning.wipe.enabled && (each_layer || planning.scans_first_layer());
         let speed = &planning.machine.speed;
-        let eased = speed.smooth_coefficient_milli > 0;
+        let smooth = speed.smooth_coefficient_milli > 0;
+        let of_objects: Vec<_> = objects.iter().map(|o| smooth && o.walls.eased).collect();
+        let eased = of_objects.contains(&true);
         let start = Left {
             head: Head::new(Point::default()),
             origin: Point::default(),
@@ -422,8 +429,8 @@ impl RouteBranch {
         };
         let layers = Port::gather(objects.iter().map(contents).collect())
             .zip(&placements.zip(brims))
-            .derive("Paths of each layer", |(objects, on_plate)| {
-                Unordered::all(objects, &on_plate.0, &on_plate.1)
+            .derive("Paths of each layer", move |(objects, on_plate)| {
+                Unordered::all(objects, &of_objects, &on_plate.0, &on_plate.1)
             })
             .scan_items(
                 start,
@@ -443,6 +450,9 @@ impl RouteBranch {
         }
         if objects.iter().any(|object| object.seams.nearest) {
             keys.push(WallSeam);
+        }
+        if smooth {
+            keys.extend([Walls, OverhangWalls]);
         }
         if eased {
             keys.extend([

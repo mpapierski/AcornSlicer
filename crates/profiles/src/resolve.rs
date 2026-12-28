@@ -512,6 +512,7 @@ impl Registry {
                 | GapSpeed
                 | GapFilter
                 | ThinWalls
+                | OverhangWalls
                 | SingleTopWall
                 | TopAreaThreshold
                 | MinimumSparseArea

@@ -873,6 +873,7 @@ impl Reader<'_> {
             (GapSpeed, "gap_infill_speed"),
             (GapFilter, "filter_out_gap_fill"),
             (ThinWalls, "detect_thin_wall"),
+            (OverhangWalls, "detect_overhang_wall"),
             (SingleTopWall, "top_one_wall_type"),
             (TopAreaThreshold, "top_area_threshold"),
             (MonotonicBottom, "bottom_surface_pattern"),

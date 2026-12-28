@@ -443,6 +443,11 @@ fn an_edit_without_walls_equals_a_cold_slice() {
 }
 
 #[test]
+fn an_edit_of_walls_that_ignore_overhangs_equals_a_cold_slice() {
+    edit_every_setting(&[(OptionKey::OverhangWalls, 0.)]);
+}
+
+#[test]
 fn an_edit_of_the_finest_slices_equals_a_cold_slice() {
     edit_every_setting(&[(OptionKey::SliceClosingRadius, 0.), (OptionKey::WallResolution, 0.)]);
 }

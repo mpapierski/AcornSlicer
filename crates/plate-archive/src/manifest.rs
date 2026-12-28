@@ -210,6 +210,7 @@ pub(super) fn parts(
         "gap_infill_speed":p.machine.speed.gap_mm_s.to_string(),
         "filter_out_gap_fill":mm(p.classic.unwrap_or_default().filter_out_gap_fill_um).to_string(),
         "detect_thin_wall":if p.classic.is_some_and(|s|s.detect_thin_wall) {"1"} else {"0"},
+        "detect_overhang_wall":if p.classic.is_some_and(|s|s.detect_overhang_wall) {"1"} else {"0"},
         "wall_loops":o.strength.walls.to_string(),"top_shell_layers":o.strength.top_layers.to_string(),
         "bottom_shell_layers":o.strength.bottom_layers.to_string(),
         "sparse_infill_density":format!("{}%",o.strength.density.percent()),"sparse_infill_pattern":pattern,"infill_direction":degrees.to_string(),

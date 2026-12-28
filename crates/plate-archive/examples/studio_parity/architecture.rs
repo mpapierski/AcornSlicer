@@ -82,7 +82,7 @@ const EDITS: [(OptionKey, f32); 24] = [
 ];
 
 /// Configurations that `--every-setting` starts from, as edits of the standard one.
-const STARTS: [(&str, &[(OptionKey, f32)]); 13] = [
+const STARTS: [(&str, &[(OptionKey, f32)]); 14] = [
     ("Standard", &[]),
     ("No infill", &[(OptionKey::Infill, 0.)]),
     ("Gyroids", &[(OptionKey::SparsePattern, 2.)]),
@@ -90,6 +90,7 @@ const STARTS: [(&str, &[(OptionKey, f32)]); 13] = [
     ("No top layers", &[(OptionKey::TopLayers, 0.)]),
     ("No hops", &[(OptionKey::HopHeight, 0.)]),
     ("No walls", &[(OptionKey::Walls, 0.)]),
+    ("Walls that ignore overhangs", &[(OptionKey::OverhangWalls, 0.)]),
     ("Slices with every corner", &[(OptionKey::SliceClosingRadius, 0.), (OptionKey::WallResolution, 0.)]),
     ("No default acceleration", &[(OptionKey::DefaultAccel, 0.)]),
     ("Seams near the nozzle", &[(OptionKey::WallSeam, 1.), (OptionKey::SeamsAvoidOverhangs, 1.)]),

@@ -125,6 +125,42 @@ fn a_part_without_walls_has_infill_up_to_its_edge() {
     assert!(bare.iter().any(|kind| kind.is_fill()));
 }
 
+/// `detect_overhang_wall`
+#[test]
+fn walls_can_ignore_what_they_hang_over() {
+    let plate = blocks(&[[[0.; 3], [12., 9., 2.]], [[0., 0., 2.], [13., 9., 4.]]]);
+    let hanging = |detect_overhang_wall| {
+        let mut planning = x1_carbon();
+        planning.classic.as_mut().unwrap().detect_overhang_wall = detect_overhang_wall;
+        let kinds = paths(&plate, standard(), planning);
+        kinds.into_iter().filter(|kind| matches!(kind, MoveKind::OverhangWall { .. })).count()
+    };
+    assert!(hanging(true) > 0);
+    assert_eq!(hanging(false), 0);
+}
+
+/// Each object has its own, also for loops that are cut to speed up gradually.
+#[test]
+fn one_of_two_parts_can_ignore_overhangs() {
+    let mut plate = blocks(&[[[0.; 3], [12., 9., 2.]], [[0., 0., 2.], [12.2, 9., 4.]]]);
+    let first = plate.objects()[0].id;
+    let second = plate.duplicate(first).unwrap();
+    let engine = Slicer::default();
+    let walls = |ignoring: &[mesh::ObjectId]| {
+        let off = Overrides { detect_overhang_wall: Some(false), ..Default::default() };
+        let local = ignoring.iter().map(|&id| (id, off)).collect();
+        let plan = engine.plan_with(&plate, SliceSettings::default(), standard(), &local, x1_carbon());
+        let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
+        let print = r.run.output(&r.plan.print).unwrap();
+        let of = |id| print.moves.iter().filter(|m| m.object == id && m.kind.is_wall()).count();
+        [first, second].map(of)
+    };
+    let ([a, b], [c, d]) = (walls(&[]), walls(&[first, second]));
+    assert!(a > c && b > d, "{a} {b} {c} {d}");
+    assert_eq!(walls(&[second]), [a, d]);
+    assert_eq!(walls(&[first]), [c, b]);
+}
+
 #[test]
 fn density_changes_only_what_reads_it() {
     let engine = Slicer::default();

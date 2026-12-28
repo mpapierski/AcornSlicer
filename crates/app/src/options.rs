@@ -155,6 +155,7 @@ impl OptionEditor for OptionKey {
             Self::MinimumSparseArea => field("Minimum sparse area", "mm²", 1., 0., 1000., 3),
             Self::TopAreaThreshold => field("Top area threshold", "%", 10., 0., 500., 0),
             Self::ThinWalls => field("Detect thin walls (0 = off)", "", 1., 0., 1., 0),
+            Self::OverhangWalls => field("Detect overhang walls (0 = off)", "", 1., 0., 1., 0),
             Self::InfillSpeed => field("Sparse infill", "mm/s", 5.0, 1.0, 1000.0, 0),
             Self::BridgeAngle => field("Bridge angle (0 = auto)", "°", 1., 0., 180., 0),
             Self::BridgeFlow => field("Bridge flow", "×", 0.01, 0.1, 2., 3),
@@ -251,6 +252,7 @@ impl OptionEditor for OptionKey {
             Self::ApproachLift | Self::StartupPrime | Self::ParkLift => OptionGroup::Lifecycle,
             Self::InfillConnectionLength
             | Self::ThinWalls
+            | Self::OverhangWalls
             | Self::SingleTopWall
             | Self::SingleFirstWall
             | Self::TopAreaThreshold

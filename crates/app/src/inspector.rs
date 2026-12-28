@@ -2047,6 +2047,7 @@ fn setting_sources(
                 b.overrides.top_area_threshold_percent.is_some()
             }
             profiles::OptionKey::ThinWalls => b.overrides.detect_thin_wall.is_some(),
+            profiles::OptionKey::OverhangWalls => b.overrides.detect_overhang_wall.is_some(),
             profiles::OptionKey::GapFilter => b.overrides.filter_out_gap_fill_um.is_some(),
             profiles::OptionKey::SparsePattern => b.overrides.sparse_pattern.is_some(),
             profiles::OptionKey::InfillDirection => b.overrides.infill_degrees.is_some(),

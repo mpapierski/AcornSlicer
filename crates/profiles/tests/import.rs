@@ -990,16 +990,22 @@ fn speed_of_supports_has_the_default_of_studio() {
 /// These have ports, and their defaults where a process leaves them open.
 #[test]
 fn walls_follow_the_process() {
-    for (process, expected) in [
-        (json!({}), (2, 49, 10)),
-        (json!({"wall_loops":"0","slice_closing_radius":"0","resolution":"0"}), (0, 0, 0)),
-        (json!({"resolution":"0.001"}), (2, 49, 1)),
+    for (process, expected, origin) in [
+        (json!({}), (2, 49, 10, true), "Slicer default"),
+        (
+            json!({"wall_loops":"0","slice_closing_radius":"0","resolution":"0","detect_overhang_wall":"0"}),
+            (0, 0, 0, false),
+            "process",
+        ),
+        (json!({"detect_overhang_wall":"1","resolution":"0.001"}), (2, 49, 1, true), "process"),
     ] {
         let (r, a) = studio(json!({}), process, json!({}));
         assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
         let (walls, p) = (a.options.strength.walls, a.options.planning);
-        let of = (walls, p.slice_closing_radius_um, p.wall_resolution.max_deviation_um);
+        let detect = p.classic.unwrap().detect_overhang_wall;
+        let of = (walls, p.slice_closing_radius_um, p.wall_resolution.max_deviation_um, detect);
         assert_eq!(of, expected);
+        assert_eq!(&*a.origins[&OptionKey::OverhangWalls], origin);
     }
 }
 
