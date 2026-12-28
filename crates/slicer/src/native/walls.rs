@@ -340,7 +340,7 @@ impl WallBranch {
         use OptionKey::*;
         let around = slices.outlines.window(-1..=1, Boundary::Empty).expect("fixed window");
         let speed = planning.machine.speed;
-        let resolution_um = planning.wall_resolution.max_deviation_um;
+        let resolution_um = super::resolution_um(planning);
         let classic = planning.classic.expect("supported settings have Classic walls");
         let shape = planning.bead_shape;
         let own = [LineRole::Outer, LineRole::Inner];

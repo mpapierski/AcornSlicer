@@ -1112,7 +1112,8 @@ impl Reader<'_> {
         p.slice_closing_radius_um = self
             .number("slice_closing_radius", 0, 1000.)?
             .unwrap_or(if studio { 49 } else { 0 });
-        p.wall_resolution.max_deviation_um = self.number("resolution", 0, 1000.)?.unwrap_or(0);
+        p.wall_resolution.max_deviation_um =
+            self.number("resolution", 0, 1000.)?.unwrap_or(if studio { 10 } else { 0 });
         p.widths = LineWidths {
             base_um: line_width.unwrap_or(if self.vendor == "Bambulab" { 400 } else { STANDARD_WIDTH_UM }),
             first_um,

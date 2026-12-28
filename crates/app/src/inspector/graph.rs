@@ -547,7 +547,7 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         (Cooling, 1, 11 + shift),
         (Job, 1, 12 + shift),
     ];
-    if r.plan.planning.wall_resolution.max_deviation_um > 0 {
+    if r.plan.planning.wall_resolution.max_deviation_um > 0 || b.is_native() {
         for (key, col, row) in &mut cards {
             match *key {
                 Geometry(Walls) => *row = 2,

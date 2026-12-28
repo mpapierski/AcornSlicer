@@ -12,7 +12,7 @@ const DECIDE_LATE: [&str; 5] =
 /// Settings that take part in the work of a stage on every layer, or on those that it hands
 /// them to. That they made no difference shows in the result, not before.
 const PART_OF_THE_WORK: [(&str, &[OptionKey]); 15] = [
-    ("Slice closing", &[SliceClosingRadius]),
+    ("Slice closing", &[SliceClosingRadius, WallResolution]),
     ("Footprint", &[FirstLayerHeight, ElephantFoot]),
     ("External walls", &[ThinWalls, WallResolution]),
     (

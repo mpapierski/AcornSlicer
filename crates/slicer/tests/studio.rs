@@ -74,6 +74,45 @@ fn a_plan_uses_studio_for_every_object_or_for_none() {
     assert!(other.plan.branches[0].studio_stages.is_empty());
 }
 
+/// Blocks from one corner to another, as one part.
+fn blocks(corners: &[[[f32; 3]; 2]]) -> Plate {
+    let mut part = Mesh::default();
+    for &[from, to] in corners {
+        for &[a, b, c] in Mesh::cuboid(from, to).positions.as_chunks().0 {
+            part.push_triangle(a, b, c);
+        }
+    }
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("part", part).unwrap();
+    plate
+}
+
+/// The kinds of all paths that come after another kind of path or a travel.
+fn paths(plate: &Plate, strength: Strength, planning: Planning) -> Vec<MoveKind> {
+    let engine = Slicer::default();
+    let plan = plan_for_x1_carbon(&engine, plate, strength, 0.2, planning).with_replay();
+    let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
+    assert!(r.plan.branches[0].is_native());
+    assert_eq!(r.checks().unwrap().errors(), 0);
+    let print = r.run.output(&r.plan.print).unwrap();
+    let mut kinds: Vec<_> = print.moves.iter().map(|m| m.kind).collect();
+    kinds.dedup();
+    kinds.retain(|&kind| kind != MoveKind::Travel);
+    kinds
+}
+
+/// `slice_closing_radius`
+#[test]
+fn a_closing_radius_of_zero_keeps_narrow_gaps() {
+    let plate = blocks(&[[[0.; 3], [8., 9., 2.]], [[8.05, 0., 0.], [16., 9., 2.]]]);
+    let loops = |slice_closing_radius_um| {
+        let planning = Planning { slice_closing_radius_um, ..x1_carbon() };
+        let kinds = paths(&plate, standard(), planning);
+        kinds.into_iter().filter(|&kind| kind == MoveKind::Wall { depth: 0 }).count()
+    };
+    assert_eq!([loops(49), loops(0)], [10, 20]);
+}
+
 #[test]
 fn density_changes_only_what_reads_it() {
     let engine = Slicer::default();

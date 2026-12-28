@@ -28,7 +28,10 @@ impl Islands {
 /// `slice_mesh_ex()`: the material of the loops, closed and simplified.
 #[derive(Hash)]
 pub(crate) struct CloseCuts {
+    /// Of the gaps that it closes, zero for none.
     pub radius_um: u32,
+    /// Whether nearly straight corners go. Studio keeps them for its finest resolution.
+    pub simplify: bool,
     pub frame: SectionFrame,
 }
 
@@ -36,11 +39,12 @@ impl Stage for CloseCuts {
     type Input = (Artifact<Contours>, Artifact<CutDetails>);
     type Output = Islands;
     const NAME: &'static str = "Slice closing";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         format!(
-            "Nonzero winding · {} µm radius · 10 nm grid · simplify at 2.5 µm · centre offset {:?} ticks",
+            "Nonzero winding · {} µm radius · 10 nm grid · {} · centre offset {:?} ticks",
             self.radius_um,
+            if self.simplify { "simplify at 2.5 µm" } else { "every corner" },
             self.frame.origin()
         )
     }
@@ -56,7 +60,8 @@ impl Stage for CloseCuts {
             .collect::<Option<Vec<Polygon>>>()
             .ok_or("Mesh exceeds the polygon coordinate range")?;
         let radius = f64::from(self.radius_um) / 1000.;
-        Ok(Islands(slices::close_loops(&loops, radius as f32, 0.0025)))
+        let resolution = if self.simplify { 0.0025 } else { 0. };
+        Ok(Islands(slices::close_loops(&loops, radius as f32, resolution)))
     }
     fn bytes(out: &Islands) -> usize {
         out.bytes()

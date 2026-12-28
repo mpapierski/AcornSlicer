@@ -81,7 +81,13 @@ LineWidth=0.6, FirstWidth=0, FirstFillWidth=0 | line_width=0.6, initial_layer_li
 WallResolution=0.05 | resolution=0.05
 WallResolution=0.1 | resolution=0.1
 WallResolution=0.002 | resolution=0.002
+WallResolution=0 | resolution=0
+WallResolution=0.001 | resolution=0.001
+WallResolution=0.001, ThinWalls=1 | resolution=0.001, detect_thin_wall=1
 SliceClosingRadius=0.02 | slice_closing_radius=0.02
+SliceClosingRadius=0 | slice_closing_radius=0
+SliceClosingRadius=0, WallResolution=0 | slice_closing_radius=0, resolution=0
+SliceClosingRadius=0, ElephantFoot=0.3 | slice_closing_radius=0, elefant_foot_compensation=0.3
 MaxFlow=5 | filament_max_volumetric_speed=5
 Multiplier=1.05 | filament_flow_ratio=1.05
 Diameter=2.85 | filament_diameter=2.85

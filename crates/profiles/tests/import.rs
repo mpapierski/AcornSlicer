@@ -987,6 +987,22 @@ fn speed_of_supports_has_the_default_of_studio() {
     }
 }
 
+/// These have ports, and their defaults where a process leaves them open.
+#[test]
+fn slices_follow_the_process() {
+    for (process, expected) in [
+        (json!({}), (49, 10)),
+        (json!({"slice_closing_radius":"0","resolution":"0"}), (0, 0)),
+        (json!({"resolution":"0.001"}), (49, 1)),
+    ] {
+        let (r, a) = studio(json!({}), process, json!({}));
+        assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
+        let p = a.options.planning;
+        let of = (p.slice_closing_radius_um, p.wall_resolution.max_deviation_um);
+        assert_eq!(of, expected);
+    }
+}
+
 /// Studio has no gap to a raft if there is none to supports either, and can round it to layers.
 #[test]
 fn gap_to_a_raft_goes_by_that_to_supports_and_by_layers() {

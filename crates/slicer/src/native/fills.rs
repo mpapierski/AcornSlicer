@@ -415,7 +415,7 @@ impl FillBranch {
         let fills = groups.zip(&walls.gaps).zip(&phases.zip(&lower)).map(Fill(Told(fillers.turned())));
         fillers.bind_phase(&fills.node, reads);
         let paths =
-            fills.map(FitArcs { resolution_um: planning.wall_resolution.max_deviation_um });
+            fills.map(FitArcs { resolution_um: super::resolution_um(planning) });
         reads.bind(&paths.node, [OptionKey::WallResolution]);
         let stages = vec![
             StageView::layers(&groups),

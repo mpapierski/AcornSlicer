@@ -959,7 +959,8 @@ impl Slicer {
             let section =
                 assets[&id].bounds.map_or([0; 2], |bounds| mesh::ObjectFrame::new(bounds).shift());
             // The fine grid follows Studio's object, whose centre it truncates to a tick.
-            let fine = closing_radius_um > 0 && planning.wall_resolution.max_deviation_um > 1;
+            let simplify = planning.wall_resolution.max_deviation_um > 1;
+            let fine = native || closing_radius_um > 0 && simplify;
             let (frame, center_um) = if fine && planning.section_xy == SectionXY::Centered {
                 (stages::SectionFrame::centered(section), [0; 2])
             } else {
@@ -972,6 +973,7 @@ impl Slicer {
                 let detail = cut.project_layers(|batch| &batch.detail);
                 let closed = contours.zip(&detail).map(slices::CloseCuts {
                     radius_um: closing_radius_um,
+                    simplify,
                     frame,
                 });
                 reads.bind(&closed.node, [SliceClosingRadius, WallResolution]);

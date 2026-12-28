@@ -91,8 +91,6 @@ fn unsupported(p: &Planning, strength: &Strength) -> Option<&'static str> {
         (bridges.angle_degrees != 0, "Bridge angle is not automatic"),
         (bridges.flow_permille != 1000, "Bridge flow is not 1"),
         (bridges.thick_external, "The process has thick bridges"),
-        (p.slice_closing_radius_um == 0, "Slice gap closing radius is 0"),
-        (p.wall_resolution.max_deviation_um <= 1, "Wall resolution is below 0.002 mm"),
         (p.surfaces.is_none(), "The process has no skin patterns"),
         (!p.classic.is_some_and(|c| c.detect_overhang_wall), "The process does not detect overhang walls"),
         (p.section_xy != crate::SectionXY::Centered, "The process cuts from the mesh origin"),
@@ -108,6 +106,11 @@ struct Told(String);
 impl Hash for Told {
     /// Words change nothing that a stage gives.
     fn hash<H: Hasher>(&self, _: &mut H) {}
+}
+
+/// `resolution` in micrometres. `normalize_fdm_1()` has none below 1 µm, also not zero.
+fn resolution_um(planning: &Planning) -> u32 {
+    planning.wall_resolution.max_deviation_um.max(1)
 }
 
 /// Millimetres in the single precision of Studio's flows.

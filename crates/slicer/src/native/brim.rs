@@ -225,7 +225,7 @@ impl BrimBranch {
             adhesion_permille,
             fastest_mm_s: fastest(&planning.machine.speed, support_mm_s),
             flow: widths.flow(LineRole::Inner, &first),
-            resolution_um: planning.wall_resolution.max_deviation_um,
+            resolution_um: super::resolution_um(planning),
             bed: outline(area).cloned().unwrap_or_else(whole),
             excluded: area.excluded.clone(),
         };

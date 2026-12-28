@@ -438,6 +438,26 @@ fn an_edit_without_top_layers_equals_a_cold_slice() {
 }
 
 #[test]
+fn an_edit_of_the_finest_slices_equals_a_cold_slice() {
+    edit_every_setting(&[(OptionKey::SliceClosingRadius, 0.), (OptionKey::WallResolution, 0.)]);
+}
+
+/// Studio has nothing finer than 1 µm.
+#[test]
+fn no_resolution_is_the_finest_one() {
+    let (engine, plate) = (Slicer::default(), part());
+    let with = |um| {
+        let mut o = options();
+        o.planning.wall_resolution.max_deviation_um = um;
+        slice(&engine, &plate, &o)
+    };
+    let finest = with(1);
+    assert_same(&finest, &with(0), "0");
+    assert_eq!(ran(&with(0)).count(), 0);
+    assert!(finest.gcode.as_str() != with(2).gcode.as_str());
+}
+
+#[test]
 fn an_edit_without_hops_equals_a_cold_slice() {
     edit_every_setting(&[(OptionKey::HopHeight, 0.)]);
 }

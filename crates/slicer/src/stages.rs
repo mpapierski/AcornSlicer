@@ -843,6 +843,7 @@ mod tests {
             let input = (cuts.layers[0].clone(), cuts.detail[0].clone());
             let closed = CloseCuts {
                 radius_um: 49,
+                simplify: true,
                 frame: SectionFrame::default(),
             }
             .run(&input)
@@ -889,6 +890,7 @@ mod tests {
         assert_eq!(regions(&coarse), [100_000_000, 400_000_000]);
         let closed = CloseCuts {
             radius_um: 49,
+            simplify: true,
             frame: SectionFrame::default(),
         }
         .run(&(cuts.layers[0].clone(), cuts.detail[0].clone()))

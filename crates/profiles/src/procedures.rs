@@ -466,7 +466,6 @@ impl Registry {
         for (name, key) in [
             ("layer_height", LayerHeight),
             ("initial_layer_print_height", FirstLayerHeight),
-            ("resolution", WallResolution),
             ("outer_wall_speed", WallSpeed),
             ("travel_speed", TravelSpeed),
             ("sparse_infill_speed", InfillSpeed),
@@ -475,6 +474,9 @@ impl Registry {
         ] {
             vars.scalar(name, number(key), origins[&key].clone());
         }
+        // Studio has none below 1 µm, also not zero.
+        let resolution = number(WallResolution).max(0.001);
+        vars.scalar("resolution", resolution, origins[&WallResolution].clone());
         // The only one of these settings that Studio keeps in percent.
         let density = Value::Percent(number(Infill));
         vars.scalar("sparse_infill_density", density, origins[&Infill].clone());
