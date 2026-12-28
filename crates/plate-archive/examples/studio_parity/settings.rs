@@ -116,10 +116,11 @@ const DECODER: &str = include_str!("../../../profiles/src/import/decode.rs");
 /// Has the names of the templates that we print.
 const TEMPLATES: &str = include_str!("../../../slicer/src/procedures/composition.rs");
 /// Settings that the import reads and nothing here varies.
-const FIXED: [&str; 35] = [
+const FIXED: [&str; 36] = [
     // With another value the import names it, we do not take Studio's algorithms, or refuse to print.
     "gcode_flavor",
     "timelapse_type",
+    "wall_generator",
     // They change nothing in what Studio prints with one material and without supports.
     "enable_long_retraction_when_cut",
     "filament_flush_temp_fast",

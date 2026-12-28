@@ -48,7 +48,7 @@ fn standard_slot(ids: &[String], variants: &[String], tool: usize) -> usize {
         .unwrap_or(tool)
 }
 
-/// Of lines if a preset leaves it open.
+/// Of lines if a preset asks for one from the nozzle, which we do not have.
 const STANDARD_WIDTH_UM: u32 = 450;
 
 /// Settings that change Studio's listing and have no port, with the value that changes nothing.
@@ -140,8 +140,8 @@ const UNPORTED_ORCA: [(&str, &str); 8] = [
 ];
 
 /// What Studio takes for settings that a process leaves open, from its PrintConfig.cpp, where
-/// `ProcessProfile::default()` has something of ours. The last three have no port. Widths are not
-/// here, since they go by `line_width`, as in OrcaSlicer.
+/// `ProcessProfile::default()` has something of ours. The last three have no port. The widths of
+/// single kinds of lines are not here, since they go by `line_width`, as in OrcaSlicer.
 static OPEN: LazyLock<Vec<(&str, Value)>> = LazyLock::new(|| {
     let numbers = [
         ("bridge_speed", "25"),
@@ -155,6 +155,7 @@ static OPEN: LazyLock<Vec<(&str, Value)>> = LazyLock::new(|| {
         ("inner_wall_acceleration", "0"),
         ("inner_wall_speed", "60"),
         ("internal_solid_infill_speed", "100"),
+        ("line_width", "0.4"),
         ("outer_wall_acceleration", "500"),
         ("outer_wall_speed", "60"),
         ("overhang_totally_speed", "10"),
@@ -993,7 +994,7 @@ impl Reader<'_> {
         let line_width = self.number("line_width", 0, 1000.)?;
         // Studio uses the absolute process value for single-nozzle lift
         // detection, including an explicit zero. Preserve our role defaults.
-        let base = line_width.or(Some(STANDARD_WIDTH_UM)).filter(|&v| v != 0);
+        let base = line_width.filter(|&v| v != 0);
         let first_um = if self.number("initial_layer_line_width", 0, 1000.)?.unwrap_or(0) > 0 {
             Some(self.width(FirstWidth, "initial_layer_line_width", base)?)
         } else {
@@ -1093,6 +1094,7 @@ impl Reader<'_> {
             return Err("Top area threshold exceeds 500%".into());
         }
         // The only walls that we have. `unported()` names others.
+        self.used.insert("wall_generator");
         p.classic = Some(slicer::ClassicSettings {
             top_one_wall,
             top_area_threshold_percent: threshold as u16,

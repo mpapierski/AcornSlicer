@@ -83,8 +83,13 @@ fn processes_of_every_vendor_have_the_same_defaults() {
     let bambu = of(&Bundle::new().load_vendor("Bambulab", process()), "Bambulab");
     let other = Bundle::new().load(process());
     assert_eq!(of(&other, "Example"), bambu);
-    assert_eq!(other.processes[&id("Default")].data.routing, slicer::Routing::Studio);
+    let preset = &other.processes[&id("Default")];
+    assert_eq!(preset.data.routing, slicer::Routing::Studio);
+    let w = preset.data.widths;
+    assert_eq!([w.base_um, w.outer_um, w.inner_um, w.solid_um, w.top_um, w.sparse_um], [400; 6]);
     assert_eq!(bambu.1, OPEN);
+    // The only walls that we have are no reason for a remark in the app.
+    assert!(!preset.meta.unsupported.iter().any(|key| &**key == "wall_generator"));
 }
 
 #[test]

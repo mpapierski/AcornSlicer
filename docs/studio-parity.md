@@ -37,9 +37,8 @@ none, the resolution of slices, curves as lines, and a print by layer or by obje
 Plates can have [several parts](#several-parts).
 
 **Vendors.** Our built-in processes and those of all other vendors have the same
-ports. What a process leaves open has Studio's default. Only widths go by `line_width`,
-which is 0.45 mm if it is open, too. An open width of the first layer is that of the
-other layers. Three of the defaults have no port: `wall_generator` is Arachne,
+ports. What a process leaves open has Studio's default. Only the widths of the first
+layer and of single kinds of lines go by `line_width` then. Three of the defaults have no port: `wall_generator` is Arachne,
 `sparse_infill_pattern` cubic and `skirt_loops` 1.
 
 Every process of another vendor that comes with Studio needs something without a port.
