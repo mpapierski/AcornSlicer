@@ -6,7 +6,7 @@ use super::Point3;
 
 const NONE: usize = usize::MAX;
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(super) struct PointTree {
     points: Vec<Point3>,
     /// Children of the node `i` are `2 i + 1` and `2 i + 2`.

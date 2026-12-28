@@ -657,7 +657,12 @@ impl SurfaceBranch {
             TopLayers, BottomLayers, LayerHeight, FirstLayerHeight, MinimumSparseArea, Infill,
         ]);
 
-        let roles = [LineRole::Outer, LineRole::Inner, LineRole::Solid];
+        // Without walls it does not matter how wide they would be.
+        let roles = if strength.walls > 0 {
+            [LineRole::Outer, LineRole::Inner, LineRole::Solid]
+        } else {
+            [LineRole::Solid; 3]
+        };
         let flows = widths.flows(lines, roles);
         let grown = shelled.zip(&flows).map(External { walls: strength.walls });
         reads.lines(&grown.node, shape, |first| {

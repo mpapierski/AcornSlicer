@@ -4,7 +4,7 @@ use super::{
     expolygons_bytes,
 };
 use crate::settings::on;
-use crate::{Density, Islands, OptionKey, Planning, Speed, Strength, TopOneWall};
+use crate::{ClassicSettings, Density, Islands, OptionKey, Planning, Speed, Strength, TopOneWall};
 use clipper6::ExPolygons;
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window};
 use studio::Flow;
@@ -139,6 +139,46 @@ enum Single {
 #[derive(Default, Hash)]
 struct Rooms(Vec<Room>);
 
+impl Rooms {
+    fn bytes(&self) -> usize {
+        let room = |room: &Room| {
+            let areas = room.areas().map(expolygons_bytes).iter().sum::<usize>();
+            size_of::<Room>() + areas + lines_bytes(room.gaps())
+        };
+        self.0.iter().map(room).sum()
+    }
+}
+
+impl Show for Rooms {
+    fn facts(&self, out: &mut Facts) {
+        out.count("Islands", self.0.len());
+    }
+    fn draw(&self, out: &mut Drawing) {
+        self.0.iter().flat_map(Room::areas).for_each(|areas| out.areas(Look::Area, areas));
+    }
+}
+
+/// `PerimeterGenerator::process_classic()` without walls.
+#[derive(Hash)]
+struct LeaveOpen {
+    resolution_um: u32,
+}
+
+impl Stage for LeaveOpen {
+    type Input = Islands;
+    type Output = Rooms;
+    const NAME: &'static str = "Islands without walls";
+    fn settings(&self) -> String {
+        format!("0 walls · {} µm resolution", self.resolution_um)
+    }
+    fn run(&self, slices: &Islands) -> Result<Rooms> {
+        Ok(Rooms(walls::open_islands(&slices.0, um_to_mm(self.resolution_um), true)))
+    }
+    fn bytes(out: &Rooms) -> usize {
+        size_of::<Rooms>() + out.bytes()
+    }
+}
+
 #[derive(Hash)]
 struct Perimeters {
     /// One collection of loops for each island.
@@ -221,11 +261,7 @@ impl Stage for Generate {
         })
     }
     fn bytes(out: &Perimeters) -> usize {
-        let room = |room: &Room| {
-            let areas = room.areas().map(expolygons_bytes).iter().sum::<usize>();
-            size_of::<Room>() + areas + lines_bytes(room.gaps())
-        };
-        size_of::<Perimeters>() + out.loops.bytes() + out.rooms.0.iter().map(room).sum::<usize>()
+        size_of::<Perimeters>() + out.loops.bytes() + out.rooms.bytes()
     }
 }
 
@@ -234,7 +270,7 @@ impl Stage for Generate {
 struct Finish {
     /// Gaps too short to fill.
     skipped: Vec<usize>,
-    /// Of infill and walls, if there is room for infill.
+    /// Of infill and walls, if there is room for infill inside of some.
     overlap_percent: Option<u8>,
     /// Width of sparse infill, which decides how far the fill reaches under a single top wall.
     sparse_um: Option<u32>,
@@ -328,27 +364,42 @@ pub(crate) struct WallBranch {
     pub stages: Vec<StageView>,
 }
 
-impl WallBranch {
-    pub(super) fn build(
-        slices: &crate::slices::SliceBranch,
-        lines: &LayerPort<Line>,
-        widths: Widths,
-        planning: &Planning,
-        strength: Strength,
-        reads: &mut crate::reads::Reads,
-    ) -> Self {
+/// The walls of an object, before arcs are fitted to them.
+struct Loops {
+    paths: LayerPort<Collections>,
+    rooms: LayerPort<Rooms>,
+    /// Whether there is a single wall where nothing covers a layer.
+    opens: bool,
+    stages: Vec<StageView>,
+}
+
+/// What decides the walls of an object.
+struct Outline<'a> {
+    slices: &'a crate::slices::SliceBranch,
+    lines: &'a LayerPort<Line>,
+    widths: Widths,
+    planning: &'a Planning,
+    classic: ClassicSettings,
+    strength: Strength,
+    resolution_um: u32,
+}
+
+/// The settings with the widths of some lines, each named once.
+fn widths_of(widths: Widths, roles: &[LineRole], first: bool) -> Vec<OptionKey> {
+    let mut keys: Vec<_> = roles.iter().map(|&role| widths.key(role, first)).collect();
+    keys.dedup();
+    keys
+}
+
+impl Outline<'_> {
+    /// `walls` of at least one.
+    fn loops(&self, reads: &mut crate::reads::Reads) -> Loops {
         use OptionKey::*;
+        let Self { slices, lines, widths, planning, classic, strength, resolution_um } = *self;
         let around = slices.outlines.window(-1..=1, Boundary::Empty).expect("fixed window");
         let speed = planning.machine.speed;
-        let resolution_um = super::resolution_um(planning);
-        let classic = planning.classic.expect("supported settings have Classic walls");
         let shape = planning.bead_shape;
         let own = [LineRole::Outer, LineRole::Inner];
-        let widths_of = |roles: &[LineRole], first| {
-            let mut keys: Vec<_> = roles.iter().map(|&role| widths.key(role, first)).collect();
-            keys.dedup();
-            keys
-        };
         let thin_walls = classic.detect_thin_wall;
         let thin = if thin_walls { " · single lines where no loop fits" } else { "" };
         let flows = lines.derive("Flows of external walls", move |line| {
@@ -358,7 +409,7 @@ impl WallBranch {
         let outer = slices.slices.zip(&flows).map(GenerateOuter { resolution_um, thin: Told(thin.into()) });
         reads.lines(&outer.node, shape, |first| {
             let roles = if thin_walls { &own[..] } else { &own[..1] };
-            [vec![ThinWalls, WallResolution], widths_of(roles, first)].concat()
+            [vec![ThinWalls, WallResolution], widths_of(widths, roles, first)].concat()
         });
         let flows = widths.flows(lines, own);
         let mut stages = vec![StageView::layers(&outer)];
@@ -370,7 +421,7 @@ impl WallBranch {
             let threshold_percent = classic.top_area_threshold_percent;
             let open = outer.zip(&above).zip(&flows).map(FindOpen { threshold_percent });
             reads.lines(&open.node, shape, |first| {
-                [vec![TopAreaThreshold], widths_of(&own, first)].concat()
+                [vec![TopAreaThreshold], widths_of(widths, &own, first)].concat()
             });
             stages.push(StageView::layers(&open));
             open
@@ -413,41 +464,86 @@ impl WallBranch {
             if several && first {
                 keys.push(SingleFirstWall);
             }
-            keys.extend(widths_of(&own, first));
+            keys.extend(widths_of(widths, &own, first));
             keys
         });
-        let rooms = perimeters.select("Inside of walls", |p| &p.rooms);
+        stages.push(StageView::layers(&perimeters));
+        Loops {
+            paths: perimeters.select("Wall loops", |p| &p.loops),
+            rooms: perimeters.select("Inside of walls", |p| &p.rooms),
+            opens,
+            stages,
+        }
+    }
+
+    /// `wall_loops` 0
+    fn open(&self, reads: &mut crate::reads::Reads) -> Loops {
+        let Self { slices, resolution_um, .. } = *self;
+        let rooms = slices.slices.map(LeaveOpen { resolution_um });
+        reads.bind(&rooms.node, [OptionKey::Walls, OptionKey::WallResolution]);
+        Loops {
+            paths: slices.slices.derive("No walls", |_| Collections::default()),
+            stages: vec![StageView::layers(&rooms)],
+            opens: false,
+            rooms,
+        }
+    }
+}
+
+impl WallBranch {
+    pub(super) fn build(
+        slices: &crate::slices::SliceBranch,
+        lines: &LayerPort<Line>,
+        widths: Widths,
+        planning: &Planning,
+        strength: Strength,
+        reads: &mut crate::reads::Reads,
+    ) -> Self {
+        use OptionKey::*;
+        let resolution_um = super::resolution_um(planning);
+        let classic = planning.classic.expect("supported settings have Classic walls");
+        let outline = Outline { slices, lines, widths, planning, classic, strength, resolution_um };
+        let walled = strength.walls > 0;
+        let Loops { mut paths, rooms, opens, mut stages } =
+            if walled { outline.loops(reads) } else { outline.open(reads) };
         let (overlap_percent, sparse_um) = (planning.infill_overlap_percent, widths.lines.sparse_um);
         let shortest_um = classic.filter_out_gap_fill_um;
         let finish = rooms.derive("Finish inside walls", move |Rooms(rooms)| Finish {
             skipped: walls::short_gaps(rooms, um_to_mm(shortest_um)),
-            overlap_percent: rooms.iter().any(|r| !r.is_full()).then_some(overlap_percent),
+            overlap_percent: rooms.iter().any(Room::is_lined).then_some(overlap_percent),
             sparse_um: rooms.iter().any(Room::is_open).then_some(sparse_um),
         });
-        let told = format!("Fills gaps from {shortest_um} µm · infill overlaps by {overlap_percent}%");
-        let roles = [LineRole::Outer, LineRole::Inner, LineRole::Solid];
+        // Nothing reads the flows of walls that are not there.
+        let (told, roles) = if walled {
+            let told = format!("Fills gaps from {shortest_um} µm · infill overlaps by {overlap_percent}%");
+            (told, [LineRole::Outer, LineRole::Inner, LineRole::Solid])
+        } else {
+            ("No walls".into(), [LineRole::Solid; 3])
+        };
         let insides =
             rooms.zip(&finish).zip(&widths.flows(lines, roles)).map(FillInside { resolution_um, finish: Told(told) });
-        reads.lines(&insides.node, shape, |first| {
-            let mut keys = vec![GapFilter, InfillOverlap, WallResolution];
+        reads.lines(&insides.node, planning.bead_shape, |first| {
+            let mut keys = vec![WallResolution];
+            if walled {
+                keys.extend([GapFilter, InfillOverlap]);
+            }
             if opens {
                 keys.push(SparseWidth);
             }
-            keys.extend(widths_of(&roles, first));
+            keys.extend(widths_of(widths, &roles, first));
             keys
         });
-        let loops = perimeters.select("Wall loops", |p| &p.loops).map(FitArcs { resolution_um });
-        reads.bind(&loops.node, [WallResolution]);
-        stages.extend([
-            StageView::layers(&perimeters),
-            StageView::layers(&insides),
-            StageView::layers(&loops),
-        ]);
+        stages.push(StageView::layers(&insides));
+        if walled {
+            paths = paths.map(FitArcs { resolution_um });
+            reads.bind(&paths.node, [WallResolution]);
+            stages.push(StageView::layers(&paths));
+        }
         Self {
             gaps: insides.select("Gap fill", |p| &p.gaps),
             inside: insides.select("Fill area", |p| &p.inside),
+            loops: paths,
             stages,
-            loops,
         }
     }
 }

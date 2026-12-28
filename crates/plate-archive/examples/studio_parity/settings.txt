@@ -7,6 +7,22 @@
 Walls=1 | wall_loops=1
 Walls=3 | wall_loops=3
 Walls=6 | wall_loops=6
+Walls=0 | wall_loops=0
+Walls=0, Infill=0 | wall_loops=0, sparse_infill_density=0%
+Walls=0, Infill=40 | wall_loops=0, sparse_infill_density=40%
+Walls=0, Infill=100, SparsePattern=0 | wall_loops=0, sparse_infill_density=100%, sparse_infill_pattern=zig-zag
+Walls=0, TopLayers=0 | wall_loops=0, top_shell_layers=0
+Walls=0, BottomLayers=0 | wall_loops=0, bottom_shell_layers=0
+Walls=0, TopLayers=0, BottomLayers=0, Infill=20 | wall_loops=0, top_shell_layers=0, bottom_shell_layers=0, sparse_infill_density=20%
+Walls=0, SparsePattern=2, InfillDirection=45 | wall_loops=0, sparse_infill_pattern=gyroid, infill_direction=45
+Walls=0, SparsePattern=1, InfillDirection=30 | wall_loops=0, sparse_infill_pattern=grid, infill_direction=30
+Walls=0, ThinWalls=1, SingleFirstWall=1 | wall_loops=0, detect_thin_wall=1, only_one_wall_first_layer=1
+Walls=0, LayerHeight=0.12 | wall_loops=0, layer_height=0.12
+Walls=0, ElephantFoot=0, AutoBrim=0 | wall_loops=0, elefant_foot_compensation=0, brim_type=no_brim
+Walls=0, ReduceInfillRetraction=0 | wall_loops=0, reduce_infill_retraction_mode=Disabled
+Walls=0, WallResolution=0 | wall_loops=0, resolution=0
+Walls=0, SolidWidth=0.5, SparseWidth=0.6 | wall_loops=0, internal_solid_infill_line_width=0.5, sparse_infill_line_width=0.6
+Walls=0, HopHeight=0, SmallLoopRadius=8 | wall_loops=0, z_hop=0, small_perimeter_threshold=8
 TopLayers=0 | top_shell_layers=0
 TopLayers=8 | top_shell_layers=8
 BottomLayers=0 | bottom_shell_layers=0
@@ -88,6 +104,7 @@ SliceClosingRadius=0.02 | slice_closing_radius=0.02
 SliceClosingRadius=0 | slice_closing_radius=0
 SliceClosingRadius=0, WallResolution=0 | slice_closing_radius=0, resolution=0
 SliceClosingRadius=0, ElephantFoot=0.3 | slice_closing_radius=0, elefant_foot_compensation=0.3
+SliceClosingRadius=0, Walls=0 | slice_closing_radius=0, wall_loops=0
 MaxFlow=5 | filament_max_volumetric_speed=5
 Multiplier=1.05 | filament_flow_ratio=1.05
 Diameter=2.85 | filament_diameter=2.85

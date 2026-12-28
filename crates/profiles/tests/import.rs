@@ -989,16 +989,16 @@ fn speed_of_supports_has_the_default_of_studio() {
 
 /// These have ports, and their defaults where a process leaves them open.
 #[test]
-fn slices_follow_the_process() {
+fn walls_follow_the_process() {
     for (process, expected) in [
-        (json!({}), (49, 10)),
-        (json!({"slice_closing_radius":"0","resolution":"0"}), (0, 0)),
-        (json!({"resolution":"0.001"}), (49, 1)),
+        (json!({}), (2, 49, 10)),
+        (json!({"wall_loops":"0","slice_closing_radius":"0","resolution":"0"}), (0, 0, 0)),
+        (json!({"resolution":"0.001"}), (2, 49, 1)),
     ] {
         let (r, a) = studio(json!({}), process, json!({}));
         assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
-        let p = a.options.planning;
-        let of = (p.slice_closing_radius_um, p.wall_resolution.max_deviation_um);
+        let (walls, p) = (a.options.strength.walls, a.options.planning);
+        let of = (walls, p.slice_closing_radius_um, p.wall_resolution.max_deviation_um);
         assert_eq!(of, expected);
     }
 }

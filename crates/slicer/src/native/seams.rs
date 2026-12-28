@@ -251,6 +251,12 @@ pub(crate) struct SeamBranch {
 }
 
 impl SeamBranch {
+    /// Of an object without walls.
+    pub(super) fn none(slices: &crate::slices::SliceBranch) -> Self {
+        let none = slices.outlines.derive("No seams", |_| Starts::Chosen(Artifact::default()));
+        Self { starts: none, nearest: false, stages: Vec::new() }
+    }
+
     #[expect(clippy::too_many_arguments, reason = "one call, from the object")]
     pub(super) fn build(
         mesh: &Port<Source>,

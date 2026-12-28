@@ -113,6 +113,18 @@ fn a_closing_radius_of_zero_keeps_narrow_gaps() {
     assert_eq!([loops(49), loops(0)], [10, 20]);
 }
 
+/// `wall_loops`
+#[test]
+fn a_part_without_walls_has_infill_up_to_its_edge() {
+    let kinds = |walls| {
+        paths(&blocks(&[[[0.; 3], [12., 9., 3.]]]), Strength { walls, ..standard() }, x1_carbon())
+    };
+    assert!(kinds(1).into_iter().any(MoveKind::is_wall));
+    let bare = kinds(0);
+    assert!(!bare.iter().any(|kind| kind.is_wall()));
+    assert!(bare.iter().any(|kind| kind.is_fill()));
+}
+
 #[test]
 fn density_changes_only_what_reads_it() {
     let engine = Slicer::default();
@@ -980,8 +992,8 @@ fn a_plan_says_what_keeps_it_from_studio() {
     let first = plate.objects()[0].id;
     let second = plate.duplicate(first).unwrap();
     let base = PrintOptions { planning: x1_carbon(), strength: standard(), ..Default::default() };
-    let slice = |plate: &Plate, o: &PrintOptions, walls| {
-        let of_second = Overrides { walls, ..Default::default() };
+    let slice = |plate: &Plate, o: &PrintOptions, infill_connections| {
+        let of_second = Overrides { infill_connections, ..Default::default() };
         let local = [(second, of_second)].into();
         let plan = engine.plan_with(plate, o.slice, o.strength, &local, o.planning);
         engine.slice(plan, &AtomicBool::new(false)).unwrap()
@@ -992,12 +1004,13 @@ fn a_plan_says_what_keeps_it_from_studio() {
 
     let mut front = base;
     front.planning.seam = slicer::Seam::Front;
-    for (o, walls, object, reason) in [
-        (&base, Some(0), second, "Wall loops is 0"),
+    let apart = Some(slicer::InfillConnections::Separate);
+    for (o, connections, object, reason) in [
+        (&base, apart, second, "Max infill turn is not Auto"),
         (&front, None, first, "Wall seam is Front"),
-        (&front, Some(0), first, "Wall seam is Front"),
+        (&front, apart, first, "Wall seam is Front"),
     ] {
-        let plain = slice(&plate, o, walls);
+        let plain = slice(&plate, o, connections);
         assert!(plain.plan.studio.is_none());
         assert_eq!(plain.plan.obstacle, Some(slicer::Obstacle { object, reason }));
         // Rectilinear tops need no surface settings of their own.
@@ -1018,7 +1031,7 @@ fn a_plan_says_what_keeps_it_from_studio() {
                 let mut edited = *o;
                 key.set(&mut edited, value);
                 assert_eq!(key.needs_studio(&edited), value != usual, "{key:?} {value}");
-                slice(&plate, &edited, walls).gcode.fingerprint()
+                slice(&plate, &edited, connections).gcode.fingerprint()
             };
             assert_eq!(listing(usual), listing(value), "{key:?}");
         }
@@ -1029,7 +1042,7 @@ fn a_plan_says_what_keeps_it_from_studio() {
         let mut edited = base;
         OptionKey::WallSeam.set(&mut edited, value);
         let studio = OptionKey::WallSeam.needs_studio(&edited);
-        (studio, slice(&plate, &edited, Some(0)).gcode.fingerprint())
+        (studio, slice(&plate, &edited, apart).gcode.fingerprint())
     };
     let ((none, aligned), (_, rear)) = (of_seam(0.), of_seam(2.));
     assert!(!none && aligned != rear);

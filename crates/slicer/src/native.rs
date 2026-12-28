@@ -80,7 +80,6 @@ fn unsupported(p: &Planning, strength: &Strength) -> Option<&'static str> {
         (p.travel != crate::Travel::Direct, "Travel always lifts"),
         (p.seam == crate::Seam::Front, "Wall seam is Front"),
         (p.bead_shape != crate::BeadShape::Rounded, "Bead shape is not Rounded"),
-        (strength.walls == 0, "Wall loops is 0"),
         (
             strength.infill_connections != crate::InfillConnections::Studio,
             "Max infill turn is not Auto",
@@ -337,9 +336,11 @@ impl Object {
         let fills = FillBranch::build(
             &surfaces, &walls, &places, &lines, widths, planning, strength, heights, reads,
         );
-        let seams = SeamBranch::build(
-            mesh, slices, &walls, &places, &lines, widths, planning, reads,
-        );
+        let seams = if strength.walls > 0 {
+            SeamBranch::build(mesh, slices, &walls, &places, &lines, widths, planning, reads)
+        } else {
+            SeamBranch::none(slices)
+        };
         let standing = brim::standing(mesh, slices);
         let sparse = strength.density > Density::NONE;
         let islands = slices.outlines.clone();

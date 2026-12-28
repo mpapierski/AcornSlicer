@@ -120,8 +120,9 @@ impl Hash for LayerSeams {
     }
 }
 
-/// Where the loops of a layer start: what is left of `LayerSeams` when all seams are chosen.
-#[derive(Clone)]
+/// Where the loops of a layer start: what is left of `LayerSeams` when all seams are chosen. The
+/// default is for a layer without loops.
+#[derive(Clone, Default)]
 pub struct Seams {
     walls: Vec<Chosen>,
     /// For each candidate, the index of its wall.

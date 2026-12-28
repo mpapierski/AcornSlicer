@@ -438,6 +438,11 @@ fn an_edit_without_top_layers_equals_a_cold_slice() {
 }
 
 #[test]
+fn an_edit_without_walls_equals_a_cold_slice() {
+    edit_every_setting(&[(OptionKey::Walls, 0.)]);
+}
+
+#[test]
 fn an_edit_of_the_finest_slices_equals_a_cold_slice() {
     edit_every_setting(&[(OptionKey::SliceClosingRadius, 0.), (OptionKey::WallResolution, 0.)]);
 }

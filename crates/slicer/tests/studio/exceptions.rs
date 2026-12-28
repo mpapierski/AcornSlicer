@@ -11,7 +11,7 @@ const DECIDE_LATE: [&str; 5] =
 
 /// Settings that take part in the work of a stage on every layer, or on those that it hands
 /// them to. That they made no difference shows in the result, not before.
-const PART_OF_THE_WORK: [(&str, &[OptionKey]); 15] = [
+const PART_OF_THE_WORK: [(&str, &[OptionKey]); 16] = [
     ("Slice closing", &[SliceClosingRadius, WallResolution]),
     ("Footprint", &[FirstLayerHeight, ElephantFoot]),
     ("External walls", &[ThinWalls, WallResolution]),
@@ -22,6 +22,7 @@ const PART_OF_THE_WORK: [(&str, &[OptionKey]); 15] = [
             WallResolution,
         ],
     ),
+    ("Islands without walls", &[WallResolution]),
     ("Open tops", &[TopAreaThreshold]),
     ("Inside walls", &[GapFilter, InfillOverlap, WallResolution]),
     ("Arc fitting", &[WallResolution]),

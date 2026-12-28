@@ -30,7 +30,7 @@ def one_of(*values, unit=""):
 
 WIDTH = number(.36, .65, 2)
 SETTINGS = {
-    ("Walls", "wall_loops"): number(1, 6),
+    ("Walls", "wall_loops"): number(0, 6),
     ("TopLayers", "top_shell_layers"): number(0, 7),
     ("BottomLayers", "bottom_shell_layers"): number(0, 6),
     ("Infill", "sparse_infill_density"): one_of(*map(str, (0, 1, 7, 10, 15, 20, 25, 33, 50, 70, 90, 99, 100)), unit="%"),

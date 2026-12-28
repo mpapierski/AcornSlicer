@@ -61,7 +61,7 @@ impl OpenTops {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Settings {
-    /// At least one.
+    /// At least one. `open_islands()` does what is left to do without walls.
     pub walls: u32,
     pub detect_overhangs: bool,
     /// Grade walls that are partly over the layer below.
@@ -134,6 +134,11 @@ impl Room {
     /// Whether the walls leave nothing but gaps.
     pub fn is_full(&self) -> bool {
         self.last.is_empty() && self.top_fills.is_empty()
+    }
+
+    /// Whether there is infill that overlaps with walls.
+    pub fn is_lined(&self) -> bool {
+        self.walls > 0 && !self.is_full()
     }
 
     /// Whether some of it has a single wall because nothing covers it.
@@ -657,6 +662,20 @@ pub fn classic(external: &[External], layer: Layer, settings: &Settings) -> Wall
     out
 }
 
+/// `PerimeterGenerator::process_classic()` for `wall_loops` 0: each island is a room without walls,
+/// in the order of printing. There are no thin walls or gaps either.
+pub fn open_islands(slices: &[ExPolygon], resolution: f64, arcs: bool) -> Vec<Room> {
+    let resolution = path_resolution(resolution, arcs);
+    let room = |i: usize| Room {
+        gaps: Vec::new(),
+        walls: 0,
+        last: outline(&slices[i], resolution),
+        top_fills: Vec::new(),
+        opened: Vec::new(),
+    };
+    crate::slices::chain_order(slices).into_iter().map(room).collect()
+}
+
 /// The gaps shorter than `shortest` mm, numbered through all rooms.
 pub fn short_gaps(rooms: &[Room], shortest: f64) -> Vec<usize> {
     let gaps = rooms.iter().flat_map(|room| &room.gaps).enumerate();
@@ -762,6 +781,26 @@ mod tests {
         assert!(thin.rooms.iter().all(Room::is_full));
         // Loops do not get that narrow.
         assert!(walls(None).loops.is_empty());
+    }
+
+    /// Without walls the infill reaches the edge of the island, whatever its overlap with walls is.
+    #[test]
+    fn infill_without_walls_fills_the_island() {
+        let square = |x: f64, size: f64| {
+            area(&[[x, 0.], [x + size, 0.], [x + size, size], [x, size]])
+        };
+        let slices = [square(0., 10.), square(20., 0.2)];
+        let rooms = open_islands(&slices, 0.012, true);
+        assert!(rooms.iter().all(|room| !room.is_lined() && room.gaps().is_empty()));
+        let flows = [0.42, 0.45, 0.42].map(|width| Flow::new(width, 0.2, 0.4));
+        let settings = |infill_overlap| InsideSettings { infill_overlap, sparse_width: 0.45, resolution: 0.012 };
+        let out = inside(&rooms, &[], flows, &settings(15.));
+        assert_eq!(out, inside(&rooms, &[], flows, &settings(50.)));
+        assert!(out.gap_fill.is_empty());
+        // There is no room for a line in the small one.
+        for fill in [&out.fill, &out.fill_no_overlap] {
+            assert_eq!(fill.iter().map(ExPolygon::area).sum::<f64>(), slices[0].area());
+        }
     }
 
     fn area(corners: &[[f64; 2]]) -> ExPolygon {
