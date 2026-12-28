@@ -2,7 +2,7 @@
 //! Bambu Studio's islands on its own 10 nm grid, from the loops of the mesh to the layers
 //! that walls start from. The algorithms are in the `studio` crate.
 use crate::stages::{CutDetails, SectionFrame, Tops};
-use crate::native::{Drawing, Facts, Look, Results, Run, Show, StageResult, StageView};
+use crate::native::{At, Drawing, Facts, Look, Results, Run, Show, StageResult, StageView};
 use crate::{Contours, Fingerprint, geometry};
 use clipper6::{ExPolygons, Polygon};
 use pipeline::{Artifact, LayerId, LayerPort, LayerStack, Port, Result, Stage};
@@ -197,7 +197,7 @@ struct Repair<'a> {
 }
 
 impl Results for Repairs {
-    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+    fn at<'a>(&self, run: &'a Run, At { layer, .. }: At) -> Option<StageResult<'a>> {
         let repaired = run.output(&self.repaired)?;
         let (after, outline) = (repaired.slices.at(layer)?, repaired.outlines.at(layer)?);
         let before = run.layer_output(&self.cut, layer)?;

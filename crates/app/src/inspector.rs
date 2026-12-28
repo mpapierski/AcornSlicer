@@ -344,7 +344,7 @@ impl Previous {
     /// The digest of the stage's result in the previous preview, and why it differs now.
     fn compare_result(&self, r: &Report, b: &Branch, view: &StageView, id: LayerId) -> Option<(Fingerprint, String)> {
         let mut all = [Some(b.id), None].into_iter().flat_map(|object| views(r, object));
-        let (place, _) = all.find(|(_, other)| other.id == view.id)?;
+        let (place, _) = all.find(|(_, other)| other.is(view))?;
         let hash = *self.results.get(&place)?.get(id.0)?;
         if result_digest(r, view, id) == hash {
             return Some((hash, "None".into()));

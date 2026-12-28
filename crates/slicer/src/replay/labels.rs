@@ -25,11 +25,13 @@ fn expected(layers: &[Artifact<Ordered>]) -> Option<(Vec<Label>, Vec<usize>)> {
     let last_layer = |slot: usize| layers.iter().rposition(|layer| layer.strokes[slot].is_some());
     let last_layers: Vec<_> = (0..all.count as usize).map(last_layer).collect();
     let (mut started, mut left, mut last) = (Vec::new(), all, None);
-    for (i, layer) in layers.iter().enumerate().filter(|(_, layer)| !layer.order.is_empty()) {
+    let mut layers = layers.iter().enumerate().filter(|(_, layer)| !layer.order.is_empty()).peekable();
+    while let Some((i, layer)) = layers.next() {
         started.push(i);
         labels.extend(last.take().map(Label::Stop));
+        let object = layer.step.object;
         let now = all.only((0..all.count).filter(|&slot| last_layers[slot as usize] >= Some(i)));
-        if std::mem::replace(&mut left, now) != now {
+        if object.is_none() && std::mem::replace(&mut left, now) != now {
             labels.push(Label::Remaining(now));
         }
         let number = started.len() as u32;
@@ -39,6 +41,12 @@ fn expected(layers: &[Artifact<Ordered>]) -> Option<(Vec<Label>, Vec<usize>)> {
             let object = all.only([slot as u32]);
             labels.extend(last.replace(object).map(Label::Stop));
             labels.push(Label::Start(object));
+        }
+        // An object that is printed by itself is finished before the nozzle leaves it.
+        if object.is_some() && layers.peek().is_none_or(|(_, next)| next.step.object != object) {
+            labels.extend(last.take().map(Label::Stop));
+            left = left.only((0..all.count).filter(|&slot| !layer.order.contains(&(slot as usize))));
+            labels.push(Label::Remaining(left));
         }
     }
     labels.extend(last.map(Label::Stop));
@@ -103,7 +111,7 @@ impl Stage for Audit {
     type Input = Pair<Pair<Gcode, Blocks<Parsed>>, Pair<PrintPlan, Vec<Artifact<Ordered>>>>;
     type Output = Vec<Issue>;
     const NAME: &'static str = "Check labels";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         "Every path, and the way to it, inside the label of its object. Each object starts with its \
          first layer".into()
@@ -116,6 +124,7 @@ impl Stage for Audit {
         let expected = expected(layers);
         let has_labels = expected.is_some();
         let (labels, started) = expected.unwrap_or_default();
+        let one_by_one = layers.first().is_some_and(|layer| layer.step.object.is_some());
         let mut out = Checks::default();
         let mut note = |line, message: &str| out.note(line, Severity::Error, message);
         // `collect_layers_to_print()`: Studio refuses these.
@@ -201,6 +210,9 @@ impl Stage for Audit {
                     // The filament can move for the camera, and before the way to an object.
                     let loose = |still| next < labels.len()
                         && !(still && matches!(labels[next - 1], Label::Stop(_) | Label::Remaining(_)));
+                    // The nozzle leaves a finished object without a label, for the next or for good.
+                    let leaves = one_by_one && next > 1 && matches!(labels[next - 1], Label::Remaining(_));
+                    let goes_on = leaves && matches!(labels.get(next), Some(Label::LayerStart(..)));
                     let own = match open {
                         Some(Label::Start(o)) => o.slots().next().map(|slot| self.objects[slot as usize]),
                         _ => None,
@@ -223,13 +235,15 @@ impl Stage for Audit {
                         }
                         let done = std::mem::replace(&mut moves, code.moves_until(at));
                         let paths = print.moves.get(done..moves).unwrap_or_default();
-                        let layer = pictures.checked_sub(1).map(|picture| started[picture]);
+                        let layer = pictures.checked_sub(1).map(|picture| layers[started[picture]].step.layer);
                         let is_own = |object, at| Some(object) == own && Some(at) == layer;
-                        if paths.iter().any(|m| m.kind != MoveKind::Travel && !is_own(m.object, m.layer.0)) {
+                        if paths.iter().any(|m| m.kind != MoveKind::Travel && !is_own(m.object, m.layer)) {
                             note(at, "Path outside the label of its object");
                         }
                         if own.is_some() {
                             ends.get_or_insert([act; 2])[1] = act;
+                        } else if act == Act::Pull && leaves || act == Act::Travel && goes_on {
+                            // It takes its filament along.
                         } else if matches!(act, Act::Travel | Act::Print) || !loose(still) {
                             note(at, "Motion outside the labels of objects");
                         }

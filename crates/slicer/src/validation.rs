@@ -157,6 +157,7 @@ impl Stage for Validate {
     );
     type Output = Validation;
     const NAME: &'static str = "Validation";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         let [x, y, z] = self.size.map(|v| v as f64 / 1000.);
         let mut text = format!("{x} × {y} × {z} mm · part, bead and travel bounds");
@@ -221,7 +222,9 @@ impl Stage for Validate {
         let axes = [Axis::X, Axis::Y, Axis::Z];
         let mut bounds: HashMap<_, _> = self.objects.iter().copied().collect();
         let mut completed = Vec::new();
+        // The object that is being printed, and how high it is so far.
         let mut current = None;
+        let mut top = 0;
         for (i, (from, m)) in print.segments().enumerate() {
             let travel = m.kind == MoveKind::Travel;
             let b = Bounds::segment(from, m.to, m.width_um, m.height_um);
@@ -256,9 +259,13 @@ impl Stage for Validate {
                 // already an obstacle during the first connecting move.
                 if current != Some(m.object) {
                     if let Some(id) = current {
-                        completed.push((id, bounds[&id]));
+                        // The model may end above the last layer, with nothing there.
+                        let mut part = bounds[&id];
+                        part.high[2] = top;
+                        completed.push((id, part));
                     }
                     current = Some(m.object);
+                    top = 0;
                 }
                 // On an extrusion the bead occupies the height below the
                 // nozzle. Include it even when both parts are one layer tall.
@@ -275,6 +282,7 @@ impl Stage for Validate {
                     }
                 }
                 if !travel {
+                    top = top.max(b.high[2]);
                     bounds
                         .get_mut(&m.object)
                         .ok_or("Unknown object in print plan")?

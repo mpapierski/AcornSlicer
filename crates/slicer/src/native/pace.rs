@@ -2,7 +2,7 @@
 //! Speeds of Studio's paths, before and after slowing down for cooling, and the layers as text.
 use super::motion::{Script, ScriptLayer};
 use super::route::{OnPlate, Strokes, speeds};
-use super::{Facts, Results, Run, Show, StageResult, StageView};
+use super::{At, Facts, Results, Run, Show, StageResult, StageView};
 use crate::kinematics::Feeds;
 use crate::machine::{ExtrusionSettings, FilamentMapping, FlowDemand, Rate, SpeedPlan};
 use crate::cooling::Seconds;
@@ -62,6 +62,11 @@ impl Stage for PathSpeeds {
 pub(crate) struct Unpaced {
     commands: Artifact<Vec<Command>>,
     speeds: Artifact<Feeds>,
+    /// How many speeds the script sets after the layer, on the way to another object. They are not
+    /// cooled.
+    after: usize,
+    /// Where the nozzle waits before the first layer of an object after another.
+    restart: Option<[u64; 3]>,
 }
 
 /// What a layer leaves to the next.
@@ -102,6 +107,8 @@ struct Cool {
     slowest: Option<Speed>,
     overhang_fan: Option<u8>,
     extrusion: ExtrusionSettings,
+    /// The cooling takes it for the speed of what comes before its first line.
+    travel: Speed,
 }
 
 /// What decides on the speeds.
@@ -118,7 +125,7 @@ impl Stage for Cool {
     type Input = (Artifact<Unpaced>, Artifact<Nozzle>);
     type Output = Paced;
     const NAME: &'static str = "Layer G-code";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         let fan = match self.overhang_fan {
             Some(0) => "outer walls".into(),
@@ -144,6 +151,9 @@ impl Stage for Cool {
         let mut commands = layer.commands.to_vec();
         let (mut printed, mut wipes) = (Vec::new(), false);
         let mut end = **start;
+        if let Some(at) = layer.restart {
+            end.editor = Editor::reset(at.map(f64::from_bits), self.travel.mm_s());
+        }
         for command in &mut commands {
             match command {
                 Command::WipeStart | Command::WipeEnd => {
@@ -164,12 +174,15 @@ impl Stage for Cool {
             return Err("More paths than speeds".into());
         }
         let cooled = end.editor.layer(&commands, &settings);
+        // Those are wipes, too.
+        let after = std::iter::repeat_n(end.speed, layer.after);
+        printed.extend(after.clone());
         Ok(Paced {
             printed: Feeds(printed),
             seconds: Seconds(cooled.seconds),
             text: Artifact::new(cooled.write(&commands)),
             steps: Artifact::new(cooled.steps),
-            cooled: Feeds(cooled.speeds.iter().map(|feed| feed / 60.).collect()),
+            cooled: Feeds(cooled.speeds.iter().map(|feed| feed / 60.).chain(after).collect()),
             end,
         })
     }
@@ -189,12 +202,12 @@ struct Printed {
 }
 
 impl Results for Printed {
-    fn number(&self, run: &Run, layer: LayerId) -> Option<LayerId> {
-        run.output(&self.script)?.number(layer).map(LayerId)
+    fn number(&self, run: &Run, at: At) -> Option<LayerId> {
+        run.output(&self.script)?.number(at).map(LayerId)
     }
-    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
-        let number = self.number(run, layer)?;
-        self.route.with_speeds(run, layer, run.output(&self.speeds)?.get(number.0)?)
+    fn at<'a>(&self, run: &'a Run, at: At) -> Option<StageResult<'a>> {
+        let number = self.number(run, at)?;
+        self.route.with_speeds(run, at, run.output(&self.speeds)?.get(number.0)?)
     }
 }
 
@@ -205,11 +218,11 @@ pub(super) struct Started<T> {
 }
 
 impl<T: Show + pipeline::Data> Results for Started<T> {
-    fn number(&self, run: &Run, layer: LayerId) -> Option<LayerId> {
-        run.output(&self.script)?.number(layer).map(LayerId)
+    fn number(&self, run: &Run, at: At) -> Option<LayerId> {
+        run.output(&self.script)?.number(at).map(LayerId)
     }
-    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
-        let number = self.number(run, layer)?;
+    fn at<'a>(&self, run: &'a Run, at: At) -> Option<StageResult<'a>> {
+        let number = self.number(run, at)?;
         run.output(&self.layers)?.get(number.0).map(StageResult::of)
     }
 }
@@ -244,7 +257,7 @@ impl Pace {
             .zip(script)
             .derive("Paths of the script", |(layers, script)| {
                 let strung = |layer: &ScriptLayer| {
-                    let printed = layers[layer.layer].printed();
+                    let printed = layers[layer.ordered].printed();
                     let strokes: Vec<_> = printed.map(|(_, strokes)| strokes.clone()).collect();
                     Artifact::new(Strung { on_bed: layer.on_bed(paths(&strokes).map(|(_, path)| path)), strokes })
                 };
@@ -256,7 +269,12 @@ impl Pace {
             .zip(&speeds)
             .derive("Script with speeds", |(script, speeds)| {
                 let unpaced = |(layer, speeds): (&ScriptLayer, &Artifact<Feeds>)| {
-                    Artifact::new(Unpaced { commands: layer.commands.clone(), speeds: speeds.clone() })
+                    Artifact::new(Unpaced {
+                        commands: layer.commands.clone(),
+                        speeds: speeds.clone(),
+                        after: layer.after.iter().filter(|c| matches!(c, Command::Speed { .. })).count(),
+                        restart: layer.restart,
+                    })
                 };
                 script.layers.iter().zip(&**speeds).map(unpaced).collect::<Vec<_>>()
             })
@@ -267,6 +285,7 @@ impl Pace {
                     slowest: self.slowdown.min_print_mm_s.filter(|_| slows),
                     overhang_fan: self.overhang_fan,
                     extrusion: self.extrusion,
+                    travel: self.speed.travel_mm_s,
                 },
                 |layer| layer.end,
             );

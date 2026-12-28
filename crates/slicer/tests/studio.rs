@@ -3,7 +3,7 @@ use mesh::{Mesh, Plate, SliceSettings};
 use slicer::procedures::{Expansion, FirmwarePolicy, Procedure, Procedures};
 use slicer::{
     Action, Fill, LayerId, LoopDirection, MoveKind, OptionKey, Overrides, Planning, PrintArea, PrintOptions,
-    Report, Routing, Slicer, SparsePattern, Speed, Strength,
+    Report, Routing, Sequence, Slicer, SparsePattern, Speed, Strength, WarningKind,
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
@@ -19,8 +19,8 @@ mod prints;
 #[path = "studio/shown.rs"]
 mod shown;
 use prints::{
-    leaning, plan_for_x1_carbon, plan_with_templates, planning, plate_with, plate_with_post,
-    plate_with_several, standard, strength, table, table_of, x1_carbon,
+    leaning, plan_for_x1_carbon, plan_with_templates, planning, plate_for_one_by_one, plate_with,
+    plate_with_post, plate_with_several, standard, strength, table, table_of, x1_carbon,
 };
 
 /// The motion from the first deposit to the last, each line with the feed that it has.
@@ -424,9 +424,9 @@ fn islands_of_a_thin_first_layer_need_a_second_layer_for_a_brim() {
 }
 
 /// Everything that the printer runs.
-fn executable(name: &str, plate: &Plate, strength: Strength) -> String {
+fn executable(name: &str, plate: &Plate, strength: Strength, sequence: Sequence) -> String {
     let engine = Slicer::default();
-    let plan = plan_with_templates(&engine, plate, strength, true, |_| {});
+    let plan = plan_with_templates(&engine, plate, strength, true, |planning| planning.sequence = sequence);
     let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
     assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
     let checks = r.checks().unwrap();
@@ -438,21 +438,27 @@ fn executable(name: &str, plate: &Plate, strength: Strength) -> String {
 /// The `.gcode` files have what Bambu Studio 02.09.02.62 writes for the same parts, settings
 /// and templates. `joint` has all kinds of paths except brims. `sparse` has layers that are
 /// empty or print nothing, below other layers and at the top. `plate` has several parts with
-/// labels for the printer, and their order changes.
+/// labels for the printer, and their order changes. In `objects` each of them is finished before
+/// the next begins.
 #[test]
 fn executable_part_equals_that_of_bambu_studio() {
-    let same = |name: &str, plate: &Plate, theirs: &str| {
-        let ours = executable(name, plate, standard());
+    let compare = |name: &str, plate: &Plate, sequence, theirs: &str| {
+        let ours = executable(name, plate, standard(), sequence);
         for (i, (ours, theirs)) in ours.lines().zip(theirs.lines()).enumerate() {
             assert_eq!(ours, theirs, "{name}, line {}", i + 1);
         }
         assert_eq!(ours, theirs, "{name}");
     };
+    let same = |name: &str, plate: &Plate, theirs: &str| compare(name, plate, Sequence::ByLayer, theirs);
     let joint = plate_with("joint", include_bytes!("studio/joint.stl"));
     same("joint", &joint, include_str!("studio/joint.gcode"));
+    // There is no other object to finish.
+    compare("joint alone", &joint, Sequence::ByObject, include_str!("studio/joint.gcode"));
     let sparse = plate_with("sparse", include_bytes!("studio/sparse.stl"));
     same("sparse", &sparse, include_str!("studio/sparse.gcode"));
     same("plate", &plate_with_several(), include_str!("studio/plate.gcode"));
+    let objects = include_str!("studio/objects.gcode");
+    compare("objects", &plate_for_one_by_one(), Sequence::ByObject, objects);
 }
 
 /// The nozzle goes up and down for the scan of the first layer, if no retraction has lifted it
@@ -926,7 +932,7 @@ fn patterns_equal_those_of_bambu_studio() {
     let same = |sparse_pattern, theirs: &str| {
         let strength = Strength { sparse_pattern, infill_degrees: 45, ..standard() };
         let plate = plate_with("joint", include_bytes!("studio/joint.stl"));
-        let listing = executable("joint", &plate, strength);
+        let listing = executable("joint", &plate, strength, Sequence::ByLayer);
         let mut sparse = false;
         let ours = listing.lines().filter(|line| {
             if line.starts_with("; FEATURE: ") || line.starts_with("; CHANGE_LAYER") {
@@ -1000,6 +1006,42 @@ fn walls_start_where_those_of_bambu_studio_do() {
         assert!(all.insert(theirs), "{name} is like another");
     }
     assert_eq!(all.len(), 5);
+}
+
+/// The nozzle begins its way to the next object right on the finished one, whose model can end
+/// above the last layer. Without a lift Studio sinks to the height of this object on the way, also
+/// where another one is higher.
+#[test]
+fn the_head_keeps_clear_of_the_finished_objects() {
+    let hits = |blocks: &[(f64, f32)], hop: u32| {
+        let mut plate = Plate::new([256.; 2]);
+        let add = |&(x, height): &(f64, f32)| {
+            (plate.add("block", Mesh::cuboid([0.; 3], [10., 10., height])).unwrap(), x)
+        };
+        // Each arranges those before it.
+        let places: Vec<_> = blocks.iter().map(add).collect();
+        for (id, x) in places {
+            plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[x, 120.]);
+        }
+        let mut planning = x1_carbon();
+        planning.sequence = Sequence::ByObject;
+        planning.profile.clearance.radius_um = 68_000;
+        planning.hop.height_um = hop;
+        let r = slice_for_x1_carbon(&plate, 0.2, planning);
+        assert!(r.plan.studio.is_some());
+        let object = |id| plate.objects().iter().position(|object| object.id == id).unwrap();
+        let hits = r.machine.validation.warnings.iter().filter_map(|w| match w.kind {
+            WarningKind::Toolhead { obstacle } => Some((object(obstacle), object(w.object))),
+            _ => None,
+        });
+        hits.collect::<Vec<_>>()
+    };
+    assert_eq!(hits(&[(60., 1.09), (170., 1.09)], 400), []);
+    // Between the blocks the head has 48 mm to one side.
+    assert_eq!(hits(&[(60., 1.09), (118., 1.09)], 400), [(0, 1)]);
+    let around = [(128., 3.), (40., 1.), (216., 1.)];
+    assert_eq!(hits(&around, 400), []);
+    assert_eq!(hits(&around, 0), [(0, 2)]);
 }
 
 /// Studio leaves out a feed in the same whole mm/min as the last.

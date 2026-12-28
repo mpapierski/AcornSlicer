@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::seams::Starts;
 use super::{
-    Brims, Collections, Drawing, Facts, Look, Object, Place, Results, Run, Show, StageResult,
+    At, Brims, Collections, Drawing, Facts, Look, Object, Place, Results, Run, Show, StageResult,
     StageView, path_bytes,
 };
 use crate::kinematics::Feeds;
 use crate::settings::on;
 use crate::{
-    Islands, LoopDirection, OptionKey, Placement, Planning, Speed, SpeedSettings, Switch,
+    Islands, LoopDirection, OptionKey, Placement, Planning, Sequence, Speed, SpeedSettings, Switch,
 };
 use clipper6::Point;
 use clipper6::shortest_path::chain_points;
+use mesh::ObjectId;
 use pipeline::{Artifact, LayerId, LayerPort, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use studio::extrusion::Role;
@@ -125,9 +126,21 @@ impl Contents {
     }
 }
 
-/// A layer of the plate. Its objects are in the order of the plate, if they have the layer.
+/// What is printed before the nozzle goes up: a layer of the plate, or of one of its objects if
+/// they are printed one after another. Then the first object has all its layers before the next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Step {
+    pub layer: LayerId,
+    pub object: Option<ObjectId>,
+    /// This is the first layer of the object with paths, and others are finished. The nozzle
+    /// waits above its origin.
+    pub follows: bool,
+}
+
+/// The objects of a step are in the order of the plate, if they have the layer.
 #[derive(Hash)]
 struct Unordered {
+    step: Step,
     /// On the bed, of each object.
     brims: Option<Artifact<Brims>>,
     objects: Vec<Option<Contents>>,
@@ -152,32 +165,59 @@ impl Unordered {
         of_objects: &[OfObject],
         placements: &[Placement],
         brims: &Artifact<Brims>,
+        one_by_one: bool,
     ) -> Vec<Artifact<Self>> {
-        let count = objects.iter().map(|o| o.0.1.schedule().ids().end).max().unwrap_or(0);
-        let layer = |layer: usize| {
-            let id = LayerId(layer);
-            let of_object = |((object, of), &placement): ((&Artifact<Paths>, &OfObject), &Placement)| {
-                let ((shapes, fills), (walls, starts)) = (&*object.0, &*object.1);
-                let (places, islands) = &**shapes;
-                let (print_z, walls) = (places.at(id)?.print_z, walls.at(id)?.clone());
-                let mut overhangs = walls.0.iter().map(|c| walls::overhangs_touch_bed(&c.entities, print_z));
-                Some(Contents {
-                    placement,
-                    islands: islands.at(id)?.clone(),
-                    bridges_on_bed: of.thick && layer > 0 && overhangs.any(|touch| touch),
-                    walls,
-                    fills: fills.at(id)?.clone(),
-                    starts: starts.at(id)?.clone(),
-                    eased: of.eased,
-                })
-            };
-            Artifact::new(Self {
-                brims: (layer == 0).then(|| brims.clone()),
-                objects: objects.iter().zip(of_objects).zip(placements).map(of_object).collect(),
+        let contents = |slot: usize, layer: LayerId| {
+            let ((shapes, fills), (walls, starts)) = (&*objects[slot].0, &*objects[slot].1);
+            let ((places, islands), of) = (&**shapes, &of_objects[slot]);
+            let (print_z, walls) = (places.at(layer)?.print_z, walls.at(layer)?.clone());
+            let mut overhangs = walls.0.iter().map(|c| walls::overhangs_touch_bed(&c.entities, print_z));
+            Some(Contents {
+                placement: placements[slot],
+                islands: islands.at(layer)?.clone(),
+                bridges_on_bed: of.thick && layer.0 > 0 && overhangs.any(|touch| touch),
+                walls,
+                fills: fills.at(layer)?.clone(),
+                starts: starts.at(layer)?.clone(),
+                eased: of.eased,
             })
         };
-        (0..count).map(layer).collect()
+        let step = |step: Step, objects| {
+            let brims = (step.layer.0 == 0).then(|| brims.clone());
+            Artifact::new(Self { step, brims, objects })
+        };
+        let slots = 0..objects.len();
+        let layers = |slot: usize| (0..objects[slot].0.1.schedule().ids().end).map(LayerId);
+        if !one_by_one {
+            let all = slots.clone().map(layers).max_by_key(ExactSizeIterator::len);
+            let of_plate = |layer| {
+                let objects = slots.clone().map(|slot| contents(slot, layer)).collect();
+                step(Step { layer, object: None, follows: false }, objects)
+            };
+            return all.into_iter().flatten().map(of_plate).collect();
+        }
+        let mut steps = Vec::new();
+        let mut others = false;
+        for slot in slots.clone() {
+            let mut prints = false;
+            for layer in layers(slot) {
+                let own = contents(slot, layer);
+                let starts = !prints && own.as_ref().is_some_and(Contents::prints);
+                prints |= starts;
+                let mut objects: Vec<_> = slots.clone().map(|_| None).collect();
+                objects[slot] = own;
+                let object = Some(placements[slot].id);
+                steps.push(step(Step { layer, object, follows: starts && others }, objects));
+            }
+            others |= prints;
+        }
+        steps
     }
+}
+
+/// `is_sequential_print()`: a single object is printed by layer.
+pub(crate) fn one_by_one(sequence: Sequence, objects: usize) -> bool {
+    sequence == Sequence::ByObject && objects > 1
 }
 
 /// Where a layer leaves the nozzle.
@@ -192,9 +232,10 @@ struct Left {
     above_bed: bool,
 }
 
-/// A layer of the plate.
+/// The paths of a step.
 #[derive(Hash)]
 pub(crate) struct Ordered {
+    pub step: Step,
     /// Of each object that has the layer.
     pub strokes: Vec<Option<Artifact<Strokes>>>,
     /// `has_extrusions()`: places on the plate of the objects that print here, in the order of
@@ -247,6 +288,19 @@ fn share(value: f64, most: f64) -> Look {
     Look::Share(if most > 0. { (255. * value / most).round() as u8 } else { 0 })
 }
 
+/// The place of a layer among those of all objects. Each object has its layers in their order,
+/// and all before the next object.
+pub(super) fn find<T>(
+    layers: &[T],
+    at: At,
+    of: impl Fn(&T) -> (Option<ObjectId>, LayerId),
+) -> Option<usize> {
+    let start = layers.iter().position(|layer| of(layer).0 == at.object)?;
+    let below = |layer: &T| of(layer).0 == at.object && of(layer).1 < at.layer;
+    let place = start + layers[start..].partition_point(below);
+    layers.get(place).filter(|layer| of(layer) == (at.object, at.layer)).map(|_| place)
+}
+
 /// The layers of the plate with what the nozzle does there.
 #[derive(Clone)]
 pub(crate) struct OnPlate {
@@ -255,15 +309,18 @@ pub(crate) struct OnPlate {
 }
 
 impl OnPlate {
-    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<(&'a Artifact<Ordered>, Placed<'a>)> {
-        let own = run.output(&self.layers)?.get(layer.0)?;
+    fn at<'a>(&self, run: &'a Run, at: At) -> Option<(&'a Artifact<Ordered>, Placed<'a>)> {
+        let own = run.output(&self.layers)?.get(self.number(run, at)?.0)?;
         Some((own, Placed { layer: own, placements: run.output(&self.placements)? }))
     }
 }
 
 impl Results for OnPlate {
-    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
-        self.at(run, layer).map(|(own, placed)| StageResult::new(own.fingerprint(), placed))
+    fn number(&self, run: &Run, at: At) -> Option<LayerId> {
+        find(run.output(&self.layers)?, at, |layer| (layer.step.object, layer.step.layer)).map(LayerId)
+    }
+    fn at<'a>(&self, run: &'a Run, at: At) -> Option<StageResult<'a>> {
+        self.at(run, at).map(|(own, placed)| StageResult::new(own.fingerprint(), placed))
     }
 }
 
@@ -292,10 +349,10 @@ impl OnPlate {
     pub fn with_speeds<'a>(
         &self,
         run: &'a Run,
-        layer: LayerId,
+        at: At,
         speeds: &'a Artifact<Feeds>,
     ) -> Option<StageResult<'a>> {
-        let (_, placed) = self.at(run, layer)?;
+        let (_, placed) = self.at(run, at)?;
         Some(StageResult::new(speeds.fingerprint(), Moving { placed, speeds: &speeds.0 }))
     }
 }
@@ -358,7 +415,14 @@ impl Stage for Print {
         let on_bed = layer.brims.is_some();
         let loops =
             Loops { clockwise: self.clockwise, gap, smooth: None, on_bed, bridges_on_bed: false };
-        let Left { mut head, mut origin, mut started, mut above_bed } = Left::clone(left);
+        let mut left = Left::clone(left);
+        if layer.step.follows {
+            // The nozzle has wiped already, and gone to the origin of the object.
+            let slot = layer.objects.iter().flatten().next().ok_or("An object without a layer")?;
+            let origin = slot.placement.shift()?;
+            left = Left { head: Head::new(Point::default()), origin, above_bed: false, ..left };
+        }
+        let Left { mut head, mut origin, mut started, mut above_bed } = left;
         let mut printed = Vec::with_capacity(layer.objects.len());
         for (slot, object) in layer.objects.iter().enumerate() {
             if let Some(object) = object.as_ref().filter(|object| object.prints()) {
@@ -406,7 +470,8 @@ impl Stage for Print {
             }
             strokes[slot] = Some(Artifact::new(Strokes { strokes: own }));
         }
-        Ok(Ordered { strokes, order, left: Left { head, origin, started, above_bed } })
+        let left = Left { head, origin, started, above_bed };
+        Ok(Ordered { step: layer.step, strokes, order, left })
     }
     fn bytes(out: &Ordered) -> usize {
         out.order.capacity() * size_of::<usize>()
@@ -418,6 +483,7 @@ impl Stage for Print {
 pub(crate) struct RouteBranch {
     pub stage: StageView,
     pub on_plate: OnPlate,
+    /// Those of each step, also of steps that print nothing.
     pub layers: Port<Vec<Artifact<Ordered>>>,
     /// Of each object.
     pub objects: Vec<LayerPort<Strokes>>,
@@ -453,10 +519,11 @@ impl RouteBranch {
             started: false,
             above_bed: false,
         };
+        let one_by_one = one_by_one(planning.sequence, objects.len());
         let layers = Port::gather(objects.iter().map(contents).collect())
             .zip(&placements.zip(brims))
             .derive("Paths of each layer", move |(objects, on_plate)| {
-                Unordered::all(objects, &of_objects, &on_plate.0, &on_plate.1)
+                Unordered::all(objects, &of_objects, &on_plate.0, &on_plate.1, one_by_one)
             })
             .scan_items(
                 start,

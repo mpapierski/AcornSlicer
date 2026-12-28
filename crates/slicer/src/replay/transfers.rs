@@ -34,6 +34,8 @@ pub(super) struct Audit {
     /// With `reduce_infill_retraction`: how close to walls the nozzle does not go far without a
     /// retraction, in micrometres.
     beside_um: Option<u32>,
+    /// Each object is finished before the next begins.
+    one_by_one: bool,
     /// Where the nozzle may go after the last path, if Studio wrote the way.
     departure: Option<[Position; 2]>,
 }
@@ -44,6 +46,7 @@ impl Audit {
         Self {
             native,
             beside_um: (native && p.reduce_infill_retraction).then(|| p.wall_proximity_um()),
+            one_by_one: p.sequence == crate::Sequence::ByObject,
             departure: bed_um.map(|bed| [[x, y, 0], high(bed)]),
             retract: p.machine.retraction,
             hop: p.hop.effective(),
@@ -55,11 +58,12 @@ impl Audit {
 type Pair<A, B> = (Artifact<A>, Artifact<B>);
 type Moves = Pair<Pair<Body, DepositPlan>, Pair<Vec<RetractionDecision>, TransferPlan>>;
 impl Stage for Audit {
-    /// The second are Studio's strands, one for each deposit, and what its objects have.
-    type Input = Pair<Moves, Pair<Vec<(Start, Role)>, Pair<Vec<Placement>, Vec<Artifact<Grounds>>>>>;
+    /// The second are Studio's strands, one for each deposit, and after how many moves the nozzle
+    /// has gone above another object that is printed next. The last are what the objects have.
+    type Input = Pair<Moves, Pair<Pair<Vec<(Start, Role)>, Vec<usize>>, Pair<Vec<Placement>, Vec<Artifact<Grounds>>>>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 19;
+    const VERSION: u32 = 20;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
@@ -67,7 +71,8 @@ impl Stage for Audit {
         size_of::<TransferAudit>() + out.issues.capacity() * size_of::<Issue>()
     }
     fn run(&self, (moves, paths): &Self::Input) -> Result<TransferAudit> {
-        let (starts, objects) = &**paths;
+        let (studio, objects) = &**paths;
+        let (starts, arrivals) = &**studio;
         let mut areas = Areas { placements: &objects.0, grounds: &objects.1, last: None };
         let (data, routes) = &**moves;
         let (body, plan) = &**data;
@@ -136,6 +141,10 @@ impl Stage for Audit {
                 start,
                 line,
                 motion: &pending,
+                arrival: arrivals.iter().find_map(|&at| {
+                    let legs = at.checked_sub(t.moves.start)?;
+                    (1..=t.moves.len()).contains(&legs).then_some(legs)
+                }),
             };
             if self.native {
                 self.check_native_gap(&observed, t, choice, &mut areas, &mut audit, &mut errors)?;
@@ -365,20 +374,28 @@ impl Audit {
         audit: &mut TransferAudit,
         errors: &mut Checks,
     ) -> Result<()> {
-        let &ObservedGap { printed, k, start, line, motion, .. } = observed;
-        let gaps = printed.gaps;
+        const LOW: &str = "The nozzle does not rise above the print on its way to the next object";
+        let &ObservedGap { printed, k, start, line, motion, arrival, .. } = observed;
+        let Printed { plan, gaps, .. } = printed;
         let mut error = |line, message: &str| errors.note(line, Severity::Error, message);
         let gap = &gaps[k];
         let retract = choice == RetractionDecision::Retract;
         let budget = i64::from(self.retract.distance_um) * 1000;
         let near = |pulled: i64, wanted: i64| (pulled - wanted).abs() <= E_STEP_NM * 64;
         let next = To::Deposit;
+        let (finished, begun) = plan.deposits.split_at(gap.before_deposit);
+        let objects = finished.last().zip(begun.first()).map(|(last, next)| [last.object, next.object]);
+        let another = self.one_by_one && objects.is_some_and(|[last, next]| last != next);
+        if another != arrival.is_some() {
+            error(line, LOW);
+        }
         let (mut pulled, mut legs) = (0, 0);
         let mut from = gap.from;
         let mut way = Way::new(gap.from);
         // On the way there can be paths that round to a point, which it reaches and leaves as any
         // other. One without any length shows only by what comes next, since the nozzle does not
-        // turn on a way without retraction. None is above both ends of the gap, as a lift is.
+        // turn on a way without retraction. None is above both ends of the gap, as a lift is, but
+        // for the last ones of a finished object.
         let mut dots = false;
         let heights = gap.from[2].min(gap.to[2])..=gap.from[2].max(gap.to[2]);
         for &(line, item) in motion {
@@ -392,7 +409,9 @@ impl Audit {
                 SampleKind::Filament => e < 0,
                 _ => !way.direct || to.is_some_and(|to| to[..2] != from[..2]),
             };
-            let ends = way.legs > 0 && near(pulled, 0) && goes_on && heights.contains(&from[2]);
+            let finishes = arrival.is_some_and(|arrival| legs < arrival) && from[2] > gap.from[2];
+            let is_height = heights.contains(&from[2]) || finishes;
+            let ends = way.legs > 0 && near(pulled, 0) && goes_on && is_height;
             dots |= ends || matches!(item.kind, SampleKind::Still) && e > 0;
             if ends {
                 // Only the listing says what the path is that rounds to a point.
@@ -436,6 +455,12 @@ impl Audit {
                 }
                 way.direct = direct;
                 way.legs += 1;
+                if to[..2] == way.from[..2] {
+                    // Also at the end of a spiral.
+                    way.across = None;
+                } else if to[..2] != from[..2] {
+                    way.across.get_or_insert(from[2]);
+                }
                 if e != 0 || !kept || !direct && !(retract && near(pulled, budget)) {
                     error(line, "Incomplete retraction or E during lifted travel");
                 }
@@ -443,6 +468,13 @@ impl Audit {
             way.peak = way.peak.max(to[2]);
             legs += 1;
             from = to;
+            if arrival == Some(legs) {
+                let top = finished.iter().map(|deposit| deposit.to[2]).max();
+                if !top.is_some_and(|top| self.rises_above(&way, top, retract)) {
+                    error(line, LOW);
+                }
+                way.arrived = true;
+            }
         }
         if from != gap.to || legs != t.moves.len() || !near(pulled, 0) {
             error(line, "Unbalanced transfer or missing endpoint");
@@ -468,6 +500,14 @@ impl Audit {
 }
 
 impl Audit {
+    /// Whether the nozzle leaves without pressure and rises above all that is printed, by the
+    /// configured lift, before it moves across. `Validate` finds out whether it hits a finished
+    /// object where it sinks again.
+    fn rises_above(&self, way: &Way, top: i64, retract: bool) -> bool {
+        let empty = self.retract.distance_um == 0 || retract && !way.direct;
+        empty && way.across.is_some_and(|z| z >= top + i64::from(self.hop.height_um))
+    }
+
     /// Whether the nozzle leaves without pressure and at the planned height, or what is wrong.
     /// Even with a retraction in the gap it can keep its filament for a part of the way, from or
     /// to a path that rounds to a point, or after the scan of the first layer.
@@ -482,6 +522,9 @@ impl Audit {
         areas: &mut Areas,
         audit: &mut TransferAudit,
     ) -> Result<Option<&'static str>> {
+        if way.arrived {
+            return Ok(None);
+        }
         let changed = way.from[2] != to[2];
         if (way.direct || !retract) && self.retract.distance_um > 0 {
             // The decision is made before the ends are rounded.
@@ -672,6 +715,10 @@ struct Way {
     /// Of the first move.
     line: usize,
     peak: i64,
+    /// How high it is when it first moves across.
+    across: Option<i64>,
+    /// It goes to another object, by the rules for that.
+    arrived: bool,
     legs: usize,
     /// The filament stays in the nozzle.
     direct: bool,
@@ -680,7 +727,7 @@ struct Way {
 }
 impl Way {
     fn new(from: Position) -> Self {
-        Self { from, line: 0, peak: from[2], legs: 0, direct: false, after_dot: false }
+        Self { from, line: 0, peak: from[2], across: None, arrived: false, legs: 0, direct: false, after_dot: false }
     }
 }
 
@@ -817,6 +864,8 @@ struct ObservedGap<'a> {
     start: [i64; 3],
     line: usize,
     motion: &'a [(usize, Sample)],
+    /// After how many legs the nozzle is above another object.
+    arrival: Option<usize>,
 }
 impl Audit {
     fn check_gap(

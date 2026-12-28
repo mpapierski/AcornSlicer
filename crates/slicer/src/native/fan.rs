@@ -14,6 +14,8 @@ use studio::motion::{Command, Mark};
 #[derive(Hash)]
 struct Timed {
     number: u32,
+    /// The first layer of an object after another: Studio no longer knows how fast the fan is.
+    restart: bool,
     seconds: Seconds,
     steps: Artifact<Vec<Step>>,
 }
@@ -38,14 +40,15 @@ impl Stage for Blow {
     type Input = (Artifact<Timed>, Artifact<Running>);
     type Output = Blown;
     const NAME: &'static str = "Part fan";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         let overhangs = self.fan.overhang.map(|fan| format!(" · overhangs {}", fan.describe()));
         self.fan.description() + &overhangs.unwrap_or_default()
     }
     fn run(&self, (layer, before): &Self::Input) -> Result<Blown> {
         let fan = self.fan.checked()?.of_studio(self.full_fan_ms);
-        let mut left = **before;
-        let Timed { number, seconds: Seconds(seconds), ref steps } = **layer;
+        let Timed { number, restart, seconds: Seconds(seconds), ref steps } = **layer;
+        let mut left = if restart { Running::default() } else { **before };
         let turns = Artifact::new(fan.turns(number, seconds, steps, &mut left));
         Ok(Blown { percent: fan.percent(number, seconds).0, turns, left })
     }
@@ -112,6 +115,7 @@ impl Fan {
                 let layer = |(layer, paced): (&super::motion::ScriptLayer, &Artifact<Paced>)| {
                     Artifact::new(Timed {
                         number: layer.number,
+                        restart: layer.restart.is_some(),
                         seconds: paced.seconds,
                         steps: paced.steps.clone(),
                     })

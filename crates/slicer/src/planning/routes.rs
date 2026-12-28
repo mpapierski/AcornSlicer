@@ -356,9 +356,8 @@ pub(crate) fn schedule(
     let orders = Port::gather(branches.iter().map(|b| b.order.all()).collect());
     let visits = if let Some(route) = route {
         orders.zip(&route.layers).derive("Visits", |(stacks, layers)| {
-            let layers = layers.iter().enumerate();
-            let visits = layers.flat_map(|(layer, printed)| {
-                let layer = crate::LayerId(layer);
+            let visits = layers.iter().flat_map(|printed| {
+                let layer = printed.step.layer;
                 printed.order.iter().map(move |&slot| Visit { slot, layer })
             });
             visits.filter(|visit| !stacks[visit.slot][visit.layer.0].is_empty()).collect()

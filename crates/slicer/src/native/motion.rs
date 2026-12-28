@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Studio's moves between the deposits of a plan, with the filament and accelerations of all.
-use super::route::{Ordered, Strokes};
+use super::route::{Ordered, Strokes, find};
 use super::{
-    Collections, Drawing, Facts, Look, Object, Place, Results, Run, Show, StageResult, StageView,
+    At, Collections, Drawing, Facts, Look, Object, Place, Results, Run, Show, StageResult, StageView,
     Surfaces,
 };
 use crate::commands::{Curve, Notation};
+use crate::procedures::Layers as PlateLayers;
 use crate::settings::on;
 use crate::{
-    AccelerationPlan, AccelerationSettings, DepositPlan, FilamentMove, Gap, HopSettings,
+    AccelerationPlan, AccelerationSettings, DepositPlan, FilamentMove, Fingerprint, Gap, HopSettings,
     HopStrategy, Islands, LiftKind, OptionKey, Placement, Planning, Position, RetractionDecision,
     RetractionPlan, RetractionSettings, Speed, Transfer, TransferPlan, WipeMove, WipeSettings,
     machine::xy_um, reads::Reads, transfer::SPIRAL_LEGS,
 };
+use mesh::ObjectId;
 use pipeline::{
     Artifact, Boundary, LayerId, LayerPort, LayerStack, Port, Result, Stage, Window,
 };
@@ -114,15 +116,34 @@ struct Contents {
     sparse: bool,
 }
 
+impl Contents {
+    fn inside(&self) -> Inside<'_> {
+        let slices = if self.sparse { self.slices.0.as_slice() } else { &[] };
+        Inside::new(slices, &self.walls.0)
+    }
+}
+
 /// What may curl up near a layer, on each object where there is any.
 type Curls = Vec<(Placement, Vec<Artifact<Overhangs>>)>;
+
+/// What Studio does after a layer.
+#[derive(Hash)]
+enum Then {
+    /// It goes on with the next.
+    Layer,
+    /// An object is finished that is printed by itself. Only those that are left can still be
+    /// skipped, and the nozzle goes to the next of them.
+    Object { left: Option<Objects>, next: Option<Placement> },
+    /// The plate is finished.
+    End,
+}
 
 /// A layer that Studio starts, before the moves between its strokes.
 #[derive(Hash)]
 struct Unlinked {
     /// Its place on the plate decides on accelerations and on what the printer does besides.
     on_bed: bool,
-    last: bool,
+    then: Then,
     /// In millimetres, as bits.
     print_z: u64,
     labels: Option<LayerObjects>,
@@ -136,36 +157,37 @@ impl Unlinked {
         layers: &[Artifact<Ordered>],
         objects: &[Artifact<Layers>],
         placements: &[Placement],
-        tops: &[f64],
+        plate: &PlateLayers,
     ) -> Vec<Artifact<Self>> {
         // `process_layer()` leaves out layers that have no paths.
-        let numbers: Vec<_> = started(layers).collect();
+        let steps: Vec<_> = started(layers).map(|(_, layer)| &**layer).collect();
         let count = objects.len() as u32;
         let all = Objects::all(count);
         // Studio says it on the next layer if an object is finished.
-        let left = |layer: usize| {
-            let lasts = |&slot: &u32| objects[slot as usize].grounds.places.schedule().ids().end > layer;
+        let left = |layer: LayerId| {
+            let lasts = |&slot: &u32| objects[slot as usize].grounds.places.schedule().ids().end > layer.0;
             all.map(|all| all.only((0..count).filter(lasts)))
         };
-        let layer = |(ordinal, &layer): (usize, &usize)| {
-            let id = LayerId(layer);
+        let layer = |(ordinal, ordered): (usize, &&Ordered)| {
+            let step = ordered.step;
             let has = "an object that prints has the layer";
             let of_object = |(slot, strokes): (usize, &Artifact<Strokes>)| Contents {
                 id: labels::label(count, slot as u32),
                 label: all.map(|all| all.only([slot as u32])),
                 placement: placements[slot],
                 strokes: strokes.clone(),
-                slices: objects[slot].grounds.slices.at(id).expect(has).clone(),
-                walls: objects[slot].grounds.walls.at(id).expect(has).clone(),
+                slices: objects[slot].grounds.slices.at(step.layer).expect(has).clone(),
+                walls: objects[slot].grounds.walls.at(step.layer).expect(has).clone(),
                 sparse: objects[slot].grounds.sparse,
             };
-            let order = &layers[layer].order;
-            let print_z = tops[layer];
-            let before = ordinal.checked_sub(1).map_or(all, |before| left(numbers[before]));
+            let print_z = plate.print_z(step.object, step.layer).expect("a layer with paths has a height");
+            let before = ordinal.checked_sub(1).map_or(all, |before| left(steps[before].step.layer));
+            let remaining = left(step.layer).filter(|now| Some(*now) != before);
             let labels = all.map(|all| LayerObjects {
                 number: ordinal as u32 + 1,
-                printed: all.only(order.iter().map(|&slot| slot as u32)),
-                remaining: left(layer).filter(|now| Some(*now) != before),
+                printed: all.only(ordered.order.iter().map(|&slot| slot as u32)),
+                // An object that is printed by itself says it when it is finished.
+                remaining: remaining.filter(|_| step.object.is_none()),
             });
             let near = |object: &Artifact<Layers>| -> Vec<_> {
                 let layers = object.grounds.places.iter().zip(object.overhangs.iter());
@@ -175,30 +197,43 @@ impl Unlinked {
                 layers.filter(near).map(|(_, curls)| curls.clone()).collect()
             };
             let curls = placements.iter().copied().zip(objects.iter().map(near));
+            let then = match steps.get(ordinal + 1) {
+                Some(next) if next.step.object == step.object => Then::Layer,
+                None if step.object.is_none() => Then::End,
+                next => {
+                    let printed = |slot: &u32| {
+                        steps[..=ordinal].iter().any(|step| step.order.contains(&(*slot as usize)))
+                    };
+                    Then::Object {
+                        left: all.map(|all| all.only((0..count).filter(|slot| !printed(slot)))),
+                        next: next.and_then(|next| next.order.first()).map(|&slot| placements[slot]),
+                    }
+                }
+            };
             Artifact::new(Self {
-                on_bed: layer == 0,
-                last: Some(&layer) == numbers.last(),
+                on_bed: step.layer.0 == 0,
+                then,
                 print_z: print_z.to_bits(),
                 labels,
-                objects: layers[layer].printed().map(of_object).collect(),
+                objects: ordered.printed().map(of_object).collect(),
                 curls: curls.filter(|(_, curls)| !curls.is_empty()).collect(),
             })
         };
-        numbers.iter().enumerate().map(layer).collect()
+        steps.iter().enumerate().map(layer).collect()
     }
 }
 
-/// The layers that have paths.
-fn started(layers: &[Artifact<Ordered>]) -> impl Iterator<Item = usize> {
-    layers.iter().enumerate().filter(|(_, layer)| !layer.order.is_empty()).map(|(i, _)| i)
+/// The layers that have paths, with their places among all.
+fn started(layers: &[Artifact<Ordered>]) -> impl Iterator<Item = (usize, &Artifact<Ordered>)> {
+    layers.iter().enumerate().filter(|(_, layer)| !layer.order.is_empty())
 }
 
 /// A layer with all its moves.
 #[derive(Hash)]
 struct Linked {
     commands: Artifact<Vec<Command>>,
-    /// After the last layer.
-    end: Artifact<Vec<Command>>,
+    /// If it is the last of the plate, or of an object that is printed by itself.
+    after: Artifact<Vec<Command>>,
     left: State,
 }
 
@@ -206,10 +241,19 @@ struct Linked {
 #[derive(Hash)]
 pub(crate) struct ScriptLayer {
     /// Its place among all layers.
-    pub layer: usize,
+    pub ordered: usize,
+    pub layer: LayerId,
+    /// The object that is printed by itself.
+    pub object: Option<ObjectId>,
     /// Its place in the first object of the plate that has it, which is what the fans go by.
     pub number: u32,
+    /// Where the nozzle waits in millimetres, as bits, if this is the first layer of an object
+    /// after another. Studio's cooling starts over there.
+    pub restart: Option<[u64; 3]>,
     pub commands: Artifact<Vec<Command>>,
+    /// After the layer, where Studio's cooling does not look: at the end of the plate, or on the
+    /// way to the next object.
+    pub after: Artifact<Vec<Command>>,
 }
 
 impl ScriptLayer {
@@ -234,28 +278,33 @@ pub(crate) struct Script {
     /// Before the filament's procedure, on a plate with labels.
     pub start: Option<Label>,
     pub layers: Vec<ScriptLayer>,
-    /// After the last layer.
-    pub end: Artifact<Vec<Command>>,
 }
 
 impl Script {
     fn new(layers: &[Artifact<Ordered>], linked: &[Artifact<Linked>]) -> Self {
         let count = layers.first().map_or(0, |layer| layer.strokes.len());
-        let has = |layer: usize, slot: usize| layers[layer].strokes[slot].is_some();
-        let below = |slot| (0..layers.len()).take_while(|&layer| !has(layer, slot)).count();
-        let below: Vec<_> = (0..count).map(below).collect();
-        let layer = |(layer, linked): (usize, &Artifact<Linked>)| {
-            let slot = (0..count).find(|&slot| has(layer, slot));
+        let lowest = |slot: usize| {
+            let first = layers.iter().find(|layer| layer.strokes[slot].is_some());
+            first.map_or(0, |layer| layer.step.layer.0)
+        };
+        let lowest: Vec<_> = (0..count).map(lowest).collect();
+        let layer = |(i, (ordered, layer)): (usize, (usize, &Artifact<Ordered>))| {
+            let step = layer.step;
+            let slot = layer.strokes.iter().position(Option::is_some);
+            let before = i.checked_sub(1).filter(|_| step.follows).map(|before| &linked[before]);
             ScriptLayer {
-                layer,
-                number: (layer - slot.map_or(0, |slot| below[slot])) as u32,
-                commands: linked.commands.clone(),
+                ordered,
+                layer: step.layer,
+                object: step.object,
+                number: (step.layer.0 - slot.map_or(0, |slot| lowest[slot])) as u32,
+                restart: before.map(|before| before.left.position().map(f64::to_bits)),
+                commands: linked[i].commands.clone(),
+                after: linked[i].after.clone(),
             }
         };
         Self {
             start: Objects::all(count as u32).map(Label::Remaining),
-            layers: started(layers).zip(linked).map(layer).collect(),
-            end: linked.last().map(|linked| linked.end.clone()).unwrap_or_default(),
+            layers: started(layers).enumerate().map(layer).collect(),
         }
     }
 
@@ -265,19 +314,19 @@ impl Script {
         tops.max().unwrap_or(0)
     }
 
-    /// The place of a layer of the plate among those that Studio starts.
-    pub fn number(&self, layer: LayerId) -> Option<usize> {
-        self.layers.binary_search_by_key(&layer.0, |own| own.layer).ok()
+    /// The place of a layer among those that Studio starts.
+    pub fn number(&self, at: At) -> Option<usize> {
+        find(&self.layers, at, |layer| (layer.object, layer.layer))
     }
 
     /// In mm/s, where only the filament moves.
     pub(crate) fn fastest_filament(&self) -> f64 {
-        let layers = self.layers.iter().map(|layer| &layer.commands);
+        let commands = self.layers.iter().flat_map(|layer| layer.commands.iter().chain(&**layer.after));
         let speed = |command: &Command| match *command {
             Command::Filament { speed, .. } => speed / 60.,
             _ => 0.,
         };
-        layers.chain([&self.end]).flat_map(|commands| commands.iter()).map(speed).fold(0., f64::max)
+        commands.map(speed).fold(0., f64::max)
     }
 }
 
@@ -288,10 +337,11 @@ struct Ways {
     nozzle: [i64; 2],
 }
 
-/// The moves of a layer, from where the one before it ends.
+/// The moves of a layer, from where the one before it ends. Those after it go to the next object.
 struct Way<'a> {
-    before: &'a [Command],
+    before: Option<&'a ScriptLayer>,
     commands: &'a [Command],
+    after: &'a [Command],
     /// The top of the layer, in micrometres.
     top: i64,
     nozzle: [f64; 2],
@@ -306,27 +356,31 @@ enum Leg {
 }
 
 impl Results for Ways {
-    fn number(&self, run: &Run, layer: LayerId) -> Option<LayerId> {
-        run.output(&self.script)?.number(layer).map(LayerId)
+    fn number(&self, run: &Run, at: At) -> Option<LayerId> {
+        run.output(&self.script)?.number(at).map(LayerId)
     }
-    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+    fn at<'a>(&self, run: &'a Run, at: At) -> Option<StageResult<'a>> {
         let layers = &run.output(&self.script)?.layers;
-        let number = run.output(&self.script)?.number(layer)?;
-        let commands = &layers[number].commands;
-        let before = number.checked_sub(1).map_or(&[][..], |before| &layers[before].commands);
+        let number = self.number(run, at)?.0;
+        let ScriptLayer { commands, after, .. } = &layers[number];
+        // The way away from the last path of the print is not in the plan.
+        let after = Some(after).filter(|_| number + 1 < layers.len());
+        let before = number.checked_sub(1).map(|before| &layers[before]);
         let top = micrometres(layers[number].print_z());
         let nozzle = self.nozzle.map(|um| um as f64 / 1000.);
-        Some(StageResult::new(commands.fingerprint(), Way { before, commands, top, nozzle }))
+        let digest = Fingerprint::of(&[Some(commands), after].map(|own| own.map(Artifact::fingerprint)));
+        let after = after.map_or(&[][..], |after| after);
+        Some(StageResult::new(digest, Way { before, commands, after, top, nozzle }))
     }
 }
 
 impl Way<'_> {
     /// Without the way to the first path of the print, which starts wherever the printer's own
     /// lines end. The plan leaves it out as well.
-    fn known(&self) -> &[Command] {
+    fn known(&self) -> impl Iterator<Item = &Command> {
         let is_path = |c: &Command| matches!(c, Command::Line { .. } | Command::Arc { .. });
-        let start = if self.before.is_empty() { self.commands.iter().position(is_path) } else { Some(0) };
-        start.map_or(&[], |start| &self.commands[start..])
+        let start = if self.before.is_some() { Some(0) } else { self.commands.iter().position(is_path) };
+        start.map_or(&[][..], |start| &self.commands[start..]).iter().chain(self.after)
     }
 
     fn legs(&self, mut act: impl FnMut(Leg)) {
@@ -340,7 +394,8 @@ impl Way<'_> {
             _ => None,
         };
         let place = |[x, y]: [f64; 2]| [x + self.nozzle[0], y + self.nozzle[1]];
-        let mut at = self.before.iter().rev().find_map(to).map(place);
+        let before = self.before.into_iter().flat_map(|own| own.commands.iter().chain(&**own.after));
+        let mut at = before.rev().find_map(to).map(place);
         let (mut wipes, mut back, mut above) = (false, false, false);
         for command in self.known() {
             let next = to(command).map(place);
@@ -411,6 +466,10 @@ impl Show for Way<'_> {
 #[derive(Clone, Copy, Debug, Hash)]
 pub(crate) struct LayerMarks {
     pub layer: LayerId,
+    pub object: Option<ObjectId>,
+    /// The heaters go back to the temperatures of the first layer, if the layer is the first of
+    /// an object after another.
+    pub restart: Option<usize>,
     /// The profile's lines at the end of the last layer.
     pub before: usize,
     /// Those for a new layer, then the fans.
@@ -429,7 +488,7 @@ pub(crate) struct Moves {
     pub retraction: Artifact<RetractionPlan>,
     pub acceleration: Artifact<AccelerationPlan>,
     pub notation: Artifact<Notation>,
-    /// How many moves are complete after each command of each layer.
+    /// How many moves are complete after each command of each layer, also of those after it.
     pub done: Artifact<Vec<Vec<u32>>>,
     pub marks: Artifact<Vec<LayerMarks>>,
     /// Which of the script's speeds each move has. Travels have their own.
@@ -502,7 +561,7 @@ impl Stage for Travel {
     type Input = (Artifact<Unlinked>, Artifact<State>);
     type Output = Linked;
     const NAME: &'static str = "Travel moves";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         let mm = |um: u32| f64::from(um) / 1000.;
         let Self { retraction, wipe, hop, .. } = self;
@@ -538,8 +597,7 @@ impl Stage for Travel {
         printer.change_layer(print_z, layer.on_bed, self.scan, layer.labels);
         for object in &layer.objects {
             let shift = object.placement.shift()?;
-            let slices = if object.sparse { object.slices.0.as_slice() } else { &[] };
-            let inside = Inside::new(slices, &object.walls.0);
+            let inside = object.inside();
             printer.object(object.id, object.label, shift, |printer| {
                 for stroke in &object.strokes.strokes {
                     let on_plate = stroke.part == Part::Brim;
@@ -551,14 +609,26 @@ impl Stage for Travel {
             });
         }
         let commands = std::mem::take(&mut printer.commands);
-        let left = printer.now.clone();
-        if layer.last {
-            printer.finish(layer.labels.map(|labels| labels.printed));
+        let end = |printer: &mut Printer| printer.finish(layer.labels.map(|labels| labels.printed));
+        match layer.then {
+            Then::Layer => {}
+            Then::Object { left, next } => {
+                printer.finish_object(left);
+                match (next, layer.objects.last()) {
+                    (Some(next), Some(last)) => printer.next_object(next.shift()?, &last.inside()),
+                    _ => end(&mut printer),
+                }
+            }
+            Then::End => {
+                printer.close_recovery();
+                end(&mut printer);
+            }
         }
-        Ok(Linked { commands: Artifact::new(commands), end: Artifact::new(printer.commands), left })
+        let after = Artifact::new(printer.commands);
+        Ok(Linked { commands: Artifact::new(commands), after, left: printer.now })
     }
     fn bytes(out: &Linked) -> usize {
-        size_of::<Linked>() + (out.commands.capacity() + out.end.capacity()) * size_of::<Command>()
+        size_of::<Linked>() + (out.commands.capacity() + out.after.capacity()) * size_of::<Command>()
     }
 }
 
@@ -573,14 +643,14 @@ impl Stage for Bind {
     type Input = (Artifact<Script>, Artifact<DepositPlan>);
     type Output = Moves;
     const NAME: &'static str = "Moves of the plan";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         "Between deposits, in micrometres".into()
     }
     fn run(&self, (script, deposits): &Self::Input) -> Result<Moves> {
         let mut binder = Binder::new(deposits, self.nozzle, self.retraction);
         for layer in &script.layers {
-            binder.layer(layer.layer, &layer.commands)?;
+            binder.layer((layer.layer, layer.object), layer.commands.iter().chain(&**layer.after))?;
         }
         binder.finish()
     }
@@ -643,6 +713,8 @@ struct Binder<'a> {
     curves: Vec<Curve>,
     done: Vec<Vec<u32>>,
     marks: Vec<LayerMarks>,
+    /// Where the heaters go back for the next layer.
+    restart: Option<usize>,
 }
 
 /// As the G-code writer rounds it, to the fifth decimal.
@@ -681,17 +753,23 @@ impl<'a> Binder<'a> {
             curves: Vec::new(),
             done: Vec::new(),
             marks: Vec::new(),
+            restart: None,
         }
     }
 
-    fn layer(&mut self, layer: usize, commands: &[Command]) -> Result<()> {
-        let layer = LayerId(layer);
-        self.marks.push(LayerMarks { layer, before: 0, change: 0, temperatures: 0, picture: 0 });
+    fn layer<'c>(
+        &mut self,
+        (layer, object): (LayerId, Option<ObjectId>),
+        commands: impl Iterator<Item = &'c Command>,
+    ) -> Result<()> {
+        let restart = self.restart.take();
+        let marks = LayerMarks { layer, object, restart, before: 0, change: 0, temperatures: 0, picture: 0 };
+        self.marks.push(marks);
         let after = |&command: &Command| {
             self.command(command)?;
             u32::try_from(self.complete()).map_err(|_| "Too many moves".to_owned())
         };
-        let done = commands.iter().map(after).collect::<Result<_>>()?;
+        let done = commands.map(after).collect::<Result<_>>()?;
         self.done.push(done);
         Ok(())
     }
@@ -739,7 +817,8 @@ impl<'a> Binder<'a> {
                     Mark::LayerChange => (layer.change, layer.temperatures) = (at, at),
                     Mark::Temperatures => layer.temperatures = at,
                     Mark::Picture => layer.picture = at,
-                    Mark::Fans | Mark::Recovery | Mark::Scan => {}
+                    Mark::Restart => self.restart = Some(at),
+                    Mark::Fans | Mark::Recovery | Mark::Closed | Mark::Scan => {}
                 }
             }
             Command::Layer { .. }
@@ -950,8 +1029,8 @@ impl<'a> Binder<'a> {
         // The plan ends with its last deposit, but layers can follow that print nothing.
         let end = self.moves;
         for layer in &mut self.marks {
-            let LayerMarks { before, change, temperatures, picture, .. } = layer;
-            for at in [before, change, temperatures, picture] {
+            let LayerMarks { restart, before, change, temperatures, picture, .. } = layer;
+            for at in [before, change, temperatures, picture].into_iter().chain(restart) {
                 *at = end.min(*at);
             }
         }
@@ -1010,7 +1089,7 @@ impl MotionSource {
         &self,
         layers: &Port<Vec<Artifact<Ordered>>>,
         placements: &Port<Vec<Placement>>,
-        plate: &Port<crate::procedures::Layers>,
+        plate: &Port<PlateLayers>,
         deposits: &Port<DepositPlan>,
         planning: &Planning,
         bed_um: [i64; 2],
@@ -1023,7 +1102,7 @@ impl MotionSource {
             .zip(&self.layers.zip(&placements.zip(plate)))
             .derive("Strokes of each layer", |(layers, own)| {
                 let (objects, plate) = &**own;
-                Unlinked::all(layers, objects, &plate.0, plate.1.tops())
+                Unlinked::all(layers, objects, &plate.0, &plate.1)
             })
             .scan_items(
                 State::default(),
@@ -1105,7 +1184,7 @@ mod tests {
         commands.extend(between);
         commands.push(line([5., 5.]));
         let mut binder = Binder::new(plan, [0, 0], settings);
-        binder.layer(0, &commands)?;
+        binder.layer((LayerId(0), None), commands.iter())?;
         binder.finish()
     }
 

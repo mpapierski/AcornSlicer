@@ -23,10 +23,10 @@ pub(crate) use fills::FillBranch;
 pub(crate) use motion::{Grounds, LayerMarks, MotionSource, Moves, Script, Travels};
 pub(crate) use pace::{MoveRates, Pace, Paced};
 pub(crate) use project::{Source, branch};
-pub(crate) use route::{Ordered, RouteBranch, Start, Strand, Strokes};
+pub(crate) use route::{Ordered, RouteBranch, Start, Strand, Strokes, one_by_one};
 pub(crate) use seams::SeamBranch;
 pub use shown::{Drawing, Fact, Look, Shape, StageResult, StageView};
-pub(crate) use shown::{Facts, Results, Run, Show};
+pub(crate) use shown::{At, Facts, Results, Run, Show};
 pub(crate) use surfaces::SurfaceBranch;
 pub(crate) use walls::WallBranch;
 
@@ -76,7 +76,6 @@ impl Obstacle {
 fn unsupported(p: &Planning, strength: &Strength) -> Option<&'static str> {
     [
         (p.routing != crate::Routing::Studio, "Path order is not Studio"),
-        (p.sequence != crate::Sequence::ByLayer, "Print sequence is not By layer"),
         (p.travel != crate::Travel::Direct, "Travel always lifts"),
         (p.seam == crate::Seam::Front, "Wall seam is Front"),
         (p.bead_shape != crate::BeadShape::Rounded, "Bead shape is not Rounded"),

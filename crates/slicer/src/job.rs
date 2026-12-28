@@ -2,12 +2,15 @@
 //! All indices refer to XYZ moves, including travel into the next layer.
 use crate::cooling::Moment;
 use crate::{CommandStream, LayerId, Position};
+use mesh::ObjectId;
 use pipeline::{Artifact, Result, Stage};
 use std::ops::Range;
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct LayerRun {
     pub layer: LayerId,
+    /// If each object has layers of its own.
+    pub object: Option<ObjectId>,
     pub moves: Range<usize>,
 }
 
@@ -323,7 +326,7 @@ impl Stage for AssembleJob {
     );
     type Output = PrintJob;
     const NAME: &'static str = "Print job";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         "Single active tool · indexed machine events + motion body".into()
     }
@@ -365,6 +368,17 @@ impl Stage for AssembleJob {
         previous.into_iter().flat_map(|start| changes(None, start)).for_each(|action| add(Startup, 0, action));
         for (i, (&target, control)) in targets.iter().zip(controls.iter()).enumerate() {
             let studio = marks.get(i);
+            if let Some((at, first)) = studio.and_then(|marks| marks.restart).zip(self.start) {
+                // Studio leaves out only a temperature of the bed that is set already.
+                let bed = (previous.map(|old| old.bed_c) != Some(first.bed_c))
+                    .then_some((Heater::Bed, first.bed_c));
+                let nozzle = (first.nozzle_c > 0).then_some((Heater::Nozzle, first.nozzle_c));
+                for (heater, celsius) in bed.into_iter().chain(nozzle) {
+                    add(Layer, at, JobAction::Temperature { heater, celsius, wait: false });
+                }
+                previous = Some(first);
+                auxiliary = None;
+            }
             let start = control.run.moves.start;
             let [at, heats] = studio.map_or([start; 2], |marks| [marks.change, marks.temperatures]);
             let phase_at = |at| if at == 0 { Startup } else { Layer };

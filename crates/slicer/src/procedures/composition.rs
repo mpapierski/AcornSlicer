@@ -492,7 +492,7 @@ impl Plan {
         let schedule = self.runs.zip(&marks).then(ScheduleCalls { before, time_lapse });
         let commands = PrinterCommands::new(&self.planning, self.written.is_some());
         let keys = commands.keys();
-        let layers = |runs: &Vec<LayerRun>| runs.iter().map(|run| run.layer).collect::<Vec<_>>();
+        let layers = |runs: &Vec<LayerRun>| runs.iter().map(|run| (run.object, run.layer)).collect::<Vec<_>>();
         let commands = self.runs.derive("Layers of the runs", layers).then(commands);
         self.reads.bind(&commands.node, keys);
         // The sparse overlay only needs boundary events. Keep the much

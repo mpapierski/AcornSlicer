@@ -8,7 +8,7 @@ use super::{leaning, plan_for_x1_carbon, plate_with, standard, x1_carbon};
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::{
     Action, Address, Behind, Dependency, Event, Fingerprint, LayerId, OptionKey, PrintOptions, Report,
-    Routing, SettingInputs, Slicer, Switch, VerticalShell,
+    Routing, Sequence, SettingInputs, Slicer, Switch, VerticalShell,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -400,8 +400,12 @@ fn edit_every_setting(edits: &[(OptionKey, f32)]) {
 }
 
 fn edit_every_setting_of(start: PrintOptions) {
-    let (engine, plate) = (Slicer::default(), leaning());
-    let first = slice(&engine, &plate, &start);
+    edit_every_setting_with(start, &leaning());
+}
+
+fn edit_every_setting_with(start: PrintOptions, plate: &Plate) {
+    let engine = Slicer::default();
+    let first = slice(&engine, plate, &start);
     // Studio's algorithms have one choice for this.
     let fixed = OptionKey::InfillConnectionLength;
     for key in OptionKey::ALL.into_iter().filter(|&key| key != fixed) {
@@ -412,8 +416,8 @@ fn edit_every_setting_of(start: PrintOptions) {
         let other = if value == 0. { 1. } else if value == 1. { off } else { value * 0.6 };
         key.set(&mut edited, other);
         assert_ne!(key.get(&edited), value, "{key:?}");
-        let warm = slice(&engine, &plate, &edited);
-        assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &format!("{key:?}"));
+        let warm = slice(&engine, plate, &edited);
+        assert_same(&warm, &slice(&Slicer::default(), plate, &edited), &format!("{key:?}"));
         assert_eq!(needless(&first, &warm, key), BTreeSet::new(), "{key:?}");
         assert_eq!(undeclared(&first, &warm, key), BTreeSet::new(), "{key:?}");
     }
@@ -646,6 +650,43 @@ fn an_edit_with_seams_at_the_back_equals_a_cold_slice() {
 #[test]
 fn an_edit_with_random_seams_equals_a_cold_slice() {
     edit_every_setting(&[(OptionKey::WallSeam, 3.)]);
+}
+
+/// A leaning block and a lower box, one after the other.
+fn one_by_one() -> (PrintOptions, Plate) {
+    let mut start = options();
+    start.planning.sequence = Sequence::ByObject;
+    let mut plate = leaning();
+    plate.add("box", Mesh::cuboid([0.; 3], [12., 12., 1.])).unwrap();
+    let ids: Vec<_> = plate.objects().iter().map(|object| object.id).collect();
+    for (id, x) in ids.into_iter().zip([60., 170.]) {
+        plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[x, 120.]);
+    }
+    (start, plate)
+}
+
+#[test]
+fn an_edit_of_objects_printed_one_by_one_equals_a_cold_slice() {
+    let (start, plate) = one_by_one();
+    edit_every_setting_with(start, &plate);
+}
+
+/// Moving the second object leaves the first as it was, also its paths on the plate.
+#[test]
+fn moving_an_object_keeps_those_that_are_printed_before_it() {
+    let engine = Slicer::default();
+    let (start, mut plate) = one_by_one();
+    slice(&engine, &plate, &start);
+    let last = plate.objects()[1].id;
+    plate.get_mut(last).unwrap().offset[1] += 7.3;
+    let moved = slice(&engine, &plate, &start);
+    for stage in moved.plan.branches.iter().flat_map(|b| &b.studio_stages) {
+        assert_eq!(moved.run.stats(stage).computed, 0, "{}", stage.name);
+    }
+    // The first has 15 layers, and the box five.
+    let order = runs(&moved, "Print order");
+    assert!(!order.is_empty() && order.iter().all(|layer| layer.is_some_and(|l| l.0 >= 15)), "{order:?}");
+    assert_same(&moved, &slice(&Slicer::default(), &plate, &start), "moved");
 }
 
 /// Where stages with this name ran.

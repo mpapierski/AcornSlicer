@@ -86,10 +86,12 @@ impl Stage for Listing {
             events: between.collect::<Vec<_>>().into_iter().peekable(),
             approach: approach.ok_or("Missing move to the first path")?,
             lines: lines.collect::<Vec<_>>().into_iter().peekable(),
+            complete: 0,
+            all: written.done.iter().rev().find_map(|done| done.last()).map_or(0, |&done| done as usize),
         };
         writer.start(&vendor, written.script.start)?;
         writer.layers(written)?;
-        writer.end(written)?;
+        writer.end()?;
         Ok(writer.code)
     }
     fn bytes(out: &Gcode) -> usize {
@@ -143,6 +145,16 @@ fn event_text(action: JobAction) -> Option<String> {
     })
 }
 
+/// `GCodeWriter::set_temperature()`, as Studio calls it between two objects.
+fn restart_text(action: JobAction) -> Option<String> {
+    match action {
+        JobAction::Temperature { heater: Heater::Nozzle, celsius, .. } => {
+            Some(format!("M104 S{celsius} ; set nozzle temperature"))
+        }
+        action => event_text(action),
+    }
+}
+
 struct Writer<'a> {
     code: Gcode,
     /// In the order of the listing.
@@ -155,6 +167,9 @@ struct Writer<'a> {
     approach: usize,
     /// The printer's own, in the order of the listing.
     lines: Peekable<std::vec::IntoIter<&'a PrinterLine>>,
+    /// How many moves of the plan are written, of so many.
+    complete: usize,
+    all: usize,
 }
 
 impl Writer<'_> {
@@ -187,12 +202,17 @@ impl Writer<'_> {
         }
     }
 
-    /// The events of a kind before a move.
-    fn events(&mut self, before_move: usize, of: fn(JobAction) -> bool) {
+    /// The events of a kind before a move, as Studio writes them there.
+    fn events(
+        &mut self,
+        before_move: usize,
+        of: fn(JobAction) -> bool,
+        text: fn(JobAction) -> Option<String>,
+    ) {
         while let Some((i, _, action)) =
             self.events.next_if(|&(_, at, action)| at == before_move && of(action))
         {
-            if let Some(text) = event_text(action) {
+            if let Some(text) = text(action) {
                 self.code.event_lines.push((self.code.line_count(), i));
                 self.line(&text);
             }
@@ -205,7 +225,7 @@ impl Writer<'_> {
         if self.leave_fan.contains(&layer) {
             while self.events.next_if(|&(_, at, action)| at == before_move && sets(action)).is_some() {}
         } else {
-            self.events(before_move, sets);
+            self.events(before_move, sets, event_text);
         }
     }
 
@@ -236,15 +256,13 @@ impl Writer<'_> {
     }
 
     fn layers(&mut self, written: &Written) -> Result<()> {
-        let mut complete = 0;
-        let all = written.done.iter().rev().find_map(|done| done.last()).map_or(0, |&done| done as usize);
+        let heats = |action| matches!(action, JobAction::Temperature { .. });
         let layers = written.script.layers.iter().zip(&**written.layers);
         let layers = layers.zip(&**written.fan).zip(&**written.done);
         for (ordinal, (((layer, paced), fan), done)) in layers.enumerate() {
             let mut from = 0;
             let mut turns = fan.turns.iter();
-            // Nothing is printed from here on.
-            let leaves = complete == all && complete > 0;
+            let leaves = self.leaves();
             for &(command, end) in &paced.text.lines {
                 let line = &paced.text.text[from as usize..end as usize];
                 let line = line.strip_suffix('\n').unwrap_or(line);
@@ -258,38 +276,26 @@ impl Writer<'_> {
                     Command::Mark(Mark::LayerChange) => self.of_layer(HookKind::LayerChange, ordinal),
                     Command::Mark(Mark::Picture) => self.of_layer(HookKind::TimeLapse, ordinal),
                     Command::Mark(Mark::Fans) => self.auxiliary_fan(done, ordinal),
-                    Command::Mark(Mark::Temperatures) => {
-                        self.events(done, |action| matches!(action, JobAction::Temperature { .. }));
-                    }
-                    // One line of the mark after the other, with what pulls the filament between.
-                    Command::Mark(Mark::Recovery | Mark::Scan) => {
-                        let place = Place::After(HookKind::LayerChange, ordinal);
-                        let own = self.lines.next_if(|own| own.place == place && own.text == line);
-                        let own = own.ok_or("The printer's own lines are out of order")?;
-                        self.code.framed(own.frame, &own.text);
-                    }
-                    Command::Label(_) => self.code.framed(Frame::Label, line),
-                    _ => {
-                        let at = self.code.line_count();
-                        let moves = of.moves();
-                        // The first path can round to a point.
-                        let prints = matches!(of, Command::Line { filament: Some(material), .. }
-                            | Command::Arc { filament: Some(material), .. } if material.amount() > 0.);
-                        if moves && done == 0 && !prints {
-                            self.code.event_lines.push((at, self.approach));
-                            self.code.body_start = at + 1;
-                        } else if leaves {
-                            self.code.frame_lines.push((at, Frame::Departure));
-                        } else if moves && line != "G17" {
-                            let lines = std::iter::repeat_n(at, done - complete);
-                            self.code.motion_lines.extend(lines);
-                            complete = done;
-                        }
-                        self.line(line);
-                    }
+                    Command::Mark(Mark::Temperatures) => self.events(done, heats, event_text),
+                    _ => self.command(of, line, (ordinal, done), leaves)?,
                 }
             }
             self.fan(&mut turns, u32::MAX)?;
+            let leaves = self.leaves();
+            for (command, &done) in layer.after.iter().zip(&done[layer.commands.len()..]) {
+                if *command == Command::Mark(Mark::Restart) {
+                    self.events(done as usize, heats, restart_text);
+                    continue;
+                }
+                let mut command = *command;
+                // A wipe is as fast as the path before it, which the cooling does not slow down.
+                if let Command::Speed { speed, .. } = &mut command {
+                    *speed = paced.end.speed * 60.;
+                }
+                for line in command.to_string().split('\n') {
+                    self.command(&command, line, (ordinal, done as usize), leaves)?;
+                }
+            }
         }
         if self.events.peek().is_some() {
             return Err("Job event outside the layers".into());
@@ -297,18 +303,56 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn end(&mut self, written: &Written) -> Result<()> {
-        self.printer(Place::Paths(written.script.layers.len()));
-        let last = written.layers.last().map_or(0., |layer| layer.end.speed);
-        for command in &**written.script.end {
-            let mut command = *command;
-            if let Command::Speed { speed, .. } = &mut command {
-                *speed = last * 60.;
+    /// Whether nothing is printed from here on.
+    fn leaves(&self) -> bool {
+        self.complete == self.all && self.complete > 0
+    }
+
+    /// A line of a command of a layer. So many moves of the plan are complete after it.
+    fn command(
+        &mut self,
+        of: &Command,
+        line: &str,
+        (ordinal, done): (usize, usize),
+        leaves: bool,
+    ) -> Result<()> {
+        match of {
+            // One line of the mark after the other, with what pulls the filament between.
+            Command::Mark(mark) => {
+                let place = match mark {
+                    Mark::Closed => Place::Paths(ordinal + 1),
+                    _ => Place::After(HookKind::LayerChange, ordinal),
+                };
+                let own = self.lines.next_if(|own| own.place == place && own.text == line);
+                let own = own.ok_or("The printer's own lines are out of order")?;
+                self.code.framed(own.frame, &own.text);
+                return Ok(());
             }
-            let frame =
-                if matches!(command, Command::Label(_)) { Frame::Label } else { Frame::Departure };
-            command.to_string().split('\n').for_each(|line| self.code.framed(frame, line));
+            Command::Label(_) => {
+                self.code.framed(Frame::Label, line);
+                return Ok(());
+            }
+            _ => {}
         }
+        let at = self.code.line_count();
+        let moves = of.moves();
+        // The first path can round to a point.
+        let prints = matches!(of, Command::Line { filament: Some(material), .. }
+            | Command::Arc { filament: Some(material), .. } if material.amount() > 0.);
+        if moves && done == 0 && !prints {
+            self.code.event_lines.push((at, self.approach));
+            self.code.body_start = at + 1;
+        } else if leaves {
+            self.code.frame_lines.push((at, Frame::Departure));
+        } else if moves && line != "G17" {
+            self.code.motion_lines.extend(std::iter::repeat_n(at, done - self.complete));
+            self.complete = done;
+        }
+        self.line(line);
+        Ok(())
+    }
+
+    fn end(&mut self) -> Result<()> {
         self.printer(Place::Departure);
         if self.lines.next().is_some() {
             return Err("The printer's own lines are out of order".into());

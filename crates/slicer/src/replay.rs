@@ -3,7 +3,7 @@
 //! when the checked blocks are assembled into a publication.
 use crate::{
     Command, Curve, Dialect, FilamentMapping, Firmware, Frame, Gcode, Heater, JobAction, JobPhase, Plan,
-    HopStrategy, Position, PrintJob, PrinterLine, ProcedureLine, ProgressUpdate, Report, Speed,
+    HopStrategy, Position, PrintJob, ProcedureLine, ProgressUpdate, Report, Speed,
     procedures::{Approach, HookKind, ScheduledCall},
 };
 pub use ::gcode::{self as language, Instruction, Mode, State, Step};
@@ -776,7 +776,7 @@ type Audits = (
 type Expected = (
     Artifact<(
         Artifact<(Artifact<PrintJob>, Artifact<FilamentMapping>)>,
-        Artifact<(Artifact<Vec<ProgressUpdate>>, Artifact<Vec<PrinterLine>>)>,
+        Artifact<(Artifact<Vec<ProgressUpdate>>, Artifact<frame::Expected>)>,
     )>,
     Artifact<Audits>,
 );
@@ -1305,10 +1305,18 @@ impl Plan {
             let grounds = t.grounds.clone().unwrap_or_else(|| {
                 Port::source("No travel without retraction", Artifact::default())
             });
+            let arrivals = self.written.as_ref().map_or_else(
+                || Port::source("One object", Artifact::default()),
+                |written| {
+                    written.marks.derive("Ways to the next object", |marks| {
+                        marks.iter().filter_map(|marks| marks.restart).collect::<Vec<_>>()
+                    })
+                },
+            );
             let check = body
                 .zip(&self.deposits)
                 .zip(&t.decisions.zip(&t.routes))
-                .zip(&starts.zip(&self.placements.zip(&grounds)))
+                .zip(&starts.zip(&arrivals).zip(&self.placements.zip(&grounds)))
                 .then(transfers::Audit::new(&self.planning, native, written.map(|w| w.bed_um)));
             let mut keys = vec![RetractDistance, RetractSpeed, DeretractSpeed, MinTravel, HopHeight];
             if self.planning.hop.height_um > 0 {
@@ -1387,12 +1395,16 @@ impl Plan {
             || Port::source("No printer commands", Artifact::default()),
             |plan| plan.commands.clone(),
         );
+        let around = own_lines.zip(&self.runs).derive("Lines around the layers", |(lines, runs)| {
+            let ends = runs.iter().map(|run| run.moves.end).collect();
+            frame::Expected { lines: lines.clone(), ends }
+        });
         let check = listing
             .zip(
                 &self
                     .job
                     .zip(&self.filament.select("Linear E", |f| &f.mapping))
-                    .zip(&progress.zip(&own_lines))
+                    .zip(&progress.zip(&around))
                     .zip(&flow.zip(&travel_check).zip(&label_check).zip(&audit.zip(&control_check))),
             )
             .then(Check {

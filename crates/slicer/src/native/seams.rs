@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
-    Collections, Drawing, Facts, Line, LineRole, Look, Place, Results, Run, Show, StageResult,
+    At, Collections, Drawing, Facts, Line, LineRole, Look, Place, Results, Run, Show, StageResult,
     StageView, WallBranch, Widths,
 };
 use crate::stages::Source;
 use crate::{Islands, OptionKey, Planning, Seam};
 use clipper6::Point;
-use pipeline::{Artifact, Boundary, LayerId, LayerPort, LayerStack, Port, Result, Stage};
+use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use studio::Flow;
 use studio::extrusion::Loop;
@@ -49,7 +49,7 @@ struct Around<'a> {
 }
 
 impl Results for Seen {
-    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+    fn at<'a>(&self, run: &'a Run, At { layer, .. }: At) -> Option<StageResult<'a>> {
         let all = run.output(&self.all)?;
         let place = run.layer_output(&self.places, layer)?;
         let around = Around { samples: (**all).as_ref()?.samples(), heights: [place.bottom, place.print_z] };

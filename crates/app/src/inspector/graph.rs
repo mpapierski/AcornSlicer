@@ -123,7 +123,7 @@ use Selection::*;
 impl Selection {
     /// The stage, if it can tell and draw its result for a layer.
     pub(crate) fn view<'a>(self, r: &'a Report, b: &'a Branch) -> Option<&'a StageView> {
-        let plate = r.plan.studio.as_ref();
+        let plate = r.plan.studio.as_ref().and_then(|stages| stages.of(b.id));
         match self {
             Studio(i) => b.studio_stages.get(i),
             LayerHeights => Some(&b.layer_heights),

@@ -339,7 +339,7 @@ impl Stage for Measure {
     );
     type Output = PrintFacts;
     const NAME: &'static str = "Print facts";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         format!("{:?} · deposited paths in machine coordinates", self.sequence)
     }
@@ -352,13 +352,12 @@ impl Stage for Measure {
         };
         let mut max_layer_z = 0_f32;
         for run in runs.iter() {
-            let last = p.moves[run.moves.clone()].last().map(|m| m.object);
-            let print_z = layers.print_z(run.layer)?;
-            let (z_um, height_um) = layers.plane_um(run.layer)?;
+            let print_z = layers.print_z(run.object, run.layer)?;
+            let (z_um, height_um) = layers.plane_um(run.object, run.layer)?;
             max_layer_z = max_layer_z.max(print_z as f32);
             facts.runs.push(PrintedLayer {
                 layer: run.layer,
-                object: last.filter(|_| self.sequence == Sequence::ByObject),
+                object: run.object,
                 z_um,
                 height_um,
                 print_z: print_z.to_bits(),

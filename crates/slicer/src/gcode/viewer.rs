@@ -53,7 +53,7 @@ impl Stage for Annotate {
     );
     type Output = ViewerTags;
     const NAME: &'static str = "Viewer tags";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
 
     fn settings(&self) -> String {
         "X1C · layer planes, feature changes and line widths".into()
@@ -72,7 +72,7 @@ impl Stage for Annotate {
         for run in runs.iter() {
             let at = run.moves.start;
             let moves = &print.moves[run.moves.clone()];
-            let (z_um, height_um) = layers.plane_um(run.layer)?;
+            let (z_um, height_um) = layers.plane_um(run.object, run.layer)?;
             out.max_z_um = out.max_z_um.max(z_um);
             out.layers += 1;
             out.tags.push((at, Tag::Layer { z_um, height_um }));

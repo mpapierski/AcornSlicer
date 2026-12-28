@@ -111,14 +111,17 @@ pub enum Mark {
     LayerChange,
     /// `;_SET_FAN_SPEED_CHANGING_LAYER`
     Fans,
-    /// The print can go on after a loss of power from here.
+    /// The print can go on after a loss of power from here, and no longer from there.
     Recovery,
+    Closed,
     /// The camera looks at the first layer.
     Scan,
     /// Those of the layers after the first.
     Temperatures,
     /// `time_lapse_gcode`
     Picture,
+    /// Those of the first layer, for the next of the objects that are printed one after another.
+    Restart,
 }
 
 /// One line of G-code. Coordinates are in millimetres on the plate, speeds in mm/min.
@@ -317,6 +320,7 @@ impl Display for Command {
                 write!(f, "; CHANGE_LAYER\n; Z_HEIGHT: {z}\n; LAYER_HEIGHT: {height}")
             }
             Self::Mark(Mark::Recovery) => write!(f, "; open powerlost recovery\nM1003 S1"),
+            Self::Mark(Mark::Closed) => write!(f, "; close powerlost recovery\nM1003 S0"),
             Self::Mark(Mark::Scan) => {
                 write!(f, "M976 S1 P1 ; scan model before printing 2nd layer\nM400 P100")
             }
@@ -584,8 +588,9 @@ pub struct State {
     layer_z: f64,
     /// `m_need_change_layer_lift_z`
     layer_changed: bool,
-    /// `m_last_layer_z`
+    /// `m_last_layer_z` and `m_max_layer_z`
     top: f32,
+    highest: f32,
     /// `m_second_layer_things_done`
     second_layer_done: bool,
     /// Role, width and height that the viewer knows.
@@ -613,6 +618,7 @@ impl Default for State {
             layer_z: 0.,
             layer_changed: false,
             top: 0.,
+            highest: 0.,
             second_layer_done: false,
             shown: (None, 0., 0.),
             labelled: None,
@@ -639,16 +645,25 @@ impl Hash for State {
             layer_z,
             layer_changed,
             top,
+            highest,
             second_layer_done,
             shown: (role, width, height),
             labelled,
         } = *self;
         let pending = pending.map(|(hop, lift)| (hop.to_bits(), lift));
         [x, y, z, i, j, lifted, retracted, speed, layer_z].map(f64::to_bits).hash(h);
-        [top, width, height].map(f32::to_bits).hash(h);
+        [top, highest, width, height].map(f32::to_bits).hash(h);
         [known, first_layer, layer_changed, second_layer_done].hash(h);
         (pending, acceleration, next_acceleration, last).hash(h);
         (wipe, last_role, role, labelled).hash(h);
+    }
+}
+
+impl State {
+    /// `get_position()`, for the machine.
+    #[must_use]
+    pub fn position(&self) -> [f64; 3] {
+        self.at
     }
 }
 
@@ -693,6 +708,7 @@ impl<'a> Printer<'a> {
         self.commands.push(Command::Layer { z: print_z, height });
         self.mark(Mark::BeforeLayerChange);
         self.now.top = top;
+        self.now.highest = self.now.highest.max(top);
         self.now.shown.2 = height;
         if self.settings.on_layer_change && self.moves_z(print_z) {
             self.retract(self.settings.lift.unwrap_or(Lift::Spiral), false);
@@ -740,6 +756,31 @@ impl<'a> Printer<'a> {
 
     fn mark(&mut self, mark: Mark) {
         self.commands.push(Command::Mark(mark));
+    }
+
+    /// After the last layer, or after that of each object that is printed by itself.
+    pub fn close_recovery(&mut self) {
+        if std::mem::take(&mut self.now.second_layer_done) {
+            self.mark(Mark::Closed);
+        }
+    }
+
+    /// `_do_export()` after an object that is printed by itself: its label ends, and only those
+    /// that are left can still be skipped.
+    pub fn finish_object(&mut self, left: Option<Objects>) {
+        self.change_labels();
+        self.commands.extend(left.map(|left| Command::Label(Label::Remaining(left))));
+        self.close_recovery();
+    }
+
+    /// `_do_export()` from a finished object to the origin of the next, above all that is printed.
+    /// `inside` is the last layer of the one that is finished.
+    pub fn next_object(&mut self, shift: Point, inside: &Inside) {
+        self.set_origin(shift);
+        self.retract(Lift::Spiral, false);
+        self.travel_to_z(f64::from(self.now.highest) + self.settings.hop);
+        self.travel_to(Point::default(), Role::None, inside);
+        self.mark(Mark::Restart);
     }
 
     /// What `_do_export()` moves after the last layer, and that no object is left to skip.
@@ -1050,6 +1091,24 @@ impl<'a> Printer<'a> {
         }
     }
 
+    /// `GCodeWriter::travel_to_z()`
+    fn travel_to_z(&mut self, z: f64) {
+        if self.moves_z(z) {
+            self.now.lifted = 0.;
+            self.move_z(z);
+        } else {
+            self.stay_lifted(z);
+        }
+    }
+
+    /// Above the point the nozzle needs no other height, only another lift.
+    fn stay_lifted(&mut self, z: f64) {
+        self.now.lifted -= z - (self.now.at[2] - self.now.lifted);
+        if self.now.lifted.abs() < EPSILON {
+            self.now.lifted = 0.;
+        }
+    }
+
     fn move_z(&mut self, z: f64) {
         self.now.at[2] = z;
         self.accelerate_travel(false);
@@ -1111,10 +1170,7 @@ impl<'a> Printer<'a> {
             if self.moves_z(point[2]) {
                 self.now.lifted = 0.;
             } else {
-                self.now.lifted -= point[2] - (self.now.at[2] - self.now.lifted);
-                if self.now.lifted.abs() < EPSILON {
-                    self.now.lifted = 0.;
-                }
+                self.stay_lifted(point[2]);
                 to[2] = self.now.at[2];
                 self.now.at = to;
                 self.now.known = true;
@@ -1182,6 +1238,63 @@ mod tests {
         let mut line = Command::Line { to: [1., 2.], filament: Some(deposit) };
         line.feed(0.98 / (1.75 * 1.75 * 0.25 * std::f64::consts::PI));
         assert_eq!(line.to_string(), "G1 X1 Y2 E.00103");
+    }
+
+    /// Bambu Studio wrote these lines between two of the parts in the slicer's tests.
+    #[test]
+    fn the_next_object_is_reached_above_all_that_is_printed() {
+        let settings = Settings {
+            nozzle: [0.; 2],
+            retraction: 0.8,
+            retract_speed: 30.,
+            unretract_speed: 30.,
+            min_travel: 1.,
+            on_layer_change: true,
+            wipe: None,
+            before_wipe: 0.,
+            hop: 0.4,
+            hop_above: 0.,
+            hop_below: 249.,
+            lift: None,
+            bed: Some([[0.; 2], [256.; 2]]),
+            wall_distance: None,
+            travel_speed: 500.,
+            accelerations: Accelerations {
+                default: 0,
+                first_layer: 0,
+                outer_wall: 0,
+                inner_wall: 0,
+                sparse: 0,
+                top: 0,
+                travel: 0,
+                first_layer_travel: 0,
+                short_travel: 0,
+                limit: 0,
+            },
+        };
+        let lines = |highest| {
+            let now = State {
+                at: [55.323, 62.135, 6.],
+                known: true,
+                last: Point { x: 5_532_300, y: 6_213_500 },
+                layer_z: 6.,
+                top: 6.,
+                highest,
+                second_layer_done: true,
+                ..Default::default()
+            };
+            let mut printer = Printer::new(&settings, &[], now);
+            printer.finish_object(None);
+            printer.next_object(Point { x: 19_075_000, y: 6_510_000 }, &Inside::new(&[], &[]));
+            assert!(!printer.now.second_layer_done);
+            let lines: Vec<_> = printer.commands.iter().map(ToString::to_string).collect();
+            lines.join("\n")
+        };
+        let same = "; close powerlost recovery\nM1003 S0\nG1 E-.8 F1800\nG1 Z6.4 F30000\nG17\n\
+            G3 Z6.8 I-.027 J1.217 P1  F30000\nG1 X190.75 Y65.1 Z6.8 F30000\n";
+        assert_eq!(lines(6.), same);
+        // The last object is not the highest one.
+        assert_eq!(lines(12.), same.replace("Z6.4", "Z12.4").replace("Z6.8", "Z12.8"));
     }
 
     /// Studio drops the last point of each path of a loop, although the next may start elsewhere.

@@ -428,6 +428,141 @@ fn the_checks_find_wrong_labels() {
     });
 }
 
+/// Printed one after another, each object is finished before the next begins, which the nozzle
+/// reaches above all that is printed.
+#[test]
+fn the_checks_find_a_wrong_way_to_the_next_object() {
+    let mut print = Print::of(prints::plate_for_one_by_one(), true);
+    // Studio does not lift from every height, or not at all, but always goes above the print.
+    const EDITS: [fn(&mut crate::Planning); 4] = [
+        |p| p.job.thermal.nozzle_c = 215,
+        |p| p.hop.height_um = 0,
+        |p| (p.hop.above_um, p.hop.below_um) = (1000, Some(4000)),
+        |p| p.machine.retraction.distance_um = 0,
+    ];
+    fn edit<const EDIT: usize>(p: &mut crate::Planning) {
+        p.sequence = crate::Sequence::ByObject;
+        EDITS[EDIT](p);
+    }
+    for (i, edit) in [edit::<1>, edit::<2>, edit::<3>].into_iter().enumerate() {
+        print.edit = edit;
+        let good = lines(&print.get(&print.plan().gcode));
+        let mut errors = print.altered(&good);
+        // Such a nozzle does not rise on its way from the purge line either.
+        errors.retain(|error| error != "Approach does not clear the end of the purge procedure");
+        assert_eq!(errors, [""; 0], "{i}");
+    }
+
+    // Each object starts with the temperature of the first layer.
+    print.edit = edit::<0>;
+    let good = lines(&print.get(&print.plan().gcode));
+    assert_eq!(print.altered(&good), [""; 0]);
+    let find = |from: usize, start: &str| {
+        from + good[from..].iter().position(|line| line.text.starts_with(start)).expect("no such line")
+    };
+    let check = |what: &str, messages: &[&str], change: &dyn Fn(&mut Vec<Line>)| {
+        let mut lines = good.clone();
+        change(&mut lines);
+        assert_eq!(print.altered(&lines), messages, "{what}");
+    };
+    const DIFFERS: &str = "Label differs from the objects of the plate";
+    const FOREIGN: &str = "Label with motion for another object";
+    const OUTSIDE: &str = "Motion outside the labels of objects";
+    const LOST: &str = "Path outside the label of its object";
+    const MISSING: &str = "Missing label of an object";
+    // From the second object to the third.
+    let left = find(find(0, "; start printing object, unique label id: 77"), "; remaining object ids: 88");
+    let (stop, closed) = (left - 2, left + 2);
+    assert!(good[stop].text.starts_with("; stop printing object"));
+    assert_eq!([&*good[closed].text, &good[closed + 2].text], ["; close powerlost recovery", "; WIPE_START"]);
+    check("Another object left", &[DIFFERS], &|lines| {
+        lines[left].text = "; remaining object ids: 77,88".into();
+    });
+    check("Another object left for the printer", &[DIFFERS], &|lines| {
+        lines[left + 1].text = "M639 BgAAAAAAAAA=".into();
+    });
+    check("No end of the object", &[MISSING, "Motion between the labels of two objects"], &|lines| {
+        lines.drain(stop..left);
+    });
+    check("A path after the end", &[FOREIGN, LOST, OUTSIDE], &|lines| {
+        lines[stop - 1..closed].rotate_left(1);
+    });
+    let start = find(left, "; start printing object");
+    check("The next object without a label", &[OUTSIDE, LOST, MISSING], &|lines| {
+        lines.drain(start..start + 2);
+    });
+    const AROUND: [&str; 2] = ["Unexpected line around the layers", "Missing lines around the layers"];
+    check("Recovery on the way", &AROUND, &|lines| drop(lines.drain(closed..closed + 2)));
+    let heats = find(left, "M104 S220");
+    assert!(heats < start);
+    check("The temperature of other layers", &["Nozzle target differs from planned temperature"], &|lines| drop(lines.remove(heats)));
+
+    // The way itself, also in the plan.
+    let altered = |change: &dyn Fn(&mut Vec<crate::Position>)| {
+        let mut plan = print.plan();
+        let policy = plan.transfer_policy.as_mut().unwrap();
+        let mut routes = (*print.get(&policy.routes)).clone();
+        let way = routes.iter_mut().rfind(|t| t.gap.to[2] < t.gap.from[2]).unwrap();
+        let first = way.wipe_count;
+        let mut points = way.points[first..].to_vec();
+        change(&mut points);
+        way.points.splice(first.., points);
+        policy.routes = Port::source("Altered way", Artifact::new(routes));
+        print.errors(plan).iter().any(|error| error.starts_with("The nozzle does not rise above the print"))
+    };
+    assert!(!altered(&|_| {}));
+    // It rises and lifts in a spiral, and goes on 0.8 mm above the print. The lift alone is enough.
+    let lower = |points: &mut [crate::Position], by: i64| {
+        let last = points.len() - 1;
+        points[..last].iter_mut().for_each(|point| point[2] -= by);
+    };
+    assert!(!altered(&|points| lower(points, 400)));
+    assert!(altered(&|points| lower(points, 401)));
+    assert!(altered(&|points| lower(points, 1400)));
+    // Across before it is above the print.
+    assert!(altered(&|points| {
+        let origin = points.len() - 3;
+        let [x, y, _] = points[origin];
+        points[..origin].iter_mut().for_each(|point| (point[0], point[1]) = (x, y));
+    }));
+}
+
+/// The last paths of an object can round to points, on layers above all that it prints. The nozzle
+/// leaves for the next object from there.
+#[test]
+fn a_finished_object_can_end_with_a_path_without_length() {
+    const EDITS: [fn(&mut crate::Planning); 5] = [
+        |_| {},
+        |p| p.hop.below_um = Some(1000),
+        |p| p.machine.retraction.on_layer_change = false,
+        |p| p.hop.height_um = 0,
+        |p| p.machine.retraction.distance_um = 0,
+    ];
+    fn edit<const EDIT: usize>(p: &mut crate::Planning) {
+        p.sequence = crate::Sequence::ByObject;
+        EDITS[EDIT](p);
+    }
+    // Each has a needle that is as thick as a line.
+    let mut print = Print::pyramids(&[[0., 0.7, 6., 5.], [0., 2., 0.56, 0.54]]);
+    let other = (*print.plate.objects()[0].mesh).clone();
+    print.plate.add("other", other).unwrap();
+    let ids: Vec<_> = print.plate.objects().iter().map(|object| object.id).collect();
+    for (id, x) in ids.into_iter().zip([60., 170.]) {
+        print.plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[x, 120.]);
+    }
+    for (i, edit) in [edit::<0>, edit::<1>, edit::<2>, edit::<3>, edit::<4>].into_iter().enumerate() {
+        print.edit = edit;
+        let good = lines(&print.get(&print.plan().gcode));
+        let left = good.iter().position(|line| line.text.starts_with("; close powerlost recovery")).unwrap();
+        let before = |start: &str| good[..left].iter().rposition(|line| line.text.starts_with(start)).unwrap();
+        let prints = good[..left].iter().rposition(|line| line.text.starts_with("G1 X") && line.text.contains(" E"));
+        assert!(prints.unwrap() < before("; CHANGE_LAYER"), "{i}");
+        let mut errors = print.altered(&good);
+        errors.retain(|error| error != "Approach does not clear the end of the purge procedure");
+        assert_eq!(errors, [""; 0], "{i}");
+    }
+}
+
 /// Studio goes to a path that rounds to a point and starts the next object from there.
 #[test]
 fn an_object_can_end_on_the_way_to_its_last_path() {

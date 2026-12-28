@@ -307,7 +307,13 @@ impl Editor {
     /// `travel_speed` is in mm/s.
     #[must_use]
     pub fn new(travel_speed: f64) -> Self {
-        Self { at: [0.; 3], filament: 0., feed: travel_speed as f32 }
+        Self::reset([0.; 3], travel_speed)
+    }
+
+    /// `GCodeEditor::reset()`: at a point in millimetres for the machine.
+    #[must_use]
+    pub fn reset(at: [f64; 3], travel_speed: f64) -> Self {
+        Self { at: at.map(|v| v as f32), filament: 0., feed: travel_speed as f32 }
     }
 
     pub fn layer(&mut self, commands: &[Command], settings: &Settings) -> Cooled {

@@ -813,12 +813,15 @@ impl RunIndex {
     }
 
     /// Runs without moves for the layers among these that print nothing.
-    pub(crate) fn with_empty(&self, layers: impl Iterator<Item = LayerId>) -> Self {
+    pub(crate) fn with_empty(
+        &self,
+        layers: impl Iterator<Item = (LayerId, Option<ObjectId>)>,
+    ) -> Self {
         let mut own = self.runs.iter().peekable();
         let mut end = 0;
-        let run = |layer| {
-            let run = own.next_if(|run| run.layer == layer).cloned();
-            let run = run.unwrap_or(crate::LayerRun { layer, moves: end..end });
+        let run = |(layer, object)| {
+            let run = own.next_if(|run| (run.layer, run.object) == (layer, object)).cloned();
+            let run = run.unwrap_or(crate::LayerRun { layer, object, moves: end..end });
             end = run.moves.end;
             run
         };
@@ -1266,6 +1269,7 @@ impl Stage for ExpandMotion {
     type Input = (Artifact<DepositPlan>, Artifact<TransferPlan>);
     type Output = PrintPlan;
     const NAME: &'static str = "Travel";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Expand transfer routes into continuous XYZ motion".into()
     }
@@ -1301,12 +1305,13 @@ impl Stage for ExpandMotion {
             plan.moves.push(m);
             let run = crate::LayerRun {
                 layer: m.layer,
+                object: None,
                 moves: first..plan.moves.len(),
             };
             if visit == Some((m.object, m.layer)) {
                 by_object.last_mut().unwrap().moves.end = run.moves.end;
             } else {
-                by_object.push(run.clone());
+                by_object.push(crate::LayerRun { object: Some(m.object), ..run.clone() });
                 visit = Some((m.object, m.layer));
             }
             if let Some(last) = by_layer.last_mut().filter(|l| l.layer == m.layer) {

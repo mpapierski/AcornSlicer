@@ -188,12 +188,22 @@ pub fn table_of(piers: f32, top: f32) -> mesh::Mesh {
 /// Two parts that skip some heights, around one that ends below them. The way from part to part
 /// turns around where it ends.
 pub fn plate_with_several() -> Plate {
+    plate_at([[60., 120.], [60.3, 60.], [110., 90.25]])
+}
+
+/// The same parts so far from each other that they can be printed one after another. The second is
+/// lower than the first.
+pub fn plate_for_one_by_one() -> Plate {
+    plate_at([[60., 60.], [170.3, 60.25], [60., 170.]])
+}
+
+fn plate_at(places: [[f64; 2]; 3]) -> Plate {
     let mut plate = plate_with("sparse", include_bytes!("sparse.stl"));
     for (name, stl) in [("shelf", &include_bytes!("shelf.stl")[..]), ("sparse", include_bytes!("sparse.stl"))] {
         plate.add(name, mesh::parse_stl(stl).unwrap()).unwrap();
     }
     let ids: Vec<_> = plate.objects().iter().map(|object| object.id).collect();
-    for (id, place) in ids.into_iter().zip([[60., 120.], [60.3, 60.], [110., 90.25]]) {
+    for (id, place) in ids.into_iter().zip(places) {
         plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&place);
     }
     plate

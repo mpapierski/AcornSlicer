@@ -5,6 +5,7 @@ use super::{AUXILIARY_OFF, Frame, exhaust_fan};
 use crate::LayerId;
 use crate::procedures::HookKind;
 use ::studio::motion::{Command, Mark};
+use mesh::ObjectId;
 use pipeline::{Result, Stage};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -67,10 +68,12 @@ impl PrinterCommands {
 }
 
 impl Stage for PrinterCommands {
-    /// Which layer each run of the listing prints.
-    type Input = Vec<LayerId>;
+    /// Which layer each run of the listing prints, and of which object if that is printed by
+    /// itself.
+    type Input = Vec<(Option<ObjectId>, LayerId)>;
     type Output = Vec<PrinterLine>;
     const NAME: &'static str = "Printer commands";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         let exhaust = self.exhaust_percent.map_or("off".into(), |percent| format!("{percent}%"));
         let scan = if self.scan { "on" } else { "off" };
@@ -97,10 +100,9 @@ impl Stage for PrinterCommands {
         add(start, Fixed, "G90\nG21\nM83 ; use relative distances for extrusion");
         add(start, Fixed, "M981 S1 P20000 ;open spaghetti detector");
         let mut from = 0;
-        // Objects that print one after the other each begin with their lowest layer.
-        for object in layers.chunk_by(|below, above| below < above) {
+        for object in layers.chunk_by(|below, above| below.0 == above.0) {
             let end = from + object.len();
-            let second = from + object.partition_point(|layer| layer.0 == 0);
+            let second = from + object.partition_point(|(_, layer)| layer.0 == 0);
             from = end;
             if second == end {
                 continue;

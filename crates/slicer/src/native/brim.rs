@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The brims of all objects, which depend on where the others are.
 use super::{
-    Drawing, Facts, LineRole, Results, Run, Show, StageResult, StageView, Widths, entity_bytes,
+    At, Drawing, Facts, LineRole, Results, Run, Show, StageResult, StageView, Widths, entity_bytes,
 };
 use crate::slices::SliceBranch;
 use crate::stages::Source;
@@ -9,7 +9,7 @@ use crate::{
     Heights, Islands, OptionKey, OwnSpeed, Placement, Planning, PrintArea, Ring, Speed, SpeedSettings,
 };
 use clipper6::ExPolygons;
-use pipeline::{Artifact, LayerId, Port, Result, Stage};
+use pipeline::{Artifact, Port, Result, Stage};
 use studio::Flow;
 use studio::brim::{self, AutoWidth};
 use studio::extrusion::{Entity, Loop, Path, Role, loop_role};
@@ -164,8 +164,8 @@ impl Stage for Surround {
 
 /// Brims are only on the first layer.
 impl Results for Port<Brims> {
-    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
-        run.output(self).filter(|_| layer.0 == 0).map(StageResult::of)
+    fn at<'a>(&self, run: &'a Run, at: At) -> Option<StageResult<'a>> {
+        run.output(self).filter(|_| at.layer.0 == 0).map(StageResult::of)
     }
 }
 

@@ -1,11 +1,11 @@
-use crate::native::{Facts, Results, Run, Show, StageResult};
+use crate::native::{At, Facts, Results, Run, Show, StageResult};
 use crate::{
     Density, Heights,
     geometry::{self, Point, Ring, Segment},
 };
 use mesh::studio::LayerHeights;
 use mesh::{Mesh, SliceSettings};
-use pipeline::{Artifact, Fingerprint, LayerId, LayerSchedule, LayerStack, Port, Result, Stage};
+use pipeline::{Artifact, Fingerprint, LayerSchedule, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -346,9 +346,9 @@ struct Height<'a> {
 }
 
 impl Results for Port<Tops> {
-    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+    fn at<'a>(&self, run: &'a Run, at: At) -> Option<StageResult<'a>> {
         let tops = run.output(self)?;
-        let span = tops.span(layer.0)?;
+        let span = tops.span(at.layer.0)?;
         Some(StageResult::new(Fingerprint::of(&span.map(f64::to_bits)), Height { tops, span }))
     }
 }

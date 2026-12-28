@@ -4,6 +4,7 @@
 use super::{Collections, Surfaces};
 use crate::{Fingerprint, Islands};
 use clipper6::{ExPolygon, Point, Polygon};
+use mesh::ObjectId;
 use pipeline::{Address, Artifact, Data, Event, LayerId, LayerPort, Node};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Deref;
@@ -208,19 +209,28 @@ impl<'a> StageResult<'a> {
     }
 }
 
+/// A layer of the plate or of an object. If each object is finished before the next begins, the
+/// stages of the plate have layers for each of them.
+#[derive(Clone, Copy)]
+pub(crate) struct At {
+    pub layer: LayerId,
+    /// The one that is printed by itself.
+    pub object: Option<ObjectId>,
+}
+
 /// Finds what a stage gave for a layer.
 pub(crate) trait Results: Send + Sync {
     /// The number of the run that has the layer, for a stage that runs by something else.
-    fn number(&self, _: &Run, layer: LayerId) -> Option<LayerId> {
-        Some(layer)
+    fn number(&self, _: &Run, at: At) -> Option<LayerId> {
+        Some(at.layer)
     }
 
-    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>>;
+    fn at<'a>(&self, run: &'a Run, at: At) -> Option<StageResult<'a>>;
 }
 
 impl<T: Show + Data> Results for LayerPort<T> {
-    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
-        run.layer_output(self, layer).map(StageResult::of)
+    fn at<'a>(&self, run: &'a Run, at: At) -> Option<StageResult<'a>> {
+        run.layer_output(self, at.layer).map(StageResult::of)
     }
 }
 
@@ -228,6 +238,7 @@ impl<T: Show + Data> Results for LayerPort<T> {
 #[derive(Clone)]
 pub struct StageView {
     node: Arc<Node>,
+    object: Option<ObjectId>,
     results: Arc<dyn Results>,
 }
 
@@ -240,7 +251,18 @@ impl Deref for StageView {
 
 impl StageView {
     pub(crate) fn new(node: &Arc<Node>, results: impl Results + 'static) -> Self {
-        Self { node: node.clone(), results: Arc::new(results) }
+        Self { node: node.clone(), object: None, results: Arc::new(results) }
+    }
+
+    /// A stage of the plate, for the layers of an object that is printed by itself.
+    pub(crate) fn of(&self, object: ObjectId) -> Self {
+        Self { object: Some(object), ..self.clone() }
+    }
+
+    /// Whether both are the same stage for the same layers.
+    #[must_use]
+    pub fn is(&self, other: &Self) -> bool {
+        (self.node.id, self.object) == (other.node.id, other.object)
     }
 
     /// Of a stage that runs for each layer.
@@ -255,7 +277,7 @@ impl StageView {
     /// The run that gave the result of a layer: one for the layer, or one for all of them.
     #[must_use]
     pub fn address(&self, run: &Run, layer: LayerId) -> Option<Address> {
-        let own = self.results.number(run, layer).map(|number| self.node.address(Some(number)));
+        let own = self.results.number(run, At { layer, object: self.object }).map(|number| self.node.address(Some(number)));
         own.into_iter().chain([self.node.address(None)]).find(|at| run.events.contains_key(at))
     }
 
@@ -267,7 +289,7 @@ impl StageView {
     /// None if the stage has nothing to do with the layer.
     #[must_use]
     pub fn result<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
-        self.results.at(run, layer)
+        self.results.at(run, At { layer, object: self.object })
     }
 
     /// About the result, also if there is none.

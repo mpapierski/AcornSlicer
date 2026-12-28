@@ -727,8 +727,24 @@ pub(crate) struct StudioBridges {
     pub external: LayerPort<BridgeLines>,
 }
 
-/// Bambu Studio's algorithms that work on all objects together.
-pub struct StudioStages {
+/// Bambu Studio's algorithms that work on all objects together: for the layers of the plate, or for
+/// those of each object if one is finished before the next begins.
+pub struct StudioStages(Vec<(Option<mesh::ObjectId>, PlateStages)>);
+
+impl StudioStages {
+    pub fn all(&self) -> impl Iterator<Item = &StageView> {
+        self.0.iter().flat_map(|(_, stages)| stages.all())
+    }
+
+    /// Those with the layers that print this object.
+    #[must_use]
+    pub fn of(&self, object: mesh::ObjectId) -> Option<&PlateStages> {
+        let own = self.0.iter().find(|(id, _)| id.is_none_or(|id| id == object));
+        own.map(|(_, stages)| stages)
+    }
+}
+
+pub struct PlateStages {
     pub brims: StageView,
     pub order: StageView,
     pub travels: StageView,
@@ -739,7 +755,14 @@ pub struct StudioStages {
     pub fan: StageView,
 }
 
-impl StudioStages {
+impl PlateStages {
+    fn for_object(&self, object: mesh::ObjectId) -> Self {
+        let Self { brims, order, travels, speeds, text, fan } = self;
+        let [brims, order, travels, speeds, text, fan] =
+            [brims, order, travels, speeds, text, fan].map(|stage| stage.of(object));
+        Self { brims, order, travels, speeds, text, fan }
+    }
+
     /// In the order of their work.
     #[must_use]
     pub const fn all(&self) -> [&StageView; 6] {
@@ -1051,7 +1074,7 @@ impl Slicer {
                 }
                 (regions, None)
             };
-            extents.push(procedures::Extent::new(&mesh, &tops, islands.as_ref(), &regions));
+            extents.push(procedures::Extent::new(object.id, &mesh, &tops, islands.as_ref(), &regions));
             // Without compensation the slices are the outlines in another order, which rings do not
             // have.
             let walled = islands.as_ref().filter(|_| planning.elephant_foot_um > 0).map(|islands| {
@@ -2410,7 +2433,7 @@ impl Slicer {
                 reads.also(&pace.speeds, &[LayerHeight]);
             }
             reads.switches(&pace.speeds, &[Switch::SmoothSpeeds]);
-            let mut keys = vec![SlowShortLayers, Diameter, Multiplier];
+            let mut keys = vec![SlowShortLayers, Diameter, Multiplier, TravelSpeed];
             if planning.job.slowdown.enabled {
                 keys.extend([MinLayerTime, MinPrintSpeed]);
             }
@@ -2431,14 +2454,19 @@ impl Slicer {
             reads.bind(&fan.layers.node, FAN);
             let switches = [Switch::OverhangFan, Switch::FullFanLayer, Switch::SlowLayerFan];
             reads.switches(&fan.layers.node, &switches);
-            studio = Some(StudioStages {
+            let of_plate = PlateStages {
                 brims: brims.stage.clone(),
                 order: route.stage.clone(),
                 travels: stage.clone(),
                 speeds: pace.speeds,
                 text: pace.text,
                 fan: fan.stage,
-            });
+            };
+            studio = Some(StudioStages(if native::one_by_one(planning.sequence, branches.len()) {
+                branches.iter().map(|b| (Some(b.id), of_plate.for_object(b.id))).collect()
+            } else {
+                vec![(None, of_plate)]
+            }));
             let done = moves.select("Finished moves", |m| &m.done);
             let lines = script
                 .zip(&done)
@@ -2506,15 +2534,16 @@ impl Slicer {
         // The default also decides whether moves have accelerations of their own.
         reads.bind(&limits.node, [MaxX, MaxY, MaxZ, AccelX, AccelY, AccelZ, DefaultAccel]);
         let stops = retraction.select("XYZ stops", |r| &r.stops);
-        let runs = match (&written, planning.sequence) {
-            (Some(written), _) => {
-                let printed = print.select("Printed layers", |p| &p.by_layer);
-                printed.zip(&written.marks).derive("Plate layers", |(runs, marks)| {
-                    runs.with_empty(marks.iter().map(|marks| marks.layer))
-                })
-            }
-            (None, Sequence::ByLayer) => print.select("Plate layers", |p| &p.by_layer),
-            (None, Sequence::ByObject) => print.select("Object layers", |p| &p.by_object),
+        let printed = if native::one_by_one(planning.sequence, branches.len()) {
+            print.select("Object layers", |p| &p.by_object)
+        } else {
+            print.select("Plate layers", |p| &p.by_layer)
+        };
+        let runs = match &written {
+            Some(written) => printed.zip(&written.marks).derive("Printed layers", |(runs, marks)| {
+                runs.with_empty(marks.iter().map(|marks| (marks.layer, marks.object)))
+            }),
+            None => printed,
         };
         let settings = planning.job;
         let thermal = runs

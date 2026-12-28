@@ -1,10 +1,19 @@
 //! The printer's own lines around the layers have to be there, in this order and at these places.
 use crate::gcode::{Frame, Place, PrinterLine};
 use crate::procedures::{HookKind, ScheduledCall};
+use pipeline::Artifact;
 use std::collections::BTreeMap;
+
+/// The printer's own lines, and how many moves come before the end of each layer.
+#[derive(Hash)]
+pub(super) struct Expected {
+    pub lines: Artifact<Vec<PrinterLine>>,
+    pub ends: Vec<usize>,
+}
 
 pub(super) struct Lines<'a> {
     lines: std::slice::Iter<'a, PrinterLine>,
+    ends: &'a [usize],
     /// How many moves come before each layer.
     layers: &'a BTreeMap<usize, usize>,
     after: Option<(HookKind, usize)>,
@@ -14,8 +23,9 @@ pub(super) struct Lines<'a> {
 }
 
 impl<'a> Lines<'a> {
-    pub fn new(lines: &'a [PrinterLine], layers: &'a BTreeMap<usize, usize>, stays: bool) -> Self {
-        Self { lines: lines.iter(), layers, after: None, departed: false, stays }
+    pub fn new(expected: &'a Expected, layers: &'a BTreeMap<usize, usize>, stays: bool) -> Self {
+        let Expected { lines, ends } = expected;
+        Self { lines: lines.iter(), ends, layers, after: None, departed: false, stays }
     }
 
     /// The procedure that the listing has last.
@@ -39,9 +49,11 @@ impl<'a> Lines<'a> {
         (next.frame, next.text.as_str()) == (frame, line)
             && match next.place {
                 Place::After(kind, i) => self.after == Some((kind, i)) && !self.departed,
-                Place::Paths(i) => self.layers.get(&i).map_or(complete, |&before| {
+                Place::Paths(i) => self.layers.get(&i).map_or(complete, |&next| {
+                    let printed = i.checked_sub(1).and_then(|last| self.ends.get(last)).copied();
                     // Nothing of the next layer is there yet.
-                    moves == before && self.after.is_none_or(|(_, layer)| layer < i)
+                    (printed.unwrap_or(0)..=next).contains(&moves)
+                        && self.after.is_none_or(|(_, layer)| layer < i)
                 }),
                 Place::Departure => complete && self.departed != self.stays,
             }

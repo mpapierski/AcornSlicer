@@ -3,7 +3,7 @@ use super::fills::{Fillers, Filling};
 use super::shown::{THIN, say_directions};
 use super::walls::Inside;
 use super::{
-    Drawing, Facts, Line, LineRole, Look, Place, Results, Run, Show, StageResult, StageView,
+    At, Drawing, Facts, Line, LineRole, Look, Place, Results, Run, Show, StageResult, StageView,
     Surfaces, Told, WallBranch, Widths, polygon_bytes, shells,
 };
 use crate::{Density, Fingerprint, Heights, Islands, OptionKey, Planning, Strength, Switch, VerticalShell};
@@ -431,7 +431,7 @@ impl Clusters {
 }
 
 impl Results for Clusters {
-    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+    fn at<'a>(&self, run: &'a Run, At { layer, .. }: At) -> Option<StageResult<'a>> {
         let (_, reach) = self.find(run, layer)?;
         let layers: Vec<_> = reach.with.iter().map(|(layer, _)| layer).collect();
         Some(StageResult::new(Fingerprint::of(&(reach.first, layers)), reach))
@@ -461,10 +461,10 @@ struct Expanded {
 struct Turned<'a>(&'a Bridges);
 
 impl Results for Expanded {
-    fn number(&self, run: &Run, layer: LayerId) -> Option<LayerId> {
+    fn number(&self, run: &Run, At { layer, .. }: At) -> Option<LayerId> {
         self.clusters.find(run, layer).map(|(cluster, _)| LayerId(cluster))
     }
-    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+    fn at<'a>(&self, run: &'a Run, At { layer, .. }: At) -> Option<StageResult<'a>> {
         let bridges = run.layer_output(&self.bridges, layer)?;
         Some(StageResult::new(bridges.fingerprint(), Turned(bridges)))
     }
