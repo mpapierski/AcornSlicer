@@ -3,7 +3,7 @@
 //! Studio's, byte for byte. See `docs/studio-parity.md`.
 //!
 //! `studio_parity CORPUS [--only a,b] [--write DIR]`
-//! `studio_parity CORPUS --architecture [--every-setting] [--only a,b]`
+//! `studio_parity CORPUS --architecture [--every-setting | --undo] [--only a,b]`
 //! `studio_parity [CORPUS] --settings STUDIO [--parts a,b|all [--spread] | --plates FILE]
 //! [--edits FILE] [--only a,b] [--share I/N] [--explore] [--refused N] [--private] [--write DIR]`
 //!
@@ -229,7 +229,8 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1).peekable();
     let corpus = args.next_if(|arg| !arg.starts_with("--")).map(PathBuf::from);
     let needed = || corpus.clone().ok_or("Pass the corpus directory");
-    let (mut only, mut write, mut architecture, mut every_setting) = (None, None, false, false);
+    let (mut only, mut write, mut architecture) = (None, None, false);
+    let mut extent = architecture::Extent::Promises;
     let (mut studio, mut parts, mut plates, mut edits) = (None, None, None, None);
     let (mut spread, mut share, mut private) = (false, None, false);
     let (mut explore, mut refused) = (false, None);
@@ -237,7 +238,8 @@ fn main() -> Result<()> {
         let mut value = || args.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
             "--architecture" => architecture = true,
-            "--every-setting" => every_setting = true,
+            "--every-setting" => extent = architecture::Extent::EverySetting,
+            "--undo" => extent = architecture::Extent::Undo,
             "--digest" => return digest(&needed()?, &value()?),
             "--settings" => studio = Some(PathBuf::from(value()?)),
             "--parts" => parts = Some(value()?),
@@ -283,7 +285,7 @@ fn main() -> Result<()> {
     cases.retain(|case| case.file_name().and_then(|n| n.to_str()).is_some_and(wanted));
     cases.sort();
     if architecture {
-        return architecture::check(&corpus, &stock()?, &cases, every_setting);
+        return architecture::check(&corpus, &stock()?, &cases, extent);
     }
     let resolved = settings()?;
     let next = AtomicUsize::new(0);

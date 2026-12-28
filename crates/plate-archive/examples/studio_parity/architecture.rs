@@ -7,8 +7,8 @@
 //!   stages make up what a cold slice gives. Undoing the edit computes nothing.
 //! - No stage runs again without another output because of settings that it does not read.
 //! - Moving one of two parts runs none of the stages that make the paths of a part.
-//! - Undoing an edit also computes nothing with the cache of the app, if that has room for the
-//!   slices before and after it.
+//! - Undoing an edit also computes nothing with the cache of the app, but for the parts in
+//!   `TOO_LARGE`.
 //!
 //! A stage that runs again and gives the same output has one of two causes. Either a stage
 //! before it gave another output than in the slice before the edit. That is what a graph is
@@ -20,7 +20,8 @@
 //! settings that `exceptions.rs` has for it.
 //!
 //! `EDITS` are few enough for the whole corpus. With `--every-setting` each number among the
-//! settings changes, from each of `STARTS`.
+//! settings changes, from each of `STARTS`. With `--undo` only the last promise is checked, with three
+//! slices, or five if a part is too large.
 use crate::{Result, name, plate, slice};
 use exceptions::{WIDTHS, may_repeat};
 use mesh::{Mesh, ObjectId, Plate};
@@ -41,6 +42,12 @@ mod exceptions;
 /// Room for the largest part twice, before and after an edit. The app has `DEFAULT_CACHE_BYTES`,
 /// and drops the results that were not used for the longest time if they need more.
 const CACHE_BYTES: usize = 3 << 30;
+
+/// Parts whose slices before and after an edit do not fit into the cache of the app together, so
+/// that it computes some results again to undo the edit. They need 408, 567 and 432 MiB of its 384,
+/// and the largest other part 301. A part that does not fit any more needs a smaller `Stage::bytes()`
+/// or a larger cache. This list is only for parts that were too large from the start.
+const TOO_LARGE: [&str; 3] = ["development-gear", "held-out-torture", "reserve-cap"];
 
 /// More uses of stages than the cache has room for. The thinnest layers give a tall part
 /// hundreds of thousands, while the largest one of the corpus has 23,000.
@@ -384,28 +391,37 @@ impl Case<'_> {
         Ok((format!("{key:?} {from} → {to}"), options))
     }
 
-    /// An edit of a speed and its undo in the app, whose cache has no room for both slices of a
-    /// large part.
-    fn in_the_app(&mut self, plate: &Plate, first: &Trace) -> Result<()> {
+    /// An edit of a speed and its undo with the cache of the app. `TOO_LARGE` decides whether that
+    /// may run anything, and not the size of the results: a smaller cache or larger results are
+    /// what this has to notice.
+    fn in_the_app(&mut self, plate: &Plate) -> Result<()> {
         let (key, factor) = EDITS[0];
         let (what, edited) = self.edited(key, factor)?;
-        let edit = |engine: &Slicer| {
-            let run = |options| slice(engine, plate, self.resolved, options);
-            run(&self.start)?;
-            run(&edited)?;
-            Ok::<_, String>(engine.engine.cached_bytes())
-        };
-        let needs = edit(&Slicer::with_cache_budget(CACHE_BYTES))?;
+        let (resolved, start) = (self.resolved, self.start);
+        let run = |engine: &Slicer, options| slice(engine, plate, resolved, options);
         let app = Slicer::default();
-        edit(&app)?;
-        let undone = Trace::of(slice(&app, plate, self.resolved, &self.start)?);
-        self.expect_same(&format!("{what}, undone in the app,"), &undone, first);
-        let [mib, room] = [needs, DEFAULT_CACHE_BYTES].map(|bytes| bytes >> 20);
-        let (ran, all) = (undone.ran().count(), undone.stages.len());
-        println!("  {what} needs {mib} of the {room} MiB in the app. Undoing it there runs {ran} of {all}");
-        if ran > 0 && needs <= DEFAULT_CACHE_BYTES {
-            let ran = list(undone.ran().map(|(place, _)| place));
-            self.broke(&format!("{what}: undoing it in the app ran {ran}, and there was room"));
+        let first = Trace::of(run(&app, &start)?);
+        run(&app, &edited)?;
+        let kept = app.engine.cached_bytes();
+        let undone = Trace::of(run(&app, &start)?);
+        self.expect_same(&format!("{what}, undone in the app,"), &undone, &first);
+        let ran = list(undone.ran().map(|(place, _)| place));
+        let needs = if ran.is_empty() {
+            kept
+        } else {
+            let roomy = Slicer::with_cache_budget(CACHE_BYTES);
+            run(&roomy, &start)?;
+            run(&roomy, &edited)?;
+            roomy.engine.cached_bytes()
+        };
+        let [needs, room] = [needs, DEFAULT_CACHE_BYTES].map(|bytes| bytes.div_ceil(1 << 20));
+        let (runs, all) = (undone.ran().count(), undone.stages.len());
+        let sizes = format!("needs {needs} of the {room} MiB in the app");
+        println!("  {what} {sizes}. Undoing it there runs {runs} of {all}");
+        match (ran.is_empty(), TOO_LARGE.contains(&self.name)) {
+            (false, false) => self.broke(&format!("{what} {sizes}, where undoing it ran {ran}")),
+            (true, true) => self.broke(&format!("{what} {sizes}, so the part is not TOO_LARGE")),
+            _ => {}
         }
         Ok(())
     }
@@ -504,12 +520,22 @@ pub fn digest(resolved: &Resolved, case: &Path) -> Result<Fingerprint> {
     Ok(Trace::of(report).digest())
 }
 
-pub fn check(corpus: &Path, resolved: &Resolved, cases: &[PathBuf], every_setting: bool) -> Result<()> {
+/// What to check for each part.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Extent {
+    Promises,
+    EverySetting,
+    Undo,
+}
+
+pub fn check(corpus: &Path, resolved: &Resolved, cases: &[PathBuf], extent: Extent) -> Result<()> {
     let mut broken = Vec::new();
     let mut whole = BTreeSet::new();
-    println!("After each edit: the runs of stages that were not reused, their part of the work,");
-    println!("the time, runs for one layer that gave no other output than before the edit, and");
-    println!("the names of such stages for whole objects and plates.\n");
+    if extent != Extent::Undo {
+        println!("After each edit: the runs of stages that were not reused, their part of the work,");
+        println!("the time, runs for one layer that gave no other output than before the edit, and");
+        println!("the names of such stages for whole objects and plates.\n");
+    }
     for path in cases {
         let plate = plate(resolved, path)?;
         let mut case = Case {
@@ -520,24 +546,32 @@ pub fn check(corpus: &Path, resolved: &Resolved, cases: &[PathBuf], every_settin
             broken: Vec::new(),
             whole: BTreeSet::new(),
         };
+        if extent == Extent::Undo {
+            println!("{}", case.name);
+            case.in_the_app(&plate)?;
+            broken.append(&mut case.broken);
+            continue;
+        }
         let start = Instant::now();
         let first = Trace::of(slice(&case.engine, &plate, resolved, &resolved.options)?);
         let (stages, time) = (first.stages.len(), start.elapsed().as_millis());
         println!("{} · {stages} stage runs · {time} ms cold", case.name);
-        if every_setting {
+        if extent == Extent::EverySetting {
             case.every_setting(&plate)?;
         } else {
             case.repeat(corpus, &plate, &first)?;
             case.settings(&plate, &first)?;
             case.mesh(&plate, &first)?;
             case.placement(&plate)?;
-            case.in_the_app(&plate, &first)?;
+            case.in_the_app(&plate)?;
         }
         broken.append(&mut case.broken);
         whole.append(&mut case.whole);
     }
-    let whole = whole.into_iter().collect::<Vec<_>>().join(", ");
-    println!("\nStages of whole objects and plates that ran without another output: {whole}");
+    if extent != Extent::Undo {
+        let whole = whole.into_iter().collect::<Vec<_>>().join(", ");
+        println!("\nStages of whole objects and plates that ran without another output: {whole}");
+    }
     println!("{} cases, {} broken promises", cases.len(), broken.len());
     broken.iter().for_each(|what| println!("{what}"));
     if cases.is_empty() || !broken.is_empty() {

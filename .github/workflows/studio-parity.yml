@@ -237,9 +237,9 @@ jobs:
 
   # The other jobs slice each print once and from nothing. This one checks the graph of stages: the same
   # output with any number of threads and in another process, after an edit the same as from nothing,
-  # with only the work that the edit needs, and nothing to do for an undo, also with the cache of the
-  # app. tenth-baseplate has bridges, gaps and overhangs, eleventh-frame several islands and thin walls,
-  # held-out-spacer thin walls on 227 layers, sixth-tire a brim, and tenth-shim a repaired first layer.
+  # with only the work that the edit needs, and nothing to do for an undo. tenth-baseplate has bridges,
+  # gaps and overhangs, eleventh-frame several islands and thin walls, held-out-spacer thin walls on
+  # 227 layers, sixth-tire a brim, and tenth-shim a repaired first layer.
   graph:
     name: Graph of stages
     needs: [studio, program, models]
@@ -270,3 +270,8 @@ jobs:
           chmod +x bin/studio_parity
           parts=tenth-baseplate,eleventh-frame,held-out-spacer,sixth-tire,tenth-shim
           bin/studio_parity corpus --architecture --only $parts | tee -a "$GITHUB_STEP_SUMMARY"
+      # Most of the step before has a larger cache. All public parts, as large ones outgrow that of the
+      # app first.
+      - name: Undo an edit with the cache of the app
+        if: success() || failure()
+        run: bin/studio_parity corpus --architecture --undo | tee -a "$GITHUB_STEP_SUMMARY"
