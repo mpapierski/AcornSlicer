@@ -279,7 +279,7 @@ impl Feature {
         })
     }
 
-    fn color(self) -> [u8; 4] {
+    pub(crate) fn color(self) -> [u8; 4] {
         match self {
             Self::TopSkin | Self::TopMask | Self::TopMaterial | Self::TopArea => {
                 [80, 222, 164, 255]
@@ -343,10 +343,10 @@ fn encode(value: f64, peak: f64) -> u8 {
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct Stroke {
-    ends: [f32; 4],
+    pub ends: [f32; 4],
     // Bottom, top, width, zero-based layer.
-    info: [f32; 4],
-    color: [u8; 4],
+    pub info: [f32; 4],
+    pub color: [u8; 4],
 }
 
 pub(crate) struct PathPart {
@@ -453,7 +453,7 @@ impl Motion {
     }
 }
 
-fn wall_color(depth: u8) -> [u8; 4] {
+pub(crate) fn wall_color(depth: u8) -> [u8; 4] {
     if depth == 0 {
         [255, 166, 55, 255]
     } else {

@@ -1,6 +1,6 @@
 //! wgpu pipelines that draw the bed and plate objects into any colour target.
 
-use crate::OrbitCamera;
+use crate::{OrbitCamera, Picture};
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use crate::preview::{LayerVertex, PreviewBuffers, PreviewMesh, vertex_buffer};
@@ -41,6 +41,8 @@ pub enum ViewMode {
     Preview(PreviewView),
     /// Isolate one intermediate artifact at the layer slider's current height.
     Inspect(PreviewView, crate::Inspection),
+    /// Only what [`Renderer::set_picture`] got.
+    Picture,
     /// Draw plate layers with per-move metrics, across all scheduled objects.
     Colored(PreviewView, crate::ColorMode),
     /// Show print history through the zero-based current move, inclusive.
@@ -130,6 +132,7 @@ pub struct Renderer {
     preview_uniforms: wgpu::Buffer,
     preview_bind_group: wgpu::BindGroup,
     preview: Option<GpuPreview>,
+    picture: Option<Picture>,
     fill_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     frame_buffer: wgpu::Buffer,
@@ -358,6 +361,7 @@ impl Renderer {
             preview_uniforms,
             preview_bind_group,
             preview: None,
+            picture: None,
             fill_pipeline,
             line_pipeline,
             frame_buffer,
@@ -508,6 +512,12 @@ impl Renderer {
         self.preview.take().map(|p| p.buffers)
     }
 
+    /// Keeps the result of a stage for [`ViewMode::Picture`] and hands back the one before it, to
+    /// be freed wherever suits.
+    pub fn set_picture(&mut self, picture: Option<Picture>) -> Option<Picture> {
+        std::mem::replace(&mut self.picture, picture)
+    }
+
     /// Records and submits one frame into `target`, which must be `size` pixels
     /// and use the renderer's colour format.
     pub fn render(
@@ -542,8 +552,9 @@ impl Renderer {
                 .as_ref()
                 .filter(|p| p.generation == view.generation && p.buffers.layer_count() > 0)
                 .map(|p| (&p.buffers, view.top_layer.min(p.buffers.layer_count() - 1))),
-            ViewMode::Prepare => None,
+            ViewMode::Prepare | ViewMode::Picture => None,
         };
+        let picture = self.picture.as_ref().filter(|_| matches!(scene.mode, ViewMode::Picture));
         let paths = preview.and_then(|(p, top)| p.paths.as_ref().map(|paths| (paths, top)));
         // A negative travel flag clips by layer in the shader. Object-major
         // schedules can return to layer zero anywhere in the move stream.
@@ -575,6 +586,15 @@ impl Renderer {
                     bytemuck::bytes_of(&uniform),
                 );
             }
+        }
+
+        if let Some(picture) = picture {
+            let uniform = ObjectUniform {
+                offset: [picture.offset[0], picture.offset[1], 0., 0.],
+                color: [0.; 4],
+                params: [0., 0., picture.layer as f32, 0.],
+            };
+            queue.write_buffer(&self.preview_uniforms, 0, bytemuck::bytes_of(&uniform));
         }
 
         let mut draws = Vec::new();
@@ -719,6 +739,15 @@ impl Renderer {
                             pass.draw(0..18, range);
                         }
                     }
+                }
+            }
+
+            if let Some(picture) = picture {
+                pass.set_pipeline(&self.path_pipeline);
+                pass.set_bind_group(1, &self.preview_bind_group, &[0]);
+                for (buffer, range) in picture.strokes.parts(0..picture.count) {
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..18, range);
                 }
             }
 

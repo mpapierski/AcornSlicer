@@ -435,3 +435,52 @@ fn same_bed_shows_active_constraints_and_clears_them_on_switch() {
     assert!(reach != excluded);
     assert!(plain == render(None));
 }
+
+/// The result of a stage stands where its object does, or on the plate.
+#[test]
+fn a_picture_is_drawn_in_place_of_the_paths() {
+    use slicer::{Drawing, Look, Shape};
+    use std::sync::atomic::AtomicBool;
+    use viewport::{Picture, PreviewView, ViewMode};
+    let Ok(gpu) = Gpu::headless() else { return };
+    let plate = Plate::new([100.; 2]);
+    let mut camera = OrbitCamera::for_bed(plate.bed_size);
+    camera.pitch = 89f32.to_radians();
+    let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm, 4);
+    let span = mesh::LayerSpan { bottom: 0.2, top: 0.4 };
+    let square = vec![[-4., -4.], [4., -4.], [4., 4.], [-4., 4.]];
+    let picture = |on_plate, offset| {
+        let mut drawing = Drawing::default();
+        drawing.on_plate = on_plate;
+        drawing.shapes.push((Look::Top, Shape::Ring(square.clone())));
+        drawing.shapes.push((Look::OuterWall, Shape::Line { points: vec![[-4., 0.], [4., 0.]], width: 2. }));
+        Picture::upload(&drawing, offset, 1, span, &gpu.device, &AtomicBool::new(false))
+    };
+    let mut render = |picture, mode| {
+        let old = renderer.set_picture(picture);
+        let scene = SceneView { plate: &plate, area: None, selected: None, mode };
+        (old.is_some(), render_offscreen(&gpu, &mut renderer, &camera, scene, W, H).unwrap())
+    };
+    let (_, empty) = render(None, ViewMode::Picture);
+    // The middle of the drawing. The bed has an orange line of its own.
+    let orange = |img: &[u8]| {
+        let hits = (0..W * H).filter(|i| {
+            let [p, bed] = [img, &empty].map(|img| pixel(img, i % W, i / W));
+            p != bed && p[0].saturating_sub(p[2]) > 80
+        });
+        let all: Vec<_> = hits.map(|i| [i % W, i / W]).collect();
+        let sum = all.iter().fold([0; 2], |sum, p| [sum[0] + p[0], sum[1] + p[1]]);
+        (!all.is_empty()).then(|| sum.map(|v| v / all.len() as u32))
+    };
+    let (_, left) = render(picture(false, [30., 50.]), ViewMode::Picture);
+    let (replaced, right) = render(picture(false, [70., 50.]), ViewMode::Picture);
+    assert!(replaced);
+    let [a, b] = [&left, &right].map(|img| orange(img).unwrap());
+    assert!(b[0] > a[0] + 50, "{a:?} {b:?}");
+    // The offset of an object is nothing to a drawing of the plate.
+    let [(_, one), (_, other)] = [[30., 50.], [70., 50.]].map(|offset| render(picture(true, offset), ViewMode::Picture));
+    assert_eq!(one, other);
+    let view = PreviewView { generation: 1, top_layer: 1 };
+    let (_, others) = render(picture(false, [30., 50.]), ViewMode::Preview(view));
+    assert_eq!(orange(&others), None);
+}
