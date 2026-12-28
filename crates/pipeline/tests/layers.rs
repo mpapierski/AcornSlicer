@@ -1,5 +1,5 @@
 use pipeline::{
-    Action, Address, Artifact, Behind, Boundary, Dependency, Engine, Evaluation, LayerId, LayerPort,
+    Action, Address, Artifact, Behind, Boundary, Data, Dependency, Engine, Evaluation, LayerId, LayerPort,
     LayerSchedule, LayerStack, Port, Result, Stage, Window, WindowSpec,
 };
 use std::cell::Cell;
@@ -585,5 +585,53 @@ fn a_layer_can_read_a_whole_stage_that_reads_layers() {
     });
     for round in 0..200 {
         assert_eq!(rounds.recv_timeout(Duration::from_secs(20)), Ok(round), "deadlock");
+    }
+}
+
+/// Takes the longest for the first number that it refuses.
+#[derive(Hash)]
+struct Below(i32);
+impl Stage for Below {
+    type Input = i32;
+    type Output = i32;
+    const NAME: &'static str = "Below";
+    fn settings(&self) -> String {
+        self.0.to_string()
+    }
+    fn run(&self, n: &i32) -> Result<i32> {
+        if *n < self.0 {
+            return Ok(*n);
+        }
+        std::thread::sleep(Duration::from_millis(if *n == self.0 { 20 } else { 1 }));
+        Err(format!("{n} is too large"))
+    }
+    fn bytes(_: &i32) -> usize {
+        4
+    }
+}
+
+/// The same print has to give the same message each time, whichever thread fails first.
+#[test]
+fn the_first_of_several_errors_is_reported_with_any_number_of_threads() {
+    fn error<T: Data>(pool: &rayon::ThreadPool, port: &Port<T>) -> Option<String> {
+        pool.install(|| Engine::new(1 << 20).evaluate(port, &ACTIVE)).err()
+    }
+    for threads in [1, 2, 3, 8] {
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        for limit in [0, 40, 99] {
+            let layers = data(0..100, 200).map(Below(limit));
+            let numbers = (0..100).map(|n| Port::source("Number", Artifact::new(n)));
+            let items = Port::gather(numbers.clone().collect()).map_items(Below(limit));
+            let ports = Port::gather(numbers.map(|port| port.then(Below(limit))).collect());
+            let errors = [error(&pool, &layers.all()), error(&pool, &items), error(&pool, &ports)];
+            let first = Some(format!("{limit} is too large"));
+            assert_eq!(errors, [0; 3].map(|_| first.clone()), "{threads} threads");
+        }
+        // The range has its own first one, and without an error nothing is left out.
+        let layers = data(0..100, 200).map(Below(40));
+        assert_eq!(error(&pool, &layers.range(60..90)).as_deref(), Some("60 is too large"));
+        let good = pool.install(|| Engine::new(1 << 20).evaluate(&layers.range(0..40), &ACTIVE)).unwrap();
+        assert!(good.value.iter().map(|n| **n).eq(0..40));
+        assert_eq!(good.stats(&layers.node).computed, 40);
     }
 }

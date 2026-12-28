@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::ops::{Deref, Range};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -343,6 +343,10 @@ fn awaited<T>(read: impl FnOnce() -> T) -> T {
 /// Independent reads in parallel, with the results in order. A thread that waits for the pool
 /// works on what else there is, which could be waiting for a layer that this thread has yet to
 /// finish. So a thread that others wait for does all of them itself.
+///
+/// Of several errors it is the one with the lowest index, whichever comes first. Rayon could give
+/// any of them. All reads before the lowest that fails take place, since only those above an error
+/// are left out.
 fn parallel<T: Send>(
     indices: Range<usize>,
     read: impl Fn(usize) -> Result<T> + Send + Sync,
@@ -350,7 +354,13 @@ fn parallel<T: Send>(
     if AWAITED.get() {
         return indices.map(read).collect();
     }
-    indices.into_par_iter().map(read).collect()
+    let failed = AtomicUsize::new(usize::MAX);
+    let read = |i| {
+        let needed = i < failed.load(Ordering::Relaxed);
+        needed.then(|| read(i).inspect_err(|_| _ = failed.fetch_min(i, Ordering::Relaxed)))
+    };
+    let results: Vec<_> = indices.into_par_iter().map(read).collect();
+    results.into_iter().flatten().collect()
 }
 
 struct Run<'a> {
