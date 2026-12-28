@@ -13,9 +13,11 @@ one checked PLA Basic configuration.
 
 [![Sliced 3DBenchy beside the complete pipeline in the Slices panel](docs/screenshot.jpg)](docs/screenshot.jpg?raw=1)
 
-*3DBenchy at layer 240 of 240 with the native profile. Changing infill from
+*3DBenchy at layer 240 of 240, sliced with our
+[older algorithms](#which-algorithms-make-the-paths). Changing infill from
 15% to 30% reused the walls on all 240 layers. Green marks cached stages
-and orange marks stages that ran again.
+and orange marks stages that ran again. A print with Bambu Studio's
+algorithms has other stages.
 [View all 47 nodes at full resolution](docs/screenshot.jpg?raw=1).*
 
 ## Project goals
@@ -29,14 +31,17 @@ and orange marks stages that ran again.
   acyclic graph (DAG) of strongly typed Rust stages. Give each stage
   explicit inputs and keep geometry, routing, machine policy and G-code
   generation separate. The [Bambu Studio ports](docs/studio-parity.md)
-  match its listings on 107 test parts to within its own variation from
-  run to run.
+  write the same program for the printer as Studio, byte for byte: for 107
+  test parts, and for {{SETTINGS_EQUAL}} of the {{SETTINGS_ALL}} settings that
+  we compare. Our checks refuse the other five.
 - **Make every edit explainable.** Recompute only the affected objects,
   layers and stages. Show the dependencies, settings and intermediate
   geometry in **Slices** so you can see what changed and what was reused.
-- **Check the generated paths.** Compare bead coverage by layer and feature,
-  filament use, travel and retractions against a
-  [matched Bambu Studio slice](docs/benchy-x1c.md).
+- **Check the generated paths.** Compare the listings with Bambu Studio's,
+  byte for byte, [on GitHub](docs/studio-parity.md#in-ci) for each pull request
+  and each push to `master`. Before an export,
+  [replay the listing](#g-code-replay-and-checks) and check its flow, travel,
+  retractions and labels, and whether the paths have something below them.
 
 ## Determinism
 
@@ -68,35 +73,45 @@ for does not wait for the pool itself, so they cannot block each other.
 ### What holds today
 
 These tests check specific edits with a warm cache. The H2C cases require
-the installed Bambu Studio profiles for both printers.
+the installed Bambu Studio profiles for both printers. Those of
+`crates/slicer` are about our [older algorithms](#which-algorithms-make-the-paths).
 
 | Edit | What the test verifies | Test |
 |---|---|---|
 | Move one object in XY | Route selection runs again. Both objects reuse walls, connected infill, local ordering and route candidates. | [`routes.rs`](crates/slicer/tests/routes.rs) |
 | Change only the dialect to Klipper | Only the G-code listing runs again. | [`jobs.rs`](crates/profiles/tests/jobs.rs) |
-| Switch the active H2C tool | Only validation runs again. | [`jobs.rs`](crates/profiles/tests/jobs.rs) |
+| Switch the active H2C tool | Only the brims and validation run again. The brims stay the same unless the area of the tool cuts them, so no path is planned again. With **Shorter travel** only validation runs. | [`jobs.rs`](crates/profiles/tests/jobs.rs) |
 | Switch from X1 Carbon to H2C, then to PETG | Both edits preserve the placed deposits. The printer change reruns validation. Restoring the original X1 Carbon job recomputes nothing. | [`jobs.rs`](crates/profiles/tests/jobs.rs) |
 | Change wall resolution from 0 to 12 µm, then undo | Wall simplification runs again. Raw perimeters, skin and infill stay cached. Undo restores the original G-code fingerprint with no recomputation. | [`resolution.rs`](crates/slicer/tests/resolution.rs) |
 | Add islands on one layer with skins off and the infill origin fixed | The mesh is cut again. Only the edited layer recomputes regions, perimeters and infill. Plate and print fingerprints match a cold slice. | [`flow.rs`](crates/slicer/tests/flow.rs) |
 | Change the first layer height of a block | All ten XY sections keep their local paths. The new Z heights change the plate and print fingerprints. | [`flow.rs`](crates/slicer/tests/flow.rs) |
 | Repeat a section or duplicate a part | A 500-layer tower with skins off computes one wall set and two infill directions. A duplicate reuses aligned seams and wall starts. | [`flow.rs`](crates/slicer/tests/flow.rs), [`aligned_seams.rs`](crates/slicer/tests/aligned_seams.rs) |
 
-With the **Studio** path order, [`architecture.rs`](crates/slicer/tests/studio/architecture.rs)
+With the **Studio** path order, and where it says so with **Shorter travel**,
+[`architecture.rs`](crates/slicer/tests/studio/architecture.rs)
 compares the key and the output of every stage, and the G-code. It uses small
 parts and the settings of an X1 Carbon.
 
 | Case | What the test verifies |
 |---|---|
-| Slice with 1, 3 and 8 threads | Every stage and the G-code are the same. |
+| Slice with 1, 3 and 8 threads, also with **Shorter travel** | Every stage and the G-code are the same. |
 | Edit one of 14 settings: speeds, size of small loops, density, pattern and direction of the infill, acceleration, flow limit, layer time, retraction, wipe or seam gap | The result equals a cold slice. Undo recomputes nothing. |
 | The same edits | No stage gives the same output again because of a setting that it does not read. |
-| Edit each number among the settings once, except three that this order does not support | The result equals a cold slice. |
+| Edit one of 10 settings with **Shorter travel** | The result equals a cold slice. Undo recomputes nothing. Stages declare what they read. |
+| Change one of 13 other settings, among them narrow solid infill, thin walls, retraction on layer change, loop direction, wipes, hops, shells and the path order. The first five also with **Shorter travel** | The result equals a cold slice. Undo recomputes nothing. |
+| The listing with the printer's start, layer and end procedures: 14 edits, the same 13 changes, and none for the time-lapse | The result equals a cold slice. Undo recomputes nothing. |
+| Edit each number among the settings once, except **Max infill turn**, for which this order has one choice. Start from many configurations, such as no walls, thick bridges, other seams, and two objects printed one after the other | The result equals a cold slice. Stages only run if they declare the setting, or if something before them changed. |
+| Change each setting that is no number once, such as vertical shells, arcs, the print sequence or the fan for overhangs | The same. |
 | Change the density or the width of sparse infill | Fills of a solid layer stay cached. |
-| Move one of two parts | None of Studio's algorithms that make the paths of a part run again. The result equals a cold slice. |
+| Move one of two parts | None of Studio's algorithms that make the paths of a part run again. The result equals a cold slice. By object, the part that is printed first also keeps its place in the print. |
+| Print a single object by object in place of by layer | The same print. Only the schedule runs again. |
+| Add a box to the side of a part, or one more layer | Studio's stages more than 8 layers away stay cached, except those for seams, which look at the whole mesh. |
 
 The [`--architecture`](docs/studio-parity.md#check-the-graph) mode of the
 parity tool makes these checks on the parts of the parity corpus. It also
-edits a mesh and compares the result with that of a fresh process.
+edits a mesh, compares the result with that of a fresh process and undoes an
+edit with the cache of the app. GitHub runs it for five public parts, and the
+undo for all 53.
 
 Seam visibility sampling and monotonic region ordering use fixed seeds
 with a Rust port of [`std::mt19937_64`](crates/slicer/src/mt19937.rs).
@@ -107,18 +122,18 @@ G-code templates that call `random` use a separate
 
 | Claim | Status |
 |---|---|
-| Same output with any thread count, for all settings | Checked only with the **Studio** path order and the X1 Carbon's settings. |
-| Same output in a fresh process | The parity tool checks it for those settings. `cargo test` does not: its cold slices use a new slicer in the same process. |
-| Undo that never recomputes | Only while the results fit the [cache](#reuse-and-preview-budgets). Some parts of the corpus need more than the default of 384 MiB, among them `held-out-torture`, `reserve-cap` and `development-gear`. |
-| Same output on every platform | Cross-platform agreement of floating-point calculations is untested. |
+| Same output with any thread count, for all settings | Checked only with the X1 Carbon's settings, for the path orders **Studio** and **Shorter travel**. |
+| Same output in a fresh process | The parity tool checks it with the **Studio** path order, on GitHub for five public parts. `cargo test` does not: its cold slices use a new slicer in the same process. |
+| Undo that never recomputes | Only while the results fit the [cache](#reuse-and-preview-budgets). The parity tool checks it with the default of 384 MiB, on GitHub for all public parts. Three of the 107 parts of the corpus need more: `held-out-torture`, `reserve-cap` and `development-gear`. |
+| Same output on every platform | Not promised. The sine comes from the C library of the system, as in Bambu Studio. The tests compare small parts with the same recorded listings on Linux and macOS. Larger ones can differ in a last digit: 5 of the 107 listings recorded on a Mac do on Linux. |
 | Cache that survives restarts | The cache is process-local. Fingerprints use Rust's `Hash` encoding, which has no stable on-disk format. |
 | Seeded tree supports and raft | Not implemented. Brims are automatic only, with the **Studio** path order. |
 
 ### Next
 
-- **Wider determinism tests.** Compare all stages across thread counts,
-  edits, undo and fresh processes for the other path orders and printers
-  too, and on more than one platform.
+- **Wider determinism tests.** Compare fresh processes with **Shorter
+  travel**, too, and all stages with other printers and on more than one
+  platform.
 - **Seeded tree supports.** Give supports their own cached branch so an
   unrelated infill, seam or dialect edit can reuse the tree. Derive
   random choices from a project seed and stable identifiers. Let users
@@ -170,40 +185,50 @@ licences.
 
 1. Load a solid STL and choose **Slice plate**. **Process → Global → Strength**
    starts at **2 wall loops**, **3 top layers**, **3 bottom layers**,
-   **15% sparse infill** and **Auto** for **Max infill turn**. Set the turn
-   limit to zero globally or on an object to keep separate strokes. Enter
-   a positive limit in mm, or scroll below zero to restore Auto.
+   **15% sparse infill** and **Auto** for **Max infill turn**. A limit for
+   the turns in mm, or zero for separate strokes, gives the whole plate to
+   our [older algorithms](#which-algorithms-make-the-paths), also if only one
+   object has it. Scroll below zero to restore Auto.
    Click a field to type, or
    scroll over it to step. **Quality** controls first and regular layer heights
    (0.04–0.60 mm, both initially 0.20 mm) and extrusion widths. Setting the
    first width to zero uses the individual role widths on every layer.
 2. In **Process → Objects**, click **Copy**. Change only the copy’s infill to
    30%. On a typical solid with room for infill, **Slices → Pipeline** shows
-   new infill, connections and ordering for the copy, followed by plate assembly
-   and motion planning. Switch branches with the buttons beside the object name.
+   new **Fills** for the copy, followed by the order, the travel, the speeds and
+   the G-code of the plate. Switch branches with the buttons beside the object name.
    **Reset** restores the global field and can reuse the original plan.
 3. Click a node to isolate its geometry on one layer. The inspector shows its
    settings, geometry count, input and output fingerprints, computation key
    and what changed since the previous preview at that layer index. Compare
+   **Surface types**, **External surfaces** and **Fill groups** to see how
+   Bambu Studio's algorithms divide a layer, and **Fills** for the lines in it.
+   Step through a block to see the top
+   and bottom areas give way to sparse infill in the middle.
+   To see the older algorithms, set **Planning → Path order** to **Shorter
+   travel**. Then compare
    **15% infill** (the clipped strokes at default density) with **Connect
-   infill** to see how strokes become continuous extrusion chains. With
-   Classic simplification and automatic connections, inspect **Sparse walk**
-   for the proposed turns and **Fit sparse paths** for the printable chains,
-   including the number of turns rejected by the clearance checks.
-   Select a skin mask to see
-   which neighbouring layers it reads. Step through a block to see the top
-   and bottom areas give way to sparse infill in the middle. Click
+   infill** to see how strokes become continuous extrusion chains. Inspect
+   **Sparse walk** for the proposed turns and **Fit sparse paths** for the
+   printable chains, including the number of turns rejected by the clearance
+   checks. Select a skin mask to see which neighbouring layers it reads. Click
    **Show plate** to see walls (orange), top skin (green), bottom skin
    (purple), sparse infill (blue), internal bridges (yellow) and
    open-air bridges (orange-red) through the
    selected layer. Use the slider, ↑/↓, Shift for ten layers, or Home/End.
    Press `1` for Prepare and `2` for Preview.
-4. On a stepped object, change only **Top layers**. Watch the top mask
-   extend down from each ledge. The bottom mask and walls stay cached.
-   Set both skin counts to zero to reproduce the earlier wall and infill paths.
+4. On a stepped object, change only **Top layers**. **Vertical shells** run
+   again, and the solid areas reach farther down from each ledge. The walls
+   stay cached.
+   Set both skin counts to zero for a part of walls and sparse infill only.
 5. In **Process → Global → Planning**, switch from **By layer** to **By object**.
-   On a two-object plate with multiple layers, **Schedule**, **Travel** and
-   affected downstream stages run. Select **Schedule** to see the previous,
+   On a two-object plate with multiple layers, **Schedule**, **Print order**,
+   **Travel** and affected downstream stages run. The paths of each object stay
+   cached. The cards of **Print order**, **Travel moves**, **Path speeds**,
+   **Layer G-code** and **Part fan** then compare the layers of each object with
+   the preview before, and give the print sequence as the reason. With a single
+   object only **Schedule** runs, as Bambu Studio prints it by layer either way.
+   Select **Schedule** to see the previous,
    current and next visits for the selected object and layer. Watch for
    clearance warnings in **Slices**. Use **Show move** to inspect the first
    affected segment. Mesh-only warnings link to **Show object** instead.
@@ -215,17 +240,20 @@ licences.
    the layer view.
 7. In **Process → Global → Speed**, lower **Max volumetric flow** to 3 mm³/s.
    With default layer heights, the wall and infill moves slow down. Look for
-   **Speed**, **Kinematics**, **Layer times**, **Cooling**, **Timing**, **Estimate**,
-   **Commands**, **Print job** and **G-code** to run while geometry stays cached.
+   **Path speeds**, **Layer G-code**, **Kinematics**, **Layer times**, **Timing**,
+   **Estimate**, **Commands**, **Print job** and **G-code** to run while the walls
+   and fills of each object stay cached.
    Compare **Req. speed** with **Avg. speed**. Both use a scale from zero
    to the highest requested speed on the plate. **Avg. flow** shows the
    volume per move divided by its duration, scaled to the peak instantaneous
    flow. **Extrusion** shows millimetres of filament fed per move. The scales
    stay fixed while stepping through layers or moves.
 8. Change only the filament diameter from 1.75 mm to 2.85 mm. On a warm
-   plate, **Filament**, **Estimate** and **G-code** run for the new diameter.
-   **Extrusion**, **Commands** and **Timing** stay cached. Check that the
-   filament length drops while deposited volume and print time stay the same.
+   plate, **Layer G-code**, **Filament**, **Estimate** and **G-code** run for the
+   new diameter. **Travel moves** and **Extrusion** stay cached. Check that the
+   filament length drops while the deposited volume stays the same. In an X1
+   Carbon print the time comes from the finished listing, so **Listing** and
+   **Print time** run again as well.
    Compare the mapping fingerprint in **Filament** and **G-code**. Changing
    back to 1.75 mm can reuse all the previous results. **Moves** keeps
    the same selected move when the geometric plan is unchanged. The readout
@@ -246,13 +274,17 @@ licences.
     startup, target changes, cooling waits and shutdown.
 11. In **Process → Global → Job**, change the initial nozzle temperature.
     With a warm cache, **Thermal**, **Print job** and **G-code** run. Change
-    the initial fan speed to see **Cooling** run in place of **Thermal**.
+    the initial fan speed to see **Part fan** and **Cooling** run in place of
+    **Thermal**.
     Switching between **Marlin** and **Klipper** reuses the same print job.
     **Profile** restores the selected printer’s dialect and enables vendor
     procedures on a single-tool Bambu Lab X1 Carbon.
-12. On a small cube, set **Minimum layer time** to 30 s. Inspect **Slowdown**
-    and **Layer times**. Compare the nominal and final duration, then check
-    the fan, temperature and cooling wait in **Slices**. Switch between
+12. On a small cube, set **Minimum layer time** to 30 s. Inspect **Layer times**,
+    then check the fan, temperature and cooling wait in **Slices**. **Part fan**
+    shows the fan of each layer. It follows the layer time after the slowdown.
+    With **Shorter travel**, **Slowdown** has a card of its own, **Layer times**
+    compares the nominal and final duration, and the fan follows the time
+    before the slowdown. Switch between
     **By layer** and **By object** on a plate with two cubes to see which
     paths share a cooling interval. **Do not send the preview to a printer.**
 
@@ -264,10 +296,13 @@ counts ready results. Each card covers the entire request, with amber taking
 priority when some layers ran. Click a node to see the selected layer’s
 action. **Output** cards inherit their producer’s color. They add no stage
 executions. Inspecting the graph and scrubbing both previews reuse the report.
-The slicer records numeric setting keys and bead shape dependencies beside
-the ports that consume them. `Plan::setting_inputs(node, layer)` exposes
+The slicer records the settings that a stage reads beside the ports that
+consume them: numbers as `OptionKey`, others as `Switch`, and the bead shape.
+`Plan::setting_inputs(node, layer)` exposes
 these to the inspector and headless callers, including first-layer width
 and height choices. Profile names and setting origins stay outside cache keys.
+If objects are printed one by one, each is compared with itself, also after
+another one was removed or hidden.
 
 ## Printer and process profiles
 
@@ -277,6 +312,13 @@ Enter selects the first match and Escape closes the list. The built-in
 Standard and Compact machines each have 0.4 mm and 0.6 mm configurations,
 with PLA and PETG available offline. The initial job uses Standard, 0.4 mm,
 PLA and a 0.20 mm process.
+
+The built-in processes use [Bambu Studio's algorithms](#which-algorithms-make-the-paths).
+Their layers, widths, shells, infill and speeds are ours. Everything else is
+what Studio takes for a setting that a preset leaves open: Classic walls with a
+single one on top surfaces, solid shells where walls slope, bridges with their
+detection, aligned seams with a gap of 15% of the nozzle, a slice closing radius
+of 0.049 mm, a resolution of 0.01 mm, automatic brims, and curves as lines.
 
 The app reads local, unpacked JSON bundles on a background worker at startup.
 On macOS it looks in `Contents/Resources/profiles` under BambuStudio.app
@@ -296,16 +338,22 @@ references and malformed values are reported per preset. **Profile details**
 shows the bundle version, procedure names, unsupported keys and
 diagnostics. A diagnostic names each value that Studio would print with and
 we do not: a number finer than ours together with the one that we use, and a
-setting [without a port](docs/studio-ledger.md#not-ported). The registry lives
-in memory. The app never writes to the vendor installation or fetches updates.
+setting [without a port](docs/studio-ledger.md#not-ported). The comparison
+with Studio [fails](docs/studio-parity.md#check-it) for a setting that the
+importer neither reads nor names, unless there is a reason why Studio prints the
+same. The registry lives in memory. The app never writes to the vendor installation or fetches updates.
 Binary Orca archives and Prusa INI bundles are outside this importer.
+
+The importer treats all vendors alike. A setting that a process leaves open has
+Studio's default, and OrcaSlicer's names and old ones are read as Studio reads
+them. So the processes of other vendors use Studio's algorithms, too.
 
 A printer change keeps compatible choices, tries the same preset family, then
 uses the printer defaults or another listed compatible preset. Configurations
 without a compatible process or material leave the active job intact. An
 explicit job edit survives switches. **Reset** returns one field to the
 current preset. **Reset profile edits** clears global edits and leaves
-per-object overrides and job sequencing intact. Inspect a graph node to see
+per-object overrides intact. Inspect a graph node to see
 the defining preset, job edit or object override for its inputs.
 
 Changing printers or bed dimensions preserves all object transforms. The
@@ -360,9 +408,14 @@ The adapter uses standard-flow entries, one active tool and classic walls.
 The process supplies the pattern and direction of the infill, wall resolution,
 outer and inner wall speeds, first-layer speed and first-layer bottom fill
 speed. Above the bed, bottoms use the internal solid speed, and top surfaces
-have their own. Imported aligned, back and
-front seams map to Aligned, Rear and Front. Other explicit modes produce
-a warning and fall back to Rear. Relative
+have their own. Imported aligned, nearest, random and back seams map to
+Aligned, Nearest, Random and Rear, and front seams of other slicers to Front.
+A process without a place for seams gets Studio's default, aligned. Any other
+name produces a warning and gives Rear. `print_sequence` sets **By layer** or
+**By object**, `enable_arc_fitting` whether curves become arcs, and
+`ensure_vertical_shell_thickness`, `bridge_angle`, `bridge_flow` and
+`thick_bridges` the shells and bridges. The reach of the print head comes from
+`extruder_clearance_max_radius`. Relative
 role widths use the base process width. Vendor compatibility expressions
 are listed as unevaluated. The viewport uses plate coordinates. The emitter
 adds the original bed origin once. For the single-tool X1 Carbon policy it
@@ -375,6 +428,80 @@ checks the selected profile, plate and executable before saving.
 Other models use generic machine actions with independent template previews.
 
 ## How slicing works
+
+### Which algorithms make the paths
+
+**Bambu Studio's algorithms** make the paths of every plate whose settings they
+know. They are [ports](docs/studio-ledger.md) of Bambu Studio 02.09.02.62 that
+run as [stages of their own](crates/slicer/src/native), and give the printer
+[the same program](docs/studio-parity.md), byte for byte. They are the default
+for the built-in processes and for imported ones of all vendors.
+
+**Our older algorithms** make the paths of the whole plate if one object asks
+for something that Studio does not have:
+
+- a **Path order** other than **Studio**,
+- a **Travel** that always lifts,
+- a **Wall seam** at the **Front**,
+- a **Bead shape** other than **Rounded**,
+- a **Max infill turn** other than **Auto**,
+- **Bridge detection** off,
+- a place above or below the bed.
+
+A Rust caller can also leave out the skin patterns or the Classic walls, or cut
+from the origin of the mesh. No profile does. **Slices** names the first object
+and setting in the way, and all settings that [have no effect](docs/studio-ledger.md#options-of-our-own)
+then, also those of a profile that have no field.
+
+The older algorithms are frozen: they get no more work, and each is removed once
+nothing needs it. These parts of the page describe them, and Studio's only where
+they say so: the first four diagrams below,
+[top and bottom skins](#top-and-bottom-skins),
+[vertical shells](#vertical-shell-reinforcement), [bridges](#bridges) and
+[print planning](#print-planning).
+
+This is the way through Studio's algorithms:
+
+```mermaid
+flowchart TD
+    accTitle: From the mesh to the listing with Bambu Studio's algorithms
+    heights["Layer heights"] --> cuts["Contours"]
+    cuts --> slices["Slice closing, Footprint, Bottom repair"]
+    slices --> walls["External walls, Classic walls, Arc fitting"]
+    walls --> types["Surface types"]
+    types --> shells["Vertical shells"]
+    shells --> external["External surfaces"]
+    external --> bridges["Infill bridges"]
+    bridges --> fills["Fill groups, Fills"]
+    walls --> seams["Seam points, Aligned seams"]
+    seams --> order["Print order"]
+    fills --> order
+    brims["Brims"] --> order
+    order --> travel["Travel moves"]
+    travel --> speeds["Path speeds"]
+    speeds --> text["Layer G-code"]
+    text --> fan["Part fan"]
+    fan --> listing["Listing"]
+    listing --> time["Print time"]
+    time --> code(["G-code"])
+```
+
+Up to **Fills** and the seams the stages run layer by layer for one object,
+except [those that need all layers](docs/studio-ledger.md#stages-for-a-whole-object-or-plate).
+From **Print order** on they are about the plate, and each layer reads what the
+layer before it left. If objects are printed one after another, the layers of
+the first object come before those of the next.
+
+Each of these stages has a card in **Slices**. It counts what the stage gave for
+the layer, says whether that differs from the previous preview and names the
+setting behind the change, also if the layer has nothing left. Select it to see
+its areas, lines or points in place of the paths. In an X1 Carbon print every
+stage that runs has a card, with Studio's algorithms and without. The few
+without one are listed with the reason in `WITHOUT_CARD` in
+[`combinations.rs`](crates/app/src/inspector/graph/combinations.rs), and a test
+checks the list with several settings.
+
+### The graph of stages
 
 `slicer::Slicer::plan` builds an immutable DAG of typed Rust ports for the
 visible objects. `Slicer::plan_with` also accepts explicit `Planning` options.
@@ -402,6 +529,8 @@ Its **Object paths** still match the cache. Expand a section to see
 where other settings enter the graph. The diagrams group related stages
 and include optional branches. **Slices → Pipeline** shows the actual
 graph for the selected object and profile.
+
+The next four diagrams show the older algorithms.
 
 <details>
 <summary>Object geometry, walls and skin masks</summary>
@@ -584,6 +713,10 @@ flowchart TD
 
 Overhangs can limit speed. Travel distance and exposed tops can change
 acceleration.
+With the **Studio** path order the speeds and accelerations come from **Path
+speeds** and **Layer G-code**, after Studio's cooling, and there is one motion
+solve. In an X1 Carbon print the time of the estimate comes from **Print time**,
+which reads the finished listing.
 Validation checks the plan against bed and motion constraints, with
 optional shell, island and span checks. It can run independently of the
 estimate.
@@ -615,7 +748,8 @@ flowchart TD
 [X1 Carbon composition](#x1-carbon-composition) uses the plate layout,
 hook schedule and [vendor procedures](#inspecting-vendor-procedures).
 Final motion times drive progress updates, or Studio's estimate of the listing
-with the **Studio** path order. Both emitters use the linear
+with the **Studio** path order. There the listing consists of the texts of
+**Layer G-code**, and the fan follows **Part fan**. Both emitters use the linear
 extrusion mapping, flow limit and formatting options.
 
 </details>
@@ -663,7 +797,7 @@ resolved motion and diagnostics in `machine`, assembled geometry in
 `plate`, the `layer_times`, `thermal` and `cooling` plans, the typed
 `commands` and `job` artifacts, formatted `gcode` and an execution trace.
 
-Imported Bambu profiles use `slicer::SectionZ::Centered`. As in Studio,
+Imported and built-in profiles use `slicer::SectionZ::Centered`. As in Studio,
 the slicer subtracts the volume center from each vertex height, then
 restores its position on the plate in single precision. This rounding
 can put an apparently coincident face on either side of the plane.
@@ -677,9 +811,9 @@ control, including `Solid` to keep both kinds of horizontal face.
 Local XY paths use integer micrometres. The slicer unions closed contours
 using positive winding and offsets each region inward. The outer wall is
 half its width from the edge. Adjacent walls are separated by the mean
-of their pitches. In the native rectangular model, pitch equals width.
-With the default 0.45 mm
-line width, the first two wall centre lines lie 0.225 mm and 0.675 mm from
+of their pitches. With **Rectangular** beads, pitch equals width.
+At a line width of 0.45 mm
+the first two wall centre lines then lie 0.225 mm and 0.675 mm from
 the boundary. The remaining area starts at 0.90 mm. Offsets expand holes,
 and walls stop where the feature disappears. Open contours are flagged
 and visible in the Contours node, but excluded from regions. Rectilinear
@@ -687,12 +821,17 @@ infill alternates X and Y each layer. At 15% with a 0.45 mm sparse width,
 the nominal pitch is 3 mm.
 With the **Studio** path order, **Infill pattern** also has Studio's grid and
 gyroid for the sparse areas, and **Infill direction** turns the lines of all
-infill but bridges. Imported processes bring both. Where Studio's algorithms do
+infill but bridges. **Bridge angle** turns those over air. 0 leaves the direction
+to Studio's rules, and 180 is along X. Imported processes bring all of them.
+Where Studio's algorithms do
 not make the paths, a note below these settings says why they have no effect.
-Zero walls makes the whole region available for fill. Zero sparse density
+**Slices** then lists all settings without effect, also those of a profile that
+have no field.
+With **0 wall loops** the infill reaches the edge of the part. There are no
+seams, no gap fill and no overlap with walls. Zero sparse density
 keeps walls and skins.
 
-Imported Bambu Lab profiles select `BeadShape::Rounded` in Planning.
+Imported and built-in profiles select `BeadShape::Rounded` in Planning.
 For supported lines, a rectangle with two semicircular ends gives a pitch
 of `width − height × (1 − π/4)`, following [Studio's flow geometry](https://github.com/bambulab/BambuStudio/blob/master/src/libslic3r/Flow.cpp#L175-L203).
 Width must be at least the layer height. Classic offsets retain the fractional
@@ -735,10 +874,13 @@ polygons. Both skin masks still read the original regions.
 
 **Slice gap closing radius** under Strength acts on each object's closed
 contours independently, before the wall inset and face masks. The Bambu
-default of 0.049 mm closes slots narrower than 0.098 mm. Zero skips the
-repair. With closing active and **Wall resolution** above 1 µm, the
+default of 0.049 mm closes slots narrower than 0.098 mm. Zero closes
+nothing. The
 [Slice closing stage](crates/slicer/src/slices.rs) reconstructs the
 closed cuts on a 10 nm grid, closes gaps and simplifies at 2.5 µm.
+With a **Wall resolution** of 0 or 1 µm it keeps every corner, as Bambu
+Studio does. With the older algorithms the stage only exists if closing is
+active and the resolution is above 1 µm.
 The [port of Studio's closing](crates/studio/src/slices.rs) removes
 short backtracks, then offsets each contour and hole separately.
 For a corner whose normal changes the offset by less than one working
@@ -753,7 +895,7 @@ transform to the scaled XY endpoints. The [integer offset](https://github.com/ba
 returns after interpolation. Only skipped vertices that can change the
 fine contour enter the fine detail key.
 
-On this branch imported Bambu profiles use [centred XY sections](docs/x1c-validation.md#centred-xy-sections-and-seam-contours).
+Imported and built-in profiles use [centred XY sections](docs/x1c-validation.md#centred-xy-sections-and-seam-contours).
 `SectionXY::Centered` subtracts the full mesh centre before closing and
 rounding the material outline. Otherwise even the sign of a rounding tie
 could depend on the authoring origin. `Placement` combines the centre
@@ -766,6 +908,10 @@ fine result's fingerprint and previews its micrometre projection. **Regions**
 keys that projection separately. See [Studio's mesh slicer](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/TriangleMeshSlicer.cpp#L1984-L2004).
 
 ### Top and bottom skins
+
+This section is about our [older algorithms](#which-algorithms-make-the-paths).
+With Studio's, look at **Open tops**, **Surface types**, **External surfaces**,
+**Small sparse areas**, **Sub-top surfaces** and **Fills** instead.
 
 For Classic walls, **Only one wall on top** can limit the wall count on
 all exposed tops, just the last layer, or neither. There is a separate
@@ -792,7 +938,8 @@ Only a change in its geometry or path settings requires new lines. A
 density edit leaves both masks reusable. With bridge detection enabled,
 density can change the landing distance and the remaining solid areas.
 
-Bambu imports enable [explicit surface classification](crates/slicer/src/skin/surfaces.rs)
+Imported and built-in processes enable
+[explicit surface classification](crates/slicer/src/skin/surfaces.rs)
 through `Planning::surfaces`. **Prepare surfaces** reserves the bottom of
 a thin membrane first and records exposed faces separately from buried
 solid material. Small sparse islands become solid using their net area
@@ -856,9 +1003,19 @@ See [Studio’s monotonic passes](https://github.com/bambulab/BambuStudio/blob/v
 
 **Process → Strength** exposes three controls for the job or the selected
 object. A local choice that matches the inherited value clears the override.
-Native profiles start with the features off. Bambu imports read all three
-settings and use the Studio defaults when they are absent.
+Imports read all three settings. Studio's defaults hold where they are absent
+and in the built-in profiles: all three are on.
 
+With the **Studio** path order these settings go to Studio's algorithms, whatever
+their value. **Enabled** fills all that a slope would leave open. **Partial**
+leaves out the walls of neighbouring layers. **Disabled** still makes the layers
+above bottoms and below tops solid, as far as each has infill there
+(`discover_horizontal_shells()`). Without **Detect floating vertical shells** no
+part of a line prints at bridge speed, but its start still avoids places without
+support. In presets a value of 0 for `ensure_vertical_shell_thickness` means
+**Partial**, as in Studio.
+
+The rest of this section is about our [older algorithms](#which-algorithms-make-the-paths).
 - **Ensure vertical shell thickness** uses `Planning::vertical_shell`.
   **Disabled** keeps the original skin partition. **Partial** projects
   exposed top and bottom faces. **Enabled** also intersects neighbouring
@@ -989,12 +1146,22 @@ from Studio's variable-width paths.
 
 ### Bridges
 
-Imported Bambu profiles enable **Bridge detection** under Planning.
-Native profiles default to off. The process supplies `bridge_flow`,
+Imported and built-in profiles enable **Bridge detection** under Planning.
+Studio cannot switch it off, so without it our older algorithms make the paths.
+The process supplies `bridge_flow`,
 `bridge_angle`, `thick_bridges` and `bridge_speed`. The active tool supplies
-the nozzle diameter. Adjust angle and flow under Quality and speed under
-Speed. Bridge speed edits reuse geometry and deposited volumes.
+the nozzle diameter. **Bridge angle**, **Bridge flow** and **Thick bridges** are
+together under **Bridges**, below the settings of Quality, for the job and for a
+single object. The speed is under Speed. Bridge speed edits reuse geometry and
+deposited volumes.
 
+With the **Studio** path order, angle, flow and thickness work as in Studio. A
+flow below 1 makes thin bridges narrower and closer together, one above 1 makes
+them higher. **Thick bridges** are round threads of `nozzle × √bridge_flow`,
+0.05 mm apart, as those over sparse infill always are.
+
+The stages below belong to our [older algorithms](#which-algorithms-make-the-paths),
+which make the bridges of all objects alike.
 - **Bridge seeds** compares each reinforced fill partition to the layer below.
   Layer one rests on the bed. The external pass finds connected unsupported
   regions in the prepared bottom face. Their anchor banks come from the
@@ -1142,13 +1309,22 @@ unsupported length. The slicer does not generate supports.
 
 ### Print planning
 
-**Classic walls** are enabled for imported Classic processes, including
-the X1C default. Rust callers select `Planning::classic = Some(ClassicSettings::default())`.
-The generic default keeps simple offsets. Classic reduces the width of
+Unless it says otherwise, this section is about our
+[older algorithms](#which-algorithms-make-the-paths). Settings that both have
+mean the same with Studio's, whose stages are **External walls**, **Classic
+walls**, **Arc fitting**, **Seam points**, **Print order** and **Travel moves**.
+
+**Classic walls** are enabled for imported and built-in processes. A process
+with another kind of walls gets them, too, and its diagnostics say so.
+Rust callers select `Planning::classic = Some(ClassicSettings::default())`.
+`Planning::default()` keeps simple offsets. Classic reduces the width of
 small narrow loops and removes inner offsets that would squeeze two
 beads into the space for one. With **Detect thin walls** enabled in
 Strength, the generator also finds single tracks where an outer loop
 cannot fit. The X1C preset leaves this switch off.
+**Detect overhang walls** under Strength can be switched off for the plate or for
+an object. Walls are then plain loops at their own speed, also over air.
+**Check islands** still looks for what has nothing below it.
 
 In **Slices**, inspect **Wall gaps** between walls. With nonzero
 sparse density a trial offset also finds gaps beyond the last wall.
@@ -1193,7 +1369,8 @@ the geometry. Zero disables gap fill and leaves thin walls available.
 See the [Benchy comparison](docs/benchy-x1c.md#classic-perimeter-gaps-and-narrow-walls).
 
 **Wall resolution** in Quality enables **Simplify walls** after offsetting.
-Zero keeps the original paths. A positive value bounds the distance from
+Zero keeps the original paths. With Studio's algorithms zero is the same as
+1 µm, the finest that Studio has. A positive value bounds the distance from
 each original vertex to the simplified path. Simple offsets keep the full
 interior independent of wall simplification. Classic also reads resolution
 when preparing the surfaces, gap masks and fill area.
@@ -1280,7 +1457,18 @@ untrimmed ends. Each object and layer retains both the clips and the
 resulting polylines. Support checks and bridge landings use the deposited
 segments. Skins and bridge strands retain their own generators.
 
-**Aligned seams** follow [Studio's seam placer](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/SeamPlacer.cpp)
+**Wall seam** under Strength has a button for each of **Aligned**, **Nearest**,
+**Rear**, **Random** and **Front**, for the job and for single objects, and
+**Avoid seams near overhangs** can be set for one object, too. With Studio's
+algorithms the first four are [Studio's](crates/studio/src/seam.rs). **Nearest**
+seams are chosen in the order of the print. **Random** ones are not really
+random: the same wall at the same place always starts at the same point.
+**Front** is our own, so it gives the plate to the older algorithms. They only
+know **Aligned**, **Rear** and **Front**: **Nearest** and **Random** then print
+at the rear, and seams at the rear do not avoid overhangs. A note below the
+setting says so.
+
+The older **Aligned seams** follow [Studio's seam placer](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode/SeamPlacer.cpp)
 for classic, single-region objects. With Classic overhang detection and
 wall simplification, [Seam contours](crates/slicer/src/overhang/seams.rs)
 reads the wall samples, **Support cuts**, the external arc boundaries
@@ -1328,10 +1516,11 @@ and multi-region embedding remain outside this implementation.
 **Wall starts** chooses an entry on each final wall loop. Rear and Front
 pick the corresponding Y extreme, breaking ties by lowest X. **Wall seam
 gap** in Quality trims the end in millimetres. Zero closes the loop. A gap
-that would remove a whole wall leaves that loop closed. Bambu profiles use
+that would remove a whole wall leaves that loop closed. Imported and built-in
+profiles use
 [Studio's 15% nozzle default](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/PrintConfig.cpp#L5615-L5622)
 when the field is absent, or 0.060 mm on a 0.4 mm nozzle. Explicit zero
-still wins. Built-in profiles keep zero. Changing the gap reuses the
+still wins. Changing the gap reuses the
 wall offsets, nesting and fill. Contact checks and overhang speeds follow
 the surviving directed pieces. Select **Wall starts** in Slices to see local
 entry points and **Select routes** to see the winning wall-to-wall gaps
@@ -1340,7 +1529,7 @@ under Shorter travel.
 **Loop direction** follows the imported process. Bambu Studio's
 [`print_in_clockwise`](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L6571-L6575)
 defaults to counterclockwise, including holes. Rust callers can set
-`Planning::loop_direction` to `LoopDirection::Source` (the native default),
+`Planning::loop_direction` to `LoopDirection::Source` (its default),
 `CounterClockwise` or `Clockwise`. **Wall starts** and **Gap starts** apply
 the direction at the seam. The source contours retain their winding for
 offsets and nesting. Widths and overhang limits follow their source edges
@@ -1365,13 +1554,12 @@ during refinement regardless of the configured threshold. This baseline
 keeps the first and last paths fixed. The next local stage can offer
 alternatives with other entries and exits.
 
-**Studio** is the default for imported Bambu processes and **Shorter travel**
-for built-in ones. A choice in **Path order** overrides the profile and stays
-when the profile changes. With **Studio**, [Bambu Studio's own algorithms](docs/studio-parity.md)
-make all paths from the slices to the travel moves, if every object uses
-settings that the ports cover. An imported X1C 0.20 mm Standard process
-does. **Slices** shows each algorithm as a stage, or the first object and
-setting in the way. With other settings, **Studio** uses the [island order](crates/slicer/src/planning/studio.rs)
+**Studio** is the default for imported and built-in processes. A choice in
+**Path order** overrides the profile and stays
+when the profile changes. With **Studio**, [Bambu Studio's own algorithms](#which-algorithms-make-the-paths)
+make all paths from the slices to the travel moves. **Slices** shows each
+algorithm as a stage, or the first object and
+setting in the way. With one in the way, **Studio** uses the [island order](crates/slicer/src/planning/studio.rs)
 of the current object's slice. **Slices → Island order** shows the contour
 points used to chain the islands. The first point is green. The only input
 is the layer's normalized regions, so wall count, seam position, infill,
@@ -1479,7 +1667,10 @@ Only the endpoint coordinates and costs enter the plate search.
 **Schedule** reads just the nonempty object and layer addresses. By layer
 visits objects in plate order at each height, or with **Path order** on
 **Studio** in the order that Studio finds anew for each layer. By object exhausts each
-object’s layers before starting the next. **Select routes** then minimizes
+object’s layers before starting the next. With Studio's algorithms the nozzle then
+wipes, rises above all that is printed and goes to the next object, where the
+heaters go back to the first layer and the cooling starts over. A single object
+prints by layer, as in Studio. **Select routes** minimizes
 the sum of internal XY gaps and straight exit-to-entry distances between
 consecutive visits. It uses dynamic programming over the fixed schedule,
 with at most 64 transitions per adjacent pair. The first approach and
@@ -1508,7 +1699,12 @@ same-object, same-layer fill pair. Changing the transfer policy reuses these pla
 deposits. **Planning → Travel → Profile** follows the selected tool and
 filament. Built-in presets default to direct travel. **Always lift 0.4 mm**
 is a separate preview override that clears the higher endpoint by 0.4 mm
-on every XY gap and disables wiping and infill exceptions.
+on every XY gap and disables wiping and infill exceptions. Studio has no such
+travel, so it gives the plate to the older algorithms.
+
+With Studio's algorithms, **Travel moves** decides on retractions, wipes and lifts
+as `GCode::travel_to()` does. The stages in the two lists below are for the older
+ones.
 
 **Reduce infill retraction** adds three per-object, per-layer stages.
 Inspect the region geometry and rejection counts in **Slices**.
@@ -1561,6 +1757,7 @@ With profile lifts or wiping active, the graph adds the following stages.
   At 0.42 mm these distances are 126 and 42 µm. Role widths, placement,
   wall count, density and speed edits reuse these object-local masks.
   Select **Hop areas** in the Slices graph to highlight them on a layer.
+  With Studio's algorithms the card is **Overhangs under travels**.
 - **Crossings** checks each same-layer retraction against the placed masks
   from the departure layer down through the preceding 0.4 mm. As in
   [Studio's travel planner](https://github.com/bambulab/BambuStudio/blob/v02.09.02.62/src/libslic3r/GCode.cpp#L7506-L7555),
@@ -1592,6 +1789,13 @@ destination, role, object, layer, extrusion width and height.
 uses only its own settings and typed inputs. The preview defaults are
 illustrative and have no association with a specific printer.
 
+With the **Studio** path order, Studio decides on speeds, accelerations,
+retractions and the slowdown for cooling: **Path speeds**, **Layer G-code** and
+**Travel moves** have them. **Wall bands**, **Overhang beads**, **Overhangs**,
+**Wipe limits**, **Exposed tops**, **Top moves** and **Slowdown** below then have
+nothing to do. **Kinematics** solves the motion once, with the speeds after Studio's
+cooling. It serves the views, the playback, the time that a short layer still
+lacks and the checks before an export.
 - **Extrusion** computes volume in mm³ as length × bead area ×
   extrusion multiplier (default 1.0). For ordinary supported lines, area
   equals pitch × layer height. For fitted internal solids, bottom rows
@@ -1719,7 +1923,9 @@ illustrative and have no association with a specific printer.
   the last deposit. Slices reports the number of short layers and the selected
   layer's time deficit. An unchanged feed projection reuses **Commands**.
 - **Timing** sums modeled XYZ times, retraction and recovery, and cooling
-  waits. Heating, homing, initial positioning, startup purge, parking,
+  waits. In an X1 Carbon print with the **Studio** path order, the time of the
+  print is Studio's own estimate of the finished listing, **Print time**, and
+  **Timing** only runs on request. Heating, homing, initial positioning, startup purge, parking,
   extruder acceleration and firmware overhead are excluded. Material totals
   cover deposited paths and exclude the startup purge.
 - **Estimate** combines the cached timing and filament totals in constant
@@ -1729,16 +1935,21 @@ illustrative and have no association with a specific printer.
 - **Validation** checks visible mesh bounds, deposited bead extents and
   travel segments, including lifts, and the final park height. On a sequential plate, it also sweeps
   a square toolhead footprint against the bounding boxes of finished parts,
-  including the descent to the next part. It uses a conservative gantry
-  spanning the full bed. Warnings are grouped by object, cause and obstacle.
+  including the descent to the next part. A finished part is as high as what was
+  printed of it, not as high as its model. The gantry spans the full bed. So the
+  check is stricter than Bambu Studio's: the head reaches 68 mm to each side with
+  the presets of an X1 Carbon, also beside parts lower than the nozzle.
+  Warnings are grouped by object, cause and obstacle.
   This model can flag empty space in concave parts and does not model
   the actual toolhead mesh, fixtures, or collisions during layer-by-layer
   printing. Warnings leave the preview available for inspection.
 
 `Planning::profile` contains the resolved Cartesian motion limits, Z height
 and clearance. The plate owns the XY dimensions and `plan_in_area` takes
-the remaining `PrintArea` constraints. Only Validation keys the plate limits,
-exclusion polygons and tool reach.
+the remaining `PrintArea` constraints. Validation keys the plate limits,
+exclusion polygons and tool reach. Automatic brims read the exclusion polygons
+and the one outline that bounds them: the area of the active tool, or else that
+of the plate.
 
 `report.machine.print` retains the geometric `PrintPlan`. Its move indices
 also address extrusion, requested rates, directional limits and kinematics.
@@ -1749,7 +1960,7 @@ step, `deposit.volume_mm3` is the deposited volume and `filament_mm` is the
 resolved feed length. `rate.actual_mm_s` is the flow-limited request and `motion.feed_mm_s`
 is the machine-limited feed ceiling used by the emitter. The modeled
 entry, peak and exit speeds describe the estimated motion under that ceiling.
-Supports, thin-wall and gap recovery remain outside the preview.
+Supports remain outside the preview.
 
 ### Print jobs and G-code inspection
 
@@ -1761,6 +1972,8 @@ and first-layer settings. Empty visits produce no machine events.
 
 **Thermal** consumes only the first-layer flags and temperature targets.
 **Layer times** reduces the move stream once, including filament-only moves.
+With the **Studio** path order it has only the time after the slowdown, and
+Studio's cooling decides on the fan, as **Part fan** shows. Otherwise
 **Cooling** uses the nominal time to interpolate between maximum fan at the
 minimum layer time and minimum fan at the fan threshold. A zero threshold
 selects a constant maximum. The initial layer count and fan percentage take
@@ -1774,7 +1987,8 @@ layer. The inspector reports both fans for the current layer. The auxiliary
 delay restarts per object in sequential mode. The typed job carries only
 changes in fan target. Replay checks both the event and the state during
 motion. A missing channel mapping or an incompatible dialect blocks a job
-that requests auxiliary cooling. Ramped auxiliary profiles are unsupported.
+that requests auxiliary cooling. A material can also ramp the auxiliary fan up
+over its first layers, as in Studio.
 
 **Commands** preserves the execution order of either sequence. Deposits
 carry volume in mm³. Retract and recovery distances are linear filament
@@ -1837,12 +2051,28 @@ typed plan. No replay stage feeds the emitter or changes the print job.
   geometric plan. It recomputes bead volume independently from width,
   height, shape and material, checks displacements, axis velocities,
   travel E, positive deposition and cumulative filament error, and enforces
-  the flow limit for both nominal and encoded volume. It checks the modal
-  feed of every classified wall against its rate limit. Its input excludes
+  the flow limit for both nominal and encoded volume. The encoded volume comes
+  from the E of the text. With the **Studio** path order the paths bring volumes
+  of their own. There the check compares the cross-section with the width and
+  height, the volume with the cross-section times the length of the replayed
+  line or arc, and the E of each line with that volume. It also works out from
+  the settings of each object how wide and thick its bridges have to be. It
+  looks at the modal feed of every wall over air: in our own orders against the
+  limit of its class, in Studio's order against the most that the settings allow
+  for the role and the overhang of its path. Studio may print slower.
+  `overhang_walls` counts these walls, and the preview and the export need all of
+  them checked. Its input excludes
   shutdown. `report.flow_audit()` exposes peaks and diagnostics.
 - **Check travel** groups replayed moves between positive deposits. It
   checks the original gap decision, wipe direction, E velocity, wipe
-  allocation, clearance, endpoint and exact recovery. Failures reach the
+  allocation, clearance, endpoint and exact recovery. With the **Studio** path
+  order it also follows `GCode::needs_retraction()`. A way of at least the
+  minimum travel without a retraction has to lead to a fill and not away from an
+  outer wall. It needs **Reduce infill retraction** and a sparse infill, has to
+  stay inside one internal area of the object on that layer, and may cross no
+  wall nor follow one for long. The listing rounds the ends of a way to a
+  micrometre, so the check reports only what no rounding explains. `direct`
+  counts these ways. Failures reach the
   preview and export checks. `report.transfer_audit()` exposes counts,
   including forward loop wipes, and issues when profile lifts or wipes
   are active.
@@ -1869,7 +2099,8 @@ typed plan. No replay stage feeds the emitter or changes the print job.
   deposit, travel, retract and prime, accounting for machine origin and
   output rounding. It checks startup homing and temperature waits, fan and
   heater targets, retained events, state changes across layer and snapshot
-  procedures, and the transition to shutdown. For the X1 Carbon approach it
+  procedures, and the transition to shutdown. It demands the lines that the
+  printer needs around the layers, with every path order. For the X1 Carbon approach it
   checks the separate axis commands, clearance over the final purge Z,
   feeds and balanced retraction. It verifies the X1C display commands against
   the planned values and replayed move boundaries, including the first
@@ -1908,7 +2139,8 @@ diagnostics and has no line states.
 
 With the **Studio** path order **Print time** estimates the finished listing as
 Studio does, with the printer's procedures, and sets the `M73 P… R…` marks.
-Any change of the listing runs it again.
+Any change of the listing runs it again. It is the only time of the print: the
+main panel, **Estimate** and the plate archive have it, too.
 
 With the other path orders **Progress** schedules `M73 P… R…` from the final
 motion times, including slowdown, wipes, filament-only retractions and primes,
@@ -1933,6 +2165,9 @@ bridge types use the viewer's Bridge role. The inspector retains separate
 internal and external geometry. `report.x1c_viewer_tags()` exposes counts
 and maximum model height. A speed, acceleration or procedure edit can
 reuse all tags while the same paths and layer boundaries are active.
+With the **Studio** path order the stage adds nothing, since Studio's own layer
+G-code has these comments. It only counts the layers, labels, widths and arcs in
+the finished listing.
 
 Select **Bambu Lab X1 Carbon**, then **Process → Global → Job → Firmware → Profile**. In
 **Slices → G-code**, click a green line to inspect its state and choose
@@ -1940,24 +2175,32 @@ Select **Bambu Lab X1 Carbon**, then **Process → Global → Job → Firmware �
 layer and object for that occurrence. Blue lines select retained machine
 events. **Marlin** and **Klipper** select the generic alternatives.
 
-**Hook order** schedules calls at XYZ move boundaries. **Compose** merges
-them with the machine events, retaining references to the original event
+**Hook order** schedules calls at XYZ move boundaries. **Printer lines** has what
+Bambu Studio writes around the layers because of the printer: the exhaust fan,
+the spaghetti detector, the power loss recovery and the scan of the first layer.
+They are the same with every **Path order**. **Compose** merges both with the
+machine events, retaining references to the original event
 indices. The following order applies to a nonempty, single-filament job.
 
 1. Run machine startup and active filament startup. These replace generic
    startup heating, homing and priming. Restore millimetres, absolute XYZ and
    relative E, then apply the initial fan setting and position at the start
-   of the first path.
+   of the first path. The exhaust fan and the spaghetti detector (`M981 S1`)
+   start there as well.
 2. Run the layer-change hook before each nonempty run, including its initial
    travel and any filament-only commands. A printer's
-   `before_layer_change_gcode` comes before it. Keep fan changes, subsequent
+   `before_layer_change_gcode` comes before it. At the first layer above the bed
+   the printer turns on its power loss recovery (`M1003 S1`) and, if the profile
+   asks for it, scans the first layer (`M976 S1 P1`). By object, each object has
+   its own. Keep fan changes, subsequent
    temperature targets and cooling waits. **Time-lapse** is on by default, as
    Studio always writes this hook. The printer skips it unless it records the
    print, which you choose when you start it. The hook follows each completed
    run and any cooling wait, before the next run's controls. The final run gets
    a snapshot too. With the **Studio** path order the hook comes before the
    paths of each layer, as in Studio, so the picture shows the layers below.
-3. Run filament shutdown followed by machine shutdown. These replace all
+3. Close the recovery, stop the fans and close the detector. Then run filament
+   shutdown followed by machine shutdown. These replace all
    generic shutdown events. Pause and sample reload hooks remain unscheduled.
 
 The startup and shutdown order follows Bambu Studio's
@@ -2040,7 +2283,7 @@ use the selected filament variant. A zero purge speed selects the effective
 filament flow limit. A zero purge temperature selects the upper nozzle
 temperature. Missing inputs remain visible as diagnostics.
 
-Only scheduled expansions feed **Compose**. A missing, ambiguous or failed
+Of the procedures, only scheduled expansions feed **Compose**. A missing, ambiguous or failed
 required hook blocks the whole vendor listing and reports the affected
 procedure. Other previews, geometry, **Print job** and **Commands** remain
 available. An unscheduled edit can rerun its own preview without invalidating
@@ -2168,6 +2411,9 @@ let stats = run.stats(&branch.infill.node);
 With the defaults this request cuts the object if needed, normalizes layers
 40–46, then computes walls, masks, areas and sparse infill for layer 43.
 It skips the solid line generators, other objects and plate assembly.
+The defaults of the library are those of our older algorithms. With the
+**Studio** path order `branch.infill` is a selection of **Deposited paths**, which
+comes after **Print order**, so the same request needs the whole plate.
 Use `.range(40..46)` for a
 half-open range or `.all()` for an ordered `LayerStack<T>`. The app requests
 the whole plate for interactive scrubbing.
@@ -2175,7 +2421,8 @@ the whole plate for interactive scrubbing.
 `get_optional(LayerId(0))` requests just the first layer and returns
 `None` for an empty schedule. **Plate layout** combines that region from
 each object with the shared XY placements. A cold layout request still
-cuts each mesh in one batch, then normalizes only the contact layer.
+cuts each mesh in one batch, then normalizes only the contact layer. Where slices
+are closed, **Bottom repair** also reads the closed slices of all layers.
 It skips walls, infill, ordering and motion.
 
 - `map` runs a typed stage. `map_first` selects a separate stage configuration
@@ -2282,6 +2529,18 @@ edge to resize it; « or Shift+Tab hides it.
 cargo test --workspace
 ```
 
+The [comparison with Bambu Studio](docs/studio-parity.md#check-it) is a program of
+its own. It slices parts with both and compares the executable part of the
+listings, byte for byte. [GitHub](docs/studio-parity.md#in-ci) runs it for each
+pull request and each push to `master`, together with these tests.
+
+```sh
+cargo run --release -p plate-archive --example studio_parity -- --settings STUDIO_DEFINED
+```
+
+`cargo test -p slicer --test studio` needs no Studio. It compares small parts with
+listings that Studio wrote, and checks [what the graph promises](#what-holds-today).
+
 `cargo test -p gcode-template` covers synthetic expansions, dependency keys,
 diagnostics, resource limits and generated inputs. Run
 `cargo test -p profiles --test templates --test procedures -- --nocapture`
@@ -2367,8 +2626,8 @@ records these components and retraction counts for the layer of the next
 deposit, even if the lift began before the layer marker. Sum the absolute
 differences by layer to see [how much travel cancels in the total](docs/benchy-x1c.md#sub-top-solids-supported-bridge-ends-and-top-wipes).
 The imported process selects the **Studio** path order. Set
-`SLICER_COMPARE_SHORTER=1` for **Shorter travel**. If the ports do not cover
-a setting, `ours.routing.visits` gives the
+`SLICER_COMPARE_SHORTER=1` for **Shorter travel**. Where a setting needs our
+older algorithms, `ours.routing.visits` gives the
 contour points in local micrometres in visit order. These points select
 the island sequence. The actual seams and extrusion endpoints determine
 the distances in the listing.
@@ -2381,6 +2640,8 @@ or together to control the two geometry and routing choices.
 `SLICER_COMPARE_RECTANGULAR=1` selects rectangular beads and
 `SLICER_COMPARE_NO_OVERLAP=1` disables the profile overlap.
 `SLICER_COMPARE_SEPARATE_INFILL=1` disables sparse turns for comparison.
+Studio has no scanlines, rectangular beads, separate strokes or switch for
+bridges, so these controls give the plate to our older algorithms.
 The report includes clipped strokes, chains and turns in `ours.infill_connections`.
 Its optional `fit` section compares original and printable segment counts
 and checks that all free ends, widths and turn counts survive fitting.
@@ -2392,7 +2653,8 @@ solid gain and sparse loss in mm².
 `SLICER_COMPARE_NO_OVERHANG_SPEED=1` measures the effect of turning off
 all overhang speed handling. `SLICER_COMPARE_WHOLE_WALLS=1` instead
 retains the whole-move check and omits partial bands and splits.
-`wall_resolution` checks the added points against their original chords.
+`wall_resolution` checks the added points against their original chords. With the
+**Studio** path order it says `not measured`.
 `wall_limits` lists the zero-based model deposit ordinal, support class
 or degree in thousandths and requested mm/s before motion limits.
 `SLICER_COMPARE_NO_BRIDGES=1` disables bridge detection and
@@ -2498,6 +2760,10 @@ the reviewed 0.4 mm Auto lift, 2 mm wipe and 0% pre-retract. It generates no
 supports. The infill is the profile's grid at 45°, or rectilinear at 0°, which
 **Shorter travel** always has. The CLI reports why a job failed
 and refuses existing files, preview filenames and unsupported profiles.
+The export accepts only the settings that were reviewed for it: a print by layer,
+aligned seams, full vertical shells with both detectors, and bridges as the preset
+has them. It also refuses if a diagnostic of the printer, process or material names
+a value that Studio would print with and we do not, such as supports.
 
 Desktop slicing and the CLI's `plate_archive::export_x1c` both use
 `plate_archive::slice_preview`. A single evaluation produces the report
@@ -2638,9 +2904,11 @@ for the thresholds and known gaps. These checks do not generate supports.
 The library returns separate cache statistics for **Vendor policy**,
 **Plate thumbnails** and **Pack plate**. A colour change reuses the listing
 and procedure checks. A wall change can reuse the contact and all five
-images. The archive uses the exact replayed bytes. Its writer reopens every
-ZIP part for comparison, checks a temporary file on disk and publishes it
-without overwriting an existing file. There is no printer connection.
+images. The archive uses the exact replayed bytes. It has the time of
+**Estimate** in whole seconds, and says whether the paths of the model have
+arcs. Its writer reopens every ZIP part for comparison, checks a temporary file
+on disk and publishes it without overwriting an existing file. There is no
+printer connection.
 
 ### Template benchmarks and pipeline tests
 
@@ -2656,6 +2924,8 @@ checks repeated layers, a single changed cross-section, object edits,
 copies, placement changes, holes, disconnected parts and open surfaces.
 `crates/slicer/tests/skins.rs` checks skin depths, intersections, thin
 parts, gaps, one-layer edits, per-object overrides and cache reuse.
+The files in `crates/slicer/tests` are mostly about our older algorithms, and
+`crates/slicer/tests/studio.rs` with its directory about Studio's.
 `crates/slicer/tests/planning.rs` covers seam selection, path order, visits,
 travel continuity and the cache boundaries of planning edits.
 `crates/slicer/tests/machine.rs` checks material units, flow caps, the
