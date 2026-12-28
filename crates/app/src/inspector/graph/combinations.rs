@@ -495,12 +495,13 @@ enum In {
 }
 
 /// Stages without a card, each with the reason. A stage that is new has to get one or the other.
-const WITHOUT_CARD: [(&str, In, &str); 7] = [
+const WITHOUT_CARD: [(&str, In, &str); 8] = [
     ("Island rings", In::Any, "The islands as rings, which Regions and Footprint show in whole micrometres"),
     ("Islands", In::Any, "The outlines after Bottom repair, which Regions shows"),
     ("Leveling area", In::Any, "Print facts shows it"),
-    ("Hop areas", In::Studio, "Only lifts of the older travels read them. Overhangs under travels shows Studio's"),
     ("Speed", In::Studio, "The one after the slowdown. Slowdown shows the motion with it"),
+    ("Peaks", In::Studio, "Motion and the colours of the paths show them"),
+    ("Body replay", In::Any, "The arcs of the listing as short lines, which the checks of the listing read"),
     ("Brims", In::Ours, "Only Studio's order prints them"),
     ("Sparse contact before rims", In::Ours, "Bridge rim shows what it leaves of them"),
 ];

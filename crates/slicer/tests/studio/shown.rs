@@ -2,7 +2,7 @@
 //! What a view can show of the stages: for every layer, without another run of anything.
 use super::{plan_for_x1_carbon, plate_with, plate_with_post, plate_with_several, standard, x1_carbon};
 use clipper6::{Point, Polygon, SCALING_FACTOR, union_ex};
-use mesh::Plate;
+use mesh::{Mesh, Plate};
 use slicer::{
     Drawing, LayerId, LayerPort, LiftKind, Look, MoveKind, OptionKey, Planning, Regions, Report, Shape, Slicer,
     StageView,
@@ -289,5 +289,23 @@ fn a_digest_differs_only_where_the_result_does() {
     for id in layers(&now) {
         let digest = |r: &Report| stage(r, "Surface types").result(&r.run, id).unwrap().digest;
         assert_eq!(digest(&first), digest(&now));
+    }
+}
+
+/// The upper half reaches 10 mm beyond the lower one. Studio takes 30% of a line as supported.
+#[test]
+fn the_areas_shown_for_lifts_are_those_that_decide() {
+    let mut mesh = Mesh::cuboid([0.; 3], [10., 10., 1.]);
+    for &[a, b, c] in Mesh::cuboid([0., 0., 1.], [20., 10., 2.]).positions.as_chunks().0 {
+        mesh.push_triangle(a, b, c);
+    }
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("step", mesh).unwrap();
+    let r = slice(&Slicer::default(), &plate, x1_carbon());
+    let overhangs = stage(&r, "Overhangs under travels");
+    for id in layers(&r) {
+        let area = area(&overhangs.result(&r.run, id).unwrap().drawing(), Look::Overhang);
+        let expected = if id.0 == 5 { (10. - 0.3 * 0.42) * 10. } else { 0. };
+        assert!((area - expected).abs() < 0.05, "layer {}: {area} mm²", id.0);
     }
 }

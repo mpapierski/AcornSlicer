@@ -126,7 +126,7 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
             .internal_regions
             .as_ref()
             .map_or(&b.regions.node, |p| &p.node),
-        Feature::HopAreas => b.hop_stage.as_deref().unwrap_or(&b.regions.node),
+        Feature::HopAreas => b.hop_areas.as_ref().map_or(&b.regions.node, |p| &p.node),
         Feature::Footprint => &b.footprint_stage,
         Feature::Walls if b.raw_walls.node.id != b.walls.node.id => {
             b.wall_contours.as_ref().map_or(&b.walls.node, |p| &p.node)
@@ -1159,7 +1159,6 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: Option<&Pr
         Feature::Regions => "Walls and skin masks",
         Feature::Footprint => "Walls and fill boundary",
         Feature::InternalRegions => "Infill crossings and infill links",
-        Feature::HopAreas if b.is_native() => "Lifts of Studio’s travels",
         Feature::HopAreas => "Crossings for Auto lift",
         Feature::TopMaterial => "Monotonic rows and residual coverage",
         Feature::TopResidual => "Top gap axes",

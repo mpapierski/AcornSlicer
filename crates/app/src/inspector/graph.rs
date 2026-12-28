@@ -964,9 +964,6 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         };
         insert(Speed, vec![StudioSpeeds, StudioText, StudioFan]);
         insert(Transfers, vec![StudioTravels]);
-        if b.hop_stage.is_some() {
-            insert(StudioTravels, vec![Geometry(HopAreas)]);
-        }
         let keys = (0..stages).map(Studio).chain([StudioBrims, StudioOrder]).collect();
         insert(WallOffsets, keys);
     }
@@ -1050,8 +1047,8 @@ fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
                         visible.insert(other.node.id, Some(card));
                     }
                     visible.insert(branch.regions.node.id, Some(card));
-                    if let Some(other) = &branch.hop_stage {
-                        visible.insert(other.id, Some(card));
+                    if let Some(other) = &branch.hop_areas {
+                        visible.insert(other.node.id, Some(card));
                     }
                     if let Some(other) = &branch.infill_links {
                         visible.insert(other.node.id, Some(card));
@@ -1426,7 +1423,7 @@ mod tests {
         }
         assert!(connected(Compose, StudioListing));
         assert!(connected(StudioListing, PrintTime));
-        assert!(connected(Compose, ViewerTags));
+        assert!(connected(StudioListing, ViewerTags));
         assert!(!cards.iter().any(|c| c.key == Slowdown));
         for card in cards.iter().filter(|c| !matches!(c.key, Geometry(_) | Hook(..))) {
             super::super::stage_detail(r, &r.plan.branches[0], card.key, LayerId(0), None);
@@ -2062,14 +2059,14 @@ mod tests {
         assert!(linked(StudioOrder, Geometry(Walls)));
         assert!(linked(StudioOrder, StudioTravels));
         assert!(linked(StudioTravels, Transfers));
-        assert!(linked(Geometry(HopAreas), StudioTravels));
+        assert!(linked(named("Overhangs under travels"), StudioTravels));
         assert!(linked(StudioTravels, StudioSpeeds));
         assert!(linked(StudioSpeeds, StudioText));
         assert!(linked(StudioText, StudioFan));
         assert!(linked(StudioText, Speed));
         assert!(linked(StudioFan, Cooling));
         assert!(linked(Speed, Kinematics));
-        assert!(cards.iter().all(|c| !matches!(c.key, Slowdown | LocalTops | ExposedTops)));
+        assert!(cards.iter().all(|c| !matches!(c.key, Slowdown | LocalTops | ExposedTops | Geometry(HopAreas))));
         r
     }
 

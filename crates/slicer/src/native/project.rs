@@ -11,7 +11,6 @@ use crate::{
 use clipper6::ExPolygons;
 use pipeline::{Artifact, LayerPort, Port, Result, Stage};
 use studio::extrusion::{Path, Role};
-use studio::motion::Overhangs;
 use studio::order::{Part, Stroke};
 use studio::surfaces::Kind;
 
@@ -527,25 +526,6 @@ impl Stage for DrawFills {
     }
 }
 
-/// What decides on the lifts of travels.
-#[derive(Hash)]
-struct DrawOverhangs;
-
-impl Stage for DrawOverhangs {
-    type Input = Overhangs;
-    type Output = Regions;
-    const NAME: &'static str = "Drawn overhangs";
-    fn settings(&self) -> String {
-        DRAWN.into()
-    }
-    fn run(&self, overhangs: &Overhangs) -> Result<Regions> {
-        Ok(regions(overhangs.areas.iter()))
-    }
-    fn bytes(out: &Regions) -> usize {
-        Normalize::bytes(out)
-    }
-}
-
 /// What an object has before its walls.
 pub(crate) struct Source {
     pub id: mesh::ObjectId,
@@ -618,8 +598,6 @@ pub(crate) fn branch(
     let sparse_area = fill.select("Sparse area", |fill| &fill.sparse);
     let internal_area = fill.select("Bridges over infill", |fill| &fill.over_infill);
     let external_area = fill.select("Bridges over air", |fill| &fill.over_air);
-    let overhangs = crate::transfer::lifts_by_areas(planning).then_some(&object.overhangs);
-    let hop_areas = overhangs.map(|areas| areas.map(DrawOverhangs).padded(&source.regions));
     let fill_areas = top_area.zip(&bottom_area).zip(&sparse_area).derive(
         "Fill areas",
         |(skins, sparse)| crate::FillAreas {
@@ -656,15 +634,12 @@ pub(crate) fn branch(
     };
     let within = perimeters.all().zip(&raw_interior.all());
     let masks = top_mask.all().zip(&bottom_mask.all());
-    let mut shown = within
+    let shown = within
         .zip(&masks)
         .zip(&fill_areas.all().zip(&source.footprint.all()))
         .zip(&internal_area.all().zip(&external_area.all()))
         .zip(&order.all().zip(&wall_starts.all()))
         .derive("Shown areas", |_| ());
-    if let Some(areas) = &hop_areas {
-        shown = shown.zip(&areas.all()).derive("Shown areas", |_| ());
-    }
     let branch = crate::Branch {
         id: source.id,
         name: source.name,
@@ -740,8 +715,7 @@ pub(crate) fn branch(
         internal_regions: None,
         infill_crossings: None,
         infill_links: None,
-        hop_stage: overhangs.map(|areas| areas.node.clone()),
-        hop_areas,
+        hop_areas: None,
         regions: source.regions,
         layer_heights: source.layer_heights,
         bottom_repair: Some(source.bottom_repair),

@@ -631,10 +631,8 @@ pub struct Branch {
     pub internal_regions: Option<LayerPort<Regions>>,
     pub infill_crossings: Option<LayerPort<InfillCrossings>>,
     pub infill_links: Option<LayerPort<InfillLinks>>,
-    /// What decides whether a travel lifts in a spiral.
+    /// What decides whether a travel lifts in a spiral. Studio's travels have a stage of their own.
     pub hop_areas: Option<LayerPort<Regions>>,
-    /// The producer of those areas, before they are drawn.
-    pub hop_stage: Option<Arc<Node>>,
     /// Which layers the object has.
     pub layer_heights: StageView,
     /// What Studio does to layers near the bed, on its fine grid.
@@ -2142,7 +2140,6 @@ impl Slicer {
                 infill_crossings: None,
                 infill_links: None,
                 route_candidates,
-                hop_stage: hop_areas.as_ref().map(|areas| areas.node.clone()),
                 hop_areas,
                 wall_nesting,
                 island_order,
