@@ -986,7 +986,7 @@ impl MotionSource {
     pub(crate) fn new(objects: &[Object]) -> Self {
         let grounds = |object: &Object| {
             let sparse = object.sparse;
-            let paths = object.surfaces.typed.all().zip(&object.walls.loops.all());
+            let paths = object.surfaces.typed.all().zip(&object.walls.fitted.all());
             object.places.all().zip(&paths).derive("Areas under travels", move |(places, paths)| Grounds {
                 places: places.clone(),
                 slices: paths.0.clone(),

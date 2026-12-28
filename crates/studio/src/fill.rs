@@ -14,6 +14,7 @@ pub mod top;
 
 pub use floating::Below;
 
+use crate::flow::TooNarrow;
 use crate::{Flow, scale};
 use crate::extrusion::{Collection, Entity, Path, Role};
 use crate::surfaces::Kind;
@@ -113,7 +114,7 @@ impl Hash for Phase {
 }
 
 /// `Layer::make_fills()` for one group: a collection for each area that gets any line.
-pub fn fill(group: &Group, below: &Below, phase: &Phase) -> Vec<Entity> {
+pub fn fill(group: &Group, below: &Below, phase: &Phase) -> Result<Vec<Entity>, TooNarrow> {
     let area = Area {
         flow: group.flow,
         role: group.role,
@@ -128,25 +129,25 @@ pub fn fill(group: &Group, below: &Below, phase: &Phase) -> Vec<Entity> {
         let islands = || intersection_ex(&group.within_walls, one, ApplySafetyOffset::Yes);
         let filled = match group.pattern {
             Pattern::Rectilinear | Pattern::Monotonic | Pattern::Grid | Pattern::Gyroid => {
-                lines(expolygon, group, phase)
+                lines(expolygon, group, phase)?
             }
-            Pattern::MonotonicLine => top::fill(&islands(), &area),
-            Pattern::Concentric => concentric::fill(&islands(), &area),
-            Pattern::FloatingConcentric => floating::fill(&islands(), &area, below),
+            Pattern::MonotonicLine => top::fill(&islands(), &area)?,
+            Pattern::Concentric => concentric::fill(&islands(), &area)?,
+            Pattern::FloatingConcentric => floating::fill(&islands(), &area, below)?,
         };
         out.extend(filled.map(Entity::Collection));
     }
-    out
+    Ok(out)
 }
 
 /// `Fill::fill_surface_extrusion()` for lines of one width.
-fn lines(expolygon: &ExPolygon, group: &Group, phase: &Phase) -> Option<Collection> {
+fn lines(expolygon: &ExPolygon, group: &Group, phase: &Phase) -> Result<Option<Collection>, TooNarrow> {
     let (polylines, spacing) = polylines(expolygon, group, phase);
     if polylines.is_empty() {
-        return None;
+        return Ok(None);
     }
     let sparse = !group.kind.is_solid() && !group.bridge;
-    let flow = if sparse { group.flow } else { group.flow.with_spacing(spacing as f32) };
+    let flow = if sparse { group.flow } else { group.flow.with_spacing(spacing as f32)? };
     let like = Path::new(
         group.role,
         Polyline::default(),
@@ -154,12 +155,12 @@ fn lines(expolygon: &ExPolygon, group: &Group, phase: &Phase) -> Option<Collecti
         flow.width,
         group.flow.height,
     );
-    let like =
-        Path { can_reverse: group.pattern != Pattern::Grid, round: group.flow.bridge, ..like };
+    let over_infill = group.bridge && group.kind == Kind::InternalBridge;
+    let like = Path { can_reverse: group.pattern != Pattern::Grid, over_infill, ..like };
     let mut paths = Vec::new();
     crate::extrusion::append_paths(&mut paths, polylines, &like);
     let entities = paths.into_iter().map(Entity::Path).collect();
-    Some(Collection { entities, no_sort: group.pattern == Pattern::Monotonic })
+    Ok(Some(Collection { entities, no_sort: group.pattern == Pattern::Monotonic }))
 }
 
 /// `Fill::fill_surface()` for lines of one width, and their spacing.

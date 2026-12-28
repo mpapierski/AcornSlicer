@@ -96,6 +96,7 @@ pub enum OptionKey {
     SingleFirstWall,
     BridgeAngle,
     BridgeFlow,
+    ThickBridges,
     BridgeSpeed,
     OverhangWallSpeed,
     OverhangQuarter,
@@ -164,7 +165,7 @@ fn own(speed: OwnSpeed) -> f32 {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 108] = [
+    pub const ALL: [OptionKey; 109] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -233,6 +234,7 @@ impl OptionKey {
         Self::SingleFirstWall,
         OptionKey::BridgeAngle,
         OptionKey::BridgeFlow,
+        Self::ThickBridges,
         OptionKey::BridgeSpeed,
         OptionKey::OverhangWallSpeed,
         OptionKey::OverhangQuarter,
@@ -398,6 +400,7 @@ impl OptionKey {
             ) as f32,
             Self::BridgeAngle => o.planning.bridges.angle_degrees as f32,
             Self::BridgeFlow => o.planning.bridges.flow_permille as f32 / 1000.,
+            Self::ThickBridges => u8::from(o.planning.bridges.thick_external) as f32,
             Self::BridgeSpeed => m.speed.bridge_mm_s.mm_s() as f32,
             Self::OverhangWallSpeed => optional(m.speed.overhang_wall_mm_s),
             Self::OverhangQuarter => m.speed.overhang_bands_mm_s[0].mm_s() as f32,
@@ -629,6 +632,7 @@ impl OptionKey {
             }
             Self::BridgeAngle => o.planning.bridges.angle_degrees = v.round() as u16,
             Self::BridgeFlow => o.planning.bridges.flow_permille = (v * 1000.).round() as u32,
+            Self::ThickBridges => o.planning.bridges.thick_external = v != 0.,
             Self::BridgeSpeed => m.speed.bridge_mm_s = speed(v),
             Self::OverhangWallSpeed => m.speed.overhang_wall_mm_s = positive(v),
             Self::OverhangQuarter => m.speed.overhang_bands_mm_s[0] = speed(v),

@@ -5,6 +5,7 @@
 use super::Area;
 use crate::arachne::{self, ExtrusionLine, Params};
 use crate::extrusion::Collection;
+use crate::flow::TooNarrow;
 use crate::scale;
 use crate::thick::{ThickPolyline, variable_width};
 use clipper6::shortest_path::chain_points;
@@ -42,7 +43,7 @@ fn start_near_center(line: &mut ThickPolyline) {
     }
 }
 
-pub(super) fn fill(islands: &[ExPolygon], area: &Area) -> Option<Collection> {
+pub(super) fn fill(islands: &[ExPolygon], area: &Area) -> Result<Option<Collection>, TooNarrow> {
     let mut out: Vec<ThickPolyline> = Vec::new();
     for island in islands {
         for line in lines(island, area) {
@@ -59,6 +60,9 @@ pub(super) fn fill(islands: &[ExPolygon], area: &Area) -> Option<Collection> {
         let starts: Vec<_> = out.iter().map(ThickPolyline::first_point).collect();
         out = chain_points(&starts, None).into_iter().map(|i| out[i].clone()).collect();
     }
-    let entities = variable_width(&out, area.role, &area.flow.with_spacing(area.spacing as f32));
-    (!entities.is_empty()).then_some(Collection { entities, no_sort: true })
+    if out.is_empty() {
+        return Ok(None);
+    }
+    let entities = variable_width(&out, area.role, &area.flow.with_spacing(area.spacing as f32)?);
+    Ok((!entities.is_empty()).then_some(Collection { entities, no_sort: true }))
 }

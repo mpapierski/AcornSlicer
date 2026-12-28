@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Top, bottom and bridge surfaces that grow into the infill to rest on it: Bambu Studio
 //! v02.09.02.62, `LayerRegion::process_external_surfaces()` of src/libslic3r/LayerRegion.cpp
-//! (Prusa Research, Bambu Lab and contributors), without a fixed bridge angle.
+//! (Prusa Research, Bambu Lab and contributors).
 use crate::expansion::{self, Expansion, Parameters, Seed, sort_by};
 use crate::surfaces::{Kind, Surface, append, of_kinds};
 use crate::{Flow, bridge_direction, scale};
@@ -361,8 +361,27 @@ fn expand_merge(sources: ExPolygons, zones: &mut [Zone], closing_radius: f32) ->
     areas
 }
 
+/// `expand_merge_surfaces()` for bridges whose direction is a setting.
+fn turn_bridges(
+    surfaces: &[Surface],
+    zones: &mut [Zone],
+    closing_radius: f32,
+    angle: f64,
+) -> Vec<Surface> {
+    let bridges = of_kinds(surfaces, &[Kind::BottomBridge]).into_iter().cloned().collect();
+    let bridges = expand_merge(bridges, zones, closing_radius).into_iter();
+    let bridge = |area| Surface { bridge_angle: angle, ..Surface::new(Kind::BottomBridge, area) };
+    bridges.map(bridge).collect()
+}
+
 /// `LayerRegion::process_external_surfaces()` for `walls` walls, before `fill_small_areas()`.
-pub fn process(surfaces: &[Surface], flows: &Flows, walls: u32) -> Vec<Surface> {
+/// `bridge_angle` is that of the settings, in degrees. Without it each bridge gets the best one.
+pub fn process(
+    surfaces: &[Surface],
+    flows: &Flows,
+    walls: u32,
+    bridge_angle: Option<f64>,
+) -> Vec<Surface> {
     let [outer, inner, solid] =
         [flows.external, flows.inner, flows.solid].map(|flow| flow.scaled_spacing());
     let (shell, inside) = if walls > 0 {
@@ -381,7 +400,10 @@ pub fn process(surfaces: &[Surface], flows: &Flows, walls: u32) -> Vec<Surface> 
         zone(Kind::Internal, into_sparse),
         zone(Kind::Top, into_solid),
     ];
-    let bridges = expand_bridges(surfaces, &mut zones, closing_radius, solid as f32);
+    let bridges = match bridge_angle {
+        Some(degrees) => turn_bridges(surfaces, &mut zones, closing_radius, PI * degrees / 180.),
+        None => expand_bridges(surfaces, &mut zones, closing_radius, solid as f32),
+    };
     let tops = zones.pop().map_or(vec![], |zone| zone.areas);
     let bottoms = of_kinds(surfaces, &[Kind::Bottom]).into_iter().cloned().collect();
     let bottoms = expand_merge(bottoms, &mut zones, closing_radius);
@@ -410,4 +432,48 @@ pub fn fill_small_areas(surfaces: &[Surface], small: &[usize]) -> Vec<Surface> {
     let rest = surfaces.iter().enumerate().filter(|(i, _)| !small.contains(i));
     out.extend(rest.map(|(_, s)| s).filter(|s| s.kind != Kind::InternalSolid).cloned());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A gap between two solid areas.
+    fn gap() -> Vec<Surface> {
+        let area = |kind, [left, right]: [f64; 2]| {
+            let corners = [[left, 0.], [right, 0.], [right, 5.], [left, 5.]];
+            let points = corners.map(|[x, y]| Point { x: scale(x) as i32, y: scale(y) as i32 });
+            Surface::new(kind, ExPolygon { contour: points.to_vec().into(), holes: Vec::new() })
+        };
+        vec![
+            area(Kind::InternalSolid, [0., 5.]),
+            area(Kind::BottomBridge, [5., 15.]),
+            area(Kind::InternalSolid, [15., 20.]),
+        ]
+    }
+
+    #[test]
+    fn a_bridge_can_have_the_direction_of_the_settings() {
+        let flow = |width| Flow::new(width, 0.2, 0.4);
+        let flows = Flows { external: flow(0.42), inner: flow(0.45), solid: flow(0.42) };
+        let bridge = |angle| {
+            let mut out = process(&gap(), &flows, 2, angle);
+            out.retain(|surface| surface.kind == Kind::BottomBridge);
+            assert_eq!(out.len(), 1);
+            out.remove(0)
+        };
+        let across = bridge(None);
+        assert!((across.bridge_angle % PI).sin().abs() < 1e-6, "{}", across.bridge_angle);
+        for degrees in [45., 180., 200.] {
+            let turned = bridge(Some(degrees));
+            assert_eq!(turned.bridge_angle, PI * degrees / 180.);
+            // It rests on both sides as before, but for the offsets of a tenth of a micrometre.
+            let [new, old] = [&turned, &across].map(|s| s.expolygon.contour.bounding_box());
+            for (a, b) in [(new.min, old.min), (new.max, old.max)] {
+                assert!(a.x.abs_diff(b.x) <= 10 && a.y.abs_diff(b.y) <= 10, "{new:?} and {old:?}");
+            }
+        }
+        let [wide, open] = [&across.expolygon, &gap()[1].expolygon].map(|e| e.contour.bounding_box().size().x);
+        assert!(f64::from(wide) > f64::from(open) + scale(1.), "{wide} of {open}");
+    }
 }

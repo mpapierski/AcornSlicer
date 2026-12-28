@@ -77,7 +77,6 @@ pub struct Settings {
 pub struct Flows {
     pub external: Flow,
     pub inner: Flow,
-    pub overhang: Flow,
 }
 
 #[derive(Clone, Copy)]
@@ -636,9 +635,51 @@ pub fn open_tops(external: &[External], upper: &[ExPolygon], flows: [Flow; 2], t
     OpenTops { areas, min_width }
 }
 
-/// `PerimeterGenerator::process_classic()`: all walls. `inside()` does the rest.
+/// Whether some parts of walls hang free, of which the test holds.
+fn any_overhang(entities: &[Entity], test: &dyn Fn(&Path) -> bool) -> bool {
+    let free = |path: &Path| path.role == Role::OverhangPerimeter && test(path);
+    entities.iter().any(|entity| match entity {
+        Entity::Path(path) => free(path),
+        Entity::Multi(paths) => paths.iter().any(free),
+        Entity::Loop(l) => l.paths.iter().any(free),
+        Entity::Collection(c) => any_overhang(&c.entities, test),
+    })
+}
+
+/// Whether some parts of walls hang free.
+pub fn has_overhangs(entities: &[Entity]) -> bool {
+    any_overhang(entities, &|_| true)
+}
+
+/// Whether some of them are as thick as everything up to the top of their layer.
+pub fn overhangs_touch_bed(entities: &[Entity], print_z: f64) -> bool {
+    any_overhang(entities, &|path| path.touches_bed(print_z))
+}
+
+/// `overhang_flow`: gives the parts of walls that hang free the lines of a bridge. Where they are
+/// does not depend on it.
+pub fn bridge_overhangs(entities: &mut [Entity], flow: &Flow) {
+    let like = Class::new(Role::OverhangPerimeter, flow).like;
+    for entity in entities {
+        let paths = match entity {
+            Entity::Path(path) => std::slice::from_mut(path),
+            Entity::Multi(paths) => paths,
+            Entity::Loop(l) => &mut l.paths,
+            Entity::Collection(c) => {
+                bridge_overhangs(&mut c.entities, flow);
+                continue;
+            }
+        };
+        for path in paths.iter_mut().filter(|path| path.role == Role::OverhangPerimeter) {
+            (path.mm3_per_mm, path.width, path.height) = (like.mm3_per_mm, like.width, like.height);
+        }
+    }
+}
+
+/// `PerimeterGenerator::process_classic()`: all walls. Those that hang free are as thick as inner
+/// ones until `bridge_overhangs()`. `inside()` does the rest.
 pub fn classic(external: &[External], layer: Layer, settings: &Settings) -> Walls {
-    let Flows { external: outer, inner, overhang } = layer.flows;
+    let Flows { external: outer, inner } = layer.flows;
     let pitch = Pitch::new(outer, inner);
     let generator = Generator {
         settings,
@@ -646,7 +687,7 @@ pub fn classic(external: &[External], layer: Layer, settings: &Settings) -> Wall
         inner: Class::new(Role::Perimeter, &inner),
         external: Class::new(Role::ExternalPerimeter, &outer),
         smaller: Class::new(Role::ExternalPerimeter, &pitch.smaller),
-        overhang: Class::new(Role::OverhangPerimeter, &overhang).like,
+        overhang: Class::new(Role::OverhangPerimeter, &inner).like,
     };
     let mut out = Walls::default();
     for (island, external) in external.iter().enumerate() {
@@ -766,7 +807,7 @@ mod tests {
     #[test]
     fn island_of_one_thin_wall() {
         let flow = |width| Flow::new(width, 0.2, 0.4);
-        let flows = Flows { external: flow(0.42), inner: flow(0.45), overhang: flow(0.45) };
+        let flows = Flows { external: flow(0.42), inner: flow(0.45) };
         let corners = [[0., 0.], [0.29, 0.], [0.29, 20.], [0., 20.]];
         let points: Vec<_> = corners.map(|[x, y]| Point { x: scale(x) as i32, y: scale(y) as i32 }).into();
         let slices = [ExPolygon { contour: points.into(), holes: Vec::new() }];
@@ -801,6 +842,38 @@ mod tests {
         for fill in [&out.fill, &out.fill_no_overlap] {
             assert_eq!(fill.iter().map(ExPolygon::area).sum::<f64>(), slices[0].area());
         }
+    }
+
+    /// Half of the island is over air. What a bridge is made of does not move any wall.
+    #[test]
+    fn only_free_parts_of_walls_become_bridges() {
+        let block = |x| [area(&[[0., 0.], [x, 0.], [x, 10.], [0., 10.]])];
+        let (slices, lower) = (block(10.), block(5.));
+        let flow = |width| Flow::new(width, 0.2, 0.4);
+        let flows = Flows { external: flow(0.42), inner: flow(0.45) };
+        let layer = Layer { lower: Some(&lower), single: SingleWall::Nowhere, flows };
+        let settings = Settings { detect_overhangs: true, overhang_speeds: true, ..SETTINGS };
+        let before = classic(&external(&slices, flow(0.42), None, 0.012, true), layer, &settings).loops;
+        let mut after = before.clone();
+        let thick = Flow::bridging(0.4, 0.4);
+        after.iter_mut().for_each(|island| bridge_overhangs(&mut island.entities, &thick));
+        let paths = |islands: &[Collection]| -> Vec<Path> {
+            let loops = islands.iter().flat_map(|island| &island.entities);
+            loops.flat_map(|entity| if let Entity::Loop(l) = entity { l.paths.clone() } else { vec![] }).collect()
+        };
+        let (before, after) = (paths(&before), paths(&after));
+        assert_eq!(before.len(), after.len());
+        for (old, new) in before.iter().zip(&after) {
+            if old.role == Role::OverhangPerimeter {
+                assert_eq!((old.width, old.height), (0.45, 0.2));
+                assert_eq!((new.width, new.height, new.mm3_per_mm), (0.4, 0.4, thick.mm3_per_mm()));
+                assert_eq!((&old.polyline, old.overhang_degree), (&new.polyline, new.overhang_degree));
+            } else {
+                assert_eq!(old, new);
+            }
+        }
+        let free = after.iter().filter(|path| path.role == Role::OverhangPerimeter).count();
+        assert!(free >= 2 && free < after.len(), "{free} of {}", after.len());
     }
 
     fn area(corners: &[[f64; 2]]) -> ExPolygon {

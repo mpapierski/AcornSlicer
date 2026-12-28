@@ -8,6 +8,7 @@ use crate::arachne::ExtrusionLine;
 use crate::arachne::order::outside_in;
 use crate::crossing::crosses_itself;
 use crate::extrusion::{Collection, Path, Role};
+use crate::flow::TooNarrow;
 use crate::surfaces::{Kind, Surface};
 use crate::thick::{Run, ThickLine, ThickPolyline, entities, path_of, runs, tolerance};
 use crate::{Flow, scale};
@@ -362,7 +363,11 @@ fn paths(line: &Line, role: Role, flow: &Flow) -> Vec<Path> {
     out
 }
 
-pub(super) fn fill(islands: &[ExPolygon], area: &Area, below: &Below) -> Option<Collection> {
+pub(super) fn fill(
+    islands: &[ExPolygon],
+    area: &Area,
+    below: &Below,
+) -> Result<Option<Collection>, TooNarrow> {
     let mut out = Vec::new();
     for island in islands {
         let lines = concentric::lines(island, area);
@@ -375,11 +380,11 @@ pub(super) fn fill(islands: &[ExPolygon], area: &Area, below: &Below) -> Option<
         }
     }
     if out.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let flow = area.flow.with_spacing(area.spacing as f32);
+    let flow = area.flow.with_spacing(area.spacing as f32)?;
     let entities = out.iter().flat_map(|line| entities(paths(line, area.role, &flow))).collect();
-    Some(Collection { entities, no_sort: true })
+    Ok(Some(Collection { entities, no_sort: true }))
 }
 
 #[cfg(test)]

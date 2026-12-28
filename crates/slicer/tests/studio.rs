@@ -3,7 +3,7 @@ use mesh::{Mesh, Plate, SliceSettings};
 use slicer::procedures::{Expansion, FirmwarePolicy, Procedure, Procedures};
 use slicer::{
     Action, Fill, LayerId, LoopDirection, MoveKind, OptionKey, Overrides, Planning, PrintArea, PrintOptions,
-    Report, Routing, Slicer, SparsePattern, Strength,
+    Report, Routing, Slicer, SparsePattern, Speed, Strength,
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
@@ -20,7 +20,7 @@ mod prints;
 mod shown;
 use prints::{
     leaning, plan_for_x1_carbon, plan_with_templates, planning, plate_with, plate_with_post,
-    plate_with_several, standard, strength, x1_carbon,
+    plate_with_several, standard, strength, table, table_of, x1_carbon,
 };
 
 /// The motion from the first deposit to the last, each line with the feed that it has.
@@ -183,6 +183,104 @@ fn density_changes_only_what_reads_it() {
     let again = slice(&engine, &plate, planning(), 15);
     assert_eq!(computed(&again), [""; 0]);
     assert_eq!(first.gcode.as_str(), again.gcode.as_str());
+}
+
+/// Two tables, of which the second has bridges of its own.
+#[test]
+fn an_object_can_have_bridges_of_its_own() {
+    let engine = Slicer::default();
+    let mut plate = Plate::new([256.; 2]);
+    let ids = [100., 140.].map(|x| {
+        let id = plate.add("table", table()).unwrap();
+        plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[x, 100.]);
+        id
+    });
+    let slice = |planning: Planning, own: Overrides| {
+        let local = [(ids[1], own)].into();
+        let plan = engine.plan_with(&plate, Default::default(), standard(), &local, planning);
+        let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
+        assert_eq!(r.checks().unwrap().errors(), 0, "{:?}", r.checks().unwrap().issues);
+        r
+    };
+    // The lines over air and those over infill: whether they lead across, and their widths.
+    let bridges = |r: &Report, object: usize, internal| {
+        let b = &r.plan.branches[object];
+        let layers = (0..r.layers.len()).map(LayerId);
+        let mut lines = Vec::new();
+        for layer in layers {
+            lines.extend(r.bridge_lines(b, internal, layer).unwrap().paths.iter().cloned());
+        }
+        assert!(!lines.is_empty(), "object {object} has none");
+        let long = |[a, b]: [[i64; 2]; 2]| a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])) > 2000;
+        let edges = lines.iter().flat_map(|line| line.points.windows(2).map(|w| [w[0], w[1]]));
+        let mut turned = edges.filter(|&edge| long(edge)).map(|[a, b]| {
+            let [dx, dy] = [0, 1].map(|i| a[i].abs_diff(b[i]) as f64);
+            dy.atan2(dx).to_degrees().round() as i64
+        });
+        let first = turned.next().unwrap();
+        assert!(turned.all(|angle| angle == first));
+        let widths = lines.iter().map(|line| line.width_um);
+        (first, widths.clone().min().unwrap(), widths.max().unwrap())
+    };
+    let base = x1_carbon();
+    let before = slice(base, Overrides::default());
+    let own = Overrides {
+        bridge_angle_degrees: Some(45),
+        bridge_flow_permille: Some(810),
+        thick_bridges: Some(true),
+        ..Default::default()
+    };
+    let after = slice(base, own);
+    for r in [&before, &after] {
+        let (angle, least, most) = bridges(r, 0, false);
+        assert!(angle == 0 && least >= 420 && most <= 420 + 76, "{angle}° {least} {most}");
+    }
+    // Nine tenths of the nozzle and up to a fifth of the distance more.
+    for internal in [false, true] {
+        let (angle, least, most) = bridges(&after, 1, internal);
+        assert!(least >= 360 && most <= 360 + 82, "{least} {most}");
+        assert!(internal || angle == 45, "{angle}°");
+    }
+    let walls = |r: &Report| {
+        let print = &r.machine.print.moves;
+        let free = |object| {
+            let of = print.iter().filter(move |m| m.object == object);
+            of.filter(|m| matches!(m.kind, MoveKind::OverhangWall { .. })).map(|m| m.width_um)
+        };
+        ids.map(|id| free(id).collect::<BTreeSet<_>>())
+    };
+    assert_eq!(walls(&before), [450, 450].map(|um| BTreeSet::from([um])));
+    assert_eq!(walls(&after), [450, 360].map(|um| BTreeSet::from([um])));
+    for stage in &after.plan.branches[0].studio_stages {
+        assert_eq!(after.run.stats(stage).computed, 0, "{}", stage.name);
+    }
+
+    // The older algorithms have one kind of bridges for all objects.
+    let shorter = Planning { routing: Routing::Shorter, ..base };
+    let listing = |own| slice(shorter, own).gcode.fingerprint();
+    assert_eq!(listing(Overrides::default()), listing(own));
+}
+
+/// A thread is as thick as the nozzle is wide, so it can touch the bed from the second layer.
+/// Then Studio prints it as fast as the first layer, and lets walls speed up from there.
+#[test]
+fn bridges_that_touch_the_bed_have_the_speed_of_the_first_layer() {
+    let mut plate = Plate::new([256.; 2]);
+    let id = plate.add("low table", table_of(0.2, 0.32)).unwrap();
+    plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[100., 100.]);
+    let slice = |thick, speed| {
+        let mut own = x1_carbon();
+        own.bridges.thick_external = thick;
+        own.machine.speed.bridge_mm_s = Speed::new(speed);
+        own.job.slowdown.enabled = false;
+        let r = slice_for_x1_carbon(&plate, 0.12, own);
+        assert_eq!(r.layers.len(), 2);
+        assert_eq!(r.checks().unwrap().errors(), 0, "{:?}", r.checks().unwrap().issues);
+        motion(r.gcode.as_str())
+    };
+    // The first layer has 50 mm/s.
+    assert_eq!(slice(true, 20), slice(true, 50));
+    assert_ne!(slice(false, 20), slice(false, 50));
 }
 
 /// With the replay of the listing.

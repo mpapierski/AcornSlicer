@@ -292,7 +292,7 @@ impl SeamBranch {
             height: place.height(),
         });
         let candidates = walls
-            .loops
+            .fitted
             .zip(&heights)
             .zip(&below)
             .zip(&widths.flows(lines, [LineRole::Outer]))

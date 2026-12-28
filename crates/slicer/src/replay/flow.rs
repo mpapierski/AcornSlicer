@@ -8,9 +8,12 @@
 //! the volume. How fast walls print over air follows from their overhang and the settings.
 use super::{Checks, Issue, SampleKind, Severity, body::Body};
 use crate::native::Strand;
-use crate::{BeadShape, ExtrusionSettings, MoveKind, OwnSpeed, Planning, Speed};
+use crate::{
+    BeadShape, Branch, ExtrusionSettings, Fill, Move, MoveKind, OwnSpeed, Planning, Speed,
+};
 use pipeline::{Artifact, Result, Stage};
 use std::f64::consts::PI;
+use std::ops::RangeInclusive;
 use studio::extrusion::Role;
 
 #[derive(Default, Hash)]
@@ -104,10 +107,80 @@ struct Written {
     slack: f64,
 }
 
+/// What the settings of an object make its bridges of, for paths that bring their own volume.
+#[derive(Hash)]
+struct Bridges {
+    object: mesh::ObjectId,
+    nozzle_um: u32,
+    flow_permille: u32,
+    /// Also those over air are threads as wide as the nozzle.
+    thick: bool,
+    /// Solid infill and inner walls, whose lines the others start from.
+    widths_um: [u32; 2],
+}
+
+/// The section of a bridge, in millimetres.
+struct Span {
+    /// None for a thread, which is round.
+    height: Option<f64>,
+    widths: RangeInclusive<f64>,
+}
+
+impl Bridges {
+    fn new(planning: &Planning, branch: &Branch) -> Self {
+        let own = branch.overrides.planning(*planning, true);
+        Self {
+            object: branch.id,
+            nozzle_um: own.bridges.nozzle_um,
+            flow_permille: own.bridges.flow_permille,
+            thick: own.bridges.thick_external,
+            widths_um: [own.widths.solid_um, own.widths.inner_um],
+        }
+    }
+
+    /// `LayerRegion::bridging_flow()`. None for lines that are no bridges.
+    fn span(&self, m: &Move, role: Role) -> Option<Span> {
+        let wall = match role {
+            Role::OverhangPerimeter => true,
+            Role::BridgeInfill => false,
+            _ => return None,
+        };
+        let mm = |um: u32| f64::from(um) / 1000.;
+        let ratio = f64::from(self.flow_permille) / 1000.;
+        let (width, distance, height) = if self.thick || m.kind == MoveKind::Line(Fill::InternalBridge) {
+            let thread = mm(self.nozzle_um) * ratio.sqrt();
+            (thread, thread + 0.05, None)
+        } else {
+            // The corners of a line are quarters of circles.
+            let (width, height) = (mm(self.widths_um[usize::from(wall)]), mm(m.height_um));
+            let corners = |height: f64| height * (1. - PI / 4.);
+            let distance = width - corners(height);
+            let less = distance * (1. - ratio);
+            let (width, distance, height) = if (less * height).abs() <= 1e-4 {
+                (width, distance, height)
+            } else if ratio > 1. {
+                (distance + corners(height * ratio), distance, height * ratio)
+            } else if width - less > height {
+                (width - less, distance - less, height)
+            } else {
+                // Studio takes the radius of such a line for its width.
+                let size = (distance * ratio * height / PI).sqrt();
+                (size, distance, size)
+            };
+            (width, distance, Some(height))
+        };
+        // Whole lines fill an area if each gets wider by up to a fifth of their distance.
+        let widest = if wall { width } else { width + 0.2 * distance };
+        Some(Span { height, widths: width..=widest })
+    }
+}
+
 #[derive(Hash)]
 pub(super) struct Audit {
     shape: BeadShape,
     external: crate::bridge::ExternalFlow,
+    /// Of each object that has exact paths.
+    bridges: Vec<Bridges>,
     material: ExtrusionSettings,
     axes: [u32; 3],
     e_velocity: Option<u32>,
@@ -118,7 +191,8 @@ pub(super) struct Audit {
 
 impl Audit {
     /// With `native`, the strands are Studio's.
-    pub(super) fn new(p: &Planning, native: bool) -> Self {
+    pub(super) fn new(p: &Planning, native: bool, branches: &[Branch]) -> Self {
+        let exact = branches.iter().filter(|branch| branch.is_native());
         let v = p.machine.speed;
         let slowdown = v.overhang_wall_mm_s.map(|unsupported| Slowdown {
             outer: v.wall_mm_s,
@@ -128,6 +202,7 @@ impl Audit {
         });
         let limits = native || slowdown.is_some();
         Self {
+            bridges: exact.map(|branch| Bridges::new(p, branch)).collect(),
             shape: p.bead_shape,
             coordinated_wipe: p.coordinated_wipe(),
             external: p.bridges.external_flow(),
@@ -153,7 +228,7 @@ impl Stage for Audit {
     );
     type Output = FlowAudit;
     const NAME: &'static str = "Check flow";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
 
     fn settings(&self) -> String {
         format!(
@@ -293,6 +368,15 @@ impl Stage for Audit {
             } / 1000.;
             let h = f64::from(m.height_um) / 1000.;
             let (w, h) = fitted.map_or((w, h), |d| (d.width, d.height));
+            let bridge = exact.and_then(|strand| {
+                self.bridges.iter().find(|bridges| bridges.object == m.object)?.span(m, strand.role)
+            });
+            // Widths of exact paths are rounded to a micrometre.
+            if bridge.as_ref().is_some_and(|Span { widths, .. }| {
+                w < widths.start() - 1e-3 || w > widths.end() + 1e-3
+            }) {
+                errors.note(line, Severity::Error, "Bridge is not as wide as its settings say");
+            }
             let supported = match self.shape {
                 BeadShape::Rectangular => w * h,
                 BeadShape::Rounded => {
@@ -304,8 +388,12 @@ impl Stage for Audit {
                     }
                 }
             };
-            use crate::{Fill, bridge::ExternalFlow};
+            use crate::bridge::ExternalFlow;
             let area = match (m.kind, self.external) {
+                _ if let Some(Span { height, .. }) = bridge => {
+                    let height = height.unwrap_or(w);
+                    (w - height) * height + PI * (height / 2.).powi(2)
+                }
                 (MoveKind::Line(Fill::InternalBridge), _)
                 | (
                     MoveKind::Line(Fill::Bridge) | MoveKind::OverhangWall { .. },
@@ -408,5 +496,53 @@ impl Stage for Audit {
         size_of::<FlowAudit>()
             + a.issues.capacity() * size_of::<Issue>()
             + a.issues.iter().map(|i| i.message.capacity()).sum::<usize>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The check has formulas of its own. They have to agree with those of the paths, or it would
+    /// refuse good prints.
+    #[test]
+    fn bridges_have_the_sections_of_studio() {
+        let line = |fill| Move {
+            to: [0; 3],
+            kind: MoveKind::Line(fill),
+            width_um: 0,
+            height_um: 200,
+            object: mesh::ObjectId(1),
+            layer: crate::LayerId(3),
+        };
+        let area = |width: f64, height: f64| (width - height) * height + PI * (height / 2.).powi(2);
+        for flow_permille in [100, 400, 700, 950, 1000, 1001, 1200, 2000] {
+            let ratio = f64::from(flow_permille) / 1000.;
+            for thick in [false, true] {
+                let (object, widths_um) = (mesh::ObjectId(1), [420, 450]);
+                let bridges = Bridges { object, nozzle_um: 400, flow_permille, thick, widths_um };
+                let thread = studio::Flow::bridging(ratio.sqrt() as f32 * 0.4, 0.4);
+                let over_air = |width| match thick {
+                    true => thread,
+                    false => studio::Flow::new(width, 0.2, 0.4).with_ratio(ratio),
+                };
+                for (fill, role, flow) in [
+                    (Fill::Bridge, Role::BridgeInfill, over_air(0.42)),
+                    (Fill::InternalBridge, Role::BridgeInfill, thread),
+                    (Fill::ThinWall, Role::OverhangPerimeter, over_air(0.45)),
+                ] {
+                    let what = format!("{fill:?} with {ratio}, thick: {thick}");
+                    let Span { height, widths } = bridges.span(&line(fill), role).unwrap();
+                    let (width, spacing) = (f64::from(flow.width), f64::from(flow.spacing));
+                    assert!((widths.start() - width).abs() < 1e-6, "{what}");
+                    let widest = if role == Role::BridgeInfill { width + 0.2 * spacing } else { width };
+                    assert!((widths.end() - widest).abs() < 1e-6, "{what}");
+                    // Studio makes a line higher or narrower only from some difference on.
+                    let material = area(width, height.unwrap_or(width));
+                    assert!((material - flow.mm3_per_mm()).abs() < 1e-6, "{what}");
+                }
+                assert!(bridges.span(&line(Fill::Solid), Role::SolidInfill).is_none());
+            }
+        }
     }
 }

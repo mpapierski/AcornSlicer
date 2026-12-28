@@ -1898,7 +1898,7 @@ fn setting_sources(
     use crate::options::OptionEditor;
     use Feature::*;
     use Selection::*;
-    use profiles::OptionKey::{BottomLayers, TopLayers};
+    use profiles::OptionKey::{BottomLayers, BridgeAngle, BridgeFlow, ThickBridges, TopLayers};
     match key {
         Gcode => {
             let fw = profile.options.planning.job.firmware;
@@ -2067,6 +2067,9 @@ fn setting_sources(
             }
             TopLayers => b.overrides.top_layers.is_some(),
             BottomLayers => b.overrides.bottom_layers.is_some(),
+            BridgeAngle => b.is_native() && b.overrides.bridge_angle_degrees.is_some(),
+            BridgeFlow => b.is_native() && b.overrides.bridge_flow_permille.is_some(),
+            ThickBridges => b.is_native() && b.overrides.thick_bridges.is_some(),
             _ => false,
         };
         let source = if local {

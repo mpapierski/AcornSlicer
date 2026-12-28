@@ -1035,6 +1035,29 @@ fn walls_follow_the_process() {
     }
 }
 
+#[test]
+fn bridges_are_those_of_the_preset() {
+    let (r, a) = studio(json!({}), json!({}), json!({}));
+    assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
+    let usual = a.options.planning.bridges;
+    assert_eq!((usual.angle_degrees, usual.flow_permille, usual.thick_external), (0, 1000, false));
+
+    let process = json!({"bridge_angle":"300","bridge_flow":"1.25","thick_bridges":"1"});
+    let (r, a) = studio(json!({}), process, json!({}));
+    assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
+    let own = a.options.planning.bridges;
+    assert_eq!((own.angle_degrees, own.flow_permille, own.thick_external), (300, 1250, true));
+    for key in [OptionKey::BridgeAngle, OptionKey::BridgeFlow, OptionKey::ThickBridges] {
+        assert_eq!(&*a.origins[&key], "process", "{key:?}");
+    }
+
+    let process = json!({"bridge_angle":"22.5","bridge_flow":"0.8765"});
+    let (r, a) = studio(json!({}), process, json!({}));
+    let own = a.options.planning.bridges;
+    assert_eq!((own.angle_degrees, own.flow_permille), (23, 877));
+    assert_eq!(diagnostics(&r), ["Rounded bridge_flow · 0.8765 to 0.877", "Rounded bridge_angle · 22.5 to 23"]);
+}
+
 /// Studio has no gap to a raft if there is none to supports either, and can round it to layers.
 #[test]
 fn gap_to_a_raft_goes_by_that_to_supports_and_by_layers() {

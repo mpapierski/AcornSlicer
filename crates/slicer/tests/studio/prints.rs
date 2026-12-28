@@ -169,6 +169,22 @@ pub fn plate_with(name: &str, stl: &[u8]) -> Plate {
     plate
 }
 
+/// A slab on two piers, with walls over air, bridges between the piers and others over its infill.
+pub fn table() -> mesh::Mesh {
+    table_of(2., 5.)
+}
+
+/// The same with other heights of the piers and the whole.
+pub fn table_of(piers: f32, top: f32) -> mesh::Mesh {
+    let mut table = mesh::Mesh::cuboid([0.; 3], [5., 12., piers]);
+    for (low, high) in [([15., 0., 0.], [20., 12., piers]), ([0., 0., piers], [20., 12., top])] {
+        let part = mesh::Mesh::cuboid(low, high);
+        table.positions.extend(part.positions);
+        table.normals.extend(part.normals);
+    }
+    table
+}
+
 /// Two parts that skip some heights, around one that ends below them. The way from part to part
 /// turns around where it ends.
 pub fn plate_with_several() -> Plate {

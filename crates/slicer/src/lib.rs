@@ -203,6 +203,9 @@ pub struct Overrides {
     pub filter_out_gap_fill_um: Option<u32>,
     pub seam: Option<Seam>,
     pub seam_placement_away_from_overhangs: Option<bool>,
+    pub bridge_angle_degrees: Option<u16>,
+    pub bridge_flow_permille: Option<u32>,
+    pub thick_bridges: Option<bool>,
 }
 impl Overrides {
     /// Apply object-local Classic, shell and seam settings before building this branch.
@@ -245,6 +248,10 @@ impl Overrides {
                 .get_or_insert_default()
                 .minimum_sparse_area_milli_mm2 = value;
         }
+        let bridges = &mut planning.bridges;
+        bridges.angle_degrees = self.bridge_angle_degrees.unwrap_or(bridges.angle_degrees);
+        bridges.flow_permille = self.bridge_flow_permille.unwrap_or(bridges.flow_permille);
+        bridges.thick_external = self.thick_bridges.unwrap_or(bridges.thick_external);
         if let Some(mode) = self.vertical_shell {
             planning.vertical_shell = mode;
         }
@@ -260,6 +267,16 @@ impl Overrides {
         if let Some(value) = self.seam_placement_away_from_overhangs {
             planning.seam_placement_away_from_overhangs = value;
         }
+    }
+    /// The settings of a plate for an object that has these. The older algorithms make all
+    /// bridges of a plate alike.
+    pub(crate) fn planning(self, plate: Planning, native: bool) -> Planning {
+        let mut own = plate;
+        self.apply_shells(&mut own);
+        if !native {
+            own.bridges = plate.bridges;
+        }
+        own
     }
     /// Take the value of an option. False if objects have none of their own.
     pub fn capture(&mut self, key: OptionKey, options: &PrintOptions) -> bool {
@@ -300,6 +317,9 @@ impl Overrides {
             OptionKey::SeamsAvoidOverhangs => {
                 self.seam_placement_away_from_overhangs = Some(planning.seam_placement_away_from_overhangs);
             }
+            OptionKey::BridgeAngle => self.bridge_angle_degrees = Some(planning.bridges.angle_degrees),
+            OptionKey::BridgeFlow => self.bridge_flow_permille = Some(planning.bridges.flow_permille),
+            OptionKey::ThickBridges => self.thick_bridges = Some(planning.bridges.thick_external),
             _ => return false,
         }
         true
@@ -937,8 +957,12 @@ impl Slicer {
             let id = object.id;
             let overrides = overrides.get(&id).copied().unwrap_or_default();
             let strength = overrides.resolve(defaults);
-            let mut planning = planning;
-            overrides.apply_shells(&mut planning);
+            let mut planning = overrides.planning(planning, native);
+            if !native {
+                // The older algorithms only know half a turn, and lines have no direction.
+                let turned = &mut planning.bridges.angle_degrees;
+                *turned -= turned.saturating_sub(1) / 180 * 180;
+            }
             if !assets.get(&id).is_some_and(|s| Arc::ptr_eq(&s.mesh, &object.mesh)) {
                 let shared = assets.values().find(|s| Arc::ptr_eq(&s.mesh, &object.mesh)).cloned();
                 assets.insert(
@@ -2329,8 +2353,10 @@ impl Slicer {
         };
         let plate = assembled;
         let flow_geometry = print.zip(&fitted);
+        // Studio's paths bring their volume with them.
+        let bridges = if native { BridgeSettings::default() } else { planning.bridges };
         let extrusion = flow_geometry.then(machine::Deposition {
-            external: planning.bridges.external_flow(),
+            external: bridges.external_flow(),
             shape: planning.bead_shape,
             multiplier_bp: planning.machine.extrusion.multiplier_bp,
         });
@@ -2339,7 +2365,7 @@ impl Slicer {
             .then(machine::MapFilament {
                 diameter_nm: planning.machine.extrusion.filament_diameter_nm,
             });
-        reads.deposition(&extrusion.node, planning.bridges, [Multiplier]);
+        reads.deposition(&extrusion.node, bridges, [Multiplier]);
         reads.bind(&filament.node, [Diameter]);
         let demand = extrusion.select("Flow demand", |p| &p.demand);
         let monotonic =
@@ -2790,12 +2816,10 @@ impl Report {
     /// The settings that an object was sliced with, its own included.
     #[must_use]
     pub fn options(&self, b: &Branch) -> PrintOptions {
-        let mut planning = self.plan.planning;
-        b.overrides.apply_shells(&mut planning);
         PrintOptions {
             slice: self.plate.heights.settings(),
             strength: b.strength,
-            planning,
+            planning: b.overrides.planning(self.plan.planning, b.is_native()),
             bed_size: self.plan.bed_size,
         }
     }

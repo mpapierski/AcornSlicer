@@ -218,21 +218,25 @@ impl Stage for Prepare {
 #[derive(Hash)]
 struct External {
     walls: u8,
+    bridges: Told,
 }
 
 impl Stage for External {
-    /// The flows are those of outer and inner walls and solid infill.
-    type Input = Pair<Surfaces, [Flow; 3]>;
+    /// The flows are those of outer and inner walls and solid infill. The angle is that of the
+    /// settings, in degrees, for a layer that has bridges.
+    type Input = Pair<Pair<Surfaces, [Flow; 3]>, Option<u16>>;
     type Output = Surfaces;
     const NAME: &'static str = "External surfaces";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
-        "Grown into the walls and sparse infill · bridge directions".into()
+        format!("Grown into the walls and sparse infill · bridges {}", self.bridges.0)
     }
-    fn run(&self, (surfaces, flows): &Self::Input) -> Result<Surfaces> {
+    fn run(&self, (input, angle): &Self::Input) -> Result<Surfaces> {
+        let (surfaces, flows) = &**input;
         let [external, inner, solid] = **flows;
         let flows = external::Flows { external, inner, solid };
-        Ok(Surfaces(external::process(&surfaces.0, &flows, self.walls.into())))
+        let angle = angle.map(f64::from);
+        Ok(Surfaces(external::process(&surfaces.0, &flows, self.walls.into(), angle)))
     }
     fn bytes(out: &Surfaces) -> usize {
         out.bytes()
@@ -479,7 +483,7 @@ impl Show for Turned<'_> {
 /// Bridges of layers that are too close to each other to be worked on alone.
 #[derive(Hash)]
 struct FindClusters {
-    /// Bridges are as thick as the nozzle.
+    /// Bridges over infill are threads as wide as the nozzle, whatever those over air are.
     thick: Flow,
 }
 
@@ -491,6 +495,7 @@ impl Stage for FindClusters {
         format!("Above each other within {} mm", self.thick.height)
     }
     fn run(&self, layers: &Self::Input) -> Result<Vec<Cluster>> {
+        super::printable([self.thick])?;
         let z = |i: usize| layers[i].1.print_z;
         let bridges = |i: usize| Some((i, z(i), layers[i].0.0.as_deref()?));
         let with: Vec<_> = (0..layers.len()).filter_map(bridges).collect();
@@ -715,9 +720,16 @@ impl SurfaceBranch {
             [LineRole::Solid; 3]
         };
         let flows = widths.flows(lines, roles);
-        let grown = shelled.zip(&flows).map(External { walls: strength.walls });
+        let degrees = planning.bridges.angle_degrees;
+        let angle = shelled.derive("Direction of bridges", move |surfaces| {
+            let bridges = || surfaces.0.iter().any(|s| s.kind == Kind::BottomBridge);
+            (degrees > 0 && bridges()).then_some(degrees)
+        });
+        let bridges = if degrees > 0 { format!("at {degrees}°") } else { "in the best direction".into() };
+        let external = External { walls: strength.walls, bridges: Told(bridges) };
+        let grown = shelled.zip(&flows).zip(&angle).map(external);
         reads.lines(&grown.node, shape, |first| {
-            let mut keys = vec![Walls];
+            let mut keys = vec![Walls, BridgeAngle];
             keys.extend(roles.map(|role| key(role, first)));
             keys.dedup();
             keys
@@ -756,9 +768,11 @@ impl SurfaceBranch {
         });
         let candidates = pairs.zip(&solid).zip(&on_dense).map(FindBridges);
         reads.lines(&candidates.node, shape, |first| vec![key(LineRole::Solid, first), Infill]);
-        // Only the order of the fills matters here, not the narrow ones.
+        // Only the order of the fills matters here, not the narrow ones. The lines of bridges do
+        // not change it.
         let mut fillers = Fillers::new(planning, strength, heights);
         fillers.narrow = false;
+        fillers.bridges = false;
         let filling = fillers.of(&external, lines, widths);
         let first = places.derive("First layer", |place| place.index == 0);
         let below = external
@@ -778,11 +792,10 @@ impl SurfaceBranch {
         }
         // The layer below may be the first.
         reads.also(&anchors.node, &[key(LineRole::Solid, true), FirstLayerHeight]);
-        let nozzle = super::mm(widths.nozzle);
-        let thick = Flow::bridging(nozzle, nozzle);
+        let thick = widths.thick();
         let found = candidates.zip(places).all();
         let clusters = found.then(FindClusters { thick });
-        reads.bind(&clusters.node, [LayerHeight, FirstLayerHeight]);
+        reads.bind(&clusters.node, [BridgeFlow, LayerHeight, FirstLayerHeight]);
         let expanded = filled
             .zip(&candidates.zip(&anchors).zip(places))
             .all()
@@ -795,7 +808,7 @@ impl SurfaceBranch {
                 clusters.iter().map(near).collect::<Vec<_>>()
             })
             .map_items(ExpandBridges { thick, dense });
-        reads.bind(&expanded.node, [Infill, LayerHeight, FirstLayerHeight]);
+        reads.bind(&expanded.node, [BridgeFlow, Infill, LayerHeight, FirstLayerHeight]);
         let bridges = candidates
             .all()
             .zip(&clusters.zip(&expanded))

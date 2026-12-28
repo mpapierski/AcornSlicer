@@ -1196,7 +1196,7 @@ mod tests {
             overhang_degree: 0.,
             no_extrusion: false,
             floating: false,
-            round: false,
+            over_infill: false,
             can_reverse: false,
             smooth_speed: 0.,
             fitting: vec![],

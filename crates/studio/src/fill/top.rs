@@ -7,6 +7,7 @@ use super::rectilinear::align;
 use super::scan::{self, Failed, Outlines};
 use super::{Area, monotonic};
 use crate::extrusion::{Collection, Entity, Loop, Path, Role, loop_role};
+use crate::flow::TooNarrow;
 use crate::medial_axis::medial_axis;
 use crate::thick::{self, ThickPolyline};
 use crate::{Flow, scale};
@@ -77,17 +78,19 @@ fn join(out: &mut Vec<Entity>, lines: &[Polyline], like: &Path) {
 
 /// Fills one area; `islands` are its parts within the walls. Returns nothing for an area
 /// that the lines cannot be laid out in.
-pub fn fill(islands: &[ExPolygon], area: &Area) -> Option<Collection> {
+pub fn fill(islands: &[ExPolygon], area: &Area) -> Result<Option<Collection>, TooNarrow> {
     let Area { flow, role, angle, origin, .. } = *area;
     let mut rows = Polylines::new();
     // Where the lines of each island end in `rows`.
     let mut ends = Vec::with_capacity(islands.len());
     for island in islands {
-        lines(island, angle, origin, &flow, &mut rows).ok()?;
+        if lines(island, angle, origin, &flow, &mut rows).is_err() {
+            return Ok(None);
+        }
         rows.retain(|line| line.points.len() >= 2);
         ends.push(rows.len());
     }
-    let new_flow = if rows.is_empty() { flow } else { flow.with_spacing(area.spacing as f32) };
+    let new_flow = if rows.is_empty() { flow } else { flow.with_spacing(area.spacing as f32)? };
     let like =
         Path::new(role, Polyline::default(), new_flow.mm3_per_mm(), new_flow.width, flow.height);
     let mut entities = Vec::new();
@@ -126,7 +129,7 @@ pub fn fill(islands: &[ExPolygon], area: &Area) -> Option<Collection> {
         let route = plan(&rows, &mut gaps, reach, angle, &ends);
         assemble(&mut entities, &route, &rows, &gaps, &like, &flow);
     }
-    (!entities.is_empty()).then_some(Collection { entities, no_sort: true })
+    Ok((!entities.is_empty()).then_some(Collection { entities, no_sort: true }))
 }
 
 /// `MonotonicRoute`: gaps before each line, and after the last one.

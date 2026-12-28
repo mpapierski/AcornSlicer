@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::seams::Starts;
 use super::{
-    Brims, Collections, Drawing, Facts, Look, Object, Results, Run, Show, StageResult, StageView,
-    path_bytes,
+    Brims, Collections, Drawing, Facts, Look, Object, Place, Results, Run, Show, StageResult,
+    StageView, path_bytes,
 };
 use crate::kinematics::Feeds;
 use crate::settings::on;
@@ -16,6 +16,7 @@ use std::hash::{Hash, Hasher};
 use studio::extrusion::Role;
 use studio::order::{self, Head, Loops, Part, Stroke};
 use studio::speed::{Speeds, WallSpeeds};
+use studio::walls;
 
 /// The strokes of an object on one layer, in the order and direction of printing. They are
 /// in the object's coordinates, and those of its brim in the coordinates of the plate.
@@ -112,6 +113,8 @@ struct Contents {
     starts: Artifact<Starts>,
     /// `detect_overhang_wall`: whether its loops speed up gradually.
     eased: bool,
+    /// Whether some of the walls over air touch the bed, from a layer above the first.
+    bridges_on_bed: bool,
 }
 
 impl Contents {
@@ -130,34 +133,47 @@ struct Unordered {
     objects: Vec<Option<Contents>>,
 }
 
-type Shapes = (Artifact<LayerStack<Islands>>, Artifact<LayerStack<Collections>>);
+type Places = (Artifact<LayerStack<Place>>, Artifact<LayerStack<Islands>>);
+type Shapes = (Artifact<Places>, Artifact<LayerStack<Collections>>);
 type Walls = (Artifact<LayerStack<Collections>>, Artifact<LayerStack<Starts>>);
 type Paths = (Artifact<Shapes>, Artifact<Walls>);
+
+/// What decides the speeds of an object's walls.
+struct OfObject {
+    /// They change gradually where the support from below does.
+    eased: bool,
+    /// Those over air can be higher than their layer.
+    thick: bool,
+}
 
 impl Unordered {
     fn all(
         objects: &[Artifact<Paths>],
-        eased: &[bool],
+        of_objects: &[OfObject],
         placements: &[Placement],
         brims: &Artifact<Brims>,
     ) -> Vec<Artifact<Self>> {
-        let count = objects.iter().map(|o| o.0.0.schedule().ids().end).max().unwrap_or(0);
+        let count = objects.iter().map(|o| o.0.1.schedule().ids().end).max().unwrap_or(0);
         let layer = |layer: usize| {
             let id = LayerId(layer);
-            let of_object = |((object, &eased), &placement): ((&Artifact<Paths>, &bool), &Placement)| {
-                let ((islands, fills), (walls, starts)) = (&*object.0, &*object.1);
+            let of_object = |((object, of), &placement): ((&Artifact<Paths>, &OfObject), &Placement)| {
+                let ((shapes, fills), (walls, starts)) = (&*object.0, &*object.1);
+                let (places, islands) = &**shapes;
+                let (print_z, walls) = (places.at(id)?.print_z, walls.at(id)?.clone());
+                let mut overhangs = walls.0.iter().map(|c| walls::overhangs_touch_bed(&c.entities, print_z));
                 Some(Contents {
                     placement,
                     islands: islands.at(id)?.clone(),
-                    walls: walls.at(id)?.clone(),
+                    bridges_on_bed: of.thick && layer > 0 && overhangs.any(|touch| touch),
+                    walls,
                     fills: fills.at(id)?.clone(),
                     starts: starts.at(id)?.clone(),
-                    eased,
+                    eased: of.eased,
                 })
             };
             Artifact::new(Self {
                 brims: (layer == 0).then(|| brims.clone()),
-                objects: objects.iter().zip(eased).zip(placements).map(of_object).collect(),
+                objects: objects.iter().zip(of_objects).zip(placements).map(of_object).collect(),
             })
         };
         (0..count).map(layer).collect()
@@ -340,7 +356,8 @@ impl Stage for Print {
         let units = |um: u32| studio::scale(f64::from(um) / 1000.);
         let gap = units(self.nozzle_um) * (f64::from(self.seam_gap_um) / f64::from(self.nozzle_um));
         let on_bed = layer.brims.is_some();
-        let loops = Loops { clockwise: self.clockwise, gap, smooth: None, on_bed };
+        let loops =
+            Loops { clockwise: self.clockwise, gap, smooth: None, on_bed, bridges_on_bed: false };
         let Left { mut head, mut origin, mut started, mut above_bed } = Left::clone(left);
         let mut printed = Vec::with_capacity(layer.objects.len());
         for (slot, object) in layer.objects.iter().enumerate() {
@@ -379,7 +396,11 @@ impl Stage for Print {
                 walls: &object.walls.0,
                 fills: &object.fills.0,
             };
-            let walls = Loops { smooth: self.speeds.as_ref().filter(|_| object.eased), ..loops };
+            let walls = Loops {
+                smooth: self.speeds.as_ref().filter(|_| object.eased),
+                bridges_on_bed: object.bridges_on_bed,
+                ..loops
+            };
             for island in order::islands(&input) {
                 own.extend(order::island(&mut head, island, walls, |l, at| object.starts.place(l, at)));
             }
@@ -412,15 +433,20 @@ impl RouteBranch {
     ) -> Self {
         use OptionKey::*;
         let contents = |o: &Object| {
-            let shapes = o.islands.all().zip(&o.fills.paths.all());
+            let shapes = o.places.all().zip(&o.islands.all()).zip(&o.fills.paths.all());
             shapes.zip(&o.walls.loops.all().zip(&o.seams.starts.all()))
         };
         let each_layer = planning.machine.retraction.on_layer_change;
         let wipes = planning.wipe.enabled && (each_layer || planning.scans_first_layer());
         let speed = &planning.machine.speed;
         let smooth = speed.smooth_coefficient_milli > 0;
-        let of_objects: Vec<_> = objects.iter().map(|o| smooth && o.walls.eased).collect();
-        let eased = of_objects.contains(&true);
+        let of_object = |object: &Object| {
+            let eased = smooth && object.walls.eased;
+            OfObject { eased, thick: eased && object.walls.thick_overhangs }
+        };
+        let of_objects: Vec<_> = objects.iter().map(of_object).collect();
+        let eased = of_objects.iter().any(|object| object.eased);
+        let reaches = of_objects.iter().any(|object| object.thick);
         let start = Left {
             head: Head::new(Point::default()),
             origin: Point::default(),
@@ -459,6 +485,9 @@ impl RouteBranch {
                 WallSpeed, InnerWallSpeed, FirstLayerSpeed, BridgeSpeed, OverhangWallSpeed,
                 OverhangQuarter, OverhangHalf, OverhangThreeQuarters, OverhangFull, MaxFlow,
             ]);
+        }
+        if reaches {
+            keys.extend([LayerHeight, FirstLayerHeight]);
         }
         reads.bind(&layers.node, keys);
         let mut switches = vec![Switch::LoopDirection, Switch::SmoothSpeeds, Switch::Wipe];

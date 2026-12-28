@@ -241,7 +241,7 @@ impl Stage for Generate {
         let ((outer, below), (flows, single)) = (&**input, &**lines);
         super::printable(**flows)?;
         let [external, inner] = **flows;
-        let flows = walls::Flows { external, inner, overhang: inner };
+        let flows = walls::Flows { external, inner };
         let settings = walls::Settings {
             walls: self.walls,
             detect_overhangs: self.detect_overhangs,
@@ -360,13 +360,44 @@ impl Stage for FitArcs {
     }
 }
 
+/// `PerimeterGenerator::overhang_flow`: walls that hang free are bridges.
+#[derive(Hash)]
+struct BridgeWalls(Told);
+
+impl Stage for BridgeWalls {
+    /// Loops, and the flow of bridges if some of them have to change.
+    type Input = (Artifact<Collections>, Artifact<Option<Flow>>);
+    /// The loops themselves if none have to.
+    type Output = Artifact<Collections>;
+    const NAME: &'static str = "Overhang lines";
+    fn settings(&self) -> String {
+        format!("Walls over air are {}", self.0.0)
+    }
+    fn run(&self, (loops, flow): &Self::Input) -> Result<Artifact<Collections>> {
+        let Some(flow) = &**flow else { return Ok(loops.clone()) };
+        super::printable([*flow])?;
+        let mut out = Collections::clone(loops);
+        for island in &mut out.0 {
+            walls::bridge_overhangs(&mut island.entities, flow);
+        }
+        Ok(Artifact::new(out))
+    }
+    fn bytes(out: &Artifact<Collections>) -> usize {
+        size_of::<Artifact<Collections>>() + out.bytes()
+    }
+}
+
 pub(crate) struct WallBranch {
     pub gaps: LayerPort<Collections>,
     pub inside: LayerPort<Inside>,
-    /// Loops with their arcs.
+    /// Loops with their arcs. Those over air are not bridges yet, which seams do not depend on.
+    pub fitted: LayerPort<Collections>,
+    /// What gets printed.
     pub loops: LayerPort<Collections>,
     /// Whether the loops change their speed gradually where the support from below changes.
     pub eased: bool,
+    /// Whether loops over air can be higher than their layer.
+    pub thick_overhangs: bool,
     pub stages: Vec<StageView>,
 }
 
@@ -519,7 +550,7 @@ impl WallBranch {
         let classic = planning.classic.expect("supported settings have Classic walls");
         let outline = Outline { slices, lines, widths, planning, classic, strength, resolution_um };
         let walled = strength.walls > 0;
-        let Loops { mut paths, rooms, opens, mut stages } =
+        let Loops { paths, rooms, opens, mut stages } =
             if walled { outline.loops(reads) } else { outline.open(reads) };
         let (overlap_percent, sparse_um) = (planning.infill_overlap_percent, widths.lines.sparse_um);
         let shortest_um = classic.filter_out_gap_fill_um;
@@ -549,17 +580,33 @@ impl WallBranch {
             keys
         });
         stages.push(StageView::layers(&insides));
-        if walled {
-            paths = paths.map(FitArcs { resolution_um });
-            reads.bind(&paths.node, [WallResolution]);
-            stages.push(StageView::layers(&paths));
-        }
+        let (fitted, loops) = if walled {
+            let fitted = paths.map(FitArcs { resolution_um });
+            reads.bind(&fitted.node, [WallResolution]);
+            let bridge = move |(loops, line): &(Artifact<Collections>, Artifact<Line>)| {
+                let [usual, bridge] =
+                    [widths.flow(LineRole::Inner, line), widths.bridge(LineRole::Inner, line)];
+                let hangs = || loops.0.iter().any(|island| walls::has_overhangs(&island.entities));
+                (bridge != usual && hangs()).then_some(bridge)
+            };
+            let bridge = fitted.zip(lines).derive("Walls over air", bridge);
+            let bridged = fitted.zip(&bridge).map(BridgeWalls(Told(widths.describe_bridges())));
+            reads.lines(&bridged.node, planning.bead_shape, |first| {
+                vec![BridgeFlow, ThickBridges, widths.key(LineRole::Inner, first)]
+            });
+            stages.extend([StageView::layers(&fitted), StageView::layers(&bridged)]);
+            (fitted, bridged.select("Walls and overhangs", |loops| loops))
+        } else {
+            (paths.clone(), paths)
+        };
         Self {
             gaps: insides.select("Gap fill", |p| &p.gaps),
             inside: insides.select("Fill area", |p| &p.inside),
-            loops: paths,
             eased: walled && classic.detect_overhang_wall,
             stages,
+            fitted,
+            loops,
+            thick_overhangs: walled && widths.thick_bridges(),
         }
     }
 }

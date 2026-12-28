@@ -235,8 +235,8 @@ impl Sorter {
                 self.sparse.push(points(&edges));
             }
             Role::BridgeInfill => {
-                // Only bridges over sparse infill are as thick as the nozzle.
-                let internal = first.path.round;
+                // Those over sparse infill are always as thick as the nozzle.
+                let internal = first.path.over_infill;
                 let fill = if internal { Fill::InternalBridge } else { Fill::Bridge };
                 let bridges = &mut self.bridges[usize::from(internal)];
                 bridges.paths.push(BridgePath { points: points(&edges), width_um: width });
@@ -377,7 +377,7 @@ impl Stage for Project {
     type Input = (Artifact<Strokes>, Artifact<Placement>);
     type Output = Projected;
     const NAME: &'static str = "Deposited paths";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         "Rounded to 1 µm on the plate".into()
     }

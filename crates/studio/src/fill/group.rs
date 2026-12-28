@@ -37,6 +37,10 @@ pub struct Flows {
     pub sparse: Flow,
     pub solid: Flow,
     pub top: Flow,
+    /// Bridges over air.
+    pub bridge: Flow,
+    /// Bridges over sparse infill.
+    pub internal_bridge: Flow,
     /// That of sparse infill on a usual layer, so that its lines meet on all layers.
     pub sparse_spacing: f32,
 }
@@ -73,8 +77,8 @@ impl Group {
             _ => Role::InternalInfill,
         };
         let flow = match kind {
-            // Always as thick as the nozzle.
-            InternalBridge if bridge => Flow::bridging(flows.solid.nozzle, flows.solid.nozzle),
+            InternalBridge if bridge => flows.internal_bridge,
+            BottomBridge if bridge => flows.bridge,
             Top => flows.top,
             _ if solid => flows.solid,
             _ => flows.sparse,
@@ -202,5 +206,58 @@ fn split_narrow(groups: &mut Vec<Group>, lower: &[Surface]) {
                 groups.push(Group { areas: floating, ..floating_group(&like) });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clipper6::Point;
+
+    /// Bridges over air and over infill, both in the same direction.
+    fn bridges() -> Vec<Surface> {
+        let area = |kind, left: i32| {
+            let corners = [[left, 0], [left + 500_000, 0], [left + 500_000, 500_000], [left, 500_000]];
+            let points = corners.map(|[x, y]| Point { x, y }).to_vec();
+            let area = ExPolygon { contour: points.into(), holes: Vec::new() };
+            Surface { bridge_angle: 1., ..Surface::new(kind, area) }
+        };
+        vec![area(Kind::BottomBridge, 0), area(Kind::InternalBridge, 1_000_000)]
+    }
+
+    #[test]
+    fn bridges_have_flows_of_their_own() {
+        let solid = Flow::new(0.42, 0.2, 0.4);
+        let thick = Flow::bridging(0.4, 0.4);
+        let choice = Choice {
+            sparse: Pattern::Grid,
+            density: 15.,
+            solid: Pattern::Rectilinear,
+            sub_top: Pattern::Monotonic,
+            top: Pattern::MonotonicLine,
+            bottom: Pattern::Monotonic,
+            narrow: true,
+        };
+        let groups = |bridge, lower| {
+            let flows = Flows {
+                sparse: solid,
+                solid,
+                top: solid,
+                bridge,
+                internal_bridge: thick,
+                sparse_spacing: solid.spacing,
+            };
+            let groups = groups(&bridges(), lower, &[], &flows, &choice);
+            groups.iter().map(|g| (g.kind, g.flow, g.spacing, g.areas.len())).collect::<Vec<_>>()
+        };
+        let one = |kind, flow: Flow, count| (kind, flow, f64::from(flow.spacing), count);
+        let thin = solid.with_ratio(0.8);
+        let apart = [one(Kind::BottomBridge, thin, 1), one(Kind::InternalBridge, thick, 1)];
+        assert_eq!(groups(thin, Some(&[][..])), apart);
+        // Studio fills them as one if their lines are the same.
+        assert_eq!(groups(thick, Some(&[][..])), [one(Kind::BottomBridge, thick, 2)]);
+        // On the bed nothing is a bridge. The two have other patterns there.
+        let bed = [one(Kind::InternalBridge, solid, 1), one(Kind::BottomBridge, solid, 1)];
+        assert_eq!(groups(thin, None), bed);
     }
 }

@@ -74,7 +74,6 @@ impl Obstacle {
 /// The first setting that keeps an object from Studio's algorithms: they cover the settings of
 /// its standard profiles.
 fn unsupported(p: &Planning, strength: &Strength) -> Option<&'static str> {
-    let bridges = p.bridges;
     [
         (p.routing != crate::Routing::Studio, "Path order is not Studio"),
         (p.sequence != crate::Sequence::ByLayer, "Print sequence is not By layer"),
@@ -85,10 +84,7 @@ fn unsupported(p: &Planning, strength: &Strength) -> Option<&'static str> {
             strength.infill_connections != crate::InfillConnections::Studio,
             "Max infill turn is not Auto",
         ),
-        (!bridges.enabled, "Bridge detection is off"),
-        (bridges.angle_degrees != 0, "Bridge angle is not automatic"),
-        (bridges.flow_permille != 1000, "Bridge flow is not 1"),
-        (bridges.thick_external, "The process has thick bridges"),
+        (!p.bridges.enabled, "Bridge detection is off"),
         (p.surfaces.is_none(), "The process has no skin patterns"),
         (p.classic.is_none(), "The process has no Classic walls"),
         (p.section_xy != crate::SectionXY::Centered, "The process cuts from the mesh origin"),
@@ -126,17 +122,17 @@ enum LineRole {
     Sparse,
 }
 
-/// Line widths and the nozzle, in micrometres. They are not part of any key: a stage gets the
-/// flows that it reads.
+/// Line widths in micrometres, the nozzle and what bridges are made of. They are not part of any
+/// key: a stage gets the flows that it reads.
 #[derive(Clone, Copy)]
 pub(crate) struct Widths {
     lines: crate::LineWidths,
-    nozzle: u32,
+    bridges: crate::BridgeSettings,
 }
 
 impl Widths {
     fn new(planning: &Planning) -> Self {
-        Self { lines: planning.widths, nozzle: planning.bridges.nozzle_um }
+        Self { lines: planning.widths, bridges: planning.bridges }
     }
 
     /// The width on usual layers.
@@ -166,7 +162,37 @@ impl Widths {
     }
 
     fn flow(&self, role: LineRole, layer: &Line) -> Flow {
-        Flow::new(mm(self.width(role, layer.first).1), layer.height, mm(self.nozzle))
+        Flow::new(mm(self.width(role, layer.first).1), layer.height, mm(self.bridges.nozzle_um))
+    }
+
+    /// `LayerRegion::bridging_flow()` of thick bridges: threads as wide as the nozzle.
+    fn thick(&self) -> Flow {
+        let nozzle = mm(self.bridges.nozzle_um);
+        Flow::bridging(self.bridge_ratio().sqrt() as f32 * nozzle, nozzle)
+    }
+
+    /// `LayerRegion::bridging_flow()` over air, where usual lines would be of this kind.
+    fn bridge(&self, role: LineRole, layer: &Line) -> Flow {
+        if self.bridges.thick_external {
+            self.thick()
+        } else {
+            self.flow(role, layer).with_ratio(self.bridge_ratio())
+        }
+    }
+
+    fn bridge_ratio(&self) -> f64 {
+        f64::from(self.bridges.flow_permille) / 1000.
+    }
+
+    /// Whether bridges over air can be higher than their layer.
+    fn thick_bridges(&self) -> bool {
+        self.bridges.thick_external || self.bridges.flow_permille > 1000
+    }
+
+    /// Bridges in plain words, for inspection.
+    fn describe_bridges(&self) -> String {
+        let thick = if self.bridges.thick_external { "thick bridges" } else { "bridges as high as a layer" };
+        format!("{thick} · flow {}", self.bridge_ratio())
     }
 
     /// The flows of each layer for some of the lines.
@@ -175,9 +201,10 @@ impl Widths {
     }
 }
 
-/// `Flow::rounded_rectangle_extrusion_spacing()` refuses lines that have no distance left.
+/// `Flow::rounded_rectangle_extrusion_spacing()` refuses lines that have no distance left, and
+/// the settings bridges without any material.
 fn printable(flows: impl IntoIterator<Item = Flow>) -> Result<()> {
-    match flows.into_iter().find(|flow| flow.spacing <= 0.) {
+    match flows.into_iter().find(|flow| flow.spacing <= 0. || flow.width <= 0.) {
         Some(Flow { width, height, .. }) => {
             Err(format!("Lines of {width} mm are too narrow for layers of {height} mm"))
         }

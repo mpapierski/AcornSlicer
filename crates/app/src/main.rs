@@ -673,8 +673,8 @@ impl Slicer {
     }
 
     fn option_scope(&self, key: OptionKey) -> Option<ObjectId> {
-        self.selected
-            .filter(|_| self.process_objects && key.group() == OptionGroup::Strength)
+        let own = matches!(key.group(), OptionGroup::Strength | OptionGroup::Bridges);
+        self.selected.filter(|_| self.process_objects && own)
     }
 
     fn effective_options(&self, object: Option<ObjectId>) -> PrintOptions {
@@ -730,6 +730,9 @@ impl Slicer {
                 OptionKey::InfillConnectionLength => local.infill_connections = None,
                 OptionKey::WallSeam => local.seam = None,
                 OptionKey::SeamsAvoidOverhangs => local.seam_placement_away_from_overhangs = None,
+                OptionKey::BridgeAngle => local.bridge_angle_degrees = None,
+                OptionKey::BridgeFlow => local.bridge_flow_permille = None,
+                OptionKey::ThickBridges => local.thick_bridges = None,
                 _ => unreachable!(),
             }
             if *local == Overrides::default() {
@@ -1265,6 +1268,7 @@ impl Slicer {
                 .child(self.render_tree(cx))
                 .when(self.selected.is_some(), |d| {
                     d.child(self.render_settings(OptionGroup::Strength, cx))
+                        .child(self.render_settings(OptionGroup::Bridges, cx))
                         .child(self.render_properties())
                 })
         } else {
@@ -1297,7 +1301,12 @@ impl Slicer {
                                 "These settings apply to the generic job. X1 Carbon scripts control priming and parking in the listing.",
                         }).px_3().pb_2())
                         .into_any_element(),
-                    ProcessTab::Quality => self.render_settings(OptionGroup::Quality, cx).into_any_element(),
+                    ProcessTab::Quality => div()
+                        .flex()
+                        .flex_col()
+                        .child(self.render_settings(OptionGroup::Quality, cx))
+                        .child(self.render_settings(OptionGroup::Bridges, cx))
+                        .into_any_element(),
                     ProcessTab::Planning => self.render_planning(cx).into_any_element(),
                     ProcessTab::Strength => self.render_settings(OptionGroup::Strength, cx).into_any_element(),
                     t => div()
@@ -1564,6 +1573,9 @@ impl Slicer {
                     OptionKey::InfillConnectionLength => o.infill_connections.is_some(),
                     OptionKey::WallSeam => o.seam.is_some(),
                     OptionKey::SeamsAvoidOverhangs => o.seam_placement_away_from_overhangs.is_some(),
+                    OptionKey::BridgeAngle => o.bridge_angle_degrees.is_some(),
+                    OptionKey::BridgeFlow => o.bridge_flow_permille.is_some(),
+                    OptionKey::ThickBridges => o.thick_bridges.is_some(),
                     _ => false,
                 });
             let unit = if editing.is_some_and(|e| !e.fresh) {
@@ -1646,7 +1658,10 @@ impl Slicer {
                             .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(unit)),
                     ),
             );
-            if let Some(obstacle) = obstacle.filter(|_| key.needs_studio(&options)) {
+            // Other algorithms make the bridges of all objects alike.
+            let bridge = local
+                && matches!(key, OptionKey::BridgeAngle | OptionKey::BridgeFlow | OptionKey::ThickBridges);
+            if let Some(obstacle) = obstacle.filter(|_| bridge || key.needs_studio(&options)) {
                 let why = inspector::obstacle_text(obstacle, &self.plate);
                 let effect = match key {
                     OptionKey::MonotonicTop => "Rectilinear",

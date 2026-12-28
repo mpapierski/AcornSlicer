@@ -96,7 +96,7 @@ fn inspect(before: &Report, now: &Report, what: &str) {
     }
 }
 
-const NUMBERS: [(OptionKey, &[f32]); 28] = {
+const NUMBERS: [(OptionKey, &[f32]); 30] = {
     use OptionKey::*;
     [
         (Walls, &[0., 1., 2., 3.]),
@@ -123,6 +123,8 @@ const NUMBERS: [(OptionKey, &[f32]); 28] = {
         (TopWidth, &[0.42, 0.5]),
         (SparseWidth, &[0.45, 0.6]),
         (BridgeAngle, &[0., 45.]),
+        (BridgeFlow, &[0.8, 1., 1.3]),
+        (ThickBridges, &[0., 1.]),
         (AutoBrim, &[0., 1.]),
         (GapSpeed, &[0., 250.]),
         (WallSeam, &[0., 1., 2., 3., 4.]),
@@ -131,7 +133,7 @@ const NUMBERS: [(OptionKey, &[f32]); 28] = {
 };
 
 /// Settings that are not numbers, each with one of its values.
-const SWITCHES: [fn(&mut PrintOptions, usize); 15] = {
+const SWITCHES: [fn(&mut PrintOptions, usize); 14] = {
     use slicer::*;
     [
         |o, n| o.planning.routing = [Routing::Studio, Routing::Shorter, Routing::Scanlines][n % 3],
@@ -145,7 +147,6 @@ const SWITCHES: [fn(&mut PrintOptions, usize); 15] = {
         |o, n| o.planning.detect_narrow_internal_solid_infill = n % 2 > 0,
         |o, n| o.planning.detect_floating_vertical_shell = n % 2 > 0,
         |o, n| o.planning.bridges.enabled = n % 2 > 0,
-        |o, n| o.planning.bridges.thick_external = n % 2 > 0,
         |o, n| o.planning.surfaces = [None, prints::x1_carbon().surfaces][n % 2],
         |o, n| o.planning.classic = [None, prints::x1_carbon().classic][n % 2],
         |o, n| o.planning.reduce_infill_retraction = n % 2 > 0,
@@ -173,6 +174,8 @@ const LOCAL: [fn(&mut Overrides, usize); 11] = {
         |o, n| o.infill_connections = [None, Some(InfillConnections::Separate)][n % 2],
         |o, n| o.seam = [None, Some(Seam::Rear), Some(Seam::Nearest), Some(Seam::Random)][n % 4],
         |o, n| o.seam_placement_away_from_overhangs = [None, Some(false), Some(true)][n % 3],
+        |o, n| o.thick_bridges = [None, Some(true)][n % 2],
+        |o, n| o.bridge_flow_permille = [None, Some(700), Some(1200)][n % 3],
     ]
 };
 

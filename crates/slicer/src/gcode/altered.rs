@@ -320,6 +320,42 @@ fn the_checks_demand_the_printers_own_lines_in_any_order() {
     }
 }
 
+/// Paths that fit each other but not what the settings make bridges of.
+#[test]
+fn the_checks_find_bridges_of_other_settings() {
+    let mut plate = mesh::Plate::new([256.; 2]);
+    let id = plate.add("table", prints::table()).unwrap();
+    plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[100., 100.]);
+    let mut print = Print::of(plate, false);
+    let of = |plan: &mut Plan, permille, thick| {
+        let own = &mut plan.branches[0].overrides;
+        (own.bridge_flow_permille, own.thick_bridges) = (Some(permille), Some(thick));
+    };
+    type Edit = fn(&mut crate::Planning);
+    let edits: [(u32, bool, Edit); 5] = [
+        (1000, false, |_| {}),
+        (1000, true, |p| p.bridges.thick_external = true),
+        (700, false, |p| p.bridges.flow_permille = 700),
+        (400, false, |p| p.bridges.flow_permille = 400),
+        (1300, false, |p| p.bridges.flow_permille = 1300),
+    ];
+    for (made, thick, edit) in edits {
+        print.edit = edit;
+        assert_eq!(print.errors(print.plan()), [""; 0], "{made} {thick}");
+        for (permille, also_thick, _) in edits.into_iter().filter(|e| (e.0, e.1) != (made, thick)) {
+            let mut plan = print.plan();
+            of(&mut plan, permille, also_thick);
+            let errors = print.errors(plan);
+            let known = |e: &String| {
+                e == "Bridge is not as wide as its settings say"
+                    || e == "Material differs from the width and height of its path"
+            };
+            let what = format!("{made} {thick} in place of {permille} {also_thick}: {errors:?}");
+            assert!(!errors.is_empty() && errors.iter().all(known), "{what}");
+        }
+    }
+}
+
 /// Each label has to be there once, around all that belongs to its object and nothing else.
 #[test]
 fn the_checks_find_wrong_labels() {

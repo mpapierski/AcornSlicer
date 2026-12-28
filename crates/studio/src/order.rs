@@ -2,7 +2,7 @@
 //! The order in which a layer is printed: Bambu Studio v02.09.02.62, src/libslic3r/GCode.cpp
 //! (`process_layer()`, `extrude_perimeters()`, `extrude_infill()`, `extrude_loop()` and
 //! `Wipe::wipe()`; Prusa Research, Bambu Lab and contributors).
-use crate::extrusion::{Collection, Entity, Loop, Path, chained};
+use crate::extrusion::{Collection, Entity, Loop, Path, Role, chained};
 use crate::scale;
 use crate::speed::WallSpeeds;
 use clipper6::sort::std_sort;
@@ -65,8 +65,16 @@ pub struct Loops<'a> {
     pub gap: f64,
     /// `smooth_speed_discontinuity_area`
     pub smooth: Option<&'a WallSpeeds>,
-    /// `path_touches_bed()`
+    /// `path_touches_bed()`, on the first layer.
     pub on_bed: bool,
+    /// The same for walls over air, which can be thicker than their layer.
+    pub bridges_on_bed: bool,
+}
+
+impl Loops<'_> {
+    fn on_bed(&self, path: &Path) -> bool {
+        self.on_bed || (self.bridges_on_bed && path.role == Role::OverhangPerimeter)
+    }
 }
 
 /// The walls and fills that start on one island.
@@ -174,7 +182,7 @@ fn print(
             let wall = l.paths.first().is_some_and(|path| path.role.is_perimeter());
             let paths = l.clipped(loops.gap);
             let paths = match loops.smooth {
-                Some(speeds) if wall => speeds.smooth(paths, loops.on_bed),
+                Some(speeds) if wall => speeds.smooth(paths, |path| loops.on_bed(path)),
                 _ => paths,
             };
             (paths, Some(length))

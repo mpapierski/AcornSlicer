@@ -52,8 +52,8 @@ pub struct Path {
     pub no_extrusion: bool,
     /// `cfFloatingVerticalShell`: hangs over sparse infill.
     pub floating: bool,
-    /// Whether it is a bridge as thick as the nozzle, with a round section.
-    pub round: bool,
+    /// Whether it is a bridge over sparse infill, where those over air can have another flow.
+    pub over_infill: bool,
     /// Whether it may be printed from its end on.
     pub can_reverse: bool,
     /// In mm/s where `speed` has eased a jump, or zero.
@@ -73,13 +73,13 @@ impl Hash for Path {
             overhang_degree,
             no_extrusion,
             floating,
-            round,
+            over_infill,
             can_reverse,
             smooth_speed,
             ref fitting,
         } = *self;
         (polyline, role, fitting).hash(h);
-        [no_extrusion, floating, round, can_reverse].hash(h);
+        [no_extrusion, floating, over_infill, can_reverse].hash(h);
         [mm3_per_mm, overhang_degree, smooth_speed].map(f64::to_bits).hash(h);
         [width, height].map(f32::to_bits).hash(h);
     }
@@ -96,7 +96,7 @@ impl Path {
             overhang_degree: 0.,
             no_extrusion: false,
             floating: false,
-            round: false,
+            over_infill: false,
             can_reverse: true,
             smooth_speed: 0.,
             fitting: Vec::new(),

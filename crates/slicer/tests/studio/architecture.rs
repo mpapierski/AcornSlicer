@@ -402,12 +402,14 @@ fn edit_every_setting(edits: &[(OptionKey, f32)]) {
 fn edit_every_setting_of(start: PrintOptions) {
     let (engine, plate) = (Slicer::default(), leaning());
     let first = slice(&engine, &plate, &start);
-    // Studio's algorithms have one choice for these.
-    let fixed = [OptionKey::InfillConnectionLength, OptionKey::BridgeAngle, OptionKey::BridgeFlow];
-    for key in OptionKey::ALL.into_iter().filter(|key| !fixed.contains(key)) {
+    // Studio's algorithms have one choice for this.
+    let fixed = OptionKey::InfillConnectionLength;
+    for key in OptionKey::ALL.into_iter().filter(|&key| key != fixed) {
         let mut edited = start;
         let value = key.get(&edited);
-        let other = if value == 0. { 1. } else if value == 1. { 0. } else { value * 0.6 };
+        // Bridges have to be made of something.
+        let off = if key == OptionKey::BridgeFlow { 0.8 } else { 0. };
+        let other = if value == 0. { 1. } else if value == 1. { off } else { value * 0.6 };
         key.set(&mut edited, other);
         assert_ne!(key.get(&edited), value, "{key:?}");
         let warm = slice(&engine, &plate, &edited);
@@ -425,6 +427,12 @@ fn an_edit_of_any_setting_equals_a_cold_slice() {
 #[test]
 fn an_edit_of_a_hollow_part_equals_a_cold_slice() {
     edit_every_setting(&[(OptionKey::Infill, 0.)]);
+}
+
+#[test]
+fn an_edit_of_thick_bridges_equals_a_cold_slice() {
+    use OptionKey::{BridgeAngle, BridgeFlow, ThickBridges};
+    edit_every_setting(&[(ThickBridges, 1.), (BridgeFlow, 0.9), (BridgeAngle, 30.)]);
 }
 
 #[test]

@@ -1291,7 +1291,7 @@ impl Plan {
             .flow_geometry
             .zip(&body)
             .zip(&self.overhangs)
-            .then(flow::Audit::new(&self.planning, self.studio.is_some()));
+            .then(flow::Audit::new(&self.planning, self.studio.is_some(), &self.branches));
         use crate::OptionKey::*;
         let travel = self.transfer_policy.as_ref().map(|t| {
             let native = t.grounds.is_some();
@@ -1352,6 +1352,9 @@ impl Plan {
         }
         self.reads
             .deposition(&flow.node, self.planning.bridges, flow_inputs);
+        if self.branches.iter().any(crate::Branch::is_native) {
+            self.reads.also(&flow.node, &[BridgeFlow, ThickBridges, SolidWidth, InnerWidth]);
+        }
         let words = self.gcode.zip(&parse).then(controller::Observe);
         let controller = controller::attach(&self, &words);
         if let Some(port) = &controller {

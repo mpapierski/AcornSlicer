@@ -125,8 +125,8 @@ fn path(value: &Value) -> Path {
     let floating = value["customize_flag"].as_u64().unwrap() == 2;
     let (overhang_degree, smooth_speed) = (number("overhang_degree"), number("smooth_speed"));
     // The dump does not say it: only bridges over infill are as high as the nozzle is wide.
-    let round = path.role == Role::BridgeInfill && height == NOZZLE;
-    Path { overhang_degree, no_extrusion, floating, round, smooth_speed, fitting, ..path }
+    let over_infill = path.role == Role::BridgeInfill && height == NOZZLE;
+    Path { overhang_degree, no_extrusion, floating, over_infill, smooth_speed, fitting, ..path }
 }
 
 fn fit(value: &Value) -> arcs::Fit {
@@ -189,7 +189,7 @@ fn describe(entities: &[Entity], at: &str, out: &mut Vec<String>) {
     let path = |p: &Path| {
         let points: Vec<_> = p.polyline.points.iter().map(|p| (p.x, p.y)).collect();
         let Path { role, width, height, mm3_per_mm, overhang_degree, floating, fitting, .. } = p;
-        let (speed, flags) = (p.smooth_speed, [p.no_extrusion, p.round, p.can_reverse]);
+        let (speed, flags) = (p.smooth_speed, [p.no_extrusion, p.over_infill, p.can_reverse]);
         format!("{role:?} {floating} {width} {height} {mm3_per_mm} {overhang_degree} {speed} {flags:?} {points:?} {fitting:?}")
     };
     for (i, entity) in entities.iter().enumerate() {
@@ -235,11 +235,7 @@ fn check_walls(dump: &Dump, report: &mut Report) {
         let flow = |width| Flow::new(width, height, NOZZLE);
         let first = layer == 0;
         let width = |w| flow(if first { 0.5 } else { w });
-        let flows = walls::Flows {
-            external: width(0.42),
-            inner: width(0.45),
-            overhang: width(0.45),
-        };
+        let flows = walls::Flows { external: width(0.42), inner: width(0.45) };
         let near = |l| islands.get(&l).map(Vec::as_slice);
         let (lower, upper) = (near(layer - 1), near(layer + 1));
         let external = walls::external(&slices, width(0.42), None, WALLS.resolution, WALLS.arcs);
@@ -452,7 +448,7 @@ fn check_surfaces(dump: &Dump, report: &mut Report) {
                 inner: flow(i, 0.45),
                 solid: flow(i, 0.42),
             };
-            let ours = external::process(surfaces, &flows, 2);
+            let ours = external::process(surfaces, &flows, 2, None);
             let ours = external::fill_small_areas(&ours, &surfaces::small_areas(&ours, 15.));
             check(report, "process_external_surfaces", i, &ours, &theirs[i]);
         }
@@ -561,7 +557,8 @@ fn heights(dump: &Dump) -> Vec<f32> {
 fn fill_flows(layer: usize, height: f32) -> Flows {
     let flow = |width| Flow::new(if layer == 0 { 0.5 } else { width }, height, NOZZLE);
     let sparse_spacing = Flow::new(0.45, 0.2, NOZZLE).spacing;
-    Flows { sparse: flow(0.45), solid: flow(0.42), top: flow(0.42), sparse_spacing }
+    let (solid, internal_bridge) = (flow(0.42), Flow::bridging(NOZZLE, NOZZLE));
+    Flows { sparse: flow(0.45), solid, top: solid, bridge: solid, internal_bridge, sparse_spacing }
 }
 
 /// The groups of areas from the surfaces that Studio had.
@@ -636,7 +633,7 @@ fn check_fills(dump: &Dump, report: &mut Report) {
             if !report.wants("fills") && !report.wants(step) {
                 continue;
             }
-            for ours in fill::fill(group, &below, &phase(layer as usize)) {
+            for ours in fill::fill(group, &below, &phase(layer as usize)).unwrap() {
                 let same = theirs.contains(&ours);
                 if !same {
                     // The closest one of theirs.
@@ -694,7 +691,8 @@ const SPEEDS: Speeds = Speeds {
 /// Every path in the order of printing, over the whole print, with the walls and fills that
 /// Studio had.
 fn check_order(dump: &Dump, report: &mut Report, seams: &[Seams]) {
-    let loops = |on_bed| Loops { clockwise: false, gap: 40000. * 0.15, smooth: Some(&SPEEDS.walls), on_bed };
+    let (gap, smooth) = (40000. * 0.15, Some(&SPEEDS.walls));
+    let loops = |on_bed| Loops { clockwise: false, gap, smooth, on_bed, bridges_on_bed: on_bed };
     let shift = polygon(&serde_json::json!([dump.at("object", "object", -1).unwrap()["shift"]]));
     let mut head = Head::new(Point::default());
     let mut brim = Vec::new();

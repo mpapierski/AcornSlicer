@@ -11,6 +11,7 @@ pub enum OptionGroup {
     Bed,
     Quality,
     Strength,
+    Bridges,
     Filament,
     Speed,
     FeatureAcceleration,
@@ -32,6 +33,7 @@ impl OptionGroup {
             OptionGroup::Clearance => "Sequential clearance",
             OptionGroup::Quality => "Layer heights and widths",
             OptionGroup::Strength => "Walls, skins and infill",
+            OptionGroup::Bridges => "Bridges",
             OptionGroup::Filament => "Filament and flow",
             OptionGroup::Speed => "Move speeds",
             OptionGroup::FeatureAcceleration => "Feature acceleration",
@@ -157,8 +159,9 @@ impl OptionEditor for OptionKey {
             Self::ThinWalls => field("Detect thin walls (0 = off)", "", 1., 0., 1., 0),
             Self::OverhangWalls => field("Detect overhang walls (0 = off)", "", 1., 0., 1., 0),
             Self::InfillSpeed => field("Sparse infill", "mm/s", 5.0, 1.0, 1000.0, 0),
-            Self::BridgeAngle => field("Bridge angle (0 = auto)", "°", 1., 0., 180., 0),
+            Self::BridgeAngle => field("Bridge angle (0 = auto)", "°", 1., 0., 360., 0),
             Self::BridgeFlow => field("Bridge flow", "×", 0.01, 0.1, 2., 3),
+            Self::ThickBridges => field("Thick bridges (0 = off)", "", 1., 0., 1., 0),
             Self::BridgeSpeed => field("Bridges", "mm/s", 5., 1., 500., 0),
             Self::OverhangWallSpeed => field("Unsupported walls (0 = off)", "mm/s", 1., 0., 500., 0),
             Self::OverhangQuarter => field("Overhang 25% (0 = normal)", "mm/s", 1., 0., 500., 0),
@@ -271,8 +274,6 @@ impl OptionEditor for OptionKey {
             | OptionKey::TopLayers
             | OptionKey::BottomLayers => OptionGroup::Strength,
             Self::InfillOverlap
-            | Self::BridgeAngle
-            | Self::BridgeFlow
             | Self::ElephantFoot
             | Self::AutoBrim
             | Self::BrimGap
@@ -289,6 +290,7 @@ impl OptionEditor for OptionKey {
             | Self::FirstWidth
             | OptionKey::LayerHeight
             | OptionKey::FirstLayerHeight => OptionGroup::Quality,
+            Self::BridgeAngle | Self::BridgeFlow | Self::ThickBridges => OptionGroup::Bridges,
             OptionKey::BedWidth | OptionKey::BedDepth | Self::BuildHeight => OptionGroup::Bed,
             Self::MaxX | Self::MaxY | Self::MaxZ => OptionGroup::Velocity,
             Self::DefaultAccel

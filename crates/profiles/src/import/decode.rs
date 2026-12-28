@@ -883,6 +883,7 @@ impl Reader<'_> {
             (SingleFirstWall, "only_one_wall_first_layer"),
             (BridgeAngle, "bridge_angle"),
             (BridgeFlow, "bridge_flow"),
+            (ThickBridges, "thick_bridges"),
             (SkinSpeed, "internal_solid_infill_speed"),
             (TopSpeed, "top_surface_speed"),
             (VerticalShellSpeed, "vertical_shell_speed"),
@@ -1083,14 +1084,10 @@ impl Reader<'_> {
             }
         }
         p.bridges.flow_permille = self.positive("bridge_flow", 0, 1000., 1000)?;
-        p.bridges.angle_degrees = self
-            .number("bridge_angle", 0, 1.)?
-            .unwrap_or(0)
-            .try_into()
-            .map_err(|_| "Invalid bridge angle")?;
-        if p.bridges.angle_degrees > 180 {
-            return Err("Invalid bridge angle".into());
-        }
+        p.bridges.angle_degrees = match self.number("bridge_angle", 0, 1.)?.unwrap_or(0) {
+            degrees @ 0..=360 => degrees as u16,
+            degrees => return Err(format!("Invalid bridge_angle · {degrees}")),
+        };
         p.bridges.thick_external = self.flag("thick_bridges").unwrap_or(false);
         p.elephant_foot_um = self.number("elefant_foot_compensation", 0, 1000.)?.unwrap_or(0);
         p.brim.gap_um = self.number("brim_object_gap", 0, 1000.)?.unwrap_or(0);

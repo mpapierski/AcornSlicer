@@ -467,6 +467,7 @@ impl Registry {
                 }
                 BridgeFlow
                 | BridgeAngle
+                | ThickBridges
                 | BridgeSpeed
                 | OverhangWallSpeed
                 | OverhangQuarter

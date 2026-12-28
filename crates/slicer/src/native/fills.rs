@@ -29,6 +29,8 @@ pub(super) struct Fillers {
     monotonic_bottom: bool,
     monotonic_sub_top: bool,
     pub narrow: bool,
+    /// Whether it matters what bridges are made of.
+    pub bridges: bool,
 }
 
 /// Sparse infill of a layer.
@@ -58,6 +60,10 @@ pub(super) struct Filling {
     sparse: Option<Sparse>,
     solid: Option<Flow>,
     top: Option<Flow>,
+    /// Over air. On the first layer bridges are solid infill.
+    bridge: Option<Flow>,
+    /// Over sparse infill.
+    internal_bridge: Option<Flow>,
     /// Bridges only tell whether it is monotonic.
     top_pattern: TopPattern,
     monotonic_bottom: bool,
@@ -79,32 +85,38 @@ impl Fillers {
             monotonic_bottom: surfaces.monotonic_bottom,
             monotonic_sub_top: surfaces.monotonic_sub_top,
             narrow: planning.detect_narrow_internal_solid_infill,
+            bridges: true,
         }
     }
 
     fn filling(&self, surfaces: &Surfaces, line: &Line, w: &Widths) -> Filling {
-        let any = |test: fn(Kind) -> bool| surfaces.0.iter().any(|s| test(s.kind));
+        let any = |test: &dyn Fn(Kind) -> bool| surfaces.0.iter().any(|s| test(s.kind));
         let sparse = || Sparse {
             density: self.density,
             pattern: self.pattern,
             flow: w.flow(LineRole::Sparse, line),
             usual: w.flow(LineRole::Sparse, &Line { first: false, height: mm(self.normal_um) }),
         };
-        let top = any(|kind| kind == Kind::Top);
-        let bridge = any(|kind| matches!(kind, Kind::BottomBridge | Kind::InternalBridge));
+        let top = any(&|kind| kind == Kind::Top);
+        let is_bridge = |kind| matches!(kind, Kind::BottomBridge | Kind::InternalBridge);
+        let bridge = any(&is_bridge);
+        let solid = any(&|kind| kind.is_solid() && kind != Kind::Top && !is_bridge(kind));
+        let flying = self.bridges && !line.first;
         let monotonic = self.top == TopPattern::Monotonic;
         Filling {
             // Without infill nothing gets lines there.
-            sparse: (self.density > Density::NONE && any(|kind| !kind.is_solid())).then(sparse),
-            solid: any(|kind| kind.is_solid() && kind != Kind::Top)
-                .then(|| w.flow(LineRole::Solid, line)),
+            sparse: (self.density > Density::NONE && any(&|kind| !kind.is_solid())).then(sparse),
+            solid: (solid || (bridge && line.first)).then(|| w.flow(LineRole::Solid, line)),
             top: top.then(|| w.flow(LineRole::Top, line)),
+            bridge: (flying && any(&|kind| kind == Kind::BottomBridge))
+                .then(|| w.bridge(LineRole::Solid, line)),
+            internal_bridge: (flying && any(&|kind| kind == Kind::InternalBridge)).then(|| w.thick()),
             top_pattern: if top || (bridge && monotonic) { self.top } else { TopPattern::default() },
             monotonic_bottom: self.monotonic_bottom
-                && any(|kind| matches!(kind, Kind::Bottom | Kind::BottomBridge)),
-            monotonic_sub_top: self.monotonic_sub_top && any(|kind| kind == Kind::SubTop),
+                && any(&|kind| matches!(kind, Kind::Bottom | Kind::BottomBridge)),
+            monotonic_sub_top: self.monotonic_sub_top && any(&|kind| kind == Kind::SubTop),
             narrow: self.narrow
-                && any(|kind| matches!(kind, Kind::InternalSolid | Kind::SubTop)),
+                && any(&|kind| matches!(kind, Kind::InternalSolid | Kind::SubTop)),
         }
     }
 
@@ -185,6 +197,9 @@ impl Fillers {
         use OptionKey::*;
         reads.lines(node, shape, |first| {
             let mut keys = vec![Infill, MonotonicTop, MonotonicBottom, MonotonicSubTop];
+            if self.bridges && !first {
+                keys.extend([BridgeFlow, ThickBridges]);
+            }
             if self.has_pattern() {
                 keys.push(OptionKey::SparsePattern);
             }
@@ -227,9 +242,10 @@ impl Filling {
     /// Studio's names for the lines and patterns; None without anything to fill.
     pub fn lines(&self) -> Result<Option<(Flows, Choice)>> {
         let sparse = self.sparse.map(|sparse| sparse.flow);
-        super::printable([self.solid, self.top, sparse].into_iter().flatten())?;
+        let all = [self.solid, self.top, sparse, self.bridge, self.internal_bridge];
+        super::printable(all.into_iter().flatten())?;
         // An area that the layer does not have needs lines only to complete the table.
-        let Some(any) = self.solid.or(self.top).or(sparse) else { return Ok(None) };
+        let Some(any) = all.into_iter().flatten().next() else { return Ok(None) };
         let pattern = SparsePattern::default();
         let sparse = self.sparse.unwrap_or(Sparse { density: Density::NONE, pattern, flow: any, usual: any });
         let solid = self.solid.unwrap_or(any);
@@ -238,6 +254,8 @@ impl Filling {
             sparse: sparse.flow,
             solid,
             top: self.top.unwrap_or(any),
+            bridge: self.bridge.unwrap_or(any),
+            internal_bridge: self.internal_bridge.unwrap_or(any),
             sparse_spacing: sparse.usual.spacing,
         };
         let choice = Choice {
@@ -273,6 +291,7 @@ impl Stage for GroupFills {
     type Input = (Artifact<(Artifact<Near>, Artifact<Inside>)>, Artifact<Filling>);
     type Output = Groups;
     const NAME: &'static str = "Fill groups";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         format!("Areas with the same lines · {}", self.0.0)
     }
@@ -358,12 +377,15 @@ impl Stage for Fill {
             let sparse = sparse.or(own.0.first());
             sparse.map_or_else(Below::default, |sparse| Below::new(surfaces, &lines, &sparse.flow, *mark))
         });
-        let fills = own.0.iter().flat_map(|g| fill::fill(g, &below, phase));
         let collection = |entity| match entity {
             Entity::Collection(c) => c,
             _ => unreachable!("a fill is a collection"),
         };
-        let mut out: Vec<_> = fills.map(collection).collect();
+        let mut out = Vec::new();
+        for group in &own.0 {
+            let fills = fill::fill(group, &below, phase).map_err(|narrow| narrow.to_string())?;
+            out.extend(fills.into_iter().map(collection));
+        }
         out.extend_from_slice(&gaps.0);
         Ok(Collections(out))
     }
@@ -403,7 +425,8 @@ impl FillBranch {
             near.at(-1).map(of)
         });
         let near = surfaces.fill.zip(&below);
-        let told = format!("{} · narrow fill {}", fillers.describe(), on(fillers.narrow));
+        let (lines, narrow) = (fillers.describe(), on(fillers.narrow));
+        let told = format!("{lines} · narrow fill {narrow} · {}", widths.describe_bridges());
         let groups = near.zip(&walls.inside).zip(&filling).map(GroupFills(Told(told)));
         fillers.bind(&groups.node, widths, planning.bead_shape, reads);
         reads.switches(&groups.node, &[Switch::NarrowFill]);

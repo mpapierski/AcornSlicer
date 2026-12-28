@@ -133,8 +133,9 @@ impl WallSpeeds {
     }
 
     /// `smooth_speed_discontinuity_area()`: cuts the paths of a loop where the speed has to
-    /// change by more than a step, into parts whose `smooth_speed` rises gradually.
-    pub fn smooth(&self, paths: Vec<Path>, on_bed: bool) -> Vec<Path> {
+    /// change by more than a step, into parts whose `smooth_speed` rises gradually. `on_bed` is
+    /// `path_touches_bed()`.
+    pub fn smooth(&self, paths: Vec<Path>, on_bed: impl Fn(&Path) -> bool) -> Vec<Path> {
         if paths.len() <= 1 || self.smoothing == 0. {
             return paths;
         }
@@ -142,7 +143,7 @@ impl WallSpeeds {
     }
 
     /// `merge_same_speed_paths()`
-    fn merged(&self, paths: Vec<Path>, on_bed: bool) -> Vec<Vec<Path>> {
+    fn merged(&self, paths: Vec<Path>, on_bed: impl Fn(&Path) -> bool) -> Vec<Vec<Path>> {
         let alike = |a: &Path, b: &Path| {
             a.role != Role::OverhangPerimeter
                 && (a.role, a.mm3_per_mm, a.width, a.height, a.no_extrusion, a.smooth_speed)
@@ -150,7 +151,7 @@ impl WallSpeeds {
         };
         let mut out: Vec<Vec<Path>> = Vec::new();
         for mut path in paths {
-            path.smooth_speed = self.of(&path, on_bed);
+            path.smooth_speed = self.of(&path, on_bed(&path));
             match out.last_mut() {
                 Some(group) if alike(&group[group.len() - 1], &path) => group.push(path),
                 _ => out.push(vec![path]),
@@ -423,5 +424,26 @@ mod tests {
         assert_eq!(limited.printed(&outer, true, Some(0.)), 40.);
         assert_eq!(speeds(60., 0.).printed(&outer, false, Some(0.)), 60.);
         assert_eq!(speeds(0., 1.).printed(&outer, false, Some(0.)), 200., "no limit");
+    }
+
+    #[test]
+    fn a_wall_speeds_up_from_a_bridge_that_touches_the_bed() {
+        let walls = WallSpeeds { smoothing: 150., ..speeds(0., 0.).walls };
+        let line = |role, from: f64, to: f64| {
+            let points = [from, to].map(|x| Point { x: scale(x) as i32, y: 0 }).to_vec();
+            Path { polyline: Polyline { points }, ..path(role) }
+        };
+        let after = |on_bed: bool| {
+            let bridge = Path { overhang_degree: 5., ..line(Role::OverhangPerimeter, 0., 5.) };
+            let paths = vec![bridge, line(Role::ExternalPerimeter, 5., 25.)];
+            let paths = walls.smooth(paths, |path| on_bed && path.role == Role::OverhangPerimeter);
+            assert!(paths.windows(2).all(|p| p[0].smooth_speed <= p[1].smooth_speed));
+            assert_eq!(paths[paths.len() - 1].smooth_speed, 200.);
+            [paths[0].smooth_speed, paths[1].smooth_speed]
+        };
+        let [bridge, wall] = after(false);
+        assert!(bridge == 10. && (60. ..70.).contains(&wall), "{bridge} {wall}");
+        let [bridge, wall] = after(true);
+        assert!(bridge == 40. && (120. ..130.).contains(&wall), "{bridge} {wall}");
     }
 }
