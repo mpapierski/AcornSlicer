@@ -1,6 +1,11 @@
 //! Cross-check the replayed motion directly against geometric paths and
 //! material settings. This branch deliberately bypasses Commands, Deposition
 //! and FilamentMapping so a shared error in those stages remains visible.
+//!
+//! Studio's strands have volumes of their own, which Deposition reads as well. So they are
+//! not trusted either: the cross-section has to be that of the width and height, the volume
+//! that of the cross-section along the replayed lines and arcs, and the E of the text that of
+//! the volume.
 use super::{Checks, Issue, SampleKind, Severity, body::Body};
 use crate::{BeadShape, ExtrusionSettings, MoveKind, Planning, Speed};
 use pipeline::{Artifact, Result, Stage};
@@ -15,7 +20,7 @@ pub struct FlowAudit {
     pub max_error_pm: u64,
     /// Maximum geometric demand, in millionths of a cubic mm/s.
     pub peak_flow_micros: u64,
-    /// Maximum implied by six-decimal E after rounding.
+    /// Maximum that the text of E and of the ways proves, whatever was rounded.
     pub peak_encoded_flow_micros: u64,
     pub issues: Vec<Issue>,
 }
@@ -28,6 +33,30 @@ struct WallLimits {
     unsupported: Speed,
     bridge: Speed,
 }
+
+/// What the text rounds, in millimetres: the ends of a line to a micrometre, and E.
+const LINE_ROUNDING: f64 = 2e-3;
+const E_ROUNDING: f64 = 0.5001e-5;
+/// An arc has a rounded centre as well, around which it can turn once.
+const ARC_ROUNDING: f64 = 1e-2;
+/// `DEFAULT_ARC_LENGTH_PERCENT_TOLERANCE`: how much longer or shorter an arc is than its points.
+const ARC_SHARE: f64 = 0.05;
+
+/// A line of the text in Studio's order. Only the end of an arc is rounded, not each part.
+#[derive(Default)]
+struct Written {
+    length: f64,
+    /// In millimetres of filament.
+    e: f64,
+    /// What the paths say, in mm³.
+    volume: f64,
+    /// Their cross-section along the text.
+    bead: f64,
+    thickest: f64,
+    /// What rounding can make of the length.
+    slack: f64,
+}
+
 #[derive(Hash)]
 pub(super) struct Audit {
     shape: BeadShape,
@@ -38,10 +67,13 @@ pub(super) struct Audit {
     coordinated_wipe: bool,
     max_flow_milli: u32,
     wall_limits: Option<WallLimits>,
+    /// How far the parts of arcs can be from them, in micrometres, if they are lines in the text.
+    bends_um: Option<u32>,
 }
 
-impl From<&Planning> for Audit {
-    fn from(p: &Planning) -> Self {
+impl Audit {
+    /// With `native`, the strands are Studio's, and with `arcs` the text has its arcs.
+    pub(super) fn new(p: &Planning, native: bool, arcs: bool) -> Self {
         Self {
             shape: p.bead_shape,
             coordinated_wipe: p.coordinated_wipe(),
@@ -60,9 +92,15 @@ impl From<&Planning> for Audit {
                     bridge: v.bridge_mm_s,
                 }
             }),
+            bends_um: (native && !arcs).then(|| super::body::fit_um(p.wall_resolution.max_deviation_um)),
         }
     }
 }
+
+const E_VELOCITY: &str = "Replayed extrusion exceeds E velocity limit";
+const WRONG_VOLUME: &str = "Volume differs from the length and cross-section of its path";
+const WRONG_E: &str = "Cumulative E differs from geometric bead volume";
+const FLOW: &str = "Replayed move exceeds the volumetric flow limit";
 
 impl Stage for Audit {
     type Input = (
@@ -71,7 +109,7 @@ impl Stage for Audit {
     );
     type Output = FlowAudit;
     const NAME: &'static str = "Check flow";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
 
     fn settings(&self) -> String {
         format!(
@@ -103,9 +141,7 @@ impl Stage for Audit {
             SampleKind::Still => !exact_paths,
             _ => false,
         });
-        // Lines of exact paths are rounded one by one, arcs after all of their moves.
-        let mut written = 0.;
-        let mut wanted = 0.;
+        let mut written = Written::default();
         let mut last = 0;
         let mut walls = overhangs.iter().copied().peekable();
         for (i, (from, m)) in paths.segments().enumerate() {
@@ -236,58 +272,71 @@ impl Stage for Audit {
             if exact.is_some_and(|strand| (strand.mm3_per_mm - area).abs() > 1e-3 * w.max(h)) {
                 errors.note(line, Severity::Error, "Material differs from the width and height of its path");
             }
-            // Studio limits the flow before the ratio of the filament. The length of an
-            // exact line is that before its ends were rounded.
-            let limited = exact.map_or(area * multiplier, |strand| strand.mm3_per_mm);
-            let volume = exact.map_or(area * distance, |strand| strand.volume_mm3) * multiplier;
-            // Each deposited E is rounded with a carried residual. Even
-            // after thousands of moves the total must stay within half a
-            // nanometre, allowing for floating-point evaluation order.
-            let encoded_volume = match exact {
-                Some(strand) => strand.mm3_per_mm * distance,
-                None => e_nm as f64 / 1e6 * filament_area,
+            let Some(strand) = exact else {
+                let flow = area * multiplier * speed;
+                let encoded = e_nm as f64 / 1e6 * filament_area * speed / distance;
+                if self.e_velocity.is_some_and(|cap| encoded / filament_area > f64::from(cap) + 1e-8) {
+                    errors.note(line, Severity::Error, E_VELOCITY);
+                }
+                // Each deposited E is rounded with a carried residual. Even
+                // after thousands of moves the total must stay within half a
+                // nanometre, allowing for floating-point evaluation order.
+                discrepancy += e_nm as f64 / 1e6 - area * distance * multiplier / filament_area;
+                audit.max_error_pm = audit.max_error_pm.max((discrepancy.abs() * 1e9).round() as u64);
+                if discrepancy.abs() > 0.5001e-6 {
+                    errors.note(line, Severity::Error, WRONG_E);
+                }
+                audit.peak_flow_micros = audit.peak_flow_micros.max((flow * 1e6).round() as u64);
+                audit.peak_encoded_flow_micros =
+                    audit.peak_encoded_flow_micros.max((encoded * 1e6).round() as u64);
+                if flow > max_flow + 1e-8 || encoded > max_flow + 1e-8 {
+                    errors.note(line, Severity::Error, FLOW);
+                }
+                continue;
             };
-            if self
-                .e_velocity
-                .is_some_and(|cap| encoded_volume / filament_area * speed / distance > f64::from(cap) + 1e-8)
-            {
-                errors.note(
-                    line,
-                    Severity::Error,
-                    "Replayed extrusion exceeds E velocity limit",
-                );
-            }
-            written += e_nm as f64 / 1e6;
-            wanted += volume / filament_area;
-            if exact.is_none() || !action.open {
-                discrepancy += std::mem::take(&mut written) - std::mem::take(&mut wanted);
-                let error_pm = (discrepancy.abs() * 1e9).round() as u64;
-                audit.max_error_pm = audit.max_error_pm.max(error_pm);
-                let quantum = if exact.is_some() { 1e-5 } else { 1e-6 };
-                if discrepancy.abs() > 0.5001 * quantum {
-                    errors.note(
-                        line,
-                        Severity::Error,
-                        "Cumulative E differs from geometric bead volume",
-                    );
-                }
-                if exact.is_some() {
-                    discrepancy = 0.;
-                }
-            }
-            let flow = limited * speed;
-            let encoded = encoded_volume * speed / distance;
+            // Studio limits the flow before the ratio of the filament, and leaves out a feed in
+            // the same whole mm/min as the last.
+            let flow = strand.mm3_per_mm * speed;
+            let slack = strand.mm3_per_mm / 60.;
             audit.peak_flow_micros = audit.peak_flow_micros.max((flow * 1e6).round() as u64);
+            if flow > max_flow + slack {
+                errors.note(line, Severity::Error, FLOW);
+            }
+            let length = action.along_nm.map_or(distance, |nm| nm as f64 / 1e6);
+            written.length += length;
+            written.e += e_nm as f64 / 1e6;
+            written.volume += strand.volume_mm3;
+            written.bead += strand.mm3_per_mm * length;
+            written.thickest = written.thickest.max(strand.mm3_per_mm);
+            written.slack = match (action.along_nm, self.bends_um) {
+                (Some(_), _) => ARC_ROUNDING,
+                (None, None) => LINE_ROUNDING,
+                // An arc is at most this much longer than a line that is twice as far from it as
+                // their points.
+                (None, Some(um)) => LINE_ROUNDING + PI * f64::from(2 * um) / 1000. + ARC_SHARE * length,
+            };
+            if action.open {
+                continue;
+            }
+            let Written { length, e, volume, bead, thickest, slack: rounded } = std::mem::take(&mut written);
+            if (volume - bead).abs() > thickest * rounded {
+                errors.note(line, Severity::Error, WRONG_VOLUME);
+            }
+            let error = (e - volume * multiplier / filament_area).abs();
+            audit.max_error_pm = audit.max_error_pm.max((error * 1e9).round() as u64);
+            if error > E_ROUNDING {
+                errors.note(line, Severity::Error, WRONG_E);
+            }
+            // What the filament moves at the least, since short lines are mostly rounding.
+            let filament = (e - E_ROUNDING).max(0.) * speed / (length + rounded);
+            let encoded = filament * filament_area;
             audit.peak_encoded_flow_micros =
                 audit.peak_encoded_flow_micros.max((encoded * 1e6).round() as u64);
-            // Studio leaves out a feed in the same whole mm/min as the last.
-            let slack = if exact.is_some() { limited / 60. } else { 1e-8 };
-            if flow > max_flow + slack || encoded > max_flow + slack {
-                errors.note(
-                    line,
-                    Severity::Error,
-                    "Replayed move exceeds the volumetric flow limit",
-                );
+            if self.e_velocity.is_some_and(|cap| filament > f64::from(cap) + 1e-8) {
+                errors.note(line, Severity::Error, E_VELOCITY);
+            }
+            if encoded > (max_flow + slack) * multiplier {
+                errors.note(line, Severity::Error, FLOW);
             }
         }
         if !sections.is_finished() {

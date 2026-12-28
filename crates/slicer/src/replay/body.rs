@@ -25,7 +25,15 @@ struct Block {
     line: usize,
     replayed: Artifact<Replayed>,
     /// The moves that the plan has for the arcs, with the index of their line.
-    arcs: Vec<(usize, Vec<Sample>)>,
+    arcs: Vec<(usize, Vec<Piece>)>,
+}
+
+/// A part of an arc.
+#[derive(Hash)]
+struct Piece {
+    sample: Sample,
+    /// How long it is along the arc.
+    along_nm: i64,
 }
 
 /// One move, or one change of the filament.
@@ -33,11 +41,18 @@ pub(super) struct Action<'a> {
     pub line: usize,
     pub from: Option<[i64; 3]>,
     pub sample: &'a Sample,
+    /// On an arc, how far the nozzle goes along it.
+    pub along_nm: Option<i64>,
     /// Whether the line goes on with the next move.
     pub open: bool,
 }
 
 type Listing = (Artifact<Gcode>, Artifact<Blocks<Replayed>>);
+
+/// How far the points of a path can be from an arc, with walls of this resolution.
+pub(super) fn fit_um(resolution_um: u32) -> u32 {
+    resolution_um.max(SPARSE_FIT_UM)
+}
 
 /// The points of a path are as far from the arcs through them as the resolution of the walls.
 pub(super) fn expand(
@@ -47,7 +62,7 @@ pub(super) fn expand(
     let (code, replayed) = &**listing;
     let mut line = 0;
     let (mut blocks, mut departure, mut features) = (Vec::new(), Vec::new(), Vec::new());
-    let tolerance_nm = f64::from(1000 * (resolution_um.max(SPARSE_FIT_UM) + ROUNDING_UM));
+    let tolerance_nm = f64::from(1000 * (fit_um(resolution_um) + ROUNDING_UM));
     let mut plan = Plan { print, next: 0, tolerance_nm };
     for block in replayed.iter() {
         let section = super::section(code, line);
@@ -95,7 +110,8 @@ impl Plan<'_> {
         arc: &Sample,
         [i, j]: [i64; 2],
         clockwise: bool,
-    ) -> Vec<Sample> {
+    ) -> Vec<Piece> {
+        let length = from.zip(arc.xyz_nm).map_or(0., |(from, end)| arc_nm(from, end, [i, j], clockwise));
         let points = from.and_then(|from| {
             let end = arc.xyz_nm?;
             self.follow(from, end, [i, j], clockwise).or_else(|| self.beside(from, end, [i, j]))
@@ -103,18 +119,22 @@ impl Plan<'_> {
         let points = points.unwrap_or_else(|| arc.xyz_nm.map(|end| (end, 1.)).into_iter().collect());
         self.next += points.len().max(1);
         let total = arc.delta_nm.unwrap_or(0) as f64;
-        let mut spent = 0;
-        let sample = |(xyz, share): ([i64; 3], f64)| {
-            let until = (total * share).round() as i64;
-            let delta = until - std::mem::replace(&mut spent, until);
-            Sample {
+        let (mut spent, mut gone) = (0, 0);
+        let part = |of: f64, share: f64, before: &mut i64| {
+            let until = (of * share).round() as i64;
+            until - std::mem::replace(before, until)
+        };
+        let piece = |(xyz, share): ([i64; 3], f64)| {
+            let delta = part(total, share, &mut spent);
+            let sample = Sample {
                 kind: if delta == 0 { SampleKind::Faint } else { SampleKind::Spatial },
                 xyz_nm: Some(xyz),
                 delta_nm: arc.delta_nm.map(|_| delta),
                 feed_milli: arc.feed_milli,
-            }
+            };
+            Piece { sample, along_nm: part(length, share, &mut gone) }
         };
-        points.into_iter().map(sample).collect()
+        points.into_iter().map(piece).collect()
     }
 
     /// The planned moves up to the end of an arc that is so small that it stays on the line,
@@ -194,6 +214,19 @@ impl Plan<'_> {
     }
 }
 
+/// How far the nozzle goes on an arc. One that ends where it starts is a circle.
+fn arc_nm(from: [i64; 3], end: [i64; 3], [i, j]: [i64; 2], clockwise: bool) -> f64 {
+    let about = |[x, y, _]: [i64; 3]| [(x - i) as f64, (y - j) as f64];
+    let ([x, y], [u, v]) = (about(from), about(end));
+    let turn = if from[..2] == end[..2] {
+        TAU
+    } else {
+        let turn = v.atan2(u) - y.atan2(x);
+        (if clockwise { -turn } else { turn }).rem_euclid(TAU)
+    };
+    x.hypot(y) * turn
+}
+
 impl Body {
     /// Whether a line belongs to a wall, by what the listing says before it.
     pub fn is_wall(&self, line: usize) -> bool {
@@ -214,21 +247,20 @@ impl Body {
             let samples = block.replayed.samples.iter().enumerate();
             samples.flat_map(move |(i, sample)| {
                 let line = block.line + i;
-                let moves = match arcs.next_if(|(k, _)| *k == i) {
-                    Some((_, moves)) => moves.as_slice(),
-                    None => sample.as_slice(),
-                };
-                let count = moves.len();
-                let actions: Vec<_> = moves
-                    .iter()
+                let arc = arcs.next_if(|(k, _)| *k == i).map(|(_, pieces)| pieces.as_slice());
+                let count = arc.map_or(1, <[_]>::len);
+                let pieces = arc.unwrap_or_default().iter().map(|p| (&p.sample, Some(p.along_nm)));
+                let straight = sample.iter().filter(|_| arc.is_none()).map(|sample| (sample, None));
+                let actions: Vec<_> = pieces
+                    .chain(straight)
                     .enumerate()
-                    .filter(|(_, s)| {
+                    .filter(|(_, (s, _))| {
                         use SampleKind::{Faint, Filament, Spatial, Still};
                         matches!(s.kind, Spatial | Faint | Still | Filament)
                     })
-                    .map(|(k, sample)| {
+                    .map(|(k, (sample, along_nm))| {
                         let from = std::mem::replace(&mut at, sample.xyz_nm);
-                        Action { line, from, sample, open: k + 1 < count }
+                        Action { line, from, sample, along_nm, open: k + 1 < count }
                     })
                     .collect();
                 actions

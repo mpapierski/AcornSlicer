@@ -1286,7 +1286,7 @@ impl Plan {
             .flow_geometry
             .zip(&body)
             .zip(&self.overhangs)
-            .then(flow::Audit::from(&self.planning));
+            .then(flow::Audit::new(&self.planning, self.studio.is_some(), written.is_some()));
         use crate::OptionKey::*;
         let travel = self.transfer_policy.as_ref().map(|t| {
             let starts = if t.native {
@@ -1324,6 +1324,9 @@ impl Plan {
             Diameter, Multiplier, MaxFlow, MaxX, MaxY, MaxZ, OverhangWallSpeed, RetractDistance,
             WipeDistance,
         ];
+        if self.studio.is_some() && written.is_none() {
+            flow_inputs.push(WallResolution);
+        }
         if self.planning.machine.speed.overhang_wall_mm_s.is_some() {
             flow_inputs.extend([
                 BridgeSpeed,

@@ -163,11 +163,13 @@ fn the_checks_find_one_wrong_line() {
 
     // An arc in place of one planned line, which any radius passes.
     let single = find(0, &|line| is_arc(line) && line.moves == 1);
-    check("The other way around", "Arc differs from planned curve", &|lines| {
-        let text = &mut lines[single].text;
-        let other = if text.starts_with("G2") { "G3" } else { "G2" };
-        text.replace_range(..2, other);
-    });
+    // That is a longer way as well, with too little filament.
+    let mut other = good.clone();
+    let text = &mut other[single].text;
+    let turn = if text.starts_with("G2") { "G3" } else { "G2" };
+    text.replace_range(..2, turn);
+    let volume = "Volume differs from the length and cross-section of its path";
+    assert_eq!(print.altered(&other), [volume, "Arc differs from planned curve"]);
     check("Another centre", "Arc differs from planned curve", &|lines| {
         lines[single].text = with_word(&lines[single].text, 'I', |i| i + 0.05);
     });
@@ -588,4 +590,53 @@ fn the_checks_know_what_a_path_without_length_is() {
     assert_eq!(lines[feature - 1].text, "G1 X137.28 Y119.928 F30000");
     lines[feature].text = "; FEATURE: Inner wall".into();
     assert_eq!(print.altered(&lines), ["Invalid retraction decision for original gap"]);
+}
+
+/// Studio's paths say how much they extrude, and the listing has it from them. Both can be wrong.
+#[test]
+fn the_checks_find_wrong_volumes() {
+    const VOLUME: &str = "Volume differs from the length and cross-section of its path";
+    const WRONG_E: &str = "Cumulative E differs from geometric bead volume";
+    const FAST: [&str; 2] =
+        ["Replayed extrusion exceeds E velocity limit", "Replayed move exceeds the volumetric flow limit"];
+    let print = Print::new();
+    let good = lines(&print.get(&print.plan().gcode));
+    let moves = &print.get(&print.plan().print).moves;
+    // A line whose paths say so many times their volume, with so many times its filament.
+    let checked = |line: usize, volume: f64, filament: f64| -> Vec<String> {
+        let first: usize = good[..line].iter().map(|line| line.moves).sum();
+        let first = moves[..first].iter().filter(|m| m.kind != crate::MoveKind::Travel).count();
+        let mut plan = print.plan();
+        let geometry = print.get(&plan.flow_geometry);
+        let Some(Fits::Exact(strands)) = &*geometry.1 else { panic!("no exact paths") };
+        let mut strands = strands.clone();
+        let paths = &mut strands[first..first + good[line].moves];
+        let own: f64 = paths.iter().map(|strand| strand.volume_mm3).sum();
+        paths.iter_mut().for_each(|strand| strand.volume_mm3 *= volume);
+        let changed = (geometry.0.clone(), Artifact::new(Some(Fits::Exact(strands))));
+        plan.flow_geometry = Port::source("Altered strands", Artifact::new(changed));
+        let mut lines = good.clone();
+        let (way, _) = good[line].text.rsplit_once(" E").unwrap();
+        let area = std::f64::consts::PI * (1.75_f64 / 2.).powi(2);
+        lines[line].text = format!("{way} E{:.5}", own * filament * 0.98 / area);
+        plan.gcode = Port::source("Altered listing", Artifact::new(listing(&lines)));
+        let flow = print.get(&plan.with_replay().replay.unwrap().flow);
+        assert!(flow.issues.iter().all(|issue| (issue.line, issue.count) == (line, 1)));
+        flow.issues.iter().map(|issue| issue.message.clone()).collect()
+    };
+    let filament = |line: &Line| line.text.rsplit_once(" E").and_then(|(_, e)| e.parse::<f64>().ok());
+    let long = |start: &str| {
+        let fits = |line: &Line| line.moves > 0 && line.text.starts_with(start) && filament(line) > Some(0.1);
+        good.iter().position(fits).unwrap()
+    };
+    let (straight, arc) = (long("G1 X"), long("G3 X"));
+    assert!(good[arc].moves > 1);
+    for line in [straight, arc] {
+        assert_eq!(checked(line, 1., 1.), [""; 0]);
+        // A hundredth less, in the listing alike or not.
+        assert_eq!(checked(line, 0.99, 0.99), [VOLUME]);
+        assert_eq!(checked(line, 0.99, 1.), [VOLUME, WRONG_E]);
+        assert_eq!(checked(line, 1., 0.99), [WRONG_E]);
+        assert_eq!(checked(line, 1., 30.), [WRONG_E, FAST[0], FAST[1]]);
+    }
 }
