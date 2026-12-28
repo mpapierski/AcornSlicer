@@ -860,6 +860,8 @@ fn the_checks_find_long_ways_without_a_retraction() {
     const THROUGH: &str = "No retraction on a long way through a wall";
     const BESIDE: &str = "No retraction on a long way beside a wall";
     const NOT_SET: &str = "No retraction on a long way, against the settings";
+    const LOST: &str = "Transfers do not fill the gaps of the plan";
+    const UNKNOWN: &str = "No retraction on a long way to an unknown path";
     let messages = |issues: &[crate::replay::Issue]| {
         let mut all: Vec<_> = issues.iter().map(|issue| issue.message.clone()).collect();
         all.sort_unstable();
@@ -901,6 +903,18 @@ fn the_checks_find_long_ways_without_a_retraction() {
         }
     }
     assert_eq!(messages(&bad.issues), [TO_WALL, BESIDE, FROM_WALL, OUTSIDE, THROUGH]);
+
+    // Nor if the plan does not say what its paths are.
+    for known in [0, 10, 500] {
+        let mut plan = far(print.strength);
+        let geometry = print.get(&plan.flow_geometry);
+        let Some(Fits::Exact(strands)) = &*geometry.1 else { panic!("no exact paths") };
+        assert!(strands.len() > known);
+        let first = Artifact::new(Some(Fits::Exact(strands[..known].to_vec())));
+        plan.flow_geometry = Port::source("Missing strands", Artifact::new((geometry.0.clone(), first)));
+        let found = messages(&travel(plan).issues);
+        assert!([LOST, UNKNOWN].iter().all(|issue| found.iter().any(|e| e == issue)), "{found:?}");
+    }
 
     // Without the setting, or without a sparse infill, none may.
     let mut plan = print.plan();

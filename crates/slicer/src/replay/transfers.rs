@@ -59,7 +59,7 @@ impl Stage for Audit {
     type Input = Pair<Moves, Pair<Vec<(Start, Role)>, Pair<Vec<Placement>, Vec<Artifact<Grounds>>>>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 18;
+    const VERSION: u32 = 19;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
@@ -372,7 +372,7 @@ impl Audit {
         let retract = choice == RetractionDecision::Retract;
         let budget = i64::from(self.retract.distance_um) * 1000;
         let near = |pulled: i64, wanted: i64| (pulled - wanted).abs() <= E_STEP_NM * 64;
-        let next = To::Deposit(gap.before_deposit);
+        let next = To::Deposit;
         let (mut pulled, mut legs) = (0, 0);
         let mut from = gap.from;
         let mut way = Way::new(gap.from);
@@ -518,6 +518,9 @@ impl Audit {
     ) -> Result<Option<&'static str>> {
         let ObservedGap { body, printed: Printed { plan, gaps, starts }, k, .. } = *observed;
         let after = gaps[k].before_deposit;
+        let (Some(&(start, role)), Some(deposit)) = (starts.get(after), plan.deposits.get(after)) else {
+            return Ok(Some("No retraction on a long way to an unknown path"));
+        };
         let named = |line, roles: &[Role]| {
             body.feature(line).map(|name| roles.iter().any(|role| role.name() == name))
         };
@@ -528,7 +531,7 @@ impl Audit {
             named(way.line, roles).unwrap_or(left.is_some_and(|role| roles.contains(&role)))
         };
         let leads = |roles: &[Role]| match next {
-            To::Deposit(i) => roles.contains(&starts[i].1),
+            To::Deposit => roles.contains(&role),
             To::Dot(line) => named(line, roles) == Some(true),
         };
         if leads(&[Role::Perimeter, Role::ExternalPerimeter, Role::OverhangPerimeter]) {
@@ -539,7 +542,7 @@ impl Audit {
         const ROW: [Role; 1] = [Role::TopSolidInfill];
         let rows = [after.checked_sub(1), Some(after)].into_iter().flatten().filter(|&i| starts[i].1 == ROW[0]);
         let reach = 3 * rows.map(|i| plan.deposits[i].width_um).max().unwrap_or(0) + 2;
-        let one = dots || starts[after].0 == Start::Jump;
+        let one = dots || start == Start::Jump;
         let linked = one && way.from[2] == to[2] && xy_um(way.from, to) <= reach as f64;
         if linked && leaves(&ROW) && leads(&ROW) {
             return Ok(None);
@@ -553,7 +556,7 @@ impl Audit {
         }
         let Some(beside_um) = self.beside_um else { return Ok(Some(NOT_SET)) };
         let owner = match next {
-            To::Deposit(i) => Some((plan.deposits[i].object, plan.deposits[i].layer)),
+            To::Deposit => Some((deposit.object, deposit.layer)),
             To::Dot(_) => None,
         };
         let units = |um: u32| f64::from(um) * UNITS_PER_UM;
@@ -681,10 +684,11 @@ impl Way {
     }
 }
 
-/// What a way leads to: a deposit, or a path that rounds to a point, with a line after it.
+/// What a way leads to: the deposit after its gap, or a path that rounds to a point, with a line
+/// after it.
 #[derive(Clone, Copy)]
 enum To {
-    Deposit(usize),
+    Deposit,
     Dot(usize),
 }
 
