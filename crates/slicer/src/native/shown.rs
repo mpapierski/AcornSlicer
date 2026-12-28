@@ -172,6 +172,10 @@ impl<T: Show> Show for Artifact<T> {
     }
 }
 
+fn nothing() -> Vec<Fact> {
+    vec![("Result", "Nothing on this layer".into())]
+}
+
 /// What a stage gave for a layer.
 pub struct StageResult<'a> {
     /// Of what the stage gave. Its drawing can show more, like the areas of a stage before it.
@@ -192,10 +196,7 @@ impl<'a> StageResult<'a> {
     pub fn facts(&self) -> Vec<Fact> {
         let mut out = Facts::default();
         self.shown.facts(&mut out);
-        if out.0.is_empty() {
-            out.say("Result", "Nothing on this layer");
-        }
-        out.0
+        if out.0.is_empty() { nothing() } else { out.0 }
     }
 
     /// Lines and areas in millimetres. This takes time on a layer with many points.
@@ -267,6 +268,12 @@ impl StageView {
     #[must_use]
     pub fn result<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
         self.results.at(run, layer)
+    }
+
+    /// About the result, also if there is none.
+    #[must_use]
+    pub fn facts(&self, run: &Run, layer: LayerId) -> Vec<Fact> {
+        self.result(run, layer).map_or_else(nothing, |result| result.facts())
     }
 
     /// Of the result, to compare it with that of another preview.

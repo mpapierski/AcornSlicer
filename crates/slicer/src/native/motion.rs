@@ -292,6 +292,8 @@ struct Ways {
 struct Way<'a> {
     before: &'a [Command],
     commands: &'a [Command],
+    /// The top of the layer, in micrometres.
+    top: i64,
     nozzle: [f64; 2],
 }
 
@@ -312,12 +314,21 @@ impl Results for Ways {
         let number = run.output(&self.script)?.number(layer)?;
         let commands = &layers[number].commands;
         let before = number.checked_sub(1).map_or(&[][..], |before| &layers[before].commands);
+        let top = micrometres(layers[number].print_z());
         let nozzle = self.nozzle.map(|um| um as f64 / 1000.);
-        Some(StageResult::new(commands.fingerprint(), Way { before, commands, nozzle }))
+        Some(StageResult::new(commands.fingerprint(), Way { before, commands, top, nozzle }))
     }
 }
 
 impl Way<'_> {
+    /// Without the way to the first path of the print, which starts wherever the printer's own
+    /// lines end. The plan leaves it out as well.
+    fn known(&self) -> &[Command] {
+        let is_path = |c: &Command| matches!(c, Command::Line { .. } | Command::Arc { .. });
+        let start = if self.before.is_empty() { self.commands.iter().position(is_path) } else { Some(0) };
+        start.map_or(&[], |start| &self.commands[start..])
+    }
+
     fn legs(&self, mut act: impl FnMut(Leg)) {
         let to = |command: &Command| match *command {
             Command::Travel { to: [x, y, _], .. } => Some([x, y]),
@@ -330,12 +341,14 @@ impl Way<'_> {
         };
         let place = |[x, y]: [f64; 2]| [x + self.nozzle[0], y + self.nozzle[1]];
         let mut at = self.before.iter().rev().find_map(to).map(place);
-        let mut z = self.before.iter().rev().find_map(height);
-        let (mut wipes, mut back) = (false, false);
-        for command in self.commands {
+        let (mut wipes, mut back, mut above) = (false, false, false);
+        for command in self.known() {
             let next = to(command).map(place);
             let ends = at.zip(next).map(|(from, to)| [from, to]).filter(|[from, to]| from != to);
-            let up = height(command).zip(z).is_some_and(|(next, z)| next > z);
+            // To go up to the layer itself is no lift.
+            let was = above;
+            above = height(command).map_or(was, |z| micrometres(z) > self.top);
+            let up = above && !was;
             let filament = match *command {
                 Command::Filament { amount, .. } => amount,
                 Command::Line { filament: Some(Material::Filament(mm)), .. }
@@ -360,7 +373,7 @@ impl Way<'_> {
                 }
                 _ => {}
             }
-            (at, z) = (next.or(at), height(command).or(z));
+            at = next.or(at);
         }
     }
 }

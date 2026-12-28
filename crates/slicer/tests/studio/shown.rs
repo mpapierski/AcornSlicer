@@ -4,7 +4,7 @@ use super::{plan_for_x1_carbon, plate_with, plate_with_post, plate_with_several,
 use clipper6::{Point, Polygon, SCALING_FACTOR, union_ex};
 use mesh::Plate;
 use slicer::{
-    Drawing, LayerId, LayerPort, Look, MoveKind, OptionKey, Planning, Regions, Report, Shape, Slicer,
+    Drawing, LayerId, LayerPort, LiftKind, Look, MoveKind, OptionKey, Planning, Regions, Report, Shape, Slicer,
     StageView,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -152,9 +152,68 @@ fn the_order_and_the_travels_are_those_of_the_print() {
         assert_eq!(facts["Travels"], count(Look::Travel).to_string());
         assert_eq!(facts["Retractions"], count(Look::Retraction).to_string());
         assert!(count(Look::Wipe) >= facts["Wipes"].parse().unwrap(), "{facts:?}");
+        // From path to path. Nobody knows here where the nozzle is before the first one.
+        for (_, shape) in &drawing.shapes {
+            let points = match shape {
+                Shape::Line { points, .. } => points,
+                Shape::Point(at) => &vec![*at],
+                Shape::Ring(_) => panic!("{shape:?}"),
+            };
+            for point in points {
+                let inside = (0..2).all(|i| (bounds[0][i] - 0.002..=bounds[1][i] + 0.002).contains(&point[i].into()));
+                assert!(inside, "layer {}: {point:?} {bounds:?}", id.0);
+            }
+        }
     }
     for (a, b) in bounds.as_flattened().iter().zip(drawn.as_flattened()) {
         assert!((a - b).abs() < 0.002, "{bounds:?} {drawn:?}");
+    }
+}
+
+/// On the way to the next layer the nozzle goes up as well, but that is no lift.
+#[test]
+fn travels_have_the_lifts_of_the_plan() {
+    use slicer::HopStrategy::{Normal, Slope, Spiral};
+    type Edit = fn(&mut Planning);
+    let edits: [(&str, Edit); 10] = [
+        ("automatic", |_| {}),
+        ("spiral", |p| p.hop.strategy = Spiral),
+        ("slope", |p| p.hop.strategy = Slope),
+        ("normal", |p| p.hop.strategy = Normal),
+        ("not between layers", |p| p.machine.retraction.on_layer_change = false),
+        ("normal, not between layers", |p| {
+            p.hop.strategy = Normal;
+            p.machine.retraction.on_layer_change = false;
+        }),
+        ("lower than a layer", |p| p.hop.height_um = 100),
+        ("not in the first layers", |p| p.hop.above_um = 1000),
+        ("above the print", |p| p.hop.above_um = 200_000),
+        ("off", |p| p.hop.height_um = 0),
+    ];
+    let (engine, plate) = (Slicer::default(), plate_with_several());
+    for (what, edit) in edits {
+        let mut planning = x1_carbon();
+        edit(&mut planning);
+        let r = slice(&engine, &plate, planning);
+        let deposits = r.run.output(&r.plan.deposits).unwrap();
+        let mut planned: BTreeMap<_, usize> = BTreeMap::new();
+        for transfer in r.run.output(&r.plan.transfers).unwrap().iter() {
+            let label = match transfer.kind {
+                LiftKind::Direct => continue,
+                LiftKind::Spiral => "Spiral lifts",
+                LiftKind::Slope => "Sloped lifts",
+                LiftKind::Normal => "Straight lifts",
+            };
+            let layer = deposits.deposits[transfer.gap.before_deposit].layer;
+            *planned.entry((layer, label)).or_default() += 1;
+        }
+        let travels = stage(&r, "Travel moves");
+        let facts = layers(&r).flat_map(|id| travels.facts(&r.run, id).into_iter().map(move |fact| (id, fact)));
+        let lifts = facts.filter(|(_, (label, _))| label.ends_with("lifts"));
+        let told: BTreeMap<_, usize> =
+            lifts.map(|(id, (label, count))| ((id, label), count.parse().unwrap())).collect();
+        assert_eq!(told, planned, "{what}");
+        assert_eq!(told.is_empty(), ["above the print", "off"].contains(&what), "{what}");
     }
 }
 
