@@ -405,6 +405,15 @@ impl<T: Data> LayerPort<T> {
             read: Arc::new(move |r, _, s, id| Ok(Artifact::new(project(&*input.get(r, s, id)?)))),
         }
     }
+    /// Like `derive`, for a value that keeps the artifact itself, without a copy.
+    pub fn wrap<U: Data + Hash>(&self, label: &'static str, wrap: fn(Artifact<T>) -> U) -> LayerPort<U> {
+        let input = self.clone();
+        LayerPort {
+            node: Node::new(label, String::new(), vec![self.node.clone()], Dependency::SameLayer),
+            schedule: self.schedule.clone(),
+            read: Arc::new(move |r, _, s, id| Ok(Artifact::new(wrap(input.get(r, s, id)?)))),
+        }
+    }
     pub fn select<U: Data>(&self, label: &'static str, field: fn(&T) -> &Artifact<U>) -> LayerPort<U> {
         let input = self.clone();
         LayerPort {

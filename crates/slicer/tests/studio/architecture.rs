@@ -535,6 +535,21 @@ fn texts_of_stages_name_the_switches_in_their_keys() {
     }
 }
 
+#[test]
+fn an_edit_with_seams_near_the_nozzle_equals_a_cold_slice() {
+    edit_every_setting(&[(OptionKey::WallSeam, 1.), (OptionKey::SeamsAvoidOverhangs, 1.)]);
+}
+
+#[test]
+fn an_edit_with_seams_at_the_back_equals_a_cold_slice() {
+    edit_every_setting(&[(OptionKey::WallSeam, 2.)]);
+}
+
+#[test]
+fn an_edit_with_random_seams_equals_a_cold_slice() {
+    edit_every_setting(&[(OptionKey::WallSeam, 3.)]);
+}
+
 /// Where stages with this name ran.
 fn runs(r: &Report, name: &str) -> Vec<Option<LayerId>> {
     let all: Vec<_> = r.run.events.iter().filter(|(_, event)| event.node.name == name).collect();
@@ -587,6 +602,28 @@ fn stages_do_not_see_settings_of_others() {
     for (outer_um, ran) in [(440, &[][..]), (520, &[None])] {
         let outer = after(&|o| o.planning.widths.outer_um = outer_um);
         assert_eq!(runs(&outer, "Bottom repair"), ran, "{outer_um}");
+    }
+}
+
+/// Only seams above each other need the whole object.
+#[test]
+fn random_seams_and_those_near_the_nozzle_belong_to_their_layer() {
+    let (engine, plate) = (Slicer::default(), part());
+    let slice = |seam, first_um| {
+        let mut o = options();
+        o.planning.seam = seam;
+        o.planning.widths.first_um = Some(first_um);
+        slice(&engine, &plate, &o)
+    };
+    let bed = Some(LayerId(0));
+    for (seam, stages) in [
+        (slicer::Seam::Random, &["Seam candidates", "Random seams"][..]),
+        (slicer::Seam::Nearest, &["Seam candidates"]),
+    ] {
+        slice(seam, 500);
+        let edited = slice(seam, 520);
+        stages.iter().for_each(|name| assert_eq!(runs(&edited, name), [bed], "{seam:?}: {name}"));
+        assert!(edited.run.events.values().all(|event| event.node.name != "Aligned seams"));
     }
 }
 
@@ -661,7 +698,12 @@ fn stages_name_what_they_read_through_others() {
     for (stage, read) in [
         ("Bottom repair", &[ElephantFoot, FirstLayerHeight][..]),
         ("Infill below bridges", &[Infill, SparsePattern, SparseWidth, InfillDirection, FirstLayerHeight]),
-        ("Seam candidates", &[OuterWidth, LayerHeight, FirstLayerHeight]),
+        (
+            "Seam candidates",
+            &[OuterWidth, LayerHeight, FirstLayerHeight, WallSeam, SeamsAvoidOverhangs],
+        ),
+        ("Aligned seams", &[WallSeam]),
+        ("Surface visibility", &[WallSeam]),
         ("Fills", &[InfillDirection, FirstLayerHeight, LayerHeight]),
     ] {
         let keys = keys(stage);

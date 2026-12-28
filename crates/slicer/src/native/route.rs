@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+use super::seams::Starts;
 use super::{
     Brims, Collections, Drawing, Facts, Look, Object, Results, Run, Show, StageResult, StageView,
     path_bytes,
@@ -14,7 +15,6 @@ use pipeline::{Artifact, LayerId, LayerPort, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use studio::extrusion::Role;
 use studio::order::{self, Head, Loops, Part, Stroke};
-use studio::seam::Seams;
 use studio::speed::{Speeds, WallSpeeds};
 
 /// The strokes of an object on one layer, in the order and direction of printing. They are
@@ -109,7 +109,7 @@ struct Contents {
     islands: Artifact<Islands>,
     walls: Artifact<Collections>,
     fills: Artifact<Collections>,
-    seams: Artifact<Seams>,
+    starts: Artifact<Starts>,
 }
 
 impl Contents {
@@ -129,7 +129,7 @@ struct Unordered {
 }
 
 type Shapes = (Artifact<LayerStack<Islands>>, Artifact<LayerStack<Collections>>);
-type Walls = (Artifact<LayerStack<Collections>>, Artifact<LayerStack<Seams>>);
+type Walls = (Artifact<LayerStack<Collections>>, Artifact<LayerStack<Starts>>);
 type Paths = (Artifact<Shapes>, Artifact<Walls>);
 
 impl Unordered {
@@ -142,13 +142,13 @@ impl Unordered {
         let layer = |layer: usize| {
             let id = LayerId(layer);
             let of_object = |(object, &placement): (&Artifact<Paths>, &Placement)| {
-                let ((islands, fills), (walls, seams)) = (&*object.0, &*object.1);
+                let ((islands, fills), (walls, starts)) = (&*object.0, &*object.1);
                 Some(Contents {
                     placement,
                     islands: islands.at(id)?.clone(),
                     walls: walls.at(id)?.clone(),
                     fills: fills.at(id)?.clone(),
-                    seams: seams.at(id)?.clone(),
+                    starts: starts.at(id)?.clone(),
                 })
             };
             Artifact::new(Self {
@@ -318,7 +318,7 @@ impl Stage for Print {
     type Input = (Artifact<Unordered>, Artifact<Left>);
     type Output = Ordered;
     const NAME: &'static str = "Print order";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         let turned = if self.clockwise { "clockwise" } else { "counterclockwise" };
         let wipe = match self.wipe_um {
@@ -376,7 +376,7 @@ impl Stage for Print {
                 fills: &object.fills.0,
             };
             for island in order::islands(&input) {
-                own.extend(order::island(&mut head, island, loops, |l, _| object.seams.place(l)));
+                own.extend(order::island(&mut head, island, loops, |l, at| object.starts.place(l, at)));
             }
             strokes[slot] = Some(Artifact::new(Strokes { strokes: own }));
         }
@@ -408,7 +408,7 @@ impl RouteBranch {
         use OptionKey::*;
         let contents = |o: &Object| {
             let shapes = o.islands.all().zip(&o.fills.paths.all());
-            shapes.zip(&o.walls.loops.all().zip(&o.seams.aligned.all()))
+            shapes.zip(&o.walls.loops.all().zip(&o.seams.starts.all()))
         };
         let each_layer = planning.machine.retraction.on_layer_change;
         let wipes = planning.wipe.enabled && (each_layer || planning.scans_first_layer());
@@ -440,6 +440,9 @@ impl RouteBranch {
         let mut keys = vec![SeamGap];
         if wipes {
             keys.push(WipeDistance);
+        }
+        if objects.iter().any(|object| object.seams.nearest) {
+            keys.push(WallSeam);
         }
         if eased {
             keys.extend([

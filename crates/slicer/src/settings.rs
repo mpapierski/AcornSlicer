@@ -1,6 +1,7 @@
 //! Typed effective settings shared by native presets, vendor adapters and job overrides.
 use crate::{
-    Density, InfillConnections, OverhangFan, OwnSpeed, Planning, SparsePattern, Speed, Strength, TopPattern,
+    Density, InfillConnections, OverhangFan, OwnSpeed, Planning, Seam, SparsePattern, Speed, Strength,
+    TopPattern,
 };
 use mesh::SliceSettings;
 
@@ -50,6 +51,8 @@ pub enum OptionKey {
     SliceClosingRadius,
     WallResolution,
     SeamGap,
+    WallSeam,
+    SeamsAvoidOverhangs,
     InfillOverlap,
     InfillConnectionLength,
     LineWidth,
@@ -160,7 +163,7 @@ fn own(speed: OwnSpeed) -> f32 {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 105] = [
+    pub const ALL: [OptionKey; 107] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -185,6 +188,8 @@ impl OptionKey {
         Self::SliceClosingRadius,
         Self::WallResolution,
         Self::SeamGap,
+        Self::WallSeam,
+        Self::SeamsAvoidOverhangs,
         Self::ElephantFoot,
         Self::AutoBrim,
         Self::BrimGap,
@@ -302,6 +307,14 @@ impl OptionKey {
             },
             Self::InfillOverlap => o.planning.infill_overlap_percent as f32,
             Self::SeamGap => o.planning.seam_gap_um as f32 / 1000.,
+            Self::WallSeam => match o.planning.seam {
+                Seam::Aligned => 0.,
+                Seam::Nearest => 1.,
+                Seam::Rear => 2.,
+                Seam::Random => 3.,
+                Seam::Front => 4.,
+            },
+            Self::SeamsAvoidOverhangs => u8::from(o.planning.seam_placement_away_from_overhangs).into(),
             Self::SliceClosingRadius => o.planning.slice_closing_radius_um as f32 / 1000.,
             Self::WallResolution => o.planning.wall_resolution.max_deviation_um as f32 / 1000.,
             Self::LineWidth => w.base_um as f32 / 1000.,
@@ -445,6 +458,10 @@ impl OptionKey {
                 o.planning.surfaces.is_some_and(|s| s.top_pattern == TopPattern::Monotonic)
             }
             Self::AutoBrim => o.planning.brim.auto,
+            Self::WallSeam => matches!(o.planning.seam, Seam::Nearest | Seam::Random),
+            Self::SeamsAvoidOverhangs => {
+                o.planning.seam_placement_away_from_overhangs && o.planning.seam == Seam::Rear
+            }
             Self::SmallLoopRadius => o.planning.machine.speed.small_loop_um > 0,
             // It matters below an object that starts above the bed.
             Self::RaftGap => o.planning.raft_gap(crate::Heights::from(o.slice).normal_um),
@@ -498,6 +515,16 @@ impl OptionKey {
             Self::SupportSpeed => o.planning.brim.support_mm_s = speed(v),
             Self::RaftGap => o.planning.raft_gap_nm = (f64::from(v) * 1e6).round() as i32,
             Self::SeamGap => o.planning.seam_gap_um = (v * 1000.).round() as u32,
+            Self::WallSeam => {
+                o.planning.seam = match v.round() as u8 {
+                    0 => Seam::Aligned,
+                    1 => Seam::Nearest,
+                    3 => Seam::Random,
+                    4 => Seam::Front,
+                    _ => Seam::Rear,
+                }
+            }
+            Self::SeamsAvoidOverhangs => o.planning.seam_placement_away_from_overhangs = v != 0.,
             Self::SliceClosingRadius => {
                 o.planning.slice_closing_radius_um = (v * 1000.).round() as u32
             }

@@ -755,6 +755,68 @@ fn patterns_equal_those_of_bambu_studio() {
     same(SparsePattern::Gyroid, include_str!("studio/gyroid.gcode"));
 }
 
+/// Where walls start: each deposit after a move without one.
+fn wall_starts(listing: &str) -> Vec<String> {
+    let (mut at, mut wall, mut deposits) = ([""; 2], false, false);
+    let mut starts = Vec::new();
+    for line in listing.lines() {
+        if let Some(feature) = line.strip_prefix("; FEATURE: ") {
+            wall = feature.ends_with(" wall");
+        }
+        let mut words = line.split(';').next().unwrap().split_whitespace();
+        if !words.next().is_some_and(|word| ["G1", "G2", "G3"].contains(&word)) {
+            continue;
+        }
+        let value = |axis| words.clone().find_map(|word| word.strip_prefix(axis));
+        let to = ['X', 'Y'].map(value);
+        if to == [None; 2] {
+            continue;
+        }
+        let continues = std::mem::replace(&mut deposits, value('E').is_some_and(|e| !e.starts_with('-')));
+        if wall && deposits && !continues {
+            starts.push(at.join(" "));
+        }
+        at = [0, 1].map(|i| to[i].unwrap_or(at[i]));
+    }
+    starts
+}
+
+/// `studio/seams.txt` has where Bambu Studio 02.09.02.62 starts the walls of `joint` with each
+/// place for seams, and if they stay away from overhangs. Random seams depend on the last bit of a
+/// sine, for which the list has that of Linux.
+#[test]
+fn walls_start_where_those_of_bambu_studio_do() {
+    use slicer::Seam::*;
+    let joint = plate_with("joint", include_bytes!("studio/joint.stl"));
+    let studio = include_str!("studio/seams.txt").split("; ").skip(1);
+    let mut all = BTreeSet::new();
+    for (name, theirs) in studio.map(|part| part.split_once('\n').unwrap()) {
+        let (seam, away) = name.split_once(", ").map_or((name, false), |(seam, _)| (seam, true));
+        let seam = match seam {
+            "nearest" => Nearest,
+            "aligned" => Aligned,
+            "back" => Rear,
+            "random" => Random,
+            _ => panic!("{name}"),
+        };
+        let engine = Slicer::default();
+        let plan = plan_with_templates(&engine, &joint, standard(), true, |planning| {
+            planning.seam = seam;
+            planning.seam_placement_away_from_overhangs = away;
+        });
+        let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
+        assert!(r.plan.studio.is_some() && r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
+        let checks = r.checks().unwrap();
+        assert_eq!(checks.errors(), 0, "{name}: {:?}", checks.issues);
+        let (ours, theirs) = (wall_starts(r.gcode.as_str()), theirs.lines().collect::<Vec<_>>());
+        if seam != Random || cfg!(target_os = "linux") {
+            assert_eq!(ours, theirs, "{name}");
+        }
+        assert!(all.insert(theirs), "{name} is like another");
+    }
+    assert_eq!(all.len(), 5);
+}
+
 /// Studio leaves out a feed in the same whole mm/min as the last.
 #[test]
 fn replay_accepts_the_feeds_that_studio_leaves_out() {
@@ -889,12 +951,12 @@ fn a_plan_says_what_keeps_it_from_studio() {
     assert!(r.plan.studio.is_some());
     assert_eq!(r.plan.obstacle, None);
 
-    let mut rear = base;
-    rear.planning.seam = slicer::Seam::Rear;
+    let mut front = base;
+    front.planning.seam = slicer::Seam::Front;
     for (o, walls, object, reason) in [
         (&base, Some(0), second, "Wall loops is 0"),
-        (&rear, None, first, "Wall seam is not Aligned"),
-        (&rear, Some(0), first, "Wall seam is not Aligned"),
+        (&front, None, first, "Wall seam is Front"),
+        (&front, Some(0), first, "Wall seam is Front"),
     ] {
         let plain = slice(&plate, o, walls);
         assert!(plain.plan.studio.is_none());
@@ -923,11 +985,22 @@ fn a_plan_says_what_keeps_it_from_studio() {
         }
     }
 
+    // The other algorithms take the back for the seams that only Studio's have.
+    let of_seam = |value| {
+        let mut edited = base;
+        OptionKey::WallSeam.set(&mut edited, value);
+        let studio = OptionKey::WallSeam.needs_studio(&edited);
+        (studio, slice(&plate, &edited, Some(0)).gcode.fingerprint())
+    };
+    let ((none, aligned), (_, rear)) = (of_seam(0.), of_seam(2.));
+    assert!(!none && aligned != rear);
+    assert_eq!([1., 3.].map(of_seam), [(true, rear); 2]);
+
     plate.get_mut(second).unwrap().offset[2] += 0.01;
     let r = slice(&plate, &base, None);
     let reason = "The object does not stand on the bed";
     assert_eq!(r.plan.obstacle, Some(slicer::Obstacle { object: second, reason }));
-    let empty = slice(&Plate::default(), &rear, None);
+    let empty = slice(&Plate::default(), &front, None);
     assert!(empty.plan.studio.is_none() && empty.plan.obstacle.is_none());
 }
 

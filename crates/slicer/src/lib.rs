@@ -200,9 +200,11 @@ pub struct Overrides {
     pub only_one_wall_first_layer: Option<bool>,
     pub detect_thin_wall: Option<bool>,
     pub filter_out_gap_fill_um: Option<u32>,
+    pub seam: Option<Seam>,
+    pub seam_placement_away_from_overhangs: Option<bool>,
 }
 impl Overrides {
-    /// Apply object-local Classic and shell geometry before building this branch.
+    /// Apply object-local Classic, shell and seam settings before building this branch.
     pub fn apply_shells(self, planning: &mut Planning) {
         if let Some(radius) = self.slice_closing_radius_um {
             planning.slice_closing_radius_um = radius;
@@ -248,6 +250,12 @@ impl Overrides {
         if let Some(value) = self.detect_floating_vertical_shell {
             planning.detect_floating_vertical_shell = value;
         }
+        if let Some(seam) = self.seam {
+            planning.seam = seam;
+        }
+        if let Some(value) = self.seam_placement_away_from_overhangs {
+            planning.seam_placement_away_from_overhangs = value;
+        }
     }
     /// Take the value of an option. False if objects have none of their own.
     pub fn capture(&mut self, key: OptionKey, options: &PrintOptions) -> bool {
@@ -280,6 +288,10 @@ impl Overrides {
             OptionKey::MonotonicTop => self.top_pattern = surfaces.map(|s| s.top_pattern),
             OptionKey::MinimumSparseArea => {
                 self.minimum_sparse_area_milli_mm2 = surfaces.map(|s| s.minimum_sparse_area_milli_mm2);
+            }
+            OptionKey::WallSeam => self.seam = Some(planning.seam),
+            OptionKey::SeamsAvoidOverhangs => {
+                self.seam_placement_away_from_overhangs = Some(planning.seam_placement_away_from_overhangs);
             }
             _ => return false,
         }
@@ -1952,6 +1964,9 @@ impl Slicer {
                 );
                 reads.bind(&stages.candidates.node, [OuterWidth]);
                 reads.first(&stages.candidates.node, [width_key(OuterWidth, true)]);
+                reads.bind(&stages.scores.node, [SeamsAvoidOverhangs]);
+                reads.first(&stages.scores.node, Vec::new());
+                reads.bind(&stages.alignment.node, [WallSeam]);
                 stages
             });
             let classified = final_walls.zip(&limits);
@@ -1970,12 +1985,16 @@ impl Slicer {
                 }
             } else {
                 classified.map(wall_starts::SelectStarts {
-                    seam: planning.seam,
+                    // Only Studio's order knows the others.
+                    seam: match planning.seam {
+                        Seam::Nearest | Seam::Random => Seam::Rear,
+                        seam => seam,
+                    },
                     gap_um,
                     direction: planning.loop_direction,
                 })
             };
-            reads.bind(&wall_starts.node, [SeamGap]);
+            reads.bind(&wall_starts.node, [WallSeam, SeamGap]);
             let starts = wall_starts.select("Wall traversals", |a| &a.loops);
             let wall_beads = detect.then(|| {
                 let beads = wall_starts

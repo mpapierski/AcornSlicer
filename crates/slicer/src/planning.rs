@@ -41,7 +41,7 @@ pub struct Planning {
     pub elephant_foot_um: u32,
     pub wall_resolution: crate::WallResolution,
     pub seam: Seam,
-    /// Spread overhang penalties along external walls when aligning seams.
+    /// Spread overhang penalties along external walls. Random seams do not depend on them.
     pub seam_placement_away_from_overhangs: bool,
     /// Resolved length to trim from the end of each wall. Zero keeps loops closed.
     pub seam_gap_um: u32,
@@ -109,10 +109,16 @@ impl Default for LineWidths {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Seam {
+    /// Back, in Studio's words.
     #[default]
     Rear,
+    /// Studio has no such seams.
     Front,
     Aligned,
+    /// Close to the nozzle. Only Studio's order knows it.
+    Nearest,
+    /// Only Studio's order knows it.
+    Random,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

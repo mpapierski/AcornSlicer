@@ -192,6 +192,8 @@ pub(super) fn parts(
         "seam_position":match p.seam {
             slicer::Seam::Aligned => "aligned",
             slicer::Seam::Rear => "back",
+            slicer::Seam::Nearest => "nearest",
+            slicer::Seam::Random => "random",
             slicer::Seam::Front => "front",
         },
         "seam_placement_away_from_overhangs":if p.seam_placement_away_from_overhangs {"1"} else {"0"},

@@ -6,9 +6,7 @@ use slicer::{MachineSettings, Planning, PrintArea, SpeedSettings};
 #[derive(Clone, Debug, Default)]
 pub struct JobOverrides {
     fields: BTreeMap<OptionKey, f32>,
-    pub seam: Option<Seam>,
     pub routing: Option<slicer::Routing>,
-    pub seam_placement_away_from_overhangs: Option<bool>,
     pub bead_shape: Option<slicer::BeadShape>,
     pub bridges: Option<bool>,
     pub vertical_shell: Option<slicer::VerticalShell>,
@@ -36,9 +34,7 @@ impl JobOverrides {
     }
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
-            && self.seam.is_none()
             && self.routing.is_none()
-            && self.seam_placement_away_from_overhangs.is_none()
             && self.bead_shape.is_none()
             && self.bridges.is_none()
             && self.vertical_shell.is_none()
@@ -72,7 +68,6 @@ pub struct Resolved {
     pub area: PrintArea,
     pub origins: BTreeMap<OptionKey, Arc<str>>,
     pub warnings: Vec<String>,
-    pub seam_origin: Arc<str>,
 }
 
 impl MaterialProfile {
@@ -484,6 +479,8 @@ impl Registry {
                 | InfillOverlap
                 | InfillConnectionLength
                 | OptionKey::SeamGap
+                | WallSeam
+                | SeamsAvoidOverhangs
                 | SliceClosingRadius
                 | WallResolution
                 | LineWidth
@@ -593,12 +590,6 @@ impl Registry {
         if let Some(shape) = job.overrides.bead_shape {
             options.planning.bead_shape = shape;
         }
-        if let Some(enabled) = job.overrides.seam_placement_away_from_overhangs {
-            options.planning.seam_placement_away_from_overhangs = enabled;
-        }
-        if let Some(seam) = job.overrides.seam {
-            options.planning.seam = seam;
-        }
         if let Some(routing) = job.overrides.routing {
             options.planning.routing = routing;
         }
@@ -654,16 +645,6 @@ impl Registry {
             reach: tool.reach.clone(),
             reach_height_um: tool.reach_height_um,
         };
-        let seam_origin = if job.overrides.seam.is_some() {
-            Arc::from("Job override")
-        } else {
-            process
-                .meta
-                .seam_origin
-                .as_ref()
-                .unwrap_or(&job.process.name)
-                .clone()
-        };
         Ok(Resolved {
             procedures: self.procedures(job, &options, &origins, bed_surface)?,
             bed_surface,
@@ -672,7 +653,6 @@ impl Registry {
             area,
             origins,
             warnings,
-            seam_origin,
         })
     }
 }

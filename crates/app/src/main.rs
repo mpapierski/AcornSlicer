@@ -727,6 +727,8 @@ impl Slicer {
                 OptionKey::ThinWalls => local.detect_thin_wall = None,
                 OptionKey::GapFilter => local.filter_out_gap_fill_um = None,
                 OptionKey::InfillConnectionLength => local.infill_connections = None,
+                OptionKey::WallSeam => local.seam = None,
+                OptionKey::SeamsAvoidOverhangs => local.seam_placement_away_from_overhangs = None,
                 _ => unreachable!(),
             }
             if *local == Overrides::default() {
@@ -1526,6 +1528,13 @@ impl Slicer {
             let spec = key.spec();
             let ix = key as usize;
             let object = self.option_scope(key);
+            let options = self.effective_options(object);
+            // As in Studio.
+            if key == OptionKey::SeamsAvoidOverhangs
+                && !matches!(options.planning.seam, slicer::Seam::Aligned | slicer::Seam::Rear)
+            {
+                continue;
+            }
             let editing = self
                 .editing
                 .as_ref()
@@ -1550,9 +1559,10 @@ impl Slicer {
                     OptionKey::ThinWalls => o.detect_thin_wall.is_some(),
                     OptionKey::GapFilter => o.filter_out_gap_fill_um.is_some(),
                     OptionKey::InfillConnectionLength => o.infill_connections.is_some(),
+                    OptionKey::WallSeam => o.seam.is_some(),
+                    OptionKey::SeamsAvoidOverhangs => o.seam_placement_away_from_overhangs.is_some(),
                     _ => false,
                 });
-            let options = self.effective_options(object);
             let unit = if editing.is_some_and(|e| !e.fresh) {
                 spec.unit
             } else {
@@ -1571,6 +1581,8 @@ impl Slicer {
                         | OptionKey::SingleFirstWall
                         | OptionKey::MonotonicTop
                         | OptionKey::SparsePattern
+                        | OptionKey::WallSeam
+                        | OptionKey::SeamsAvoidOverhangs
                 ) =>
                 {
                     div().child(key.format(&options))
@@ -1633,7 +1645,11 @@ impl Slicer {
             );
             if let Some(obstacle) = obstacle.filter(|_| key.needs_studio(&options)) {
                 let why = inspector::obstacle_text(obstacle, &self.plate);
-                let effect = if key == OptionKey::MonotonicTop { "Rectilinear" } else { "No effect" };
+                let effect = match key {
+                    OptionKey::MonotonicTop => "Rectilinear",
+                    OptionKey::WallSeam => "Rear",
+                    _ => "No effect",
+                };
                 let note = format!("{effect} without Studio's algorithms · {why}");
                 g = g.child(hint(note).text_color(rgb(WARN)));
             }

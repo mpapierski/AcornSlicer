@@ -4,38 +4,42 @@ use super::{
     StageView, WallBranch, Widths,
 };
 use crate::stages::Source;
-use crate::{Islands, OptionKey};
+use crate::{Islands, OptionKey, Planning, Seam};
+use clipper6::Point;
 use pipeline::{Artifact, Boundary, LayerId, LayerPort, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use studio::Flow;
+use studio::extrusion::Loop;
 use studio::seam::{self, Candidate, LayerSeams, Outline, Position, Seams, Visibility};
 
-/// `SeamPlacer::init()`: how well the parts of the surface are seen from outside.
+/// `SeamPlacer::init()`: how well the parts of the surface are seen from outside. Without this
+/// stage, for seams that do not depend on it, there is none.
 #[derive(Hash)]
 struct See;
 
 impl Stage for See {
     type Input = Source;
-    type Output = Visibility;
+    type Output = Option<Visibility>;
     const NAME: &'static str = "Surface visibility";
     fn settings(&self) -> String {
         "30,000 samples · 25 rays each".into()
     }
-    fn run(&self, source: &Source) -> Result<Visibility> {
+    fn run(&self, source: &Source) -> Result<Self::Output> {
         let bounds = source.bounds.ok_or("Empty mesh")?;
         let frame = mesh::ObjectFrame::new(bounds);
         let surface = source.mesh.surface();
-        Ok(Visibility::new(&frame.placed(&surface), &surface.triangles, frame.to_layers()))
+        let seen = Visibility::new(&frame.placed(&surface), &surface.triangles, frame.to_layers());
+        Ok(Some(seen))
     }
-    fn bytes(out: &Visibility) -> usize {
+    fn bytes(out: &Self::Output) -> usize {
         // The tree holds one more position and an index for each sample.
-        out.samples().len() * (size_of::<seam::Sample>() + 32)
+        out.as_ref().map_or(0, |v| v.samples().len() * (size_of::<seam::Sample>() + 32))
     }
 }
 
 /// The parts of the surface between the heights of a layer.
 struct Seen {
-    all: Port<Visibility>,
+    all: Port<Option<Visibility>>,
     places: LayerPort<Place>,
 }
 
@@ -48,7 +52,7 @@ impl Results for Seen {
     fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
         let all = run.output(&self.all)?;
         let place = run.layer_output(&self.places, layer)?;
-        let around = Around { samples: all.samples(), heights: [place.bottom, place.print_z] };
+        let around = Around { samples: (**all).as_ref()?.samples(), heights: [place.bottom, place.print_z] };
         Some(StageResult::new(all.fingerprint(), around))
     }
 }
@@ -89,19 +93,27 @@ impl Hash for Heights {
     }
 }
 
-type WallsInPlace = (Artifact<(Artifact<Collections>, Artifact<Heights>)>, Artifact<Option<Artifact<Islands>>>);
+/// The islands of the layer below, and whether seams stay away from where they end.
+type Below = Option<(Artifact<Islands>, bool)>;
+type WallsInPlace = (Artifact<(Artifact<Collections>, Artifact<Heights>)>, Artifact<Below>);
 
 /// `gather_seam_candidates()` and `calculate_overhangs_and_layer_embedding()`
 #[derive(Hash)]
-struct Gather;
+struct Gather {
+    /// Inner walls have seams of their own.
+    inner: bool,
+}
 
 impl Stage for Gather {
     /// The flow is that of outer walls.
-    type Input = (Artifact<(Artifact<WallsInPlace>, Artifact<[Flow; 1]>)>, Artifact<Visibility>);
+    type Input =
+        (Artifact<(Artifact<WallsInPlace>, Artifact<[Flow; 1]>)>, Artifact<Option<Visibility>>);
     type Output = LayerSeams;
     const NAME: &'static str = "Seam candidates";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        "Corners and middles of outer walls · angle, visibility and overhang".into()
+        let walls = if self.inner { "all" } else { "outer" };
+        format!("Corners and middles of {walls} walls · angle, visibility and overhang")
     }
     fn run(&self, (input, visibility): &Self::Input) -> Result<LayerSeams> {
         let (layer, flow) = &**input;
@@ -112,11 +124,12 @@ impl Stage for Gather {
             slice_z: heights.middle,
             width: outer.width,
             nozzle: outer.nozzle,
-            inner: false,
+            inner: self.inner,
         };
-        let mut out = LayerSeams::new(&input, |position| visibility.at(position));
-        if let Some(below) = &**below {
-            out.add_overhangs(&Outline::new(&below.0), heights.height, false);
+        let seen = |position| (**visibility).as_ref().map_or(0., |v| v.at(position));
+        let mut out = LayerSeams::new(&input, seen);
+        if let Some((below, away)) = &**below {
+            out.add_overhangs(&Outline::new(&below.0), heights.height, *away);
         }
         Ok(out)
     }
@@ -153,7 +166,7 @@ impl Show for LayerSeams {
 impl Show for Seams {
     fn facts(&self, out: &mut Facts) {
         out.count("Seams", self.positions().count());
-        out.count("Moved by other layers", self.positions().filter(|(_, moved)| *moved).count());
+        out.count("Beside their candidate", self.positions().filter(|(_, moved)| *moved).count());
     }
     fn draw(&self, out: &mut Drawing) {
         for ([x, y, _], _) in self.positions() {
@@ -162,36 +175,83 @@ impl Show for Seams {
     }
 }
 
-/// `align_seam_points()`
+/// `align_seam_points()`, for seams that lie above each other.
 #[derive(Hash)]
-struct Align;
+struct Align(Position);
 
 impl Stage for Align {
     type Input = LayerStack<LayerSeams>;
     type Output = LayerStack<Seams>;
     const NAME: &'static str = "Aligned seams";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
-        "Along smooth curves through the layers".into()
+        let first = if self.0 == Position::Rear { "At the back · along" } else { "Along" };
+        format!("{first} smooth curves through the layers")
     }
     fn run(&self, layers: &Self::Input) -> Result<Self::Output> {
         let mut seams: Vec<LayerSeams> = layers.iter().map(|layer| (**layer).clone()).collect();
-        seam::align(&mut seams, Position::Aligned);
-        let seams = seams.into_iter().map(|layer| Artifact::new(layer.chosen(Position::Aligned))).collect();
+        seam::align(&mut seams, self.0);
+        let seams = seams.into_iter().map(|layer| Artifact::new(layer.chosen(self.0))).collect();
         LayerStack::new(layers.schedule().clone(), seams)
     }
     fn bytes(out: &Self::Output) -> usize {
-        // A position, its place in the tree and its wall, or a seam, which has few of them.
-        out.iter().map(|layer| size_of::<Seams>() + layer.len() * 48).sum()
+        out.iter().map(|layer| seams_bytes(layer)).sum()
+    }
+}
+
+/// `pick_random_seam_point()`
+#[derive(Hash)]
+struct Scatter;
+
+impl Stage for Scatter {
+    type Input = LayerSeams;
+    type Output = Seams;
+    const NAME: &'static str = "Random seams";
+    fn settings(&self) -> String {
+        "Anywhere but on overhangs · by the place of each wall".into()
+    }
+    fn run(&self, layer: &LayerSeams) -> Result<Seams> {
+        let mut layer = layer.clone();
+        layer.pick_random();
+        Ok(layer.chosen(Position::Random))
+    }
+    fn bytes(out: &Seams) -> usize {
+        seams_bytes(out)
+    }
+}
+
+/// A position, its place in the tree and its wall, or a seam, which has few of them.
+fn seams_bytes(layer: &Seams) -> usize {
+    size_of::<Seams>() + layer.len() * 48
+}
+
+/// Where the loops of a layer start.
+#[derive(Clone, Hash)]
+pub(crate) enum Starts {
+    Chosen(Artifact<Seams>),
+    /// The place of the nozzle decides.
+    Nearest(Artifact<LayerSeams>),
+}
+
+impl Starts {
+    /// `place_seam()`, with the nozzle in the coordinates of the object.
+    pub fn place(&self, l: &mut Loop, nozzle: Point) {
+        match self {
+            Self::Chosen(seams) => seams.place(l),
+            Self::Nearest(candidates) => candidates.place_near(l, nozzle),
+        }
     }
 }
 
 pub(crate) struct SeamBranch {
-    pub aligned: LayerPort<Seams>,
+    pub starts: LayerPort<Starts>,
+    /// The order of the print chooses among the candidates.
+    pub nearest: bool,
     pub stages: Vec<StageView>,
 }
 
 impl SeamBranch {
+    #[expect(clippy::too_many_arguments, reason = "one call, from the object")]
     pub(super) fn build(
         mesh: &Port<Source>,
         slices: &crate::slices::SliceBranch,
@@ -199,14 +259,28 @@ impl SeamBranch {
         places: &LayerPort<Place>,
         lines: &LayerPort<Line>,
         widths: Widths,
+        planning: &Planning,
         reads: &mut crate::reads::Reads,
     ) -> Self {
-        let visibility = mesh.then(See);
+        use OptionKey::*;
+        // Studio's algorithms are not used for `Seam::Front`.
+        let position = match planning.seam {
+            Seam::Aligned => Position::Aligned,
+            Seam::Nearest => Position::Nearest,
+            Seam::Random => Position::Random,
+            Seam::Rear | Seam::Front => Position::Rear,
+        };
+        let seen = matches!(position, Position::Aligned | Position::Nearest).then(|| mesh.then(See));
+        // The setting decides whether the stage is there.
+        seen.iter().for_each(|seen| reads.bind(&seen.node, [WallSeam]));
+        let unseen = || Port::source("No visibility", Artifact::new(None));
+        let random = position == Position::Random;
+        let away = planning.seam_placement_away_from_overhangs && !random;
         let below = slices
             .outlines
             .window(-1..=-1, Boundary::Empty)
             .expect("fixed window")
-            .derive("Islands below", |near| near.at(-1).cloned());
+            .derive("Islands below", move |near| Some((near.at(-1)?.clone(), away)));
         let heights = places.derive("Heights for seams", |place| Heights {
             middle: place.middle() as f32,
             height: place.height(),
@@ -216,20 +290,37 @@ impl SeamBranch {
             .zip(&heights)
             .zip(&below)
             .zip(&widths.flows(lines, [LineRole::Outer]))
-            .zip_shared(&visibility)
-            .map(Gather);
+            .zip_shared(&seen.clone().unwrap_or_else(unseen))
+            .map(Gather { inner: random });
         // The heights are those of the layer and of its middle above the bed.
         let [first, usual] = [true, false].map(|first| widths.key(LineRole::Outer, first));
-        reads.bind(&candidates.node, [usual, OptionKey::LayerHeight, OptionKey::FirstLayerHeight]);
-        reads.first(&candidates.node, [first, OptionKey::FirstLayerHeight]);
-        let all = candidates.all().then(Align);
-        let aligned = all.layers();
-        let seen = Seen { all: visibility.clone(), places: places.clone() };
-        let stages = vec![
-            StageView::new(&visibility.node, seen),
-            StageView::layers(&candidates),
-            StageView::new(&all.node, aligned.clone()),
-        ];
-        Self { aligned, stages }
+        let mut keys = vec![usual, LayerHeight, FirstLayerHeight, WallSeam];
+        if !random {
+            keys.push(SeamsAvoidOverhangs);
+        }
+        reads.bind(&candidates.node, keys);
+        reads.first(&candidates.node, [first, FirstLayerHeight, WallSeam]);
+        let view = |seen: Port<Option<Visibility>>| {
+            StageView::new(&seen.node.clone(), Seen { all: seen, places: places.clone() })
+        };
+        let mut stages: Vec<_> = seen.into_iter().map(view).collect();
+        stages.push(StageView::layers(&candidates));
+        let starts = match position {
+            Position::Aligned | Position::Rear => {
+                let all = candidates.all().then(Align(position));
+                reads.bind(&all.node, [WallSeam]);
+                let aligned = all.layers();
+                stages.push(StageView::new(&all.node, aligned.clone()));
+                aligned.wrap("Starts of loops", Starts::Chosen)
+            }
+            Position::Random => {
+                let random = candidates.map(Scatter);
+                reads.bind(&random.node, [WallSeam]);
+                stages.push(StageView::layers(&random));
+                random.wrap("Starts of loops", Starts::Chosen)
+            }
+            Position::Nearest => candidates.wrap("Starts of loops", Starts::Nearest),
+        };
+        Self { starts, nearest: position == Position::Nearest, stages }
     }
 }

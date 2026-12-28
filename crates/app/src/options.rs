@@ -108,6 +108,8 @@ impl OptionEditor for OptionKey {
             Self::WallResolution => field("Wall resolution (0 = off)", "mm", 0.001, 0., 0.1, 3),
             Self::RaftGap => field("Gap to a raft (below 0 = whole layers)", "mm", 0.05, -10., 10., 4),
             Self::SeamGap => field("Wall seam gap (0 = closed)", "mm", 0.005, 0., 1., 3),
+            Self::WallSeam => field("Wall seam", "", 1., 0., 4., 0),
+            Self::SeamsAvoidOverhangs => field("Avoid seams near overhangs", "", 1., 0., 1., 0),
             Self::LineWidth => field("Base line width (Auto lift)", "mm", 0.01, 0., 3., 3),
             Self::OuterWidth => field("Outer wall width", "mm", 0.01, 0.05, 3., 3),
             Self::InnerWidth => field("Inner wall width", "mm", 0.01, 0.05, 3., 3),
@@ -260,6 +262,8 @@ impl OptionEditor for OptionKey {
             | Self::SparsePattern
             | Self::InfillDirection
             | Self::GapFilter
+            | Self::WallSeam
+            | Self::SeamsAvoidOverhangs
             | OptionKey::Walls
             | OptionKey::Infill
             | OptionKey::TopLayers
@@ -348,6 +352,9 @@ impl OptionEditor for OptionKey {
             }
             .to_owned();
         }
+        if self == Self::WallSeam {
+            return format!("{:?}", o.planning.seam);
+        }
         if self == Self::SparsePattern {
             return match o.strength.sparse_pattern {
                 slicer::SparsePattern::Rectilinear => "Rectilinear",
@@ -369,6 +376,7 @@ impl OptionEditor for OptionKey {
             Self::SingleFirstWall
                 | Self::MonotonicBottom
                 | Self::MonotonicSubTop
+                | Self::SeamsAvoidOverhangs
                 | Self::SlowShortLayers
         ) {
             return if self.get(o) > 0. { "On" } else { "Off" }.to_owned();
@@ -556,6 +564,21 @@ mod tests {
         assert_eq!(m.speed.max_flow_milli, 8730);
         assert_eq!(m.retraction.distance_um, 0);
         assert_eq!(m.speed.travel_mm_s, slicer::Speed::new(1));
+    }
+
+    #[test]
+    fn seams_step_through_their_names() {
+        let mut o = PrintOptions::default();
+        o.planning.seam = slicer::Seam::Aligned;
+        let key = OptionKey::WallSeam;
+        let mut names = vec![key.format(&o)];
+        while key.step(&mut o, 1) {
+            names.push(key.format(&o));
+        }
+        assert_eq!(names, ["Aligned", "Nearest", "Rear", "Random", "Front"]);
+        assert_eq!(OptionKey::SeamsAvoidOverhangs.format(&o), "Off");
+        assert!(OptionKey::SeamsAvoidOverhangs.step(&mut o, 1));
+        assert!(o.planning.seam_placement_away_from_overhangs);
     }
 
     #[test]

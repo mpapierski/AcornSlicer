@@ -82,6 +82,28 @@ fn seam_overhang_avoidance_inherits_and_defaults_off_in_studio() {
 }
 
 #[test]
+fn seams_have_the_four_positions_of_studio_and_its_default() {
+    use slicer::Seam::*;
+    let process = |name: &str| ("process", json!({"name": name, "seam_position": name}));
+    let mut presets: Vec<_> = ["nearest", "aligned", "back", "random"].map(process).into();
+    presets.push(("process", json!({"name": "none"})));
+    let r = Bundle::new().load_vendor("Bambulab", presets.clone());
+    let seam = |r: &Registry, vendor, name| {
+        let preset = &r.processes[&Id::new(vendor, name)];
+        assert_eq!(preset.meta.diagnostics, [""; 0], "{name}");
+        preset.data.seam
+    };
+    for (name, position) in
+        [("nearest", Nearest), ("aligned", Aligned), ("back", Rear), ("random", Random), ("none", Aligned)]
+    {
+        assert_eq!(seam(&r, "Bambulab", name), position, "{name}");
+    }
+    let r = Bundle::new().load_vendor("Other", presets);
+    assert_eq!(seam(&r, "Other", "none"), Rear);
+    assert_eq!(seam(&r, "Other", "random"), Random);
+}
+
+#[test]
 fn only_bambu_processes_print_in_the_order_of_studio() {
     use slicer::Routing::*;
     let process = || vec![("process", json!({"name":"Default"}))];
@@ -260,7 +282,8 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(a.options.planning.machine.speed.gap_mm_s, Speed::new(77));
     assert_eq!(&*a.origins[&OptionKey::GapSpeed], "Foundation");
     assert_eq!(a.options.planning.seam, slicer::Seam::Aligned);
-    assert_eq!(&*a.seam_origin, "Foundation");
+    assert_eq!(&*a.origins[&OptionKey::WallSeam], "Foundation");
+    assert_eq!(&*a.origins[&OptionKey::SeamsAvoidOverhangs], "Foundation");
     assert!(a.options.planning.seam_placement_away_from_overhangs);
     assert_eq!(a.options.planning.seam_gap_um, 60);
     assert_eq!(&*a.origins[&OptionKey::SeamGap], "Foundation");
@@ -269,12 +292,13 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(&*a.origins[&OptionKey::ElephantFoot], "Foundation");
     assert_eq!(&*a.origins[&OptionKey::InfillOverlap], "Foundation");
     let mut edited = job.clone();
-    edited.overrides.seam_placement_away_from_overhangs = Some(false);
-    assert!(!edited.overrides.is_empty());
-    edited.overrides.seam = Some(slicer::Seam::Rear);
     edited.overrides.routing = Some(slicer::Routing::Scanlines);
     edited.overrides.bead_shape = Some(slicer::BeadShape::Rounded);
     let mut opts = a.options;
+    opts.planning.seam_placement_away_from_overhangs = false;
+    edited.overrides.capture(OptionKey::SeamsAvoidOverhangs, &opts);
+    opts.planning.seam = slicer::Seam::Rear;
+    edited.overrides.capture(OptionKey::WallSeam, &opts);
     OptionKey::SeamGap.set(&mut opts, 0.);
     edited.overrides.capture(OptionKey::SeamGap, &opts);
     OptionKey::LineWidth.set(&mut opts, 0.42);
@@ -285,7 +309,7 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     edited.overrides.capture(OptionKey::InfillOverlap, &opts);
     let resolved = r.resolve(&edited).unwrap();
     assert_eq!(resolved.options.planning.seam, slicer::Seam::Rear);
-    assert_eq!(&*resolved.seam_origin, "Job override");
+    assert_eq!(&*resolved.origins[&OptionKey::WallSeam], "Job override");
     assert_eq!(resolved.options.planning.routing, slicer::Routing::Scanlines);
     assert_eq!(resolved.inherited.planning.routing, slicer::Routing::Shorter);
     assert!(!resolved.options.planning.seam_placement_away_from_overhangs);
@@ -471,7 +495,7 @@ fn malformed_presets_are_isolated_and_fallbacks_are_visible() {
         ("machine",json!({"name":"Other","inherits":"Cycle","instantiation":false})),
         ("machine",json!({"name":"Bad coordinates","printable_area":["0x0","NaNx0","0x1"]})),
         ("process",json!({"name":"Broken","sparse_infill_density":"125%"})),
-        ("process",json!({"name":"Draft","layer_height":0.55,"seam_position":"random"})),
+        ("process",json!({"name":"Draft","layer_height":0.55,"seam_position":"aligned_back"})),
         ("filament",json!({"name":"PLA","filament_flow_ratio":"NaN"})),
         ("filament",json!({"name":"Valid","filament_diameter":"1.75","compatible_printers_condition":"unhandled expression"})),
     ]);

@@ -96,7 +96,7 @@ fn inspect(before: &Report, now: &Report, what: &str) {
     }
 }
 
-const NUMBERS: [(OptionKey, &[f32]); 25] = {
+const NUMBERS: [(OptionKey, &[f32]); 27] = {
     use OptionKey::*;
     [
         (Walls, &[0., 1., 2., 3.]),
@@ -124,16 +124,16 @@ const NUMBERS: [(OptionKey, &[f32]); 25] = {
         (BridgeAngle, &[0., 45.]),
         (AutoBrim, &[0., 1.]),
         (GapSpeed, &[0., 250.]),
+        (WallSeam, &[0., 1., 2., 3., 4.]),
+        (SeamsAvoidOverhangs, &[0., 1.]),
     ]
 };
 
 /// Settings that are not numbers, each with one of its values.
-const SWITCHES: [fn(&mut PrintOptions, usize); 17] = {
+const SWITCHES: [fn(&mut PrintOptions, usize); 15] = {
     use slicer::*;
     [
         |o, n| o.planning.routing = [Routing::Studio, Routing::Shorter, Routing::Scanlines][n % 3],
-        |o, n| o.planning.seam = [Seam::Aligned, Seam::Rear, Seam::Front][n % 3],
-        |o, n| o.planning.seam_placement_away_from_overhangs = n % 2 > 0,
         |o, n| o.planning.sequence = [Sequence::ByLayer, Sequence::ByObject][n % 2],
         |o, n| o.planning.travel = [Travel::Direct, Travel::Lift][n % 2],
         |o, n| o.planning.bead_shape = [BeadShape::Rounded, BeadShape::Rectangular][n % 2],
@@ -158,7 +158,7 @@ const SWITCHES: [fn(&mut PrintOptions, usize); 17] = {
 };
 
 /// Settings of one object only.
-const LOCAL: [fn(&mut Overrides, usize); 9] = {
+const LOCAL: [fn(&mut Overrides, usize); 11] = {
     use slicer::*;
     [
         |o, n| o.walls = [None, Some(0), Some(1), Some(3)][n % 4],
@@ -170,6 +170,8 @@ const LOCAL: [fn(&mut Overrides, usize); 9] = {
         |o, n| o.top_pattern = [None, Some(TopPattern::Rectilinear), Some(TopPattern::Monotonic)][n % 3],
         |o, n| o.monotonic_bottom = [None, Some(false), Some(true)][n % 3],
         |o, n| o.infill_connections = [None, Some(InfillConnections::Separate)][n % 2],
+        |o, n| o.seam = [None, Some(Seam::Rear), Some(Seam::Nearest), Some(Seam::Random)][n % 4],
+        |o, n| o.seam_placement_away_from_overhangs = [None, Some(false), Some(true)][n % 3],
     ]
 };
 
@@ -256,6 +258,9 @@ fn a_change_with_studio_names_the_edited_setting() {
         (MonotonicBottom, 0., Feature::BottomSkin, "Monotonic bottom"),
         (Infill, 0., Feature::SparseArea, "Sparse infill"),
         (TopLayers, 0., Feature::TopArea, "Top layers"),
+        (WallSeam, 1., Feature::Walls, "Wall seam"),
+        (WallSeam, 2., Feature::Walls, "Wall seam"),
+        (WallSeam, 3., Feature::Walls, "Wall seam"),
     ] {
         let now = after(&[(key, value)]);
         assert!(now.plan.studio.is_some());
@@ -320,6 +325,8 @@ fn reasons_name_every_edit_that_changes_an_output_of_the_object() {
         (SparsePattern, 2.),
         (InfillDirection, 45.),
         (WallResolution, 0.05),
+        (WallSeam, 2.),
+        (SeamsAvoidOverhangs, 1.),
     ];
     let after = |edits: &[(OptionKey, f32)]| {
         let mut o = base;

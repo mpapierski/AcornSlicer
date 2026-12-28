@@ -854,6 +854,8 @@ impl Reader<'_> {
             (BrimGap, "brim_object_gap"),
             (SliceClosingRadius, "slice_closing_radius"),
             (WallResolution, "resolution"),
+            (WallSeam, "seam_position"),
+            (SeamsAvoidOverhangs, "seam_placement_away_from_overhangs"),
             (LineWidth, "line_width"),
             (InfillOverlap, "infill_wall_overlap"),
             (TopLayers, "top_shell_layers"),
@@ -1123,24 +1125,28 @@ impl Reader<'_> {
             inner_unset: self.number("inner_wall_line_width", 0, 1000.)?.unwrap_or(0) == 0,
         };
         p.seam_gap = self.seam_gap()?;
-        self.meta.seam_origin = Some(
-            self.fields
-                .get("seam_position")
-                .map_or("Slicer default", |(name, _)| *name)
-                .into(),
-        );
-        match self.text("seam_position", 0).as_deref() {
-            Some("aligned") => p.seam = Seam::Aligned,
-            Some("front") => p.seam = Seam::Front,
-            Some("back" | "rear") | None => {}
-            Some(s) => {
-                self.meta.seam_origin = Some("Slicer default".into());
-                self.used.remove("seam_position");
-                self.meta
-                    .diagnostics
-                    .push(format!("Seam “{s}” approximated by rear"));
+        p.seam = match self.text("seam_position", 0).as_deref() {
+            Some("aligned") => Seam::Aligned,
+            Some("nearest") => Seam::Nearest,
+            Some("random") => Seam::Random,
+            Some("back" | "rear") => Seam::Rear,
+            Some("front") => Seam::Front,
+            None => {
+                let (seam, source) = if studio {
+                    (Seam::Aligned, "Studio default · aligned")
+                } else {
+                    (Seam::default(), "Slicer default")
+                };
+                self.meta.origins.insert(WallSeam, source.into());
+                seam
             }
-        }
+            Some(s) => {
+                self.meta.origins.insert(WallSeam, "Slicer default".into());
+                self.used.remove("seam_position");
+                self.meta.diagnostics.push(format!("Seam “{s}” approximated by rear"));
+                Seam::Rear
+            }
+        };
         let ids = self.values("print_extruder_id");
         let variants = self.values("print_extruder_variant");
         let slot = standard_slot(&ids, &variants, 0);

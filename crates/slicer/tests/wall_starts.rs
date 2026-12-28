@@ -52,7 +52,7 @@ fn gap_is_local_to_wall_starts_and_actual_deposits() {
     let starts = r.run.layer_output(&b.wall_starts, layer).unwrap();
     assert_eq!(
         r.plan.setting_inputs(&b.wall_starts.node, layer).numeric,
-        [OptionKey::SeamGap]
+        [OptionKey::WallSeam, OptionKey::SeamGap]
     );
     assert!(
         r.plan

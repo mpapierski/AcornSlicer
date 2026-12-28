@@ -37,7 +37,6 @@ pub struct Metadata {
     pub version: Arc<str>,
     /// Name of the actual defining preset, including inherited values.
     pub origins: BTreeMap<OptionKey, Arc<str>>,
-    pub seam_origin: Option<Arc<str>>,
     pub unsupported: Vec<Arc<str>>,
     pub diagnostics: Vec<String>,
     /// Opaque at import time. Only expanded for procedure inspection.

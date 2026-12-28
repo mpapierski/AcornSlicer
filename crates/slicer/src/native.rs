@@ -78,8 +78,7 @@ fn unsupported(p: &Planning, strength: &Strength) -> Option<&'static str> {
         (p.routing != crate::Routing::Studio, "Path order is not Studio"),
         (p.sequence != crate::Sequence::ByLayer, "Print sequence is not By layer"),
         (p.travel != crate::Travel::Direct, "Travel always lifts"),
-        (p.seam != crate::Seam::Aligned, "Wall seam is not Aligned"),
-        (p.seam_placement_away_from_overhangs, "Seams avoid overhangs"),
+        (p.seam == crate::Seam::Front, "Wall seam is Front"),
         (p.bead_shape != crate::BeadShape::Rounded, "Bead shape is not Rounded"),
         (strength.walls == 0, "Wall loops is 0"),
         (
@@ -335,7 +334,9 @@ impl Object {
         let fills = FillBranch::build(
             &surfaces, &walls, &places, &lines, widths, planning, strength, heights, reads,
         );
-        let seams = SeamBranch::build(mesh, slices, &walls, &places, &lines, widths, reads);
+        let seams = SeamBranch::build(
+            mesh, slices, &walls, &places, &lines, widths, planning, reads,
+        );
         let standing = brim::standing(mesh, slices);
         let sparse = strength.density > Density::NONE;
         let islands = slices.outlines.clone();

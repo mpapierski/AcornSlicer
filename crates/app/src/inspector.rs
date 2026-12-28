@@ -1936,17 +1936,6 @@ fn setting_sources(
             format!("{} {} · {source}", switch.label(), switch.value(&options.planning))
         })
         .collect();
-    if key == WallStarts || key == SeamAlignment {
-        lines.push(format!("Seam · {:?} · {}", report.plan.planning.seam, profile.seam_origin));
-    }
-    if key == SeamScores && layer > 0 {
-        let source = if job.overrides.seam_placement_away_from_overhangs.is_some() {
-            "Job override"
-        } else {
-            &job.process.name
-        };
-        lines.push(format!("Avoid seams near overhangs · {source}"));
-    }
     if key == Transfers && report.plan.transfer_policy.is_some() && report.plan.planning.hop.height_um > 0 {
         let source = if job.overrides.hop_strategy.is_some() {
             "Job override"
@@ -2062,6 +2051,10 @@ fn setting_sources(
             profiles::OptionKey::SparsePattern => b.overrides.sparse_pattern.is_some(),
             profiles::OptionKey::InfillDirection => b.overrides.infill_degrees.is_some(),
             profiles::OptionKey::InfillConnectionLength => b.overrides.infill_connections.is_some(),
+            profiles::OptionKey::WallSeam => b.overrides.seam.is_some(),
+            profiles::OptionKey::SeamsAvoidOverhangs => {
+                b.overrides.seam_placement_away_from_overhangs.is_some()
+            }
             TopLayers => b.overrides.top_layers.is_some(),
             BottomLayers => b.overrides.bottom_layers.is_some(),
             _ => false,
@@ -3657,7 +3650,7 @@ mod tests {
         assert!(labels[2].contains("Standard"));
         assert!(labels.last().unwrap().contains("Rectangular bead"));
         let starts = setting_sources(Selection::WallStarts, b, 2, &job, &after, &report);
-        assert!(starts[0].starts_with("Seam · "));
+        assert!(starts[0].starts_with("Wall seam Rear · "));
         assert!(starts[1].contains("Wall seam gap") && starts[1].contains("Job override"));
         assert_eq!(
             starts[2],
