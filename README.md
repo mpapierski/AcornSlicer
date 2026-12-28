@@ -419,7 +419,9 @@ name produces a warning and gives Rear. `print_sequence` sets **By layer** or
 **By object**, `enable_arc_fitting` whether curves become arcs, and
 `ensure_vertical_shell_thickness`, `bridge_angle`, `bridge_flow` and
 `thick_bridges` the shells and bridges. The reach of the print head comes from
-`extruder_clearance_max_radius`. Relative
+`extruder_clearance_max_radius`, `extruder_clearance_height_to_rod` and three more
+settings of the printer. Without them it is Studio's default: 68 mm to each side, and rods
+40 mm above the nozzle. Relative
 role widths use the base process width. Vendor compatibility expressions
 are listed as unevaluated. The viewport uses plate coordinates. The emitter
 adds the original bed origin once. For the single-tool X1 Carbon policy it
@@ -1948,9 +1950,10 @@ lacks and the checks before an export.
   travel segments, including lifts, and the final park height. On a sequential plate, it also sweeps
   a square toolhead footprint against the bounding boxes of finished parts,
   including the descent to the next part. A finished part is as high as what was
-  printed of it, not as high as its model. The gantry spans the full bed. So the
-  check is stricter than Bambu Studio's: the head reaches 68 mm to each side with
-  the presets of an X1 Carbon, also beside parts lower than the nozzle.
+  printed of it, and for the gantry as high as its model. The gantry spans the full bed.
+  Bambu Studio's own rule is checked as well, but this one is stricter: the head reaches
+  68 mm to each side with the presets of an X1 Carbon, also beside parts lower than the
+  nozzle.
   Warnings are grouped by object, cause and obstacle.
   This model can flag empty space in concave parts and does not model
   the actual toolhead mesh, fixtures, or collisions during layer-by-layer

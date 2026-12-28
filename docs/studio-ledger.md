@@ -43,6 +43,7 @@ makes the comparison. A link leads to a comparison of whole listings.
 | `chain_print_object_instances` | `slicer/src/native/route.rs` | [several parts](studio-parity.md#several-parts) |
 | `set_object_info`, `get_labeled_id`: `M624`, `M625`, `M639` | `studio/labels.rs`, `studio/motion.rs` | [several parts](studio-parity.md#several-parts) |
 | `_do_export`: objects printed one after another, and the reset of `CoolingBuffer` between them | `studio/{motion,cooling}.rs`, `slicer/src/native/{route,motion,pace,fan}.rs` | [several parts](studio-parity.md#several-parts) |
+| `sequential_print_clearance_valid`: whether the head or the rods could hit a finished object | `studio/clearance.rs`, `slicer/src/validation/clearance.rs` | 960 of 960 random plates |
 | `travel_to`, `needs_retraction`, `retract`, `Wipe`, lifts | `studio/motion.rs` | 8,524 of 8,524 |
 | `_extrude`: speeds, those of small loops, `smooth_speed_discontinuity_area` | `studio/speed.rs` | 8,524 of 8,524 |
 | `path_touches_bed`, for bridges above the first layer | `studio/{extrusion,motion,order,speed}.rs` | [other settings](studio-parity.md#other-settings) |
@@ -128,12 +129,12 @@ file again.
 - **Distance between objects printed one by one.** Studio refuses to slice objects
   whose hulls come closer than the reach of the head, and high ones by the rows that
   they stand in. If all are lower than the nozzle, 4 mm are enough for it. We write
-  the same listing, and **Validation** warns. The X1C export has files for a single
-  part only. The check is stricter than Studio's. Its head is a square and as large
-  beside flat parts, and any finished part above the rods counts for the whole bed. It
-  found all 79 plates of a test that Studio refuses, but also 25 of 80 plates with
-  parts of the corpus and 44 of 62 with flat parts, which Studio prints. It also finds
-  a way to the next object that hits a finished one, which Studio does not look for.
+  the listing, and **Validation** warns. The X1C export has files for a single part
+  only. The check has Studio's rule and a stricter one of our own. For ours the head is
+  a square and as large beside flat parts, and any finished part above the rods counts
+  for the whole bed. So the check also blocks plates that Studio prints: 25 of 80 with
+  parts of the corpus, and 44 of 62 with flat parts. It also finds a way to the next
+  object that hits a finished one, which Studio does not look for.
 - **Random seams on another machine.** Studio takes a random seam from the sine of
   the wall's first position, times 43,758. So the last bit of the sine moves the seam,
   and the C libraries of macOS and Linux differ there in about one of six cases. We use

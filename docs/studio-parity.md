@@ -112,9 +112,9 @@ replayed length, and ask of each long way without a retraction what Studio's rul
 asks. A preview or an export fails if a wall over air was not checked.
 
 If objects are printed one after another, **Validation** warns where the head or the
-rods could hit a finished one. It is
-[stricter than Studio](studio-ledger.md#differences-that-remain). The export has files
-for a single part only.
+rods could hit a finished one. It has Studio's rule for that and one of our own, which is
+[stricter](studio-ledger.md#differences-that-remain). The export has files for a single
+part only.
 
 The check for bridge landings only warns. Studio itself ends lines of bridges
 beyond their support, and a file with its paths has to have them. The app and
@@ -239,12 +239,16 @@ parts at random places: 60 plates have parts of the corpus, and 100 have others,
 too. 340 random combinations of settings on 60 plates are equal as well.
 
 Printed by object, all layers of a part come before those of the next one. Each part
-has its own order, travel, speeds and G-code. **The 12 plates of
+has its own order, travel, speeds and G-code. **The 24 plates of
 `plates-by-object.txt` are equal, byte for byte, with 28 settings each.** They have two
-to four parts, so far from each other that the head fits between them. 180 random
-combinations of settings on random plates, which are 1,440 prints, are equal as well, and
-so are 342 on 60 other plates. A part alone on the plate only gets another place. The
-comparison does not look at the warnings of **Validation** about the head and the rods.
+to four parts. In half of them the parts are far from each other, and in the other half
+as near and as high as Studio allows. 180 random combinations of settings on random
+plates, which are 1,440 prints, are equal as well, and so are 342 on 60 other plates. A
+part alone on the plate only gets another place.
+
+Studio does not slice a plate if the head or the rods could hit a finished object. The
+comparison fails if our check finds nothing on such a plate, and says how many prints
+only our check blocks.
 
 An object can have settings of its own. About 350 random edits of one of two objects,
 on 12 plates printed by layer and by object, are equal, too.
@@ -318,7 +322,7 @@ has to have Studio's executable block, too. These files in
 |---|---|
 | `settings.txt` | the edits |
 | `plates.txt` | 60 plates with two to five public parts of the corpus |
-| `plates-by-object.txt` | 12 plates with two to four parts of our own that can be printed one after another |
+| `plates-by-object.txt` | 24 plates with two to four public parts of the corpus that Studio can print one after another |
 | `corpus.gcode` | all settings that the listings of the corpus have |
 | `refused.txt` | the settings that our checks refuse, and why |
 | `exports.txt` | what the export says to each part with the presets as they come and with the settings of the corpus: that there is a file, with what warning, or why not. The export has no file for any other setting |
@@ -383,7 +387,7 @@ compares [plates of two to five parts](#several-parts). A line of the file has
 the names of the parts and where the origin of each goes:
 `joint@80.5,120 shelf@140,120.25`. With `--edits` each plate is also printed with
 those settings. With `--by-object` the script leaves room for the head between the
-parts. `--only Sequence=ByObject,print_sequence=by` then prints them one after another.
+parts, often only just enough. `--only Sequence=ByObject,print_sequence=by` then prints them one after another.
 
 `scripts/compare-studio-templates.py DIR` compares only the lines that the
 printer's G-code templates give, in the listings that `--write DIR` saved. It
@@ -418,7 +422,7 @@ push to `master` and each pull request, and fails if anything differs:
 | Corpus, every part | the 53 public parts with the presets as they come and with the settings of the corpus, and Studio's listings of them with the digests of `references.txt` |
 | Corpus, every option, in three shares | all presets and edits again, each with one of the public parts |
 | Corpus, several parts | the 60 plates of `plates.txt` with the presets as they come and with the settings of the corpus |
-| Corpus, several parts, one after another | the 12 plates of `plates-by-object.txt` with every edit for a print by object, as our options and in Studio's presets |
+| Corpus, several parts, one after another | the 24 plates of `plates-by-object.txt` with every edit for a print by object, as our options and in Studio's presets |
 | Corpus, more parts, in two jobs | the [1,152 others](#other-parts) with the presets and with the settings of the corpus. Studio has to refuse 46, no more and no fewer |
 | Graph of stages | the [promises of the graph](#check-the-graph) for five public parts, and the undo of an edit with the cache of the app for all 53 |
 | Tests | the tests of the workspace but for the app, on Linux. Some have listings of Studio that were recorded on a Mac |
