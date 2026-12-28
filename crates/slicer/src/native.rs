@@ -132,10 +132,10 @@ impl std::fmt::Display for Detail {
     }
 }
 
-/// Where the bed starts for the machine, in Studio's units, which start at zero for the machine.
-/// Brims have it in place of the shift of an object, since they are on the plate already.
-fn on_bed(origin_um: crate::Point) -> clipper6::Point {
-    let [x, y] = origin_um.map(|um| studio::scale(um as f64 / 1000.) as i32);
+/// The shift from the coordinates of the machine, which brims have, to those of the plate, in
+/// Studio's units.
+pub(crate) fn from_machine(origin_um: crate::Point) -> clipper6::Point {
+    let [x, y] = origin_um.map(|um| -studio::scale(um as f64 / 1000.) as i32);
     clipper6::Point { x, y }
 }
 

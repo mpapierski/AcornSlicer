@@ -269,6 +269,29 @@ fn brims_and_seams_are_where_they_are_printed() {
     assert_eq!(loops["Loops"], first.drawing().shapes.len().to_string());
     assert!(!first.drawing().shapes.is_empty());
 
+    // The views have them on the plate, wherever the bed starts for the machine.
+    let mut planning = x1_carbon();
+    planning.job.firmware.origin_um = [-110_000, 5_000];
+    let elsewhere = slice(&Slicer::default(), &plate_with_post(), planning);
+    for name in ["Brims", "Print order"] {
+        let corners = |r: &Report| {
+            let shapes = stage(r, name).result(&r.run, LayerId(0)).unwrap().drawing().shapes;
+            // The brims are around everything else.
+            let paths = shapes.into_iter().filter(|(look, _)| *look != Look::Travel);
+            let points = paths.flat_map(|(_, shape)| match shape {
+                Shape::Line { points, .. } => points,
+                _ => panic!("{shape:?}"),
+            });
+            let corners = points.map(|p| [p, p]).reduce(|[low, high], [_, p]| {
+                [[0, 1].map(|i| low[i].min(p[i])), [0, 1].map(|i| high[i].max(p[i]))]
+            });
+            corners.unwrap()
+        };
+        let [here, there] = [&r, &elsewhere].map(corners);
+        let same = here.iter().flatten().zip(there.iter().flatten()).all(|(a, b)| (a - b).abs() < 0.002);
+        assert!(same, "{name}: {here:?} {there:?}");
+    }
+
     let r = slice(&Slicer::default(), &plate_with("shelf", include_bytes!("shelf.stl")), x1_carbon());
     for id in layers(&r) {
         let walls = stage(&r, "Classic walls").result(&r.run, id).unwrap().drawing();

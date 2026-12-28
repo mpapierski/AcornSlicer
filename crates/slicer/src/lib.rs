@@ -572,6 +572,11 @@ impl Placement {
         self.xy.map(f64::from_bits)
     }
 
+    /// The same for the machine, if the bed starts there.
+    pub(crate) fn source_offset_on(&self, bed_um: Point) -> [f64; 2] {
+        std::array::from_fn(|i| self.source_offset()[i] + bed_um[i] as f64 / 1000.)
+    }
+
     pub fn offset_um(&self) -> Result<Point> {
         let xy = self.source_offset();
         if xy.iter().any(|mm| !mm.is_finite() || mm.abs() > 1e8) {
@@ -589,9 +594,7 @@ impl Placement {
     /// is only rounded as it does if this is part of the shift.
     pub(crate) fn shift_on(&self, bed_um: Point) -> Result<clipper6::Point> {
         self.offset_um()?;
-        let offset: [f64; 2] =
-            std::array::from_fn(|i| self.source_offset()[i] + bed_um[i] as f64 / 1000.);
-        let [x, y] = offset.map(|mm| studio::scale(mm) as i64);
+        let [x, y] = self.source_offset_on(bed_um).map(|mm| studio::scale(mm) as i64);
         let [dx, dy] = self.frame.origin();
         let unit = |v: i64| i32::try_from(v).map_err(|_| "Object is too far from the origin");
         Ok(clipper6::Point { x: unit(x + dx)?, y: unit(y + dy)? })
@@ -2250,7 +2253,7 @@ impl Slicer {
         let route =
             native::RouteBranch::build(&objects, &placements, &brims.loops, &planning, &mut reads);
         let extent =
-            procedures::PlateExtent::build(extents, &placements, &brims.areas, planning.sequence);
+            procedures::PlateExtent::build(extents, &placements, &brims.areas, &planning);
         for (slot, (((source, own), object), strokes)) in
             sources.into_iter().zip(objects).zip(&route.objects).enumerate()
         {

@@ -255,16 +255,17 @@ impl Ordered {
 struct Placed<'a> {
     layer: &'a Ordered,
     placements: &'a [Placement],
+    /// Of brims, which have the coordinates of the machine.
+    from_machine: Point,
 }
 
 impl<'a> Placed<'a> {
     /// In the order of printing.
     fn strokes(&self) -> impl Iterator<Item = (Point, &'a Stroke)> {
-        let Self { layer, placements } = *self;
-        layer.printed().flat_map(|(slot, strokes)| {
+        let Self { layer, placements, from_machine } = *self;
+        layer.printed().flat_map(move |(slot, strokes)| {
             let shift = placements[slot].shift().unwrap_or_default();
-            // Brims are on the plate already.
-            let place = move |s: &'a Stroke| (if s.part == Part::Brim { Point::default() } else { shift }, s);
+            let place = move |s: &'a Stroke| (if s.part == Part::Brim { from_machine } else { shift }, s);
             strokes.strokes.iter().map(place)
         })
     }
@@ -306,12 +307,14 @@ pub(super) fn find<T>(
 pub(crate) struct OnPlate {
     pub layers: Port<Vec<Artifact<Ordered>>>,
     pub placements: Port<Vec<Placement>>,
+    from_machine: Point,
 }
 
 impl OnPlate {
     fn at<'a>(&self, run: &'a Run, at: At) -> Option<(&'a Artifact<Ordered>, Placed<'a>)> {
         let own = run.output(&self.layers)?.get(self.number(run, at)?.0)?;
-        Some((own, Placed { layer: own, placements: run.output(&self.placements)? }))
+        let placements = run.output(&self.placements)?;
+        Some((own, Placed { layer: own, placements, from_machine: self.from_machine }))
     }
 }
 
@@ -399,7 +402,7 @@ impl Stage for Print {
     type Input = (Artifact<Unordered>, Artifact<Left>);
     type Output = Ordered;
     const NAME: &'static str = "Print order";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         let turned = if self.clockwise { "clockwise" } else { "counterclockwise" };
         let wipe = match self.wipe_um {
@@ -420,7 +423,6 @@ impl Stage for Print {
         let on_bed = layer.brims.is_some();
         let loops =
             Loops { clockwise: self.clockwise, gap, smooth: None, on_bed, bridges_on_bed: false };
-        let bed = super::on_bed(self.bed_um);
         let mut left = Left::clone(left);
         if layer.step.follows {
             // The nozzle has wiped already, and gone to the origin of the object.
@@ -452,10 +454,10 @@ impl Stage for Print {
             let (slot, object, shift) = printed[i];
             order.push(slot);
             let mut own = Vec::new();
-            if let Some(brim) = layer.brims.as_ref().and_then(|brims| brims.0.get(slot)) {
+            if let Some(brim) = layer.brims.as_ref().and_then(|brims| brims.loops.get(slot)) {
                 if !brim.is_empty() {
-                    head = head.moved_to(bed - origin);
-                    origin = bed;
+                    head = head.moved_to(Point::default() - origin);
+                    origin = Point::default();
                 }
                 own = order::brim(&mut head, brim.clone(), loops);
             }
@@ -589,7 +591,11 @@ impl RouteBranch {
             strokes.layers()
         };
         let objects = objects.iter().enumerate().map(of_object).collect();
-        let on_plate = OnPlate { layers: layers.clone(), placements: placements.clone() };
+        let on_plate = OnPlate {
+            layers: layers.clone(),
+            placements: placements.clone(),
+            from_machine: super::from_machine(planning.job.firmware.origin_um),
+        };
         Self { stage: StageView::new(&layers.node, on_plate.clone()), on_plate, layers, objects }
     }
 }

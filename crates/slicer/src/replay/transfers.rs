@@ -39,6 +39,8 @@ pub(super) struct Audit {
     one_by_one: bool,
     /// Where the nozzle may go after the last path, if Studio wrote the way.
     departure: Option<[Position; 2]>,
+    /// Where the bed starts for the machine.
+    origin_um: crate::Point,
 }
 impl Audit {
     pub(super) fn new(p: &Planning, native: bool, objects: usize, bed_um: Option<[i64; 2]>) -> Self {
@@ -50,6 +52,7 @@ impl Audit {
             beside_um: (native && p.reduce_infill_retraction).then(|| p.wall_proximity_um()),
             one_by_one: one_by_one(p.sequence, objects),
             departure: bed_um.map(|bed| [[x, y, 0], high(bed)]),
+            origin_um: [x, y],
             retract: p.machine.retraction,
             hop: if native { HopSettings { strategy: HopStrategy::default(), ..hop } } else { hop },
             wipe: (!native && p.coordinated_wipe()).then_some(p.wipe),
@@ -65,7 +68,7 @@ impl Stage for Audit {
     type Input = Pair<Moves, Pair<Pair<Vec<(Start, Role)>, Vec<usize>>, Pair<Vec<Placement>, Vec<Artifact<Grounds>>>>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 20;
+    const VERSION: u32 = 21;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
@@ -75,7 +78,8 @@ impl Stage for Audit {
     fn run(&self, (moves, paths): &Self::Input) -> Result<TransferAudit> {
         let (studio, objects) = &**paths;
         let (starts, arrivals) = &**studio;
-        let mut areas = Areas { placements: &objects.0, grounds: &objects.1, last: None };
+        let brims = crate::native::from_machine(self.origin_um);
+        let mut areas = Areas { placements: &objects.0, grounds: &objects.1, brims, last: None };
         let (data, routes) = &**moves;
         let (body, plan) = &**data;
         let (choices, routes) = &**routes;
@@ -749,6 +753,8 @@ const UNITS_PER_UM: f64 = 100.;
 struct Areas<'a> {
     placements: &'a [Placement],
     grounds: &'a [Artifact<Grounds>],
+    /// The shift of brims from the coordinates of the machine.
+    brims: clipper6::Point,
     /// Ways come layer by layer and object by object.
     last: Option<((usize, LayerId), Ground)>,
 }
@@ -771,9 +777,9 @@ impl Areas<'_> {
                 None => grounds.layer_at(way[1][2]),
             };
             let Some(layer) = layer.filter(|_| grounds.sparse) else { continue };
-            // Studio looks for brims, which have the coordinates of the plate, as if they had
+            // Studio looks for brims, which have the coordinates of the machine, as if they had
             // those of the object.
-            let shift = if brim { Default::default() } else { placement.shift()? };
+            let shift = if brim { self.brims } else { placement.shift()? };
             let way = way.map(|[x, y, _]| {
                 let local = |um: i64, shift: i32| um as f64 * UNITS_PER_UM - f64::from(shift);
                 [local(x, shift.x), local(y, shift.y)]

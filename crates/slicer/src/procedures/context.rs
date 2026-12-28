@@ -374,7 +374,7 @@ impl Stage for Measure {
             let runs = runs.iter().filter(|run| run.layer == first.layer);
             let moves = runs.flat_map(|run| run.moves.clone());
             facts.first_path_um = Some(self.deposits(p, moves, |_| 0));
-            facts.probe_area = leveling.map(|area| area.moved_um(self.origin_um));
+            facts.probe_area = **leveling;
         }
         Ok(facts)
     }

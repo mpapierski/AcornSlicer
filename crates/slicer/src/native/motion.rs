@@ -562,7 +562,7 @@ impl Stage for Travel {
     type Input = (Artifact<Unlinked>, Artifact<State>);
     type Output = Linked;
     const NAME: &'static str = "Travel moves";
-    const VERSION: u32 = 8;
+    const VERSION: u32 = 9;
     fn settings(&self) -> String {
         let mm = |um: u32| f64::from(um) / 1000.;
         let Self { retraction, wipe, hop, .. } = self;
@@ -593,7 +593,6 @@ impl Stage for Travel {
             instances.push(Instance { shift: placement.shift_on(self.origin_um)?, overhangs });
         }
         let settings = self.settings();
-        let bed = super::on_bed(self.origin_um);
         let mut printer = Printer::new(&settings, &instances, State::clone(left));
         let print_z = f64::from_bits(layer.print_z);
         printer.change_layer(print_z, layer.on_bed, self.scan, layer.labels);
@@ -602,8 +601,9 @@ impl Stage for Travel {
             let inside = object.inside();
             printer.object(object.id, object.label, shift, |printer| {
                 for stroke in &object.strokes.strokes {
-                    let on_plate = stroke.part == Part::Brim;
-                    printer.set_origin(if on_plate { bed } else { shift });
+                    // Brims have the coordinates of the machine.
+                    let brim = stroke.part == Part::Brim;
+                    printer.set_origin(if brim { Default::default() } else { shift });
                     // Neither how much material nor how fast matters here.
                     printer.stroke(stroke, &inside, |_| 1.);
                 }

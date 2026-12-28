@@ -36,8 +36,7 @@ pub(crate) struct Projected {
 /// From the coordinates of an object to micrometres on the plate and back to those of the
 /// object, so that every point is rounded where it is printed.
 struct Grid {
-    /// `m_origin`, which is where the bed starts for brims, and the offset of the nozzle, in
-    /// millimetres.
+    /// `m_origin`, which is zero for brims, and the offset of the nozzle, in millimetres.
     origin: [f64; 2],
     nozzle: [f64; 2],
     offset: Point,
@@ -380,21 +379,21 @@ impl Stage for Project {
     type Input = (Artifact<Strokes>, Artifact<Placement>);
     type Output = Projected;
     const NAME: &'static str = "Deposited paths";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         "Rounded to 1 µm on the plate".into()
     }
     fn run(&self, (strokes, placement): &Self::Input) -> Result<Projected> {
         let grid = Grid::new(placement, self.nozzle, self.bed)?;
-        let plate = Grid { origin: self.bed.map(|um| um as f64 / 1000.), ..grid };
+        let machine = Grid { origin: [0.; 2], ..grid };
         let mut out = Sorter::default();
-        let mut on_plate = false;
+        let mut brims = false;
         for stroke in &strokes.strokes {
             let brim = stroke.part == Part::Brim;
-            if std::mem::replace(&mut on_plate, brim) != brim {
+            if std::mem::replace(&mut brims, brim) != brim {
                 out.end = None;
             }
-            out.stroke(stroke, if brim { &plate } else { &grid });
+            out.stroke(stroke, if brim { &machine } else { &grid });
         }
         Ok(out.finish())
     }

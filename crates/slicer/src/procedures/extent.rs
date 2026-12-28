@@ -4,7 +4,7 @@
 use crate::native::BrimAreas;
 use crate::slices::SliceBranch;
 use crate::stages::{Source, Tops};
-use crate::{Islands, Placement, Regions, Sequence, native::one_by_one};
+use crate::{Islands, Placement, Planning, Regions, Sequence, native::one_by_one};
 use clipper6::EPSILON;
 use mesh::{Aabb, ObjectFrame, ObjectId};
 use pipeline::{Artifact, LayerId, LayerPort, Port, Result, Stage};
@@ -38,11 +38,6 @@ impl ProbeArea {
             min: std::array::from_fn(|i| self.min[i].min(other.min[i])),
             max: std::array::from_fn(|i| self.max[i].max(other.max[i])),
         }
-    }
-
-    pub(super) fn moved_um(self, offset: [i64; 2]) -> Self {
-        let mv = |p: [f64; 2]| std::array::from_fn(|i| p[i] + offset[i] as f64 / 1000.);
-        Self { min: mv(self.min), max: mv(self.max) }
     }
 }
 
@@ -197,14 +192,19 @@ impl Extent {
 
 type Objects = (Artifact<Vec<Artifact<Foot>>>, Artifact<Vec<Placement>>);
 
-/// `first_layer_projection()`: the boxes of the models and of the first layer's hull.
+/// `first_layer_projection()`: the boxes of the models and of the first layer's hull, in the
+/// coordinates of the machine.
 #[derive(Hash)]
-struct Project;
+struct Project {
+    /// Where the bed starts there.
+    origin_um: crate::Point,
+}
 
 impl Stage for Project {
     type Input = (Artifact<Objects>, Artifact<BrimAreas>);
     type Output = Option<ProbeArea>;
     const NAME: &'static str = "Leveling area";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Models, first-layer islands and brims".into()
     }
@@ -214,11 +214,11 @@ impl Stage for Project {
         let mut islands = Vec::new();
         for (foot, placement) in feet.iter().zip(placements.iter()) {
             if let Some(bounds) = foot.bounds {
-                let offset = placement.source_offset();
+                let offset = placement.source_offset_on(self.origin_um);
                 let [min, max] = ObjectFrame::new(bounds).instance_bounds(bounds, offset);
                 boxes.push(ProbeArea { min, max });
             }
-            let shift = placement.shift()?;
+            let shift = placement.shift_on(self.origin_um)?;
             for island in foot.islands.iter().flat_map(|layer| &layer.0) {
                 let mut contour = island.contour.clone();
                 clipper6::multi_point::translate(&mut contour.points, shift);
@@ -248,14 +248,16 @@ impl PlateExtent {
         objects: Vec<Extent>,
         placements: &Port<Vec<Placement>>,
         brims: &Port<BrimAreas>,
-        sequence: Sequence,
+        planning: &Planning,
     ) -> Self {
+        let sequence = planning.sequence;
+        let area = Project { origin_um: planning.job.firmware.origin_um };
         let ids: Vec<_> = objects.iter().map(|o| o.object).collect();
         let (stacks, feet) = objects.into_iter().map(|o| (o.layers, o.foot)).unzip();
         Self {
             layers: Port::gather(stacks)
                 .derive("Layers of the plate", move |objects| Layers::new(objects, &ids, sequence)),
-            leveling: Port::gather(feet).zip(placements).zip(brims).then(Project),
+            leveling: Port::gather(feet).zip(placements).zip(brims).then(area),
         }
     }
 }
@@ -318,8 +320,16 @@ mod tests {
         ExPolygon { contour: corners.to_vec().into(), holes: vec![] }
     }
 
-    /// `objects` are the bounds, the island around the centre in ticks and the offset.
     fn project(
+        objects: &[(Aabb, Option<ExPolygon>, [f64; 2])],
+        brims: Option<Vec<ExPolygons>>,
+    ) -> Option<ProbeArea> {
+        project_on([0; 2], objects, brims)
+    }
+
+    /// `objects` are the bounds, the island around the centre in ticks and the offset.
+    fn project_on(
+        origin_um: crate::Point,
         objects: &[(Aabb, Option<ExPolygon>, [f64; 2])],
         brims: Option<Vec<ExPolygons>>,
     ) -> Option<ProbeArea> {
@@ -333,7 +343,7 @@ mod tests {
         let feet = Artifact::new(objects.iter().map(foot).collect::<Vec<_>>());
         let placements = Artifact::new(objects.iter().enumerate().map(place).collect::<Vec<_>>());
         let input = (Artifact::new((feet, placements)), Artifact::new(BrimAreas(brims)));
-        Project.run(&input).unwrap()
+        Project { origin_um }.run(&input).unwrap()
     }
 
     #[test]
@@ -360,9 +370,12 @@ mod tests {
             contour: square([11_000_000, 6_400_000], [13_300_000, 7_300_123]).contour,
             holes: vec![square([11_510_000, 6_510_000], [12_490_000, 7_290_000]).contour],
         };
-        let area = project(std::slice::from_ref(&object), Some(vec![vec![brim]])).unwrap();
+        let area = project(std::slice::from_ref(&object), Some(vec![vec![brim.clone()]])).unwrap();
         assert_eq!(area.min, [110.00000000000001, 64.]);
         assert_eq!(area.max, [133., 75.]);
+        // Brims are where they are for the machine, and so is the area.
+        let area = project_on([-20_000, 5_000], std::slice::from_ref(&object), Some(vec![vec![brim]]));
+        assert_eq!(area, Some(ProbeArea { min: [95., 64.], max: [133., 80.] }));
 
         // An island that sticks out counts without a brim. The shift loses a tick.
         let wide = square([-600_000, -100_000], [600_000, 100_000]);

@@ -46,11 +46,16 @@ pub(crate) struct Bottom {
 /// The bottom of an object and the bits of its height in millimetres.
 pub(crate) type Standing = (Artifact<Bottom>, Artifact<u64>);
 
-/// The loops of each object's brim, on the plate and outside in.
+/// The loops of each object's brim, outside in. Unlike the paths of the object they have the
+/// coordinates of the machine.
 #[derive(Hash)]
-pub(crate) struct Brims(pub(super) Vec<Vec<Entity>>);
+pub(crate) struct Brims {
+    pub(super) loops: Vec<Vec<Entity>>,
+    /// From there to the plate, for the views.
+    to_plate: clipper6::Point,
+}
 
-/// `islands_area` of `make_brim()`: where the brims are, on the plate. `None` without brims.
+/// `islands_area` of `make_brim()`: where the brims are for the machine. `None` without brims.
 #[derive(Default, Hash)]
 pub(crate) struct BrimAreas(pub Option<Vec<ExPolygons>>);
 
@@ -70,6 +75,8 @@ struct Automatic {
     flow: Flow,
     /// `resolution`, in micrometres.
     resolution_um: u32,
+    /// Where the bed starts for the machine.
+    origin_um: crate::Point,
     /// Where the nozzle that prints can go, see `outline()`.
     bed: Ring,
     excluded: Vec<Ring>,
@@ -97,7 +104,7 @@ impl Stage for Surround {
     type Input = (Artifact<Vec<Artifact<Standing>>>, Artifact<Vec<Placement>>);
     type Output = Surrounded;
     const NAME: &'static str = "Brims";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
     fn settings(&self) -> String {
         let Some(brim) = &self.0 else { return "Off".into() };
         let mm = |um: i64| um as f64 / 1000.;
@@ -113,18 +120,19 @@ impl Stage for Surround {
         )
     }
     fn run(&self, (objects, placements): &Self::Input) -> Result<Surrounded> {
-        let finish = |loops, areas| {
-            let (loops, areas) = (Artifact::new(Brims(loops)), Artifact::new(BrimAreas(areas)));
-            Ok(Surrounded { loops, areas })
+        let finish = |loops, to_plate, areas| {
+            let loops = Artifact::new(Brims { loops, to_plate });
+            Ok(Surrounded { loops, areas: Artifact::new(BrimAreas(areas)) })
         };
         // Studio prints nothing at all then.
         let Some(islands) = objects.iter().map(|o| o.0.islands.clone()).collect::<Option<Vec<_>>>() else {
             return Err("An object is too thin for the first layer".into());
         };
         let Some(own) = &self.0 else {
-            return finish(vec![Vec::new(); objects.len()], None);
+            return finish(vec![Vec::new(); objects.len()], Default::default(), None);
         };
         let mm = |um: i64| um as f64 / 1000.;
+        let corner = |corner: &crate::Point| std::array::from_fn(|i| mm(corner[i] + own.origin_um[i]));
         let settings = brim::Settings {
             auto: AutoWidth {
                 adhesion: f64::from(own.adhesion_permille) / 1000.,
@@ -132,8 +140,8 @@ impl Stage for Surround {
             },
             gap: mm(own.gap_um.into()),
             flow: own.flow,
-            bed: own.bed.iter().map(|corner| corner.map(mm)).collect(),
-            excluded: own.excluded.iter().flatten().map(|corner| corner.map(mm)).collect(),
+            bed: own.bed.iter().map(corner).collect(),
+            excluded: own.excluded.iter().flatten().map(corner).collect(),
         };
         let object = |((standing, islands), placement): ((&Artifact<Standing>, &Artifact<Islands>), &Placement)| {
             let (bottom, height) = &**standing;
@@ -143,7 +151,7 @@ impl Stage for Surround {
                 brimmed: brim::brimmed_islands(&islands, &bottom.volume.0, resolution),
                 islands,
                 height: f64::from_bits(**height),
-                shifts: vec![placement.shift()?],
+                shifts: vec![placement.shift_on(own.origin_um)?],
             })
         };
         let objects = objects.iter().zip(&islands).zip(placements.iter()).map(object).collect::<Result<Vec<_>>>()?;
@@ -154,11 +162,11 @@ impl Stage for Surround {
         };
         let areas = brim::areas(&objects, &settings);
         let loops = |area| brim::loops(area, own.flow).into_iter().map(entity).collect();
-        finish(areas.iter().map(loops).collect(), Some(areas))
+        finish(areas.iter().map(loops).collect(), super::from_machine(own.origin_um), Some(areas))
     }
     fn bytes(out: &Surrounded) -> usize {
         let areas = out.areas.0.iter().flatten().map(super::expolygons_bytes);
-        out.loops.0.iter().flatten().map(entity_bytes).chain(areas).sum()
+        out.loops.loops.iter().flatten().map(entity_bytes).chain(areas).sum()
     }
 }
 
@@ -171,13 +179,13 @@ impl Results for Port<Brims> {
 
 impl Show for Brims {
     fn facts(&self, out: &mut Facts) {
-        let with = self.0.iter().filter(|loops| !loops.is_empty()).count();
-        out.say("Objects with a brim", format!("{with} of {}", self.0.len()));
-        out.count("Loops", self.0.iter().map(Vec::len).sum());
+        let with = self.loops.iter().filter(|loops| !loops.is_empty()).count();
+        out.say("Objects with a brim", format!("{with} of {}", self.loops.len()));
+        out.count("Loops", self.loops.iter().map(Vec::len).sum());
     }
     fn draw(&self, out: &mut Drawing) {
-        out.shift(Default::default());
-        self.0.iter().for_each(|loops| out.entities(loops));
+        out.shift(self.to_plate);
+        self.loops.iter().for_each(|loops| out.entities(loops));
     }
 }
 
@@ -226,6 +234,7 @@ impl BrimBranch {
             fastest_mm_s: fastest(&planning.machine.speed, support_mm_s),
             flow: widths.flow(LineRole::Inner, &first),
             resolution_um: super::resolution_um(planning),
+            origin_um: planning.job.firmware.origin_um,
             bed: outline(area).cloned().unwrap_or_else(whole),
             excluded: area.excluded.clone(),
         };
