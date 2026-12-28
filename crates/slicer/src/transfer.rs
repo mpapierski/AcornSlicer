@@ -825,8 +825,8 @@ pub struct TransferBranch {
     pub wipes: Option<Port<WipePaths>>,
     pub routes: Port<TransferPlan>,
     pub retraction: Port<RetractionPlan>,
-    /// Whether they are the moves of Studio's own algorithms.
-    pub(crate) native: bool,
+    /// Where the moves are, if they are those of Studio's own algorithms.
+    pub(crate) grounds: Option<Port<Vec<Artifact<crate::native::Grounds>>>>,
 }
 fn placed<T: pipeline::Data>(
     placements: &Port<Vec<Placement>>,
@@ -852,14 +852,15 @@ impl Planning {
 }
 impl TransferBranch {
     /// Studio's own moves, which come all at once.
-    pub(crate) fn native(moves: &Port<crate::native::Moves>) -> Self {
+    pub(crate) fn native(travels: &crate::native::Travels) -> Self {
+        let moves = &travels.moves;
         Self {
             decisions: moves.select("Retract gaps", |m| &m.decisions),
             crossings: None,
             wipes: None,
             routes: moves.select("Transfers", |m| &m.routes),
             retraction: moves.select("Retraction", |m| &m.retraction),
-            native: true,
+            grounds: Some(travels.grounds.clone()),
         }
     }
 
@@ -924,7 +925,7 @@ impl TransferBranch {
             wipes,
             routes,
             retraction,
-            native: false,
+            grounds: None,
         })
     }
 }

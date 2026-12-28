@@ -744,3 +744,78 @@ fn the_checks_find_wrong_volumes() {
         assert_eq!(checked(line, 1., 30.), [WRONG_E, FAST[0], FAST[1]]);
     }
 }
+
+/// `GCode::needs_retraction()`: the nozzle goes far under pressure only to a fill, not away from an
+/// outer wall, and inside the part. A plan for which no way is far has all the others as well, and
+/// Studio's own limit then has to find each of them.
+#[test]
+fn the_checks_find_long_ways_without_a_retraction() {
+    const TO_WALL: &str = "Invalid retraction decision for original gap";
+    const FROM_WALL: &str = "No retraction on a long way from an outer wall";
+    const OUTSIDE: &str = "No retraction on a long way outside of the infill";
+    const THROUGH: &str = "No retraction on a long way through a wall";
+    const BESIDE: &str = "No retraction on a long way beside a wall";
+    const NOT_SET: &str = "No retraction on a long way, against the settings";
+    let messages = |issues: &[crate::replay::Issue]| {
+        let mut all: Vec<_> = issues.iter().map(|issue| issue.message.clone()).collect();
+        all.sort_unstable();
+        all
+    };
+    let print = Print::new();
+    let travel = |plan: Plan| print.get(&plan.with_replay().replay.unwrap().travel.unwrap());
+    let far = |strength| {
+        let edit: fn(&mut crate::Planning) = |p| p.machine.retraction.min_travel_um = 60_000;
+        let mut plan = Print { edit, strength, ..Print::new() }.plan();
+        plan.planning.machine.retraction = prints::x1_carbon().machine.retraction;
+        plan
+    };
+    // Exactly those without a retraction in the one plan and with one in the other.
+    let find = |strength| {
+        let good = travel(Print { strength, ..Print::new() }.plan());
+        assert!(good.issues.is_empty(), "{:?}", good.issues);
+        let bad = travel(far(strength));
+        let count: usize = bad.issues.iter().map(|issue| issue.count).sum();
+        assert_eq!(count, bad.direct - good.direct, "{:?}", bad.issues);
+        (good, bad)
+    };
+
+    let (good, bad) = find(print.strength);
+    assert!(good.direct > 5 && good.pairs > 50);
+    let lines = lines(&print.get(&far(print.strength).gcode));
+    let feature = |line: usize| {
+        lines[..=line].iter().rev().find_map(|line| line.text.strip_prefix("; FEATURE: ")).unwrap()
+    };
+    for issue in &bad.issues {
+        // What the nozzle comes from and goes to.
+        let prints = |i: &usize| lines[*i].moves > 0 && lines[*i].text.contains(" E");
+        let from = feature((0..issue.line).rev().find(prints).unwrap());
+        let to = feature(issue.line);
+        match issue.message.as_str() {
+            TO_WALL => assert!(to.ends_with(" wall"), "{to}"),
+            FROM_WALL => assert!(from == "Outer wall" && !to.ends_with(" wall"), "{from}, {to}"),
+            _ => assert!(![from, to].iter().any(|f| f.ends_with(" wall")), "{from}, {to}"),
+        }
+    }
+    assert_eq!(messages(&bad.issues), [TO_WALL, BESIDE, FROM_WALL, OUTSIDE, THROUGH]);
+
+    // Without the setting, or without a sparse infill, none may.
+    let mut plan = print.plan();
+    plan.planning.reduce_infill_retraction = false;
+    assert_eq!(print.errors(plan), [NOT_SET]);
+    let (good, bad) = find(crate::Strength { density: crate::Density::NONE, ..print.strength });
+    assert_eq!(good.direct, 0);
+    assert_eq!(messages(&bad.issues), [TO_WALL, FROM_WALL, NOT_SET]);
+
+    // Inside of another object is outside of its own.
+    let several = Print::of(prints::plate_with_several(), false);
+    let travel = |plan: Plan| several.get(&plan.with_replay().replay.unwrap().travel.unwrap());
+    let good = travel(several.plan());
+    assert!(good.direct > 5 && good.issues.is_empty(), "{:?}", good.issues);
+    let mut plan = several.plan();
+    let mut places = (*several.get(&plan.placements)).clone();
+    (places[0].xy, places[1].xy) = (places[1].xy, places[0].xy);
+    plan.placements = Port::source("Swapped objects", Artifact::new(places));
+    let bad = travel(plan);
+    assert_eq!(messages(&bad.issues), [OUTSIDE]);
+    assert!(bad.issues[0].count > 5);
+}

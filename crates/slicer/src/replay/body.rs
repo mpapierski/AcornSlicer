@@ -16,8 +16,8 @@ pub(super) struct Body {
     blocks: Vec<Block>,
     /// Studio's way from the last path, which is not in the plan.
     departure: Vec<(usize, Artifact<Replayed>)>,
-    /// The lines that name another feature, and whether it is a wall.
-    features: Vec<(usize, bool)>,
+    /// The lines that name another feature.
+    features: Vec<(usize, Box<str>)>,
 }
 
 #[derive(Hash)]
@@ -77,7 +77,7 @@ pub(super) fn expand(
                 match sample.kind {
                     SampleKind::Comment => {
                         let feature = code.line(line + i).and_then(|line| line.strip_prefix("; FEATURE: "));
-                        features.extend(feature.map(|name| (line + i, name.ends_with(" wall"))));
+                        features.extend(feature.map(|name| (line + i, name.into())));
                     }
                     SampleKind::Spatial | SampleKind::Faint => plan.next += 1,
                     SampleKind::Arc { center_nm, clockwise } => {
@@ -228,10 +228,10 @@ fn arc_nm(from: [i64; 3], end: [i64; 3], [i, j]: [i64; 2], clockwise: bool) -> f
 }
 
 impl Body {
-    /// Whether a line belongs to a wall, by what the listing says before it.
-    pub fn is_wall(&self, line: usize) -> bool {
+    /// What the listing says that a line belongs to, if it says so at all.
+    pub fn feature(&self, line: usize) -> Option<&str> {
         let before = self.features.partition_point(|&(at, _)| at < line);
-        self.features[..before].last().is_some_and(|&(_, wall)| wall)
+        self.features[..before].last().map(|(_, name)| &**name)
     }
 
     /// The lines after the last deposit.

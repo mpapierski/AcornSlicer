@@ -14,13 +14,14 @@ use pipeline::{
 };
 use std::f64::consts::TAU;
 use std::sync::Arc;
-use studio::extrusion::Path;
+use studio::extrusion::{Collection, Path};
 use studio::labels::{self, Label, LayerObjects, Objects};
 use studio::order::Part;
 use studio::motion::{
     self, Accelerations, Axes, Command, Inside, Instance, Lift, Mark, Material, Overhangs, Printer,
     State,
 };
+use studio::surfaces::Surface;
 
 /// `detect_overhangs_for_lift()`
 #[derive(Hash)]
@@ -45,15 +46,35 @@ impl Stage for FindOverhangs {
     }
 }
 
-/// What the moves of an object depend on besides its strokes.
+/// What an object has where the nozzle may go to a fill without a retraction.
 #[derive(Hash)]
-struct Layers {
+pub(crate) struct Grounds {
     places: Artifact<LayerStack<Place>>,
-    overhangs: Artifact<LayerStack<Overhangs>>,
     slices: Artifact<LayerStack<Surfaces>>,
     walls: Artifact<LayerStack<Collections>>,
     /// Without sparse infill all travels between fills retract.
-    sparse: bool,
+    pub sparse: bool,
+}
+
+impl Grounds {
+    /// The layer that is printed at a height.
+    pub fn layer_at(&self, z_um: i64) -> Option<LayerId> {
+        let near = |place: &Artifact<Place>| (micrometres(place.print_z) - z_um).abs() <= 1;
+        let start = self.places.schedule().ids().start;
+        self.places.iter().position(near).map(|i| LayerId(start + i))
+    }
+
+    /// Its typed areas before the fills, and its walls.
+    pub fn at(&self, layer: LayerId) -> Option<(&[Surface], &[Collection])> {
+        Some((&self.slices.at(layer)?.0, &self.walls.at(layer)?.0))
+    }
+}
+
+/// What the moves of an object depend on besides its strokes.
+#[derive(Hash)]
+struct Layers {
+    grounds: Artifact<Grounds>,
+    overhangs: Artifact<LayerStack<Overhangs>>,
 }
 
 /// What moves over an object on one layer depend on.
@@ -99,7 +120,7 @@ impl Unlinked {
         let all = Objects::all(count);
         // Studio says it on the next layer if an object is finished.
         let left = |layer: usize| {
-            let lasts = |&slot: &u32| objects[slot as usize].places.schedule().ids().end > layer;
+            let lasts = |&slot: &u32| objects[slot as usize].grounds.places.schedule().ids().end > layer;
             all.map(|all| all.only((0..count).filter(lasts)))
         };
         let layer = |(ordinal, &layer): (usize, &usize)| {
@@ -110,9 +131,9 @@ impl Unlinked {
                 label: all.map(|all| all.only([slot as u32])),
                 placement: placements[slot],
                 strokes: strokes.clone(),
-                slices: objects[slot].slices.at(id).expect(has).clone(),
-                walls: objects[slot].walls.at(id).expect(has).clone(),
-                sparse: objects[slot].sparse,
+                slices: objects[slot].grounds.slices.at(id).expect(has).clone(),
+                walls: objects[slot].grounds.walls.at(id).expect(has).clone(),
+                sparse: objects[slot].grounds.sparse,
             };
             let order = &layers[layer].order;
             let print_z = tops[layer];
@@ -123,7 +144,7 @@ impl Unlinked {
                 remaining: left(layer).filter(|now| Some(*now) != before),
             });
             let near = |object: &Artifact<Layers>| -> Vec<_> {
-                let layers = object.places.iter().zip(object.overhangs.iter());
+                let layers = object.grounds.places.iter().zip(object.overhangs.iter());
                 let near = |(place, curls): &(&Artifact<Place>, &Artifact<Overhangs>)| {
                     motion::is_near(place.print_z, print_z) && !curls.areas.is_empty()
                 };
@@ -783,26 +804,35 @@ impl<'a> Binder<'a> {
 }
 
 /// The objects' part of the input, taken before the rest of the plan consumes them.
-pub(crate) struct MotionSource(Port<Vec<Artifact<Layers>>>);
+pub(crate) struct MotionSource {
+    layers: Port<Vec<Artifact<Layers>>>,
+    grounds: Port<Vec<Artifact<Grounds>>>,
+}
 
 impl MotionSource {
     pub(crate) fn new(objects: &[Object], width_um: u32, reads: &mut Reads) -> Self {
-        let layers = |object: &Object| {
-            let near = object.islands.window(-1..=0, Boundary::Empty).expect("fixed window");
-            let overhangs: LayerPort<Overhangs> = near.map(FindOverhangs { width_um });
-            reads.bind(&overhangs.node, [OptionKey::LineWidth]);
+        let grounds = |object: &Object| {
             let sparse = object.sparse;
-            let shapes = object.places.all().zip(&overhangs.all());
             let paths = object.surfaces.typed.all().zip(&object.walls.loops.all());
-            shapes.zip(&paths).derive("Layers under travels", move |(shapes, paths)| Layers {
-                places: shapes.0.clone(),
-                overhangs: shapes.1.clone(),
+            object.places.all().zip(&paths).derive("Areas under travels", move |(places, paths)| Grounds {
+                places: places.clone(),
                 slices: paths.0.clone(),
                 walls: paths.1.clone(),
                 sparse,
             })
         };
-        Self(Port::gather(objects.iter().map(layers).collect()))
+        let grounds: Vec<_> = objects.iter().map(grounds).collect();
+        let layers = |(object, grounds): (&Object, &Port<Grounds>)| {
+            let near = object.islands.window(-1..=0, Boundary::Empty).expect("fixed window");
+            let overhangs: LayerPort<Overhangs> = near.map(FindOverhangs { width_um });
+            reads.bind(&overhangs.node, [OptionKey::LineWidth]);
+            grounds.zip(&overhangs.all()).derive("Layers under travels", |(grounds, overhangs)| Layers {
+                grounds: grounds.clone(),
+                overhangs: overhangs.clone(),
+            })
+        };
+        let layers = Port::gather(objects.iter().zip(&grounds).map(layers).collect());
+        Self { layers, grounds: Port::gather(grounds) }
     }
 
     pub(crate) fn travels(
@@ -819,7 +849,7 @@ impl MotionSource {
         let nozzle = std::array::from_fn(|i| firmware.tool_offset_um[i] - firmware.origin_um[i]);
         let retraction = planning.machine.retraction;
         let linked = layers
-            .zip(&self.0.zip(&placements.zip(plate)))
+            .zip(&self.layers.zip(&placements.zip(plate)))
             .derive("Strokes of each layer", |(layers, own)| {
                 let (objects, plate) = &**own;
                 Unlinked::all(layers, objects, &plate.0, plate.1.tops())
@@ -845,7 +875,7 @@ impl MotionSource {
             );
         let script = layers.zip(&linked).derive("Script", |(layers, linked)| Script::new(layers, linked));
         let moves = script.zip(deposits).then(Bind { nozzle, retraction });
-        Travels { stage: linked.node, script, moves }
+        Travels { stage: linked.node, script, moves, grounds: self.grounds.clone() }
     }
 }
 
@@ -855,6 +885,8 @@ pub(crate) struct Travels {
     pub stage: Arc<Node>,
     pub script: Port<Script>,
     pub moves: Port<Moves>,
+    /// Of each object.
+    pub grounds: Port<Vec<Artifact<Grounds>>>,
 }
 
 #[cfg(test)]

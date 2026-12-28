@@ -18,6 +18,7 @@ pub use controller::{ControllerAudit, Observed as ControllerWords};
 mod body;
 mod flow;
 mod frame;
+mod inside;
 mod labels;
 mod transfers;
 pub use transfers::TransferAudit;
@@ -1289,24 +1290,31 @@ impl Plan {
             .then(flow::Audit::new(&self.planning, self.studio.is_some(), written.is_some()));
         use crate::OptionKey::*;
         let travel = self.transfer_policy.as_ref().map(|t| {
-            let starts = if t.native {
+            let native = t.grounds.is_some();
+            let starts = if native {
                 self.flow_geometry.derive("Starts of strands", |(_, fits)| {
                     (**fits).as_ref().map_or_else(Vec::new, crate::fitted::Fits::starts)
                 })
             } else {
                 Port::source("Gaps of the plan", Artifact::default())
             };
+            let grounds = t.grounds.clone().unwrap_or_else(|| {
+                Port::source("No travel without retraction", Artifact::default())
+            });
             let check = body
                 .zip(&self.deposits)
                 .zip(&t.decisions.zip(&t.routes))
-                .zip(&starts)
-                .then(transfers::Audit::new(&self.planning, t.native, written.map(|w| w.bed_um)));
+                .zip(&starts.zip(&self.placements.zip(&grounds)))
+                .then(transfers::Audit::new(&self.planning, native, written.map(|w| w.bed_um)));
             let mut keys = vec![RetractDistance, RetractSpeed, DeretractSpeed, MinTravel, HopHeight];
             if self.planning.hop.height_um > 0 {
                 keys.extend([HopAbove, HopBelow]);
             }
-            if t.wipes.is_some() || t.native {
+            if t.wipes.is_some() || native {
                 keys.extend([WipeDistance, BeforeWipe]);
+            }
+            if native && self.planning.reduce_infill_retraction {
+                keys.extend([InnerWidth, Infill]);
             }
             if written.is_some() {
                 keys.extend([BedWidth, BedDepth, BuildHeight]);

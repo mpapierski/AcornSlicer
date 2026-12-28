@@ -8,6 +8,7 @@ use crate::{
     native::{Start, Strand},
 };
 use pipeline::{Artifact, LayerPort, Port, Result};
+use studio::extrusion::Role;
 
 #[derive(Clone, Copy, Hash, Debug, PartialEq, Eq)]
 pub(crate) struct RowFit {
@@ -72,11 +73,11 @@ pub(crate) enum Fits {
     Exact(Vec<Strand>),
 }
 impl Fits {
-    /// How the nozzle gets to each deposit, if Studio says so.
-    pub fn starts(&self) -> Vec<Start> {
+    /// How the nozzle gets to each deposit and what that is, if Studio says so.
+    pub fn starts(&self) -> Vec<(Start, Role)> {
         match self {
             Self::Rows(_) => Vec::new(),
-            Self::Exact(strands) => strands.iter().map(|strand| strand.start).collect(),
+            Self::Exact(strands) => strands.iter().map(|strand| (strand.start, strand.role)).collect(),
         }
     }
 

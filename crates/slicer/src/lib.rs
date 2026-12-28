@@ -2181,7 +2181,7 @@ impl Slicer {
                     &travels.moves.node,
                     [RetractDistance, RetractSpeed, DeretractSpeed, MinTravel],
                 );
-                Some(TransferBranch::native(&travels.moves))
+                Some(TransferBranch::native(travels))
             }
             None => TransferBranch::build(
                 planning, plate.bed_size, &branches, &placements, &deposits, &gaps,
@@ -2292,7 +2292,7 @@ impl Slicer {
             MaxFlow,
             TravelSpeed,
         ];
-        let paces = travels.as_ref().map(|native::Travels { stage, script, moves }| {
+        let paces = travels.as_ref().map(|native::Travels { stage, script, moves, .. }| {
             let pace = native::Pace {
                 speed: planning.machine.speed,
                 gap: planning.raft_gap(heights.normal_um),

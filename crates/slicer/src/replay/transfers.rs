@@ -1,11 +1,14 @@
 //! Group parsed G1 instructions by positive spatial extrusion. This avoids
 //! relying on command indices, the filament side table or preview line maps.
+use super::inside::{Fault, Ground};
 use super::{Checks, Issue, Sample, SampleKind, Severity, body::Body};
+use crate::native::{Grounds, Start};
 use crate::{
-    DepositPlan, Gap, HopSettings, LiftKind, Planning, Position, RetractionDecision, RetractionSettings, TransferPlan,
-    WipeSettings, machine::xy_um, native::Start,
+    DepositPlan, Gap, HopSettings, LiftKind, Placement, Planning, Position, RetractionDecision,
+    RetractionSettings, TransferPlan, WipeSettings, machine::xy_um,
 };
-use pipeline::{Artifact, Result, Stage};
+use pipeline::{Artifact, LayerId, Result, Stage};
+use studio::extrusion::Role;
 
 #[derive(Default, Hash)]
 pub struct TransferAudit {
@@ -16,6 +19,8 @@ pub struct TransferAudit {
     pub normal: usize,
     pub slopes: usize,
     pub spirals: usize,
+    /// Long ways that Studio goes with the filament under pressure.
+    pub direct: usize,
     pub issues: Vec<Issue>,
 }
 
@@ -26,6 +31,9 @@ pub(super) struct Audit {
     wipe: Option<WipeSettings>,
     /// Studio's own moves are not derived again, but have to be safe.
     native: bool,
+    /// With `reduce_infill_retraction`: how close to walls the nozzle does not go far without a
+    /// retraction, in micrometres.
+    beside_um: Option<u32>,
     /// Where the nozzle may go after the last path, if Studio wrote the way.
     departure: Option<[Position; 2]>,
 }
@@ -35,6 +43,7 @@ impl Audit {
         let high = |[w, d]: [i64; 2]| [x + w, y + d, p.profile.build_height_um.into()];
         Self {
             native,
+            beside_um: (native && p.reduce_infill_retraction).then(|| p.wall_proximity_um()),
             departure: bed_um.map(|bed| [[x, y, 0], high(bed)]),
             retract: p.machine.retraction,
             hop: p.hop.effective(),
@@ -46,18 +55,20 @@ impl Audit {
 type Pair<A, B> = (Artifact<A>, Artifact<B>);
 type Moves = Pair<Pair<Body, DepositPlan>, Pair<Vec<RetractionDecision>, TransferPlan>>;
 impl Stage for Audit {
-    /// The last are those of Studio's strands, one for each deposit.
-    type Input = Pair<Moves, Vec<Start>>;
+    /// The second are Studio's strands, one for each deposit, and what its objects have.
+    type Input = Pair<Moves, Pair<Vec<(Start, Role)>, Pair<Vec<Placement>, Vec<Artifact<Grounds>>>>>;
     type Output = TransferAudit;
     const NAME: &'static str = "Check travel";
-    const VERSION: u32 = 17;
+    const VERSION: u32 = 18;
     fn settings(&self) -> String {
         "Replayed gaps · loop and open wipes · lift clearance · signed E balance".into()
     }
     fn bytes(out: &TransferAudit) -> usize {
         size_of::<TransferAudit>() + out.issues.capacity() * size_of::<Issue>()
     }
-    fn run(&self, (moves, starts): &Self::Input) -> Result<TransferAudit> {
+    fn run(&self, (moves, paths): &Self::Input) -> Result<TransferAudit> {
+        let (starts, objects) = &**paths;
+        let mut areas = Areas { placements: &objects.0, grounds: &objects.1, last: None };
         let (data, routes) = &**moves;
         let (body, plan) = &**data;
         let (choices, routes) = &**routes;
@@ -127,7 +138,7 @@ impl Stage for Audit {
                 motion: &pending,
             };
             if self.native {
-                self.check_native_gap(&observed, t, choice, &mut audit, &mut errors);
+                self.check_native_gap(&observed, t, choice, &mut areas, &mut audit, &mut errors)?;
             } else {
                 self.check_gap(observed, t, choice, &mut audit, &mut errors);
             }
@@ -152,7 +163,7 @@ struct Printed<'a> {
     plan: &'a DepositPlan,
     gaps: &'a [Gap],
     /// Empty if the plan is not Studio's.
-    starts: &'a [Start],
+    starts: &'a [(Start, Role)],
 }
 
 impl Printed<'_> {
@@ -167,7 +178,7 @@ impl Printed<'_> {
                 let end = gap.before_deposit.checked_sub(1).and_then(|last| plan.deposits.get(last));
                 gap.from == gap.to
                     && end.is_some_and(|last| last.to == gap.from)
-                    && starts.get(gap.before_deposit).is_some_and(|&start| start != Start::On)
+                    && starts.get(gap.before_deposit).is_some_and(|&(start, _)| start != Start::On)
             }
         };
         let ordered = gaps.is_sorted_by(|a, b| a.before_deposit < b.before_deposit);
@@ -183,8 +194,8 @@ impl Printed<'_> {
     fn loop_before(self, k: usize) -> Option<std::ops::Range<usize>> {
         let end = self.after(k);
         self.plan.loop_ending_at(end)?;
-        let over = self.starts.get(end).is_none_or(|&start| start != Start::Jump);
-        let start = self.starts.get(..end)?.iter().rposition(|&start| start == Start::Stroke)?;
+        let over = self.starts.get(end).is_none_or(|&(start, _)| start != Start::Jump);
+        let start = self.starts.get(..end)?.iter().rposition(|&(start, _)| start == Start::Stroke)?;
         over.then_some(start..end)
     }
 }
@@ -350,17 +361,18 @@ impl Audit {
         observed: &ObservedGap<'_>,
         t: &crate::Transfer,
         choice: RetractionDecision,
+        areas: &mut Areas,
         audit: &mut TransferAudit,
         errors: &mut Checks,
-    ) {
-        let &ObservedGap { body, printed, k, start, line, motion, .. } = observed;
-        let Printed { plan, gaps, .. } = printed;
+    ) -> Result<()> {
+        let &ObservedGap { printed, k, start, line, motion, .. } = observed;
+        let gaps = printed.gaps;
         let mut error = |line, message: &str| errors.note(line, Severity::Error, message);
         let gap = &gaps[k];
         let retract = choice == RetractionDecision::Retract;
         let budget = i64::from(self.retract.distance_um) * 1000;
         let near = |pulled: i64, wanted: i64| (pulled - wanted).abs() <= E_STEP_NM * 64;
-        let fill = !plan.deposits[gap.before_deposit].kind.is_wall();
+        let next = To::Deposit(gap.before_deposit);
         let (mut pulled, mut legs) = (0, 0);
         let mut from = gap.from;
         let mut way = Way::new(gap.from);
@@ -375,21 +387,25 @@ impl Audit {
                 continue;
             };
             let to = t.points.get(legs).copied();
-            let next = match item.kind {
+            let goes_on = match item.kind {
                 SampleKind::Still => e != 0,
                 SampleKind::Filament => e < 0,
                 _ => !way.direct || to.is_some_and(|to| to[..2] != from[..2]),
             };
-            let ends = way.legs > 0 && near(pulled, 0) && next && heights.contains(&from[2]);
+            let ends = way.legs > 0 && near(pulled, 0) && goes_on && heights.contains(&from[2]);
             dots |= ends || matches!(item.kind, SampleKind::Still) && e > 0;
             if ends {
                 // Only the listing says what the path is that rounds to a point.
-                let fill = !body.is_wall(line);
-                self.check_way(&way, from, retract, dots, fill, |message| error(line, message));
+                let end = (from, To::Dot(line));
+                if let Some(message) = self.check_way(observed, &way, end, retract, dots, areas, audit)? {
+                    error(line, message);
+                }
                 way = Way::new(from);
+                way.after_dot = true;
             }
             pulled -= e;
             if matches!(item.kind, SampleKind::Still) {
+                way.after_dot |= e > 0;
                 continue;
             }
             if matches!(item.kind, SampleKind::Filament) {
@@ -415,6 +431,9 @@ impl Audit {
             } else {
                 let direct = near(pulled, 0);
                 let kept = way.legs == 0 || way.direct == direct;
+                if way.legs == 0 {
+                    way.line = line;
+                }
                 way.direct = direct;
                 way.legs += 1;
                 if e != 0 || !kept || !direct && !(retract && near(pulled, budget)) {
@@ -428,7 +447,9 @@ impl Audit {
         if from != gap.to || legs != t.moves.len() || !near(pulled, 0) {
             error(line, "Unbalanced transfer or missing endpoint");
         }
-        self.check_way(&way, gap.to, retract, dots, fill, |message| error(line, message));
+        if let Some(message) = self.check_way(observed, &way, (gap.to, next), retract, dots, areas, audit)? {
+            error(line, message);
+        }
         // The decision is made before the ends are rounded.
         let long = xy_um(gap.from, gap.to) > f64::from(self.retract.min_travel_um) - 2.;
         if retract && !long && !dots && gap.from[2] == gap.to[2] {
@@ -442,30 +463,38 @@ impl Audit {
             LiftKind::Slope => audit.slopes += 1,
             LiftKind::Spiral => audit.spirals += 1,
         }
+        Ok(())
     }
 }
 
 impl Audit {
-    /// Whether the nozzle leaves without pressure and at the planned height. Even with a
-    /// retraction in the gap it can keep its filament for a part of the way, from or to a path
-    /// that rounds to a point, or after the scan of the first layer.
+    /// Whether the nozzle leaves without pressure and at the planned height, or what is wrong.
+    /// Even with a retraction in the gap it can keep its filament for a part of the way, from or
+    /// to a path that rounds to a point, or after the scan of the first layer.
+    #[allow(clippy::too_many_arguments)]
     fn check_way(
         &self,
+        observed: &ObservedGap<'_>,
         way: &Way,
-        to: Position,
+        (to, next): (Position, To),
         retract: bool,
         dots: bool,
-        fill: bool,
-        mut error: impl FnMut(&str),
-    ) {
+        areas: &mut Areas,
+        audit: &mut TransferAudit,
+    ) -> Result<Option<&'static str>> {
         let changed = way.from[2] != to[2];
         if (way.direct || !retract) && self.retract.distance_um > 0 {
-            // The decision is made before the ends are rounded. Studio only goes on to fills
-            // without it, and to the next layer if it does not have to retract for that.
+            // The decision is made before the ends are rounded.
             let long = xy_um(way.from, to) > f64::from(self.retract.min_travel_um) + 2.;
-            let has_to = changed && self.retract.on_layer_change || long && !fill;
-            if has_to || retract && !changed && !dots {
-                error("Invalid retraction decision for original gap");
+            if changed && self.retract.on_layer_change || retract && !changed && !dots {
+                return Ok(Some("Invalid retraction decision for original gap"));
+            }
+            if long {
+                audit.direct += 1;
+                let fault = self.check_direct(observed, way, (to, next), dots, areas)?;
+                if fault.is_some() {
+                    return Ok(fault);
+                }
             }
         }
         // Studio may also lift where a wipe has already come back.
@@ -473,9 +502,63 @@ impl Audit {
         let z = way.from[2];
         let lifts = |lift: bool| self.lifts(z).map(|by| (z + if lift { by } else { 0 }).max(to[2]));
         let lifted = lifts(retract && !way.direct && self.retract.distance_um > 0).contains(&way.peak);
-        if !lifted && (moves || !lifts(false).contains(&way.peak)) {
-            error("Transfer clearance differs from configured lift");
+        let wrong = !lifted && (moves || !lifts(false).contains(&way.peak));
+        Ok(wrong.then_some("Transfer clearance differs from configured lift"))
+    }
+
+    /// `GCode::needs_retraction()`: why the nozzle may not go a long way under pressure. It may
+    /// only go to a fill, not away from an outer wall, and inside the areas of the object.
+    fn check_direct(
+        &self,
+        observed: &ObservedGap<'_>,
+        way: &Way,
+        (to, next): (Position, To),
+        dots: bool,
+        areas: &mut Areas,
+    ) -> Result<Option<&'static str>> {
+        let ObservedGap { body, printed: Printed { plan, gaps, starts }, k, .. } = *observed;
+        let after = gaps[k].before_deposit;
+        let named = |line, roles: &[Role]| {
+            body.feature(line).map(|name| roles.iter().any(|role| role.name() == name))
+        };
+        // The names of paths in the listing also tell about those without length. Without any, the
+        // nozzle can still go on from an overhang at the end of an inner wall.
+        let left = after.checked_sub(1).filter(|_| !way.after_dot).map(|last| starts[last].1);
+        let leaves = |roles: &[Role]| {
+            named(way.line, roles).unwrap_or(left.is_some_and(|role| roles.contains(&role)))
+        };
+        let leads = |roles: &[Role]| match next {
+            To::Deposit(i) => roles.contains(&starts[i].1),
+            To::Dot(line) => named(line, roles) == Some(true),
+        };
+        if leads(&[Role::Perimeter, Role::ExternalPerimeter, Role::OverhangPerimeter]) {
+            return Ok(Some("Invalid retraction decision for original gap"));
         }
+        // Rows of a top surface that end close to each other are one path for Studio, whose links
+        // are no travels.
+        const ROW: [Role; 1] = [Role::TopSolidInfill];
+        let rows = [after.checked_sub(1), Some(after)].into_iter().flatten().filter(|&i| starts[i].1 == ROW[0]);
+        let reach = 3 * rows.map(|i| plan.deposits[i].width_um).max().unwrap_or(0) + 2;
+        let one = dots || starts[after].0 == Start::Jump;
+        let linked = one && way.from[2] == to[2] && xy_um(way.from, to) <= reach as f64;
+        if linked && leaves(&ROW) && leads(&ROW) {
+            return Ok(None);
+        }
+        let outer: &[Role] = match body.feature(way.line) {
+            Some(_) => &[Role::ExternalPerimeter, Role::OverhangPerimeter],
+            None => &[Role::ExternalPerimeter],
+        };
+        if leaves(outer) {
+            return Ok(Some("No retraction on a long way from an outer wall"));
+        }
+        let Some(beside_um) = self.beside_um else { return Ok(Some(NOT_SET)) };
+        let owner = match next {
+            To::Deposit(i) => Some((plan.deposits[i].object, plan.deposits[i].layer)),
+            To::Dot(_) => None,
+        };
+        let units = |um: u32| f64::from(um) * UNITS_PER_UM;
+        let limits = [units(beside_um), units(self.retract.min_travel_um)];
+        areas.fault([way.from, to], owner, leads(&[Role::Brim]), limits)
     }
 
     /// How fast an amount of filament moves on its own. A negative one is pulled.
@@ -578,17 +661,82 @@ impl Audit {
     }
 }
 
+const NOT_SET: &str = "No retraction on a long way, against the settings";
+
 /// The way from the end of a path, or of the wipe after it, to the next path.
 struct Way {
     from: Position,
+    /// Of the first move.
+    line: usize,
     peak: i64,
     legs: usize,
     /// The filament stays in the nozzle.
     direct: bool,
+    /// The path before it rounds to a point.
+    after_dot: bool,
 }
 impl Way {
     fn new(from: Position) -> Self {
-        Self { from, peak: from[2], legs: 0, direct: false }
+        Self { from, line: 0, peak: from[2], legs: 0, direct: false, after_dot: false }
+    }
+}
+
+/// What a way leads to: a deposit, or a path that rounds to a point, with a line after it.
+#[derive(Clone, Copy)]
+enum To {
+    Deposit(usize),
+    Dot(usize),
+}
+
+/// Studio's units in a micrometre.
+const UNITS_PER_UM: f64 = 100.;
+
+/// The objects under the ways.
+struct Areas<'a> {
+    placements: &'a [Placement],
+    grounds: &'a [Artifact<Grounds>],
+    /// Ways come layer by layer and object by object.
+    last: Option<((usize, LayerId), Ground)>,
+}
+
+impl Areas<'_> {
+    /// What is wrong with a way to a path of an object. Nothing says to which one a path belongs
+    /// that rounds to a point, so that any of them will do.
+    fn fault(
+        &mut self,
+        way: [Position; 2],
+        owner: Option<(mesh::ObjectId, LayerId)>,
+        brim: bool,
+        [beside, longest]: [f64; 2],
+    ) -> Result<Option<&'static str>> {
+        // Without sparse infill Studio always retracts.
+        let mut fault = NOT_SET;
+        for (slot, (placement, grounds)) in self.placements.iter().zip(self.grounds).enumerate() {
+            let layer = match owner {
+                Some((object, layer)) => (object == placement.id).then_some(layer),
+                None => grounds.layer_at(way[1][2]),
+            };
+            let Some(layer) = layer.filter(|_| grounds.sparse) else { continue };
+            // Studio looks for brims, which have the coordinates of the plate, as if they had
+            // those of the object.
+            let shift = if brim { Default::default() } else { placement.shift()? };
+            let way = way.map(|[x, y, _]| {
+                let local = |um: i64, shift: i32| um as f64 * UNITS_PER_UM - f64::from(shift);
+                [local(x, shift.x), local(y, shift.y)]
+            });
+            if self.last.as_ref().is_none_or(|(place, _)| *place != (slot, layer)) {
+                let (slices, walls) = grounds.at(layer).ok_or("Missing layer of an object")?;
+                self.last = Some(((slot, layer), Ground::new(slices, walls)));
+            }
+            let Some((_, ground)) = &self.last else { continue };
+            match ground.fault(way, beside, longest) {
+                None => return Ok(None),
+                Some(Fault::Outside) => fault = "No retraction on a long way outside of the infill",
+                Some(Fault::Through) => fault = "No retraction on a long way through a wall",
+                Some(Fault::Beside) => fault = "No retraction on a long way beside a wall",
+            }
+        }
+        Ok(Some(fault))
     }
 }
 
@@ -882,7 +1030,7 @@ mod tests {
             deposits: deposits.clone(),
             ..Default::default()
         };
-        let starts = [Start::Stroke, Start::On, Start::Jump, Start::Stroke];
+        let starts = [Start::Stroke, Start::On, Start::Jump, Start::Stroke].map(|start| (start, Role::Perimeter));
         let fills = |gaps: &[Gap]| Printed { plan: &plan, gaps, starts: &starts }.fills_gaps();
         assert!(fills(&[planned]) && fills(&[gap(2, 2000), planned]));
         // None can be missing, twice, elsewhere, or in place of the planned one.
@@ -923,7 +1071,7 @@ mod tests {
                 _ if jumps.contains(&i) => Start::Jump,
                 _ => Start::On,
             };
-            (0..12).map(start).collect()
+            (0..12).map(|i| (start(i), Role::Perimeter)).collect()
         };
 
         let once = plan(&[[0, 60]], vec![0..3, 3..7, 7..9]);
@@ -942,7 +1090,7 @@ mod tests {
         assert!(!on([5000, 4500]) && !on([-9000, 5000]) && !on([-5000, 0]));
         // A loop that is over there has a long gap at its seam, which the wipe crosses to the
         // second point, or to the first if the second is too close for the plan.
-        let over = [&jumps[..7], &[Start::Stroke, Start::On]].concat();
+        let over = [&jumps[..7], &[(Start::Stroke, Role::Perimeter), (Start::On, Role::Perimeter)]].concat();
         let on = |at| Printed { starts: &over, ..printed }.on_last_stroke(1, to(at));
         assert!(on([5000, 4500]) && on([4500, 4500]) && !on([4000, 4500]) && !on([-9000, 5000]));
 
