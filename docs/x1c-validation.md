@@ -7,8 +7,8 @@ smaller total can conceal a change in feature ownership or two large
 errors of opposite signs.
 
 The sections below describe earlier versions of our own algorithms, when
-**Shorter travel** was the default and we had no brims. Imported Bambu processes
-now use ports of Studio's algorithms. [Bambu Studio parity](studio-parity.md#state)
+**Shorter travel** was the default and we had no brims. Imported and built-in
+processes now use ports of Studio's algorithms. [Bambu Studio parity](studio-parity.md#state)
 has their current state on the Benchy and 106 parts.
 
 The [last comparison](#sampling-the-expanded-bridge-boundary) of our own
