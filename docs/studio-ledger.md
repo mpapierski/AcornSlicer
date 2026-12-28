@@ -1,10 +1,11 @@
 # Studio port ledger
 
 Ports of Bambu Studio 02.09.02.62 for the
-[fixture configuration](studio-parity.md#scope), in execution order. Layers
+[fixture configuration](studio-parity.md#scope) and for other settings, in
+execution order. Layers
 are those of 107 fixtures whose result equals Studio's bit by bit, given
 the state that Studio had at that point. `crates/studio/examples/parity.rs`
-makes the comparison.
+makes the comparison. A link leads to a comparison of whole listings.
 
 | Studio | Ours | Equal layers |
 |---|---|---:|
@@ -13,28 +14,38 @@ makes the comparison.
 | `layer_height_profile_from_ranges`, `generate_object_layers` | `mesh/src/studio/layers.rs` | 8,533 of 8,533 |
 | `slice_mesh`: planes, chaining, loops | `mesh/src/studio/sections.rs` | 8,533 of 8,533 |
 | `slice_mesh_ex`, closing, simplification | `studio/slices.rs` | 8,533 of 8,533 |
+| The same with a closing radius of 0, or a resolution of 1 µm or less, which keeps every corner | `studio/slices.rs` | [other settings](studio-parity.md#other-settings) |
 | `elephant_foot_compensation` | `studio/elephant_foot.rs` | 107 of 107 |
 | `fix_slicing_errors`, first layers | `studio/slices.rs` | 8,533 of 8,533 |
-| `arrange` for one part, NLopt's `LN_SBPLX` | `studio/arrange.rs` | 107 of 107 |
+| `arrange` for one part, printed by layer or by object, NLopt's `LN_SBPLX` | `studio/arrange.rs` | 107 of 107 |
 | `make_brim`, automatic | `studio/brim.rs` | 107 of 107 |
 | `PerimeterGenerator::process_classic`, overhangs, gap fill | `studio/{walls,overhang,medial_axis,thick,voronoi}.rs` | 8,533 of 8,533 |
+| `process_classic` without walls, or with `detect_overhang_wall` off | `studio/walls.rs`, `slicer/src/native/{walls,route}.rs` | [other settings](studio-parity.md#other-settings) |
+| `PerimeterGenerator::overhang_flow` | `studio/walls.rs` | [other settings](studio-parity.md#other-settings) |
 | `ArcFitter` | `studio/arcs.rs` | 8,533 of 8,533 |
+| Lines in place of arcs, without `enable_arc_fitting` | `studio/arcs.rs`, `slicer/src/native/{walls,fills}.rs` | [other settings](studio-parity.md#other-settings) |
 | `detect_surfaces_type`, `prepare_fill_surfaces` | `studio/surfaces.rs` | 8,533 of 8,533 |
-| `discover_vertical_shells`, `discover_horizontal_shells` | `studio/surfaces.rs` | 8,533 of 8,533 |
+| `discover_vertical_shells`, enabled and partial | `studio/surfaces.rs` | 8,533 of 8,533 each |
 | `process_external_surfaces`, bridge direction | `studio/{external,expansion,bridge_direction}.rs` | 8,533 of 8,533 |
+| The same with a `bridge_angle` | `studio/external.rs` | [other settings](studio-parity.md#other-settings) |
+| `LayerRegion::bridging_flow`, `Flow::with_flow_ratio`, `with_cross_section`, `with_spacing` | `studio/flow.rs`, `slicer/src/native.rs` | [other settings](studio-parity.md#other-settings) |
+| `discover_horizontal_shells`, for vertical shells that are disabled | `studio/horizontal_shells.rs`, `slicer/src/native/shells.rs` | 8,533 of 8,533 |
 | `bridge_over_infill` | `studio/infill_bridges.rs` | 8,533 of 8,533 |
 | `discover_sub_top_surfaces` | `studio/surfaces.rs` | 8,533 of 8,533 |
 | `group_fills` | `studio/fill/group.rs` | 8,533 of 8,533 |
 | `FillRectilinear`, `FillMonotonic`, `FillMonotonicLineWGapFill` | `studio/fill/{scan,rectilinear,monotonic,top}.rs` | all |
 | `FillConcentricInternal`, Arachne | `studio/{fill/concentric,arachne}.rs` | all |
-| `FillFloatingConcentric` | `studio/fill/floating.rs` | 4,136 of 4,136 |
+| `FillFloatingConcentric`, with and without the detection of floating shells | `studio/fill/floating.rs` | 4,136 of 4,136 each |
 | `FillGrid`, `FillGyroid`, `connect_infill`, `EdgeGrid` | `studio/fill/{grid,gyroid,connect}.rs`, `studio/edge_grid.rs` | [other settings](studio-parity.md#other-settings) |
 | `SeamPlacer`: visibility, candidates, alignment, placement | `studio/seam.rs` | 8,533 of 8,533 |
+| Seams at the back, nearest and random, and away from overhangs | `studio/seam.rs` | [other settings](studio-parity.md#other-settings) |
 | `process_layer`, `extrude_loop`, `extrude_infill`: order | `studio/order.rs` | 8,533 of 8,533 |
 | `chain_print_object_instances` | `slicer/src/native/route.rs` | [several parts](studio-parity.md#several-parts) |
 | `set_object_info`, `get_labeled_id`: `M624`, `M625`, `M639` | `studio/labels.rs`, `studio/motion.rs` | [several parts](studio-parity.md#several-parts) |
+| `_do_export`: objects printed one after another, and the reset of `CoolingBuffer` between them | `studio/{motion,cooling}.rs`, `slicer/src/native/{route,motion,pace,fan}.rs` | [several parts](studio-parity.md#several-parts) |
 | `travel_to`, `needs_retraction`, `retract`, `Wipe`, lifts | `studio/motion.rs` | 8,524 of 8,524 |
 | `_extrude`: speeds, those of small loops, `smooth_speed_discontinuity_area` | `studio/speed.rs` | 8,524 of 8,524 |
+| `path_touches_bed`, for bridges above the first layer | `studio/{extrusion,motion,order,speed}.rs` | [other settings](studio-parity.md#other-settings) |
 | `CoolingBuffer` | `studio/cooling.rs` | 8,524 of 8,524 |
 | `_do_export`: `m_layer_count` | `slicer/src/procedures/extent.rs` | all |
 | `first_layer_projection`, `m_first_layer_convex_hull` | `slicer/src/procedures/extent.rs`, `studio/brim.rs` | all |
@@ -44,7 +55,16 @@ makes the comparison.
 Paths under `studio/` are in `crates/studio/src`. The three rows before
 the last give values to the printer's G-code templates, whose 221,627 lines in
 the 107 listings [equal Studio's](studio-parity.md#check-it). The templates of the
-fixture configuration do not use `max_print_z`, which is ported as well.
+fixture configuration do not use `max_print_z`, which is ported as well. The total
+of the last row is the time of the print in the app and in the archive.
+
+`discover_horizontal_shells()` goes from surface to surface and spreads each over
+the layers near it. Ours goes through the layers once from the bottom for all
+bottoms, and once from the top for all tops. A bottom only changes layers above it
+and a top those below, so the result is the same. The steps of the infill equal
+Studio's on all 8,533 layers with vertical shells disabled, with partial ones and
+without the detection of floating shells, too. `VERTICAL_SHELL` and
+`DETECT_FLOATING` tell `parity.rs` what the dump has.
 
 `crates/studio/examples/estimate.rs` checks the last row by itself: it takes the
 time marks out of Studio's listings, estimates the times and expects the same
@@ -86,17 +106,42 @@ file again.
 - **Names in the printer's procedures.** Every procedure can use all values that we
   give to templates. Studio stops at a name that it gives only to others, such as
   `current_filament_id` in `before_layer_change_gcode`, and at
-  `current_layer_height`, which it does not have.
+  `current_layer_height`, which it does not have. We stop at `layer_num` and `layer_z`
+  in `machine_end_gcode`, which Studio sets there.
 - **After the executable block.** Studio writes the statistics of the filament there
   and, on printers that filter the air, `complete_print_exhaust_fan_speed`. Our
   listing ends with the block, so nothing sets this speed. The exhaust fan during
-  the print, `during_print_exhaust_fan_speed`, is in the block.
+  the print, `during_print_exhaust_fan_speed`, is in the block. Like the other lines
+  that Studio writes because of the printer, it comes from
+  `crates/slicer/src/gcode/frame.rs` and does not depend on the path order.
+- **First layer time.** `first_layer_time` in the archive comes from our motion
+  after the slowdown, and not from the estimate of the listing.
 - **Places of several parts.** Studio's arranger is ported for one part on a
-  rectangular bed that starts at 0, in a print by layers. Missing are round and
-  polygonal beds, the smaller bed of a print by objects, with a skirt or with
-  supports, `best_object_pos`, and the turning of long parts for a printer that
+  rectangular bed that starts at 0, printed by layer or by object. Missing are round
+  and polygonal beds, the smaller bed with a skirt or with supports,
+  `best_object_pos`, and the turning of long parts for a printer that
   moves the bed in Y. More parts go on our own grid. At the same places they
   [print as in Studio](studio-parity.md#several-parts).
+- **Place of a flat part printed by object.** The part keeps half the reach of the
+  head (`extruder_clearance_max_radius`) around it, as with Studio's command line.
+  Studio's window takes only 4 mm for a part lower than `nozzle_height`. We do not.
+- **Distance between objects printed one by one.** Studio refuses to slice objects
+  whose hulls come closer than the reach of the head, and high ones by the rows that
+  they stand in. If all are lower than the nozzle, 4 mm are enough for it. We write
+  the same listing, and **Validation** warns. The X1C export has files for a single
+  part only. The check is stricter than Studio's. Its head is a square and as large
+  beside flat parts, and any finished part above the rods counts for the whole bed. It
+  found all 79 plates of a test that Studio refuses, but also 25 of 80 plates with
+  parts of the corpus and 44 of 62 with flat parts, which Studio prints. It also finds
+  a way to the next object that hits a finished one, which Studio does not look for.
+- **Random seams on another machine.** Studio takes a random seam from the sine of
+  the wall's first position, times 43,758. So the last bit of the sine moves the seam,
+  and the C libraries of macOS and Linux differ there in about one of six cases. We use
+  the sine of the machine, as Studio does. A listing with random seams can only be
+  compared with one made on the same system.
+- **Spiral lifts.** Studio keeps them inside the area of the nozzle that prints, ours
+  stay inside the whole bed. Next to the edge of such an area a lift can turn the
+  other way.
 - **Numbers of labels.** Studio counts everything that a session creates and
   labels an object with the count. Ours are the numbers that its command line
   gives to the same files, each an object of its own. In a window of Studio they
@@ -105,10 +150,11 @@ file again.
   speeds and flows in thousandths, densities and shares of another speed in
   hundredths of a percent, the diameter of the filament and the gap to a raft in
   nanometres, other lengths in micrometres and directions in whole degrees. The diagnostics of a preset
-  name each value that is finer than that, and what we use for it.
-
-- **An object without a first layer.** Studio refuses one whose first layer is too
-  thin for any path. We slice it, so that **Slices** can show the reason, and
+  name each value that is finer than that, and what we use for it. A preset with an
+  infill direction or a bridge angle above 360° is refused. Studio takes any.
+- **An object without a first layer.** Studio refuses one whose first layer has no
+  path, because it is too thin for any, or because there are no walls, no bottom layers
+  and no infill. We slice it, so that **Slices** can show the reason, and
   **Check labels** reports an error.
 
 ## What Studio does by accident
@@ -120,6 +166,10 @@ The ports keep these, because they decide paths.
 - A string of seams leaves out the layer below its start if the way up ends
   before the top.
 - Collapsing edges of the visibility mesh never updates triangle 0.
+- The switch that keeps seams away from overhangs is hidden for the nearest seams, but
+  Studio still reads it for them.
+- Random seams are not random. The same wall at the same place always starts at the
+  same point.
 - The seam of an inner wall moves into its corner. If the sides of the corner lie
   on each other, that point is too far away for a coordinate. Studio's program
   then keeps the lower half of the number, and the wall starts at the point
@@ -137,6 +187,22 @@ The ports keep these, because they decide paths.
   bed. Only its speeds are those of other layers. Its bottom prints as fast as a
   bridge, because Studio counts on the gap to a raft (`raft_contact_distance`),
   also without a raft.
+- A thin bridge that a low bridge flow would make narrower than its layer is high
+  becomes a round line. Studio takes the radius of its section for the width, so it
+  gets a quarter of the material. For lines of 0.42 mm on layers of 0.2 mm that
+  is below a flow of about 0.42.
+- A bridge flow that changes the section of a line by less than 0.0001 mm² changes
+  nothing, such as 1.001. Thick bridges follow every step.
+- A thick bridge is as high as the nozzle is wide, so on thin layers it can touch the
+  bed from the second layer. Studio then prints it with the speed and acceleration of
+  the first layer, and walls next to it speed up from there.
+- With thick bridges, areas over infill and over air are filled as one if they have the
+  same direction. **Slices** then shows all of them as bridges over air.
+- Without a lift, the way to the next object of a print by object sinks to the height of
+  the object that it leaves, also over a higher one that is finished. **Validation**
+  warns of that.
+- Between two objects of such a print, filament is pulled back outside the label of
+  either. So leaving out an object that failed can cause one more retraction.
 - The repair of a Voronoi diagram examines the defective one again after
   its first attempt, and so goes on to the second angle.
 - On the plate, a lone part is off the centre: by up to one unit, and by more
@@ -161,10 +227,15 @@ order of a layer, its moves and its G-code also read what the layer before it
 left: the nozzle, the last path, the filament. They run again only as far as
 that differs. Not ports, but whole as well, are the cut of the mesh, which runs
 once for an object, and what puts the layers together for the plate: the plan
-of all moves, its times and limits, the listing and the checks.
+of all moves, its times and largest flows, the listing with the counts of its labels
+and what its arcs stand for in the plan, and the checks.
 
 - The heights of the layers. They read only the top of the object.
-- The visibility of seams, and their alignment along the object
+- The visibility of seams, for aligned and nearest ones, and the alignment along the
+  object, for aligned ones and those at the back. Random seams run layer by layer. The
+  nearest are chosen in the order of the print.
+- Solid layers near surfaces, for vertical shells that are disabled. They go
+  up through the layers of the object and down again, layer by layer.
 - The repair of the first layers, and the empty layers at the top and the bottom
 - Which layers have bridges over infill that build on each other. The bridges
   themselves run cluster by cluster.
@@ -173,37 +244,22 @@ of all moves, its times and limits, the listing and the checks.
 
 ## Not ported
 
-These settings keep our own algorithms for the whole plate: print by object, no
-walls, vertical shells other than **Enabled**, no detection of floating shells
-or of overhang walls, thick external bridges, a bridge flow or angle of your
-own, a **Max infill turn** other than **Auto**, seams away from overhangs, a
-slice closing radius of 0 and a wall resolution of 1 µm or less.
-`Obstacle::in_settings()` in `crates/slicer/src/native.rs` decides that. The
-plan keeps the first object and setting in the way, and **Slices** names them.
-
-The infill pattern and direction, the width of tops and of the first fill, the
-slower walls of small loops, and brims then have no effect, and **Monotonic**
-tops are rectilinear. Monotonic lines are ours as well. The app says so below
-these settings.
-
-Settings that the ports do not cover, such as other seams, keep our own
-algorithms for the whole plate.
-
 The settings of presets in this table have no port. The slice goes on without
 them, and an imported honeycomb prints as lines. The diagnostics of the preset
 then name the key and its value, unless that value changes nothing in Studio
 either. `UNPORTED` in `crates/profiles/src/import/decode.rs` has the values that
-change nothing.
+change nothing. The X1C export refuses a preset with such a diagnostic.
 
 | Part of Studio | Settings |
 |---|---|
 | Arachne walls | `wall_generator` |
-| Order of walls and infill | `wall_sequence`, `is_infill_first`, `print_sequence` |
-| Shape of walls | `alternate_extra_wall`, `precise_outer_wall`, `reduce_crossing_wall`, `fuzzy_skin`, `interface_shells`, `interlocking_beam` |
+| Order of walls and infill | `wall_sequence`, `is_infill_first` |
+| Shape of walls | `alternate_extra_wall`, `precise_outer_wall`, `reduce_crossing_wall`, `fuzzy_skin`, `interface_shells`, `interlocking_beam`, and a `fuzzy_skin_thickness` or `fuzzy_skin_point_distance` of 0, with which Studio simplifies all walls more |
 | Holes and size | `counterbore_hole_bridging`, `enable_circle_compensation`, `xy_hole_compensation`, `xy_contour_compensation`, `filament_shrink` |
 | Slices | `slicing_mode`, `spiral_mode`, `precise_z_height` |
-| Supports, rafts and skirts | `enable_support`, `raft_layers`, `skirt_loops`, `draft_shield` |
+| Supports, rafts and skirts | `enable_support`, `enforce_support_layers`, `raft_layers`, `skirt_loops`, `draft_shield` |
 | Brims other than automatic | `brim_type` |
+| Search for clumps at the nozzle, and its area without brims | `enable_wrapping_detection` |
 | Scarf seams | `seam_slope_type`, `filament_scarf_seam_type` |
 | Patterns other than zig-zag, monotonic for surfaces, monotonic lines for tops, grid and gyroid for sparse infill | `sparse_infill_pattern`, `internal_solid_infill_pattern`, `top_surface_pattern`, `bottom_surface_pattern`, `sub_top_surface_pattern` |
 | Widths from the nozzle | a `line_width` of 0, for lines that have no width of their own |
@@ -213,16 +269,62 @@ change nothing.
 | Speeds | `filament_adaptive_volumetric_speed`, `enable_height_slowdown`, `z_direction_outwall_speed_continuous`, `travel_speed_z`, `role_base_wipe_speed`, `machine_min_extruding_rate`, `machine_min_travel_rate` |
 | Speeds of 0 | `initial_layer_speed`, `initial_layer_infill_speed`, `overhang_totally_speed`, `filament_retraction_speed` |
 | Cooling | `cooling_slowdown_logic`, `no_slow_down_for_cooling_on_outwalls`, `overhang_threshold_participating_cooling`, `aux_fan_independent_control`, `sync_auxiliary_fan_to_second_fan` |
-| Filament after a retraction | `retract_restart_extra`, `filament_retract_restart_extra` |
-| Listing | `enable_arc_fitting`, `use_relative_e_distances`, `silent_mode`, `farthest_point_timelapse`, `printer_structure` |
+| Temperature of the nozzle, without a template that sets it | `ooze_prevention` |
+| Temperature of the chamber | `support_chamber_temp_control` |
+| Retractions of the firmware, filament after a retraction | `use_firmware_retraction`, `retract_restart_extra`, `filament_retract_restart_extra` |
+| The printer's lines between two objects | `printing_by_object_gcode` |
+| Times of the estimate | `default_ams_type`, `default_nozzle_volume_type` |
+| Listing | another `gcode_flavor` than Marlin for a printer of Bambu Lab, `gcode_add_line_number`, `post_process`, `use_relative_e_distances`, `silent_mode`, `timelapse_type`, `farthest_point_timelapse`, `printer_structure` |
+| What Studio reads only for printers of others | `accel_to_decel_enable`, `default_jerk`, `enable_pressure_advance`, `exclude_object` |
+| What only OrcaSlicer has | `bridge_density`, `extra_perimeters_on_overhangs`, `hole_to_polyhole`, `internal_bridge_density`, `internal_bridge_flow`, `overhang_reverse`, `staggered_inner_seams`, `wall_direction` |
 
 A preset with a speed of 0 for outer walls, sparse infill, solid infill,
 vertical shells, bridges or travel is not loaded at all.
 
 These parts of Studio have no port, either:
 
-- Several materials, painted parts and negative volumes
-- Seams other than aligned
+- Several materials, painted parts and seams, and negative volumes
 - Times for the silent mode, for several nozzles, for flavours other than
   Marlin and for `;VG1`, the moves in the filament change of newer printers
   such as the P2S
+
+## Options of our own
+
+Studio has no counterpart for these options. One of them on one object is enough,
+and our older algorithms make the paths of the whole plate:
+
+- **Path order** other than **Studio**
+- **Travel** set to **Always lift 0.4 mm**
+- **Wall seam** at the **Front**, also from a preset with `front` as its `seam_position`
+- **Bead shape** other than **Rounded**
+- **Max infill turn** other than **Auto**
+- **Bridge detection** off
+
+An object that does not stand on the bed does the same, because Studio puts every
+object there. So do three choices that only callers of the library can make, and no
+process does: no patterns for surfaces, no Classic walls, and a mesh that is cut from
+its own origin.
+
+`unsupported()` in `crates/slicer/src/native.rs` has the list, and
+`Slicer::plan_in_area()` looks at the place of the objects. The plan keeps the first
+object and reason, and **Slices** names them.
+
+These settings then have no effect:
+
+- the infill pattern and direction, the widths of tops and of the first fill
+- the slower walls of small loops
+- brims, and the gap to a raft
+- the bridge angle, flow and thickness of a single object
+- three settings of presets that have no field: more fan for overhangs
+  (`overhang_fan_threshold`, `overhang_fan_speed`, `pre_start_fan_time`), the layer of
+  the full fan (`full_fan_speed_layer`) and smooth changes of wall speeds
+  (`smooth_speed_discontinuity_area`)
+
+**Monotonic** tops are rectilinear, and monotonic lines are ours as well. **Nearest**
+and **Random** seams are at the rear, and seams at the rear do not avoid overhangs.
+Bridges take an angle above 180° without that half turn. The app says
+below a setting that it has no effect. `OptionKey::needs_studio()` and
+`Planning::needs_studio()` in `crates/slicer/src/settings.rs` decide that.
+
+The older algorithms are frozen. They get no more work, and each part of them goes
+once nothing needs it.
