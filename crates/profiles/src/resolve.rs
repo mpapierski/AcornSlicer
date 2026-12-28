@@ -119,11 +119,15 @@ fn choose<T>(
 }
 
 impl Resolved {
-    /// Apply XY dimensions and excluded areas without changing any object transform.
+    /// Apply XY dimensions, excluded areas and what else the arranger has to know, without
+    /// changing any object transform.
     pub fn update_plate(&self, plate: &mut mesh::Plate) {
         plate.bed_size = self.options.bed_size;
         let corners = self.area.excluded.iter().flatten();
         plate.excluded = corners.map(|p| p.map(|um| um as f64 / 1000.)).collect();
+        let planning = &self.options.planning;
+        plate.clearance = (planning.sequence == slicer::Sequence::ByObject)
+            .then(|| (f64::from(planning.profile.clearance.radius_um) / 1000.) as f32);
     }
     pub fn placement_warnings(&self, plate: &mesh::Plate) -> usize {
         let um = |mm: f32| (mm as f64 * 1000.).round() as i64;

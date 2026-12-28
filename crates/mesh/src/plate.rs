@@ -50,6 +50,9 @@ pub struct Plate {
     pub bed_size: [f32; 2],
     /// Where an object alone on the bed must not go, in mm: the corners of rectangles, four each.
     pub excluded: Vec<[f64; 2]>,
+    /// The reach of the print head in mm, if the objects are printed one by one. Studio then
+    /// arranges them in another way.
+    pub clearance: Option<f32>,
     /// Gap kept between neighbouring objects when arranging, in mm.
     pub spacing: f32,
     objects: Vec<PlateObject>,
@@ -67,6 +70,7 @@ impl Plate {
         Self {
             bed_size,
             excluded: Vec::new(),
+            clearance: None,
             spacing: 5.0,
             objects: Vec::new(),
             next_id: 1,
@@ -143,7 +147,7 @@ impl Plate {
         }
         // Beds are whole micrometres, which an `f32` need not hold.
         let size = self.bed_size.map(|mm| (f64::from(mm) * 1000.).round() / 1000.);
-        let bed = Bed { size, excluded: &self.excluded };
+        let bed = Bed { size, excluded: &self.excluded, clearance: self.clearance };
         if let [object] = &mut self.objects[..]
             && let Some([x, y]) = object.centered(bed)
         {

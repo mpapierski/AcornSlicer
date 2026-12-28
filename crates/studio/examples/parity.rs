@@ -1016,7 +1016,7 @@ fn main() {
         let [x, y, _] = frame.center();
         let surface = mesh.surface();
         let excluded = [[0., 0.], [18., 0.], [18., 28.], [0., 28.]];
-        let bed = studio::arrange::Bed { size: [256.; 2], excluded: &excluded };
+        let bed = studio::arrange::Bed { size: [256.; 2], excluded: &excluded, clearance: None };
         let placed = studio::arrange::place(&surface.vertices, [x, y], bed).unwrap();
         let [u, v] = placed.offset.map(studio::scale);
         let ours = clipper6::Point { x: u as i32, y: v as i32 };

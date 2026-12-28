@@ -11,6 +11,10 @@
 //!
 //! If the part is about as long as the bed, Studio also packs it turned, and keeps what comes
 //! closer to the corner. That happens to parts that would fit as they are.
+//!
+//! If objects are printed one by one, each keeps half the reach of the print head as its
+//! distance, and the bed grows by as much. Studio then starts in the bottom left corner. All
+//! that is as good as nothing for the only part, but it moves the result by a unit.
 use clipper6::{
     BoundingBox, ExPolygon, JoinType, Point, Polygon, SCALING_FACTOR, multi_point, offset_ex_with,
 };
@@ -24,8 +28,8 @@ mod subplex;
 
 /// `MIN_SEPARATION`, which also is the inflation of a part without a brim of its own.
 const INFLATION: i32 = 99_999;
-/// That of an excluded area: `exclusion_gap` less twice `EPSILON`.
-const EXCLUDED_INFLATION: i32 = INFLATION - 20;
+/// Twice `EPSILON`, by which an excluded area keeps less than `exclusion_gap`.
+const EXCLUDED_OVERLAP: i32 = 20;
 
 /// A rectangular bed from 0 to `size`, in millimetres. Studio also knows beds that start
 /// elsewhere, and has other code for round and polygonal ones.
@@ -34,6 +38,8 @@ pub struct Bed<'a> {
     pub size: [f64; 2],
     /// `bed_exclude_area`: the corners of rectangles, four each.
     pub excluded: &'a [[f64; 2]],
+    /// `extruder_clearance_max_radius`, if the objects on the bed are printed one by one.
+    pub clearance: Option<f32>,
 }
 
 /// `ModelInstance::apply_arrange_result()`: turns a part around the origin of its mesh, seen from
@@ -78,9 +84,9 @@ fn turn(a: Point, b: Point, c: Point) -> Ordering {
 /// offset of the volume. The print truncates the offset to units again, which can lose one of
 /// them. `None` if the part does not fit, or is flat.
 ///
-/// This is Studio's result if objects are printed layer by layer, without skirt and supports,
-/// which shrink the bed. With a printer that moves the bed in Y, Studio also turns parts that
-/// are far from square, but not here. Nor is there a `best_object_pos`.
+/// This is Studio's result without skirt and supports, which shrink the bed. With a printer that
+/// moves the bed in Y, Studio also turns parts that are far from square, but not here. Nor is
+/// there a `best_object_pos`.
 pub fn place(vertices: &[[f32; 3]], center: [f64; 2], bed: Bed) -> Option<Placement> {
     find(vertices, center, bed, true)
 }
@@ -98,20 +104,21 @@ fn find(vertices: &[[f32; 3]], center: [f64; 2], bed: Bed, turns: bool) -> Optio
     }
     hull.points.reverse();
     let hull = ExPolygon::from(hull);
-    let [x, y] = bed.size.map(ticks);
-    let excluded: Vec<_> = bed.excluded.as_chunks::<4>().0.iter().map(excluded_area).collect();
-    let bed = BoundingBox::new(Point::default(), Point { x, y });
-    let turned = turns.then(|| rescue_angle(&hull, bed.size())).flatten();
+    let room = Room::new(bed);
+    let turned = turns.then(|| rescue_angle(&hull, &room)).flatten();
     let mut best: Option<(Packed, Part)> = None;
     for angle in std::iter::once(0.).chain(turned) {
-        let Some(part) = Part::new(&hull, angle, bed.size()) else { continue };
-        let Some(packed) = pack(&bed, &excluded, &part) else { continue };
+        let Some(part) = Part::new(&hull, angle, &room) else { continue };
+        let Some(packed) = pack(&room, &part) else { continue };
         if best.as_ref().is_none_or(|(best, _)| packed.score < best.score) {
             best = Some((packed, part));
         }
     }
     let (packed, part) = best?;
-    let offset = align(&bed, &excluded, &part, packed.by);
+    let mut offset = align(&room, &part, packed.by);
+    if room.one_by_one {
+        offset = offset + back_on_bed(&room, &part, offset);
+    }
     let offset = [offset.x, offset.y].map(|units| f64::from(units) * SCALING_FACTOR);
     Some(Placement { angle: part.angle, offset })
 }
@@ -134,16 +141,61 @@ fn ticks(mm: f64) -> i32 {
     (mm / SCALING_FACTOR) as i32
 }
 
+/// The bed as the arranger sees it.
+struct Room {
+    one_by_one: bool,
+    /// `ArrangePolygon::inflation`: the distance that a part keeps.
+    inflation: i32,
+    /// Where a part has to be with that distance.
+    bounds: BoundingBox,
+    /// `pure_bin_width`, `pure_bin_height`: how large a part may be.
+    size: Point,
+    excluded: Vec<Polygon>,
+}
+
+impl Room {
+    /// `update_arrange_params()`, `update_selected_items_inflation()`,
+    /// `update_unselected_items_inflation()`, `get_shrink_bedpts()`
+    fn new(bed: Bed) -> Self {
+        let [x, y] = bed.size.map(ticks);
+        // The thousandth of a millimetre keeps Studio's own check of the distance satisfied.
+        let distance = bed.clearance.map(|radius| ticks(f64::from(radius) + 0.001));
+        let half = distance.map(|distance| distance / 2);
+        let (gap, shift) = half.map_or((INFLATION, 0), |half| (half + ONE_MM, ONE_MM));
+        let excluded = bed.excluded.as_chunks::<4>().0.iter();
+        let excluded = excluded.map(|area| excluded_area(area, shift, gap - EXCLUDED_OVERLAP));
+        // Studio keeps this in millimetres, as an `f32`.
+        let margin = half.map_or(0, |half| {
+            ((f64::from(half) * SCALING_FACTOR) as f32 / SCALING_FACTOR as f32) as i32
+        });
+        let bounds = BoundingBox::new(
+            Point { x: -margin, y: -margin },
+            Point { x: x + margin, y: y + margin },
+        );
+        let taken = distance.unwrap_or(0);
+        Self {
+            one_by_one: distance.is_some(),
+            inflation: half.map_or(INFLATION, |half| half.max(INFLATION)),
+            bounds,
+            size: bounds.size() - Point { x: taken, y: taken },
+            excluded: excluded.collect(),
+        }
+    }
+}
+
+/// `scaled(1.f)`, which unlike `scale_(1.f)` does not lose a unit.
+const ONE_MM: i32 = 100_000;
+
 /// `preprocess_exclude_areas()`, `process_arrangeable()`
-fn excluded_area(corners: &[[f64; 2]; 4]) -> Polygon {
+fn excluded_area(corners: &[[f64; 2]; 4], shift: i32, inflation: i32) -> Polygon {
     let side = |axis: usize, pick: fn(f64, f64) -> f64| {
         ticks(corners.iter().map(|p| p[axis]).reduce(pick).unwrap_or_default())
     };
     let (left, right) = (side(0, f64::min), side(0, f64::max));
     let (bottom, top) = (side(1, f64::min), side(1, f64::max));
     let corners = [(left, top), (right, top), (right, bottom), (left, bottom)];
-    let points = corners.map(|(x, y)| Point { x, y }).to_vec();
-    inflated(&Polygon { points }.into(), EXCLUDED_INFLATION)
+    let points = corners.map(|(x, y)| Point { x: x + shift, y: y + shift }).to_vec();
+    inflated(&Polygon { points }.into(), inflation)
 }
 
 /// `_Item::infaltedShape()`
@@ -155,16 +207,19 @@ fn inflated(shape: &ExPolygon, distance: i32) -> Polygon {
 /// `_arrange()`: another angle to try for a part that looks longer than the bed. Studio takes the
 /// inflation off the box around the inflated part, but a sharp corner stands out by more than
 /// that. So the part can be some tenths of a millimetre shorter than the bed.
-fn rescue_angle(part: &ExPolygon, bed: Point) -> Option<f64> {
-    let inflated = inflated(part, INFLATION);
+fn rescue_angle(part: &ExPolygon, room: &Room) -> Option<f64> {
+    let inflated = inflated(part, room.inflation);
     let size = inflated.bounding_box().size();
-    let long = size.x - 2 * INFLATION > bed.x || size.y - 2 * INFLATION > bed.y;
+    let taken = 2 * room.inflation;
+    let long = size.x - taken > room.size.x || size.y - taken > room.size.y;
     long.then(|| calipers::to_upright(&inflated))
 }
 
 /// `_Item`: the outline of a part with the distance it keeps, turned but not moved.
 struct Part {
     angle: f64,
+    /// Of the part itself.
+    bounds: BoundingBox,
     /// Has to be on the bed.
     outline: Polygon,
     /// `useRawShape()`: has to be off the excluded areas. A part as long as the bed still keeps
@@ -174,15 +229,25 @@ struct Part {
 
 impl Part {
     /// `None` if the part does not fit at this angle.
-    fn new(hull: &ExPolygon, angle: f64, bed: Point) -> Option<Self> {
+    fn new(hull: &ExPolygon, angle: f64, room: &Room) -> Option<Self> {
         let turned = |mut polygon: Polygon| {
             multi_point::rotate(&mut polygon.points, angle);
             polygon
         };
-        let room = inflation(&turned(hull.contour.clone()).into(), bed)?;
-        let outline = turned(inflated(hull, room));
-        let spaced = if room == 0 { turned(inflated(hull, INFLATION)) } else { outline.clone() };
-        Some(Self { angle, outline, spaced })
+        let bare = ExPolygon::from(turned(hull.contour.clone()));
+        let bounds = bare.contour.bounding_box();
+        let inflation = if room.one_by_one {
+            // The bed has grown by all of the distance, so a part never keeps less of it.
+            let size = bounds.size();
+            let fits = size.x <= room.size.x + 1 && size.y <= room.size.y + 1;
+            fits.then_some(room.inflation)?
+        } else {
+            inflation(&bare, room.size)?
+        };
+        let outline = turned(inflated(hull, inflation));
+        let spaced =
+            if inflation == 0 { turned(inflated(hull, INFLATION)) } else { outline.clone() };
+        Some(Self { angle, bounds, outline, spaced })
     }
 }
 
@@ -211,9 +276,21 @@ struct Packed {
     by: Point,
 }
 
+/// `dist_for_BOTTOM_LEFT()` for a part of this height with its lower left corner so far from that
+/// of the bed. Studio lets it stand out a little.
+fn from_bottom_left(height: f64, by: Point) -> f64 {
+    let [x, y] = [by.x, by.y].map(f64::from);
+    if x >= 0. && y >= 0. {
+        height + (y + x)
+    } else {
+        height + 10. * (-x).max(0.) + 10. * (-y).max(0.)
+    }
+}
+
 /// `_trypack()` with `AutoArranger::objfunc()`: the translation that brings the centre of the
-/// part closest to the top right corner of the bed.
-fn pack(bed: &BoundingBox, excluded: &[Polygon], part: &Part) -> Option<Packed> {
+/// part closest to the top right corner of the bed, or its lower left corner to that of the bed.
+fn pack(room: &Room, part: &Part) -> Option<Packed> {
+    let Room { bounds: bed, excluded, .. } = room;
     let anchor = nfp::top_right(&part.outline);
     let bounds = part.outline.bounding_box();
     let size = bed.size().cast();
@@ -223,11 +300,16 @@ fn pack(bed: &BoundingBox, excluded: &[Polygon], part: &Part) -> Option<Packed> 
     let miss = if excluded.is_empty() { excess.x.max(0.) + excess.y.max(0.) } else { 0. };
     let score = |position: Point| {
         let by = position - anchor;
-        let center = middle(&BoundingBox::new(bounds.min + by, bounds.max + by));
-        let away = (bed.max - center).cast();
-        let distance = away.x.mul_add(away.x, away.y * away.y).sqrt();
-        // One for the filament that the part adds to the plate.
-        miss.mul_add(miss, 0.5 * (distance / norm) + 1.)
+        let value = if room.one_by_one {
+            from_bottom_left(f64::from(bounds.size().y), bounds.min + by - bed.min) / norm
+        } else {
+            let center = middle(&BoundingBox::new(bounds.min + by, bounds.max + by));
+            let away = (bed.max - center).cast();
+            let distance = away.x.mul_add(away.x, away.y * away.y).sqrt();
+            // One for the filament that the part adds to the plate.
+            0.5 * (distance / norm) + 1.
+        };
+        miss.mul_add(miss, value)
     };
     let mut best: Option<(f64, Point)> = None;
     let positions = nfp::positions(bed, excluded, &part.outline, &part.spaced);
@@ -244,7 +326,8 @@ fn pack(bed: &BoundingBox, excluded: &[Polygon], part: &Part) -> Option<Packed> 
 }
 
 /// `finalAlign()`: centres the part, or as close to it as the excluded areas allow.
-fn align(bed: &BoundingBox, excluded: &[Polygon], part: &Part, packed: Point) -> Point {
+fn align(room: &Room, part: &Part, packed: Point) -> Point {
+    let Room { bounds: bed, excluded, .. } = room;
     let at = |polygon: &Polygon| {
         let mut points = polygon.points.clone();
         multi_point::translate(&mut points, packed);
@@ -265,18 +348,51 @@ fn align(bed: &BoundingBox, excluded: &[Polygon], part: &Part, packed: Point) ->
     packed + shift
 }
 
+/// The end of `_arrange()`: a part that stands out of the bed itself by the few units that the
+/// offsets of Clipper are off goes back onto it.
+fn back_on_bed(room: &Room, part: &Part, by: Point) -> Point {
+    // As much as the bed has grown for the distance of a part.
+    let grown = (room.bounds.size().x - room.size.x) / 2;
+    let most = ticks(0.05);
+    let back = |low: i32, high: i32, first: i32, last: i32| {
+        let (below, above) = (first - low, high - last);
+        if (1..=most).contains(&below) {
+            below
+        } else if (1..=most).contains(&above) {
+            -above
+        } else {
+            0
+        }
+    };
+    let (low, high) = (part.bounds.min + by, part.bounds.max + by);
+    let (first, last) = (room.bounds.min, room.bounds.max);
+    Point {
+        x: back(low.x, high.x, first.x + grown, last.x - grown),
+        y: back(low.y, high.y, first.y + grown, last.y - grown),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     /// Where a prism goes on a bed of 256 mm. The offset is in units.
     fn turned<const N: usize>(outline: [[f32; 2]; N], excluded: &[[f64; 2]]) -> Option<(f64, [i32; 2])> {
+        arranged(outline, excluded, None)
+    }
+
+    fn arranged<const N: usize>(
+        outline: [[f32; 2]; N],
+        excluded: &[[f64; 2]],
+        clearance: Option<f32>,
+    ) -> Option<(f64, [i32; 2])> {
         let vertices = [0., 3.].map(|z| outline.map(|[x, y]| [x, y, z]));
         let middle = [0, 1].map(|axis| {
             let ends = [f32::min, f32::max].map(|end| outline.iter().map(|p| p[axis]).reduce(end));
             ends.into_iter().flatten().map(f64::from).sum::<f64>() / 2.
         });
-        let placed = place(vertices.as_flattened(), middle, Bed { size: [256.; 2], excluded })?;
+        let bed = Bed { size: [256.; 2], excluded, clearance };
+        let placed = place(vertices.as_flattened(), middle, bed)?;
         Some((placed.angle, placed.offset.map(|mm| (mm / SCALING_FACTOR).round() as i32)))
     }
 
@@ -329,6 +445,49 @@ mod tests {
         assert_eq!(placed(full, &corner), None);
         assert_eq!(placed([[0., 0.], [257., 0.], [257., 9.], [0., 9.]], &[]), None);
     }
+
+    /// These numbers come from Studio, too.
+    #[test]
+    fn a_part_keeps_the_reach_of_the_print_head_if_objects_are_printed_one_by_one() {
+        fn placed<const N: usize>(
+            outline: [[f32; 2]; N],
+            excluded: &[[f64; 2]],
+            reach: f32,
+        ) -> Option<[i32; 2]> {
+            arranged(outline, excluded, Some(reach)).map(|(_, offset)| offset)
+        }
+        let corner = rectangle([0., 0., 18., 28.]);
+        let cube = [[0., 0.], [10., 0.], [10., 10.], [0., 10.]];
+        assert_eq!(placed(cube, &corner, 68.), Some([12_300_001, 12_300_000]));
+        assert_eq!(placed(cube, &corner, 40.), Some([12_300_001, 12_300_001]));
+        assert_eq!(placed(cube, &[], 68.), Some([12_300_000, 12_300_000]));
+        // Offsets round the corners off, and more of them the farther they go.
+        let blade = [[7.9, 20.7], [29.1, 8.7], [29.4, 10.2]];
+        assert_eq!(placed(blade, &corner, 68.), Some([11_426_962, 10_985_790]));
+        assert_eq!(placed(blade, &corner, 40.), Some([11_224_393, 11_127_522]));
+        let kite = [[9.52, 8.86], [11.2, 5.5], [14.59, 5.41], [22.5, 5.2], [18.39, 6.73], [8.8, 10.3]];
+        assert_eq!(placed(kite, &corner, 68.), Some([11_330_051, 11_765_683]));
+        let triangle = [[0., 0.], [60., 0.], [30., 50.]];
+        let middle = rectangle([100., 100., 150., 160.]);
+        assert_eq!(placed(triangle, &middle, 68.), Some([19_064_735, 2_816_239]));
+        assert_eq!(placed(triangle, &middle, 40.), Some([17_428_223, 5_723_068]));
+        let rhomb = [[0., 20.], [35., 0.], [70., 20.], [35., 40.]];
+        assert_eq!(placed(rhomb, &middle, 68.), Some([15_442_232, 51_087]));
+        // The bed grows, but nothing larger than before fits.
+        let tall = [[0., 0.], [20., 0.], [20., 255.99], [0., 255.99]];
+        assert_eq!(placed(tall, &corner, 68.), Some([11_800_001, 499]));
+        let full = [[0., 0.], [256., 0.], [256., 256.], [0., 256.]];
+        assert_eq!(placed(full, &[], 68.), Some([0, 0]));
+        assert_eq!(placed(full, &corner, 68.), None);
+        assert_eq!(placed([[0., 0.], [257., 0.], [257., 9.], [0., 9.]], &[], 68.), None);
+        // It fits, but not beside the excluded area.
+        let sharp = [[0., 0.], [255.8, 50.], [85., 150.]];
+        assert_eq!(placed(sharp, &corner, 68.), None);
+        assert_eq!(placed(sharp, &corner, 40.), Some([23_252_634, 2_729_451]));
+        let square = [[0., 0.], [128., -128.2], [256.2, 0.], [128., 128.2]];
+        assert_eq!(placed(square, &corner, 68.), Some([25_395_169, 25_395_168]));
+    }
+
     #[test]
     fn a_part_as_long_as_the_bed_may_be_turned() {
         let corner = rectangle([0., 0., 18., 28.]);
