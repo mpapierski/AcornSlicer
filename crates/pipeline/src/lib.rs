@@ -305,6 +305,10 @@ impl Engine {
             budget: cache_bytes,
         }
     }
+    /// How many bytes the results in the cache have, as `Stage::bytes()` counts them.
+    pub fn cached_bytes(&self) -> usize {
+        self.cache.lock().unwrap().bytes
+    }
     pub fn evaluate<T: Data>(&self, port: &Port<T>, superseded: &AtomicBool) -> Result<Evaluation<T>> {
         let run = Run {
             engine: self,

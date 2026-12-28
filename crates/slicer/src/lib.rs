@@ -799,11 +799,14 @@ pub struct Slicer {
     pub engine: pipeline::Engine,
     assets: Arc<Mutex<HashMap<ObjectId, Artifact<Source>>>>,
 }
+/// The cache of a default `Slicer`, which is that of the app. It retains a Benchy job, several
+/// firmware listings and their replay checkpoints when switching between profile and generic
+/// previews.
+pub const DEFAULT_CACHE_BYTES: usize = 384 << 20;
+
 impl Default for Slicer {
     fn default() -> Self {
-        // Retain a Benchy job, several firmware listings and their replay
-        // checkpoints when switching between profile and generic previews.
-        Self::with_cache_budget(384 << 20)
+        Self::with_cache_budget(DEFAULT_CACHE_BYTES)
     }
 }
 impl Slicer {

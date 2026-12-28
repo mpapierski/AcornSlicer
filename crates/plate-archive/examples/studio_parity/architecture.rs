@@ -7,6 +7,8 @@
 //!   stages make up what a cold slice gives. Undoing the edit computes nothing.
 //! - No stage runs again without another output because of settings that it does not read.
 //! - Moving one of two parts runs none of the stages that make the paths of a part.
+//! - Undoing an edit also computes nothing with the cache of the app, if that has room for the
+//!   slices before and after it.
 //!
 //! A stage that runs again and gives the same output has one of two causes. Either a stage
 //! before it gave another output than in the slice before the edit. That is what a graph is
@@ -24,8 +26,8 @@ use exceptions::{WIDTHS, may_repeat};
 use mesh::{Mesh, ObjectId, Plate};
 use profiles::Resolved;
 use slicer::{
-    Action, Address, Behind, Branch, Event, Fingerprint, LayerId, Node, OptionKey, Plan, PrintOptions,
-    Report, Slicer,
+    Action, Address, Behind, Branch, DEFAULT_CACHE_BYTES, Event, Fingerprint, LayerId, Node, OptionKey, Plan,
+    PrintOptions, Report, Slicer,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
@@ -36,8 +38,8 @@ use std::time::{Duration, Instant};
 #[path = "../../../slicer/tests/studio/exceptions.rs"]
 mod exceptions;
 
-/// Room for the largest part twice, before and after an edit. The default of the app has less,
-/// and then drops the results that were not used for the longest time.
+/// Room for the largest part twice, before and after an edit. The app has `DEFAULT_CACHE_BYTES`,
+/// and drops the results that were not used for the longest time if they need more.
 const CACHE_BYTES: usize = 3 << 30;
 
 /// More uses of stages than the cache has room for. The thinnest layers give a tall part
@@ -363,16 +365,47 @@ impl Case<'_> {
 
     fn settings(&mut self, plate: &Plate, first: &Trace) -> Result<()> {
         for (key, factor) in EDITS {
-            let mut options = self.start;
-            let from = key.get(&options);
-            key.set(&mut options, if from == 0. { factor } else { from * factor });
-            let to = key.get(&options);
-            if to == from {
-                return Err(format!("{key:?} stays {from}"));
-            }
-            let warm = self.edit(format!("{key:?} {from} → {to}"), plate, &options)?;
+            let (what, options) = self.edited(key, factor)?;
+            let warm = self.edit(what, plate, &options)?;
             self.row(first, &warm, Some(key));
             self.undo(&warm.what, plate, first)?;
+        }
+        Ok(())
+    }
+
+    fn edited(&self, key: OptionKey, factor: f32) -> Result<(String, PrintOptions)> {
+        let mut options = self.start;
+        let from = key.get(&options);
+        key.set(&mut options, if from == 0. { factor } else { from * factor });
+        let to = key.get(&options);
+        if to == from {
+            return Err(format!("{key:?} stays {from}"));
+        }
+        Ok((format!("{key:?} {from} → {to}"), options))
+    }
+
+    /// An edit of a speed and its undo in the app, whose cache has no room for both slices of a
+    /// large part.
+    fn in_the_app(&mut self, plate: &Plate, first: &Trace) -> Result<()> {
+        let (key, factor) = EDITS[0];
+        let (what, edited) = self.edited(key, factor)?;
+        let edit = |engine: &Slicer| {
+            let run = |options| slice(engine, plate, self.resolved, options);
+            run(&self.start)?;
+            run(&edited)?;
+            Ok::<_, String>(engine.engine.cached_bytes())
+        };
+        let needs = edit(&Slicer::with_cache_budget(CACHE_BYTES))?;
+        let app = Slicer::default();
+        edit(&app)?;
+        let undone = Trace::of(slice(&app, plate, self.resolved, &self.start)?);
+        self.expect_same(&format!("{what}, undone in the app,"), &undone, first);
+        let [mib, room] = [needs, DEFAULT_CACHE_BYTES].map(|bytes| bytes >> 20);
+        let (ran, all) = (undone.ran().count(), undone.stages.len());
+        println!("  {what} needs {mib} of the {room} MiB in the app. Undoing it there runs {ran} of {all}");
+        if ran > 0 && needs <= DEFAULT_CACHE_BYTES {
+            let ran = list(undone.ran().map(|(place, _)| place));
+            self.broke(&format!("{what}: undoing it in the app ran {ran}, and there was room"));
         }
         Ok(())
     }
@@ -498,6 +531,7 @@ pub fn check(corpus: &Path, resolved: &Resolved, cases: &[PathBuf], every_settin
             case.settings(&plate, &first)?;
             case.mesh(&plate, &first)?;
             case.placement(&plate)?;
+            case.in_the_app(&plate, &first)?;
         }
         broken.append(&mut case.broken);
         whole.append(&mut case.whole);
