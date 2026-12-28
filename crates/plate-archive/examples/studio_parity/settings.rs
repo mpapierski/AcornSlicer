@@ -11,7 +11,8 @@
 //! `exports.txt` says which prints have one, and `refused.txt` which settings our checks refuse.
 //! Anything else fails, also one refusal less, a print that Studio refuses, a preset that we do not
 //! offer, an option or an imported setting without an edit, and an edit that changes nothing in
-//! Studio's listings.
+//! Studio's listings. So does a setting of Studio that the import neither reads nor names, unless
+//! `unread.txt` says why it prints the same.
 //!
 //! The reference program has patches and is built again from time to time. So that it cannot leave
 //! Bambu Studio together with our program, `references.txt` has the digests of what it wrote for
@@ -88,16 +89,19 @@ const SWITCHES: [(&str, &str); 6] = [
 const KINDS: [&str; 3] = ["machine", "process", "filament"];
 /// The plate of the corpus. Studio has it with the job, and not in a preset.
 const PLATE: (&str, &str) = ("curr_bed_type", "Textured PEI Plate");
-/// Has the names of all settings that the import reads.
+/// Settings that the import passes over, and why.
+const UNREAD: &str = include_str!("unread.txt");
+/// Has the names of the settings with values that it names.
 const DECODER: &str = include_str!("../../../profiles/src/import/decode.rs");
+/// Has the names of the templates that we print.
+const TEMPLATES: &str = include_str!("../../../slicer/src/procedures/composition.rs");
 /// Settings that the import reads and nothing here varies.
-const FIXED: [&str; 37] = [
-    // With another value we do not take Studio's algorithms, or refuse to print.
+const FIXED: [&str; 41] = [
+    // With another value the import names it, we do not take Studio's algorithms, or refuse to print.
     "bridge_angle",
     "bridge_flow",
     "detect_floating_vertical_shell",
     "detect_overhang_wall",
-    "enable_arc_fitting",
     "ensure_vertical_shell_thickness",
     "gcode_flavor",
     "seam_placement_away_from_overhangs",
@@ -129,9 +133,16 @@ const FIXED: [&str; 37] = [
     "printer_extruder_id",
     "printer_extruder_variant",
     "printer_model",
-    "printer_structure",
-    "start_end_points",
-    "use_firmware_retraction",
+    // The templates of the X1C, the same in all of these prints, and variables that they do not use.
+    "before_layer_change_gcode",
+    "cooling_filter_enabled",
+    "filament_end_gcode",
+    "layer_change_gcode",
+    "machine_end_gcode",
+    "prime_volume_mode",
+    "time_lapse_gcode",
+    // The job has it. There are edits of our option.
+    PLATE.0,
 ];
 /// The corpus has lines along the axes, unlike the preset that it comes from.
 const INFILL: [&str; 2] = ["sparse_infill_pattern", "infill_direction"];
@@ -146,13 +157,15 @@ const PROGRAM: &str = "studio-oracle: ";
 const UNREADABLE: &str = "the configuration block";
 
 /// The settings of a material that go before those of the printer.
-const OVERRIDES: [&str; 15] = [
+const OVERRIDES: [&str; 17] = [
     "retraction_length",
     "retraction_speed",
     "deretraction_speed",
     "retraction_minimum_travel",
     "retract_before_wipe",
     "retract_restart_extra",
+    "retract_length_toolchange",
+    "retract_restart_extra_toolchange",
     "retract_when_changing_layer",
     "retract_lift_above",
     "retract_lift_below",
@@ -549,6 +562,89 @@ fn is_public(part: &str) -> bool {
     published || models.join(part).with_extension("stl").exists()
 }
 
+/// The settings in the configuration of a listing.
+fn configuration(listing: &str) -> BTreeSet<&str> {
+    let block = listing.split_once("; CONFIG_BLOCK_START\n").map_or("", |(_, block)| block);
+    let lines = block.lines().take_while(|line| *line != "; CONFIG_BLOCK_END");
+    lines.filter_map(|line| line.strip_prefix("; ")?.split_once(" =")).map(|(key, _)| key).collect()
+}
+
+/// All settings of presets: those of the corpus, and what a material can have in place of the printer.
+fn every_setting() -> BTreeSet<String> {
+    let own = OVERRIDES.into_iter().map(|key| format!("filament_{key}"));
+    configuration(LISTING).into_iter().map(str::to_owned).chain(own).collect()
+}
+
+/// The settings that the import reads of a printer, a process or a material that has all of them.
+fn read_by_the_import(vendor: &Vendor) -> Result<BTreeSet<String>> {
+    let error = |e: std::io::Error| e.to_string();
+    let dir = env::temp_dir().join(format!("studio-names-{}", std::process::id()));
+    fs::create_dir_all(dir.join("BBL")).map_err(error)?;
+    let mut list = json!({"name":"Bambulab","version":super::PRESETS});
+    for (kind, name) in KINDS.into_iter().zip([PRINTER, PROCESS, MATERIAL]) {
+        let mut preset: BTreeMap<_, _> = every_setting().into_iter().map(|key| (key, json!("nil"))).collect();
+        for line in LISTING.lines() {
+            if let Some((key, value)) = line.strip_prefix("; ").and_then(|line| line.split_once(" =")) {
+                preset.insert(key.into(), json!(value.trim().trim_matches('"')));
+            }
+        }
+        let mut own = Config::new();
+        vendor.collect(kind, name, &mut own)?;
+        preset.extend(own.into_iter().map(|(key, values)| (key, json!(values))));
+        preset.retain(|key, _| !["inherits", "include"].contains(&key.as_str()));
+        preset.insert("name".into(), json!(name));
+        // Only then a material has speeds for overhangs.
+        preset.insert("override_process_overhang_speed".into(), json!("1"));
+        fs::write(dir.join("BBL").join(kind), json!(preset).to_string()).map_err(error)?;
+        list[format!("{kind}_list")] = json!([{"name":name,"sub_path":kind}]);
+    }
+    let manifest = dir.join("BBL.json");
+    fs::write(&manifest, list.to_string()).map_err(error)?;
+    let r = registry(&manifest)?;
+    fs::remove_dir_all(&dir).map_err(error)?;
+    let metas = [
+        r.printers.values().next().map(|preset| &preset.meta),
+        r.processes.values().next().map(|preset| &preset.meta),
+        r.materials.values().next().map(|preset| &preset.meta),
+    ];
+    let [Some(a), Some(b), Some(c)] = metas else {
+        return Err(format!("The import has no preset with all settings: {:?}", r.diagnostics));
+    };
+    let read = |key: &String| match key.ends_with("_gcode") {
+        true => TEMPLATES.contains(&format!("\"{key}\"")),
+        false => [a, b, c].iter().any(|meta| !meta.unsupported.iter().any(|unread| **unread == **key)),
+    };
+    Ok(every_setting().into_iter().filter(read).collect())
+}
+
+/// Whether the import reads or names each setting of Studio, or else `unread.txt` says why Studio
+/// prints the same.
+fn unread(read: &BTreeSet<String>) -> Result<()> {
+    let named = |key: &str| DECODER.contains(&format!("(\"{key}\", \""));
+    let open = |key: &str| !read.contains(key) && !named(key);
+    let mut reviewed = BTreeSet::new();
+    for line in lines(UNREAD) {
+        match line.strip_prefix('[').and_then(|line| line.split_once(']')) {
+            Some((reasons, _)) => {
+                let mut reasons = reasons.split(", ").filter(|key| !key.is_empty());
+                if let Some(key) = reasons.find(|key| open(key)) {
+                    return Err(format!("The import neither reads nor names {key}, unlike unread.txt says"));
+                }
+            }
+            None => reviewed.extend(line.split_whitespace().map(str::to_owned)),
+        }
+    }
+    let open: BTreeSet<_> = every_setting().into_iter().filter(|key| open(key)).collect();
+    let [missing, needless] =
+        [&open - &reviewed, &reviewed - &open].map(|keys| keys.into_iter().collect::<Vec<_>>());
+    match missing.is_empty() && needless.is_empty() {
+        true => Ok(()),
+        false => Err(format!(
+            "The import passes over {missing:?} without a word. Name them, or say in unread.txt why Studio prints the same. It needs no {needless:?}"
+        )),
+    }
+}
+
 /// All options of a job, as `settings.txt` names them.
 fn options() -> impl Iterator<Item = String> {
     // Its text names the ones that are not numbers.
@@ -703,18 +799,9 @@ impl Sweep<'_> {
             values.iter().filter(|(_, v)| v.len() > 1).map(|(key, _)| key.as_str()).collect();
         let imported = edits.iter().filter(|v| v.edits[0].is_empty());
         varied.extend(imported.flat_map(|v| &v.edits[1]).map(|(key, _)| key.as_str()));
-        let known: BTreeSet<_> = LISTING
-            .lines()
-            .filter_map(|line| line.strip_prefix("; ")?.split_once(" ="))
-            .map(|(key, _)| key)
-            .collect();
-        let mut names: BTreeSet<_> = DECODER.split('"').skip(1).step_by(2).collect();
-        names.retain(|key| {
-            // Those with a value belong to the list of what has no port.
-            let read = DECODER.matches(&format!("\"{key}\"")).count()
-                > DECODER.matches(&format!("(\"{key}\", \"")).count();
-            read && (known.contains(key) || key.starts_with("filament_"))
-        });
+        let read = read_by_the_import(vendor)?;
+        unread(&read)?;
+        let names: BTreeSet<_> = read.iter().map(String::as_str).collect();
         let fixed = BTreeSet::from(FIXED);
         let [missing, needless] = [&(&names - &varied) - &fixed, &fixed - &(&names - &varied)]
             .map(|keys| keys.into_iter().collect::<Vec<_>>());
@@ -891,6 +978,11 @@ impl Sweep<'_> {
         }
         let listing = super::listing(gcode)?;
         fs::remove_file(gcode).map_err(|e| e.to_string())?;
+        let mut new = configuration(&listing);
+        new.retain(|key| !configuration(LISTING).contains(key));
+        if !new.is_empty() {
+            return Err(format!("corpus.gcode does not have {new:?}, which this Studio has"));
+        }
         Ok(listing)
     }
 

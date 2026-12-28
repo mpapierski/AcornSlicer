@@ -1,0 +1,188 @@
+# Settings of Studio that the import passes over without a word, each looked up in Studio's source.
+#
+# [settings] why Studio prints the same whatever they say
+# their names
+#
+# The import reads the settings in brackets, or names a value of them that Studio would print with
+# and we do not. The sweep fails for a setting that it neither reads nor names and that is not here.
+
+[enable_support, enforce_support_layers, raft_layers] Only supports and rafts read them.
+bridge_no_support enable_support_ironing flush_into_support impact_strength_z max_bridge_length
+raft_expansion raft_first_layer_density raft_first_layer_expansion support_angle
+support_base_pattern support_base_pattern_spacing support_bottom_interface_spacing
+support_bottom_z_distance support_critical_regions_only support_expansion support_filament
+support_interface_bottom_layers support_interface_filament support_interface_loop_pattern
+support_interface_not_for_body support_interface_pattern support_interface_spacing
+support_interface_speed support_interface_top_layers support_ironing_direction support_ironing_flow
+support_ironing_inset support_ironing_pattern support_ironing_spacing support_ironing_speed
+support_line_width support_object_first_layer_gap support_object_xy_distance
+support_on_build_plate_only support_remove_small_overhang support_style support_threshold_angle
+support_type top_z_overrides_xy_distance tree_support_branch_angle tree_support_branch_diameter
+tree_support_branch_diameter_angle tree_support_branch_distance tree_support_tip_diameter
+tree_support_wall_count
+
+[wall_generator] Only Arachne reads them. The fills that use it have numbers of their own.
+min_bead_width min_feature_size wall_distribution_count wall_transition_angle
+wall_transition_filter_deviation wall_transition_length
+
+[seam_slope_type, filament_scarf_seam_type, enable_circle_compensation] Only scarf seams and the walls of circles read them.
+apply_scarf_seam_on_circles circle_compensation_manual_offset circle_compensation_speed
+counter_coef_1 counter_coef_2 counter_coef_3 counter_limit_max counter_limit_min diameter_limit
+filament_scarf_gap filament_scarf_height filament_scarf_length has_scarf_joint_seam hole_coef_1
+hole_coef_2 hole_coef_3 hole_limit_max hole_limit_min override_filament_scarf_seam_setting
+scarf_angle_threshold seam_slope_conditional seam_slope_entire_loop seam_slope_gap
+seam_slope_inner_walls seam_slope_min_length seam_slope_start_height seam_slope_steps
+
+[conformal_infill] Only that infill reads them.
+conformal_hub_radius conformal_link_flip_layers conformal_link_keep_layers conformal_pole
+conformal_ray_count conformal_stagger
+
+[enable_height_slowdown] Only read with it.
+slowdown_end_acc slowdown_end_height slowdown_end_speed slowdown_start_acc slowdown_start_height
+slowdown_start_speed
+
+[fuzzy_skin] Only read with it. The import names the lengths of 0, with which Studio simplifies all walls more.
+fuzzy_skin_first_layer fuzzy_skin_mode fuzzy_skin_noise_type fuzzy_skin_octaves
+fuzzy_skin_persistence fuzzy_skin_point_distance fuzzy_skin_scale fuzzy_skin_thickness
+
+[interlocking_beam] Only read with it, or with parts of several materials.
+embedding_wall_into_infill interlocking_beam_layer_count interlocking_beam_width
+interlocking_boundary_avoidance interlocking_depth interlocking_orientation
+
+[ironing_type] Only read with it. The fan goes by the role of the path.
+ironing_direction ironing_fan_speed ironing_flow ironing_inset ironing_pattern ironing_spacing
+ironing_speed
+
+[skirt_loops, draft_shield] Only skirts read them.
+skirt_distance skirt_height skirt_per_object
+
+[spiral_mode] Only read with it.
+spiral_mode_max_xy_smoothing spiral_mode_smooth
+
+[reduce_crossing_wall] Only read with it.
+avoid_crossing_wall_includes_support max_travel_detour_distance
+
+[periodic_modifier] Only read with it.
+periodic_modifier_apply_layers periodic_modifier_skip_layers
+
+[cooling_slowdown_logic] Only the other logic reads it.
+cooling_perimeter_transition_distance
+
+[aux_fan_independent_control] Only that fan reads them.
+close_optional_fan_first_x_layers first_x_layer_optional_fan_speed optional_cooling_fan_speed
+optional_fan_full_speed_layer
+
+[filament_adaptive_volumetric_speed] Only read with it.
+volumetric_speed_coefficients
+
+[role_base_wipe_speed] Only read without it.
+wipe_speed
+
+[enable_wrapping_detection] Only read with it.
+wrapping_detection_gcode wrapping_detection_layers wrapping_exclude_area
+
+[print_sequence] Only for objects one after the other.
+extruder_clearance_dist_to_rod extruder_clearance_height_to_lid extruder_clearance_max_radius
+nozzle_height printing_by_object_gcode
+
+[brim_type] The import names all brims but the automatic one, which has a width of its own.
+brim_width
+
+[sparse_infill_pattern] Only patterns that the import names read them.
+infill_instead_top_bottom_surfaces infill_lock_depth infill_rotate_step infill_shift_step
+locked_skeleton_infill_pattern locked_skin_infill_pattern skeleton_infill_density
+skeleton_infill_line_width skin_infill_density skin_infill_depth skin_infill_line_width
+sparse_infill_lattice_angle_1 sparse_infill_lattice_angle_2 symmetric_infill_y_axis
+
+[support_chamber_temp_control] Only read with it, or for the variables of templates.
+chamber_temperatures
+
+[default_ams_type] Which of these times the estimate takes.
+ams_filament_load_time_ams ams_filament_load_time_ams_lite ams_filament_load_time_n3f_s
+ams_filament_unload_time_ams ams_filament_unload_time_ams_lite ams_filament_unload_time_n3f_s
+
+[gcode_flavor] Only Marlin 2 has a limit for travel of its own. settings.txt has an edit of it.
+machine_max_acceleration_travel
+
+[accel_to_decel_enable] Only read with it, and for Klipper.
+accel_to_decel_factor
+
+[default_jerk, enable_pressure_advance] Only read with them, and not for printers of Bambu Lab.
+infill_jerk initial_layer_jerk inner_wall_jerk outer_wall_jerk pressure_advance top_surface_jerk
+travel_jerk
+
+[] Only for several materials, nozzles or painted parts, for the prime tower that Studio then prints and for changes of the filament. Our plates have one material.
+ams_nozzle_idx bed_temperature_formula bottom_color_penetration_layers change_filament_gcode
+cross_part_color_penetration enable_filament_dynamic_map enable_mixed_color_sublayer
+enable_order_independent_overlap_carving enable_pre_heating enable_prime_tower
+enable_tower_interface_features extruder_ams_count extruder_max_nozzle_count extruder_nozzle_count
+extruder_nozzle_diameter extruder_nozzle_stats extruder_nozzle_volume_type extruder_type
+extruder_variant_list filament_adhesiveness_category filament_change_length
+filament_change_length_nc filament_cooling_before_tower filament_diameter_map
+filament_idle_travel_cooling_enabled filament_is_mixed filament_is_support filament_map
+filament_map_2 filament_map_mode filament_minimal_purge_on_wipe_tower filament_mixed_components
+filament_mixed_gradient filament_mixed_gradient_curve filament_mixed_gradient_per_part
+filament_mixed_gradient_range filament_mixed_sublayer_ratios filament_nozzle_map
+filament_pre_cooling_temperature filament_pre_cooling_temperature_nc filament_pre_heating_enabled
+filament_preheat_temperature_delta filament_prime_tower_speed_factor_curve filament_prime_volume
+filament_prime_volume_nc filament_printable filament_ramming_travel_time
+filament_ramming_travel_time_nc filament_ramming_volumetric_speed
+filament_ramming_volumetric_speed_nc filament_retract_length_nc
+filament_retract_restart_extra_toolchange filament_self_index filament_soluble
+filament_tower_interface_pre_extrusion_dist filament_tower_interface_pre_extrusion_length
+filament_tower_interface_print_temp filament_tower_interface_purge_volume
+filament_tower_ironing_area filament_volume_map first_layer_print_sequence flush_into_infill
+flush_into_objects flush_multiplier flush_multiplier_fast flush_volumes_matrix flush_volumes_vector
+grab_length group_algo_with_time handle_hotend_as_extruder has_filament_switcher hotend_cooling_rate
+hotend_cooling_rate_on_rack hotend_heating_rate long_retractions_when_ec machine_hotend_change_time
+machine_switch_extruder_time min_temperature_when_ec mmu_segmented_region_interlocking_depth
+mmu_segmented_region_max_width modifier_ignore_infill nozzle_flush_dataset nozzle_volume
+ooze_prevention other_layers_print_sequence other_layers_print_sequence_nums physical_extruder_map
+prime_tower_acceleration prime_tower_brim_width prime_tower_enable_framework
+prime_tower_extra_rib_length prime_tower_feedrate_factor prime_tower_fillet_wall
+prime_tower_flat_ironing prime_tower_infill_gap prime_tower_ironing_speed prime_tower_lift_height
+prime_tower_lift_speed prime_tower_line_ironing prime_tower_line_width prime_tower_max_speed
+prime_tower_ramming_line_width prime_tower_rib_wall prime_tower_rib_width prime_tower_side_scrape
+prime_tower_side_scrape_along_length prime_tower_side_scrape_face prime_tower_side_scrape_height
+prime_tower_side_scrape_length prime_tower_side_scrape_point_spacing prime_tower_side_scrape_speed
+prime_tower_side_scrape_wall_gap prime_tower_skip_points prime_tower_tail_slowdown_volume
+prime_tower_tail_speed_factor prime_tower_width prime_tower_wipe_distance prime_tower_wipe_speed
+retract_restart_extra_toolchange retraction_distances_when_ec single_extruder_multi_material
+solid_infill_filament sparse_infill_filament standby_temperature_delta start_end_points
+support_object_skip_flush top_color_penetration_layers wall_filament wipe_tower_no_sparse_layers
+wipe_tower_rotation_angle wipe_tower_x wipe_tower_y
+
+[default_nozzle_volume_type] Whether the nozzle has a high flow. Without a choice in its window Studio takes the default.
+nozzle_volume_type
+
+[] Only for regions of several settings in one layer.
+seam_embedded_headroom
+
+[] Only the arranger reads them. See docs/studio-ledger.md.
+best_object_pos
+
+[] Only for pauses and G-code that somebody adds at a layer.
+machine_pause_gcode template_custom_gcode
+
+[] Which presets go together. The import says that it does not evaluate it.
+compatible_printers_condition
+
+[] Only variables of templates. Ours refuse one that they do not know.
+head_wrap_detect_zone machine_bed_mass_Y machine_max_force_Y temperature_vitrification
+
+[] Only after the executable part. See docs/studio-ledger.md.
+complete_print_exhaust_fan_speed
+
+[] Only warnings, names, notes, colours, costs, drying and what the window shows. Nothing that slices or writes G-code reads them.
+aux_fan_standard_side bed_custom_model bed_custom_texture bed_heat_soak_area default_filament_colour
+default_wipe_tower_pos different_settings_to_system extruder_colour fan_direction filament_colour
+filament_cost filament_dev_ams_drying_ams_limitations
+filament_dev_ams_drying_heat_distortion_temperature filament_dev_ams_drying_temperature
+filament_dev_ams_drying_time filament_dev_chamber_drying_bed_temperature
+filament_dev_chamber_drying_time filament_dev_drying_cooling_temperature
+filament_dev_drying_softening_temperature filament_extruder_compatibility filament_ids
+filament_notes filament_settings_id filename_format fins_extrude_safe_temp inherits_group
+internal_bridge_support_thickness machine_max_printed_mass nozzle_temperature_range_low
+print_compatible_printers print_settings_id printer_notes printer_settings_id printer_technology
+printer_variant process_notes required_nozzle_HRC support_cooling_filter support_fast_purge_mode
+thumbnail_size upward_compatible_machine
