@@ -629,7 +629,10 @@ pub struct Branch {
     pub internal_regions: Option<LayerPort<Regions>>,
     pub infill_crossings: Option<LayerPort<InfillCrossings>>,
     pub infill_links: Option<LayerPort<InfillLinks>>,
+    /// What decides whether a travel lifts in a spiral.
     pub hop_areas: Option<LayerPort<Regions>>,
+    /// The producer of those areas, before they are drawn.
+    pub hop_stage: Option<Arc<Node>>,
     /// Bambu Studio's algorithms in the order of their work, if they make this object's paths.
     pub studio_stages: Vec<Arc<Node>>,
     pub(crate) studio_bridges: Option<StudioBridges>,
@@ -981,11 +984,6 @@ impl Slicer {
             };
             extents.push(procedures::Extent::new(&mesh, &tops, islands.as_ref(), &regions));
             let slice_closing = islands.as_ref().map(|p| p.closed.node.clone());
-            let hop_areas = transfer::areas(planning, &regions);
-            if let Some(areas) = &hop_areas {
-                reads.bind(&areas.node, [LineWidth]);
-                reads.first(&areas.node, []);
-            }
             let widths = planning.widths;
             let line = |first: bool, width: u32| {
                 let (width, height) = if first {
@@ -1014,12 +1012,16 @@ impl Slicer {
                     regions,
                     footprint,
                     footprint_stage: slices.footprint.clone(),
-                    hop_areas,
                 };
                 placements
                     .push(Placement::new(id, [object.offset[0], object.offset[1]]).in_frame(frame));
                 natives.push((source, paths, planning));
                 continue;
+            }
+            let hop_areas = transfer::areas(planning, &regions);
+            if let Some(areas) = &hop_areas {
+                reads.bind(&areas.node, [LineWidth]);
+                reads.first(&areas.node, []);
             }
             let mode = |first| {
                 studio.map(|s| classic::OffsetSettings {
@@ -2104,6 +2106,7 @@ impl Slicer {
                 infill_crossings: None,
                 infill_links: None,
                 route_candidates,
+                hop_stage: hop_areas.as_ref().map(|areas| areas.node.clone()),
                 hop_areas,
                 wall_nesting,
                 island_order,
@@ -2117,8 +2120,7 @@ impl Slicer {
         let placements = Port::source("XY placement", Artifact::new(placements));
         let (sources, objects): (Vec<_>, Vec<_>) =
             natives.into_iter().map(|(source, object, own)| ((source, own), object)).unzip();
-        let travels = native
-            .then(|| native::MotionSource::new(&objects, planning.widths.base_um, &mut reads));
+        let travels = native.then(|| native::MotionSource::new(&objects));
         let standing = objects.iter().map(|o| o.standing.clone()).collect();
         let brims = native::BrimBranch::build(
             standing, &placements, &planning, heights, plate.bed_size, &area, &mut reads,
@@ -2581,8 +2583,13 @@ impl Slicer {
             Some(p) => preview.zip(&p.check).select("Preview with replay", |v| &v.0),
             None => preview,
         };
-        let preview = match plan.composition.as_ref().and_then(|p| p.layout.as_ref()) {
+        let composition = plan.composition.as_ref();
+        let preview = match composition.and_then(|p| p.layout.as_ref()) {
             Some(layout) => preview.zip(layout).select("Preview with plate layout", |v| &v.0),
+            None => preview,
+        };
+        let preview = match composition.and_then(|p| p.viewer.as_ref()) {
+            Some(viewer) => preview.zip(viewer).select("Preview with viewer tags", |v| &v.0),
             None => preview,
         };
         let preview = match &plan.export {

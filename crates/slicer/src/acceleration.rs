@@ -53,7 +53,8 @@ pub struct AccelerationPlan {
 }
 
 pub struct AccelerationBranch {
-    pub exposed: Port<Vec<usize>>,
+    /// None if the moves have their accelerations from Studio's algorithms.
+    pub exposed: Option<Port<Vec<usize>>>,
     pub plan: Port<AccelerationPlan>,
 }
 
@@ -276,6 +277,10 @@ impl AccelerationBranch {
         if rates.default == 0 {
             return None;
         }
+        if let Some(moves) = native {
+            let plan = moves.select("Acceleration", |m| &m.acceleration);
+            return Some(Self { exposed: None, plan });
+        }
         let exposed = if !needs_exposure(&settings) {
             Port::source("Default top acceleration", Artifact::new(vec![]))
         } else {
@@ -287,10 +292,6 @@ impl AccelerationBranch {
             );
             print.zip(&placements.zip(&local)).then(Locate)
         };
-        if let Some(moves) = native {
-            let plan = moves.select("Acceleration", |m| &m.acceleration);
-            return Some(Self { exposed, plan });
-        }
         let plan = print.zip(transfers).zip(&exposed).then(Select {
             rates,
             ceiling: settings.profile.controller.map_or(u32::MAX, |m| m.print_mm_s2),
@@ -300,6 +301,6 @@ impl AccelerationBranch {
                 settings.machine.retraction.min_travel_um
             },
         });
-        Some(Self { exposed, plan })
+        Some(Self { exposed: Some(exposed), plan })
     }
 }

@@ -119,7 +119,8 @@ impl Selection {
                 f @ (Feature::SliceClosing
                 | Feature::GapInterior
                 | Feature::BridgeRim
-                | Feature::NarrowArea),
+                | Feature::NarrowArea
+                | Feature::HopAreas),
             ) => node(b, f),
             Geometry(f) => f.regions(b).map_or_else(|| node(b, f), |p| &p.node),
             Studio(i) => &b.studio_stages[i],
@@ -209,7 +210,9 @@ impl Selection {
             Overhangs => &r.plan.overhangs.node,
             Retraction => &r.plan.retraction.node,
             LocalTops => &b.exposed_tops.as_ref().unwrap().node,
-            ExposedTops => &r.plan.acceleration.as_ref().unwrap().exposed.node,
+            ExposedTops => {
+                &r.plan.acceleration.as_ref().unwrap().exposed.as_ref().unwrap().node
+            }
             Acceleration => &r.plan.acceleration.as_ref().unwrap().plan.node,
             Limits => &r.plan.limits.node,
             Kinematics => &r.plan.nominal.node,
@@ -583,13 +586,14 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         let row = start + export.gates.len().div_ceil(3);
         cards.extend([(Eligibility, 1, row), (ExportFile, 1, row + 1)]);
     }
-    if r.plan.acceleration.is_some() {
+    if let Some(branch) = &r.plan.acceleration {
         for (_, _, row) in &mut cards {
             if *row >= 7 {
                 *row += 1;
             }
         }
-        if r.plan.planning.acceleration.top != 0 || r.plan.planning.profile.controller.is_some() {
+        let read = r.plan.planning.acceleration.top != 0 || r.plan.planning.profile.controller.is_some();
+        if read && branch.exposed.is_some() {
             cards.push((ExposedTops, 0, 7));
         }
         cards.push((Acceleration, 1, 7));
@@ -891,7 +895,7 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
     }
     if r.plan.studio.is_some() && b.is_native() {
         // The features below show the results of these stages.
-        cards.retain(|c| !matches!(c.0, Direction | BridgeAreas | LocalTops | ExposedTops));
+        cards.retain(|c| !matches!(c.0, Direction | BridgeAreas));
         let stages = b.studio_stages.len();
         let mut insert = |before, keys: Vec<Selection>| {
             let start = cards.iter().find(|c| c.0 == before).unwrap().2;
@@ -905,6 +909,9 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         };
         insert(Speed, vec![StudioSpeeds]);
         insert(Transfers, vec![StudioTravels]);
+        if b.hop_stage.is_some() {
+            insert(StudioTravels, vec![Geometry(HopAreas)]);
+        }
         let keys = (0..stages).map(Studio).chain([StudioBrims, StudioOrder]).collect();
         insert(WallOffsets, keys);
     }
@@ -969,8 +976,8 @@ fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
                         visible.insert(other.node.id, Some(card));
                     }
                     visible.insert(branch.regions.node.id, Some(card));
-                    if let Some(other) = &branch.hop_areas {
-                        visible.insert(other.node.id, Some(card));
+                    if let Some(other) = &branch.hop_stage {
+                        visible.insert(other.id, Some(card));
                     }
                     if let Some(other) = &branch.infill_links {
                         visible.insert(other.node.id, Some(card));
@@ -1926,6 +1933,7 @@ mod tests {
         assert!(linked(StudioOrder, Geometry(Walls)));
         assert!(linked(StudioOrder, StudioTravels));
         assert!(linked(StudioTravels, Transfers));
+        assert!(linked(Geometry(HopAreas), StudioTravels));
         assert!(linked(StudioSpeeds, Speed));
     }
 

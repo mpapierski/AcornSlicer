@@ -46,6 +46,18 @@ impl Stage for FindOverhangs {
     }
 }
 
+/// The overhangs of each layer of an object.
+pub(super) fn overhangs(
+    islands: &LayerPort<Islands>,
+    width_um: u32,
+    reads: &mut Reads,
+) -> LayerPort<Overhangs> {
+    let near = islands.window(-1..=0, Boundary::Empty).expect("fixed window");
+    let overhangs = near.map(FindOverhangs { width_um });
+    reads.bind(&overhangs.node, [OptionKey::LineWidth]);
+    overhangs
+}
+
 /// What an object has where the nozzle may go to a fill without a retraction.
 #[derive(Hash)]
 pub(crate) struct Grounds {
@@ -233,6 +245,12 @@ impl Script {
             layers: started(layers).zip(linked).map(layer).collect(),
             end: linked.last().map(|linked| linked.end.clone()).unwrap_or_default(),
         }
+    }
+
+    /// The top of the highest layer.
+    pub(crate) fn top_um(&self) -> i64 {
+        let tops = self.layers.iter().map(|layer| micrometres(layer.print_z()));
+        tops.max().unwrap_or(0)
     }
 
     /// In mm/s, where only the filament moves.
@@ -810,7 +828,7 @@ pub(crate) struct MotionSource {
 }
 
 impl MotionSource {
-    pub(crate) fn new(objects: &[Object], width_um: u32, reads: &mut Reads) -> Self {
+    pub(crate) fn new(objects: &[Object]) -> Self {
         let grounds = |object: &Object| {
             let sparse = object.sparse;
             let paths = object.surfaces.typed.all().zip(&object.walls.loops.all());
@@ -823,10 +841,7 @@ impl MotionSource {
         };
         let grounds: Vec<_> = objects.iter().map(grounds).collect();
         let layers = |(object, grounds): (&Object, &Port<Grounds>)| {
-            let near = object.islands.window(-1..=0, Boundary::Empty).expect("fixed window");
-            let overhangs: LayerPort<Overhangs> = near.map(FindOverhangs { width_um });
-            reads.bind(&overhangs.node, [OptionKey::LineWidth]);
-            grounds.zip(&overhangs.all()).derive("Layers under travels", |(grounds, overhangs)| Layers {
+            grounds.zip(&object.overhangs.all()).derive("Layers under travels", |(grounds, overhangs)| Layers {
                 grounds: grounds.clone(),
                 overhangs: overhangs.clone(),
             })

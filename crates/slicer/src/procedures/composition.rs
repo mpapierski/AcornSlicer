@@ -507,28 +507,20 @@ impl Plan {
             .map(|a| a.plan.clone())
             .unwrap_or_else(|| Port::source("Firmware acceleration", Artifact::default()));
         let profile = self.planning.profile;
-        let viewer = self
-            .acceleration
-            .as_ref()
-            .filter(|_| profile.controller.is_some())
-            .map(|a| {
-                self.print
-                    .zip(&self.runs.zip(&self.extent.layers))
-                    .zip(&a.exposed.zip(&self.overhangs))
-                    .then(gcode::Annotate)
-            });
-        let tags = viewer
-            .clone()
-            .unwrap_or_else(|| Port::source("No viewer metadata", Artifact::default()));
+        // Without an acceleration for the moves the listing stays empty.
+        let accelerated = self.acceleration.as_ref().filter(|_| profile.controller.is_some());
         let controller = profile.controller.map(|c| (c, profile.axes));
         let first_fan = self.planning.job.fan.at_start();
         let mut time = None;
+        let viewer;
         let progress = if let Some(written) = &self.written {
-            let frame = written.lines.zip(&tags.zip(&rates));
             let firmware = emit.firmware;
-            let listing =
-                events.zip(&compose).zip(&frame).then(gcode::Listing { firmware, first_fan, controller });
+            let listing = events
+                .zip(&compose)
+                .zip(&written.lines.zip(&rates))
+                .then(gcode::Listing { firmware, first_fan, controller });
             self.reads.bind(&listing.node, listing_keys(controller.is_some()));
+            viewer = accelerated.map(|_| listing.then(gcode::ReadTags));
             // Studio reads the finished listing, with all of its procedures.
             if let Some((controller, axes)) = controller {
                 let read = listing.then(gcode::EstimateTime {
@@ -547,6 +539,15 @@ impl Plan {
                 Port::source("No machine limits", Artifact::default())
             }
         } else {
+            viewer = accelerated.and_then(|a| a.exposed.as_ref()).map(|exposed| {
+                self.print
+                    .zip(&self.runs.zip(&self.extent.layers))
+                    .zip(&exposed.zip(&self.overhangs))
+                    .then(gcode::Annotate)
+            });
+            let tags = viewer
+                .clone()
+                .unwrap_or_else(|| Port::source("No viewer metadata", Artifact::default()));
             // Progress uses final move times. Its sparse output is independent
             // of procedure selection, appearance, E conversion and text style.
             let progress = self

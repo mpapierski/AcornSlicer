@@ -119,7 +119,7 @@ fn node(b: &Branch, f: Feature) -> &slicer::Node {
             .internal_regions
             .as_ref()
             .map_or(&b.regions.node, |p| &p.node),
-        Feature::HopAreas => b.hop_areas.as_ref().map_or(&b.regions.node, |p| &p.node),
+        Feature::HopAreas => b.hop_stage.as_deref().unwrap_or(&b.regions.node),
         Feature::Footprint => &b.footprint_stage,
         Feature::Walls if b.raw_walls.node.id != b.walls.node.id => {
             b.wall_contours.as_ref().map_or(&b.walls.node, |p| &p.node)
@@ -1083,6 +1083,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: Option<&Pr
         Feature::Regions => "Walls and skin masks",
         Feature::Footprint => "Walls and fill boundary",
         Feature::InternalRegions => "Infill crossings and infill links",
+        Feature::HopAreas if b.is_native() => "Lifts of Studio’s travels",
         Feature::HopAreas => "Crossings for Auto lift",
         Feature::TopMaterial => "Monotonic rows and residual coverage",
         Feature::TopResidual => "Top gap axes",
@@ -2839,7 +2840,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         Selection::ExposedTops => {
             let surface = r
                 .run
-                .output(&r.plan.acceleration.as_ref().unwrap().exposed)
+                .output(r.plan.acceleration.as_ref().unwrap().exposed.as_ref().unwrap())
                 .unwrap();
             info=info.child(prop_row("Exposed strokes",group_thousands(surface.len())))
                 .child(hint("A top-fill stroke uses surface acceleration if any of its centerline is exposed to air on the next layer."));
@@ -3166,10 +3167,16 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     format!("{:.3} mm", tags.max_z_um as f64 / 1000.),
                 ))
                 .child(prop_row("Feature labels", group_thousands(tags.features)))
-                .child(prop_row("Line widths", group_thousands(tags.widths)))
-                .child(hint(
+                .child(prop_row("Line widths", group_thousands(tags.widths)));
+            info = if r.plan.studio.is_some() {
+                info.child(prop_row("Arcs", group_thousands(tags.arcs))).child(hint(
+                    "Counted in the written listing, without the commands of the printer’s own scripts.",
+                ))
+            } else {
+                info.child(hint(
                     "Reader comments use the first deposit on each layer, excluding travel lifts.",
-                ));
+                ))
+            };
         }
         Selection::HookSchedule => {
             let plan = r.plan.composition.as_ref().unwrap();

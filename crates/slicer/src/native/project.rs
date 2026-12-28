@@ -11,6 +11,7 @@ use crate::{
 use clipper6::ExPolygons;
 use pipeline::{Artifact, LayerPort, Port, Result, Stage};
 use studio::extrusion::{Path, Role};
+use studio::motion::Overhangs;
 use studio::order::{Part, Stroke};
 use studio::surfaces::Kind;
 
@@ -526,6 +527,25 @@ impl Stage for DrawFills {
     }
 }
 
+/// What decides on the lifts of travels.
+#[derive(Hash)]
+struct DrawOverhangs;
+
+impl Stage for DrawOverhangs {
+    type Input = Overhangs;
+    type Output = Regions;
+    const NAME: &'static str = "Drawn overhangs";
+    fn settings(&self) -> String {
+        DRAWN.into()
+    }
+    fn run(&self, overhangs: &Overhangs) -> Result<Regions> {
+        Ok(regions(overhangs.areas.iter()))
+    }
+    fn bytes(out: &Regions) -> usize {
+        Normalize::bytes(out)
+    }
+}
+
 /// What an object has before its walls.
 pub(crate) struct Source {
     pub id: mesh::ObjectId,
@@ -538,7 +558,6 @@ pub(crate) struct Source {
     pub regions: LayerPort<Regions>,
     pub footprint: LayerPort<Regions>,
     pub footprint_stage: std::sync::Arc<crate::Node>,
-    pub hop_areas: Option<LayerPort<Regions>>,
 }
 
 /// The ports of an object for the rest of the plan and its inspection.
@@ -597,6 +616,8 @@ pub(crate) fn branch(
     let sparse_area = fill.select("Sparse area", |fill| &fill.sparse);
     let internal_area = fill.select("Bridges over infill", |fill| &fill.over_infill);
     let external_area = fill.select("Bridges over air", |fill| &fill.over_air);
+    let overhangs = crate::transfer::lifts_by_areas(planning).then_some(&object.overhangs);
+    let hop_areas = overhangs.map(|areas| areas.map(DrawOverhangs).padded(&source.regions));
     let fill_areas = top_area.zip(&bottom_area).zip(&sparse_area).derive(
         "Fill areas",
         |(skins, sparse)| crate::FillAreas {
@@ -639,7 +660,7 @@ pub(crate) fn branch(
         .zip(&internal_area.all().zip(&external_area.all()))
         .zip(&order.all().zip(&wall_starts.all()))
         .derive("Shown areas", |_| ());
-    if let Some(areas) = &source.hop_areas {
+    if let Some(areas) = &hop_areas {
         shown = shown.zip(&areas.all()).derive("Shown areas", |_| ());
     }
     let branch = crate::Branch {
@@ -703,7 +724,7 @@ pub(crate) fn branch(
                 crate::Direction::Vertical
             }
         }),
-        exposed_tops: crate::acceleration::classify(planning, &top_skin, &source.regions),
+        exposed_tops: None,
         top_skin,
         bottom_draft: None,
         bottom_skin,
@@ -717,7 +738,8 @@ pub(crate) fn branch(
         internal_regions: None,
         infill_crossings: None,
         infill_links: None,
-        hop_areas: source.hop_areas,
+        hop_stage: overhangs.map(|areas| areas.node.clone()),
+        hop_areas,
         regions: source.regions,
         studio_stages,
         studio_bridges: Some(crate::StudioBridges { internal_area, external_area, internal, external }),

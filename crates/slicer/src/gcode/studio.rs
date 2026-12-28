@@ -1,7 +1,7 @@
 //! The listing of a print with Studio's moves on an X1 Carbon: `GCode::_do_export()` around the
 //! layers, whose text is ready. Only the places of the printer's procedures and of the job's
 //! events are empty in it, so that no layer is written again for either of them.
-use super::{Dialect, Emit, Firmware, Frame, Gcode, Place, PrinterLine, VendorMotion, ViewerTags};
+use super::{Dialect, Emit, Firmware, Frame, Gcode, Place, PrinterLine, VendorMotion};
 use crate::native::{Blown, Paced, Script};
 use crate::procedures::{ComposedJob, Expansion, HookKind, Part, ScheduledCall};
 use crate::{AccelerationPlan, AxisLimits, ControllerLimits, Heater, JobAction, JobEvent};
@@ -33,7 +33,7 @@ pub(crate) struct Listing {
 type Pair<A, B> = (Artifact<A>, Artifact<B>);
 
 impl Stage for Listing {
-    type Input = Pair<Pair<Vec<JobEvent>, ComposedJob>, Pair<Written, Pair<ViewerTags, AccelerationPlan>>>;
+    type Input = Pair<Pair<Vec<JobEvent>, ComposedJob>, Pair<Written, AccelerationPlan>>;
     type Output = Gcode;
     const NAME: &'static str = "Listing";
     const VERSION: u32 = 6;
@@ -41,8 +41,7 @@ impl Stage for Listing {
         "X1 Carbon · procedures, fans and temperatures between the layers".into()
     }
     fn run(&self, (job, body): &Self::Input) -> Result<Gcode> {
-        let ((events, composed), (written, frame)) = (&**job, &**body);
-        let (viewer, rates) = &**frame;
+        let ((events, composed), (written, rates)) = (&**job, &**body);
         let mut code = Gcode { diagnostics: composed.diagnostics.clone(), ..Gcode::default() };
         if !code.diagnostics.is_empty() || written.script.layers.is_empty() {
             return Ok(code);
@@ -50,8 +49,18 @@ impl Stage for Listing {
         let parts = &composed.parts;
         let Self { first_fan, controller, firmware } = *self;
         let auxiliary_fan = firmware.auxiliary_fan_p2;
-        let vendor =
-            VendorMotion { parts, rates, viewer, progress: &[], first_fan, auxiliary_fan, controller };
+        let vendor = VendorMotion {
+            parts,
+            rates,
+            // Without the limits of a printer its listing says nothing about the layers.
+            layers: controller.map_or(0, |_| written.script.layers.len()),
+            max_z_um: written.script.top_um(),
+            tags: &[],
+            progress: &[],
+            first_fan,
+            auxiliary_fan,
+            controller,
+        };
         code.diagnostics = firmware.validate(events);
         code.diagnostics.extend(vendor.validate(written.script.fastest_filament()));
         if firmware.dialect != Dialect::Marlin {

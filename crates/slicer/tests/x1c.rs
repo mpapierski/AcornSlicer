@@ -405,7 +405,7 @@ fn changing_role_acceleration_reuses_geometry_and_recomputes_only_affected_outpu
     let b = slice(slow);
     valid(&b);
     let branch = b.plan.acceleration.as_ref().unwrap();
-    assert_eq!(b.run.stats(&branch.exposed.node).reused, 1);
+    assert_eq!(b.run.stats(&branch.exposed.as_ref().unwrap().node).reused, 1);
     assert_eq!(b.run.stats(&branch.plan.node).computed, 1);
     for node in [
         &b.plan.print.node,
@@ -686,12 +686,11 @@ fn local_exposure_survives_placement_routing_and_other_object_edits() {
     let before = eval(&plate, p, &overrides);
     plate.get_mut(id).unwrap().offset[0] += 5.;
     let moved = eval(&plate, p, &overrides);
-    let exposures = |r: &Report| {
-        r.run
-            .output(&r.plan.acceleration.as_ref().unwrap().exposed)
-            .unwrap()
-            .fingerprint()
+    let exposed = |r: &Report| {
+        let accelerations = r.plan.acceleration.as_ref().unwrap();
+        r.run.output(accelerations.exposed.as_ref().unwrap()).unwrap().clone()
     };
+    let exposures = |r: &Report| exposed(r).fingerprint();
     assert_eq!(exposures(&before), exposures(&moved));
     for b in &moved.plan.branches {
         let stats = moved.run.stats(&b.exposed_tops.as_ref().unwrap().node);
@@ -711,10 +710,7 @@ fn local_exposure_survives_placement_routing_and_other_object_edits() {
             0
         );
     }
-    let indices = rerouted
-        .run
-        .output(&rerouted.plan.acceleration.as_ref().unwrap().exposed)
-        .unwrap();
+    let indices = exposed(&rerouted);
     assert!(!indices.is_empty());
     for (i, m) in rerouted.machine.print.moves.iter().enumerate() {
         let expected =

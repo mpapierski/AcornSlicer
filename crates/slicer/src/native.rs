@@ -37,6 +37,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use studio::Flow;
 use studio::extrusion::{Collection, Entity, Path};
+use studio::motion::Overhangs;
 use studio::surfaces::Surface;
 
 /// Why a plate keeps the paths of the µm grid: the first object that Studio's algorithms do
@@ -282,6 +283,8 @@ pub(crate) struct Object {
     pub surfaces: SurfaceBranch,
     pub fills: FillBranch,
     pub seams: SeamBranch,
+    /// What may curl up under travels.
+    pub overhangs: LayerPort<Overhangs>,
     pub standing: Port<Standing>,
     /// Whether there is sparse infill, on any layer that has room for it.
     pub sparse: bool,
@@ -325,7 +328,9 @@ impl Object {
         let standing = brim::standing(mesh, slices);
         let sparse = strength.density > Density::NONE;
         let islands = slices.outlines.clone();
-        let object = Self { places, islands, walls, surfaces, fills, seams, standing, sparse };
+        let overhangs = motion::overhangs(&islands, planning.widths.base_um, reads);
+        let object =
+            Self { places, islands, walls, surfaces, fills, seams, overhangs, standing, sparse };
         reads.within(&slices.kept, &object.stages());
         object
     }

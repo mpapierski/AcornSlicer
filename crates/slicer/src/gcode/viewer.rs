@@ -12,6 +12,8 @@ pub struct ViewerTags {
     pub layers: usize,
     pub features: usize,
     pub widths: usize,
+    /// Arcs in the paths of the model.
+    pub arcs: usize,
     pub max_z_um: i64,
     pub(super) tags: Vec<(usize, Tag)>,
 }
@@ -112,6 +114,43 @@ impl Stage for Annotate {
     }
     fn bytes(out: &ViewerTags) -> usize {
         out.tags.capacity() * size_of::<(usize, Tag)>()
+    }
+}
+
+/// The same of a listing with the lines of Studio's algorithms, whose labels go on across layers.
+#[derive(Hash)]
+pub(crate) struct ReadTags;
+
+impl Stage for ReadTags {
+    type Input = Gcode;
+    type Output = ViewerTags;
+    const NAME: &'static str = "Viewer tags";
+
+    fn settings(&self) -> String {
+        "X1C · labels and arcs of the written listing".into()
+    }
+    fn run(&self, code: &Gcode) -> Result<ViewerTags> {
+        let mut out = ViewerTags::default();
+        for (i, line) in code.as_str().lines().enumerate() {
+            // Those of a procedure are the printer's own.
+            let counts = |start: &str| usize::from(line.starts_with(start) && code.procedure_for_line(i).is_none());
+            if line.starts_with("; ") {
+                out.features += counts("; FEATURE: ");
+                out.widths += counts("; LINE_WIDTH: ");
+                out.layers += counts("; CHANGE_LAYER");
+                if counts("; Z_HEIGHT: ") > 0 {
+                    let z: f64 = line["; Z_HEIGHT: ".len()..].parse().map_err(|_| "A layer has no height")?;
+                    out.max_z_um = out.max_z_um.max((z * 1000.).round() as i64);
+                }
+            } else {
+                // Lifts turn without X and Y.
+                out.arcs += counts("G2 X") + counts("G3 X");
+            }
+        }
+        Ok(out)
+    }
+    fn bytes(_: &ViewerTags) -> usize {
+        size_of::<ViewerTags>()
     }
 }
 

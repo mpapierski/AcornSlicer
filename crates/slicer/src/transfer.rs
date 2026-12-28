@@ -335,19 +335,23 @@ fn towards(a: Position, b: Position, t: f64) -> Position {
     std::array::from_fn(|i| a[i] + ((b[i] - a[i]) as f64 * t).round() as i64)
 }
 
-/// Only Auto needs overhang geometry. Keep both inputs in object space
-/// and use the process width independently of the resolved bead widths.
-pub(crate) fn areas(p: Planning, regions: &LayerPort<Regions>) -> Option<LayerPort<Regions>> {
-    (p.travel == Travel::Direct
+/// Whether the overhangs under a travel decide how it lifts. Only Auto needs them.
+pub(crate) fn lifts_by_areas(p: &Planning) -> bool {
+    p.travel == Travel::Direct
         && p.hop.height_um > 0
         && p.hop.strategy == HopStrategy::Auto
-        && p.machine.retraction.distance_um > 0)
-        .then(|| {
-            regions
-                .window(-1..=0, Boundary::Empty)
-                .expect("adjacent layers")
-                .map_first(OverhangArea::Bed, OverhangArea::Compare(p.widths.base_um))
-        })
+        && p.machine.retraction.distance_um > 0
+}
+
+/// The overhangs for routes of the µm grid. Keep both inputs in object space
+/// and use the process width independently of the resolved bead widths.
+pub(crate) fn areas(p: Planning, regions: &LayerPort<Regions>) -> Option<LayerPort<Regions>> {
+    lifts_by_areas(&p).then(|| {
+        regions
+            .window(-1..=0, Boundary::Empty)
+            .expect("adjacent layers")
+            .map_first(OverhangArea::Bed, OverhangArea::Compare(p.widths.base_um))
+    })
 }
 #[derive(Hash)]
 enum OverhangArea {
