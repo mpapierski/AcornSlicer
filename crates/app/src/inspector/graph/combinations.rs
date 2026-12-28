@@ -435,8 +435,10 @@ fn result_reasons(previous: &Previous, now: &Report, b: &Branch, view: &StageVie
 #[test]
 fn a_changed_result_has_the_edited_setting_as_its_reason() {
     type Edit = fn(&mut PrintOptions);
-    let switches: [(Switch, Edit, &str); 11] = [
+    let switches: [(Switch, Edit, &str); 12] = [
         (Switch::VerticalShells, |o| o.planning.vertical_shell = slicer::VerticalShell::Partial, "Vertical shells"),
+        // That takes some stages away.
+        (Switch::VerticalShells, |o| o.planning.vertical_shell = slicer::VerticalShell::Disabled, "Fill groups"),
         (Switch::FloatingShells, |o| o.planning.detect_floating_vertical_shell = false, "Fills"),
         (Switch::NarrowFill, |o| o.planning.detect_narrow_internal_solid_infill = false, "Fill groups"),
         (Switch::LoopDirection, |o| o.planning.loop_direction = slicer::LoopDirection::Clockwise, "Print order"),

@@ -686,6 +686,8 @@ impl SurfaceBranch {
         } else {
             let shells = inside.zip(&solid).map(Shells);
             reads.lines(&shells.node, shape, |first| vec![key(LineRole::Solid, first)]);
+            // The setting decides whether the stage is there.
+            reads.switches(&shells.node, &[Switch::VerticalShells]);
             let partial = planning.vertical_shell == VerticalShell::Partial;
             let seen = if partial { shells.derive("Skins of shells", Shell::partial) } else { shells.clone() };
             let near = seen
