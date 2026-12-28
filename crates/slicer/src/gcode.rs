@@ -51,6 +51,11 @@ pub struct Firmware {
     pub tool_offset_um: [i64; 2],
 }
 impl Firmware {
+    /// Without what is only for the printer's own lines, which `PrinterCommands` writes.
+    pub(crate) fn of_paths(self) -> Self {
+        Self { scan_first_layer: false, exhaust_percent: None, ..self }
+    }
+
     /// What of a job it cannot do.
     fn validate(&self, events: &[JobEvent]) -> Vec<String> {
         let mut issues = vec![];
@@ -343,7 +348,7 @@ impl Emit {
         let upper = speed * (area + quantum / 0.001);
         Self {
             style: p.gcode,
-            firmware: p.job.firmware,
+            firmware: p.job.firmware.of_paths(),
             // Bridges and variable-width beads can exceed the nominal
             // dimensions. Always retain the encoded flow limit for them.
             max_flow_milli: (p.bridges.enabled
