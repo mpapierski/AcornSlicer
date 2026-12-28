@@ -2,7 +2,7 @@
 //! those of the preview before it. Go through both without a display.
 use super::super::{
     Previous, detail, digest, need_studio, obstacle_text, output, producer, result_digest, result_rows,
-    setting_name, setting_sources, stage_detail, views,
+    run_of, setting_name, setting_sources, stage_detail, views,
 };
 use super::*;
 use profiles::{OptionKey, PrintOptions};
@@ -423,6 +423,10 @@ fn reasons_name_every_edit_that_changes_an_output_of_the_object() {
     assert_eq!([reason(0), reason(1)], ["Infill pattern", "Wall loops, Infill pattern"]);
 }
 
+fn layers_of(r: &Report, b: &Branch) -> usize {
+    r.run.output(&b.cut).unwrap().layers.len()
+}
+
 /// The reasons for the layers where a stage has another result than before.
 fn result_reasons(previous: &Previous, now: &Report, b: &Branch, view: &StageView) -> BTreeSet<String> {
     let changed = |id| {
@@ -511,6 +515,48 @@ fn switches_have_a_value_and_a_source() {
     let travels = lines(StudioTravels, &job);
     assert!(travels.contains(&"Layer retraction on · Job override".to_owned()), "{travels:?}");
     assert!(travels.iter().any(|line| line.starts_with("Reduce infill retraction")), "{travels:?}");
+}
+
+/// Four sides and a point, whose highest layers are too small for a wall.
+fn pyramid(height: f32) -> mesh::Mesh {
+    let half = 0.56 * height;
+    let corner = [[-half, -half, 0.], [half, -half, 0.], [half, half, 0.], [-half, half, 0.]];
+    let mut mesh = mesh::Mesh::new();
+    for i in 0..4 {
+        mesh.push_triangle(corner[i], corner[(i + 1) % 4], [0., 0., height]);
+    }
+    mesh.push_triangle(corner[0], corner[2], corner[1]);
+    mesh.push_triangle(corner[0], corner[3], corner[2]);
+    mesh
+}
+
+/// Studio's order has them, too, also at the end of the print.
+#[test]
+fn a_layer_without_paths_shows_its_own_run() {
+    let engine = slicer::Slicer::default();
+    let mut o = standard();
+    o.planning.brim.auto = false;
+    o.planning.sequence = slicer::Sequence::ByObject;
+    for objects in [1, 2] {
+        let mut plate = Plate::new([256.; 2]);
+        for i in 0..objects {
+            let id = plate.add("pyramid", pyramid(3.04)).unwrap();
+            plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[40. + 120. * i as f64, 60.]);
+        }
+        let r = slice(&engine, &plate, &o, &Local::new());
+        let last = &r.cooling.controls.last().unwrap().run;
+        assert_eq!(last.moves, r.machine.print.moves.len()..r.machine.print.moves.len());
+        let runs = r.cooling.controls.len() / objects;
+        for (slot, b) in r.plan.branches.iter().enumerate() {
+            for i in 0..layers_of(&r, b) {
+                // They come one object after another. The layers above the last run are too small
+                // even for areas.
+                let own = (i < runs).then_some(slot * runs + i);
+                assert_eq!(run_of(&r, Some(b.id), LayerId(i)), own);
+                stage_detail(&r, b, LayerTimes, LayerId(i), None);
+            }
+        }
+    }
 }
 
 /// A layer without bridges still says that it had some before the edit, and which edit it was.

@@ -277,6 +277,13 @@ fn result_digest(r: &Report, view: &StageView, id: LayerId) -> Fingerprint {
     view.digest(&r.run, id).unwrap_or_else(|| Fingerprint::of(&()))
 }
 
+/// Which of the runs prints a layer, for this object if each is printed by itself. It has no moves
+/// if the layer has no paths.
+fn run_of(r: &Report, object: Option<mesh::ObjectId>, layer: LayerId) -> Option<usize> {
+    let prints = |run: &slicer::LayerRun| run.layer == layer && run.object.is_none_or(|own| Some(own) == object);
+    r.cooling.controls.iter().position(|control| prints(&control.run))
+}
+
 /// What is wrong with the labels of objects.
 fn label_issues(r: &Report) -> Option<&Vec<slicer::replay::Issue>> {
     r.run.output(r.plan.replay.as_ref()?.labels.as_ref()?).map(|issues| &**issues)
@@ -1484,13 +1491,7 @@ impl Slicer {
             .playback
             .current
             .and_then(|m| r.cooling.index_at(m))
-            .or_else(|| {
-                r.cooling.controls.iter().position(|c| {
-                    c.run.layer.0 == self.top_layer
-                        && (r.plan.planning.sequence == slicer::Sequence::ByLayer
-                            || Some(r.machine.print.moves[c.run.moves.start].object) == self.graph_object)
-                })
-            });
+            .or_else(|| run_of(r, self.graph_object, LayerId(self.top_layer)));
         if let Some(i) = run {
             let target = r.thermal[i];
             let layer = &r.cooling.controls[i];
@@ -3094,11 +3095,7 @@ fn stage_detail(
         }
         Selection::LayerTimes => {
             info = info.child(prop_row("Layer visits", group_thousands(r.layer_times.len())));
-            if let Some(t) = r.layer_times.iter().find(|t| {
-                t.run.layer == layer
-                    && (r.plan.planning.sequence == slicer::Sequence::ByLayer
-                        || r.machine.print.moves[t.run.moves.start].object == b.id)
-            }) {
+            if let Some(t) = run_of(r, Some(b.id), layer).map(|i| &r.layer_times[i]) {
                 let done = t.duration_ms as f64 / 1000.;
                 info = info.child(match t.nominal_ms {
                     Some(ms) => prop_row(
