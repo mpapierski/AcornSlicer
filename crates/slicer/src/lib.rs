@@ -942,11 +942,7 @@ impl Slicer {
                 if planning.bead_shape == BeadShape::Rectangular {
                     external.spacing = first_mm;
                 }
-                let widest = if first_um < widths.outer_um {
-                    (f64::from(widths.outer_um) / 1000.) as f32
-                } else {
-                    first_mm
-                };
+                let outer_mm = (f64::from(widths.outer_um) / 1000.) as f32;
                 let branch = slices::SliceBranch::build(
                     tops.clone(),
                     closed,
@@ -954,7 +950,7 @@ impl Slicer {
                         distance_um: planning.elephant_foot_um,
                         external,
                     }),
-                    studio::scale(f64::from(widest)) as i32,
+                    [first_mm, outer_mm].map(|width| studio::scale(f64::from(width)) as i32),
                 );
                 let width = if widths.first_um.is_some() { FirstWidth } else { OuterWidth };
                 if planning.elephant_foot_um > 0 {

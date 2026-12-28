@@ -109,8 +109,8 @@ pub(crate) struct Repaired {
 /// of the first layer that has.
 #[derive(Hash)]
 pub(crate) struct RepairBottom {
-    /// The widest external line of any layer, in units.
-    pub external_width: i32,
+    /// Of the external lines on the first layer and above, in units.
+    pub external_widths: [i32; 2],
 }
 
 impl Stage for RepairBottom {
@@ -119,10 +119,13 @@ impl Stage for RepairBottom {
         (Artifact<(Artifact<LayerStack<Islands>>, Artifact<LayerStack<Islands>>)>, Artifact<usize>);
     type Output = Repaired;
     const NAME: &'static str = "Bottom repair";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
-        let width = f64::from(self.external_width) / 100_000.;
-        format!("Replace layers below 1 mm without room for a {width:.3} mm line")
+        let [first, above] = self.external_widths.map(|width| f64::from(width) / 100_000.);
+        format!(
+            "Replace layers below 1 mm without room for the widest line · \
+             {first:.3} mm on the first layer · {above:.3} mm above"
+        )
     }
     fn run(&self, (layers, low): &Self::Input) -> Result<Repaired> {
         let (closed, compensated) = &**layers;
@@ -134,7 +137,10 @@ impl Stage for RepairBottom {
             *first = closed.clone();
         }
         let islands = compensated.iter().map(|layer| &layer.0);
-        let repairs = slices::bottom_repairs(islands, **low, self.external_width);
+        // Studio takes the widest line of the layers that there are.
+        let [first, above] = self.external_widths;
+        let widest = if top > 1 { first.max(above) } else { first };
+        let repairs = slices::bottom_repairs(islands, **low, widest);
         let mut replaced = 0;
         for (i, repair) in repairs.iter().enumerate() {
             match *repair {
@@ -227,7 +233,7 @@ impl SliceBranch {
         tops: Port<Tops>,
         closed: LayerPort<Islands>,
         compensate: Option<Compensate>,
-        external_width: i32,
+        external_widths: [i32; 2],
     ) -> Self {
         let compensated = match compensate {
             Some(stage) => closed.map_first_only(stage),
@@ -235,7 +241,7 @@ impl SliceBranch {
         };
         let low = tops.derive("Low layers", |tops| slices::low_layers(&tops.print_z));
         let layers = closed.all().zip(&compensated.all());
-        let repaired = layers.zip(&low).then(RepairBottom { external_width });
+        let repaired = layers.zip(&low).then(RepairBottom { external_widths });
         let outlines = repaired.project_layers(|r| &r.outlines).map(Outlines);
         Self {
             tops,
@@ -278,7 +284,7 @@ mod tests {
         let islands = sizes.map(|size| Artifact::new(if size > 0 { square(size) } else { Islands::default() }));
         let layers = Artifact::new(LayerStack::new(schedule, islands.to_vec()).unwrap());
         let input = (Artifact::new((layers.clone(), layers)), Artifact::new(0));
-        assert_eq!(RepairBottom { external_width: 50_000 }.run(&input).unwrap().kept, 2..5);
+        assert_eq!(RepairBottom { external_widths: [50_000; 2] }.run(&input).unwrap().kept, 2..5);
     }
 
     /// Studio outlines a low layer without room for a line again even if it finds no better one.
@@ -294,12 +300,31 @@ mod tests {
             let tops: Vec<_> = tops_um.iter().map(|&um| um as f64 / 1000.).collect();
             let low = Artifact::new(slices::low_layers(&tops));
             let input = (Artifact::new((layers(80_000), layers(compensated))), low);
-            RepairBottom { external_width: 50_000 }.run(&input).unwrap()
+            RepairBottom { external_widths: [50_000; 2] }.run(&input).unwrap()
         };
         let thin = repair(200, 45_000);
         assert_eq!((&*thin.outlines[0], thin.bed), (&square(45_000), 1));
         for kept in [repair(200, 70_000), repair(1000, 45_000)] {
             assert_eq!(*kept.outlines[0], square(80_000));
         }
+    }
+
+    /// Studio takes the widest line of the layers that there are, and those are only the ones up to
+    /// the top of the object.
+    #[test]
+    fn a_single_layer_needs_room_only_for_its_own_line() {
+        let width = |above: i32| {
+            let islands = |first| {
+                let above = if above > 0 { square(above) } else { Islands::default() };
+                let layers = [square(first), above].map(Artifact::new).to_vec();
+                let schedule = LayerSchedule::new(vec![2000, 4000]).unwrap();
+                Artifact::new(LayerStack::new(schedule, layers).unwrap())
+            };
+            let input = (Artifact::new((islands(80_000), islands(45_000))), Artifact::new(2));
+            let repaired = RepairBottom { external_widths: [40_000, 50_000] }.run(&input).unwrap();
+            repaired.outlines[0].0[0].contour.points.iter().map(|p| p.x).max().unwrap()
+        };
+        // Its own outline, that of the layer above, and that of its slices.
+        assert_eq!([0, 60_000, 45_000].map(width), [80_000, 60_000, 45_000]);
     }
 }
