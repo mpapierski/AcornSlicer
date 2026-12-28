@@ -62,6 +62,8 @@ pub trait OptionEditor: Copy {
     #[cfg(test)]
     fn changes_bed(self) -> bool;
     fn unit(self, o: &PrintOptions) -> &'static str;
+    /// Its values from 0 up, for one that has a button for each and no field.
+    fn names(self) -> &'static [&'static str];
     fn format(self, o: &PrintOptions) -> String;
     fn value_text(self, o: &PrintOptions) -> String;
     fn set_value(self, o: &mut PrintOptions, v: f32) -> bool;
@@ -347,7 +349,17 @@ impl OptionEditor for OptionKey {
         if self.get(o) < 0. { "" } else { self.spec().unit }
     }
 
+    fn names(self) -> &'static [&'static str] {
+        match self {
+            Self::WallSeam => &["Aligned", "Nearest", "Rear", "Random", "Front"],
+            _ => &[],
+        }
+    }
+
     fn format(self, o: &PrintOptions) -> String {
+        if let Some(name) = self.names().get(self.get(o) as usize) {
+            return (*name).to_owned();
+        }
         if self == Self::SingleTopWall {
             return match o.planning.classic.unwrap_or_default().top_one_wall {
                 slicer::TopOneWall::Off => "Off",
@@ -355,9 +367,6 @@ impl OptionEditor for OptionKey {
                 slicer::TopOneWall::Topmost => "Topmost",
             }
             .to_owned();
-        }
-        if self == Self::WallSeam {
-            return format!("{:?}", o.planning.seam);
         }
         if self == Self::SparsePattern {
             return match o.strength.sparse_pattern {
@@ -478,6 +487,20 @@ mod tests {
         assert!(k.set_value(&mut o, 0.));
         assert!(k.step(&mut o, -1));
         assert_eq!(o.strength.infill_connections, slicer::InfillConnections::Studio);
+    }
+
+    #[test]
+    fn values_with_names_are_all_named() {
+        let mut o = PrintOptions::default();
+        for key in OptionKey::ALL.into_iter().filter(|key| !key.names().is_empty()) {
+            let spec = key.spec();
+            assert_eq!((spec.min, spec.max), (0., (key.names().len() - 1) as f32), "{key:?}");
+        }
+        for (i, name) in OptionKey::WallSeam.names().iter().enumerate() {
+            OptionKey::WallSeam.set_value(&mut o, i as f32);
+            assert_eq!(format!("{:?}", o.planning.seam), *name);
+            assert_eq!(OptionKey::WallSeam.format(&o), *name);
+        }
     }
 
     #[test]

@@ -1502,7 +1502,7 @@ impl Slicer {
 
     /// A group of settings: a row per setting with its label and a field
     /// showing the value and unit. Click a field to type a value; scroll
-    /// over it to step.
+    /// over it to step. Settings with `names()` have buttons instead.
     fn render_settings(&self, group: OptionGroup, cx: &mut Context<Self>) -> impl IntoElement {
         let mut g = settings_group(group.title());
         let o = &self.options;
@@ -1536,7 +1536,7 @@ impl Slicer {
             {
                 continue;
             }
-            let spec = key.spec();
+            let (spec, names) = (key.spec(), key.names());
             let ix = key as usize;
             let object = self.option_scope(key);
             let options = self.effective_options(object);
@@ -1596,7 +1596,6 @@ impl Slicer {
                         | OptionKey::SingleFirstWall
                         | OptionKey::MonotonicTop
                         | OptionKey::SparsePattern
-                        | OptionKey::WallSeam
                         | OptionKey::SeamsAvoidOverhangs
                 ) =>
                 {
@@ -1631,33 +1630,38 @@ impl Slicer {
                             d.child(hint("Global"))
                         }
                     })
-                    .child(
-                        div()
-                            .id(("opt-field", ix))
-                            .flex()
-                            .items_center()
-                            .w(px(if object.is_some() { 76. } else { 110. }))
-                            .h(px(26.))
-                            .px_2()
-                            .rounded_sm()
-                            .bg(rgb(FIELD_BG))
-                            .border_1()
-                            .border_color(if editing.is_some() {
-                                rgb(ACCENT)
-                            } else {
-                                rgb(PANEL_BORDER)
-                            })
-                            .cursor_text()
-                            .hover(|s| s.border_color(rgb(0x5a5a62)))
-                            .on_click(
-                                cx.listener(move |this, _, window, cx| this.start_edit(key, window, cx)),
-                            )
-                            .on_scroll(cx.listener(move |this, e, _, cx| this.field_scroll(key, e, cx)))
-                            .child(value)
-                            .child(div().flex_1())
-                            .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(unit)),
-                    ),
+                    .when(names.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .id(("opt-field", ix))
+                                .flex()
+                                .items_center()
+                                .w(px(if object.is_some() { 76. } else { 110. }))
+                                .h(px(26.))
+                                .px_2()
+                                .rounded_sm()
+                                .bg(rgb(FIELD_BG))
+                                .border_1()
+                                .border_color(if editing.is_some() {
+                                    rgb(ACCENT)
+                                } else {
+                                    rgb(PANEL_BORDER)
+                                })
+                                .cursor_text()
+                                .hover(|s| s.border_color(rgb(0x5a5a62)))
+                                .on_click(
+                                    cx.listener(move |this, _, window, cx| this.start_edit(key, window, cx)),
+                                )
+                                .on_scroll(cx.listener(move |this, e, _, cx| this.field_scroll(key, e, cx)))
+                                .child(value)
+                                .child(div().flex_1())
+                                .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(unit)),
+                        )
+                    }),
             );
+            if !names.is_empty() {
+                g = g.child(self.choices(key, object, &options, cx));
+            }
             // Other algorithms make the bridges of all objects alike.
             let bridge = local
                 && matches!(key, OptionKey::BridgeAngle | OptionKey::BridgeFlow | OptionKey::ThickBridges);
@@ -1676,6 +1680,37 @@ impl Slicer {
             g = g.child(self.shell_controls(cx));
         }
         g
+    }
+
+    /// A button for each value of a setting, for the job or for one object.
+    fn choices(
+        &self,
+        key: OptionKey,
+        object: Option<ObjectId>,
+        options: &PrintOptions,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let now = key.get(options);
+        let choice = |(i, &name): (usize, &&'static str)| {
+            let value = i as f32;
+            scope_pill(name, name, value == now).on_click(cx.listener(move |s, _, _, cx| {
+                s.commit_edit(cx);
+                let mut options = s.effective_options(object);
+                if key.set_value(&mut options, value) {
+                    s.apply_option(key, object, options, cx);
+                }
+            }))
+        };
+        div()
+            .id(("opt-choices", key as usize))
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .text_xs()
+            .rounded_md()
+            .bg(rgb(FIELD_BG))
+            .p(px(3.))
+            .children(key.names().iter().enumerate().map(choice))
     }
 
     fn shell_controls(&self, cx: &mut Context<Self>) -> Div {
