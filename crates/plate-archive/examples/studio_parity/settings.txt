@@ -209,6 +209,34 @@ BeforeWipe=100, Hop=Spiral | retract_before_wipe=100%, z_hop_types=Spiral Lift
 ReduceInfillRetraction=0 | reduce_infill_retraction_mode=Disabled
 DetectNarrow=0 | detect_narrow_internal_solid_infill=0
 
+VerticalShell=partial | ensure_vertical_shell_thickness=partial
+VerticalShell=partial, TopLayers=1, BottomLayers=1 | ensure_vertical_shell_thickness=partial, top_shell_layers=1, bottom_shell_layers=1
+VerticalShell=partial, TopLayers=0 | ensure_vertical_shell_thickness=partial, top_shell_layers=0
+VerticalShell=partial, Infill=0 | ensure_vertical_shell_thickness=partial, sparse_infill_density=0%
+VerticalShell=partial, Walls=1, LayerHeight=0.12 | ensure_vertical_shell_thickness=partial, wall_loops=1, layer_height=0.12
+VerticalShell=disabled | ensure_vertical_shell_thickness=disabled
+VerticalShell=disabled, TopLayers=1, BottomLayers=1 | ensure_vertical_shell_thickness=disabled, top_shell_layers=1, bottom_shell_layers=1
+VerticalShell=disabled, TopLayers=8, BottomLayers=6 | ensure_vertical_shell_thickness=disabled, top_shell_layers=8, bottom_shell_layers=6
+VerticalShell=disabled, TopLayers=0 | ensure_vertical_shell_thickness=disabled, top_shell_layers=0
+VerticalShell=disabled, BottomLayers=0 | ensure_vertical_shell_thickness=disabled, bottom_shell_layers=0
+VerticalShell=disabled, TopLayers=0, BottomLayers=0 | ensure_vertical_shell_thickness=disabled, top_shell_layers=0, bottom_shell_layers=0
+VerticalShell=disabled, Infill=0 | ensure_vertical_shell_thickness=disabled, sparse_infill_density=0%
+VerticalShell=disabled, Infill=0, Walls=1, TopLayers=3 | ensure_vertical_shell_thickness=disabled, sparse_infill_density=0%, wall_loops=1, top_shell_layers=3
+VerticalShell=disabled, Infill=0, OuterWidth=0.6 | ensure_vertical_shell_thickness=disabled, sparse_infill_density=0%, outer_wall_line_width=0.6
+VerticalShell=disabled, Infill=100, SparsePattern=0 | ensure_vertical_shell_thickness=disabled, sparse_infill_density=100%, sparse_infill_pattern=zig-zag
+VerticalShell=disabled, Infill=5, SparsePattern=1, InfillDirection=45 | ensure_vertical_shell_thickness=disabled, sparse_infill_density=5%, sparse_infill_pattern=grid, infill_direction=45
+VerticalShell=disabled, SparsePattern=2, MinimumSparseArea=0 | ensure_vertical_shell_thickness=disabled, sparse_infill_pattern=gyroid, minimum_sparse_infill_area=0
+VerticalShell=disabled, MinimumSparseArea=60, SolidWidth=0.6 | ensure_vertical_shell_thickness=disabled, minimum_sparse_infill_area=60, internal_solid_infill_line_width=0.6
+VerticalShell=disabled, LayerHeight=0.1, FirstLayerHeight=0.28 | ensure_vertical_shell_thickness=disabled, layer_height=0.1, initial_layer_print_height=0.28
+VerticalShell=disabled, DetectNarrow=0 | ensure_vertical_shell_thickness=disabled, detect_narrow_internal_solid_infill=0
+VerticalShell=disabled, SingleTopWall=0, FirstFillWidth=0.6 | ensure_vertical_shell_thickness=disabled, top_one_wall_type=not apply, initial_layer_infill_line_width=0.6
+DetectFloating=0, SparsePattern=0 | detect_floating_vertical_shell=0, sparse_infill_pattern=zig-zag
+DetectFloating=0, VerticalShellSpeed=30, BridgeSpeed=20 | detect_floating_vertical_shell=0, vertical_shell_speed=30, bridge_speed=20
+DetectFloating=0, Infill=0 | detect_floating_vertical_shell=0, sparse_infill_density=0%
+DetectFloating=0, SparsePattern=2, Walls=1 | detect_floating_vertical_shell=0, sparse_infill_pattern=gyroid, wall_loops=1
+DetectFloating=0, VerticalShell=partial | detect_floating_vertical_shell=0, ensure_vertical_shell_thickness=partial
+DetectFloating=0, VerticalShell=disabled, Infill=5 | detect_floating_vertical_shell=0, ensure_vertical_shell_thickness=disabled, sparse_infill_density=5%
+
 MinLayerTime=0 | slow_down_layer_time=0
 MinLayerTime=30 | slow_down_layer_time=30
 MinPrintSpeed=5 | slow_down_min_speed=5
@@ -303,6 +331,11 @@ filament_diameter=1.477568, filament_flow_ratio=0.8210
 
 top_shell_layers=1, top_shell_thickness=0
 bottom_shell_thickness=1
+ensure_vertical_shell_thickness=0
+ensure_vertical_shell_thickness=partial, top_shell_thickness=0, top_shell_layers=3
+ensure_vertical_shell_thickness=disabled, top_shell_thickness=0, top_shell_layers=3
+ensure_vertical_shell_thickness=disabled, top_shell_thickness=1.4, bottom_shell_thickness=1.5, layer_height=0.17
+ensure_vertical_shell_thickness=disabled, top_shell_layers=0, top_shell_thickness=1, bottom_shell_layers=1, bottom_shell_thickness=0.61
 smooth_coefficient=10
 smooth_speed_discontinuity_area=0
 filament_retract_when_changing_layer=0

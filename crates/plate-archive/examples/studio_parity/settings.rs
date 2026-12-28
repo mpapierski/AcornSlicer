@@ -24,7 +24,7 @@ use profiles::{BedSurface, Id, Job, JobOverrides, OptionKey, Registry, Resolved}
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use slicer::replay::Severity;
-use slicer::{HopStrategy, Overrides, Slicer};
+use slicer::{HopStrategy, Overrides, Slicer, VerticalShell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -51,7 +51,7 @@ const REFERENCES_ARE_FROM_HERE: bool = cfg!(all(target_os = "linux", target_arch
 const OTHER_SINE: &str = "held-out-spacer";
 /// Options that Studio does not have, or that keep our own algorithms: see "Not ported" in
 /// `docs/studio-ledger.md`. All other ones need an edit in `settings.txt`.
-const OWN: [&str; 21] = [
+const OWN: [&str; 19] = [
     "ApproachLift",
     "StartupPrime",
     "ParkLift",
@@ -69,17 +69,17 @@ const OWN: [&str; 21] = [
     "routing",
     "bead_shape",
     "bridges",
-    "vertical_shell",
-    "detect_floating_vertical_shell",
     "dialect",
     "time_lapse",
 ];
 /// Options that are not numbers, with their names in `settings.txt`.
-const SWITCHES: [(&str, &str); 6] = [
+const SWITCHES: [(&str, &str); 8] = [
     ("wipe", "Wipe"),
     ("retract_on_layer_change", "RetractOnLayerChange"),
     ("reduce_infill_retraction", "ReduceInfillRetraction"),
     ("detect_narrow_internal_solid_infill", "DetectNarrow"),
+    ("detect_floating_vertical_shell", "DetectFloating"),
+    ("vertical_shell", "VerticalShell"),
     ("hop_strategy", "Hop"),
     ("bed_surface", "Plate"),
 ];
@@ -94,12 +94,10 @@ const DECODER: &str = include_str!("../../../profiles/src/import/decode.rs");
 /// Has the names of the templates that we print.
 const TEMPLATES: &str = include_str!("../../../slicer/src/procedures/composition.rs");
 /// Settings that the import reads and nothing here varies.
-const FIXED: [&str; 38] = [
+const FIXED: [&str; 36] = [
     // With another value the import names it, we do not take Studio's algorithms, or refuse to print.
     "bridge_angle",
     "bridge_flow",
-    "detect_floating_vertical_shell",
-    "ensure_vertical_shell_thickness",
     "gcode_flavor",
     "thick_bridges",
     "timelapse_type",
@@ -392,8 +390,22 @@ impl Variation {
     fn local(&self, registry: &Registry) -> Result<Option<Overrides>> {
         let (options, mut local) = (registry.resolve(&self.job(registry)?)?.options, Overrides::default());
         let key = |name: &str| OptionKey::ALL.into_iter().find(|key| format!("{key:?}") == name);
-        let mut captures =
-            self.edits[0].iter().map(|(name, _)| key(name).is_some_and(|key| local.capture(key, &options)));
+        let planning = options.planning;
+        let mut capture = |name: &str| {
+            match name {
+                "VerticalShell" => local.vertical_shell = Some(planning.vertical_shell),
+                "DetectNarrow" => {
+                    let detect = planning.detect_narrow_internal_solid_infill;
+                    local.detect_narrow_internal_solid_infill = Some(detect);
+                }
+                "DetectFloating" => {
+                    local.detect_floating_vertical_shell = Some(planning.detect_floating_vertical_shell);
+                }
+                _ => return key(name).is_some_and(|key| local.capture(key, &options)),
+            }
+            true
+        };
+        let mut captures = self.edits[0].iter().map(|(name, _)| capture(name));
         Ok((!self.edits[0].is_empty() && captures.all(|captured| captured)).then_some(local))
     }
 
@@ -415,6 +427,12 @@ impl Variation {
                 "RetractOnLayerChange" => o.retract_on_layer_change = on,
                 "ReduceInfillRetraction" => o.reduce_infill_retraction = on,
                 "DetectNarrow" => o.detect_narrow_internal_solid_infill = on,
+                "DetectFloating" => o.detect_floating_vertical_shell = on,
+                "VerticalShell" => {
+                    let all = [VerticalShell::Disabled, VerticalShell::Partial, VerticalShell::Enabled];
+                    let mode = all.into_iter().find(|mode| mode.as_str() == value);
+                    o.vertical_shell = Some(mode.ok_or(format!("No vertical shell {value}"))?);
+                }
                 "Hop" => {
                     o.hop_strategy = Some(match value.as_str() {
                         "Normal" => HopStrategy::Normal,

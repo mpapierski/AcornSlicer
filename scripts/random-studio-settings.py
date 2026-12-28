@@ -105,6 +105,8 @@ SETTINGS = {
     ("WipeDistance", "wipe_distance"): number(0, 8, 1),
     ("BeforeWipe", "retract_before_wipe"): number(0, 100, unit="%"),
     ("DetectNarrow", "detect_narrow_internal_solid_infill"): one_of("0"),
+    ("DetectFloating", "detect_floating_vertical_shell"): one_of("0"),
+    ("VerticalShell", "ensure_vertical_shell_thickness"): one_of("disabled", "partial"),
     ("SlowShortLayers", "slow_down_for_layer_cooling"): one_of("0"),
     ("MinLayerTime", "slow_down_layer_time"): number(0, 40),
     ("MinPrintSpeed", "slow_down_min_speed"): number(0, 60),
