@@ -527,21 +527,56 @@ fn the_checks_find_a_wrong_way_to_the_next_object() {
     }));
 }
 
+/// Side by side, given where they start and how high they are.
+fn boxes<const N: usize>(boxes: [[f32; 2]; N]) -> (mesh::Plate, [mesh::ObjectId; N]) {
+    let mut plate = mesh::Plate::new([256.; 2]);
+    let ids = boxes.map(|[_, height]| {
+        plate.add("box", mesh::Mesh::cuboid([0.; 3], [12., 12., height])).unwrap()
+    });
+    // Another object moves those that are there.
+    for (id, [x, _]) in std::iter::zip(ids, boxes) {
+        plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[x.into(), 122.]);
+    }
+    (plate, ids)
+}
+
 /// Studio always pulls filament back on the way to the next object, however short it is.
 #[test]
 fn the_next_object_can_be_nearer_than_the_shortest_travel_with_retraction() {
-    let mut plate = mesh::Plate::new([256.; 2]);
     // The first has a single layer, so that both ends of the way are at the same height.
-    for (height, x) in [(0.2, 60.), (1., 160.)] {
-        let id = plate.add("box", mesh::Mesh::cuboid([0.; 3], [16., 12., height])).unwrap();
-        plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[x, 100.]);
-    }
+    let plate = boxes([[60., 0.2], [160., 1.]]).0;
     let edit = |p: &mut crate::Planning| {
         p.sequence = crate::Sequence::ByObject;
         p.machine.retraction.min_travel_um = 200_000;
     };
     let print = Print { edit, ..Print::of(plate, false) };
     assert_eq!(print.errors(print.plan()), [""; 0]);
+}
+
+/// Without a hop Studio rises to the highest layer so far, and sinks to that of the last object on the
+/// way to the next. A higher object can be in between. Studio only looks at the distances of the
+/// objects and prints such a plate, so our check has to follow the nozzle.
+#[test]
+fn the_way_to_the_next_object_can_lead_through_a_finished_one() {
+    fn by_object(p: &mut crate::Planning) {
+        p.sequence = crate::Sequence::ByObject;
+        p.profile.clearance = crate::ToolheadClearance::STUDIO;
+    }
+    let (plate, [column, _, last]) = boxes([[122., 30.], [24., 1.4], [220., 1.4]]);
+    let mut print = Print { edit: by_object, ..Print::of(plate, false) };
+    let warnings = |print: &Print| {
+        let validation = print.get(&print.plan().validation);
+        validation.warnings.iter().map(|w| (w.object, w.kind)).collect::<Vec<_>>()
+    };
+    assert_eq!(warnings(&print), []);
+    print.edit = |p| {
+        by_object(p);
+        p.hop.height_um = 0;
+    };
+    let good = lines(&print.get(&print.plan().gcode));
+    let risen = good.iter().rposition(|line| line.text.starts_with("G1 Z30 ")).unwrap();
+    assert!(good[risen + 1].text.starts_with("G1 X226 Y126 Z1.4 "), "{}", good[risen + 1].text);
+    assert_eq!(warnings(&print), [(last, crate::WarningKind::Toolhead { obstacle: column })]);
 }
 
 /// The last paths of an object can round to points, on layers above all that it prints. The nozzle

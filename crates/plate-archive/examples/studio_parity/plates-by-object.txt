@@ -1,6 +1,7 @@
 # Plates whose objects can be printed one after another, each with two to four public parts of the
-# corpus. Lines as in plates.txt. In the first twelve they are 84 mm apart in X or Y and not very
-# high, so that our own check of the head and the rods finds nothing either.
+# corpus. Lines as in plates.txt. In the first twelve they are 84 mm apart in X or Y and lower than
+# the rods. Our own check of the head and the rods finds nothing there either, except on the twelfth
+# without a hop: then Studio sinks on its way past a finished part.
 
 fifteenth-double-window@65.96293,159.31444 seventeenth-punched-link@234.44456,67.59711
 twentieth-port-wedge@172.0734,172.0166 fifteenth-offset-neck@40.8,193.5
