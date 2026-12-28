@@ -4,9 +4,9 @@ use super::shown::{THIN, say_directions};
 use super::walls::Inside;
 use super::{
     Drawing, Facts, Line, LineRole, Look, Place, Results, Run, Show, StageResult, StageView,
-    Surfaces, Told, WallBranch, Widths, polygon_bytes,
+    Surfaces, Told, WallBranch, Widths, polygon_bytes, shells,
 };
-use crate::{Density, Fingerprint, Heights, Islands, OptionKey, Planning, Strength};
+use crate::{Density, Fingerprint, Heights, Islands, OptionKey, Planning, Strength, VerticalShell};
 use clipper6::{Polyline, Polylines};
 use pipeline::{
     Artifact, Boundary, LayerId, LayerPort, LayerStack, Port, Result, Stage, Window,
@@ -78,6 +78,7 @@ impl Stage for Shells {
     type Input = (Artifact<Pair<Surfaces, Inside>>, Artifact<[Flow; 1]>);
     type Output = Shell;
     const NAME: &'static str = "Shell surfaces";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
         "Surfaces that layers near them support".into()
     }
@@ -95,11 +96,12 @@ impl Show for Shell {
     fn facts(&self, out: &mut Facts) {
         out.some("Top outlines", self.top.len());
         out.some("Bottom outlines", self.bottom.len());
-        out.some("Outlines inside walls", self.inside.len());
+        out.some("Outlines inside walls", self.inside.iter().flatten().count());
     }
     fn draw(&self, out: &mut Drawing) {
+        let inside = self.inside.as_deref().unwrap_or_default();
         for (look, outlines) in
-            [(Look::Void, &self.inside), (Look::Top, &self.top), (Look::Bottom, &self.bottom)]
+            [(Look::Void, inside), (Look::Top, &self.top), (Look::Bottom, &self.bottom)]
         {
             outlines.iter().for_each(|ring| out.ring(look, ring));
         }
@@ -135,7 +137,11 @@ struct Reached {
 }
 
 impl Reached {
-    fn new(near: &Window<ShellSource>, top: ShellSettings, bottom: ShellSettings) -> Self {
+    fn new(
+        shell: &Artifact<Shell>,
+        near: &Window<ShellSource>,
+        [top, bottom]: [ShellSettings; 2],
+    ) -> Self {
         let own = near.at(0).expect("the layer itself");
         let side = |step: i32, settings: ShellSettings, distance: &dyn Fn(&Place) -> f64| {
             let layers: Vec<_> = (1..).map_while(|i| near.at(step * i)).collect();
@@ -147,7 +153,7 @@ impl Reached {
         };
         let bottom_z = |place: &Place| place.print_z - place.height();
         Self {
-            own: own.0.0.clone(),
+            own: shell.clone(),
             above: side(1, top, &|other| other.print_z - own.1.print_z),
             below: side(-1, bottom, &|other| bottom_z(&own.1) - bottom_z(other)),
         }
@@ -164,7 +170,7 @@ impl Stage for VerticalShells {
     type Input = (Artifact<Pair<Pair<Surfaces, Vec<usize>>, [Flow; 2]>>, Artifact<Reached>);
     type Output = Surfaces;
     const NAME: &'static str = "Vertical shells";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         format!("Solid where the layers near do not hold or cover · {}", self.0.0)
     }
@@ -179,6 +185,32 @@ impl Stage for VerticalShells {
     }
     fn bytes(out: &Surfaces) -> usize {
         out.bytes()
+    }
+}
+
+/// `prepare_fill_surfaces()` where no vertical shells follow.
+#[derive(Hash)]
+struct Prepare(Told);
+
+impl Stage for Prepare {
+    /// Surfaces and which of them are small.
+    type Input = Pair<Surfaces, Vec<usize>>;
+    /// The surfaces themselves if none are.
+    type Output = Artifact<Surfaces>;
+    const NAME: &'static str = "Prepared surfaces";
+    fn settings(&self) -> String {
+        format!("Solid infill in small areas · {}", self.0.0)
+    }
+    fn run(&self, (surfaces, small): &Self::Input) -> Result<Artifact<Surfaces>> {
+        if small.is_empty() {
+            return Ok(surfaces.clone());
+        }
+        let mut out = surfaces.0.clone();
+        surfaces::fill_small_areas(&mut out, small);
+        Ok(Artifact::new(Surfaces(out)))
+    }
+    fn bytes(out: &Artifact<Surfaces>) -> usize {
+        size_of::<Artifact<Surfaces>>() + out.bytes()
     }
 }
 
@@ -624,8 +656,6 @@ impl SurfaceBranch {
         let inside = typed.zip(&walls.inside);
         let clipped = inside.map(Clip);
 
-        let shells = inside.zip(&solid).map(Shells);
-        reads.lines(&shells.node, shape, |first| vec![key(LineRole::Solid, first)]);
         let shell = |layers: u8, um: u32| ShellSettings {
             layers: layers.into(),
             thickness: f64::from(um) / 1000.,
@@ -640,22 +670,41 @@ impl SurfaceBranch {
         let down = reach(strength.bottom_layers, planning.bottom_shell_thickness_um);
         let up = reach(strength.top_layers, planning.top_shell_thickness_um);
         let one = |s: &ShellSettings| format!("{} layers or {:.2} mm", s.layers, s.thickness);
-        let told = format!("top {} · bottom {} · sparse areas {limit}", one(&top), one(&bottom));
-        let near = shells
-            .zip(&slices.outlines)
-            .zip(places)
-            .window(-down..=up, Boundary::Empty)
-            .expect("bounded window")
-            .derive("Layers of shells", move |near| Reached::new(near, top, bottom));
-        let flows = widths.flows(lines, [LineRole::Solid, LineRole::Outer]);
-        let shelled = with_small(&clipped).zip(&flows).zip(&near).map(VerticalShells(Told(told)));
-        reads.lines(&shelled.node, shape, |first| {
-            vec![key(LineRole::Solid, first), key(LineRole::Outer, first)]
-        });
-        // The heights tell which layers a thickness reaches.
-        reads.also(&shelled.node, &[
-            TopLayers, BottomLayers, LayerHeight, FirstLayerHeight, MinimumSparseArea, Infill,
-        ]);
+        let mut stages = vec![StageView::layers(&typed), StageView::layers(&clipped)];
+        let small = with_small(&clipped);
+        let shelled = if planning.vertical_shell == VerticalShell::Disabled {
+            let prepared = small.map(Prepare(Told(limit.clone())));
+            reads.bind(&prepared.node, [MinimumSparseArea, Infill]);
+            stages.push(StageView::layers(&prepared));
+            prepared.select("Fill surfaces", |surfaces| surfaces)
+        } else {
+            let shells = inside.zip(&solid).map(Shells);
+            reads.lines(&shells.node, shape, |first| vec![key(LineRole::Solid, first)]);
+            let partial = planning.vertical_shell == VerticalShell::Partial;
+            let seen = if partial { shells.derive("Skins of shells", Shell::partial) } else { shells.clone() };
+            let near = seen
+                .zip(&slices.outlines)
+                .zip(places)
+                .window(-down..=up, Boundary::Empty)
+                .expect("bounded window");
+            let near = shells
+                .zip(&near)
+                .derive("Layers of shells", move |(own, near)| Reached::new(own, near, [top, bottom]));
+            let holds = if partial { "without the walls of other layers · " } else { "" };
+            let told =
+                format!("{holds}top {} · bottom {} · sparse areas {limit}", one(&top), one(&bottom));
+            let flows = widths.flows(lines, [LineRole::Solid, LineRole::Outer]);
+            let shelled = small.zip(&flows).zip(&near).map(VerticalShells(Told(told)));
+            reads.lines(&shelled.node, shape, |first| {
+                vec![key(LineRole::Solid, first), key(LineRole::Outer, first)]
+            });
+            // The heights tell which layers a thickness reaches.
+            reads.also(&shelled.node, &[
+                TopLayers, BottomLayers, LayerHeight, FirstLayerHeight, MinimumSparseArea, Infill,
+            ]);
+            stages.extend([StageView::layers(&shells), StageView::layers(&shelled)]);
+            shelled
+        };
 
         // Without walls it does not matter how wide they would be.
         let roles = if strength.walls > 0 {
@@ -674,6 +723,24 @@ impl SurfaceBranch {
         let joined = with_small(&grown).map(FillSmall(Told(limit)));
         reads.bind(&joined.node, [MinimumSparseArea, Infill]);
         let external = joined.select("External and solid areas", |surfaces| surfaces);
+        stages.extend([StageView::layers(&grown), StageView::layers(&joined)]);
+        let external = if planning.vertical_shell == VerticalShell::Disabled {
+            let near = shells::Near { typed: &typed, places, solid: &solid, outer: &outer };
+            let hollow = density == Density::NONE;
+            let (spread, scans) = near.spread(&external, [(bottom, down), (top, up)], hollow);
+            for (scan, layers) in scans.iter().zip([BottomLayers, TopLayers]) {
+                let node = scan.node();
+                reads.lines(node, shape, |first| vec![key(LineRole::Outer, first)]);
+                // A surface comes with the flow of its layer, which can be the first one.
+                let solid = [true, false].map(|first| key(LineRole::Solid, first));
+                reads.also(node, &solid);
+                reads.also(node, &[layers, LayerHeight, FirstLayerHeight, Infill]);
+            }
+            stages.extend(scans);
+            spread
+        } else {
+            external
+        };
 
         let filled = external.zip(&walls.inside);
         let pairs = filled.window(-1..=0, Boundary::Empty).expect("fixed window");
@@ -751,20 +818,14 @@ impl SurfaceBranch {
         let fill = above.zip(&solid).map(SubTops);
         reads.lines(&fill.node, shape, |first| vec![key(LineRole::Solid, first)]);
         let found = || Clusters { candidates: found.clone(), clusters: clusters.clone() };
-        let stages = vec![
-            StageView::layers(&typed),
-            StageView::layers(&clipped),
-            StageView::layers(&shells),
-            StageView::layers(&shelled),
-            StageView::layers(&grown),
-            StageView::layers(&joined),
+        stages.extend([
             StageView::layers(&candidates),
             StageView::layers(&anchors),
             StageView::new(&clusters.node, found()),
             StageView::new(&expanded.node, Expanded { clusters: found(), bridges }),
             StageView::layers(&bridged),
             StageView::layers(&fill),
-        ];
+        ]);
         Self { stages, typed, fill }
     }
 }

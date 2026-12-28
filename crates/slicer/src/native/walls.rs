@@ -226,8 +226,8 @@ impl Stage for Generate {
     fn settings(&self) -> String {
         let overhangs = match (self.detect_overhangs, self.overhang_speeds) {
             (false, _) => "ignored",
-            (true, false) => "in one part",
-            (true, true) => "by their support",
+            (true, false) => "detected",
+            (true, true) => "detected, with speeds by their support",
         };
         format!(
             "{} walls{} · gap fill {} · overhangs {overhangs} · {} µm resolution",

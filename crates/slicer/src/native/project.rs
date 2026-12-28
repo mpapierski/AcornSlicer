@@ -688,7 +688,8 @@ pub(crate) fn branch(
             paths: solids.clone(),
             seamed: solids.clone(),
             marked: solids,
-            detect_floating: true,
+            detect_floating: planning.detect_narrow_internal_solid_infill
+                && planning.detect_floating_vertical_shell,
         },
         bridges: None,
         top_area,

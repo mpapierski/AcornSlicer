@@ -8,7 +8,7 @@ use super::{leaning, plan_for_x1_carbon, plate_with, standard, x1_carbon};
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::{
     Action, Address, Behind, Dependency, Event, Fingerprint, LayerId, OptionKey, PrintOptions, Report,
-    Routing, SettingInputs, Slicer, Switch,
+    Routing, SettingInputs, Slicer, Switch, VerticalShell,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -479,6 +479,61 @@ fn an_edit_without_wipes_equals_a_cold_slice() {
     edit_every_setting_of(start);
 }
 
+#[test]
+fn an_edit_with_partial_vertical_shells_equals_a_cold_slice() {
+    let mut start = options();
+    start.planning.vertical_shell = VerticalShell::Partial;
+    edit_every_setting_of(start);
+}
+
+#[test]
+fn an_edit_without_vertical_shells_equals_a_cold_slice() {
+    let mut start = options();
+    start.planning.vertical_shell = VerticalShell::Disabled;
+    // Otherwise the thickness decides how far a top reaches.
+    start.planning.top_shell_thickness_um = 0;
+    edit_every_setting_of(start);
+}
+
+#[test]
+fn an_edit_of_a_hollow_part_without_vertical_shells_equals_a_cold_slice() {
+    let mut start = options();
+    start.planning.vertical_shell = VerticalShell::Disabled;
+    // Otherwise the thickness decides how far a top reaches.
+    start.planning.top_shell_thickness_um = 0;
+    OptionKey::Infill.set(&mut start, 0.);
+    edit_every_setting_of(start);
+}
+
+/// A top right above a bottom needs no more solid layers, however many there could be.
+#[test]
+fn an_edit_of_a_thin_plate_without_vertical_shells_equals_a_cold_slice() {
+    let mut mesh = Mesh::cuboid([0.; 3], [14., 14., 4.]);
+    mesh.positions.extend(Mesh::cuboid([20., 0., 0.], [34., 14., 0.4]).positions);
+    let (engine, mut plate) = (Slicer::default(), Plate::new([256.; 2]));
+    plate.add("plate", mesh).unwrap();
+    let mut start = options();
+    start.planning.vertical_shell = VerticalShell::Disabled;
+    start.planning.top_shell_thickness_um = 0;
+    let first = slice(&engine, &plate, &start);
+    for (key, value) in [(OptionKey::TopLayers, 3.), (OptionKey::BottomLayers, 1.), (OptionKey::Infill, 0.)] {
+        let mut edited = start;
+        assert_ne!(key.get(&edited), value, "{key:?}");
+        key.set(&mut edited, value);
+        let warm = slice(&engine, &plate, &edited);
+        assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &format!("{key:?}"));
+        assert_eq!(needless(&first, &warm, key), BTreeSet::new(), "{key:?}");
+        assert_eq!(undeclared(&first, &warm, key), BTreeSet::new(), "{key:?}");
+    }
+}
+
+#[test]
+fn an_edit_without_detection_of_floating_shells_equals_a_cold_slice() {
+    let mut start = options();
+    start.planning.detect_floating_vertical_shell = false;
+    edit_every_setting_of(start);
+}
+
 /// The nozzle then wipes only once between layers, for the scan of the first.
 #[test]
 fn an_edit_without_retraction_between_layers_equals_a_cold_slice() {
@@ -688,6 +743,37 @@ fn settings_reach_only_layers_that_need_them() {
     let open: Vec<_> = new.keys().copied().filter(|layer| old[layer] != new[layer]).collect();
     assert_eq!(runs(&r, "Classic walls"), open);
     assert!(!open.is_empty() && open.len() < new.len() / 2, "{open:?}");
+}
+
+/// The part leans out, so that each choice makes other areas solid.
+#[test]
+fn vertical_shells_change_only_what_follows_them() {
+    let (engine, plate) = (Slicer::default(), leaning());
+    let first = slice(&engine, &plate, &options());
+    let mut listings = vec![first.gcode.as_str().to_owned()];
+    for mode in [VerticalShell::Partial, VerticalShell::Disabled] {
+        let mut edited = options();
+        edited.planning.vertical_shell = mode;
+        let warm = slice(&engine, &plate, &edited);
+        assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), mode.as_str());
+        for name in ["Classic walls", "Surface types", "Fill surfaces", "Seam candidates", "Aligned seams"] {
+            assert_eq!(runs(&warm, name), [], "{}: {name}", mode.as_str());
+        }
+        assert!(!listings.contains(&warm.gcode.as_str().to_owned()), "{}", mode.as_str());
+        listings.push(warm.gcode.as_str().to_owned());
+        assert_eq!(ran(&slice(&engine, &plate, &options())).count(), 0, "{}, undone", mode.as_str());
+    }
+    // More layers at the top do not concern the shells above bottoms, nor layers far from a top.
+    let mut few = options();
+    few.planning.vertical_shell = VerticalShell::Disabled;
+    few.planning.top_shell_thickness_um = 0;
+    few.strength.top_layers = 2;
+    slice(&engine, &plate, &few);
+    few.strength.top_layers = 3;
+    let more = slice(&engine, &plate, &few);
+    assert_eq!(runs(&more, "Shells above bottoms"), []);
+    let tops = runs(&more, "Shells below tops");
+    assert!(!tops.is_empty() && tops.len() < 6, "{tops:?}");
 }
 
 /// Nothing gets sparse infill at 0%.

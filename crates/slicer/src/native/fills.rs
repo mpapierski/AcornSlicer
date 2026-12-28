@@ -333,27 +333,30 @@ struct Fill(Told);
 
 /// The areas of a layer by how they are filled, its surfaces and the phase of its sparse infill.
 type Areas = (Artifact<(Artifact<Groups>, Artifact<Surfaces>)>, Artifact<Phase>);
+/// The layer below lines that have to hold on to it, and whether parts of them without support
+/// are marked.
+type Lower = (Artifact<Areas>, bool);
 /// The place of a layer in the patterns, and the layer below if that matters.
-type Under = (Artifact<Phase>, Artifact<Option<Artifact<Areas>>>);
+type Under = (Artifact<Phase>, Artifact<Option<Lower>>);
 
 impl Stage for Fill {
     /// Areas, the paths between walls and what is below.
     type Input = (Artifact<(Artifact<Groups>, Artifact<Collections>)>, Artifact<Under>);
     type Output = Collections;
     const NAME: &'static str = "Fills";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         format!("Lines of each area · {}", self.0.0)
     }
     fn run(&self, (input, under): &Self::Input) -> Result<Collections> {
         let ((own, gaps), (phase, lower)) = (&**input, &**under);
-        let below = (**lower).as_ref().map_or_else(Below::default, |lower| {
+        let below = (**lower).as_ref().map_or_else(Below::default, |(lower, mark)| {
             let (groups, surfaces) = (&lower.0.0.0, &lower.0.1.0);
             let lines = infill_bridges::lines_of_groups(groups, &lower.1);
             // Without sparse infill there are no lines, whatever their flow.
             let sparse = groups.iter().find(|group| group.kind == Kind::Internal);
             let sparse = sparse.or(own.0.first());
-            sparse.map_or_else(Below::default, |sparse| Below::new(surfaces, &lines, &sparse.flow, true))
+            sparse.map_or_else(Below::default, |sparse| Below::new(surfaces, &lines, &sparse.flow, *mark))
         });
         let fills = own.0.iter().flat_map(|g| fill::fill(g, &below, phase));
         let collection = |entity| match entity {
@@ -407,9 +410,11 @@ impl FillBranch {
         let sparse_phases = fillers.sparse_phases(places, &filling);
         let areas = groups.zip(&surfaces.fill).zip(&sparse_phases);
         let near = areas.window(-1..=0, Boundary::Empty).expect("fixed window");
-        let lower = near.derive("Layer below floating lines", |near| {
+        let mark = planning.detect_floating_vertical_shell;
+        let shown = if mark { "Parts without support are marked" } else { "Not marked" };
+        let lower = near.derive_with_settings("Layer below floating lines", shown.into(), move |near| {
             let floats = near.at(0).is_some_and(|own| own.0.0.float());
-            floats.then(|| near.at(-1).cloned()).flatten()
+            floats.then(|| near.at(-1).map(|lower| (lower.clone(), mark))).flatten()
         });
         let phases = fillers.phases(places, &groups);
         let fills = groups.zip(&walls.gaps).zip(&phases.zip(&lower)).map(Fill(Told(fillers.turned())));

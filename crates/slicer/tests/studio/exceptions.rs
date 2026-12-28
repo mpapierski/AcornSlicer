@@ -11,7 +11,7 @@ const DECIDE_LATE: [&str; 5] =
 
 /// Settings that take part in the work of a stage on every layer, or on those that it hands
 /// them to. That they made no difference shows in the result, not before.
-const PART_OF_THE_WORK: [(&str, &[OptionKey]); 16] = [
+const PART_OF_THE_WORK: [(&str, &[OptionKey]); 18] = [
     ("Slice closing", &[SliceClosingRadius, WallResolution]),
     ("Footprint", &[FirstLayerHeight, ElephantFoot]),
     ("External walls", &[ThinWalls, WallResolution]),
@@ -29,6 +29,9 @@ const PART_OF_THE_WORK: [(&str, &[OptionKey]); 16] = [
     ("Surface types", &[TopLayers, BottomLayers]),
     ("Vertical shells", &[TopLayers, BottomLayers, MinimumSparseArea, Infill]),
     ("External surfaces", &[Walls]),
+    // How far a surface of another layer reaches does not tell whether it does more than others.
+    ("Shells above bottoms", &[BottomLayers, Infill]),
+    ("Shells below tops", &[TopLayers, Infill]),
     ("Bridge candidates", &[Infill]),
     (
         "Infill below bridges",

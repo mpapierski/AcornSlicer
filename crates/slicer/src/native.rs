@@ -11,6 +11,7 @@ mod pace;
 mod project;
 mod route;
 mod seams;
+mod shells;
 mod shown;
 mod surfaces;
 mod walls;
@@ -84,8 +85,6 @@ fn unsupported(p: &Planning, strength: &Strength) -> Option<&'static str> {
             strength.infill_connections != crate::InfillConnections::Studio,
             "Max infill turn is not Auto",
         ),
-        (p.vertical_shell != crate::VerticalShell::Enabled, "Vertical shell thickness is not ensured"),
-        (!p.detect_floating_vertical_shell, "Floating vertical shells are not detected"),
         (!bridges.enabled, "Bridge detection is off"),
         (bridges.angle_degrees != 0, "Bridge angle is not automatic"),
         (bridges.flow_permille != 1000, "Bridge flow is not 1"),
