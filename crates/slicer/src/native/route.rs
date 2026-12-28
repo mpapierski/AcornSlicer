@@ -56,6 +56,13 @@ impl Hash for Strand {
     }
 }
 
+impl Strand {
+    /// Whether it is a wall with less than all of its width on the layer below.
+    pub fn is_overhang(&self) -> bool {
+        self.role == Role::OverhangPerimeter || self.role.is_perimeter() && self.overhang_degree > 0.
+    }
+}
+
 /// Studio's names for the speeds of walls.
 fn wall_speeds(s: &SpeedSettings) -> WallSpeeds {
     let [a, b, c, d] = s.overhang_bands_mm_s.map(Speed::mm_s);

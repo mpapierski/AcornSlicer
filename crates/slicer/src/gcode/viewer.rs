@@ -1,6 +1,7 @@
 //! Sparse reader annotations. A layer starts at its first transfer, whose
 //! destination may be a lift. Derive the plane from the first deposit.
 use super::Gcode;
+use crate::fitted::Fits;
 use crate::procedures::Layers;
 use crate::{Fill, LayerRun, MoveKind, PrintPlan};
 use pipeline::{Artifact, Result, Stage};
@@ -140,11 +141,11 @@ impl crate::Report {
             moves: self.machine.print.moves.len(),
             layers: self.layer_times.len(),
             commands: self.job.body.steps.len(),
-            overhangs: self
-                .run
-                .output(&self.plan.overhangs)
-                .ok_or("Missing overhang audit")?
-                .len(),
+            overhangs: Overhangs::new(
+                &self.machine.print,
+                self.run.output(&self.plan.fits).ok_or("Missing cross-sections")?,
+                self.run.output(&self.plan.overhangs).ok_or("Missing overhang audit")?,
+            ),
         }
         .verify(
             &self.gcode,
@@ -169,8 +170,32 @@ struct PreviewEvidence {
     moves: usize,
     layers: usize,
     commands: usize,
-    overhangs: usize,
+    overhangs: Overhangs,
 }
+
+/// The walls over air, whose speeds have to be checked.
+#[derive(Hash)]
+struct Overhangs {
+    count: usize,
+    /// Studio's paths say it once more by what they are for the rest of the plan.
+    any: bool,
+}
+
+impl Overhangs {
+    fn new(print: &PrintPlan, fits: &Option<Fits>, changes: &[crate::WallChange]) -> Self {
+        let studio = fits.as_ref().and_then(Fits::overhangs);
+        let over_air = |m: &crate::Move| matches!(m.kind, MoveKind::OverhangWall { .. });
+        Self {
+            count: studio.unwrap_or(changes.len()),
+            any: studio.is_some() && print.moves.iter().any(over_air),
+        }
+    }
+
+    fn were_checked(&self, flow: &FlowAudit) -> bool {
+        self.count == flow.overhang_walls && (self.count > 0 || !self.any)
+    }
+}
+
 impl PreviewEvidence {
     #[allow(clippy::too_many_arguments)]
     fn verify(
@@ -211,7 +236,7 @@ impl PreviewEvidence {
             || procedures.shutdown_cases != 2
             || flow.moves != self.moves
             || flow.deposits == 0
-            || self.overhangs != flow.overhang_walls
+            || !self.overhangs.were_checked(flow)
             || checks.checked_moves != self.moves
             || checks.checked_commands != self.commands
             || checks.checked_progress < 2
@@ -238,7 +263,7 @@ impl Stage for CheckPreview {
     >;
     type Output = Result<()>;
     const NAME: &'static str = "Check preview";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         "Complete contours, replay, geometry and motion coverage".into()
     }
@@ -281,7 +306,7 @@ impl crate::Plan {
         let evidence = self
             .print
             .zip(&self.layer_times)
-            .zip(&self.job.zip(&self.overhangs))
+            .zip(&self.job.zip(&self.fits.zip(&self.overhangs)))
             .zip(&contours)
             .derive("Preview counts", move |(facts, cuts)| PreviewEvidence {
                 support,
@@ -289,7 +314,7 @@ impl crate::Plan {
                 moves: facts.0.0.moves.len(),
                 layers: facts.0.1.len(),
                 commands: facts.1.0.body.steps.len(),
-                overhangs: facts.1.1.len(),
+                overhangs: Overhangs::new(&facts.0.0, &facts.1.1.0, &facts.1.1.1),
             });
         Some(
             self.gcode
@@ -303,5 +328,21 @@ impl crate::Plan {
                 )
                 .then(CheckPreview),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn walls_over_air_have_to_be_known_and_checked() {
+        let checked = |count, any, overhang_walls| {
+            Overhangs { count, any }.were_checked(&FlowAudit { overhang_walls, ..Default::default() })
+        };
+        assert!(checked(0, false, 0) && checked(3, false, 3) && checked(3, true, 3));
+        assert!(!checked(3, true, 0) && !checked(3, false, 2) && !checked(0, false, 1));
+        // The plan has some, but its paths do not say how much is over air.
+        assert!(!checked(0, true, 0));
     }
 }

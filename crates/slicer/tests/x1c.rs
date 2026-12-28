@@ -8,6 +8,10 @@ use slicer::{
 };
 use std::sync::atomic::AtomicBool;
 
+#[path = "studio/prints.rs"]
+#[allow(dead_code)]
+mod prints;
+
 const START: &str = "M220 S100
 M221 S100
 G29.1 Z0
@@ -524,6 +528,52 @@ fn viewer_annotations_follow_deposited_planes_and_preserve_move_indices() {
         procedures(START, LAYER, &END.replace("M104 S0", "M104 S1")),
     );
     assert!(failed.checked_x1c_preview().is_err());
+}
+
+/// Studio's paths say how much of each wall is over air. The preview needs all of them checked, or it
+/// would compare no walls with no walls.
+#[test]
+fn a_preview_needs_every_wall_over_air_checked() {
+    use pipeline::{Artifact, Port};
+    use slicer::replay::FlowAudit;
+    let mut part = Mesh::new();
+    let corners = |half: f32, z: f32| [[half, half, z], [-half, half, z], [-half, -half, z], [half, -half, z]];
+    let (bottom, top) = (corners(5., 0.), corners(6.5, 3.));
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        part.push_triangle(bottom[i], bottom[j], top[j]);
+        part.push_triangle(bottom[i], top[j], top[i]);
+    }
+    for [a, b, c] in [[0, 1, 2], [0, 2, 3]] {
+        part.push_triangle(top[a], top[b], top[c]);
+        part.push_triangle(bottom[a], bottom[c], bottom[b]);
+    }
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("wider", part).unwrap();
+    let s = Slicer::default();
+    let settings = Planning { support_check: Some(Default::default()), ..prints::x1_carbon() };
+    let plan = || {
+        prints::plan_for_x1_carbon(&s, &plate, prints::standard(), 0.2, settings)
+            .with_procedures(procedures(START, LAYER, END))
+            .with_replay()
+    };
+    let cancel = AtomicBool::new(false);
+    let gate = |plan: slicer::Plan| {
+        let gate = plan.x1c_preview_gate().unwrap();
+        (*s.engine.evaluate(&gate, &cancel).unwrap().value).clone()
+    };
+    assert_eq!(gate(plan()), Ok(()));
+    let report = s.slice(plan(), &cancel).unwrap();
+    valid(&report);
+    report.checked_x1c_preview().unwrap();
+    let flow = report.flow_audit().unwrap();
+    assert!(flow.overhang_walls > 50);
+    for overhang_walls in [0, flow.overhang_walls - 1] {
+        let mut plan = plan();
+        let audit = FlowAudit { overhang_walls, issues: Vec::new(), ..*flow };
+        plan.replay.as_mut().unwrap().flow = Port::source("Fewer walls checked", Artifact::new(audit));
+        assert_eq!(gate(plan), Err("Incomplete X1C preview checks".into()));
+    }
 }
 
 #[test]

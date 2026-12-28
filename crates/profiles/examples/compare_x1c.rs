@@ -612,6 +612,10 @@ fn check_sparse_fit(report: &Report) -> Result<Option<Value>, String> {
 }
 
 fn wall_error(report: &Report) -> Result<Value, String> {
+    // There is no outline from before Studio's own algorithms to compare their walls with.
+    if report.plan.branches.iter().all(slicer::Branch::is_native) {
+        return Ok(json!("not measured"));
+    }
     let mut splits = 0;
     let mut split_error = 0_f64;
     let mut fitted = 0_usize;

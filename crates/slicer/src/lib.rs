@@ -745,6 +745,8 @@ pub struct Plan {
     pub transfers: Port<TransferPlan>,
     pub transfer_policy: Option<TransferBranch>,
     pub print: Port<PrintPlan>,
+    /// The cross-sections of the deposits.
+    fits: Port<Option<fitted::Fits>>,
     flow_geometry: Port<fitted::FlowGeometry>,
     pub extrusion: Port<ExtrusionPlan>,
     pub filament: Port<FilamentPlan>,
@@ -2540,6 +2542,7 @@ impl Slicer {
             feature_speed,
             transfers,
             print,
+            fits: fitted,
             flow_geometry,
             extrusion,
             filament,

@@ -5,11 +5,13 @@
 //! Studio's strands have volumes of their own, which Deposition reads as well. So they are
 //! not trusted either: the cross-section has to be that of the width and height, the volume
 //! that of the cross-section along the replayed lines and arcs, and the E of the text that of
-//! the volume.
+//! the volume. How fast walls print over air follows from their overhang and the settings.
 use super::{Checks, Issue, SampleKind, Severity, body::Body};
-use crate::{BeadShape, ExtrusionSettings, MoveKind, Planning, Speed};
+use crate::native::Strand;
+use crate::{BeadShape, ExtrusionSettings, MoveKind, OwnSpeed, Planning, Speed};
 use pipeline::{Artifact, Result, Stage};
 use std::f64::consts::PI;
+use studio::extrusion::Role;
 
 #[derive(Default, Hash)]
 pub struct FlowAudit {
@@ -25,13 +27,60 @@ pub struct FlowAudit {
     pub issues: Vec<Issue>,
 }
 
+/// How fast walls may print over air.
 #[derive(Hash)]
 struct WallLimits {
+    bridge: Speed,
+    slowdown: Option<Slowdown>,
+}
+
+/// The speeds of walls by how much of them is over air.
+#[derive(Hash)]
+struct Slowdown {
     outer: Speed,
-    inner: crate::OwnSpeed,
+    inner: OwnSpeed,
     bands: [Speed; 4],
     unsupported: Speed,
-    bridge: Speed,
+}
+
+/// Studio leaves out a feed in the same whole mm/min as the last, and rounds one that it slows
+/// down for the cooling to a whole number. In mm/s.
+const FEED_STEP: f64 = 1.5 / 60.;
+
+impl WallLimits {
+    /// The most that `GCode::get_path_speed()` allows, in mm/s, if the speed is not left to the
+    /// flow. Studio prints slower for the cooling, on small loops, and where the speed rises
+    /// gradually from a slower path, but never faster.
+    fn of(&self, strand: &Strand) -> Option<f64> {
+        let limit = match (&self.slowdown, strand.role) {
+            (Some(slow), Role::OverhangPerimeter) if strand.overhang_degree == 5. => slow.unsupported.mm_s(),
+            // A straight one that lands on both sides is a bridge.
+            (_, Role::OverhangPerimeter) => self.bridge.mm_s(),
+            (Some(slow), role) => slow.partly(role, strand.overhang_degree),
+            (None, _) => 0.,
+        };
+        (limit > 0.).then_some(limit)
+    }
+}
+
+impl Slowdown {
+    /// `get_overhang_degree_corr_speed()`: the speeds are those at whole degrees, starting with
+    /// a wall that lies on the layer below. One of zero is that of any wall. They change
+    /// gradually up to the fourth.
+    fn partly(&self, role: Role, degree: f64) -> f64 {
+        let normal = if role == Role::Perimeter { self.inner.or(self.outer) } else { self.outer.mm_s() };
+        let at = |degree: usize| {
+            let own = match degree {
+                0 => 0.,
+                1..=4 => self.bands[degree - 1].mm_s(),
+                _ => self.unsupported.mm_s(),
+            };
+            if own > 0. { own } else { normal }
+        };
+        let whole = degree as usize;
+        let share = if whole < 4 { degree.fract() } else { 0. };
+        at(whole) + (at(whole + 1) - at(whole)) * share
+    }
 }
 
 /// What the text rounds, in millimetres: the ends of a line to a micrometre, and E.
@@ -74,6 +123,14 @@ pub(super) struct Audit {
 impl Audit {
     /// With `native`, the strands are Studio's, and with `arcs` the text has its arcs.
     pub(super) fn new(p: &Planning, native: bool, arcs: bool) -> Self {
+        let v = p.machine.speed;
+        let slowdown = v.overhang_wall_mm_s.map(|unsupported| Slowdown {
+            outer: v.wall_mm_s,
+            inner: v.inner_wall_mm_s,
+            bands: v.overhang_bands_mm_s,
+            unsupported,
+        });
+        let limits = native || slowdown.is_some();
         Self {
             shape: p.bead_shape,
             coordinated_wipe: p.coordinated_wipe(),
@@ -82,21 +139,13 @@ impl Audit {
             axes: p.profile.axes.velocity_mm_s,
             e_velocity: p.profile.controller.map(|c| c.e_velocity_mm_s),
             max_flow_milli: p.machine.speed.max_flow_milli,
-            wall_limits: p.machine.speed.overhang_wall_mm_s.map(|free| {
-                let v = p.machine.speed;
-                WallLimits {
-                    outer: v.wall_mm_s,
-                    inner: v.inner_wall_mm_s,
-                    bands: v.overhang_bands_mm_s,
-                    unsupported: free,
-                    bridge: v.bridge_mm_s,
-                }
-            }),
+            wall_limits: limits.then_some(WallLimits { bridge: v.bridge_mm_s, slowdown }),
             bends_um: (native && !arcs).then(|| super::body::fit_um(p.wall_resolution.max_deviation_um)),
         }
     }
 }
 
+const OVERHANG_FEED: &str = "Overhang wall exceeds its feed limit";
 const E_VELOCITY: &str = "Replayed extrusion exceeds E velocity limit";
 const WRONG_VOLUME: &str = "Volume differs from the length and cross-section of its path";
 const WRONG_E: &str = "Cumulative E differs from geometric bead volume";
@@ -179,8 +228,9 @@ impl Stage for Audit {
             let speed = feed as f64 / 60_000.;
             if let Some(wall) = walls.next_if(|w| w.index == i) {
                 audit.overhang_walls += 1;
-                let limit = match (m.kind, &self.wall_limits) {
-                    (MoveKind::Wall { depth } | MoveKind::OverhangWall { depth, .. }, Some(v))
+                let limits = self.wall_limits.as_ref();
+                let limit = match (m.kind, limits.and_then(|v| Some((v.bridge, v.slowdown.as_ref()?)))) {
+                    (MoveKind::Wall { depth } | MoveKind::OverhangWall { depth, .. }, Some((bridge, v)))
                         if m.layer.0 > 0 =>
                     {
                         // The flow of a wall without a speed of its own is checked below.
@@ -188,12 +238,19 @@ impl Stage for Audit {
                             0 => v.outer.mm_s(),
                             _ => Some(v.inner.or(v.outer)).filter(|&v| v > 0.).unwrap_or(f64::INFINITY),
                         };
-                        wall.band.request(normal, v.bands, v.unsupported, v.bridge)
+                        wall.band.request(normal, v.bands, v.unsupported, bridge)
                     }
                     _ => 0.,
                 };
                 if speed > limit + 1e-8 {
-                    errors.note(line, Severity::Error, "Overhang wall exceeds its feed limit");
+                    errors.note(line, Severity::Error, OVERHANG_FEED);
+                }
+            }
+            if let (Some(strand), Some(limits)) = (exact.filter(Strand::is_overhang), &self.wall_limits) {
+                audit.overhang_walls += 1;
+                // The flow of the others is checked below.
+                if limits.of(&strand).is_some_and(|limit| speed > limit + FEED_STEP) {
+                    errors.note(line, Severity::Error, OVERHANG_FEED);
                 }
             }
             if distance <= 0. || speed <= 0. {

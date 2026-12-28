@@ -592,6 +592,110 @@ fn the_checks_know_what_a_path_without_length_is() {
     assert_eq!(print.altered(&lines), ["Invalid retraction decision for original gap"]);
 }
 
+/// Parts whose walls lean out: straight ones by less than their width on each layer and by nearly
+/// all of it, a round one by more, and a roof between two feet.
+fn leaning() -> mesh::Plate {
+    let mut mesh = mesh::Mesh::new();
+    let cones = [(0., 4, 3., 3., 5.), (20., 4, 1.2, 2.5, 5.5), (40., 24, 1., 3., 6.)];
+    for (x, sides, height, bottom, top) in cones {
+        let corner = |i: usize, radius: f32, z| {
+            let (y, dx) = (std::f32::consts::TAU * (i % sides) as f32 / sides as f32).sin_cos();
+            [x + radius * dx, radius * y, z]
+        };
+        for i in 0..sides {
+            let [a, b] = [i, i + 1].map(|i| corner(i, bottom, 0.));
+            let [c, d] = [i + 1, i].map(|i| corner(i, top, height));
+            mesh.push_triangle(b, a, [x, 0., 0.]);
+            mesh.push_triangle(a, b, c);
+            mesh.push_triangle(a, c, d);
+            mesh.push_triangle(d, c, [x, 0., height]);
+        }
+    }
+    let feet = [[[-3., 14., 0.], [3., 20., 1.]], [[13., 14., 0.], [19., 20., 1.]]];
+    for [min, max] in feet.into_iter().chain([[[-3., 14., 1.], [19., 20., 2.]]]) {
+        for [a, b, c] in mesh::Mesh::cuboid(min, max).positions.as_chunks().0 {
+            mesh.push_triangle(*a, *b, *c);
+        }
+    }
+    let mut plate = mesh::Plate::new([256.; 2]);
+    plate.add("leaning", mesh).unwrap();
+    plate
+}
+
+/// Whether the feeds are those of the plan is another question. Here a plan is made with some
+/// settings and checked with others.
+#[test]
+fn the_checks_find_walls_that_print_too_fast_over_air() {
+    use crate::Speed;
+    const FAST: &str = "Overhang wall exceeds its feed limit";
+    let print = Print::of(leaning(), false);
+    let settings = prints::x1_carbon().machine.speed;
+    let checked = |edit: fn(&mut crate::Planning)| {
+        let print = Print { edit, plate: print.plate.clone(), ..Print::new() };
+        let mut plan = print.plan();
+        plan.planning.machine.speed = settings;
+        print.errors(plan)
+    };
+    let flow = |plan: Plan| print.get(&plan.with_replay().replay.unwrap().flow);
+    let good = flow(print.plan());
+    assert!(good.overhang_walls > 50 && good.issues.is_empty(), "{:?}", good.issues);
+    // Cooling slows them down, and small loops. That is no fault.
+    let slower: [fn(&mut crate::Planning); 3] = [
+        |_| {},
+        |p| p.job.slowdown.min_layer_ms = 60_000,
+        |p| {
+            p.machine.speed.small_loop = crate::SpeedOrPercent::percent(5);
+            p.machine.speed.small_loop_um = 20_000;
+        },
+    ];
+    for edit in slower {
+        assert_eq!(checked(edit), [""; 0]);
+    }
+    // Free ones, straight ones that land on both sides, and those that are partly on the layer below.
+    let faster: [fn(&mut crate::Planning); 5] = [
+        |p| p.machine.speed.overhang_wall_mm_s = Some(Speed::new(60)),
+        |p| p.machine.speed.bridge_mm_s = Speed::new(60),
+        |p| p.machine.speed.overhang_wall_mm_s = None,
+        |p| p.machine.speed.overhang_bands_mm_s = [Speed::ZERO; 4],
+        |p| p.machine.speed.overhang_bands_mm_s[1] = Speed::new(52),
+    ];
+    for (i, edit) in faster.into_iter().enumerate() {
+        assert_eq!(checked(edit), [FAST], "{i}");
+    }
+
+    // Nor is it enough that the listing alone is wrong.
+    let good = lines(&print.get(&print.plan().gcode));
+    let feature = |name: &str| good.iter().position(|line| line.text == format!("; FEATURE: {name}")).unwrap();
+    let feed = feature("Overhang wall");
+    let feed = feed + good[feed..].iter().position(|line| line.text.starts_with("G1 F")).unwrap();
+    assert_eq!(good[feed].text, "G1 F600");
+    let mut lines = good.clone();
+    lines[feed].text = "G1 F12000".into();
+    let errors = print.altered(&lines);
+    assert!(errors.iter().any(|e| e == FAST), "{errors:?}");
+}
+
+/// A bridge speed or bands of zero leave the speed to the filament, and without speeds for
+/// overhangs only the bridge speed counts.
+#[test]
+fn the_checks_know_the_limits_over_air_from_the_settings() {
+    use crate::{OwnSpeed, Speed};
+    let edits: [fn(&mut crate::Planning); 6] = [
+        |p| p.machine.speed.overhang_wall_mm_s = None,
+        |p| p.machine.speed.bridge_mm_s = Speed::ZERO,
+        |p| p.machine.speed.overhang_wall_mm_s = Some(Speed::ZERO),
+        |p| p.machine.speed.inner_wall_mm_s = OwnSpeed::FlowLimit,
+        // Faster than walls on the layer below.
+        |p| p.machine.speed.overhang_bands_mm_s = [400, 350, 300, 250].map(Speed::new),
+        |p| p.machine.speed.wall_mm_s = Speed::new(30),
+    ];
+    for edit in edits {
+        let mut print = Print::of(leaning(), false);
+        print.edit = edit;
+        assert_eq!(print.errors(print.plan()), [""; 0]);
+    }
+}
+
 /// Studio's paths say how much they extrude, and the listing has it from them. Both can be wrong.
 #[test]
 fn the_checks_find_wrong_volumes() {

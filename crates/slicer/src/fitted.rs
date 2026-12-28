@@ -79,6 +79,14 @@ impl Fits {
             Self::Exact(strands) => strands.iter().map(|strand| strand.start).collect(),
         }
     }
+
+    /// How many deposits are walls over air, if Studio says so.
+    pub fn overhangs(&self) -> Option<usize> {
+        match self {
+            Self::Rows(_) => None,
+            Self::Exact(strands) => Some(strands.iter().filter(|strand| strand.is_overhang()).count()),
+        }
+    }
 }
 pub(crate) type FlowGeometry = (Artifact<PrintPlan>, Artifact<Option<Fits>>);
 

@@ -1324,12 +1324,15 @@ impl Plan {
             Diameter, Multiplier, MaxFlow, MaxX, MaxY, MaxZ, OverhangWallSpeed, RetractDistance,
             WipeDistance,
         ];
+        let slowdown = self.planning.machine.speed.overhang_wall_mm_s.is_some();
+        if slowdown || self.studio.is_some() {
+            flow_inputs.push(BridgeSpeed);
+        }
         if self.studio.is_some() && written.is_none() {
             flow_inputs.push(WallResolution);
         }
-        if self.planning.machine.speed.overhang_wall_mm_s.is_some() {
+        if slowdown {
             flow_inputs.extend([
-                BridgeSpeed,
                 WallSpeed,
                 InnerWallSpeed,
                 OverhangQuarter,
