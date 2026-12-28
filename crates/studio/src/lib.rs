@@ -24,6 +24,7 @@ pub mod external;
 pub mod extrusion;
 pub mod fill;
 pub mod flow;
+pub mod horizontal_shells;
 pub mod infill_bridges;
 pub mod labels;
 pub mod medial_axis;

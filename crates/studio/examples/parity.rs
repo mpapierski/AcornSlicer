@@ -3,7 +3,9 @@
 //! own. Reads a dump of `target/studio-oracle` from stdin:
 //! `zstd -dc dumps/benchy.jsonl.zst | parity benchy [step...]`
 //! `HEIGHT` is that of the model in millimetres, `PART` its STL file and `GCODE` the listing
-//! that `corpus.py dumps` wrote next to the dump.
+//! that `corpus.py dumps` wrote next to the dump. `VERTICAL_SHELL` is `partial` or `disabled` if
+//! Studio had that in place of `enabled`, and `DETECT_FLOATING` is `0` if it did not detect
+//! floating vertical shells.
 //! Prints one line for each step: layers, how many differ and the first that does.
 use clipper6::{ExPolygon, ExPolygons, Point, Polygon, Polyline};
 use serde_json::Value;
@@ -12,6 +14,7 @@ use std::io::BufRead;
 use studio::extrusion::{Collection, Entity, Loop, Path, Role};
 use studio::fill::group::{Choice, Flows};
 use studio::fill::{self, Below, Group, Pattern, Phase};
+use studio::horizontal_shells::{Crossing, Spread};
 use studio::infill_bridges::{self, Bridge};
 use studio::cooling::{self, Editor};
 use studio::motion::{self, Inside, Instance, Overhangs, Printer, State};
@@ -281,6 +284,52 @@ const SHELLS: [surfaces::ShellSettings; 2] = [
     surfaces::ShellSettings { layers: 3, thickness: 0. },
 ];
 
+/// `ensure_vertical_shell_thickness` of the dump.
+fn vertical_shell() -> String {
+    std::env::var("VERTICAL_SHELL").unwrap_or_else(|_| "enabled".into())
+}
+
+/// All bottoms from the lowest layer up, and then all tops from the last one down.
+fn horizontal_shells(
+    slices: &[Vec<Surface>],
+    mut surfaces: Vec<Vec<Surface>>,
+    zs: &[[f64; 2]],
+    flow: impl Fn(usize, f32) -> Flow,
+) -> Vec<Vec<Surface>> {
+    let count = surfaces.len();
+    let own = |i: usize, surfaces: &[Vec<Surface>], kinds: &[Kind], left: Option<usize>| -> Vec<_> {
+        let left = left.unwrap_or(0);
+        let spread = |&kind| Spread::new(kind, &slices[i], &surfaces[i], flow(i, 0.42), false);
+        kinds.iter().filter_map(spread).map(|spread| (spread, left)).collect()
+    };
+    let cross = |surfaces: &mut Vec<Surface>, i: usize, shells: Vec<(Spread, usize)>| -> Vec<_> {
+        let next = |(spread, left): (Spread, usize)| {
+            let left = left.checked_sub(1)?;
+            match spread.cross(surfaces, flow(i, 0.42)) {
+                Crossing::Ended => None,
+                Crossing::Same => Some((spread, left)),
+                Crossing::Less(spread) => Some((spread, left)),
+            }
+        };
+        shells.into_iter().filter_map(next).collect()
+    };
+    let bottom = |i: usize| zs[i][0] - zs[i][1];
+    let mut shells = Vec::new();
+    for i in 0..count {
+        shells = cross(&mut surfaces[i], i, shells);
+        let reach = SHELLS[1].reach((i + 1..count).map(|n| bottom(n) - bottom(i)));
+        shells.extend(own(i, &surfaces, &[Kind::Bottom, Kind::BottomBridge], reach));
+    }
+    shells.clear();
+    for i in (0..count).rev() {
+        let reach = SHELLS[0].reach((0..i).rev().map(|n| zs[i][0] - zs[n][0]));
+        let mut next = own(i, &surfaces, &[Kind::Top], reach);
+        next.extend(cross(&mut surfaces[i], i, shells));
+        shells = next;
+    }
+    surfaces
+}
+
 fn bridge_over_infill(layers: &[infill_bridges::Layer], zs: &[[f64; 2]]) -> Vec<Vec<Surface>> {
     let thick = Flow::bridging(NOZZLE, NOZZLE);
     let mut bridges: Vec<Option<Vec<Bridge>>> = vec![None];
@@ -368,11 +417,16 @@ fn check_surfaces(dump: &Dump, report: &mut Report) {
         let theirs = steps("discover_vertical_shells");
         let cached = |i: usize| Shell::new(&slices[i], &fills[i], flow(i, 0.42));
         let shells: Vec<_> = (0..count).map(cached).collect();
+        let mode = vertical_shell();
+        let seen: Vec<_> = match &*mode {
+            "partial" => shells.iter().map(Shell::partial).collect(),
+            _ => shells.clone(),
+        };
         let near = |settings: &surfaces::ShellSettings, distances: Vec<f64>, layers: Vec<usize>| {
             let reach = settings.reach(distances.into_iter());
             surfaces::Near {
                 next: layers.first().map(|&l| islands[l].as_slice()),
-                shells: reach.map(|reach| layers[..reach].iter().map(|&l| &shells[l]).collect()),
+                shells: reach.map(|reach| layers[..reach].iter().map(|&l| &seen[l]).collect()),
             }
         };
         let bottom = |i: usize| zs[i][0] - zs[i][1];
@@ -383,7 +437,9 @@ fn check_surfaces(dump: &Dump, report: &mut Report) {
             let above = near(&SHELLS[0], up, above);
             let below = near(&SHELLS[1], down, below);
             let flows = [flow(i, 0.42), flow(i, 0.42)];
-            surfaces::vertical_shells(&mut ours, &shells[i], &above, &below, flows);
+            if mode != "disabled" {
+                surfaces::vertical_shells(&mut ours, &shells[i], &above, &below, flows);
+            }
             check(report, "discover_vertical_shells", i, &ours, &theirs[i]);
         }
     }
@@ -401,8 +457,16 @@ fn check_surfaces(dump: &Dump, report: &mut Report) {
             check(report, "process_external_surfaces", i, &ours, &theirs[i]);
         }
     }
+    if report.wants("discover_horizontal_shells") {
+        let mut ours = steps("process_external_surfaces");
+        if vertical_shell() == "disabled" {
+            ours = horizontal_shells(&slices, ours, &zs, flow);
+        }
+        for (i, (ours, theirs)) in ours.iter().zip(&steps("discover_horizontal_shells")).enumerate() {
+            check(report, "discover_horizontal_shells", i, ours, theirs);
+        }
+    }
     for [from, to] in [
-        ["process_external_surfaces", "discover_horizontal_shells"],
         ["discover_horizontal_shells", "clip_fill_surfaces"],
         ["bridge_over_infill", "combine_adaptive_infill"],
         ["combine_adaptive_infill", "combine_infill"],
@@ -542,10 +606,11 @@ fn check_fills(dump: &Dump, report: &mut Report) {
     let below = |layer: usize| {
         let Some(lower) = layer.checked_sub(1) else { return Below::default() };
         let flows = fill_flows(lower, heights[lower]);
+        let mark = std::env::var("DETECT_FLOATING").as_deref() != Ok("0");
         let lowest = lower.checked_sub(1).map(|l| surfaces[l].as_slice());
         let own = &surfaces[lower];
         let lines = infill_bridges::sparse_lines(own, lowest, &flows, &FILLS, &phase(lower));
-        Below::new(own, &lines, &flows.sparse)
+        Below::new(own, &lines, &flows.sparse, mark)
     };
     let records = dump.0.get(&("surface_fills".into(), "surface_fill".into()));
     for (layer, theirs) in dump.layers("fills", "fills") {

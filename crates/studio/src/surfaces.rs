@@ -156,8 +156,8 @@ pub fn fill_small_areas(surfaces: &mut [Surface], small: &[usize]) {
 pub struct Shell {
     pub top: Polygons,
     pub bottom: Polygons,
-    /// Everything inside the walls.
-    pub inside: Polygons,
+    /// Everything inside the walls. None if other layers do not need to know, see `partial()`.
+    pub inside: Option<Polygons>,
 }
 
 impl Shell {
@@ -167,8 +167,14 @@ impl Shell {
         Self {
             top: grown(&[Kind::Top]),
             bottom: grown(&[Kind::Bottom, Kind::BottomBridge]),
-            inside: clipper6::ex_polygon::to_polygons(fill),
+            inside: Some(clipper6::ex_polygon::to_polygons(fill)),
         }
+    }
+
+    /// What layers near it read if the shells are only ensured below and above surfaces
+    /// (`evtPartial`), but not next to walls that others do not cover.
+    pub fn partial(&self) -> Self {
+        Self { top: self.top.clone(), bottom: self.bottom.clone(), inside: None }
     }
 }
 
@@ -208,11 +214,11 @@ struct Projection {
 }
 
 impl Projection {
-    fn add(&mut self, inside: &Polygons, shell: &Polygons) {
-        if self.inside.is_empty() || inside.is_empty() {
-            self.inside.clear();
-        } else {
-            self.inside = intersection(&self.inside, inside, No);
+    fn add(&mut self, inside: Option<&Polygons>, shell: &Polygons) {
+        match inside {
+            None => {}
+            Some(inside) if self.inside.is_empty() || inside.is_empty() => self.inside.clear(),
+            Some(inside) => self.inside = intersection(&self.inside, inside, No),
         }
         self.add_shell(shell);
     }
@@ -233,7 +239,7 @@ impl Projection {
     }
 }
 
-/// `PrintObject::discover_vertical_shells()` for one layer.
+/// `PrintObject::discover_vertical_shells()` for one layer, whose `own` shell has an inside.
 pub fn vertical_shells(
     surfaces: &mut Vec<Surface>,
     own: &Shell,
@@ -241,11 +247,11 @@ pub fn vertical_shells(
     below: &Near,
     [solid, external]: [Flow; 2],
 ) {
-    let mut near = Projection { inside: own.inside.clone(), shell: Vec::new() };
+    let mut near = Projection { inside: own.inside.clone().unwrap_or_default(), shell: Vec::new() };
     let mut collect = |side: &Near, surface: fn(&Shell) -> &Polygons| {
         let Some(shells) = &side.shells else { return };
         for other in shells {
-            near.add(&other.inside, surface(other));
+            near.add(other.inside.as_ref(), surface(other));
         }
         if let (true, Some(next)) = (shells.is_empty(), side.next) {
             near.anchor(surface(own), external, next);
@@ -342,5 +348,32 @@ pub fn sub_tops(surfaces: &mut [Surface], upper: &[Surface], solid: Flow) {
                 surface.kind = Kind::SubTop;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clipper6::Point;
+
+    /// The infill of a layer whose walls lean to one side. No layer near it has a surface.
+    #[test]
+    fn partial_shells_do_not_look_at_the_walls_of_other_layers() {
+        let flow = Flow::new(0.42, 0.2, 0.4);
+        let square = |x: f64| {
+            let corners = [[x, 0.], [x + 20., 0.], [x + 20., 20.], [x, 20.]];
+            let corners = corners.map(|p| Point { x: scale(p[0]) as i32, y: scale(p[1]) as i32 });
+            ExPolygon { contour: corners.to_vec().into(), holes: Vec::new() }
+        };
+        let [own, upper] = [0., 3.].map(|x| Shell::new(&[], &[square(x)], flow));
+        let islands = [square(0.)];
+        let solid = |upper: &Shell| {
+            let mut surfaces = vec![Surface::new(Kind::Internal, square(0.))];
+            let next = Some(islands.as_slice());
+            let above = Near { next, shells: Some(vec![upper]) };
+            vertical_shells(&mut surfaces, &own, &above, &Near { next, shells: None }, [flow; 2]);
+            of_kinds(&surfaces, &[Kind::InternalSolid]).len()
+        };
+        assert_eq!([solid(&upper), solid(&upper.partial())], [1, 0]);
     }
 }

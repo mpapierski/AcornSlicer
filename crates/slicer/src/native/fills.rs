@@ -353,7 +353,7 @@ impl Stage for Fill {
             // Without sparse infill there are no lines, whatever their flow.
             let sparse = groups.iter().find(|group| group.kind == Kind::Internal);
             let sparse = sparse.or(own.0.first());
-            sparse.map_or_else(Below::default, |sparse| Below::new(surfaces, &lines, &sparse.flow))
+            sparse.map_or_else(Below::default, |sparse| Below::new(surfaces, &lines, &sparse.flow, true))
         });
         let fills = own.0.iter().flat_map(|g| fill::fill(g, &below, phase));
         let collection = |entity| match entity {

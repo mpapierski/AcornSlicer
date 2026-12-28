@@ -25,11 +25,14 @@ pub struct Below {
     pub sparse_areas: ExPolygons,
     /// `lower_sparse_polys`: its sparse infill lines.
     pub lines: Polygons,
+    /// `detect_floating_vertical_shell`: whether parts of a line without support are marked, to
+    /// print them as slowly as bridges. Without that they still move the starts of lines.
+    pub mark: bool,
 }
 
 impl Below {
     /// `sparse_lines` are the lines of `infill_bridges::sparse_lines()`.
-    pub fn new(surfaces: &[Surface], sparse_lines: &Polylines, sparse: &Flow) -> Self {
+    pub fn new(surfaces: &[Surface], sparse_lines: &Polylines, sparse: &Flow, mark: bool) -> Self {
         let is_sparse = |s: &&Surface| matches!(s.kind, Kind::Internal | Kind::InternalVoid);
         let areas: Vec<_> =
             surfaces.iter().filter(is_sparse).map(|s| s.expolygon.clone()).collect();
@@ -38,6 +41,7 @@ impl Below {
         Self {
             sparse_areas: shrink_ex(&areas, SCALED_EPSILON as f32),
             lines: union_(&offset_polylines(sparse_lines, width / 2.)),
+            mark,
         }
     }
 }
@@ -293,7 +297,7 @@ fn split_and_start(lines: &[ExtrusionLine], below: &Below, full_width: i32) -> V
     for (i, extrusion) in lines.iter().enumerate() {
         let thick = extrusion.to_thick_polyline();
         let points = &thick.line.points;
-        let mut line = if crosses_itself(points, extrusion.is_closed, scale(10.) as i32) {
+        let mut line = if !below.mark || crosses_itself(points, extrusion.is_closed, scale(10.) as i32) {
             Line { floating: vec![false; points.len()], thick }
         } else {
             mark_floating(thick, &below.sparse_areas, full_width.into())
@@ -376,4 +380,37 @@ pub(super) fn fill(islands: &[ExPolygon], area: &Area, below: &Below) -> Option<
     let flow = area.flow.with_spacing(area.spacing as f32);
     let entities = out.iter().flat_map(|line| entities(paths(line, area.role, &flow))).collect();
     Some(Collection { entities, no_sort: true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arachne::Junction;
+
+    /// Over sparse infill at one side.
+    #[test]
+    fn a_loop_starts_on_solid_ground_even_if_no_part_is_marked() {
+        let point = |[x, y]: [f64; 2]| Point { x: scale(x) as i32, y: scale(y) as i32 };
+        let ring = |points: &[[f64; 2]]| points.iter().map(|&p| point(p)).collect::<Vec<_>>();
+        let corners = ring(&[[0., 0.], [30., 0.], [30., 30.], [0., 30.], [0., 0.]]);
+        let junction = |&p| Junction { p, w: scale(0.42) as i32, inset: 0 };
+        let line = ExtrusionLine {
+            inset: 0,
+            is_odd: false,
+            is_closed: true,
+            junctions: corners.iter().map(junction).collect(),
+        };
+        let border = ring(&[[-5., -5.], [10., -5.], [10., 35.], [-5., 35.]]);
+        let sparse = ExPolygon { contour: border.into(), holes: Vec::new() };
+        let split = |mark| {
+            let below = Below { sparse_areas: vec![sparse.clone()], lines: Vec::new(), mark };
+            split_and_start(std::slice::from_ref(&line), &below, scale(0.42) as i32).remove(0)
+        };
+        let marked = split(true);
+        assert!(marked.floating.contains(&true) && marked.thick.line.points.len() > corners.len());
+        let plain = split(false);
+        assert_eq!((plain.floating.contains(&true), plain.thick.line.points.len()), (false, corners.len()));
+        // Without a point at the border, the first one after it.
+        assert_eq!(plain.thick.line.points[0], corners[1]);
+    }
 }

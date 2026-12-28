@@ -86,7 +86,7 @@ impl Stage for Shells {
         Ok(Shell::new(&typed.0, &inside.fill, solid))
     }
     fn bytes(out: &Shell) -> usize {
-        let polygons = [&out.top, &out.bottom, &out.inside].into_iter().flatten();
+        let polygons = [&out.top, &out.bottom].into_iter().chain(&out.inside).flatten();
         size_of::<Shell>() + polygons.map(polygon_bytes).sum::<usize>()
     }
 }
