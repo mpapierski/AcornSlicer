@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Strokes in whole micrometres, sorted by what they are, as the rest of the plan reads them.
 use super::route::{Start, Strand, Strokes};
-use super::{Object, Surfaces};
-use crate::stages::Wall;
+use super::{Object, Surfaces, walls::Inside};
+use crate::stages::{Normalize, Wall};
 use crate::{
     BridgeLines, BridgePath, ConnectedInfill, Fill, GapPath, GapPaths, InfillPaths, LocalOrder,
     LocalPath, Placement, Point, Regions, Segment, SkinRun, SolidPath, SolidPaths, WallBeads,
@@ -424,12 +424,106 @@ fn regions<'a>(areas: impl Iterator<Item = &'a clipper6::ExPolygon>) -> Regions 
     fine.polygons().into_regions().unwrap_or_default()
 }
 
-fn areas(areas: &ExPolygons) -> Regions {
-    regions(areas.iter())
+fn areas(areas: &ExPolygons) -> Artifact<Regions> {
+    Artifact::new(regions(areas.iter()))
 }
 
-fn of_kinds(surfaces: &Surfaces, kinds: &[Kind]) -> Regions {
-    regions(surfaces.0.iter().filter(|s| kinds.contains(&s.kind)).map(|s| &s.expolygon))
+fn of_kinds(surfaces: &Surfaces, kinds: &[Kind]) -> Artifact<Regions> {
+    let shown = surfaces.0.iter().filter(|s| kinds.contains(&s.kind));
+    Artifact::new(regions(shown.map(|s| &s.expolygon)))
+}
+
+fn drawn_bytes<const N: usize>(areas: [&Artifact<Regions>; N]) -> usize {
+    areas.into_iter().map(|regions| size_of::<Artifact<Regions>>() + Normalize::bytes(regions)).sum()
+}
+
+const DRAWN: &str = "Studio's areas in whole micrometres, for the views";
+
+/// `Inside`, as it is drawn.
+#[derive(Default, Hash)]
+struct DrawnInside {
+    fill: Artifact<Regions>,
+    within: Artifact<Regions>,
+}
+
+#[derive(Hash)]
+struct DrawInside;
+
+impl Stage for DrawInside {
+    type Input = Inside;
+    type Output = DrawnInside;
+    const NAME: &'static str = "Drawn insides";
+    fn settings(&self) -> String {
+        DRAWN.into()
+    }
+    fn run(&self, inside: &Inside) -> Result<DrawnInside> {
+        Ok(DrawnInside { fill: areas(&inside.fill), within: areas(&inside.within) })
+    }
+    fn bytes(out: &DrawnInside) -> usize {
+        drawn_bytes([&out.fill, &out.within])
+    }
+}
+
+/// Where the top and the bottom of a layer are open.
+#[derive(Default, Hash)]
+struct DrawnMasks {
+    top: Artifact<Regions>,
+    bottom: Artifact<Regions>,
+}
+
+#[derive(Hash)]
+struct DrawMasks;
+
+impl Stage for DrawMasks {
+    type Input = Surfaces;
+    type Output = DrawnMasks;
+    const NAME: &'static str = "Drawn masks";
+    fn settings(&self) -> String {
+        DRAWN.into()
+    }
+    fn run(&self, typed: &Surfaces) -> Result<DrawnMasks> {
+        Ok(DrawnMasks {
+            top: of_kinds(typed, &[Kind::Top]),
+            bottom: of_kinds(typed, &[Kind::Bottom, Kind::BottomBridge]),
+        })
+    }
+    fn bytes(out: &DrawnMasks) -> usize {
+        drawn_bytes([&out.top, &out.bottom])
+    }
+}
+
+/// The areas that infill, skins and bridges fill.
+#[derive(Default, Hash)]
+struct DrawnFills {
+    top: Artifact<Regions>,
+    bottom: Artifact<Regions>,
+    sparse: Artifact<Regions>,
+    over_infill: Artifact<Regions>,
+    over_air: Artifact<Regions>,
+}
+
+#[derive(Hash)]
+struct DrawFills;
+
+impl Stage for DrawFills {
+    type Input = Surfaces;
+    type Output = DrawnFills;
+    const NAME: &'static str = "Drawn fill areas";
+    fn settings(&self) -> String {
+        DRAWN.into()
+    }
+    fn run(&self, fill: &Surfaces) -> Result<DrawnFills> {
+        Ok(DrawnFills {
+            top: of_kinds(fill, &[Kind::Top]),
+            bottom: of_kinds(fill, &[Kind::Bottom, Kind::BottomBridge]),
+            sparse: of_kinds(fill, &[Kind::Internal]),
+            over_infill: of_kinds(fill, &[Kind::InternalBridge]),
+            over_air: of_kinds(fill, &[Kind::BottomBridge]),
+        })
+    }
+    fn bytes(out: &DrawnFills) -> usize {
+        drawn_bytes([&out.top, &out.bottom, &out.sparse, &out.over_infill, &out.over_air])
+    }
 }
 
 /// What an object has before its walls.
@@ -491,16 +585,18 @@ pub(crate) fn branch(
         });
         crate::SupportBranch::build(settings, &source.cut, &source.regions, &checked)
     });
-    let inside = object.walls.inside.padded(&source.regions);
-    let interior = inside.derive("Fill area", |inside| areas(&inside.fill));
-    let raw_interior = inside.derive("Within walls", |inside| areas(&inside.within));
-    let [typed, fill] =
-        [&object.surfaces.typed, &object.surfaces.fill].map(|all| all.padded(&source.regions));
-    let typed = |label, kinds: &'static [Kind]| typed.derive(label, move |s| of_kinds(s, kinds));
-    let filled = |label, kinds: &'static [Kind]| fill.derive(label, move |s| of_kinds(s, kinds));
-    let top_area = filled("Top area", &[Kind::Top]);
-    let bottom_area = filled("Bottom area", &[Kind::Bottom, Kind::BottomBridge]);
-    let sparse_area = filled("Sparse area", &[Kind::Internal]);
+    let inside = object.walls.inside.map(DrawInside).padded(&source.regions);
+    let interior = inside.select("Fill area", |inside| &inside.fill);
+    let raw_interior = inside.select("Within walls", |inside| &inside.within);
+    let masks = object.surfaces.typed.map(DrawMasks).padded(&source.regions);
+    let top_mask = masks.select("Top mask", |masks| &masks.top);
+    let bottom_mask = masks.select("Bottom mask", |masks| &masks.bottom);
+    let fill = object.surfaces.fill.map(DrawFills).padded(&source.regions);
+    let top_area = fill.select("Top area", |fill| &fill.top);
+    let bottom_area = fill.select("Bottom area", |fill| &fill.bottom);
+    let sparse_area = fill.select("Sparse area", |fill| &fill.sparse);
+    let internal_area = fill.select("Bridges over infill", |fill| &fill.over_infill);
+    let external_area = fill.select("Bridges over air", |fill| &fill.over_air);
     let fill_areas = top_area.zip(&bottom_area).zip(&sparse_area).derive(
         "Fill areas",
         |(skins, sparse)| crate::FillAreas {
@@ -518,8 +614,8 @@ pub(crate) fn branch(
         interior: interior.clone(),
         residual: Artifact::default(),
     });
-    let wall_starts = starts.derive("Wall starts", |starts| WallStarts {
-        loops: Artifact::new(starts.clone()),
+    let wall_starts = paths.derive("Wall starts", |p| WallStarts {
+        loops: p.starts.clone(),
         limits: Artifact::default(),
         changed: true,
     });
@@ -535,10 +631,6 @@ pub(crate) fn branch(
         walls: walls.clone(),
         runs: starts.all().zip(&beads.all()),
     };
-    let top_mask = typed("Top mask", &[Kind::Top]);
-    let bottom_mask = typed("Bottom mask", &[Kind::Bottom, Kind::BottomBridge]);
-    let internal_area = filled("Bridges over infill", &[Kind::InternalBridge]);
-    let external_area = filled("Bridges over air", &[Kind::BottomBridge]);
     let within = perimeters.all().zip(&raw_interior.all());
     let masks = top_mask.all().zip(&bottom_mask.all());
     let mut shown = within
