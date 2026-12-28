@@ -530,6 +530,32 @@ fn scan_pulls_the_required_prefix_and_reuses_suffix_when_state_converges() {
 }
 
 #[test]
+fn a_scan_down_starts_at_the_last_layer_and_rejoins_the_cache() {
+    let e = Engine::new(1 << 20);
+    let series = |edit| data([6, 5, 0, 3, edit, 1], 200).scan_down(Artifact::new(0), RunningSum, |v| &v.sum);
+    let a = series(2);
+    assert_eq!(a.node.dependency, Dependency::ScanDown);
+    let first = e.evaluate(&a.at(LayerId(1)), &ACTIVE).unwrap();
+    assert_eq!(first.stats(&a.node).logical, 5);
+    assert_eq!(*first.value.sum, 5);
+    assert_eq!(*first.layer_output(&a, LayerId(3)).unwrap().sum, 6);
+    assert!(first.layer_output(&a, LayerId(0)).is_none());
+    let b = series(10);
+    let second = e.evaluate(&b.range(0..6), &ACTIVE).unwrap();
+    let sums: Vec<_> = second.value.iter().map(|v| *v.sum).collect();
+    assert_eq!(sums, [11, 5, 0, 14, 11, 1]);
+    // The layer with the edit, the one below, where the sum starts again, and the first, which
+    // nobody asked for before.
+    assert_eq!(second.stats(&b.node).computed, 4);
+    assert_eq!(second.stats(&b.node).reused, 2);
+    // Some layers without the others.
+    let ids = Port::source("Layers", Artifact::new(1..4));
+    let some = data([6, 5, 4, 3, 2, 1], 200).only(&ids);
+    let some = some.scan_down(Artifact::new(0), RunningSum, |v| &v.sum);
+    assert_eq!(*e.evaluate(&some.at(LayerId(1)), &ACTIVE).unwrap().value.sum, 12);
+}
+
+#[test]
 fn scan_handles_long_prefixes_and_overlapping_parallel_consumers() {
     let e = Engine::new(1 << 23);
     let a = data(std::iter::repeat_n(1, 10000), 100).scan(Artifact::new(0), RunningSum, |v| &v.sum);

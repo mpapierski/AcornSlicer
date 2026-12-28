@@ -132,6 +132,8 @@ pub enum Dependency {
     Each,
     /// Ordered occurrences with a typed state passed between neighbours.
     Scan,
+    /// The same from the last layer to the first.
+    ScanDown,
     SameLayer,
     /// The first input at this layer and the second input as a whole.
     Shared,
@@ -179,6 +181,7 @@ impl Node {
             (Dependency::SameLayer | Dependency::Shared, _) => layer.map(one),
             (Dependency::At(id), _) => Some(one(id)),
             (Dependency::Scan, Some(id)) => Some(0..id.0 + 1),
+            (Dependency::ScanDown, Some(id)) => Some(id.0..count),
             (Dependency::Window(spec), Some(id)) => Some(spec.inputs(id, count)),
             _ => None,
         };

@@ -329,22 +329,37 @@ impl<T: Data> LayerPort<T> {
         stage: S,
         next: fn(&S::Output) -> &Artifact<C>,
     ) -> LayerPort<S::Output> {
+        self.in_order(Dependency::Scan, initial, stage, next)
+    }
+    /// The same from the last layer down. A request at N pulls the layers from N to the last one.
+    pub fn scan_down<C: Data, S: Stage<Input = (Artifact<T>, Artifact<C>)>>(
+        &self,
+        initial: Artifact<C>,
+        stage: S,
+        next: fn(&S::Output) -> &Artifact<C>,
+    ) -> LayerPort<S::Output> {
+        self.in_order(Dependency::ScanDown, initial, stage, next)
+    }
+    fn in_order<C: Data, S: Stage<Input = (Artifact<T>, Artifact<C>)>>(
+        &self,
+        order: Dependency,
+        initial: Artifact<C>,
+        stage: S,
+        next: fn(&S::Output) -> &Artifact<C>,
+    ) -> LayerPort<S::Output> {
         let input = self.clone();
+        let down = order == Dependency::ScanDown;
         LayerPort {
-            node: Node::new(
-                S::NAME,
-                stage.settings(),
-                vec![self.node.clone()],
-                Dependency::Scan,
-            ),
+            node: Node::new(S::NAME, stage.settings(), vec![self.node.clone()], order),
             schedule: self.schedule.clone(),
             read: Arc::new(move |r, node, s, id| {
                 // The caller already owns the slot at id. Walk backwards
                 // to the nearest completed predecessor, then publish the
-                // missing prefix in order. Never recurse on the layer count.
+                // missing ones in order. Never recurse on the layer count.
                 let mut missing = Vec::new();
                 let mut state = initial.clone();
-                for i in (s.ids.start..id.0).rev() {
+                let count = if down { s.ids.end - id.0 - 1 } else { id.0 - s.ids.start };
+                for i in (1..=count).map(|i| if down { id.0 + i } else { id.0 - i }) {
                     let slot = r
                         .layers
                         .lock()
