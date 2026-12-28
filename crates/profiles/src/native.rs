@@ -114,8 +114,6 @@ impl Registry {
                             air_filtration: None,
                             scan_first_layer: None,
                             relative_e: Some(true),
-                            supports_arcs: None,
-                            firmware_retraction: Some(false),
                             reload_preview_mm: None,
                             procedures: vec![],
                         },

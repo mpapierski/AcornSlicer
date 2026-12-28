@@ -47,6 +47,17 @@ pub struct Metadata {
     pub compatible_printers: Vec<Id>,
 }
 
+/// Before the names of conditions in a preset that nobody evaluates.
+const UNEVALUATED: &str = "Unevaluated condition";
+
+impl Metadata {
+    /// The diagnostics of settings: what Studio would print with and we do not. The other ones are
+    /// about the printers and processes that a preset is for.
+    pub fn differences(&self) -> impl Iterator<Item = &str> {
+        self.diagnostics.iter().map(String::as_str).filter(|text| !text.starts_with(UNEVALUATED))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Preset<T> {
     pub data: T,
@@ -358,8 +369,6 @@ pub struct FirmwareProfile {
     pub air_filtration: Option<bool>,
     pub scan_first_layer: Option<bool>,
     pub relative_e: Option<bool>,
-    pub supports_arcs: Option<bool>,
-    pub firmware_retraction: Option<bool>,
     /// Example XY waypoints for template inspection only. No path planning.
     pub reload_preview_mm: Option<Sourced<[[f64; 2]; 3]>>,
     /// Keys into the printer's opaque procedure table.

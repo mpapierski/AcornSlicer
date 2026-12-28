@@ -51,18 +51,26 @@ fn standard_slot(ids: &[String], variants: &[String], tool: usize) -> usize {
 const STANDARD_WIDTH_UM: u32 = 450;
 
 /// Settings that change Studio's listing and have no port, with the value that changes nothing.
-const UNPORTED: [(&str, &str); 58] = [
+const UNPORTED: [(&str, &str); 72] = [
+    ("accel_to_decel_enable", "0"),
     ("alternate_extra_wall", "0"),
     ("aux_fan_independent_control", "0"),
     ("bottom_surface_density", "100"),
     ("conformal_infill", "0"),
     ("cooling_slowdown_logic", "uniform_cooling"),
     ("counterbore_hole_bridging", "none"),
+    ("default_ams_type", "-1"),
+    ("default_jerk", "0"),
+    ("default_nozzle_volume_type", "Standard"),
     ("draft_shield", "disabled"),
     ("enable_arc_fitting", "1"),
     ("enable_circle_compensation", "0"),
     ("enable_height_slowdown", "0"),
+    ("enable_pressure_advance", "0"),
     ("enable_support", "0"),
+    ("enable_wrapping_detection", "0"),
+    ("enforce_support_layers", "0"),
+    ("exclude_object", "0"),
     ("farthest_point_timelapse", "0"),
     ("filament_adaptive_volumetric_speed", "0"),
     ("filament_retract_restart_extra", "0"),
@@ -71,6 +79,8 @@ const UNPORTED: [(&str, &str); 58] = [
     ("filament_velocity_adaptation_factor", "1"),
     ("fill_multiline", "1"),
     ("fuzzy_skin", "none"),
+    ("gcode_add_line_number", "0"),
+    ("gcode_flavor", "marlin"),
     ("infill_combination", "0"),
     ("initial_layer_flow_ratio", "1"),
     ("interface_shells", "0"),
@@ -84,6 +94,7 @@ const UNPORTED: [(&str, &str); 58] = [
     ("no_slow_down_for_cooling_on_outwalls", "0"),
     ("overhang_threshold_participating_cooling", "95"),
     ("periodic_modifier", "0"),
+    ("post_process", ""),
     ("precise_outer_wall", "0"),
     ("precise_z_height", "0"),
     ("print_flow_ratio", "1"),
@@ -100,10 +111,13 @@ const UNPORTED: [(&str, &str); 58] = [
     ("sparse_infill_anchor", "400"),
     ("sparse_infill_anchor_max", "20"),
     ("spiral_mode", "0"),
+    ("support_chamber_temp_control", "0"),
     ("sync_auxiliary_fan_to_second_fan", "0"),
+    ("timelapse_type", "0"),
     ("top_solid_infill_flow_ratio", "1"),
     ("top_surface_density", "100"),
     ("travel_speed_z", "0"),
+    ("use_firmware_retraction", "0"),
     ("use_relative_e_distances", "1"),
     ("wall_generator", "classic"),
     ("wall_sequence", "inner wall/outer wall"),
@@ -115,20 +129,33 @@ const UNPORTED: [(&str, &str); 58] = [
 impl Reader<'_> {
     /// Name the settings that Studio would print with and we do not.
     fn unported(&mut self, index: usize) {
-        // Listings for other printers have our own walls, without arcs.
-        let own = |key| matches!(key, "enable_arc_fitting" | "wall_generator" | "printer_structure");
-        for (key, neutral) in UNPORTED {
+        let bambu = self.vendor == "Bambulab";
+        let matters = |key| match key {
+            // Listings for other printers have our own walls, without arcs, for any Marlin.
+            "enable_arc_fitting" | "gcode_flavor" | "printer_structure" | "wall_generator" => bambu,
+            // Studio reads these only for them.
+            "accel_to_decel_enable" | "default_jerk" | "enable_pressure_advance" | "exclude_object" => !bambu,
+            _ => true,
+        };
+        for (key, neutral) in UNPORTED.into_iter().filter(|(key, _)| matters(key)) {
             let Some(value) = self.raw(key, index) else { continue };
             let plain = match value.trim_end_matches('%') {
                 "true" => "1",
-                "false" => "0",
+                "false" | "Traditional" => "0",
                 plain => plain,
             };
             let same = match (plain.parse::<f64>(), neutral.parse::<f64>()) {
                 (Ok(value), Ok(neutral)) => value == neutral,
                 _ => plain == neutral,
             };
-            if !same && !matches!(plain, "" | "nil") && (self.vendor == "Bambulab" || !own(key)) {
+            if !same && !matches!(plain, "" | "nil") {
+                self.note(format!("Unsupported {key} · {value}"));
+            }
+        }
+        // Below these Studio turns fuzzy skin off for good, and then simplifies all walls more.
+        for (key, least) in [("fuzzy_skin_point_distance", 0.01), ("fuzzy_skin_thickness", 0.001)] {
+            let small = |value: &String| value.parse::<f64>().is_ok_and(|value| value < least);
+            if let Some(value) = self.raw(key, index).filter(|value| bambu && small(value)) {
                 self.note(format!("Unsupported {key} · {value}"));
             }
         }
@@ -420,8 +447,6 @@ impl Reader<'_> {
             air_filtration: self.flag("support_air_filtration"),
             scan_first_layer: self.flag("scan_first_layer"),
             relative_e: self.flag("supports_relative_e"),
-            supports_arcs: self.flag("enable_arc_fitting"),
-            firmware_retraction: self.flag("use_firmware_retraction"),
             // Bambu's fallback for the second-change branch. Never substitute
             // these waypoints for an explicit start/end path.
             reload_preview_mm: (bambu && !self.fields.contains_key("start_end_points")).then(|| Sourced {

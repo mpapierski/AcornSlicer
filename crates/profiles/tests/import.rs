@@ -1031,19 +1031,29 @@ fn fractions_are_kept_or_rounded_with_a_message() {
 #[test]
 fn settings_without_a_port_are_named_unless_they_change_nothing() {
     let (r, _) = studio(
-        json!({"retract_restart_extra":["0","nil"],"silent_mode":"0"}),
+        json!({"retract_restart_extra":["0","nil"],"silent_mode":"0","gcode_flavor":"marlin",
+            "use_firmware_retraction":"0","default_ams_type":"-1",
+            "default_nozzle_volume_type":["Standard","Standard"],"support_chamber_temp_control":"0"}),
+        // Studio has jerk and pressure advance only for other printers.
         json!({"top_surface_pattern":"zig-zag","bottom_surface_pattern":"monotonic","wall_generator":"classic",
             "enable_arc_fitting":true,"top_surface_density":"100%","initial_layer_flow_ratio":"1.0",
-            "wall_sequence":"inner wall/outer wall","fuzzy_skin":"none"}),
-        json!({"filament_shrink":"100%","filament_retract_restart_extra":"nil"}),
+            "wall_sequence":"inner wall/outer wall","fuzzy_skin":"none","fuzzy_skin_thickness":"0.3",
+            "fuzzy_skin_point_distance":"0.8","enforce_support_layers":"0","enable_wrapping_detection":"0",
+            "timelapse_type":"0","post_process":[],"default_jerk":"9","exclude_object":"1"}),
+        json!({"filament_shrink":"100%","filament_retract_restart_extra":"nil","enable_pressure_advance":"1"}),
     );
     assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
     let (r, a) = studio(
-        json!({"retract_restart_extra":"0.1"}),
+        json!({"retract_restart_extra":"0.1","gcode_flavor":"marlin2","use_firmware_retraction":"1",
+            "default_ams_type":"2","default_nozzle_volume_type":["High Flow"],
+            "support_chamber_temp_control":"1"}),
         json!({"top_surface_pattern":"concentric","bottom_surface_pattern":"monotonicline",
             "sub_top_surface_pattern":"concentric","sparse_infill_pattern":"honeycomb",
             "enable_arc_fitting":"0","initial_layer_flow_ratio":"0.95","custom_option":"1",
-            "line_width":"0","sparse_infill_anchor_max":"5","precise_z_height":"1"}),
+            "line_width":"0","sparse_infill_anchor_max":"5","precise_z_height":"1",
+            "enforce_support_layers":"3","enable_wrapping_detection":"1","timelapse_type":"1",
+            "post_process":["script"],"gcode_add_line_number":"1","fuzzy_skin_thickness":"0",
+            "fuzzy_skin_point_distance":"0.005"}),
         json!({"filament_shrink":["99%"]}),
     );
     let mut found = diagnostics(&r);
@@ -1052,19 +1062,54 @@ fn settings_without_a_port_are_named_unless_they_change_nothing() {
         found,
         [
             "Unsupported bottom_surface_pattern · monotonicline",
+            "Unsupported default_ams_type · 2",
+            "Unsupported default_nozzle_volume_type · High Flow",
             "Unsupported enable_arc_fitting · 0",
+            "Unsupported enable_wrapping_detection · 1",
+            "Unsupported enforce_support_layers · 3",
             "Unsupported filament_shrink · 99%",
+            "Unsupported fuzzy_skin_point_distance · 0.005",
+            "Unsupported fuzzy_skin_thickness · 0",
+            "Unsupported gcode_add_line_number · 1",
+            "Unsupported gcode_flavor · marlin2",
             "Unsupported initial_layer_flow_ratio · 0.95",
             "Unsupported line_width · 0",
+            "Unsupported post_process · script",
             "Unsupported precise_z_height · 1",
             "Unsupported retract_restart_extra · 0.1",
             "Unsupported sparse_infill_anchor_max · 5",
             "Unsupported sparse_infill_pattern · honeycomb",
             "Unsupported sub_top_surface_pattern · concentric",
+            "Unsupported support_chamber_temp_control · 1",
+            "Unsupported timelapse_type · 1",
             "Unsupported top_surface_pattern · concentric",
+            "Unsupported use_firmware_retraction · 1",
         ]
     );
     assert_eq!(a.options.strength.sparse_pattern, slicer::SparsePattern::Rectilinear);
+}
+
+/// Their listings are ours, for Marlin 2 as well, but Studio's would have these commands.
+#[test]
+fn printers_of_others_have_diagnostics_of_their_own() {
+    let printer = json!({"name":"Printer","printable_area":["0x0","250x0","250x210","0x210"],
+        "nozzle_diameter":"0.4","printable_height":200,"gcode_flavor":"marlin2"});
+    let process = json!({"name":"Process","default_jerk":"9","wall_generator":"arachne",
+        "enable_arc_fitting":"0","accel_to_decel_enable":"1","exclude_object":"1"});
+    let filament = json!({"name":"Filament","enable_pressure_advance":["1"],"pressure_advance":["0.02"],
+        "compatible_printers_condition":"nozzle_diameter[0]==0.4"});
+    let r = Bundle::new().load(vec![("machine", printer), ("process", process), ("filament", filament)]);
+    let settings = [
+        "Unsupported accel_to_decel_enable · 1",
+        "Unsupported default_jerk · 9",
+        "Unsupported exclude_object · 1",
+        "Unsupported enable_pressure_advance · 1",
+    ];
+    let condition = "Unevaluated condition · compatible_printers_condition";
+    assert_eq!(diagnostics(&r), [&settings[..3], &[condition], &settings[3..]].concat());
+    // The condition is about the printers, and not about what they print.
+    let material = &r.materials.values().next().unwrap().meta;
+    assert_eq!(material.differences().collect::<Vec<_>>(), settings[3..]);
 }
 
 #[test]

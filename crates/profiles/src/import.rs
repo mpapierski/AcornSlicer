@@ -232,7 +232,7 @@ impl<'a> Reader<'a> {
                 .get(key)
                 .is_some_and(|(_, v)| v.as_str().is_some_and(|s| !s.is_empty()))
             {
-                r.meta.diagnostics.push(format!("Unevaluated condition · {key}"));
+                r.meta.diagnostics.push(format!("{UNEVALUATED} · {key}"));
             }
         }
         for (&key, &(origin, v)) in &r.fields {
