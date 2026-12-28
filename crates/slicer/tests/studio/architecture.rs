@@ -274,8 +274,10 @@ const SWITCHES: [Switch; 5] = [
 ];
 
 /// Those that only Studio's order knows, or uses in another way.
-const STUDIO_SWITCHES: [Switch; 7] = [
+const STUDIO_SWITCHES: [Switch; 8] = [
     ("Smoothing", |o| o.planning.machine.speed.smooth_coefficient_milli = 0),
+    // Without any the stages do not get the speeds, which are in the key as well.
+    ("Less smoothing", |o| o.planning.machine.speed.smooth_coefficient_milli = 80_000),
     ("Wipe", |o| o.planning.wipe.enabled = false),
     ("Hops", |o| o.planning.hop.strategy = slicer::HopStrategy::Normal),
     ("Fan for overhangs", |o| {
