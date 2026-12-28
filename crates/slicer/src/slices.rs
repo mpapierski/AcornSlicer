@@ -109,8 +109,16 @@ pub(crate) struct Repaired {
 /// of the first layer that has.
 #[derive(Hash)]
 pub(crate) struct RepairBottom {
-    /// Of the external lines on the first layer and above, in units.
-    pub external_widths: [i32; 2],
+    /// The widest external line of an object with a single layer and of one with more, in units.
+    widest: [i32; 2],
+}
+
+impl RepairBottom {
+    /// For external lines of these widths on the first layer and above.
+    fn new([first, above]: [i32; 2]) -> Self {
+        // Those above have no part in the key as long as the first one is wider.
+        Self { widest: [first, first.max(above)] }
+    }
 }
 
 impl Stage for RepairBottom {
@@ -121,10 +129,10 @@ impl Stage for RepairBottom {
     const NAME: &'static str = "Bottom repair";
     const VERSION: u32 = 5;
     fn settings(&self) -> String {
-        let [first, above] = self.external_widths.map(|width| f64::from(width) / 100_000.);
+        let [single, more] = self.widest.map(|width| f64::from(width) / 100_000.);
         format!(
-            "Replace layers below 1 mm without room for the widest line · \
-             {first:.3} mm on the first layer · {above:.3} mm above"
+            "Replace layers below 1 mm without room for the widest line · {more:.3} mm · \
+             {single:.3} mm in an object with a single layer"
         )
     }
     fn run(&self, (layers, low): &Self::Input) -> Result<Repaired> {
@@ -138,8 +146,7 @@ impl Stage for RepairBottom {
         }
         let islands = compensated.iter().map(|layer| &layer.0);
         // Studio takes the widest line of the layers that there are.
-        let [first, above] = self.external_widths;
-        let widest = if top > 1 { first.max(above) } else { first };
+        let widest = self.widest[usize::from(top > 1)];
         let repairs = slices::bottom_repairs(islands, **low, widest);
         let mut replaced = 0;
         for (i, repair) in repairs.iter().enumerate() {
@@ -241,7 +248,7 @@ impl SliceBranch {
         };
         let low = tops.derive("Low layers", |tops| slices::low_layers(&tops.print_z));
         let layers = closed.all().zip(&compensated.all());
-        let repaired = layers.zip(&low).then(RepairBottom { external_widths });
+        let repaired = layers.zip(&low).then(RepairBottom::new(external_widths));
         let outlines = repaired.project_layers(|r| &r.outlines).map(Outlines);
         Self {
             tops,
@@ -284,7 +291,7 @@ mod tests {
         let islands = sizes.map(|size| Artifact::new(if size > 0 { square(size) } else { Islands::default() }));
         let layers = Artifact::new(LayerStack::new(schedule, islands.to_vec()).unwrap());
         let input = (Artifact::new((layers.clone(), layers)), Artifact::new(0));
-        assert_eq!(RepairBottom { external_widths: [50_000; 2] }.run(&input).unwrap().kept, 2..5);
+        assert_eq!(RepairBottom::new([50_000; 2]).run(&input).unwrap().kept, 2..5);
     }
 
     /// Studio outlines a low layer without room for a line again even if it finds no better one.
@@ -300,7 +307,7 @@ mod tests {
             let tops: Vec<_> = tops_um.iter().map(|&um| um as f64 / 1000.).collect();
             let low = Artifact::new(slices::low_layers(&tops));
             let input = (Artifact::new((layers(80_000), layers(compensated))), low);
-            RepairBottom { external_widths: [50_000; 2] }.run(&input).unwrap()
+            RepairBottom::new([50_000; 2]).run(&input).unwrap()
         };
         let thin = repair(200, 45_000);
         assert_eq!((&*thin.outlines[0], thin.bed), (&square(45_000), 1));
@@ -321,7 +328,7 @@ mod tests {
                 Artifact::new(LayerStack::new(schedule, layers).unwrap())
             };
             let input = (Artifact::new((islands(80_000), islands(45_000))), Artifact::new(2));
-            let repaired = RepairBottom { external_widths: [40_000, 50_000] }.run(&input).unwrap();
+            let repaired = RepairBottom::new([40_000, 50_000]).run(&input).unwrap();
             repaired.outlines[0].0[0].contour.points.iter().map(|p| p.x).max().unwrap()
         };
         // Its own outline, that of the layer above, and that of its slices.

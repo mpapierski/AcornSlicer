@@ -485,6 +485,12 @@ fn stages_do_not_see_settings_of_others() {
     for name in ["Surface types", "Classic walls", "Shell surfaces"] {
         assert_eq!(runs(&first, name), [bed], "{name}");
     }
+    // The widest line decides which layers near the bed need a repair. That is the one of the first
+    // layer, as long as it is wider.
+    for (outer_um, ran) in [(440, &[][..]), (520, &[None])] {
+        let outer = after(&|o| o.planning.widths.outer_um = outer_um);
+        assert_eq!(runs(&outer, "Bottom repair"), ran, "{outer_um}");
+    }
 }
 
 #[test]
