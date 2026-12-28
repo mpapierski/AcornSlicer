@@ -1039,7 +1039,8 @@ fn settings_without_a_port_are_named_unless_they_change_nothing() {
             "enable_arc_fitting":true,"top_surface_density":"100%","initial_layer_flow_ratio":"1.0",
             "wall_sequence":"inner wall/outer wall","fuzzy_skin":"none","fuzzy_skin_thickness":"0.3",
             "fuzzy_skin_point_distance":"0.8","enforce_support_layers":"0","enable_wrapping_detection":"0",
-            "timelapse_type":"0","post_process":[],"default_jerk":"9","exclude_object":"1"}),
+            "timelapse_type":"0","post_process":[],"default_jerk":"9","exclude_object":"1",
+            "ooze_prevention":"0","standby_temperature_delta":"-5"}),
         json!({"filament_shrink":"100%","filament_retract_restart_extra":"nil","enable_pressure_advance":"1"}),
     );
     assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
@@ -1053,7 +1054,7 @@ fn settings_without_a_port_are_named_unless_they_change_nothing() {
             "line_width":"0","sparse_infill_anchor_max":"5","precise_z_height":"1",
             "enforce_support_layers":"3","enable_wrapping_detection":"1","timelapse_type":"1",
             "post_process":["script"],"gcode_add_line_number":"1","fuzzy_skin_thickness":"0",
-            "fuzzy_skin_point_distance":"0.005"}),
+            "fuzzy_skin_point_distance":"0.005","ooze_prevention":"1"}),
         json!({"filament_shrink":["99%"]}),
     );
     let mut found = diagnostics(&r);
@@ -1074,6 +1075,7 @@ fn settings_without_a_port_are_named_unless_they_change_nothing() {
             "Unsupported gcode_flavor · marlin2",
             "Unsupported initial_layer_flow_ratio · 0.95",
             "Unsupported line_width · 0",
+            "Unsupported ooze_prevention · 1",
             "Unsupported post_process · script",
             "Unsupported precise_z_height · 1",
             "Unsupported retract_restart_extra · 0.1",

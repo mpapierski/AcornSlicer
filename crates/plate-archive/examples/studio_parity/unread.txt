@@ -5,6 +5,8 @@
 #
 # The import reads the settings in brackets, or names a value of them that Studio would print with
 # and we do not. The sweep fails for a setting that it neither reads nor names and that is not here.
+# A template can have any of them as a variable, too, or a variable that Studio makes of them. Ours
+# refuse one that they do not know, so the reasons are about all other uses.
 
 [enable_support, enforce_support_layers, raft_layers] Only supports and rafts read them.
 bridge_no_support enable_support_ironing flush_into_support impact_strength_z max_bridge_length
@@ -82,8 +84,14 @@ wipe_speed
 wrapping_detection_gcode wrapping_detection_layers wrapping_exclude_area
 
 [print_sequence] Only for objects one after the other.
-extruder_clearance_dist_to_rod extruder_clearance_height_to_lid extruder_clearance_max_radius
-nozzle_height printing_by_object_gcode
+extruder_clearance_dist_to_rod extruder_clearance_height_to_lid nozzle_height
+printing_by_object_gcode
+
+[print_sequence] Only for objects one after the other, and for the place of the nozzle in a time-lapse, which only templates have as a variable.
+extruder_clearance_max_radius
+
+[ooze_prevention] Only read with it.
+standby_temperature_delta
 
 [brim_type] The import names all brims but the automatic one, which has a width of its own.
 brim_width
@@ -134,10 +142,10 @@ filament_tower_interface_print_temp filament_tower_interface_purge_volume
 filament_tower_ironing_area filament_volume_map first_layer_print_sequence flush_into_infill
 flush_into_objects flush_multiplier flush_multiplier_fast flush_volumes_matrix flush_volumes_vector
 grab_length group_algo_with_time handle_hotend_as_extruder has_filament_switcher hotend_cooling_rate
-hotend_cooling_rate_on_rack hotend_heating_rate long_retractions_when_ec machine_hotend_change_time
+hotend_cooling_rate_on_rack hotend_heating_rate machine_hotend_change_time
 machine_switch_extruder_time min_temperature_when_ec mmu_segmented_region_interlocking_depth
 mmu_segmented_region_max_width modifier_ignore_infill nozzle_flush_dataset nozzle_volume
-ooze_prevention other_layers_print_sequence other_layers_print_sequence_nums physical_extruder_map
+other_layers_print_sequence other_layers_print_sequence_nums physical_extruder_map
 prime_tower_acceleration prime_tower_brim_width prime_tower_enable_framework
 prime_tower_extra_rib_length prime_tower_feedrate_factor prime_tower_fillet_wall
 prime_tower_flat_ironing prime_tower_infill_gap prime_tower_ironing_speed prime_tower_lift_height
@@ -147,10 +155,9 @@ prime_tower_side_scrape_along_length prime_tower_side_scrape_face prime_tower_si
 prime_tower_side_scrape_length prime_tower_side_scrape_point_spacing prime_tower_side_scrape_speed
 prime_tower_side_scrape_wall_gap prime_tower_skip_points prime_tower_tail_slowdown_volume
 prime_tower_tail_speed_factor prime_tower_width prime_tower_wipe_distance prime_tower_wipe_speed
-retract_restart_extra_toolchange retraction_distances_when_ec single_extruder_multi_material
-solid_infill_filament sparse_infill_filament standby_temperature_delta start_end_points
-support_object_skip_flush top_color_penetration_layers wall_filament wipe_tower_no_sparse_layers
-wipe_tower_rotation_angle wipe_tower_x wipe_tower_y
+retract_restart_extra_toolchange single_extruder_multi_material solid_infill_filament
+sparse_infill_filament start_end_points support_object_skip_flush top_color_penetration_layers
+wall_filament wipe_tower_no_sparse_layers wipe_tower_rotation_angle wipe_tower_x wipe_tower_y
 
 [default_nozzle_volume_type] Whether the nozzle has a high flow. Without a choice in its window Studio takes the default.
 nozzle_volume_type
@@ -167,8 +174,9 @@ machine_pause_gcode template_custom_gcode
 [] Which presets go together. The import says that it does not evaluate it.
 compatible_printers_condition
 
-[] Only variables of templates. Ours refuse one that they do not know.
-head_wrap_detect_zone machine_bed_mass_Y machine_max_force_Y temperature_vitrification
+[] Only variables of templates, also with one material.
+head_wrap_detect_zone long_retractions_when_ec machine_bed_mass_Y machine_max_force_Y
+retraction_distances_when_ec temperature_vitrification
 
 [] Only after the executable part. See docs/studio-ledger.md.
 complete_print_exhaust_fan_speed

@@ -51,7 +51,7 @@ fn standard_slot(ids: &[String], variants: &[String], tool: usize) -> usize {
 const STANDARD_WIDTH_UM: u32 = 450;
 
 /// Settings that change Studio's listing and have no port, with the value that changes nothing.
-const UNPORTED: [(&str, &str); 72] = [
+const UNPORTED: [(&str, &str); 73] = [
     ("accel_to_decel_enable", "0"),
     ("alternate_extra_wall", "0"),
     ("aux_fan_independent_control", "0"),
@@ -92,6 +92,7 @@ const UNPORTED: [(&str, &str); 72] = [
     ("machine_min_travel_rate", "0"),
     ("monotonic_travel_into_wall", "0"),
     ("no_slow_down_for_cooling_on_outwalls", "0"),
+    ("ooze_prevention", "0"),
     ("overhang_threshold_participating_cooling", "95"),
     ("periodic_modifier", "0"),
     ("post_process", ""),
