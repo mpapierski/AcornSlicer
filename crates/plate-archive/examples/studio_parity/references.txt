@@ -1,0 +1,123 @@
+# What the reference program writes for the public parts: the SHA-256 of the executable block, with the
+# presets as they come (Stock) and with the settings of the corpus. The program is studio-defined of
+# crates/studio/oracle/build-linux.sh, on x86-64 Linux. A build that writes anything else fails, so
+# that our patches cannot take the reference away from Bambu Studio without anyone seeing it.
+#
+# To make this file again:
+#
+#   crates/studio/oracle/build-linux.sh STUDIO
+#   scripts/fetch-corpus.sh CORPUS
+#   SLICER_BBL_MANIFEST=STUDIO/profiles/BBL.json cargo run --release -p plate-archive \
+#       --example studio_parity -- CORPUS --settings STUDIO/studio-defined --only Stock,Corpus \
+#       --parts all --write OUT
+#
+# OUT/references.txt is the new file. A run that fails also prints the lines to change. Before that,
+# let crates/studio/oracle/corpus.py compare the new build with the recorded listings. The lines of
+# Corpus are the digests of those, too, but for held-out-spacer: they come from a Mac, where another
+# sine changes a last digit.
+Corpus | benchy | 8e86e925aad02784df294181ed1b2f1d58a08044dde6ec3fd0315aec8a173cf9
+Corpus | development-cone | c896b036941edcccfe067c0745ab1b06804f0497a6eb8d8a8e044f5484733a74
+Corpus | development-cube | 43a6fce303d8eecfc5876776589744e323deaf4edb756ab94c902b856daec06b
+Corpus | development-posts | 814cb039961442b17b13cff7327c7fa36f4f675db6052566737fba57b2ccb566
+Corpus | development-torus | b3ada8193fcefa248516971f9c359141fc1df8975209c868d44727045a920f38
+Corpus | eighteenth-offset-slots | ff3ce4a9c2504449f645873180987090e809d8dc918236961c75a4c6aceb7729
+Corpus | eighteenth-paired-risers | 27793c3baaca0bb4a9255502fd578dd41984bfb776ca1205c4edc863326833f2
+Corpus | eighteenth-skewed-terrace | 1a79f0f49becc7dc09af806fe1965622abf622b3f8e439211145f6f30c283a16
+Corpus | eleventh-clip | e0b4214558247528c51a4b6afdeab6e1df558d2979f1b78218a64df29a6e144e
+Corpus | eleventh-frame | c47a9028dc806081ef0445e000d1709e88256f9038f213ce20d979632f51f3e4
+Corpus | fifteenth-double-window | a66616be1f03edf2224a2ea2a4652de3ab7e791553c2e4678dd89379efabaa54
+Corpus | fifteenth-offset-neck | 591e1a2753baeeb7909bc191d9171f6e188c55691dd962a1d7b1ee940acdca33
+Corpus | fifteenth-stepped-rib | 879a5bf2a7cb31b989877dfed319092aa310cf5a37e014278f8d0872ff3b5420
+Corpus | fifteenth-tilted-collar | 82a3abcf5e4650553fe4b1ecce373a1abdcec822d3109d4468a8158eb6f17665
+Corpus | fifth-cable | 5250538e3ccf2eb612198a69d97ff07ca4c523f6862cf38ab3b5e32c182be394
+Corpus | held-out-rounded | 353eda294da44f8eed154c521c9d3aebbe4a10e551924f2094223f57ff7a6263
+Corpus | held-out-spacer | d73beda8ead63e8f8829efcd1532b767994da1d3e2eeef7c90e472650a5e947e
+Corpus | held-out-teardrop | 1cf27219cfbf3cf51409125e350233bfc700f955491e3152ed7556782516cd6d
+Corpus | held-out-torture | 318c16858d616ff0c5747395aef487b42bc003ab0408e30b37496c385c06c23e
+Corpus | new-diamond | 47749f3e24b6b8940841a47d9c3767a6ed4699359aedc57a0fc43579444258c3
+Corpus | new-disc | 7ac618acc8f57f930140843e81f5f987774c966107e6c371ff2fb3f2d6c8a9dd
+Corpus | new-mount | a906d007f8721b220a091ba457cc70de63ad7a8b652cd192e27fd9ed62692d87
+Corpus | nineteenth-bevelled-rim | 2771916a58ebdfa743d1bdf2637c0a405a17c31bc025037468f34cd585873c1f
+Corpus | nineteenth-flared-bore | f2dc83dd9d1b354d79e5c5a471c4f12ca6ac07c320f0ac3eb32678c6d7241349
+Corpus | reserve-screw | e579aed004dc89a8777cc81f5e86052a84318202e34a4da2e2007e15f1ae7f56
+Corpus | seventeenth-open-sector | 4143b7e7a69c3ae4b9d7e6984cc425b9fca4b59d9f91c08bdec885230a1f61b9
+Corpus | seventeenth-punched-link | eb830a50e67ab207a1a7016986bab9c25dc2746c7633611d17437841b6248753
+Corpus | seventeenth-stepped-bushing | 63ae7b62c5343da24fe2b3e93ce9fb2fd6cb18814f1390c59f2809dd182f02ea
+Corpus | seventeenth-twin-pier-shelf | dbbd4211525dfdbf6489022fe804618dcb3f7b10e5e364c3afcff2688190fdfb
+Corpus | sixteenth-cam-sleeve | 779aefb32aa4b500f0534a2d25b370577e5f2d893897fdf260d0bff16e85b39c
+Corpus | sixteenth-sinuous-rib | 2b6db7134fcf3e9b9d96764d2bfea1c282f236baf7882128b2686e8a8212b954
+Corpus | sixth-clamp | e72d43dcad74d3998d92c11bb05b5306b2b9d9c430f43c34db0347d31ce66ab3
+Corpus | sixth-sample | c42083ba5572a6161efe325b4a2b4b7d030050005647870fe0c40522e8904b75
+Corpus | sixth-tire | 358e773de1392447e2f792b58bccbca9de79fb6664525ae06c63de65f651c9dd
+Corpus | tenth-baseplate | 44200417feb5a39118a0b3c2d65c5e282f4c006127d4bdfd3dd97afce2188227
+Corpus | tenth-rail | d216407ac2f1889f410477fbb7f08c7b48dfc57d478248f7e8f0903b8bd5ea09
+Corpus | tenth-shim | 1f5f75ee4753ee74b0af60062aa2178a3266a09ee8e82005d263f505c904c346
+Corpus | third-enclosure | 175c6c6bf6a554b639730a535e69395391500959ba3d64072b6661aedb7c27fe
+Corpus | third-magnet | 72b9575f82c7415fa562bb14c84de66b3aab0113e97ab556acd95583ac895d01
+Corpus | thirteenth-taper | 4d7563416936878f4a43304396edf56f092074cbc0bf82ae407d37cd3a975205
+Corpus | twelfth-pulley | 838bc447e885a0f9a679945e6c0dac8620f50803a901f10903b8196d63ffa40d
+Corpus | twentieth-blind-pockets | ce13bd961c255acc5365405157d350f66d3e0e704113e111247f9b450041199e
+Corpus | twentieth-port-wedge | b5b072cc06f3ffbb32f07bebe153b825d5c23c97e4f03d262261d840cab15f4b
+Corpus | twentieth-tiered-weir | d1741575eaaf2e4aa0d0f0c7f1383f2e0ad352cf8747e21a47cfa4f8b12aa0b3
+Corpus | twenty-first-leaning-bezel | 2c5bed550f036cfa02d9ae7ffe351721ba52ad0b5d0806b348832612e4050e14
+Corpus | twenty-first-lobed-seal | d33f55e42a9e59a85acba656703b3a4cd4c747f0d60bb49e9c83d41cbdcec03d
+Corpus | twenty-fourth-stair-notch | 724122fe1894813f9b000fa35923181ea23c131c165e0e9957c94fa584afe343
+Corpus | twenty-fourth-tapered-flexure | 8224be043f5adf020df9aedef5205019d07859a853761c9ee2fef32f8b26d396
+Corpus | twenty-second-dogleg-shelf | 204bce82e10ba5d692f7eafeb07182ba28c7ff66dbcac691ad61c3617ff16800
+Corpus | twenty-second-notched-window | 945ba68b655ac036b2ec7be2e65be609e45d61a6164a0527a1761247fe08777b
+Corpus | twenty-third-switchback-roof | fc7f3a6834bf3f9722e4a68f086de81dca6bd8675a54b8a0415d6487c9147c11
+Corpus | twenty-third-terraced-court | d3fe3bdbd3e4408865bec891697486ac59441da7ba621296eb819cb90e495634
+Corpus | unseen-lock | 76c50cd734de4481c13da9903161085a583732978b7b2c697b9476ee1deb6f95
+Stock | benchy | 4b0f4612aceb1000650f922dbe95908393bc6ce3f0067625d5205dd023a25857
+Stock | development-cone | e9756ca6be44329caf6132b3fa8c23f75d73212a0977964d0ad588e0f47ab50d
+Stock | development-cube | e583d8ef5bcf2ace00e077def9fe6bb816c88b617852030af7d0f8b009750ed6
+Stock | development-posts | 82690ff58611bff5948962d06e66c9bc1bcbcb438f3b714ed356d7c2e1b37269
+Stock | development-torus | a7c383597e434e29819fbb2aa1182c84789e0387954a963d6ef9e24bd32721bd
+Stock | eighteenth-offset-slots | ceb8f430115f589284e74219e4cf6e772bc9e192b6364d0f6d9b33b89160ffa2
+Stock | eighteenth-paired-risers | 8149d19f9c45961c635cf0321e6f4ee5c1e8a8fe44ad76e2fa260f16b6d9fc3e
+Stock | eighteenth-skewed-terrace | 5d04dd415e67f19d9663d917f2ba3e3a9c9e80e11c5b94f81904725ad1023aca
+Stock | eleventh-clip | 321e58f24b54220490e7d74fa959bd345d8bd6e2493f25677baab5a06a2cba90
+Stock | eleventh-frame | 070e58bc8f70c0e06bf88124b14a5e60b2b844a0ccb8f98e28fd55148d9520f8
+Stock | fifteenth-double-window | 8d40418209789cd63c6641e60135ff06bf5403526d2b291b770a389a1f57852b
+Stock | fifteenth-offset-neck | 8b8c68de480d5ce12d46f4e6a1c29d37b9d0841df3511e54b71b7b556fe739f2
+Stock | fifteenth-stepped-rib | cddae4e98c433af990d90fe5cbf0df6132794054abe3356e3ef9e106fcd52641
+Stock | fifteenth-tilted-collar | 8317530acc465692b64a32d723f929da36dc65e2c1d45385254467a2068e2e84
+Stock | fifth-cable | df0456f200d5cbda9883a74bb8152ad419c85a12a5e7ab9316077b495b548a2d
+Stock | held-out-rounded | e574916532212e3d27659dc4083decac3cdfcef81ccb92aac8ee62c00d617258
+Stock | held-out-spacer | bc1832c790b7c4f3b51e0f9b3151029b9c3dea8de79c1c52a1c73a34a4ddf7c4
+Stock | held-out-teardrop | ee40db1b1afb6a9368712c2d913f86dc9b63f1cf1b499b27cbac01dc4d925dd1
+Stock | held-out-torture | f7d33a3150208ca1fe7448fc2b39188fe3039a3bc9cb70384e3874924e7957a6
+Stock | new-diamond | fb7250ab5e379ad199681d3d85ddfddec716fc7b44bbe612e67f7bc36d17aa5a
+Stock | new-disc | a2ec538a528d6b72ec194141c40a90b08979c85038dfe2ff850e3c511f51d6b8
+Stock | new-mount | 83d12338e3bbd95f75a6f4e5f37e21a19acc34f5fdaba9b3046636d70e12c454
+Stock | nineteenth-bevelled-rim | 68771b9ee2879d698953e03170722b255f0637cd5cc6f47781d74804b3c34bbc
+Stock | nineteenth-flared-bore | 856c0ccfc9c958e7245cea3fdeac3bba5ca23db23832c0ed3bdf641afc5e78b2
+Stock | reserve-screw | ececba3503b7f8ecb0331313d5dac798c259883aa86a145ac5ce660e39f449b4
+Stock | seventeenth-open-sector | ae3f97d841182e67fd9302f21294d75820fa2a213311ef7b5be106ede2d2816e
+Stock | seventeenth-punched-link | f7869f4d68b8754eea0ba4a853fdf0ea1678612642ccc4709be6d2adfc595835
+Stock | seventeenth-stepped-bushing | 69d5c6a0b0b7f3d734c65844aa86c0d1c6aa8a407abf5bc740c0827caeec96d7
+Stock | seventeenth-twin-pier-shelf | 2f2a6aa0f9f7612fa6178f6072475cffd92bc89f323d2bbf7d2b9a3eded72894
+Stock | sixteenth-cam-sleeve | 51ab07c2c2cbc4475ed51f687b279521fe4966d261421a4890d3426adae8196d
+Stock | sixteenth-sinuous-rib | be0684527d19904ba430c935724c78619fd5d0ee593f0ee6694d0d71ea0f1ff3
+Stock | sixth-clamp | 817509b0c67f03bbc9f44e73f3b15be3adea71b531f3499621a3c33461c7f501
+Stock | sixth-sample | cb16fdbea8fe1661fd282b2a4f783bf7013cca7aee29670eabdf818d68c0c667
+Stock | sixth-tire | ffa30e7a9b39c0054b8abee1f05f105494efb749144e73cfb99e2df17ca4cfe7
+Stock | tenth-baseplate | 80931e52428c897b0bfe30154236ce7c19f47a16329e92d9183a4acf6aaaa54c
+Stock | tenth-rail | 7112886b93481860135576883ece20536fbe95bc95d2a7deb70e1df708dab405
+Stock | tenth-shim | 578735d9277a0a4f20422c4f0fbacad0409ed4df64bac80bdd663a503643445f
+Stock | third-enclosure | fa508c911bf31ba9fe02bd905ed8e485794a0ba8c9ed88246542467f736193ff
+Stock | third-magnet | c0df2802bf7db30887c3d6738bdd48c3cbdb922ac86c5dc7f1c14a2cfd0c1bff
+Stock | thirteenth-taper | f05a96050083a3df7847c7abed1b7c70cb8674e52061d8189a8801a6012dea87
+Stock | twelfth-pulley | de7f02154f82c6ee5dd966fe5c722ea0a6fa3cd863990f8d36f5fad919d4c45d
+Stock | twentieth-blind-pockets | 4c5a09e31f0d2d546580c365f73c2fb0597083244cd02668087cc211d1f5236e
+Stock | twentieth-port-wedge | a1161dde21f104f6e6c0865c00aa8b213bd6c0b3bdba330dc2eaab6ac5658e18
+Stock | twentieth-tiered-weir | 561fa298caa3c3993f05bbe066b6e556bc0327cfd3072b3269f57d7ffbc72645
+Stock | twenty-first-leaning-bezel | 25c8f1850f9115b42ee77c488710a050de090d6805a5d3f527e937ec4059dded
+Stock | twenty-first-lobed-seal | d6c66cf38c958b382e16880acb64cef3e5b1b02a420130135a212575a2b42aed
+Stock | twenty-fourth-stair-notch | 51ac5716120fa1304666d2fd75e95f6909459a4af25ca8054807eb4ef58012d4
+Stock | twenty-fourth-tapered-flexure | 2f9eefc5363c9a62a4edcc2b003d2c0625d9c457b5a222c75869ca34ae7588eb
+Stock | twenty-second-dogleg-shelf | 8cd9c64959c5e639ef975eaa1ed9356bd280a249bc3836af973f7c67df05670f
+Stock | twenty-second-notched-window | a73bcf5aa4e981b69152f400f08876eb4ff2fb44793276589ea31326576d68fd
+Stock | twenty-third-switchback-roof | 2a947c424d4b47e38d973ffc6565592cb384684eac7cc6d89d3e94b80ebdc7cf
+Stock | twenty-third-terraced-court | 626baa0e2a299657e2e285b2f117255e65ee888c6c95461fcfe941ef65b408e0
+Stock | unseen-lock | 44e45c06942c21c236eb927d8d0f49adb3eb9a04d1a1b5065cb0d6312b04b479

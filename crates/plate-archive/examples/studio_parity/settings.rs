@@ -12,11 +12,16 @@
 //! Anything else fails, also one refusal less, a print that Studio refuses, a preset that we do not
 //! offer, an option or an imported setting without an edit, and an edit that changes nothing in
 //! Studio's listings.
+//!
+//! The reference program has patches and is built again from time to time. So that it cannot leave
+//! Bambu Studio together with our program, `references.txt` has the digests of what it wrote for
+//! the public parts.
 use super::{Result, executable, mesh, read, registry};
 use mesh::Plate;
 use plate_archive::{Preview, slice_preview};
 use profiles::{BedSurface, Id, Job, JobOverrides, OptionKey, Registry, Resolved};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use slicer::replay::Severity;
 use slicer::{HopStrategy, Overrides, Slicer};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -36,6 +41,13 @@ const STOCK: &str = "Stock";
 const EDITS: &str = include_str!("settings.txt");
 const REFUSALS: &str = include_str!("refused.txt");
 const EXPORTS: &str = include_str!("exports.txt");
+const REFERENCES: &str = include_str!("references.txt");
+/// The parts of the corpus that others published. Those that we made are in the directory `models`.
+const MODELS: &str = include_str!("models.txt");
+/// Where the digests come from. A C library with other sines could change the last digit of a line.
+const REFERENCES_ARE_FROM_HERE: bool = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+/// The one public part where that shows, so that the reference recorded on a Mac is another one.
+const OTHER_SINE: &str = "held-out-spacer";
 /// Options that Studio does not have, or that keep our own algorithms: see "Not ported" in
 /// `docs/studio-ledger.md`. All other ones need an edit in `settings.txt`.
 const OWN: [&str; 23] = [
@@ -494,13 +506,47 @@ fn refusals() -> BTreeMap<&'static str, &'static str> {
     lines(REFUSALS).filter_map(|line| line.split_once('|')).map(|(a, b)| (a.trim(), b.trim())).collect()
 }
 
-/// What the X1C export says to a setting and a part. It has no file for a setting that is not there.
-fn exports<'a>() -> BTreeMap<[&'a str; 2], &'a str> {
+/// Something for each setting and part.
+type Table<'a> = BTreeMap<[&'a str; 2], &'a str>;
+
+fn table<'a>(text: &'static str) -> Table<'a> {
     let columns = |line: &'static str| {
         let mut columns = line.splitn(3, '|').map(str::trim);
         Some(([columns.next()?, columns.next()?], columns.next()?))
     };
-    lines(EXPORTS).filter_map(columns).collect()
+    lines(text).filter_map(columns).collect()
+}
+
+/// Saves a table with the comments at the beginning of the one that it replaces.
+fn save(path: &Path, old: &str, table: &Table) -> Result<()> {
+    let comments = old.lines().take_while(|line| line.starts_with('#'));
+    let mut text: String = comments.map(|line| format!("{line}\n")).collect();
+    text.extend(table.iter().map(|([setting, part], value)| format!("{setting} | {part} | {value}\n")));
+    fs::write(path, text).map_err(|e| e.to_string())
+}
+
+/// What the X1C export says to a setting and a part. It has no file for a setting that is not there.
+fn exports<'a>() -> Table<'a> {
+    table(EXPORTS)
+}
+
+/// The SHA-256 of the executable block of a listing.
+fn digest(listing: &str) -> Result<String> {
+    let digest = Sha256::digest(executable(listing)?);
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Whether a recorded reference of the corpus is not what `references.txt` has for the part.
+pub fn is_another_reference(part: &str, listing: &str) -> Result<bool> {
+    let known = table(REFERENCES).get(&[CORPUS, part]).copied().filter(|_| part != OTHER_SINE);
+    Ok(known.is_some() && known != Some(&digest(listing)?))
+}
+
+/// Whether anyone can get the part with `scripts/fetch-corpus.sh`.
+fn is_public(part: &str) -> bool {
+    let models = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/studio_parity/models");
+    let published = lines(MODELS).any(|line| line.split_whitespace().next() == Some(part));
+    published || models.join(part).with_extension("stl").exists()
 }
 
 /// All options of a job, as `settings.txt` names them.
@@ -524,6 +570,8 @@ struct Outcome {
     export: Option<String>,
     /// Whether Studio's listing is another one than without the edit.
     changed: bool,
+    /// That of Studio's listing.
+    digest: Option<String>,
 }
 
 impl Outcome {
@@ -557,7 +605,7 @@ pub struct Sweep<'a> {
     pub refused: Option<usize>,
     /// Do not quote G-code.
     pub private: bool,
-    /// Where to save the listings that differ, and what the export says.
+    /// Where to save the listings that differ, what the export says and the digests of the references.
     pub write: Option<&'a Path>,
 }
 
@@ -885,7 +933,7 @@ impl Sweep<'_> {
                     self.studio(&vendor, &bases, variation, (p, bed), &out).map(|(theirs, changed)| {
                         let outcome = self.compare(&registry, variation, bed, &theirs, &out);
                         let outcome = outcome.unwrap_or_else(|e| Outcome::problem(format!("failed: {e}")));
-                        Outcome { changed, ..outcome }
+                        Outcome { changed, digest: digest(&theirs).ok(), ..outcome }
                     });
                 let outcome = outcome.unwrap_or_else(Outcome::problem);
                 results.lock().unwrap().insert((v, p), outcome);
@@ -975,7 +1023,45 @@ impl Sweep<'_> {
             wrong += 1;
         }
         let exports = self.exports(variations, beds, results)?;
-        Ok(wrong == 0 && equal > 0 && exports)
+        let references = self.references(variations, beds, results)?;
+        Ok(wrong == 0 && equal > 0 && exports && references)
+    }
+
+    /// Whether the reference program still writes what `references.txt` has for the public parts.
+    fn references(
+        &self,
+        variations: &[Variation],
+        beds: &[Bed],
+        results: &BTreeMap<(usize, usize), Outcome>,
+    ) -> Result<bool> {
+        if self.explore || self.plates.is_some() || !REFERENCES_ARE_FROM_HERE {
+            return Ok(true);
+        }
+        let (mut table, mut checked, mut other) = (table(REFERENCES), 0, Vec::new());
+        for ((v, p), outcome) in results {
+            let key @ [setting, part] = [variations[*v].name.as_str(), beds[*p].name.as_str()];
+            // Without a listing it has failed already.
+            let Some(digest) = &outcome.digest else { continue };
+            if ![STOCK, CORPUS].contains(&setting) || !is_public(part) {
+                continue;
+            }
+            checked += 1;
+            if table.insert(key, digest) != Some(digest) {
+                other.push(format!("{setting} | {part} | {digest}"));
+            }
+        }
+        if checked > 0 {
+            println!("{} of {checked} listings of Bambu Studio are those of references.txt", checked - other.len());
+        }
+        if !other.is_empty() {
+            println!("The program for the comparison has changed what it writes, or this file is not complete.");
+            println!("If it still is Bambu Studio, as that file says, these are its new lines:");
+            other.iter().for_each(|line| println!("{line}"));
+        }
+        if let Some(dir) = self.write {
+            save(&dir.join("references.txt"), REFERENCES, &table)?;
+        }
+        Ok(other.is_empty())
     }
 
     /// Whether the X1C export makes of each print what `exports.txt` says.
@@ -1014,15 +1100,7 @@ impl Sweep<'_> {
             }
         }
         if let Some(dir) = self.write {
-            let mut text: String = EXPORTS
-                .lines()
-                .take_while(|line| line.starts_with('#'))
-                .map(|line| format!("{line}\n"))
-                .collect();
-            text.extend(
-                table.iter().map(|([setting, part], export)| format!("{setting} | {part} | {export}\n")),
-            );
-            fs::write(dir.join("exports.txt"), text).map_err(|e| e.to_string())?;
+            save(&dir.join("exports.txt"), EXPORTS, &table)?;
         }
         Ok(same)
     }

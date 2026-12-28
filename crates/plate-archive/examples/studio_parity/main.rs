@@ -9,7 +9,8 @@
 //!
 //! `CORPUS/cases/NAME` has the model `part.stl` and Studio's listing `reference.gcode`. Their
 //! digests are in `docs/studio-corpus.sha256`. With `--write` both executable parts are saved
-//! as `NAME.ours` and `NAME.studio`, for `diff`. Fails if a case differs.
+//! as `NAME.ours` and `NAME.studio`, for `diff`. Fails if a case differs, or if the listing of a
+//! public part is another one than `studio-defined` writes on Linux: `references.txt` has its digest.
 //!
 //! With `--architecture` it checks what the graph of stages promises instead: see
 //! `architecture.rs`. With `--settings` it compares other presets and settings with what
@@ -205,10 +206,11 @@ fn compare(resolved: &Resolved, case: &Path, write: Option<&Path>) -> Result<Opt
     if checks.errors() != 0 {
         return Err(format!("{} replay errors, first {:?}", checks.errors(), checks.issues.first()));
     }
-    if ours == theirs {
-        return Ok(None);
+    if ours != theirs {
+        return Ok(Some(difference(ours, theirs, true)));
     }
-    Ok(Some(difference(ours, theirs, true)))
+    let other = settings::is_another_reference(name, &reference)?;
+    Ok(other.then(|| "the reference is not the listing of references.txt".into()))
 }
 
 /// What another process compares with its own result.
