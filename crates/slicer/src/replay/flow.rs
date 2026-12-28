@@ -168,7 +168,7 @@ impl Stage for Audit {
         let (paths, fits) = &**geometry;
         let mut sections = crate::fitted::Sections::new(fits);
         let mut audit = FlowAudit::default();
-        if listing.blocked || paths.moves.is_empty() {
+        if listing.blocked() || paths.moves.is_empty() {
             return Ok(audit);
         }
         let exact_paths = matches!(**fits, Some(crate::fitted::Fits::Exact(_)));

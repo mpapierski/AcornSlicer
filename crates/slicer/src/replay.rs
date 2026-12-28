@@ -296,7 +296,7 @@ impl Checks {
 
 // Quantize only at the emitter's precision for comparison. UI inspection
 // replays at full precision from the nearest cached entry state.
-#[derive(Hash)]
+#[derive(Clone, Copy, Hash)]
 enum SampleKind {
     /// Does not move anything.
     Comment,
@@ -314,7 +314,7 @@ enum SampleKind {
         clockwise: bool,
     },
 }
-#[derive(Hash)]
+#[derive(Clone, Copy, Hash)]
 struct Sample {
     kind: SampleKind,
     xyz_nm: Option<[i64; 3]>,
@@ -1281,8 +1281,12 @@ impl Plan {
             .map_items(Parse);
         let replay = parse.scan_items(State::new(dialect), Replay, |block| block.after);
         let listing = self.gcode.zip(&replay);
-        let resolution = self.planning.wall_resolution.max_deviation_um;
-        let body = listing.zip(&self.print).derive("Body replay", move |input| body::expand(input, resolution));
+        let resolution_um = self.planning.wall_resolution.max_deviation_um;
+        let unrolled = listing.zip(&self.print).then(body::Unroll::new(resolution_um));
+        self.reads.bind(&unrolled.node, [crate::OptionKey::WallResolution]);
+        let body = unrolled
+            .zip(&replay)
+            .derive("Blocks of the body", |(unrolled, blocks)| body::Body::new(unrolled, blocks));
         let flow = self
             .flow_geometry
             .zip(&body)

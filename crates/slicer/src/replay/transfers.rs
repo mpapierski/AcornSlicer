@@ -73,7 +73,7 @@ impl Stage for Audit {
         let (body, plan) = &**data;
         let (choices, routes) = &**routes;
         let mut audit = TransferAudit::default();
-        if body.blocked {
+        if body.blocked() {
             return Ok(audit);
         }
         let mut errors = Checks::default();
@@ -84,7 +84,7 @@ impl Stage for Audit {
             errors.note(0, Severity::Error, "Transfers do not fill the gaps of the plan");
         }
         let mut count = 0;
-        let mut pending: Vec<(usize, &Sample)> = vec![];
+        let mut pending: Vec<(usize, Sample)> = vec![];
         let mut last = None;
         let mut line = 0;
         for action in body.actions() {
@@ -108,7 +108,7 @@ impl Stage for Audit {
                 continue;
             }
             // Only the order of the commands says what these are for.
-            let moves = |pending: &[(usize, &Sample)]| {
+            let moves = |pending: &[(usize, Sample)]| {
                 pending.iter().any(|(_, s)| !self.native || !matches!(s.kind, SampleKind::Still))
             };
             let index = count;
@@ -816,7 +816,7 @@ struct ObservedGap<'a> {
     k: usize,
     start: [i64; 3],
     line: usize,
-    motion: &'a [(usize, &'a Sample)],
+    motion: &'a [(usize, Sample)],
 }
 impl Audit {
     fn check_gap(

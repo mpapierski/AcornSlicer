@@ -36,13 +36,16 @@ fn areas_are_drawn_by_stages_of_their_layers() {
         let [ran, reused] = runs(&first, name);
         assert!(ran > 0 && ran + reused == layers, "{name}: {ran} and {reused} of {layers}");
     }
+    assert_eq!(runs(&first, "Body replay"), [1, 0]);
     // What does not change an area does not draw it again.
     let slower = slice(&engine, &plate, |p| p.machine.speed.infill_mm_s = slicer::Speed::new(100));
     for name in DRAWN {
         assert_eq!(runs(&slower, name), [0, layers], "{name}");
     }
+    assert_eq!(runs(&slower, "Body replay"), [1, 0]);
     let undone = slice(&engine, &plate, |_| {});
     for name in DRAWN {
         assert_eq!(runs(&undone, name), [0, layers], "{name}");
     }
+    assert_eq!(runs(&undone, "Body replay"), [0, 1]);
 }
