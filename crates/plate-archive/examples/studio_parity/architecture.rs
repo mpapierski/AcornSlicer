@@ -58,7 +58,7 @@ type Edit = (OptionKey, f32);
 type Switch = fn(&mut PrintOptions);
 
 /// Settings and what they are multiplied by, or their new value if they are zero.
-const EDITS: [Edit; 24] = [
+const EDITS: [Edit; 27] = [
     (OptionKey::WallSpeed, 0.75),
     (OptionKey::InnerWallSpeed, 0.75),
     (OptionKey::SmallLoopRadius, 8.),
@@ -83,6 +83,9 @@ const EDITS: [Edit; 24] = [
     (OptionKey::TopAreaThreshold, 0.75),
     (OptionKey::GapFilter, 1.),
     (OptionKey::InfillOverlap, 1.4),
+    (OptionKey::BridgeAngle, 30.),
+    (OptionKey::BridgeFlow, 0.9),
+    (OptionKey::ThickBridges, 1.),
 ];
 
 const STANDARD: &str = "Standard";
@@ -97,7 +100,7 @@ const SWITCHES: [(&str, Switch); 5] = [
 ];
 
 /// Configurations to start from, as edits of the standard one.
-const STARTS: [(&str, &[Edit], Switch); 19] = [
+const STARTS: [(&str, &[Edit], Switch); 20] = [
     (STANDARD, &[], |_| {}),
     ("No infill", &[(OptionKey::Infill, 0.)], |_| {}),
     ("Gyroids", &[(OptionKey::SparsePattern, 2.)], |_| {}),
@@ -122,6 +125,11 @@ const STARTS: [(&str, &[Edit], Switch); 19] = [
         o.planning.vertical_shell = VerticalShell::Partial;
         o.planning.detect_floating_vertical_shell = false;
     }),
+    (
+        "Thick bridges",
+        &[(OptionKey::ThickBridges, 1.), (OptionKey::BridgeFlow, 0.9), (OptionKey::BridgeAngle, 30.)],
+        |_| {},
+    ),
 ];
 
 /// These options with those of one of `STARTS`.
