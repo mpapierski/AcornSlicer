@@ -1988,7 +1988,9 @@ and first-layer settings. Empty visits produce no machine events.
 **Thermal** consumes only the first-layer flags and temperature targets.
 **Layer times** reduces the move stream once, including filament-only moves.
 With the **Studio** path order it has only the time after the slowdown, and
-Studio's cooling decides on the fan, as **Part fan** shows. Otherwise
+Studio's cooling decides on the fan, as **Part fan** shows. A layer that takes longer
+than the fan threshold gets the minimum there, also if the threshold is zero. So the
+built-in materials have the same minimum and maximum. Otherwise
 **Cooling** uses the nominal time to interpolate between maximum fan at the
 minimum layer time and minimum fan at the fan threshold. A zero threshold
 selects a constant maximum. The initial layer count and fan percentage take
