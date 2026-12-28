@@ -532,6 +532,8 @@ struct StudioApproach {
     travel_mm_s: Speed,
     /// Whether it wipes, retracts or lifts at the end.
     departs: bool,
+    /// Whether the printer looks at the first layer.
+    scans: bool,
     /// Paths that start higher are not on the bed.
     first_um: u32,
 }
@@ -630,10 +632,10 @@ impl Check {
         (rounded, feed)
     }
 
-    /// Whether Studio prints nothing on the bed. It does then what comes before the second layer
-    /// already on the way to the first path.
-    fn starts_above_bed(&self, to: Position) -> bool {
-        self.studio.as_ref().is_some_and(|studio| to[2] > i64::from(studio.first_um))
+    /// Whether Studio pulls the filament for the scan of the first layer on the way to the first
+    /// path. If it prints nothing on the bed, all that comes before the second layer is there.
+    fn scans_before(&self, to: Position) -> bool {
+        self.studio.as_ref().is_some_and(|studio| studio.scans && to[2] > i64::from(studio.first_um))
     }
 
     // Check axis words as well as endpoints. A diagonal move straight to the
@@ -683,7 +685,7 @@ impl Check {
         let filament = |nm, mm_s, moves| {
             (retract != 0 && moves).then_some(([None; 3], Some(nm), Speed::new(mm_s)))
         };
-        let scans = self.firmware.scan_first_layer && self.starts_above_bed(to);
+        let scans = self.scans_before(to);
         let vertical = |z| ([None, None, Some(z)], None, z_mm_s);
         // Studio does not descend to where it is.
         let there = self.studio.is_some() && late.is_none() && before == Some(z);
@@ -1292,7 +1294,7 @@ impl Plan {
             .zip(&body)
             .zip(&self.overhangs)
             .then(flow::Audit::new(&self.planning, self.studio.is_some(), &self.branches));
-        use crate::OptionKey::*;
+        use crate::{OptionKey::*, Switch};
         let travel = self.transfer_policy.as_ref().map(|t| {
             let native = t.grounds.is_some();
             let starts = if native {
@@ -1324,7 +1326,7 @@ impl Plan {
             if self.planning.hop.height_um > 0 {
                 keys.extend([HopAbove, HopBelow]);
             }
-            if t.wipes.is_some() || native {
+            if t.wipes.is_some() {
                 keys.extend([WipeDistance, BeforeWipe]);
             }
             if native && self.planning.reduce_infill_retraction {
@@ -1347,7 +1349,7 @@ impl Plan {
         });
         let mut flow_inputs = vec![
             Diameter, Multiplier, MaxFlow, MaxX, MaxY, MaxZ, OverhangWallSpeed, RetractDistance,
-            WipeDistance,
+            WipeDistance, BeforeWipe,
         ];
         let slowdown = self.planning.machine.speed.overhang_wall_mm_s.is_some();
         if slowdown || self.studio.is_some() {
@@ -1429,9 +1431,10 @@ impl Plan {
                         travel_mm_s: self.planning.machine.speed.travel_mm_s,
                         departs: retraction.distance_um > 0 || wipe.enabled && wipe.distance_um > 0,
                         first_um: self.heights.first_um,
+                        scans: self.planning.scans_first_layer(),
                     }
                 }),
-                firmware,
+                firmware: firmware.of_paths(),
                 max_flow_milli: self.planning.machine.speed.max_flow_milli,
                 approach: self.composition.as_ref().map(|_| Approach::from(&self.planning)),
                 has_acceleration: controller.is_some(),
@@ -1446,6 +1449,21 @@ impl Plan {
         self.reads.bind(&check.node, keys);
         if self.composition.is_some() {
             self.reads.also(&check.node, &Approach::KEYS);
+        }
+        // What they read without a number.
+        use Switch::{FirstLayerScan, InfillRetraction, LayerRetraction, LiftStrategy, Wipe};
+        let lift: &[_] = if self.planning.hop.height_um > 0 { &[LiftStrategy] } else { &[] };
+        self.reads.switches(&flow.node, &[Wipe]);
+        if let Some(travel) = &travel {
+            let own = match &self.studio {
+                Some(_) => vec![LayerRetraction, InfillRetraction],
+                None => [&[LayerRetraction, Wipe], lift].concat(),
+            };
+            self.reads.switches(&travel.node, &own);
+        }
+        if written.is_some() {
+            let own = [&[LayerRetraction, Wipe, FirstLayerScan], lift].concat();
+            self.reads.switches(&check.node, &own);
         }
         self.replay = Some(ReplayPlan {
             blocks,

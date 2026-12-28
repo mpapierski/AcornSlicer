@@ -4,8 +4,8 @@ use super::inside::{Fault, Ground};
 use super::{Checks, Issue, Sample, SampleKind, Severity, body::Body};
 use crate::native::{Grounds, Start, one_by_one};
 use crate::{
-    DepositPlan, Gap, HopSettings, LiftKind, Placement, Planning, Position, RetractionDecision,
-    RetractionSettings, TransferPlan, WipeSettings, machine::xy_um,
+    DepositPlan, Gap, HopSettings, HopStrategy, LiftKind, Placement, Planning, Position,
+    RetractionDecision, RetractionSettings, TransferPlan, WipeSettings, machine::xy_um,
 };
 use pipeline::{Artifact, LayerId, Result, Stage};
 use studio::extrusion::Role;
@@ -29,7 +29,8 @@ pub(super) struct Audit {
     retract: RetractionSettings,
     hop: HopSettings,
     wipe: Option<WipeSettings>,
-    /// Studio's own moves are not derived again, but have to be safe.
+    /// Studio's own moves are not derived again, but have to be safe. For that the strategy of
+    /// lifts and the wipe make no difference, so that the settings above are without them.
     native: bool,
     /// With `reduce_infill_retraction`: how close to walls the nozzle does not go far without a
     /// retraction, in micrometres.
@@ -42,6 +43,7 @@ pub(super) struct Audit {
 impl Audit {
     pub(super) fn new(p: &Planning, native: bool, objects: usize, bed_um: Option<[i64; 2]>) -> Self {
         let [x, y] = p.job.firmware.origin_um;
+        let hop = p.hop.effective();
         let high = |[w, d]: [i64; 2]| [x + w, y + d, p.profile.build_height_um.into()];
         Self {
             native,
@@ -49,8 +51,8 @@ impl Audit {
             one_by_one: one_by_one(p.sequence, objects),
             departure: bed_um.map(|bed| [[x, y, 0], high(bed)]),
             retract: p.machine.retraction,
-            hop: p.hop.effective(),
-            wipe: p.coordinated_wipe().then_some(p.wipe),
+            hop: if native { HopSettings { strategy: HopStrategy::default(), ..hop } } else { hop },
+            wipe: (!native && p.coordinated_wipe()).then_some(p.wipe),
         }
     }
 }
@@ -1037,7 +1039,6 @@ impl Audit {
             );
         }
         if t.kind != LiftKind::Direct {
-            use crate::HopStrategy;
             // A vertical lift is the safe fallback if a spiral leaves the bed.
             let permitted = match self.hop.strategy {
                 HopStrategy::Normal => t.kind == LiftKind::Normal,

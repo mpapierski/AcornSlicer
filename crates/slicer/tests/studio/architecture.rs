@@ -647,6 +647,52 @@ fn an_edit_of_any_switch_equals_a_cold_slice() {
     }
 }
 
+/// The checks and the listing get the same from the stages before them after most of these edits,
+/// so that only their own keys can make them run again.
+#[test]
+fn an_edit_of_a_print_of_one_layer_equals_a_cold_slice() {
+    let mut plate = Plate::new([256.; 2]);
+    let id = plate.add("low", Mesh::cuboid([0.; 3], [10., 10., 0.2])).unwrap();
+    plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[120.; 2]);
+    let with = |mut start: PrintOptions, key: OptionKey, value| {
+        assert_ne!(key.get(&start), value, "{key:?}");
+        key.set(&mut start, value);
+        start
+    };
+    let starts = [
+        ("standard", options()),
+        ("no walls", with(options(), OptionKey::Walls, 0.)),
+        ("no retraction", with(options(), OptionKey::RetractDistance, 0.)),
+        ("no walls, our path order", with(shorter(), OptionKey::Walls, 0.)),
+    ];
+    for (from, start) in starts {
+        let native = start.planning.routing == Routing::Studio;
+        let check = |edited: PrintOptions, edit: Named, name: String| {
+            let what = format!("{from}: {name}");
+            // Another edit can give a stage the same key.
+            let engine = Slicer::default();
+            let [first, warm] = [start, edited].map(|o| slice_with_any(&engine, &plate, &o));
+            assert!([&first, &warm].iter().all(|r| r.plan.studio.is_some() == native), "{what}");
+            assert_same(&warm, &slice_with_any(&Slicer::default(), &plate, &edited), &what);
+            for mut stages in [needless(&first, &warm, edit), undeclared(&first, &warm, edit)] {
+                // Not all stages of our older algorithms name their switches.
+                let ours = ["Check flow", "Check moves", "Check travel", "G-code", "Validation"];
+                stages.retain(|stage| native || ours.contains(stage));
+                assert_eq!(stages, BTreeSet::new(), "{what}");
+            }
+        };
+        for (switch, edit) in SWITCHES {
+            let mut edited = start;
+            edit(&mut edited);
+            check(edited, switch.into(), format!("{switch:?}"));
+        }
+        // No filament is left for the wipe, and no slowdown asks where walls have contact.
+        for (key, value) in [(OptionKey::BeforeWipe, 100.), (OptionKey::OverhangWallSpeed, 0.)] {
+            check(with(start, key, value), key.into(), format!("{key:?}"));
+        }
+    }
+}
+
 /// A stage of Studio's algorithms that ran because of a switch has another text than before.
 #[test]
 fn texts_of_stages_name_the_switches_in_their_keys() {

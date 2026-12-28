@@ -958,6 +958,7 @@ impl Slicer {
     ) -> Plan {
         // The wall speed policy consumes the same local contact observations
         // as validation. Build these only once, also for custom profiles.
+        let checks_support = planning.support_check.is_some();
         if planning.machine.speed.overhang_wall_mm_s.is_some() {
             planning.support_check.get_or_insert_default();
         }
@@ -2630,6 +2631,9 @@ impl Slicer {
         let outlines = validation::clearance::outlines(models);
         let validation = print.zip(&landings).zip(&support.zip(&outlines)).then(validate);
         let mut bed = vec![BedWidth, BedDepth, BuildHeight, ParkLift];
+        if !checks_support {
+            bed.push(OverhangWallSpeed);
+        }
         if planning.sequence == planning::Sequence::ByObject {
             bed.extend([HeadRadius, GantryHeight]);
         }

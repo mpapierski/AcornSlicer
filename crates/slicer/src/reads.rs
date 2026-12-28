@@ -50,10 +50,12 @@ impl Reads {
             inputs.numeric.extend(new);
         }
     }
-    /// The settings without a number that a stage reads, after its numbers.
+    /// The settings without a number that a stage reads, after its numbers. Later calls add to it.
     pub fn switches(&mut self, node: &Node, switches: &[Switch]) {
         for inputs in self.inputs.entry(node.id).or_default() {
-            inputs.switches = switches.to_vec();
+            let new = switches.iter().filter(|switch| !inputs.switches.contains(switch));
+            let new: Vec<_> = new.copied().collect();
+            inputs.switches.extend(new);
         }
     }
     pub fn deposition(
