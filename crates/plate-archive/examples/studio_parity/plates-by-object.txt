@@ -1,5 +1,6 @@
-# Plates whose objects can be printed one after another, each with two to four parts of the models
-# next to this file. Made by scripts/random-studio-plates.py --by-object. Lines as in plates.txt.
+# Plates whose objects can be printed one after another, each with two to four public parts of the
+# corpus. Lines as in plates.txt. In the first twelve they are 84 mm apart in X or Y and not very
+# high, so that our own check of the head and the rods finds nothing either.
 
 fifteenth-double-window@65.96293,159.31444 seventeenth-punched-link@234.44456,67.59711
 twentieth-port-wedge@172.0734,172.0166 fifteenth-offset-neck@40.8,193.5
@@ -13,3 +14,20 @@ nineteenth-flared-bore@114,137 fifteenth-tilted-collar@228.57,104.83
 eighteenth-paired-risers@210.73,75.15 twentieth-blind-pockets@70.1,68.0 fifteenth-stepped-rib@62.224,186.004 fifteenth-offset-neck@197,216
 twentieth-port-wedge@132.5696,126.3473 sixteenth-cam-sleeve@206,235
 twentieth-port-wedge@106.78,93.61 twenty-second-dogleg-shelf@223.4262,91.6941 nineteenth-bevelled-rim@104.6906,226.8947
+
+# As near and as high as Studio's rule for the X1 Carbon allows, made by
+# scripts/random-studio-plates.py --by-object: flat parts beside each other, parts that are far enough
+# apart only along a diagonal, and parts that are higher than the rods.
+
+twenty-first-lobed-seal@176.293,88.482 twenty-second-dogleg-shelf@187.039,109.044 twenty-second-dogleg-shelf@130.162,73.899 twenty-second-notched-window@202.571,83.403
+sixteenth-sinuous-rib@119.677,150.879 twenty-first-lobed-seal@119.751,109.291
+held-out-rounded@-7.836,21.712 nineteenth-flared-bore@221.920,137.607 fifth-cable@174.065,221.068 twenty-fourth-tapered-flexure@82.836,51.208
+seventeenth-punched-link@220.334,121.196 new-disc@112.593,29.568
+twenty-first-lobed-seal@201.429,52.367 seventeenth-punched-link@190.112,85.933
+twenty-second-dogleg-shelf@183.783,85.051 new-disc@78.370,1.476 twenty-second-dogleg-shelf@213.473,49.242 new-disc@21.199,-58.096
+twenty-third-terraced-court@143.914,71.062 reserve-screw@218.908,203.395
+unseen-lock@60.008,114.329 sixth-clamp@165.657,76.828
+eleventh-frame@156.980,87.256 reserve-screw@99.960,215.203
+sixteenth-sinuous-rib@145.987,109.666 eleventh-frame@36.731,220.036 development-torus@220.976,207.741
+reserve-screw@70.331,108.600 development-posts@169.735,219.216
+twenty-first-lobed-seal@183.144,127.679 twenty-second-notched-window@174.682,166.479
