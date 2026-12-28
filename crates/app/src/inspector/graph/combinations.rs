@@ -517,6 +517,28 @@ fn switches_have_a_value_and_a_source() {
     assert!(travels.iter().any(|line| line.starts_with("Reduce infill retraction")), "{travels:?}");
 }
 
+#[test]
+fn the_print_sequence_has_a_source_if_there_are_several_objects() {
+    let (engine, mut plate) = (slicer::Slicer::default(), bench());
+    let registry = profiles::Registry::native();
+    let mut job = registry.initial_job();
+    let profile = registry.resolve(&job).unwrap();
+    let sources = |r: &Report, card, job: &_| -> Vec<String> {
+        let all = setting_sources(card, &r.plan.branches[0], 1, job, &profile, r);
+        all.into_iter().filter(|line| line.starts_with("Print sequence")).collect()
+    };
+    let alone = slice(&engine, &plate, &standard(), &Local::new());
+    // Studio prints it by layer, whatever the setting says.
+    assert_eq!(sources(&alone, StudioOrder, &job), [""; 0]);
+    plate.duplicate(plate.objects()[0].id).unwrap();
+    let r = slice(&engine, &plate, &standard(), &Local::new());
+    for card in [StudioOrder, Schedule, Validation] {
+        assert_eq!(sources(&r, card, &job), [format!("Print sequence by layer · {}", job.process.name)]);
+    }
+    job.overrides.sequence = Some(slicer::Sequence::ByLayer);
+    assert_eq!(sources(&r, StudioOrder, &job), ["Print sequence by layer · Job override"]);
+}
+
 /// Four sides and a point, whose highest layers are too small for a wall.
 fn pyramid(height: f32) -> mesh::Mesh {
     let half = 0.56 * height;

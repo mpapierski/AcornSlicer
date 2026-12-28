@@ -613,6 +613,7 @@ const SWITCHES: [(Switch, Edit); Switch::ALL.len()] = [
     (Switch::VerticalShells, |o| o.planning.vertical_shell = VerticalShell::Partial),
     (Switch::FloatingShells, |o| o.planning.detect_floating_vertical_shell = false),
     (Switch::NarrowFill, |o| o.planning.detect_narrow_internal_solid_infill = false),
+    (Switch::PrintSequence, |o| o.planning.sequence = Sequence::ByObject),
     (Switch::LoopDirection, |o| o.planning.loop_direction = slicer::LoopDirection::Clockwise),
     (Switch::SmoothSpeeds, |o| o.planning.machine.speed.smooth_coefficient_milli = 0),
     (Switch::LayerRetraction, |o| o.planning.machine.retraction.on_layer_change = false),
@@ -659,7 +660,8 @@ fn texts_of_stages_name_the_switches_in_their_keys() {
         ("Fill groups", &[Switch::NarrowFill]),
         ("Fills", &[Switch::FloatingShells]),
         ("Print order", &[
-            Switch::LoopDirection, Switch::SmoothSpeeds, Switch::LayerRetraction, Switch::Wipe,
+            Switch::PrintSequence, Switch::LoopDirection, Switch::SmoothSpeeds, Switch::LayerRetraction,
+            Switch::Wipe,
         ]),
         ("Travel moves", &[
             Switch::LayerRetraction, Switch::InfillRetraction, Switch::LiftStrategy, Switch::Wipe,

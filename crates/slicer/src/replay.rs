@@ -1334,6 +1334,9 @@ impl Plan {
                 keys.extend([BedWidth, BedDepth, BuildHeight]);
             }
             self.reads.bind(&check.node, keys);
+            if self.branches.len() > 1 {
+                self.reads.switches(&check.node, &[crate::Switch::PrintSequence]);
+            }
             check
         });
         let travel_check = travel.clone().unwrap_or_else(|| {

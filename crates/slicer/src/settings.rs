@@ -734,6 +734,7 @@ pub enum Switch {
     VerticalShells,
     FloatingShells,
     NarrowFill,
+    PrintSequence,
     LoopDirection,
     SmoothSpeeds,
     LayerRetraction,
@@ -752,10 +753,11 @@ pub(crate) const fn on(value: bool) -> &'static str {
 }
 
 impl Switch {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::VerticalShells,
         Self::FloatingShells,
         Self::NarrowFill,
+        Self::PrintSequence,
         Self::LoopDirection,
         Self::SmoothSpeeds,
         Self::LayerRetraction,
@@ -774,6 +776,7 @@ impl Switch {
             Self::VerticalShells => "Vertical shell",
             Self::FloatingShells => "Floating detection",
             Self::NarrowFill => "Narrow fill",
+            Self::PrintSequence => "Print sequence",
             Self::LoopDirection => "Loop direction",
             Self::SmoothSpeeds => "Smooth speeds",
             Self::LayerRetraction => "Layer retraction",
@@ -795,6 +798,11 @@ impl Switch {
             Self::VerticalShells => p.vertical_shell.as_str().into(),
             Self::FloatingShells => on(p.detect_floating_vertical_shell).into(),
             Self::NarrowFill => on(p.detect_narrow_internal_solid_infill).into(),
+            Self::PrintSequence => match p.sequence {
+                crate::Sequence::ByLayer => "by layer",
+                crate::Sequence::ByObject => "by object",
+            }
+            .into(),
             Self::LoopDirection => match p.loop_direction {
                 crate::LoopDirection::Source => "original",
                 crate::LoopDirection::CounterClockwise => "counterclockwise",

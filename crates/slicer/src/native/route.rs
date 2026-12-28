@@ -389,6 +389,8 @@ struct Print {
     /// Loops are cut where these make them speed up gradually, if their object wants that. A wipe
     /// goes back over the cuts, and what comes next starts from its end. None cuts no loops.
     speeds: Option<WallSpeeds>,
+    /// The steps that it gets are layers of one object each.
+    one_by_one: bool,
 }
 
 impl Stage for Print {
@@ -404,8 +406,9 @@ impl Stage for Print {
             None => "none between layers".into(),
         };
         let eased = on(self.speeds.is_some());
+        let sequence = if self.one_by_one { "One object after another" } else { "Layers of the plate" };
         format!(
-            "Walls, then fills of each island · nearest first · {} µm seam gap · loops {turned} · wipe {wipe} · smooth speeds {eased}",
+            "{sequence} · walls, then fills of each island · nearest first · {} µm seam gap · loops {turned} · wipe {wipe} · smooth speeds {eased}",
             self.seam_gap_um
         )
     }
@@ -534,6 +537,7 @@ impl RouteBranch {
                     wipe_um: wipes.then_some(planning.wipe.distance_um),
                     each_layer: wipes && each_layer,
                     speeds: eased.then(|| wall_speeds(speed)),
+                    one_by_one,
                 },
                 |layer| layer.left.clone(),
             );
@@ -558,6 +562,10 @@ impl RouteBranch {
         }
         reads.bind(&layers.node, keys);
         let mut switches = vec![Switch::LoopDirection, Switch::SmoothSpeeds, Switch::Wipe];
+        // Alone, an object has the same steps either way.
+        if objects.len() > 1 {
+            switches.push(Switch::PrintSequence);
+        }
         if planning.wipe.enabled {
             switches.push(Switch::LayerRetraction);
             if planning.profile.controller.is_some() {

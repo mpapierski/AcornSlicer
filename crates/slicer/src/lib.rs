@@ -2250,6 +2250,7 @@ impl Slicer {
             parts.push(paths);
         }
         let schedule = planning::routes::schedule(&branches, native.then_some(&route), planning.sequence);
+        reads.switches(&schedule.node, &[Switch::PrintSequence]);
         let (route_selection, orders) = planning::routes::build(&branches, &placements, &schedule);
         let fitted = fitted::build(&branches, &orders, &schedule);
         let mut ordered = Vec::with_capacity(parts.len());
@@ -2621,6 +2622,10 @@ impl Slicer {
             bed.extend([HeadRadius, GantryHeight]);
         }
         reads.bind(&validation.node, bed);
+        // An object alone has no others to hit.
+        if branches.len() > 1 {
+            reads.switches(&validation.node, &[Switch::PrintSequence]);
+        }
         let timing = extrusion
             .zip(&kinematics)
             .zip(&retraction)
