@@ -8,7 +8,7 @@
 
 use gpui::{App, Bounds, NativeView, Pixels, Window};
 use std::ptr::NonNull;
-use viewport::{Gpu, OrbitCamera, PreviewBuffers, Renderer, SceneView, wgpu};
+use viewport::{Gpu, OrbitCamera, Picture, PreviewBuffers, Renderer, SceneView, wgpu};
 
 /// Size in device pixels plus the scene revision last presented.
 type Presented = (u32, u32, u64);
@@ -122,6 +122,14 @@ impl GpuViewport {
     pub fn clear_preview(&mut self) -> Option<PreviewBuffers> {
         self.presented = None;
         self.renderer.clear_preview()
+    }
+
+    /// Keeps the result of a stage for `ViewMode::Picture`, handing back the one that it
+    /// replaces, to be freed off the main thread.
+    #[must_use]
+    pub fn set_picture(&mut self, picture: Option<Picture>) -> Option<Picture> {
+        self.presented = None;
+        self.renderer.set_picture(picture)
     }
 
     /// Renders and presents if the size or the scene revision changed since

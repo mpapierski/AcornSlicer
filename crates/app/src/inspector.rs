@@ -2,7 +2,7 @@
 //! through layers only changes the draw selection, never the evaluation.
 use crate::{Slicer, widgets::*};
 use gpui::{Context, Div, FontWeight, div, prelude::*, rgb};
-use slicer::{Action, Branch, Dependency, Direction, Event, Fingerprint, LayerId, Report};
+use slicer::{Action, Branch, Dependency, Direction, Event, Fingerprint, LayerId, Report, StageView};
 use std::collections::HashMap;
 use viewport::Feature;
 mod causes;
@@ -255,6 +255,33 @@ fn digest(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Fingerprint {
     output(r, b, f, id).map_or_else(|| Fingerprint::of(&()), |(hash, _)| hash)
 }
 
+/// The stages of an object, or of the plate, that tell their result for a layer.
+fn views(r: &Report, object: Option<mesh::ObjectId>) -> Vec<(causes::Place, &StageView)> {
+    let views: Vec<_> = match object {
+        Some(id) => {
+            r.plan.branches.iter().filter(|b| b.id == id).flat_map(Branch::stage_views).collect()
+        }
+        None => r.plan.studio.iter().flat_map(slicer::StudioStages::all).collect(),
+    };
+    let mut seen = HashMap::new();
+    let place = |view: &StageView| {
+        let nth = seen.entry(view.name).or_insert(0);
+        *nth += 1;
+        causes::Place::Stage(object, view.name, *nth)
+    };
+    views.iter().copied().map(place).zip(views.iter().copied()).collect()
+}
+
+/// A stage that has nothing to do with a layer has the digest of one that is off, as above.
+fn result_digest(r: &Report, view: &StageView, id: LayerId) -> Fingerprint {
+    view.digest(&r.run, id).unwrap_or_else(|| Fingerprint::of(&()))
+}
+
+/// What is wrong with the labels of objects.
+fn label_issues(r: &Report) -> Option<&Vec<slicer::replay::Issue>> {
+    r.run.output(r.plan.replay.as_ref()?.labels.as_ref()?).map(|issues| &**issues)
+}
+
 /// Labels are unique only among settings of one group.
 fn setting_name(key: profiles::OptionKey) -> String {
     use crate::options::{OptionEditor, OptionGroup::*};
@@ -271,6 +298,8 @@ fn setting_name(key: profiles::OptionKey) -> String {
 #[derive(Default)]
 pub(super) struct Previous {
     branches: HashMap<mesh::ObjectId, PriorBranch>,
+    /// Digests of what the stages gave for each layer.
+    results: HashMap<causes::Place, Vec<Fingerprint>>,
     procedures: procedures::History,
     causes: causes::Causes,
 }
@@ -299,8 +328,30 @@ impl Previous {
                 layers: layers.collect(),
             };
             out.branches.insert(b.id, prior);
+            out.keep_results(r, Some(b.id), n);
         }
+        out.keep_results(r, None, r.layers.len());
         out
+    }
+
+    fn keep_results(&mut self, r: &Report, object: Option<mesh::ObjectId>, layers: usize) {
+        for (place, view) in views(r, object) {
+            let digests = (0..layers).map(|i| result_digest(r, view, LayerId(i))).collect();
+            self.results.insert(place, digests);
+        }
+    }
+
+    /// The digest of the stage's result in the previous preview, and why it differs now.
+    fn compare_result(&self, r: &Report, b: &Branch, view: &StageView, id: LayerId) -> Option<(Fingerprint, String)> {
+        let mut all = [Some(b.id), None].into_iter().flat_map(|object| views(r, object));
+        let (place, _) = all.find(|(_, other)| other.id == view.id)?;
+        let hash = *self.results.get(&place)?.get(id.0)?;
+        if result_digest(r, view, id) == hash {
+            return Some((hash, "None".into()));
+        }
+        let causes::Names { settings, other, .. } = self.causes.names(place, id);
+        let names: Vec<_> = settings.into_iter().chain(other).collect();
+        Some((hash, if names.is_empty() { "None".into() } else { names.join(", ") }))
     }
 
     /// The digest of the output in the previous preview, and why it differs now.
@@ -310,7 +361,7 @@ impl Previous {
         if digest(r, b, f, id) == hash {
             return Some((hash, input().unwrap_or_else(|| "None".into())));
         }
-        let causes::Names { settings, other, of_order } = self.causes.names(b.id, f, id);
+        let causes::Names { settings, other, of_order } = self.causes.names(causes::Place::Feature(b.id, f as usize), id);
         let reason = match (settings, other) {
             _ if !b.is_native() && !of_order && input().is_some() => input(),
             (Some(settings), Some(other)) => Some(format!("{settings}, {other}")),
@@ -1679,7 +1730,7 @@ impl Slicer {
                 panel.child(detail(r, b, f, self.top_layer, self.slices.previous.as_ref()))
             }
             Some(key) => panel
-                .child(stage_detail(r, b, key, LayerId(self.top_layer)))
+                .child(stage_detail(r, b, key, LayerId(self.top_layer), self.slices.previous.as_ref()))
                 .when(key == Selection::RouteCandidates, |panel| {
                     panel.child(self.route_picker(r, b, cx))
                 })
@@ -1706,7 +1757,10 @@ impl Slicer {
                             | Selection::ControlWords
                             | Selection::HookLines
                             | Selection::CheckLimits
+                            | Selection::CheckLabels
                             | Selection::CheckMoves
+                            | Selection::StudioListing
+                            | Selection::PrintTime
                     ),
                     |d| {
                         d.child(
@@ -1801,6 +1855,29 @@ fn route_kind(kind: slicer::RouteKind) -> &'static str {
     }
 }
 
+/// Where the value of a setting without a number is from.
+fn switch_source<'a>(switch: slicer::Switch, b: &Branch, job: &'a profiles::Job) -> &'a str {
+    use slicer::Switch::*;
+    let process = job.process.name.as_ref();
+    let own = &job.overrides;
+    let (of_job, else_from) = match switch {
+        NarrowFill if b.overrides.detect_narrow_internal_solid_infill.is_some() => {
+            return "Object override";
+        }
+        NarrowFill => (own.detect_narrow_internal_solid_infill.is_some(), process),
+        LoopDirection | SmoothSpeeds => (false, process),
+        LayerRetraction => (own.retract_on_layer_change.is_some(), "Tool and filament"),
+        InfillRetraction => (own.reduce_infill_retraction.is_some(), "Process and filament"),
+        LiftStrategy => (own.hop_strategy.is_some(), "Tool and filament"),
+        Wipe => (own.wipe.is_some(), "Tool and filament"),
+        FirstLayerScan => (false, job.printer.name.as_ref()),
+        OverhangFan | FullFanLayer | SlowLayerFan => {
+            (false, job.materials[job.active_tool].name.as_ref())
+        }
+    };
+    if of_job { "Job override" } else { else_from }
+}
+
 /// Read the settings bound to the displayed report. A newly selected
 /// profile may still be evaluating while that report remains on screen.
 fn setting_sources(
@@ -1850,7 +1927,16 @@ fn setting_sources(
         _ => key.port(report, b),
     };
     let inputs = report.setting_inputs(producer, LayerId(layer));
-    let mut lines = vec![];
+    let options = report.options(b);
+    // These stages name all that they read.
+    let mut lines: Vec<_> = inputs
+        .switches
+        .iter()
+        .map(|switch| {
+            let source = switch_source(*switch, b, job);
+            format!("{} {} · {source}", switch.label(), switch.value(&options.planning))
+        })
+        .collect();
     if key == WallStarts || key == SeamAlignment {
         lines.push(format!("Seam · {:?} · {}", report.plan.planning.seam, profile.seam_origin));
     }
@@ -1948,7 +2034,6 @@ fn setting_sources(
         lines.push(format!("{} · Tool {}", job.printer.name, job.active_tool + 1));
         lines.extend(profile.warnings.iter().cloned());
     }
-    let options = report.options(b);
     let mut bead_source = None;
     if inputs.bead {
         let source = if job.overrides.bead_shape.is_some() {
@@ -2034,7 +2119,13 @@ fn solid_gaps_mm(solids: &slicer::SolidPaths, order: &[slicer::LocalPath]) -> (f
     (generated, routed)
 }
 
-fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
+fn stage_detail(
+    r: &Report,
+    b: &Branch,
+    key: Selection,
+    layer: LayerId,
+    previous: Option<&Previous>,
+) -> Div {
     let port = producer(r, key.port(r, b));
     let mut info = div()
         .flex()
@@ -2110,11 +2201,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             | Selection::SeamTargets
             | Selection::WallStarts
     );
-    let event = match key {
-        Selection::Studio(_) => {
-            r.run.event(port, Some(layer)).or_else(|| r.run.event(port, None))
-        }
-        _ => r.run.event(port, local.then_some(layer)),
+    let view = key.view(r, b);
+    let event = match view {
+        Some(view) => view.event(&r.run, layer),
+        None => r.run.event(port, local.then_some(layer)),
     };
     let Some(event) = event else {
         return info.child(hint("No object at this layer").text_color(rgb(WARN)));
@@ -2979,10 +3069,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     "Cooling waits",
                     format!("{:.3} s", r.machine.kinematics.waiting_seconds()),
                 ))
-                .child(hint(if r.plan.nominal.is_some() {
-                    "Fan speed follows layer time before slowdown and waits."
+                .child(hint(if r.plan.studio.is_some() {
+                    "Fan speed follows Studio's layer time after the slowdown. Select Part fan for each layer."
                 } else {
-                    "Studio’s cooling decides on the fan, by its own layer times."
+                    "Fan speed follows layer time before slowdown and waits."
                 }));
         }
         Selection::Lifecycle => {
@@ -3088,16 +3178,6 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 } else {
                     "Toolhead and gantry checks apply only to sequential printing."
                 }));
-        }
-        Selection::Timing if r.x1c_time().is_some() => {
-            let [before, total] = r.x1c_time().unwrap().seconds();
-            info = info
-                .child(prop_row("Preparation", duration(before)))
-                .child(prop_row("Print", duration(total - before)))
-                .child(prop_row("Total", duration(total)))
-                .child(hint(
-                    "Studio’s estimate of the whole listing, with heating, leveling and printer scripts.",
-                ));
         }
         Selection::Timing => {
             let time = r.run.output(&r.plan.timing).unwrap();
@@ -3352,14 +3432,47 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     .text_color(rgb(WARN)),
                 );
         }
-        Selection::Studio(_)
-        | Selection::StudioBrims
-        | Selection::StudioOrder
-        | Selection::StudioTravels
-        | Selection::StudioSpeeds => {
-            info = info.child(hint("An algorithm of Bambu Studio, on its own integer grid."));
+        Selection::StudioListing => {
+            let listing = r.plan.composition.as_ref().unwrap().listing.as_ref().unwrap();
+            let code = r.run.output(listing).unwrap();
+            info = info
+                .child(prop_row("Lines", group_thousands(code.line_count())))
+                .child(prop_row("Bytes", group_thousands(code.as_str().len())))
+                .child(hint("All lines of the print but those with the time that is left."));
         }
-        _ => unreachable!(),
+        Selection::PrintTime => {
+            let time = r.plan.composition.as_ref().unwrap().time.as_ref().unwrap();
+            let [prepare, total] = r.run.output(time).unwrap().seconds();
+            info = info
+                .child(prop_row("Before the print", duration(prepare)))
+                .child(prop_row("Print", duration(total - prepare)))
+                .child(prop_row("Total", duration(total)))
+                .child(hint("Studio reads the finished listing for its estimate, with the procedures of the printer."));
+        }
+        Selection::CheckLabels => {
+            let issues = label_issues(r).unwrap();
+            let count = issues.iter().map(|e| e.count).sum();
+            info = info
+                .child(prop_row("Errors", group_thousands(count)))
+                .child(hint("The printer skips an object by its labels. Each path has to be inside those of its object."));
+            for issue in issues.iter().take(3) {
+                info = info
+                    .child(hint(format!("L{} · {}", issue.line + 1, issue.message)).text_color(rgb(WARN)));
+            }
+        }
+        _ => {
+            let Some(result) = view.and_then(|view| view.result(&r.run, layer)) else {
+                return info.child(hint("No result at this layer").text_color(rgb(WARN)));
+            };
+            for (label, value) in result.facts() {
+                info = info.child(prop_row(label, value));
+            }
+            info = info.child(hint(match key {
+                Selection::LayerHeights => "The mesh gets cut in the middle of each layer.",
+                Selection::StudioFan => "Studio's fan follows the layer time after the slowdown.",
+                _ => "An algorithm of Bambu Studio, on its own integer grid.",
+            }));
+        }
     }
     let input = match key {
         Selection::Speed if r.plan.planning.machine.speed.overhang_wall_mm_s.is_some() => {
@@ -3369,9 +3482,20 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
         Selection::Filament => "Volumes",
         _ => "Input",
     };
-    info.child(prop_row(input, event.input.short()))
+    info = info
+        .child(prop_row(input, event.input.short()))
         .child(prop_row("Computation", event.key.short()))
-        .child(prop_row("Output", event.output.short()))
+        .child(prop_row("Output", event.output.short()));
+    let Some(view) = view else { return info };
+    let hash = result_digest(r, view, layer);
+    info = info.child(prop_row("Layer output", hash.short()));
+    if let Some((prior, reason)) = previous.and_then(|p| p.compare_result(r, b, view, layer)) {
+        let diff = if prior == hash { "Same" } else { "Changed" };
+        info = info
+            .child(prop_row("Previous output", format!("{diff} · {}", prior.short())))
+            .child(prop_row("Changed inputs", reason));
+    }
+    info
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use super::procedures::Step;
 use super::{node, stage_status};
 use crate::{Slicer, widgets::*};
 use gpui::{Context, Div, FontWeight, PathBuilder, Window, canvas, div, point, prelude::*, px, rgb};
-use slicer::{Branch, LayerId, Node, Report, StageStats};
+use slicer::{Branch, LayerId, Node, Report, StageStats, StageView};
 use std::collections::HashMap;
 use viewport::Feature;
 
@@ -17,6 +17,10 @@ pub(crate) enum Selection {
     StudioOrder,
     StudioTravels,
     StudioSpeeds,
+    StudioText,
+    StudioFan,
+    LayerHeights,
+    BottomRepair,
     Direction,
     OuterLoops,
     TopWallLimits,
@@ -96,11 +100,15 @@ pub(crate) enum Selection {
     ControlWords,
     HookLines,
     CheckLimits,
+    CheckLabels,
     CheckMoves,
     HookSchedule,
     PrinterCommands,
     PlateLayout,
     ViewerTags,
+    /// The G-code before the times are in it.
+    StudioListing,
+    PrintTime,
     Progress,
     Compose,
     Facts,
@@ -113,6 +121,31 @@ pub(crate) enum Selection {
 use Selection::*;
 
 impl Selection {
+    /// The stage, if it can tell and draw its result for a layer.
+    pub(crate) fn view<'a>(self, r: &'a Report, b: &'a Branch) -> Option<&'a StageView> {
+        let plate = r.plan.studio.as_ref();
+        match self {
+            Studio(i) => b.studio_stages.get(i),
+            LayerHeights => Some(&b.layer_heights),
+            BottomRepair => b.bottom_repair.as_ref(),
+            StudioBrims => plate.map(|p| &p.brims),
+            StudioOrder => plate.map(|p| &p.order),
+            StudioTravels => plate.map(|p| &p.travels),
+            StudioSpeeds => plate.map(|p| &p.speeds),
+            StudioText => plate.map(|p| &p.text),
+            StudioFan => plate.map(|p| &p.fan),
+            _ => None,
+        }
+    }
+
+    /// Whether the viewport shows that result. Others tell all in their text.
+    pub(crate) fn has_drawing(self) -> bool {
+        matches!(
+            self,
+            Studio(_) | BottomRepair | StudioBrims | StudioOrder | StudioTravels | StudioSpeeds
+        )
+    }
+
     pub(super) fn port<'a>(self, r: &'a Report, b: &'a Branch) -> &'a Node {
         match self {
             Geometry(
@@ -122,12 +155,11 @@ impl Selection {
                 | Feature::NarrowArea
                 | Feature::HopAreas),
             ) => node(b, f),
+            // The repairs come between this stage and the outlines that it shows.
+            Geometry(Feature::Footprint) if b.bottom_repair.is_some() => &b.footprint_stage,
             Geometry(f) => f.regions(b).map_or_else(|| node(b, f), |p| &p.node),
-            Studio(i) => &b.studio_stages[i],
-            StudioBrims => &r.plan.studio.as_ref().unwrap().brims,
-            StudioOrder => &r.plan.studio.as_ref().unwrap().order,
-            StudioTravels => &r.plan.studio.as_ref().unwrap().travels,
-            StudioSpeeds => &r.plan.studio.as_ref().unwrap().speeds,
+            Studio(_) | StudioBrims | StudioOrder | StudioTravels | StudioSpeeds | StudioText
+            | StudioFan | LayerHeights | BottomRepair => self.view(r, b).unwrap(),
             Direction => &b.direction.node,
             OuterLoops => &b.top_walls.as_ref().unwrap().outer.node,
             TopWallLimits => &b.top_walls.as_ref().unwrap().zones.node,
@@ -228,10 +260,7 @@ impl Selection {
             Islands => &b.support.as_ref().unwrap().islands.node,
             Landings => &r.plan.landings.node,
             Validation => &r.plan.validation.node,
-            Timing => match r.plan.composition.as_ref().and_then(|c| c.time.as_ref()) {
-                Some(time) => &time.node,
-                None => &r.plan.timing.node,
-            },
+            Timing => &r.plan.timing.node,
             Estimate => &r.plan.estimate.node,
             Commands => &r.plan.commands.node,
             Gcode => &r.plan.gcode.node,
@@ -252,11 +281,14 @@ impl Selection {
             HookLines => &r.plan.replay.as_ref().unwrap().hook_lines.as_ref().unwrap().node,
             CheckLimits => &r.plan.replay.as_ref().unwrap().controller.as_ref().unwrap().node,
             CheckX1c => &r.plan.replay.as_ref().unwrap().x1c.as_ref().unwrap().node,
+            CheckLabels => &r.plan.replay.as_ref().unwrap().labels.as_ref().unwrap().node,
             CheckMoves => &r.plan.replay.as_ref().unwrap().check.node,
             HookSchedule => &r.plan.composition.as_ref().unwrap().schedule.node,
             PrinterCommands => &r.plan.composition.as_ref().unwrap().commands.node,
             PlateLayout => &r.plan.composition.as_ref().unwrap().layout.as_ref().unwrap().node,
             ViewerTags => &r.plan.composition.as_ref().unwrap().viewer.as_ref().unwrap().node,
+            StudioListing => &r.plan.composition.as_ref().unwrap().listing.as_ref().unwrap().node,
+            PrintTime => &r.plan.composition.as_ref().unwrap().time.as_ref().unwrap().node,
             Progress => &r.plan.composition.as_ref().unwrap().progress.node,
             Compose => &r.plan.composition.as_ref().unwrap().compose.node,
             Facts => &r.plan.procedures.as_ref().unwrap().facts.node,
@@ -396,11 +428,14 @@ impl Selection {
             CheckX1c if r.x1c_audit().is_some_and(|c| !c.issues.is_empty()) => {
                 return ("Mismatch".into(), WARN);
             }
+            CheckLabels if super::label_issues(r).is_some_and(|issues| !issues.is_empty()) => {
+                return ("Mismatch".into(), WARN);
+            }
             CheckMoves if r.checks().is_some_and(|c| c.errors() > 0) => {
                 return ("Mismatch".into(), WARN);
             }
             Gcode | Listing | Parse | Replay | CheckFlow | CheckTravel | CheckX1c | CheckLimits
-            | CheckMoves
+            | CheckLabels | CheckMoves
                 if !r.gcode.diagnostics.is_empty() =>
             {
                 return ("Blocked".into(), WARN);
@@ -549,10 +584,11 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         if c.time.is_some() {
             // Studio reads the finished listing. Its times then go into it.
             cards.retain(|(key, _, _)| !matches!(key, Timing | Estimate));
-            cards.iter_mut().filter(|c| c.0 == ViewerTags).for_each(|c| c.2 = 16 + shift);
+            cards.iter_mut().filter(|c| c.0 == ViewerTags).for_each(|c| (c.1, c.2) = (2, 16 + shift));
             cards.extend([
-                (Timing, 1, 16 + shift),
-                (Progress, 2, 16 + shift),
+                (StudioListing, 2, 15 + shift),
+                (Progress, 0, 16 + shift),
+                (PrintTime, 1, 16 + shift),
                 (Estimate, 0, 17 + shift),
                 (Gcode, 2, 17 + shift),
             ]);
@@ -591,6 +627,11 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
                 (CheckMoves, 1, row + 3),
             ]);
         }
+    }
+    if r.plan.replay.as_ref().is_some_and(|replay| replay.labels.is_some()) {
+        let row = cards.iter().find(|c| c.0 == CheckMoves).unwrap().2;
+        let free = |col: &usize| !cards.iter().any(|c| (c.1, c.2) == (*col, row));
+        cards.push((CheckLabels, [2, 0].into_iter().find(free).unwrap(), row));
     }
     if let Some(export) = &r.plan.export {
         let start = cards.iter().map(|c| c.2).max().unwrap() + 1;
@@ -921,7 +962,7 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
             }
             cards.extend(keys.into_iter().enumerate().map(|(i, key)| (key, i % 3, start + i / 3)));
         };
-        insert(Speed, vec![StudioSpeeds]);
+        insert(Speed, vec![StudioSpeeds, StudioText, StudioFan]);
         insert(Transfers, vec![StudioTravels]);
         if b.hop_stage.is_some() {
             insert(StudioTravels, vec![Geometry(HopAreas)]);
@@ -929,6 +970,22 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         let keys = (0..stages).map(Studio).chain([StudioBrims, StudioOrder]).collect();
         insert(WallOffsets, keys);
     }
+    if b.bottom_repair.is_some() {
+        // The repairs come between the first layer's outline and that of any other.
+        let row = |key| cards.iter().find(|c| c.0 == Geometry(key)).map(|c| c.2);
+        let (regions, footprint) = (row(Regions).unwrap(), row(Footprint));
+        let below = footprint.unwrap_or(regions);
+        for (key, _, row) in &mut cards {
+            match *key {
+                Geometry(Footprint) => *row = regions,
+                Geometry(Regions) => *row = below,
+                _ => {}
+            }
+        }
+        cards.push((BottomRepair, 0, below));
+    }
+    cards.iter_mut().for_each(|(_, _, row)| *row += 1);
+    cards.push((LayerHeights, 0, 0));
     cards
         .into_iter()
         .map(|(key, col, row)| Card { key, col, row })
@@ -958,6 +1015,9 @@ fn edges(r: &Report, b: &Branch, cards: &[Card]) -> Vec<(Card, Card)> {
                 )
                 | (RouteCandidates, Order) => {}
                 (Plate | RouteCandidates, _) => return,
+                // Most stages know the height of their layer.
+                (Geometry(Feature::Contours), LayerHeights) => {}
+                (_, LayerHeights) => return,
                 _ => {}
             }
             edges.push((from, into));
@@ -1049,8 +1109,8 @@ fn paint_wire(
     let mut horizontal = 0.;
     if b.key == Direction {
         path.move_to(p(x, a.y()));
-        path.line_to(p(x, 5.));
-        path.line_to(p(u, 5.));
+        path.line_to(p(x, a.y() - 11.));
+        path.line_to(p(u, a.y() - 11.));
         tip = p(u, v);
     } else if a.key == Direction {
         // Schedule-derived direction fans out separately from the geometry.
@@ -1214,7 +1274,12 @@ impl Slicer {
                                 | CheckTravel
                                 | CheckX1c
                                 | CheckLimits
+                                | CheckLabels
                                 | CheckMoves
+                                | StudioListing
+                                | PrintTime
+                                | StudioText
+                                | StudioFan
                         ) {
                             s.playback.current = None;
                         }
@@ -1239,6 +1304,8 @@ impl Slicer {
                                 key,
                                 Geometry(_)
                                     | Studio(_)
+                                    | LayerHeights
+                                    | BottomRepair
                                     | Direction
                                     | OuterLoops
                                     | TopWallLimits
@@ -1355,13 +1422,14 @@ mod tests {
         assert!(connected(Eligibility, ExportFile));
         // Studio reads the listing for the time, which then goes into it.
         for end in [Gcode, Progress, Estimate] {
-            assert!(connected(Timing, end), "{end:?}");
+            assert!(connected(PrintTime, end), "{end:?}");
         }
-        assert!(connected(Compose, Timing));
+        assert!(connected(Compose, StudioListing));
+        assert!(connected(StudioListing, PrintTime));
         assert!(connected(Compose, ViewerTags));
         assert!(!cards.iter().any(|c| c.key == Slowdown));
         for card in cards.iter().filter(|c| !matches!(c.key, Geometry(_) | Hook(..))) {
-            super::super::stage_detail(r, &r.plan.branches[0], card.key, LayerId(0));
+            super::super::stage_detail(r, &r.plan.branches[0], card.key, LayerId(0), None);
         }
         let export = r.plan.export.as_ref().unwrap();
         assert!(
@@ -1585,7 +1653,8 @@ mod tests {
         let linked = |a, b| wires.iter().any(|(from, to)| from.key == a && to.key == b);
         assert!(!linked(Plate, PlateLayout));
         assert!(linked(Geometry(Contours), Geometry(SliceClosing)));
-        assert!(linked(Geometry(SliceClosing), Geometry(Regions)));
+        assert!(linked(LayerHeights, Geometry(Contours)));
+        assert!(linked(BottomRepair, Geometry(Regions)));
         assert!(linked(Geometry(Regions), PlateLayout));
         assert!(!linked(Geometry(Footprint), PlateLayout));
         assert!(!linked(PlateLayout, Gcode));
@@ -1628,7 +1697,7 @@ mod tests {
         assert!(linked(Geometry(TopSkin), TopSweep));
         assert!(linked(TopSweep, Geometry(TopResidual)));
         assert!(linked(Geometry(TopSkin), Geometry(TopResidual)));
-        let _ = super::super::stage_detail(&r, &r.plan.branches[0], TopSweep, LayerId(0));
+        let _ = super::super::stage_detail(&r, &r.plan.branches[0], TopSweep, LayerId(0), None);
         assert!(linked(Geometry(TopResidual), Geometry(TopGaps)));
         assert!(linked(Geometry(TopGaps), Geometry(GapStarts)));
         assert!(linked(Geometry(Walls), Geometry(GapStarts)));
@@ -1652,8 +1721,8 @@ mod tests {
         assert!(!linked(WallBands, WallTransitions));
         assert!(!linked(WallBands, SeamContours));
         assert!(linked(SeamContours, SeamCandidates));
-        assert!(linked(Geometry(SliceClosing), SeamContours));
-        assert!(linked(Geometry(SliceClosing), SeamScores));
+        assert!(linked(BottomRepair, SeamContours));
+        assert!(linked(BottomRepair, SeamScores));
         assert!(!linked(Geometry(Regions), SeamScores));
         assert!(linked(SeamVisibility, SeamScores));
         assert!(linked(SeamCandidates, SeamScores));
@@ -1677,7 +1746,7 @@ mod tests {
             RouteCandidates,
             SelectRoutes,
         ] {
-            let _ = super::super::stage_detail(&r, &r.plan.branches[0], key, LayerId(0));
+            let _ = super::super::stage_detail(&r, &r.plan.branches[0], key, LayerId(0), None);
         }
         assert!(linked(WallStarts, Islands));
         assert!(linked(WallStarts, Order));
@@ -1777,7 +1846,9 @@ mod tests {
         // Studio compensates the closed slices, not their outlines on the object grid.
         assert!(!linked(Geometry(Regions), Geometry(Footprint)));
         assert!(linked(Geometry(SliceClosing), Geometry(Footprint)));
-        assert!(linked(Geometry(Footprint), OuterLoops));
+        assert!(linked(Geometry(Footprint), BottomRepair));
+        assert!(linked(Geometry(SliceClosing), BottomRepair));
+        assert!(linked(BottomRepair, OuterLoops));
         assert!(linked(OuterLoops, WallOffsets));
         assert!(linked(Geometry(Regions), Geometry(BottomMask)));
         assert!(!linked(Geometry(Footprint), Geometry(BottomMask)));
@@ -1884,7 +1955,7 @@ mod tests {
                 .iter()
                 .any(|c| matches!(c.key, RouteCandidates | SelectRoutes))
         );
-        let _ = super::super::stage_detail(&r, b, IslandOrder, LayerId(0));
+        let _ = super::super::stage_detail(&r, b, IslandOrder, LayerId(0), None);
     }
 
     #[test]
@@ -1971,7 +2042,7 @@ mod tests {
                     super::super::detail(&r, b, f, i, Some(&previous));
                 }),
                 key => (0..layers).for_each(|i| {
-                    super::super::stage_detail(&r, b, key, LayerId(i));
+                    super::super::stage_detail(&r, b, key, LayerId(i), Some(&previous));
                 }),
             }
         }
@@ -1989,7 +2060,11 @@ mod tests {
         assert!(linked(StudioOrder, StudioTravels));
         assert!(linked(StudioTravels, Transfers));
         assert!(linked(Geometry(HopAreas), StudioTravels));
-        assert!(linked(StudioSpeeds, Speed));
+        assert!(linked(StudioTravels, StudioSpeeds));
+        assert!(linked(StudioSpeeds, StudioText));
+        assert!(linked(StudioText, StudioFan));
+        assert!(linked(StudioText, Speed));
+        assert!(linked(StudioFan, Cooling));
         assert!(linked(Speed, Kinematics));
         assert!(cards.iter().all(|c| !matches!(c.key, Slowdown | LocalTops | ExposedTops)));
         r
@@ -2083,7 +2158,7 @@ mod tests {
                 assert_eq!(inputs(Job), [Commands, Lifecycle, Thermal, Cooling]);
                 assert_eq!(inputs(Gcode), [Job, Filament]);
                 for c in &cards {
-                    if !matches!(c.key, Geometry(Contours) | Other) {
+                    if !matches!(c.key, LayerHeights | Other) {
                         assert!(!inputs(c.key).is_empty(), "{:?}", c.key);
                     }
                     if !matches!(c.key, Estimate | Validation | Gcode) {

@@ -373,7 +373,8 @@ impl Slicer {
         use ColorMode::*;
         let report = self.slices.result.as_ref().unwrap();
         let estimate = &report.run.value;
-        let inspecting = matches!(self.inspection, Some(crate::inspector::Selection::Geometry(_)));
+        let inspecting = matches!(self.inspection, Some(crate::inspector::Selection::Geometry(_)))
+            || self.wanted_picture().is_some();
         let mode = if inspecting { Feature } else { self.playback.color };
         let maximum = match mode {
             Feature => None,

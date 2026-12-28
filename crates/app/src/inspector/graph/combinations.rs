@@ -1,11 +1,13 @@
 //! What a preview has to show depends on the options, and what the inspector says about it on
 //! those of the preview before it. Go through both without a display.
 use super::super::{
-    Previous, detail, digest, need_studio, obstacle_text, output, setting_name, setting_sources, stage_detail,
+    Previous, detail, digest, need_studio, obstacle_text, output, producer, result_digest, setting_name,
+    setting_sources, stage_detail, views,
 };
 use super::*;
 use profiles::{OptionKey, PrintOptions};
-use slicer::Overrides;
+use slicer::{Overrides, Switch};
+use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
 #[path = "../../../../slicer/tests/studio/prints.rs"]
@@ -69,13 +71,20 @@ fn inspect(before: &Report, now: &Report, what: &str) {
                 }
             }
         }
+        for (_, view) in [Some(b.id), None].into_iter().flat_map(|object| views(now, object)) {
+            for id in (0..n).map(LayerId) {
+                let Some((old, reason)) = previous.compare_result(now, b, view, id) else { continue };
+                let named = old == result_digest(now, view, id) || reason != "None";
+                assert!(named, "{} changed on layer {} without a reason: {what}", view.name, id.0 + 1);
+            }
+        }
         for card in layout_for(now, b, 0).into_iter().filter(|c| c.key != Other) {
             for i in [0, 1, n / 2, n - 1] {
                 card.key.label(now, b);
                 card.key.status(now, b, LayerId(i));
                 match card.key {
                     Geometry(f) => detail(now, b, f, i, Some(&previous)),
-                    key => stage_detail(now, b, key, LayerId(i)),
+                    key => stage_detail(now, b, key, LayerId(i), Some(&previous)),
                 };
                 setting_sources(card.key, b, i, &job, &profile, now);
             }
@@ -347,4 +356,150 @@ fn reasons_name_every_edit_that_changes_an_output_of_the_object() {
     let previous = Previous::capture(Some(&before), &now);
     let reason = |i: usize| previous.compare(&now, &now.plan.branches[i], Feature::Infill, LayerId(5)).unwrap().1;
     assert_eq!([reason(0), reason(1)], ["Infill pattern", "Wall loops, Infill pattern"]);
+}
+
+/// The reasons for the layers where a stage has another result than before.
+fn result_reasons(previous: &Previous, now: &Report, b: &Branch, view: &StageView) -> BTreeSet<String> {
+    let changed = |id| {
+        let (old, reason) = previous.compare_result(now, b, view, id)?;
+        (old != result_digest(now, view, id)).then_some(reason)
+    };
+    (0..now.layers.len()).map(LayerId).filter_map(changed).collect()
+}
+
+#[test]
+fn a_changed_result_has_the_edited_setting_as_its_reason() {
+    type Edit = fn(&mut PrintOptions);
+    let switches: [(Switch, Edit, &str); 9] = [
+        (Switch::NarrowFill, |o| o.planning.detect_narrow_internal_solid_infill = false, "Fill groups"),
+        (Switch::LoopDirection, |o| o.planning.loop_direction = slicer::LoopDirection::Clockwise, "Print order"),
+        (Switch::SmoothSpeeds, |o| o.planning.machine.speed.smooth_coefficient_milli = 0, "Path speeds"),
+        (Switch::LayerRetraction, |o| o.planning.machine.retraction.on_layer_change = false, "Travel moves"),
+        (Switch::InfillRetraction, |o| o.planning.reduce_infill_retraction = false, "Travel moves"),
+        (Switch::LiftStrategy, |o| o.planning.hop.strategy = slicer::HopStrategy::Normal, "Travel moves"),
+        (Switch::Wipe, |o| o.planning.wipe.enabled = false, "Travel moves"),
+        (Switch::FullFanLayer, |o| o.planning.job.fan.full_layer = 4, "Part fan"),
+        (Switch::SlowLayerFan, |o| o.planning.job.fan.keeps_running = false, "Part fan"),
+    ];
+    let numbers: [(OptionKey, Edit, &str); 3] = [
+        (OptionKey::MinimumSparseArea, |o| OptionKey::MinimumSparseArea.set(o, 1000.), "Small sparse areas"),
+        (OptionKey::TopAreaThreshold, |o| OptionKey::TopAreaThreshold.set(o, 900.), "Open tops"),
+        (OptionKey::FanMin, |o| OptionKey::FanMin.set(o, 50.), "Part fan"),
+    ];
+    let named = switches.map(|(switch, edit, stage)| (switch.label().to_owned(), edit, stage));
+    let edits = named.into_iter().chain(numbers.map(|(key, edit, stage)| (setting_name(key), edit, stage)));
+    let engine = slicer::Slicer::default();
+    // Its narrow top has fills for narrow areas, and the side of the other slows down gradually.
+    let mut plate = prints::plate_with("shelf", include_bytes!("../../../../slicer/tests/studio/shelf.stl"));
+    let leaning = prints::leaning().objects()[0].mesh.as_ref().clone();
+    let id = plate.add("leaning", leaning).unwrap();
+    plate.get_mut(id).unwrap().offset[1] += 60.;
+    let mut base = standard();
+    // Slow layers have a fan speed of their own.
+    base.planning.job.fan = slicer::FanSettings { min_percent: 30, threshold_ms: 1, ..Default::default() };
+    let before = slice(&engine, &plate, &base, &Local::new());
+    assert!(before.plan.studio.is_some());
+    for (name, edit, stage) in edits {
+        let mut o = base;
+        edit(&mut o);
+        let now = slice(&engine, &plate, &o, &Local::new());
+        assert!(now.plan.studio.is_some(), "{name}");
+        let previous = Previous::capture(Some(&before), &now);
+        let mut changed = BTreeSet::new();
+        for b in &now.plan.branches {
+            for (_, view) in [Some(b.id), None].into_iter().flat_map(|object| views(&now, object)) {
+                let reasons = result_reasons(&previous, &now, b, view);
+                if !reasons.is_empty() {
+                    changed.insert(view.name);
+                    assert_eq!(reasons, [name.clone()].into(), "{}", view.name);
+                }
+            }
+        }
+        assert!(changed.contains(stage), "{name} changes only {changed:?}");
+        inspect(&before, &now, &name);
+    }
+}
+
+/// What the stage of a card reads has a source: a switch, too.
+#[test]
+fn switches_have_a_value_and_a_source() {
+    let engine = slicer::Slicer::default();
+    let r = slice(&engine, &bench(), &standard(), &Local::new());
+    let registry = profiles::Registry::native();
+    let mut job = registry.initial_job();
+    let profile = registry.resolve(&job).unwrap();
+    let b = &r.plan.branches[0];
+    let lines = |key, job: &_| setting_sources(key, b, 1, job, &profile, &r);
+    let process = &job.process.name;
+    let order = lines(StudioOrder, &job);
+    assert!(order.contains(&format!("Loop direction original · {process}")), "{order:?}");
+    let groups = b.studio_stages.iter().position(|stage| stage.name == "Fill groups").unwrap();
+    let fills = lines(Studio(groups), &job);
+    assert!(fills.contains(&format!("Narrow fill on · {process}")), "{fills:?}");
+    job.overrides.retract_on_layer_change = Some(true);
+    let travels = lines(StudioTravels, &job);
+    assert!(travels.contains(&"Layer retraction on · Job override".to_owned()), "{travels:?}");
+    assert!(travels.iter().any(|line| line.starts_with("Reduce infill retraction")), "{travels:?}");
+}
+
+/// Stages without a card, each with the reason. A stage that is new has to get one or the other.
+const WITHOUT_CARD: [(&str, &str); 5] = [
+    ("Hop areas", "Only lifts of the older travels read them. Studio's are in Overhangs under travels"),
+    ("Island rings", "The outlines of Islands as rings, which Regions shows"),
+    ("Islands", "The outlines after Bottom repair, which Regions shows in whole micrometres"),
+    ("Leveling area", "Print facts shows it"),
+    ("Speed", "The one after the slowdown. Slowdown shows the motion with it"),
+];
+
+#[test]
+fn every_stage_of_an_x1_carbon_print_has_a_card() {
+    let engine = slicer::Slicer::default();
+    let plate = prints::plate_with_several();
+    let mut templates = prints::templates(true);
+    templates.x1c = Some(slicer::replay::X1cRequirements { textured_pei: true });
+    let plan = prints::plan_for_x1_carbon(&engine, &plate, prints::standard(), 0.2, prints::x1_carbon());
+    let plan = plan.with_procedures(templates).with_replay();
+    let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
+    assert!(r.plan.studio.is_some());
+    let hooks = r.plan.procedures.as_ref().unwrap().hooks.len();
+    let mut shown = BTreeSet::new();
+    for b in &r.plan.branches {
+        for hook in 0..hooks {
+            for card in layout_for(&r, b, hook).into_iter().filter(|card| card.key != Other) {
+                let mut nodes = vec![card.key.port(&r, b)];
+                if let Geometry(f) = card.key {
+                    // What runs, and what the viewport draws.
+                    nodes.extend([Some(node(b, f)), f.regions(b).map(|p| &*p.node)].into_iter().flatten());
+                }
+                shown.extend(nodes.into_iter().map(|node| producer(&r, node).id));
+            }
+        }
+    }
+    let ran = r.run.events.values().map(|event| &event.node);
+    let hidden = ran.filter(|node| !shown.contains(&node.id)).map(|node| (node.id, node.name));
+    let hidden: BTreeSet<_> = hidden.collect();
+    let names: BTreeSet<_> = hidden.iter().map(|&(_, name)| name).collect();
+    assert_eq!(names, WITHOUT_CARD.map(|(name, _)| name).into());
+    // Only one of the two speeds may hide.
+    assert_eq!(hidden.iter().filter(|(_, name)| *name == "Speed").count(), 1);
+}
+
+/// Cards that hide the paths behind the result of their stage have something to draw there.
+#[test]
+fn cards_draw_what_their_stages_gave() {
+    let r = slice(&slicer::Slicer::default(), &prints::plate_with_post(), &standard(), &Local::new());
+    let mut draws = HashMap::new();
+    for b in &r.plan.branches {
+        for card in layout_for(&r, b, 0) {
+            let Some(view) = card.key.view(&r, b) else { continue };
+            let results = (0..r.layers.len()).filter_map(|i| view.result(&r.run, LayerId(i)));
+            let any = results.fold(false, |any, result| any | !result.drawing().shapes.is_empty());
+            *draws.entry(view.name).or_insert(false) |= any;
+            // Only a card with a drawing takes the paths away.
+            assert!(!any || card.key.has_drawing(), "{}", view.name);
+        }
+    }
+    draws.retain(|_, any| !*any);
+    let without: BTreeSet<_> = draws.into_keys().collect();
+    assert_eq!(without, ["Layer G-code", "Layer heights", "Part fan"].into());
 }

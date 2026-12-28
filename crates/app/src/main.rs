@@ -5,6 +5,7 @@ mod export;
 mod gpu_view;
 mod inspector;
 mod options;
+mod picture;
 mod playback;
 mod presets;
 mod widgets;
@@ -205,6 +206,7 @@ struct Slicer {
     graph_object: Option<ObjectId>,
     warning_index: usize,
     playback: playback::Playback,
+    pictures: picture::Pictures,
     code_inspector: inspector::CodeInspector,
     viewport_bounds: Bounds<Pixels>,
     focus: FocusHandle,
@@ -274,6 +276,7 @@ impl Slicer {
             graph_object: None,
             warning_index: 0,
             playback: playback::Playback::default(),
+            pictures: picture::Pictures::default(),
             code_inspector: inspector::CodeInspector::default(),
             viewport_bounds: Bounds::default(),
             focus,
@@ -286,6 +289,7 @@ impl Slicer {
 
     /// Something visible changed: redraw.
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_picture(cx);
         self.revision += 1;
         cx.notify();
     }
@@ -473,9 +477,9 @@ impl Slicer {
         let _ = cx;
     }
 
-    /// Frees a preview's GPU buffers on a worker thread (dropping a few
+    /// Frees the GPU buffers of a preview or a picture on a worker thread (dropping a few
     /// hundred takes long enough to stall a frame), then reclaims the memory.
-    fn free_preview(&mut self, old: Option<PreviewBuffers>, cx: &mut Context<Self>) {
+    fn free_preview(&mut self, old: Option<impl Send + 'static>, cx: &mut Context<Self>) {
         let Some(old) = old else { return };
         let gone = cx.background_executor().spawn(async move {
             #[cfg(target_os = "macos")]
@@ -522,6 +526,7 @@ impl Slicer {
         if let Some(old) = self.gpu.as_mut().and_then(GpuViewport::clear_preview) {
             self.free_preview(Some(old), cx);
         }
+        self.refresh_picture(cx);
         #[cfg(not(target_os = "macos"))]
         let _ = cx;
     }
@@ -2049,6 +2054,7 @@ impl Slicer {
                                                 Some(inspector::Selection::Geometry(feature)),
                                                 Some(id),
                                             ) => ViewMode::Inspect(view, Inspection { id, feature }),
+                                            _ if s.wanted_picture().is_some() => ViewMode::Picture,
                                             _ if s.playback.count > 0
                                                 && s.playback.color != viewport::ColorMode::Feature =>
                                             {

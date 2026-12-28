@@ -50,11 +50,12 @@ fn causes_of_runs_are_those_of_the_lists_of_sources() {
         let runs = previews.each_ref().map(Stages::runs);
         let edited = edits.iter().fold(0, |all, &(key, _)| all | bit(key));
         let mut all = Cause::default();
-        for (i, object) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        // The plate is traced through all of its objects.
+        for (i, object) in [0, 1].into_iter().flat_map(|i| [Some(0), Some(1), None].map(|object| (i, object))) {
             let trace = Trace {
                 stages: &previews[i],
                 others: &runs[1 - i],
-                object: now.plan.branches[object].id,
+                object: object.map(|object| now.plan.branches[object].id),
                 edited,
             };
             let mut behind = Behind::new(&previews[i].report.run, join);
