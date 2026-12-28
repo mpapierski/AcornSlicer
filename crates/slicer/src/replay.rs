@@ -1287,7 +1287,7 @@ impl Plan {
             .flow_geometry
             .zip(&body)
             .zip(&self.overhangs)
-            .then(flow::Audit::new(&self.planning, self.studio.is_some(), written.is_some()));
+            .then(flow::Audit::new(&self.planning, self.studio.is_some()));
         use crate::OptionKey::*;
         let travel = self.transfer_policy.as_ref().map(|t| {
             let native = t.grounds.is_some();
@@ -1335,9 +1335,6 @@ impl Plan {
         let slowdown = self.planning.machine.speed.overhang_wall_mm_s.is_some();
         if slowdown || self.studio.is_some() {
             flow_inputs.push(BridgeSpeed);
-        }
-        if self.studio.is_some() && written.is_none() {
-            flow_inputs.push(WallResolution);
         }
         if slowdown {
             flow_inputs.extend([

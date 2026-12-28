@@ -1,9 +1,11 @@
 //! Listings in Studio's order with one fault, which the checks have to find.
 use super::*;
 use crate::fitted::Fits;
+use crate::native::Strand;
 use crate::replay::Severity;
 use crate::{Plan, RetractionDecision, Slicer};
 use pipeline::Port;
+use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 
 #[path = "../../tests/studio/prints.rs"]
@@ -68,13 +70,15 @@ struct Print {
     time_lapse: bool,
     seam_gap_um: u32,
     strength: crate::Strength,
+    /// Without the printer's procedures.
+    plain: bool,
     edit: fn(&mut crate::Planning),
 }
 
 impl Print {
     fn of(plate: mesh::Plate, time_lapse: bool) -> Self {
         let (engine, strength) = (Slicer::default(), prints::standard());
-        Self { engine, plate, time_lapse, seam_gap_um: 60, strength, edit: |_| {} }
+        Self { engine, plate, time_lapse, seam_gap_um: 60, strength, plain: false, edit: |_| {} }
     }
 
     fn new() -> Self {
@@ -114,6 +118,11 @@ impl Print {
             planning.seam_gap_um = self.seam_gap_um;
             (self.edit)(planning);
         };
+        if self.plain {
+            let mut planning = prints::x1_carbon();
+            edit(&mut planning);
+            return prints::plan_for_x1_carbon(&self.engine, &self.plate, self.strength, 0.2, planning);
+        }
         prints::plan_with_templates(&self.engine, &self.plate, self.strength, self.time_lapse, edit)
     }
 
@@ -696,52 +705,147 @@ fn the_checks_know_the_limits_over_air_from_the_settings() {
     }
 }
 
-/// Studio's paths say how much they extrude, and the listing has it from them. Both can be wrong.
+/// A print with the volumes of its paths.
+struct Extruded<'a> {
+    print: &'a Print,
+    lines: Vec<Line>,
+    strands: Vec<Strand>,
+    /// In millimetres, of each strand.
+    lengths: Vec<f64>,
+    /// The strands of each line.
+    paths: Vec<Range<usize>>,
+}
+
+impl<'a> Extruded<'a> {
+    fn new(print: &'a Print) -> Self {
+        let plan = print.plan();
+        let lines = lines(&print.get(&plan.gcode));
+        let geometry = print.get(&plan.flow_geometry);
+        let Some(Fits::Exact(strands)) = &*geometry.1 else { panic!("no exact paths") };
+        let travels = |m: &crate::Move| m.kind == crate::MoveKind::Travel;
+        let length = |(from, m): (crate::Position, &crate::Move)| {
+            let [x, y] = [0, 1].map(|i| (m.to[i] - from[i]) as f64 / 1000.);
+            x.hypot(y)
+        };
+        let lengths = geometry.0.segments().filter(|(_, m)| !travels(m)).map(length).collect();
+        let (mut moves, mut end) = (geometry.0.moves.iter(), 0);
+        let paths = lines.iter().map(|line| {
+            let start = end;
+            end += moves.by_ref().take(line.moves).filter(|m| !travels(m)).count();
+            start..end
+        });
+        let paths = paths.collect();
+        Self { print, lines, strands: strands.clone(), lengths, paths }
+    }
+
+    /// A line or an arc as long as this or a little longer, which is no wall over air.
+    fn find(&self, words: [&str; 2], millimetres: f64) -> usize {
+        let fits = |line: &usize| {
+            let paths = self.paths[*line].clone();
+            let length: f64 = self.lengths[paths.clone()].iter().sum();
+            let text = &self.lines[*line].text;
+            words.iter().any(|word| text.starts_with(word))
+                && (millimetres..1.5 * millimetres).contains(&length)
+                && !self.strands[paths].iter().any(Strand::is_overhang)
+        };
+        (0..self.lines.len()).find(fits).expect("no such line")
+    }
+
+    fn straight(&self, millimetres: f64) -> usize {
+        self.find(["G1 X"; 2], millimetres)
+    }
+
+    fn arc(&self, millimetres: f64) -> usize {
+        self.find(["G2 X", "G3 X"], millimetres)
+    }
+
+    /// What Check flow says if a line has so many times its volume, and filament for so many times
+    /// what it had.
+    fn issues(&self, line: usize, volume: f64, filament: f64) -> Vec<String> {
+        let mut plan = self.print.plan();
+        let (mut strands, mut lines) = (self.strands.clone(), self.lines.clone());
+        let area = std::f64::consts::PI * (1.75_f64 / 2.).powi(2);
+        let paths = &mut strands[self.paths[line].clone()];
+        let own: f64 = paths.iter().map(|strand| strand.volume_mm3).sum();
+        paths.iter_mut().for_each(|strand| strand.volume_mm3 *= volume);
+        let words = lines[line].text.split(' ').map(|word| match word.strip_prefix('E') {
+            Some(_) => format!("E{:.5}", own * filament * 0.98 / area),
+            None => word.to_owned(),
+        });
+        lines[line].text = words.collect::<Vec<_>>().join(" ");
+        let geometry = self.print.get(&plan.flow_geometry);
+        let changed = (geometry.0.clone(), Artifact::new(Some(Fits::Exact(strands))));
+        plan.flow_geometry = Port::source("Altered strands", Artifact::new(changed));
+        plan.gcode = Port::source("Altered listing", Artifact::new(listing(&lines)));
+        let flow = self.print.get(&plan.with_replay().replay.unwrap().flow);
+        assert!(flow.issues.iter().all(|issue| (issue.line, issue.count) == (line, 1)));
+        flow.issues.iter().map(|issue| issue.message.clone()).collect()
+    }
+}
+
+/// Studio's paths say how much they extrude, and the listing has it from them. Both can be wrong,
+/// with and without the printer's procedures, and on short lines as well.
 #[test]
 fn the_checks_find_wrong_volumes() {
     const VOLUME: &str = "Volume differs from the length and cross-section of its path";
     const WRONG_E: &str = "Cumulative E differs from geometric bead volume";
     const FAST: [&str; 2] =
         ["Replayed extrusion exceeds E velocity limit", "Replayed move exceeds the volumetric flow limit"];
-    let print = Print::new();
-    let good = lines(&print.get(&print.plan().gcode));
-    let moves = &print.get(&print.plan().print).moves;
-    // A line whose paths say so many times their volume, with so many times its filament.
-    let checked = |line: usize, volume: f64, filament: f64| -> Vec<String> {
-        let first: usize = good[..line].iter().map(|line| line.moves).sum();
-        let first = moves[..first].iter().filter(|m| m.kind != crate::MoveKind::Travel).count();
-        let mut plan = print.plan();
-        let geometry = print.get(&plan.flow_geometry);
-        let Some(Fits::Exact(strands)) = &*geometry.1 else { panic!("no exact paths") };
-        let mut strands = strands.clone();
-        let paths = &mut strands[first..first + good[line].moves];
-        let own: f64 = paths.iter().map(|strand| strand.volume_mm3).sum();
-        paths.iter_mut().for_each(|strand| strand.volume_mm3 *= volume);
-        let changed = (geometry.0.clone(), Artifact::new(Some(Fits::Exact(strands))));
-        plan.flow_geometry = Port::source("Altered strands", Artifact::new(changed));
-        let mut lines = good.clone();
-        let (way, _) = good[line].text.rsplit_once(" E").unwrap();
-        let area = std::f64::consts::PI * (1.75_f64 / 2.).powi(2);
-        lines[line].text = format!("{way} E{:.5}", own * filament * 0.98 / area);
-        plan.gcode = Port::source("Altered listing", Artifact::new(listing(&lines)));
-        let flow = print.get(&plan.with_replay().replay.unwrap().flow);
-        assert!(flow.issues.iter().all(|issue| (issue.line, issue.count) == (line, 1)));
-        flow.issues.iter().map(|issue| issue.message.clone()).collect()
-    };
-    let filament = |line: &Line| line.text.rsplit_once(" E").and_then(|(_, e)| e.parse::<f64>().ok());
-    let long = |start: &str| {
-        let fits = |line: &Line| line.moves > 0 && line.text.starts_with(start) && filament(line) > Some(0.1);
-        good.iter().position(fits).unwrap()
-    };
-    let (straight, arc) = (long("G1 X"), long("G3 X"));
-    assert!(good[arc].moves > 1);
-    for line in [straight, arc] {
-        assert_eq!(checked(line, 1., 1.), [""; 0]);
-        // A hundredth less, in the listing alike or not.
-        assert_eq!(checked(line, 0.99, 0.99), [VOLUME]);
-        assert_eq!(checked(line, 0.99, 1.), [VOLUME, WRONG_E]);
-        assert_eq!(checked(line, 1., 0.99), [WRONG_E]);
-        assert_eq!(checked(line, 1., 30.), [WRONG_E, FAST[0], FAST[1]]);
+    for plain in [false, true] {
+        let print = Print { plain, ..Print::new() };
+        let all = Extruded::new(&print);
+        let long = all.arc(4.);
+        assert!(all.lines[long].moves > 1);
+        for line in [all.straight(4.), long] {
+            assert_eq!(all.issues(line, 1., 1.), [""; 0]);
+            // A hundredth less, in the listing alike or not.
+            assert_eq!(all.issues(line, 0.99, 0.99), [VOLUME]);
+            assert_eq!(all.issues(line, 0.99, 1.), [VOLUME, WRONG_E]);
+            assert_eq!(all.issues(line, 1., 0.99), [WRONG_E]);
+            assert_eq!(all.issues(line, 1., 30.), [WRONG_E, FAST[0], FAST[1]]);
+        }
+        for line in [all.straight(0.2), all.straight(0.5), all.straight(1.), all.arc(0.5)] {
+            assert_eq!(all.issues(line, 1., 1.), [""; 0]);
+            for share in [0.5, 0.95, 1.05, 1.5] {
+                assert_eq!(all.issues(line, share, share), [VOLUME], "{share} · {}", all.lines[line].text);
+            }
+        }
+    }
+}
+
+/// The extruder has a limit of its own, which what is rounded on short lines does not hide.
+#[test]
+fn the_checks_find_filament_that_moves_too_fast() {
+    const FAST: &str = "Replayed extrusion exceeds E velocity limit";
+    let area = std::f64::consts::PI * (1.75_f64 / 2.).powi(2);
+    for plain in [false, true] {
+        let print = Print { plain, ..Print::new() };
+        let all = Extruded::new(&print);
+        let feed = |text: &str| text.split(' ').find_map(|word| word.strip_prefix('F')?.parse::<f64>().ok());
+        // With so many millimetres of filament in a second.
+        let audit = |line: usize, mm_s: f64| {
+            let mut plan = print.plan();
+            plan.planning.machine.speed.max_flow_milli = 1_000_000;
+            let own = all.strands[all.paths[line].start].mm3_per_mm * 0.98;
+            let before = all.lines[..=line].iter().rev().find_map(|line| feed(&line.text)).unwrap();
+            let mut lines = all.lines.clone();
+            let words = lines[line].text.split(' ').filter(|word| !word.starts_with('F'));
+            lines[line].text = format!("{} F{:.0}", words.collect::<Vec<_>>().join(" "), mm_s * area / own * 60.);
+            let after = Line { text: format!("G1 F{before}"), class: Class::Plain, moves: 0, body: true };
+            lines.insert(line + 1, after);
+            plan.gcode = Port::source("Altered listing", Artifact::new(listing(&lines)));
+            print.get(&plan.with_replay().replay.unwrap().flow)
+        };
+        let short = all.straight(0.2);
+        for line in [short, all.straight(5.)] {
+            assert!(audit(line, 29.).issues.is_empty());
+            let flow = audit(line, 30.1);
+            let issues: Vec<_> = flow.issues.iter().map(|i| (i.line, i.count, &*i.message)).collect();
+            assert_eq!(issues, [(line, 1, FAST)]);
+            // The text alone does not prove it.
+            let proven = flow.peak_encoded_flow_micros as f64 / 1e6 / area;
+            assert_eq!(proven < 30., line == short, "{proven}");
+        }
     }
 }
 

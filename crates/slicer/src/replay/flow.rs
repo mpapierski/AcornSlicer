@@ -88,8 +88,6 @@ const LINE_ROUNDING: f64 = 2e-3;
 const E_ROUNDING: f64 = 0.5001e-5;
 /// An arc has a rounded centre as well, around which it can turn once.
 const ARC_ROUNDING: f64 = 1e-2;
-/// `DEFAULT_ARC_LENGTH_PERCENT_TOLERANCE`: how much longer or shorter an arc is than its points.
-const ARC_SHARE: f64 = 0.05;
 
 /// A line of the text in Studio's order. Only the end of an arc is rounded, not each part.
 #[derive(Default)]
@@ -116,13 +114,11 @@ pub(super) struct Audit {
     coordinated_wipe: bool,
     max_flow_milli: u32,
     wall_limits: Option<WallLimits>,
-    /// How far the parts of arcs can be from them, in micrometres, if they are lines in the text.
-    bends_um: Option<u32>,
 }
 
 impl Audit {
-    /// With `native`, the strands are Studio's, and with `arcs` the text has its arcs.
-    pub(super) fn new(p: &Planning, native: bool, arcs: bool) -> Self {
+    /// With `native`, the strands are Studio's.
+    pub(super) fn new(p: &Planning, native: bool) -> Self {
         let v = p.machine.speed;
         let slowdown = v.overhang_wall_mm_s.map(|unsupported| Slowdown {
             outer: v.wall_mm_s,
@@ -140,7 +136,6 @@ impl Audit {
             e_velocity: p.profile.controller.map(|c| c.e_velocity_mm_s),
             max_flow_milli: p.machine.speed.max_flow_milli,
             wall_limits: limits.then_some(WallLimits { bridge: v.bridge_mm_s, slowdown }),
-            bends_um: (native && !arcs).then(|| super::body::fit_um(p.wall_resolution.max_deviation_um)),
         }
     }
 }
@@ -158,7 +153,7 @@ impl Stage for Audit {
     );
     type Output = FlowAudit;
     const NAME: &'static str = "Check flow";
-    const VERSION: u32 = 6;
+    const VERSION: u32 = 7;
 
     fn settings(&self) -> String {
         format!(
@@ -351,27 +346,16 @@ impl Stage for Audit {
                 }
                 continue;
             };
-            // Studio limits the flow before the ratio of the filament, and leaves out a feed in
-            // the same whole mm/min as the last.
-            let flow = strand.mm3_per_mm * speed;
-            let slack = strand.mm3_per_mm / 60.;
-            audit.peak_flow_micros = audit.peak_flow_micros.max((flow * 1e6).round() as u64);
-            if flow > max_flow + slack {
-                errors.note(line, Severity::Error, FLOW);
-            }
-            let length = action.along_nm.map_or(distance, |nm| nm as f64 / 1e6);
+            let (length, rounded) = match action.along_nm {
+                Some(nm) => (nm as f64 / 1e6, ARC_ROUNDING),
+                None => (distance, LINE_ROUNDING),
+            };
             written.length += length;
             written.e += e_nm as f64 / 1e6;
             written.volume += strand.volume_mm3;
             written.bead += strand.mm3_per_mm * length;
             written.thickest = written.thickest.max(strand.mm3_per_mm);
-            written.slack = match (action.along_nm, self.bends_um) {
-                (Some(_), _) => ARC_ROUNDING,
-                (None, None) => LINE_ROUNDING,
-                // An arc is at most this much longer than a line that is twice as far from it as
-                // their points.
-                (None, Some(um)) => LINE_ROUNDING + PI * f64::from(2 * um) / 1000. + ARC_SHARE * length,
-            };
+            written.slack = rounded;
             if action.open {
                 continue;
             }
@@ -384,15 +368,22 @@ impl Stage for Audit {
             if error > E_ROUNDING {
                 errors.note(line, Severity::Error, WRONG_E);
             }
-            // What the filament moves at the least, since short lines are mostly rounding.
+            // What the bead needs, and what the filament moves at the least by the text alone, where
+            // short lines are mostly rounding.
+            let flow = thickest * speed;
             let filament = (e - E_ROUNDING).max(0.) * speed / (length + rounded);
             let encoded = filament * filament_area;
+            audit.peak_flow_micros = audit.peak_flow_micros.max((flow * 1e6).round() as u64);
             audit.peak_encoded_flow_micros =
                 audit.peak_encoded_flow_micros.max((encoded * 1e6).round() as u64);
-            if self.e_velocity.is_some_and(|cap| filament > f64::from(cap) + 1e-8) {
+            let fastest = filament.max(flow / filament_area);
+            if self.e_velocity.is_some_and(|cap| fastest > f64::from(cap) + 1e-8) {
                 errors.note(line, Severity::Error, E_VELOCITY);
             }
-            if encoded > (max_flow + slack) * multiplier {
+            // Studio limits the flow before the ratio of the filament, and leaves out a feed in
+            // the same whole mm/min as the last.
+            let slack = thickest / 60.;
+            if flow > max_flow + slack || encoded > (max_flow + slack) * multiplier {
                 errors.note(line, Severity::Error, FLOW);
             }
         }

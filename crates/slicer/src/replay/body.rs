@@ -49,11 +49,6 @@ pub(super) struct Action<'a> {
 
 type Listing = (Artifact<Gcode>, Artifact<Blocks<Replayed>>);
 
-/// How far the points of a path can be from an arc, with walls of this resolution.
-pub(super) fn fit_um(resolution_um: u32) -> u32 {
-    resolution_um.max(SPARSE_FIT_UM)
-}
-
 /// The points of a path are as far from the arcs through them as the resolution of the walls.
 pub(super) fn expand(
     (listing, print): &(Artifact<Listing>, Artifact<PrintPlan>),
@@ -62,7 +57,7 @@ pub(super) fn expand(
     let (code, replayed) = &**listing;
     let mut line = 0;
     let (mut blocks, mut departure, mut features) = (Vec::new(), Vec::new(), Vec::new());
-    let tolerance_nm = f64::from(1000 * (fit_um(resolution_um) + ROUNDING_UM));
+    let tolerance_nm = f64::from(1000 * (resolution_um.max(SPARSE_FIT_UM) + ROUNDING_UM));
     let mut plan = Plan { print, next: 0, tolerance_nm };
     for block in replayed.iter() {
         let section = super::section(code, line);
