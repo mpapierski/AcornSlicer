@@ -88,6 +88,12 @@ impl Slicer {
                             != s.profiles.resolved.inherited.planning.bead_shape)
                             .then_some(value.bead_shape);
                         s.set_job(Ok(job), cx);
+                    } else if value.sequence != s.options.planning.sequence {
+                        let mut job = s.profiles.job.clone();
+                        job.overrides.sequence = (value.sequence
+                            != s.profiles.resolved.inherited.planning.sequence)
+                            .then_some(value.sequence);
+                        s.set_job(Ok(job), cx);
                     } else if value.routing != s.options.planning.routing {
                         let mut job = s.profiles.job.clone();
                         job.overrides.routing = (value.routing

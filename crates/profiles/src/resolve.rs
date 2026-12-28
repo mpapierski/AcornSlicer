@@ -6,6 +6,7 @@ use slicer::{MachineSettings, Planning, PrintArea, SpeedSettings};
 #[derive(Clone, Debug, Default)]
 pub struct JobOverrides {
     fields: BTreeMap<OptionKey, f32>,
+    pub sequence: Option<slicer::Sequence>,
     pub routing: Option<slicer::Routing>,
     pub bead_shape: Option<slicer::BeadShape>,
     pub bridges: Option<bool>,
@@ -34,6 +35,7 @@ impl JobOverrides {
     }
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
+            && self.sequence.is_none()
             && self.routing.is_none()
             && self.bead_shape.is_none()
             && self.bridges.is_none()
@@ -409,6 +411,7 @@ impl Registry {
                 wall_resolution: p.wall_resolution,
                 support_check: x1c.then(slicer::SupportSettings::default),
                 seam: p.seam,
+                sequence: p.sequence,
                 routing: p.routing,
                 loop_direction: p.loop_direction,
                 seam_placement_away_from_overhangs: p.seam_placement_away_from_overhangs,
@@ -595,6 +598,9 @@ impl Registry {
         }
         if let Some(shape) = job.overrides.bead_shape {
             options.planning.bead_shape = shape;
+        }
+        if let Some(sequence) = job.overrides.sequence {
+            options.planning.sequence = sequence;
         }
         if let Some(routing) = job.overrides.routing {
             options.planning.routing = routing;

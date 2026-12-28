@@ -1209,6 +1209,41 @@ fn printers_of_others_have_diagnostics_of_their_own() {
     assert_eq!(material.differences().collect::<Vec<_>>(), settings[3..]);
 }
 
+/// The arranger has to know how far the print head reaches if objects are printed one by one.
+#[test]
+fn the_print_sequence_follows_the_preset() {
+    use slicer::Sequence::*;
+    let by_object = || json!({"print_sequence":"by object"});
+    for (machine, process, expected) in [
+        (json!({"extruder_clearance_max_radius":"68"}), json!({}), (ByLayer, 68_000, None)),
+        (json!({"extruder_clearance_max_radius":"68"}), json!({"print_sequence":"by layer"}), (ByLayer, 68_000, None)),
+        // The other name is that of older profiles, which Studio's own can still have.
+        (json!({"extruder_clearance_max_radius":"68","extruder_clearance_radius":"57"}), by_object(),
+            (ByObject, 68_000, Some(68.))),
+        (json!({"extruder_clearance_radius":"57"}), by_object(), (ByObject, 57_000, Some(57.))),
+    ] {
+        let (r, a) = studio(machine, process, json!({}));
+        assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
+        let mut plate = mesh::Plate::default();
+        a.update_plate(&mut plate);
+        let planning = a.options.planning;
+        assert_eq!((planning.sequence, planning.profile.clearance.radius_um, plate.clearance), expected);
+    }
+
+    let (r, a) = studio(json!({"printing_by_object_gcode":"M400"}), by_object(), json!({}));
+    assert_eq!(diagnostics(&r), ["Unsupported printing_by_object_gcode · M400"]);
+    assert_eq!(a.options.planning.sequence, ByObject);
+    let mut job = r.job_for(&Id::new("Bambulab", "Printer"), None).unwrap();
+    assert!(job.overrides.is_empty());
+    job.overrides.sequence = Some(ByLayer);
+    assert!(!job.overrides.is_empty());
+    assert_eq!(r.resolve(&job).unwrap().options.planning.sequence, ByLayer);
+
+    let (r, a) = studio(json!({}), json!({"print_sequence":"at random"}), json!({}));
+    assert_eq!(diagnostics(&r), ["Unsupported print_sequence · at random"]);
+    assert_eq!(a.options.planning.sequence, ByLayer);
+}
+
 #[test]
 fn infill_follows_the_preset() {
     use slicer::SparsePattern::*;

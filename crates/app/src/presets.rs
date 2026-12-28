@@ -75,10 +75,9 @@ impl Profiles {
     }
     fn apply(&mut self, job: Job, options: &mut PrintOptions) -> Result<(), String> {
         let resolved = self.registry.resolve(&job)?;
-        // Sequence, travel and annotation style are job controls.
+        // Travel and annotation style are job controls.
         let prior = options.planning;
         *options = resolved.options;
-        options.planning.sequence = prior.sequence;
         options.planning.travel = prior.travel;
         options.planning.gcode = prior.gcode;
         self.resolved = Arc::new(resolved);
@@ -678,7 +677,7 @@ mod tests {
             .unwrap();
         plate.get_mut(id).unwrap().offset = [190., 60., 0.];
         state.job.overrides.routing = Some(slicer::Routing::Scanlines);
-        o.planning.sequence = Sequence::ByObject;
+        state.job.overrides.sequence = Some(Sequence::ByObject);
         o.planning.travel = Travel::Lift;
         o.planning.gcode = GcodeStyle::Annotated;
         o.strength.walls = 7;

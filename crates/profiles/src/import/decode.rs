@@ -99,8 +99,8 @@ const UNPORTED: [(&str, &str); 73] = [
     ("precise_outer_wall", "0"),
     ("precise_z_height", "0"),
     ("print_flow_ratio", "1"),
-    ("print_sequence", "by layer"),
     ("printer_structure", "corexy"),
+    ("printing_by_object_gcode", ""),
     ("raft_layers", "0"),
     ("reduce_crossing_wall", "0"),
     ("retract_restart_extra", "0"),
@@ -287,11 +287,17 @@ impl Reader<'_> {
         } else {
             "extruder_clearance_height"
         };
+        // Studio's own, and the name in older profiles and in those of other slicers.
+        let radius = if self.fields.contains_key("extruder_clearance_max_radius") {
+            "extruder_clearance_max_radius"
+        } else {
+            "extruder_clearance_radius"
+        };
         for (field, key) in [
             (BedWidth, "printable_area"),
             (BedDepth, "printable_area"),
             (BuildHeight, "printable_height"),
-            (HeadRadius, "extruder_clearance_radius"),
+            (HeadRadius, radius),
             (GantryHeight, rod),
             (Junction, "junction_deviation"),
             (RetractDistance, "retraction_length"),
@@ -308,7 +314,7 @@ impl Reader<'_> {
         }
         motion.build_height_um = self.positive("printable_height", 0, 1000., 0)?;
         motion.clearance.radius_um = self
-            .number("extruder_clearance_radius", 0, 1000.)?
+            .number(radius, 0, 1000.)?
             .unwrap_or(motion.clearance.radius_um);
         motion.clearance.gantry_height_um = self
             .number(rod, 0, 1000.)?
@@ -950,6 +956,14 @@ impl Reader<'_> {
         } else {
             self.origin(FirstFillWidth, "initial_layer_infill_line_width");
             None
+        };
+        p.sequence = match self.text("print_sequence", 0).as_deref() {
+            Some("by object") => slicer::Sequence::ByObject,
+            Some("by layer" | "") | None => slicer::Sequence::ByLayer,
+            Some(name) => {
+                self.note(format!("Unsupported print_sequence · {name}"));
+                slicer::Sequence::ByLayer
+            }
         };
         if self.vendor == "Bambulab" {
             p.bridges.enabled = true;
