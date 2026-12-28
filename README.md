@@ -422,7 +422,9 @@ name produces a warning and gives Rear. `print_sequence` sets **By layer** or
 `extruder_clearance_max_radius`, `extruder_clearance_height_to_rod` and three more
 settings of the printer. Without them it is Studio's default: 68 mm to each side, and rods
 40 mm above the nozzle. Relative
-role widths use the base process width. Vendor compatibility expressions
+role widths use the base process width. Old names of settings, and percentages that
+Studio does not read any more, are dealt with in each file before its settings go over
+those of its parents, as in Studio. Vendor compatibility expressions
 are listed as unevaluated. The viewport uses plate coordinates. The emitter
 adds the original bed origin once. For the single-tool X1 Carbon policy it
 subtracts the imported `extruder_offset` on the approach and model motion.

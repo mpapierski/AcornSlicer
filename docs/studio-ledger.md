@@ -109,8 +109,9 @@ file again.
   there, and layers that it slows down can differ by 1 or 2 mm/min.
 - **Beds that do not start at 0**, as those of the Creality CR-6 SE and Max. Studio
   arranges in the coordinates of the machine. A single part lands 0.02 µm from ours there,
-  so some points differ by 1 µm. At the same place all coordinates are equal. Brims on
-  such a bed have not been compared.
+  so some points differ by 1 µm. At the same place all coordinates are equal, also those
+  of brims, which we make in the coordinates of the machine as well. That was compared on
+  beds that start at 0 and at 5 mm.
 - **Names in the printer's procedures.** Every procedure can use all values that we
   give to templates. Studio stops at a name that it gives only to others, such as
   `current_filament_id` in `before_layer_change_gcode`, and at

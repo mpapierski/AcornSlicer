@@ -38,8 +38,8 @@ Plates can have [several parts](#several-parts).
 
 **Vendors.** Our built-in processes and those of all other vendors have the same
 ports. What a process leaves open has Studio's default. Only the widths of the first
-layer and of single kinds of lines go by `line_width` then. Three of the defaults have no port: `wall_generator` is Arachne,
-`sparse_infill_pattern` cubic and `skirt_loops` 1.
+layer and of single kinds of lines go by `line_width` then. Three of the defaults have no
+port: `wall_generator` is Arachne, `sparse_infill_pattern` cubic and `skirt_loops` 1.
 
 Every process of another vendor that comes with Studio needs something without a port.
 Most leave `wall_generator` open, and the others ask for `monotonic` as their
@@ -389,7 +389,7 @@ cargo run --release -p plate-archive --example studio_parity -- CORPUS --setting
 ```
 
 compares [plates of two to five parts](#several-parts). A line of the file has
-the names of the parts and where the origin of each goes:
+the names of the parts and where the origin of each goes, from the zero of the machine:
 `joint@80.5,120 shelf@140,120.25`. With `--edits` each plate is also printed with
 those settings. With `--by-object` the script leaves room for the head between the
 parts, often only just enough. `--only Sequence=ByObject,print_sequence=by` then prints
