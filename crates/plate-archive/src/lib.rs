@@ -10,7 +10,7 @@ use manifest::{CHECKSUM, GCODE, Parts};
 use md5::{Digest, Md5};
 use mesh::{Plate, PlateObject};
 use pipeline::{Artifact, Port, Result, Stage, StageStats};
-use profiles::{BedSurface, Job, Registry, Resolved};
+use profiles::{BedSurface, Job, Metadata, Registry, Resolved};
 use slicer::{Gcode, Plan, Report, Slicer, SparsePattern, Speed, WarningKind, procedures::FirmwarePolicy};
 use std::io::{Cursor, Read, Write};
 use std::path::Path;
@@ -240,6 +240,16 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
         || o.strength.bottom_layers == 0
     {
         return Err("Requires the X1C 0.20 mm Standard preset with walls and closed skins. Only strength, auxiliary fan and Shorter travel overrides are supported".into());
+    }
+    // The file would not have what these presets ask for, like supports.
+    let presets = [
+        &registry.printers[&job.printer].meta,
+        &registry.processes[&job.process].meta,
+        &registry.materials[&job.materials[0]].meta,
+    ];
+    let differences: Vec<_> = presets.into_iter().flat_map(Metadata::differences).collect();
+    if !differences.is_empty() {
+        return Err(format!("Studio prints other values of these presets than we do: {}", differences.join(" · ")));
     }
     Ok(())
 }

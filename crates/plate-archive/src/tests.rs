@@ -81,13 +81,14 @@ fn requires_one_finite_grounded_object() {
     assert!(single_object(&p).is_err());
 }
 
+fn manifest() -> PathBuf {
+    let installed = "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json";
+    std::env::var_os("SLICER_BBL_MANIFEST").map_or_else(|| installed.into(), PathBuf::from)
+}
+
 fn installed() -> Option<(Registry, Job)> {
-    let supplied = std::env::var_os("SLICER_BBL_MANIFEST");
-    let path = supplied
-        .as_ref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json".into());
-    if !path.is_file() && supplied.is_none() {
+    let path = manifest();
+    if !path.is_file() && std::env::var_os("SLICER_BBL_MANIFEST").is_none() {
         return None;
     }
     let mut registry = Registry::default();
@@ -682,6 +683,79 @@ fn installed_export_requires_reviewed_section_choices() {
         process.plane_side = side;
         let result = export_x1c(&engine, &registry, &job, &plate, &cancel);
         assert!(result.err().unwrap().contains("geometry"));
+    }
+}
+
+/// A bundle of only the presets of the job, where the one of this kind has a setting of its own.
+fn local(job: &Job, kind: &str, key: &str, value: &str) -> Registry {
+    use serde_json::{Value, json};
+    let read = |path: &std::path::Path| -> Value { serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap() };
+    let from = manifest();
+    let mut list = read(&from);
+    let to = tempfile::tempdir().unwrap();
+    let presets = [
+        ("machine_model", "Bambu Lab X1 Carbon"),
+        ("machine", &*job.printer.name),
+        ("process", &*job.process.name),
+        ("filament", &*job.materials[0].name),
+    ];
+    for (of, name) in presets {
+        let entries = std::mem::take(&mut list[format!("{of}_list")]);
+        let mut names = vec![name.to_owned()];
+        let mut kept = Vec::new();
+        while let Some(name) = names.pop() {
+            let entry = entries.as_array().unwrap().iter().find(|entry| entry["name"] == name).unwrap();
+            let path = entry["sub_path"].as_str().unwrap();
+            let mut doc = read(&from.with_extension("").join(path));
+            for parents in [&doc["inherits"], &doc["include"]] {
+                let parents = parents.as_array().cloned().unwrap_or_else(|| vec![parents.clone()]);
+                names.extend(parents.iter().filter_map(Value::as_str).filter(|name| !name.is_empty()).map(str::to_owned));
+            }
+            if of == kind && kept.is_empty() {
+                doc[key] = json!(value);
+            }
+            let path = to.path().join("BBL").join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, doc.to_string()).unwrap();
+            kept.extend((!kept.contains(entry)).then(|| entry.clone()));
+        }
+        list[format!("{of}_list")] = json!(kept);
+    }
+    let manifest = to.path().join("BBL.json");
+    std::fs::write(&manifest, list.to_string()).unwrap();
+    let mut registry = Registry::default();
+    registry.import_manifest(&manifest).unwrap();
+    assert!(registry.diagnostics.is_empty(), "{:?}", registry.diagnostics);
+    registry
+}
+
+/// The options do not show it, and the file would not have what the preset asks for.
+#[test]
+fn installed_export_refuses_presets_with_a_setting_that_only_studio_prints() {
+    let Some((_, job)) = installed() else {
+        return;
+    };
+    let engine = Slicer::default();
+    let plate = block();
+    let export = |kind, key, value| {
+        let registry = local(&job, kind, key, value);
+        export_x1c(&engine, &registry, &job, &plate, &AtomicBool::new(false)).err()
+    };
+    for (kind, key, value) in [
+        ("process", "enable_support", "0"),
+        // This is no setting of the print.
+        ("filament", "compatible_printers_condition", "nozzle_diameter[0]==0.4"),
+    ] {
+        assert_eq!(export(kind, key, value), None, "{key}");
+    }
+    for (kind, key, value) in [
+        ("process", "enable_support", "1"),
+        ("process", "enforce_support_layers", "3"),
+        ("machine", "use_firmware_retraction", "1"),
+        ("filament", "filament_shrink", "99%"),
+    ] {
+        let error = export(kind, key, value).expect(key);
+        assert!(error.ends_with(&format!("than we do: Unsupported {key} · {value}")), "{error}");
     }
 }
 
