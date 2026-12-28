@@ -30,6 +30,22 @@ pub struct ToolheadClearance {
     pub radius_um: u32,
     /// Distance from nozzle tip to the underside of the gantry.
     pub gantry_height_um: u32,
+    /// Only for Studio's own rule: from the nozzle to the far side of the gantry in Y, from its tip
+    /// to the lid, and how far it stands out of the head.
+    pub rod_distance_um: u32,
+    pub lid_height_um: u32,
+    pub nozzle_height_um: u32,
+}
+
+impl ToolheadClearance {
+    /// Studio's defaults, for a printer that does not have them.
+    pub const STUDIO: Self = Self {
+        radius_um: 68_000,
+        gantry_height_um: 40_000,
+        rod_distance_um: 40_000,
+        lid_height_um: 120_000,
+        nozzle_height_um: 4_000,
+    };
 }
 
 impl MachineProfile {
@@ -44,6 +60,7 @@ impl MachineProfile {
         clearance: ToolheadClearance {
             radius_um: 20_000,
             gantry_height_um: 25_000,
+            ..ToolheadClearance::STUDIO
         },
         procedures: ProcedureTimes { load_ms: 0, unload_ms: 0, leveling_ms: 0 },
     };
@@ -58,6 +75,7 @@ impl MachineProfile {
         clearance: ToolheadClearance {
             radius_um: 15_000,
             gantry_height_um: 20_000,
+            ..ToolheadClearance::STUDIO
         },
         procedures: ProcedureTimes { load_ms: 0, unload_ms: 0, leveling_ms: 0 },
     };

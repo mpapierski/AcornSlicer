@@ -334,17 +334,7 @@ impl Reader<'_> {
             motion.axes.acceleration_mm_s2[i] =
                 self.positive(l, 0, 1., motion.axes.acceleration_mm_s2[i])?;
         }
-        let rod = if self.fields.contains_key("extruder_clearance_height_to_rod") {
-            "extruder_clearance_height_to_rod"
-        } else {
-            "extruder_clearance_height"
-        };
-        // Studio's own, and the name in older profiles and in those of other slicers.
-        let radius = if self.fields.contains_key("extruder_clearance_max_radius") {
-            "extruder_clearance_max_radius"
-        } else {
-            "extruder_clearance_radius"
-        };
+        let [radius, rod] = ["extruder_clearance_max_radius", "extruder_clearance_height_to_rod"];
         for (field, key) in [
             (BedWidth, "printable_area"),
             (BedDepth, "printable_area"),
@@ -365,12 +355,30 @@ impl Reader<'_> {
             self.origin(field, key);
         }
         motion.build_height_um = self.positive("printable_height", 0, 1000., 0)?;
-        motion.clearance.radius_um = self
-            .number(radius, 0, 1000.)?
-            .unwrap_or(motion.clearance.radius_um);
-        motion.clearance.gantry_height_um = self
-            .number(rod, 0, 1000.)?
-            .unwrap_or(motion.clearance.gantry_height_um);
+        for (field, key) in [(HeadRadius, radius), (GantryHeight, rod)] {
+            if !self.fields.contains_key(key) {
+                self.meta.origins.insert(field, "Studio default".into());
+            }
+        }
+        let mut c = slicer::ToolheadClearance::STUDIO;
+        // OrcaSlicer's name for the head. Studio does not read it, also where its own presets have
+        // both. But our check has to know a head that is larger than Studio would take.
+        let orca = "extruder_clearance_radius";
+        if !self.fields.contains_key(radius)
+            && let Some(larger) = self.number(orca, 0, 1000.)?.filter(|um| *um > c.radius_um)
+        {
+            self.origin(HeadRadius, orca);
+            c.radius_um = larger;
+        }
+        let distance = "extruder_clearance_dist_to_rod";
+        // Studio does not print with zero, but for the distance.
+        motion.clearance = slicer::ToolheadClearance {
+            radius_um: self.positive(radius, 0, 1000., c.radius_um)?,
+            gantry_height_um: self.positive(rod, 0, 1000., c.gantry_height_um)?,
+            rod_distance_um: self.number(distance, 0, 1000.)?.unwrap_or(c.rod_distance_um),
+            lid_height_um: self.positive("extruder_clearance_height_to_lid", 0, 1000., c.lid_height_um)?,
+            nozzle_height_um: self.positive("nozzle_height", 0, 1000., c.nozzle_height_um)?,
+        };
         motion.junction_deviation_um = self
             .number("junction_deviation", 0, 1000.)?
             .unwrap_or(motion.junction_deviation_um);

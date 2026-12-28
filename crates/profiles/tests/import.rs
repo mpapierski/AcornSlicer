@@ -1194,12 +1194,16 @@ fn the_print_sequence_follows_the_preset() {
     use slicer::Sequence::*;
     let by_object = || json!({"print_sequence":"by object"});
     for (machine, process, expected) in [
-        (json!({"extruder_clearance_max_radius":"68"}), json!({}), (ByLayer, 68_000, None)),
-        (json!({"extruder_clearance_max_radius":"68"}), json!({"print_sequence":"by layer"}), (ByLayer, 68_000, None)),
-        // The other name is that of older profiles, which Studio's own can still have.
-        (json!({"extruder_clearance_max_radius":"68","extruder_clearance_radius":"57"}), by_object(),
-            (ByObject, 68_000, Some(68.))),
-        (json!({"extruder_clearance_radius":"57"}), by_object(), (ByObject, 57_000, Some(57.))),
+        (json!({"extruder_clearance_max_radius":"47"}), json!({}), (ByLayer, 47_000, None)),
+        (json!({"extruder_clearance_max_radius":"47"}), json!({"print_sequence":"by layer"}), (ByLayer, 47_000, None)),
+        (json!({"extruder_clearance_max_radius":"47"}), by_object(), (ByObject, 47_000, Some(47.))),
+        // Without it Studio takes its default. The other name is OrcaSlicer's, which it does not read.
+        (json!({}), by_object(), (ByObject, 68_000, Some(68.))),
+        (json!({"extruder_clearance_radius":"57"}), by_object(), (ByObject, 68_000, Some(68.))),
+        (json!({"extruder_clearance_max_radius":"47","extruder_clearance_radius":"90"}), by_object(),
+            (ByObject, 47_000, Some(47.))),
+        // Our check does not take such a head for a smaller one.
+        (json!({"extruder_clearance_radius":"90"}), by_object(), (ByObject, 90_000, Some(90.))),
     ] {
         let (r, a) = studio(machine, process, json!({}));
         assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
@@ -1207,6 +1211,28 @@ fn the_print_sequence_follows_the_preset() {
         a.update_plate(&mut plate);
         let planning = a.options.planning;
         assert_eq!((planning.sequence, planning.profile.clearance.radius_um, plate.clearance), expected);
+        let defaults = slicer::ToolheadClearance { radius_um: expected.1, ..slicer::ToolheadClearance::STUDIO };
+        assert_eq!(planning.profile.clearance, defaults);
+    }
+    let printer = json!({"extruder_clearance_height_to_rod":"34","extruder_clearance_dist_to_rod":"33",
+        "extruder_clearance_height_to_lid":"90","nozzle_height":"4.2"});
+    let (_, a) = studio(printer, by_object(), json!({}));
+    let clearance = slicer::ToolheadClearance {
+        radius_um: 68_000,
+        gantry_height_um: 34_000,
+        rod_distance_um: 33_000,
+        lid_height_um: 90_000,
+        nozzle_height_um: 4_200,
+    };
+    assert_eq!(a.options.planning.profile.clearance, clearance);
+    // Studio does not print with zero, and our check would find nothing.
+    for key in ["max_radius", "height_to_rod", "height_to_lid"].map(|key| format!("extruder_clearance_{key}")) {
+        let mut printer = json!({"name":"Printer","printable_area":["0x0","250x0","250x210","0x210"],
+            "nozzle_diameter":"0.4","printable_height":200});
+        printer[&key] = json!("0");
+        let r = Bundle::new().load_vendor("Bambulab", vec![("machine", printer)]);
+        assert!(r.printers.is_empty());
+        assert!(r.diagnostics[0].ends_with(&format!("Expected positive {key}")), "{:?}", r.diagnostics);
     }
 
     let (r, a) = studio(json!({"printing_by_object_gcode":"M400"}), by_object(), json!({}));

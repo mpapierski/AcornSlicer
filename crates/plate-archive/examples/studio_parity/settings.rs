@@ -115,7 +115,7 @@ const DECODER: &str = include_str!("../../../profiles/src/import/decode.rs");
 /// Has the names of the templates that we print.
 const TEMPLATES: &str = include_str!("../../../slicer/src/procedures/composition.rs");
 /// Settings that the import reads and nothing here varies.
-const FIXED: [&str; 32] = [
+const FIXED: [&str; 35] = [
     // With another value the import names it, we do not take Studio's algorithms, or refuse to print.
     "gcode_flavor",
     "timelapse_type",
@@ -131,11 +131,14 @@ const FIXED: [&str; 32] = [
     "support_speed",
     // They say what the machine is.
     "bed_exclude_area",
+    "extruder_clearance_dist_to_rod",
+    "extruder_clearance_height_to_lid",
     "extruder_clearance_height_to_rod",
     "extruder_offset",
     "extruder_printable_area",
     "filament_extruder_variant",
     "master_extruder_id",
+    "nozzle_height",
     "print_extruder_id",
     "print_extruder_variant",
     "printable_area",
