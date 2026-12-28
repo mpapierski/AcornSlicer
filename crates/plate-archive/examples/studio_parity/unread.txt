@@ -85,10 +85,6 @@ wrapping_detection_gcode wrapping_detection_layers wrapping_exclude_area
 
 [print_sequence] Only for objects one after the other.
 extruder_clearance_dist_to_rod extruder_clearance_height_to_lid nozzle_height
-printing_by_object_gcode
-
-[print_sequence] Only for objects one after the other, and for the place of the nozzle in a time-lapse, which only templates have as a variable.
-extruder_clearance_max_radius
 
 [ooze_prevention] Only read with it.
 standby_temperature_delta
