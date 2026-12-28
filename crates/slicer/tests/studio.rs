@@ -272,6 +272,8 @@ fn bridges_that_touch_the_bed_have_the_speed_of_the_first_layer() {
         let mut own = x1_carbon();
         own.bridges.thick_external = thick;
         own.machine.speed.bridge_mm_s = Speed::new(speed);
+        // Walls next to the bridges are as fast as others.
+        own.machine.speed.overhang_bands_mm_s = [Speed::new(0); 4];
         own.job.slowdown.enabled = false;
         let r = slice_for_x1_carbon(&plate, 0.12, own);
         assert_eq!(r.layers.len(), 2);
@@ -1240,7 +1242,7 @@ fn a_plan_names_the_settings_of_profiles_that_need_studio() {
     let engine = Slicer::default();
     // It has walls that are partly over air.
     let plate = plate_with("joint", include_bytes!("studio/joint.stl"));
-    let slice = |edit: &dyn Fn(&mut Planning), rear: bool| {
+    let slice = |edit: &dyn Fn(&mut Planning), front: bool| {
         let mut planning = x1_carbon();
         planning.machine.speed.smooth_coefficient_milli = 0;
         let usual = FanSettings { min_percent: 60, max_percent: 80, ..Default::default() };
@@ -1248,8 +1250,8 @@ fn a_plan_names_the_settings_of_profiles_that_need_studio() {
         planning.job.slowdown.min_layer_ms = 1;
         planning.job.fan = FanSettings { threshold_ms: 2, ..usual };
         edit(&mut planning);
-        if rear {
-            planning.seam = slicer::Seam::Rear;
+        if front {
+            planning.seam = slicer::Seam::Front;
         }
         let plan = engine.plan_with(&plate, Default::default(), standard(), &Default::default(), planning);
         engine.slice(plan, &AtomicBool::new(false)).unwrap()

@@ -364,7 +364,7 @@ impl Results for Ways {
         let number = self.number(run, at)?.0;
         let ScriptLayer { commands, after, .. } = &layers[number];
         // The way away from the last path of the print is not in the plan.
-        let after = Some(after).filter(|_| number + 1 < layers.len());
+        let after = (number + 1 < layers.len()).then_some(after);
         let before = number.checked_sub(1).map(|before| &layers[before]);
         let top = micrometres(layers[number].print_z());
         let nozzle = self.nozzle.map(|um| um as f64 / 1000.);
