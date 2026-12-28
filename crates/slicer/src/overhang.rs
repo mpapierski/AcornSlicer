@@ -8,8 +8,8 @@ pub use seams::WallTransitions;
 pub(crate) use seams::{SeamContours, Transitions};
 mod split;
 pub(crate) mod support;
-use crate::{Branch, MoveKind, PrintPlan, Segment, Speed, SpeedSettings};
-use pipeline::{Artifact, Port, Result, Stage};
+use crate::{Branch, MoveKind, OptionKey, Planning, PrintPlan, Segment, Speed, SpeedSettings};
+use pipeline::{Artifact, Node, Port, Result, Stage};
 pub use split::WallBands;
 pub(crate) use split::build;
 
@@ -52,6 +52,34 @@ impl WallBand {
                 (rate(k) * (1000. - f) + rate(k + 1) * f) / 1000.
             }
         })
+    }
+}
+
+/// `detect_overhang_wall` decides which of these stages of our own there are, and so what the
+/// others get. They read it on or off, or nothing would tell why a wall is another one.
+pub(crate) fn declare(
+    branches: &[Branch],
+    plate: &Node,
+    planning: Planning,
+    reads: &mut crate::reads::Reads,
+) {
+    let detects = planning.bridges.enabled && planning.classic.is_some();
+    let walled = branches.iter().filter(|b| detects && b.strength.walls > 0);
+    for b in walled {
+        let nodes = [
+            Some(plate),
+            b.wall_transitions.as_ref().map(|p| &*p.node),
+            b.wall_contours.as_ref().map(|p| &*p.node),
+            b.seam_contours.as_ref().map(|p| &*p.node),
+            b.seams.as_ref().map(|s| &*s.candidates.node),
+            b.wall_bands.as_ref().map(|p| &*p.node),
+            Some(&*b.wall_starts.node),
+            b.wall_beads.as_ref().map(|p| &*p.node),
+            b.support.as_ref().map(|s| &*s.islands.node),
+            b.infill_crossings.as_ref().map(|p| &*p.node),
+            b.infill_links.as_ref().map(|p| &*p.node),
+        ];
+        nodes.into_iter().flatten().for_each(|node| reads.also(node, &[OptionKey::OverhangWalls]));
     }
 }
 

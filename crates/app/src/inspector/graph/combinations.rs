@@ -314,6 +314,37 @@ fn a_preview_names_the_settings_that_need_studio() {
     assert_eq!(names(&o, &[(second, turned)].into()).len(), all.len() + 1);
 }
 
+/// Our older algorithms have some stages only if they detect overhangs.
+#[test]
+fn a_change_without_studio_names_the_detection_of_overhangs() {
+    let (engine, plate) = (slicer::Slicer::default(), prints::leaning());
+    let registry = profiles::Registry::native();
+    let job = registry.initial_job();
+    let profile = registry.resolve(&job).unwrap();
+    let [detecting, ignoring] = [1., 0.].map(|value| {
+        let mut o = standard();
+        o.planning.seam = slicer::Seam::Front;
+        OptionKey::OverhangWalls.set(&mut o, value);
+        slice(&engine, &plate, &o, &Local::new())
+    });
+    for (before, now) in [(&detecting, &ignoring), (&ignoring, &detecting)] {
+        let previous = Previous::capture(Some(before), now);
+        let branch = &now.plan.branches[0];
+        assert!(!branch.is_native());
+        let walls = |id| {
+            let (old, reason) = previous.compare(now, branch, Feature::Walls, id).unwrap();
+            (old != output(now, branch, Feature::Walls, id).unwrap().0).then_some(reason)
+        };
+        let reasons: Vec<_> = (0..now.layers.len()).map(LayerId).filter_map(walls).collect();
+        assert!(!reasons.is_empty());
+        assert!(reasons.iter().all(|reason| reason == "Detect overhang walls"), "{reasons:?}");
+        for card in [Geometry(Feature::Walls), WallBands, Islands] {
+            let sources = setting_sources(card, branch, 5, &job, &profile, now);
+            assert!(sources.iter().any(|line| line.starts_with("Detect overhang walls")), "{sources:?}");
+        }
+    }
+}
+
 #[test]
 fn reasons_name_every_edit_that_changes_an_output_of_the_object() {
     use OptionKey::*;

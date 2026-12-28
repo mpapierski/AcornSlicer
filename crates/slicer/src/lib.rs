@@ -2264,6 +2264,9 @@ impl Slicer {
             count: branches.len(),
         });
         reads.bind(&assembled.node, [LayerHeight, FirstLayerHeight]);
+        if !native {
+            overhang::declare(&branches, &assembled.node, planning, &mut reads);
+        }
         let deposits = assembled.zip(&schedule).then(planning::PlaceDeposits);
         let gaps = deposits.select("Transfer gaps", |p| &p.gaps);
         let bed_size = plate.bed_size;

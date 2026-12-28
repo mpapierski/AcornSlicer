@@ -265,7 +265,7 @@ fn classic_seam_contours_reuse_geometry_across_speed_infill_and_placement_edits(
     assert!(base.run.stats(&transitions.node).computed > 0);
     assert_eq!(
         base.plan.setting_inputs(&port.node, LayerId(1)).numeric,
-        [slicer::OptionKey::WallResolution]
+        [slicer::OptionKey::WallResolution, slicer::OptionKey::OverhangWalls]
     );
     plate.get_mut(id).unwrap().offset[0] += 2.;
     o.machine.speed.overhang_wall_mm_s = Some(Speed::new(12));

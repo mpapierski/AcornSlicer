@@ -463,7 +463,8 @@ fn classic_overhangs_use_nozzle_reach_before_speed_and_actual_beads_after_seams(
         [
             OptionKey::InnerWidth,
             OptionKey::LayerHeight,
-            OptionKey::BridgeFlow
+            OptionKey::BridgeFlow,
+            OptionKey::OverhangWalls
         ]
     );
     let paths = &base.plate.objects[0].wall_beads;

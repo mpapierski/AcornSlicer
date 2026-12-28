@@ -59,16 +59,21 @@ fn options() -> PrintOptions {
 }
 
 fn slice(engine: &Slicer, plate: &Plate, o: &PrintOptions) -> Report {
+    let report = slice_with_any(engine, plate, o);
+    assert!(report.plan.branches.iter().all(slicer::Branch::is_native));
+    report
+}
+
+/// With Studio's algorithms, or with our older ones if the settings need them.
+fn slice_with_any(engine: &Slicer, plate: &Plate, o: &PrintOptions) -> Report {
     let mut plate = plate.clone();
     plate.bed_size = o.bed_size;
     let plan = engine.plan_with(&plate, o.slice, o.strength, &Default::default(), o.planning);
-    finish(engine, plan, o)
+    finish(engine, plan)
 }
 
-fn finish(engine: &Slicer, plan: slicer::Plan, o: &PrintOptions) -> Report {
+fn finish(engine: &Slicer, plan: slicer::Plan) -> Report {
     let report = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
-    let native = o.planning.routing == Routing::Studio;
-    assert!(report.plan.branches.iter().all(|branch| branch.is_native() == native));
     assert!(!report.gcode.as_str().is_empty(), "{:?}", report.gcode.diagnostics);
     report
 }
@@ -349,7 +354,7 @@ fn edits_of_a_listing_with_procedures_equal_a_cold_slice() {
     let plate = joint();
     let composed = |engine: &Slicer, o: &PrintOptions, time_lapse| {
         let plan = plan_for_x1_carbon(engine, &plate, o.strength, o.slice.layer_height, o.planning);
-        finish(engine, plan.with_procedures(templates(time_lapse)), o)
+        finish(engine, plan.with_procedures(templates(time_lapse)))
     };
     let slice = |engine: &Slicer, o: &PrintOptions| composed(engine, o, true);
     let mut start = PrintOptions { planning: x1_carbon_job(), ..options() };
@@ -462,6 +467,46 @@ fn an_edit_of_walls_that_ignore_overhangs_equals_a_cold_slice() {
 #[test]
 fn an_edit_of_the_finest_slices_equals_a_cold_slice() {
     edit_every_setting(&[(OptionKey::SliceClosingRadius, 0.), (OptionKey::WallResolution, 0.)]);
+}
+
+/// There the setting adds and removes stages, so what follows them has to name it as well.
+#[test]
+fn our_older_algorithms_name_the_detection_of_overhangs() {
+    let key = OptionKey::OverhangWalls;
+    let starts: [fn(&mut PrintOptions); 4] = [
+        |o| o.planning.seam = slicer::Seam::Front,
+        // With aligned seams.
+        |o| o.planning.routing = slicer::Routing::Shorter,
+        |o| {
+            o.planning.seam = slicer::Seam::Front;
+            OptionKey::WallResolution.set(o, 0.);
+        },
+        |o| {
+            o.planning.seam = slicer::Seam::Front;
+            OptionKey::OverhangWallSpeed.set(o, 0.);
+        },
+    ];
+    for (i, edit) in starts.into_iter().enumerate() {
+        let (engine, plate) = (Slicer::default(), leaning());
+        let [detecting, ignoring] = [1., 0.].map(|value| {
+            let mut o = options();
+            edit(&mut o);
+            key.set(&mut o, value);
+            o
+        });
+        let first = slice_with_any(&engine, &plate, &detecting);
+        assert!(!first.plan.branches.iter().any(slicer::Branch::is_native));
+        let off = slice_with_any(&engine, &plate, &ignoring);
+        assert!(first.gcode.as_str() != off.gcode.as_str(), "start {i}: the listing is the same");
+        assert_same(&off, &slice_with_any(&Slicer::default(), &plate, &ignoring), "off");
+        assert_eq!(undeclared(&first, &off, key), BTreeSet::new(), "start {i}, off");
+
+        let engine = Slicer::default();
+        slice_with_any(&engine, &plate, &ignoring);
+        let on = slice_with_any(&engine, &plate, &detecting);
+        assert_same(&on, &first, "on");
+        assert_eq!(undeclared(&off, &on, key), BTreeSet::new(), "start {i}, on");
+    }
 }
 
 /// Studio has nothing finer than 1 µm.
