@@ -2513,7 +2513,7 @@ impl Slicer {
             reads.bind(&job.node, [FirstNozzle, FirstBed]);
         }
         let emit = gcode::Emit::planned(&planning, heights);
-        let gcode = job.zip(&filament.select("Linear E", |f| &f.mapping)).then(emit);
+        let gcode = emit.plain(&job, &filament.select("Linear E", |f| &f.mapping), &mut reads);
         Plan {
             reads,
             export: None,

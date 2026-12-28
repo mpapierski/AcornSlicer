@@ -428,7 +428,7 @@ impl Plan {
         let mapping = self.filament.select("Linear E", |f| &f.mapping);
         let FirmwarePolicy::X1Carbon { time_lapse } = policy else {
             if self.composition.take().is_some() {
-                self.gcode = self.job.zip(&mapping).then(emit);
+                self.gcode = emit.plain(&self.job, &mapping, &mut self.reads);
             }
             return self;
         };
@@ -530,7 +530,7 @@ impl Plan {
                 .zip(&mapping.zip(&rates).zip(&tags.zip(&progress)))
                 .then(gcode::EmitComposed { emit, first_fan, controller });
             let mut keys = listing_keys(controller.is_some());
-            keys.push(OptionKey::MaxFlow);
+            keys.extend(emit.keys());
             self.reads.bind(&self.gcode.node, keys);
             progress
         };

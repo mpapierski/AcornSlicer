@@ -1,8 +1,9 @@
 //! Lowering for inspection and checked export. Moves, job events, printer
 //! procedures and display updates have independent source maps.
 use crate::procedures::{Approach, ComposedJob, Expansion, Part, ScheduledCall};
-use crate::{Command, CommandStream, FilamentMapping, Heater, JobAction, JobEvent, Position, PrintJob};
-use pipeline::{Artifact, Result, Stage};
+use crate::reads::Reads;
+use crate::{Command, CommandStream, FilamentMapping, Heater, JobAction, JobEvent, OptionKey, Position, PrintJob};
+use pipeline::{Artifact, Port, Result, Stage};
 use std::fmt::Write;
 mod line;
 use line::Lines;
@@ -339,6 +340,18 @@ impl Emit {
                 || upper >= s.max_flow_mm3_s())
             .then_some(s.max_flow_milli),
         }
+    }
+
+    /// The settings in its key.
+    pub fn keys(&self) -> Vec<OptionKey> {
+        self.max_flow_milli.map(|_| OptionKey::MaxFlow).into_iter().collect()
+    }
+
+    /// The listing without procedures.
+    pub fn plain(self, job: &Port<PrintJob>, mapping: &Port<FilamentMapping>, reads: &mut Reads) -> Port<Gcode> {
+        let listing = job.zip(mapping).then(self);
+        reads.bind(&listing.node, self.keys());
+        listing
     }
 }
 impl Stage for Emit {
