@@ -482,9 +482,10 @@ impl Audit {
         if let Some(message) = self.check_way(observed, &way, (gap.to, next), retract, dots, areas, audit)? {
             error(line, message);
         }
-        // The decision is made before the ends are rounded.
+        // The decision is made before the ends are rounded. Studio makes none on the way to another
+        // object, where it always retracts: `rises_above` has checked that.
         let long = xy_um(gap.from, gap.to) > f64::from(self.retract.min_travel_um) - 2.;
-        if retract && !long && !dots && gap.from[2] == gap.to[2] {
+        if retract && arrival.is_none() && !long && !dots && gap.from[2] == gap.to[2] {
             error(line, "Invalid retraction decision for original gap");
         }
         audit.wipes += usize::from(t.wipe_count > 0);

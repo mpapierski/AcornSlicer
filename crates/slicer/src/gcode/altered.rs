@@ -527,6 +527,23 @@ fn the_checks_find_a_wrong_way_to_the_next_object() {
     }));
 }
 
+/// Studio always pulls filament back on the way to the next object, however short it is.
+#[test]
+fn the_next_object_can_be_nearer_than_the_shortest_travel_with_retraction() {
+    let mut plate = mesh::Plate::new([256.; 2]);
+    // The first has a single layer, so that both ends of the way are at the same height.
+    for (height, x) in [(0.2, 60.), (1., 160.)] {
+        let id = plate.add("box", mesh::Mesh::cuboid([0.; 3], [16., 12., height])).unwrap();
+        plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[x, 100.]);
+    }
+    let edit = |p: &mut crate::Planning| {
+        p.sequence = crate::Sequence::ByObject;
+        p.machine.retraction.min_travel_um = 200_000;
+    };
+    let print = Print { edit, ..Print::of(plate, false) };
+    assert_eq!(print.errors(print.plan()), [""; 0]);
+}
+
 /// The last paths of an object can round to points, on layers above all that it prints. The nozzle
 /// leaves for the next object from there.
 #[test]
