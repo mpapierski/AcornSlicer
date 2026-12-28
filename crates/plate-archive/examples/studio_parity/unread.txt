@@ -83,7 +83,7 @@ wipe_speed
 [enable_wrapping_detection] Only read with it.
 wrapping_detection_gcode wrapping_detection_layers wrapping_exclude_area
 
-[print_sequence] Only for objects one after the other.
+[print_sequence] Only the arranger and the checks for what the print head could hit read them.
 extruder_clearance_dist_to_rod extruder_clearance_height_to_lid nozzle_height
 
 [ooze_prevention] Only read with it.
