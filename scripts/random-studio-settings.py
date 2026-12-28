@@ -171,10 +171,15 @@ def main():
             our_value, studio_value = (PERCENTAGES if shares else SETTINGS)[key](rng)
             ours.append(f"{our_name}={our_value}")
             theirs.append(f"{studio_name}={studio_value}")
-        line = ", ".join(theirs) if args.presets else f"{', '.join(ours)} | {', '.join(theirs)}"
+        base = ""
         if printers:
             printer = rng.choice(list(printers))
-            line = f"[{'; '.join([printer, *map(rng.choice, printers[printer])])}] {line}"
+            base = f"[{'; '.join([printer, *map(rng.choice, printers[printer])])}] "
+            # Studio has this one as a share of the nozzle.
+            nozzle = float(printer.split()[-2])
+            gap = {f"SeamGap={share * .4:g}": f"SeamGap={share * nozzle:g}" for share in (.05, .4)}
+            ours = [gap.get(value, value) for value in ours]
+        line = base + (", ".join(theirs) if args.presets else f"{', '.join(ours)} | {', '.join(theirs)}")
         if line not in lines:
             lines.append(line)
     print("\n".join(lines))
