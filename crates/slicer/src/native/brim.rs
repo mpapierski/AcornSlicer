@@ -3,7 +3,9 @@
 use super::{LineRole, Widths, entity_bytes};
 use crate::slices::SliceBranch;
 use crate::stages::Source;
-use crate::{Heights, Islands, OptionKey, OwnSpeed, Placement, Planning, Ring, Speed, SpeedSettings};
+use crate::{
+    Heights, Islands, OptionKey, OwnSpeed, Placement, Planning, PrintArea, Ring, Speed, SpeedSettings,
+};
 use clipper6::ExPolygons;
 use pipeline::{Artifact, Node, Port, Result, Stage};
 use std::sync::Arc;
@@ -67,8 +69,15 @@ struct Automatic {
     flow: Flow,
     /// `resolution`, in micrometres.
     resolution_um: u32,
-    bed_um: [i64; 2],
+    /// Where the nozzle that prints can go, see `outline()`.
+    bed: Ring,
     excluded: Vec<Ring>,
+}
+
+/// The `extruder_printable_area` of the active tool, or else `printable_area`. None if that is
+/// the whole rectangle of the bed.
+fn outline(area: &PrintArea) -> Option<&Ring> {
+    [&area.reach, &area.printable].into_iter().find(|ring| !ring.is_empty())
 }
 
 /// `setPrintSpeedTable()`: the fastest of the wall, infill, surface and support speeds, which
@@ -87,12 +96,18 @@ impl Stage for Surround {
     type Input = (Artifact<Vec<Artifact<Standing>>>, Artifact<Vec<Placement>>);
     type Output = Surrounded;
     const NAME: &'static str = "Brims";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         let Some(brim) = &self.0 else { return "Off".into() };
+        let mm = |um: i64| um as f64 / 1000.;
+        let [x, y] = [0, 1].map(|axis| {
+            let along = brim.bed.iter().map(|corner| corner[axis]);
+            let [low, high] = [along.clone().min(), along.max()].map(|um| mm(um.unwrap_or_default()));
+            format!("{low}–{high}")
+        });
         format!(
-            "Automatic width · {} mm gap · {:.3} mm line",
-            f64::from(brim.gap_um) / 1000.,
+            "Automatic width · {} mm gap · {:.3} mm line · inside X {x} Y {y} mm",
+            mm(brim.gap_um.into()),
             brim.flow.width
         )
     }
@@ -109,7 +124,6 @@ impl Stage for Surround {
             return finish(vec![Vec::new(); objects.len()], None);
         };
         let mm = |um: i64| um as f64 / 1000.;
-        let [x, y] = own.bed_um.map(mm);
         let settings = brim::Settings {
             auto: AutoWidth {
                 adhesion: f64::from(own.adhesion_permille) / 1000.,
@@ -117,7 +131,7 @@ impl Stage for Surround {
             },
             gap: mm(own.gap_um.into()),
             flow: own.flow,
-            bed: vec![[0., 0.], [x, 0.], [x, y], [0., y]],
+            bed: own.bed.iter().map(|corner| corner.map(mm)).collect(),
             excluded: own.excluded.iter().flatten().map(|corner| corner.map(mm)).collect(),
         };
         let object = |((standing, islands), placement): ((&Artifact<Standing>, &Artifact<Islands>), &Placement)| {
@@ -175,21 +189,25 @@ impl BrimBranch {
         planning: &Planning,
         heights: Heights,
         bed_mm: [f32; 2],
-        excluded: &[Ring],
+        area: &PrintArea,
         reads: &mut crate::reads::Reads,
     ) -> Self {
         use OptionKey::*;
         let widths = Widths::new(planning);
         let first = super::Line { first: true, height: super::mm(heights.first_um) };
         let Settings { auto, gap_um, adhesion_permille, support_mm_s } = planning.brim;
+        let whole = || {
+            let [x, y] = bed_mm.map(|mm| (f64::from(mm) * 1000.).round() as i64);
+            vec![[0, 0], [x, 0], [x, y], [0, y]]
+        };
         let automatic = || Automatic {
             gap_um,
             adhesion_permille,
             fastest_mm_s: fastest(&planning.machine.speed, support_mm_s),
             flow: widths.flow(LineRole::Inner, &first),
             resolution_um: planning.wall_resolution.max_deviation_um,
-            bed_um: bed_mm.map(|mm| (f64::from(mm) * 1000.).round() as i64),
-            excluded: excluded.to_vec(),
+            bed: outline(area).cloned().unwrap_or_else(whole),
+            excluded: area.excluded.clone(),
         };
         let brims =
             Port::gather(objects).zip(placements).then(Surround(auto.then(automatic)));
@@ -197,9 +215,12 @@ impl BrimBranch {
         let mut keys = vec![AutoBrim];
         if planning.brim.auto {
             keys.extend([
-                BrimGap, width, FirstLayerHeight, WallResolution, BedWidth, BedDepth, WallSpeed,
-                InnerWallSpeed, InfillSpeed, SkinSpeed, TopSpeed, SupportSpeed,
+                BrimGap, width, FirstLayerHeight, WallResolution, WallSpeed, InnerWallSpeed,
+                InfillSpeed, SkinSpeed, TopSpeed, SupportSpeed,
             ]);
+            if outline(area).is_none() {
+                keys.extend([BedWidth, BedDepth]);
+            }
         }
         reads.bind(&brims.node, keys);
         Self {

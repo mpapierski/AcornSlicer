@@ -149,7 +149,10 @@ fn switch_printers(r: &Registry, x: Job, a: &Id, b: &Id) {
     let mut other = h.clone();
     other.active_tool = 1 - h.active_tool;
     let swapped = preview(&s, r, &other, &mut p);
-    assert_eq!(computed(&swapped), BTreeSet::from(["Validation"]));
+    // The other tool has another area, where Studio's brims end. These are far from its edges and stay
+    // the same.
+    let bounded: &[_] = if native { &["Brims", "Validation"] } else { &["Validation"] };
+    assert_eq!(computed(&swapped), bounded.iter().copied().collect());
     let petg = r
         .materials_for(b)
         .find(|m| r.materials[*m].data.kind == "PETG")

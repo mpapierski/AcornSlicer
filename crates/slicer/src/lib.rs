@@ -845,8 +845,9 @@ impl Slicer {
         )
     }
 
-    /// The plate stays in world coordinates. Only validation consumes the
-    /// non-rectangular bed and active tool constraints.
+    /// The plate stays in world coordinates. Only automatic brims and validation consume the
+    /// non-rectangular bed, its excluded areas and the area of the active tool. The first take no
+    /// more than what bounds them, so they stay the same for a tool with the same area.
     pub fn plan_in_area(
         &self,
         plate: &Plate,
@@ -2114,8 +2115,6 @@ impl Slicer {
                 strands: None,
             });
         }
-        let excluded = area.excluded.clone();
-        let validate = validation::Validate::new(plate, planning, area);
         let placements = Port::source("XY placement", Artifact::new(placements));
         let (sources, objects): (Vec<_>, Vec<_>) =
             natives.into_iter().map(|(source, object, own)| ((source, own), object)).unzip();
@@ -2123,8 +2122,9 @@ impl Slicer {
             .then(|| native::MotionSource::new(&objects, planning.widths.base_um, &mut reads));
         let standing = objects.iter().map(|o| o.standing.clone()).collect();
         let brims = native::BrimBranch::build(
-            standing, &placements, &planning, heights, plate.bed_size, &excluded, &mut reads,
+            standing, &placements, &planning, heights, plate.bed_size, &area, &mut reads,
         );
+        let validate = validation::Validate::new(plate, planning, area);
         let route =
             native::RouteBranch::build(&objects, &placements, &brims.loops, &planning, &mut reads);
         let extent =

@@ -2,8 +2,8 @@
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::procedures::{Expansion, FirmwarePolicy, Procedure, Procedures};
 use slicer::{
-    Action, Fill, LayerId, LoopDirection, MoveKind, OptionKey, Overrides, Planning, PrintOptions, Report,
-    Routing, Slicer, SparsePattern, Strength,
+    Action, Fill, LayerId, LoopDirection, MoveKind, OptionKey, Overrides, Planning, PrintArea, PrintOptions,
+    Report, Routing, Slicer, SparsePattern, Strength,
 };
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
@@ -146,7 +146,10 @@ fn walls_and_brims_run_in_the_direction_of_the_settings() {
 
 /// The corners of the brim, if there is one.
 fn brim(plate: &Plate, planning: Planning) -> Option<[[i64; 2]; 2]> {
-    let r = slice_for_x1_carbon(plate, 0.2, planning);
+    brim_of(&slice_for_x1_carbon(plate, 0.2, planning))
+}
+
+fn brim_of(r: &Report) -> Option<[[i64; 2]; 2]> {
     let print = r.run.output(&r.plan.print).unwrap();
     let moves = print.moves.iter().filter(|m| m.kind == MoveKind::Line(Fill::Brim));
     let corners = moves.map(|m| [[m.to[0], m.to[1]]; 2]);
@@ -179,6 +182,35 @@ fn a_brim_has_as_many_loops_as_the_height_in_doubles_asks_for() {
     plate.add("post", Mesh::cuboid([0., 0., bottom], [12., 12., top])).unwrap();
     // Studio's brim starts at 115.501 mm, half a line before.
     assert_eq!(brim(&plate, x1_carbon()), Some([[115_730; 2], [140_270; 2]]));
+}
+
+/// Studio ends a brim where the nozzle that prints cannot go, or else at the end of the bed.
+#[test]
+fn a_brim_ends_with_the_area_of_the_active_tool() {
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("post", Mesh::cuboid([0.; 3], [8., 8., 60.])).unwrap();
+    let engine = Slicer::default();
+    let slice = |area: PrintArea| {
+        let layers = SliceSettings { layer_height: 0.2, first_layer_height: 0.2 };
+        let plan = engine.plan_in_area(&plate, layers, standard(), &Default::default(), x1_carbon(), area);
+        let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
+        let ran = r.run.events.values().any(|e| e.node.name == "Brims" && e.action == Action::Computed);
+        (brim_of(&r).unwrap(), ran)
+    };
+    let up_to = |x: i64| vec![[0, 0], [x, 0], [x, 256_000], [0, 256_000]];
+    // Studio, too, stops half a line before the end of the area.
+    let whole = [[116_815, 116_815], [139_185, 139_185]];
+    let cut = [whole[0], [135_771, 139_185]];
+    assert_eq!(slice(PrintArea::default()), (whole, true));
+    let reach = PrintArea { reach: up_to(136_000), ..Default::default() };
+    assert_eq!(slice(reach.clone()), (cut, true));
+    // The same area bounds the same brims, whatever else keeps the tool from something.
+    let low = PrintArea { reach_height_um: Some(50_000), ..reach.clone() };
+    let printable = PrintArea { printable: up_to(136_000), ..Default::default() };
+    for same in [low, printable, PrintArea { printable: up_to(130_000), ..reach }] {
+        assert_eq!(slice(same), (cut, false));
+    }
+    assert_eq!(slice(PrintArea { reach: up_to(150_000), ..Default::default() }), (whole, true));
 }
 
 /// Studio gives brims to the islands that touch the volume's second layer if no line fits in
