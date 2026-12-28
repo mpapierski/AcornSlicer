@@ -259,6 +259,12 @@ impl StageView {
         Self { object: Some(object), ..self.clone() }
     }
 
+    /// The one whose layers these are, for a stage of the plate if each object is printed by itself.
+    #[must_use]
+    pub const fn object(&self) -> Option<ObjectId> {
+        self.object
+    }
+
     /// Whether both are the same stage for the same layers.
     #[must_use]
     pub fn is(&self, other: &Self) -> bool {

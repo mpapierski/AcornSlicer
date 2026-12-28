@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! What a view can show of the stages: for every layer, without another run of anything.
-use super::{plan_for_x1_carbon, plate_with, plate_with_post, plate_with_several, standard, x1_carbon};
+use super::{
+    plan_for_x1_carbon, plate_for_one_by_one, plate_with, plate_with_post, plate_with_several, standard, x1_carbon,
+};
 use clipper6::{Point, Polygon, SCALING_FACTOR, union_ex};
 use mesh::{Mesh, Plate};
 use slicer::{
@@ -168,6 +170,45 @@ fn the_order_and_the_travels_are_those_of_the_print() {
     for (a, b) in bounds.as_flattened().iter().zip(drawn.as_flattened()) {
         assert!((a - b).abs() < 0.002, "{bounds:?} {drawn:?}");
     }
+}
+
+/// Several steps of such a print have the same layer. Each object has its own stages for them.
+#[test]
+fn objects_printed_one_by_one_show_their_own_paths() {
+    let plate = plate_for_one_by_one();
+    let planning = Planning { sequence: slicer::Sequence::ByObject, ..x1_carbon() };
+    let r = slice(&Slicer::default(), &plate, planning);
+    let mut printed: BTreeMap<_, f64> = BTreeMap::new();
+    for (from, m) in r.run.output(&r.plan.print).unwrap().segments() {
+        if m.kind != MoveKind::Travel {
+            let [x, y] = [0, 1].map(|i| (from[i] - m.to[i]) as f64 / 1000.);
+            *printed.entry((m.object, m.layer)).or_default() += x.hypot(y);
+        }
+    }
+    let studio = r.plan.studio.as_ref().unwrap();
+    assert_eq!(studio.all().count(), 6 * plate.objects().len());
+    let mut heights = BTreeSet::new();
+    for b in &r.plan.branches {
+        let stages = studio.of(b.id).unwrap();
+        let height = r.run.output(&b.cut).unwrap().layers.len();
+        heights.insert(height);
+        for id in layers(&r) {
+            let Some(order) = stages.order.result(&r.run, id) else {
+                assert!(id.0 >= height && !printed.contains_key(&(b.id, id)));
+                let told = |view: &&&StageView| view.result(&r.run, id).is_some();
+                assert_eq!(stages.all().iter().filter(told).count(), 0, "above the object");
+                continue;
+            };
+            assert!(id.0 < height);
+            let shapes = order.drawing().shapes;
+            let paths = shapes.iter().filter(|(look, _)| *look != Look::Travel);
+            let total: f64 = paths.map(|(_, shape)| length(shape)).sum();
+            // Some parts have layers without paths.
+            let expected = printed.get(&(b.id, id)).copied().unwrap_or_default();
+            assert!((total - expected).abs() <= 0.01 * expected, "layer {}: {total} {expected}", id.0);
+        }
+    }
+    assert_eq!(heights.len(), 2, "{heights:?}");
 }
 
 /// On the way to the next layer the nozzle goes up as well, but that is no lift.

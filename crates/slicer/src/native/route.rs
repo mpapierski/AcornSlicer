@@ -395,7 +395,7 @@ impl Stage for Print {
     type Input = (Artifact<Unordered>, Artifact<Left>);
     type Output = Ordered;
     const NAME: &'static str = "Print order";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         let turned = if self.clockwise { "clockwise" } else { "counterclockwise" };
         let wipe = match self.wipe_um {

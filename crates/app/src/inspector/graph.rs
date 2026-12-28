@@ -1506,7 +1506,8 @@ mod tests {
             assert_eq!(inputs(Parse), [Gcode, Listing]);
             assert_eq!(inputs(Replay), [Parse]);
             assert_eq!(inputs(CheckFlow), [Travel, Gcode, Replay]);
-            assert_eq!(inputs(CheckMoves), [Gcode, Replay, Job, Filament, CheckFlow]);
+            // The lines of the printer may follow the last way of each layer.
+            assert_eq!(inputs(CheckMoves), [Gcode, Replay, Job, Filament, Travel, CheckFlow]);
             assert_eq!(
                 r.run.stats(Hook(i, Step::Expand).port(&r, b)).logical,
                 if i == 0 { 1 } else { 5 }

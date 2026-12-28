@@ -2135,7 +2135,7 @@ fn result_rows(
     previous: Option<&Previous>,
 ) -> Option<[Vec<slicer::Fact>; 2]> {
     let view = key.view(r, b)?;
-    let of_object = b.stage_views().any(|own| own.id == view.id);
+    let of_object = view.object().is_some() || b.stage_views().any(|own| own.id == view.id);
     if of_object && b.layer_heights.result(&r.run, layer).is_none() {
         return None;
     }

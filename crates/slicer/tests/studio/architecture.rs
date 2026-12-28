@@ -60,7 +60,8 @@ fn options() -> PrintOptions {
 
 fn slice(engine: &Slicer, plate: &Plate, o: &PrintOptions) -> Report {
     let report = slice_with_any(engine, plate, o);
-    assert!(report.plan.branches.iter().all(slicer::Branch::is_native));
+    let native = o.planning.routing == Routing::Studio;
+    assert!(report.plan.branches.iter().all(|branch| branch.is_native() == native));
     report
 }
 

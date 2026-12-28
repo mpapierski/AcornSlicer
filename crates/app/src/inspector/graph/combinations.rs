@@ -160,7 +160,7 @@ const SWITCHES: [fn(&mut PrintOptions, usize); 14] = {
 };
 
 /// Settings of one object only.
-const LOCAL: [fn(&mut Overrides, usize); 11] = {
+const LOCAL: [fn(&mut Overrides, usize); 13] = {
     use slicer::*;
     [
         |o, n| o.walls = [None, Some(0), Some(1), Some(3)][n % 4],
@@ -314,10 +314,29 @@ fn a_preview_names_the_settings_that_need_studio() {
     assert_eq!(names(&o, &[(second, turned)].into()).len(), all.len() + 1);
 }
 
+/// A round post that leans, so that only a part of each wall overhangs.
+fn leaning_post() -> Plate {
+    let corner = |i: usize, z: f32| {
+        let (y, x) = (std::f32::consts::TAU * (i % 90) as f32 / 90.).sin_cos();
+        [8. * x + z, 8. * y, z]
+    };
+    let mut post = mesh::Mesh::new();
+    for i in 0..90 {
+        let [a, b, c, d] = [corner(i, 0.), corner(i + 1, 0.), corner(i + 1, 3.), corner(i, 3.)];
+        post.push_triangle(a, b, c);
+        post.push_triangle(a, c, d);
+        post.push_triangle([0.; 3], b, a);
+        post.push_triangle([3., 0., 3.], d, c);
+    }
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("leaning post", post).unwrap();
+    plate
+}
+
 /// Our older algorithms have some stages only if they detect overhangs.
 #[test]
 fn a_change_without_studio_names_the_detection_of_overhangs() {
-    let (engine, plate) = (slicer::Slicer::default(), prints::leaning());
+    let (engine, plate) = (slicer::Slicer::default(), leaning_post());
     let registry = profiles::Registry::native();
     let job = registry.initial_job();
     let profile = registry.resolve(&job).unwrap();
@@ -604,24 +623,28 @@ fn every_stage_of_an_x1_carbon_print_has_a_card() {
         &[(TopLayers, 0.)],
         &[(HopHeight, 0.)],
         &[(SlowShortLayers, 0.)],
-        &[(BridgeFlow, 1.2)],
-        &[(BridgeFlow, 1.2), (ElephantFoot, 0.)],
         &[(Walls, 0.)],
         &[(SliceClosingRadius, 0.)],
         &[(WallResolution, 0.), (Infill, 0.)],
         &[(InfillConnectionLength, 5.), (TopLayers, 0.)],
+        &[(WallSeam, 4.)],
+        &[(WallSeam, 4.), (ElephantFoot, 0.)],
     ];
-    let (engine, plate) = (slicer::Slicer::default(), prints::plate_with_several());
+    let engine = slicer::Slicer::default();
+    let by_layer = (prints::plate_with_several(), slicer::Sequence::ByLayer);
+    let by_object = (prints::plate_for_one_by_one(), slicer::Sequence::ByObject);
     let mut used = BTreeSet::new();
-    for edit in edits {
+    let prints = edits.iter().flat_map(|edit| [(edit, &by_layer), (edit, &by_object)]);
+    for (edit, (plate, sequence)) in prints {
         let mut o = standard();
+        o.planning.sequence = *sequence;
         edit.iter().for_each(|&(key, value)| key.set(&mut o, value));
-        let r = printed(&engine, &plate, &o);
-        assert_eq!(unexplained(&r), [""; 0], "{edit:?}");
+        let r = printed(&engine, plate, &o);
+        assert_eq!(unexplained(&r), [""; 0], "{edit:?}, {sequence:?}");
         let (studio, hidden) = (r.plan.studio.is_some(), hidden(&r));
         // Only one of the two speeds may hide.
         let speeds = hidden.iter().filter(|name| **name == "Speed").count();
-        assert_eq!(speeds, usize::from(studio), "{edit:?}");
+        assert_eq!(speeds, usize::from(studio), "{edit:?}, {sequence:?}");
         used.extend(hidden.into_iter().map(|name| (name, studio)));
     }
     let mut listed = BTreeSet::new();
@@ -635,23 +658,32 @@ fn every_stage_of_an_x1_carbon_print_has_a_card() {
 /// Cards that hide the paths behind the result of their stage have something to draw there.
 #[test]
 fn cards_draw_what_their_stages_gave() {
-    let r = slice(&slicer::Slicer::default(), &prints::plate_with_post(), &standard(), &Local::new());
+    let engine = slicer::Slicer::default();
     let mut draws = HashMap::new();
-    for b in &r.plan.branches {
-        for card in layout_for(&r, b, 0) {
-            let Some(view) = card.key.view(&r, b) else { continue };
-            // Another object can be higher, and the stages of the plate go on there.
-            let of_object = matches!(card.key, Studio(_) | LayerHeights | BottomRepair);
-            let height = r.run.output(&b.cut).unwrap().layers.len();
-            for i in 0..r.layers.len() {
-                let told = result_rows(&r, b, card.key, LayerId(i), None).is_some();
-                assert_eq!(told, i < height || !of_object, "{} on layer {i}", view.name);
+    for (plate, sequence) in [
+        (prints::plate_with_post(), slicer::Sequence::ByLayer),
+        (prints::plate_for_one_by_one(), slicer::Sequence::ByObject),
+    ] {
+        let mut o = standard();
+        o.planning.sequence = sequence;
+        let r = slice(&engine, &plate, &o, &Local::new());
+        for b in &r.plan.branches {
+            for card in layout_for(&r, b, 0) {
+                let Some(view) = card.key.view(&r, b) else { continue };
+                // Another object can be higher, and the stages of the plate go on there.
+                let of_object = sequence == slicer::Sequence::ByObject
+                    || matches!(card.key, Studio(_) | LayerHeights | BottomRepair);
+                let height = r.run.output(&b.cut).unwrap().layers.len();
+                for i in 0..r.layers.len() {
+                    let told = result_rows(&r, b, card.key, LayerId(i), None).is_some();
+                    assert_eq!(told, i < height || !of_object, "{} on layer {i}", view.name);
+                }
+                let results = (0..r.layers.len()).filter_map(|i| view.result(&r.run, LayerId(i)));
+                let any = results.fold(false, |any, result| any | !result.drawing().shapes.is_empty());
+                *draws.entry(view.name).or_insert(false) |= any;
+                // Only a card with a drawing takes the paths away.
+                assert!(!any || card.key.has_drawing(), "{}", view.name);
             }
-            let results = (0..r.layers.len()).filter_map(|i| view.result(&r.run, LayerId(i)));
-            let any = results.fold(false, |any, result| any | !result.drawing().shapes.is_empty());
-            *draws.entry(view.name).or_insert(false) |= any;
-            // Only a card with a drawing takes the paths away.
-            assert!(!any || card.key.has_drawing(), "{}", view.name);
         }
     }
     draws.retain(|_, any| !*any);
