@@ -2119,6 +2119,39 @@ fn solid_gaps_mm(solids: &slicer::SolidPaths, order: &[slicer::LocalPath]) -> (f
     (generated, routed)
 }
 
+/// What the card of a stage tells about a layer: its result, then where it comes from and whether
+/// it is new. A layer without one can have had one before an edit. None for a layer that the
+/// object does not have.
+fn result_rows(
+    r: &Report,
+    b: &Branch,
+    key: Selection,
+    layer: LayerId,
+    previous: Option<&Previous>,
+) -> Option<[Vec<slicer::Fact>; 2]> {
+    let view = key.view(r, b)?;
+    let of_object = b.stage_views().any(|own| own.id == view.id);
+    if of_object && b.layer_heights.result(&r.run, layer).is_none() {
+        return None;
+    }
+    let mut origin = Vec::new();
+    if let Some(event) = view.event(&r.run, layer) {
+        origin.extend([
+            ("Input", event.input.short()),
+            ("Computation", event.key.short()),
+            ("Output", event.output.short()),
+        ]);
+    }
+    let hash = result_digest(r, view, layer);
+    origin.push(("Layer output", hash.short()));
+    if let Some((prior, reason)) = previous.and_then(|p| p.compare_result(r, b, view, layer)) {
+        let diff = if prior == hash { "Same" } else { "Changed" };
+        origin.push(("Previous output", format!("{diff} · {}", prior.short())));
+        origin.push(("Changed inputs", reason));
+    }
+    Some([view.facts(&r.run, layer), origin])
+}
+
 fn stage_detail(
     r: &Report,
     b: &Branch,
@@ -2201,23 +2234,35 @@ fn stage_detail(
             | Selection::SeamTargets
             | Selection::WallStarts
     );
-    let view = key.view(r, b);
-    let event = match view {
-        Some(view) => view.event(&r.run, layer),
-        None => r.run.event(port, local.then_some(layer)),
+    let header = |event: Option<&Event>| {
+        let time = event.map(|event| div().text_color(rgb(outcome(event).1)).child(timing(event)));
+        div()
+            .flex()
+            .justify_between()
+            .child(div().font_weight(FontWeight::MEDIUM).child(port.name))
+            .children(time)
     };
-    let Some(event) = event else {
-        return info.child(hint("No object at this layer").text_color(rgb(WARN)));
+    let no_object = || hint("No object at this layer").text_color(rgb(WARN));
+    if let Some(view) = key.view(r, b) {
+        let Some([result, origin]) = result_rows(r, b, key, layer, previous) else {
+            return info.child(no_object());
+        };
+        let rows = |rows: Vec<slicer::Fact>| rows.into_iter().map(|(label, value)| prop_row(label, value));
+        return info
+            .child(header(view.event(&r.run, layer)))
+            .child(hint(port.settings.clone()))
+            .children(rows(result))
+            .child(hint(match key {
+                Selection::LayerHeights => "The mesh gets cut in the middle of each layer.",
+                Selection::StudioFan => "Studio's fan follows the layer time after the slowdown.",
+                _ => "An algorithm of Bambu Studio, on its own integer grid.",
+            }))
+            .children(rows(origin));
+    }
+    let Some(event) = r.run.event(port, local.then_some(layer)) else {
+        return info.child(no_object());
     };
-    info = info
-        .child(
-            div()
-                .flex()
-                .justify_between()
-                .child(div().font_weight(FontWeight::MEDIUM).child(port.name))
-                .child(div().text_color(rgb(outcome(event).1)).child(timing(event))),
-        )
-        .child(hint(port.settings.clone()));
+    info = info.child(header(Some(event))).child(hint(port.settings.clone()));
     let visits = r.run.output(&r.plan.schedule).unwrap();
     match key {
         Selection::OuterLoops => {
@@ -3460,19 +3505,7 @@ fn stage_detail(
                     .child(hint(format!("L{} · {}", issue.line + 1, issue.message)).text_color(rgb(WARN)));
             }
         }
-        _ => {
-            let Some(result) = view.and_then(|view| view.result(&r.run, layer)) else {
-                return info.child(hint("No result at this layer").text_color(rgb(WARN)));
-            };
-            for (label, value) in result.facts() {
-                info = info.child(prop_row(label, value));
-            }
-            info = info.child(hint(match key {
-                Selection::LayerHeights => "The mesh gets cut in the middle of each layer.",
-                Selection::StudioFan => "Studio's fan follows the layer time after the slowdown.",
-                _ => "An algorithm of Bambu Studio, on its own integer grid.",
-            }));
-        }
+        _ => unreachable!(),
     }
     let input = match key {
         Selection::Speed if r.plan.planning.machine.speed.overhang_wall_mm_s.is_some() => {
@@ -3482,20 +3515,9 @@ fn stage_detail(
         Selection::Filament => "Volumes",
         _ => "Input",
     };
-    info = info
-        .child(prop_row(input, event.input.short()))
+    info.child(prop_row(input, event.input.short()))
         .child(prop_row("Computation", event.key.short()))
-        .child(prop_row("Output", event.output.short()));
-    let Some(view) = view else { return info };
-    let hash = result_digest(r, view, layer);
-    info = info.child(prop_row("Layer output", hash.short()));
-    if let Some((prior, reason)) = previous.and_then(|p| p.compare_result(r, b, view, layer)) {
-        let diff = if prior == hash { "Same" } else { "Changed" };
-        info = info
-            .child(prop_row("Previous output", format!("{diff} · {}", prior.short())))
-            .child(prop_row("Changed inputs", reason));
-    }
-    info
+        .child(prop_row("Output", event.output.short()))
 }
 
 #[cfg(test)]

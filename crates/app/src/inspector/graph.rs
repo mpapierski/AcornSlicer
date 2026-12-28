@@ -1450,6 +1450,9 @@ mod tests {
                 ..Default::default()
             },
         )]));
+        for report in [r, &edited.report] {
+            assert_eq!(super::combinations::unexplained(report), [""; 0]);
+        }
         let reason = edited.file.err().unwrap();
         assert_eq!(Eligibility.failure(&edited.report), Some(reason.as_str()));
         assert_eq!(ExportFile.failure(&edited.report), Some(reason.as_str()));

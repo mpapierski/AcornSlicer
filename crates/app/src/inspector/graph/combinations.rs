@@ -1,8 +1,8 @@
 //! What a preview has to show depends on the options, and what the inspector says about it on
 //! those of the preview before it. Go through both without a display.
 use super::super::{
-    Previous, detail, digest, need_studio, obstacle_text, output, producer, result_digest, setting_name,
-    setting_sources, stage_detail, views,
+    Previous, detail, digest, need_studio, obstacle_text, output, producer, result_digest, result_rows,
+    setting_name, setting_sources, stage_detail, views,
 };
 use super::*;
 use profiles::{OptionKey, PrintOptions};
@@ -52,6 +52,11 @@ pub fn slice(engine: &slicer::Slicer, plate: &Plate, o: &PrintOptions, local: &L
     engine.slice(plan, &AtomicBool::new(false)).unwrap()
 }
 
+/// What the rows of a card say after a label.
+fn value<'a>(rows: &'a [slicer::Fact], label: &str) -> Option<&'a str> {
+    rows.iter().find(|(own, _)| *own == label).map(|(_, value)| value.as_str())
+}
+
 /// Everything that the inspector says about a preview after another one.
 fn inspect(before: &Report, now: &Report, what: &str) {
     let registry = profiles::Registry::native();
@@ -71,14 +76,13 @@ fn inspect(before: &Report, now: &Report, what: &str) {
                 }
             }
         }
-        for (_, view) in [Some(b.id), None].into_iter().flat_map(|object| views(now, object)) {
-            for id in (0..n).map(LayerId) {
-                let Some((old, reason)) = previous.compare_result(now, b, view, id) else { continue };
-                let named = old == result_digest(now, view, id) || reason != "None";
-                assert!(named, "{} changed on layer {} without a reason: {what}", view.name, id.0 + 1);
-            }
-        }
         for card in layout_for(now, b, 0).into_iter().filter(|c| c.key != Other) {
+            for i in (0..n).filter(|_| card.key.view(now, b).is_some()) {
+                let [_, origin] = result_rows(now, b, card.key, LayerId(i), Some(&previous)).unwrap();
+                let Some(old) = value(&origin, "Previous output") else { continue };
+                let named = old.starts_with("Same") || value(&origin, "Changed inputs") != Some("None");
+                assert!(named, "{:?} changed on layer {} without a reason: {what}", card.key, i + 1);
+            }
             for i in [0, 1, n / 2, n - 1] {
                 card.key.label(now, b);
                 card.key.status(now, b, LayerId(i));
@@ -442,46 +446,143 @@ fn switches_have_a_value_and_a_source() {
     assert!(travels.iter().any(|line| line.starts_with("Reduce infill retraction")), "{travels:?}");
 }
 
+/// A layer without bridges still says that it had some before the edit, and which edit it was.
+#[test]
+fn a_card_tells_when_an_edit_takes_the_result_of_a_layer_away() {
+    let engine = slicer::Slicer::default();
+    let plate = prints::plate_with("shelf", include_bytes!("../../../../slicer/tests/studio/shelf.stl"));
+    let [with, without] = [15., 100_000.].map(|area| {
+        let mut o = standard();
+        OptionKey::MinimumSparseArea.set(&mut o, area);
+        slice(&engine, &plate, &o, &Local::new())
+    });
+    for name in ["Bridges over infill", "Bridge clusters"] {
+        for (before, now) in [(&with, &without), (&without, &with)] {
+            let previous = Previous::capture(Some(before), now);
+            let rows = |r: &Report, layer, previous| {
+                let b = &r.plan.branches[0];
+                let stage = b.studio_stages.iter().position(|stage| stage.name == name).unwrap();
+                result_rows(r, b, Studio(stage), LayerId(layer), previous)
+            };
+            let layers = now.layers.len();
+            let mut changed = 0;
+            for layer in 0..layers {
+                let [had, _] = rows(before, layer, None).unwrap();
+                let [has, origin] = rows(now, layer, Some(&previous)).unwrap();
+                let nothing = |rows: &[_]| value(rows, "Result") == Some("Nothing on this layer");
+                if nothing(&had) == nothing(&has) {
+                    continue;
+                }
+                changed += 1;
+                assert!(value(&origin, "Layer output").is_some());
+                assert!(value(&origin, "Previous output").unwrap().starts_with("Changed"), "{origin:?}");
+                assert_eq!(value(&origin, "Changed inputs"), Some("Minimum sparse area"), "{name}");
+            }
+            assert!(changed > 0, "{name}");
+            assert!(rows(now, layers, Some(&previous)).is_none());
+        }
+    }
+}
+
+/// Which prints have a stage.
+#[derive(Clone, Copy, PartialEq)]
+enum In {
+    Any,
+    /// Those with Studio's algorithms.
+    Studio,
+    /// Those that they do not cover.
+    Ours,
+}
+
 /// Stages without a card, each with the reason. A stage that is new has to get one or the other.
-const WITHOUT_CARD: [(&str, &str); 5] = [
-    ("Hop areas", "Only lifts of the older travels read them. Studio's are in Overhangs under travels"),
-    ("Island rings", "The outlines of Islands as rings, which Regions shows"),
-    ("Islands", "The outlines after Bottom repair, which Regions shows in whole micrometres"),
-    ("Leveling area", "Print facts shows it"),
-    ("Speed", "The one after the slowdown. Slowdown shows the motion with it"),
+const WITHOUT_CARD: [(&str, In, &str); 7] = [
+    ("Island rings", In::Any, "The islands as rings, which Regions and Footprint show in whole micrometres"),
+    ("Islands", In::Any, "The outlines after Bottom repair, which Regions shows"),
+    ("Leveling area", In::Any, "Print facts shows it"),
+    ("Hop areas", In::Studio, "Only lifts of the older travels read them. Overhangs under travels shows Studio's"),
+    ("Speed", In::Studio, "The one after the slowdown. Slowdown shows the motion with it"),
+    ("Brims", In::Ours, "Only Studio's order prints them"),
+    ("Sparse contact before rims", In::Ours, "Bridge rim shows what it leaves of them"),
 ];
 
-#[test]
-fn every_stage_of_an_x1_carbon_print_has_a_card() {
-    let engine = slicer::Slicer::default();
-    let plate = prints::plate_with_several();
+/// An X1 Carbon print with everything that can follow it.
+fn printed(engine: &slicer::Slicer, plate: &Plate, o: &PrintOptions) -> Report {
     let mut templates = prints::templates(true);
     templates.x1c = Some(slicer::replay::X1cRequirements { textured_pei: true });
-    let plan = prints::plan_for_x1_carbon(&engine, &plate, prints::standard(), 0.2, prints::x1_carbon());
+    let plan = prints::plan_for_x1_carbon(engine, plate, o.strength, 0.2, o.planning);
     let plan = plan.with_procedures(templates).with_replay();
-    let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
-    assert!(r.plan.studio.is_some());
+    engine.slice(plan, &AtomicBool::new(false)).unwrap()
+}
+
+/// The names of all stages that ran without a card.
+fn hidden(r: &Report) -> Vec<&'static str> {
     let hooks = r.plan.procedures.as_ref().unwrap().hooks.len();
     let mut shown = BTreeSet::new();
     for b in &r.plan.branches {
         for hook in 0..hooks {
-            for card in layout_for(&r, b, hook).into_iter().filter(|card| card.key != Other) {
-                let mut nodes = vec![card.key.port(&r, b)];
+            for card in layout_for(r, b, hook).into_iter().filter(|card| card.key != Other) {
+                let mut nodes = vec![card.key.port(r, b)];
                 if let Geometry(f) = card.key {
                     // What runs, and what the viewport draws.
                     nodes.extend([Some(node(b, f)), f.regions(b).map(|p| &*p.node)].into_iter().flatten());
                 }
-                shown.extend(nodes.into_iter().map(|node| producer(&r, node).id));
+                shown.extend(nodes.into_iter().map(|node| producer(r, node).id));
             }
         }
     }
     let ran = r.run.events.values().map(|event| &event.node);
     let hidden = ran.filter(|node| !shown.contains(&node.id)).map(|node| (node.id, node.name));
-    let hidden: BTreeSet<_> = hidden.collect();
-    let names: BTreeSet<_> = hidden.iter().map(|&(_, name)| name).collect();
-    assert_eq!(names, WITHOUT_CARD.map(|(name, _)| name).into());
-    // Only one of the two speeds may hide.
-    assert_eq!(hidden.iter().filter(|(_, name)| *name == "Speed").count(), 1);
+    hidden.collect::<BTreeSet<_>>().into_iter().map(|(_, name)| name).collect()
+}
+
+/// Those of them that are not on the list.
+pub fn unexplained(r: &Report) -> Vec<&'static str> {
+    let here = if r.plan.studio.is_some() { In::Studio } else { In::Ours };
+    let has_reason = |name: &&str| {
+        WITHOUT_CARD.iter().any(|(other, stands, _)| other == name && [In::Any, here].contains(stands))
+    };
+    hidden(r).into_iter().filter(|name| !has_reason(name)).collect()
+}
+
+#[test]
+fn every_stage_of_an_x1_carbon_print_has_a_card() {
+    use OptionKey::*;
+    // Options turn stages on and off. Studio's algorithms do not cover the last ones.
+    let edits: [&[(OptionKey, f32)]; 14] = [
+        &[],
+        &[(ElephantFoot, 0.)],
+        &[(Infill, 0.)],
+        &[(Infill, 100.)],
+        &[(Walls, 1.)],
+        &[(TopLayers, 0.)],
+        &[(HopHeight, 0.)],
+        &[(SlowShortLayers, 0.)],
+        &[(BridgeFlow, 1.2)],
+        &[(BridgeFlow, 1.2), (ElephantFoot, 0.)],
+        &[(Walls, 0.)],
+        &[(SliceClosingRadius, 0.)],
+        &[(WallResolution, 0.), (Infill, 0.)],
+        &[(InfillConnectionLength, 5.), (TopLayers, 0.)],
+    ];
+    let (engine, plate) = (slicer::Slicer::default(), prints::plate_with_several());
+    let mut used = BTreeSet::new();
+    for edit in edits {
+        let mut o = standard();
+        edit.iter().for_each(|&(key, value)| key.set(&mut o, value));
+        let r = printed(&engine, &plate, &o);
+        assert_eq!(unexplained(&r), [""; 0], "{edit:?}");
+        let (studio, hidden) = (r.plan.studio.is_some(), hidden(&r));
+        // Only one of the two speeds may hide.
+        let speeds = hidden.iter().filter(|name| **name == "Speed").count();
+        assert_eq!(speeds, usize::from(studio), "{edit:?}");
+        used.extend(hidden.into_iter().map(|name| (name, studio)));
+    }
+    let mut listed = BTreeSet::new();
+    for (name, stands, _) in WITHOUT_CARD {
+        listed.extend((stands != In::Ours).then_some((name, true)));
+        listed.extend((stands != In::Studio).then_some((name, false)));
+    }
+    assert_eq!(used, listed);
 }
 
 /// Cards that hide the paths behind the result of their stage have something to draw there.
@@ -492,6 +593,13 @@ fn cards_draw_what_their_stages_gave() {
     for b in &r.plan.branches {
         for card in layout_for(&r, b, 0) {
             let Some(view) = card.key.view(&r, b) else { continue };
+            // Another object can be higher, and the stages of the plate go on there.
+            let of_object = matches!(card.key, Studio(_) | LayerHeights | BottomRepair);
+            let height = r.run.output(&b.cut).unwrap().layers.len();
+            for i in 0..r.layers.len() {
+                let told = result_rows(&r, b, card.key, LayerId(i), None).is_some();
+                assert_eq!(told, i < height || !of_object, "{} on layer {i}", view.name);
+            }
             let results = (0..r.layers.len()).filter_map(|i| view.result(&r.run, LayerId(i)));
             let any = results.fold(false, |any, result| any | !result.drawing().shapes.is_empty());
             *draws.entry(view.name).or_insert(false) |= any;
