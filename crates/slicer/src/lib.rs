@@ -1009,6 +1009,12 @@ impl Slicer {
                 (regions, None)
             };
             extents.push(procedures::Extent::new(&mesh, &tops, islands.as_ref(), &regions));
+            // Without compensation the slices are the outlines in another order, which rings do not
+            // have.
+            let walled = islands.as_ref().filter(|_| planning.elephant_foot_um > 0).map(|islands| {
+                let rings = islands.slices.map(slices::Rings);
+                (rings.map(stages::Quantize), rings)
+            });
             let slice_closing = islands.as_ref().map(|p| p.closed.node.clone());
             let bottom_repair = islands.as_ref().map(|p| p.repaired.clone());
             let widths = planning.widths;
@@ -1027,7 +1033,6 @@ impl Slicer {
             if let (true, Some(slices)) = (native, &islands) {
                 let paths =
                     native::Object::build(&mesh, slices, &planning, strength, heights, &mut reads);
-                let footprint = slices.slices.map(slices::Rings).map(stages::Quantize);
                 let source = native::Source {
                     id,
                     name: object.name.clone(),
@@ -1036,8 +1041,8 @@ impl Slicer {
                     cut,
                     contours,
                     slice_closing,
+                    footprint: walled.map_or_else(|| regions.clone(), |(projected, _)| projected),
                     regions,
-                    footprint,
                     footprint_stage: slices.footprint.clone(),
                     layer_heights,
                     bottom_repair: slices.repaired.clone(),
@@ -1081,9 +1086,11 @@ impl Slicer {
                     Default::default()
                 },
             };
-            let (footprint, wall_layer, footprint_stage) = if let Some(islands) = &islands {
-                let rings = islands.slices.map(slices::Rings);
-                let projected = rings.map(stages::Quantize);
+            let (footprint, wall_layer, footprint_stage) = if let (Some(islands), Some(outlines)) =
+                (&islands, &detailed)
+            {
+                let (projected, rings) =
+                    walled.unwrap_or_else(|| (regions.clone(), outlines.clone()));
                 let walls = projected.zip(&rings);
                 (projected, walls, islands.footprint.clone())
             } else {

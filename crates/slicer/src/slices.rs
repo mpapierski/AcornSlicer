@@ -348,6 +348,37 @@ mod tests {
         assert_eq!(RepairBottom::new([50_000; 2]).run(&input).unwrap().kept, 2..5);
     }
 
+    /// So the outlines can stand for the slices if nothing else tells them apart.
+    #[test]
+    fn rings_do_not_depend_on_the_order_of_islands() {
+        let block = |at: [i32; 2], size: i32| {
+            let [x, y] = at;
+            let corners = [[x, y], [x + size, y], [x + size, y + size], [x, y + size]];
+            Polygon::from(corners.map(|[x, y]| Point { x, y }).to_vec())
+        };
+        let mut around = clipper6::ExPolygon::from(block([0, 0], 900_000));
+        let mut hole = block([200_000, 200_000], 500_000);
+        hole.points.reverse();
+        around.holes.push(hole);
+        // One is in the hole, and two are at the height of others.
+        let others = [[400_000, 400_000], [1_000_000, 0], [1_000_000, 400_000], [-300_000, 0]];
+        let islands: Vec<_> = std::iter::once(around)
+            .chain(others.map(|at| block(at, 100_000).into()))
+            .collect();
+        let rings = |islands: &[_]| Rings.run(&Islands(islands.to_vec())).unwrap();
+        let expected = Fingerprint::of(&rings(&islands));
+        let chained = Outlines.run(&Islands(islands.clone())).unwrap().0;
+        assert_ne!(chained, islands);
+        assert_eq!(Fingerprint::of(&rings(&chained)), expected);
+        for shift in 1..islands.len() {
+            let mut turned = islands.clone();
+            turned.rotate_left(shift);
+            assert_eq!(Fingerprint::of(&rings(&turned)), expected);
+            turned.reverse();
+            assert_eq!(Fingerprint::of(&rings(&turned)), expected);
+        }
+    }
+
     /// Studio outlines a low layer without room for a line again even if it finds no better one.
     #[test]
     fn a_first_layer_without_room_has_the_outline_of_its_slices() {
