@@ -171,16 +171,16 @@ before that 944 made from all 107 parts of the corpus.
 
 Nor are the ports fitted to the configuration. They read Studio's settings, so
 other ones have to give Studio's listings, too. We [compare](#check-it)
-{{SETTINGS_ALL}} of them on six small parts, which makes {{PRINTS_SMALL}} prints:
+1,038 of them on six small parts, which makes 6,228 prints:
 
 - every process and material that Studio has for the X1 Carbon, with each of its
   nozzles,
-- {{EDITS_OPTIONS}} edits of our options, from the number of walls to the type of the
+- 287 edits of our options, from the number of walls to the type of the
   plate. Those that an object can have for itself are also set for the object alone,
-- {{EDITS_PRESETS}} edits of Studio's presets, which then pass through the import.
-  {{EDITS_HALVES}} of them are Studio's half of the edits above.
+- 385 edits of Studio's presets, which then pass through the import.
+  278 of them are Studio's half of the edits above.
 
-**{{SETTINGS_EQUAL}} are equal, byte for byte.** The other five do not get as far: our
+**1,033 are equal, byte for byte.** The other five do not get as far: our
 checks refuse to retract as fast as SUNLU Wood PLA wants to, with any of three nozzles,
 and to travel on the first layer with an acceleration of 0, as our option and in a
 preset.
@@ -220,6 +220,12 @@ of the High Quality processes.
 
 Two of our built-in processes are among the edits. Studio gets the settings that they
 have, and its own defaults for the rest.
+
+Processes of other vendors were compared on the X1 Carbon, too. Eleven vendors that come
+with Studio have 182 of them. Studio refuses 19 for this printer, as their lines are too
+thin. **The other 163 are equal, byte for byte**, on the six small parts. For that, each
+[setting without a port](#scope) got a value that we print, and five processes an
+acceleration of 500 mm/s² in place of 0, which our X1C listing refuses.
 
 Settings without a port are not part of this. The import
 [names](studio-ledger.md#not-ported) those that change what Studio prints, and
@@ -387,7 +393,8 @@ compares [plates of two to five parts](#several-parts). A line of the file has
 the names of the parts and where the origin of each goes:
 `joint@80.5,120 shelf@140,120.25`. With `--edits` each plate is also printed with
 those settings. With `--by-object` the script leaves room for the head between the
-parts, often only just enough. `--only Sequence=ByObject,print_sequence=by` then prints them one after another.
+parts, often only just enough. `--only Sequence=ByObject,print_sequence=by` then prints
+them one after another.
 
 `scripts/compare-studio-templates.py DIR` compares only the lines that the
 printer's G-code templates give, in the listings that `--write DIR` saved. It

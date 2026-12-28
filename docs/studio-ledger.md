@@ -104,6 +104,13 @@ file again.
   tool, `M624`, `M625` and Studio's own marks for fans and speeds, such as
   `;_EXTRUDE_END` and `; Slow Down Start`. No layer change of Bambu Lab's presets has
   one of them.
+- **Procedures of other printers.** Our generic listing does not have them. If one resets
+  the filament with `G92 E0` before each layer, Studio's cooling counts a little less way
+  there, and layers that it slows down can differ by 1 or 2 mm/min.
+- **Beds that do not start at 0**, as those of the Creality CR-6 SE and Max. Studio
+  arranges in the coordinates of the machine. A single part lands 0.02 µm from ours there,
+  so some points differ by 1 µm. At the same place all coordinates are equal. Brims on
+  such a bed have not been compared.
 - **Names in the printer's procedures.** Every procedure can use all values that we
   give to templates. Studio stops at a name that it gives only to others, such as
   `current_filament_id` in `before_layer_change_gcode`, and at

@@ -32,7 +32,7 @@ algorithms has other stages.
   explicit inputs and keep geometry, routing, machine policy and G-code
   generation separate. The [Bambu Studio ports](docs/studio-parity.md)
   write the same program for the printer as Studio, byte for byte: for 107
-  test parts, and for {{SETTINGS_EQUAL}} of the {{SETTINGS_ALL}} settings that
+  test parts, and for 1,033 of the 1,038 settings that
   we compare. Our checks refuse the other five.
 - **Make every edit explainable.** Recompute only the affected objects,
   layers and stages. Show the dependencies, settings and intermediate
