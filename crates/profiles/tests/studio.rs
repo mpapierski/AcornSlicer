@@ -249,7 +249,7 @@ fn processes_of_other_vendors_use_the_algorithms_of_studio() {
                 "Unsupported exclude_object · 1",
                 "Unsupported skirt_loops · 2",
                 "Unsupported wall_generator · arachne",
-                "Unsupported wall_sequence · outer wall/inner wall/infill",
+                "Unsupported wall_sequence · outer wall/inner wall",
                 "Unsupported bridge_density · 80%",
                 "Unsupported staggered_inner_seams · 1",
                 "Unsupported wall_direction · cw",

@@ -243,6 +243,7 @@ impl Vendor {
             for entry in list[format!("{kind}_list")].as_array().ok_or("No presets")? {
                 let [name, path] = ["name", "sub_path"].map(|key| entry[key].as_str().unwrap_or_default());
                 let mut doc = parse(&manifest.with_extension("").join(path))?;
+                profiles::bring_up_to_date(&mut doc);
                 // The list can have another one, which Studio does not read.
                 let name = doc["name"].as_str().unwrap_or(name).to_owned();
                 for key in ["inherits", "include"].into_iter().filter(|_| vendor != BAMBU) {

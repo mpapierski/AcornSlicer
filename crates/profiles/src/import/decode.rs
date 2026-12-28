@@ -191,10 +191,6 @@ impl Reader<'_> {
                 "false" | "Traditional" => "0",
                 // Only that of a bed slinger changes the listing.
                 "undefine" | "hbot" | "delta" if key == "printer_structure" => neutral,
-                // Old presets also say where infill goes, which `is_infill_first` decides now.
-                order if key == "wall_sequence" => {
-                    order.trim_start_matches("infill/").trim_end_matches("/infill")
-                }
                 plain => plain,
             };
             let same = match (plain.parse::<f64>(), neutral.parse::<f64>()) {
@@ -1109,8 +1105,6 @@ impl Reader<'_> {
             Some("Auto") => InfillRetraction::Auto,
             Some("Enabled") => InfillRetraction::Enabled,
             Some("Disabled") => InfillRetraction::Disabled,
-            // The switch before there were three choices. Studio takes its default if it is on.
-            None if self.flag("reduce_infill_retraction") == Some(false) => InfillRetraction::Disabled,
             None => p.infill_retraction,
             Some(mode) => {
                 self.note(format!("Unsupported reduce_infill_retraction_mode · {mode}"));

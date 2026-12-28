@@ -1163,6 +1163,79 @@ fn settings_without_a_port_are_named_unless_they_change_nothing() {
     assert_eq!(a.options.strength.sparse_pattern, slicer::SparsePattern::Rectilinear);
 }
 
+/// Studio reads the old names and values of a file before its settings go over those of the parents.
+#[test]
+fn old_settings_of_a_file_go_over_those_of_its_parents() {
+    let of = |kind: &str, parent: Value, child: Value| {
+        let mut parent = parent;
+        parent["name"] = json!("Parent");
+        let mut child = child;
+        (child["name"], child["inherits"]) = (json!("Child"), json!("Parent"));
+        let r = Bundle::new().load(vec![(kind, parent), (kind, child)]);
+        assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+        r
+    };
+    let child = Id::new("Example", "Child");
+    let process = |mut parent: Value, over: Value| {
+        for (key, value) in [("wall_generator", "classic"), ("sparse_infill_pattern", "grid"), ("skirt_loops", "0")] {
+            parent[key] = json!(value);
+        }
+        of("process", parent, over).processes[&child].clone()
+    };
+
+    // A percentage counts as nothing, so that the parent's speed stays.
+    for (parent, over, mm_s, origin) in [
+        (json!({"initial_layer_speed":"15"}), json!({"initial_layer_speed":"35%"}), 15, "Parent"),
+        (json!({"initial_layer_speed":"35%"}), json!({"initial_layer_speed":"20"}), 20, "Child"),
+        (json!({}), json!({"initial_layer_speed":"35%"}), 30, "Studio default"),
+    ] {
+        let p = process(parent, over);
+        assert_eq!(p.data.speeds.first_layer_mm_s, Some(Speed::new(mm_s)));
+        assert_eq!(&*p.meta.origins[&OptionKey::FirstLayerSpeed], origin);
+        assert_eq!(p.meta.diagnostics, [""; 0]);
+    }
+
+    let outside_first = "Unsupported wall_sequence · outer wall/inner wall";
+    let infill_first = "Unsupported is_infill_first · 1";
+    for (parent, over, named) in [
+        (json!({"wall_sequence":"inner wall/outer wall"}), json!({"wall_infill_order":"outer wall/inner wall/infill"}),
+            &[outside_first][..]),
+        (json!({"wall_infill_order":"outer wall/inner wall/infill"}), json!({"wall_sequence":"inner wall/outer wall"}), &[]),
+        // Of two names in a file the new one counts.
+        (json!({}), json!({"wall_infill_order":"outer wall/inner wall/infill","wall_sequence":"inner wall/outer wall"}), &[]),
+        (json!({"sparse_infill_anchor":"400%"}), json!({"infill_anchor":"10%"}),
+            &["Unsupported sparse_infill_anchor · 10%"]),
+        // The old order also says when infill is printed.
+        (json!({}), json!({"wall_infill_order":"infill/inner wall/outer wall"}), &[infill_first]),
+        (json!({}), json!({"wall_infill_order":"infill/outer wall/inner wall","is_infill_first":"0"}),
+            &[infill_first, outside_first]),
+        (json!({"wall_infill_order":"infill/inner wall/outer wall"}), json!({"is_infill_first":"0"}), &[]),
+        (json!({"is_infill_first":"1"}), json!({"wall_infill_order":"inner wall/outer wall/infill"}), &[infill_first]),
+    ] {
+        let told = format!("{parent} {over}");
+        assert_eq!(process(parent, over).meta.diagnostics, named, "{told}");
+    }
+
+    // The old switch only says something if it is off.
+    use profiles::InfillRetraction::*;
+    for (parent, over, mode) in [
+        (json!({"reduce_infill_retraction_mode":"Enabled"}), json!({"reduce_infill_retraction":"0"}), Disabled),
+        (json!({"reduce_infill_retraction_mode":"Enabled"}), json!({"reduce_infill_retraction":"1"}), Enabled),
+        (json!({"reduce_infill_retraction":"0"}), json!({"reduce_infill_retraction":"1"}), Disabled),
+        (json!({"reduce_infill_retraction":"0"}), json!({"reduce_infill_retraction_mode":"Auto"}), Auto),
+        (json!({}), json!({"reduce_infill_retraction":"0","reduce_infill_retraction_mode":"Auto"}), Disabled),
+        (json!({}), json!({"reduce_infill_retraction":"1"}), Auto),
+    ] {
+        let told = format!("{parent} {over}");
+        assert_eq!(process(parent, over).data.infill_retraction, mode, "{told}");
+    }
+
+    let new = json!({"overhang_fan_speed":["100"],"slow_down_for_layer_cooling":["1"]});
+    let r = of("filament", new, json!({"bridge_fan_speed":["70"],"cooling":["0"]}));
+    let material = &r.materials[&child].data;
+    assert_eq!((material.overhang_fan.unwrap().percent, material.slow_short_layers), (70, false));
+}
+
 /// Their listings are ours, for Marlin 2 as well, but Studio's would have these commands.
 #[test]
 fn printers_of_others_have_diagnostics_of_their_own() {

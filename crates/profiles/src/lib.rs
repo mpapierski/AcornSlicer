@@ -5,6 +5,7 @@ mod native;
 mod procedures;
 mod resolve;
 
+pub use import::bring_up_to_date;
 use mesh::SliceSettings;
 pub use resolve::{Job, JobOverrides, Resolved};
 use slicer::{

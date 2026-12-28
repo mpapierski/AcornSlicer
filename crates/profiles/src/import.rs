@@ -132,7 +132,10 @@ impl Registry {
                     continue;
                 }
                 let item = match read(&base.join(rel)) {
-                    Ok(v) => v,
+                    Ok(mut item) => {
+                        bring_up_to_date(&mut item);
+                        item
+                    }
                     Err(e) => {
                         self.diagnostics.push(e);
                         continue;
@@ -208,7 +211,7 @@ const RENAMED: [(&str, &str); 6] = [
     ("wall_infill_order", "wall_sequence"),
 ];
 
-/// Settings that it leaves at their defaults if an old preset has a percentage.
+/// Settings that it passes over if an old file has a percentage.
 const NO_PERCENTAGES: [&str; 5] = [
     "initial_layer_print_height",
     "initial_layer_speed",
@@ -216,6 +219,36 @@ const NO_PERCENTAGES: [&str; 5] = [
     "outer_wall_speed",
     "top_surface_speed",
 ];
+
+/// Gives the settings of a preset's file their names and values of today, as
+/// `ConfigBase::load_from_json()` does before they go over those of the parents.
+pub fn bring_up_to_date(preset: &mut Value) {
+    let Some(fields) = preset.as_object_mut() else { return };
+    for key in NO_PERCENTAGES {
+        if fields.get(key).and_then(Value::as_str).is_some_and(|text| text.contains('%')) {
+            fields.remove(key);
+        }
+    }
+    // What these two say counts more than the setting of today in the same file.
+    if let Some(Value::String(order)) = fields.get_mut("wall_infill_order") {
+        let infill_first = order.starts_with("infill/");
+        *order = order.trim_start_matches("infill/").trim_end_matches("/infill").into();
+        if infill_first {
+            fields.insert("is_infill_first".into(), "1".into());
+        }
+    }
+    if let Some(Value::String(switch)) = fields.remove("reduce_infill_retraction")
+        && ["0", "false"].contains(&&*switch)
+    {
+        fields.insert("reduce_infill_retraction_mode".into(), "Disabled".into());
+    }
+    for (old, new) in RENAMED {
+        // Studio reads a file in the order of the alphabet, where all new names come later.
+        if let Some(value) = fields.remove(old) {
+            fields.entry(new).or_insert(value);
+        }
+    }
+}
 
 struct Reader<'a> {
     vendor: &'a str,
@@ -225,18 +258,7 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn new(vendor: &'a str, version: Arc<str>, mut fields: Fields<'a>) -> Self {
-        for (old, new) in RENAMED {
-            if let Some(value) = fields.remove(old) {
-                fields.entry(new).or_insert(value);
-            }
-        }
-        for key in NO_PERCENTAGES {
-            let percentage = |(_, value): &(_, &Value)| strings(value).iter().any(|s| s.contains('%'));
-            if fields.get(key).is_some_and(percentage) {
-                fields.remove(key);
-            }
-        }
+    fn new(vendor: &'a str, version: Arc<str>, fields: Fields<'a>) -> Self {
         let mut r = Self {
             vendor,
             fields,
