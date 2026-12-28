@@ -963,15 +963,20 @@ impl Reader<'_> {
         }
         // Studio supplies this default in the resolved listing even
         // when the process JSON omits the switch.
+        let default = if self.vendor == "Bambulab" {
+            slicer::VerticalShell::Enabled
+        } else {
+            slicer::VerticalShell::Disabled
+        };
         p.vertical_shell = match self.text("ensure_vertical_shell_thickness", 0).as_deref() {
             Some("enabled" | "1" | "true") => slicer::VerticalShell::Enabled,
-            Some("partial") => slicer::VerticalShell::Partial,
-            Some("disabled" | "0" | "false") => slicer::VerticalShell::Disabled,
-            None if self.vendor == "Bambulab" => slicer::VerticalShell::Enabled,
-            None => slicer::VerticalShell::Disabled,
+            // Before there were three choices, off was what is partial now.
+            Some("partial" | "0" | "false") => slicer::VerticalShell::Partial,
+            Some("disabled") => slicer::VerticalShell::Disabled,
+            None => default,
             Some(mode) => {
                 self.note(format!("Unsupported ensure_vertical_shell_thickness · {mode}"));
-                slicer::VerticalShell::Disabled
+                default
             }
         };
         p.top_shell_thickness_um = self

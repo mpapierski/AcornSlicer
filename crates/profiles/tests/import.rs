@@ -977,6 +977,32 @@ fn zeros_keep_their_meaning_in_studio() {
     assert_eq!(&*a.origins[&OptionKey::DeretractSpeed], "filament");
 }
 
+/// Before there was a third choice, off meant what is partial now.
+#[test]
+fn vertical_shells_have_the_choices_of_studio() {
+    use slicer::VerticalShell::{Disabled, Enabled, Partial};
+    for (value, mode) in [
+        (None, Enabled),
+        (Some("enabled"), Enabled),
+        (Some("partial"), Partial),
+        (Some("disabled"), Disabled),
+        (Some("1"), Enabled),
+        (Some("0"), Partial),
+    ] {
+        let process = value.map_or(json!({}), |value| json!({"ensure_vertical_shell_thickness":value}));
+        let (r, a) = studio(json!({}), process, json!({}));
+        assert!(diagnostics(&r).is_empty(), "{:?}", diagnostics(&r));
+        assert_eq!(a.options.planning.vertical_shell, mode, "{value:?}");
+        assert!(a.options.planning.detect_floating_vertical_shell);
+    }
+    // Studio takes its default for what it does not know.
+    let (r, a) = studio(json!({}), json!({"ensure_vertical_shell_thickness":"some"}), json!({}));
+    assert_eq!(diagnostics(&r).len(), 1);
+    assert_eq!(a.options.planning.vertical_shell, Enabled);
+    let (_, a) = studio(json!({}), json!({"detect_floating_vertical_shell":"0"}), json!({}));
+    assert!(!a.options.planning.detect_floating_vertical_shell);
+}
+
 /// Studio's default counts for a brim, too, and always the first of several values.
 #[test]
 fn speed_of_supports_has_the_default_of_studio() {
