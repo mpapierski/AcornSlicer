@@ -224,12 +224,16 @@ impl Stage for Generate {
     const NAME: &'static str = "Classic walls";
     const VERSION: u32 = 4;
     fn settings(&self) -> String {
+        let overhangs = match (self.detect_overhangs, self.overhang_speeds) {
+            (false, _) => "ignored",
+            (true, false) => "in one part",
+            (true, true) => "by their support",
+        };
         format!(
-            "{} walls{} · gap fill {} · speeds of overhangs {} · {} µm resolution",
+            "{} walls{} · gap fill {} · overhangs {overhangs} · {} µm resolution",
             self.walls,
             self.single.0,
             on(self.gap_fill),
-            on(self.overhang_speeds),
             self.resolution_um
         )
     }
