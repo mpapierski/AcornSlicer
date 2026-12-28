@@ -51,7 +51,7 @@ const REFERENCES_ARE_FROM_HERE: bool = cfg!(all(target_os = "linux", target_arch
 const OTHER_SINE: &str = "held-out-spacer";
 /// Options that Studio does not have, or that keep our own algorithms: see "Not ported" in
 /// `docs/studio-ledger.md`. All other ones need an edit in `settings.txt`.
-const OWN: [&str; 23] = [
+const OWN: [&str; 21] = [
     "ApproachLift",
     "StartupPrime",
     "ParkLift",
@@ -66,9 +66,7 @@ const OWN: [&str; 23] = [
     "GantryHeight",
     "SupportSpeed",
     "RaftGap",
-    "seam",
     "routing",
-    "seam_placement_away_from_overhangs",
     "bead_shape",
     "bridges",
     "vertical_shell",
@@ -96,7 +94,7 @@ const DECODER: &str = include_str!("../../../profiles/src/import/decode.rs");
 /// Has the names of the templates that we print.
 const TEMPLATES: &str = include_str!("../../../slicer/src/procedures/composition.rs");
 /// Settings that the import reads and nothing here varies.
-const FIXED: [&str; 41] = [
+const FIXED: [&str; 39] = [
     // With another value the import names it, we do not take Studio's algorithms, or refuse to print.
     "bridge_angle",
     "bridge_flow",
@@ -104,8 +102,6 @@ const FIXED: [&str; 41] = [
     "detect_overhang_wall",
     "ensure_vertical_shell_thickness",
     "gcode_flavor",
-    "seam_placement_away_from_overhangs",
-    "seam_position",
     "thick_bridges",
     "timelapse_type",
     "wall_generator",

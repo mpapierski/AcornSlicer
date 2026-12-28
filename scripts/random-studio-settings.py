@@ -94,6 +94,8 @@ SETTINGS = {
     ("ReduceInfillRetraction", "reduce_infill_retraction_mode"): one_of(("0", "Disabled")),
     ("MinTravel", "retraction_minimum_travel"): one_of("0", "0.2", "0.8", "1.5", "3", "10"),
     ("SeamGap", "seam_gap"): one_of(("0", "0%"), ("0.02", "5%"), ("0.16", "40%")),
+    ("WallSeam", "seam_position"): one_of(("1", "nearest"), ("2", "back"), ("3", "random")),
+    ("SeamsAvoidOverhangs", "seam_placement_away_from_overhangs"): one_of("1"),
     ("Hop", "z_hop_types"): one_of(("Normal", "Normal Lift"), ("Slope", "Slope Lift"), ("Spiral", "Spiral Lift")),
     ("HopHeight", "z_hop"): number(0, 1, 1),
     ("HopAbove", "retract_lift_above"): number(0, 5, 1),

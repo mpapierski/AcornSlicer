@@ -54,7 +54,7 @@ const TOO_LARGE: [&str; 3] = ["development-gear", "held-out-torture", "reserve-c
 const TOO_MANY_RUNS: usize = 150_000;
 
 /// Settings and what they are multiplied by, or their new value if they are zero.
-const EDITS: [(OptionKey, f32); 22] = [
+const EDITS: [(OptionKey, f32); 24] = [
     (OptionKey::WallSpeed, 0.75),
     (OptionKey::InnerWallSpeed, 0.75),
     (OptionKey::SmallLoopRadius, 8.),
@@ -70,6 +70,8 @@ const EDITS: [(OptionKey, f32); 22] = [
     (OptionKey::WipeDistance, 0.5),
     (OptionKey::HopHeight, 1.5),
     (OptionKey::SeamGap, 1.5),
+    (OptionKey::WallSeam, 1.),
+    (OptionKey::SeamsAvoidOverhangs, 1.),
     (OptionKey::TopLayers, 0.8),
     (OptionKey::BottomLayers, 1.34),
     (OptionKey::MinimumSparseArea, 0.6),
@@ -80,7 +82,7 @@ const EDITS: [(OptionKey, f32); 22] = [
 ];
 
 /// Configurations that `--every-setting` starts from, as edits of the standard one.
-const STARTS: [(&str, &[(OptionKey, f32)]); 7] = [
+const STARTS: [(&str, &[(OptionKey, f32)]); 11] = [
     ("Standard", &[]),
     ("No infill", &[(OptionKey::Infill, 0.)]),
     ("Gyroids", &[(OptionKey::SparsePattern, 2.)]),
@@ -88,6 +90,10 @@ const STARTS: [(&str, &[(OptionKey, f32)]); 7] = [
     ("No top layers", &[(OptionKey::TopLayers, 0.)]),
     ("No hops", &[(OptionKey::HopHeight, 0.)]),
     ("No default acceleration", &[(OptionKey::DefaultAccel, 0.)]),
+    ("Seams near the nozzle", &[(OptionKey::WallSeam, 1.), (OptionKey::SeamsAvoidOverhangs, 1.)]),
+    ("Seams at the back", &[(OptionKey::WallSeam, 2.)]),
+    ("Random seams", &[(OptionKey::WallSeam, 3.)]),
+    ("Seams away from overhangs", &[(OptionKey::SeamsAvoidOverhangs, 1.)]),
 ];
 
 /// One use of a stage: its name, which of the plan's stages with that name it is, and the layer.
