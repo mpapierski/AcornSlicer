@@ -3,10 +3,12 @@
 //! `studio_parity` example checks the same on whole prints and explains the rule for runs
 //! that give no other output.
 use super::exceptions::may_repeat;
-use super::{plate_with, standard, x1_carbon};
+use super::prints::{templates, x1_carbon_job};
+use super::{plan_for_x1_carbon, plate_with, standard, x1_carbon};
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::{
-    Action, Address, Behind, Event, Fingerprint, LayerId, OptionKey, PrintOptions, Report, Slicer,
+    Action, Address, Behind, Dependency, Event, Fingerprint, LayerId, OptionKey, PrintOptions, Report,
+    Routing, Slicer,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::AtomicBool;
@@ -32,8 +34,13 @@ fn slice(engine: &Slicer, plate: &Plate, o: &PrintOptions) -> Report {
     let mut plate = plate.clone();
     plate.bed_size = o.bed_size;
     let plan = engine.plan_with(&plate, o.slice, o.strength, &Default::default(), o.planning);
+    finish(engine, plan, o)
+}
+
+fn finish(engine: &Slicer, plan: slicer::Plan, o: &PrintOptions) -> Report {
     let report = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
-    assert!(report.plan.branches.iter().all(slicer::Branch::is_native));
+    let native = o.planning.routing == Routing::Studio;
+    assert!(report.plan.branches.iter().all(|branch| branch.is_native() == native));
     assert!(!report.gcode.as_str().is_empty(), "{:?}", report.gcode.diagnostics);
     report
 }
@@ -135,25 +142,71 @@ fn part() -> Plate {
     plate_with("shelf", include_bytes!("shelf.stl"))
 }
 
+/// Has all kinds of paths except brims.
+fn joint() -> Plate {
+    plate_with("joint", include_bytes!("joint.stl"))
+}
+
+/// The same with our own path order, and so without Studio's algorithms.
+fn shorter() -> PrintOptions {
+    let mut o = options();
+    o.planning.routing = Routing::Shorter;
+    o
+}
+
 #[test]
 fn threads_do_not_change_any_stage() {
-    let plate = part();
-    let with = |threads| {
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
-        pool.install(|| slice(&Slicer::default(), &plate, &options()))
-    };
-    let one = with(1);
-    assert!(one.run.events.len() > 100);
-    for threads in [3, 8] {
-        assert_same(&one, &with(threads), &format!("{threads} threads"));
+    for (plate, options) in [(part(), options()), (part(), shorter()), (joint(), shorter())] {
+        let with = |threads| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| slice(&Slicer::default(), &plate, &options))
+        };
+        let one = with(1);
+        assert!(one.run.events.len() > 100);
+        for threads in [3, 8] {
+            assert_same(&one, &with(threads), &format!("{:?}, {threads} threads", options.planning.routing));
+        }
+    }
+}
+
+type Slice<'a> = &'a dyn Fn(&Slicer, &PrintOptions) -> Report;
+
+/// A slice after an edit, with what is left from before. It has to equal a cold one, and undoing
+/// the edit runs nothing.
+fn warm(slice: Slice, engine: &Slicer, first: &Report, options: [&PrintOptions; 2], what: &str) -> Report {
+    let [start, edited] = options;
+    let warm = slice(engine, edited);
+    assert!(ran(&warm).next().is_some(), "{what} changes nothing");
+    assert_same(&warm, &slice(&Slicer::default(), edited), what);
+    let undone = slice(engine, start);
+    assert_eq!(ran(&undone).count(), 0, "{what}");
+    assert_same(first, &undone, &format!("{what}, undone"));
+    warm
+}
+
+/// Settings and what they are multiplied by, or their new value if they are zero. The check gets
+/// the slices before and after each edit.
+fn edit_numbers(
+    slice: Slice,
+    start: &PrintOptions,
+    edits: &[(OptionKey, f32)],
+    check: impl Fn(&Report, &Report, OptionKey),
+) {
+    let engine = Slicer::default();
+    let first = slice(&engine, start);
+    for &(key, factor) in edits {
+        let mut edited = *start;
+        let value = key.get(&edited);
+        key.set(&mut edited, if value == 0. { factor } else { value * factor });
+        assert_ne!(key.get(&edited), value, "{key:?}");
+        check(&first, &warm(slice, &engine, &first, [start, &edited], &format!("{key:?}")), key);
     }
 }
 
 #[test]
 fn edits_run_what_reads_them_and_undoing_them_runs_nothing() {
-    let (engine, plate) = (Slicer::default(), part());
-    let first = slice(&engine, &plate, &options());
-    for (key, factor) in [
+    let plate = part();
+    let edits = [
         (OptionKey::WallSpeed, 0.75),
         (OptionKey::InnerWallSpeed, 0.75),
         (OptionKey::SmallLoopRadius, 8.),
@@ -168,20 +221,138 @@ fn edits_run_what_reads_them_and_undoing_them_runs_nothing() {
         (OptionKey::RetractDistance, 1.25),
         (OptionKey::WipeDistance, 0.5),
         (OptionKey::SeamGap, 1.5),
-    ] {
-        let mut edited = options();
-        let value = key.get(&edited);
-        key.set(&mut edited, if value == 0. { factor } else { value * factor });
-        assert_ne!(key.get(&edited), value, "{key:?}");
-        let warm = slice(&engine, &plate, &edited);
-        assert!(ran(&warm).next().is_some(), "{key:?} changes nothing");
-        assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &format!("{key:?}"));
-        assert_eq!(needless(&first, &warm, key), BTreeSet::new(), "{key:?}");
-        assert_eq!(undeclared(&first, &warm, key), BTreeSet::new(), "{key:?}");
-        let undone = slice(&engine, &plate, &options());
-        assert_eq!(ran(&undone).count(), 0, "{key:?}");
-        assert_same(&first, &undone, &format!("{key:?}, undone"));
+    ];
+    edit_numbers(&|engine, o| slice(engine, &plate, o), &options(), &edits, |first, warm, key| {
+        assert_eq!(needless(first, warm, key), BTreeSet::new(), "{key:?}");
+        assert_eq!(undeclared(first, warm, key), BTreeSet::new(), "{key:?}");
+    });
+}
+
+/// The listing has the limit of the flow in its key, also if nothing on the way there is as fast.
+#[test]
+fn a_listing_names_the_limit_of_the_flow() {
+    for mut start in [options(), shorter()] {
+        OptionKey::MaxFlow.set(&mut start, 200.);
+        let edits = [(OptionKey::MaxFlow, 2.)];
+        edit_numbers(&|engine, o| slice(engine, &part(), o), &start, &edits, |first, warm, key| {
+            assert_eq!(first.gcode.as_str(), warm.gcode.as_str());
+            assert_eq!(undeclared(first, warm, key), BTreeSet::new());
+        });
     }
+}
+
+/// Our own algorithms can also make a file for the X1 Carbon.
+#[test]
+fn edits_of_the_shorter_path_order_equal_a_cold_slice() {
+    let plate = part();
+    let edits = [
+        (OptionKey::WallSpeed, 0.75),
+        (OptionKey::Infill, 2.),
+        (OptionKey::TopLayers, 1.4),
+        (OptionKey::OuterWidth, 1.1),
+        (OptionKey::OuterAccel, 0.8),
+        (OptionKey::MaxFlow, 0.6),
+        (OptionKey::MinLayerTime, 2.),
+        (OptionKey::RetractDistance, 1.25),
+        (OptionKey::HopHeight, 1.5),
+        (OptionKey::SeamGap, 1.5),
+    ];
+    edit_numbers(&|engine, o| slice(engine, &plate, o), &shorter(), &edits, |first, warm, key| {
+        assert_eq!(undeclared(first, warm, key), BTreeSet::new(), "{key:?}");
+    });
+}
+
+type Switch = (&'static str, fn(&mut PrintOptions));
+
+/// Settings without an `OptionKey`, or with one that is no number.
+const SWITCHES: [Switch; 5] = [
+    ("Narrow solid infill", |o| o.planning.detect_narrow_internal_solid_infill = false),
+    ("Retraction on layer change", |o| o.planning.machine.retraction.on_layer_change = false),
+    ("Thin walls", |o| o.planning.classic.as_mut().unwrap().detect_thin_wall = true),
+    ("Reduce infill retraction", |o| o.planning.reduce_infill_retraction = false),
+    ("Loop direction", |o| o.planning.loop_direction = slicer::LoopDirection::Clockwise),
+];
+
+/// Those that only Studio's order knows, or uses in another way.
+const STUDIO_SWITCHES: [Switch; 7] = [
+    ("Smoothing", |o| o.planning.machine.speed.smooth_coefficient_milli = 0),
+    ("Wipe", |o| o.planning.wipe.enabled = false),
+    ("Hops", |o| o.planning.hop.strategy = slicer::HopStrategy::Normal),
+    ("Fan for overhangs", |o| {
+        let fan = slicer::OverhangFan { degree: Some(2), percent: 90, lead_ms: 0 };
+        o.planning.job.fan.overhang = Some(fan);
+    }),
+    ("Top shell", |o| o.planning.top_shell_thickness_um = 1400),
+    ("Bottom shell", |o| o.planning.bottom_shell_thickness_um = 1000),
+    ("Path order", |o| o.planning.routing = Routing::Shorter),
+];
+
+fn turn_switches(slice: Slice, start: &PrintOptions, switches: &[Switch]) {
+    let engine = Slicer::default();
+    let first = slice(&engine, start);
+    for (name, turn) in switches {
+        let mut edited = *start;
+        turn(&mut edited);
+        let warm = warm(slice, &engine, &first, [start, &edited], name);
+        assert!(warm.gcode.as_str() != first.gcode.as_str(), "{name} does not change the listing");
+    }
+}
+
+#[test]
+fn switches_run_what_reads_them_and_turning_them_back_runs_nothing() {
+    let plate = joint();
+    let slice = |engine: &Slicer, o: &PrintOptions| slice(engine, &plate, o);
+    turn_switches(&slice, &options(), &SWITCHES);
+    turn_switches(&slice, &options(), &STUDIO_SWITCHES);
+    turn_switches(&slice, &shorter(), &SWITCHES);
+}
+
+/// The listing that the printer runs, with the procedures around the layers and the checks of
+/// both.
+#[test]
+fn edits_of_a_listing_with_procedures_equal_a_cold_slice() {
+    let plate = joint();
+    let composed = |engine: &Slicer, o: &PrintOptions, time_lapse| {
+        let plan = plan_for_x1_carbon(engine, &plate, o.strength, o.slice.layer_height, o.planning);
+        finish(engine, plan.with_procedures(templates(time_lapse)), o)
+    };
+    let slice = |engine: &Slicer, o: &PrintOptions| composed(engine, o, true);
+    let mut start = PrintOptions { planning: x1_carbon_job(), ..options() };
+    // So that the fan can turn up for overhangs.
+    start.planning.job.fan.max_percent = 80;
+    start.planning.job.fan.min_percent = 40;
+    let edits = [
+        (OptionKey::WallSpeed, 0.75),
+        (OptionKey::Infill, 2.),
+        (OptionKey::MaxFlow, 0.6),
+        (OptionKey::Nozzle, 0.9),
+        (OptionKey::FirstBed, 1.1),
+        (OptionKey::FirstFan, 50.),
+        (OptionKey::FanMin, 0.8),
+        (OptionKey::AuxiliaryFan, 0.5),
+        (OptionKey::MinLayerTime, 2.),
+        (OptionKey::RetractDistance, 1.25),
+        (OptionKey::HopHeight, 1.5),
+        (OptionKey::DefaultAccel, 0.8),
+        (OptionKey::MaxX, 0.8),
+        (OptionKey::LayerHeight, 0.8),
+    ];
+    edit_numbers(&slice, &start, &edits, |first, warm, key| {
+        assert_eq!(needless(first, warm, key), BTreeSet::new(), "{key:?}");
+        assert_eq!(undeclared(first, warm, key), BTreeSet::new(), "{key:?}");
+    });
+    turn_switches(&slice, &start, &SWITCHES);
+    turn_switches(&slice, &start, &STUDIO_SWITCHES);
+    // Other procedures leave the paths alone, and their speeds.
+    let engine = Slicer::default();
+    let first = slice(&engine, &start);
+    let without = composed(&engine, &start, false);
+    let ran_without: BTreeSet<_> = ran(&without).map(|event| event.node.name).collect();
+    assert!(ran_without.contains("Listing") && !ran_without.contains("Layer G-code"), "{ran_without:?}");
+    assert_same(&without, &composed(&Slicer::default(), &start, false), "without a time-lapse");
+    let undone = slice(&engine, &start);
+    assert_eq!(ran(&undone).count(), 0);
+    assert_same(&first, &undone, "with the time-lapse again");
 }
 
 /// A block with a side that leans out, where the walls are overhangs and slow down gradually.
@@ -408,4 +579,64 @@ fn moving_a_part_keeps_its_paths() {
     let order = runs(&moved, "Print order");
     assert!(!order.is_empty() && order.iter().all(|layer| layer.is_some_and(|l| l.0 <= 10)));
     assert_same(&moved, &slice(&Slicer::default(), &plate, &options()), "moved");
+}
+
+/// Studio's stages and all that they read.
+fn object_stages(r: &Report) -> BTreeMap<u64, &slicer::Node> {
+    let mut out = BTreeMap::new();
+    let mut open: Vec<_> = r.plan.branches.iter().flat_map(|b| &b.studio_stages).map(|node| &**node).collect();
+    while let Some(node) = open.pop() {
+        if out.insert(node.id, node).is_none() {
+            open.extend(node.inputs.iter().map(|node| &**node));
+        }
+    }
+    out
+}
+
+/// A layer sees those around it as far as shells reach, and no farther. Only seams look at all of
+/// the mesh.
+#[test]
+fn an_edit_of_the_mesh_keeps_the_stages_of_distant_layers() {
+    let print = |boxes: &[[[f32; 3]; 2]]| {
+        let mut mesh = Mesh::new();
+        for &[min, max] in boxes {
+            for &[a, b, c] in Mesh::cuboid(min, max).positions.as_chunks().0 {
+                mesh.push_triangle(a, b, c);
+            }
+        }
+        let mut plate = Plate::new([256.; 2]);
+        plate.add("post", mesh).unwrap();
+        plate
+    };
+    // 70 layers.
+    let base = [[0.; 3], [20., 20., 6.]];
+    let post = |top| [[4., 4., 6.], [16., 16., top]];
+    let start = print(&[base, post(14.)]);
+    let engine = Slicer::default();
+    let first = slice(&engine, &start, &options());
+    // Shells have five layers, the next stages see their neighbours, and theirs again.
+    const REACH: usize = 8;
+    for (what, plate, layers) in [
+        ("a box on the side", print(&[base, post(14.), [[15., 6., 10.], [18., 14., 11.]]]), 50..55),
+        ("one more layer", print(&[base, post(14.2)]), 70..71),
+    ] {
+        let warm = slice(&engine, &plate, &options());
+        assert_same(&warm, &slice(&Slicer::default(), &plate, &options()), what);
+        let near = layers.start - REACH..layers.end + REACH;
+        let stages = object_stages(&warm);
+        let mut there = BTreeSet::new();
+        for (run, event) in &warm.run.events {
+            // The ordinal of an item is no layer.
+            let layers = stages.get(&run.node).filter(|node| node.dependency != Dependency::Each);
+            let (Some(node), Some(layer)) = (layers, run.layer) else { continue };
+            if event.action != Action::Reused && node.name != "Seam candidates" {
+                assert!(near.contains(&layer.0), "{what}: {}, layer {}", node.name, layer.0);
+                there.insert(node.name);
+            }
+        }
+        assert!(there.contains("Fills"), "{what}: {there:?}");
+        let undone = slice(&engine, &start, &options());
+        assert_eq!(ran(&undone).count(), 0, "{what}");
+        assert_same(&first, &undone, &format!("{what}, undone"));
+    }
 }

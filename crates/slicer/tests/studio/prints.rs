@@ -211,14 +211,8 @@ pub fn templates(time_lapse: bool) -> Procedures {
     }
 }
 
-/// With these templates.
-pub fn plan_with_templates(
-    engine: &Slicer,
-    plate: &Plate,
-    strength: Strength,
-    time_lapse: bool,
-    edit: impl FnOnce(&mut Planning),
-) -> Plan {
+/// The settings of the X1 Carbon with all that these templates need.
+pub fn x1_carbon_job() -> Planning {
     let mut planning = x1_carbon();
     let job = &mut planning.job;
     job.thermal = slicer::ThermalSettings { first_nozzle_c: 220, nozzle_c: 220, first_bed_c: 55, bed_c: 55 };
@@ -234,6 +228,18 @@ pub fn plan_with_templates(
     job.auxiliary_fan =
         Some(slicer::AuxiliaryFanSettings { off_layers: 1, percent: 70, ..Default::default() });
     job.firmware.auxiliary_fan_p2 = true;
+    planning
+}
+
+/// With these templates.
+pub fn plan_with_templates(
+    engine: &Slicer,
+    plate: &Plate,
+    strength: Strength,
+    time_lapse: bool,
+    edit: impl FnOnce(&mut Planning),
+) -> Plan {
+    let mut planning = x1_carbon_job();
     edit(&mut planning);
     plan_for_x1_carbon(engine, plate, strength, 0.2, planning).with_procedures(templates(time_lapse))
 }
