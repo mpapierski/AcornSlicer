@@ -2,7 +2,8 @@
 //! The part fan over Studio's layers, once it is known how long they take. The layers themselves
 //! do not depend on it.
 use super::motion::{Moves, Script};
-use super::pace::Paced;
+use super::pace::{Paced, Started};
+use super::{Facts, Show, StageView};
 use crate::FanSettings;
 use crate::cooling::{FanTurn, LayerFan, Moment, Seconds};
 use pipeline::{Artifact, Port, Result, Stage};
@@ -38,7 +39,8 @@ impl Stage for Blow {
     type Output = Blown;
     const NAME: &'static str = "Part fan";
     fn settings(&self) -> String {
-        self.fan.description()
+        let overhangs = self.fan.overhang.map(|fan| format!(" · overhangs {}", fan.describe()));
+        self.fan.description() + &overhangs.unwrap_or_default()
     }
     fn run(&self, (layer, before): &Self::Input) -> Result<Blown> {
         let fan = self.fan.checked()?.of_studio(self.full_fan_ms);
@@ -49,6 +51,13 @@ impl Stage for Blow {
     }
     fn bytes(out: &Blown) -> usize {
         size_of::<Blown>() + out.turns.capacity() * size_of::<Turn>()
+    }
+}
+
+impl Show for Blown {
+    fn facts(&self, out: &mut Facts) {
+        out.say("Fan", format!("{}%", self.percent));
+        out.count("Changes on this layer", self.turns.len());
     }
 }
 
@@ -84,6 +93,7 @@ fn place(blown: &[Artifact<Blown>], script: &Script, moves: &Moves) -> Vec<Layer
 
 /// The fan of each layer, for the listing and for the plan.
 pub(crate) struct Fan {
+    pub stage: StageView,
     pub layers: Port<Vec<Artifact<Blown>>>,
     pub plan: Port<Vec<LayerFan>>,
 }
@@ -112,6 +122,7 @@ impl Fan {
         let plan = layers
             .zip(&script.zip(moves))
             .derive("Fan over the moves", |(blown, rest)| place(blown, &rest.0, &rest.1));
-        Self { layers, plan }
+        let found = Started { script: script.clone(), layers: layers.clone() };
+        Self { stage: StageView::new(&layers.node, found), layers, plan }
     }
 }

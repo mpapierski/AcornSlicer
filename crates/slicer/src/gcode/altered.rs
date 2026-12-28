@@ -9,6 +9,7 @@ use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 
 #[path = "../../tests/studio/prints.rs"]
+#[allow(dead_code)]
 mod prints;
 
 #[derive(Clone, Copy, PartialEq)]

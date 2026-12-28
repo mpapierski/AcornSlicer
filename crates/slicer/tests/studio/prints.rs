@@ -183,6 +183,23 @@ pub fn plate_with_several() -> Plate {
     plate
 }
 
+/// The same plate with a post so thin that it gets a brim.
+pub fn plate_with_post() -> Plate {
+    let mut plate = plate_with_several();
+    let id = plate.add("post", mesh::Mesh::cuboid([0.; 3], [3., 3., 10.])).unwrap();
+    plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[170., 170.]);
+    plate
+}
+
+/// A block with a side that leans out, where the walls are overhangs and slow down gradually.
+pub fn leaning() -> Plate {
+    let mut mesh = mesh::Mesh::cuboid([0.; 3], [16., 16., 3.]);
+    mesh.positions.iter_mut().filter(|p| p[0] > 0. && p[2] > 0.).for_each(|p| p[0] += 3.5);
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("leaning", mesh).unwrap();
+    plate
+}
+
 /// Short templates around the layers.
 pub fn templates(time_lapse: bool) -> Procedures {
     let hooks = [

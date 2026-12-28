@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::{Collections, Line, LineRole, Place, WallBranch, Widths};
+use super::{
+    Collections, Drawing, Facts, Line, LineRole, Look, Place, Results, Run, Show, StageResult,
+    StageView, WallBranch, Widths,
+};
 use crate::stages::Source;
 use crate::{Islands, OptionKey};
-use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Node, Port, Result, Stage};
+use pipeline::{Artifact, Boundary, LayerId, LayerPort, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use studio::Flow;
 use studio::seam::{self, Candidate, LayerSeams, Outline, Seams, Visibility};
 
@@ -28,6 +30,49 @@ impl Stage for See {
     fn bytes(out: &Visibility) -> usize {
         // The tree holds one more position and an index for each sample.
         out.samples().len() * (size_of::<seam::Sample>() + 32)
+    }
+}
+
+/// The parts of the surface between the heights of a layer.
+struct Seen {
+    all: Port<Visibility>,
+    places: LayerPort<Place>,
+}
+
+struct Around<'a> {
+    samples: &'a [seam::Sample],
+    heights: [f64; 2],
+}
+
+impl Results for Seen {
+    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+        let all = run.output(&self.all)?;
+        let place = run.layer_output(&self.places, layer)?;
+        let around = Around { samples: all.samples(), heights: [place.bottom, place.print_z] };
+        Some(StageResult::new(all.fingerprint(), around))
+    }
+}
+
+impl Around<'_> {
+    fn here(&self) -> impl Iterator<Item = &seam::Sample> {
+        let [bottom, top] = self.heights;
+        self.samples.iter().filter(move |s| (bottom..top).contains(&f64::from(s.position[2])))
+    }
+}
+
+fn share(value: f32) -> Look {
+    Look::Share((255. * value.clamp(0., 1.)).round() as u8)
+}
+
+impl Show for Around<'_> {
+    fn facts(&self, out: &mut Facts) {
+        out.count("Samples", self.samples.len());
+        out.count("Samples on this layer", self.here().count());
+    }
+    fn draw(&self, out: &mut Drawing) {
+        for seam::Sample { position: [x, y, _], visibility, .. } in self.here() {
+            out.mark(share(*visibility), [x, y].map(|&v| v.into()));
+        }
     }
 }
 
@@ -82,6 +127,40 @@ impl Stage for Gather {
     }
 }
 
+impl Show for LayerSeams {
+    fn facts(&self, out: &mut Facts) {
+        // A layer without walls has a point that is never used.
+        let walls = || self.walls.iter().filter(|wall| wall.width > 0.);
+        out.count("Outer walls", walls().count());
+        out.count("Candidates", walls().map(|wall| wall.end - wall.start).sum());
+        let used = walls().flat_map(|wall| &self.candidates[wall.start..wall.end]);
+        out.some("Over air", used.filter(|candidate| candidate.overhang > 0.).count());
+    }
+    /// The more of the outside sees them, the worse they are.
+    fn draw(&self, out: &mut Drawing) {
+        for wall in self.walls.iter().filter(|wall| wall.width > 0.) {
+            for Candidate { position: [x, y, _], visibility, overhang, .. } in
+                &self.candidates[wall.start..wall.end]
+            {
+                let look = if *overhang > 0. { Look::Overhang } else { share(*visibility) };
+                out.mark(look, [x, y].map(|&v| v.into()));
+            }
+        }
+    }
+}
+
+impl Show for Seams {
+    fn facts(&self, out: &mut Facts) {
+        out.count("Seams", self.positions().count());
+        out.count("Moved by other layers", self.positions().filter(|(_, moved)| *moved).count());
+    }
+    fn draw(&self, out: &mut Drawing) {
+        for ([x, y, _], _) in self.positions() {
+            out.mark(Look::Seam, [x, y].map(f64::from));
+        }
+    }
+}
+
 /// `align_seam_points()`
 #[derive(Hash)]
 struct Align;
@@ -108,7 +187,7 @@ impl Stage for Align {
 
 pub(crate) struct SeamBranch {
     pub aligned: LayerPort<Seams>,
-    pub stages: Vec<Arc<Node>>,
+    pub stages: Vec<StageView>,
 }
 
 impl SeamBranch {
@@ -142,8 +221,14 @@ impl SeamBranch {
         let [first, usual] = [true, false].map(|first| widths.key(LineRole::Outer, first));
         reads.bind(&candidates.node, [usual, OptionKey::LayerHeight, OptionKey::FirstLayerHeight]);
         reads.first(&candidates.node, [first, OptionKey::FirstLayerHeight]);
-        let aligned = candidates.all().then(Align);
-        let stages = [&visibility.node, &candidates.node, &aligned.node].map(Arc::clone).into();
-        Self { aligned: aligned.layers(), stages }
+        let all = candidates.all().then(Align);
+        let aligned = all.layers();
+        let seen = Seen { all: visibility.clone(), places: places.clone() };
+        let stages = vec![
+            StageView::new(&visibility.node, seen),
+            StageView::layers(&candidates),
+            StageView::new(&all.node, aligned.clone()),
+        ];
+        Self { aligned, stages }
     }
 }

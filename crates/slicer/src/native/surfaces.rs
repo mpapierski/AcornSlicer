@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::fills::{Fillers, Filling};
+use super::shown::{THIN, say_directions};
 use super::walls::Inside;
-use super::{Line, LineRole, Place, Surfaces, WallBranch, Widths, polygon_bytes};
-use crate::{Density, Heights, Islands, OptionKey, Planning, Strength};
+use super::{
+    Drawing, Facts, Line, LineRole, Look, Place, Results, Run, Show, StageResult, StageView,
+    Surfaces, Told, WallBranch, Widths, polygon_bytes,
+};
+use crate::{Density, Fingerprint, Heights, Islands, OptionKey, Planning, Strength};
 use clipper6::{Polyline, Polylines};
-use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Node, Result, Stage, Window};
-use std::sync::Arc;
+use pipeline::{
+    Artifact, Boundary, LayerId, LayerPort, LayerStack, Port, Result, Stage, Window,
+};
 use studio::fill::Phase;
 use studio::infill_bridges::{self, Bridge};
 use studio::surfaces::{self, Kind, Shell, ShellSettings};
@@ -86,6 +91,21 @@ impl Stage for Shells {
     }
 }
 
+impl Show for Shell {
+    fn facts(&self, out: &mut Facts) {
+        out.some("Top outlines", self.top.len());
+        out.some("Bottom outlines", self.bottom.len());
+        out.some("Outlines inside walls", self.inside.len());
+    }
+    fn draw(&self, out: &mut Drawing) {
+        for (look, outlines) in
+            [(Look::Void, &self.inside), (Look::Top, &self.top), (Look::Bottom, &self.bottom)]
+        {
+            outlines.iter().for_each(|ring| out.ring(look, ring));
+        }
+    }
+}
+
 type ShellSource = (Artifact<Pair<Shell, Islands>>, Artifact<Place>);
 
 /// What a layer has above or below it.
@@ -136,7 +156,7 @@ impl Reached {
 
 /// `prepare_fill_surfaces()` and `PrintObject::discover_vertical_shells()`
 #[derive(Hash)]
-struct VerticalShells;
+struct VerticalShells(Told);
 
 impl Stage for VerticalShells {
     /// Surfaces and which of them are small, flows of solid infill and outer walls, and the
@@ -146,7 +166,7 @@ impl Stage for VerticalShells {
     const NAME: &'static str = "Vertical shells";
     const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        "Solid where the layers near do not hold or cover".into()
+        format!("Solid where the layers near do not hold or cover · {}", self.0.0)
     }
     fn run(&self, (input, near): &Self::Input) -> Result<Surfaces> {
         let (own, flows) = &**input;
@@ -189,7 +209,7 @@ impl Stage for External {
 
 /// The end of `process_external_surfaces()`: it looks for small sparse areas again.
 #[derive(Hash)]
-struct FillSmall;
+struct FillSmall(Told);
 
 impl Stage for FillSmall {
     /// Surfaces and which of them are small.
@@ -198,7 +218,7 @@ impl Stage for FillSmall {
     type Output = Artifact<Surfaces>;
     const NAME: &'static str = "Small sparse areas";
     fn settings(&self) -> String {
-        "Solid infill instead".into()
+        format!("Solid infill instead · {}", self.0.0)
     }
     fn run(&self, (surfaces, small): &Self::Input) -> Result<Artifact<Surfaces>> {
         if small.is_empty() {
@@ -219,6 +239,26 @@ impl Bridges {
     fn bytes(&self) -> usize {
         let one = |b: &Bridge| size_of::<Bridge>() + b.area.iter().map(polygon_bytes).sum::<usize>();
         self.0.iter().flatten().map(one).sum()
+    }
+}
+
+impl Bridges {
+    fn list(&self) -> &[Bridge] {
+        self.0.as_deref().unwrap_or_default()
+    }
+
+    fn draw_in(&self, look: Look, out: &mut Drawing) {
+        self.list().iter().flat_map(|bridge| &bridge.area).for_each(|ring| out.ring(look, ring));
+    }
+}
+
+/// Candidates have no direction yet.
+impl Show for Bridges {
+    fn facts(&self, out: &mut Facts) {
+        out.some("Candidates", self.list().len());
+    }
+    fn draw(&self, out: &mut Drawing) {
+        self.draw_in(Look::InnerBridge, out);
     }
 }
 
@@ -272,9 +312,18 @@ type Below = (Artifact<Pair<Surfaces, Filling>>, Artifact<Pair<bool, Phase>>);
 #[derive(Default, Hash)]
 struct Anchors(Polylines);
 
+impl Show for Anchors {
+    fn facts(&self, out: &mut Facts) {
+        out.some("Lines to hold on to", self.0.len());
+    }
+    fn draw(&self, out: &mut Drawing) {
+        self.0.iter().for_each(|line| out.line(Look::Sparse, &line.points, THIN));
+    }
+}
+
 /// `generate_sparse_infill_polylines_for_anchoring()`
 #[derive(Hash)]
-struct FindAnchors;
+struct FindAnchors(Told);
 
 impl Stage for FindAnchors {
     /// The layer below, if this one has candidates.
@@ -282,7 +331,7 @@ impl Stage for FindAnchors {
     type Output = Anchors;
     const NAME: &'static str = "Infill below bridges";
     fn settings(&self) -> String {
-        "Sparse infill of the layer below bridges".into()
+        format!("Sparse infill of the layer below bridges · {}", self.0.0)
     }
     fn run(&self, below: &Self::Input) -> Result<Anchors> {
         let Some(below) = below else { return Ok(Anchors::default()) };
@@ -310,6 +359,89 @@ struct Cluster {
     first: usize,
     /// Those with bridges, from the first to the last.
     with: Vec<usize>,
+}
+
+impl Cluster {
+    fn last(&self) -> usize {
+        self.with[self.with.len() - 1]
+    }
+}
+
+/// Finds the cluster that reaches a layer.
+struct Clusters {
+    /// All layers, as clusters count from the first that there is.
+    candidates: Port<LayerStack<Pair<Bridges, Place>>>,
+    clusters: Port<Vec<Cluster>>,
+}
+
+/// A cluster, and the candidates of its layers. The numbers of layers are those of the plate.
+struct Reach<'a> {
+    first: usize,
+    with: Vec<(usize, &'a Bridges)>,
+    layer: usize,
+}
+
+impl Clusters {
+    fn find<'a>(&self, run: &'a Run, layer: LayerId) -> Option<(usize, Reach<'a>)> {
+        let layers = run.output(&self.candidates)?;
+        let start = layers.schedule().ids().start;
+        let place = layer.0.checked_sub(start)?;
+        let clusters = run.output(&self.clusters)?;
+        let i = clusters.iter().position(|c| (c.first..=c.last()).contains(&place))?;
+        let bridges = |&i: &usize| (start + i, &*layers[i].0);
+        let with = clusters[i].with.iter().map(bridges).collect();
+        Some((i, Reach { first: start + clusters[i].first, with, layer: layer.0 }))
+    }
+}
+
+impl Results for Clusters {
+    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+        let (_, reach) = self.find(run, layer)?;
+        let layers: Vec<_> = reach.with.iter().map(|(layer, _)| layer).collect();
+        Some(StageResult::new(Fingerprint::of(&(reach.first, layers)), reach))
+    }
+}
+
+impl Show for Reach<'_> {
+    fn facts(&self, out: &mut Facts) {
+        let (last, _) = self.with[self.with.len() - 1];
+        out.say("Layers of the cluster", format!("{}–{}", self.first + 1, last + 1));
+        out.count("Of them with bridges", self.with.len());
+    }
+    /// The candidates of all its layers.
+    fn draw(&self, out: &mut Drawing) {
+        for (layer, bridges) in &self.with {
+            bridges.draw_in(if *layer == self.layer { Look::InnerBridge } else { Look::Void }, out);
+        }
+    }
+}
+
+/// Bridges with their directions, which a run finds for the layers of a cluster.
+struct Expanded {
+    clusters: Clusters,
+    bridges: LayerPort<Bridges>,
+}
+
+struct Turned<'a>(&'a Bridges);
+
+impl Results for Expanded {
+    fn number(&self, run: &Run, layer: LayerId) -> Option<LayerId> {
+        self.clusters.find(run, layer).map(|(cluster, _)| LayerId(cluster))
+    }
+    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+        let bridges = run.layer_output(&self.bridges, layer)?;
+        Some(StageResult::new(bridges.fingerprint(), Turned(bridges)))
+    }
+}
+
+impl Show for Turned<'_> {
+    fn facts(&self, out: &mut Facts) {
+        out.some("Bridges", self.0.list().len());
+        say_directions(self.0.list().iter().map(|bridge| bridge.angle), out);
+    }
+    fn draw(&self, out: &mut Drawing) {
+        self.0.draw_in(Look::InnerBridge, out);
+    }
 }
 
 /// Bridges of layers that are too close to each other to be worked on alone.
@@ -452,7 +584,7 @@ pub(crate) struct SurfaceBranch {
     pub typed: LayerPort<Surfaces>,
     /// What gets filled.
     pub fill: LayerPort<Surfaces>,
-    pub stages: Vec<Arc<Node>>,
+    pub stages: Vec<StageView>,
 }
 
 impl SurfaceBranch {
@@ -482,12 +614,12 @@ impl SurfaceBranch {
             planning.surfaces.map_or(0, |settings| settings.minimum_sparse_area_milli_mm2);
         let smallest = (density > Density::NONE).then_some(f64::from(smallest) / 1000.);
         // Another limit only matters to layers with an area between it and the last one.
+        let limit = smallest.map_or("no sparse infill".into(), |area| format!("up to {area} mm²"));
         let with_small = |surfaces: &LayerPort<Surfaces>| {
-            let limit = smallest.map_or_else(String::new, |area| format!("Up to {area} mm²"));
             let small = move |surfaces: &Surfaces| {
                 smallest.map_or_else(Vec::new, |area| surfaces::small_areas(&surfaces.0, area))
             };
-            surfaces.zip(&surfaces.derive_with_settings("Which areas are small", limit, small))
+            surfaces.zip(&surfaces.derive("Which areas are small", small))
         };
         let inside = typed.zip(&walls.inside);
         let clipped = inside.map(Clip);
@@ -508,18 +640,15 @@ impl SurfaceBranch {
         let down = reach(strength.bottom_layers, planning.bottom_shell_thickness_um);
         let up = reach(strength.top_layers, planning.top_shell_thickness_um);
         let one = |s: &ShellSettings| format!("{} layers or {:.2} mm", s.layers, s.thickness);
+        let told = format!("top {} · bottom {} · sparse areas {limit}", one(&top), one(&bottom));
         let near = shells
             .zip(&slices.outlines)
             .zip(places)
             .window(-down..=up, Boundary::Empty)
             .expect("bounded window")
-            .derive_with_settings(
-                "Layers of shells",
-                format!("Top {} · bottom {}", one(&top), one(&bottom)),
-                move |near| Reached::new(near, top, bottom),
-            );
+            .derive("Layers of shells", move |near| Reached::new(near, top, bottom));
         let flows = widths.flows(lines, [LineRole::Solid, LineRole::Outer]);
-        let shelled = with_small(&clipped).zip(&flows).zip(&near).map(VerticalShells);
+        let shelled = with_small(&clipped).zip(&flows).zip(&near).map(VerticalShells(Told(told)));
         reads.lines(&shelled.node, shape, |first| {
             vec![key(LineRole::Solid, first), key(LineRole::Outer, first)]
         });
@@ -537,7 +666,7 @@ impl SurfaceBranch {
             keys.dedup();
             keys
         });
-        let joined = with_small(&grown).map(FillSmall);
+        let joined = with_small(&grown).map(FillSmall(Told(limit)));
         reads.bind(&joined.node, [MinimumSparseArea, Infill]);
         let external = joined.select("External and solid areas", |surfaces| surfaces);
 
@@ -567,7 +696,7 @@ impl SurfaceBranch {
             .derive("Layer below bridges", |(found, below)| {
                 found.0.as_ref().and_then(|_| below.at(-1).cloned())
             })
-            .map(FindAnchors);
+            .map(FindAnchors(Told(format!("{} · {}", fillers.describe(), fillers.turned()))));
         fillers.bind(&anchors.node, widths, shape, reads);
         if density > Density::NONE {
             fillers.bind_phase(&anchors.node, reads);
@@ -576,7 +705,8 @@ impl SurfaceBranch {
         reads.also(&anchors.node, &[key(LineRole::Solid, true), FirstLayerHeight]);
         let nozzle = super::mm(widths.nozzle);
         let thick = Flow::bridging(nozzle, nozzle);
-        let clusters = candidates.zip(places).all().then(FindClusters { thick });
+        let found = candidates.zip(places).all();
+        let clusters = found.then(FindClusters { thick });
         reads.bind(&clusters.node, [LayerHeight, FirstLayerHeight]);
         let expanded = filled
             .zip(&candidates.zip(&anchors).zip(places))
@@ -584,7 +714,7 @@ impl SurfaceBranch {
             .zip(&clusters)
             .derive("Layers of clusters", |(layers, clusters)| {
                 let near = |c: &Cluster| Artifact::new(Near {
-                    layers: (c.first..=c.with[c.with.len() - 1]).map(|i| (*layers[i]).clone()).collect(),
+                    layers: (c.first..=c.last()).map(|i| (*layers[i]).clone()).collect(),
                     with: c.with.iter().map(|i| i - c.first).collect(),
                 });
                 clusters.iter().map(near).collect::<Vec<_>>()
@@ -615,11 +745,21 @@ impl SurfaceBranch {
         let above = bridged.window(0..=1, Boundary::Empty).expect("fixed window");
         let fill = above.zip(&solid).map(SubTops);
         reads.lines(&fill.node, shape, |first| vec![key(LineRole::Solid, first)]);
-        let stages = [
-            &typed.node, &clipped.node, &shells.node, &shelled.node, &grown.node, &joined.node,
-            &candidates.node, &anchors.node, &clusters.node, &expanded.node, &bridged.node,
-            &fill.node,
+        let found = || Clusters { candidates: found.clone(), clusters: clusters.clone() };
+        let stages = vec![
+            StageView::layers(&typed),
+            StageView::layers(&clipped),
+            StageView::layers(&shells),
+            StageView::layers(&shelled),
+            StageView::layers(&grown),
+            StageView::layers(&joined),
+            StageView::layers(&candidates),
+            StageView::layers(&anchors),
+            StageView::new(&clusters.node, found()),
+            StageView::new(&expanded.node, Expanded { clusters: found(), bridges }),
+            StageView::layers(&bridged),
+            StageView::layers(&fill),
         ];
-        Self { stages: stages.map(Arc::clone).into(), typed, fill }
+        Self { stages, typed, fill }
     }
 }

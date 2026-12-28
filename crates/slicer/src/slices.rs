@@ -2,9 +2,10 @@
 //! Bambu Studio's islands on its own 10 nm grid, from the loops of the mesh to the layers
 //! that walls start from. The algorithms are in the `studio` crate.
 use crate::stages::{CutDetails, SectionFrame, Tops};
-use crate::{Contours, geometry};
+use crate::native::{Drawing, Facts, Look, Results, Run, Show, StageResult, StageView};
+use crate::{Contours, Fingerprint, geometry};
 use clipper6::{ExPolygons, Polygon};
-use pipeline::{Artifact, LayerPort, LayerStack, Port, Result, Stage};
+use pipeline::{Artifact, LayerId, LayerPort, LayerStack, Port, Result, Stage};
 use std::ops::Range;
 use std::sync::Arc;
 use studio::{Flow, elephant_foot, slices};
@@ -177,6 +178,56 @@ impl Stage for RepairBottom {
     }
 }
 
+/// Finds what a layer was before and after the repairs.
+struct Repairs {
+    cut: LayerPort<Islands>,
+    repaired: Port<Repaired>,
+}
+
+struct Repair<'a> {
+    before: &'a Artifact<Islands>,
+    after: &'a Artifact<Islands>,
+    kept: &'a Range<usize>,
+    layer: LayerId,
+}
+
+impl Results for Repairs {
+    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+        let repaired = run.output(&self.repaired)?;
+        let (after, outline) = (repaired.slices.at(layer)?, repaired.outlines.at(layer)?);
+        let before = run.layer_output(&self.cut, layer)?;
+        let kept = &repaired.kept;
+        let digest = [after, outline].map(Artifact::fingerprint);
+        let digest = Fingerprint::of(&(digest, kept.contains(&layer.0)));
+        Some(StageResult::new(digest, Repair { before, after, kept, layer }))
+    }
+}
+
+impl Repair<'_> {
+    fn replaced(&self) -> bool {
+        self.before.fingerprint() != self.after.fingerprint()
+    }
+}
+
+impl Show for Repair<'_> {
+    fn facts(&self, out: &mut Facts) {
+        let Range { start, end } = self.kept;
+        out.say("Layers of the object", format!("{}–{end}", start + 1));
+        out.say("This layer", match (self.kept.contains(&self.layer.0), self.replaced()) {
+            (false, _) => "Not a part of the object",
+            (true, true) => "Has the shape of a layer above",
+            (true, false) => "As it was cut",
+        });
+        self.after.facts(out);
+    }
+    fn draw(&self, out: &mut Drawing) {
+        if self.replaced() {
+            out.areas(Look::Void, &self.before.0);
+        }
+        self.after.draw(out);
+    }
+}
+
 /// `Layer::make_slices()`: `lslices`, in the order in which a layer visits its islands.
 #[derive(Hash)]
 pub(crate) struct Outlines;
@@ -226,7 +277,7 @@ pub(crate) struct SliceBranch {
     pub tops: Port<Tops>,
     pub closed: LayerPort<Islands>,
     pub footprint: Arc<pipeline::Node>,
-    pub repaired: Arc<pipeline::Node>,
+    pub repaired: StageView,
     /// The layer whose closed slices decide which islands get a brim.
     pub bed: Port<usize>,
     pub slices: LayerPort<Islands>,
@@ -253,7 +304,10 @@ impl SliceBranch {
         Self {
             tops,
             footprint: compensated.node.clone(),
-            repaired: repaired.node.clone(),
+            repaired: StageView::new(
+                &repaired.node,
+                Repairs { cut: compensated.clone(), repaired: repaired.clone() },
+            ),
             bed: repaired.derive("Layer at the bed", |r| r.bed),
             slices: repaired.project_layers(|r| &r.slices),
             kept: repaired.derive("Layers of the object", |r| r.kept.clone()),

@@ -425,6 +425,8 @@ pub struct CompositionPlan {
     pub commands: Port<Vec<PrinterLine>>,
     pub compose: Port<ComposedJob>,
     pub progress: Port<Vec<gcode::ProgressUpdate>>,
+    /// What Studio reads for its estimate: the lines without the times.
+    pub listing: Option<Port<gcode::Gcode>>,
     /// Studio's estimate for the whole listing, with all that the printer does before.
     pub time: Option<Port<gcode::PrintTime>>,
     pub viewer: Option<Port<gcode::ViewerTags>>,
@@ -512,7 +514,7 @@ impl Plan {
         let accelerated = self.acceleration.as_ref().filter(|_| profile.controller.is_some());
         let controller = profile.controller.map(|c| (c, profile.axes));
         let first_fan = self.planning.job.fan.at_start();
-        let mut time = None;
+        let (mut untimed, mut time) = (None, None);
         let viewer;
         let progress = if let Some(written) = &self.written {
             let firmware = emit.firmware;
@@ -534,6 +536,7 @@ impl Plan {
                 self.reads.bind(&read.node, LIMITS);
                 self.reads.also(&read.node, &[OptionKey::FirstLayerHeight]);
                 self.gcode = listing.zip(&read).then(gcode::MarkTime);
+                untimed = Some(listing);
                 // The print has one time: the one that the marks in the listing count down.
                 let seconds = read.derive("Listing time", |t| machine::Seconds(t.seconds()[1]));
                 let peaks = self.extrusion.zip(&self.kinematics).then(machine::FindPeaks);
@@ -578,6 +581,7 @@ impl Plan {
             commands,
             compose,
             progress,
+            listing: untimed,
             time,
             viewer,
         });

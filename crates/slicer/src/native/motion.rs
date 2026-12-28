@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Studio's moves between the deposits of a plan, with the filament and accelerations of all.
 use super::route::{Ordered, Strokes};
-use super::{Collections, Object, Place, Surfaces};
+use super::{
+    Collections, Drawing, Facts, Look, Object, Place, Results, Run, Show, StageResult, StageView,
+    Surfaces,
+};
 use crate::commands::{Curve, Notation};
+use crate::settings::on;
 use crate::{
     AccelerationPlan, AccelerationSettings, DepositPlan, FilamentMove, Gap, HopSettings,
     HopStrategy, Islands, LiftKind, OptionKey, Placement, Planning, Position, RetractionDecision,
@@ -10,10 +14,9 @@ use crate::{
     machine::xy_um, reads::Reads, transfer::SPIRAL_LEGS,
 };
 use pipeline::{
-    Artifact, Boundary, LayerId, LayerPort, LayerStack, Node, Port, Result, Stage, Window,
+    Artifact, Boundary, LayerId, LayerPort, LayerStack, Port, Result, Stage, Window,
 };
 use std::f64::consts::TAU;
-use std::sync::Arc;
 use studio::extrusion::{Collection, Path};
 use studio::labels::{self, Label, LayerObjects, Objects};
 use studio::order::Part;
@@ -56,6 +59,15 @@ pub(super) fn overhangs(
     let overhangs = near.map(FindOverhangs { width_um });
     reads.bind(&overhangs.node, [OptionKey::LineWidth]);
     overhangs
+}
+
+impl Show for Overhangs {
+    fn facts(&self, out: &mut Facts) {
+        out.some("Overhangs", self.areas.len());
+    }
+    fn draw(&self, out: &mut Drawing) {
+        out.areas(Look::Overhang, &self.areas);
+    }
 }
 
 /// What an object has where the nozzle may go to a fill without a retraction.
@@ -253,6 +265,11 @@ impl Script {
         tops.max().unwrap_or(0)
     }
 
+    /// The place of a layer of the plate among those that Studio starts.
+    pub fn number(&self, layer: LayerId) -> Option<usize> {
+        self.layers.binary_search_by_key(&layer.0, |own| own.layer).ok()
+    }
+
     /// In mm/s, where only the filament moves.
     pub(crate) fn fastest_filament(&self) -> f64 {
         let layers = self.layers.iter().map(|layer| &layer.commands);
@@ -261,6 +278,119 @@ impl Script {
             _ => 0.,
         };
         layers.chain([&self.end]).flat_map(|commands| commands.iter()).map(speed).fold(0., f64::max)
+    }
+}
+
+/// Finds the moves of a layer.
+struct Ways {
+    script: Port<Script>,
+    /// From the coordinates of the machine to those of the plate, in micrometres.
+    nozzle: [i64; 2],
+}
+
+/// The moves of a layer, from where the one before it ends.
+struct Way<'a> {
+    before: &'a [Command],
+    commands: &'a [Command],
+    nozzle: [f64; 2],
+}
+
+enum Leg {
+    Travel([[f64; 2]; 2]),
+    Wipe([[f64; 2]; 2]),
+    /// Where the filament goes back.
+    Retraction([f64; 2]),
+    Lift(LiftKind),
+}
+
+impl Results for Ways {
+    fn number(&self, run: &Run, layer: LayerId) -> Option<LayerId> {
+        run.output(&self.script)?.number(layer).map(LayerId)
+    }
+    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+        let layers = &run.output(&self.script)?.layers;
+        let number = run.output(&self.script)?.number(layer)?;
+        let commands = &layers[number].commands;
+        let before = number.checked_sub(1).map_or(&[][..], |before| &layers[before].commands);
+        let nozzle = self.nozzle.map(|um| um as f64 / 1000.);
+        Some(StageResult::new(commands.fingerprint(), Way { before, commands, nozzle }))
+    }
+}
+
+impl Way<'_> {
+    fn legs(&self, mut act: impl FnMut(Leg)) {
+        let to = |command: &Command| match *command {
+            Command::Travel { to: [x, y, _], .. } => Some([x, y]),
+            Command::Line { to, .. } | Command::Arc { to, .. } => Some(to),
+            _ => None,
+        };
+        let height = |command: &Command| match *command {
+            Command::Travel { to: [.., z], .. } | Command::Spiral { z, .. } => Some(z),
+            _ => None,
+        };
+        let place = |[x, y]: [f64; 2]| [x + self.nozzle[0], y + self.nozzle[1]];
+        let mut at = self.before.iter().rev().find_map(to).map(place);
+        let mut z = self.before.iter().rev().find_map(height);
+        let (mut wipes, mut back) = (false, false);
+        for command in self.commands {
+            let next = to(command).map(place);
+            let ends = at.zip(next).map(|(from, to)| [from, to]).filter(|[from, to]| from != to);
+            let up = height(command).zip(z).is_some_and(|(next, z)| next > z);
+            let filament = match *command {
+                Command::Filament { amount, .. } => amount,
+                Command::Line { filament: Some(Material::Filament(mm)), .. }
+                | Command::Arc { filament: Some(Material::Filament(mm)), .. } => mm,
+                _ => 0.,
+            };
+            if let Some(at) = at.filter(|_| filament < 0. && !back) {
+                act(Leg::Retraction(at));
+            }
+            back = filament < 0. || back && filament == 0.;
+            match command {
+                Command::WipeStart | Command::WipeEnd => wipes = *command == Command::WipeStart,
+                Command::Travel { .. } => {
+                    if up {
+                        act(Leg::Lift(if ends.is_some() { LiftKind::Slope } else { LiftKind::Normal }));
+                    }
+                    ends.into_iter().for_each(|ends| act(Leg::Travel(ends)));
+                }
+                Command::Spiral { .. } if up => act(Leg::Lift(LiftKind::Spiral)),
+                Command::Line { .. } | Command::Arc { .. } if wipes => {
+                    ends.into_iter().for_each(|ends| act(Leg::Wipe(ends)));
+                }
+                _ => {}
+            }
+            (at, z) = (next.or(at), height(command).or(z));
+        }
+    }
+}
+
+impl Show for Way<'_> {
+    fn facts(&self, out: &mut Facts) {
+        let (mut travels, mut retractions, mut lifts) = (0, 0, [0; 3]);
+        self.legs(|leg| match leg {
+            Leg::Travel(_) => travels += 1,
+            Leg::Retraction(_) => retractions += 1,
+            Leg::Lift(LiftKind::Spiral) => lifts[0] += 1,
+            Leg::Lift(LiftKind::Slope) => lifts[1] += 1,
+            Leg::Lift(_) => lifts[2] += 1,
+            Leg::Wipe(_) => {}
+        });
+        out.count("Travels", travels);
+        out.count("Retractions", retractions);
+        out.some("Wipes", self.commands.iter().filter(|c| **c == Command::WipeStart).count());
+        for (label, count) in ["Spiral lifts", "Sloped lifts", "Straight lifts"].into_iter().zip(lifts) {
+            out.some(label, count);
+        }
+    }
+    fn draw(&self, out: &mut Drawing) {
+        out.shift(Default::default());
+        self.legs(|leg| match leg {
+            Leg::Travel([from, to]) => out.move_to(Look::Travel, from, to),
+            Leg::Wipe([from, to]) => out.move_to(Look::Wipe, from, to),
+            Leg::Retraction(at) => out.mark(Look::Retraction, at),
+            Leg::Lift(_) => {}
+        });
     }
 }
 
@@ -362,13 +492,23 @@ impl Stage for Travel {
     const VERSION: u32 = 7;
     fn settings(&self) -> String {
         let mm = |um: u32| f64::from(um) / 1000.;
+        let Self { retraction, wipe, hop, .. } = self;
+        let wipe = match wipe.enabled {
+            true => format!("{} mm after {}%", mm(wipe.distance_um), wipe.before_percent),
+            false => on(false).into(),
+        };
+        let inside = match self.wall_distance_um {
+            Some(um) => format!("not over infill {} mm from walls", mm(um)),
+            None => "also over infill".into(),
+        };
         format!(
-            "Retract {} mm from {} mm · wipe {} mm · lift {} mm ({:?}) · {} mm/s² ({} on layer 1)",
-            mm(self.retraction.distance_um),
-            mm(self.retraction.min_travel_um),
-            if self.wipe.enabled { mm(self.wipe.distance_um) } else { 0. },
-            mm(self.hop.height_um),
-            self.hop.strategy,
+            "Retract {} mm from {} mm, {inside} · layer retraction {} · first layer scan {} · wipe {wipe} · lift {} mm ({:?}) · {} mm/s² ({} on layer 1)",
+            mm(retraction.distance_um),
+            mm(retraction.min_travel_um),
+            on(retraction.on_layer_change),
+            on(self.scan),
+            mm(hop.height_um),
+            hop.strategy,
             self.acceleration.travel,
             self.acceleration.first_travel,
         )
@@ -825,6 +965,8 @@ impl<'a> Binder<'a> {
 pub(crate) struct MotionSource {
     layers: Port<Vec<Artifact<Layers>>>,
     grounds: Port<Vec<Artifact<Grounds>>>,
+    /// Of each object.
+    pub overhangs: Vec<StageView>,
 }
 
 impl MotionSource {
@@ -847,7 +989,8 @@ impl MotionSource {
             })
         };
         let layers = Port::gather(objects.iter().zip(&grounds).map(layers).collect());
-        Self { layers, grounds: Port::gather(grounds) }
+        let overhangs = objects.iter().map(|object| StageView::layers(&object.overhangs)).collect();
+        Self { layers, grounds: Port::gather(grounds), overhangs }
     }
 
     pub(crate) fn travels(
@@ -890,14 +1033,15 @@ impl MotionSource {
             );
         let script = layers.zip(&linked).derive("Script", |(layers, linked)| Script::new(layers, linked));
         let moves = script.zip(deposits).then(Bind { nozzle, retraction });
-        Travels { stage: linked.node, script, moves, grounds: self.grounds.clone() }
+        let stage = StageView::new(&linked.node, Ways { script: script.clone(), nozzle });
+        Travels { stage, script, moves, grounds: self.grounds.clone() }
     }
 }
 
 /// The moves between the strokes.
 pub(crate) struct Travels {
     /// Of each layer.
-    pub stage: Arc<Node>,
+    pub stage: StageView,
     pub script: Port<Script>,
     pub moves: Port<Moves>,
     /// Of each object.

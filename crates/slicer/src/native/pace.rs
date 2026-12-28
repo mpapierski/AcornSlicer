@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Speeds of Studio's paths, before and after slowing down for cooling, and the layers as text.
 use super::motion::{Script, ScriptLayer};
-use super::route::{Ordered, Strokes, speeds};
+use super::route::{OnPlate, Strokes, speeds};
+use super::{Facts, Results, Run, Show, StageResult, StageView};
 use crate::kinematics::Feeds;
 use crate::machine::{ExtrusionSettings, FilamentMapping, FlowDemand, Rate, SpeedPlan};
 use crate::cooling::Seconds;
 use crate::{SlowdownSettings, Speed, SpeedSettings};
-use pipeline::{Artifact, Node, Port, Result, Stage};
+use pipeline::{Artifact, LayerId, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use studio::cooling::{self, Editor, Step, Text};
 use studio::extrusion::Path;
 use studio::motion::Command;
@@ -41,8 +41,8 @@ impl Stage for PathSpeeds {
     fn settings(&self) -> String {
         let Speeds { walls, sparse, solid, top, small_loop, small_radius, .. } = &self.0;
         format!(
-            "Outer walls {} · inner walls {} · loops up to {small_radius} mm radius {small_loop} · sparse fill {sparse} · solid fill {solid} · top {top} mm/s",
-            walls.outer_wall, walls.inner_wall
+            "Outer walls {} · inner walls {} · loops up to {small_radius} mm radius {small_loop} · sparse fill {sparse} · solid fill {solid} · top {top} mm/s · smoothing {}",
+            walls.outer_wall, walls.inner_wall, walls.smoothing
         )
     }
     fn run(&self, layer: &Strung) -> Result<Feeds> {
@@ -120,9 +120,16 @@ impl Stage for Cool {
     const NAME: &'static str = "Layer G-code";
     const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        let Some(ms) = self.layer_ms else { return "Without slowdown".into() };
-        let to = self.slowest.map_or(String::new(), |speed| format!(" to {speed} mm/s"));
-        format!("Layers under {} s slow down{to}, the fastest paths first", f64::from(ms) / 1000.)
+        let fan = match self.overhang_fan {
+            Some(0) => "outer walls".into(),
+            Some(degree) => format!("overhangs from degree {degree}"),
+            None => "no overhangs".into(),
+        };
+        let slows = self.layer_ms.map_or("Without slowdown".into(), |ms| {
+            let to = self.slowest.map_or(String::new(), |speed| format!(" to {speed} mm/s"));
+            format!("Layers under {} s slow down{to}, the fastest paths first", f64::from(ms) / 1000.)
+        });
+        format!("{slows} · marks {fan} for the fan")
     }
     fn run(&self, (layer, start): &Self::Input) -> Result<Paced> {
         let settings = cooling::Settings {
@@ -174,19 +181,66 @@ impl Stage for Cool {
     }
 }
 
+/// Finds the speeds of the paths of a layer.
+struct Printed {
+    script: Port<Script>,
+    route: OnPlate,
+    speeds: Port<Vec<Artifact<Feeds>>>,
+}
+
+impl Results for Printed {
+    fn number(&self, run: &Run, layer: LayerId) -> Option<LayerId> {
+        run.output(&self.script)?.number(layer).map(LayerId)
+    }
+    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+        let number = self.number(run, layer)?;
+        self.route.with_speeds(run, layer, run.output(&self.speeds)?.get(number.0)?)
+    }
+}
+
+/// Finds the text of a layer, or what else depends on it.
+pub(super) struct Started<T> {
+    pub script: Port<Script>,
+    pub layers: Port<Vec<Artifact<T>>>,
+}
+
+impl<T: Show + pipeline::Data> Results for Started<T> {
+    fn number(&self, run: &Run, layer: LayerId) -> Option<LayerId> {
+        run.output(&self.script)?.number(layer).map(LayerId)
+    }
+    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+        let number = self.number(run, layer)?;
+        run.output(&self.layers)?.get(number.0).map(StageResult::of)
+    }
+}
+
+impl Show for Paced {
+    fn facts(&self, out: &mut Facts) {
+        let speeds = self.printed.0.iter().zip(&self.cooled.0);
+        // The text has two decimals of mm/min.
+        let slowed = speeds.clone().filter(|(printed, cooled)| **cooled < **printed - 0.01);
+        out.say("Time after the slowdown", format!("{:.2} s", self.seconds.0));
+        out.say("Slowed speeds", format!("{} of {}", slowed.count(), speeds.len()));
+        out.count("Lines", self.text.lines.len());
+    }
+}
+
 /// The speeds and texts of all layers.
 pub(crate) struct Paces {
     /// The stage that finds the speeds of paths.
-    pub stage: Arc<Node>,
+    pub speeds: StageView,
+    /// The one that slows them down and writes them.
+    pub text: StageView,
     pub layers: Port<Vec<Artifact<Paced>>>,
     pub printed: Port<Feeds>,
     pub cooled: Port<Feeds>,
 }
 
 impl Pace {
-    pub(crate) fn build(self, layers: &Port<Vec<Artifact<Ordered>>>, script: &Port<Script>) -> Paces {
+    pub(crate) fn build(self, route: &OnPlate, script: &Port<Script>) -> Paces {
         let start = Nozzle { editor: Editor::new(self.speed.travel_mm_s.mm_s()), speed: 0. };
-        let speeds = layers
+        let speeds = route
+            .layers
             .zip(script)
             .derive("Paths of the script", |(layers, script)| {
                 let strung = |layer: &ScriptLayer| {
@@ -221,8 +275,11 @@ impl Pace {
                 Feeds(layers.iter().flat_map(|layer| &of(layer).0).copied().collect())
             }
         };
+        let printed = Printed { script: script.clone(), route: route.clone(), speeds: speeds.clone() };
+        let text = Started { script: script.clone(), layers: layers.clone() };
         Paces {
-            stage: speeds.node,
+            speeds: StageView::new(&speeds.node, printed),
+            text: StageView::new(&layers.node, text),
             printed: layers.derive("Printed speeds", all(|layer| &layer.printed)),
             cooled: layers.derive("Cooled speeds", all(|layer| &layer.cooled)),
             layers,

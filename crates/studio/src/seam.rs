@@ -265,6 +265,14 @@ impl Seams {
         self.wall_of.is_empty()
     }
 
+    /// Where the outer walls start, and whether the layers around have moved it there.
+    pub fn positions(&self) -> impl Iterator<Item = (Point3, bool)> + '_ {
+        let points = self.tree.points();
+        // The point of a layer without walls is alone.
+        let walls = self.walls.iter().filter(|wall| wall.around != [wall.seam; 2]);
+        walls.map(|wall| (wall.position, wall.position != points[wall.seam]))
+    }
+
     /// `place_seam()`: starts a loop at the seam of its outer wall.
     pub fn place(&self, l: &mut Loop) {
         let Some(first) = l.paths.first() else { return };

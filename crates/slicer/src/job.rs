@@ -106,6 +106,18 @@ pub struct OverhangFan {
     /// How much earlier it starts to.
     pub lead_ms: u32,
 }
+impl OverhangFan {
+    pub(crate) fn describe(self) -> String {
+        let Self { degree, percent, lead_ms } = self;
+        let from = match degree {
+            Some(0) => "on outer walls".into(),
+            Some(degree) => format!("from degree {degree}"),
+            None => "only between objects".into(),
+        };
+        format!("{percent}% {from} · {} s ahead", f64::from(lead_ms) / 1000.)
+    }
+}
+
 /// A separate air stream across the plate. The X1C controller maps this
 /// to P2. The layer count resets for each object in sequential printing.
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]

@@ -4,17 +4,45 @@
 //! that give no other output.
 use super::exceptions::may_repeat;
 use super::prints::{templates, x1_carbon_job};
-use super::{plan_for_x1_carbon, plate_with, standard, x1_carbon};
+use super::{leaning, plan_for_x1_carbon, plate_with, standard, x1_carbon};
 use mesh::{Mesh, Plate, SliceSettings};
 use slicer::{
     Action, Address, Behind, Dependency, Event, Fingerprint, LayerId, OptionKey, PrintOptions, Report,
-    Routing, Slicer,
+    Routing, SettingInputs, Slicer, Switch,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::atomic::AtomicBool;
 
 /// The name of a stage, which of the stages with that name it is, and the layer.
 type Place = (&'static str, usize, Option<LayerId>);
+
+/// A setting that a stage can say it reads.
+#[derive(Clone, Copy)]
+enum Named {
+    Key(OptionKey),
+    Switch(Switch),
+}
+
+impl From<OptionKey> for Named {
+    fn from(key: OptionKey) -> Self {
+        Self::Key(key)
+    }
+}
+
+impl From<Switch> for Named {
+    fn from(switch: Switch) -> Self {
+        Self::Switch(switch)
+    }
+}
+
+impl Named {
+    fn is_in(self, inputs: &SettingInputs) -> bool {
+        match self {
+            Self::Key(key) => inputs.numeric.contains(&key),
+            Self::Switch(switch) => inputs.switches.contains(&switch),
+        }
+    }
+}
 
 fn options() -> PrintOptions {
     let mut planning = x1_carbon();
@@ -77,27 +105,32 @@ fn ran(r: &Report) -> impl Iterator<Item = &Event> {
 
 /// Names of stages that gave the same output again because of a setting that they do not say
 /// they read, or for a layer that does not need it.
-fn needless(before: &Report, now: &Report, key: OptionKey) -> BTreeSet<&'static str> {
-    let old = places(before);
+fn needless(before: &Report, now: &Report, edited: impl Into<Named>) -> BTreeSet<&'static str> {
+    let (old, edited) = (places(before), edited.into());
     let named = |r: &Report, event: &Event| {
-        let read = |layer| r.plan.setting_inputs(&event.node, LayerId(layer)).numeric.contains(&key);
+        let read = |layer| edited.is_in(&r.plan.setting_inputs(&event.node, LayerId(layer)));
         read(0) || read(1)
+    };
+    let may_repeat = |stage| match edited {
+        Named::Key(key) => may_repeat(stage, key),
+        // Few layers are without solid areas, and all others have the switch in their key.
+        Named::Switch(_) => true,
     };
     let fine = |place: &Place, event: &Event| {
         // The edit can switch off what a stage reads.
         let declared = named(now, event) || named(before, old[place]);
-        declared && (place.2.is_none() || may_repeat(place.0, key))
+        declared && (place.2.is_none() || may_repeat(place.0))
     };
     repeated(before, now).into_iter().filter(|(p, e)| !fine(p, e)).map(|(p, _)| p.0).collect()
 }
 
 /// Names of stages that ran without another output of a stage before them, and do not say that
 /// they read the setting.
-fn undeclared(before: &Report, now: &Report, key: OptionKey) -> BTreeSet<&'static str> {
-    let (old, runs) = (places(before), places(now));
+fn undeclared(before: &Report, now: &Report, edited: impl Into<Named>) -> BTreeSet<&'static str> {
+    let (old, runs, edited) = (places(before), places(now), edited.into());
     let new = new_outputs(&old, &runs);
     let named = |r: &Report, event: &Event, layer: Option<LayerId>| {
-        let read = |layer| r.setting_inputs(&event.node, layer).numeric.contains(&key);
+        let read = |layer| edited.is_in(&r.setting_inputs(&event.node, layer));
         layer.map_or_else(|| read(LayerId(0)) || read(LayerId(1)), read)
     };
     let mut fed = fed(now, &new);
@@ -262,10 +295,10 @@ fn edits_of_the_shorter_path_order_equal_a_cold_slice() {
     });
 }
 
-type Switch = (&'static str, fn(&mut PrintOptions));
+type Turn = (&'static str, fn(&mut PrintOptions));
 
 /// Settings without an `OptionKey`, or with one that is no number.
-const SWITCHES: [Switch; 5] = [
+const TURNS: [Turn; 5] = [
     ("Narrow solid infill", |o| o.planning.detect_narrow_internal_solid_infill = false),
     ("Retraction on layer change", |o| o.planning.machine.retraction.on_layer_change = false),
     ("Thin walls", |o| o.planning.classic.as_mut().unwrap().detect_thin_wall = true),
@@ -274,7 +307,7 @@ const SWITCHES: [Switch; 5] = [
 ];
 
 /// Those that only Studio's order knows, or uses in another way.
-const STUDIO_SWITCHES: [Switch; 8] = [
+const STUDIO_TURNS: [Turn; 8] = [
     ("Smoothing", |o| o.planning.machine.speed.smooth_coefficient_milli = 0),
     // Without any the stages do not get the speeds, which are in the key as well.
     ("Less smoothing", |o| o.planning.machine.speed.smooth_coefficient_milli = 80_000),
@@ -289,7 +322,7 @@ const STUDIO_SWITCHES: [Switch; 8] = [
     ("Path order", |o| o.planning.routing = Routing::Shorter),
 ];
 
-fn turn_switches(slice: Slice, start: &PrintOptions, switches: &[Switch]) {
+fn turn_switches(slice: Slice, start: &PrintOptions, switches: &[Turn]) {
     let engine = Slicer::default();
     let first = slice(&engine, start);
     for (name, turn) in switches {
@@ -304,9 +337,9 @@ fn turn_switches(slice: Slice, start: &PrintOptions, switches: &[Switch]) {
 fn switches_run_what_reads_them_and_turning_them_back_runs_nothing() {
     let plate = joint();
     let slice = |engine: &Slicer, o: &PrintOptions| slice(engine, &plate, o);
-    turn_switches(&slice, &options(), &SWITCHES);
-    turn_switches(&slice, &options(), &STUDIO_SWITCHES);
-    turn_switches(&slice, &shorter(), &SWITCHES);
+    turn_switches(&slice, &options(), &TURNS);
+    turn_switches(&slice, &options(), &STUDIO_TURNS);
+    turn_switches(&slice, &shorter(), &TURNS);
 }
 
 /// The listing that the printer runs, with the procedures around the layers and the checks of
@@ -343,8 +376,8 @@ fn edits_of_a_listing_with_procedures_equal_a_cold_slice() {
         assert_eq!(needless(first, warm, key), BTreeSet::new(), "{key:?}");
         assert_eq!(undeclared(first, warm, key), BTreeSet::new(), "{key:?}");
     });
-    turn_switches(&slice, &start, &SWITCHES);
-    turn_switches(&slice, &start, &STUDIO_SWITCHES);
+    turn_switches(&slice, &start, &TURNS);
+    turn_switches(&slice, &start, &STUDIO_TURNS);
     // Other procedures leave the paths alone, and their speeds.
     let engine = Slicer::default();
     let first = slice(&engine, &start);
@@ -355,15 +388,6 @@ fn edits_of_a_listing_with_procedures_equal_a_cold_slice() {
     let undone = slice(&engine, &start);
     assert_eq!(ran(&undone).count(), 0);
     assert_same(&first, &undone, "with the time-lapse again");
-}
-
-/// A block with a side that leans out, where the walls are overhangs and slow down gradually.
-fn leaning() -> Plate {
-    let mut mesh = Mesh::cuboid([0.; 3], [16., 16., 3.]);
-    mesh.positions.iter_mut().filter(|p| p[0] > 0. && p[2] > 0.).for_each(|p| p[0] += 3.5);
-    let mut plate = Plate::new([256.; 2]);
-    plate.add("leaning", mesh).unwrap();
-    plate
 }
 
 /// A key without something that its stage reads would bring back an old result. A stage that
@@ -436,6 +460,79 @@ fn an_edit_without_retraction_between_layers_equals_a_cold_slice() {
 #[test]
 fn an_edit_without_a_default_acceleration_equals_a_cold_slice() {
     edit_every_setting(&[(OptionKey::DefaultAccel, 0.)]);
+}
+
+type Edit = fn(&mut PrintOptions);
+
+/// The switches of these prints with another value for each.
+const SWITCHES: [(Switch, Edit); Switch::ALL.len()] = [
+    (Switch::NarrowFill, |o| o.planning.detect_narrow_internal_solid_infill = false),
+    (Switch::LoopDirection, |o| o.planning.loop_direction = slicer::LoopDirection::Clockwise),
+    (Switch::SmoothSpeeds, |o| o.planning.machine.speed.smooth_coefficient_milli = 0),
+    (Switch::LayerRetraction, |o| o.planning.machine.retraction.on_layer_change = false),
+    (Switch::InfillRetraction, |o| o.planning.reduce_infill_retraction = false),
+    (Switch::LiftStrategy, |o| o.planning.hop.strategy = slicer::HopStrategy::Normal),
+    (Switch::Wipe, |o| o.planning.wipe.enabled = false),
+    (Switch::FirstLayerScan, |o| o.planning.job.firmware.scan_first_layer = false),
+    (Switch::OverhangFan, |o| {
+        o.planning.job.fan.overhang =
+            Some(slicer::OverhangFan { degree: Some(2), percent: 90, lead_ms: 1000 });
+    }),
+    (Switch::FullFanLayer, |o| o.planning.job.fan.full_layer = 4),
+    (Switch::SlowLayerFan, |o| o.planning.job.fan.keeps_running = false),
+];
+
+#[test]
+fn an_edit_of_any_switch_equals_a_cold_slice() {
+    assert_eq!(SWITCHES.map(|(switch, _)| switch), Switch::ALL);
+    let (engine, plate, base) = (Slicer::default(), leaning(), options());
+    let first = slice(&engine, &plate, &base);
+    for (switch, edit) in SWITCHES {
+        let mut edited = base;
+        edit(&mut edited);
+        assert_ne!(switch.value(&edited.planning), switch.value(&base.planning), "{switch:?}");
+        let warm = slice(&engine, &plate, &edited);
+        assert!(ran(&warm).next().is_some(), "{switch:?} changes nothing");
+        assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &format!("{switch:?}"));
+        assert_eq!(needless(&first, &warm, switch), BTreeSet::new(), "{switch:?}");
+        assert_eq!(undeclared(&first, &warm, switch), BTreeSet::new(), "{switch:?}");
+    }
+}
+
+/// A stage of Studio's algorithms that ran because of a switch has another text than before.
+#[test]
+fn texts_of_stages_name_the_switches_in_their_keys() {
+    let (engine, plate, base) = (Slicer::default(), leaning(), options());
+    let first = slice(&engine, &plate, &base);
+    let texts = |r: &Report, name: &str| -> BTreeSet<String> {
+        let events = r.run.events.values().filter(|event| event.node.name == name);
+        events.map(|event| event.node.settings.clone()).collect()
+    };
+    let stages = [
+        ("Fill groups", &[Switch::NarrowFill][..]),
+        ("Print order", &[
+            Switch::LoopDirection, Switch::SmoothSpeeds, Switch::LayerRetraction, Switch::Wipe,
+        ]),
+        ("Travel moves", &[
+            Switch::LayerRetraction, Switch::InfillRetraction, Switch::LiftStrategy, Switch::Wipe,
+            Switch::FirstLayerScan,
+        ]),
+        ("Path speeds", &[Switch::SmoothSpeeds]),
+        ("Layer G-code", &[Switch::OverhangFan]),
+        ("Part fan", &[Switch::OverhangFan, Switch::FullFanLayer, Switch::SlowLayerFan]),
+    ];
+    let before = stages.map(|(stage, _)| texts(&first, stage));
+    for (switch, edit) in SWITCHES {
+        let mut edited = base;
+        edit(&mut edited);
+        let now = slice(&engine, &plate, &edited);
+        for ((stage, switches), before) in stages.iter().zip(&before) {
+            assert_eq!(before.len(), 1, "{stage}");
+            let named = switches.contains(&switch);
+            assert_eq!(texts(&now, stage) != *before, named, "{stage}: {switch:?}");
+            assert!(!named || !runs(&now, stage).is_empty(), "{stage} does not read {switch:?}");
+        }
+    }
 }
 
 /// Where stages with this name ran.

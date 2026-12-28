@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-use super::{Brims, Collections, Object, path_bytes};
-use crate::{Islands, LoopDirection, OptionKey, Placement, Planning, Speed, SpeedSettings};
+use super::{
+    Brims, Collections, Drawing, Facts, Look, Object, Results, Run, Show, StageResult, StageView,
+    path_bytes,
+};
+use crate::kinematics::Feeds;
+use crate::settings::on;
+use crate::{
+    Islands, LoopDirection, OptionKey, Placement, Planning, Speed, SpeedSettings, Switch,
+};
 use clipper6::Point;
 use clipper6::shortest_path::chain_points;
 use pipeline::{Artifact, LayerId, LayerPort, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use studio::extrusion::Role;
-use studio::order::{self, Head, Loops, Stroke};
+use studio::order::{self, Head, Loops, Part, Stroke};
 use studio::seam::Seams;
 use studio::speed::{Speeds, WallSpeeds};
 
@@ -183,6 +190,110 @@ impl Ordered {
     }
 }
 
+/// The strokes of a layer where they are on the plate.
+struct Placed<'a> {
+    layer: &'a Ordered,
+    placements: &'a [Placement],
+}
+
+impl<'a> Placed<'a> {
+    /// In the order of printing.
+    fn strokes(&self) -> impl Iterator<Item = (Point, &'a Stroke)> {
+        let Self { layer, placements } = *self;
+        layer.printed().flat_map(|(slot, strokes)| {
+            let shift = placements[slot].shift().unwrap_or_default();
+            // Brims are on the plate already.
+            let place = move |s: &'a Stroke| (if s.part == Part::Brim { Point::default() } else { shift }, s);
+            strokes.strokes.iter().map(place)
+        })
+    }
+
+    /// Draws all paths by their part of something.
+    pub fn draw(&self, out: &mut Drawing, mut look: impl FnMut(usize) -> Look) {
+        let mut number = 0;
+        out.shift(Point::default());
+        for (shift, stroke) in self.strokes() {
+            out.shift(shift);
+            for path in &stroke.paths {
+                out.path(look(number), path);
+                number += 1;
+            }
+        }
+    }
+}
+
+/// `value` of `most` as a colour.
+fn share(value: f64, most: f64) -> Look {
+    Look::Share(if most > 0. { (255. * value / most).round() as u8 } else { 0 })
+}
+
+/// The layers of the plate with what the nozzle does there.
+#[derive(Clone)]
+pub(crate) struct OnPlate {
+    pub layers: Port<Vec<Artifact<Ordered>>>,
+    pub placements: Port<Vec<Placement>>,
+}
+
+impl OnPlate {
+    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<(&'a Artifact<Ordered>, Placed<'a>)> {
+        let own = run.output(&self.layers)?.get(layer.0)?;
+        Some((own, Placed { layer: own, placements: run.output(&self.placements)? }))
+    }
+}
+
+impl Results for OnPlate {
+    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+        self.at(run, layer).map(|(own, placed)| StageResult::new(own.fingerprint(), placed))
+    }
+}
+
+/// From the first path to the last.
+impl Show for Placed<'_> {
+    fn facts(&self, out: &mut Facts) {
+        out.some("Objects", self.layer.order.len());
+        out.some("Strokes", self.strokes().count());
+        out.some("Loops", self.strokes().filter(|(_, stroke)| stroke.is_loop()).count());
+        out.some("Paths", self.strokes().map(|(_, stroke)| stroke.paths.len()).sum());
+    }
+    fn draw(&self, out: &mut Drawing) {
+        let count: usize = self.strokes().map(|(_, stroke)| stroke.paths.len()).sum();
+        self.draw(out, |number| share(number as f64, count.saturating_sub(1) as f64));
+    }
+}
+
+/// The speeds of the paths of a layer, in the order of printing.
+struct Moving<'a> {
+    placed: Placed<'a>,
+    speeds: &'a [f64],
+}
+
+impl OnPlate {
+    /// The result of a stage that finds the speeds.
+    pub fn with_speeds<'a>(
+        &self,
+        run: &'a Run,
+        layer: LayerId,
+        speeds: &'a Artifact<Feeds>,
+    ) -> Option<StageResult<'a>> {
+        let (_, placed) = self.at(run, layer)?;
+        Some(StageResult::new(speeds.fingerprint(), Moving { placed, speeds: &speeds.0 }))
+    }
+}
+
+impl Show for Moving<'_> {
+    fn facts(&self, out: &mut Facts) {
+        out.count("Paths", self.speeds.len());
+        let [slowest, fastest] = [f64::min, f64::max].map(|of| self.speeds.iter().copied().reduce(of));
+        for (label, speed) in [("Slowest", slowest), ("Fastest", fastest)] {
+            speed.into_iter().for_each(|speed| out.say(label, format!("{speed:.1} mm/s")));
+        }
+    }
+    fn draw(&self, out: &mut Drawing) {
+        let fastest = self.speeds.iter().copied().fold(0., f64::max);
+        self.placed.draw(out, |number| share(self.speeds.get(number).copied().unwrap_or(0.), fastest));
+    }
+}
+
 /// `wipe_tower_x` and `wipe_tower_y`. Studio looks for the objects from there, also without a
 /// tower, and takes the millimetres for its own units.
 const WIPE_TOWER: Point = Point { x: 15, y: 220 };
@@ -209,8 +320,15 @@ impl Stage for Print {
     const NAME: &'static str = "Print order";
     const VERSION: u32 = 4;
     fn settings(&self) -> String {
+        let turned = if self.clockwise { "clockwise" } else { "counterclockwise" };
+        let wipe = match self.wipe_um {
+            Some(um) if self.each_layer => format!("{um} µm for each layer"),
+            Some(um) => format!("{um} µm for the first scan"),
+            None => "none between layers".into(),
+        };
+        let eased = on(self.speeds.is_some());
         format!(
-            "Walls, then fills of each island · nearest first · {} µm seam gap",
+            "Walls, then fills of each island · nearest first · {} µm seam gap · loops {turned} · wipe {wipe} · smooth speeds {eased}",
             self.seam_gap_um
         )
     }
@@ -272,6 +390,8 @@ impl Stage for Print {
 
 /// The strokes of the plate.
 pub(crate) struct RouteBranch {
+    pub stage: StageView,
+    pub on_plate: OnPlate,
     pub layers: Port<Vec<Artifact<Ordered>>>,
     /// Of each object.
     pub objects: Vec<LayerPort<Strokes>>,
@@ -328,6 +448,14 @@ impl RouteBranch {
             ]);
         }
         reads.bind(&layers.node, keys);
+        let mut switches = vec![Switch::LoopDirection, Switch::SmoothSpeeds, Switch::Wipe];
+        if planning.wipe.enabled {
+            switches.push(Switch::LayerRetraction);
+            if planning.profile.controller.is_some() {
+                switches.push(Switch::FirstLayerScan);
+            }
+        }
+        reads.switches(&layers.node, &switches);
         let of_object = |(slot, object): (usize, &Object)| {
             let strokes = layers.zip(&object.islands.all()).derive(
                 "Printed strokes",
@@ -340,6 +468,7 @@ impl RouteBranch {
             strokes.layers()
         };
         let objects = objects.iter().enumerate().map(of_object).collect();
-        Self { layers, objects }
+        let on_plate = OnPlate { layers: layers.clone(), placements: placements.clone() };
+        Self { stage: StageView::new(&layers.node, on_plate.clone()), on_plate, layers, objects }
     }
 }

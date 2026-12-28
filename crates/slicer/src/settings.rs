@@ -687,3 +687,88 @@ impl Planning {
         out
     }
 }
+
+/// Settings of Bambu Studio's algorithms that are no `OptionKey`: the app has no field for them
+/// or one of its own. A stage that reads one names it, like a number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Switch {
+    NarrowFill,
+    LoopDirection,
+    SmoothSpeeds,
+    LayerRetraction,
+    InfillRetraction,
+    LiftStrategy,
+    Wipe,
+    FirstLayerScan,
+    OverhangFan,
+    FullFanLayer,
+    SlowLayerFan,
+}
+
+/// The words for a setting that is on or off.
+pub(crate) const fn on(value: bool) -> &'static str {
+    if value { "on" } else { "off" }
+}
+
+impl Switch {
+    pub const ALL: [Self; 11] = [
+        Self::NarrowFill,
+        Self::LoopDirection,
+        Self::SmoothSpeeds,
+        Self::LayerRetraction,
+        Self::InfillRetraction,
+        Self::LiftStrategy,
+        Self::Wipe,
+        Self::FirstLayerScan,
+        Self::OverhangFan,
+        Self::FullFanLayer,
+        Self::SlowLayerFan,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::NarrowFill => "Narrow fill",
+            Self::LoopDirection => "Loop direction",
+            Self::SmoothSpeeds => "Smooth speeds",
+            Self::LayerRetraction => "Layer retraction",
+            Self::InfillRetraction => "Reduce infill retraction",
+            Self::LiftStrategy => "Lift strategy",
+            Self::Wipe => "Wipe",
+            Self::FirstLayerScan => "First layer scan",
+            Self::OverhangFan => "Overhang fan",
+            Self::FullFanLayer => "Full fan layer",
+            Self::SlowLayerFan => "Fan on slow layers",
+        }
+    }
+
+    /// The value in words, which are the same only for the same value.
+    #[must_use]
+    pub fn value(self, p: &Planning) -> String {
+        let fan = &p.job.fan;
+        match self {
+            Self::NarrowFill => on(p.detect_narrow_internal_solid_infill).into(),
+            Self::LoopDirection => match p.loop_direction {
+                crate::LoopDirection::Source => "original",
+                crate::LoopDirection::CounterClockwise => "counterclockwise",
+                crate::LoopDirection::Clockwise => "clockwise",
+            }
+            .into(),
+            Self::SmoothSpeeds => match p.machine.speed.smooth_coefficient_milli {
+                0 => on(false).into(),
+                milli => (f64::from(milli) / 1000.).to_string(),
+            },
+            Self::LayerRetraction => on(p.machine.retraction.on_layer_change).into(),
+            Self::InfillRetraction => on(p.reduce_infill_retraction).into(),
+            Self::LiftStrategy => format!("{:?}", p.hop.strategy).to_lowercase(),
+            Self::Wipe => on(p.wipe.enabled).into(),
+            Self::FirstLayerScan => on(p.job.firmware.scan_first_layer).into(),
+            Self::OverhangFan => fan.overhang.map_or_else(|| on(false).into(), |fan| fan.describe()),
+            Self::FullFanLayer => match fan.full_layer {
+                0 => "none".into(),
+                layer => layer.to_string(),
+            },
+            Self::SlowLayerFan => on(fan.keeps_running).into(),
+        }
+    }
+}

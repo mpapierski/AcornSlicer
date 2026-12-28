@@ -1,7 +1,7 @@
 //! Profile-independent provenance for graph inspection. Keep this metadata
 //! beside port construction and outside computation keys. A stage may use
 //! different parameters on the bed and at normal layer height.
-use crate::{BeadShape, LayerId, Node, OptionKey, Plan, Report};
+use crate::{BeadShape, LayerId, Node, OptionKey, Plan, Report, Switch};
 use pipeline::Port;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -10,7 +10,15 @@ use std::sync::Arc;
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct SettingInputs {
     pub numeric: Vec<OptionKey>,
+    /// Not all stages of the older algorithms name theirs.
+    pub switches: Vec<Switch>,
     pub bead: bool,
+}
+
+impl SettingInputs {
+    fn new(numeric: Vec<OptionKey>, bead: bool) -> Self {
+        Self { numeric, switches: Vec::new(), bead }
+    }
 }
 
 #[derive(Default)]
@@ -27,10 +35,7 @@ impl Reads {
         debug_assert!(before.is_none(), "{} has its settings twice", node.name);
     }
     pub fn bind(&mut self, node: &Node, keys: impl Into<Vec<OptionKey>>) {
-        let inputs = SettingInputs {
-            numeric: keys.into(),
-            bead: false,
-        };
+        let inputs = SettingInputs::new(keys.into(), false);
         self.insert(node, [inputs.clone(), inputs]);
     }
     /// Counts the first layer of these stages among the given ones.
@@ -45,6 +50,12 @@ impl Reads {
             inputs.numeric.extend(new);
         }
     }
+    /// The settings without a number that a stage reads, after its numbers.
+    pub fn switches(&mut self, node: &Node, switches: &[Switch]) {
+        for inputs in self.inputs.entry(node.id).or_default() {
+            inputs.switches = switches.to_vec();
+        }
+    }
     pub fn deposition(
         &mut self,
         node: &Node,
@@ -55,7 +66,7 @@ impl Reads {
         if bridges.enabled && !bridges.thick_external {
             numeric.push(OptionKey::BridgeFlow);
         }
-        let inputs = SettingInputs { numeric, bead: true };
+        let inputs = SettingInputs::new(numeric, true);
         self.insert(node, [inputs.clone(), inputs]);
     }
     pub fn first(&mut self, node: &Node, keys: impl Into<Vec<OptionKey>>) {
@@ -66,10 +77,7 @@ impl Reads {
         if shape == BeadShape::Rounded {
             numeric.push(OptionKey::FirstLayerHeight);
         }
-        self.inputs.entry(node.id).or_default()[0] = SettingInputs {
-            numeric,
-            bead: true,
-        };
+        self.inputs.entry(node.id).or_default()[0] = SettingInputs::new(numeric, true);
     }
     pub fn lines(&mut self, node: &Node, shape: BeadShape, keys: impl Fn(bool) -> Vec<OptionKey>) {
         self.insert(
@@ -83,7 +91,7 @@ impl Reads {
                         OptionKey::LayerHeight
                     });
                 }
-                SettingInputs { numeric, bead: true }
+                SettingInputs::new(numeric, true)
             }),
         );
     }
@@ -91,7 +99,7 @@ impl Reads {
         if shape == BeadShape::Rounded {
             numeric.push(OptionKey::LayerHeight);
         }
-        let inputs = SettingInputs { numeric, bead: true };
+        let inputs = SettingInputs::new(numeric, true);
         self.insert(node, [inputs.clone(), inputs]);
     }
 }

@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::walls::{FitArcs, Inside};
+use super::shown::{look_of_kind, name_of_kind};
 use super::{
-    Collections, Line, LineRole, Place, SurfaceBranch, Surfaces, WallBranch, Widths, expolygons_bytes, mm,
+    Collections, Drawing, Facts, Line, LineRole, Look, Place, Show, StageView, SurfaceBranch,
+    Surfaces, Told, WallBranch, Widths, expolygons_bytes, mm,
 };
 use crate::reads::Reads;
-use crate::{BeadShape, Density, Heights, OptionKey, Planning, SparsePattern, Strength, TopPattern};
+use crate::settings::on;
+use crate::{
+    BeadShape, Density, Heights, OptionKey, Planning, SparsePattern, Strength, Switch, TopPattern,
+};
 use pipeline::{Artifact, Boundary, LayerPort, Node, Result, Stage};
-use std::sync::Arc;
 use studio::extrusion::Entity;
 use studio::fill::group::{Choice, Flows, groups};
 use studio::fill::{self, Below, Group, Pattern, Phase};
@@ -114,7 +118,7 @@ impl Fillers {
         let filling = move |(surfaces, line): &(Artifact<Surfaces>, Artifact<Line>)| {
             self.filling(surfaces, line, &widths)
         };
-        surfaces.zip(lines).derive_with_settings("Fill settings", self.describe(), filling)
+        surfaces.zip(lines).derive("Fill settings", filling)
     }
 
     /// The place of a layer in patterns that go through all of them.
@@ -142,7 +146,7 @@ impl Fillers {
             let sparse = filling.sparse.map(|sparse| sparse.pattern());
             self.phase(place, sparse.into_iter())
         };
-        places.zip(filling).derive_with_settings("Sparse infill phase", self.turned(), phase)
+        places.zip(filling).derive("Sparse infill phase", phase)
     }
 
     /// The place of each layer in all of its patterns.
@@ -152,10 +156,10 @@ impl Fillers {
             let groups = groups.0.iter().filter(|group| group.bridge_angle < 0.);
             self.phase(place, groups.map(|group| group.pattern))
         };
-        places.zip(groups).derive_with_settings("Fill phase", self.turned(), phase)
+        places.zip(groups).derive("Fill phase", phase)
     }
 
-    fn turned(&self) -> String {
+    pub fn turned(&self) -> String {
         format!("Turned by {}°", self.degrees)
     }
 
@@ -197,7 +201,8 @@ impl Fillers {
         });
     }
 
-    fn describe(&self) -> String {
+    /// The patterns, for the stages that get a `Filling`.
+    pub fn describe(&self) -> String {
         let named = |wanted, name| if wanted { name } else { "rectilinear" };
         format!(
             "{}% {} · below top {} · top {} · bottom {}",
@@ -258,7 +263,7 @@ pub(crate) struct Groups(Vec<Group>);
 
 /// `group_fills()`
 #[derive(Hash)]
-struct GroupFills;
+struct GroupFills(Told);
 
 /// The surfaces of a layer, and of the one below the sparse infill, which narrow areas hold on
 /// to. The first layer has none below.
@@ -269,7 +274,7 @@ impl Stage for GroupFills {
     type Output = Groups;
     const NAME: &'static str = "Fill groups";
     fn settings(&self) -> String {
-        "Areas with the same lines".into()
+        format!("Areas with the same lines · {}", self.0.0)
     }
     fn run(&self, (input, filling): &Self::Input) -> Result<Groups> {
         let ((own, below), inside) = (&*input.0, &input.1);
@@ -285,6 +290,36 @@ impl Stage for GroupFills {
     }
 }
 
+impl Show for Groups {
+    fn facts(&self, out: &mut Facts) {
+        for group in &self.0 {
+            let areas = group.areas.len();
+            let pattern = match group.pattern {
+                Pattern::Rectilinear => "rectilinear",
+                Pattern::Grid => "grid",
+                Pattern::Gyroid => "gyroid",
+                Pattern::Monotonic => "monotonic",
+                Pattern::MonotonicLine => "monotonic lines",
+                Pattern::Concentric => "concentric",
+                Pattern::FloatingConcentric => "concentric, floating",
+            };
+            let width = group.flow.width;
+            out.say(name_of_kind(group.kind), format!("{areas} · {pattern} · {width:.2} mm"));
+        }
+    }
+    fn draw(&self, out: &mut Drawing) {
+        for group in &self.0 {
+            // They are solid infill for all but the pattern.
+            let look = match group.pattern {
+                Pattern::Concentric => Look::Gap,
+                Pattern::FloatingConcentric => Look::Overhang,
+                _ => look_of_kind(group.kind),
+            };
+            out.areas(look, &group.areas);
+        }
+    }
+}
+
 impl Groups {
     /// Whether some lines have to hold on to the layer below.
     fn float(&self) -> bool {
@@ -294,7 +329,7 @@ impl Groups {
 
 /// `Layer::make_fills()`
 #[derive(Hash)]
-struct Fill;
+struct Fill(Told);
 
 /// The areas of a layer by how they are filled, its surfaces and the phase of its sparse infill.
 type Areas = (Artifact<(Artifact<Groups>, Artifact<Surfaces>)>, Artifact<Phase>);
@@ -308,7 +343,7 @@ impl Stage for Fill {
     const NAME: &'static str = "Fills";
     const VERSION: u32 = 3;
     fn settings(&self) -> String {
-        "Lines of each area".into()
+        format!("Lines of each area · {}", self.0.0)
     }
     fn run(&self, (input, under): &Self::Input) -> Result<Collections> {
         let ((own, gaps), (phase, lower)) = (&**input, &**under);
@@ -337,7 +372,7 @@ impl Stage for Fill {
 pub(crate) struct FillBranch {
     /// Lines of all areas and the gaps between walls, with their arcs.
     pub paths: LayerPort<Collections>,
-    pub stages: Vec<Arc<Node>>,
+    pub stages: Vec<StageView>,
 }
 
 impl FillBranch {
@@ -365,8 +400,10 @@ impl FillBranch {
             near.at(-1).map(of)
         });
         let near = surfaces.fill.zip(&below);
-        let groups = near.zip(&walls.inside).zip(&filling).map(GroupFills);
+        let told = format!("{} · narrow fill {}", fillers.describe(), on(fillers.narrow));
+        let groups = near.zip(&walls.inside).zip(&filling).map(GroupFills(Told(told)));
         fillers.bind(&groups.node, widths, planning.bead_shape, reads);
+        reads.switches(&groups.node, &[Switch::NarrowFill]);
         let sparse_phases = fillers.sparse_phases(places, &filling);
         let areas = groups.zip(&surfaces.fill).zip(&sparse_phases);
         let near = areas.window(-1..=0, Boundary::Empty).expect("fixed window");
@@ -375,12 +412,16 @@ impl FillBranch {
             floats.then(|| near.at(-1).cloned()).flatten()
         });
         let phases = fillers.phases(places, &groups);
-        let fills = groups.zip(&walls.gaps).zip(&phases.zip(&lower)).map(Fill);
+        let fills = groups.zip(&walls.gaps).zip(&phases.zip(&lower)).map(Fill(Told(fillers.turned())));
         fillers.bind_phase(&fills.node, reads);
         let paths =
             fills.map(FitArcs { resolution_um: planning.wall_resolution.max_deviation_um });
         reads.bind(&paths.node, [OptionKey::WallResolution]);
-        let stages = [&groups.node, &fills.node, &paths.node].map(Arc::clone).into();
+        let stages = vec![
+            StageView::layers(&groups),
+            StageView::layers(&fills),
+            StageView::layers(&paths),
+        ];
         Self { paths, stages }
     }
 }

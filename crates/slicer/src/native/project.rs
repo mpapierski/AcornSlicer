@@ -558,6 +558,8 @@ pub(crate) struct Source {
     pub regions: LayerPort<Regions>,
     pub footprint: LayerPort<Regions>,
     pub footprint_stage: std::sync::Arc<crate::Node>,
+    pub layer_heights: super::StageView,
+    pub bottom_repair: super::StageView,
 }
 
 /// The ports of an object for the rest of the plan and its inspection.
@@ -741,6 +743,8 @@ pub(crate) fn branch(
         hop_stage: overhangs.map(|areas| areas.node.clone()),
         hop_areas,
         regions: source.regions,
+        layer_heights: source.layer_heights,
+        bottom_repair: Some(source.bottom_repair),
         studio_stages,
         studio_bridges: Some(crate::StudioBridges { internal_area, external_area, internal, external }),
         shown: Some(shown),

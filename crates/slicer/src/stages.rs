@@ -1,10 +1,11 @@
+use crate::native::{Facts, Results, Run, Show, StageResult};
 use crate::{
     Density, Heights,
     geometry::{self, Point, Ring, Segment},
 };
 use mesh::studio::LayerHeights;
 use mesh::{Mesh, SliceSettings};
-use pipeline::{Artifact, LayerSchedule, LayerStack, Result, Stage};
+use pipeline::{Artifact, Fingerprint, LayerId, LayerSchedule, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -321,8 +322,8 @@ impl Hash for Tops {
 impl Tops {
     /// Where the layer below ends, and the layer itself.
     pub(crate) fn span(&self, layer: usize) -> Option<[f64; 2]> {
-        let below = layer.checked_sub(1).map_or(0., |below| self.print_z[below]);
-        self.print_z.get(layer).map(|&top| [below, top])
+        let &top = self.print_z.get(layer)?;
+        Some([layer.checked_sub(1).map_or(0., |below| self.print_z[below]), top])
     }
 
     pub(crate) fn planes(&self) -> Planes {
@@ -334,6 +335,32 @@ impl Tops {
             middles: (0..).map_while(middle).map(|z| (z as f32).to_bits()).collect(),
             tops_um: self.print_z.iter().map(|z| (z * 1000.).round() as u64).collect(),
             truncated: self.truncated,
+        }
+    }
+}
+
+/// A layer among those of an object.
+struct Height<'a> {
+    tops: &'a Tops,
+    span: [f64; 2],
+}
+
+impl Results for Port<Tops> {
+    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+        let tops = run.output(self)?;
+        let span = tops.span(layer.0)?;
+        Some(StageResult::new(Fingerprint::of(&span.map(f64::to_bits)), Height { tops, span }))
+    }
+}
+
+impl Show for Height<'_> {
+    fn facts(&self, out: &mut Facts) {
+        let [bottom, top] = self.span;
+        out.count("Layers", self.tops.print_z.len());
+        out.say("Top of this layer", format!("{top:.3} mm"));
+        out.say("Its thickness", format!("{:.3} mm", top - bottom));
+        if self.tops.truncated {
+            out.say("Above them", "More of the object");
         }
     }
 }

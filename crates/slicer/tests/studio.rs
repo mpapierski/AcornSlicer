@@ -16,9 +16,11 @@ mod exceptions;
 mod preview;
 #[path = "studio/prints.rs"]
 mod prints;
+#[path = "studio/shown.rs"]
+mod shown;
 use prints::{
-    plan_for_x1_carbon, plan_with_templates, planning, plate_with, plate_with_several, standard,
-    strength, x1_carbon,
+    leaning, plan_for_x1_carbon, plan_with_templates, planning, plate_with, plate_with_post,
+    plate_with_several, standard, strength, x1_carbon,
 };
 
 /// The motion from the first deposit to the last, each line with the feed that it has.

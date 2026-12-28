@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! The brims of all objects, which depend on where the others are.
-use super::{LineRole, Widths, entity_bytes};
+use super::{
+    Drawing, Facts, LineRole, Results, Run, Show, StageResult, StageView, Widths, entity_bytes,
+};
 use crate::slices::SliceBranch;
 use crate::stages::Source;
 use crate::{
     Heights, Islands, OptionKey, OwnSpeed, Placement, Planning, PrintArea, Ring, Speed, SpeedSettings,
 };
 use clipper6::ExPolygons;
-use pipeline::{Artifact, Node, Port, Result, Stage};
-use std::sync::Arc;
+use pipeline::{Artifact, LayerId, Port, Result, Stage};
 use studio::Flow;
 use studio::brim::{self, AutoWidth};
 use studio::extrusion::{Entity, Loop, Path, Role, loop_role};
@@ -161,6 +162,25 @@ impl Stage for Surround {
     }
 }
 
+/// Brims are only on the first layer.
+impl Results for Port<Brims> {
+    fn at<'a>(&self, run: &'a Run, layer: LayerId) -> Option<StageResult<'a>> {
+        run.output(self).filter(|_| layer.0 == 0).map(StageResult::of)
+    }
+}
+
+impl Show for Brims {
+    fn facts(&self, out: &mut Facts) {
+        let with = self.0.iter().filter(|loops| !loops.is_empty()).count();
+        out.say("Objects with a brim", format!("{with} of {}", self.0.len()));
+        out.count("Loops", self.0.iter().map(Vec::len).sum());
+    }
+    fn draw(&self, out: &mut Drawing) {
+        out.shift(Default::default());
+        self.0.iter().for_each(|loops| out.entities(loops));
+    }
+}
+
 /// What the brim of an object depends on.
 pub(super) fn standing(mesh: &Port<Source>, slices: &SliceBranch) -> Port<Standing> {
     let closed = slices.closed.all().zip(&slices.bed);
@@ -177,7 +197,7 @@ pub(super) fn standing(mesh: &Port<Source>, slices: &SliceBranch) -> Port<Standi
 
 /// The brims of the plate.
 pub(crate) struct BrimBranch {
-    pub stage: Arc<Node>,
+    pub stage: StageView,
     pub loops: Port<Brims>,
     pub areas: Port<BrimAreas>,
 }
@@ -223,9 +243,10 @@ impl BrimBranch {
             }
         }
         reads.bind(&brims.node, keys);
+        let loops = brims.select("Brim loops", |b| &b.loops);
         Self {
-            stage: brims.node.clone(),
-            loops: brims.select("Brim loops", |b| &b.loops),
+            stage: StageView::new(&brims.node, loops.clone()),
+            loops,
             areas: brims.select("Brim areas", |b| &b.areas),
         }
     }

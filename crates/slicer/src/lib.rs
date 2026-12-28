@@ -4,7 +4,7 @@
 #[cfg(test)]
 extern crate self as slicer;
 mod settings;
-pub use settings::{OptionKey, PrintOptions};
+pub use settings::{OptionKey, PrintOptions, Switch};
 mod reads;
 pub use reads::SettingInputs;
 mod acceleration;
@@ -74,7 +74,9 @@ pub use machine::{
 };
 mod mt19937;
 mod native;
-pub use native::{BrimSettings, Obstacle};
+pub use native::{
+    BrimSettings, Drawing, Fact, Look, Obstacle, Shape, StageResult, StageView,
+};
 mod nesting;
 pub mod seam;
 mod wall_starts;
@@ -633,8 +635,12 @@ pub struct Branch {
     pub hop_areas: Option<LayerPort<Regions>>,
     /// The producer of those areas, before they are drawn.
     pub hop_stage: Option<Arc<Node>>,
+    /// Which layers the object has.
+    pub layer_heights: StageView,
+    /// What Studio does to layers near the bed, on its fine grid.
+    pub bottom_repair: Option<StageView>,
     /// Bambu Studio's algorithms in the order of their work, if they make this object's paths.
-    pub studio_stages: Vec<Arc<Node>>,
+    pub studio_stages: Vec<StageView>,
     pub(crate) studio_bridges: Option<StudioBridges>,
     /// Outputs for the views alone. Nothing in the print reads them.
     pub(crate) shown: Option<Port<()>>,
@@ -647,6 +653,11 @@ impl Branch {
     #[must_use]
     pub const fn is_native(&self) -> bool {
         self.strands.is_some()
+    }
+
+    /// The stages that a view can show the results of, in the order of their work.
+    pub fn stage_views(&self) -> impl Iterator<Item = &StageView> {
+        std::iter::once(&self.layer_heights).chain(&self.bottom_repair).chain(&self.studio_stages)
     }
 
     /// Areas of bridges over sparse infill, or of those over air.
@@ -681,10 +692,22 @@ pub(crate) struct StudioBridges {
 
 /// Bambu Studio's algorithms that work on all objects together.
 pub struct StudioStages {
-    pub brims: Arc<Node>,
-    pub order: Arc<Node>,
-    pub travels: Arc<Node>,
-    pub speeds: Arc<Node>,
+    pub brims: StageView,
+    pub order: StageView,
+    pub travels: StageView,
+    /// Of the paths, as the settings ask for them.
+    pub speeds: StageView,
+    /// Where they slow down for cooling, and the lines of the listing.
+    pub text: StageView,
+    pub fan: StageView,
+}
+
+impl StudioStages {
+    /// In the order of their work.
+    #[must_use]
+    pub const fn all(&self) -> [&StageView; 6] {
+        [&self.brims, &self.order, &self.travels, &self.speeds, &self.text, &self.fan]
+    }
 }
 
 /// What decides on the part fan.
@@ -914,6 +937,7 @@ impl Slicer {
                 .derive("Top of the object", move |mesh| MakeLayers::object(mesh, section_z, z))
                 .then(MakeLayers { section_z, heights, least_um: planning.min_layer_um });
             reads.bind(&tops.node, [FirstLayerHeight, LayerHeight]);
+            let layer_heights = StageView::new(&tops.node, tops.clone());
             let cut = mesh.zip(&tops.derive("Planes", Tops::planes)).then(Cut {
                 side: planning.plane_side,
                 section_z,
@@ -986,6 +1010,7 @@ impl Slicer {
             };
             extents.push(procedures::Extent::new(&mesh, &tops, islands.as_ref(), &regions));
             let slice_closing = islands.as_ref().map(|p| p.closed.node.clone());
+            let bottom_repair = islands.as_ref().map(|p| p.repaired.clone());
             let widths = planning.widths;
             let line = |first: bool, width: u32| {
                 let (width, height) = if first {
@@ -1014,6 +1039,8 @@ impl Slicer {
                     regions,
                     footprint,
                     footprint_stage: slices.footprint.clone(),
+                    layer_heights,
+                    bottom_repair: slices.repaired.clone(),
                 };
                 placements
                     .push(Placement::new(id, [object.offset[0], object.offset[1]]).in_frame(frame));
@@ -2113,6 +2140,8 @@ impl Slicer {
                 wall_nesting,
                 island_order,
                 order,
+                layer_heights,
+                bottom_repair,
                 studio_stages: vec![],
                 studio_bridges: None,
                 shown: None,
@@ -2136,7 +2165,8 @@ impl Slicer {
             sources.into_iter().zip(objects).zip(&route.objects).enumerate()
         {
             let placement = placements.derive("Placement", move |all| all[slot]);
-            let (branch, paths) = native::branch(source, object, strokes, &placement, &own);
+            let (mut branch, paths) = native::branch(source, object, strokes, &placement, &own);
+            branch.studio_stages.extend(travels.iter().map(|t| t.overhangs[slot].clone()));
             branches.push(branch);
             parts.push(paths);
         }
@@ -2181,10 +2211,20 @@ impl Slicer {
                     keys.extend([InnerWidth, Infill]);
                 }
                 reads.bind(&travels.stage, keys);
+                let mut switches =
+                    vec![Switch::LayerRetraction, Switch::InfillRetraction, Switch::Wipe];
+                if planning.hop.height_um > 0 {
+                    switches.push(Switch::LiftStrategy);
+                }
+                if planning.profile.controller.is_some() {
+                    switches.push(Switch::FirstLayerScan);
+                }
+                reads.switches(&travels.stage, &switches);
                 reads.bind(
                     &travels.moves.node,
                     [RetractDistance, RetractSpeed, DeretractSpeed, MinTravel],
                 );
+                reads.switches(&travels.moves.node, &[Switch::LayerRetraction]);
                 Some(TransferBranch::native(travels))
             }
             None => TransferBranch::build(
@@ -2304,24 +2344,20 @@ impl Slicer {
                 overhang_fan: planning.job.fan.overhang.and_then(|overhang| overhang.degree),
                 extrusion: planning.machine.extrusion,
             }
-            .build(&route.layers, script);
+            .build(&route.on_plate, script);
             // The last only moves the nozzle.
-            reads.bind(&pace.stage, &speeds[..speeds.len() - 1]);
-            reads.also(&pace.stage, &[RaftGap]);
+            reads.bind(&pace.speeds, &speeds[..speeds.len() - 1]);
+            reads.also(&pace.speeds, &[RaftGap]);
             if planning.raft_gap_nm < 0 {
-                reads.also(&pace.stage, &[LayerHeight]);
+                reads.also(&pace.speeds, &[LayerHeight]);
             }
+            reads.switches(&pace.speeds, &[Switch::SmoothSpeeds]);
             let mut keys = vec![SlowShortLayers, Diameter, Multiplier];
             if planning.job.slowdown.enabled {
                 keys.extend([MinLayerTime, MinPrintSpeed]);
             }
             reads.bind(&pace.layers.node, keys);
-            studio = Some(StudioStages {
-                brims: brims.stage.clone(),
-                order: route.layers.node.clone(),
-                travels: stage.clone(),
-                speeds: pace.layers.node.clone(),
-            });
+            reads.switches(&pace.layers.node, &[Switch::OverhangFan]);
             let mut turning = planning.job.fan;
             if branches.len() < 2 {
                 // Without a turn for overhangs the rest matters only to labels.
@@ -2335,6 +2371,16 @@ impl Slicer {
                 planning.job.slowdown.min_layer_ms,
             );
             reads.bind(&fan.layers.node, FAN);
+            let switches = [Switch::OverhangFan, Switch::FullFanLayer, Switch::SlowLayerFan];
+            reads.switches(&fan.layers.node, &switches);
+            studio = Some(StudioStages {
+                brims: brims.stage.clone(),
+                order: route.stage.clone(),
+                travels: stage.clone(),
+                speeds: pace.speeds,
+                text: pace.text,
+                fan: fan.stage,
+            });
             let done = moves.select("Finished moves", |m| &m.done);
             let lines = script
                 .zip(&done)
@@ -2358,6 +2404,7 @@ impl Slicer {
             let rates = |speeds: Port<_>| of_moves.zip(&speeds).then(native::MoveRates(planning.machine.speed));
             let (printed, cooled) = (rates(pace.printed), rates(pace.cooled));
             reads.bind(&cooled.node, speeds);
+            reads.switches(&cooled.node, &[Switch::SmoothSpeeds]);
             (printed, cooled)
         });
         let speed = if let Some((printed, _)) = &paces {
@@ -2382,6 +2429,7 @@ impl Slicer {
             demand.then(planning.machine.speed)
         };
         reads.bind(&speed.node, speeds);
+        reads.switches(&speed.node, &[Switch::SmoothSpeeds]);
         let feature_speed = speed;
         let speed = if transfer_policy.as_ref().is_some_and(|t| t.wipes.is_some()) {
             let v = transfer::speed(planning, &feature_speed, &retraction);

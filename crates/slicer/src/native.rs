@@ -11,6 +11,7 @@ mod pace;
 mod project;
 mod route;
 mod seams;
+mod shown;
 mod surfaces;
 mod walls;
 
@@ -23,6 +24,8 @@ pub(crate) use pace::{MoveRates, Pace, Paced};
 pub(crate) use project::{Source, branch};
 pub(crate) use route::{Ordered, RouteBranch, Start, Strand, Strokes};
 pub(crate) use seams::SeamBranch;
+pub use shown::{Drawing, Fact, Look, Shape, StageResult, StageView};
+pub(crate) use shown::{Facts, Results, Run, Show};
 pub(crate) use surfaces::SurfaceBranch;
 pub(crate) use walls::WallBranch;
 
@@ -32,9 +35,8 @@ use crate::{Density, Heights, Islands, OptionKey, Planning, Strength};
 type Present = Option<pipeline::Artifact<Islands>>;
 use clipper6::{ExPolygons, Polygon};
 use crate::stages::Tops;
-use pipeline::{LayerPort, Node, Port, Result};
+use pipeline::{LayerPort, Port, Result};
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use studio::Flow;
 use studio::extrusion::{Collection, Entity, Path};
 use studio::motion::Overhangs;
@@ -98,6 +100,15 @@ fn unsupported(p: &Planning, strength: &Strength) -> Option<&'static str> {
     ]
     .into_iter()
     .find_map(|(rules_out, reason)| rules_out.then_some(reason))
+}
+
+/// What a stage says about settings that reach it with its input. They are part of the key there,
+/// for the layers that need them.
+struct Told(String);
+
+impl Hash for Told {
+    /// Words change nothing that a stage gives.
+    fn hash<H: Hasher>(&self, _: &mut H) {}
 }
 
 /// Millimetres in the single precision of Studio's flows.
@@ -292,7 +303,7 @@ pub(crate) struct Object {
 
 impl Object {
     /// The stages in the order of their work, for inspection.
-    fn stages(&self) -> Vec<Arc<Node>> {
+    fn stages(&self) -> Vec<StageView> {
         let Self { walls, surfaces, fills, seams, .. } = self;
         let all = [&walls.stages, &surfaces.stages, &fills.stages, &seams.stages];
         all.into_iter().flatten().cloned().collect()
@@ -331,7 +342,8 @@ impl Object {
         let overhangs = motion::overhangs(&islands, planning.widths.base_um, reads);
         let object =
             Self { places, islands, walls, surfaces, fills, seams, overhangs, standing, sparse };
-        reads.within(&slices.kept, &object.stages());
+        let nodes: Vec<_> = object.stages().iter().map(|stage| stage.node().clone()).collect();
+        reads.within(&slices.kept, &nodes);
         object
     }
 }
