@@ -14,6 +14,9 @@
 //! Studio's listings. So does a setting of Studio that the import neither reads nor names, unless
 //! `unread.txt` says why it prints the same.
 //!
+//! An edit can also start from a process of another vendor that Studio comes with, or from ours.
+//! Studio then has its own defaults for everything that the process leaves open.
+//!
 //! The reference program has patches and is built again from time to time. So that it cannot leave
 //! Bambu Studio together with our program, `references.txt` has the digests of what it wrote for
 //! the public parts.
@@ -83,6 +86,26 @@ const SWITCHES: [(&str, &str); 9] = [
 ];
 /// The kinds of presets, in the order in which a job has them.
 const KINDS: [&str; 3] = ["machine", "process", "filament"];
+/// The vendor of presets without one in front of their names.
+const BAMBU: &str = "Bambulab";
+/// Ours, which Studio does not know. Its half of an edit says what they have.
+const OWN_VENDOR: &str = "Built-in";
+/// What a preset says about itself and not about prints.
+const ABOUT: [&str; 13] = [
+    "compatible_printers",
+    "compatible_printers_condition",
+    "description",
+    "from",
+    "include",
+    "inherits",
+    "instantiation",
+    "is_custom_defined",
+    "name",
+    "notes",
+    "setting_id",
+    "type",
+    "version",
+];
 /// The plate of the corpus. Studio has it with the job, and not in a preset.
 const PLATE: (&str, &str) = ("curr_bed_type", "Textured PEI Plate");
 /// Settings that the import passes over, and why.
@@ -92,11 +115,10 @@ const DECODER: &str = include_str!("../../../profiles/src/import/decode.rs");
 /// Has the names of the templates that we print.
 const TEMPLATES: &str = include_str!("../../../slicer/src/procedures/composition.rs");
 /// Settings that the import reads and nothing here varies.
-const FIXED: [&str; 33] = [
+const FIXED: [&str; 32] = [
     // With another value the import names it, we do not take Studio's algorithms, or refuse to print.
     "gcode_flavor",
     "timelapse_type",
-    "wall_generator",
     // They change nothing in what Studio prints with one material and without supports.
     "enable_long_retraction_when_cut",
     "filament_flush_temp_fast",
@@ -167,29 +189,71 @@ const OVERRIDES: [&str; 17] = [
 
 type Config = BTreeMap<String, Vec<String>>;
 
-/// The vendor's documents by kind and name, as Studio reads them.
+/// The vendor of a preset and its name there. That of others is in front, as in
+/// `Qidi: 0.20mm Standard @Qidi XPlus3`.
+fn of_vendor(name: &str) -> (&str, &str) {
+    name.split_once(": ").unwrap_or((BAMBU, name))
+}
+
+/// The installed presets, and those of the vendors in edits.
+fn manifests(edits: &[Variation]) -> Vec<PathBuf> {
+    let installed = super::manifest();
+    let names = edits.iter().flat_map(|v| &v.bases).map(|name| of_vendor(name).0);
+    let others: BTreeSet<_> = names.filter(|vendor| ![BAMBU, OWN_VENDOR].contains(vendor)).collect();
+    let others = others.into_iter().map(|vendor| installed.with_file_name(vendor).with_extension("json"));
+    std::iter::once(installed.clone()).chain(others).collect()
+}
+
+/// The presets of these manifests as we import them, and our processes.
+fn import(manifests: &[PathBuf]) -> Result<Registry> {
+    let (installed, others) = manifests.split_first().ok_or("No presets")?;
+    let mut out = registry(installed)?;
+    others.iter().try_for_each(|manifest| out.import_manifest(manifest))?;
+    out.processes.extend(Registry::native().processes);
+    Ok(out)
+}
+
+/// The vendors' documents by kind and name, as Studio reads them.
 struct Vendor(BTreeMap<(&'static str, String), Value>);
 
 impl Vendor {
-    fn load(manifest: &Path) -> Result<Self> {
-        let parse = |path: &Path| serde_json::from_slice::<Value>(&read(path)?).map_err(|e| e.to_string());
-        let list = parse(manifest)?;
+    fn load(manifests: &[PathBuf]) -> Result<Self> {
         let mut docs = BTreeMap::new();
-        for kind in KINDS {
-            for entry in list[format!("{kind}_list")].as_array().ok_or("No presets")? {
-                let [name, path] = ["name", "sub_path"].map(|key| entry[key].as_str().unwrap_or_default());
-                docs.insert((kind, name.to_owned()), parse(&manifest.with_extension("").join(path))?);
-            }
+        for manifest in manifests {
+            Self::add(manifest, &mut docs)?;
         }
         Ok(Self(docs))
     }
 
-    /// A copy of the installed presets with those of each edit. Which setting belongs to which kind
-    /// does not matter, since readers pass over the others.
+    fn add(manifest: &Path, docs: &mut BTreeMap<(&'static str, String), Value>) -> Result<()> {
+        let parse = |path: &Path| serde_json::from_slice::<Value>(&read(path)?).map_err(|e| e.to_string());
+        let list = parse(manifest)?;
+        let vendor = list["name"].as_str().ok_or("Unnamed vendor")?;
+        let own = |name: &str| if vendor == BAMBU { name.to_owned() } else { format!("{vendor}: {name}") };
+        for kind in KINDS {
+            for entry in list[format!("{kind}_list")].as_array().ok_or("No presets")? {
+                let [name, path] = ["name", "sub_path"].map(|key| entry[key].as_str().unwrap_or_default());
+                let mut doc = parse(&manifest.with_extension("").join(path))?;
+                // The list can have another one, which Studio does not read.
+                let name = doc["name"].as_str().unwrap_or(name).to_owned();
+                for key in ["inherits", "include"].into_iter().filter(|_| vendor != BAMBU) {
+                    let parents = Self::values(&doc[key]);
+                    let parents = parents.iter().filter(|p| !p.is_empty() && *p != "null");
+                    doc[key] = parents.map(|parent| own(parent)).collect();
+                }
+                docs.insert((kind, own(&name)), doc);
+            }
+        }
+        Ok(())
+    }
+
+    /// A copy of the installed presets of a vendor with those of each edit. Which setting belongs to
+    /// which kind does not matter, since readers pass over the others.
     fn edited(manifest: &Path, edits: &[Variation], dir: &Path) -> Result<PathBuf> {
         let error = |e: std::io::Error| e.to_string();
         let mut list: Value = serde_json::from_slice(&read(manifest)?).map_err(|e| e.to_string())?;
-        let (from, to) = (manifest.with_extension(""), dir.join("BBL"));
+        let vendor = list["name"].as_str().ok_or("Unnamed vendor")?.to_owned();
+        let (from, to) = (manifest.with_extension(""), dir.join(manifest.file_stem().ok_or("No name")?));
         for kind in ["machine_model", "machine", "process", "filament"] {
             for entry in list[format!("{kind}_list")].as_array().ok_or("No presets")? {
                 let path = entry["sub_path"].as_str().ok_or("No path")?;
@@ -200,6 +264,10 @@ impl Vendor {
         for (i, edit) in edits.iter().enumerate() {
             let bases = KINDS.into_iter().zip(&edit.bases);
             for ((kind, base), name) in bases.zip(&edit.presets) {
+                let ((of, base), (_, name)) = (of_vendor(base), of_vendor(name));
+                if of != vendor {
+                    continue;
+                }
                 let mut preset = json!({"type":kind,"name":name,"inherits":base,"instantiation":"true"});
                 // Those of an edit fit each other.
                 preset["compatible_printers"] = json!([]);
@@ -208,7 +276,7 @@ impl Vendor {
                 for (key, value) in edit.edits[1].iter().filter(|(key, _)| fits(key)) {
                     preset[key] = json!(value);
                 }
-                let path = format!("{kind}/edited-{i}.json");
+                let path = format!("edited-{kind}-{i}.json");
                 fs::write(to.join(&path), preset.to_string()).map_err(error)?;
                 let entries = list[format!("{kind}_list")].as_array_mut().ok_or("No presets")?;
                 entries.push(json!({"name":name,"sub_path":path}));
@@ -228,6 +296,9 @@ impl Vendor {
     }
 
     fn collect(&self, kind: &'static str, name: &str, out: &mut Config) -> Result<()> {
+        if of_vendor(name).0 == OWN_VENDOR {
+            return Ok(());
+        }
         let doc = self.0.get(&(kind, name.to_owned())).ok_or(format!("No preset {name}"))?;
         for key in ["inherits", "include"] {
             for parent in Self::values(&doc[key]).iter().filter(|p| !p.is_empty() && *p != "null") {
@@ -324,12 +395,14 @@ impl Variation {
         Self { name, bases: presets.clone(), presets, edits: Default::default() }
     }
 
-    /// The edit of a line. It can start with the presets to edit, as `[printer; process; material]`.
+    /// The edit of a line. It can start with the presets to edit, as `[printer; process; material]`,
+    /// where those of the corpus can be left out.
     fn edit(line: &str) -> Result<Self> {
         let base = line.strip_prefix('[').and_then(|line| line.split_once(']'));
         let (bases, line) = base.map_or(("", line), |(bases, line)| (bases, line.trim()));
-        let mut names = bases.split(';').map(|name| name.trim().to_owned()).filter(|name| !name.is_empty());
-        let bases = [PRINTER, PROCESS, MATERIAL].map(|usual| names.next().unwrap_or_else(|| usual.into()));
+        let mut names = bases.split(';').map(|name| Some(name.trim()).filter(|name| !name.is_empty()));
+        let bases =
+            [PRINTER, PROCESS, MATERIAL].map(|usual| names.next().flatten().unwrap_or(usual).to_owned());
         let (ours, theirs) = line.split_once('|').unwrap_or(("", line));
         let edits = |text: &str| {
             let pairs = text.split(',').map(|pair| {
@@ -357,7 +430,9 @@ impl Variation {
         let presets = vendor.config(self.bases.each_ref().map(String::as_str))?;
         let there =
             |(key, value): &(String, String)| presets.get(key).is_some_and(|old| *old == [value.as_str()]);
-        if ours.is_empty() || theirs.iter().any(|(key, _)| key == PLATE.0) || theirs.iter().all(there) {
+        let own = self.bases.iter().any(|base| of_vendor(base).0 == OWN_VENDOR);
+        let of_job = theirs.iter().any(|(key, _)| key == PLATE.0);
+        if own || ours.is_empty() || of_job || theirs.iter().all(there) {
             return Ok(None);
         }
         let pairs: Vec<_> = theirs.iter().map(|(key, value)| format!("{key}={value}")).collect();
@@ -405,9 +480,15 @@ impl Variation {
     }
 
     fn job(&self, registry: &Registry) -> Result<Job> {
-        let [printer, process, material] = self.presets.each_ref().map(|name| Id::new("Bambulab", name));
-        let mut job = registry.job_for(&printer, None)?;
-        job.process = process;
+        let id = |name: &String| {
+            let (vendor, name) = of_vendor(name);
+            Id::new(vendor, name)
+        };
+        let [printer, process, material] = self.presets.each_ref().map(id);
+        // An edited printer only fits what is edited with it, which can be of another vendor.
+        let usual = [&process, &material].iter().any(|preset| preset.vendor != printer.vendor);
+        let mut job = registry.job_for(&if usual { id(&self.bases[0]) } else { printer.clone() }, None)?;
+        (job.printer, job.process) = (printer, process);
         let tool = job.active_tool;
         job.materials[tool] = material;
         if self.along_the_axes() {
@@ -466,13 +547,32 @@ impl Variation {
             false => normal.get(key) != Some(value),
         });
         let imported = self.edits[0].is_empty();
-        if !imported {
-            changed.extend(self.edits[1].iter().map(|(k, v)| (k.clone(), vec![v.clone()])));
+        let edits = self.edits[1].iter().map(|(key, value)| (key.clone(), vec![value.clone()]));
+        // A preset of another vendor replaces all settings of its kind: with Studio's defaults for
+        // those that it does not have. They come last, since they can have old names.
+        let (mut left_out, mut added) = (Config::new(), Config::new());
+        let kinds = KINDS.into_iter().zip([PRINTER, PROCESS, MATERIAL]).zip(&self.presets);
+        for ((kind, usual), preset) in kinds.filter(|(_, preset)| of_vendor(preset).0 != BAMBU) {
+            left_out.append(&mut vendor.preset(kind, usual)?);
+            added.append(&mut vendor.preset(kind, preset)?);
         }
-        let mut found = 0;
+        if left_out.is_empty() && !imported {
+            changed.extend(edits);
+        } else if !imported {
+            added.extend(edits);
+        }
+        added.retain(|key, _| !ABOUT.contains(&key.as_str()));
+        changed.retain(|key, _| !added.contains_key(key));
+        let mut found = self.edits[1].iter().filter(|(key, _)| added.contains_key(key)).count();
         let mut out = String::with_capacity(LISTING.len());
         for line in LISTING.lines() {
             let pair = line.strip_prefix("; ").and_then(|line| line.split_once(" ="));
+            if pair.is_some_and(|(key, _)| left_out.contains_key(key) || added.contains_key(key)) {
+                continue;
+            }
+            if line == "; CONFIG_BLOCK_END" {
+                out.extend(added.iter().map(|(key, values)| setting(key, values, "") + "\n"));
+            }
             match pair.and_then(|(key, old)| Some((key, changed.get(key)?, old))) {
                 Some((key, values, old)) => {
                     found += usize::from(self.edits[1].iter().any(|(edited, _)| edited == key));
@@ -514,9 +614,11 @@ impl Bed {
         resolved.update_plate(&mut plate);
         let add = |(part, _): &(PathBuf, _)| Ok(plate.add("part", mesh(part)?).ok_or("Empty mesh")?);
         let ids = self.parts.iter().map(add).collect::<Result<Vec<_>>>()?;
+        // Ours starts at zero, wherever the bed does for the machine.
+        let bed = resolved.options.planning.job.firmware.origin_um.map(|um| um as f64 / 1000.);
         for (id, (_, place)) in ids.into_iter().zip(&self.parts) {
-            if let (Some(object), Some(place)) = (plate.get_mut(id), place) {
-                object.offset[..2].copy_from_slice(place);
+            if let (Some(object), Some([x, y])) = (plate.get_mut(id), place) {
+                object.offset[..2].copy_from_slice(&[x - bed[0], y - bed[1]]);
             }
         }
         Ok(plate)
@@ -720,11 +822,15 @@ pub struct Sweep<'a> {
 }
 
 impl Sweep<'_> {
-    fn variations(&self, registry: &Registry, vendor: &Vendor) -> Result<Vec<Variation>> {
+    fn variations(&self) -> Result<Vec<Variation>> {
         let of = |text: &str| lines(text).map(Variation::edit).collect::<Result<Vec<_>>>();
         let mut out = match self.edits {
             Some(path) => of(&String::from_utf8_lossy(&read(path)?))?,
-            None => Self::all(registry, vendor, of(EDITS)?)?,
+            None => {
+                let edits = of(EDITS)?;
+                let manifests = manifests(&edits);
+                Self::all(&import(&manifests)?, &Vendor::load(&manifests)?, edits)?
+            }
         };
         out.retain(|v| self.only.is_none_or(|list| list.split(',').any(|w| v.name.contains(w))));
         Ok(out)
@@ -1016,13 +1122,14 @@ impl Sweep<'_> {
     }
 
     pub fn run(&self) -> Result<()> {
-        let manifest = super::manifest();
-        let variations = self.variations(&registry(&manifest)?, &Vendor::load(&manifest)?)?;
+        let variations = self.variations()?;
         let presets = env::temp_dir().join(format!("studio-presets-{}", std::process::id()));
         let imported: Vec<_> =
             variations.iter().filter(|v| v.edits[0].is_empty() && !v.edits[1].is_empty()).cloned().collect();
-        let manifest = Vendor::edited(&manifest, &imported, &presets)?;
-        let (registry, vendor) = (registry(&manifest)?, Vendor::load(&manifest)?);
+        let installed = manifests(&variations);
+        let edited = installed.iter().map(|manifest| Vendor::edited(manifest, &imported, &presets));
+        let edited = edited.collect::<Result<Vec<_>>>()?;
+        let (registry, vendor) = (import(&edited)?, Vendor::load(&edited)?);
         fs::remove_dir_all(&presets).map_err(|e| e.to_string())?;
         let beds = self.beds()?;
         let own = env::temp_dir().join(format!("studio-settings-{}", std::process::id()));
