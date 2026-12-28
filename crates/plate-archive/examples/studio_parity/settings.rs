@@ -24,7 +24,7 @@ use profiles::{BedSurface, Id, Job, JobOverrides, OptionKey, Registry, Resolved}
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use slicer::replay::Severity;
-use slicer::{HopStrategy, Overrides, Slicer, VerticalShell};
+use slicer::{HopStrategy, Overrides, Sequence, Slicer, VerticalShell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -51,7 +51,7 @@ const REFERENCES_ARE_FROM_HERE: bool = cfg!(all(target_os = "linux", target_arch
 const OTHER_SINE: &str = "held-out-spacer";
 /// Options that Studio does not have, or that keep our own algorithms: see "Not ported" in
 /// `docs/studio-ledger.md`. All other ones need an edit in `settings.txt`.
-const OWN: [&str; 17] = [
+const OWN: [&str; 16] = [
     "ApproachLift",
     "StartupPrime",
     "ParkLift",
@@ -60,7 +60,6 @@ const OWN: [&str; 17] = [
     "BedDepth",
     "BuildHeight",
     "Junction",
-    "HeadRadius",
     "GantryHeight",
     "SupportSpeed",
     "RaftGap",
@@ -71,7 +70,8 @@ const OWN: [&str; 17] = [
     "time_lapse",
 ];
 /// Options that are not numbers, with their names in `settings.txt`.
-const SWITCHES: [(&str, &str); 8] = [
+const SWITCHES: [(&str, &str); 9] = [
+    ("sequence", "Sequence"),
     ("wipe", "Wipe"),
     ("retract_on_layer_change", "RetractOnLayerChange"),
     ("reduce_infill_retraction", "ReduceInfillRetraction"),
@@ -418,6 +418,12 @@ impl Variation {
             let on = Some(value == "1");
             let o = &mut job.overrides;
             match name.as_str() {
+                "Sequence" => {
+                    o.sequence = Some(match value.as_str() {
+                        "ByObject" => Sequence::ByObject,
+                        _ => return Err(format!("No sequence {value}")),
+                    });
+                }
                 "Wipe" => o.wipe = on,
                 "RetractOnLayerChange" => o.retract_on_layer_change = on,
                 "ReduceInfillRetraction" => o.reduce_infill_retraction = on,

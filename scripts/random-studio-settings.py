@@ -121,6 +121,8 @@ SETTINGS = {
     ("MaxZ", "machine_max_speed_z"): number(5, 20),
     ("AccelY", "machine_max_acceleration_y"): number(1000, 20000),
     ("AccelZ", "machine_max_acceleration_z"): number(100, 500),
+    ("Sequence", "print_sequence"): one_of(("ByObject", "by object")),
+    ("HeadRadius", "extruder_clearance_max_radius"): one_of("20", "47.5", "68"),
     ("SupportSpeed", "support_speed"): number(0, 500),
     ("RaftGap", "raft_contact_distance"): one_of("0", "0.2"),
 }

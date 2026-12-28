@@ -10,6 +10,8 @@
 //! - Undoing an edit also computes nothing with the cache of the app, but for the parts in
 //!   `TOO_LARGE`.
 //!
+//! If objects are printed one after another, all of that is for the part and a small box.
+//!
 //! A stage that runs again and gives the same output has one of two causes. Either a stage
 //! before it gave another output than in the slice before the edit. That is what a graph is
 //! for, and it only gets counted. Or nothing before it changed, so that the new key can only
@@ -24,11 +26,11 @@
 //! With `--undo` only the last promise is checked, with three slices, or five if a part is too large.
 use crate::{Result, name, plate, slice};
 use exceptions::{WIDTHS, may_repeat};
-use mesh::{Mesh, ObjectId, Plate};
+use mesh::{Mesh, Plate};
 use profiles::Resolved;
 use slicer::{
     Action, Address, Behind, Branch, DEFAULT_CACHE_BYTES, Event, Fingerprint, LayerId, Node, OptionKey, Plan,
-    PrintOptions, Report, Slicer, VerticalShell,
+    PrintOptions, Report, Sequence, Slicer, VerticalShell,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::env;
@@ -304,6 +306,28 @@ impl Warm {
     }
 }
 
+fn one_by_one(resolved: &Resolved) -> bool {
+    resolved.options.planning.sequence == Sequence::ByObject
+}
+
+/// The part and a small box in a corner of the bed, if there is room. The part stays.
+fn with_box(plate: &Plate) -> Result<Option<Plate>> {
+    let part = &plate.objects()[0];
+    let mut two = plate.clone();
+    let small = two.add("box", Mesh::cuboid([0.; 3], [12., 12., 5.])).ok_or("Empty mesh")?;
+    let corner = plate.bed_size.map(|size| f64::from(size) - 25.);
+    for (id, offset) in [(small, [corner[0], corner[1], 0.]), (part.id, part.offset)] {
+        two.get_mut(id).expect("the part is on the plate").offset = offset;
+    }
+    let [right, back, _] = part.world_bounds().max.map(|mm| f64::from(mm) + 5.);
+    Ok((right <= corner[0] || back <= corner[1]).then_some(two))
+}
+
+/// What to print of a case. None if there is no room.
+fn parts(resolved: &Resolved, plate: Plate) -> Result<Option<Plate>> {
+    if one_by_one(resolved) { with_box(&plate) } else { Ok(Some(plate)) }
+}
+
 struct Case<'a> {
     name: &'a str,
     resolved: &'a Resolved,
@@ -341,8 +365,9 @@ impl Case<'_> {
             self.expect_same(&format!("a slice with {threads} threads"), first, &other);
         }
         let program = env::current_exe().map_err(|e| e.to_string())?;
-        let other =
-            Command::new(program).arg(corpus).args(["--digest", self.name, "--from", self.from]).output();
+        let mut other = Command::new(program);
+        other.arg(corpus).args(one_by_one(self.resolved).then_some("--by-object"));
+        let other = other.args(["--digest", self.name, "--from", self.from]).output();
         let other = other.map_err(|e| e.to_string())?;
         if String::from_utf8_lossy(&other.stdout).trim() != first.digest().to_string() {
             self.broke("a slice in another process differs");
@@ -536,6 +561,7 @@ impl Case<'_> {
         let mut edited = Plate::default();
         self.resolved.update_plate(&mut edited);
         edited.add(part.name.clone(), mesh).ok_or("Empty mesh")?;
+        let edited = parts(self.resolved, edited)?.ok_or("The box moved the part")?;
         let warm = self.edit("A box inside the part".into(), &edited, &{ self.start })?;
         self.row(first, &warm, None);
         self.undo(&warm.what, plate, first)
@@ -543,23 +569,15 @@ impl Case<'_> {
 
     /// The part and a small box in a corner of the bed. The part moves.
     fn placement(&mut self, plate: &Plate) -> Result<()> {
-        let place = |plate: &mut Plate, id: ObjectId, offset: [f64; 3]| {
-            plate.get_mut(id).expect("the part is on the plate").offset = offset;
-        };
-        let part = &plate.objects()[0];
-        let [x, y, z] = part.offset;
-        let mut two = plate.clone();
-        let small = two.add("box", Mesh::cuboid([0.; 3], [12., 12., 5.])).ok_or("Empty mesh")?;
-        let corner = plate.bed_size.map(|size| f64::from(size) - 25.);
-        place(&mut two, small, [corner[0], corner[1], 0.]);
-        place(&mut two, part.id, [x, y, z]);
-        let [right, back, _] = part.world_bounds().max.map(|mm| f64::from(mm) + 5.);
-        if right > corner[0] && back > corner[1] {
+        let two = if one_by_one(self.resolved) { Some(plate.clone()) } else { with_box(plate)? };
+        let Some(two) = two else {
             println!("  No room for a second part");
             return Ok(());
-        }
+        };
         let mut moved = two.clone();
-        place(&mut moved, part.id, [x - 3.7, y + 2.3, z]);
+        let part = moved.get_mut(plate.objects()[0].id).expect("the part is on the plate");
+        part.offset[0] -= 3.7;
+        part.offset[1] += 2.3;
         let start = self.start;
         let before = Trace::of(slice(&self.engine, &two, self.resolved, &start)?);
         let warm = self.edit("One of two parts moved".into(), &moved, &start)?;
@@ -579,7 +597,8 @@ impl Case<'_> {
 /// The digest of a case, for a process that compares it with its own.
 pub fn digest(resolved: &Resolved, case: &Path, from: Option<&str>) -> Result<Fingerprint> {
     let options = start(resolved, from.unwrap_or(STANDARD))?;
-    let report = slice(&Slicer::default(), &plate(resolved, case)?, resolved, &options)?;
+    let plate = parts(resolved, plate(resolved, case)?)?.ok_or("No room for a second part")?;
+    let report = slice(&Slicer::default(), &plate, resolved, &options)?;
     Ok(Trace::of(report).digest())
 }
 
@@ -608,7 +627,10 @@ pub fn check(
         println!("the names of such stages for whole objects and plates.\n");
     }
     for path in cases {
-        let plate = plate(resolved, path)?;
+        let Some(plate) = parts(resolved, plate(resolved, path)?)? else {
+            println!("{} · no room for a second part", name(path)?);
+            continue;
+        };
         let mut case = Case {
             name: name(path)?,
             resolved,

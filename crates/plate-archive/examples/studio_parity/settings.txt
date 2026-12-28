@@ -260,6 +260,23 @@ DetectFloating=0, SparsePattern=2, Walls=1 | detect_floating_vertical_shell=0, s
 DetectFloating=0, VerticalShell=partial | detect_floating_vertical_shell=0, ensure_vertical_shell_thickness=partial
 DetectFloating=0, VerticalShell=disabled, Infill=5 | detect_floating_vertical_shell=0, ensure_vertical_shell_thickness=disabled, sparse_infill_density=5%
 
+# A part alone on the plate only gets another place. plates-by-object.txt has several.
+Sequence=ByObject | print_sequence=by object
+Sequence=ByObject, HeadRadius=40 | print_sequence=by object, extruder_clearance_max_radius=40
+Sequence=ByObject, Hop=Normal, HopHeight=1 | print_sequence=by object, z_hop_types=Normal Lift, z_hop=1
+Sequence=ByObject, Hop=Slope, WipeDistance=8 | print_sequence=by object, z_hop_types=Slope Lift, wipe_distance=8
+Sequence=ByObject, HopHeight=0, Wipe=0 | print_sequence=by object, z_hop=0, wipe=0
+Sequence=ByObject, HopAbove=1, HopBelow=4 | print_sequence=by object, retract_lift_above=1, retract_lift_below=4
+Sequence=ByObject, RetractOnLayerChange=0 | print_sequence=by object, retract_when_changing_layer=0
+Sequence=ByObject, RetractDistance=0, MinTravel=200 | print_sequence=by object, retraction_length=0, retraction_minimum_travel=200
+Sequence=ByObject, Nozzle=230, FirstNozzle=215, Bed=60, FirstBed=65 | print_sequence=by object, nozzle_temperature=230, nozzle_temperature_initial_layer=215, textured_plate_temp=60, textured_plate_temp_initial_layer=65
+Sequence=ByObject, FirstAccel=300, FirstTravelAccel=3000 | print_sequence=by object, initial_layer_acceleration=300, initial_layer_travel_acceleration=3000
+Sequence=ByObject, FirstLayerHeight=0.28, LayerHeight=0.12, AutoBrim=0 | print_sequence=by object, initial_layer_print_height=0.28, layer_height=0.12, brim_type=no_brim
+Sequence=ByObject, MinLayerTime=30, FirstFanLayers=3 | print_sequence=by object, slow_down_layer_time=30, close_fan_the_first_x_layers=3
+Sequence=ByObject, AuxiliaryFan=30, AuxiliaryOffLayers=3, TravelSpeed=200 | print_sequence=by object, additional_cooling_fan_speed=30, close_additional_fan_first_x_layers=3, travel_speed=200
+print_sequence=by object, fan_min_speed=30, overhang_fan_speed=80, pre_start_fan_time=2, full_fan_speed_layer=6
+print_sequence=by object, scan_first_layer=0
+
 MinLayerTime=0 | slow_down_layer_time=0
 MinLayerTime=30 | slow_down_layer_time=30
 MinPrintSpeed=5 | slow_down_min_speed=5

@@ -1,0 +1,15 @@
+# Plates whose objects can be printed one after another, each with two to four parts of the models
+# next to this file. Made by scripts/random-studio-plates.py --by-object. Lines as in plates.txt.
+
+fifteenth-double-window@65.96293,159.31444 seventeenth-punched-link@234.44456,67.59711
+twentieth-port-wedge@172.0734,172.0166 fifteenth-offset-neck@40.8,193.5
+fifteenth-double-window@195.766,74.903 twentieth-blind-pockets@79.9982,194.2492
+sixteenth-sinuous-rib@89.6,53.3 fifteenth-offset-neck@141.50414,222.18240
+fifteenth-tilted-collar@198.6,217.0 seventeenth-twin-pier-shelf@228.570,65.367
+seventeenth-twin-pier-shelf@217.5,64.7 twentieth-blind-pockets@79.43963,172.89964
+eighteenth-paired-risers@102.9857,180.3934 fifteenth-stepped-rib@226.93,75.19
+twentieth-blind-pockets@175,228 eighteenth-paired-risers@101.0847,66.7019
+nineteenth-flared-bore@114,137 fifteenth-tilted-collar@228.57,104.83
+eighteenth-paired-risers@210.73,75.15 twentieth-blind-pockets@70.1,68.0 fifteenth-stepped-rib@62.224,186.004 fifteenth-offset-neck@197,216
+twentieth-port-wedge@132.5696,126.3473 sixteenth-cam-sleeve@206,235
+twentieth-port-wedge@106.78,93.61 twenty-second-dogleg-shelf@223.4262,91.6941 nineteenth-bevelled-rim@104.6906,226.8947

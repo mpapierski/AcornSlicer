@@ -3,7 +3,8 @@
 //! Studio's, byte for byte. See `docs/studio-parity.md`.
 //!
 //! `studio_parity CORPUS [--only a,b] [--write DIR]`
-//! `studio_parity CORPUS --architecture [--every-setting | --undo] [--from START] [--only a,b]`
+//! `studio_parity CORPUS --architecture [--every-setting | --undo] [--from START] [--by-object]
+//! [--only a,b]`
 //! `studio_parity [CORPUS] --settings STUDIO [--parts a,b|all [--spread] | --plates FILE]
 //! [--edits FILE] [--only a,b] [--share I/N] [--explore] [--refused N] [--private] [--write DIR]`
 //!
@@ -13,10 +14,11 @@
 //! public part is another one than `studio-defined` writes on Linux: `references.txt` has its digest.
 //!
 //! With `--architecture` it checks what the graph of stages promises instead: see
-//! `architecture.rs`. With `--settings` it compares other presets and settings with what
+//! `architecture.rs`. With `--by-object` it does so for the part and a small box, printed one after
+//! the other. With `--settings` it compares other presets and settings with what
 //! `studio-defined` writes: see `settings.rs`. `--edits` has other settings than `settings.txt`,
-//! and `--plates` has plates of several parts, like `plates.txt` or those of
-//! `scripts/random-studio-plates.py`. With `--spread` each setting gets one of the parts, and
+//! and `--plates` has plates of several parts, like `plates.txt`, `plates-by-object.txt` or those
+//! of `scripts/random-studio-plates.py`. With `--spread` each setting gets one of the parts, and
 //! `--share 2/3` takes the second third of the settings. `--explore` is for settings and parts that
 //! nobody has seen before: it leaves out what Studio refuses. If it is known how many prints that
 //! are, `--refused` fails for another number. `--private` does not quote G-code.
@@ -25,7 +27,7 @@ mod settings;
 
 use mesh::{Mesh, Plate, parse_stl};
 use profiles::{Job, OptionKey, Registry, Resolved};
-use slicer::{PrintOptions, Report, Slicer};
+use slicer::{PrintOptions, Report, Sequence, Slicer};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -99,8 +101,9 @@ fn settings() -> Result<Resolved> {
 }
 
 /// The settings that the profiles have.
-fn stock() -> Result<Resolved> {
-    let (registry, job) = job()?;
+fn stock(by_object: bool) -> Result<Resolved> {
+    let (registry, mut job) = job()?;
+    job.overrides.sequence = by_object.then_some(Sequence::ByObject);
     registry.resolve(&job)
 }
 
@@ -214,8 +217,8 @@ fn compare(resolved: &Resolved, case: &Path, write: Option<&Path>) -> Result<Opt
 }
 
 /// What another process compares with its own result.
-fn digest(corpus: &Path, name: &str, from: Option<&str>) -> Result<()> {
-    println!("{}", architecture::digest(&stock()?, &corpus.join("cases").join(name), from)?);
+fn digest(corpus: &Path, resolved: &Resolved, name: &str, from: Option<&str>) -> Result<()> {
+    println!("{}", architecture::digest(resolved, &corpus.join("cases").join(name), from)?);
     Ok(())
 }
 
@@ -229,7 +232,8 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1).peekable();
     let corpus = args.next_if(|arg| !arg.starts_with("--")).map(PathBuf::from);
     let needed = || corpus.clone().ok_or("Pass the corpus directory");
-    let (mut only, mut write, mut architecture) = (None, None, false);
+    let (mut only, mut write) = (None, None);
+    let (mut architecture, mut by_object) = (false, false);
     let mut extent = architecture::Extent::Promises;
     let (mut studio, mut parts, mut plates, mut edits) = (None, None, None, None);
     let (mut spread, mut share, mut private) = (false, None, false);
@@ -242,6 +246,7 @@ fn main() -> Result<()> {
             "--every-setting" => extent = architecture::Extent::EverySetting,
             "--undo" => extent = architecture::Extent::Undo,
             "--from" => from = Some(value()?),
+            "--by-object" => by_object = true,
             "--digest" => other = Some(value()?),
             "--settings" => studio = Some(PathBuf::from(value()?)),
             "--parts" => parts = Some(value()?),
@@ -283,7 +288,7 @@ fn main() -> Result<()> {
     let corpus = needed()?;
     let from = from.as_deref();
     if let Some(name) = other {
-        return digest(&corpus, &name, from);
+        return digest(&corpus, &stock(by_object)?, &name, from);
     }
     let wanted = |name: &str| only.as_ref().is_none_or(|list| list.split(',').any(|w| name.contains(w)));
     let entries = fs::read_dir(corpus.join("cases")).map_err(|e| e.to_string())?;
@@ -291,7 +296,7 @@ fn main() -> Result<()> {
     cases.retain(|case| case.file_name().and_then(|n| n.to_str()).is_some_and(wanted));
     cases.sort();
     if architecture {
-        return architecture::check(&corpus, &stock()?, &cases, extent, from);
+        return architecture::check(&corpus, &stock(by_object)?, &cases, extent, from);
     }
     let resolved = settings()?;
     let next = AtomicUsize::new(0);

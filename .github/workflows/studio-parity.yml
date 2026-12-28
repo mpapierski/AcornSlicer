@@ -203,6 +203,8 @@ jobs:
             arguments: corpus --parts all --spread --share 3/3
           - name: several parts
             arguments: corpus --only Stock,Corpus --plates crates/plate-archive/examples/studio_parity/plates.txt
+          - name: several parts, one after another
+            arguments: corpus --only Sequence=ByObject,print_sequence=by --plates crates/plate-archive/examples/studio_parity/plates-by-object.txt
           # Studio refuses 46 of these.
           - name: more parts with the presets
             arguments: corpus/more --only Stock --parts all --explore --refused 46
