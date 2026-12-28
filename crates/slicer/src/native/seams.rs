@@ -8,7 +8,7 @@ use crate::{Islands, OptionKey};
 use pipeline::{Artifact, Boundary, LayerId, LayerPort, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use studio::Flow;
-use studio::seam::{self, Candidate, LayerSeams, Outline, Seams, Visibility};
+use studio::seam::{self, Candidate, LayerSeams, Outline, Position, Seams, Visibility};
 
 /// `SeamPlacer::init()`: how well the parts of the surface are seen from outside.
 #[derive(Hash)]
@@ -112,10 +112,11 @@ impl Stage for Gather {
             slice_z: heights.middle,
             width: outer.width,
             nozzle: outer.nozzle,
+            inner: false,
         };
         let mut out = LayerSeams::new(&input, |position| visibility.at(position));
         if let Some(below) = &**below {
-            out.add_overhangs(&Outline::new(&below.0), heights.height);
+            out.add_overhangs(&Outline::new(&below.0), heights.height, false);
         }
         Ok(out)
     }
@@ -175,8 +176,8 @@ impl Stage for Align {
     }
     fn run(&self, layers: &Self::Input) -> Result<Self::Output> {
         let mut seams: Vec<LayerSeams> = layers.iter().map(|layer| (**layer).clone()).collect();
-        seam::align(&mut seams);
-        let seams = seams.into_iter().map(|layer| Artifact::new(layer.chosen())).collect();
+        seam::align(&mut seams, Position::Aligned);
+        let seams = seams.into_iter().map(|layer| Artifact::new(layer.chosen(Position::Aligned))).collect();
         LayerStack::new(layers.schedule().clone(), seams)
     }
     fn bytes(out: &Self::Output) -> usize {

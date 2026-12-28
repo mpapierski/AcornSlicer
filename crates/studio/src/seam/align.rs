@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Lines up the seams of neighbouring layers: `align_seam_points()` and `find_seam_string()`.
-use super::{LayerSeams, Point3, dot, norm, normalized, spline, sub};
+use super::{Comparator, LayerSeams, Point3, dot, norm, normalized, spline, sub};
 use clipper6::sort::std_sort;
 use std::cmp::Ordering;
 
@@ -16,18 +16,18 @@ const SEGMENT: f32 = 4.;
 /// A candidate by its layer and index.
 type Seam = (usize, usize);
 
-struct Object<'a>(&'a mut [LayerSeams]);
+struct Object<'a>(&'a mut [LayerSeams], Comparator);
 
-pub(super) fn align(layers: &mut [LayerSeams]) {
-    layers.iter_mut().for_each(LayerSeams::pick);
+pub(super) fn align(layers: &mut [LayerSeams], comparator: Comparator) {
+    layers.iter_mut().for_each(|layer| layer.pick(comparator));
     let mut seams: Vec<Seam> = Vec::new();
     for (i, layer) in layers.iter().enumerate() {
         seams.extend(layer.walls.iter().map(|wall| (i, wall.seam)));
     }
-    let object = Object(layers);
+    let object = Object(layers, comparator);
     seams.sort_by(|&a, &b| {
         let (a, b) = (object.candidate(a), object.candidate(b));
-        match (a.is_better(b), b.is_better(a)) {
+        match (comparator.is_better(a, b), comparator.is_better(b, a)) {
             (true, _) => Ordering::Less,
             (_, true) => Ordering::Greater,
             _ => Ordering::Equal,
@@ -78,7 +78,8 @@ impl Object<'_> {
     /// `find_next_seam_in_layer()`: the closest candidate or the best one nearby, unless they
     /// are much worse than the seam of the wall.
     fn next(&self, position: Point3, layer: usize, distance: f32) -> Option<Seam> {
-        let seams = &self.0[layer];
+        let Self(layers, comparator) = self;
+        let seams = &layers[layer];
         let open = |&i: &usize| seams.walls[seams.candidates[i].wall].aligned.is_none();
         let nearby = seams.tree.nearby(position, distance);
         let away = |i: usize| {
@@ -91,7 +92,7 @@ impl Object<'_> {
                 found = Some((i, i));
                 continue;
             };
-            if seams.candidates[i].is_better(&seams.candidates[*best]) {
+            if comparator.is_better(&seams.candidates[i], &seams.candidates[*best]) {
                 *best = i;
             }
             if away(i) < away(*nearest) {
@@ -102,7 +103,7 @@ impl Object<'_> {
         let seam = &seams.candidates[seams.walls[seams.candidates[nearest].wall].seam];
         let good = |i: usize| {
             let candidate = &seams.candidates[i];
-            candidate.is_not_much_worse(seam, seams.walls[candidate.wall].width)
+            comparator.is_not_much_worse(candidate, seam, seams.walls[candidate.wall].width)
         };
         [nearest, best].into_iter().find(|&i| good(i)).map(|i| (layer, i))
     }

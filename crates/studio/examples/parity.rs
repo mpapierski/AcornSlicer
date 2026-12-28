@@ -16,7 +16,7 @@ use studio::infill_bridges::{self, Bridge};
 use studio::cooling::{self, Editor};
 use studio::motion::{self, Inside, Instance, Overhangs, Printer, State};
 use studio::order::{self, Head, Loops, Part};
-use studio::seam::{self, Candidate, LayerSeams, Outline, Point3, Seams, Visibility, Wall};
+use studio::seam::{self, Candidate, LayerSeams, Outline, Point3, Position, Seams, Visibility, Wall};
 use studio::speed::{Speeds, WallSpeeds};
 use studio::surfaces::{self, Kind, Shell, Surface};
 use studio::{Flow, arcs, brim, elephant_foot, external, scale, slices, walls};
@@ -884,22 +884,23 @@ fn check_seams(dump: &Dump, report: &mut Report) -> Vec<Seams> {
         let number = |k: &str| place[k].as_f64().unwrap();
         let (slice_z, height) = (number("slice_z"), number("height"));
         let width = if layer == 0 { 0.5 } else { 0.42 };
-        let input = seam::Layer { walls: &walls, slice_z: slice_z as f32, width, nozzle: NOZZLE };
+        let slice_z = slice_z as f32;
+        let input = seam::Layer { walls: &walls, slice_z, width, nozzle: NOZZLE, inner: false };
         let mut ours = LayerSeams::new(&input, |position| visibility.at(position));
         check(report, "seam_candidates", layer, &ours);
         if let Some(below) = &below {
-            ours.add_overhangs(below, height);
+            ours.add_overhangs(below, height, false);
         }
         check(report, "seam_scores", layer, &ours);
         below = Some(Outline::new(&islands));
         seams.push((layer, ours));
     }
     let (layers, mut seams): (Vec<_>, Vec<_>) = seams.into_iter().unzip();
-    seam::align(&mut seams);
+    seam::align(&mut seams, Position::Aligned);
     for (&layer, ours) in layers.iter().zip(&seams) {
         check(report, "seam_aligned", layer, ours);
     }
-    seams.into_iter().map(LayerSeams::chosen).collect()
+    seams.into_iter().map(|layer| layer.chosen(Position::Aligned)).collect()
 }
 
 #[derive(Default)]
