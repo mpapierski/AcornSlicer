@@ -98,6 +98,7 @@ pub(crate) enum Selection {
     CheckLimits,
     CheckMoves,
     HookSchedule,
+    PrinterCommands,
     PlateLayout,
     ViewerTags,
     Progress,
@@ -247,6 +248,7 @@ impl Selection {
             CheckX1c => &r.plan.replay.as_ref().unwrap().x1c.as_ref().unwrap().node,
             CheckMoves => &r.plan.replay.as_ref().unwrap().check.node,
             HookSchedule => &r.plan.composition.as_ref().unwrap().schedule.node,
+            PrinterCommands => &r.plan.composition.as_ref().unwrap().commands.node,
             PlateLayout => &r.plan.composition.as_ref().unwrap().layout.as_ref().unwrap().node,
             ViewerTags => &r.plan.composition.as_ref().unwrap().viewer.as_ref().unwrap().node,
             Progress => &r.plan.composition.as_ref().unwrap().progress.node,
@@ -297,6 +299,7 @@ impl Selection {
             Geometry(f) => f.label().into(),
             Other => format!("+{} more", r.plan.branches.len() - 1),
             HookSchedule => "Hook order".into(),
+            PrinterCommands => "Printer lines".into(),
             Studio(i) => match b.studio_stages[i].name {
                 "Bridges over infill" => "Infill bridges",
                 "Bridge candidates" => "Bridge seeds",
@@ -534,6 +537,7 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
         }
         cards.extend([
             (Progress, 2, 11 + shift),
+            (PrinterCommands, 2, 12 + shift),
             (HookSchedule, 0, 15 + shift),
             (Compose, 1, 15 + shift),
             (Gcode, 2, 15 + shift),
@@ -1177,6 +1181,7 @@ impl Slicer {
                                 | ViewerTags
                                 | Progress
                                 | HookSchedule
+                                | PrinterCommands
                                 | Compose
                                 | Gcode
                                 | Listing
@@ -1448,7 +1453,8 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             assert_eq!(inputs(HookSchedule), [Travel]);
-            let mut compose = vec![Job, HookSchedule];
+            assert_eq!(inputs(PrinterCommands), [Travel]);
+            let mut compose = vec![Job, HookSchedule, PrinterCommands];
             if i == 0 {
                 compose.push(Hook(i, Step::Expand));
             }
@@ -1456,6 +1462,7 @@ mod tests {
             assert_eq!(inputs(Progress), [Kinematics, Retraction]);
             assert_eq!(inputs(Gcode), [Job, Compose, Filament, Progress]);
             assert!(inputs(CheckMoves).contains(&Progress));
+            assert!(inputs(CheckMoves).contains(&PrinterCommands));
             assert_eq!(inputs(HookLines), [Gcode]);
             assert_eq!(inputs(CheckX1c), [HookLines, Facts]);
             assert!(inputs(CheckMoves).contains(&CheckX1c));

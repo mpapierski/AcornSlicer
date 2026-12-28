@@ -233,6 +233,81 @@ fn the_checks_find_one_wrong_line() {
     });
 }
 
+/// Each of the printer's own lines has to be there, at its place in the listing, whatever the order
+/// of the paths.
+#[test]
+fn the_checks_demand_the_printers_own_lines_in_any_order() {
+    const MISSING: &str = "Missing lines around the layers";
+    const UNEXPECTED: &str = "Unexpected line around the layers";
+    let mut plate = mesh::Plate::new([256.; 2]);
+    for x in [60., 120.] {
+        let id = plate.add("block", mesh::Mesh::cuboid([0.; 3], [10., 10., 0.6])).unwrap();
+        plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[x, 100.]);
+    }
+    for studio in [true, false] {
+        let mut print = Print::of(plate.clone(), false);
+        if !studio {
+            // Each object has its own second layer then.
+            print.edit = |p| {
+                p.routing = crate::Routing::Shorter;
+                p.sequence = crate::Sequence::ByObject;
+            };
+        }
+        assert_eq!(print.plan().written.is_some(), studio);
+        let good = lines(&print.get(&print.plan().gcode));
+        assert_eq!(print.altered(&good), [""; 0]);
+        let own = |line: &Line| matches!(line.class, Class::Frame(Frame::Fixed | Frame::Filament));
+        let own: Vec<_> = (0..good.len()).filter(|&i| own(&good[i])).collect();
+        assert_eq!(own.len(), if studio { 11 + 6 } else { 11 + 2 * 8 });
+
+        // A listing in our older order takes seconds to check. A few are enough there, because
+        // the lines and the check are the same.
+        for &i in own.iter().step_by(if studio { 1 } else { 9 }) {
+            let mut lines = good.clone();
+            lines.remove(i);
+            let errors = print.altered(&lines);
+            assert!(errors.iter().any(|e| e == MISSING), "{} {errors:?}", good[i].text);
+        }
+        let check = |what: &str, change: &dyn Fn(&mut Vec<Line>)| {
+            let mut lines = good.clone();
+            change(&mut lines);
+            let errors = print.altered(&lines);
+            assert!(errors.iter().any(|e| e == UNEXPECTED), "{what} {errors:?}");
+        };
+        // The one of the last object.
+        let find = |start: &str| good.iter().rposition(|line| line.text.starts_with(start)).unwrap();
+        let line = |lines: &mut Vec<Line>, from: usize, to: usize| {
+            let line = lines.remove(from);
+            lines.insert(if to > from { to - 1 } else { to }, line);
+        };
+        let after_a_move = |i: usize| i + good[i..].iter().position(|line| line.moves > 0).unwrap() + 1;
+        let last_move = |i: usize| good[..i].iter().rposition(|line| line.moves > 0).unwrap();
+        for (what, start) in [("The detector", "M981 S1"), ("The recovery", "; open"), ("The scan", "M976")] {
+            let i = find(start);
+            check(what, &|lines| line(lines, i, after_a_move(i)));
+        }
+        let (open, close) = (find("; open powerlost"), find("; close powerlost"));
+        let layer = good[..open].iter().rposition(|line| line.text.starts_with("; layer ")).unwrap();
+        check("The recovery before its layer", &|lines| line(lines, open, layer));
+        check("The end of the recovery before the last path", &|lines| line(lines, close, last_move(close)));
+        if studio {
+            for start in ["M981 S0", "; MACHINE_END"] {
+                let i = find(start);
+                check("The end before the last path", &|lines| line(lines, i, last_move(i)));
+            }
+            check("Another line", &|lines| lines[find("M981 S1")].text = "M981 S0 P20000".into());
+        } else {
+            let first = good.iter().position(|line| line.text.starts_with("; close powerlost")).unwrap();
+            assert!(first < open);
+            check("The end of the recovery after the next object", &|lines| {
+                line(lines, first, after_a_move(first));
+            });
+            let pull = own.iter().find(|&&i| good[i].text == "G1 E-0.800 F1800").unwrap();
+            check("More filament", &|lines| lines[*pull].text = "G1 E-0.900 F1800".into());
+        }
+    }
+}
+
 /// Each label has to be there once, around all that belongs to its object and nothing else.
 #[test]
 fn the_checks_find_wrong_labels() {

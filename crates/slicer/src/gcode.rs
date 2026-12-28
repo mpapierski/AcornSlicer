@@ -5,6 +5,9 @@ use crate::reads::Reads;
 use crate::{Command, CommandStream, FilamentMapping, Heater, JobAction, JobEvent, OptionKey, Position, PrintJob};
 use pipeline::{Artifact, Port, Result, Stage};
 use std::fmt::Write;
+mod frame;
+pub use frame::PrinterLine;
+pub(crate) use frame::{Place, PrinterCommands};
 mod line;
 use line::Lines;
 mod progress;
@@ -147,11 +150,13 @@ pub struct ProcedureLine {
     pub output_byte: usize,
 }
 
-/// Lines around Studio's layers that belong to neither a procedure nor the plan.
+/// Lines around the layers that belong to neither a procedure nor the plan.
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum Frame {
-    /// The same in every print.
+    /// The printer's own, which move nothing.
     Fixed,
+    /// Pulls the filament or gives it back, around the scan of the first layer.
+    Filament,
     /// Away from the last path.
     Departure,
     /// Tells the printer which object the next lines print, and which are left.
@@ -261,6 +266,12 @@ impl Gcode {
             self.end_line();
             offset += raw.len();
         }
+    }
+
+    fn framed(&mut self, frame: Frame, line: &str) {
+        self.frame_lines.push((self.line_count(), frame));
+        self.text.push_str(line);
+        self.end_line();
     }
 
     fn body_modes(&mut self, dialect: Dialect) {
@@ -487,7 +498,7 @@ impl Stage for EmitComposed {
     );
     type Output = Gcode;
     const NAME: &'static str = "G-code";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         let [x, y] = self
             .emit
@@ -687,7 +698,9 @@ impl Emit {
         match part {
             Part::Event(i) => self.event(code, i, &events[i], mapping, None)?,
             Part::Approach(i, a) => self.event(code, i, &events[i], mapping, Some(a))?,
-            Part::BodyModes => code.body_modes(self.firmware.dialect),
+            Part::Printer(line, _) => code.framed(line.frame, &line.text),
+            // The printer's own lines have set the modes.
+            Part::Body => code.body_start = code.line_count(),
             Part::Procedure(call, expansion) => {
                 let Expansion::Rendered(e) = &*expansion else {
                     return Err("Invalid composition with unresolved procedure".into());
@@ -793,7 +806,7 @@ impl Emit {
         while let Some(line) = lines.next()? {
             let at = code.motion_lines.len();
             while let Some(part) = pending.next_if(|p| p.before_move(events) == at) {
-                if matches!(part, Part::BodyModes)
+                if matches!(part, Part::Body)
                     && let Some(a) = rates
                 {
                     last_acceleration = a.approach_mm_s2;
@@ -832,9 +845,6 @@ impl Emit {
         }
         if tags.next().is_some() {
             return Err("Viewer metadata outside motion body".into());
-        }
-        if vendor.as_ref().is_some_and(|v| v.viewer.layers > 0) {
-            viewer::Tag::Feature("Custom").write(&mut code);
         }
         for part in pending {
             if part.before_move(events) != code.motion_lines.len() {
@@ -1019,8 +1029,7 @@ mod tests {
                 audit.issues
             );
             if reason == "planned move" {
-                assert_eq!(audit.issues.len(), 1);
-                assert_eq!(audit.issues[0].count, 1);
+                assert_eq!(audit.errors(), 1);
             }
             assert!(audit.errors() > 0);
         }

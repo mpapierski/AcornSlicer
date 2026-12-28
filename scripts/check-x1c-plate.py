@@ -36,14 +36,12 @@ def procedure_groups(gcode, studio):
     def between(a, b):
         return gcode.split(a, 1)[1].split(b, 1)[0]
 
+    start = between("\n; FEATURE: Custom\n", "\n; MACHINE_START_GCODE_END")
+    filament = between("\n; filament start gcode", "\n;VT0 ")
     if studio:
-        start = between("\n; FEATURE: Custom\n", "\n; MACHINE_START_GCODE_END")
-        filament = between("\n; filament start gcode", "\n;VT0 ")
         end = between("\n; MACHINE_END_GCODE_START", "\n; EXECUTABLE_BLOCK_END")
     else:
-        start = between("\n; FEATURE: Custom\n", "\n; filament start gcode")
-        filament = between("\n; filament start gcode", "\nM204 S")
-        end = gcode.rsplit("\n; FEATURE: Custom\n", 1)[1].removesuffix("M73 P100 R0\n")
+        end = gcode.split("\n; MACHINE_END_GCODE_START", 1)[1].removesuffix("M73 P100 R0\n")
     groups = [commands(s) for s in (start, filament, end)]
     if studio:
         groups = [[c for c in group if not c.startswith("M73 P")] for group in groups]

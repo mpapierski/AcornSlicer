@@ -2,7 +2,8 @@
 //! execution order. Composition keeps the motion body and event IDs intact.
 use super::{Expansion, Invocation, Plan, ProcedurePorts, Report};
 use crate::native::LayerMarks;
-use crate::{JobAction, JobEvent, JobPhase, LayerRun, OptionKey, gcode};
+use crate::gcode::{self, Place, PrinterCommands, PrinterLine};
+use crate::{JobAction, JobEvent, JobPhase, LayerRun, OptionKey};
 use pipeline::{Artifact, Port, Result, Stage};
 use std::collections::BTreeSet;
 
@@ -203,8 +204,10 @@ pub(crate) enum Part {
     Approach(usize, Approach),
     Event(usize),
     Procedure(ScheduledCall, Artifact<Expansion>),
-    /// Restore the motion formatter's contract after the startup scripts.
-    BodyModes,
+    /// The printer's own line, before a move.
+    Printer(PrinterLine, usize),
+    /// The startup is over.
+    Body,
 }
 
 impl Part {
@@ -212,7 +215,8 @@ impl Part {
         match self {
             Self::Event(i) | Self::Approach(i, _) => events[*i].before_move,
             Self::Procedure(call, _) => call.before_move,
-            Self::BodyModes => 0,
+            Self::Printer(_, before_move) => *before_move,
+            Self::Body => 0,
         }
     }
 
@@ -220,28 +224,35 @@ impl Part {
     /// targets and announcing the next one. Stable order preserves job events.
     /// Studio takes its picture before the layer, and a layer of its can print nothing.
     fn order(&self, events: &[JobEvent], studio: bool) -> (usize, u8, usize) {
+        let before_move = self.before_move(events);
+        // At a layer change, one after the other.
+        let change = |layer: usize, place| (before_move, 13, 4 * layer + place);
+        // After the paths, also of layers that print nothing.
+        let end = |place: u8| if studio { 13 + place } else { place };
         let priority = match self {
             Self::Event(i) if matches!(events[*i].action, JobAction::Dwell { .. }) => 0,
             Self::Procedure(call, _) => match call.kind {
-                BeforeLayerChange | LayerChange | TimeLapse if studio => {
-                    let place = [BeforeLayerChange, LayerChange, TimeLapse];
-                    let place = place.iter().position(|kind| *kind == call.kind).unwrap_or(0);
-                    return (self.before_move(events), 9, 3 * call.occurrence + place);
-                }
-                FilamentEnd if studio => 10,
-                MachineEnd if studio => 11,
+                MachineStart => 6,
+                FilamentStart => 8,
+                BeforeLayerChange if studio => return change(call.occurrence, 0),
+                BeforeLayerChange => 11,
+                LayerChange => return change(call.occurrence, 1),
+                TimeLapse if studio => return change(call.occurrence, 3),
                 TimeLapse => 1,
-                FilamentEnd => 2,
-                MachineEnd => 3,
-                MachineStart => 4,
-                FilamentStart => 5,
-                BeforeLayerChange => 7,
-                LayerChange => 9,
+                FilamentEnd => end(4),
+                MachineEnd => end(5),
             },
-            Self::BodyModes => 6,
-            Self::Event(_) | Self::Approach(..) => 8,
+            Self::Printer(line, _) => match line.place {
+                Place::After(MachineStart, _) => 7,
+                Place::After(FilamentStart, _) => 9,
+                Place::After(_, layer) => return change(layer, 2),
+                Place::Paths(_) => end(2),
+                Place::Departure => end(3),
+            },
+            Self::Body => 10,
+            Self::Event(_) | Self::Approach(..) => 12,
         };
-        (self.before_move(events), priority, 0)
+        (before_move, priority, 0)
     }
 }
 
@@ -303,11 +314,11 @@ impl Compose {
 impl Stage for Compose {
     type Input = (
         Artifact<(Artifact<Vec<JobEvent>>, Artifact<Vec<ScheduledCall>>)>,
-        Artifact<Vec<Artifact<Expansions>>>,
+        Artifact<(Artifact<Vec<PrinterLine>>, Artifact<Vec<Artifact<Expansions>>>)>,
     );
     type Output = ComposedJob;
     const NAME: &'static str = "Compose";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         let a = self.approach;
         format!(
@@ -318,8 +329,8 @@ impl Stage for Compose {
             a.z_mm_s
         )
     }
-    fn run(&self, (pair, expansions): &Self::Input) -> Result<ComposedJob> {
-        let (events, calls) = &**pair;
+    fn run(&self, (pair, texts): &Self::Input) -> Result<ComposedJob> {
+        let ((events, calls), (lines, expansions)) = (&**pair, &**texts);
         let mut composed = ComposedJob::default();
         if calls.is_empty() {
             return Ok(composed);
@@ -341,7 +352,18 @@ impl Stage for Compose {
             composed.parts.clear();
             return Ok(composed);
         }
-        composed.parts.push(Part::BodyModes);
+        let changes = calls.iter().filter(|call| call.kind == LayerChange);
+        let changes: Vec<_> = changes.map(|call| call.before_move).collect();
+        let end = calls.last().map_or(0, |call| call.before_move);
+        composed.parts.extend(lines.iter().map(|line| {
+            let before_move = match line.place {
+                Place::After(MachineStart | FilamentStart, _) => 0,
+                Place::After(_, layer) | Place::Paths(layer) => changes.get(layer).copied().unwrap_or(end),
+                Place::Departure => end,
+            };
+            Part::Printer(line.clone(), before_move)
+        }));
+        composed.parts.push(Part::Body);
         for (i, event) in events.iter().enumerate() {
             // Vendor scripts own startup heating, homing, purge and all of
             // shutdown. The body still needs its exact origin and fan target.
@@ -389,6 +411,7 @@ impl Stage for Compose {
                 .iter()
                 .map(|p| match p {
                     Part::Procedure(_, e) => super::Expand::bytes(e),
+                    Part::Printer(line, _) => line.text.capacity(),
                     _ => 0,
                 })
                 .sum::<usize>()
@@ -398,6 +421,8 @@ impl Stage for Compose {
 pub struct CompositionPlan {
     pub policy: FirmwarePolicy,
     pub schedule: Port<Vec<ScheduledCall>>,
+    /// What the printer needs around the layers in any order of the paths.
+    pub commands: Port<Vec<PrinterLine>>,
     pub compose: Port<ComposedJob>,
     pub progress: Port<Vec<gcode::ProgressUpdate>>,
     /// Studio's estimate for the whole listing, with all that the printer does before.
@@ -462,10 +487,15 @@ impl Plan {
         // Those that a printer can go without. Studio writes nothing for them then.
         let [before, time_lapse] = [BeforeLayerChange, TimeLapse].map(|kind| kinds.contains(&kind));
         let schedule = self.runs.zip(&marks).then(ScheduleCalls { before, time_lapse });
+        let commands = PrinterCommands::new(&self.planning, self.written.is_some());
+        let keys = commands.keys();
+        let layers = |runs: &Vec<LayerRun>| runs.iter().map(|run| run.layer).collect::<Vec<_>>();
+        let commands = self.runs.derive("Layers of the runs", layers).then(commands);
+        self.reads.bind(&commands.node, keys);
         // The sparse overlay only needs boundary events. Keep the much
         // larger motion body out of every cached policy or template variant.
         let events = self.job.derive("Job events", |job| job.events.clone());
-        let compose = events.zip(&schedule).zip(&Port::gather(ports)).then(Compose {
+        let compose = events.zip(&schedule).zip(&commands.zip(&Port::gather(ports))).then(Compose {
             kinds,
             approach: Approach::from(&self.planning),
             studio: self.written.is_some(),
@@ -539,6 +569,7 @@ impl Plan {
             layout,
             policy,
             schedule,
+            commands,
             compose,
             progress,
             time,

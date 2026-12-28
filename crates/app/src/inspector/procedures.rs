@@ -223,7 +223,12 @@ impl Slicer {
                 self.procedure_view.highlight = None;
             }
             Some(Selection::Facts) if r.plan.procedures.is_none() => self.inspection = None,
-            Some(Selection::HookSchedule | Selection::Compose | Selection::Progress)
+            Some(
+                Selection::HookSchedule
+                | Selection::PrinterCommands
+                | Selection::Compose
+                | Selection::Progress,
+            )
                 if r.plan.composition.is_none() =>
             {
                 self.inspection = None

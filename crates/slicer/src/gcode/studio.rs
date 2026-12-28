@@ -1,7 +1,7 @@
 //! The listing of a print with Studio's moves on an X1 Carbon: `GCode::_do_export()` around the
 //! layers, whose text is ready. Only the places of the printer's procedures and of the job's
 //! events are empty in it, so that no layer is written again for either of them.
-use super::{Dialect, Emit, Firmware, Frame, Gcode, VendorMotion, ViewerTags};
+use super::{Dialect, Emit, Firmware, Frame, Gcode, Place, PrinterLine, VendorMotion, ViewerTags};
 use crate::native::{Blown, Paced, Script};
 use crate::procedures::{ComposedJob, Expansion, HookKind, Part, ScheduledCall};
 use crate::{AccelerationPlan, AxisLimits, ControllerLimits, Heater, JobAction, JobEvent};
@@ -36,7 +36,7 @@ impl Stage for Listing {
     type Input = Pair<Pair<Vec<JobEvent>, ComposedJob>, Pair<Written, Pair<ViewerTags, AccelerationPlan>>>;
     type Output = Gcode;
     const NAME: &'static str = "Listing";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         "X1 Carbon · procedures, fans and temperatures between the layers".into()
     }
@@ -66,13 +66,17 @@ impl Stage for Listing {
         let approach = retained.clone().find(positions).map(|(i, ..)| i);
         let between = retained.filter(|event| !positions(event));
         let leave_fan = parts.iter().filter_map(rendered).filter(leaves_auxiliary_fan);
+        let lines = parts.iter().filter_map(|part| match part {
+            Part::Printer(line, _) => Some(line),
+            _ => None,
+        });
         let mut writer = Writer {
             code,
             leave_fan: leave_fan.map(|(call, _)| call.occurrence).collect(),
             calls: parts.iter().filter_map(rendered).collect::<Vec<_>>().into_iter().peekable(),
             events: between.collect::<Vec<_>>().into_iter().peekable(),
             approach: approach.ok_or("Missing move to the first path")?,
-            firmware,
+            lines: lines.collect::<Vec<_>>().into_iter().peekable(),
         };
         writer.start(&vendor, written.script.start)?;
         writer.layers(written)?;
@@ -140,7 +144,8 @@ struct Writer<'a> {
     events: Peekable<std::vec::IntoIter<(usize, usize, JobAction)>>,
     /// The event for the way to the first path.
     approach: usize,
-    firmware: Firmware,
+    /// The printer's own, in the order of the listing.
+    lines: Peekable<std::vec::IntoIter<&'a PrinterLine>>,
 }
 
 impl Writer<'_> {
@@ -149,14 +154,11 @@ impl Writer<'_> {
         self.code.end_line();
     }
 
-    fn framed(&mut self, frame: Frame, line: &str) {
-        self.code.frame_lines.push((self.code.line_count(), frame));
-        self.line(line);
-    }
-
-    /// Lines that are the same in every print.
-    fn fixed(&mut self, lines: &[&str]) {
-        lines.iter().for_each(|line| self.framed(Frame::Fixed, line));
+    /// The printer's lines for a place.
+    fn printer(&mut self, place: Place) {
+        while let Some(line) = self.lines.next_if(|line| line.place == place) {
+            self.code.framed(line.frame, &line.text);
+        }
     }
 
     /// `writeln()`: a procedure of the job ends its last line.
@@ -215,21 +217,12 @@ impl Writer<'_> {
         self.line(super::INSPECTION_ONLY);
         vendor.header(&mut self.code, None);
         self.of_job(HookKind::MachineStart)?;
-        self.fixed(&["; MACHINE_START_GCODE_END"]);
+        self.printer(Place::After(HookKind::MachineStart, 0));
         if let Some(objects) = objects {
-            objects.to_string().lines().for_each(|line| self.framed(Frame::Label, line));
+            objects.to_string().lines().for_each(|line| self.code.framed(Frame::Label, line));
         }
         self.of_job(HookKind::FilamentStart)?;
-        self.fixed(&[";VT0 H-1"]);
-        if let Some(percent) = self.firmware.exhaust_percent {
-            self.fixed(&[&super::exhaust_fan(percent)]);
-        }
-        self.fixed(&[
-            "G90",
-            "G21",
-            "M83 ; use relative distances for extrusion",
-            "M981 S1 P20000 ;open spaghetti detector",
-        ]);
+        self.printer(Place::After(HookKind::FilamentStart, 0));
         Ok(())
     }
 
@@ -259,8 +252,14 @@ impl Writer<'_> {
                     Command::Mark(Mark::Temperatures) => {
                         self.events(done, |action| matches!(action, JobAction::Temperature { .. }));
                     }
-                    Command::Mark(Mark::Recovery | Mark::Scan) => self.fixed(&[line]),
-                    Command::Label(_) => self.framed(Frame::Label, line),
+                    // One line of the mark after the other, with what pulls the filament between.
+                    Command::Mark(Mark::Recovery | Mark::Scan) => {
+                        let place = Place::After(HookKind::LayerChange, ordinal);
+                        let own = self.lines.next_if(|own| own.place == place && own.text == line);
+                        let own = own.ok_or("The printer's own lines are out of order")?;
+                        self.code.framed(own.frame, &own.text);
+                    }
+                    Command::Label(_) => self.code.framed(Frame::Label, line),
                     _ => {
                         let at = self.code.line_count();
                         let moves = of.moves();
@@ -290,10 +289,7 @@ impl Writer<'_> {
     }
 
     fn end(&mut self, written: &Written) -> Result<()> {
-        let mut commands = written.script.layers.iter().flat_map(|layer| &**layer.commands);
-        if commands.any(|command| matches!(command, Command::Mark(Mark::Recovery))) {
-            self.fixed(&["; close powerlost recovery", "M1003 S0"]);
-        }
+        self.printer(Place::Paths(written.script.layers.len()));
         let last = written.layers.last().map_or(0., |layer| layer.end.speed);
         for command in &**written.script.end {
             let mut command = *command;
@@ -302,17 +298,12 @@ impl Writer<'_> {
             }
             let frame =
                 if matches!(command, Command::Label(_)) { Frame::Label } else { Frame::Departure };
-            command.to_string().split('\n').for_each(|line| self.framed(frame, line));
+            command.to_string().split('\n').for_each(|line| self.code.framed(frame, line));
         }
-        self.fixed(&["M106 S0"]);
-        if self.firmware.auxiliary_fan_p2 {
-            self.fixed(&[super::AUXILIARY_OFF]);
+        self.printer(Place::Departure);
+        if self.lines.next().is_some() {
+            return Err("The printer's own lines are out of order".into());
         }
-        self.fixed(&[
-            "M981 S0 P20000 ; close spaghetti detector",
-            "; FEATURE: Custom",
-            "; MACHINE_END_GCODE_START",
-        ]);
         self.of_job(HookKind::FilamentEnd)?;
         self.of_job(HookKind::MachineEnd)
     }

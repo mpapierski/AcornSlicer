@@ -6,6 +6,13 @@ use slicer::{
 };
 use std::sync::atomic::AtomicBool;
 
+/// What Studio writes for the printer between the filament's procedure and the first layer.
+const BEFORE_LAYERS: &str = ";VT0 H-1\nG90\nG21\nM83 ; use relative distances for extrusion\n\
+    M981 S1 P20000 ;open spaghetti detector\n";
+/// And between the last path and the procedure for the end of the filament.
+const AFTER_LAYERS: &str = "; close powerlost recovery\nM1003 S0\nM106 S0\n\
+    M981 S0 P20000 ; close spaghetti detector\n; FEATURE: Custom\n; MACHINE_END_GCODE_START\n";
+
 fn plate() -> Plate {
     let mut p = Plate::default();
     let a = p.add("first", Mesh::cuboid([0.; 3], [8., 8., 0.6])).unwrap();
@@ -92,8 +99,9 @@ fn calls_follow_real_runs_and_their_sources_in_both_print_orders() {
         let code = &r.gcode;
         let text = code.as_str();
         assert!(code.diagnostics.is_empty(), "{:?}", code.diagnostics);
-        assert!(text.contains("; µ start\nG28\nM109 S215\nG91\nM82\n; load\nG21\nG90\nM83\n"));
-        assert!(text.ends_with("; unload\n; stop\nM84\nM73 P100 R0\n"));
+        let start = "; µ start\nG28\nM109 S215\nG91\nM82\n; MACHINE_START_GCODE_END\n; load\n";
+        assert!(text.contains(&format!("{start}{BEFORE_LAYERS}")));
+        assert!(text.ends_with(&format!("\n{AFTER_LAYERS}; unload\n; stop\nM84\nM73 P100 R0\n")));
         assert!(!text.contains("UNSCHEDULED"));
         for command in ["G28\n", "M109 S215\n", "M84\n"] {
             assert_eq!(text.matches(command).count(), 1);
@@ -199,7 +207,7 @@ fn a_procedure_before_a_layer_follows_all_of_the_last_one() {
     assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
     let text = r.gcode.as_str();
     let places = [
-        "; load", "G90\nM83\n; before 1\n", "; layer 1 of", "; photo 1", "; before 2\n",
+        "; load", "detector\n; before 1\n", "; layer 1 of", "; photo 1", "; before 2\n",
         "; layer 2 of", "; photo 2", "; before 3\n", "; layer 3 of", "; photo 3", "; unload",
     ];
     let places = places.map(|line| text.find(line));
@@ -300,7 +308,7 @@ fn inactive_edits_and_policy_switches_have_precise_cache_boundaries() {
     o.gcode = GcodeStyle::Annotated;
     let annotated = preview(&s, &p, o, spec.clone());
     assert_eq!(computed(&annotated), ["G-code"]);
-    assert!(annotated.gcode.as_str().contains("G28\n; edited\n; load\n"));
+    assert!(annotated.gcode.as_str().contains("G28\n; edited\n; MACHINE_START_GCODE_END\n; load\n"));
     spec.policy = FirmwarePolicy::Generic;
     for dialect in [Dialect::Marlin, Dialect::Klipper] {
         o.job.firmware.dialect = dialect;

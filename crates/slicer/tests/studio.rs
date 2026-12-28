@@ -336,8 +336,9 @@ fn a_layer_can_begin_with_a_procedure_before_its_first_move() {
 fn a_listing_sets_only_the_fans_of_the_printer() {
     let engine = Slicer::default();
     let plate = plate_with("shelf", include_bytes!("studio/shelf.stl"));
-    let listing = |auxiliary: bool, exhaust_percent| {
+    let listing = |routing, auxiliary: bool, exhaust_percent| {
         let plan = plan_with_templates(&engine, &plate, standard(), false, |planning| {
+            planning.routing = routing;
             planning.job.firmware.exhaust_percent = exhaust_percent;
             planning.job.firmware.auxiliary_fan_p2 = auxiliary;
             planning.job.auxiliary_fan = planning.job.auxiliary_fan.filter(|_| auxiliary);
@@ -348,14 +349,98 @@ fn a_listing_sets_only_the_fans_of_the_printer() {
         assert_eq!(checks.errors(), 0, "{:?}", checks.issues);
         r.gcode.as_str().to_owned()
     };
-    let usual = listing(true, None);
-    for lines in ["\nM106 P2 S0\n; FEATURE", "\n;VT0 H-1\nG90\n", "\nM106 S0\nM106 P2 S0\nM981 S0 "] {
-        assert!(usual.contains(lines), "{lines}");
+    for routing in [slicer::Routing::Studio, slicer::Routing::Shorter] {
+        let usual = listing(routing, true, None);
+        for lines in ["\nM106 P2 S0\n; FEATURE", "\n;VT0 H-1\nG90\n", "\nM106 S0\nM106 P2 S0\nM981 S0 "] {
+            assert!(usual.contains(lines), "{lines}");
+        }
+        let other = listing(routing, false, Some(70));
+        assert!(!other.contains("M106 P2"));
+        assert!(other.contains("\n;VT0 H-1\nM106 P3 S178\nG90\n"));
+        assert!(other.contains("\nM106 S0\nM981 S0 P20000 ;"));
     }
-    let other = listing(false, Some(70));
-    assert!(!other.contains("M106 P2"));
-    assert!(other.contains("\n;VT0 H-1\nM106 P3 S178\nG90\n"));
-    assert!(other.contains("\nM106 S0\nM981 S0 P20000 ;"));
+}
+
+/// The spaghetti detector, the power loss recovery and the scan of the first layer belong to the
+/// printer. A listing has them at the same places in any order of the paths.
+#[test]
+fn the_printers_own_lines_do_not_depend_on_the_path_order() {
+    use slicer::{Frame, Routing, Sequence};
+    let engine = Slicer::default();
+    let several = prints::plate_with_several();
+    let print = |plate: &Plate, edit: &dyn Fn(&mut Planning)| {
+        let plan = plan_with_templates(&engine, plate, standard(), false, |planning| edit(planning));
+        let r = engine.slice(plan.with_replay(), &AtomicBool::new(false)).unwrap();
+        assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
+        let checks = r.checks().unwrap();
+        assert_eq!(checks.errors(), 0, "{:?}", checks.issues);
+        r
+    };
+    // Each with the procedure before it.
+    let own = |r: &Report, frame| {
+        let mut after = None;
+        let lines = (0..r.gcode.line_count()).filter_map(|i| {
+            after = r.gcode.procedure_for_line(i).map(|line| (line.call.kind, line.call.occurrence)).or(after);
+            let line = r.gcode.line(i).unwrap().to_owned();
+            (r.gcode.frame_for_line(i) == Some(frame)).then_some((line, after?))
+        });
+        lines.collect::<Vec<_>>()
+    };
+    let is_studio = |r: &Report| r.plan.obstacle.is_none();
+
+    let studio = print(&several, &|_| {});
+    let shorter = print(&several, &|p| p.routing = Routing::Shorter);
+    assert!(is_studio(&studio) && !is_studio(&shorter));
+    let lines = own(&studio, Frame::Fixed);
+    let texts: Vec<_> = lines.iter().map(|(line, _)| line.split(" ;").next().unwrap()).collect();
+    assert_eq!(
+        texts,
+        [
+            "; MACHINE_START_GCODE_END", ";VT0 H-1", "G90", "G21", "M83", "M981 S1 P20000",
+            "; open powerlost recovery", "M1003 S1", "M976 S1 P1", "M400 P100",
+            "; close powerlost recovery", "M1003 S0", "M106 S0", "M106 P2 S0", "M981 S0 P20000",
+            "; FEATURE: Custom", "; MACHINE_END_GCODE_START",
+        ]
+    );
+    assert_eq!(own(&shorter, Frame::Fixed), lines);
+    // Paths in Studio's order pull the filament for the scan themselves.
+    const SCAN: &str = "\nM1003 S1\nG1 E-0.800 F1800\nM976 S1 P1 ; scan model before printing 2nd layer\n\
+        M400 P100\nG1 E0.800 F1800\n";
+    assert_eq!(own(&studio, Frame::Filament), []);
+    assert_eq!(shorter.gcode.as_str().matches(SCAN).count(), 1);
+
+    // One after the other, the printer looks at the first layer of each.
+    let each = print(&several, &|p| {
+        p.routing = Routing::Shorter;
+        p.sequence = Sequence::ByObject;
+    });
+    assert_eq!(each.gcode.as_str().matches(SCAN).count(), 3);
+    let recovery = |(line, _): &(String, _)| line.starts_with("M1003").then(|| line.clone());
+    let recovery: Vec<_> = own(&each, Frame::Fixed).iter().filter_map(recovery).collect();
+    assert_eq!(recovery, ["M1003 S1", "M1003 S0"].repeat(3));
+
+    // Nothing to pull, nothing to scan, and no second layer.
+    let still = print(&several, &|p| {
+        p.routing = Routing::Shorter;
+        p.machine.retraction.distance_um = 0;
+    });
+    assert_eq!((own(&still, Frame::Fixed), own(&still, Frame::Filament)), (lines, vec![]));
+    let mut low = Plate::new([256.; 2]);
+    low.add("low", Mesh::cuboid([0.; 3], [20., 20., 0.2])).unwrap();
+    for (plate, scans) in [(&several, false), (&low, true)] {
+        let of = |routing| {
+            let r = print(plate, &|p| {
+                p.routing = routing;
+                p.job.firmware.scan_first_layer = scans;
+            });
+            assert!(!r.gcode.as_str().contains("M976"));
+            assert_eq!(own(&r, Frame::Filament), []);
+            own(&r, Frame::Fixed)
+        };
+        let [studio, shorter] = [Routing::Studio, Routing::Shorter].map(of);
+        assert_eq!(studio, shorter);
+        assert_eq!(studio.iter().any(|(line, _)| line == "M1003 S1"), !scans);
+    }
 }
 
 /// Studio's cooling reads the procedures of a layer with the rest of it. One of them can keep the

@@ -3,7 +3,7 @@
 //! when the checked blocks are assembled into a publication.
 use crate::{
     Command, Curve, Dialect, FilamentMapping, Firmware, Frame, Gcode, Heater, JobAction, JobPhase, Plan,
-    HopStrategy, Position, PrintJob, ProcedureLine, ProgressUpdate, Report, Speed,
+    HopStrategy, Position, PrintJob, PrinterLine, ProcedureLine, ProgressUpdate, Report, Speed,
     procedures::{Approach, HookKind, ScheduledCall},
 };
 pub use ::gcode::{self as language, Instruction, Mode, State, Step};
@@ -63,7 +63,7 @@ enum Section {
     Hook(ScheduledCall),
     Event(usize),
     Progress(usize),
-    /// Around Studio's layers.
+    /// Around the layers.
     Frame(Frame),
     Header,
 }
@@ -775,7 +775,7 @@ type Audits = (
 type Expected = (
     Artifact<(
         Artifact<(Artifact<PrintJob>, Artifact<FilamentMapping>)>,
-        Artifact<Vec<ProgressUpdate>>,
+        Artifact<(Artifact<Vec<ProgressUpdate>>, Artifact<Vec<PrinterLine>>)>,
     )>,
     Artifact<Audits>,
 );
@@ -786,14 +786,15 @@ impl Stage for Check {
     );
     type Output = Checks;
     const NAME: &'static str = "Check moves";
-    const VERSION: u32 = 9;
+    const VERSION: u32 = 10;
     fn settings(&self) -> String {
         "Body positions, feed, filament, progress and lifecycle transitions".into()
     }
     fn run(&self, (listing, expected): &Self::Input) -> Result<Checks> {
         let (code, blocks) = &**listing;
         let (inputs, audits) = &**expected;
-        let (commands, progress) = &**inputs;
+        let (commands, around) = &**inputs;
+        let (progress, own_lines) = &**around;
         let (physical, vendor) = &**audits;
         let (material, labels) = &**physical;
         let (flow, travel) = &**material;
@@ -831,7 +832,6 @@ impl Stage for Check {
             .filter(|call| call.kind == HookKind::LayerChange)
             .map(|call| (call.occurrence, call.before_move))
             .collect();
-        let layers = changes.keys().next_back().map_or(0, |last| last + 1);
         // Layers whose procedures keep Studio from setting the auxiliary fan, and where each of
         // them begins.
         let keeps_fan = |&(at, source): &(usize, ProcedureLine)| {
@@ -841,9 +841,8 @@ impl Stage for Check {
         let keeps_fan: BTreeMap<_, _> = keeps_fan
             .filter_map(|(_, source)| changes.get_key_value(&source.call.occurrence))
             .collect();
-        let stays = self.studio.as_ref().is_some_and(|studio| !studio.departs);
-        let on_bed = usize::from(!job.body.start.is_some_and(|to| self.starts_above_bed(to)));
-        let mut frame = frame::Lines::new(layers, on_bed, stays, self.firmware);
+        let stays = self.studio.as_ref().is_none_or(|studio| !studio.departs);
+        let mut frame = frame::Lines::new(own_lines, &changes, stays);
         // Filament of lines without motion, which goes with the next command.
         let mut carried = 0;
         let mut positioned = false;
@@ -902,10 +901,11 @@ impl Stage for Check {
                 frame.after(call);
             }
             match section {
-                Section::Frame(Frame::Fixed) => {
+                Section::Frame(kind @ (Frame::Fixed | Frame::Filament)) => {
                     let complete = out.checked_commands == job.body.steps.len();
                     for at in line..line + block.samples.len() {
-                        if !frame.accepts(code.line(at).unwrap_or_default(), complete) {
+                        let text = code.line(at).unwrap_or_default();
+                        if !frame.accepts(kind, text, out.checked_moves, complete) {
                             out.note(at, Severity::Error, "Unexpected line around the layers");
                         }
                     }
@@ -1113,6 +1113,10 @@ impl Stage for Check {
                     let mut material = 0.;
                     while let Some(&command) = job.body.steps.get(out.checked_commands) {
                         out.checked_commands += 1;
+                        // Only Studio pulls the filament before the printer's own lines.
+                        if self.studio.is_none() {
+                            frame.leave();
+                        }
                         let filament = |sign: i64, nm: u64| sign * nm as i64;
                         let (delta, feed) = match command {
                             Command::Extrude {
@@ -1224,7 +1228,7 @@ impl Stage for Check {
         if out.checked_commands != job.body.steps.len() || carried != 0 {
             out.note(last, Severity::Error, "Incomplete motion body")
         }
-        if self.studio.is_some() && !frame.is_complete() {
+        if !frame.is_complete() {
             out.note(last, Severity::Error, "Missing lines around the layers");
         }
         if !shutdown || last_body.is_none() {
@@ -1361,12 +1365,16 @@ impl Plan {
             || Port::source("No progress commands", Artifact::default()),
             |plan| plan.progress.clone(),
         );
+        let own_lines = self.composition.as_ref().map_or_else(
+            || Port::source("No printer commands", Artifact::default()),
+            |plan| plan.commands.clone(),
+        );
         let check = listing
             .zip(
                 &self
                     .job
                     .zip(&self.filament.select("Linear E", |f| &f.mapping))
-                    .zip(&progress)
+                    .zip(&progress.zip(&own_lines))
                     .zip(&flow.zip(&travel_check).zip(&label_check).zip(&audit.zip(&control_check))),
             )
             .then(Check {

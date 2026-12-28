@@ -1652,6 +1652,7 @@ impl Slicer {
                             | Selection::ViewerTags
                             | Selection::Progress
                             | Selection::HookSchedule
+                            | Selection::PrinterCommands
                             | Selection::Compose
                             | Selection::Gcode
                             | Selection::Listing
@@ -3173,6 +3174,13 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
             } else {
                 "Layer changes precede travel. Time-lapse follows each completed layer."
             }));
+        }
+        Selection::PrinterCommands => {
+            let plan = r.plan.composition.as_ref().unwrap();
+            let lines = r.run.output(&plan.commands).unwrap();
+            info = info
+                .child(hint("The printer needs these around the layers, whatever the path order."))
+                .child(hint(lines.iter().map(|line| line.text.as_str()).collect::<Vec<_>>().join("\n")));
         }
         Selection::Compose => {
             let plan = r.plan.composition.as_ref().unwrap();

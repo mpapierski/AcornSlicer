@@ -100,10 +100,11 @@ fn inspect_unknowns_without_losing_source_or_discarding_checked_body() {
     );
     verified(&r);
     let checks = r.checks().unwrap();
-    assert_eq!(checks.unknowns(), 5);
-    assert_eq!(checks.issues.len(), 1);
-    let issue = &checks.issues[0];
-    assert_eq!(issue.severity, Severity::Unknown);
+    // Those of the spaghetti detector and of the power loss recovery are the printer's own.
+    assert_eq!(checks.unknowns(), 5 + 4);
+    assert_eq!(checks.issues.len(), 3);
+    assert!(checks.issues.iter().all(|issue| issue.severity == Severity::Unknown));
+    let issue = checks.issues.iter().find(|issue| issue.count == 5).unwrap();
     assert_eq!(r.gcode.line(issue.line), Some("M1002 opaque 1"));
     assert_eq!(r.procedure_source(issue.line).unwrap().call.occurrence, 0);
     assert!(r.line_state(issue.line).unwrap().delta_e.is_none());
@@ -325,7 +326,8 @@ fn auxiliary_fan_is_independent_of_motion_and_restarts_by_object() {
         .lines()
         .filter_map(|s| s.strip_prefix("M106 P2 S"))
         .collect();
-    assert_eq!(pwm, ["0", "178", "0", "178", "0"]);
+    // The printer's own line follows the paths, and then the procedure for the end.
+    assert_eq!(pwm, ["0", "178", "0", "178", "0", "0"]);
     for c in &b.cooling.controls {
         let expected = if c.run.layer.0 == 0 { 0 } else { 178 };
         for i in c.run.moves.clone() {
