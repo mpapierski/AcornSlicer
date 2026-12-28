@@ -2,49 +2,18 @@
 use profiles::{Id, OptionKey, Registry};
 use serde_json::{Value, json};
 use slicer::{OwnSpeed, Speed, SpeedOrPercent};
-use std::fs;
-use std::path::PathBuf;
 
-struct Bundle(PathBuf);
-impl Drop for Bundle {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-impl Bundle {
-    fn new() -> Self {
-        let path = std::env::temp_dir().join(format!(
-            "slicer-bundle-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        fs::create_dir(&path).unwrap();
-        fs::create_dir(path.join("Demo")).unwrap();
-        Self(path)
-    }
-    fn load(&self, docs: Vec<(&str, Value)>) -> Registry {
-        self.load_vendor("Example", docs)
-    }
-    fn load_vendor(&self, vendor: &str, docs: Vec<(&str, Value)>) -> Registry {
-        let mut manifest = json!({"name":vendor,"version":"2.3","machine_model_list":[],"machine_list":[],"process_list":[],"filament_list":[]});
-        for (i, (kind, doc)) in docs.into_iter().enumerate() {
-            let file = format!("{i}.json");
-            fs::write(self.0.join("Demo").join(&file), doc.to_string()).unwrap();
-            manifest[format!("{kind}_list")]
-                .as_array_mut()
-                .unwrap()
-                .push(json!({"name":doc["name"],"sub_path":file}));
-        }
-        fs::write(self.0.join("Demo.json"), manifest.to_string()).unwrap();
-        let mut registry = Registry::default();
-        registry.load_path(&self.0).unwrap();
-        registry
-    }
-}
+#[path = "import/bundle.rs"]
+mod bundle;
+use bundle::Bundle;
 
 fn id(name: &str) -> Id {
     Id::new("Example", name)
 }
+
+/// What Studio takes if a process leaves these open, and we do not have.
+const OPEN: [&str; 3] =
+    ["Unsupported sparse_infill_pattern · cubic", "Unsupported skirt_loops · 1", "Unsupported wall_generator · arachne"];
 
 #[test]
 fn studio_seam_gap_follows_the_nozzle_and_honours_explicit_zero() {
@@ -90,7 +59,7 @@ fn seams_have_the_four_positions_of_studio_and_its_default() {
     let r = Bundle::new().load_vendor("Bambulab", presets.clone());
     let seam = |r: &Registry, vendor, name| {
         let preset = &r.processes[&Id::new(vendor, name)];
-        assert_eq!(preset.meta.diagnostics, [""; 0], "{name}");
+        assert_eq!(preset.meta.diagnostics, OPEN, "{name}");
         preset.data.seam
     };
     for (name, position) in
@@ -99,25 +68,28 @@ fn seams_have_the_four_positions_of_studio_and_its_default() {
         assert_eq!(seam(&r, "Bambulab", name), position, "{name}");
     }
     let r = Bundle::new().load_vendor("Other", presets);
-    assert_eq!(seam(&r, "Other", "none"), Rear);
+    assert_eq!(seam(&r, "Other", "none"), Aligned);
     assert_eq!(seam(&r, "Other", "random"), Random);
 }
 
+/// Studio does not ask who made a process either.
 #[test]
-fn only_bambu_processes_print_in_the_order_of_studio() {
-    use slicer::Routing::*;
+fn processes_of_every_vendor_have_the_same_defaults() {
     let process = || vec![("process", json!({"name":"Default"}))];
+    let of = |r: &Registry, vendor| {
+        let preset = &r.processes[&Id::new(vendor, "Default")];
+        (format!("{:#?}", preset.data), preset.meta.diagnostics.clone())
+    };
+    let bambu = of(&Bundle::new().load_vendor("Bambulab", process()), "Bambulab");
     let other = Bundle::new().load(process());
-    assert_eq!(other.processes[&id("Default")].data.routing, Shorter);
-    let r = Bundle::new().load_vendor("Bambulab", process());
-    assert_eq!(r.processes[&Id::new("Bambulab", "Default")].data.routing, Studio);
+    assert_eq!(of(&other, "Example"), bambu);
+    assert_eq!(other.processes[&id("Default")].data.routing, slicer::Routing::Studio);
+    assert_eq!(bambu.1, OPEN);
 }
 
 #[test]
-fn studio_loop_direction_follows_the_process_and_preserves_a_native_default() {
+fn studio_loop_direction_follows_the_process() {
     use slicer::LoopDirection::*;
-    let native = Bundle::new().load(vec![("process", json!({"name":"Default"}))]);
-    assert_eq!(native.processes[&id("Default")].data.loop_direction, Source);
     let r = Bundle::new().load_vendor(
         "Bambulab",
         vec![
@@ -153,7 +125,7 @@ fn other_bundles_distinguish_absolute_gaps_from_percentages() {
         ("process", json!({"name":"Relative","seam_gap":"10%"})),
     ]);
     let gap = |name| r.processes[&id(name)].data.seam_gap;
-    assert_eq!(gap("Default").resolve_um(400).unwrap(), 0);
+    assert_eq!(gap("Default").resolve_um(400).unwrap(), 60);
     assert_eq!(gap("Fixed").resolve_um(600).unwrap(), 75);
     assert_eq!(gap("Relative").resolve_um(600).unwrap(), 60);
 }
@@ -293,7 +265,7 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(&*a.origins[&OptionKey::InfillOverlap], "Foundation");
     let mut edited = job.clone();
     edited.overrides.routing = Some(slicer::Routing::Scanlines);
-    edited.overrides.bead_shape = Some(slicer::BeadShape::Rounded);
+    edited.overrides.bead_shape = Some(slicer::BeadShape::Rectangular);
     let mut opts = a.options;
     opts.planning.seam_placement_away_from_overhangs = false;
     edited.overrides.capture(OptionKey::SeamsAvoidOverhangs, &opts);
@@ -311,7 +283,7 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(resolved.options.planning.seam, slicer::Seam::Rear);
     assert_eq!(&*resolved.origins[&OptionKey::WallSeam], "Job override");
     assert_eq!(resolved.options.planning.routing, slicer::Routing::Scanlines);
-    assert_eq!(resolved.inherited.planning.routing, slicer::Routing::Shorter);
+    assert_eq!(resolved.inherited.planning.routing, slicer::Routing::Studio);
     assert!(!resolved.options.planning.seam_placement_away_from_overhangs);
     assert!(resolved.inherited.planning.seam_placement_away_from_overhangs);
     assert_eq!(resolved.options.planning.seam_gap_um, 0);
@@ -323,10 +295,10 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(resolved.options.planning.widths.inner_um, 450);
     assert_eq!(resolved.inherited.planning.widths.base_um, 450);
     assert_eq!(&*resolved.origins[&OptionKey::LineWidth], "Job override");
-    assert_eq!(resolved.options.planning.bead_shape, slicer::BeadShape::Rounded);
+    assert_eq!(resolved.options.planning.bead_shape, slicer::BeadShape::Rectangular);
     assert_eq!(
         resolved.inherited.planning.bead_shape,
-        slicer::BeadShape::Rectangular
+        slicer::BeadShape::Rounded
     );
     assert_eq!(resolved.options.planning.infill_overlap_percent, 0);
     assert_eq!(resolved.options.planning.elephant_foot_um, 150);
@@ -360,7 +332,7 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(speed.wall_mm_s, Speed::new(100));
     assert_eq!(speed.bridge_mm_s, Speed::new(32));
     let bridges = a.options.planning.bridges;
-    assert!(!bridges.enabled && bridges.thick_external);
+    assert!(bridges.enabled && bridges.thick_external);
     assert_eq!(bridges.angle_degrees, 135);
     assert_eq!(bridges.flow_permille, 860);
     assert_eq!(bridges.nozzle_um, 400);
@@ -415,11 +387,11 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert!(!partial.options.planning.detect_narrow_internal_solid_infill);
     assert!(!partial.options.planning.detect_floating_vertical_shell);
     let mut bridged = job.clone();
-    bridged.overrides.bridges = Some(true);
+    bridged.overrides.bridges = Some(false);
     OptionKey::BridgeFlow.set(&mut overrides, 1.15);
     bridged.overrides.capture(OptionKey::BridgeFlow, &overrides);
     let active = r.resolve(&bridged).unwrap();
-    assert!(active.options.planning.bridges.enabled);
+    assert!(active.inherited.planning.bridges.enabled && !active.options.planning.bridges.enabled);
     assert_eq!(active.options.planning.bridges.flow_permille, 1150);
     assert_eq!(active.inherited.planning.bridges.flow_permille, 860);
     assert_eq!(speed.inner_wall_mm_s, OwnSpeed::At(Speed::new(150)));
@@ -919,13 +891,18 @@ fn material_can_replace_process_overhangs_before_job_overrides() {
     assert_eq!(&*b.origins[&OptionKey::OverhangHalf], "Job override");
 }
 
-/// A printer, a process and a material of Bambu Lab with these settings.
+/// A printer, a process and a material of Bambu Lab with these settings. The process also has what
+/// all of Bambu Lab's have.
 fn studio(machine: Value, process: Value, filament: Value) -> (Registry, profiles::Resolved) {
     let mut printer = json!({"name":"Printer","printable_area":["0x0","250x0","250x210","0x210"],
         "nozzle_diameter":"0.4","printable_height":200});
     let mut docs = [("process", process), ("filament", filament)];
     for (kind, doc) in &mut docs {
         doc["name"] = json!(*kind);
+    }
+    let usual = [("wall_generator", "classic"), ("sparse_infill_pattern", "zig-zag"), ("skirt_loops", "0")];
+    for (key, value) in usual {
+        docs[0].1.as_object_mut().unwrap().entry(key).or_insert(json!(value));
     }
     printer.as_object_mut().unwrap().extend(machine.as_object().unwrap().clone());
     let docs = std::iter::once(("machine", printer)).chain(docs).collect();
@@ -973,7 +950,8 @@ fn zeros_keep_their_meaning_in_studio() {
     assert_eq!(p.hop.below_um, Some(180_000));
     assert_eq!(p.machine.retraction.deretract_mm_s, None, "as fast as the retraction");
     let speed = p.machine.speed;
-    assert_eq!([speed.inner_wall_mm_s, speed.top_mm_s], [OwnSpeed::Shared; 2], "no such key");
+    let open = [60, 100].map(|mm_s| OwnSpeed::At(Speed::new(mm_s)));
+    assert_eq!([speed.inner_wall_mm_s, speed.top_mm_s], open, "Studio's defaults");
     assert_eq!(&*a.origins[&OptionKey::DeretractSpeed], "filament");
 }
 
@@ -1191,7 +1169,8 @@ fn printers_of_others_have_diagnostics_of_their_own() {
     let printer = json!({"name":"Printer","printable_area":["0x0","250x0","250x210","0x210"],
         "nozzle_diameter":"0.4","printable_height":200,"gcode_flavor":"marlin2"});
     let process = json!({"name":"Process","default_jerk":"9","wall_generator":"arachne",
-        "enable_arc_fitting":"0","accel_to_decel_enable":"1","exclude_object":"1"});
+        "sparse_infill_pattern":"grid","skirt_loops":"0","enable_arc_fitting":"0",
+        "accel_to_decel_enable":"1","exclude_object":"1"});
     let filament = json!({"name":"Filament","enable_pressure_advance":["1"],"pressure_advance":["0.02"],
         "compatible_printers_condition":"nozzle_diameter[0]==0.4"});
     let r = Bundle::new().load(vec![("machine", printer), ("process", process), ("filament", filament)]);
@@ -1199,13 +1178,14 @@ fn printers_of_others_have_diagnostics_of_their_own() {
         "Unsupported accel_to_decel_enable · 1",
         "Unsupported default_jerk · 9",
         "Unsupported exclude_object · 1",
+        "Unsupported wall_generator · arachne",
         "Unsupported enable_pressure_advance · 1",
     ];
     let condition = "Unevaluated condition · compatible_printers_condition";
-    assert_eq!(diagnostics(&r), [&settings[..3], &[condition], &settings[3..]].concat());
+    assert_eq!(diagnostics(&r), [&settings[..4], &[condition], &settings[4..]].concat());
     // The condition is about the printers, and not about what they print.
     let material = &r.materials.values().next().unwrap().meta;
-    assert_eq!(material.differences().collect::<Vec<_>>(), settings[3..]);
+    assert_eq!(material.differences().collect::<Vec<_>>(), settings[4..]);
 }
 
 /// The arranger has to know how far the print head reaches if objects are printed one by one.

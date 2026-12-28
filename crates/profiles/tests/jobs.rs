@@ -26,6 +26,44 @@ fn computed(r: &Report) -> BTreeSet<&'static str> {
         .map(|e| e.node.name)
         .collect()
 }
+/// The options of our first printer: ours, and what Studio has for settings that a preset leaves open.
+fn defaults() -> PrintOptions {
+    use slicer::*;
+    let mut o = PrintOptions::default();
+    let p = &mut o.planning;
+    p.routing = Routing::Studio;
+    p.plane_side = mesh::PlaneSide::Below;
+    p.section_xy = SectionXY::Centered;
+    p.section_z = SectionZ::Centered;
+    p.min_layer_um = 50;
+    p.slice_closing_radius_um = 49;
+    p.bridges.enabled = true;
+    p.classic = Some(ClassicSettings { top_one_wall: TopOneWall::All, ..Default::default() });
+    p.surfaces = Some(SurfaceSettings {
+        minimum_sparse_area_milli_mm2: 15_000,
+        top_pattern: TopPattern::Rectilinear,
+        monotonic_bottom: false,
+        monotonic_sub_top: true,
+    });
+    p.vertical_shell = VerticalShell::Enabled;
+    p.detect_narrow_internal_solid_infill = true;
+    p.detect_floating_vertical_shell = true;
+    p.bead_shape = BeadShape::Rounded;
+    p.infill_overlap_percent = 15;
+    p.brim.auto = true;
+    p.brim.support_mm_s = Speed::new(80);
+    p.wall_resolution.max_deviation_um = 10;
+    p.curves = Curves::Lines;
+    p.seam = Seam::Aligned;
+    p.seam_gap_um = 60;
+    p.loop_direction = LoopDirection::CounterClockwise;
+    p.raft_gap_nm = 100_000;
+    let speed = &mut p.machine.speed;
+    speed.small_loop = SpeedOrPercent::percent(50);
+    speed.vertical_shell = SpeedOrPercent::percent(80);
+    speed.smooth_coefficient_milli = 80_000;
+    o
+}
 fn plate() -> Plate {
     let mut p = Plate::default();
     p.add("block", Mesh::cuboid([0.; 3], [12., 12., 3.])).unwrap();
@@ -39,7 +77,7 @@ fn native_overrides_round_trip_and_cache_by_value() {
     let mut p = plate();
     let s = Slicer::default();
     let offset = p.objects()[0].offset;
-    assert_eq!(r.resolve(&job).unwrap().options, PrintOptions::default());
+    assert_eq!(r.resolve(&job).unwrap().options, defaults());
     let first = preview(&s, &r, &job, &mut p);
     let alias = r.materials[&job.materials[0]].clone();
 
@@ -60,7 +98,7 @@ fn native_overrides_round_trip_and_cache_by_value() {
         first.machine.print.fingerprint(),
         petg.machine.print.fingerprint()
     );
-    assert!(computed(&petg).contains("Speed"));
+    assert!(computed(&petg).contains("Path speeds"));
     let mut options = r.resolve(&job).unwrap().options;
     options.strength.walls = 4;
     job.overrides.capture(OptionKey::Walls, &options);
@@ -182,28 +220,25 @@ fn switch_printers(r: &Registry, x: Job, a: &Id, b: &Id) {
 fn role_widths_are_scoped_to_their_layer_and_projected_into_moves() {
     let r = Registry::native();
     let mut job = r.initial_job();
-    let mut options = PrintOptions::default();
+    let mut options = defaults();
     let mut p = plate();
     let s = Slicer::default();
     preview(&s, &r, &job, &mut p);
     options.planning.widths.first_um = Some(500);
     job.overrides.capture(OptionKey::FirstWidth, &options);
+    let walls = |r: &Report, layer| {
+        let stage = r.plan.branches[0].studio_stages.iter().find(|s| s.name == "Classic walls").unwrap();
+        (r.run.stats(stage).computed, r.run.event(stage, Some(LayerId(layer))).unwrap().action)
+    };
     let first = preview(&s, &r, &job, &mut p);
-    let b = &first.plan.branches[0];
-    assert_eq!(first.run.stats(&b.perimeters.node).computed, 1);
-    assert_eq!(
-        first.layer_event(&b.perimeters, LayerId(1)).unwrap().action,
-        Action::Reused
-    );
+    assert_eq!(walls(&first, 0), (1, Action::Computed));
+    assert_eq!(walls(&first, 1), (1, Action::Reused));
     options.planning.widths.outer_um = 420;
     job.overrides.capture(OptionKey::OuterWidth, &options);
     let outer = preview(&s, &r, &job, &mut p);
-    let b = &outer.plan.branches[0];
-    assert_eq!(
-        outer.layer_event(&b.perimeters, LayerId(0)).unwrap().action,
-        Action::Reused
-    );
-    assert_eq!(outer.run.stats(&b.regions.node).computed, 0);
+    assert_eq!(walls(&outer, 0).1, Action::Reused);
+    assert_eq!(walls(&outer, 1).1, Action::Computed);
+    assert_eq!(outer.run.stats(&outer.plan.branches[0].regions.node).computed, 0);
     for m in &outer.machine.print.moves {
         if let slicer::MoveKind::Wall { depth } = m.kind {
             assert_eq!(
@@ -237,7 +272,8 @@ fn changing_only_tool_reach_validates_the_same_paths() {
         [102_000, 120_000],
     ]);
     let second = preview(&s, &r, &job, &mut p);
-    assert_eq!(computed(&second), BTreeSet::from(["Validation"]));
+    // Brims keep away from the excluded area, too.
+    assert_eq!(computed(&second), BTreeSet::from(["Brims", "Validation"]));
     for kind in [WarningKind::ExcludedArea, WarningKind::OutsideToolReach] {
         assert!(
             second
@@ -253,10 +289,7 @@ fn changing_only_tool_reach_validates_the_same_paths() {
 #[test]
 fn local_registry_keeps_native_defaults_and_resolves_imported_jobs() {
     let r = Registry::local();
-    assert_eq!(
-        r.resolve(&r.initial_job()).unwrap().options,
-        PrintOptions::default()
-    );
+    assert_eq!(r.resolve(&r.initial_job()).unwrap().options, defaults());
     let errors: Vec<_> = r
         .printers
         .keys()

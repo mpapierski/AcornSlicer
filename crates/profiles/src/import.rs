@@ -198,6 +198,25 @@ impl Registry {
     }
 }
 
+/// Other names that `PrintConfigDef::handle_legacy()` knows. OrcaSlicer still has some of them.
+const RENAMED: [(&str, &str); 6] = [
+    ("bottom_solid_infill_flow_ratio", "initial_layer_flow_ratio"),
+    ("bridge_fan_speed", "overhang_fan_speed"),
+    ("cooling", "slow_down_for_layer_cooling"),
+    ("infill_anchor", "sparse_infill_anchor"),
+    ("infill_anchor_max", "sparse_infill_anchor_max"),
+    ("wall_infill_order", "wall_sequence"),
+];
+
+/// Settings that it leaves at their defaults if an old preset has a percentage.
+const NO_PERCENTAGES: [&str; 5] = [
+    "initial_layer_print_height",
+    "initial_layer_speed",
+    "internal_solid_infill_speed",
+    "outer_wall_speed",
+    "top_surface_speed",
+];
+
 struct Reader<'a> {
     vendor: &'a str,
     fields: Fields<'a>,
@@ -206,7 +225,18 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn new(vendor: &'a str, version: Arc<str>, fields: Fields<'a>) -> Self {
+    fn new(vendor: &'a str, version: Arc<str>, mut fields: Fields<'a>) -> Self {
+        for (old, new) in RENAMED {
+            if let Some(value) = fields.remove(old) {
+                fields.entry(new).or_insert(value);
+            }
+        }
+        for key in NO_PERCENTAGES {
+            let percentage = |(_, value): &(_, &Value)| strings(value).iter().any(|s| s.contains('%'));
+            if fields.get(key).is_some_and(percentage) {
+                fields.remove(key);
+            }
+        }
         let mut r = Self {
             vendor,
             fields,

@@ -1,6 +1,7 @@
 use super::*;
 use crate::SeamGap;
 use OptionKey::*;
+use std::sync::LazyLock;
 
 fn xy(s: &str) -> Result<[i64; 2], String> {
     let bad = || format!("Invalid XY coordinate {s}");
@@ -126,22 +127,74 @@ const UNPORTED: [(&str, &str); 72] = [
     ("z_direction_outwall_speed_continuous", "0"),
 ];
 
+/// The same for settings that only OrcaSlicer has.
+const UNPORTED_ORCA: [(&str, &str); 8] = [
+    ("bridge_density", "100"),
+    ("extra_perimeters_on_overhangs", "0"),
+    ("hole_to_polyhole", "0"),
+    ("internal_bridge_density", "100"),
+    ("internal_bridge_flow", "1"),
+    ("overhang_reverse", "0"),
+    ("staggered_inner_seams", "0"),
+    ("wall_direction", "auto"),
+];
+
+/// What Studio takes for settings that a process leaves open, from its PrintConfig.cpp, where
+/// `ProcessProfile::default()` has something of ours. The last three have no port. Widths are not
+/// here, since they go by `line_width`, as in OrcaSlicer.
+static OPEN: LazyLock<Vec<(&str, Value)>> = LazyLock::new(|| {
+    let numbers = [
+        ("bridge_speed", "25"),
+        ("default_acceleration", "500"),
+        ("gap_infill_speed", "30"),
+        ("initial_layer_acceleration", "300"),
+        ("initial_layer_infill_speed", "60"),
+        ("initial_layer_print_height", "0.2"),
+        ("initial_layer_speed", "30"),
+        ("initial_layer_travel_acceleration", "500"),
+        ("inner_wall_acceleration", "0"),
+        ("inner_wall_speed", "60"),
+        ("internal_solid_infill_speed", "100"),
+        ("outer_wall_acceleration", "500"),
+        ("outer_wall_speed", "60"),
+        ("overhang_totally_speed", "10"),
+        ("sparse_infill_density", "20%"),
+        ("sparse_infill_speed", "100"),
+        ("top_shell_layers", "4"),
+        ("top_shell_thickness", "0.6"),
+        ("top_surface_acceleration", "500"),
+        ("top_surface_speed", "100"),
+        ("travel_acceleration", "500"),
+        ("travel_short_distance_acceleration", "250"),
+        ("travel_speed", "120"),
+    ];
+    let others = [("skirt_loops", "1"), ("sparse_infill_pattern", "cubic"), ("wall_generator", "arachne")];
+    numbers.into_iter().chain(others).map(|(key, value)| (key, value.into())).collect()
+});
+
 impl Reader<'_> {
     /// Name the settings that Studio would print with and we do not.
     fn unported(&mut self, index: usize) {
         let bambu = self.vendor == "Bambulab";
         let matters = |key| match key {
-            // Listings for other printers have our own walls, for any Marlin.
-            "gcode_flavor" | "printer_structure" | "wall_generator" => bambu,
+            // Other printers have a dialect of their own.
+            "gcode_flavor" => bambu,
             // Studio reads these only for them.
             "accel_to_decel_enable" | "default_jerk" | "enable_pressure_advance" | "exclude_object" => !bambu,
             _ => true,
         };
-        for (key, neutral) in UNPORTED.into_iter().filter(|(key, _)| matters(key)) {
+        let known = UNPORTED.into_iter().chain(UNPORTED_ORCA);
+        for (key, neutral) in known.filter(|(key, _)| matters(key)) {
             let Some(value) = self.raw(key, index) else { continue };
             let plain = match value.trim_end_matches('%') {
                 "true" => "1",
                 "false" | "Traditional" => "0",
+                // Only that of a bed slinger changes the listing.
+                "undefine" | "hbot" | "delta" if key == "printer_structure" => neutral,
+                // Old presets also say where infill goes, which `is_infill_first` decides now.
+                order if key == "wall_sequence" => {
+                    order.trim_start_matches("infill/").trim_end_matches("/infill")
+                }
                 plain => plain,
             };
             let same = match (plain.parse::<f64>(), neutral.parse::<f64>()) {
@@ -155,7 +208,7 @@ impl Reader<'_> {
         // Below these Studio turns fuzzy skin off for good, and then simplifies all walls more.
         for (key, least) in [("fuzzy_skin_point_distance", 0.01), ("fuzzy_skin_thickness", 0.001)] {
             let small = |value: &String| value.parse::<f64>().is_ok_and(|value| value < least);
-            if let Some(value) = self.raw(key, index).filter(|value| bambu && small(value)) {
+            if let Some(value) = self.raw(key, index).filter(small) {
                 self.note(format!("Unsupported {key} · {value}"));
             }
         }
@@ -218,9 +271,9 @@ impl Reader<'_> {
         if before_percent.is_some_and(|n| n > 100) {
             return Err("Retraction before wipe exceeds 100%".into());
         }
-        // Studio's default is 0, too.
-        let unlimited = filament || self.vendor != "Bambulab";
-        let below_um = self.number(below, i, 1000.)?.or((!unlimited).then_some(0));
+        // Studio's defaults for a printer.
+        let below_um = self.number(below, i, 1000.)?.or((!filament).then_some(0));
+        let strategy = strategy.or((!filament).then_some(Spiral));
         Ok(TransferDefaults {
             strategy,
             hop_um: self.number(hop, i, 1000.)?,
@@ -705,7 +758,7 @@ impl Reader<'_> {
         } else {
             "enable_overhang_speed"
         };
-        let enabled = self.sourced_flag(switch, i).is_some_and(|s| s.value);
+        let enabled = self.sourced_flag(switch, i).is_none_or(|s| s.value);
         let mut read = |field, process_key, material_key| -> Result<Option<Speed>, String> {
             let key = if filament { material_key } else { process_key };
             self.origin(field, key);
@@ -720,7 +773,7 @@ impl Reader<'_> {
             return Err("Expected positive bridge speed".into());
         }
         let open_keys = ["overhang_totally_speed", "filament_overhang_totally_speed"];
-        let unsupported = read(OverhangWallSpeed, open_keys[0], open_keys[1])?;
+        let unsupported = read(OverhangWallSpeed, open_keys[0], open_keys[1])?.or(Some(Speed::new(10)));
         let bands_mm_s = [
             read(
                 OverhangQuarter,
@@ -750,7 +803,6 @@ impl Reader<'_> {
 
     fn speeds(&mut self, i: usize) -> Result<ProcessSpeeds, String> {
         let d = ProcessSpeeds::default();
-        let bambu = self.vendor == "Bambulab";
         let default_acceleration = self.nonnegative("default_acceleration", i);
         let initial_layer_acceleration = self.nonnegative("initial_layer_acceleration", i);
         let outer_wall_acceleration = self.nonnegative("outer_wall_acceleration", i);
@@ -767,7 +819,6 @@ impl Reader<'_> {
             self.rounded(sparse_key, i)?.unwrap_or(0)
         };
         let vertical_shell = match self.speed_or_percent("vertical_shell_speed", i)? {
-            None if bambu => SpeedOrPercent::percent(80),
             None => d.vertical_shell,
             Some(SpeedOrPercent::Percent(0) | SpeedOrPercent::Absolute(Speed::ZERO)) => {
                 return Err("Expected positive vertical_shell_speed".into());
@@ -794,9 +845,7 @@ impl Reader<'_> {
             },
             sparse_percent,
             inner_wall_mm_s: self.own_speed("inner_wall_speed", i)?,
-            small_loop: self
-                .speed_or_percent("small_perimeter_speed", i)?
-                .unwrap_or(SpeedOrPercent::percent(50)),
+            small_loop: self.speed_or_percent("small_perimeter_speed", i)?.unwrap_or(d.small_loop),
             small_loop_um: self.number("small_perimeter_threshold", i, 1000.)?.unwrap_or(0),
             first_layer_mm_s: self.speed("initial_layer_speed", i)?.filter(|&v| v != Speed::ZERO),
             first_fill_mm_s: self
@@ -806,9 +855,8 @@ impl Reader<'_> {
             overhang: self.overhang(i, false)?,
             skin_mm_s: self.positive_speed("internal_solid_infill_speed", i, d.skin_mm_s)?,
             top_mm_s: self.own_speed("top_surface_speed", i)?,
-            smooth_coefficient_milli: if self.flag("smooth_speed_discontinuity_area").unwrap_or(bambu) {
-                let default = if bambu { 80_000 } else { 0 };
-                self.number("smooth_coefficient", 0, 1000.)?.unwrap_or(default)
+            smooth_coefficient_milli: if self.flag("smooth_speed_discontinuity_area").unwrap_or(true) {
+                self.number("smooth_coefficient", 0, 1000.)?.unwrap_or(d.smooth_coefficient_milli)
             } else {
                 0
             },
@@ -823,16 +871,10 @@ impl Reader<'_> {
     fn seam_gap(&mut self) -> Result<SeamGap, String> {
         // Studio v02.09.02.62, PrintConfig.cpp (coPercent). The BBL
         // process bundle omits this field even when Studio applies 15%.
-        let studio = self.vendor == "Bambulab";
         let raw = self.text("seam_gap", 0);
         let Some(value) = raw.as_deref().filter(|v| !matches!(*v, "" | "nil")) else {
-            let source = if studio { "Studio default · 15% of nozzle" } else { "Slicer default" };
-            self.meta.origins.insert(OptionKey::SeamGap, source.into());
-            return Ok(if studio {
-                SeamGap::NozzlePercent(15.)
-            } else {
-                SeamGap::None
-            });
+            self.meta.origins.insert(OptionKey::SeamGap, "Studio default · 15% of nozzle".into());
+            return Ok(SeamGap::NozzlePercent(15.));
         };
         self.origin(OptionKey::SeamGap, "seam_gap");
         let percent = value.strip_suffix('%');
@@ -842,7 +884,8 @@ impl Reader<'_> {
             .ok()
             .filter(|v| v.is_finite() && *v >= 0.)
             .ok_or_else(|| format!("Invalid seam_gap · {value}"))?;
-        if studio || percent.is_some() {
+        // OrcaSlicer also has millimetres.
+        if self.vendor == "Bambulab" || percent.is_some() {
             Ok(SeamGap::NozzlePercent(number))
         } else {
             Ok(SeamGap::FixedUm(self.number("seam_gap", 0, 1000.)?.unwrap_or(0)))
@@ -850,6 +893,9 @@ impl Reader<'_> {
     }
 
     pub(super) fn process(&mut self) -> Result<ProcessProfile, String> {
+        for (key, value) in OPEN.iter() {
+            self.fields.entry(key).or_insert(("Studio default", value));
+        }
         for (field, key) in [
             (LayerHeight, "layer_height"),
             (FirstLayerHeight, "initial_layer_print_height"),
@@ -964,33 +1010,16 @@ impl Reader<'_> {
                 slicer::Sequence::ByLayer
             }
         };
-        if self.vendor == "Bambulab" {
-            p.bridges.enabled = true;
-            // Studio v02.09.02.62, TriangleMeshSlicer.cpp:195–225,
-            // 503–510. Only top edges contribute on an exact tie after
-            // centering the mesh and placing it back on the plate.
-            p.section_xy = slicer::SectionXY::Centered;
-            p.section_z = slicer::SectionZ::Centered;
-            p.plane_side = mesh::PlaneSide::Below;
-            p.bead_shape = slicer::BeadShape::Rounded;
-            p.routing = slicer::Routing::Studio;
-        }
-        // Studio supplies this default in the resolved listing even
-        // when the process JSON omits the switch.
-        let default = if self.vendor == "Bambulab" {
-            slicer::VerticalShell::Enabled
-        } else {
-            slicer::VerticalShell::Disabled
-        };
         p.vertical_shell = match self.text("ensure_vertical_shell_thickness", 0).as_deref() {
-            Some("enabled" | "1" | "true") => slicer::VerticalShell::Enabled,
+            // The second words are OrcaSlicer's.
+            Some("enabled" | "1" | "true" | "ensure_all") => slicer::VerticalShell::Enabled,
             // Before there were three choices, off was what is partial now.
             Some("partial" | "0" | "false") => slicer::VerticalShell::Partial,
-            Some("disabled") => slicer::VerticalShell::Disabled,
-            None => default,
+            Some("disabled" | "none") => slicer::VerticalShell::Disabled,
+            None => p.vertical_shell,
             Some(mode) => {
                 self.note(format!("Unsupported ensure_vertical_shell_thickness · {mode}"));
-                default
+                p.vertical_shell
             }
         };
         p.top_shell_thickness_um = self
@@ -999,15 +1028,14 @@ impl Reader<'_> {
         p.bottom_shell_thickness_um = self
             .number("bottom_shell_thickness", 0, 1000.)?
             .unwrap_or_default();
-        let studio = self.vendor == "Bambulab";
         let mut switch = |key, fallback| match self.text(key, 0).as_deref() {
             Some("1" | "true") => Ok(true),
             Some("0" | "false") => Ok(false),
             None => Ok(fallback),
             Some(s) => Err(format!("Invalid {key} · {s}")),
         };
-        p.detect_narrow_internal_solid_infill = switch("detect_narrow_internal_solid_infill", studio)?;
-        p.detect_floating_vertical_shell = switch("detect_floating_vertical_shell", studio)?;
+        p.detect_narrow_internal_solid_infill = switch("detect_narrow_internal_solid_infill", true)?;
+        p.detect_floating_vertical_shell = switch("detect_floating_vertical_shell", true)?;
         p.seam_placement_away_from_overhangs = switch("seam_placement_away_from_overhangs", false)?;
         let thin = switch("detect_thin_wall", false)?;
         let first = switch("only_one_wall_first_layer", false)?;
@@ -1018,8 +1046,7 @@ impl Reader<'_> {
         p.loop_direction = match self.text("print_in_clockwise", 0).as_deref() {
             Some("1" | "true") => slicer::LoopDirection::Clockwise,
             Some("0" | "false") => slicer::LoopDirection::CounterClockwise,
-            None if studio => slicer::LoopDirection::CounterClockwise,
-            None => slicer::LoopDirection::Source,
+            None => p.loop_direction,
             Some(s) => return Err(format!("Invalid print_in_clockwise · {s}")),
         };
         let minimum = self.number("minimum_sparse_infill_area", 0, 1000.)?;
@@ -1040,46 +1067,43 @@ impl Reader<'_> {
         let monotonic_sub_top = if self.fields.contains_key("sub_top_surface_pattern") {
             self.pattern("sub_top_surface_pattern", monotonic).unwrap_or(false)
         } else {
-            studio
+            true
         };
-        let patterned = top_pattern != slicer::TopPattern::Rectilinear;
-        if studio || minimum.is_some() || patterned || monotonic_bottom || monotonic_sub_top {
-            p.surfaces = Some(slicer::SurfaceSettings {
-                minimum_sparse_area_milli_mm2: minimum.unwrap_or(15_000),
-                top_pattern,
-                monotonic_bottom,
-                monotonic_sub_top,
-            });
+        p.surfaces = Some(slicer::SurfaceSettings {
+            minimum_sparse_area_milli_mm2: minimum.unwrap_or(15_000),
+            top_pattern,
+            monotonic_bottom,
+            monotonic_sub_top,
+        });
+        let top_one_wall = match self.text("top_one_wall_type", 0).as_deref() {
+            Some("not apply") => slicer::TopOneWall::Off,
+            Some("topmost") => slicer::TopOneWall::Topmost,
+            Some("all top") => slicer::TopOneWall::All,
+            // OrcaSlicer's switch. Studio ignores it, and all of its own presets have it on.
+            None if self.flag("only_one_wall_top") == Some(false) => slicer::TopOneWall::Off,
+            None => slicer::TopOneWall::All,
+            Some(other) => return Err(format!("Invalid top_one_wall_type · {other}")),
+        };
+        let threshold = self.number("top_area_threshold", 0, 1.)?.unwrap_or(200);
+        if threshold > 500 {
+            return Err("Top area threshold exceeds 500%".into());
         }
-        let generator = self.text("wall_generator", 0);
-        if matches!(generator.as_deref(), Some("classic")) || (studio && generator.is_none()) {
-            let top_one_wall = match self.text("top_one_wall_type", 0).as_deref() {
-                Some("not apply") => slicer::TopOneWall::Off,
-                Some("topmost") => slicer::TopOneWall::Topmost,
-                Some("all top") => slicer::TopOneWall::All,
-                None if studio => slicer::TopOneWall::All,
-                None => slicer::TopOneWall::Off,
-                Some(other) => return Err(format!("Invalid top_one_wall_type · {other}")),
-            };
-            let threshold = self.number("top_area_threshold", 0, 1.)?.unwrap_or(200);
-            if threshold > 500 {
-                return Err("Top area threshold exceeds 500%".into());
-            }
-            p.classic = Some(slicer::ClassicSettings {
-                top_one_wall,
-                top_area_threshold_percent: threshold as u16,
-                only_one_wall_first_layer: first,
-                detect_thin_wall: thin,
-                detect_overhang_wall: self.flag("detect_overhang_wall").unwrap_or(studio),
-                filter_out_gap_fill_um: self.number("filter_out_gap_fill", 0, 1000.)?.unwrap_or(0),
-            });
-        }
+        // The only walls that we have. `unported()` names others.
+        p.classic = Some(slicer::ClassicSettings {
+            top_one_wall,
+            top_area_threshold_percent: threshold as u16,
+            only_one_wall_first_layer: first,
+            detect_thin_wall: thin,
+            detect_overhang_wall: self.flag("detect_overhang_wall").unwrap_or(true),
+            filter_out_gap_fill_um: self.number("filter_out_gap_fill", 0, 1000.)?.unwrap_or(0),
+        });
         p.infill_retraction = match self.text("reduce_infill_retraction_mode", 0).as_deref() {
             Some("Auto") => InfillRetraction::Auto,
             Some("Enabled") => InfillRetraction::Enabled,
             Some("Disabled") => InfillRetraction::Disabled,
-            None if self.flag("reduce_infill_retraction") == Some(true) => InfillRetraction::Enabled,
-            None => InfillRetraction::Disabled,
+            // The switch before there were three choices. Studio takes its default if it is on.
+            None if self.flag("reduce_infill_retraction") == Some(false) => InfillRetraction::Disabled,
+            None => p.infill_retraction,
             Some(mode) => {
                 self.note(format!("Unsupported reduce_infill_retraction_mode · {mode}"));
                 InfillRetraction::Disabled
@@ -1094,7 +1118,9 @@ impl Reader<'_> {
                     .ok()
                     .filter(|v| *v <= 100)
                     .ok_or_else(|| format!("Invalid infill_wall_overlap · {raw}"))?;
-            } else if raw != "0" {
+            } else if raw == "0" {
+                p.infill_overlap_percent = 0;
+            } else {
                 self.used.remove("infill_wall_overlap");
                 self.note(format!("Unsupported infill_wall_overlap · {raw}"));
                 self.meta.origins.insert(InfillOverlap, "Slicer default".into());
@@ -1111,18 +1137,17 @@ impl Reader<'_> {
         p.brim.auto = match self.text("brim_type", 0).as_deref() {
             Some("auto_brim") => true,
             Some("no_brim") => false,
-            None => studio,
+            None => p.brim.auto,
             Some(kind) => {
                 self.note(format!("Unsupported brim_type · {kind}"));
                 false
             }
         };
-        let supports = if studio { Speed::new(80) } else { Speed::ZERO };
-        p.brim.support_mm_s = self.speed("support_speed", 0)?.unwrap_or(supports);
+        p.brim.support_mm_s = self.speed("support_speed", 0)?.unwrap_or(p.brim.support_mm_s);
         // Studio has no gap to a raft either if there is none to supports. It takes any number.
         let mut distance = |key| self.optional_setting(key, 0, |mm: &f64| mm.is_finite()).map(|mm| mm.value);
         let soluble = distance("support_top_z_distance") == Some(0.);
-        let gap = distance("raft_contact_distance").unwrap_or(if studio { 0.1 } else { 0. });
+        let gap = distance("raft_contact_distance").unwrap_or(0.1);
         let free = self.flag("independent_support_layer_height").unwrap_or(true);
         p.raft_gap_nm = match (gap.max(0.) * 1e6).round() as i32 {
             _ if soluble => 0,
@@ -1131,11 +1156,11 @@ impl Reader<'_> {
         };
         p.slice_closing_radius_um = self
             .number("slice_closing_radius", 0, 1000.)?
-            .unwrap_or(if studio { 49 } else { 0 });
-        p.wall_resolution.max_deviation_um =
-            self.number("resolution", 0, 1000.)?.unwrap_or(if studio { 10 } else { 0 });
+            .unwrap_or(p.slice_closing_radius_um);
+        let resolution = self.number("resolution", 0, 1000.)?;
+        p.wall_resolution.max_deviation_um = resolution.unwrap_or(p.wall_resolution.max_deviation_um);
         p.widths = LineWidths {
-            base_um: line_width.unwrap_or(if self.vendor == "Bambulab" { 400 } else { STANDARD_WIDTH_UM }),
+            base_um: line_width.unwrap_or(400),
             first_um,
             first_fill_um,
             outer_um: self.width(OuterWidth, "outer_wall_line_width", base)?,
@@ -1153,13 +1178,8 @@ impl Reader<'_> {
             Some("back" | "rear") => Seam::Rear,
             Some("front") => Seam::Front,
             None => {
-                let (seam, source) = if studio {
-                    (Seam::Aligned, "Studio default · aligned")
-                } else {
-                    (Seam::default(), "Slicer default")
-                };
-                self.meta.origins.insert(WallSeam, source.into());
-                seam
+                self.meta.origins.insert(WallSeam, "Studio default · aligned".into());
+                Seam::Aligned
             }
             Some(s) => {
                 self.meta.origins.insert(WallSeam, "Slicer default".into());

@@ -3638,8 +3638,25 @@ mod tests {
         let engine = slicer::Slicer::default();
         let mut plate = Plate::default();
         let id = plate.add("first", Mesh::cuboid([0.; 3], [10., 10., 2.])).unwrap();
-        let registry = profiles::Registry::native();
+        let mut registry = profiles::Registry::native();
         let mut job = registry.initial_job();
+        // These cards are those of our older algorithms, with the settings that they had by default.
+        let ours = slicer::Planning::default();
+        let process = &mut registry.processes.get_mut(&job.process).unwrap().data;
+        *process = profiles::ProcessProfile {
+            slice_closing_radius_um: ours.slice_closing_radius_um,
+            bridges: ours.bridges,
+            vertical_shell: ours.vertical_shell,
+            classic: ours.classic,
+            surfaces: ours.surfaces,
+            bead_shape: ours.bead_shape,
+            wall_resolution: ours.wall_resolution,
+            seam: ours.seam,
+            routing: ours.routing,
+            loop_direction: ours.loop_direction,
+            seam_gap: profiles::SeamGap::None,
+            ..Default::default()
+        };
         let overrides = HashMap::from([(
             id,
             slicer::Overrides {
