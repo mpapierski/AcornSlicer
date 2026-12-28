@@ -3,7 +3,7 @@
 use super::{Expansion, Invocation, Plan, ProcedurePorts, Report};
 use crate::native::LayerMarks;
 use crate::gcode::{self, Place, PrinterCommands, PrinterLine};
-use crate::{JobAction, JobEvent, JobPhase, LayerRun, OptionKey};
+use crate::{JobAction, JobEvent, JobPhase, LayerRun, OptionKey, machine};
 use pipeline::{Artifact, Port, Result, Stage};
 use std::collections::BTreeSet;
 
@@ -454,6 +454,7 @@ impl Plan {
         let FirmwarePolicy::X1Carbon { time_lapse } = policy else {
             if self.composition.take().is_some() {
                 self.gcode = emit.plain(&self.job, &mapping, &mut self.reads);
+                self.estimate = machine::own_estimate(&self.timing, &self.filament);
             }
             return self;
         };
@@ -533,6 +534,10 @@ impl Plan {
                 self.reads.bind(&read.node, LIMITS);
                 self.reads.also(&read.node, &[OptionKey::FirstLayerHeight]);
                 self.gcode = listing.zip(&read).then(gcode::MarkTime);
+                // The print has one time: the one that the marks in the listing count down.
+                let seconds = read.derive("Listing time", |t| machine::Seconds(t.seconds()[1]));
+                let peaks = self.extrusion.zip(&self.kinematics).then(machine::FindPeaks);
+                self.estimate = machine::estimate(&seconds, &peaks, &self.filament);
                 time.insert(read).select("Progress", |time| &time.updates)
             } else {
                 self.gcode = listing;

@@ -430,7 +430,7 @@ impl Motion {
         device: &wgpu::Device,
         cancel: &AtomicBool,
     ) -> Option<VertexChunks> {
-        let peaks = &report.run.value;
+        let peaks = &report.run.value.peaks;
         let machine = &report.machine;
         let scale = machine.kinematics.totals.requested_mm_s;
         let mut metrics = Vec::with_capacity(machine.speed.len());
@@ -443,7 +443,7 @@ impl Motion {
             metrics.push([
                 encode(rate.requested_mm_s, scale),
                 encode(deposit.length_mm / motion.seconds, scale),
-                encode(deposit.volume_mm3 / motion.seconds, peaks.peak_flow_mm3_s),
+                encode(deposit.volume_mm3 / motion.seconds, peaks.flow_mm3_s),
                 // A single filament area cancels in the ratio. Changing
                 // diameter updates the mm legend and reuses this buffer.
                 encode(deposit.volume_mm3, machine.extrusion.volumes.peak_mm3),

@@ -372,14 +372,14 @@ impl Slicer {
     pub(super) fn render_colors(&self, cx: &mut Context<Self>) -> Div {
         use ColorMode::*;
         let report = self.slices.result.as_ref().unwrap();
-        let peaks = &report.run.value;
+        let estimate = &report.run.value;
         let inspecting = matches!(self.inspection, Some(crate::inspector::Selection::Geometry(_)));
         let mode = if inspecting { Feature } else { self.playback.color };
         let maximum = match mode {
             Feature => None,
             Speed | Requested => Some(speed_text(report.machine.kinematics.totals.requested_mm_s)),
-            Flow => Some(format!("{:.2} mm³/s", peaks.peak_flow_mm3_s)),
-            Extrusion => Some(format!("{:.3} mm filament", peaks.peak_filament_mm)),
+            Flow => Some(format!("{:.2} mm³/s", estimate.peaks.flow_mm3_s)),
+            Extrusion => Some(format!("{:.3} mm filament", estimate.peak_filament_mm)),
         };
         let mut pills = div().flex().p(px(2.)).rounded_full().bg(rgb(FIELD_BG));
         for (color, id, label) in [

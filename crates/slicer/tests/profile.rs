@@ -95,8 +95,8 @@ fn profile_edits_reuse_material_and_invalidate_only_affected_leaves() {
         ])
     );
     assert_eq!(
-        retract.run.value.retraction_seconds,
-        sharp.run.value.retraction_seconds * 2.
+        retract.machine.retraction.seconds(),
+        sharp.machine.retraction.seconds() * 2.
     );
     options.profile = MachineProfile::COMPACT;
     let compact = run(options);
@@ -281,7 +281,7 @@ fn moves_stop_for_filament_events_and_obey_all_projected_limits() {
     for e in machine.retraction.iter() {
         assert_eq!(machine.kinematics.moves[e.before_move].entry_mm_s, 0.);
     }
-    assert_eq!(seconds, report.run.value.motion_seconds);
+    assert_eq!(seconds, report.run.output(&report.plan.timing).unwrap().motion_seconds);
     assert!(machine.kinematics.axis_limited > 0);
     assert!(machine.kinematics.acceleration_limited > 0);
 }

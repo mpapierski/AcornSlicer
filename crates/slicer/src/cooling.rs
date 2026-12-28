@@ -207,26 +207,30 @@ impl Stage for Reduced {
 #[derive(Clone, Debug, Hash)]
 pub struct LayerTime {
     pub run: LayerRun,
-    pub nominal_ms: u64,
+    /// Before the slowdown. None if Studio's algorithms decided on it by durations of their own.
+    pub nominal_ms: Option<u64>,
     pub duration_ms: u64,
     pub dwell_ms: u32,
 }
 #[derive(Hash)]
 pub(crate) struct LayerTimes;
 impl Stage for LayerTimes {
+    /// The motion before the slowdown comes only with an order that has one of its own.
     type Input = (
-        Artifact<LayerMotion>,
+        Artifact<(Artifact<Vec<LayerRun>>, Artifact<Vec<Artifact<KinematicPlan>>>)>,
         Artifact<(Artifact<KinematicPlan>, Artifact<RetractionPlan>)>,
     );
     type Output = Vec<LayerTime>;
     const NAME: &'static str = "Layer times";
+    const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        "Before and after slowdown · includes retractions and cooling waits".into()
+        "After slowdown · includes retractions and cooling waits".into()
     }
     fn run(&self, input: &Self::Input) -> Result<Self::Output> {
         let (runs, nominal) = &*input.0;
         let (motion, ret) = &*input.1;
-        let same = nominal.fingerprint() == motion.fingerprint();
+        let nominal = nominal.first();
+        let same = nominal.is_some_and(|nominal| nominal.fingerprint() == motion.fingerprint());
         let mut waits = motion.waits.iter().peekable();
         Ok(runs
             .iter()
@@ -234,12 +238,9 @@ impl Stage for LayerTimes {
                 let dwell_ms = waits
                     .next_if(|(end, _)| *end == run.moves.end)
                     .map_or(0, |&(_, ms)| ms);
-                let nominal_ms = (duration(run, nominal, ret) * 1000.).round() as u64;
-                let moving_ms = if same {
-                    nominal_ms
-                } else {
-                    (duration(run, motion, ret) * 1000.).round() as u64
-                };
+                let ms = |motion| (duration(run, motion, ret) * 1000.).round() as u64;
+                let nominal_ms = nominal.map(|nominal| ms(nominal));
+                let moving_ms = nominal_ms.filter(|_| same).unwrap_or_else(|| ms(motion));
                 LayerTime {
                     run: run.clone(),
                     nominal_ms,
@@ -411,7 +412,8 @@ impl Stage for Cooling {
             let run = &layer.run;
             let (fan_percent, fan_turns) = match fan {
                 Some(fan) => {
-                    let percent = fan.percent(run.layer.0, layer.nominal_ms, self.full_fan_ms);
+                    let ms = layer.nominal_ms.ok_or("The fan needs the time before the slowdown")?;
+                    let percent = fan.percent(run.layer.0, ms, self.full_fan_ms);
                     let turn = FanTurn { before_move: run.moves.start, percent, moment: Moment::Start };
                     let changes = before.replace(percent) != Some(percent);
                     (percent, changes.then_some(turn).into_iter().collect())

@@ -69,7 +69,7 @@ mod machine;
 pub use machine::{
     Deposit, Estimate, ExtrusionPlan, ExtrusionSettings, FilamentMapping, FilamentMove,
     FilamentPlan, FilamentUsage, FlowDemand, MachinePlan, MachineSettings, MachineStep, OwnSpeed,
-    Rate, RetractionPlan, RetractionSettings, Speed, SpeedOrPercent, SpeedPlan, SpeedSettings, Timing,
+    Peaks, Rate, RetractionPlan, RetractionSettings, Speed, SpeedOrPercent, SpeedPlan, SpeedSettings, Timing,
     VolumeStats,
 };
 mod mt19937;
@@ -760,7 +760,8 @@ pub struct Plan {
     pub notation: Port<Notation>,
     pub acceleration: Option<AccelerationBranch>,
     pub limits: Port<MotionLimits>,
-    pub nominal: Port<KinematicPlan>,
+    /// Before the slowdown. None in Studio's order, whose cooling has decided by then.
+    pub nominal: Option<Port<KinematicPlan>>,
     pub kinematics: Port<KinematicPlan>,
     pub thermal: Port<ThermalPlan>,
     pub layer_times: Port<Vec<LayerTime>>,
@@ -769,6 +770,7 @@ pub struct Plan {
     pub job: Port<PrintJob>,
     pub landings: Port<LandingAudit>,
     pub validation: Port<Validation>,
+    /// How long the moves of this plan take. Not requested if the time is Studio's.
     pub timing: Port<Timing>,
     pub estimate: Port<Estimate>,
     pub commands: Port<CommandStream>,
@@ -2416,33 +2418,36 @@ impl Slicer {
         let lifecycle = print
             .select("Job endpoints", |p| &p.endpoints)
             .then(settings.lifecycle);
-        let nominal = limits.zip(&speed).zip(&stops).then(kinematics::Kinematics {
-            junction_deviation_um: planning.profile.junction_deviation_um,
-        });
-        let kinematics = if let Some((printed, cooled)) = &paces {
-            limits.zip(&printed.zip(cooled)).zip(&stops).then(cooling::Reduced {
-                junction_deviation_um: planning.profile.junction_deviation_um,
-            })
-        } else if !settings.slowdown.enabled || settings.slowdown.min_layer_ms == 0 {
-            nominal.clone()
+        let junction_deviation_um = planning.profile.junction_deviation_um;
+        let (nominal, kinematics) = if let Some((printed, cooled)) = &paces {
+            let speeds = printed.zip(cooled);
+            let reduced =
+                limits.zip(&speeds).zip(&stops).then(cooling::Reduced { junction_deviation_um });
+            reads.bind(&reduced.node, [Junction]);
+            (None, reduced)
         } else {
-            runs.zip(&nominal)
-                .zip(&limits.zip(&speed).zip(&retraction))
-                .then(cooling::Slowdown {
-                    settings: settings.slowdown,
-                    junction_deviation_um: planning.profile.junction_deviation_um,
-                })
+            let nominal = limits
+                .zip(&speed)
+                .zip(&stops)
+                .then(kinematics::Kinematics { junction_deviation_um });
+            reads.bind(&nominal.node, [Junction]);
+            let slowdown = settings.slowdown;
+            let kinematics = if slowdown.enabled && slowdown.min_layer_ms > 0 {
+                let slowed = runs
+                    .zip(&nominal)
+                    .zip(&limits.zip(&speed).zip(&retraction))
+                    .then(cooling::Slowdown { settings: slowdown, junction_deviation_um });
+                reads.bind(&slowed.node, [SlowShortLayers, MinLayerTime, MinPrintSpeed, Junction]);
+                slowed
+            } else {
+                nominal.clone()
+            };
+            (Some(nominal), kinematics)
         };
-        reads.bind(&nominal.node, [Junction]);
         reads.bind(&lifecycle.node, [StartupPrime, ParkLift]);
         reads.bind(&thermal.node, [FirstNozzle, Nozzle, FirstBed, Bed]);
-        if paces.is_some() {
-            reads.bind(&kinematics.node, [Junction]);
-        } else if kinematics.node.id != nominal.node.id {
-            reads.bind(&kinematics.node, [SlowShortLayers, MinLayerTime, MinPrintSpeed, Junction]);
-        }
         let layer_times = runs
-            .zip(&nominal)
+            .zip(&Port::gather(nominal.iter().cloned().collect()))
             .zip(&kinematics.zip(&retraction))
             .then(cooling::LayerTimes);
         let fan = written.as_ref().map_or_else(
@@ -2482,9 +2487,7 @@ impl Slicer {
             .zip(&kinematics)
             .zip(&retraction)
             .then(machine::EstimateTime);
-        let estimate = timing
-            .zip(&filament.select("Consumption", |f| &f.usage))
-            .then(machine::EstimatePrint);
+        let estimate = machine::own_estimate(&timing, &filament);
         let feeds = match &paces {
             // As fast as Studio asks. The controller holds the limits of its axes.
             Some((_, cooled)) => cooled.derive("Feeds", |rates| {

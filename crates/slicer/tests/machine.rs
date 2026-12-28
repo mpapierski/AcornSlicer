@@ -82,7 +82,7 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
         ])
     );
     assert!(limited.run.value.seconds() > diameter.run.value.seconds());
-    assert!(limited.run.value.limited_moves > 0);
+    assert!(limited.machine.kinematics.flow_limited > 0);
     options.machine.speed.travel_mm_s = Speed::new(50);
     let slower = run(options);
     assert_eq!(
@@ -252,8 +252,8 @@ fn resolved_steps_have_physical_units_and_balanced_filament_commands() {
     assert_eq!(net_e, 0);
     assert_eq!(count, r.machine.print.moves.len());
     assert!(!r.machine.retraction.is_empty());
-    assert_eq!(r.run.value.limited_moves, limited);
-    near(r.run.value.peak_flow_mm3_s, 5.);
+    assert_eq!(r.machine.kinematics.flow_limited, limited);
+    near(r.run.value.peaks.flow_mm3_s, 5.);
     near(r.run.value.seconds(), time);
     near(r.run.value.volume_mm3, volume);
     near(r.run.value.filament_mm, volume / std::f64::consts::PI);

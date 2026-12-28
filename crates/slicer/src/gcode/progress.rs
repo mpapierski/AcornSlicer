@@ -88,6 +88,11 @@ impl crate::Report {
     pub fn x1c_progress(&self) -> Option<&[ProgressUpdate]> {
         Some(self.run.output(&self.plan.composition.as_ref()?.progress)?)
     }
+
+    /// Studio's estimate of the whole listing, where the print takes its time from it.
+    pub fn x1c_time(&self) -> Option<&Artifact<super::PrintTime>> {
+        self.run.output(self.plan.composition.as_ref()?.time.as_ref()?)
+    }
 }
 
 #[cfg(test)]

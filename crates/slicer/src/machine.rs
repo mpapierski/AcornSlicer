@@ -4,7 +4,7 @@ use crate::{
     BeadShape, Fill, KinematicPlan, Motion, MotionLimits, Move, MoveKind, Position, PrintPlan,
     Validation,
 };
-use pipeline::{Artifact, Result, Stage};
+use pipeline::{Artifact, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -665,6 +665,10 @@ impl RetractionPlan {
             .ok()
             .map(|i| &self.wipes[i])
     }
+    /// How long the filament moves alone.
+    pub fn seconds(&self) -> f64 {
+        self.events.iter().map(FilamentMove::seconds).sum()
+    }
     pub fn pairs(&self) -> usize {
         self.events.iter().filter(|e| e.delta_nm > 0).count()
     }
@@ -753,29 +757,46 @@ impl RetractionSettings {
     }
 }
 
+/// The greatest values of the moves that deposit.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Peaks {
+    /// Of the average speeds of moves.
+    pub average_mm_s: f64,
+    pub flow_mm3_s: f64,
+}
+impl Peaks {
+    fn of(extrusion: &ExtrusionPlan, kinematics: &KinematicPlan) -> Self {
+        let mut out = Self::default();
+        for (i, (d, motion)) in extrusion.deposits.iter().zip(&kinematics.moves).enumerate() {
+            out.average_mm_s = out.average_mm_s.max(d.length_mm / motion.seconds);
+            out.flow_mm3_s = out.flow_mm3_s.max(motion.peak_mm_s * extrusion.demand[i].area_mm2);
+        }
+        out
+    }
+}
+impl Hash for Peaks {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        let Self { average_mm_s, flow_mm3_s } = *self;
+        [average_mm_s, flow_mm3_s].map(f64::to_bits).hash(h);
+    }
+}
+
+/// How long a listing of the plan alone takes. With the printer's procedures it is Studio's
+/// estimate that counts, which reads the whole listing.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Timing {
     pub motion_seconds: f64,
     pub retraction_seconds: f64,
     pub cooling_seconds: f64,
-    pub peak_speed_mm_s: f64,
-    pub max_average_mm_s: f64,
-    pub peak_flow_mm3_s: f64,
-    pub limited_moves: usize,
+    pub peaks: Peaks,
 }
 impl Timing {
     pub(crate) fn from_motion(kinematics: &KinematicPlan, retractions: &RetractionPlan) -> Self {
         Self {
             motion_seconds: kinematics.totals.seconds,
-            retraction_seconds: retractions.iter().map(FilamentMove::seconds).sum(),
-            cooling_seconds: kinematics
-                .waits
-                .iter()
-                .map(|(_, ms)| *ms as f64 / 1000.)
-                .sum(),
-            peak_speed_mm_s: kinematics.totals.peak_mm_s,
-            limited_moves: kinematics.flow_limited,
-            ..Default::default()
+            retraction_seconds: retractions.seconds(),
+            cooling_seconds: kinematics.waiting_seconds(),
+            peaks: Peaks::default(),
         }
     }
 
@@ -785,28 +806,18 @@ impl Timing {
 }
 impl Hash for Timing {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        let Self {
-            motion_seconds,
-            retraction_seconds,
-            cooling_seconds,
-            peak_speed_mm_s,
-            max_average_mm_s,
-            peak_flow_mm3_s,
-            limited_moves,
-        } = *self;
+        let Self { motion_seconds, retraction_seconds, cooling_seconds, ref peaks } = *self;
         [motion_seconds, retraction_seconds, cooling_seconds].map(f64::to_bits).hash(h);
-        [peak_speed_mm_s, max_average_mm_s, peak_flow_mm3_s].map(f64::to_bits).hash(h);
-        limited_moves.hash(h);
+        peaks.hash(h);
     }
 }
+
+type Moving = (Artifact<ExtrusionPlan>, Artifact<KinematicPlan>);
 
 #[derive(Hash)]
 pub(crate) struct EstimateTime;
 impl Stage for EstimateTime {
-    type Input = (
-        Artifact<(Artifact<ExtrusionPlan>, Artifact<KinematicPlan>)>,
-        Artifact<RetractionPlan>,
-    );
+    type Input = (Artifact<Moving>, Artifact<RetractionPlan>);
     type Output = Timing;
     const NAME: &'static str = "Timing";
     fn settings(&self) -> String {
@@ -814,55 +825,79 @@ impl Stage for EstimateTime {
     }
     fn run(&self, input: &Self::Input) -> Result<Timing> {
         let (extrusion, kinematics) = &*input.0;
-        let mut result = Timing::from_motion(kinematics, &input.1);
-        for (i, (d, motion)) in extrusion.deposits.iter().zip(&kinematics.moves).enumerate() {
-            result.max_average_mm_s = result.max_average_mm_s.max(d.length_mm / motion.seconds);
-            result.peak_flow_mm3_s = result
-                .peak_flow_mm3_s
-                .max(motion.peak_mm_s * extrusion.demand[i].area_mm2);
-        }
-        Ok(result)
+        let peaks = Peaks::of(extrusion, kinematics);
+        Ok(Timing { peaks, ..Timing::from_motion(kinematics, &input.1) })
     }
     fn bytes(_: &Timing) -> usize {
         size_of::<Timing>()
     }
 }
 
+/// What the views need of the timing if the time itself comes from Studio's estimate.
+#[derive(Hash)]
+pub(crate) struct FindPeaks;
+impl Stage for FindPeaks {
+    type Input = Moving;
+    type Output = Peaks;
+    const NAME: &'static str = "Peaks";
+    fn settings(&self) -> String {
+        "Greatest flow and average speed of a deposit".into()
+    }
+    fn run(&self, (extrusion, kinematics): &Self::Input) -> Result<Peaks> {
+        Ok(Peaks::of(extrusion, kinematics))
+    }
+    fn bytes(_: &Peaks) -> usize {
+        size_of::<Peaks>()
+    }
+}
+
+/// The time of the print, whoever estimates it.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Seconds(pub f64);
+impl Hash for Seconds {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        self.0.to_bits().hash(h);
+    }
+}
+
 /// Constant-size summary of the independent time and consumption branches.
 #[derive(Debug, Default)]
 pub struct Estimate {
-    pub timing: Timing,
+    seconds: f64,
+    pub peaks: Peaks,
     pub volume_mm3: f64,
     pub filament_mm: f64,
     pub peak_filament_mm: f64,
 }
-impl std::ops::Deref for Estimate {
-    type Target = Timing;
-    fn deref(&self) -> &Timing {
-        &self.timing
+impl Estimate {
+    /// All that the listing takes: with the printer's procedures and Studio's moves the time that
+    /// its marks count down from.
+    pub fn seconds(&self) -> f64 {
+        self.seconds
     }
 }
 impl Hash for Estimate {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        let Self { ref timing, volume_mm3, filament_mm, peak_filament_mm } = *self;
-        timing.hash(h);
-        [volume_mm3, filament_mm, peak_filament_mm].map(f64::to_bits).hash(h);
+        let Self { seconds, ref peaks, volume_mm3, filament_mm, peak_filament_mm } = *self;
+        [seconds, volume_mm3, filament_mm, peak_filament_mm].map(f64::to_bits).hash(h);
+        peaks.hash(h);
     }
 }
 
 #[derive(Hash)]
 pub(crate) struct EstimatePrint;
 impl Stage for EstimatePrint {
-    type Input = (Artifact<Timing>, Artifact<FilamentUsage>);
+    type Input = (Artifact<(Artifact<Seconds>, Artifact<Peaks>)>, Artifact<FilamentUsage>);
     type Output = Estimate;
     const NAME: &'static str = "Estimate";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         "Combine time and material totals".into()
     }
-    fn run(&self, (timing, usage): &Self::Input) -> Result<Estimate> {
+    fn run(&self, (time, usage): &Self::Input) -> Result<Estimate> {
         Ok(Estimate {
-            timing: **timing,
+            seconds: time.0.0,
+            peaks: *time.1,
             volume_mm3: usage.volume_mm3,
             filament_mm: usage.filament_mm,
             peak_filament_mm: usage.peak_filament_mm,
@@ -871,6 +906,22 @@ impl Stage for EstimatePrint {
     fn bytes(_: &Estimate) -> usize {
         size_of::<Estimate>()
     }
+}
+
+pub(crate) fn estimate(
+    seconds: &Port<Seconds>,
+    peaks: &Port<Peaks>,
+    filament: &Port<FilamentPlan>,
+) -> Port<Estimate> {
+    let usage = filament.select("Consumption", |f| &f.usage);
+    seconds.zip(peaks).zip(&usage).then(EstimatePrint)
+}
+
+/// Of a print that takes as long as its own moves.
+pub(crate) fn own_estimate(timing: &Port<Timing>, filament: &Port<FilamentPlan>) -> Port<Estimate> {
+    let seconds = timing.derive("Total time", |timing| Seconds(timing.seconds()));
+    let peaks = timing.derive("Peaks", |timing| timing.peaks);
+    estimate(&seconds, &peaks, filament)
 }
 
 /// Resolved plate motion for preview and analysis.

@@ -72,21 +72,24 @@ fn areas_are_drawn_by_stages_of_their_layers() {
     assert_eq!(runs(&undone, "Body replay"), [0, 1]);
 }
 
-/// Stages that only the paths of the µm grid need.
+/// Stages that only the paths of the µm grid need, or that decide on nothing any more.
 #[test]
 fn plans_with_the_ports_have_no_work_of_the_older_order() {
     let r = slice(&Slicer::default(), &joint(), |_| {});
-    for name in ["Hop areas", "Top moves"] {
+    for name in ["Hop areas", "Top moves", "Kinematics", "Slowdown", "Timing"] {
         assert_eq!(runs(&r, name), [0, 0], "{name}");
     }
     assert!(r.plan.branches[0].exposed_tops.is_none());
+    assert!(r.plan.nominal.is_none());
+    assert!(r.layer_times.iter().all(|layer| layer.nominal_ms.is_none() && layer.duration_ms > 0));
     // The older order still has all of them.
     let older = slice(&Slicer::default(), &joint(), |p| p.routing = Routing::Shorter);
     assert!(!older.plan.branches[0].is_native());
     assert!(older.plan.branches[0].exposed_tops.is_some());
-    for name in ["Hop areas", "Top moves"] {
+    for name in ["Hop areas", "Top moves", "Kinematics", "Slowdown", "Timing"] {
         assert_ne!(runs(&older, name), [0, 0], "{name}");
     }
+    assert!(older.layer_times.iter().all(|layer| layer.nominal_ms.is_some()));
 }
 
 /// The upper half reaches 10 mm beyond the lower one. Studio takes 30% of a line as supported.
@@ -111,6 +114,35 @@ fn the_areas_shown_for_lifts_are_those_that_decide() {
     // Without a lift by areas there is nothing to show.
     let spiral = slice(&Slicer::default(), &plate, |p| p.hop.strategy = slicer::HopStrategy::Spiral);
     assert!(spiral.plan.branches[0].hop_areas.is_none());
+}
+
+/// Minutes that the printer counts down from, by its first mark.
+fn first_mark(r: &Report) -> u64 {
+    let mut lines = r.gcode.as_str().lines();
+    lines.find_map(|line| line.strip_prefix("M73 P0 R")).unwrap().parse().unwrap()
+}
+
+#[test]
+fn a_print_has_one_time() {
+    let engine = Slicer::default();
+    let r = slice(&engine, &joint(), |_| {});
+    let seconds = r.run.value.seconds();
+    let [before, total] = r.x1c_time().unwrap().seconds();
+    assert_eq!(seconds, total);
+    assert!(before > 0. && before < total);
+    assert_eq!(((seconds + 0.5) / 60.) as u64, first_mark(&r));
+    assert_eq!(r.x1c_progress().unwrap()[0].remaining_minutes, first_mark(&r));
+    // What the views need of our own motion stays.
+    let peaks = r.run.value.peaks;
+    assert!(peaks.flow_mm3_s > 0. && peaks.average_mm_s > 0.);
+    // Without the printer's procedures there is only the time of the moves.
+    let plan = plan_with_templates(&engine, &joint(), standard(), true, |_| {});
+    let plan = plan.with_procedures(Default::default());
+    let moves = engine.slice(plan, &AtomicBool::new(false)).unwrap();
+    assert!(moves.x1c_time().is_none());
+    let timing = moves.run.output(&moves.plan.timing).unwrap();
+    assert_eq!(moves.run.value.seconds(), timing.seconds());
+    assert!(timing.seconds() > 0. && timing.seconds() < seconds);
 }
 
 /// Labels can go on from layer to layer, so that a plan of moves has others than the listing.

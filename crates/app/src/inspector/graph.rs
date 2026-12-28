@@ -215,7 +215,7 @@ impl Selection {
             }
             Acceleration => &r.plan.acceleration.as_ref().unwrap().plan.node,
             Limits => &r.plan.limits.node,
-            Kinematics => &r.plan.nominal.node,
+            Kinematics => &r.plan.nominal.as_ref().unwrap_or(&r.plan.kinematics).node,
             Slowdown => &r.plan.kinematics.node,
             LayerTimes => &r.plan.layer_times.node,
             Thermal => &r.plan.thermal.node,
@@ -228,7 +228,10 @@ impl Selection {
             Islands => &b.support.as_ref().unwrap().islands.node,
             Landings => &r.plan.landings.node,
             Validation => &r.plan.validation.node,
-            Timing => &r.plan.timing.node,
+            Timing => match r.plan.composition.as_ref().and_then(|c| c.time.as_ref()) {
+                Some(time) => &time.node,
+                None => &r.plan.timing.node,
+            },
             Estimate => &r.plan.estimate.node,
             Commands => &r.plan.commands.node,
             Gcode => &r.plan.gcode.node,
@@ -473,7 +476,7 @@ fn layout(r: &Report) -> Vec<Card> {
 
 fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
     use Feature::*;
-    let shift = usize::from(r.plan.kinematics.node.id != r.plan.nominal.node.id);
+    let shift = usize::from(super::slows(r));
     let mut cards = vec![
         (Geometry(Contours), 0, 0),
         (Geometry(Regions), 1, 0),
@@ -539,12 +542,23 @@ fn layout_for(r: &Report, b: &Branch, hook: usize) -> Vec<Card> {
             cards.push((ViewerTags, 0, 14 + shift));
         }
         cards.extend([
-            (Progress, 2, 11 + shift),
             (PrinterCommands, 2, 12 + shift),
             (HookSchedule, 0, 15 + shift),
             (Compose, 1, 15 + shift),
-            (Gcode, 2, 15 + shift),
         ]);
+        if c.time.is_some() {
+            // Studio reads the finished listing. Its times then go into it.
+            cards.retain(|(key, _, _)| !matches!(key, Timing | Estimate));
+            cards.iter_mut().filter(|c| c.0 == ViewerTags).for_each(|c| c.2 = 16 + shift);
+            cards.extend([
+                (Timing, 1, 16 + shift),
+                (Progress, 2, 16 + shift),
+                (Estimate, 0, 17 + shift),
+                (Gcode, 2, 17 + shift),
+            ]);
+        } else {
+            cards.extend([(Progress, 2, 11 + shift), (Gcode, 2, 15 + shift)]);
+        }
     } else {
         cards.push((Gcode, 2, 12 + shift));
     }
@@ -1339,6 +1353,16 @@ mod tests {
         assert!(connected(HookLines, CheckX1c));
         assert!(connected(Gcode, Eligibility));
         assert!(connected(Eligibility, ExportFile));
+        // Studio reads the listing for the time, which then goes into it.
+        for end in [Gcode, Progress, Estimate] {
+            assert!(connected(Timing, end), "{end:?}");
+        }
+        assert!(connected(Compose, Timing));
+        assert!(connected(Compose, ViewerTags));
+        assert!(!cards.iter().any(|c| c.key == Slowdown));
+        for card in cards.iter().filter(|c| !matches!(c.key, Geometry(_) | Hook(..))) {
+            super::super::stage_detail(r, &r.plan.branches[0], card.key, LayerId(0));
+        }
         let export = r.plan.export.as_ref().unwrap();
         assert!(
             export
@@ -1935,6 +1959,8 @@ mod tests {
         assert!(linked(StudioTravels, Transfers));
         assert!(linked(Geometry(HopAreas), StudioTravels));
         assert!(linked(StudioSpeeds, Speed));
+        assert!(linked(Speed, Kinematics));
+        assert!(cards.iter().all(|c| !matches!(c.key, Slowdown | LocalTops | ExposedTops)));
     }
 
     #[test]

@@ -115,7 +115,7 @@ fn display_tracks_model_time_independently_of_layer_hooks_and_filament_mapping()
     valid(&base);
     let updates = base.x1c_progress().unwrap();
     let code = &base.gcode;
-    let seconds = base.run.output(&base.plan.timing).unwrap().seconds();
+    let seconds = base.run.value.seconds();
     assert_eq!(updates[0].remaining_minutes, (seconds / 60.).ceil() as u64);
     assert_eq!(updates[0].percent, 0);
     assert_eq!(

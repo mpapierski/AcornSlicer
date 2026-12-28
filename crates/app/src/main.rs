@@ -592,9 +592,7 @@ impl Slicer {
             self.graph_object = sliced.plan.branches.first().map(|b| b.id);
             self.inspection = None;
         }
-        if self.inspection == Some(inspector::Selection::Slowdown)
-            && sliced.plan.kinematics.node.id == sliced.plan.nominal.node.id
-        {
+        if self.inspection == Some(inspector::Selection::Slowdown) && !inspector::slows(&sliced) {
             self.inspection = Some(inspector::Selection::Kinematics);
         }
         self.refresh_procedure_selection(&sliced);

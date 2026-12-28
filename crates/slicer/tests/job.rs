@@ -292,7 +292,7 @@ fn minimum_time_resolves_motion_at_the_floor_then_waits_with_a_real_stop() {
         let line = r.gcode.line_for_event(index).unwrap();
         assert_eq!(r.gcode.line(line).unwrap(), format!("G4 P{ms}"));
     }
-    assert_eq!(r.run.value.cooling_seconds, waits);
+    assert_eq!(r.machine.kinematics.waiting_seconds(), waits);
     let target = r.cooling.controls.len() as f64 * 120.;
     assert!((target..target + 0.004).contains(&r.run.value.seconds()));
     o.job.slowdown.min_layer_ms = 130_000;
@@ -344,7 +344,7 @@ fn fan_curve_and_moderate_slowdown_reuse_nominal_motion() {
     assert!(slower.machine.kinematics.slowed_moves > 0);
     assert!(slower.layer_times[0].duration_ms >= u64::from(ms) * 2);
     assert_eq!(slower.cooling.controls[0].fan_percent, 80);
-    assert_eq!(slower.run.stats(&slower.plan.nominal.node).computed, 0);
+    assert_eq!(slower.run.stats(&slower.plan.nominal.as_ref().unwrap().node).computed, 0);
 }
 
 #[test]
@@ -440,12 +440,12 @@ fn continuing_at_the_floor_reports_a_shortfall_without_forcing_a_stop() {
         moving.machine.print.fingerprint(),
         waited.machine.print.fingerprint()
     );
-    assert_eq!(moving.run.stats(&moving.plan.nominal.node).reused, 1);
+    assert_eq!(moving.run.stats(&moving.plan.nominal.as_ref().unwrap().node).reused, 1);
     assert_eq!(moving.run.stats(&moving.plan.kinematics.node).computed, 1);
     assert_eq!(moving.commands.fingerprint(), waited.commands.fingerprint());
     assert!(moving.machine.kinematics.waits.is_empty());
     assert!(!moving.gcode.as_str().contains("G4 "));
-    assert_eq!(moving.run.value.cooling_seconds, 0.);
+    assert_eq!(moving.machine.kinematics.waiting_seconds(), 0.);
     for (time, c) in moving.layer_times.iter().zip(&moving.cooling.controls) {
         assert!(c.shortfall_ms > 0);
         assert_eq!(time.duration_ms + u64::from(c.shortfall_ms), 60_000);

@@ -44,6 +44,13 @@ fn producer<'a>(r: &Report, node: &'a slicer::Node) -> &'a slicer::Node {
     at
 }
 
+/// Whether a solve of its own slows the motion for cooling. In Studio's order the speeds before
+/// the only solve are already those after its cooling.
+pub(super) fn slows(r: &Report) -> bool {
+    let kinematics = r.plan.kinematics.node.id;
+    r.plan.nominal.as_ref().is_some_and(|nominal| nominal.node.id != kinematics)
+}
+
 fn node(b: &Branch, f: Feature) -> &slicer::Node {
     match f {
         Feature::GapAreas => b
@@ -1392,7 +1399,15 @@ impl Slicer {
         }
         let estimate = &r.run.value;
         panel = panel
-            .child(prop_row("Estimated print time", duration(estimate.seconds())))
+            .child(prop_row(
+                "Estimated print time",
+                // Studio's estimate reads the listing, and a blocked one is empty.
+                if r.x1c_time().is_some() && !r.gcode.diagnostics.is_empty() {
+                    "No listing".into()
+                } else {
+                    duration(estimate.seconds())
+                },
+            ))
             .child(prop_row(
                 "Filament",
                 format!(
@@ -2773,7 +2788,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(prop_row("Highest request", crate::playback::speed_text(r.machine.kinematics.totals.requested_mm_s)))
                 .child(prop_row(
                     "Flow-limited moves",
-                    group_thousands(r.run.value.limited_moves),
+                    group_thousands(r.machine.kinematics.flow_limited),
                 ));
         }
         Selection::Retraction => {
@@ -2790,7 +2805,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     "Infill pairs saved",
                     group_thousands(r.machine.retraction.skipped.len()),
                 ))
-                .child(prop_row("Time", duration(r.run.value.retraction_seconds)))
+                .child(prop_row("Time", duration(r.machine.retraction.seconds())))
                 .child(hint("One pair per qualifying travel, including any lift."));
         }
         Selection::LocalTops => {
@@ -2871,12 +2886,10 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 .child(prop_row("Moves", group_thousands(r.machine.limits.len())));
         }
         Selection::Kinematics | Selection::Slowdown => {
-            let nominal = r.run.output(&r.plan.nominal).unwrap();
-            let motion = if key == Selection::Kinematics {
-                nominal
-            } else {
-                &r.machine.kinematics
-            };
+            let nominal = r.plan.nominal.as_ref().and_then(|port| r.run.output(port));
+            let motion = nominal
+                .filter(|_| key == Selection::Kinematics)
+                .unwrap_or(&r.machine.kinematics);
             info = info
                 .child(prop_row("XYZ time", duration(motion.totals.seconds)))
                 .child(prop_row(
@@ -2891,7 +2904,7 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     "Moves below feed ceiling",
                     group_thousands(motion.acceleration_limited),
                 ));
-            if key == Selection::Slowdown {
+            if let Some(nominal) = nominal.filter(|_| key == Selection::Slowdown) {
                 info = info
                     .child(prop_row("Nominal XYZ time", duration(nominal.totals.seconds)))
                     .child(prop_row(
@@ -2908,11 +2921,11 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 info = info
                     .child(prop_row(
                         "Highest move average",
-                        format!("{:.2} mm/s", r.run.value.max_average_mm_s),
+                        format!("{:.2} mm/s", r.run.value.peaks.average_mm_s),
                     ))
                     .child(prop_row(
                         "Peak flow",
-                        format!("{:.2} mm³/s", r.run.value.peak_flow_mm3_s),
+                        format!("{:.2} mm³/s", r.run.value.peaks.flow_mm3_s),
                     ))
                     .child(hint("Compare Req. speed and Avg. speed on the same scale."));
             } else {
@@ -2933,14 +2946,14 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     && (r.plan.planning.sequence == slicer::Sequence::ByLayer
                         || r.machine.print.moves[t.run.moves.start].object == b.id)
             }) {
-                info = info.child(prop_row(
-                    "Nominal → final",
-                    format!(
-                        "{:.3} → {:.3} s",
-                        t.nominal_ms as f64 / 1000.,
-                        t.duration_ms as f64 / 1000.
+                let done = t.duration_ms as f64 / 1000.;
+                info = info.child(match t.nominal_ms {
+                    Some(ms) => prop_row(
+                        "Nominal → final",
+                        format!("{:.3} → {done:.3} s", ms as f64 / 1000.),
                     ),
-                ));
+                    None => prop_row("After Studio’s cooling", format!("{done:.3} s")),
+                });
             }
         }
         Selection::Cooling => {
@@ -2951,9 +2964,13 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                 ))
                 .child(prop_row(
                     "Cooling waits",
-                    format!("{:.3} s", r.run.value.cooling_seconds),
+                    format!("{:.3} s", r.machine.kinematics.waiting_seconds()),
                 ))
-                .child(hint("Fan speed follows layer time before slowdown and waits."));
+                .child(hint(if r.plan.nominal.is_some() {
+                    "Fan speed follows layer time before slowdown and waits."
+                } else {
+                    "Studio’s cooling decides on the fan, by its own layer times."
+                }));
         }
         Selection::Lifecycle => {
             let life = r.run.output(&r.plan.lifecycle).unwrap();
@@ -3059,31 +3076,37 @@ fn stage_detail(r: &Report, b: &Branch, key: Selection, layer: LayerId) -> Div {
                     "Toolhead and gantry checks apply only to sequential printing."
                 }));
         }
-        Selection::Timing => {
+        Selection::Timing if r.x1c_time().is_some() => {
+            let [before, total] = r.x1c_time().unwrap().seconds();
             info = info
-                .child(prop_row("Motion", duration(r.run.value.motion_seconds)))
-                .child(prop_row(
-                    "Retract and prime",
-                    duration(r.run.value.retraction_seconds),
-                ))
-                .child(prop_row(
-                    "Cooling waits",
-                    format!("{:.3} s", r.run.value.cooling_seconds),
-                ))
-                .child(prop_row("Total", duration(r.run.value.seconds())))
+                .child(prop_row("Preparation", duration(before)))
+                .child(prop_row("Print", duration(total - before)))
+                .child(prop_row("Total", duration(total)))
+                .child(hint(
+                    "Studio’s estimate of the whole listing, with heating, leveling and printer scripts.",
+                ));
+        }
+        Selection::Timing => {
+            let time = r.run.output(&r.plan.timing).unwrap();
+            info = info
+                .child(prop_row("Motion", duration(time.motion_seconds)))
+                .child(prop_row("Retract and prime", duration(time.retraction_seconds)))
+                .child(prop_row("Cooling waits", format!("{:.3} s", time.cooling_seconds)))
+                .child(prop_row("Total", duration(time.seconds())))
                 .child(hint(
                     "Includes XYZ acceleration. Excludes heating, homing and machine overhead.",
                 ));
         }
         Selection::Estimate => {
+            let time = r.x1c_time().map_or_else(
+                || r.run.output(&r.plan.timing).unwrap().fingerprint(),
+                |time| time.fingerprint(),
+            );
             info = info
                 .child(prop_row("Print time", duration(r.run.value.seconds())))
                 .child(prop_row("Material", format!("{:.2} mm³", r.run.value.volume_mm3)))
                 .child(prop_row("Filament", format!("{:.2} mm", r.run.value.filament_mm)))
-                .child(prop_row(
-                    "Timing",
-                    r.run.output(&r.plan.timing).unwrap().fingerprint().short(),
-                ))
+                .child(prop_row("Timing", time.short()))
                 .child(prop_row(
                     "Consumption",
                     r.machine.filament.usage.fingerprint().short(),

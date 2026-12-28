@@ -204,6 +204,11 @@ pub struct KinematicPlan {
     /// Sorted (move boundary, milliseconds) cooling waits.
     pub waits: Vec<(usize, u32)>,
 }
+impl KinematicPlan {
+    pub fn waiting_seconds(&self) -> f64 {
+        self.waits.iter().map(|(_, ms)| f64::from(*ms) / 1000.).sum()
+    }
+}
 
 #[derive(Hash)]
 pub(crate) struct Kinematics {
