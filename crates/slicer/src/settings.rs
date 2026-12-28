@@ -735,6 +735,7 @@ pub enum Switch {
     FloatingShells,
     NarrowFill,
     PrintSequence,
+    ArcFitting,
     LoopDirection,
     SmoothSpeeds,
     LayerRetraction,
@@ -753,11 +754,12 @@ pub(crate) const fn on(value: bool) -> &'static str {
 }
 
 impl Switch {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::VerticalShells,
         Self::FloatingShells,
         Self::NarrowFill,
         Self::PrintSequence,
+        Self::ArcFitting,
         Self::LoopDirection,
         Self::SmoothSpeeds,
         Self::LayerRetraction,
@@ -777,6 +779,7 @@ impl Switch {
             Self::FloatingShells => "Floating detection",
             Self::NarrowFill => "Narrow fill",
             Self::PrintSequence => "Print sequence",
+            Self::ArcFitting => "Arc fitting",
             Self::LoopDirection => "Loop direction",
             Self::SmoothSpeeds => "Smooth speeds",
             Self::LayerRetraction => "Layer retraction",
@@ -803,6 +806,7 @@ impl Switch {
                 crate::Sequence::ByObject => "by object",
             }
             .into(),
+            Self::ArcFitting => on(p.curves == crate::Curves::Arcs).into(),
             Self::LoopDirection => match p.loop_direction {
                 crate::LoopDirection::Source => "original",
                 crate::LoopDirection::CounterClockwise => "counterclockwise",

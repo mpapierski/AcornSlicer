@@ -948,6 +948,33 @@ fn patterns_equal_those_of_bambu_studio() {
     same(SparsePattern::Gyroid, include_str!("studio/gyroid.gcode"));
 }
 
+/// `enable_arc_fitting`. Lifts are spirals in any case.
+#[test]
+fn round_walls_are_arcs_only_if_the_process_fits_them() {
+    let engine = Slicer::default();
+    let plate = plate_with("collar", include_bytes!("studio/collar.stl"));
+    let slice = |curves| {
+        let planning = Planning { curves, ..x1_carbon() };
+        let plan = plan_for_x1_carbon(&engine, &plate, standard(), 0.2, planning).with_replay();
+        let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
+        let checks = r.checks().unwrap();
+        assert_eq!(checks.errors(), 0, "{:?}", checks.issues);
+        r
+    };
+    let count = |r: &Report| {
+        let listing = r.gcode.as_str().lines().filter(|line| line.contains(" E") && line.contains(['X', 'Y']));
+        let (arcs, lines): (Vec<_>, Vec<_>) =
+            listing.partition(|line| line.starts_with("G2 ") || line.starts_with("G3 "));
+        [arcs.len(), lines.len()]
+    };
+    let [arcs, lines] = [slicer::Curves::Arcs, slicer::Curves::Lines].map(slice);
+    assert!(count(&arcs)[0] > 0);
+    assert_eq!(count(&lines)[0], 0);
+    assert!(count(&lines)[1] > count(&arcs)[1]);
+    let mut events = lines.run.events.values().filter(|e| e.node.name == "Islands").peekable();
+    assert!(events.peek().is_some() && events.all(|e| e.action == Action::Reused));
+}
+
 /// Where walls start: each deposit after a move without one.
 fn wall_starts(listing: &str) -> Vec<String> {
     let (mut at, mut wall, mut deposits) = ([""; 2], false, false);

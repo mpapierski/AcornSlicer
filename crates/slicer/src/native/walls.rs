@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 use super::{
-    Collections, Drawing, Facts, Line, LineRole, Look, Present, Show, StageView, Told, Widths,
+    Collections, Detail, Drawing, Facts, Line, LineRole, Look, Present, Show, StageView, Told, Widths,
     expolygons_bytes,
 };
 use crate::settings::on;
-use crate::{ClassicSettings, Density, Islands, OptionKey, Planning, Speed, Strength, TopOneWall};
+use crate::{ClassicSettings, Density, Islands, OptionKey, Planning, Speed, Strength, Switch, TopOneWall};
 use clipper6::ExPolygons;
 use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window};
 use studio::Flow;
@@ -61,7 +61,7 @@ impl Show for Outer {
 /// around the layer or inside of them.
 #[derive(Hash)]
 struct GenerateOuter {
-    resolution_um: u32,
+    detail: Detail,
     thin: Told,
 }
 
@@ -72,13 +72,13 @@ impl Stage for GenerateOuter {
     type Output = Outer;
     const NAME: &'static str = "External walls";
     fn settings(&self) -> String {
-        format!("{} µm resolution{}", self.resolution_um, self.thin.0)
+        format!("{}{}", self.detail, self.thin.0)
     }
     fn run(&self, (slices, flows): &Self::Input) -> Result<Outer> {
         let (flow, thin_walls) = **flows;
         super::printable([flow].into_iter().chain(thin_walls))?;
-        let resolution = um_to_mm(self.resolution_um);
-        Ok(Outer(walls::external(&slices.0, flow, thin_walls, resolution, true)))
+        let Detail { arcs, .. } = self.detail;
+        Ok(Outer(walls::external(&slices.0, flow, thin_walls, self.detail.mm(), arcs)))
     }
     fn bytes(out: &Outer) -> usize {
         let one = |walls: &walls::External| {
@@ -160,19 +160,17 @@ impl Show for Rooms {
 
 /// `PerimeterGenerator::process_classic()` without walls.
 #[derive(Hash)]
-struct LeaveOpen {
-    resolution_um: u32,
-}
+struct LeaveOpen(Detail);
 
 impl Stage for LeaveOpen {
     type Input = Islands;
     type Output = Rooms;
     const NAME: &'static str = "Islands without walls";
     fn settings(&self) -> String {
-        format!("0 walls · {} µm resolution", self.resolution_um)
+        format!("0 walls · {}", self.0)
     }
     fn run(&self, slices: &Islands) -> Result<Rooms> {
-        Ok(Rooms(walls::open_islands(&slices.0, um_to_mm(self.resolution_um), true)))
+        Ok(Rooms(walls::open_islands(&slices.0, self.0.mm(), self.0.arcs)))
     }
     fn bytes(out: &Rooms) -> usize {
         size_of::<Rooms>() + out.bytes()
@@ -209,7 +207,7 @@ struct Generate {
     gap_fill: bool,
     /// Without it a hollow part has no gap fill inside its last wall.
     sparse_infill: bool,
-    resolution_um: u32,
+    detail: Detail,
     /// Where a single one is enough.
     single: Told,
 }
@@ -230,11 +228,11 @@ impl Stage for Generate {
             (true, true) => "detected, with speeds by their support",
         };
         format!(
-            "{} walls{} · gap fill {} · overhangs {overhangs} · {} µm resolution",
+            "{} walls{} · gap fill {} · overhangs {overhangs} · {}",
             self.walls,
             self.single.0,
             on(self.gap_fill),
-            self.resolution_um
+            self.detail
         )
     }
     fn run(&self, (input, lines): &Self::Input) -> Result<Perimeters> {
@@ -248,8 +246,8 @@ impl Stage for Generate {
             overhang_speeds: self.overhang_speeds,
             gap_fill: self.gap_fill,
             sparse_infill: self.sparse_infill,
-            resolution: um_to_mm(self.resolution_um),
-            arcs: true,
+            resolution: self.detail.mm(),
+            arcs: self.detail.arcs,
         };
         let single = match &**single {
             Single::Nowhere => SingleWall::Nowhere,
@@ -337,21 +335,23 @@ impl Stage for FillInside {
 /// `simplify_wall_extrusion_path()` and `simplify_infill_extrusion_path()`: paths without
 /// needless points, and which parts of them are arcs.
 #[derive(Hash)]
-pub(super) struct FitArcs {
-    pub resolution_um: u32,
-}
+pub(super) struct FitArcs(pub Detail);
 
 impl Stage for FitArcs {
     type Input = Collections;
     type Output = Collections;
     const NAME: &'static str = "Arc fitting";
     fn settings(&self) -> String {
-        format!("Within {} µm · sparse infill within 40 µm", self.resolution_um)
+        let within = self.0.resolution_um;
+        match self.0.arcs {
+            true => format!("Within {within} µm · sparse infill within 40 µm"),
+            false => format!("Off · lines within {within} µm"),
+        }
     }
     fn run(&self, collections: &Collections) -> Result<Collections> {
         let mut out = collections.clone();
         for collection in &mut out.0 {
-            arcs::fit_entities(&mut collection.entities, f64::from(self.resolution_um) / 1000.);
+            arcs::simplify_entities(&mut collection.entities, self.0.mm(), self.0.arcs);
         }
         Ok(out)
     }
@@ -418,7 +418,7 @@ struct Outline<'a> {
     planning: &'a Planning,
     classic: ClassicSettings,
     strength: Strength,
-    resolution_um: u32,
+    detail: Detail,
 }
 
 /// The settings with the widths of some lines, each named once.
@@ -432,7 +432,7 @@ impl Outline<'_> {
     /// `walls` of at least one.
     fn loops(&self, reads: &mut crate::reads::Reads) -> Loops {
         use OptionKey::*;
-        let Self { slices, lines, widths, planning, classic, strength, resolution_um } = *self;
+        let Self { slices, lines, widths, planning, classic, strength, detail } = *self;
         let around = slices.outlines.window(-1..=1, Boundary::Empty).expect("fixed window");
         let speed = planning.machine.speed;
         let shape = planning.bead_shape;
@@ -443,11 +443,12 @@ impl Outline<'_> {
             let inner = || widths.flow(LineRole::Inner, line);
             (widths.flow(LineRole::Outer, line), thin_walls.then(inner))
         });
-        let outer = slices.slices.zip(&flows).map(GenerateOuter { resolution_um, thin: Told(thin.into()) });
+        let outer = slices.slices.zip(&flows).map(GenerateOuter { detail, thin: Told(thin.into()) });
         reads.lines(&outer.node, shape, |first| {
             let roles = if thin_walls { &own[..] } else { &own[..1] };
             [vec![ThinWalls, WallResolution], widths_of(widths, roles, first)].concat()
         });
+        reads.switches(&outer.node, &[Switch::ArcFitting]);
         let flows = widths.flows(lines, own);
         let mut stages = vec![StageView::layers(&outer)];
         let several = strength.walls > 1;
@@ -496,7 +497,7 @@ impl Outline<'_> {
             overhang_speeds: detect_overhangs && speed.overhang_wall_mm_s.is_some(),
             gap_fill: speed.gap_mm_s > Speed::ZERO,
             sparse_infill: strength.density > Density::NONE,
-            resolution_um,
+            detail,
             single: Told(told),
         });
         reads.lines(&perimeters.node, shape, |first| {
@@ -513,6 +514,7 @@ impl Outline<'_> {
             keys.extend(widths_of(widths, &own, first));
             keys
         });
+        reads.switches(&perimeters.node, &[Switch::ArcFitting]);
         stages.push(StageView::layers(&perimeters));
         Loops {
             paths: perimeters.select("Wall loops", |p| &p.loops),
@@ -524,9 +526,10 @@ impl Outline<'_> {
 
     /// `wall_loops` 0
     fn open(&self, reads: &mut crate::reads::Reads) -> Loops {
-        let Self { slices, resolution_um, .. } = *self;
-        let rooms = slices.slices.map(LeaveOpen { resolution_um });
+        let Self { slices, detail, .. } = *self;
+        let rooms = slices.slices.map(LeaveOpen(detail));
         reads.bind(&rooms.node, [OptionKey::Walls, OptionKey::WallResolution]);
+        reads.switches(&rooms.node, &[Switch::ArcFitting]);
         Loops {
             paths: slices.slices.derive("No walls", |_| Collections::default()),
             stages: vec![StageView::layers(&rooms)],
@@ -546,9 +549,9 @@ impl WallBranch {
         reads: &mut crate::reads::Reads,
     ) -> Self {
         use OptionKey::*;
-        let resolution_um = super::resolution_um(planning);
+        let detail = Detail::new(planning);
         let classic = planning.classic.expect("supported settings have Classic walls");
-        let outline = Outline { slices, lines, widths, planning, classic, strength, resolution_um };
+        let outline = Outline { slices, lines, widths, planning, classic, strength, detail };
         let walled = strength.walls > 0;
         let Loops { paths, rooms, opens, mut stages } =
             if walled { outline.loops(reads) } else { outline.open(reads) };
@@ -567,7 +570,7 @@ impl WallBranch {
             ("No walls".into(), [LineRole::Solid; 3])
         };
         let insides =
-            rooms.zip(&finish).zip(&widths.flows(lines, roles)).map(FillInside { resolution_um, finish: Told(told) });
+            rooms.zip(&finish).zip(&widths.flows(lines, roles)).map(FillInside { resolution_um: detail.resolution_um, finish: Told(told) });
         reads.lines(&insides.node, planning.bead_shape, |first| {
             let mut keys = vec![WallResolution];
             if walled {
@@ -581,8 +584,9 @@ impl WallBranch {
         });
         stages.push(StageView::layers(&insides));
         let (fitted, loops) = if walled {
-            let fitted = paths.map(FitArcs { resolution_um });
+            let fitted = paths.map(FitArcs(detail));
             reads.bind(&fitted.node, [WallResolution]);
+            reads.switches(&fitted.node, &[Switch::ArcFitting]);
             let bridge = move |(loops, line): &(Artifact<Collections>, Artifact<Line>)| {
                 let [usual, bridge] =
                     [widths.flow(LineRole::Inner, line), widths.bridge(LineRole::Inner, line)];

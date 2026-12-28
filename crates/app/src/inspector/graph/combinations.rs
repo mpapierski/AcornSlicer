@@ -440,13 +440,14 @@ fn result_reasons(previous: &Previous, now: &Report, b: &Branch, view: &StageVie
 #[test]
 fn a_changed_result_has_the_edited_setting_as_its_reason() {
     type Edit = fn(&mut PrintOptions);
-    let switches: [(Switch, Edit, &str); 13] = [
+    let switches: [(Switch, Edit, &str); 14] = [
         (Switch::VerticalShells, |o| o.planning.vertical_shell = slicer::VerticalShell::Partial, "Vertical shells"),
         // That takes some stages away.
         (Switch::VerticalShells, |o| o.planning.vertical_shell = slicer::VerticalShell::Disabled, "Fill groups"),
         (Switch::FloatingShells, |o| o.planning.detect_floating_vertical_shell = false, "Fills"),
         (Switch::NarrowFill, |o| o.planning.detect_narrow_internal_solid_infill = false, "Fill groups"),
         (Switch::PrintSequence, |o| o.planning.sequence = slicer::Sequence::ByObject, "Print order"),
+        (Switch::ArcFitting, |o| o.planning.curves = slicer::Curves::Lines, "Arc fitting"),
         (Switch::LoopDirection, |o| o.planning.loop_direction = slicer::LoopDirection::Clockwise, "Print order"),
         (Switch::SmoothSpeeds, |o| o.planning.machine.speed.smooth_coefficient_milli = 0, "Path speeds"),
         (Switch::LayerRetraction, |o| o.planning.machine.retraction.on_layer_change = false, "Travel moves"),

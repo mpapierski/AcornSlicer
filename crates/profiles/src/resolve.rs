@@ -409,6 +409,7 @@ impl Registry {
                 },
                 infill_overlap_percent: p.infill_overlap_percent,
                 wall_resolution: p.wall_resolution,
+                curves: p.curves,
                 support_check: x1c.then(slicer::SupportSettings::default),
                 seam: p.seam,
                 sequence: p.sequence,

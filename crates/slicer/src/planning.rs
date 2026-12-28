@@ -40,6 +40,7 @@ pub struct Planning {
     /// Inward correction on the bed contact layer. Zero disables it.
     pub elephant_foot_um: u32,
     pub wall_resolution: crate::WallResolution,
+    pub curves: Curves,
     pub seam: Seam,
     /// Spread overhang penalties along external walls. Random seams do not depend on them.
     pub seam_placement_away_from_overhangs: bool,
@@ -105,6 +106,14 @@ impl Default for LineWidths {
             sparse_um: width,
         }
     }
+}
+
+/// `enable_arc_fitting`: how Studio's algorithms write curves. The older ones only know lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Curves {
+    #[default]
+    Arcs,
+    Lines,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

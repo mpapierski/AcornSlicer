@@ -106,6 +106,32 @@ fn resolution_um(planning: &Planning) -> u32 {
     planning.wall_resolution.max_deviation_um.max(1)
 }
 
+/// What decides which points paths keep.
+#[derive(Clone, Copy, Hash)]
+struct Detail {
+    resolution_um: u32,
+    /// Walls that become arcs keep more points.
+    arcs: bool,
+}
+
+impl Detail {
+    fn new(planning: &Planning) -> Self {
+        let arcs = planning.curves == crate::Curves::Arcs;
+        Self { resolution_um: resolution_um(planning), arcs }
+    }
+
+    fn mm(self) -> f64 {
+        f64::from(self.resolution_um) / 1000.
+    }
+}
+
+impl std::fmt::Display for Detail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let lines = if self.arcs { "" } else { " for lines only" };
+        write!(f, "{} µm resolution{lines}", self.resolution_um)
+    }
+}
+
 /// Millimetres in the single precision of Studio's flows.
 fn mm(um: u32) -> f32 {
     (f64::from(um) / 1000.) as f32

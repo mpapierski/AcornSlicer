@@ -343,21 +343,27 @@ pub fn simplify(points: &mut Vec<Point>, tolerance: f64) -> Vec<Fit> {
     fits
 }
 
-/// `LayerRegion::simplify_path()` with arc fitting; the resolution is in millimetres.
-pub fn fit_path(path: &mut Path, resolution: f64) {
+/// `LayerRegion::simplify_path()`; the resolution is in millimetres. `arcs` is `enable_arc_fitting`.
+pub fn simplify_path(path: &mut Path, resolution: f64, arcs: bool) {
+    if !arcs {
+        path.polyline.points = douglas_peucker(&path.polyline.points, scale(resolution));
+        path.fitting.clear();
+        return;
+    }
     let sparse = path.role == Role::InternalInfill;
     let resolution = if sparse { SPARSE_INFILL_RESOLUTION } else { resolution };
     path.fitting = simplify(&mut path.polyline.points, scale(resolution));
 }
 
 /// `simplify_entity_collection()`.
-pub fn fit_entities(entities: &mut [Entity], resolution: f64) {
+pub fn simplify_entities(entities: &mut [Entity], resolution: f64, arcs: bool) {
+    let simplify = |path: &mut Path| simplify_path(path, resolution, arcs);
     for entity in entities {
         match entity {
-            Entity::Path(path) => fit_path(path, resolution),
-            Entity::Multi(paths) => paths.iter_mut().for_each(|p| fit_path(p, resolution)),
-            Entity::Loop(l) => l.paths.iter_mut().for_each(|p| fit_path(p, resolution)),
-            Entity::Collection(c) => fit_entities(&mut c.entities, resolution),
+            Entity::Path(path) => simplify(path),
+            Entity::Multi(paths) => paths.iter_mut().for_each(simplify),
+            Entity::Loop(l) => l.paths.iter_mut().for_each(simplify),
+            Entity::Collection(c) => simplify_entities(&mut c.entities, resolution, arcs),
         }
     }
 }

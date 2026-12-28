@@ -1887,7 +1887,7 @@ fn switch_source<'a>(switch: slicer::Switch, b: &Branch, job: &'a profiles::Job)
         FloatingShells => (own.detect_floating_vertical_shell.is_some(), process),
         NarrowFill => (own.detect_narrow_internal_solid_infill.is_some(), process),
         PrintSequence => (own.sequence.is_some(), process),
-        LoopDirection | SmoothSpeeds => (false, process),
+        ArcFitting | LoopDirection | SmoothSpeeds => (false, process),
         LayerRetraction => (own.retract_on_layer_change.is_some(), "Tool and filament"),
         InfillRetraction => (own.reduce_infill_retraction.is_some(), "Process and filament"),
         LiftStrategy => (own.hop_strategy.is_some(), "Tool and filament"),

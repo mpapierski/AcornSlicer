@@ -51,7 +51,7 @@ fn standard_slot(ids: &[String], variants: &[String], tool: usize) -> usize {
 const STANDARD_WIDTH_UM: u32 = 450;
 
 /// Settings that change Studio's listing and have no port, with the value that changes nothing.
-const UNPORTED: [(&str, &str); 73] = [
+const UNPORTED: [(&str, &str); 72] = [
     ("accel_to_decel_enable", "0"),
     ("alternate_extra_wall", "0"),
     ("aux_fan_independent_control", "0"),
@@ -63,7 +63,6 @@ const UNPORTED: [(&str, &str); 73] = [
     ("default_jerk", "0"),
     ("default_nozzle_volume_type", "Standard"),
     ("draft_shield", "disabled"),
-    ("enable_arc_fitting", "1"),
     ("enable_circle_compensation", "0"),
     ("enable_height_slowdown", "0"),
     ("enable_pressure_advance", "0"),
@@ -132,8 +131,8 @@ impl Reader<'_> {
     fn unported(&mut self, index: usize) {
         let bambu = self.vendor == "Bambulab";
         let matters = |key| match key {
-            // Listings for other printers have our own walls, without arcs, for any Marlin.
-            "enable_arc_fitting" | "gcode_flavor" | "printer_structure" | "wall_generator" => bambu,
+            // Listings for other printers have our own walls, for any Marlin.
+            "gcode_flavor" | "printer_structure" | "wall_generator" => bambu,
             // Studio reads these only for them.
             "accel_to_decel_enable" | "default_jerk" | "enable_pressure_advance" | "exclude_object" => !bambu,
             _ => true,
@@ -1012,6 +1011,10 @@ impl Reader<'_> {
         p.seam_placement_away_from_overhangs = switch("seam_placement_away_from_overhangs", false)?;
         let thin = switch("detect_thin_wall", false)?;
         let first = switch("only_one_wall_first_layer", false)?;
+        p.curves = match switch("enable_arc_fitting", false)? {
+            true => slicer::Curves::Arcs,
+            false => slicer::Curves::Lines,
+        };
         p.loop_direction = match self.text("print_in_clockwise", 0).as_deref() {
             Some("1" | "true") => slicer::LoopDirection::Clockwise,
             Some("0" | "false") => slicer::LoopDirection::CounterClockwise,

@@ -614,6 +614,7 @@ const SWITCHES: [(Switch, Edit); Switch::ALL.len()] = [
     (Switch::FloatingShells, |o| o.planning.detect_floating_vertical_shell = false),
     (Switch::NarrowFill, |o| o.planning.detect_narrow_internal_solid_infill = false),
     (Switch::PrintSequence, |o| o.planning.sequence = Sequence::ByObject),
+    (Switch::ArcFitting, |o| o.planning.curves = slicer::Curves::Lines),
     (Switch::LoopDirection, |o| o.planning.loop_direction = slicer::LoopDirection::Clockwise),
     (Switch::SmoothSpeeds, |o| o.planning.machine.speed.smooth_coefficient_milli = 0),
     (Switch::LayerRetraction, |o| o.planning.machine.retraction.on_layer_change = false),
@@ -656,7 +657,10 @@ fn texts_of_stages_name_the_switches_in_their_keys() {
         events.map(|event| event.node.settings.clone()).collect()
     };
     let stages = [
-        ("Vertical shells", &[Switch::VerticalShells][..]),
+        ("External walls", &[Switch::ArcFitting][..]),
+        ("Classic walls", &[Switch::ArcFitting]),
+        ("Arc fitting", &[Switch::ArcFitting]),
+        ("Vertical shells", &[Switch::VerticalShells]),
         ("Fill groups", &[Switch::NarrowFill]),
         ("Fills", &[Switch::FloatingShells]),
         ("Print order", &[

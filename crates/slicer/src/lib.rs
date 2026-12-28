@@ -88,8 +88,8 @@ pub use planning::studio::IslandOrder;
 pub mod procedures;
 pub use planning::routes::{RouteCandidates, RouteCost, RouteDecision, RouteKind, RouteSelection};
 pub use planning::{
-    DepositPlan, Fill, Gap, LIFT_UM, LineWidths, LocalOrder, LocalPath, Move, MoveKind, Planning, Position,
-    PrintPlan, Routing, RunIndex, Schedule, Seam, Sequence, Transfer, TransferPlan, Travel, Visit,
+    Curves, DepositPlan, Fill, Gap, LIFT_UM, LineWidths, LocalOrder, LocalPath, Move, MoveKind, Planning,
+    Position, PrintPlan, Routing, RunIndex, Schedule, Seam, Sequence, Transfer, TransferPlan, Travel, Visit,
 };
 mod transfer;
 pub use transfer::{

@@ -660,7 +660,7 @@ fn check_fills(dump: &Dump, report: &mut Report) {
 fn check_arcs(dump: &Dump, report: &mut Report, step: &'static str, [from, kind]: [&str; 2]) {
     for (layer, value) in dump.layers(from, kind) {
         let mut ours = entities(value);
-        arcs::fit_entities(&mut ours, WALLS.resolution);
+        arcs::simplify_entities(&mut ours, WALLS.resolution, WALLS.arcs);
         let theirs = entities(dump.at(step, kind, layer).unwrap());
         show_difference(&format!("{} {step} {layer}", report.case), &ours, &theirs);
         report.check(step, layer, ours == theirs);

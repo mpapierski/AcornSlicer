@@ -346,6 +346,7 @@ pub struct ProcessProfile {
     pub brim: slicer::BrimSettings,
     pub infill_overlap_percent: u8,
     pub wall_resolution: slicer::WallResolution,
+    pub curves: slicer::Curves,
     pub seam: Seam,
     pub sequence: slicer::Sequence,
     pub routing: slicer::Routing,
