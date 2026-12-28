@@ -1,6 +1,7 @@
 //! Conservative diagnostics in plate coordinates. Invalid paths remain
 //! inspectable. No repairs or changes to the execution order are made here.
 pub(crate) mod area;
+pub(crate) mod clearance;
 pub(crate) mod islands;
 mod landings;
 use crate::{MoveKind, Planning, Position, PrintPlan, Sequence, ToolheadClearance};
@@ -8,6 +9,7 @@ pub use area::PrintArea;
 pub use islands::{IslandAudit, MeshAudit, SupportBranch, SupportSettings};
 pub(crate) use landings::CheckLandings;
 pub use landings::LandingAudit;
+use clipper6::Polygon;
 use mesh::{ObjectId, Plate};
 use pipeline::{Artifact, Result, Stage};
 use std::collections::HashMap;
@@ -115,7 +117,7 @@ pub(crate) struct Validate {
     area: PrintArea,
     park_lift_um: u32,
     objects: Vec<(ObjectId, Bounds)>,
-    clearance: Option<ToolheadClearance>,
+    clearance: Option<(ToolheadClearance, clearance::Rule)>,
     support_check: Option<SupportSettings>,
 }
 
@@ -143,21 +145,29 @@ impl Validate {
             support_check: planning.support_check,
             park_lift_um: planning.job.lifecycle.park_lift_um,
             size: [x, y, planning.profile.build_height_um as i64],
-            clearance: (planning.sequence == Sequence::ByObject && objects.len() > 1)
-                .then_some(planning.profile.clearance),
+            clearance: (planning.sequence == Sequence::ByObject && objects.len() > 1).then(|| {
+                let clearance = planning.profile.clearance;
+                let visible = plate.objects().iter().filter(|o| o.visible);
+                (clearance, clearance::Rule::new(visible, clearance))
+            }),
             objects,
         }
+    }
+
+    /// Whether it needs the outlines of the objects.
+    pub fn one_by_one(&self) -> bool {
+        self.clearance.is_some()
     }
 }
 
 impl Stage for Validate {
     type Input = (
         Artifact<(Artifact<PrintPlan>, Artifact<LandingAudit>)>,
-        Artifact<Vec<Artifact<islands::Results>>>,
+        Artifact<(Artifact<Vec<Artifact<islands::Results>>>, Artifact<Vec<Artifact<Polygon>>>)>,
     );
     type Output = Validation;
     const NAME: &'static str = "Validation";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         let [x, y, z] = self.size.map(|v| v as f64 / 1000.);
         let mut text = format!("{x} × {y} × {z} mm · part, bead and travel bounds");
@@ -176,17 +186,20 @@ impl Stage for Validate {
                 settings.max_cantilever_um as f64 / 1000.
             ));
         }
-        if let Some(c) = self.clearance {
+        if let Some((c, _)) = &self.clearance {
+            let mm = |um: u32| f64::from(um) / 1000.;
             text.push_str(&format!(
-                " · head ±{} mm · gantry {} mm",
-                c.radius_um as f64 / 1000.,
-                c.gantry_height_um as f64 / 1000.
+                " · head ±{} mm · gantry {} mm · lid {} mm",
+                mm(c.radius_um),
+                mm(c.gantry_height_um),
+                mm(c.lid_height_um)
             ));
         }
         text
     }
-    fn run(&self, (motion, support): &Self::Input) -> Result<Validation> {
+    fn run(&self, (motion, objects): &Self::Input) -> Result<Validation> {
         let (print, landings) = &**motion;
+        let (support, outlines) = &**objects;
         if self.size.iter().any(|&v| v <= 0) {
             return Err("Build volume dimensions must be finite and positive".into());
         }
@@ -254,15 +267,17 @@ impl Stage for Validate {
             {
                 warn(m.object, WarningKind::OutsideToolReach, Some(i));
             }
-            if let Some(c) = self.clearance {
+            if let Some((c, _)) = &self.clearance {
                 // Travel belongs to its destination. The previous part is
                 // already an obstacle during the first connecting move.
                 if current != Some(m.object) {
                     if let Some(id) = current {
-                        // The model may end above the last layer, with nothing there.
+                        // The model may end above the last layer, with nothing there. Studio takes
+                        // its height for the rods all the same.
                         let mut part = bounds[&id];
+                        let height = part.high[2];
                         part.high[2] = top;
-                        completed.push((id, part));
+                        completed.push((id, part, height));
                     }
                     current = Some(m.object);
                     top = 0;
@@ -273,8 +288,9 @@ impl Stage for Validate {
                 let mut low_to = m.to;
                 low_from[2] -= i64::from(m.height_um);
                 low_to[2] -= i64::from(m.height_um);
-                for &(obstacle, part) in &completed {
-                    if from[2].min(m.to[2]) + (c.gantry_height_um as i64) < part.high[2] {
+                for &(obstacle, part, height) in &completed {
+                    // For the rods Studio leaves out that the nozzle is a layer above the bed.
+                    if low_from[2].min(low_to[2]) + i64::from(c.gantry_height_um) < height {
                         warn(m.object, WarningKind::Gantry { obstacle }, Some(i));
                     }
                     if part.intersects(low_from, low_to, c.radius_um as i64) {
@@ -302,6 +318,15 @@ impl Stage for Validate {
             for (i, axis) in axes.into_iter().enumerate() {
                 if b.low[i] < 0 || b.high[i] > self.size[i] {
                     warn(id, WarningKind::ObjectOutside(axis), None);
+                }
+            }
+        }
+        // Studio slices none of these, also where the paths leave more room than the models do, or
+        // the lid is lower than the rods.
+        if let Some((_, rule)) = &self.clearance {
+            for (object, kind) in rule.warnings(outlines)? {
+                if !warnings.iter().any(|w| w.object == object && w.kind == kind) {
+                    warnings.push(Warning { kind, object, first_move: None, first_layer: None, occurrences: 1 });
                 }
             }
         }

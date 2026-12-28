@@ -148,6 +148,7 @@ fn schedules_have_real_visits_and_continuous_travel_across_objects() {
             "Kinematics",
             "Layer times",
             "Motion limits",
+            "Outline for the print head",
             "Plate",
             "Print job",
             "Retraction",

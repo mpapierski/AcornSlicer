@@ -214,6 +214,56 @@ fn sequential_clearance_links_to_descent_and_respects_order_height_and_spacing()
     );
 }
 
+/// Studio prints no such plates, also where the paths leave more room than the models do.
+#[test]
+fn sequential_clearance_finds_all_that_studio_refuses() {
+    let s = Slicer::default();
+    let mut plate = Plate::default();
+    let first = plate.add("first", Mesh::cuboid([0.; 3], [10., 10., 2.07])).unwrap();
+    // Wide only above the first one, which the nozzle passes far below.
+    let mut table = Mesh::cuboid([-3., -3., 0.], [3., 3., 6.]);
+    for &[a, b, c] in Mesh::cuboid([-18., -18., 6.], [18., 18., 7.]).positions.as_chunks().0 {
+        table.push_triangle(a, b, c);
+    }
+    let second = plate.add("table", table).unwrap();
+    let mut place = |x, y| {
+        for (id, x, y) in [(first, 20., 20.), (second, x, y)] {
+            plate.get_mut(id).unwrap().offset = [x, y, 0.];
+        }
+        plate.clone()
+    };
+    let run = |plate: &Plate, edit: &dyn Fn(&mut slicer::ToolheadClearance)| {
+        let mut options = Planning { sequence: Sequence::ByObject, ..Default::default() };
+        edit(&mut options.profile.clearance);
+        preview(&s, plate, options)
+    };
+    let found = |plate: &Plate, edit: &dyn Fn(&mut slicer::ToolheadClearance)| {
+        let r = run(plate, edit);
+        let warnings = r.machine.validation.warnings.iter();
+        let clearance = warnings.filter(|w| {
+            matches!(w.kind, WarningKind::Toolhead { .. } | WarningKind::Gantry { .. })
+        });
+        clearance.map(|w| (w.object, w.kind, w.first_move.is_some())).collect::<Vec<_>>()
+    };
+    let head = WarningKind::Toolhead { obstacle: first };
+    let rods = WarningKind::Gantry { obstacle: first };
+    // 19.7 mm between the hulls and 34.7 mm between the paths, for a head of 20 mm.
+    assert_eq!(found(&place(67.7, 25.), &|_| {}), [(second, head, false)]);
+    assert_eq!(found(&place(67.9, 25.), &|_| {}), []);
+    // The model ends above the last layer, and the rods are the height of the first one higher.
+    let far = place(100., 25.);
+    assert_eq!(found(&far, &|c| c.gantry_height_um = 2050), [(second, rods, true)]);
+    assert_eq!(found(&far, &|c| c.gantry_height_um = 2070), []);
+    // A lid that is lower than the rods, for all objects. They only meet those beside them.
+    let behind = place(100., 100.);
+    assert_eq!(found(&behind, &|c| c.lid_height_um = 2000), [(second, rods, false)]);
+    assert_eq!(found(&far, &|c| c.lid_height_um = 2000), []);
+
+    // The outlines do not depend on the places.
+    let moved = run(&place(110., 100.), &|_| {});
+    assert!(!ran(&moved).contains("Outline for the print head"));
+}
+
 #[test]
 fn validation_checks_bead_edges_mesh_bounds_and_lift_above_machine_z() {
     let s = Slicer::default();

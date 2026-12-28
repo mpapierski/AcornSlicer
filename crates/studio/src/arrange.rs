@@ -126,7 +126,7 @@ fn find(vertices: &[[f32; 3]], center: [f64; 2], bed: Bed, turns: bool) -> Optio
 /// `ModelObject::convex_hull_2d()`, `ModelVolume::calculate_convex_hull_2d()`: the outline of
 /// the convex hull, not of all vertices. Cut to units, a vertex in the middle of an edge of that
 /// hull often comes to lie outside of the edge, and Studio does not see it.
-fn outline(vertices: &[[f32; 3]], center: [f64; 2]) -> Polygon {
+pub fn outline(vertices: &[[f32; 3]], center: [f64; 2]) -> Polygon {
     let [x, y] = center.map(|mm| mm as f32);
     let corners = hull::corners(vertices).into_iter().map(|p| [p[0] - x, p[1] - y]);
     let points = corners.map(|p| p.map(|mm| ticks(mm.into()))).map(|[x, y]| Point { x, y });

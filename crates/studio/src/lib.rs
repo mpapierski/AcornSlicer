@@ -13,6 +13,7 @@ pub mod arcs;
 pub mod arrange;
 pub mod bridge_direction;
 pub mod brim;
+pub mod clearance;
 pub mod cooling;
 mod clip2;
 mod crossing;

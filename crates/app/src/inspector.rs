@@ -3235,7 +3235,7 @@ fn stage_detail(
             info = info
                 .child(prop_row("Warnings", group_thousands(r.machine.validation.warnings.len())))
                 .child(hint(if r.plan.planning.sequence == slicer::Sequence::ByObject {
-                    "Approximate clearance against finished parts using their bounding boxes and a full-width gantry."
+                    "Approximate clearance against finished parts using their bounding boxes and a full-width gantry. Also what Bambu Studio would refuse."
                 } else {
                     "Toolhead and gantry checks apply only to sequential printing."
                 }));

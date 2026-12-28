@@ -984,6 +984,7 @@ impl Slicer {
         });
         let native = any && obstacle.is_none();
         let mut natives = vec![];
+        let mut models = vec![];
         for object in plate.objects().iter().filter(|o| o.visible) {
             let id = object.id;
             let overrides = overrides.get(&id).copied().unwrap_or_default();
@@ -1002,6 +1003,7 @@ impl Slicer {
                 );
             }
             let mesh = Port::source("Mesh", assets[&id].clone());
+            models.push(mesh.clone());
             let section_z = planning.section_z;
             // There is one zero, as in the key of the mesh.
             let z = object.offset[2] as f32 + 0.;
@@ -2624,7 +2626,9 @@ impl Slicer {
                 .filter_map(|b| b.support.as_ref().map(SupportBranch::results))
                 .collect(),
         );
-        let validation = print.zip(&landings).zip(&support).then(validate);
+        let models = if validate.one_by_one() { models } else { vec![] };
+        let outlines = validation::clearance::outlines(models);
+        let validation = print.zip(&landings).zip(&support.zip(&outlines)).then(validate);
         let mut bed = vec![BedWidth, BedDepth, BuildHeight, ParkLift];
         if planning.sequence == planning::Sequence::ByObject {
             bed.extend([HeadRadius, GantryHeight]);
