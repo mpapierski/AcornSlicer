@@ -219,7 +219,7 @@ pub(super) fn parts(
         "small_perimeter_threshold":[mm(p.machine.speed.small_loop_um).to_string()],
         "top_shell_thickness":mm(p.top_shell_thickness_um).to_string(),
         "bottom_shell_thickness":mm(p.bottom_shell_thickness_um).to_string(),
-        "enable_support":"0","enable_arc_fitting":"0",
+        "enable_support":"0","enable_arc_fitting":if tags.arcs > 0 {"1"} else {"0"},
     });
     let motion = json!({
         "reduce_infill_retraction_mode":"Auto",
@@ -246,7 +246,11 @@ pub(super) fn parts(
         project.as_object_mut().unwrap().append(settings.as_object_mut().unwrap());
     }
     let estimate = &report.run.value;
-    let seconds = estimate.seconds().ceil() as u64;
+    let seconds = match estimate.seconds() {
+        // PartPlateList::store_to_3mf_structure() cuts its float.
+        seconds if report.x1c_time().is_some() => seconds as f32 as u64,
+        seconds => seconds.ceil() as u64,
+    };
     let grams = estimate.volume_mm3 * density / 1000.;
     let metres = estimate.filament_mm / 1000.;
     let name = xml(name);

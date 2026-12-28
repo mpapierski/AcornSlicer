@@ -387,6 +387,54 @@ fn installed_archive_refuses_unreviewed_profiles_and_placements() {
     assert!(build(&registry, &job, &plate).contains("X1 Carbon"));
 }
 
+/// What the archive says beside its listing is what the listing has.
+#[test]
+fn installed_archive_tells_the_time_and_the_arcs_of_its_listing() {
+    let Some((registry, job)) = installed() else {
+        return;
+    };
+    let mut disc = Mesh::new();
+    let at = |i: usize, z| {
+        let turn = std::f64::consts::TAU * (i % 120) as f64 / 120.;
+        [10. * turn.cos() as f32, 10. * turn.sin() as f32, z]
+    };
+    for i in 0..120 {
+        let [a, b, c, d] = [at(i, 0.), at(i, 5.), at(i + 1, 0.), at(i + 1, 5.)];
+        for [p, q, r] in [[a, c, d], [a, d, b], [[0.; 3], c, a], [[0., 0., 5.], b, d]] {
+            disc.push_triangle(p, q, r);
+        }
+    }
+    let mut round = Plate::new([256.; 2]);
+    round.add("disc", disc).unwrap();
+    for (plate, arcs) in [(block(), false), (round, true)] {
+        let cancel = AtomicBool::new(false);
+        let made =
+            inspect(&Slicer::default(), &registry, &job, &plate, Appearance::default(), &cancel).unwrap();
+        let mut zip = ZipArchive::new(Cursor::new(&made.data[..])).unwrap();
+        let mut read = |name: &str| {
+            let mut s = String::new();
+            zip.by_name(name).unwrap().read_to_string(&mut s).unwrap();
+            s
+        };
+        let code = &made.report.gcode;
+        let lines = code.as_str().lines().enumerate().filter(|&(i, _)| code.procedure_for_line(i).is_none());
+        let turns = lines.filter(|(_, line)| line.starts_with("G2 X") || line.starts_with("G3 X")).count();
+        assert_eq!(turns > 0, arcs);
+        let settings: serde_json::Value =
+            serde_json::from_str(&read("Metadata/project_settings.config")).unwrap();
+        assert_eq!(settings["enable_arc_fitting"], if arcs { "1" } else { "0" });
+        // Studio's file has whole seconds, and the listing minutes.
+        let info = read("Metadata/slice_info.config");
+        let start = "<metadata key=\"prediction\" value=\"";
+        let seconds = info.split(start).nth(1).unwrap().split('"').next().unwrap();
+        let seconds: u64 = seconds.parse().unwrap();
+        let [_, total] = made.report.x1c_time().unwrap().seconds();
+        assert_eq!(seconds, total as u64);
+        let first = code.as_str().lines().find_map(|line| line.strip_prefix("M73 P0 R")).unwrap();
+        assert_eq!(first.parse::<u64>().unwrap(), ((total + 0.5) / 60.) as u64);
+    }
+}
+
 #[test]
 fn installed_local_gcode_uses_the_reviewed_executable_and_refuses_stale_or_unsafe_jobs() {
     let Some((mut registry, mut job)) = installed() else {
