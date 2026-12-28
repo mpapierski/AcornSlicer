@@ -89,7 +89,8 @@ pub struct FanSettings {
     pub min_percent: u32,
     pub max_percent: u32,
     /// Below this duration, interpolate toward the maximum fan speed.
-    /// Zero selects a constant maximum after the initial layers.
+    /// With zero, Studio's algorithms always have the minimum after the initial layers, and our
+    /// older ones the maximum.
     pub threshold_ms: u32,
     /// Whether the fan runs at its minimum on slower layers. Otherwise it rests.
     pub keeps_running: bool,

@@ -58,6 +58,7 @@ fn defaults() -> PrintOptions {
     p.seam_gap_um = 60;
     p.loop_direction = LoopDirection::CounterClockwise;
     p.raft_gap_nm = 100_000;
+    p.job.fan.min_percent = 100;
     let speed = &mut p.machine.speed;
     speed.small_loop = SpeedOrPercent::percent(50);
     speed.vertical_shell = SpeedOrPercent::percent(80);

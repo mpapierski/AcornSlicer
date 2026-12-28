@@ -13,7 +13,9 @@ impl Registry {
     pub fn native() -> Self {
         let mut r = Self::default();
         let id = |name: &str| Id::new("Built-in", name);
-        for (kind, max_flow_milli, nozzle, bed) in [("PLA", 12_000, 210, 55), ("PETG", 8500, 240, 75)] {
+        for (kind, max_flow_milli, nozzle, bed, fan) in
+            [("PLA", 12_000, 210, 55, 100), ("PETG", 8500, 240, 75, 40)]
+        {
             r.materials.insert(
                 id(kind),
                 native(MaterialProfile {
@@ -37,12 +39,13 @@ impl Registry {
                     first_fan_layers: Some(1),
                     auxiliary_fan: None,
                     first_fan_percent: Some(0),
+                    // Without a threshold Studio's cooling always has the minimum, and ours the maximum.
                     fan_threshold_ms: Some(0),
                     slow_short_layers: true,
                     min_layer_ms: Some(0),
                     min_print_mm_s: Some(Speed::new(10)),
-                    fan_min_percent: Some(0),
-                    fan_max_percent: Some(if kind == "PLA" { 100 } else { 40 }),
+                    fan_min_percent: Some(fan),
+                    fan_max_percent: Some(fan),
                     fan_keeps_running: true,
                     full_fan_layer: None,
                     overhang_fan: None,

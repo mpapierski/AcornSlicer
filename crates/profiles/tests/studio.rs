@@ -138,9 +138,15 @@ fn every_built_in_process_uses_the_algorithms_of_studio() {
     for printer in registry.printers.keys() {
         let print = Print::new(Registry::native(), printer);
         let mut job = registry.job_for(printer, None).unwrap();
-        for material in ["PLA", "PETG"] {
+        for (material, percent, fan) in [("PLA", 100, "M106 S255"), ("PETG", 40, "M106 S102")] {
             job.materials[0] = Id::new("Built-in", material);
             let r = print.good(&job);
+            // It rests on the first layer, and then always runs.
+            let turns = r.gcode.as_str().lines().filter(|line| line.starts_with("M106"));
+            assert_eq!(turns.collect::<Vec<_>>(), [fan], "{}", printer.name);
+            for layer in &r.cooling.controls {
+                assert_eq!(layer.fan_percent, if layer.run.layer.0 == 0 { 0 } else { percent });
+            }
             // The printers can be any that know Marlin's commands, and need not know arcs.
             assert_eq!(deposits(&r)[0], 0, "{}", printer.name);
         }
