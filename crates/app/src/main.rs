@@ -1292,7 +1292,6 @@ impl Slicer {
                         .child(self.render_firmware(cx))
                         .child(self.render_settings(OptionGroup::Thermal, cx))
                         .child(self.render_settings(OptionGroup::Cooling, cx))
-                        .child(hint("A zero fan threshold uses the maximum after the initial layers. A zero minimum layer time disables slowdown.").px_3())
                         .child(self.render_settings(OptionGroup::Lifecycle, cx))
                         .child(hint(match self.profiles.resolved.procedures.policy {
                             slicer::procedures::FirmwarePolicy::Generic =>
@@ -1678,6 +1677,14 @@ impl Slicer {
         }
         if group == OptionGroup::Strength {
             g = g.child(self.shell_controls(cx));
+        }
+        if group == OptionGroup::Cooling {
+            // Studio's cooling and ours read it the other way round.
+            g = g.child(hint(match obstacle {
+                None => "With a zero fan threshold, layers that take longer than the minimum layer time have the minimum fan.",
+                Some(_) => "A zero fan threshold uses the maximum after the initial layers.",
+            }));
+            g = g.child(hint("A zero minimum layer time disables slowdown."));
         }
         g
     }
