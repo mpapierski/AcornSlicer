@@ -523,6 +523,17 @@ fn flow_range(values: impl Iterator<Item = i64> + Clone) -> String {
     }
 }
 
+/// Why no stage ran for a layer. Studio's algorithms do not get the empty layers at the ends of
+/// an object, which the rest of the plan has, too.
+fn without_run(r: &Report, b: &Branch, id: LayerId) -> &'static str {
+    match r.run.layer_output(&b.regions, id) {
+        Some(regions) if b.is_native() && regions.is_empty() => {
+            "The object is empty at this layer, so Studio deletes it."
+        }
+        _ => "No stage ran for this layer.",
+    }
+}
+
 fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: Option<&Previous>) -> Div {
     let id = LayerId(layer);
     let mut info = div()
@@ -598,10 +609,17 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: Option<&Pr
     let Some((hash, count)) = output(r, b, f, id) else {
         return info.child(hint("No object at this layer").text_color(rgb(WARN)));
     };
-    let e = r
-        .run
-        .event(stage, (!batch).then_some(id))
-        .expect("an evaluated layer has a producer");
+    let compared = |info: Div| match previous.and_then(|p| p.compare(r, b, f, id)) {
+        Some((prior, reason)) => {
+            let diff = if prior == hash { "Same" } else { "Changed" };
+            info.child(prop_row("Previous output", format!("{diff} · {}", prior.short())))
+                .child(prop_row("Changed inputs", reason))
+        }
+        None => info,
+    };
+    let Some(e) = r.run.event(stage, (!batch).then_some(id)) else {
+        return compared(info.child(hint(without_run(r, b, id)).text_color(rgb(WARN))));
+    };
     let units = match f {
         Feature::Infill
         | Feature::TopSkin
@@ -1140,12 +1158,7 @@ fn detail(r: &Report, b: &Branch, f: Feature, layer: usize, previous: Option<&Pr
             e.key.short(),
         ))
         .child(prop_row("Layer output", hash.short()));
-    if let Some((prior, reason)) = previous.and_then(|p| p.compare(r, b, f, id)) {
-        let diff = if prior == hash { "Same" } else { "Changed" };
-        info = info
-            .child(prop_row("Previous output", format!("{diff} · {}", prior.short())))
-            .child(prop_row("Changed inputs", reason));
-    }
+    info = compared(info);
     if count == 0 {
         info = info.child(hint("No geometry at this layer").text_color(rgb(WARN)))
     }

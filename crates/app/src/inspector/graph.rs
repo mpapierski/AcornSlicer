@@ -1889,10 +1889,41 @@ mod tests {
 
     #[test]
     fn studio_algorithms_stand_between_the_slices_and_the_features() {
+        open_all_cards_of_studio(mesh::Mesh::cuboid([0.; 3], [12., 9., 3.]));
+    }
+
+    /// Half of the front is missing, so that only the layers from 4.4 mm have contours. Studio's
+    /// stages have no runs for those below.
+    #[test]
+    fn cards_tell_that_studio_deletes_a_layer() {
+        let whole = mesh::Mesh::cuboid([0.; 3], [13., 4.3, 5.]);
+        let mut torn = mesh::Mesh::new();
+        for (i, &[a, b, c]) in whole.positions.as_chunks().0.iter().enumerate() {
+            if i != 4 {
+                torn.push_triangle(a, b, c);
+            }
+        }
+        let r = open_all_cards_of_studio(torn);
+        let b = &r.plan.branches[0];
+        let stage = super::super::producer(&r, node(b, Feature::BottomMask));
+        for id in (0..r.layers.len()).map(LayerId) {
+            assert_eq!(r.run.event(stage, Some(id)).is_none(), id.0 < 21, "{id:?}");
+            assert_eq!(super::super::without_run(&r, b, id).contains("Studio deletes"), id.0 < 21, "{id:?}");
+        }
+        // An edit that empties a layer has a reason there, too.
+        let before = open_all_cards_of_studio(whole);
+        let previous = super::super::Previous::capture(Some(&before), &r);
+        super::super::detail(&r, b, Feature::BottomMask, 0, Some(&previous));
+        let (_, reason) = previous.compare(&r, b, Feature::BottomMask, LayerId(0)).unwrap();
+        assert_ne!(reason, "None");
+    }
+
+    /// Every card tells something about every layer.
+    fn open_all_cards_of_studio(part: mesh::Mesh) -> Report {
         use Feature::*;
         let s = slicer::Slicer::default();
         let mut plate = mesh::Plate::default();
-        plate.add("a", mesh::Mesh::cuboid([0.; 3], [12., 9., 3.])).unwrap();
+        plate.add("a", part).unwrap();
         let mut o = slicer::Planning {
             slice_closing_radius_um: 49,
             section_xy: slicer::SectionXY::Centered,
@@ -1961,6 +1992,7 @@ mod tests {
         assert!(linked(StudioSpeeds, Speed));
         assert!(linked(Speed, Kinematics));
         assert!(cards.iter().all(|c| !matches!(c.key, Slowdown | LocalTops | ExposedTops)));
+        r
     }
 
     #[test]
