@@ -2061,6 +2061,7 @@ fn setting_sources(
             profiles::OptionKey::InfillDirection => b.overrides.infill_degrees.is_some(),
             profiles::OptionKey::InfillConnectionLength => b.overrides.infill_connections.is_some(),
             profiles::OptionKey::WallSeam => b.overrides.seam.is_some(),
+            profiles::OptionKey::SliceClosingRadius => b.overrides.slice_closing_radius_um.is_some(),
             profiles::OptionKey::SeamsAvoidOverhangs => {
                 b.overrides.seam_placement_away_from_overhangs.is_some()
             }
