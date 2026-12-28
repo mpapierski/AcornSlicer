@@ -1317,7 +1317,9 @@ impl Plan {
                 .zip(&self.deposits)
                 .zip(&t.decisions.zip(&t.routes))
                 .zip(&starts.zip(&arrivals).zip(&self.placements.zip(&grounds)))
-                .then(transfers::Audit::new(&self.planning, native, written.map(|w| w.bed_um)));
+                .then(transfers::Audit::new(
+                    &self.planning, native, self.branches.len(), written.map(|w| w.bed_um),
+                ));
             let mut keys = vec![RetractDistance, RetractSpeed, DeretractSpeed, MinTravel, HopHeight];
             if self.planning.hop.height_um > 0 {
                 keys.extend([HopAbove, HopBelow]);

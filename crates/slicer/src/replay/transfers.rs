@@ -2,7 +2,7 @@
 //! relying on command indices, the filament side table or preview line maps.
 use super::inside::{Fault, Ground};
 use super::{Checks, Issue, Sample, SampleKind, Severity, body::Body};
-use crate::native::{Grounds, Start};
+use crate::native::{Grounds, Start, one_by_one};
 use crate::{
     DepositPlan, Gap, HopSettings, LiftKind, Placement, Planning, Position, RetractionDecision,
     RetractionSettings, TransferPlan, WipeSettings, machine::xy_um,
@@ -34,19 +34,19 @@ pub(super) struct Audit {
     /// With `reduce_infill_retraction`: how close to walls the nozzle does not go far without a
     /// retraction, in micrometres.
     beside_um: Option<u32>,
-    /// Each object is finished before the next begins.
+    /// There are several objects, and each is finished before the next begins.
     one_by_one: bool,
     /// Where the nozzle may go after the last path, if Studio wrote the way.
     departure: Option<[Position; 2]>,
 }
 impl Audit {
-    pub(super) fn new(p: &Planning, native: bool, bed_um: Option<[i64; 2]>) -> Self {
+    pub(super) fn new(p: &Planning, native: bool, objects: usize, bed_um: Option<[i64; 2]>) -> Self {
         let [x, y] = p.job.firmware.origin_um;
         let high = |[w, d]: [i64; 2]| [x + w, y + d, p.profile.build_height_um.into()];
         Self {
             native,
             beside_um: (native && p.reduce_infill_retraction).then(|| p.wall_proximity_um()),
-            one_by_one: p.sequence == crate::Sequence::ByObject,
+            one_by_one: one_by_one(p.sequence, objects),
             departure: bed_um.map(|bed| [[x, y, 0], high(bed)]),
             retract: p.machine.retraction,
             hop: p.hop.effective(),

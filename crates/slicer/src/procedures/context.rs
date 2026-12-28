@@ -2,7 +2,7 @@
 //! distinct, particularly for sequential printing and empty cross sections.
 use super::extent::Layers;
 use super::*;
-use crate::{LayerRun, Move, MoveKind, PrintPlan, Sequence};
+use crate::{LayerRun, Move, MoveKind, PrintPlan};
 use mesh::ObjectId;
 use template::{ScalarType, Type, Value};
 
@@ -303,7 +303,6 @@ impl PrintFacts {
 }
 #[derive(Hash)]
 pub(super) struct Measure {
-    pub sequence: Sequence,
     pub origin_um: [i64; 2],
 }
 impl Measure {
@@ -341,7 +340,7 @@ impl Stage for Measure {
     const NAME: &'static str = "Print facts";
     const VERSION: u32 = 4;
     fn settings(&self) -> String {
-        format!("{:?} · deposited paths in machine coordinates", self.sequence)
+        "Deposited paths in machine coordinates".into()
     }
     fn run(&self, (paths, plate): &Self::Input) -> Result<PrintFacts> {
         let ((p, runs), (layers, leveling)) = (&**paths, &**plate);

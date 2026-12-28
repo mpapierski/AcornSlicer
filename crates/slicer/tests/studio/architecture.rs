@@ -735,6 +735,25 @@ fn moving_an_object_keeps_those_that_are_printed_before_it() {
     assert_same(&moved, &slice(&Slicer::default(), &plate, &start), "moved");
 }
 
+/// Studio prints a single object by layer.
+#[test]
+fn an_object_alone_is_the_same_print_in_any_sequence() {
+    let plate = joint();
+    for with_procedures in [false, true] {
+        let engine = Slicer::default();
+        let slice = |sequence| {
+            let planning = slicer::Planning { sequence, ..x1_carbon_job() };
+            let plan = plan_for_x1_carbon(&engine, &plate, standard(), 0.2, planning);
+            finish(&engine, if with_procedures { plan.with_procedures(templates(true)) } else { plan })
+        };
+        let by_layer = slice(Sequence::ByLayer);
+        let by_object = slice(Sequence::ByObject);
+        let ran: Vec<_> = ran(&by_object).map(|event| event.node.name).collect();
+        assert_eq!(ran, ["Schedule"]);
+        assert!(by_layer.gcode.as_str() == by_object.gcode.as_str());
+    }
+}
+
 /// Where stages with this name ran.
 fn runs(r: &Report, name: &str) -> Vec<Option<LayerId>> {
     let all: Vec<_> = r.run.events.iter().filter(|(_, event)| event.node.name == name).collect();

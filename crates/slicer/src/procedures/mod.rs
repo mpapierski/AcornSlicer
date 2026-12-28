@@ -127,7 +127,6 @@ impl Plan {
         }
         let plate = self.extent.layers.zip(&self.extent.leveling);
         let facts = self.print.zip(&self.runs).zip(&plate).then(context::Measure {
-            sequence: self.planning.sequence,
             origin_um: self.planning.job.firmware.origin_um,
         });
         procedures.variables.define_facts();

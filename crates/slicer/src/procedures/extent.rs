@@ -4,7 +4,7 @@
 use crate::native::BrimAreas;
 use crate::slices::SliceBranch;
 use crate::stages::{Source, Tops};
-use crate::{Islands, Placement, Regions, Sequence};
+use crate::{Islands, Placement, Regions, Sequence, native::one_by_one};
 use clipper6::EPSILON;
 use mesh::{Aabb, ObjectFrame, ObjectId};
 use pipeline::{Artifact, LayerId, LayerPort, Port, Result, Stage};
@@ -95,17 +95,16 @@ pub(crate) struct Layers {
 
 impl Layers {
     fn new(objects: &[Artifact<Stack>], ids: &[ObjectId], sequence: Sequence) -> Self {
-        let count = match sequence {
-            Sequence::ByObject => objects.iter().map(|own| distinct(own.layers().to_vec())).sum(),
-            Sequence::ByLayer => {
-                distinct(objects.iter().flat_map(|own| own.layers()).copied().collect())
-            }
+        let one_by_one = one_by_one(sequence, objects.len());
+        let count = if one_by_one {
+            objects.iter().map(|own| distinct(own.layers().to_vec())).sum()
+        } else {
+            distinct(objects.iter().flat_map(|own| own.layers()).copied().collect())
         };
-        let own = match sequence {
-            Sequence::ByObject => {
-                ids.iter().zip(objects).map(|(&id, own)| (id, heights(&[own]))).collect()
-            }
-            Sequence::ByLayer => vec![],
+        let own = if one_by_one {
+            ids.iter().zip(objects).map(|(&id, own)| (id, heights(&[own]))).collect()
+        } else {
+            vec![]
         };
         let tops = heights(&objects.iter().map(|own| &**own).collect::<Vec<_>>());
         let ends = objects.iter().filter_map(|own| own.layers().last().copied());
