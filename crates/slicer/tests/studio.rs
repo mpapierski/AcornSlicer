@@ -904,6 +904,9 @@ fn a_plan_says_what_keeps_it_from_studio() {
             (OptionKey::MonotonicTop, 0., 2.),
             (OptionKey::AutoBrim, 0., 1.),
             (OptionKey::SmallLoopRadius, 0., 50.),
+            (OptionKey::RaftGap, 0., 0.1),
+            // Less than half a layer is none.
+            (OptionKey::RaftGap, -0.09, -0.1),
         ];
         for (key, usual, value) in unknown {
             let listing = |value| {
@@ -922,4 +925,72 @@ fn a_plan_says_what_keeps_it_from_studio() {
     assert_eq!(r.plan.obstacle, Some(slicer::Obstacle { object: second, reason }));
     let empty = slice(&Plate::default(), &rear, None);
     assert!(empty.plan.studio.is_none() && empty.plan.obstacle.is_none());
+}
+
+/// Profiles also bring settings that have no field and that only Studio's algorithms know. The
+/// app names those that ask for something.
+#[test]
+fn a_plan_names_the_settings_of_profiles_that_need_studio() {
+    use slicer::{FanSettings, OverhangFan};
+    let engine = Slicer::default();
+    // It has walls that are partly over air.
+    let plate = plate_with("joint", include_bytes!("studio/joint.stl"));
+    let slice = |edit: &dyn Fn(&mut Planning), rear: bool| {
+        let mut planning = x1_carbon();
+        planning.machine.speed.smooth_coefficient_milli = 0;
+        let usual = FanSettings { min_percent: 60, max_percent: 80, ..Default::default() };
+        // Every layer takes longer, so the fan runs at its minimum.
+        planning.job.slowdown.min_layer_ms = 1;
+        planning.job.fan = FanSettings { threshold_ms: 2, ..usual };
+        edit(&mut planning);
+        if rear {
+            planning.seam = slicer::Seam::Rear;
+        }
+        let plan = engine.plan_with(&plate, Default::default(), standard(), &Default::default(), planning);
+        engine.slice(plan, &AtomicBool::new(false)).unwrap()
+    };
+    // Those with nothing to name, by the layers at the first speed of the fan.
+    let usual = |first| move |p: &mut Planning| p.job.fan.first_layers = first;
+    let fan = |degree, percent, lead_ms| {
+        move |p: &mut Planning| p.job.fan.overhang = Some(OverhangFan { degree, percent, lead_ms })
+    };
+    let full = |first, full| {
+        move |p: &mut Planning| (p.job.fan.first_layers, p.job.fan.full_layer) = (first, full)
+    };
+    type Edit<'a> = &'a dyn Fn(&mut Planning);
+    let named: [(Edit, u32, &str); 5] = [
+        (&fan(Some(1), 90, 500), 1, "Fan 90% for overhangs from 10%, 0.5 s early"),
+        (&fan(Some(0), 61, 0), 1, "Fan 61% for all outer walls"),
+        (&full(1, 3), 1, "Full fan from layer 3"),
+        (&full(0, 1), 0, "Full fan from layer 1"),
+        (&|p| p.machine.speed.smooth_coefficient_milli = 150_000, 1, "Smooth changes of wall speeds"),
+    ];
+    for (edit, first, name) in named {
+        let [without, with] = [&usual(first), edit].map(|edit: Edit| slice(edit, true));
+        assert!(with.plan.obstacle.is_some());
+        assert_eq!(with.plan.planning.needs_studio(), [name]);
+        assert_eq!(with.gcode.fingerprint(), without.gcode.fingerprint(), "{name}");
+        // Nor does the stage say that it does what it does not.
+        let cooling = |r: &Report| r.plan.cooling.node.settings.clone();
+        assert_eq!(cooling(&with), cooling(&without));
+        assert_eq!(with.event(&with.plan.cooling).unwrap().action, Action::Reused);
+
+        // With Studio's algorithms it has an effect.
+        let [without, with] = [&usual(first), edit].map(|edit: Edit| slice(edit, false));
+        assert_ne!(with.gcode.fingerprint(), without.gcode.fingerprint(), "{name}");
+    }
+
+    // A fan that is as fast anyway asks for nothing.
+    let nothing: [(Edit, u32); 5] = [
+        (&usual(1), 1),
+        (&fan(None, 90, 500), 1),
+        (&fan(Some(1), 60, 500), 1),
+        (&full(1, 2), 1),
+        (&full(2, 3), 2),
+    ];
+    for (edit, first) in nothing {
+        let r = slice(edit, false);
+        assert!(r.plan.planning.needs_studio().is_empty());
+        assert_eq!(r.gcode.fingerprint(), slice(&usual(first), false).gcode.fingerprint());
+    }
 }

@@ -1,6 +1,6 @@
 //! Typed effective settings shared by native presets, vendor adapters and job overrides.
 use crate::{
-    Density, InfillConnections, OwnSpeed, Planning, SparsePattern, Speed, Strength, TopPattern,
+    Density, InfillConnections, OverhangFan, OwnSpeed, Planning, SparsePattern, Speed, Strength, TopPattern,
 };
 use mesh::SliceSettings;
 
@@ -446,6 +446,8 @@ impl OptionKey {
             }
             Self::AutoBrim => o.planning.brim.auto,
             Self::SmallLoopRadius => o.planning.machine.speed.small_loop_um > 0,
+            // It matters below an object that starts above the bed.
+            Self::RaftGap => o.planning.raft_gap(crate::Heights::from(o.slice).normal_um),
             _ => false,
         }
     }
@@ -649,5 +651,39 @@ impl OptionKey {
             OptionKey::BedWidth => o.bed_size[0] = v,
             OptionKey::BedDepth => o.bed_size[1] = v,
         }
+    }
+}
+
+impl Planning {
+    /// As `OptionKey::needs_studio()`, for what profiles set and no key does: what each of those
+    /// settings asks for.
+    #[must_use]
+    pub fn needs_studio(&self) -> Vec<String> {
+        let fan = self.job.fan;
+        let mut out = Vec::new();
+        if let Some(OverhangFan { degree: Some(degree), percent, lead_ms }) = fan.overhang
+            && percent > if fan.keeps_running { fan.min_percent } else { 0 }
+        {
+            // The thresholds that Studio offers.
+            let of = match degree {
+                0 => "all outer walls",
+                1 => "overhangs from 10%",
+                2 => "overhangs from 25%",
+                3 => "overhangs from 50%",
+                4 => "overhangs from 75%",
+                _ => "overhangs from 95%",
+            };
+            let lead = f64::from(lead_ms) / 1000.;
+            let early = if lead_ms > 0 { format!(", {lead} s early") } else { String::new() };
+            out.push(format!("Fan {percent}% for {of}{early}"));
+        }
+        // On the first layers it is as slow as they ask for.
+        if fan.full_layer > 0 && (fan.first_layers == 0 || fan.full_layer > fan.first_layers + 1) {
+            out.push(format!("Full fan from layer {}", fan.full_layer));
+        }
+        if self.machine.speed.smooth_coefficient_milli > 0 {
+            out.push("Smooth changes of wall speeds".into());
+        }
+        out
     }
 }

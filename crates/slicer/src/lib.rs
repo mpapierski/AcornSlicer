@@ -2446,7 +2446,7 @@ impl Slicer {
             |written: &WrittenLayers| written.fan.clone(),
         );
         let cooling = layer_times.zip(&fan).then(cooling::Cooling {
-            fan: written.is_none().then_some(settings.fan),
+            fan: written.is_none().then(|| settings.fan.of_any_order()),
             auxiliary: settings.auxiliary_fan,
             full_fan_ms: settings.slowdown.min_layer_ms,
             slows: settings.slowdown.enabled,

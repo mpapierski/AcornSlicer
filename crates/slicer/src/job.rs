@@ -123,6 +123,11 @@ impl FanSettings {
     pub(crate) fn at_start(&self) -> Option<u32> {
         (self.first_layers > 0).then_some(self.first_percent)
     }
+
+    /// Without what only Studio's order knows.
+    pub(crate) fn of_any_order(self) -> Self {
+        Self { full_layer: 0, overhang: None, ..self }
+    }
 }
 
 impl Default for FanSettings {

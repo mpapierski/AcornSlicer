@@ -1,6 +1,8 @@
 //! What a preview has to show depends on the options, and what the inspector says about it on
 //! those of the preview before it. Go through both without a display.
-use super::super::{Previous, detail, digest, obstacle_text, output, setting_name, setting_sources, stage_detail};
+use super::super::{
+    Previous, detail, digest, need_studio, obstacle_text, output, setting_name, setting_sources, stage_detail,
+};
 use super::*;
 use profiles::{OptionKey, PrintOptions};
 use slicer::Overrides;
@@ -258,6 +260,36 @@ fn a_change_with_studio_names_the_edited_setting() {
     assert_eq!(obstacle_text(obstacle, &plate), "Max infill turn is not Auto");
     plate.duplicate(obstacle.object).unwrap();
     assert_eq!(obstacle_text(obstacle, &plate), "Max infill turn is not Auto (bench)");
+}
+
+/// Next to the obstacle, the panel names each setting that has no effect because of it.
+#[test]
+fn a_preview_names_the_settings_that_need_studio() {
+    let (engine, mut plate, mut o) = (slicer::Slicer::default(), bench(), standard());
+    let second = plate.duplicate(plate.objects()[0].id).unwrap();
+    o.planning.seam = slicer::Seam::Rear;
+    let names = |o: &PrintOptions, local: &Local| {
+        let r = slice(&engine, &plate, o, local);
+        assert!(r.plan.obstacle.is_some());
+        need_studio(&r)
+    };
+    let usual = ["Automatic brim", "Smooth changes of wall speeds"];
+    assert_eq!(names(&o, &Local::new()), usual);
+    o.planning.raft_gap_nm = 100_000;
+    o.planning.job.fan.full_layer = 4;
+    o.planning.job.fan.overhang =
+        Some(slicer::OverhangFan { degree: Some(2), percent: 90, lead_ms: 500 });
+    let all = [
+        "Automatic brim",
+        "Gap to a raft",
+        "Fan 90% for overhangs from 25%, 0.5 s early",
+        "Full fan from layer 4",
+        "Smooth changes of wall speeds",
+    ];
+    assert_eq!(names(&o, &Local::new()), all);
+    // Also what only one of the objects asks for.
+    let turned = Overrides { infill_degrees: Some(45), ..Overrides::default() };
+    assert_eq!(names(&o, &[(second, turned)].into()).len(), all.len() + 1);
 }
 
 #[test]

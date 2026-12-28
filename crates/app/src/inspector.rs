@@ -1192,6 +1192,14 @@ pub(super) fn obstacle_text(o: slicer::Obstacle, plate: &mesh::Plate) -> String 
     }
 }
 
+/// The settings that ask for what only Studio's algorithms do.
+fn need_studio(r: &Report) -> Vec<String> {
+    let options: Vec<_> = r.plan.branches.iter().map(|b| r.options(b)).collect();
+    let keys = profiles::OptionKey::ALL.into_iter();
+    let keys = keys.filter(|key| options.iter().any(|o| key.needs_studio(o))).map(setting_name);
+    keys.chain(r.plan.planning.needs_studio()).collect()
+}
+
 impl Slicer {
     fn warning_card(&self, r: &Report, cx: &mut Context<Self>) -> Div {
         let warnings = &r.machine.validation.warnings;
@@ -1338,6 +1346,11 @@ impl Slicer {
         if let Some(obstacle) = r.plan.obstacle {
             let why = obstacle_text(obstacle, &self.plate);
             panel = panel.child(hint(format!("Not planned with Studio's algorithms · {why}")));
+            let ignored = need_studio(r);
+            if !ignored.is_empty() {
+                let ignored = format!("No effect without them · {}", ignored.join(" · "));
+                panel = panel.child(hint(ignored).text_color(rgb(WARN)));
+            }
         }
         if self.slices_current() && !running && r.x1c_viewer_tags().is_some() {
             panel = panel.child(self.export_panel(r, cx));
