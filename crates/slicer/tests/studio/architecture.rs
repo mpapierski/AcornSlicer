@@ -505,11 +505,12 @@ fn an_edit_of_a_hollow_part_without_vertical_shells_equals_a_cold_slice() {
     edit_every_setting_of(start);
 }
 
-/// A top right above a bottom needs no more solid layers, however many there could be.
+/// A top right above a bottom needs no more solid layers, however many there could be. The plate
+/// hangs in the air, so that there are layers on both sides.
 #[test]
 fn an_edit_of_a_thin_plate_without_vertical_shells_equals_a_cold_slice() {
     let mut mesh = Mesh::cuboid([0.; 3], [14., 14., 4.]);
-    mesh.positions.extend(Mesh::cuboid([20., 0., 0.], [34., 14., 0.4]).positions);
+    mesh.positions.extend(Mesh::cuboid([20., 0., 2.], [34., 14., 2.4]).positions);
     let (engine, mut plate) = (Slicer::default(), Plate::new([256.; 2]));
     plate.add("plate", mesh).unwrap();
     let mut start = options();
