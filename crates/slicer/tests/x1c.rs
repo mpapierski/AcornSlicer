@@ -323,6 +323,8 @@ fn acceleration_by_feature_and_xy_transfer_matches_emitted_modal_state() {
     let mut plate = Plate::new([256.; 2]);
     let low = plate.add("low", Mesh::cuboid([0.; 3], [20., 16., 3.])).unwrap();
     plate.add("tall", Mesh::cuboid([0.; 3], [13., 14., 4.])).unwrap();
+    // Its layers begin with an outer wall, far from the line before.
+    plate.add("thin", Mesh::cuboid([0.; 3], [1.2, 14., 3.])).unwrap();
     plate.arrange();
     let s = Slicer::default();
     for (strategy, sequence) in [(Normal, ByLayer), (Auto, ByLayer), (Spiral, ByObject)] {
@@ -335,9 +337,11 @@ fn acceleration_by_feature_and_xy_transfer_matches_emitted_modal_state() {
         assert!(audit.transitions > 0);
         assert_eq!(audit.moves, r.machine.print.moves.len());
         let plan = r.run.output(&r.plan.acceleration.as_ref().unwrap().plan).unwrap();
-        let mut counts = [0_usize; 5];
-        let mut short = 0;
-        for (i, (from, m)) in r.machine.print.segments().enumerate() {
+        let print = &r.machine.print;
+        let mut counts = [0_usize; 7];
+        // Where the line before ended, and its layer.
+        let mut last = ([0; 3], 0);
+        for (i, (from, m)) in print.segments().enumerate() {
             let rate = plan.mm_s2[i];
             let line = r.gcode.line_for_move(i).unwrap();
             let state = r.line_state(line).unwrap().before;
@@ -351,20 +355,21 @@ fn acceleration_by_feature_and_xy_transfer_matches_emitted_modal_state() {
             let top = if m.object == low { 14 } else { 19 };
             let expected = match m.kind {
                 MoveKind::Travel => {
-                    let way = [0, 1].map(|axis| (m.to[axis] - from[axis]) as f64);
-                    if rate == 250 {
-                        // To an outer wall that is nearer than travels with a retraction.
-                        assert!(m.layer.0 > 0 && way[0].hypot(way[1]) < 2000.);
-                        short += 1;
-                    } else if m.layer.0 > 0 || rate != 6000 {
-                        // Also the way to the first layer of another object, over the one before.
-                        assert_eq!(rate, 9500);
-                        assert!(m.layer.0 > 0 || sequence == ByObject);
-                    }
-                    if way == [0.; 2] {
+                    if from[..2] == m.to[..2] {
                         assert!(r.machine.limits[i].acceleration_mm_s2 <= 150.);
                     }
-                    continue;
+                    let next = i + print.moves[i..].iter().position(|m| m.kind != MoveKind::Travel).unwrap();
+                    let (to, next) = (print.moves[next - 1].to, &print.moves[next]);
+                    let way = [0, 1].map(|axis| (to[axis] - last.0[axis]) as f64);
+                    // Nearer than travels with a retraction.
+                    let near = way[0].hypot(way[1]) < f64::from(p.machine.retraction.min_travel_um);
+                    match next.kind {
+                        // Until the nozzle goes down on another object, the layer is the one before.
+                        _ if next.layer.0 == 0 && (last.1 == 0 || m.to[2] == to[2]) => 6000,
+                        MoveKind::Wall { depth: 0 } if near => count(5, 250),
+                        MoveKind::Wall { depth: 0 } => count(6, 9500),
+                        _ => 9500,
+                    }
                 }
                 _ if m.layer.0 == 0 => 500,
                 MoveKind::Wall { depth: 0 } => count(0, 5000),
@@ -376,10 +381,13 @@ fn acceleration_by_feature_and_xy_transfer_matches_emitted_modal_state() {
                 MoveKind::Line(Fill::Solid) => count(3, 10000),
                 _ => count(4, 10000),
             };
-            assert_eq!(rate, expected);
+            assert_eq!(rate, expected, "{i}: {m:?}");
             assert!(r.machine.limits[i].acceleration_mm_s2 <= f64::from(rate));
+            if m.kind != MoveKind::Travel {
+                last = (m.to, m.layer.0);
+            }
         }
-        assert!(short > 0 && counts.into_iter().all(|n| n > 0), "{counts:?}");
+        assert!(counts.into_iter().all(|n| n > 0), "{counts:?}");
     }
 }
 
