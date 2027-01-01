@@ -1014,10 +1014,9 @@ impl<'a> Binder<'a> {
             // The next path can start in the micrometre where the last one ended. For Studio
             // these are two points, and on the way it may wipe, retract and lift.
             None => {
-                let near = [self.deposit.checked_sub(1), Some(self.deposit)];
-                let near = near.map(|i| self.plan.deposits.get(i?));
-                let [Some(last), Some(next)] = near else { return Err("No deposit after moves".into()) };
-                Some(Gap::new(self.deposit, [last, next], last.to))
+                let near = self.deposit.checked_sub(1).and_then(|i| self.plan.deposits.get(i..=i + 1));
+                let Some([last, _]) = near else { return Err("No deposit after moves".into()) };
+                Some(Gap::new(self.deposit, last.to, last.to))
             }
         };
         if gap.is_some_and(|gap| (Some(gap.from), Some(gap.to)) != (self.at, to)) {
@@ -1185,13 +1184,12 @@ mod tests {
         };
         let deposits = [[5000, 0, 200], [5000, 5000, 200]].map(deposit);
         let last = deposits[0].to;
-        let gap = Gap::new(1, [&deposits[0], &deposits[1]], from);
+        let gap = Gap::new(1, last, from);
         let gaps = if last == from { vec![] } else { vec![gap] };
         DepositPlan {
             start: Some([0, 0, 200]),
             deposits: deposits.to_vec(),
             gaps: Artifact::new(gaps),
-            extrusion_starts: vec![0, 1],
             ..Default::default()
         }
     }

@@ -1,6 +1,6 @@
-//! FDM motion planning. The local stage refers to immutable geometry by
-//! index. Place deposits, plan transfers, then expand the agreed XYZ routes.
-use crate::{InfillPaths, LayerId, PlatePaths, Point, Segment, WallPaths};
+//! From the strokes of each object to the moves of the plate: first the deposits, then the ways
+//! between them.
+use crate::{LayerId, PlatePaths, Point, Segment, SkinPaths, WallPaths};
 use mesh::ObjectId;
 use crate::native::Strand;
 use pipeline::{Artifact, Port, Result, Stage};
@@ -194,19 +194,15 @@ pub enum Fill {
     Sparse,
 }
 
-/// One continuous path. Walls follow the selected traversal.
+/// A stroke of a layer: one of its paths, which `PlacedPaths` has by what they are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LocalPath {
     Wall {
         index: usize,
-        /// First directed source edge. See PlacedPaths::wall_starts for the exact endpoints.
-        seam: usize,
     },
-    /// Address a whole stroke or polyline, including unsplit gap and thin wall paths.
     Line {
         fill: Fill,
         index: usize,
-        reverse: bool,
     },
 }
 
@@ -218,22 +214,18 @@ pub(crate) struct LayerPaths {
     pub walls: Artifact<WallPaths>,
     pub wall_beads: Artifact<crate::WallBeads>,
     pub gaps: Artifact<crate::GapPaths>,
-    pub sparse: Artifact<crate::ConnectedInfill>,
-    pub top: Artifact<InfillPaths>,
-    pub bottom: Artifact<InfillPaths>,
+    pub sparse: Artifact<crate::SparsePaths>,
+    pub top: Artifact<SkinPaths>,
+    pub bottom: Artifact<SkinPaths>,
     pub solids: Artifact<crate::SolidPaths>,
     pub internal: Artifact<crate::BridgeLines>,
     pub external: Artifact<crate::BridgeLines>,
 }
 
 impl LocalPath {
-    fn top_pass(self, top: &InfillPaths) -> Option<usize> {
+    fn top_pass(self, top: &SkinPaths) -> Option<usize> {
         match self {
-            Self::Line {
-                fill: Fill::Top,
-                index,
-                ..
-            } => top.runs.get(index).map(|run| run.pass),
+            Self::Line { fill: Fill::Top, index } => top.runs.get(index).map(|run| run.pass),
             _ => None,
         }
     }
@@ -426,28 +418,14 @@ pub struct Gap {
     pub before_deposit: usize,
     pub from: Position,
     pub to: Position,
-    /// Only consecutive fill paths of one object on one layer can use a local exception.
-    pub fill_pair: Option<(ObjectId, LayerId)>,
-    /// Two adjacent rows of the final monotonic pass form a multipath.
-    /// This describes the geometry before any machine travel policy.
+    /// Between two rows of a top surface that Studio links without a retraction.
     pub top_link: bool,
 }
 
 impl Gap {
-    /// Between the end of one deposit and the start of the next. Links of top rows are found
-    /// later.
-    pub(crate) fn new(before_deposit: usize, [prev, next]: [&Move; 2], to: Position) -> Self {
-        let fills = prev.kind.is_fill()
-            && next.kind.is_fill()
-            && (prev.object, prev.layer) == (next.object, next.layer)
-            && prev.to[2] == to[2];
-        Self {
-            before_deposit,
-            from: prev.to,
-            to,
-            fill_pair: fills.then_some((next.object, next.layer)),
-            top_link: false,
-        }
+    /// From the end of a deposit. Links of top rows are found later.
+    pub(crate) fn new(before_deposit: usize, from: Position, to: Position) -> Self {
+        Self { before_deposit, from, to, top_link: false }
     }
 }
 
@@ -456,20 +434,12 @@ pub struct DepositPlan {
     pub start: Option<Position>,
     pub deposits: Vec<Move>,
     pub gaps: Artifact<Vec<Gap>>,
-    /// Half-open deposit ranges, one per printed perimeter, in visit order.
-    /// Two touching paths can have no intervening gap. Keep actual loop
-    /// identity independent of the transfer policy and gap fingerprint.
+    /// Deposits of each wall, in the order of the print. Two that touch have no gap between them.
     pub wall_loops: Vec<std::ops::Range<usize>>,
-    /// VariableWidth.cpp promotes a closed gap or thin wall to an
-    /// ExtrusionLoop before seam clipping. Preserve that provenance
-    /// separately from perimeters and from nearby open endpoints.
+    /// The same for loops of gap fill, thin walls and brims.
     pub variable_loops: Vec<std::ops::Range<usize>>,
-    /// Contiguous ranges of single-segment monotonic top rows, split
-    /// at pass boundaries and intervening features, including gap fill.
+    /// Rows of top surfaces of the same pass without another stroke between them.
     pub top_passes: Vec<std::ops::Range<usize>>,
-    /// Sorted deposit indices of extrusion entities, including touching
-    /// paths. Separate from gaps so a split never implies a transfer.
-    pub extrusion_starts: Vec<usize>,
 }
 
 /// Whether the next row of a top surface is near enough to go there without a lift.
@@ -479,31 +449,15 @@ fn short_link([p, q]: Segment, width: i64) -> bool {
 }
 
 impl DepositPlan {
-    /// Studio's VariableWidth.cpp groups complete loops, but gives each
-    /// constant-width run of an open line its own ExtrusionPath. Preserve
-    /// those boundaries even when the next path starts at the same XY.
-    pub(crate) fn record_extrusion(&mut self, start: usize, looped: bool) {
-        let path = &self.deposits[start..];
-        if path.is_empty() {
-            return;
-        }
-        self.extrusion_starts.push(start);
-        if looped {
-            let range = start..self.deposits.len();
-            match path[0].kind {
-                MoveKind::Line(Fill::Brim | Fill::Gap | Fill::ThinWall) => self.variable_loops.push(range),
-                kind if kind.wall_depth().is_some() => self.wall_loops.push(range),
-                _ => {}
-            }
-        } else {
-            for (i, [a, b]) in path.array_windows().enumerate() {
-                if a.width_um != b.width_um || a.kind != b.kind {
-                    self.extrusion_starts.push(start + i + 1);
-                }
-            }
-        }
+    /// All deposits from `start` on are a loop.
+    fn record_loop(&mut self, start: usize) {
+        let Some(first) = self.deposits.get(start) else { return };
+        let of_kind = match first.kind {
+            MoveKind::Wall { .. } | MoveKind::OverhangWall { .. } => &mut self.wall_loops,
+            _ => &mut self.variable_loops,
+        };
+        of_kind.push(start..self.deposits.len());
     }
-
     pub(crate) fn top_pass_before(&self, end: usize) -> Option<usize> {
         let i = self.top_passes.partition_point(|r| r.end < end);
         self.top_passes
@@ -512,9 +466,8 @@ impl DepositPlan {
             .map(|r| r.start)
     }
 
-    /// Studio's extrusion_entities_append_paths_with_wipe groups rows
-    /// after ordering. The original top sweep belongs to the spacing
-    /// mask. Gap fill inserted later must break adjacency here.
+    /// `extrusion_entities_append_paths_with_wipe()` groups rows in the order of the print, so a
+    /// stroke between two of them parts them.
     pub(crate) fn connects_top_rows(&self, gap: &Gap) -> bool {
         let i = gap.before_deposit;
         let Some([a, b]) = i.checked_sub(1).and_then(|j| self.deposits.get(j..=i)) else {
@@ -547,105 +500,60 @@ impl DepositPlan {
 }
 
 impl crate::PlacedPaths {
-    /// Resolve a candidate from this object's layer in local coordinates.
-    /// The inspector and deposition stage walk exactly the same directed
-    /// pieces, including seam cuts and per-edge solid roles.
+    /// The segments of these strokes, in coordinates of the object and the order of the print.
     pub fn for_each_segment(
         &self,
         layer: LayerId,
         order: &[LocalPath],
         mut extrude: impl FnMut(Point, Point, MoveKind, i64),
     ) {
+        let LayerId(layer) = layer;
         for &path in order {
-            match path {
-                LocalPath::Wall { index, .. } => {
-                    let wall = &self.walls[layer.0].loops[index];
+            let (fill, index) = match path {
+                LocalPath::Wall { index } => {
+                    let wall = &self.walls[layer].loops[index];
                     for [a, b] in wall.segments() {
-                        let (kind, width) = self.wall_beads[layer.0].strand(wall, [a, b]);
+                        let (kind, width) = self.wall_beads[layer].strand(wall, [a, b]);
                         extrude(a, b, kind, width);
                     }
+                    continue;
                 }
-                LocalPath::Line {
-                    fill: fill @ (Fill::Brim | Fill::Gap | Fill::ThinWall),
-                    index,
-                    reverse,
-                } => {
-                    let path = &self.gap_paths[layer.0].paths[index];
-                    if reverse {
-                        let segments: Vec<_> = path.segments().collect();
-                        for ([a, b], w) in segments.into_iter().rev() {
-                            extrude(b, a, MoveKind::Line(fill), w);
-                        }
-                    } else {
-                        for ([a, b], w) in path.segments() {
-                            extrude(a, b, MoveKind::Line(fill), w);
-                        }
-                    }
+                LocalPath::Line { fill, index } => (fill, index),
+            };
+            let mut line = |[a, b]: Segment, fill, width| extrude(a, b, MoveKind::Line(fill), width);
+            match fill {
+                Fill::Brim | Fill::Gap | Fill::ThinWall => {
+                    let path = &self.gap_paths[layer].paths[index];
+                    path.segments().for_each(|(segment, width)| line(segment, fill, width));
                 }
-                LocalPath::Line {
-                    fill: Fill::Solid,
-                    index,
-                    reverse,
-                } => {
-                    let path = &self.solid_paths[layer.0].paths[index];
-                    let n = path.points.len() - 1;
-                    for step in 0..n {
-                        let i = if reverse { n - step - 1 } else { step };
-                        let (a, b) = (path.points[i], path.points[i + 1]);
-                        let role = if path.floating[i] {
+                Fill::Solid | Fill::VerticalShell | Fill::FloatingShell => {
+                    let path = &self.solid_paths[layer].paths[index];
+                    for ((segment, width), &floating) in path.segments().zip(&path.floating) {
+                        let role = if floating {
                             Fill::FloatingShell
                         } else if path.vertical {
                             Fill::VerticalShell
                         } else {
                             Fill::Solid
                         };
-                        let (a, b) = if reverse { (b, a) } else { (a, b) };
-                        extrude(a, b, MoveKind::Line(role), path.edge_width_um(i));
+                        line(segment, role, width);
                     }
                 }
-                LocalPath::Line {
-                    fill,
-                    index,
-                    reverse,
-                } => {
-                    if fill == Fill::Bottom {
-                        let (edges, width) = self.bottom_skin[layer.0].run(index);
-                        if reverse {
-                            for &[a, b] in edges.iter().rev() {
-                                extrude(b, a, MoveKind::Line(fill), width);
-                            }
-                        } else {
-                            for &[a, b] in edges {
-                                extrude(a, b, MoveKind::Line(fill), width);
-                            }
-                        }
-                        continue;
-                    }
-                    let (path, width) = match fill {
-                        Fill::VerticalShell | Fill::FloatingShell | Fill::Solid => {
-                            unreachable!("solid paths handled separately")
-                        }
-                        Fill::Brim | Fill::Gap | Fill::ThinWall => {
-                            unreachable!("variable paths handled separately")
-                        }
-                        Fill::Bottom => unreachable!("bottom runs handled above"),
-                        Fill::InternalBridge => self.internal_bridges[layer.0].stroke(index),
-                        Fill::Bridge => self.external_bridges[layer.0].stroke(index),
-                        Fill::Top => self.top_skin[layer.0].stroke(index),
-                        Fill::Sparse => {
-                            let paths = &self.connected_infill[layer.0];
-                            (paths.chains[index].as_slice(), paths.width_um)
-                        }
-                    };
-                    if reverse {
-                        for &[a, b] in path.array_windows().rev() {
-                            extrude(b, a, MoveKind::Line(fill), width);
-                        }
-                    } else {
-                        for &[a, b] in path.array_windows() {
-                            extrude(a, b, MoveKind::Line(fill), width);
-                        }
-                    }
+                Fill::Top | Fill::Bottom => {
+                    let skin = if fill == Fill::Top { &self.top_skin } else { &self.bottom_skin };
+                    let (segments, width) = skin[layer].run(index);
+                    segments.iter().for_each(|&segment| line(segment, fill, width));
+                }
+                Fill::InternalBridge | Fill::Bridge => {
+                    let internal = fill == Fill::InternalBridge;
+                    let bridges = if internal { &self.internal_bridges } else { &self.external_bridges };
+                    let path = &bridges[layer].paths[index];
+                    path.points.array_windows().for_each(|&segment| line(segment, fill, path.width_um));
+                }
+                Fill::Sparse => {
+                    let lines = &self.infill[layer];
+                    let chain = lines.chains[index].array_windows();
+                    chain.for_each(|&segment| line(segment, fill, lines.width_um));
                 }
             }
         }
@@ -691,31 +599,21 @@ impl Stage for PlaceDeposits {
                     if let Some(prev) = plan.deposits.last()
                         && prev.to != start
                     {
-                        gaps.push(Gap::new(plan.deposits.len(), [prev, &m], start));
+                        gaps.push(Gap::new(plan.deposits.len(), prev.to, start));
                     }
                     plan.deposits.push(m);
                 };
                 part.for_each_segment(layer, std::slice::from_ref(path), extrude);
                 let looped = match *path {
                     LocalPath::Wall { .. } => true,
-                    LocalPath::Line {
-                        fill: Fill::Brim | Fill::Gap | Fill::ThinWall,
-                        index,
-                        ..
-                    } => part.gap_paths[layer.0].paths[index].from_loop,
-                    // Concentric fills clip the seam before variable-width
-                    // conversion. A clipped loop is an open extrusion here.
-                    LocalPath::Line {
-                        fill: Fill::Solid,
-                        index,
-                        ..
-                    } => {
-                        let p = &part.solid_paths[layer.0].paths[index].points;
-                        p.first() == p.last()
+                    LocalPath::Line { fill: Fill::Brim | Fill::Gap | Fill::ThinWall, index } => {
+                        part.gap_paths[layer.0].paths[index].from_loop
                     }
-                    _ => false,
+                    LocalPath::Line { .. } => false,
                 };
-                plan.record_extrusion(first, looped);
+                if looped {
+                    plan.record_loop(first);
+                }
                 let top = if plan.deposits.len() == first + 1 {
                     path.top_pass(&part.top_skin[layer.0])
                 } else {
@@ -743,7 +641,6 @@ impl Stage for PlaceDeposits {
             + out.wall_loops.capacity() * size_of::<std::ops::Range<usize>>()
             + out.variable_loops.capacity() * size_of::<std::ops::Range<usize>>()
             + out.top_passes.capacity() * size_of::<std::ops::Range<usize>>()
-            + out.extrusion_starts.capacity() * size_of::<usize>()
     }
 }
 
@@ -880,7 +777,6 @@ mod tests {
             before_deposit: 1,
             from: row.to,
             to: [2000, 1260, 200],
-            fill_pair: Some((row.object, row.layer)),
             top_link: false,
         };
         plan.top_passes.push(0..2);

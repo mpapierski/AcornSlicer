@@ -6,8 +6,8 @@ use crate::preview::{PreviewBuffers, VertexChunks};
 use bytemuck::{Pod, Zeroable};
 use mesh::ObjectId;
 use slicer::{
-    Branch, ConnectedInfill, Cuts, Fill, Fingerprint, Heights, InfillPaths, LayerId, LayerPort,
-    LayerStack, PlacedPaths, Point, Regions, Report, WallPaths,
+    Branch, Cuts, Fill, Fingerprint, Heights, LayerId, LayerPort, LayerStack, PlacedPaths, Point, Regions,
+    Report, SkinPaths, SparsePaths, WallPaths,
 };
 use std::collections::HashMap;
 use std::sync::{
@@ -324,9 +324,9 @@ enum Geometry<'a> {
     Gaps(&'a LayerStack<slicer::GapPaths>),
     Solids(&'a LayerStack<slicer::SolidPaths>),
     Walls(&'a LayerStack<WallPaths>),
-    Lines(&'a LayerStack<InfillPaths>),
+    Lines(&'a LayerStack<SkinPaths>),
     Bridges(&'a LayerStack<slicer::BridgeLines>),
-    Chains(&'a LayerStack<ConnectedInfill>),
+    Chains(&'a LayerStack<SparsePaths>),
 }
 
 impl<'a> Geometry<'a> {
@@ -357,8 +357,8 @@ impl<'a> Geometry<'a> {
             Feature::TopSkin => (Self::Lines(&part.top_skin), part.top_skin.fingerprint()),
             Feature::BottomSkin => (Self::Lines(&part.bottom_skin), part.bottom_skin.fingerprint()),
             Feature::Infill => (
-                Self::Chains(&part.connected_infill),
-                part.connected_infill.fingerprint(),
+                Self::Chains(&part.infill),
+                part.infill.fingerprint(),
             ),
             _ => {
                 let port = feature.regions(branch).unwrap();
@@ -465,7 +465,7 @@ impl<'a> Geometry<'a> {
             }
             Self::Solids(layers) => {
                 for p in &layers[i].paths {
-                    for (i, (edge, &free)) in p.points.windows(2).zip(&p.floating).enumerate() {
+                    for ((edge, width), &free) in p.segments().zip(&p.floating) {
                         let color = if free {
                             OVERHANG
                         } else if p.vertical {
@@ -473,7 +473,7 @@ impl<'a> Geometry<'a> {
                         } else {
                             feature.color()
                         };
-                        path(edge, false, p.edge_width_um(i) as f32 / 1000., color);
+                        path(&edge, false, width as f32 / 1000., color);
                     }
                 }
             }

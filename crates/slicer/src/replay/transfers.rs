@@ -729,7 +729,7 @@ mod tests {
         };
         let deposits = [1000, 2000, 3000, 5000].map(deposit).to_vec();
         let gap = |before: usize, to: i64| {
-            Gap::new(before, [&deposits[before - 1], &deposits[before]], [to, 0, 200])
+            Gap::new(before, deposits[before - 1].to, [to, 0, 200])
         };
         let planned = gap(3, 4000);
         let plan = DepositPlan {
@@ -770,7 +770,7 @@ mod tests {
             ..Default::default()
         };
         let wall = deposit([0, 0]);
-        let gap = |before: usize, at| Gap::new(before, [&wall, &wall], to(at));
+        let gap = |before: usize, at| Gap::new(before, wall.to, to(at));
         let starts = |jumps: std::ops::Range<usize>| -> Vec<_> {
             let start = |i| match i {
                 0 | 3 => Start::Stroke,

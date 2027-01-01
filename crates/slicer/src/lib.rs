@@ -56,8 +56,8 @@ mod native;
 pub use native::{BrimSettings, Drawing, Fact, Look, Shape, StageResult, StageView};
 mod paths;
 pub use paths::{
-    BridgeLines, BridgePath, ConnectedInfill, GapPath, GapPaths, InfillPaths, SkinRun, SolidPath, SolidPaths,
-    Wall, WallBeads, WallPaths,
+    BridgeLines, BridgePath, GapPath, GapPaths, SkinPaths, SkinRun, SolidPath, SolidPaths, SparsePaths, Wall,
+    WallBeads, WallPaths,
 };
 mod planning;
 pub mod procedures;
@@ -285,12 +285,10 @@ pub struct PlacedPaths {
     pub walls: Artifact<LayerStack<WallPaths>>,
     pub gap_paths: Artifact<LayerStack<GapPaths>>,
     pub wall_beads: Artifact<LayerStack<WallBeads>>,
-    pub top_skin: Artifact<LayerStack<InfillPaths>>,
+    pub top_skin: Artifact<LayerStack<SkinPaths>>,
     pub solid_paths: Artifact<LayerStack<SolidPaths>>,
-    pub bottom_skin: Artifact<LayerStack<InfillPaths>>,
-    /// Original clips retained for inspection. Orders index connected_infill.
-    pub infill: Artifact<LayerStack<InfillPaths>>,
-    pub connected_infill: Artifact<LayerStack<ConnectedInfill>>,
+    pub bottom_skin: Artifact<LayerStack<SkinPaths>>,
+    pub infill: Artifact<LayerStack<SparsePaths>>,
     pub internal_bridges: Artifact<LayerStack<BridgeLines>>,
     pub external_bridges: Artifact<LayerStack<BridgeLines>>,
 }
@@ -312,17 +310,16 @@ pub struct PlatePaths {
 }
 
 type Spans = Artifact<LayerStack<BridgeLines>>;
-type Lines = Artifact<LayerStack<InfillPaths>>;
+type Lines = Artifact<LayerStack<SkinPaths>>;
 type LocalPaths = (Artifact<Features>, Artifact<LocalRoute>);
 type LocalRoute = (Artifact<LayerStack<LocalOrder>>, Artifact<LayerStack<WallBeads>>);
-type SparsePaths = Artifact<(Lines, Artifact<LayerStack<ConnectedInfill>>)>;
 type SolidStacks = Artifact<(Artifact<(Lines, Lines)>, Artifact<LayerStack<SolidPaths>>)>;
 type PerimeterStacks = Artifact<(
     Artifact<LayerStack<WallPaths>>,
     Artifact<LayerStack<GapPaths>>,
 )>;
 type Features = (
-    Artifact<(PerimeterStacks, SparsePaths)>,
+    Artifact<(PerimeterStacks, Artifact<LayerStack<SparsePaths>>)>,
     Artifact<(SolidStacks, Artifact<(Spans, Spans)>)>,
 );
 #[derive(Hash)]
@@ -357,8 +354,7 @@ impl Stage for Assemble {
                     wall_beads: p.1.1.clone(),
                     walls: walls.0.clone(),
                     gap_paths: walls.1.clone(),
-                    infill: infill.0.clone(),
-                    connected_infill: infill.1.clone(),
+                    infill: infill.clone(),
                     internal_bridges: internal_bridges.clone(),
                     external_bridges: external_bridges.clone(),
                     top_skin: top_skin.clone(),
@@ -378,7 +374,7 @@ impl Stage for Assemble {
         let mut walls = std::collections::HashSet::new();
         let mut infill = std::collections::HashSet::new();
         let mut bridges = std::collections::HashSet::new();
-        let mut connected = std::collections::HashSet::new();
+        let mut skins = std::collections::HashSet::new();
         let mut solids = std::collections::HashSet::new();
         let mut gaps = std::collections::HashSet::new();
         let mut orders = std::collections::HashSet::new();
@@ -387,9 +383,9 @@ impl Stage for Assemble {
         for o in &p.objects {
             bytes += o.walls.len()
                 * (size_of::<Artifact<WallPaths>>()
-                    + 3 * size_of::<Artifact<InfillPaths>>()
+                    + 2 * size_of::<Artifact<SkinPaths>>()
                     + 2 * size_of::<Artifact<BridgeLines>>()
-                    + size_of::<Artifact<ConnectedInfill>>()
+                    + size_of::<Artifact<SparsePaths>>()
                     + size_of::<Artifact<SolidPaths>>()
                     + size_of::<Artifact<GapPaths>>()
                     + size_of::<Artifact<LocalOrder>>()
@@ -405,8 +401,8 @@ impl Stage for Assemble {
                     bytes += paths.bytes();
                 }
             }
-            for paths in o.connected_infill.iter() {
-                if connected.insert(paths.fingerprint()) {
+            for paths in o.infill.iter() {
+                if infill.insert(paths.fingerprint()) {
                     bytes += paths.bytes();
                 }
             }
@@ -430,13 +426,8 @@ impl Stage for Assemble {
                     bytes += f.bytes();
                 }
             }
-            for f in o
-                .infill
-                .iter()
-                .chain(o.top_skin.iter())
-                .chain(o.bottom_skin.iter())
-            {
-                if infill.insert(f.fingerprint()) {
+            for f in o.top_skin.iter().chain(o.bottom_skin.iter()) {
+                if skins.insert(f.fingerprint()) {
                     bytes += f.bytes();
                 }
             }
@@ -519,10 +510,9 @@ pub struct Branch {
     pub top_area: LayerPort<Regions>,
     pub bottom_area: LayerPort<Regions>,
     pub sparse_area: LayerPort<Regions>,
-    pub top_skin: LayerPort<InfillPaths>,
-    pub bottom_skin: LayerPort<InfillPaths>,
-    pub infill: LayerPort<InfillPaths>,
-    pub connected_infill: LayerPort<ConnectedInfill>,
+    pub top_skin: LayerPort<SkinPaths>,
+    pub bottom_skin: LayerPort<SkinPaths>,
+    pub infill: LayerPort<SparsePaths>,
     pub support: SupportBranch,
     /// The placement-independent baseline. PlacedPaths::order is the chosen order.
     pub order: LayerPort<LocalOrder>,
@@ -1362,7 +1352,7 @@ impl Slicer {
                 summary.top_skin += part.top_skin[i].segments.len();
                 summary.bottom_skin += part.bottom_skin[i].segments.len();
                 summary.solid_paths += part.solid_paths[i].paths.len();
-                summary.infill += part.infill[i].segments.len();
+                summary.infill += part.infill[i].segments().count();
             }
         }
         Ok(report)

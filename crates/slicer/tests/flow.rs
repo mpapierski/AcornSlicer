@@ -1,6 +1,6 @@
 use mesh::{Mesh, ObjectId, Plate, SliceSettings};
 use slicer::{
-    Action, Density, Event, InfillPaths, LayerId, Overrides, Planning, Report, Segment, Slicer,
+    Action, Density, Event, LayerId, Overrides, Planning, Report, Segment, Slicer, SparsePaths,
     Strength,
 };
 use std::collections::{BTreeSet, HashMap};
@@ -68,8 +68,8 @@ fn add(mesh: &mut Mesh, low: [f32; 3], high: [f32; 3]) {
     }
 }
 /// Points along lines, at most 0.1 mm from each other.
-fn along(lines: &InfillPaths) -> impl Iterator<Item = [i64; 2]> {
-    lines.segments.iter().flat_map(|&[a, b]| {
+fn along(lines: &SparsePaths) -> impl Iterator<Item = [i64; 2]> {
+    lines.segments().flat_map(|[a, b]| {
         let steps = a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])) as i64 / 100 + 1;
         (0..=steps).map(move |i| [0, 1].map(|axis| a[axis] + (b[axis] - a[axis]) * i / steps))
     })
@@ -115,9 +115,9 @@ fn three_instances_two_slices_and_undo() {
     assert!(of_copy.contains("Fills") && !of_copy.contains("Classic walls"), "{of_copy:?}");
     // At full density the lines are as far from each other as the walls.
     for (object, density) in [(0, 0.15), (2, 0.3)] {
-        let long = |line: &&Segment| line[0][0].abs_diff(line[1][0]) > 10_000;
-        let lines = &changed.plate.objects[object].infill[0].segments;
-        let rows: BTreeSet<_> = lines.iter().filter(long).map(|line| line[0][1]).collect();
+        let long = |line: &Segment| line[0][0].abs_diff(line[1][0]) > 10_000;
+        let lines = changed.plate.objects[object].infill[0].segments();
+        let rows: BTreeSet<_> = lines.filter(long).map(|line| line[0][1]).collect();
         let steps = rows.iter().zip(rows.iter().skip(1)).map(|(a, b)| (b - a) as f64);
         assert!(rows.len() > 5);
         assert!(steps.into_iter().all(|step| (step * density - SPACING as f64).abs() < 1.), "{rows:?}");
@@ -188,8 +188,8 @@ fn zero_and_full_density_and_inheritance() {
     let r = run(&s, &p, d, &opts);
     assert!(ran_for(&r, 0).is_empty());
     let [without, full] = [0, 1].map(|i| &r.plate.objects[i].infill);
-    assert!(without.iter().all(|lines| lines.segments.is_empty()));
-    assert!(full.iter().all(|lines| !lines.segments.is_empty()));
+    assert!(without.iter().all(|lines| lines.chains.is_empty()));
+    assert!(full.iter().all(|lines| !lines.chains.is_empty()));
     // Lines at the distance of their cross-section fill the block.
     let volume = r.machine.extrusion.volumes.total_mm3;
     assert!((volume / (20. * 20. * 2.) - 1.).abs() < 0.03, "{volume} mm³");
@@ -386,8 +386,8 @@ fn a_hundred_identical_sections_compute_few_wall_sets_and_two_infill_directions(
         assert_eq!(stats.joined + stats.reused, 100 - unique);
     }
     let obj = &r.plate.objects[0];
-    assert_eq!(obj.infill[10].segments, obj.infill[12].segments);
-    assert_ne!(obj.infill[10].segments, obj.infill[11].segments);
+    assert_eq!(obj.infill[10].chains, obj.infill[12].chains);
+    assert_ne!(obj.infill[10].chains, obj.infill[11].chains);
     assert!(names(&run(&s, &p, no_skins(), &HashMap::new())).is_empty());
 }
 

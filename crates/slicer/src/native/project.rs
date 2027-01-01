@@ -3,9 +3,8 @@
 use super::route::{Start, Strand, Strokes};
 use super::{Object, Surfaces, walls::Inside};
 use crate::{
-    BridgeLines, BridgePath, ConnectedInfill, Fill, GapPath, GapPaths, InfillPaths, LocalOrder,
-    LocalPath, Placement, Point, Regions, Segment, SkinRun, SolidPath, SolidPaths, Wall, WallBeads,
-    WallPaths, geometry,
+    BridgeLines, BridgePath, Fill, GapPath, GapPaths, LocalOrder, LocalPath, Placement, Point, Regions,
+    Segment, SkinPaths, SkinRun, SolidPath, SolidPaths, SparsePaths, Wall, WallBeads, WallPaths, geometry,
 };
 use pipeline::{Artifact, LayerPort, Port, Result, Stage};
 use studio::extrusion::{Path, Role};
@@ -18,11 +17,10 @@ pub(crate) struct Projected {
     pub walls: Artifact<WallPaths>,
     pub beads: Artifact<WallBeads>,
     pub gaps: Artifact<GapPaths>,
-    pub top: Artifact<InfillPaths>,
-    pub bottom: Artifact<InfillPaths>,
+    pub top: Artifact<SkinPaths>,
+    pub bottom: Artifact<SkinPaths>,
     pub solids: Artifact<SolidPaths>,
-    pub sparse: Artifact<ConnectedInfill>,
-    pub clips: Artifact<InfillPaths>,
+    pub sparse: Artifact<SparsePaths>,
     pub internal: Artifact<BridgeLines>,
     pub external: Artifact<BridgeLines>,
     pub order: Artifact<LocalOrder>,
@@ -190,7 +188,7 @@ struct Sorter {
 
 impl Sorter {
     fn line(&mut self, fill: Fill, index: usize) {
-        self.order.push(LocalPath::Line { fill, index, reverse: false });
+        self.order.push(LocalPath::Line { fill, index });
     }
 
     fn stroke(&mut self, stroke: &Stroke, grid: &Grid) {
@@ -242,17 +240,11 @@ impl Sorter {
             }
             Role::SolidInfill | Role::FloatingVerticalShell => {
                 self.line(Fill::Solid, self.solids.paths.len());
-                let widths_um = edges.iter().map(|e| micrometres(e.path.width)).collect();
                 self.solids.paths.push(SolidPath {
                     points: points(&edges),
-                    widths_um,
-                    width_um: width,
-                    component: None,
-                    pass: self.solids.paths.len(),
-                    vertical: first.path.role == Role::FloatingVerticalShell,
-                    monotonic: false,
-                    from_loop: stroke.is_loop(),
+                    widths_um: edges.iter().map(|e| micrometres(e.path.width)).collect(),
                     floating: edges.iter().map(|e| e.path.floating).collect(),
+                    vertical: first.path.role == Role::FloatingVerticalShell,
                 });
             }
             // Brims, paths between walls, and walls too thin for a loop.
@@ -290,7 +282,7 @@ impl Sorter {
             self.bead_width = Some(micrometres(edge.path.width));
             self.beads.push([edge.from, edge.to]);
         }
-        self.order.push(LocalPath::Wall { index: self.walls.len(), seam: 0 });
+        self.order.push(LocalPath::Wall { index: self.walls.len() });
         self.walls.push(Wall {
             width_um: micrometres(supported.unwrap_or(&edges[0]).path.width),
             depth: inner.into(),
@@ -319,17 +311,8 @@ impl Sorter {
     fn finish(mut self) -> Projected {
         self.beads.sort_unstable();
         self.beads.dedup();
-        let skin = |runs: Vec<SkinRun>, segments| Artifact::new(InfillPaths {
-            width_um: runs.first().map_or(0, |run| run.width_um),
-            runs,
-            segments,
-        });
-        let sparse = ConnectedInfill { width_um: self.sparse_width, turns: 0, chains: self.sparse };
-        let clips = InfillPaths {
-            runs: Vec::new(),
-            width_um: self.sparse_width,
-            segments: sparse.segments().collect(),
-        };
+        let skin = |runs, segments| Artifact::new(SkinPaths { runs, segments });
+        let sparse = SparsePaths { width_um: self.sparse_width, chains: self.sparse };
         let beads = WallBeads { segments: self.beads, width_um: self.bead_width.unwrap_or_default() };
         let [external, internal] = self.bridges.map(Artifact::new);
         Projected {
@@ -340,7 +323,6 @@ impl Sorter {
             bottom: skin(self.bottom_runs, self.bottom),
             solids: Artifact::new(self.solids),
             sparse: Artifact::new(sparse),
-            clips: Artifact::new(clips),
             internal,
             external,
             order: Artifact::new(self.order),
@@ -388,7 +370,6 @@ impl Stage for Project {
             + out.bottom.bytes()
             + out.solids.bytes()
             + out.sparse.bytes()
-            + out.clips.bytes()
             + out.internal.bytes()
             + out.external.bytes()
             + out.order.capacity() * size_of::<LocalPath>()
@@ -534,8 +515,7 @@ pub(crate) fn branch(
     let top_skin = paths.select("Top skin", |p| &p.top);
     let bottom_skin = paths.select("Bottom skin", |p| &p.bottom);
     let solid_paths = paths.select("Solid paths", |p| &p.solids);
-    let sparse = paths.select("Sparse infill", |p| &p.sparse);
-    let clips = paths.select("Sparse lines", |p| &p.clips);
+    let infill = paths.select("Sparse infill", |p| &p.sparse);
     let internal = paths.select("Internal bridges", |p| &p.internal);
     let external = paths.select("External bridges", |p| &p.external);
     let order = paths.select("Printed order", |p| &p.order);
@@ -566,7 +546,7 @@ pub(crate) fn branch(
     let features = walls
         .all()
         .zip(&gap_paths.all())
-        .zip(&clips.all().zip(&sparse.all()))
+        .zip(&infill.all())
         .zip(&top_skin.all().zip(&bottom_skin.all()).zip(&solid_paths.all()).zip(&internal.all().zip(&external.all())));
     let paths = features.zip(&order.all().zip(&wall_beads.all()));
     let masks = top_mask.all().zip(&bottom_mask.all());
@@ -599,8 +579,7 @@ pub(crate) fn branch(
         sparse_area,
         top_skin,
         bottom_skin,
-        infill: clips,
-        connected_infill: sparse,
+        infill,
         support,
         order,
         regions: source.regions,
