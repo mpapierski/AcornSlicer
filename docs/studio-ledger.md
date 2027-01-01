@@ -43,7 +43,7 @@ makes the comparison. A link leads to a comparison of whole listings.
 | `chain_print_object_instances` | `slicer/src/native/route.rs` | [several parts](studio-parity.md#several-parts) |
 | `set_object_info`, `get_labeled_id`: `M624`, `M625`, `M639` | `studio/labels.rs`, `studio/motion.rs` | [several parts](studio-parity.md#several-parts) |
 | `_do_export`: objects printed one after another, and the reset of `CoolingBuffer` between them | `studio/{motion,cooling}.rs`, `slicer/src/native/{route,motion,pace,fan}.rs` | [several parts](studio-parity.md#several-parts) |
-| `sequential_print_clearance_valid`: whether the head or the rods could hit a finished object | `studio/clearance.rs`, `slicer/src/validation/clearance.rs` | 960 of 960 random plates |
+| `sequential_print_clearance_valid`: whether the head, the rods or the lid could hit a finished object, or one is on an excluded area | `studio/clearance.rs`, `slicer/src/validation/clearance.rs` | the same of 1,344 random prints are refused (551), with 12 sets of values, and the same of 52 plates right at the limits |
 | `travel_to`, `needs_retraction`, `retract`, `Wipe`, lifts | `studio/motion.rs` | 8,524 of 8,524 |
 | `_extrude`: speeds, those of small loops, `smooth_speed_discontinuity_area` | `studio/speed.rs` | 8,524 of 8,524 |
 | `path_touches_bed`, for bridges above the first layer | `studio/{extrusion,motion,order,speed}.rs` | [other settings](studio-parity.md#other-settings) |
@@ -122,7 +122,7 @@ file again.
   listing ends with the block, so nothing sets this speed. The exhaust fan during
   the print, `during_print_exhaust_fan_speed`, is in the block. Like the other lines
   that Studio writes because of the printer, it comes from
-  `crates/slicer/src/gcode/frame.rs` and does not depend on the path order.
+  `crates/slicer/src/gcode/frame.rs`.
 - **First layer time.** `first_layer_time` in the archive comes from our motion
   after the slowdown, and not from the estimate of the listing.
 - **Places of several parts.** Studio's arranger is ported for one part on a
@@ -136,13 +136,15 @@ file again.
   Studio's window takes only 4 mm for a part lower than `nozzle_height`. We do not.
 - **Distance between objects printed one by one.** Studio refuses to slice objects
   whose hulls come closer than the reach of the head, and high ones by the rows that
-  they stand in. If all are lower than the nozzle, 4 mm are enough for it. We write
-  the listing, and **Validation** warns. The X1C export has files for a single part
-  only. The check has Studio's rule and a stricter one of our own. For ours the head is
-  a square and as large beside flat parts, and any finished part above the rods counts
-  for the whole bed. So the check also blocks plates that Studio prints: 25 of 80 with
-  parts of the corpus, and 44 of 62 with flat parts. It also finds a way to the next
-  object that hits a finished one, which Studio does not look for.
+  they stand in. If all are lower than the nozzle, 4 mm are enough for it. We slice
+  them, and **Validation** blocks the file. The check is Studio's rule. Every object of
+  ours counts as one of its own, while Studio takes copies of one model as a single
+  object and does not check copies alone. We print no skirt, for which Studio keeps more
+  room. A way to the next object that goes through a finished one gets a note. Studio
+  does not look for that.
+- **Excluded areas.** Printed by layer, or with a single object, Studio refuses an
+  object whose convex outline is on an excluded area. We only look at the paths. Ours
+  also counts travel and lifts there, and blocks a few plates that Studio prints.
 - **Random seams on another machine.** Studio takes a random seam from the sine of
   the wall's first position, times 43,758. So the last bit of the sine moves the seam,
   and the C libraries of macOS and Linux differ there in about one of six cases. We use
@@ -209,7 +211,7 @@ The ports keep these, because they decide paths.
   same direction. **Slices** then shows all of them as bridges over air.
 - Without a lift, the way to the next object of a print by object sinks to the height of
   the object that it leaves, also over a higher one that is finished. **Validation**
-  warns of that.
+  has a note for that, which blocks nothing.
 - Between two objects of such a print, filament is pulled back outside the label of
   either. So leaving out an object that failed can cause one more retraction.
 - The repair of a Voronoi diagram examines the defective one again after
@@ -299,47 +301,28 @@ These parts of Studio have no port, either:
   Marlin and for `;VG1`, the moves in the filament change of newer printers
   such as the P2S
 
-## Options of our own
+## Ours alone
 
-Studio has no counterpart for these options. One of them on one object is enough,
-and our older algorithms make the paths of the whole plate:
+Studio has no counterpart for these. None of them changes how the ports make a path.
 
-- **Path order** other than **Studio**
-- **Travel** set to **Always lift 0.4 mm**
-- **Wall seam** at the **Front**, also from a preset with `front` as its `seam_position`
-- **Bead shape** other than **Rounded**
-- **Max infill turn** other than **Auto**
-- **Bridge detection** off
+- **Bed width, Bed depth and Build height.** Studio only has them in the preset of a
+  printer. A job of ours starts with those of its printer and can have others, so that a
+  machine without a preset can be used, too. The checks take them as limits. Brims,
+  spiral lifts and the place of a part go by the bed, as in Studio.
+- **Junction deviation.** Our motion has one for corners, where Studio's estimate has
+  the jerk of each axis. It decides the times of the generic listing and the average
+  speeds in the app. The time of a print on the X1 Carbon is Studio's estimate.
+- **Firmware, Startup prime and Park lift.** They belong to the generic listing, for
+  Marlin or Klipper, which we write for all printers but the X1 Carbon. Nobody has
+  reviewed the procedures of the others here, so it homes, heats, primes and parks with
+  lines of its own.
+- **Time-lapse** off leaves out the printer's hook, which Studio always writes. The
+  printer skips it anyway unless it records.
+- **The built-in printers, materials and processes.** With them the app works without
+  Studio's presets. Their prints have the same ports.
+- **The checks before an export.** Studio writes files that
+  [these](studio-parity.md#safety-checks) block. They change no path.
 
-An object that does not stand on the bed does the same, because Studio puts every
-object there. So do three choices that only callers of the library can make, and no
-process does: no patterns for surfaces, no Classic walls, and a mesh that is cut from
-its own origin.
-
-`unsupported()` in `crates/slicer/src/native.rs` has the list, and
-`Slicer::plan_in_area()` looks at the place of the objects. The plan keeps the first
-object and reason, and **Slices** names them.
-
-These settings then have no effect:
-
-- the infill pattern and direction, the widths of tops and of the first fill
-- the slower walls of small loops
-- brims, and the gap to a raft
-- the bridge angle, flow and thickness of a single object
-- three settings of presets that have no field: more fan for overhangs
-  (`overhang_fan_threshold`, `overhang_fan_speed`, `pre_start_fan_time`), the layer of
-  the full fan (`full_fan_speed_layer`) and smooth changes of wall speeds
-  (`smooth_speed_discontinuity_area`)
-
-**Monotonic** tops are rectilinear, and monotonic lines are ours as well. **Nearest**
-and **Random** seams are at the rear, and seams at the rear do not avoid overhangs.
-Bridges take an angle above 180° without that half turn.
-
-**Slices** lists the settings without effect, also the three that have no field, and the
-app says it below the field of each of the others. `OptionKey::needs_studio()` and, for
-those without a field, `Planning::needs_studio()` in `crates/slicer/src/settings.rs`
-decide that. The bridges of a single object are not in that list. They have only the note
-below the field, which `crates/app/src/main.rs` decides on.
-
-The older algorithms are frozen. They get no more work, and each part of them goes
-once nothing needs it.
+The comparison with Studio leaves these options out. `OWN` in
+`crates/plate-archive/examples/studio_parity/settings.rs` names them, and the few others
+that change nothing in Studio's listing without a raft or supports.
