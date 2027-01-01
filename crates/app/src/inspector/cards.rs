@@ -345,11 +345,11 @@ fn of_feature(card: &mut Card, r: &Report, b: &Branch, f: Feature, layer: LayerI
             card.count("Lines without a break", solids.paths.len())
                 .count("Of vertical shells", solids.paths.iter().filter(|path| path.vertical).count())
                 .count("Parts at bridge speed", floating);
-            width(card, solids.paths.iter().map(|path| path.width_um));
+            width(card, solids.paths.iter().flat_map(|path| path.widths_um.iter().copied()));
             card.hint("Orange lines are vertical shells. Pink parts have nothing below them.");
         }
         Feature::Infill => {
-            let Some(sparse) = part.connected_infill.at(layer) else { return };
+            let Some(sparse) = part.infill.at(layer) else { return };
             card.count("Lines without a break", sparse.chains.len()).count("Lines", sparse.segments().count());
             width(card, sparse.chains.first().map(|_| sparse.width_um).into_iter());
         }

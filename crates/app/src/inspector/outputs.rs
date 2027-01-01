@@ -19,7 +19,7 @@ pub(super) fn producer<'a>(r: &Report, node: &'a Node) -> &'a Node {
 pub(super) fn node(b: &Branch, f: Feature) -> &Node {
     match f {
         Feature::Contours => &b.cut.node,
-        Feature::SliceClosing => b.slice_closing.as_deref().unwrap_or(&b.regions.node),
+        Feature::SliceClosing => &b.slice_closing,
         Feature::Footprint => &b.footprint_stage,
         // One stage gives all paths.
         _ => f.regions(b).map_or(&b.walls.node, |areas| &areas.node),
@@ -60,7 +60,7 @@ pub(super) fn feature(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Option
         Feature::TopSkin => of(&part.top_skin, id, |lines| lines.segments.len()),
         Feature::BottomSkin => of(&part.bottom_skin, id, |lines| lines.segments.len()),
         Feature::SolidPaths => of(&part.solid_paths, id, |solids| solids.paths.len()),
-        Feature::Infill => of(&part.connected_infill, id, |lines| lines.chains.len()),
+        Feature::Infill => of(&part.infill, id, |lines| lines.chains.len()),
         Feature::InternalBridge => of(&part.internal_bridges, id, |lines| lines.paths.len()),
         Feature::ExternalBridge => of(&part.external_bridges, id, |lines| lines.paths.len()),
         _ => {

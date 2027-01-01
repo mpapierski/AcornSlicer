@@ -105,7 +105,7 @@ fn sections(r: &Report, b: &Branch, hook: usize) -> Vec<Section> {
         Some(Shells),
         Some(Geometry(SliceClosing)),
         on(Geometry(Footprint), plan.planning.elephant_foot_um > 0),
-        b.bottom_repair.as_ref().map(|_| BottomRepair),
+        Some(BottomRepair),
         Some(Geometry(Regions)),
     ]);
     add("Walls, fills and seams", (0..b.studio_stages.len()).map(Studio).map(Some).collect());
@@ -224,7 +224,7 @@ impl Selection {
         match self {
             Studio(i) => b.studio_stages.get(i),
             LayerHeights => Some(&b.layer_heights),
-            BottomRepair => b.bottom_repair.as_ref(),
+            BottomRepair => Some(&b.bottom_repair),
             StudioBrims => plate.map(|p| &p.brims),
             StudioOrder => plate.map(|p| &p.order),
             StudioTravels => plate.map(|p| &p.travels),
