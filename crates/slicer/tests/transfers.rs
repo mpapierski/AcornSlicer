@@ -106,7 +106,7 @@ fn original_gaps_own_decisions_even_after_wiping_and_lifting() {
         let changed = g.to[2] != g.from[2];
         assert_eq!(route.kind, if changed { LiftKind::Spiral } else { LiftKind::Slope });
         assert_eq!(points.iter().map(|p| p[2]).max(), Some(g.from[2] + 400));
-        assert!(route.wipe().iter().all(|p| p[2] == g.from[2]));
+        assert!(points[..route.wipe_count].iter().all(|p| p[2] == g.from[2]));
         let ret = &r.machine.retraction;
         let moving: i64 =
             route.moves.clone().filter_map(|i| ret.wipe_at(i)).map(|w| (w.distance_nm / 1000) as i64).sum();
@@ -177,7 +177,7 @@ fn direct_top_links_use_the_surface_feed_and_keep_zero_flow_across_policy_edits(
     for &(t, &choice) in &links {
         let i = t.moves.start;
         assert_eq!(choice, RetractionDecision::TopLink);
-        assert!(t.wipe().is_empty());
+        assert_eq!(t.wipe_count, 0);
         assert_eq!(t.waypoints().collect::<Vec<_>>(), [t.gap.to]);
         assert_eq!(base.machine.print.moves[i].kind, MoveKind::Travel);
         assert_eq!(base.machine.speed[i].actual_mm_s, 55.);

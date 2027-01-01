@@ -45,6 +45,16 @@ fn area(drawing: &Drawing, look: Look) -> f64 {
     covered * SCALING_FACTOR * SCALING_FACTOR
 }
 
+/// What rings in whole micrometres enclose, in mm². Holes go the other way around.
+fn enclosed(regions: &Regions) -> f64 {
+    let cross = |[a, b]: [slicer::Point; 2]| a[0] * b[1] - a[1] * b[0];
+    let twice = |ring: &slicer::Ring| -> i64 {
+        let next = ring.iter().cycle().skip(1);
+        ring.iter().zip(next).map(|(&a, &b)| cross([a, b])).sum()
+    };
+    regions.iter().map(twice).sum::<i64>() as f64 / 2e6
+}
+
 fn length(shape: &Shape) -> f64 {
     let Shape::Line { points, .. } = shape else { return 0. };
     let one = |ends: &[[f32; 2]]| {
@@ -80,14 +90,14 @@ fn every_stage_has_a_result_for_the_layers_that_it_ran_for() {
     assert_eq!(without, ["Layer G-code", "Layer heights", "Part fan"]);
 }
 
-/// The areas of the older features come from the same stages.
+/// The areas of the plan, which features show, come from the same stages.
 #[test]
 fn surfaces_cover_the_areas_that_features_show() {
     let r = slice(&Slicer::default(), &plate_with("shelf", include_bytes!("shelf.stl")), x1_carbon());
     let b = &r.plan.branches[0];
     let mut seen = BTreeSet::new();
     for id in layers(&r) {
-        let of = |port: &LayerPort<Regions>| slicer::area_mm2(r.run.layer_output(port, id).unwrap());
+        let of = |port: &LayerPort<Regions>| enclosed(r.run.layer_output(port, id).unwrap());
         for (name, look, port) in [
             ("Surface types", Look::Top, &b.top_mask),
             ("Sub-top surfaces", Look::Top, &b.top_area),

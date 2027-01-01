@@ -12,7 +12,7 @@ pub mod studio;
 pub use bounds::Aabb;
 pub use plate::{ObjectId, Plate, PlateObject};
 pub use slice::{LayerSpan, MeshAudit, OmittedPoint, Polyline, Sections, SliceSettings, slice_mesh};
-pub use stl::{StlError, parse_stl, write_binary_stl};
+pub use stl::{StlError, parse_stl};
 pub use studio::{IndexedMesh, ObjectFrame};
 
 use std::sync::Arc;

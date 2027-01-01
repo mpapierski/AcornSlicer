@@ -17,11 +17,6 @@ pub(crate) fn twice_area(ring: &[Point]) -> i128 {
     ring.windows(2).map(|p| cross(ring[0], p[0], p[1])).sum()
 }
 
-/// Of outlines whose holes go the other way around.
-pub fn area_mm2(regions: &[Ring]) -> f64 {
-    regions.iter().map(|r| twice_area(r)).sum::<i128>() as f64 / 2e6
-}
-
 /// What the rings enclose, without overlaps. Each starts at its lowest point, and they come in a
 /// fixed order, so that a digest does not depend on how Clipper walks. A clockwise ring is a hole.
 /// Without a ring around it, it is nothing.

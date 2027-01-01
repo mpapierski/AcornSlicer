@@ -87,11 +87,6 @@ pub struct Arguments {
     pub(crate) ids: [ExprId; 3],
     pub(crate) len: u8,
 }
-impl Arguments {
-    pub fn as_slice(&self) -> &[ExprId] {
-        &self.ids[..self.len as usize]
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Builtin {

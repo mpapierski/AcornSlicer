@@ -568,7 +568,6 @@ pub(crate) fn branch(
         footprint_stage: source.footprint_stage,
         gap_paths,
         walls,
-        wall_beads,
         interior,
         top_mask,
         bottom_mask,

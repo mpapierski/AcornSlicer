@@ -72,7 +72,7 @@ pub use transfer::{
 mod slices;
 pub use slices::Islands;
 mod stages;
-pub use geometry::{Point, Ring, Segment, area_mm2};
+pub use geometry::{Point, Ring, Segment};
 use mesh::{LayerSpan, ObjectId, Plate, PlateObject, SliceSettings};
 pub use pipeline::{
     Action, Address, Behind, Dependency, Event, Fingerprint, LayerId, LayerPort, LayerSchedule, LayerStack, Node,
@@ -500,7 +500,6 @@ pub struct Branch {
     pub footprint_stage: Arc<Node>,
     pub gap_paths: LayerPort<GapPaths>,
     pub walls: LayerPort<WallPaths>,
-    pub wall_beads: LayerPort<WallBeads>,
     pub interior: LayerPort<Regions>,
     pub top_mask: LayerPort<Regions>,
     pub bottom_mask: LayerPort<Regions>,
@@ -539,7 +538,6 @@ impl Branch {
     pub fn bridge_areas(&self, internal: bool) -> &LayerPort<Regions> {
         &self.bridge_areas[usize::from(internal)]
     }
-
 }
 
 /// Bambu Studio's algorithms that work on all objects together: for the layers of the plate, or for

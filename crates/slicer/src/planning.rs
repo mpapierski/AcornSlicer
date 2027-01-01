@@ -659,9 +659,6 @@ impl Transfer {
     pub fn waypoints(&self) -> impl Iterator<Item = Position> + '_ {
         self.points.iter().copied()
     }
-    pub fn wipe(&self) -> &[Position] {
-        &self.points[..self.wipe_count]
-    }
 }
 pub type TransferPlan = Vec<Transfer>;
 

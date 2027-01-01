@@ -360,7 +360,6 @@ impl Stage for Compose {
 }
 
 pub struct CompositionPlan {
-    pub policy: FirmwarePolicy,
     pub schedule: Port<Vec<ScheduledCall>>,
     /// What the printer needs around the layers.
     pub commands: Port<Vec<PrinterLine>>,
@@ -476,7 +475,6 @@ impl Plan {
         let layout = viewer.as_ref().map(|_| crate::layout::attach(&self));
         self.composition = Some(CompositionPlan {
             layout,
-            policy,
             schedule,
             commands,
             compose,

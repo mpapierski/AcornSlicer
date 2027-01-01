@@ -33,8 +33,6 @@ impl fmt::Display for StlError {
 
 impl std::error::Error for StlError {}
 
-const HEADER_LEN: usize = 80;
-
 /// Reads and repairs an STL file like Bambu Studio's import does, see
 /// `studio::StlFile`. Text or binary follows from the size and the content,
 /// never from a leading `solid`. Facets with a NaN coordinate are dropped.
@@ -52,22 +50,21 @@ pub fn parse_stl(bytes: &[u8]) -> Result<Mesh, StlError> {
     Ok(mesh)
 }
 
-/// Encodes a mesh as binary STL (used by tests and handy for exporting).
-pub fn write_binary_stl(mesh: &Mesh) -> Vec<u8> {
-    let mut out = vec![0u8; HEADER_LEN];
-    out.extend_from_slice(&(mesh.triangle_count() as u32).to_le_bytes());
-    for (i, n) in mesh.normals.iter().enumerate() {
-        for c in n.iter().chain(mesh.positions[i * 3..i * 3 + 3].iter().flatten()) {
-            out.extend_from_slice(&c.to_le_bytes());
-        }
-        out.extend_from_slice(&[0, 0]);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_binary_stl(mesh: &Mesh) -> Vec<u8> {
+        let mut out = vec![0u8; 80];
+        out.extend_from_slice(&(mesh.triangle_count() as u32).to_le_bytes());
+        for (i, n) in mesh.normals.iter().enumerate() {
+            for c in n.iter().chain(mesh.positions[i * 3..i * 3 + 3].iter().flatten()) {
+                out.extend_from_slice(&c.to_le_bytes());
+            }
+            out.extend_from_slice(&[0, 0]);
+        }
+        out
+    }
 
     const ASCII_TETRA: &str = "solid tetra
   facet normal 0 0 -1
