@@ -1,5 +1,5 @@
 use super::*;
-use slicer::{MachineSettings, Planning, PrintArea, SpeedSettings};
+use slicer::{MachineSettings, Planning, PrintArea, SpeedSettings, Switch};
 
 /// Store explicit edits separately so they survive a profile switch even if
 /// an intermediate preset happens to have the same value.
@@ -21,6 +21,22 @@ pub struct JobOverrides {
     pub bed_surface: Option<BedSurface>,
 }
 impl JobOverrides {
+    /// Whether the job has a value of its own. Some settings are only in presets.
+    pub fn has(&self, switch: Switch) -> bool {
+        match switch {
+            Switch::PrintSequence => self.sequence.is_some(),
+            Switch::VerticalShells => self.vertical_shell.is_some(),
+            Switch::NarrowFill => self.detect_narrow_internal_solid_infill.is_some(),
+            Switch::FloatingShells => self.detect_floating_vertical_shell.is_some(),
+            Switch::InfillRetraction => self.reduce_infill_retraction.is_some(),
+            Switch::LayerRetraction => self.retract_on_layer_change.is_some(),
+            Switch::LiftStrategy => self.hop_strategy.is_some(),
+            Switch::Wipe => self.wipe.is_some(),
+            Switch::TimeLapse => self.time_lapse.is_some(),
+            Switch::ArcFitting | Switch::LoopDirection | Switch::SmoothSpeeds | Switch::FirstLayerScan
+            | Switch::OverhangFan | Switch::FullFanLayer | Switch::SlowLayerFan => false,
+        }
+    }
     pub fn capture(&mut self, field: OptionKey, options: &PrintOptions) {
         self.fields.insert(field, field.get(options));
     }
@@ -63,6 +79,8 @@ pub struct Resolved {
     pub options: PrintOptions,
     pub area: PrintArea,
     pub origins: BTreeMap<OptionKey, Arc<str>>,
+    /// Where the settings without a number are from.
+    pub switch_origins: BTreeMap<Switch, Arc<str>>,
     pub warnings: Vec<String>,
 }
 
@@ -542,6 +560,28 @@ impl Registry {
             };
             origins.insert(key, origin);
         }
+        let of_switch = |switch| {
+            use Switch::*;
+            if job.overrides.has(switch) {
+                return Arc::from("Job override");
+            }
+            let of_filament = |own: bool| if own { material } else { &job.printer };
+            let id = match switch {
+                VerticalShells | FloatingShells | NarrowFill | PrintSequence | ArcFitting | LoopDirection
+                | SmoothSpeeds => &job.process,
+                // The process can leave it to the filament.
+                InfillRetraction if p.infill_retraction == crate::InfillRetraction::Auto => material,
+                InfillRetraction => &job.process,
+                LayerRetraction => of_filament(m.retract_on_layer_change.is_some()),
+                LiftStrategy => of_filament(f.strategy.is_some()),
+                Wipe => of_filament(f.wipe.is_some()),
+                FirstLayerScan => &job.printer,
+                OverhangFan | FullFanLayer | SlowLayerFan => material,
+                TimeLapse => return Arc::from("Slicer default"),
+            };
+            id.name.clone()
+        };
+        let switch_origins = Switch::ALL.into_iter().map(|switch| (switch, of_switch(switch))).collect();
         if let Some(pct) = v.sparse_percent
             && !job.overrides.contains(OptionKey::SparseAccel)
         {
@@ -636,6 +676,7 @@ impl Registry {
             options,
             area,
             origins,
+            switch_origins,
             warnings,
         })
     }

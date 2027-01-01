@@ -63,7 +63,8 @@ impl Visit {
     }
 
     pub fn between_walls_mm(&self) -> f64 {
-        self.gaps.iter().copied().map(length_mm).sum()
+        // The sum of nothing is -0.
+        self.gaps.iter().copied().map(length_mm).sum::<f64>() + 0.
     }
 
     pub fn plot(&self) -> impl IntoElement + use<> {
@@ -153,5 +154,8 @@ mod tests {
             }
         }
         assert!(Visit::new(&r.machine.print, a, LayerId(5)).is_none());
+        // A single wall leads to no other, and that is no distance below zero.
+        let alone = Visit { gaps: Vec::new(), ..Visit::new(&r.machine.print, a, LayerId(0)).unwrap() };
+        assert_eq!(format!("{:.1} mm", alone.between_walls_mm()), "0.0 mm");
     }
 }

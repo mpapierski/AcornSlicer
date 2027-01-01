@@ -293,6 +293,30 @@ fn local_registry_keeps_native_defaults_and_resolves_imported_jobs() {
     );
 }
 
+/// A filament can have values of its own for some settings of the printer.
+#[test]
+fn switches_come_from_the_preset_that_has_them() {
+    use slicer::Switch::*;
+    let mut r = Registry::native();
+    let mut job = r.initial_job();
+    let [printer, process, material] = [&job.printer, &job.process, &job.materials[0]].map(|id| id.name.clone());
+    let from = |r: &Registry, job: &Job| {
+        let origins = r.resolve(job).unwrap().switch_origins;
+        [LayerRetraction, Wipe, LiftStrategy, InfillRetraction, ArcFitting, FullFanLayer].map(|s| origins[&s].clone())
+    };
+    let [p, q, m] = [&printer, &process, &material];
+    // The process can leave it to the filament whether the way over infill needs a retraction.
+    assert_eq!(from(&r, &job).each_ref(), [p, p, p, m, q, m]);
+    let filament = &mut r.materials.get_mut(&job.materials[0]).unwrap().data;
+    filament.retract_on_layer_change = Some(false);
+    filament.transfers.wipe = Some(true);
+    filament.transfers.strategy = Some(slicer::HopStrategy::Normal);
+    r.processes.get_mut(&job.process).unwrap().data.infill_retraction = profiles::InfillRetraction::Enabled;
+    assert_eq!(from(&r, &job).each_ref(), [m, m, m, q, q, m]);
+    job.overrides.wipe = Some(false);
+    assert_eq!(&*from(&r, &job)[1], "Job override");
+}
+
 #[test]
 fn job_controls_round_trip_and_dialect_changes_only_the_listing() {
     let r = Registry::native();

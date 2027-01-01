@@ -73,6 +73,16 @@ impl Profiles {
         }
         Ok(job)
     }
+    /// The job with another value of a setting. It keeps none of its own that the presets give
+    /// anyway. Some of those follow another setting that the job can have a value for.
+    fn edited(&self, key: OptionKey, options: &PrintOptions) -> Result<Job, String> {
+        let mut job = self.job.clone();
+        job.overrides.reset(key);
+        if key.get(&self.registry.resolve(&job)?.options) != key.get(options) {
+            job.overrides.capture(key, options);
+        }
+        Ok(job)
+    }
     fn apply(&mut self, job: Job, options: &mut PrintOptions) -> Result<(), String> {
         let resolved = self.registry.resolve(&job)?;
         *options = resolved.options;
@@ -213,6 +223,16 @@ impl Profiles {
     }
 }
 
+/// The colours that the view draws on the bed.
+fn area_legend(area: &slicer::PrintArea) -> String {
+    let drawn = [
+        (!area.printable.is_empty(), "Green · printable area"),
+        (!area.excluded.is_empty(), "Red · excluded area"),
+        (!area.reach.is_empty(), "Amber · tool reach"),
+    ];
+    drawn.into_iter().filter_map(|(there, text)| there.then_some(text)).collect::<Vec<_>>().join("   ")
+}
+
 impl Slicer {
     pub(super) fn load_profiles(cx: &mut Context<Self>) {
         let work = cx.background_executor().spawn(async {
@@ -253,13 +273,7 @@ impl Slicer {
     }
 
     pub(super) fn update_global(&mut self, key: OptionKey, options: PrintOptions, cx: &mut Context<Self>) {
-        let mut job = self.profiles.job.clone();
-        if key.get(&options) == key.get(&self.profiles.resolved.inherited) {
-            job.overrides.reset(key);
-        } else {
-            job.overrides.capture(key, &options);
-        }
-        self.set_job(Ok(job), cx);
+        self.set_job(self.profiles.edited(key, &options), cx);
     }
     pub(super) fn reset_global(&mut self, key: OptionKey, cx: &mut Context<Self>) {
         self.editing = None;
@@ -530,8 +544,8 @@ impl Slicer {
                 })),
         );
         let area = &state.resolved.area;
-        if !area.excluded.is_empty() || !area.reach.is_empty() {
-            block = block.child(hint("Red · excluded area   Amber · tool reach"));
+        if !area_legend(area).is_empty() {
+            block = block.child(hint(area_legend(area)));
         }
         if state.details {
             let degrees = |value: Option<u32>| value.map_or("—".into(), |v| format!("{v} °C"));
@@ -591,6 +605,7 @@ impl Slicer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::options::OptionEditor;
     use slicer::Sequence;
 
     #[test]
@@ -728,6 +743,68 @@ mod tests {
         let shown = state.differences_shown();
         assert_eq!(shown.len(), 5);
         assert_eq!(shown[3..], ["· draft_shield · 1", "· and 1 more, see the details"]);
+    }
+
+    /// Some values follow others. One that is typed stays, also if the preset has the same one, and
+    /// what the job has for the other one leads elsewhere.
+    #[test]
+    fn a_typed_value_is_kept_while_another_edit_leads_elsewhere() {
+        use OptionKey::*;
+        let mut state = Profiles::default();
+        let process = state.job.process.clone();
+        let process = Arc::get_mut(&mut state.registry).unwrap().processes.get_mut(&process).unwrap();
+        process.data.speeds.sparse_percent = Some(100.);
+        for (leads, value, follows) in [
+            (DefaultAccel, 5000., SparseAccel),
+            (WallSpeed, 30., SmallLoopSpeed),
+            (SkinSpeed, 20., VerticalShellSpeed),
+        ] {
+            let mut state = Profiles { job: state.job.clone(), registry: state.registry.clone(), ..Profiles::default() };
+            let mut o = state.resolved.options;
+            state.apply(state.job.clone(), &mut o).unwrap();
+            let preset = follows.get(&o);
+            let mut edit = |state: &mut Profiles, key: OptionKey, value| {
+                key.set(&mut o, value);
+                state.apply(state.edited(key, &o).unwrap(), &mut o).unwrap();
+                follows.get(&o)
+            };
+            let followed = edit(&mut state, leads, value);
+            assert_ne!(followed, preset, "{leads:?}");
+            assert_eq!(edit(&mut state, follows, preset), preset, "{follows:?}");
+            assert!(state.job.overrides.contains(follows));
+            // What the preset gives anyway is no value of the job.
+            assert_eq!(edit(&mut state, follows, followed), followed, "{follows:?}");
+            assert!(!state.job.overrides.contains(follows));
+        }
+    }
+
+    #[test]
+    fn the_legend_names_what_the_view_draws() {
+        let mut area = slicer::PrintArea::default();
+        assert_eq!(area_legend(&area), "");
+        let corner = vec![[0, 0], [1000, 0], [0, 1000]];
+        area.printable = corner.clone();
+        assert_eq!(area_legend(&area), "Green · printable area");
+        area.excluded = vec![corner];
+        assert_eq!(area_legend(&area), "Green · printable area   Red · excluded area");
+    }
+
+    /// A value of a preset that a field cannot hold could not be typed again.
+    #[test]
+    fn values_of_presets_fit_into_their_fields() {
+        let mut registry = Registry::native();
+        let installed = std::path::Path::new("/Applications/BambuStudio.app/Contents/Resources/profiles/BBL.json");
+        if installed.is_file() {
+            registry.import_manifest(installed).unwrap();
+        }
+        for printer in registry.printers.keys() {
+            let Ok(job) = registry.job_for(printer, None) else { continue };
+            let options = registry.resolve(&job).unwrap().options;
+            for key in OptionKey::ALL {
+                let (value, spec) = (key.get(&options), key.spec());
+                assert!((spec.min..=spec.max).contains(&value), "{key:?} is {value} for {}", printer.name);
+            }
+        }
     }
 
     #[test]

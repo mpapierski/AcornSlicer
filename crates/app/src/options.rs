@@ -50,6 +50,16 @@ impl OptionGroup {
     }
 }
 
+/// When the part fan runs with its lowest speed, or not at all. Studio's `reduce_fan_stop_start_freq`
+/// decides between the two.
+pub fn fan_hint(keeps_running: bool) -> &'static str {
+    if keeps_running {
+        "Layers that take longer than the fan threshold have the minimum fan. A threshold of zero means the minimum layer time."
+    } else {
+        "Layers that take longer than the fan threshold have no fan, as the filament asks for. A threshold of zero means the minimum layer time."
+    }
+}
+
 pub struct OptionSpec {
     pub label: &'static str,
     pub step: f32,
@@ -120,6 +130,10 @@ pub trait OptionEditor: Copy {
     #[cfg(test)]
     fn changes_bed(self) -> bool;
     fn unit(self, o: &PrintOptions) -> &'static str;
+    /// What a value below zero stands for, if it is no number.
+    fn below_zero(self, o: &PrintOptions) -> Option<&'static str>;
+    /// Whether a key can add to what is typed into the field so far.
+    fn accepts(self, text: &str, typed: &str) -> bool;
     /// Its values from 0 up, for one that has a button for each and no field.
     fn names(self) -> &'static [&'static str];
     fn format(self, o: &PrintOptions) -> String;
@@ -227,7 +241,7 @@ impl OptionEditor for OptionKey {
             Self::VerticalShellSpeed => field("Vertical shell speed", "mm/s", 5., 1., 1000., 0),
             Self::SkinSpeed => field("Solid infill and bottoms", "mm/s", 5.0, 1.0, 1000.0, 0),
             Self::TopSpeed => field("Top surfaces (0 = solid infill)", "mm/s", 5.0, -1.0, 1000.0, 0),
-            Self::TravelSpeed => field("Travel", "mm/s", 5.0, 1.0, 1000.0, 0),
+            Self::TravelSpeed => field("Travel", "mm/s", 5.0, 1.0, 2000.0, 0),
             Self::SupportSpeed => field("Supports (width of brims)", "mm/s", 5., 0., 1000., 0),
             Self::DefaultAccel => field("Default (0 = off)", "mm/s²", 50., 0., 100000., 0),
             Self::FirstAccel => field("First layer", "mm/s²", 50., 0., 100000., 0),
@@ -399,7 +413,24 @@ impl OptionEditor for OptionKey {
     }
 
     fn unit(self, o: &PrintOptions) -> &'static str {
-        if self.get(o) < 0. { "" } else { self.spec().unit }
+        if self.below_zero(o).is_some() { "" } else { self.spec().unit }
+    }
+
+    fn below_zero(self, o: &PrintOptions) -> Option<&'static str> {
+        let name = match self {
+            Self::HopBelow => "Never",
+            Self::InnerWallSpeed | Self::TopSpeed => "Flow limit",
+            _ => return None,
+        };
+        (self.get(o) < 0.).then_some(name)
+    }
+
+    fn accepts(self, text: &str, typed: &str) -> bool {
+        match typed.as_bytes() {
+            [b'0'..=b'9' | b'.' | b','] => text.len() < 8,
+            [b'-'] => text.is_empty() && self.spec().min < 0.,
+            _ => false,
+        }
     }
 
     fn names(self) -> &'static [&'static str] {
@@ -430,14 +461,10 @@ impl OptionEditor for OptionKey {
 
     /// The value as typed into its field, without the unit.
     fn value_text(self, o: &PrintOptions) -> String {
-        let value = self.get(o);
-        if value < 0. {
-            return match self {
-                Self::HopBelow => "Never",
-                _ => "Flow limit",
-            }
-            .into();
+        if let Some(name) = self.below_zero(o) {
+            return name.into();
         }
+        let value = self.get(o);
         let text = format!("{:.*}", self.spec().decimals, value);
         // Presets may have finer values.
         if text.parse() == Ok(value) { text } else { value.to_string() }
@@ -667,6 +694,28 @@ mod tests {
         assert_eq!(OptionKey::SeamsAvoidOverhangs.format(&o), "Off");
         assert!(OptionKey::SeamsAvoidOverhangs.step(&mut o, 1));
         assert!(o.planning.seam_placement_away_from_overhangs);
+    }
+
+    /// A number is shown as one, and no name hides what it is.
+    #[test]
+    fn values_below_zero_can_be_typed_and_are_told() {
+        let mut signed = Vec::new();
+        for key in OptionKey::ALL {
+            let (mut o, spec) = (PrintOptions::default(), key.spec());
+            assert!(!key.accepts("1", "-") && !key.accepts("", "a") && key.accepts("-", "1"), "{key:?}");
+            assert_eq!(key.accepts("", "-"), spec.min < 0., "{key:?}");
+            if spec.min >= 0. {
+                continue;
+            }
+            signed.push(key);
+            key.set_value(&mut o, -1.);
+            assert_eq!(key.get(&o), -1., "{key:?}");
+            let named = spec.min == -1.;
+            assert_eq!(key.value_text(&o).parse() == Ok(-1_f32), !named, "{key:?} says {}", key.format(&o));
+            assert_eq!(key.unit(&o).is_empty(), named, "{key:?}");
+        }
+        assert_eq!(signed.len(), 4, "{signed:?}");
+        assert!(signed.contains(&OptionKey::RaftGap));
     }
 
     #[test]

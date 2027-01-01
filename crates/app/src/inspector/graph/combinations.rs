@@ -422,9 +422,8 @@ fn switches_have_a_value_and_a_source() {
     let r = slice(&engine, &bench(), &standard(), &Local::new());
     let registry = profiles::Registry::native();
     let mut job = registry.initial_job();
-    let profile = registry.resolve(&job).unwrap();
     let b = &r.plan.branches[0];
-    let lines = |key, job: &_| setting_sources(key, b, LayerId(1), job, &profile, &r);
+    let lines = |key, job: &_| setting_sources(key, b, LayerId(1), job, &registry.resolve(job).unwrap(), &r);
     let process = &job.process.name;
     let order = lines(StudioOrder, &job);
     assert!(order.contains(&format!("Loop direction counterclockwise · {process}")), "{order:?}");
@@ -434,7 +433,9 @@ fn switches_have_a_value_and_a_source() {
     job.overrides.retract_on_layer_change = Some(true);
     let travels = lines(StudioTravels, &job);
     assert!(travels.contains(&"Layer retraction on · Job override".to_owned()), "{travels:?}");
-    assert!(travels.iter().any(|line| line.starts_with("Reduce infill retraction")), "{travels:?}");
+    // The process of these presets leaves it to the filament.
+    let infill = format!("Reduce infill retraction on · {}", job.materials[0].name);
+    assert!(travels.contains(&infill), "{travels:?}");
 }
 
 /// Two settings only matter to what is around the layers.
@@ -467,9 +468,8 @@ fn the_print_sequence_has_a_source_if_there_are_several_objects() {
     let (engine, mut plate) = (slicer::Slicer::default(), bench());
     let registry = profiles::Registry::native();
     let mut job = registry.initial_job();
-    let profile = registry.resolve(&job).unwrap();
     let sources = |r: &Report, card, job: &_| -> Vec<String> {
-        let all = setting_sources(card, &r.plan.branches[0], LayerId(1), job, &profile, r);
+        let all = setting_sources(card, &r.plan.branches[0], LayerId(1), job, &registry.resolve(job).unwrap(), r);
         all.into_iter().filter(|line| line.starts_with("Print sequence")).collect()
     };
     let alone = slice(&engine, &plate, &standard(), &Local::new());

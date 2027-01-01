@@ -775,16 +775,12 @@ impl Slicer {
             // Other keys do nothing while typing, so digits do not switch
             // modes.
             _ => {
-                if let Some(c @ ("0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "." | ",")) =
-                    e.keystroke.key_char.as_deref()
+                let kept = if edit.fresh { "" } else { &*edit.text };
+                if let Some(c) = e.keystroke.key_char.as_deref()
+                    && edit.key.accepts(kept, c)
                 {
-                    if edit.fresh {
-                        edit.text.clear();
-                        edit.fresh = false;
-                    }
-                    if edit.text.len() < 8 {
-                        edit.text.push_str(c);
-                    }
+                    edit.text = format!("{kept}{c}");
+                    edit.fresh = false;
                 }
             }
         }
@@ -1256,6 +1252,7 @@ impl Slicer {
                         .child(self.render_settings(OptionGroup::FeatureAcceleration, cx))
                         .child(self.render_settings(OptionGroup::Retraction, cx))
                         .child(hint("Set distance to zero to disable retraction.").px_3().pb_2())
+                        .child(hint("-1 for Lift below Z is never.").px_3().pb_2())
                         .into_any_element(),
                     ProcessTab::Job => div()
                         .flex()
@@ -1581,8 +1578,12 @@ impl Slicer {
                 g = g.child(hint("Floating detection applies when narrow fill is on."));
             }
         }
+        if group == OptionGroup::Speed {
+            g = g.child(hint("-1 for Inner walls or Top surfaces is as fast as the filament melts."));
+        }
         if group == OptionGroup::Cooling {
-            g = g.child(hint("With a zero fan threshold, layers that take longer than the minimum layer time have the minimum fan."));
+            let keeps_running = self.options.planning.job.fan.keeps_running;
+            g = g.child(hint(options::fan_hint(keeps_running)));
             g = g.child(hint("A zero minimum layer time disables slowdown."));
         }
         g
@@ -1617,7 +1618,7 @@ impl Slicer {
         let now = Pick::of(switch, &self.effective_options(object).planning);
         let own = match object.map(|id| self.overrides.get(&id)) {
             Some(local) => local.is_some_and(|local| switches::object_has(switch, local)),
-            None => switches::job_has(switch, &self.profiles.job.overrides),
+            None => self.profiles.job.overrides.has(switch),
         };
         let choice = |(name, pick): (&'static str, Pick)| {
             scope_pill(name, name, now == Some(pick))

@@ -119,10 +119,6 @@ pub fn of_object(switch: Switch, local: &mut Overrides) -> Option<&mut dyn OwnVa
     })
 }
 
-pub fn job_has(switch: Switch, job: &JobOverrides) -> bool {
-    of_job(switch, &mut job.clone()).is_some_and(|value| value.is_there())
-}
-
 pub fn object_has(switch: Switch, local: &Overrides) -> bool {
     of_object(switch, &mut local.clone()).is_some_and(|value| value.is_there())
 }
@@ -143,7 +139,7 @@ mod tests {
                 let mut job = JobOverrides::default();
                 pick.put_in_job(&mut job);
                 assert!(!job.is_empty(), "{name}");
-                let own = Switch::ALL.into_iter().filter(|&other| job_has(other, &job));
+                let own = Switch::ALL.into_iter().filter(|&other| job.has(other));
                 assert_eq!(own.collect::<Vec<_>>(), [switch], "{name}");
                 of_job(switch, &mut job).unwrap().clear();
                 assert!(job.is_empty(), "{name}");

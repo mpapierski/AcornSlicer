@@ -7,24 +7,9 @@ use crate::switches;
 use slicer::{Branch, LayerId, Node, Report, Switch};
 
 /// Where the value of a setting without a number is from.
-fn switch_source<'a>(switch: Switch, b: &Branch, job: &'a profiles::Job) -> &'a str {
-    use Switch::*;
-    if switches::object_has(switch, &b.overrides) {
-        return "Object override";
-    }
-    if switches::job_has(switch, &job.overrides) {
-        return "Job override";
-    }
-    match switch {
-        VerticalShells | FloatingShells | NarrowFill | PrintSequence | ArcFitting | LoopDirection | SmoothSpeeds => {
-            &job.process.name
-        }
-        LayerRetraction | LiftStrategy | Wipe => "Tool and filament",
-        InfillRetraction => "Process and filament",
-        FirstLayerScan => &job.printer.name,
-        OverhangFan | FullFanLayer | SlowLayerFan => &job.materials[job.active_tool].name,
-        TimeLapse => "Slicer default",
-    }
+fn switch_source<'a>(switch: Switch, b: &Branch, profile: &'a profiles::Resolved) -> &'a str {
+    let local = switches::object_has(switch, &b.overrides);
+    if local { "Object override" } else { &profile.switch_origins[&switch] }
 }
 
 /// Whether any edited setting can change what a stage says. It does not name them one by one.
@@ -75,7 +60,7 @@ pub(super) fn setting_sources(
     }
     let inputs = report.setting_inputs(stage, layer);
     lines.extend(inputs.switches.iter().map(|&switch| {
-        let source = switch_source(switch, b, job);
+        let source = switch_source(switch, b, profile);
         format!("{} {} · {source}", switch.label(), switch.value(&options.planning))
     }));
     lines.extend(inputs.numeric.iter().map(|&key| {
