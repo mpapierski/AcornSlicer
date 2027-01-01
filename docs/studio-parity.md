@@ -485,13 +485,12 @@ listings. It fails if one of these does not hold:
   a box added to the mesh and a move of one of two parts. The other settings are
   vertical shells that are enabled, partial or disabled, and floating shells and
   narrow infill that are not detected.
-- Undoing an edit of a speed also recomputes nothing with the cache of the app, 384 MiB.
-  For each part the tool prints how much the slices before and after the edit need, and
-  how much ran again. Three parts are too large: `development-gear`, `held-out-torture` and
-  `reserve-cap`. `TOO_LARGE` in
+- Undoing an edit of a speed also recomputes nothing with the cache of the app, 384 MiB. For
+  each part the tool prints how much the slices before and after the edit need, and how much
+  ran again. Two parts are too large: `held-out-torture` and `reserve-cap`. `TOO_LARGE` in
   [`architecture.rs`](../crates/plate-archive/examples/studio_parity/architecture.rs) names
   them and says how much they need. The tool fails if the undo runs anything for another
-  part, or if one of the three fits. If a part outgrows the cache, make `Stage::bytes()`
+  part, or if one of the two fits. If a part outgrows the cache, make `Stage::bytes()`
   smaller or the cache larger, and leave the list as it is.
 - The move runs none of the stages that make the paths of a part.
 - A stage only runs after an edit if something before it gave another output,
