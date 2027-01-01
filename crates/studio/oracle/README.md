@@ -136,6 +136,11 @@ python3 corpus.py dumps CORPUS dumps             # the input of ../examples/pari
 python3 first-difference.py a.jsonl b.jsonl      # first differing value per step
 ```
 
+Every command of `corpus.py` needs the listing of the installed app, `app.gcode`, of each
+case, as its settings come from there.
+[`scripts/studio-app-listings.py CORPUS`](../../../scripts/studio-app-listings.py) writes the
+missing ones with Bambu Studio on a Mac.
+
 ## Repeatability
 
 `studio-defined` with one thread repeats every listing byte for byte. For 90 of
