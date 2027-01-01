@@ -222,7 +222,7 @@ pub fn sloped() -> Plate {
 }
 
 /// Short templates around the layers.
-pub fn templates(time_lapse: bool) -> Procedures {
+pub fn templates() -> Procedures {
     let hooks = [
         (
             "machine_start_gcode",
@@ -243,7 +243,7 @@ pub fn templates(time_lapse: bool) -> Procedures {
         ),
     ];
     Procedures {
-        policy: FirmwarePolicy::X1Carbon { time_lapse },
+        policy: FirmwarePolicy::X1Carbon,
         hooks: hooks.map(|(name, source)| Procedure::new(name, "Test", source)).into(),
         ..Default::default()
     }
@@ -278,8 +278,9 @@ pub fn plan_with_templates(
     edit: impl FnOnce(&mut Planning),
 ) -> Plan {
     let mut planning = x1_carbon_job();
+    planning.job.time_lapse = time_lapse;
     edit(&mut planning);
-    plan_for_x1_carbon(engine, plate, strength, 0.2, planning).with_procedures(templates(time_lapse))
+    plan_for_x1_carbon(engine, plate, strength, 0.2, planning).with_procedures(templates())
 }
 
 /// With layers of 0.2 mm, and without what the X1 Carbon needs.

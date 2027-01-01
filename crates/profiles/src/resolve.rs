@@ -299,6 +299,9 @@ impl Registry {
             min_layer_ms: m.min_layer_ms.unwrap_or(0),
             min_print_mm_s: m.min_print_mm_s,
         };
+        // No preset has this. Studio writes the procedure for the pictures into every listing, and we
+        // have procedures only for this printer.
+        settings.time_lapse = x1c;
         let fw = &config.firmware;
         let auxiliary_fan_p2 = x1c && fw.auxiliary_fan == Some(true);
         if auxiliary_fan_p2 {
@@ -570,6 +573,9 @@ impl Registry {
         }
         if let Some(sequence) = job.overrides.sequence {
             options.planning.sequence = sequence;
+        }
+        if let Some(enabled) = job.overrides.time_lapse {
+            options.planning.job.time_lapse = enabled;
         }
         if let Some(dialect) = job.overrides.dialect {
             options.planning.job.firmware.dialect = dialect;

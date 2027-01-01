@@ -73,6 +73,12 @@ fn finish(engine: &Slicer, plan: slicer::Plan) -> Report {
     report
 }
 
+/// The same with the procedures of a printer around the layers.
+fn slice_with_procedures(engine: &Slicer, plate: &Plate, o: &PrintOptions) -> Report {
+    let plan = plan_for_x1_carbon(engine, plate, o.strength, o.slice.layer_height, o.planning);
+    finish(engine, plan.with_procedures(templates()))
+}
+
 /// Nodes have other numbers in every plan, but always the same order.
 fn places(r: &Report) -> BTreeMap<Place, &Event> {
     let mut nodes: Vec<_> = r.run.events.values().map(|e| (e.node.name, e.node.id)).collect();
@@ -311,12 +317,9 @@ fn switches_run_what_reads_them_and_turning_them_back_runs_nothing() {
 #[test]
 fn edits_of_a_listing_with_procedures_equal_a_cold_slice() {
     let plate = joint();
-    let composed = |engine: &Slicer, o: &PrintOptions, time_lapse| {
-        let plan = plan_for_x1_carbon(engine, &plate, o.strength, o.slice.layer_height, o.planning);
-        finish(engine, plan.with_procedures(templates(time_lapse)))
-    };
-    let slice = |engine: &Slicer, o: &PrintOptions| composed(engine, o, true);
+    let slice = |engine: &Slicer, o: &PrintOptions| slice_with_procedures(engine, &plate, o);
     let mut start = PrintOptions { planning: x1_carbon_job(), ..options() };
+    start.planning.job.time_lapse = true;
     // So that the fan can turn up for overhangs.
     start.planning.job.fan.max_percent = 80;
     start.planning.job.fan.min_percent = 40;
@@ -341,16 +344,14 @@ fn edits_of_a_listing_with_procedures_equal_a_cold_slice() {
         assert_eq!(undeclared(first, warm, key), BTreeSet::new(), "{key:?}");
     });
     turn_switches(&slice, &start, &TURNS);
+    turn_switches(&slice, &start, &[("Time-lapse", |o| o.planning.job.time_lapse = false)]);
     // Other procedures leave the paths alone, and their speeds.
     let engine = Slicer::default();
-    let first = slice(&engine, &start);
-    let without = composed(&engine, &start, false);
+    slice(&engine, &start);
+    start.planning.job.time_lapse = false;
+    let without = slice(&engine, &start);
     let ran_without: BTreeSet<_> = ran(&without).map(|event| event.node.name).collect();
     assert!(ran_without.contains("Listing") && !ran_without.contains("Layer G-code"), "{ran_without:?}");
-    assert_same(&without, &composed(&Slicer::default(), &start, false), "without a time-lapse");
-    let undone = slice(&engine, &start);
-    assert_eq!(ran(&undone).count(), 0);
-    assert_same(&first, &undone, "with the time-lapse again");
 }
 
 /// A key without something that its stage reads would bring back an old result. A stage that
@@ -543,20 +544,22 @@ const SWITCHES: [(Switch, Edit); Switch::ALL.len()] = [
     }),
     (Switch::FullFanLayer, |o| o.planning.job.fan.full_layer = 4),
     (Switch::SlowLayerFan, |o| o.planning.job.fan.keeps_running = false),
+    (Switch::TimeLapse, |o| o.planning.job.time_lapse = true),
 ];
 
 #[test]
 fn an_edit_of_any_switch_equals_a_cold_slice() {
     assert_eq!(SWITCHES.map(|(switch, _)| switch), Switch::ALL);
     let (engine, plate, base) = (Slicer::default(), sloped(), options());
-    let first = slice(&engine, &plate, &base);
+    let slice = |engine: &Slicer, o: &PrintOptions| slice_with_procedures(engine, &plate, o);
+    let first = slice(&engine, &base);
     for (switch, edit) in SWITCHES {
         let mut edited = base;
         edit(&mut edited);
         assert_ne!(switch.value(&edited.planning), switch.value(&base.planning), "{switch:?}");
-        let warm = slice(&engine, &plate, &edited);
+        let warm = slice(&engine, &edited);
         assert!(ran(&warm).next().is_some(), "{switch:?} changes nothing");
-        assert_same(&warm, &slice(&Slicer::default(), &plate, &edited), &format!("{switch:?}"));
+        assert_same(&warm, &slice(&Slicer::default(), &edited), &format!("{switch:?}"));
         assert_eq!(needless(&first, &warm, switch), BTreeSet::new(), "{switch:?}");
         assert_eq!(undeclared(&first, &warm, switch), BTreeSet::new(), "{switch:?}");
     }
@@ -605,7 +608,7 @@ fn an_edit_of_a_print_of_one_layer_equals_a_cold_slice() {
 #[test]
 fn texts_of_stages_name_the_switches_in_their_keys() {
     let (engine, plate, base) = (Slicer::default(), sloped(), options());
-    let first = slice(&engine, &plate, &base);
+    let first = slice_with_procedures(&engine, &plate, &base);
     let texts = |r: &Report, name: &str| -> BTreeSet<String> {
         let events = r.run.events.values().filter(|event| event.node.name == name);
         events.map(|event| event.node.settings.clone()).collect()
@@ -628,17 +631,23 @@ fn texts_of_stages_name_the_switches_in_their_keys() {
         ("Path speeds", &[Switch::SmoothSpeeds]),
         ("Layer G-code", &[Switch::OverhangFan]),
         ("Part fan", &[Switch::OverhangFan, Switch::FullFanLayer, Switch::SlowLayerFan]),
+        ("Printer commands", &[Switch::FirstLayerScan]),
+        ("Hook schedule", &[Switch::TimeLapse]),
+        ("Compose", &[Switch::TimeLapse]),
     ];
     let before = stages.map(|(stage, _)| texts(&first, stage));
     for (switch, edit) in SWITCHES {
         let mut edited = base;
         edit(&mut edited);
-        let now = slice(&engine, &plate, &edited);
+        let now = slice_with_procedures(&engine, &plate, &edited);
         for ((stage, switches), before) in stages.iter().zip(&before) {
             assert_eq!(before.len(), 1, "{stage}");
             let named = switches.contains(&switch);
             assert_eq!(texts(&now, stage) != *before, named, "{stage}: {switch:?}");
             assert!(!named || !runs(&now, stage).is_empty(), "{stage} does not read {switch:?}");
+            let node = &now.run.events.values().find(|event| event.node.name == *stage).unwrap().node;
+            let declared = [0, 1].map(|layer| now.setting_inputs(node, LayerId(layer)).switches);
+            assert_eq!(declared.concat().contains(&switch), named, "{stage} says another thing about {switch:?}");
         }
     }
 }
@@ -704,7 +713,7 @@ fn an_object_alone_is_the_same_print_in_any_sequence() {
         let slice = |sequence| {
             let planning = slicer::Planning { sequence, ..x1_carbon_job() };
             let plan = plan_for_x1_carbon(&engine, &plate, standard(), 0.2, planning);
-            finish(&engine, if with_procedures { plan.with_procedures(templates(true)) } else { plan })
+            finish(&engine, if with_procedures { plan.with_procedures(templates()) } else { plan })
         };
         let by_layer = slice(Sequence::ByLayer);
         let by_object = slice(Sequence::ByObject);

@@ -174,9 +174,7 @@ impl Registry {
         // machine's motion dialect is itself Marlin.
         if job.single_x1c(&printer.data) {
             if job.overrides.dialect.is_none() {
-                result.policy = FirmwarePolicy::X1Carbon {
-                    time_lapse: job.overrides.time_lapse.unwrap_or(true),
-                };
+                result.policy = FirmwarePolicy::X1Carbon;
             }
             if printer.data.tools[0].nozzle_um == 400 {
                 result.x1c = bed_surface.map(|bed| slicer::replay::X1cRequirements {

@@ -953,7 +953,7 @@ mod tests {
             .add("test", mesh::Mesh::cuboid([0.; 3], [8., 8., 1.]))
             .unwrap();
         let mut spec = Procedures {
-            policy: FirmwarePolicy::X1Carbon { time_lapse: false },
+            policy: FirmwarePolicy::X1Carbon,
             ..Default::default()
         };
         spec.x1c = Some(slicer::replay::X1cRequirements { textured_pei: true });

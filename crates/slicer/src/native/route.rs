@@ -579,7 +579,8 @@ impl RouteBranch {
         }
         if planning.wipe.enabled {
             switches.push(Switch::LayerRetraction);
-            if planning.profile.controller.is_some() {
+            // Between all layers the nozzle wipes anyway.
+            if !each_layer && planning.profile.controller.is_some() {
                 switches.push(Switch::FirstLayerScan);
             }
         }

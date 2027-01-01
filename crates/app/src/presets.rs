@@ -406,25 +406,11 @@ impl Slicer {
             slicer::procedures::FirmwarePolicy::Generic => {
                 group.child(hint("Generic startup and shutdown. The listing is only to look at."))
             }
-            slicer::procedures::FirmwarePolicy::X1Carbon { time_lapse } => {
-                let mut toggle = div().flex().gap_1().items_center().child("Time-lapse");
-                for (id, label, enabled) in
-                    [("time-lapse-off", "Off", false), ("time-lapse-on", "On", true)]
-                {
-                    toggle = toggle.child(scope_pill(id, label, time_lapse == enabled).px_2().on_click(
-                        cx.listener(move |s, _, _, cx| {
-                            let mut job = s.profiles.job.clone();
-                            job.overrides.time_lapse = (!enabled).then_some(false);
-                            s.set_job(Ok(job), cx);
-                        }),
-                    ));
-                }
-                group
-                    .child(hint(
-                        "Profile runs the scripts of the X1 Carbon. Marlin and Klipper give a generic listing, only to look at.",
-                    ))
-                    .child(toggle)
-            }
+            slicer::procedures::FirmwarePolicy::X1Carbon => group
+                .child(hint(
+                    "Profile runs the scripts of the X1 Carbon. Marlin and Klipper give a generic listing, only to look at.",
+                ))
+                .child(self.render_switch(slicer::Switch::TimeLapse, cx)),
         }
     }
 

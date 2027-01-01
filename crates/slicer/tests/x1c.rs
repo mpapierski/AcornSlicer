@@ -53,7 +53,7 @@ M623";
 
 fn procedures(start: &str, layer: &str, end: &str) -> Procedures {
     let mut p = Procedures {
-        policy: FirmwarePolicy::X1Carbon { time_lapse: false },
+        policy: FirmwarePolicy::X1Carbon,
         x1c: Some(X1cRequirements { textured_pei: true }),
         ..Default::default()
     };

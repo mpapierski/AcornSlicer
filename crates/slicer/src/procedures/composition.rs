@@ -3,7 +3,8 @@
 use super::{Expansion, Invocation, Plan, ProcedurePorts, Report};
 use crate::native::LayerMarks;
 use crate::gcode::{self, Place, PrinterCommands, PrinterLine};
-use crate::{JobAction, JobEvent, JobPhase, LayerId, LayerRun, MoveKind, OptionKey, machine};
+use crate::{JobAction, JobEvent, JobPhase, LayerId, LayerRun, MoveKind, OptionKey, Switch, machine};
+use crate::settings::on;
 use mesh::ObjectId;
 use pipeline::{Artifact, Port, Result, Stage};
 use std::collections::BTreeSet;
@@ -12,9 +13,7 @@ use std::collections::BTreeSet;
 pub enum FirmwarePolicy {
     #[default]
     Generic,
-    X1Carbon {
-        time_lapse: bool,
-    },
+    X1Carbon,
 }
 
 /// The complete set of calls the single-filament policy can schedule.
@@ -130,10 +129,7 @@ impl Stage for ScheduleCalls {
     const NAME: &'static str = "Hook schedule";
     const VERSION: u32 = 2;
     fn settings(&self) -> String {
-        format!(
-            "X1 Carbon · single filament · time-lapse {}",
-            if self.time_lapse { "on" } else { "off" }
-        )
+        format!("X1 Carbon · single filament · time-lapse {}", on(self.time_lapse))
     }
     fn run(&self, (runs, marks): &Self::Input) -> Result<Self::Output> {
         let Some(last) = runs.last() else {
@@ -285,7 +281,8 @@ impl Stage for Compose {
     const NAME: &'static str = "Compose";
     const VERSION: u32 = 4;
     fn settings(&self) -> String {
-        "X1 Carbon · procedures and events around the layers".into()
+        let time_lapse = on(self.kinds.contains(&TimeLapse));
+        format!("X1 Carbon · procedures and events around the layers · time-lapse {time_lapse}")
     }
     fn run(&self, (pair, texts): &Self::Input) -> Result<ComposedJob> {
         let ((events, calls), (lines, expansions)) = (&**pair, &**texts);
@@ -393,17 +390,19 @@ impl Plan {
     pub(super) fn with_composition(mut self, policy: FirmwarePolicy) -> Self {
         let emit = self.emit;
         let mapping = self.filament.select("Linear E", |f| &f.mapping);
-        let FirmwarePolicy::X1Carbon { time_lapse } = policy else {
+        if policy == FirmwarePolicy::Generic {
             if self.composition.take().is_some() {
                 self.gcode = emit.plain(&self.job, &mapping, &mut self.reads);
                 self.estimate = machine::own_estimate(&self.timing, &self.filament);
             }
             return self;
-        };
+        }
         // Only these ports feed composition. Other previews are evaluated
         // independently for inspection and cannot invalidate the listing.
         let mut kinds = vec![];
         let mut ports = vec![];
+        // Without a procedure for pictures the setting changes nothing.
+        let mut can_take_pictures = false;
         for kind in [
             MachineStart,
             FilamentStart,
@@ -413,11 +412,12 @@ impl Plan {
             FilamentEnd,
             MachineEnd,
         ] {
-            if kind == TimeLapse && !time_lapse {
-                continue;
-            }
             for h in self.procedures.iter().flat_map(|p| &p.hooks) {
                 if h.hook.name.as_ref() == kind.name() && kind.accepts(h) {
+                    can_take_pictures |= kind == TimeLapse;
+                    if kind == TimeLapse && !self.planning.job.time_lapse {
+                        continue;
+                    }
                     kinds.push(kind);
                     ports.push(h.expand.clone());
                 }
@@ -429,10 +429,17 @@ impl Plan {
         let commands = PrinterCommands::new(&self.planning);
         let layers = |runs: &Vec<LayerRun>| runs.iter().map(|run| (run.object, run.layer)).collect::<Vec<_>>();
         let commands = self.runs.derive("Layers of the runs", layers).then(commands);
+        if self.planning.profile.controller.is_some() {
+            self.reads.switches(&commands.node, &[Switch::FirstLayerScan]);
+        }
         // The sparse overlay only needs boundary events. Keep the much
         // larger motion body out of every cached policy or template variant.
         let events = self.job.derive("Job events", |job| job.events.clone());
         let compose = events.zip(&schedule).zip(&commands.zip(&Port::gather(ports))).then(Compose { kinds });
+        if can_take_pictures {
+            self.reads.switches(&schedule.node, &[Switch::TimeLapse]);
+            self.reads.switches(&compose.node, &[Switch::TimeLapse]);
+        }
         let rates = self
             .acceleration
             .clone()

@@ -530,7 +530,7 @@ fn a_layer_can_begin_with_a_procedure_before_its_first_move() {
     let sparse = plate_with("sparse", include_bytes!("studio/sparse.stl"));
     for plate in [sparse, plate_with_several()] {
         let listing = |text: Option<&str>| {
-            let mut procedures = prints::templates(true);
+            let mut procedures = prints::templates();
             let before = text.map(|text| Procedure::new("before_layer_change_gcode", "Test", text));
             procedures.hooks.extend(before);
             let plan = plan_with_templates(&engine, &plate, standard(), true, |_| {});
@@ -632,7 +632,7 @@ fn procedures_of_layers_can_only_keep_the_auxiliary_fan() {
     let engine = Slicer::default();
     let plate = plate_with("shelf", include_bytes!("studio/shelf.stl"));
     let print = |hook: &str, text: &str| {
-        let mut procedures = prints::templates(true);
+        let mut procedures = prints::templates();
         procedures.hooks.retain(|procedure| *procedure.name != *hook);
         procedures.hooks.push(Procedure::new(hook, "Test", text));
         let plan = plan_with_templates(&engine, &plate, standard(), true, |_| {});
@@ -803,7 +803,7 @@ fn a_print_that_starts_above_the_bed_waits_for_the_heaters() {
     let moves = "G1 X20 Y20 F9000\nG1 X30 Y20 F9000\n".repeat(200);
     let start = |heat: &str| {
         let engine = Slicer::default();
-        let mut procedures = prints::templates(true);
+        let mut procedures = prints::templates();
         let start = &mut procedures.hooks[0];
         let source = start.source.replace("M109 S220\n", &heat.replace("..", &moves));
         *start = Procedure::new("machine_start_gcode", "Test", source);

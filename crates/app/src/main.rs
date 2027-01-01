@@ -1267,7 +1267,7 @@ impl Slicer {
                         .child(hint(match self.profiles.resolved.procedures.policy {
                             slicer::procedures::FirmwarePolicy::Generic =>
                                 "Set prime volume or park lift to zero to skip that action.",
-                            slicer::procedures::FirmwarePolicy::X1Carbon { .. } =>
+                            slicer::procedures::FirmwarePolicy::X1Carbon =>
                                 "These settings apply to the generic job. X1 Carbon scripts control priming and parking in the listing.",
                         }).px_3().pb_2())
                         .into_any_element(),

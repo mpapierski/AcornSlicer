@@ -34,9 +34,9 @@ fn plate() -> Plate {
     p
 }
 
-fn procedures(time_lapse: bool) -> Procedures {
+fn procedures() -> Procedures {
     let mut p = Procedures {
-        policy: FirmwarePolicy::X1Carbon { time_lapse },
+        policy: FirmwarePolicy::X1Carbon,
         ..Default::default()
     };
     p.variables.scalar("start", "G28\nM109 S215", "Test");
@@ -98,7 +98,8 @@ fn calls_follow_real_runs_and_their_sources_in_both_print_orders() {
         o.job.slowdown.min_layer_ms = 25_000;
         o.job.slowdown.min_print_mm_s = Some(Speed::new(100));
         o.job.firmware.origin_um = [-100_000, -101_000];
-        let r = preview(&s, &plate(), o, procedures(true));
+        o.job.time_lapse = true;
+        let r = preview(&s, &plate(), o, procedures());
         let code = &r.gcode;
         let text = code.as_str();
         assert!(code.diagnostics.is_empty(), "{:?}", code.diagnostics);
@@ -204,13 +205,17 @@ fn calls_follow_real_runs_and_their_sources_in_both_print_orders() {
 fn only_required_calls_can_block_and_no_partial_listing_escapes() {
     let s = Slicer::default();
     let p = plate();
-    let run = |spec| preview(&s, &p, options(), spec);
-    let mut spec = procedures(false);
+    let run_with = |time_lapse, spec| {
+        let mut o = options();
+        o.job.time_lapse = time_lapse;
+        preview(&s, &p, o, spec)
+    };
+    let run = |spec| run_with(false, spec);
+    let mut spec = procedures();
     edit(&mut spec, "time_lapse_gcode", "{unknown_camera_input}");
     let base = run(spec.clone());
     assert!(!base.gcode.as_str().is_empty());
-    spec.policy = FirmwarePolicy::X1Carbon { time_lapse: true };
-    let failed = run(spec.clone());
+    let failed = run_with(true, spec.clone());
     assert!(failed.gcode.as_str().is_empty());
     assert_eq!(failed.gcode.diagnostics.len(), 1);
     assert!(failed.gcode.diagnostics[0].contains("unknown_camera_input"));
@@ -226,7 +231,7 @@ fn only_required_calls_can_block_and_no_partial_listing_escapes() {
     spec.hooks.retain(|h| h.name.as_ref() != "machine_start_gcode");
     edit(&mut spec, "layer_change_gcode", "{1/(layer_num-1)}");
     edit(&mut spec, "machine_end_gcode", "{if true}");
-    let broken = run(spec);
+    let broken = run_with(true, spec);
     assert!(broken.gcode.as_str().is_empty());
     let issues = broken.gcode.diagnostics.join("\n");
     for name in [
@@ -239,7 +244,7 @@ fn only_required_calls_can_block_and_no_partial_listing_escapes() {
     }
     assert!(issues.contains("occurrence 2"), "{issues}");
     let missing = Procedures {
-        policy: FirmwarePolicy::X1Carbon { time_lapse: false },
+        policy: FirmwarePolicy::X1Carbon,
         ..Default::default()
     };
     let none = run(missing.clone());
@@ -249,7 +254,7 @@ fn only_required_calls_can_block_and_no_partial_listing_escapes() {
     assert!(empty.gcode.as_str().is_empty());
     assert!(empty.x1c_progress().unwrap().is_empty());
     assert!(empty.gcode.diagnostics.is_empty());
-    let mut duplicate = procedures(false);
+    let mut duplicate = procedures();
     duplicate
         .hooks
         .push(Procedure::new("machine_start_gcode", "other", "G28"));
@@ -260,11 +265,11 @@ fn only_required_calls_can_block_and_no_partial_listing_escapes() {
 #[test]
 fn procedures_keep_their_places_if_the_way_to_the_first_path_changes() {
     let s = Slicer::default();
-    let base = preview(&s, &plate(), options(), procedures(false));
+    let base = preview(&s, &plate(), options(), procedures());
     let mut o = options();
     o.machine.retraction.speed_mm_s += 5;
     o.machine.speed.travel_mm_s = Speed::new(450);
-    let edited = preview(&s, &plate(), o, procedures(false));
+    let edited = preview(&s, &plate(), o, procedures());
     assert_ne!(edited.gcode.fingerprint(), base.gcode.fingerprint());
     assert!(!computed(&edited).contains("Compose"));
 }
@@ -273,7 +278,7 @@ fn procedures_keep_their_places_if_the_way_to_the_first_path_changes() {
 fn inactive_edits_and_policy_switches_have_precise_cache_boundaries() {
     let s = Slicer::default();
     let p = plate();
-    let mut spec = procedures(false);
+    let mut spec = procedures();
     let mut o = options();
     let base = preview(&s, &p, o, spec.clone());
     edit(&mut spec, "time_lapse_gcode", "; photo {layer_num+1}");
@@ -296,7 +301,7 @@ fn inactive_edits_and_policy_switches_have_precise_cache_boundaries() {
     // Studio's labels and times are read from the listing.
     let listing = ["Compose", "Listing", "Viewer tags", "Print time", "G-code"];
     let with = |stages: &[&'static str]| stages.iter().chain(&listing).copied().collect::<BTreeSet<_>>();
-    spec.policy = FirmwarePolicy::X1Carbon { time_lapse: true };
+    o.job.time_lapse = true;
     let timed = preview(&s, &p, o, spec.clone());
     assert_eq!(computed(&timed), with(&["Hook schedule"]));
     assert_eq!(timed.commands.fingerprint(), base.commands.fingerprint());
@@ -319,6 +324,6 @@ fn inactive_edits_and_policy_switches_have_precise_cache_boundaries() {
         assert_eq!(generic.gcode.procedure_lines().count(), 0);
         assert!(generic.gcode.as_str().contains("generic"));
     }
-    let restored = preview(&s, &p, options(), procedures(false));
+    let restored = preview(&s, &p, options(), procedures());
     assert!(computed(&restored).is_empty());
 }

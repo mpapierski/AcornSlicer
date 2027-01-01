@@ -15,6 +15,7 @@ pub enum Pick {
     LayerRetraction(bool),
     LiftStrategy(HopStrategy),
     Wipe(bool),
+    TimeLapse(bool),
 }
 
 impl Pick {
@@ -45,6 +46,7 @@ impl Pick {
             .map(|(name, value)| (name, Self::LiftStrategy(value)))
             .into(),
             Switch::Wipe => on(Self::Wipe),
+            Switch::TimeLapse => on(Self::TimeLapse),
             _ => Vec::new(),
         }
     }
@@ -60,6 +62,7 @@ impl Pick {
             Switch::LayerRetraction => Self::LayerRetraction(p.machine.retraction.on_layer_change),
             Switch::LiftStrategy => Self::LiftStrategy(p.hop.strategy),
             Switch::Wipe => Self::Wipe(p.wipe.enabled),
+            Switch::TimeLapse => Self::TimeLapse(p.job.time_lapse),
             _ => return None,
         })
     }
@@ -74,6 +77,7 @@ impl Pick {
             Self::LayerRetraction(value) => job.retract_on_layer_change = Some(value),
             Self::LiftStrategy(value) => job.hop_strategy = Some(value),
             Self::Wipe(value) => job.wipe = Some(value),
+            Self::TimeLapse(value) => job.time_lapse = Some(value),
         }
     }
 
@@ -100,6 +104,7 @@ pub fn of_job(switch: Switch, job: &mut JobOverrides) -> Option<&mut dyn OwnValu
         Switch::LayerRetraction => &mut job.retract_on_layer_change,
         Switch::LiftStrategy => &mut job.hop_strategy,
         Switch::Wipe => &mut job.wipe,
+        Switch::TimeLapse => &mut job.time_lapse,
         _ => return None,
     })
 }

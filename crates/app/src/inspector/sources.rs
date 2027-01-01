@@ -4,7 +4,6 @@ use super::cards::setting_name;
 use super::outputs::producer;
 use crate::options::{OptionEditor, OptionKey, PrintOptions, has_own};
 use crate::switches;
-use slicer::procedures::FirmwarePolicy;
 use slicer::{Branch, LayerId, Node, Report, Switch};
 
 /// Where the value of a setting without a number is from.
@@ -24,6 +23,7 @@ fn switch_source<'a>(switch: Switch, b: &Branch, job: &'a profiles::Job) -> &'a 
         InfillRetraction => "Process and filament",
         FirstLayerScan => &job.printer.name,
         OverhangFan | FullFanLayer | SlowLayerFan => &job.materials[job.active_tool].name,
+        TimeLapse => "Slicer default",
     }
 }
 
@@ -56,16 +56,6 @@ pub(super) fn setting_sources(
                 format!("Machine origin {x:.2}, {y:.2} mm · {}", job.printer.name),
                 format!("Tool offset {u:.3}, {v:.3} mm · {}", job.printer.name),
             ]);
-        }
-        Selection::HookSchedule => {
-            let pictures = profile.procedures.policy == FirmwarePolicy::X1Carbon { time_lapse: true };
-            let source = if job.overrides.time_lapse.is_some() { "Job override" } else { "Slicer default" };
-            lines.push(format!("Time-lapse {} · {source}", if pictures { "on" } else { "off" }));
-        }
-        Selection::PrinterCommands => {
-            let scan = Switch::FirstLayerScan;
-            let value = scan.value(&options.planning);
-            lines.push(format!("{} {value} · {}", scan.label(), switch_source(scan, b, job)));
         }
         Selection::Validation => {
             lines.push(format!("{} · Tool {}", job.printer.name, job.active_tool + 1));

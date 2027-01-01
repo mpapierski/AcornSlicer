@@ -17,7 +17,7 @@ const LAYER: &str = "M73 L{layer_num+1}";
 
 fn vendor(start: &str, layer: &str, end: &str) -> Procedures {
     let mut p = Procedures {
-        policy: FirmwarePolicy::X1Carbon { time_lapse: false },
+        policy: FirmwarePolicy::X1Carbon,
         ..Default::default()
     };
     for (name, body) in [

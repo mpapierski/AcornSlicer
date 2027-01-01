@@ -606,6 +606,7 @@ pub enum Switch {
     OverhangFan,
     FullFanLayer,
     SlowLayerFan,
+    TimeLapse,
 }
 
 /// The words for a setting that is on or off.
@@ -614,7 +615,7 @@ pub(crate) const fn on(value: bool) -> &'static str {
 }
 
 impl Switch {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::VerticalShells,
         Self::FloatingShells,
         Self::NarrowFill,
@@ -630,6 +631,7 @@ impl Switch {
         Self::OverhangFan,
         Self::FullFanLayer,
         Self::SlowLayerFan,
+        Self::TimeLapse,
     ];
 
     #[must_use]
@@ -650,6 +652,7 @@ impl Switch {
             Self::OverhangFan => "Overhang fan",
             Self::FullFanLayer => "Full fan layer",
             Self::SlowLayerFan => "Fan on slow layers",
+            Self::TimeLapse => "Time-lapse",
         }
     }
 
@@ -687,6 +690,7 @@ impl Switch {
                 layer => layer.to_string(),
             },
             Self::SlowLayerFan => on(fan.keeps_running).into(),
+            Self::TimeLapse => on(p.job.time_lapse).into(),
         }
     }
 }

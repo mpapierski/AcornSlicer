@@ -90,7 +90,7 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
         || machine.bed_um != [256000; 2]
         || machine.origin_um != [0, 0]
         || resolved.bed_surface != Some(BedSurface::TexturedPei)
-        || !matches!(resolved.procedures.policy, FirmwarePolicy::X1Carbon { .. })
+        || resolved.procedures.policy != FirmwarePolicy::X1Carbon
     {
         return Err("Requires X1 Carbon 0.4 mm, textured PEI and one filament".into());
     }
@@ -137,6 +137,7 @@ fn check_profile(registry: &Registry, job: &Job, resolved: &Resolved) -> Result<
     }
     let mut inherited = resolved.inherited.planning;
     inherited.job.auxiliary_fan = p.job.auxiliary_fan;
+    inherited.job.time_lapse = p.job.time_lapse;
     if p.job
         .auxiliary_fan
         .is_none_or(|fan| fan.percent > 100 || fan.off_layers == 0)

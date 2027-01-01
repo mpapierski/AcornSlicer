@@ -431,6 +431,31 @@ fn switches_have_a_value_and_a_source() {
     assert!(travels.iter().any(|line| line.starts_with("Reduce infill retraction")), "{travels:?}");
 }
 
+/// Two settings only matter to what is around the layers.
+#[test]
+fn the_scripts_of_the_printer_name_their_settings() {
+    let (engine, plate, mut o) = (slicer::Slicer::default(), bench(), standard());
+    let before = printed(&engine, &plate, &o);
+    o.planning.job.time_lapse = true;
+    let r = printed(&engine, &plate, &o);
+    let registry = profiles::Registry::native();
+    let mut job = registry.initial_job();
+    let profile = registry.resolve(&job).unwrap();
+    let b = &r.plan.branches[0];
+    let lines = |key, job: &_| setting_sources(key, b, LayerId(1), job, &profile, &r);
+    assert_eq!(lines(PrinterCommands, &job), [format!("First layer scan on · {}", job.printer.name)]);
+    for card in [HookSchedule, Compose] {
+        assert_eq!(lines(card, &job), ["Time-lapse on · Slicer default"]);
+    }
+    job.overrides.time_lapse = Some(true);
+    assert_eq!(lines(HookSchedule, &job), ["Time-lapse on · Job override"]);
+    let previous = Previous::capture(Some(&before), &r);
+    for card in [HookSchedule, Compose, StudioListing, Gcode] {
+        let told = previous.compare(&r, b, card.output(&r, b).unwrap(), LayerId(1)).unwrap();
+        assert_eq!(told.reason.as_deref(), Some("Time-lapse"), "{card:?}");
+    }
+}
+
 #[test]
 fn the_print_sequence_has_a_source_if_there_are_several_objects() {
     let (engine, mut plate) = (slicer::Slicer::default(), bench());
@@ -650,7 +675,7 @@ const WITHOUT_CARD: [(&str, &str); 7] = [
 
 /// An X1 Carbon print with everything that can follow it.
 fn printed(engine: &slicer::Slicer, plate: &Plate, o: &PrintOptions) -> Report {
-    let mut templates = prints::templates(true);
+    let mut templates = prints::templates();
     templates.x1c = Some(slicer::replay::X1cRequirements { textured_pei: true });
     let plan = prints::plan_for_x1_carbon(engine, plate, o.strength, 0.2, o.planning);
     let plan = plan.with_procedures(templates).with_replay();

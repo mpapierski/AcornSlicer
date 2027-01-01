@@ -22,6 +22,8 @@ pub struct JobSettings {
     pub slowdown: crate::SlowdownSettings,
     pub lifecycle: LifecycleSettings,
     pub firmware: crate::Firmware,
+    /// Whether the procedures of the printer take a picture of each layer.
+    pub time_lapse: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
