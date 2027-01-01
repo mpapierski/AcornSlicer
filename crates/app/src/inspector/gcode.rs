@@ -6,7 +6,7 @@ use gpui::{
     prelude::*, px, rgb, uniform_list,
 };
 use slicer::{
-    Gcode, GcodeStyle,
+    Gcode,
     replay::{Mode, State, Step},
 };
 
@@ -222,16 +222,6 @@ impl Slicer {
         let r = self.slices.result.as_ref().unwrap();
         let code = &r.gcode;
         let active = self.code_inspector.line(code, self.playback.current);
-        let style_button = |id, label, style| {
-            scope_pill(id, label, self.options.planning.gcode == style)
-                .px_2()
-                .on_click(cx.listener(move |s, _, _, cx| {
-                    if s.options.planning.gcode != style {
-                        s.options.planning.gcode = style;
-                        s.plate_changed(cx);
-                    }
-                }))
-        };
         let header = div()
             .flex()
             .items_center()
@@ -244,21 +234,7 @@ impl Slicer {
                         s.changed(cx);
                     })),
             )
-            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("G-code"))
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .rounded_full()
-                    .p(px(2.))
-                    .bg(rgb(FIELD_BG))
-                    .child(style_button("plain-gcode", "Plain", GcodeStyle::Plain))
-                    .child(style_button(
-                        "annotated-gcode",
-                        "Annotated",
-                        GcodeStyle::Annotated,
-                    )),
-            );
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("G-code"));
         let top = if f32::from(self.viewport_bounds.size.width) < 1090. {
             78.
         } else {
@@ -283,15 +259,12 @@ impl Slicer {
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .child(header)
             .child(
-                hint(if r.plan.composition.is_some() {
-                    "Inspection only · X1 Carbon · select a line to inspect it".into()
+                if r.plan.export.is_some() {
+                    hint("X1 Carbon · select a line to inspect it")
                 } else {
-                    format!(
-                        "Inspection only · {:?} · generic startup and shutdown",
-                        r.plan.planning.job.firmware.dialect
-                    )
-                })
-                .text_color(rgb(WARN)),
+                    let dialect = r.plan.planning.job.firmware.dialect;
+                    hint(format!("Only to look at · {dialect:?} · generic startup and shutdown")).text_color(rgb(WARN))
+                },
             );
         if r.truncated || r.open_contours > 0 || !r.machine.validation.warnings.is_empty() {
             panel =
@@ -662,11 +635,11 @@ mod tests {
         }
         let current = initial.machine.retraction[1].before_move;
         inspector.follow(&initial.gcode, current, true);
-        options.gcode = GcodeStyle::Annotated;
-        let annotated = run(options);
-        inspector.publish(&annotated.gcode, Some(current));
-        let active = inspector.line(&annotated.gcode, Some(current)).unwrap();
-        assert!(annotated.gcode.line(active).unwrap().ends_with("; prime"));
+        options.machine.retraction.distance_um = 500;
+        let shorter = run(options);
+        inspector.publish(&shorter.gcode, Some(current));
+        let active = inspector.line(&shorter.gcode, Some(current)).unwrap();
+        assert_eq!(shorter.gcode.line(active), Some("G1 E.5 F1800"));
         options.machine.retraction.distance_um = 0;
         let disabled = run(options);
         inspector.publish(&disabled.gcode, Some(current));

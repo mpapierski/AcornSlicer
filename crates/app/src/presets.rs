@@ -75,10 +75,7 @@ impl Profiles {
     }
     fn apply(&mut self, job: Job, options: &mut PrintOptions) -> Result<(), String> {
         let resolved = self.registry.resolve(&job)?;
-        // The annotation style is a job control.
-        let gcode = options.planning.gcode;
         *options = resolved.options;
-        options.planning.gcode = gcode;
         self.resolved = Arc::new(resolved);
         self.job = job;
         Ok(())
@@ -588,7 +585,7 @@ impl Slicer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slicer::{GcodeStyle, Sequence};
+    use slicer::Sequence;
 
     #[test]
     fn installed_x1c_selection_exports_only_the_current_preview() {
@@ -674,7 +671,6 @@ mod tests {
         plate.get_mut(id).unwrap().offset = [190., 60.];
         state.job.overrides.wipe = Some(true);
         state.job.overrides.sequence = Some(Sequence::ByObject);
-        o.planning.gcode = GcodeStyle::Annotated;
         o.strength.walls = 7;
         state.job.overrides.capture(OptionKey::Walls, &o);
         state.filter = "comp".into();
@@ -689,7 +685,6 @@ mod tests {
         assert_eq!(o.strength.walls, 7);
         assert!(o.planning.wipe.enabled);
         assert_eq!(o.planning.sequence, Sequence::ByObject);
-        assert_eq!(o.planning.gcode, GcodeStyle::Annotated);
         state.close();
         assert_eq!(state.entries(Printer).len(), 2);
         let nozzle = state

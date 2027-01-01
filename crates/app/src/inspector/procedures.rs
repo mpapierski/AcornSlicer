@@ -1,6 +1,7 @@
 //! Procedure data always comes from the published report. Moving the layer
 //! slider, paging through text and changing hooks never request another slice.
-use super::{Selection, outcome, timing};
+use super::Selection;
+use super::cards::{outcome, timing};
 use crate::{Slicer, widgets::*};
 use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
 use slicer::{
@@ -9,7 +10,7 @@ use slicer::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Step {
     Compile,
     Bind,

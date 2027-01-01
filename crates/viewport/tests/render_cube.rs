@@ -399,8 +399,6 @@ fn metric_layers_follow_machine_edits_and_ignore_object_visit_order() {
     assert!(requested == render(5, options, ColorMode::Requested));
     options.machine.retraction.speed_mm_s = 15;
     assert!(low_accel == render(6, options, ColorMode::Speed));
-    options.gcode = slicer::GcodeStyle::Annotated;
-    assert!(low_accel == render(7, options, ColorMode::Speed));
     options.sequence = slicer::Sequence::ByObject;
     // Some strokes run the other way, which can move the edge of a pixel on some GPUs.
     let by_object = render(8, options, ColorMode::Requested);

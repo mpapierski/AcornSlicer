@@ -1,12 +1,12 @@
 //! What a preview has to show depends on the options, and what the inspector says about it on
 //! those of the preview before it. Go through both without a display.
-use super::super::{
-    Previous, detail, digest, output, producer, result_digest, result_rows, run_of, setting_name, setting_sources,
-    stage_detail, views,
-};
+use super::super::cards::{card, run_of, setting_name};
+use super::super::history::{Comparison, Previous};
+use super::super::outputs::{layers_of, stages};
+use super::super::sources::setting_sources;
 use super::*;
 use profiles::{OptionKey, PrintOptions};
-use slicer::{Fingerprint, Overrides, Switch};
+use slicer::{Action, Fingerprint, Overrides, Switch};
 use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
 
@@ -52,9 +52,14 @@ pub fn slice(engine: &slicer::Slicer, plate: &Plate, o: &PrintOptions, local: &L
     engine.slice(plan, &AtomicBool::new(false)).unwrap()
 }
 
-/// What the rows of a card say after a label.
-fn value<'a>(rows: &'a [slicer::Fact], label: &str) -> Option<&'a str> {
-    rows.iter().find(|(own, _)| *own == label).map(|(_, value)| value.as_str())
+/// What a feature is on a layer, or what nothing is.
+fn digest(r: &Report, b: &Branch, f: Feature, id: LayerId) -> Fingerprint {
+    Output::Feature(b, f).digest(r, id)
+}
+
+/// What the inspector says about a feature and the preview before.
+fn compared(previous: &Previous, r: &Report, b: &Branch, f: Feature, id: LayerId) -> Comparison {
+    previous.compare(r, b, Output::Feature(b, f), id).unwrap()
 }
 
 /// Everything that the inspector says about a preview after another one.
@@ -64,33 +69,33 @@ fn inspect(before: &Report, now: &Report, what: &str) {
     let profile = registry.resolve(&job).unwrap();
     let previous = Previous::capture(Some(before), now);
     for b in &now.plan.branches {
-        let n = now.run.output(&b.cut).unwrap().layers.len();
-        for f in Feature::ALL {
-            for id in (0..n).map(LayerId) {
-                let Some((hash, _)) = output(now, b, f, id) else {
-                    panic!("{f:?} has no output on layer {}: {what}", id.0 + 1);
+        let layout = Layout::new(now, b, 0);
+        layout.check();
+        let n = layers_of(now, b);
+        for key in layout.cards.iter().map(|card| card.key).filter(|key| *key != Other) {
+            for i in 0..n {
+                let id = LayerId(i);
+                let told = card(now, b, key, id, Some(&previous));
+                let Some(output) = key.output(now, b) else {
+                    assert!(!told.text().is_empty(), "{key:?}");
+                    continue;
                 };
-                if let Some((old, reason)) = previous.compare(now, b, f, id) {
-                    let named = old == hash || reason != "None";
-                    assert!(named, "{f:?} changed on layer {} without a reason: {what}", id.0 + 1);
-                }
-            }
-        }
-        for card in layout_for(now, b, 0).into_iter().filter(|c| c.key != Other) {
-            for i in (0..n).filter(|_| card.key.view(now, b).is_some()) {
-                let [_, origin] = result_rows(now, b, card.key, LayerId(i), Some(&previous)).unwrap();
-                let Some(old) = value(&origin, "Previous output") else { continue };
-                let named = old.starts_with("Same") || value(&origin, "Changed inputs") != Some("None");
-                assert!(named, "{:?} changed on layer {} without a reason: {what}", card.key, i + 1);
+                // Something is new on the layer if another result is there, or if its stage had to
+                // work. Nothing is ever new without a reason.
+                let old = told.value("Previous output").unwrap();
+                let ran = output.address(now, id).is_some_and(|at| now.run.events[&at].action == Action::Computed);
+                let named = told.value("Changed inputs") != Some("None");
+                assert!(
+                    named || !ran && !old.starts_with("Changed"),
+                    "{key:?} is new on layer {} without a reason: {what}\n{}",
+                    i + 1,
+                    told.text()
+                );
             }
             for i in [0, 1, n / 2, n - 1] {
-                card.key.label(now, b);
-                card.key.status(now, b, LayerId(i));
-                match card.key {
-                    Geometry(f) => detail(now, b, f, i, Some(&previous)),
-                    key => stage_detail(now, b, key, LayerId(i), Some(&previous)),
-                };
-                setting_sources(card.key, b, i, &job, &profile, now);
+                key.label(now, b);
+                key.status(now, b, LayerId(i));
+                setting_sources(key, b, LayerId(i), &job, &profile, now);
             }
         }
     }
@@ -182,7 +187,7 @@ fn walk(base: PrintOptions, steps: usize) {
         (seed / 7) as usize % n
     };
     let mut before = slice(&engine, &plate, &base, &Local::new());
-    inspect(&before, &before, "nothing changed");
+    inspect(&before, &slice(&engine, &plate, &base, &Local::new()), "nothing changed");
     let (mut o, mut local) = (base, Local::new());
     for step in 0..steps {
         // Start again at times, or the options would stay far from any profile.
@@ -237,8 +242,8 @@ fn a_change_with_studio_names_the_edited_setting() {
         let previous = Previous::capture(Some(&before), now);
         let b = &now.plan.branches[0];
         let differs = |id| {
-            let (old, reason) = previous.compare(now, b, f, id)?;
-            (old != output(now, b, f, id)?.0).then_some(reason)
+            let told = compared(&previous, now, b, f, id);
+            (told.before != Some(digest(now, b, f, id))).then(|| told.reason.unwrap())
         };
         let mut all: Vec<_> = (0..now.layers.len()).map(LayerId).filter_map(differs).collect();
         all.dedup();
@@ -300,7 +305,8 @@ fn reasons_name_every_edit_that_changes_an_output_of_the_object() {
                     if output == of(&before, f, id) {
                         continue;
                     }
-                    let reason = previous.compare(&now, &now.plan.branches[0], f, LayerId(id)).unwrap().1;
+                    let told = compared(&previous, &now, &now.plan.branches[0], f, LayerId(id));
+                    let reason = told.reason.unwrap_or_else(|| format!("None, was {:?}, is {output}", told.before));
                     for (edit, other) in [(i, j), (j, i)] {
                         let name = setting_name(edits[edit].0);
                         let matters = output != of(&alone[other], f, id);
@@ -320,19 +326,16 @@ fn reasons_name_every_edit_that_changes_an_output_of_the_object() {
     let more_walls = Overrides { walls: Some(3), ..Default::default() };
     let now = slice(&engine, &plate, &o, &[(second, more_walls)].into());
     let previous = Previous::capture(Some(&before), &now);
-    let reason = |i: usize| previous.compare(&now, &now.plan.branches[i], Feature::Infill, LayerId(5)).unwrap().1;
+    let reason =
+        |i: usize| compared(&previous, &now, &now.plan.branches[i], Feature::Infill, LayerId(5)).reason.unwrap();
     assert_eq!([reason(0), reason(1)], ["Infill pattern", "Wall loops, Infill pattern"]);
 }
 
-fn layers_of(r: &Report, b: &Branch) -> usize {
-    r.run.output(&b.cut).unwrap().layers.len()
-}
-
 /// The reasons for the layers where a stage has another result than before.
-fn result_reasons(previous: &Previous, now: &Report, b: &Branch, view: &StageView) -> BTreeSet<String> {
+fn result_reasons(previous: &Previous, now: &Report, b: &Branch, view: &StageView) -> BTreeSet<Option<String>> {
     let changed = |id| {
-        let (old, reason) = previous.compare_result(now, b, view, id)?;
-        (old != result_digest(now, view, id)).then_some(reason)
+        let told = previous.compare(now, b, Output::View(view), id)?;
+        (told.before? != Output::View(view).digest(now, id)).then_some(told.reason)
     };
     let layers = if view.object().is_some() { layers_of(now, b) } else { now.layers.len() };
     (0..layers).map(LayerId).filter_map(changed).collect()
@@ -386,12 +389,13 @@ fn a_changed_result_has_the_edited_setting_as_its_reason() {
         let previous = Previous::capture(Some(&before), &now);
         let mut changed = BTreeSet::new();
         for b in &now.plan.branches {
-            let all = [Some(b.id), None].into_iter().flat_map(|object| views(&now, object));
-            for (_, view) in all.filter(|(_, view)| view.object().is_none_or(|object| object == b.id)) {
+            let all = [Some(b.id), None].into_iter().flat_map(|object| stages(&now, object));
+            let views = all.filter_map(|(_, output)| if let Output::View(view) = output { Some(view) } else { None });
+            for view in views.filter(|view| view.object().is_none_or(|object| object == b.id)) {
                 let reasons = result_reasons(&previous, &now, b, view);
                 if !reasons.is_empty() {
                     changed.insert(view.name);
-                    assert_eq!(reasons, [name.clone()].into(), "{}", view.name);
+                    assert_eq!(reasons, [Some(name.clone())].into(), "{}", view.name);
                 }
             }
         }
@@ -409,7 +413,7 @@ fn switches_have_a_value_and_a_source() {
     let mut job = registry.initial_job();
     let profile = registry.resolve(&job).unwrap();
     let b = &r.plan.branches[0];
-    let lines = |key, job: &_| setting_sources(key, b, 1, job, &profile, &r);
+    let lines = |key, job: &_| setting_sources(key, b, LayerId(1), job, &profile, &r);
     let process = &job.process.name;
     let order = lines(StudioOrder, &job);
     assert!(order.contains(&format!("Loop direction counterclockwise · {process}")), "{order:?}");
@@ -429,7 +433,7 @@ fn the_print_sequence_has_a_source_if_there_are_several_objects() {
     let mut job = registry.initial_job();
     let profile = registry.resolve(&job).unwrap();
     let sources = |r: &Report, card, job: &_| -> Vec<String> {
-        let all = setting_sources(card, &r.plan.branches[0], 1, job, &profile, r);
+        let all = setting_sources(card, &r.plan.branches[0], LayerId(1), job, &profile, r);
         all.into_iter().filter(|line| line.starts_with("Print sequence")).collect()
     };
     let alone = slice(&engine, &plate, &standard(), &Local::new());
@@ -455,8 +459,12 @@ fn on_plate<'a>(
     let layers = layers_of(now, b);
     let all = stages.into_iter().flat_map(move |view| (0..layers).map(move |i| (view, LayerId(i))));
     all.map(move |(view, id)| {
-        let told = previous.compare_result(now, b, view, id);
-        let told = told.map(|(old, reason)| (old, (old != result_digest(now, view, id)).then_some(reason)));
+        let told = previous.compare(now, b, Output::View(view), id);
+        let told = told.and_then(|told| {
+            let old = told.before?;
+            let differs = old != Output::View(view).digest(now, id);
+            Some((old, differs.then(|| told.reason.unwrap_or_else(|| "None".into()))))
+        });
         (view, id, told)
     })
 }
@@ -464,7 +472,7 @@ fn on_plate<'a>(
 /// What a stage of the plate gave for an object.
 fn gave(r: &Report, b: &Branch, name: &str, id: LayerId) -> Fingerprint {
     let stages = r.plan.studio.of(b.id).unwrap().all();
-    result_digest(r, stages.into_iter().find(|view| view.name == name).unwrap(), id)
+    Output::View(stages.into_iter().find(|view| view.name == name).unwrap()).digest(r, id)
 }
 
 /// Every object has its own stages then, so another number of objects does not change whose they are.
@@ -536,8 +544,8 @@ fn every_object_tells_that_the_print_sequence_changed() {
             // Above the object there are only the layers of others, which it had nothing to do with.
             for view in now.plan.studio.of(b.id).unwrap().all() {
                 let mut above = (layers_of(now, b)..now.layers.len()).map(LayerId);
-                let told = |id| view.object().is_none() && previous.compare_result(now, b, view, id).is_some();
-                assert!(!above.any(told), "{}", view.name);
+                let told = |id| previous.compare(now, b, Output::View(view), id).is_some_and(|told| told.before.is_some());
+                assert!(view.object().is_some() || !above.any(told), "{}", view.name);
             }
         }
     }
@@ -579,7 +587,8 @@ fn a_layer_without_paths_shows_its_own_run() {
                 // even for areas.
                 let own = (i < runs).then_some(slot * runs + i);
                 assert_eq!(run_of(&r, Some(b.id), LayerId(i)), own);
-                stage_detail(&r, b, LayerTimes, LayerId(i), None);
+                let time = card(&r, b, LayerTimes, LayerId(i), None);
+                assert_eq!(time.value("This layer, cooled").is_some(), own.is_some(), "{}", time.text());
             }
         }
     }
@@ -598,27 +607,27 @@ fn a_card_tells_when_an_edit_takes_the_result_of_a_layer_away() {
     for name in ["Bridges over infill", "Bridge clusters"] {
         for (before, now) in [(&with, &without), (&without, &with)] {
             let previous = Previous::capture(Some(before), now);
-            let rows = |r: &Report, layer, previous| {
+            let told = |r: &Report, layer, previous| {
                 let b = &r.plan.branches[0];
                 let stage = b.studio_stages.iter().position(|stage| stage.name == name).unwrap();
-                result_rows(r, b, Studio(stage), LayerId(layer), previous)
+                card(r, b, Studio(stage), LayerId(layer), previous)
             };
             let layers = now.layers.len();
             let mut changed = 0;
             for layer in 0..layers {
-                let [had, _] = rows(before, layer, None).unwrap();
-                let [has, origin] = rows(now, layer, Some(&previous)).unwrap();
-                let nothing = |rows: &[_]| value(rows, "Result") == Some("Nothing on this layer");
-                if nothing(&had) == nothing(&has) {
+                let (had, has) = (told(before, layer, None), told(now, layer, Some(&previous)));
+                if had.value("Result") == has.value("Result") {
                     continue;
                 }
                 changed += 1;
-                assert!(value(&origin, "Layer output").is_some());
-                assert!(value(&origin, "Previous output").unwrap().starts_with("Changed"), "{origin:?}");
-                assert_eq!(value(&origin, "Changed inputs"), Some("Minimum sparse area"), "{name}");
+                assert_eq!(had.value("Result").or(has.value("Result")), Some("Nothing on this layer"));
+                assert!(has.value("Layer output").is_some());
+                assert!(has.value("Previous output").unwrap().starts_with("Changed"), "{}", has.text());
+                assert_eq!(has.value("Changed inputs"), Some("Minimum sparse area"), "{name}");
             }
             assert!(changed > 0, "{name}");
-            assert!(rows(now, layers, Some(&previous)).is_none());
+            let above = told(now, layers, Some(&previous)).text();
+            assert!(above.contains("No object at this layer") && !above.contains("Layer output"), "{above}");
         }
     }
 }
@@ -649,11 +658,11 @@ fn hidden(r: &Report) -> Vec<&'static str> {
     let mut shown = BTreeSet::new();
     for b in &r.plan.branches {
         for hook in 0..hooks {
-            for card in layout_for(r, b, hook).into_iter().filter(|card| card.key != Other) {
-                let mut nodes = vec![card.key.port(r, b)];
-                if let Geometry(f) = card.key {
-                    // What runs, and what the viewport draws.
-                    nodes.extend([Some(node(b, f)), f.regions(b).map(|p| &*p.node)].into_iter().flatten());
+            for key in cards(r, b, hook).filter(|key| *key != Other) {
+                let mut nodes = vec![key.port(r, b)];
+                if let Geometry(f) = key {
+                    // What the viewport draws.
+                    nodes.extend(f.regions(b).map(|p| &*p.node));
                 }
                 shown.extend(nodes.into_iter().map(|node| producer(r, node).id));
             }
@@ -718,21 +727,21 @@ fn cards_draw_what_their_stages_gave() {
         o.planning.sequence = sequence;
         let r = slice(&engine, &plate, &o, &Local::new());
         for b in &r.plan.branches {
-            for card in layout_for(&r, b, 0) {
-                let Some(view) = card.key.view(&r, b) else { continue };
+            for key in cards(&r, b, 0) {
+                let Some(view) = key.view(&r, b) else { continue };
                 // Another object can be higher, and the stages of the plate go on there.
                 let of_object = sequence == slicer::Sequence::ByObject
-                    || matches!(card.key, Studio(_) | LayerHeights | BottomRepair);
-                let height = r.run.output(&b.cut).unwrap().layers.len();
+                    || matches!(key, Studio(_) | LayerHeights | BottomRepair);
+                let height = layers_of(&r, b);
                 for i in 0..r.layers.len() {
-                    let told = result_rows(&r, b, card.key, LayerId(i), None).is_some();
+                    let told = card(&r, b, key, LayerId(i), None).value("Layer output").is_some();
                     assert_eq!(told, i < height || !of_object, "{} on layer {i}", view.name);
                 }
                 let results = (0..r.layers.len()).filter_map(|i| view.result(&r.run, LayerId(i)));
                 let any = results.fold(false, |any, result| any | !result.drawing().shapes.is_empty());
                 *draws.entry(view.name).or_insert(false) |= any;
                 // Only a card with a drawing takes the paths away.
-                assert!(!any || card.key.has_drawing(), "{}", view.name);
+                assert!(!any || key.has_drawing(), "{}", view.name);
             }
         }
     }

@@ -1,5 +1,5 @@
 //! What one stage gave for one layer. It is small, so it gets made when somebody looks at it.
-use crate::paths::{Feature, Stroke, wall_color};
+use crate::paths::{Feature, OVERHANG, SHELL, Stroke, wall_color};
 use crate::preview::VertexChunks;
 use slicer::{Drawing, Look, Shape};
 use std::sync::atomic::AtomicBool;
@@ -74,26 +74,24 @@ fn style(look: Look) -> ([u8; 4], u8) {
     const JOINED: u8 = 255;
     const SOLID: u8 = 128;
     const OPEN: u8 = 0;
-    let of = |feature: Feature, profile| {
-        let [r, g, b, _] = feature.color();
-        [r, g, b, profile]
-    };
+    let with = |[r, g, b, _]: [u8; 4], profile| [r, g, b, profile];
+    let of = |feature: Feature, profile| with(feature.color(), profile);
     match look {
         Look::Area => (of(Feature::Regions, SOLID), 0),
         Look::Void => ([128, 140, 160, OPEN], 0),
         Look::Sparse => (of(Feature::SparseArea, OPEN), 1),
         Look::Solid => (of(Feature::SolidPaths, SOLID), 2),
         Look::SubTop => ([255, 178, 219, SOLID], 3),
-        Look::Shell => (of(Feature::VerticalShell, SOLID), 4),
+        Look::Shell => (with(SHELL, SOLID), 4),
         Look::Bottom => (of(Feature::BottomArea, SOLID), 5),
         Look::Top => (of(Feature::TopArea, SOLID), 6),
         Look::InnerBridge => (of(Feature::InternalSpan, SOLID), 7),
         Look::AirBridge => (of(Feature::ExternalSpan, SOLID), 8),
-        Look::Gap => (of(Feature::GapPaths, SOLID), 9),
+        Look::Gap => (of(Feature::Gaps, SOLID), 9),
         Look::Brim => (of(Feature::Footprint, SOLID), 9),
         Look::InnerWall => (wall_color(1), 10),
         Look::OuterWall => (wall_color(0), 11),
-        Look::Overhang => (of(Feature::HopAreas, SOLID), 12),
+        Look::Overhang => (with(OVERHANG, SOLID), 12),
         Look::Travel => ([255, 93, 161, OPEN], 13),
         Look::Wipe => ([255, 255, 255, OPEN], 14),
         Look::Share(share) => (ramp(share), 14),
