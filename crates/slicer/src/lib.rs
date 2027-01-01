@@ -1183,7 +1183,7 @@ impl Slicer {
         {
             let placement = placements.derive("Placement", move |all| all[slot]);
             let (mut branch, paths) = native::branch(source, object, strokes, &placement, &own);
-            branch.studio_stages.push(motion.overhangs[slot].clone());
+            branch.studio_stages.extend(motion.overhangs[slot].clone());
             branches.push(branch);
             ordered.push(paths);
         }

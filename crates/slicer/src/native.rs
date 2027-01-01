@@ -304,8 +304,8 @@ pub(crate) struct Object {
     pub surfaces: SurfaceBranch,
     pub fills: FillBranch,
     pub seams: SeamBranch,
-    /// What may curl up under travels.
-    pub overhangs: LayerPort<Overhangs>,
+    /// What may curl up under travels, if that decides on how they lift.
+    pub overhangs: Option<LayerPort<Overhangs>>,
     pub standing: Port<Standing>,
     /// Whether there is sparse infill, on any layer that has room for it.
     pub sparse: bool,
@@ -353,7 +353,7 @@ impl Object {
         let standing = brim::standing(mesh, slices);
         let sparse = strength.density > Density::NONE;
         let islands = slices.outlines.clone();
-        let overhangs = motion::overhangs(&islands, planning.widths.base_um, reads);
+        let overhangs = motion::overhangs(&islands, planning, reads);
         let object =
             Self { places, islands, walls, surfaces, fills, seams, overhangs, standing, sparse };
         let nodes: Vec<_> = object.stages().iter().map(|stage| stage.node().clone()).collect();

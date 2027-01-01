@@ -11,7 +11,7 @@ use crate::settings::on;
 use crate::{
     AccelerationPlan, AccelerationSettings, DepositPlan, FilamentMove, Fingerprint, Gap, HopSettings,
     HopStrategy, Islands, LiftKind, OptionKey, Placement, Planning, Position, RetractionDecision,
-    RetractionPlan, RetractionSettings, Speed, Transfer, TransferPlan, WipeMove, WipeSettings,
+    RetractionPlan, RetractionSettings, Speed, Switch, Transfer, TransferPlan, WipeMove, WipeSettings,
     machine::xy_um, reads::Reads, transfer::SPIRAL_LEGS,
 };
 use mesh::ObjectId;
@@ -51,16 +51,23 @@ impl Stage for FindOverhangs {
     }
 }
 
-/// The overhangs of each layer of an object.
+/// The overhangs of each layer of an object, if they decide on how travels lift.
 pub(super) fn overhangs(
     islands: &LayerPort<Islands>,
-    width_um: u32,
+    planning: &Planning,
     reads: &mut Reads,
-) -> LayerPort<Overhangs> {
+) -> Option<LayerPort<Overhangs>> {
+    let hop = planning.hop.effective();
+    let lifts = hop.height_um > 0 && planning.machine.retraction.distance_um > 0;
+    if !lifts || hop.strategy != HopStrategy::Auto {
+        return None;
+    }
     let near = islands.window(-1..=0, Boundary::Empty).expect("fixed window");
-    let overhangs = near.map(FindOverhangs { width_um });
-    reads.bind(&overhangs.node, [OptionKey::LineWidth]);
-    overhangs
+    let overhangs = near.map(FindOverhangs { width_um: planning.widths.base_um });
+    // The lift and the retraction decide whether the stage is there.
+    reads.bind(&overhangs.node, [OptionKey::LineWidth, OptionKey::HopHeight, OptionKey::RetractDistance]);
+    reads.switches(&overhangs.node, &[Switch::LiftStrategy]);
+    Some(overhangs)
 }
 
 impl Show for Overhangs {
@@ -73,7 +80,7 @@ impl Show for Overhangs {
 }
 
 /// What an object has where the nozzle may go to a fill without a retraction.
-#[derive(Hash)]
+#[derive(Clone, Hash)]
 pub(crate) struct Grounds {
     places: Artifact<LayerStack<Place>>,
     slices: Artifact<LayerStack<Surfaces>>,
@@ -99,8 +106,9 @@ impl Grounds {
 /// What the moves of an object depend on besides its strokes.
 #[derive(Hash)]
 struct Layers {
-    grounds: Artifact<Grounds>,
-    overhangs: Artifact<LayerStack<Overhangs>>,
+    grounds: Grounds,
+    /// None if nothing asks for them.
+    overhangs: Option<Artifact<LayerStack<Overhangs>>>,
 }
 
 /// What moves over an object on one layer depend on.
@@ -190,7 +198,8 @@ impl Unlinked {
                 remaining: remaining.filter(|_| step.object.is_none()),
             });
             let near = |object: &Artifact<Layers>| -> Vec<_> {
-                let layers = object.grounds.places.iter().zip(object.overhangs.iter());
+                let overhangs = object.overhangs.iter().flat_map(|layers| layers.iter());
+                let layers = object.grounds.places.iter().zip(overhangs);
                 let near = |(place, curls): &(&Artifact<Place>, &Artifact<Overhangs>)| {
                     motion::is_near(place.print_z, print_z) && !curls.areas.is_empty()
                 };
@@ -1061,8 +1070,8 @@ impl<'a> Binder<'a> {
 pub(crate) struct MotionSource {
     layers: Port<Vec<Artifact<Layers>>>,
     grounds: Port<Vec<Artifact<Grounds>>>,
-    /// Of each object.
-    pub overhangs: Vec<StageView>,
+    /// Of each object, if they matter.
+    pub overhangs: Vec<Option<StageView>>,
 }
 
 impl MotionSource {
@@ -1079,13 +1088,20 @@ impl MotionSource {
         };
         let grounds: Vec<_> = objects.iter().map(grounds).collect();
         let layers = |(object, grounds): (&Object, &Port<Grounds>)| {
-            grounds.zip(&object.overhangs.all()).derive("Layers under travels", |(grounds, overhangs)| Layers {
+            let none = grounds.derive("Layers under travels", |grounds| Layers {
                 grounds: grounds.clone(),
-                overhangs: overhangs.clone(),
+                overhangs: None,
+            });
+            object.overhangs.as_ref().map_or(none, |overhangs| {
+                grounds.zip(&overhangs.all()).derive("Layers under travels", |(grounds, overhangs)| Layers {
+                    grounds: Grounds::clone(grounds),
+                    overhangs: Some(overhangs.clone()),
+                })
             })
         };
         let layers = Port::gather(objects.iter().zip(&grounds).map(layers).collect());
-        let overhangs = objects.iter().map(|object| StageView::layers(&object.overhangs)).collect();
+        let overhangs = |object: &Object| object.overhangs.as_ref().map(StageView::layers);
+        let overhangs = objects.iter().map(overhangs).collect();
         Self { layers, grounds: Port::gather(grounds), overhangs }
     }
 

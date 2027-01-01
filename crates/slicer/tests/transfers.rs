@@ -311,7 +311,9 @@ fn base_width_only_drives_the_lifts_above_what_hangs_over() {
         let mut stages = r.plan.branches[0].studio_stages.iter();
         stages.find(|stage| stage.name == "Overhangs under travels").unwrap()
     }
-    assert_eq!(edited.plan.setting_inputs(areas(&edited), LayerId(5)).numeric, [OptionKey::LineWidth]);
+    // Without the other two nothing asks for them.
+    let read = [OptionKey::LineWidth, OptionKey::HopHeight, OptionKey::RetractDistance];
+    assert_eq!(edited.plan.setting_inputs(areas(&edited), LayerId(5)).numeric, read);
     let output = |r: &Report, layer| r.run.event(areas(r), Some(LayerId(layer))).unwrap().output;
     let differs = (0..first.layers.len()).filter(|&i| output(&first, i) != output(&edited, i));
     assert_eq!(Vec::from_iter(differs), [5]);
@@ -329,6 +331,29 @@ fn base_width_only_drives_the_lifts_above_what_hangs_over() {
         shorter.run.output(&shorter.plan.deposits).unwrap().fingerprint(),
         edited.run.output(&edited.plan.deposits).unwrap().fingerprint()
     );
+}
+
+/// Only Studio's own choice between two lifts looks for what hangs over.
+#[test]
+fn nothing_looks_for_overhangs_if_the_lift_is_given() {
+    let s = Slicer::default();
+    let plate = alone(ledge());
+    type Edit = fn(&mut Planning);
+    let edits: [Edit; 5] = [
+        |p| p.hop.strategy = HopStrategy::Normal,
+        |p| p.hop.strategy = HopStrategy::Slope,
+        |p| p.hop.strategy = HopStrategy::Spiral,
+        |p| p.hop.height_um = 0,
+        |p| p.machine.retraction.distance_um = 0,
+    ];
+    for edit in edits {
+        let mut p = settings();
+        edit(&mut p);
+        let first = preview(&s, &plate, p);
+        assert!(!ran(&first).contains("Overhangs under travels"), "{:?}", p.hop);
+        p.widths.base_um = 420;
+        assert_eq!(ran(&preview(&s, &plate, p)), BTreeSet::new(), "{:?}", p.hop);
+    }
 }
 
 /// `reduce_infill_retraction`: above the inside of the part the nozzle goes from fill to fill with

@@ -358,10 +358,12 @@ fn a_changed_result_has_the_edited_setting_as_its_reason() {
         (Switch::FullFanLayer, |o| o.planning.job.fan.full_layer = 4, "Part fan"),
         (Switch::SlowLayerFan, |o| o.planning.job.fan.keeps_running = false, "Part fan"),
     ];
-    let numbers: [(OptionKey, Edit, &str); 3] = [
+    let numbers: [(OptionKey, Edit, &str); 5] = [
         (OptionKey::MinimumSparseArea, |o| OptionKey::MinimumSparseArea.set(o, 1000.), "Small sparse areas"),
         (OptionKey::TopAreaThreshold, |o| OptionKey::TopAreaThreshold.set(o, 900.), "Open tops"),
         (OptionKey::FanMin, |o| OptionKey::FanMin.set(o, 50.), "Part fan"),
+        (OptionKey::HopHeight, |o| OptionKey::HopHeight.set(o, 0.), "Travel moves"),
+        (OptionKey::RetractDistance, |o| OptionKey::RetractDistance.set(o, 0.), "Travel moves"),
     ];
     let named = switches.map(|(switch, edit, stage)| (switch.label().to_owned(), edit, stage));
     let edits = named.into_iter().chain(numbers.map(|(key, edit, stage)| (setting_name(key), edit, stage)));
