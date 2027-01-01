@@ -186,6 +186,19 @@ pub fn scope_pill(id: &'static str, label: &'static str, active: bool) -> Statef
         .child(label)
 }
 
+/// A row for the pills of a choice. Theirs are the names, so each row needs a name of its own.
+pub fn pills(id: impl Into<ElementId>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_wrap()
+        .gap_1()
+        .text_xs()
+        .rounded_md()
+        .bg(rgb(FIELD_BG))
+        .p(px(3.))
+}
+
 /// A fixed-width side column.
 pub fn column() -> Div {
     div()

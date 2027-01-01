@@ -8,6 +8,7 @@ mod options;
 mod picture;
 mod playback;
 mod presets;
+mod switches;
 mod widgets;
 
 use gpui::{
@@ -19,7 +20,7 @@ use gpui::{
 use gpui_platform::application;
 use mesh::{ObjectId, Plate};
 use options::{OptionEditor, OptionGroup, OptionKey, PrintOptions};
-use slicer::{Overrides, Report};
+use slicer::{Overrides, Report, Switch};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,6 +29,7 @@ use std::time::{Duration, Instant};
 use viewport::{
     Inspection, OrbitCamera, PathCache, PreviewBuffers, PreviewView, SceneView, ViewMode, wgpu,
 };
+use switches::Pick;
 use widgets::*;
 
 #[cfg(target_os = "macos")]
@@ -702,31 +704,7 @@ impl Slicer {
     fn inherit(&mut self, id: ObjectId, key: OptionKey, cx: &mut Context<Self>) {
         self.editing = None;
         if let Some(local) = self.overrides.get_mut(&id) {
-            match key {
-                OptionKey::Walls => local.walls = None,
-                OptionKey::TopLayers => local.top_layers = None,
-                OptionKey::BottomLayers => local.bottom_layers = None,
-                OptionKey::Infill => local.density = None,
-                OptionKey::SparsePattern => local.sparse_pattern = None,
-                OptionKey::InfillDirection => local.infill_degrees = None,
-                OptionKey::SingleTopWall => local.top_one_wall = None,
-                OptionKey::SingleFirstWall => local.only_one_wall_first_layer = None,
-                OptionKey::SliceClosingRadius => local.slice_closing_radius_um = None,
-                OptionKey::MinimumSparseArea => local.minimum_sparse_area_milli_mm2 = None,
-                OptionKey::MonotonicSubTop => local.monotonic_sub_top = None,
-                OptionKey::MonotonicBottom => local.monotonic_bottom = None,
-                OptionKey::MonotonicTop => local.top_pattern = None,
-                OptionKey::TopAreaThreshold => local.top_area_threshold_percent = None,
-                OptionKey::ThinWalls => local.detect_thin_wall = None,
-                OptionKey::OverhangWalls => local.detect_overhang_wall = None,
-                OptionKey::GapFilter => local.filter_out_gap_fill_um = None,
-                OptionKey::WallSeam => local.seam = None,
-                OptionKey::SeamsAvoidOverhangs => local.seam_placement_away_from_overhangs = None,
-                OptionKey::BridgeAngle => local.bridge_angle_degrees = None,
-                OptionKey::BridgeFlow => local.bridge_flow_permille = None,
-                OptionKey::ThickBridges => local.thick_bridges = None,
-                _ => unreachable!(),
-            }
+            options::clear_own(local, key);
             if *local == Overrides::default() {
                 self.overrides.remove(&id);
             }
@@ -1519,31 +1497,7 @@ impl Slicer {
                 .filter(|e| e.key == key && e.object == object);
             let local = object
                 .and_then(|id| self.overrides.get(&id))
-                .is_some_and(|o| match key {
-                    OptionKey::Walls => o.walls.is_some(),
-                    OptionKey::TopLayers => o.top_layers.is_some(),
-                    OptionKey::BottomLayers => o.bottom_layers.is_some(),
-                    OptionKey::Infill => o.density.is_some(),
-                    OptionKey::SparsePattern => o.sparse_pattern.is_some(),
-                    OptionKey::InfillDirection => o.infill_degrees.is_some(),
-                    OptionKey::SingleTopWall => o.top_one_wall.is_some(),
-                    OptionKey::SingleFirstWall => o.only_one_wall_first_layer.is_some(),
-                    OptionKey::SliceClosingRadius => o.slice_closing_radius_um.is_some(),
-                    OptionKey::MinimumSparseArea => o.minimum_sparse_area_milli_mm2.is_some(),
-                    OptionKey::MonotonicSubTop => o.monotonic_sub_top.is_some(),
-                    OptionKey::MonotonicBottom => o.monotonic_bottom.is_some(),
-                    OptionKey::MonotonicTop => o.top_pattern.is_some(),
-                    OptionKey::TopAreaThreshold => o.top_area_threshold_percent.is_some(),
-                    OptionKey::ThinWalls => o.detect_thin_wall.is_some(),
-                    OptionKey::OverhangWalls => o.detect_overhang_wall.is_some(),
-                    OptionKey::GapFilter => o.filter_out_gap_fill_um.is_some(),
-                    OptionKey::WallSeam => o.seam.is_some(),
-                    OptionKey::SeamsAvoidOverhangs => o.seam_placement_away_from_overhangs.is_some(),
-                    OptionKey::BridgeAngle => o.bridge_angle_degrees.is_some(),
-                    OptionKey::BridgeFlow => o.bridge_flow_permille.is_some(),
-                    OptionKey::ThickBridges => o.thick_bridges.is_some(),
-                    _ => false,
-                });
+                .is_some_and(|own| options::has_own(own, key));
             let unit = if editing.is_some_and(|e| !e.fresh) {
                 spec.unit
             } else {
@@ -1556,17 +1510,6 @@ impl Slicer {
                     .bg(rgb(0x2c5c40))
                     .child(e.text.clone()),
                 Some(e) => div().child(format!("{}|", e.text)),
-                None if matches!(
-                    key,
-                    OptionKey::SingleTopWall
-                        | OptionKey::SingleFirstWall
-                        | OptionKey::MonotonicTop
-                        | OptionKey::SparsePattern
-                        | OptionKey::SeamsAvoidOverhangs
-                ) =>
-                {
-                    div().child(key.format(&options))
-                }
                 None => div().child(key.value_text(&options)),
             };
             g = g.child(
@@ -1623,14 +1566,20 @@ impl Slicer {
                                 .child(div().flex_1())
                                 .child(div().text_xs().text_color(rgb(TEXT_DIM)).child(unit)),
                         )
-                    }),
+                    })
+                    .when(names.len() == 2, |d| d.child(self.choices(key, object, &options, cx))),
             );
-            if !names.is_empty() {
+            if names.len() > 2 {
                 g = g.child(self.choices(key, object, &options, cx));
             }
         }
         if group == OptionGroup::Strength {
-            g = g.child(self.shell_controls(cx));
+            g = [Switch::VerticalShells, Switch::NarrowFill, Switch::FloatingShells]
+                .into_iter()
+                .fold(g, |g, switch| g.child(self.render_switch(switch, cx)));
+            if !self.effective_options(self.option_scope(OptionKey::Walls)).planning.detect_narrow_internal_solid_infill {
+                g = g.child(hint("Floating detection applies when narrow fill is on."));
+            }
         }
         if group == OptionGroup::Cooling {
             g = g.child(hint("With a zero fan threshold, layers that take longer than the minimum layer time have the minimum fan."));
@@ -1658,125 +1607,57 @@ impl Slicer {
                 }
             }))
         };
-        div()
-            .id(("opt-choices", key as usize))
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .text_xs()
-            .rounded_md()
-            .bg(rgb(FIELD_BG))
-            .p(px(3.))
-            .children(key.names().iter().enumerate().map(choice))
+        pills(("opt-choices", key as usize)).children(key.names().iter().enumerate().map(choice))
     }
 
-    fn shell_controls(&self, cx: &mut Context<Self>) -> Div {
-        use slicer::VerticalShell;
-        #[derive(Clone, Copy)]
-        enum Choice {
-            Mode(VerticalShell),
-            Narrow(bool),
-            Floating(bool),
-        }
-        let object = self.option_scope(OptionKey::Walls);
-        let current = self.effective_options(object).planning;
-        let inherited = if object.is_some() {
-            self.options.planning
-        } else {
-            self.profiles.resolved.inherited.planning
+    /// A setting that is not a number, with a button for each of its values.
+    fn render_switch(&self, switch: Switch, cx: &mut Context<Self>) -> Div {
+        let of_objects = switches::of_object(switch, &mut Overrides::default()).is_some();
+        let object = self.selected.filter(|_| self.process_objects && of_objects);
+        let now = Pick::of(switch, &self.effective_options(object).planning);
+        let own = match object.map(|id| self.overrides.get(&id)) {
+            Some(local) => local.is_some_and(|local| switches::object_has(switch, local)),
+            None => switches::job_has(switch, &self.profiles.job.overrides),
         };
-        let option = |id, label, choice: Choice| {
-            let active = match choice {
-                Choice::Mode(v) => current.vertical_shell == v,
-                Choice::Narrow(v) => current.detect_narrow_internal_solid_infill == v,
-                Choice::Floating(v) => current.detect_floating_vertical_shell == v,
-            };
-            scope_pill(id, label, active).on_click(cx.listener(move |s, _, _, cx| {
-                s.commit_edit(cx);
-                let mut job = s.profiles.job.clone();
-                let (mode, narrow, floating) = if let Some(id) = object {
-                    let o = s.overrides.entry(id).or_default();
-                    (
-                        &mut o.vertical_shell,
-                        &mut o.detect_narrow_internal_solid_infill,
-                        &mut o.detect_floating_vertical_shell,
-                    )
-                } else {
-                    let o = &mut job.overrides;
-                    (
-                        &mut o.vertical_shell,
-                        &mut o.detect_narrow_internal_solid_infill,
-                        &mut o.detect_floating_vertical_shell,
-                    )
-                };
-                match choice {
-                    Choice::Mode(v) => *mode = (v != inherited.vertical_shell).then_some(v),
-                    Choice::Narrow(v) => {
-                        *narrow = (v != inherited.detect_narrow_internal_solid_infill).then_some(v)
-                    }
-                    Choice::Floating(v) => {
-                        *floating = (v != inherited.detect_floating_vertical_shell).then_some(v)
-                    }
-                }
-                if let Some(id) = object {
-                    if s.overrides[&id] == Overrides::default() {
-                        s.overrides.remove(&id);
-                    }
-                    s.plate_changed(cx);
-                } else {
-                    s.set_job(Ok(job), cx);
-                }
-            }))
+        let choice = |(name, pick): (&'static str, Pick)| {
+            scope_pill(name, name, now == Some(pick))
+                .on_click(cx.listener(move |s, _, _, cx| s.choose(switch, Some(pick), object, cx)))
         };
-        let row = || {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .text_xs()
-                .rounded_md()
-                .bg(rgb(FIELD_BG))
-                .p(px(3.))
-        };
+        let choices = pills(("switch", switch as usize)).children(Pick::all(switch).into_iter().map(choice));
+        let reset = own.then(|| {
+            small_button(("reset-switch", switch as usize), "Reset")
+                .text_color(rgb(ACCENT_HOVER))
+                .on_click(cx.listener(move |s, _, _, cx| s.choose(switch, None, object, cx)))
+        });
+        let head = div().flex().items_center().gap_2().child(div().flex_1().child(switch.label()));
+        let global = object.is_some() && !own;
         div()
             .flex()
             .flex_col()
             .gap_1()
-            .mt_2()
-            .child("Ensure vertical shell thickness")
-            .child(
-                row()
-                    .child(option(
-                        "shell-off",
-                        "Disabled",
-                        Choice::Mode(VerticalShell::Disabled),
-                    ))
-                    .child(option(
-                        "shell-partial",
-                        "Partial",
-                        Choice::Mode(VerticalShell::Partial),
-                    ))
-                    .child(option(
-                        "shell-on",
-                        "Enabled",
-                        Choice::Mode(VerticalShell::Enabled),
-                    )),
-            )
-            .child(div().mt_1().child("Detect narrow internal solid infill"))
-            .child(
-                row()
-                    .child(option("narrow-on", "On", Choice::Narrow(true)))
-                    .child(option("narrow-off", "Off", Choice::Narrow(false))),
-            )
-            .child(div().mt_1().child("Detect floating vertical shells"))
-            .child(
-                row()
-                    .child(option("floating-on", "On", Choice::Floating(true)))
-                    .child(option("floating-off", "Off", Choice::Floating(false))),
-            )
-            .when(!current.detect_narrow_internal_solid_infill, |d| {
-                d.child(hint("Floating detection applies when narrow fill is on."))
-            })
+            .mt_1()
+            .child(head.children(reset).when(global, |d| d.child(hint("Global"))))
+            .child(choices)
+    }
+
+    /// None takes the value of the preset, or of the plate for an object.
+    fn choose(&mut self, switch: Switch, pick: Option<Pick>, object: Option<ObjectId>, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        let inherited = if object.is_some() { &self.options } else { &self.profiles.resolved.inherited };
+        let pick = pick.filter(|&pick| Pick::of(switch, &inherited.planning) != Some(pick));
+        let Some(id) = object else {
+            let mut job = self.profiles.job.clone();
+            switches::of_job(switch, &mut job.overrides).into_iter().for_each(|own| own.clear());
+            pick.into_iter().for_each(|pick| pick.put_in_job(&mut job.overrides));
+            return self.set_job(Ok(job), cx);
+        };
+        let local = self.overrides.entry(id).or_default();
+        switches::of_object(switch, local).into_iter().for_each(|own| own.clear());
+        pick.into_iter().for_each(|pick| assert!(pick.put_in_object(local)));
+        if *local == Overrides::default() {
+            self.overrides.remove(&id);
+        }
+        self.plate_changed(cx);
     }
 
     /// The vertical layer slider on the right of the view in Preview: the

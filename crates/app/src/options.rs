@@ -1,6 +1,7 @@
 //! Editable print options and their stepper rules.
 
 pub use profiles::{OptionKey, PrintOptions};
+use slicer::Overrides;
 
 /// Printer and process settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +57,61 @@ pub struct OptionSpec {
     pub unit: &'static str,
 }
 
+/// The value of a job or an object for a setting. None is that of the preset or the plate.
+pub trait OwnValue {
+    fn is_there(&self) -> bool;
+    fn clear(&mut self);
+}
+
+impl<T> OwnValue for Option<T> {
+    fn is_there(&self) -> bool {
+        self.is_some()
+    }
+    fn clear(&mut self) {
+        *self = None;
+    }
+}
+
+/// None for a setting that objects have no value of their own for.
+fn own_value(local: &mut Overrides, key: OptionKey) -> Option<&mut dyn OwnValue> {
+    Some(match key {
+        OptionKey::Walls => &mut local.walls,
+        OptionKey::TopLayers => &mut local.top_layers,
+        OptionKey::BottomLayers => &mut local.bottom_layers,
+        OptionKey::Infill => &mut local.density,
+        OptionKey::SparsePattern => &mut local.sparse_pattern,
+        OptionKey::InfillDirection => &mut local.infill_degrees,
+        OptionKey::SingleTopWall => &mut local.top_one_wall,
+        OptionKey::SingleFirstWall => &mut local.only_one_wall_first_layer,
+        OptionKey::SliceClosingRadius => &mut local.slice_closing_radius_um,
+        OptionKey::MinimumSparseArea => &mut local.minimum_sparse_area_milli_mm2,
+        OptionKey::MonotonicSubTop => &mut local.monotonic_sub_top,
+        OptionKey::MonotonicBottom => &mut local.monotonic_bottom,
+        OptionKey::MonotonicTop => &mut local.top_pattern,
+        OptionKey::TopAreaThreshold => &mut local.top_area_threshold_percent,
+        OptionKey::ThinWalls => &mut local.detect_thin_wall,
+        OptionKey::OverhangWalls => &mut local.detect_overhang_wall,
+        OptionKey::GapFilter => &mut local.filter_out_gap_fill_um,
+        OptionKey::WallSeam => &mut local.seam,
+        OptionKey::SeamsAvoidOverhangs => &mut local.seam_placement_away_from_overhangs,
+        OptionKey::BridgeAngle => &mut local.bridge_angle_degrees,
+        OptionKey::BridgeFlow => &mut local.bridge_flow_permille,
+        OptionKey::ThickBridges => &mut local.thick_bridges,
+        _ => return None,
+    })
+}
+
+/// Whether an object has a value of its own for a setting.
+pub fn has_own(local: &Overrides, key: OptionKey) -> bool {
+    own_value(&mut local.clone(), key).is_some_and(|value| value.is_there())
+}
+
+pub fn clear_own(local: &mut Overrides, key: OptionKey) {
+    if let Some(value) = own_value(local, key) {
+        value.clear();
+    }
+}
+
 pub trait OptionEditor: Copy {
     fn spec(self) -> OptionSpec;
     fn group(self) -> OptionGroup;
@@ -102,7 +158,7 @@ impl OptionEditor for OptionKey {
             Self::FirstWidth => field("First width (0 = auto)", "mm", 0.01, 0., 3., 3),
             Self::FirstFillWidth => field("First fill width (0 = as walls)", "mm", 0.01, 0., 3., 3),
             Self::ElephantFoot => field("Elephant foot (0 = off)", "mm", 0.005, 0., 0.5, 3),
-            Self::AutoBrim => field("Automatic brim (0 = off)", "", 1., 0., 1., 0),
+            Self::AutoBrim => field("Automatic brim", "", 1., 0., 1., 0),
             Self::BrimGap => field("Brim gap", "mm", 0.05, 0., 2., 2),
             Self::InfillOverlap => field("Infill/wall overlap", "%", 1., 0., 50., 0),
             Self::WallResolution => field("Wall resolution", "mm", 0.001, 0., 0.1, 3),
@@ -154,12 +210,12 @@ impl OptionEditor for OptionKey {
             Self::MonotonicTop => field("Top pattern", "", 1., 0., 2., 0),
             Self::MinimumSparseArea => field("Minimum sparse area", "mm²", 1., 0., 1000., 3),
             Self::TopAreaThreshold => field("Top area threshold", "%", 10., 0., 500., 0),
-            Self::ThinWalls => field("Detect thin walls (0 = off)", "", 1., 0., 1., 0),
-            Self::OverhangWalls => field("Detect overhang walls (0 = off)", "", 1., 0., 1., 0),
+            Self::ThinWalls => field("Detect thin walls", "", 1., 0., 1., 0),
+            Self::OverhangWalls => field("Detect overhang walls", "", 1., 0., 1., 0),
             Self::InfillSpeed => field("Sparse infill", "mm/s", 5.0, 1.0, 1000.0, 0),
             Self::BridgeAngle => field("Bridge angle (0 = auto)", "°", 1., 0., 360., 0),
             Self::BridgeFlow => field("Bridge flow", "×", 0.01, 0.1, 2., 3),
-            Self::ThickBridges => field("Thick bridges (0 = off)", "", 1., 0., 1., 0),
+            Self::ThickBridges => field("Thick bridges", "", 1., 0., 1., 0),
             Self::BridgeSpeed => field("Bridges", "mm/s", 5., 1., 500., 0),
             Self::OverhangWallSpeed => field("Unsupported walls (0 = off)", "mm/s", 1., 0., 500., 0),
             Self::OverhangQuarter => field("Overhang 25% (0 = normal)", "mm/s", 1., 0., 500., 0),
@@ -347,6 +403,18 @@ impl OptionEditor for OptionKey {
     fn names(self) -> &'static [&'static str] {
         match self {
             Self::WallSeam => &["Aligned", "Nearest", "Rear", "Random"],
+            Self::SingleTopWall => &["Off", "All tops", "Topmost"],
+            Self::SparsePattern => &["Rectilinear", "Grid", "Gyroid"],
+            Self::MonotonicTop => &["Rectilinear", "Monotonic lines", "Monotonic"],
+            Self::AutoBrim
+            | Self::OverhangWalls
+            | Self::MonotonicBottom
+            | Self::MonotonicSubTop
+            | Self::SeamsAvoidOverhangs
+            | Self::SingleFirstWall
+            | Self::SlowShortLayers
+            | Self::ThickBridges
+            | Self::ThinWalls => &["Off", "On"],
             _ => &[],
         }
     }
@@ -354,40 +422,6 @@ impl OptionEditor for OptionKey {
     fn format(self, o: &PrintOptions) -> String {
         if let Some(name) = self.names().get(self.get(o) as usize) {
             return (*name).to_owned();
-        }
-        if self == Self::SingleTopWall {
-            return match o.planning.classic.top_one_wall {
-                slicer::TopOneWall::Off => "Off",
-                slicer::TopOneWall::All => "All tops",
-                slicer::TopOneWall::Topmost => "Topmost",
-            }
-            .to_owned();
-        }
-        if self == Self::SparsePattern {
-            return match o.strength.sparse_pattern {
-                slicer::SparsePattern::Rectilinear => "Rectilinear",
-                slicer::SparsePattern::Grid => "Grid",
-                slicer::SparsePattern::Gyroid => "Gyroid",
-            }
-            .to_owned();
-        }
-        if self == Self::MonotonicTop {
-            return match o.planning.surfaces.top_pattern {
-                slicer::TopPattern::Rectilinear => "Rectilinear",
-                slicer::TopPattern::Monotonic => "Monotonic",
-                slicer::TopPattern::MonotonicLines => "Monotonic lines",
-            }
-            .to_owned();
-        }
-        if matches!(
-            self,
-            Self::SingleFirstWall
-                | Self::MonotonicBottom
-                | Self::MonotonicSubTop
-                | Self::SeamsAvoidOverhangs
-                | Self::SlowShortLayers
-        ) {
-            return if self.get(o) > 0. { "On" } else { "Off" }.to_owned();
         }
         format!("{} {}", self.value_text(o), self.unit(o)).trim_end().to_owned()
     }
@@ -471,15 +505,56 @@ mod tests {
     #[test]
     fn values_with_names_are_all_named() {
         let mut o = PrintOptions::default();
-        for key in OptionKey::ALL.into_iter().filter(|key| !key.names().is_empty()) {
-            let spec = key.spec();
-            assert_eq!((spec.min, spec.max), (0., (key.names().len() - 1) as f32), "{key:?}");
+        for key in OptionKey::ALL {
+            let (spec, names) = (key.spec(), key.names());
+            if names.is_empty() {
+                // One that is on or off needs no number.
+                assert!((spec.min, spec.max, spec.decimals) != (0., 1., 0), "{key:?}");
+                continue;
+            }
+            assert_eq!((spec.min, spec.max), (0., (names.len() - 1) as f32), "{key:?}");
+            for (i, name) in names.iter().enumerate() {
+                key.set_value(&mut o, i as f32);
+                assert_eq!((key.get(&o), key.format(&o).as_str()), (i as f32, *name), "{key:?}");
+            }
         }
-        for (i, name) in OptionKey::WallSeam.names().iter().enumerate() {
-            OptionKey::WallSeam.set_value(&mut o, i as f32);
-            assert_eq!(format!("{:?}", o.planning.seam), *name);
-            assert_eq!(OptionKey::WallSeam.format(&o), *name);
+        // The names belong to the values that they set.
+        type Value = fn(&PrintOptions) -> String;
+        let values: [(OptionKey, Value); 4] = [
+            (OptionKey::WallSeam, |o| format!("{:?}", o.planning.seam)),
+            (OptionKey::SingleTopWall, |o| format!("{:?}", o.planning.classic.top_one_wall)),
+            (OptionKey::SparsePattern, |o| format!("{:?}", o.strength.sparse_pattern)),
+            (OptionKey::MonotonicTop, |o| format!("{:?}", o.planning.surfaces.top_pattern)),
+        ];
+        for (key, value) in values {
+            for (i, name) in key.names().iter().enumerate() {
+                key.set_value(&mut o, i as f32);
+                let plain = |text: &str| text.replace(' ', "").to_lowercase();
+                let same = plain(name) == plain(&value(&o)) || (*name, value(&o).as_str()) == ("All tops", "All");
+                assert!(same, "{name} sets {}", value(&o));
+            }
         }
+    }
+
+    #[test]
+    fn objects_can_take_every_value_of_their_own_back() {
+        let o = PrintOptions::default();
+        let mut own = 0;
+        for key in OptionKey::ALL {
+            let mut local = Overrides::default();
+            assert!(!has_own(&local, key), "{key:?}");
+            let captured = local.capture(key, &o);
+            assert_eq!(has_own(&local, key), captured, "{key:?}");
+            // The panel offers these for an object.
+            let offered = matches!(key.group(), OptionGroup::Strength | OptionGroup::Bridges);
+            assert_eq!(captured, offered, "{key:?}");
+            let others = OptionKey::ALL.into_iter().filter(|&other| has_own(&local, other)).count();
+            assert_eq!(others, usize::from(captured), "{key:?}");
+            clear_own(&mut local, key);
+            assert_eq!(local, Overrides::default(), "{key:?}");
+            own += usize::from(captured);
+        }
+        assert!(own > 20);
     }
 
     #[test]

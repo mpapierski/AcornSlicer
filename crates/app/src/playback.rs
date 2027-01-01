@@ -1,7 +1,7 @@
 //! Navigation is entirely local to a published preview generation.
 use crate::{Slicer, widgets::*};
 use gpui::{Bounds, Context, Div, MouseButton, Pixels, canvas, div, prelude::*, px, relative, rgb};
-use slicer::{Fill, MoveKind, Planning, Sequence};
+use slicer::{Fill, MoveKind, Sequence, Switch};
 use viewport::ColorMode;
 
 pub(super) struct Playback {
@@ -38,140 +38,21 @@ impl Playback {
 
 impl Slicer {
     pub(super) fn render_planning(&self, cx: &mut Context<Self>) -> Div {
-        let options = self.options.planning;
-        let option = |id, title, value: Planning| {
-            scope_pill(id, title, value == options).on_click(cx.listener(move |s, _, _, cx| {
-                if s.options.planning != value {
-                    if value.hop.strategy != s.options.planning.hop.strategy {
-                        let mut job = s.profiles.job.clone();
-                        job.overrides.hop_strategy = (value.hop.strategy
-                            != s.profiles.resolved.inherited.planning.hop.strategy)
-                            .then_some(value.hop.strategy);
-                        s.set_job(Ok(job), cx);
-                    } else if value.wipe.enabled != s.options.planning.wipe.enabled {
-                        let mut job = s.profiles.job.clone();
-                        job.overrides.wipe = (value.wipe.enabled
-                            != s.profiles.resolved.inherited.planning.wipe.enabled)
-                            .then_some(value.wipe.enabled);
-                        s.set_job(Ok(job), cx);
-                    } else if value.reduce_infill_retraction != s.options.planning.reduce_infill_retraction
-                    {
-                        let mut job = s.profiles.job.clone();
-                        job.overrides.reduce_infill_retraction = (value.reduce_infill_retraction
-                            != s.profiles.resolved.inherited.planning.reduce_infill_retraction)
-                            .then_some(value.reduce_infill_retraction);
-                        s.set_job(Ok(job), cx);
-                    } else if value.machine.retraction.on_layer_change
-                        != s.options.planning.machine.retraction.on_layer_change
-                    {
-                        let mut job = s.profiles.job.clone();
-                        let enabled = value.machine.retraction.on_layer_change;
-                        job.overrides.retract_on_layer_change = (enabled
-                            != s.profiles
-                                .resolved
-                                .inherited
-                                .planning
-                                .machine
-                                .retraction
-                                .on_layer_change)
-                            .then_some(enabled);
-                        s.set_job(Ok(job), cx);
-                    } else if value.sequence != s.options.planning.sequence {
-                        let mut job = s.profiles.job.clone();
-                        job.overrides.sequence = (value.sequence
-                            != s.profiles.resolved.inherited.planning.sequence)
-                            .then_some(value.sequence);
-                        s.set_job(Ok(job), cx);
-                    }
-                }
-            }))
-        };
-        let row = || {
-            div()
-                .flex()
-                .gap_1()
-                .text_xs()
-                .rounded_full()
-                .bg(rgb(FIELD_BG))
-                .p(px(3.))
-        };
-        settings_group("Print planning")
-            .child("Print sequence")
-            .child(
-                row()
-                    .child(option(
-                        "by-layer",
-                        "By layer",
-                        Planning {
-                            sequence: Sequence::ByLayer,
-                            ..options
-                        },
-                    ))
-                    .child(option(
-                        "by-object",
-                        "By object",
-                        Planning {
-                            sequence: Sequence::ByObject,
-                            ..options
-                        },
-                    )),
-            )
+        let options = &self.options.planning;
+        settings_group("Order and travel")
+            .child(self.render_switch(Switch::PrintSequence, cx))
             .when(options.sequence == Sequence::ByObject, |d| {
                 d.child(hint("Objects need the room between them that Bambu Studio asks for."))
             })
-            .child(div().mt_2().child("Reduce infill retraction"))
-            .child(
-                row().children([("reduce-on", "On", true), ("reduce-off", "Off", false)].map(
-                    |(id, label, reduce_infill_retraction)| {
-                        option(
-                            id,
-                            label,
-                            Planning {
-                                reduce_infill_retraction,
-                                ..options
-                            },
-                        )
-                    },
-                )),
-            )
-            .child(div().mt_2().child("Retract on layer change"))
-            .child(row().children(
-                [("layer-retract", "On", true), ("layer-threshold", "Off", false)].map(
-                    |(id, label, enabled)| {
-                        let mut value = options;
-                        value.machine.retraction.on_layer_change = enabled;
-                        option(id, label, value)
-                    },
-                ),
-            ))
-            .child(div().mt_2().child("Lift on retraction"))
-            .child(row().flex_wrap().children({
-                use slicer::HopStrategy::*;
-                let strategies = [
-                    ("auto-hop", "Auto", Auto),
-                    ("slope-hop", "Slope", Slope),
-                    ("spiral-hop", "Spiral", Spiral),
-                    ("normal-hop", "Normal", Normal),
-                ];
-                strategies.map(|(id, label, strategy)| {
-                    let mut value = options;
-                    value.hop.strategy = strategy;
-                    option(id, label, value).px_1p5()
-                })
-            }))
+            .child(self.render_switch(Switch::InfillRetraction, cx))
+            .child(self.render_switch(Switch::LayerRetraction, cx))
+            .child(self.render_switch(Switch::LiftStrategy, cx))
             .child(hint(if options.hop.height_um == 0 {
-                "Set a positive Z-hop height to enable lifts."
+                "Set a positive Z-hop height under Speed to enable lifts."
             } else {
                 "Auto uses a spiral near overhangs and at layer changes."
             }))
-            .child(div().mt_2().child("Wipe while retracting"))
-            .child(row().children([("wipe-on", "On", true), ("wipe-off", "Off", false)].map(
-                |(id, label, enabled)| {
-                    let mut value = options;
-                    value.wipe.enabled = enabled;
-                    option(id, label, value)
-                },
-            )))
+            .child(self.render_switch(Switch::Wipe, cx))
             .child(hint("Step through the result with Moves in Preview."))
     }
 
@@ -530,7 +411,7 @@ mod tests {
         plate
             .add("part", mesh::Mesh::cuboid([0.; 3], [15., 15., 2.]))
             .unwrap();
-        let mut settings = Planning::default();
+        let mut settings = slicer::Planning::default();
         settings.machine.speed.max_flow_milli = 3000;
         let plan = s.plan_with(
             &plate,
