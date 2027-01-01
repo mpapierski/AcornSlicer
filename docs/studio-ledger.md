@@ -166,7 +166,9 @@ file again.
 - **An object without a first layer.** Studio refuses one whose first layer has no
   path, because it is too thin for any, or because there are no walls, no bottom layers
   and no infill. We slice it, so that **Slices** can show the reason, and
-  **Check labels** reports an error.
+  **Check labels** reports an error. Only if no layer of an object has a closed outline,
+  there is no print of the plate, as in Studio. The message says whether the surface of the
+  object is open or the object too thin.
 
 ## What Studio does by accident
 
@@ -229,6 +231,13 @@ The ports keep these, because they decide paths.
   the printer that is a whole circle, so the nozzle goes round once, a few
   tenths of a millimetre wide and with next to no filament. Two of about
   1,200 parts have one.
+- An arc that runs counterclockwise is not found if its middle point lies exactly to the
+  right of its centre. Clockwise it is.
+- The direction of a bridge over sparse infill is a vote along the outline of its area, in
+  which the edge from the last point back to the first has no part. So it can depend on the
+  point where the outline starts.
+- On a top surface the short way between two lines counts as printed, although it has no
+  filament. So Studio does not fill a gap below such a way.
 
 ## Stages for a whole object or plate
 
@@ -290,6 +299,9 @@ change nothing. The X1C export refuses a preset with such a diagnostic.
 | What Studio reads only for printers of others | `accel_to_decel_enable`, `default_jerk`, `enable_pressure_advance`, `exclude_object` |
 | What only OrcaSlicer has | `bridge_density`, `extra_perimeters_on_overhangs`, `hole_to_polyhole`, `internal_bridge_density`, `internal_bridge_flow`, `overhang_reverse`, `staggered_inner_seams`, `wall_direction` |
 
+Studio has no seam at the front. A preset that asks for one gets aligned seams, and one with
+a `seam_position` that we do not know a seam at the back. The diagnostics name both.
+
 A preset with a speed of 0 for outer walls, sparse infill, solid infill,
 vertical shells, bridges or travel is not loaded at all, nor is a printer with a
 `retraction_speed` of 0.
@@ -297,6 +309,8 @@ vertical shells, bridges or travel is not loaded at all, nor is a printer with a
 These parts of Studio have no port, either:
 
 - Several materials, painted parts and seams, and negative volumes
+- Objects that somebody sinks into the bed in Studio's window. Ours always stand on it, as
+  after an import
 - Times for the silent mode, for several nozzles, for flavours other than
   Marlin and for `;VG1`, the moves in the filament change of newer printers
   such as the P2S
