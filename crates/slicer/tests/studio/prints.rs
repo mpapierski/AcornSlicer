@@ -297,3 +297,17 @@ pub fn plan_with_templates(
     edit(&mut planning);
     plan_for_x1_carbon(engine, plate, strength, 0.2, planning).with_procedures(templates(time_lapse))
 }
+
+/// With layers of 0.2 mm, and without what the X1 Carbon needs.
+#[allow(dead_code)]
+pub fn slice(engine: &Slicer, plate: &Plate, strength: Strength, planning: Planning) -> slicer::Report {
+    let plan = engine.plan_with(plate, SliceSettings::default(), strength, &Default::default(), planning);
+    engine.slice(plan, &std::sync::atomic::AtomicBool::new(false)).unwrap()
+}
+
+/// The names of the stages that ran.
+#[allow(dead_code)]
+pub fn ran(r: &slicer::Report) -> std::collections::BTreeSet<&'static str> {
+    let ran = r.run.events.values().filter(|event| event.action == slicer::Action::Computed);
+    ran.map(|event| event.node.name).collect()
+}

@@ -1,10 +1,14 @@
 //! End-to-end tests for the machine-independent job, the time model and lowering.
 use mesh::{Mesh, Plate};
 use slicer::{
-    Action, Dialect, FanSettings, Firmware, Heater, JobAction, JobPhase, MoveKind, Planning, Report,
+    Dialect, FanSettings, Firmware, Heater, JobAction, JobPhase, MoveKind, Planning, Report,
     Sequence, Slicer, Speed, ThermalSettings,
 };
-use std::sync::atomic::AtomicBool;
+
+#[path = "studio/prints.rs"]
+#[allow(dead_code)]
+mod prints;
+use prints::{planning, ran, strength};
 
 fn fixture(height: f32, duplicate: bool) -> Plate {
     let mut plate = Plate::default();
@@ -15,49 +19,38 @@ fn fixture(height: f32, duplicate: bool) -> Plate {
     plate
 }
 
-fn preview(s: &Slicer, plate: &Plate, options: Planning) -> Report {
-    let plan = s.plan_with(
-        plate,
-        Default::default(),
-        Default::default(),
-        &Default::default(),
-        options,
-    );
-    s.slice(plan, &AtomicBool::new(false)).unwrap()
+/// The first layer is without the fan. All others are long enough for its lowest speed.
+fn settings() -> Planning {
+    let mut p = planning();
+    p.job.fan.min_percent = 100;
+    p
 }
-fn computed(r: &Report) -> Vec<&'static str> {
-    let mut names: Vec<_> = r
-        .run
-        .events
-        .values()
-        .filter(|e| e.action == Action::Computed)
-        .map(|e| e.node.name)
-        .collect();
-    names.sort_unstable();
-    names
+
+fn preview(s: &Slicer, plate: &Plate, options: Planning) -> Report {
+    prints::slice(s, plate, strength(15), options)
 }
 
 #[test]
 fn edits_and_undo_follow_only_the_consumed_projections() {
     let s = Slicer::default();
     let plate = fixture(1., false);
-    let mut o = Planning::default();
+    let mut o = settings();
     let base = preview(&s, &plate, o);
     o.job.thermal.nozzle_c = 222;
     let warmer = preview(&s, &plate, o);
-    assert_eq!(computed(&warmer), ["G-code", "Print job", "Thermal"]);
+    assert_eq!(Vec::from_iter(ran(&warmer)), ["G-code", "Print job", "Thermal"]);
     assert!(warmer.gcode.as_str().contains("M104 S222\n"));
     o.job.thermal.first_bed_c = 65;
     let bed = preview(&s, &plate, o);
-    assert_eq!(computed(&bed), ["G-code", "Print job", "Thermal"]);
+    assert_eq!(Vec::from_iter(ran(&bed)), ["G-code", "Print job", "Thermal"]);
     assert!(bed.gcode.as_str().contains("M190 S65\n"));
-    o.job.fan.max_percent = 50;
+    o.job.fan.min_percent = 50;
     let fan = preview(&s, &plate, o);
-    assert_eq!(computed(&fan), ["Cooling", "G-code", "Print job"]);
+    assert_eq!(Vec::from_iter(ran(&fan)), ["Cooling", "G-code", "Part fan", "Print job"]);
     assert!(fan.gcode.as_str().contains("M106 S128\n"));
     o.job.lifecycle.prime_hundredths = 0;
     let dry = preview(&s, &plate, o);
-    assert_eq!(computed(&dry), ["G-code", "Lifecycle", "Print job"]);
+    assert_eq!(Vec::from_iter(ran(&dry)), ["G-code", "Lifecycle", "Print job"]);
     assert!(
         !dry.job
             .events
@@ -66,7 +59,7 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     );
     o.job.firmware.dialect = Dialect::Klipper;
     let klipper = preview(&s, &plate, o);
-    assert_eq!(computed(&klipper), ["G-code"]);
+    assert_eq!(Vec::from_iter(ran(&klipper)), ["G-code"]);
     assert_eq!(klipper.job.fingerprint(), dry.job.fingerprint());
     assert_eq!(klipper.commands.fingerprint(), base.commands.fingerprint());
     assert_eq!(klipper.run.value.fingerprint(), base.run.value.fingerprint());
@@ -80,16 +73,16 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     assert!(!klipper.gcode.as_str().contains("G21\n"));
     o.job.firmware.dialect = Dialect::Marlin;
     let restored = preview(&s, &plate, o);
-    assert!(computed(&restored).is_empty());
+    assert!(ran(&restored).is_empty());
     assert_eq!(restored.gcode.as_str(), dry.gcode.as_str());
-    assert!(computed(&preview(&s, &plate, Planning::default())).is_empty());
+    assert!(ran(&preview(&s, &plate, settings())).is_empty());
 }
 
 #[test]
 fn events_are_ordered_and_mapped_separately_from_filament_moves() {
     use JobAction::*;
     let s = Slicer::default();
-    let mut o = Planning::default();
+    let mut o = settings();
     o.job.thermal = ThermalSettings {
         first_nozzle_c: 235,
         nozzle_c: 220,
@@ -120,6 +113,7 @@ fn events_are_ordered_and_mapped_separately_from_filament_moves() {
                 to: r.commands.start.unwrap()
             },
             Prime { hundredths_mm3: 100 },
+            Fan { percent: 100 },
             Temperature {
                 heater: Heater::Bed,
                 celsius: 55,
@@ -130,7 +124,6 @@ fn events_are_ordered_and_mapped_separately_from_filament_moves() {
                 celsius: 220,
                 wait: false
             },
-            Fan { percent: 100 },
             Park { to: park },
             FinishMoves,
             Fan { percent: 0 },
@@ -182,7 +175,7 @@ fn events_are_ordered_and_mapped_separately_from_filament_moves() {
 #[test]
 fn layer_boundaries_follow_execution_even_for_two_single_layer_objects() {
     let s = Slicer::default();
-    let mut o = Planning::default();
+    let mut o = settings();
     o.job.thermal.first_nozzle_c = 230;
     for (height, count) in [(0.2, 1), (1., 5)] {
         let plate = fixture(height, true);
@@ -221,137 +214,107 @@ fn layer_boundaries_follow_execution_even_for_two_single_layer_objects() {
                     .count(),
                 1
             );
-            let restarted = sequence == Sequence::ByObject && count > 1;
+            // Studio sets it for every object after the first, also if it is set already.
+            let restarted = sequence == Sequence::ByObject;
             assert_eq!(r.gcode.as_str().contains("M104 S230\n"), restarted);
         }
     }
 }
 
+/// Studio goes on at the slowest speed if a layer is still too short then. It never waits.
 #[test]
-fn minimum_time_resolves_motion_at_the_floor_then_waits_with_a_real_stop() {
+fn short_layers_slow_down_to_the_slowest_speed_and_tell_what_is_missing() {
     let s = Slicer::default();
     let plate = fixture(0.6, true);
-    let mut o = Planning::default();
+    let mut o = settings();
     let base = preview(&s, &plate, o);
     o.job.slowdown.min_layer_ms = 120_000;
     o.job.slowdown.min_print_mm_s = Some(Speed::new(15));
     let r = preview(&s, &plate, o);
-    assert_eq!(
-        computed(&r),
-        [
-            "Commands",
-            "Cooling",
-            "Estimate",
-            "G-code",
-            "Layer times",
-            "Print job",
-            "Slowdown",
-            "Timing"
-        ]
-    );
-    let motion = &r.machine.kinematics;
-    assert!(motion.slowed_moves > 0);
-    assert_eq!(
-        r.machine.extrusion.fingerprint(),
-        base.machine.extrusion.fingerprint()
-    );
-    assert_eq!(
-        r.machine.retraction.fingerprint(),
-        base.machine.retraction.fingerprint()
-    );
+    // The paths, their material and the retractions stay.
+    let again = ["Travel", "Extrusion", "Filament", "Moves of the plan", "Path speeds"];
+    assert!(again.iter().all(|stage| !ran(&r).contains(stage)), "{:?}", ran(&r));
     assert_eq!(r.machine.print.fingerprint(), base.machine.print.fingerprint());
     assert_eq!(r.run.value.filament_mm, base.run.value.filament_mm);
+    let motion = &r.machine.kinematics;
+    assert!(motion.slowed_moves > 0);
     for (i, m) in motion.moves.iter().enumerate() {
-        let nominal = base.machine.kinematics.moves[i].feed_mm_s;
-        let expected = if r.machine.print.moves[i].kind == MoveKind::Travel {
-            nominal
-        } else {
-            nominal.min(15.)
-        };
-        assert_eq!(m.feed_mm_s, expected);
+        let before = base.machine.kinematics.moves[i].feed_mm_s;
+        let travels = r.machine.print.moves[i].kind == MoveKind::Travel;
+        assert_eq!(m.feed_mm_s, if travels { before } else { before.min(15.) });
         assert!(m.peak_mm_s <= m.feed_mm_s + 1e-8);
         if i > 0 {
             assert_eq!(m.entry_mm_s, motion.moves[i - 1].exit_mm_s);
         }
     }
-    let mut waits = 0.;
-    for (i, control) in r.cooling.controls.iter().enumerate() {
-        let ms = control.dwell_ms;
-        waits += ms as f64 / 1000.;
-        let end = control.run.moves.end;
-        assert!(ms > 0);
-        assert!((120000..=120001).contains(&r.layer_times[i].duration_ms));
-        assert_eq!(motion.moves[end - 1].exit_mm_s, 0.);
-        let (index, _) = r
-            .job
-            .events
-            .iter()
-            .enumerate()
-            .find(|(_, e)| e.before_move == end && e.action == JobAction::Dwell { ms })
-            .unwrap();
-        let line = r.gcode.line_for_event(index).unwrap();
-        assert_eq!(r.gcode.line(line).unwrap(), format!("G4 P{ms}"));
-    }
-    assert_eq!(r.machine.kinematics.waiting_seconds(), waits);
-    let target = r.cooling.controls.len() as f64 * 120.;
-    assert!((target..target + 0.004).contains(&r.run.value.seconds()));
+    let missing = |r: &Report, target| {
+        for (time, c) in r.layer_times.iter().zip(&r.cooling.controls) {
+            assert!(c.shortfall_ms > 0);
+            assert_eq!(time.duration_ms + u64::from(c.shortfall_ms), target);
+        }
+    };
+    missing(&r, 120_000);
+    assert!(!r.gcode.as_str().contains("G4 "));
+    // A longer target asks for the same speeds.
     o.job.slowdown.min_layer_ms = 130_000;
     let longer = preview(&s, &plate, o);
-    assert_eq!(
-        computed(&longer),
-        [
-            "Cooling",
-            "Estimate",
-            "G-code",
-            "Layer times",
-            "Print job",
-            "Slowdown",
-            "Timing"
-        ]
-    );
     assert_eq!(longer.commands.fingerprint(), r.commands.fingerprint());
-    assert!(computed(&preview(&s, &plate, Planning::default())).is_empty());
+    missing(&longer, 130_000);
+    assert!(ran(&preview(&s, &plate, settings())).is_empty());
 }
 
+/// The fan follows the time of the layer as Studio's cooling expects it, without accelerations.
 #[test]
-fn fan_curve_and_moderate_slowdown_reuse_nominal_motion() {
+fn a_shorter_layer_has_a_faster_fan_and_slows_down_no_more_than_it_has_to() {
     let s = Slicer::default();
     let plate = fixture(0.2, false);
-    let mut o = Planning::default();
+    let mut o = settings();
+    o.machine.retraction.distance_um = 0;
     let base = preview(&s, &plate, o);
-    let ms = base.layer_times[0].duration_ms as u32;
+    let travel = o.machine.speed.travel_mm_s.mm_s();
+    let time = |r: &Report| {
+        let moves = r.machine.kinematics.moves.iter().zip(&r.machine.extrusion.deposits);
+        let printed: f64 = moves.map(|(m, d)| d.length_mm / m.feed_mm_s).sum();
+        // It counts the way from the corner of the bed as well.
+        let first = r.machine.print.start.unwrap().map(|um| um as f64 / 1000.);
+        printed + first.iter().map(|mm| mm * mm).sum::<f64>().sqrt() / travel
+    };
+    let ms = (time(&base) * 1000.) as u32;
     o.job.fan = FanSettings {
         first_layers: 0,
         first_percent: 0,
         min_percent: 20,
-        max_percent: 80,
+        max_percent: 81,
         threshold_ms: 2 * ms,
         ..Default::default()
     };
     let middle = preview(&s, &plate, o);
+    // In the middle between both, without the half percent.
     assert_eq!(middle.cooling.controls[0].fan_percent, 50);
     o.job.fan.threshold_ms = ms / 2;
     let long = preview(&s, &plate, o);
     assert_eq!(long.cooling.controls[0].fan_percent, 20);
     o.job.slowdown.min_layer_ms = 1;
     let unchanged = preview(&s, &plate, o);
-    assert_eq!(computed(&unchanged), ["Cooling", "Slowdown"]);
     assert_eq!(unchanged.gcode.fingerprint(), long.gcode.fingerprint());
     o.job.slowdown.min_print_mm_s = Some(Speed::new(1));
     o.job.slowdown.min_layer_ms = ms * 2;
+    o.job.fan.threshold_ms = ms * 4;
     let slower = preview(&s, &plate, o);
-    assert_eq!(slower.cooling.controls[0].dwell_ms, 0);
     assert!(slower.machine.kinematics.slowed_moves > 0);
-    assert!(slower.layer_times[0].duration_ms >= u64::from(ms) * 2);
+    // Studio also counts some milliseconds for lines that only set a speed.
+    let missing = f64::from(ms) / 500. - time(&slower);
+    assert!((0. ..0.05).contains(&missing), "{missing}");
+    // The time after the slowdown counts. It is a thousandth longer than asked for.
     assert_eq!(slower.cooling.controls[0].fan_percent, 80);
-    assert_eq!(slower.run.stats(&slower.plan.nominal.as_ref().unwrap().node).computed, 0);
+    assert!(!ran(&slower).contains("Path speeds"));
 }
 
 #[test]
 fn incompatible_emitters_preserve_the_inspectable_job_and_do_not_leak_partial_text() {
     let plate = fixture(1., false);
     let s = Slicer::default();
-    let mut o = Planning::default();
+    let mut o = settings();
     let base = preview(&s, &plate, o);
     o.job.firmware = Firmware {
         dialect: Dialect::Unsupported,
@@ -361,7 +324,7 @@ fn incompatible_emitters_preserve_the_inspectable_job_and_do_not_leak_partial_te
         ..Default::default()
     };
     let blocked = preview(&s, &plate, o);
-    assert_eq!(computed(&blocked), ["G-code"]);
+    assert_eq!(Vec::from_iter(ran(&blocked)), ["G-code"]);
     assert_eq!(blocked.job.fingerprint(), base.job.fingerprint());
     assert_eq!(blocked.gcode.diagnostics.len(), 4);
     assert!(blocked.gcode.as_str().is_empty());
@@ -373,7 +336,7 @@ fn incompatible_emitters_preserve_the_inspectable_job_and_do_not_leak_partial_te
     };
     o.job.thermal.first_bed_c = 0;
     o.job.thermal.bed_c = 0;
-    o.job.fan.max_percent = 0;
+    o.job.fan.min_percent = 0;
     let passive = preview(&s, &plate, o);
     assert!(passive.gcode.diagnostics.is_empty());
     assert!(passive.gcode.as_str().contains("M109 S210"));
@@ -394,66 +357,37 @@ fn incompatible_emitters_preserve_the_inspectable_job_and_do_not_leak_partial_te
 fn bed_origin_is_applied_once_at_lowering_including_lifecycle_moves() {
     let s = Slicer::default();
     let plate = fixture(0.6, false);
-    let mut o = Planning::default();
+    let mut o = settings();
+    o.curves = slicer::Curves::Lines;
     let base = preview(&s, &plate, o);
     o.job.firmware.origin_um = [-100_000, -90_000];
     let shifted = preview(&s, &plate, o);
-    assert_eq!(computed(&shifted), ["G-code"]);
+    // Studio rounds on the machine, so the plan depends on it, but its coordinates are the bed's.
     assert_eq!(base.job.fingerprint(), shifted.job.fingerprint());
     let check = |line: usize, [x, y, z]: [i64; 3]| {
-        let prefix = format!(
-            "G1 X{:.3} Y{:.3} Z{:.3}",
-            (x - 100000) as f64 / 1000.,
-            (y - 90000) as f64 / 1000.,
-            z as f64 / 1000.
-        );
-        assert!(shifted.gcode.line(line).unwrap().starts_with(&prefix));
+        let words = shifted.gcode.line(line).unwrap().split_whitespace();
+        let mut found = 0;
+        for word in words.skip(1) {
+            let um = match &word[..1] {
+                "X" => x - 100_000,
+                "Y" => y - 90_000,
+                "Z" => z,
+                _ => continue,
+            };
+            assert_eq!(word[1..].parse::<f64>().unwrap(), um as f64 / 1000.);
+            found += 1;
+        }
+        found
     };
+    let mut lines = 0;
     for (i, m) in shifted.machine.print.moves.iter().enumerate() {
-        check(shifted.gcode.line_for_move(i).unwrap(), m.to);
+        lines += check(shifted.gcode.line_for_move(i).unwrap(), m.to).min(1);
     }
+    // No line of a move is without its place.
+    assert_eq!(lines, shifted.machine.print.moves.len());
     for (i, e) in shifted.job.events.iter().enumerate() {
         if let JobAction::Position { to } | JobAction::Park { to } = e.action {
-            check(shifted.gcode.line_for_event(i).unwrap(), to);
+            assert_eq!(check(shifted.gcode.line_for_event(i).unwrap(), to), 3);
         }
     }
-}
-
-#[test]
-fn continuing_at_the_floor_reports_a_shortfall_without_forcing_a_stop() {
-    let slicer = Slicer::default();
-    let plate = fixture(0.6, false);
-    let mut options = Planning::default();
-    options.job.slowdown.min_layer_ms = 60_000;
-    options.job.slowdown.min_print_mm_s = Some(Speed::new(20));
-    let waited = preview(&slicer, &plate, options);
-    assert!(
-        waited
-            .cooling
-            .controls
-            .iter()
-            .all(|c| c.dwell_ms > 0 && c.shortfall_ms == 0)
-    );
-    options.job.slowdown.at_floor = slicer::CoolingAtFloor::Continue;
-    let moving = preview(&slicer, &plate, options);
-    assert_eq!(
-        moving.machine.print.fingerprint(),
-        waited.machine.print.fingerprint()
-    );
-    assert_eq!(moving.run.stats(&moving.plan.nominal.as_ref().unwrap().node).reused, 1);
-    assert_eq!(moving.run.stats(&moving.plan.kinematics.node).computed, 1);
-    assert_eq!(moving.commands.fingerprint(), waited.commands.fingerprint());
-    assert!(moving.machine.kinematics.waits.is_empty());
-    assert!(!moving.gcode.as_str().contains("G4 "));
-    assert_eq!(moving.machine.kinematics.waiting_seconds(), 0.);
-    for (time, c) in moving.layer_times.iter().zip(&moving.cooling.controls) {
-        assert!(c.shortfall_ms > 0);
-        assert_eq!(time.duration_ms + u64::from(c.shortfall_ms), 60_000);
-        assert_eq!(time.dwell_ms, 0);
-        assert_eq!(c.fan_percent, if c.run.layer.0 == 0 { 0 } else { 100 });
-    }
-    options.job.slowdown.at_floor = slicer::CoolingAtFloor::Dwell;
-    let restored = preview(&slicer, &plate, options);
-    assert_eq!(restored.gcode.fingerprint(), waited.gcode.fingerprint());
-    assert!(computed(&restored).is_empty());
 }
