@@ -592,8 +592,8 @@ block a file, and for how many of the 107 parts they do.
 ## X1 Carbon
 
 With a **Bambu Lab X1 Carbon** and **Process → Global → Job → Firmware → Profile** the
-listing has the printer's own procedures, like Studio's. **Marlin** and **Klipper** select
-the generic listing in its place.
+listing has the printer's own procedures, like Studio's. The app calls them scripts.
+**Marlin** and **Klipper** select the generic listing in its place.
 
 | Stage | What it gives |
 |---|---|
