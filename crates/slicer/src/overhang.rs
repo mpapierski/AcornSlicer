@@ -2,7 +2,6 @@
 //! execution indices. Numeric speed edits only affect downstream rates.
 mod beads;
 pub use beads::WallBeads;
-pub(crate) use beads::WallStrand;
 mod seams;
 pub use seams::WallTransitions;
 pub(crate) use seams::{SeamContours, Transitions};

@@ -5,7 +5,7 @@
 //! external loops for aligned seams. Only later stages use deposited
 //! material and choose feed rates.
 use super::support::Outline;
-use crate::{Regions, Segment, Wall, WallPaths, WallResolution, geometry, stages::path_bytes};
+use crate::{Regions, Segment, Wall, WallPaths, WallResolution, geometry};
 use pipeline::{Artifact, Result, Stage, Window};
 use std::collections::{BTreeMap, btree_map::Entry};
 
@@ -107,7 +107,7 @@ impl Stage for SeamContours {
 
     fn bytes(out: &Self::Output) -> usize {
         size_of::<Self::Output>()
-            + path_bytes(&out.paths)
+            + out.paths.bytes()
             + out.detail.bytes()
             + out.crossings.capacity() * size_of::<crate::Point>()
     }

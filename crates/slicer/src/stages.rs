@@ -1,7 +1,7 @@
 use crate::native::{At, Facts, Results, Run, Show, StageResult};
 use crate::{
-    Density, Heights,
-    geometry::{self, Point, Ring, Segment},
+    Heights, Wall, WallPaths,
+    geometry::{self, Point, Ring},
 };
 use mesh::studio::LayerHeights;
 use mesh::{Mesh, SliceSettings};
@@ -212,63 +212,6 @@ impl Cuts {
     }
 }
 pub type Regions = Vec<Ring>;
-#[derive(Clone, Hash)]
-pub struct Wall {
-    pub width_um: i64,
-    pub depth: u8,
-    pub points: Ring,
-}
-#[derive(Clone, Hash)]
-pub struct WallPaths {
-    pub loops: Vec<Wall>,
-}
-/// One uniform-width, continuous skin stroke. Runs partition the edge array
-/// in traversal order, so the preview and the emitter consume the same edges.
-#[derive(Hash)]
-pub struct SkinRun {
-    /// Connected strokes in this monotonic pass keep their relative order.
-    pub pass: usize,
-    pub end: usize,
-    pub width_um: i64,
-}
-#[derive(Hash)]
-pub struct InfillPaths {
-    /// Empty for unconnected clips, where each segment is a separate stroke.
-    pub runs: Vec<SkinRun>,
-    pub width_um: i64,
-    pub segments: Vec<Segment>,
-}
-impl InfillPaths {
-    pub fn run(&self, index: usize) -> (&[Segment], i64) {
-        if self.runs.is_empty() {
-            return (std::slice::from_ref(&self.segments[index]), self.width_um);
-        }
-        let start = if index == 0 {
-            0
-        } else {
-            self.runs[index - 1].end
-        };
-        let run = &self.runs[index];
-        (&self.segments[start..run.end], run.width_um)
-    }
-    pub fn edges(&self) -> impl Iterator<Item = (Segment, i64)> + '_ {
-        let mut group = 0;
-        self.segments.iter().enumerate().map(move |(i, &s)| {
-            if self.runs.get(group).is_some_and(|r| r.end == i) {
-                group += 1;
-            }
-            (
-                s,
-                self.runs.get(group).map_or(self.width_um, |r| r.width_um),
-            )
-        })
-    }
-    pub(crate) fn stroke(&self, index: usize) -> (&[Point], i64) {
-        // Areas of one layer may have lines of their own width.
-        let run = self.runs.partition_point(|run| run.end <= index);
-        (&self.segments[index], self.runs.get(run).map_or(self.width_um, |run| run.width_um))
-    }
-}
 #[derive(Hash)]
 pub struct Perimeters {
     pub(crate) last_pitch_um: i64,
@@ -676,7 +619,7 @@ impl Stage for Classic {
     }
     fn bytes(p: &Perimeters) -> usize {
         size_of::<Perimeters>()
-            + path_bytes(&p.walls)
+            + p.walls.bytes()
             + Normalize::bytes(&p.interior)
             + p.residual.bytes()
             + p.centres.bytes()
@@ -684,75 +627,11 @@ impl Stage for Classic {
     }
 }
 
-#[derive(Hash, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Direction {
-    Horizontal,
-    Vertical,
-}
-
-#[derive(Hash, Clone, Copy)]
-pub struct Rectilinear {
-    pub density: Density,
-    pub line: crate::bead::Line,
-    pub step_nm: i64,
-}
-impl Rectilinear {
-    #[allow(dead_code)]
-    pub fn new(density: Density, line: crate::bead::Line, pitch_um: f64) -> Self {
-        // Studio casts the scanline spacing to coord_t at 10 nm resolution
-        // before multiplying by the row index. Early µm rounding drifts.
-        let fraction = f64::from(density.percent() as f32 / 100.);
-        let step_nm = if fraction == 0. {
-            0
-        } else {
-            (pitch_um * 100. / fraction) as i64 * 10
-        };
-        Self { density, line, step_nm }
-    }
-}
-
-impl Stage for Rectilinear {
-    type Input = (Artifact<Regions>, Artifact<(Direction, i64)>);
-    type Output = InfillPaths;
-    const NAME: &'static str = "Infill";
-    const VERSION: u32 = 2;
-    fn settings(&self) -> String {
-        format!("{}% · 0° / 90° · {}", self.density.percent(), self.line)
-    }
-    fn run(&self, (area, direction): &Self::Input) -> Result<InfillPaths> {
-        let segments = geometry::lines(
-            area,
-            direction.0 == Direction::Vertical,
-            self.line,
-            geometry::Pattern::Sparse {
-                center_nm: direction.1,
-                step_nm: self.step_nm,
-                full: self.density == Density::FULL,
-            },
-        )?;
-        Ok(InfillPaths {
-            runs: Vec::new(),
-            width_um: self.line.width_um,
-            segments,
-        })
-    }
-    fn bytes(p: &InfillPaths) -> usize {
-        size_of::<InfillPaths>()
-            + p.runs.capacity() * size_of::<SkinRun>()
-            + p.segments.capacity() * size_of::<Segment>()
-    }
-}
-
-pub fn path_bytes(p: &WallPaths) -> usize {
-    size_of::<WallPaths>()
-        + p.loops.capacity() * size_of::<Wall>()
-        + p.loops.iter().map(|w| ring_bytes(&w.points)).sum::<usize>()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::slices::{CloseCuts, Rings};
+    use crate::{InfillPaths, SkinRun};
     use pipeline::Fingerprint;
 
     /// Layers of the default heights, with the mesh on the bed.

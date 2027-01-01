@@ -18,12 +18,6 @@ pub use overhang::{WallBand, WallBands, WallChange, WallTransitions};
 #[allow(dead_code, unused_imports)]
 mod bead;
 #[allow(dead_code, unused_imports)]
-mod bridge;
-pub use bridge::{
-    BridgeAreas, BridgeBranch, BridgeCandidates, BridgeDirection, BridgeDraft, BridgeFit,
-    BridgeLines, BridgePath, BridgePaths, BridgeSurface, DirectionGuides,
-};
-#[allow(dead_code, unused_imports)]
 mod classic;
 pub use classic::{
     BandBoundary, GapAreas, GapBranch, GapPath, GapPaths, GapTrace, TopWallAreas, TopWallBranch,
@@ -33,11 +27,6 @@ pub use process::{
     BridgeSettings, ClassicSettings, LoopDirection, SurfaceSettings, TopOneWall, TopPattern, VerticalShell,
     WallResolution,
 };
-pub use skin::monotonic::{TopRaster, TopResidual, TopRowVisit, TopSweep};
-#[allow(dead_code, unused_imports)]
-mod connect;
-use connect::ConnectInfill;
-pub use connect::{ConnectedInfill, SparseContours, SparseWalk};
 mod commands;
 pub use commands::{Axes, Command, CommandStream, Curve, Notation};
 mod job;
@@ -91,6 +80,10 @@ pub mod seam;
 mod wall_starts;
 pub use overhang::WallBeads;
 pub use wall_starts::{WallStart, WallStarts};
+mod paths;
+pub use paths::{
+    BridgeLines, BridgePath, ConnectedInfill, InfillPaths, SkinRun, SolidPath, SolidPaths, Wall, WallPaths,
+};
 mod planning;
 pub mod procedures;
 pub use planning::{
@@ -101,16 +94,8 @@ mod transfer;
 pub use transfer::{
     HopSettings, HopStrategy, LiftKind, RetractionDecision, TransferBranch, WipeMove, WipeSettings,
 };
-#[allow(dead_code, unused_imports)]
-mod shell;
-#[allow(dead_code, unused_imports)]
-mod skin;
-pub use shell::{ShellBranch, ShellPartition};
 mod slices;
 pub use slices::Islands;
-#[allow(dead_code, unused_imports)]
-mod solid;
-pub use solid::{BandPaths, BridgeRims, SolidAreas, SolidBranch, SolidDraft, SolidPath, SolidPaths};
 mod stages;
 pub use geometry::{Point, Ring, Segment, area_mm2};
 use mesh::{LayerSpan, ObjectId, Plate, PlateObject, SliceSettings};
@@ -119,12 +104,8 @@ pub use pipeline::{
     StageStats,
 };
 use pipeline::{Artifact, Evaluation, Port, Result, Stage};
-pub use skin::FillAreas;
-use stages::{Cut, MakeLayers, Rectilinear, Source, Tops};
-pub use stages::{
-    Contour, Contours, Cuts, Direction, InfillPaths, LINE_WIDTH_UM, Perimeters, Regions, SkinRun,
-    Wall, WallPaths,
-};
+use stages::{Cut, MakeLayers, Source, Tops};
+pub use stages::{Contour, Contours, Cuts, LINE_WIDTH_UM, Perimeters, Regions};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
@@ -459,7 +440,7 @@ impl Stage for Assemble {
             }
             for paths in o.connected_infill.iter() {
                 if connected.insert(paths.fingerprint()) {
-                    bytes += ConnectInfill::bytes(paths);
+                    bytes += paths.bytes();
                 }
             }
             for order in o.order.iter() {
@@ -479,7 +460,7 @@ impl Stage for Assemble {
             }
             for w in o.walls.iter() {
                 if walls.insert(w.fingerprint()) {
-                    bytes += stages::path_bytes(w);
+                    bytes += w.bytes();
                 }
             }
             for f in o.external_bridges.iter().chain(o.internal_bridges.iter()) {
@@ -494,7 +475,7 @@ impl Stage for Assemble {
                 .chain(o.bottom_skin.iter())
             {
                 if infill.insert(f.fingerprint()) {
-                    bytes += Rectilinear::bytes(f);
+                    bytes += f.bytes();
                 }
             }
         }
@@ -588,24 +569,13 @@ pub struct Branch {
     pub interior: LayerPort<Regions>,
     pub top_mask: LayerPort<Regions>,
     pub bottom_mask: LayerPort<Regions>,
-    pub fill_areas: LayerPort<FillAreas>,
-    pub vertical_shell: Option<ShellBranch>,
-    pub surfaces: Option<LayerPort<FillAreas>>,
-    pub top_raster: Option<TopRaster>,
-    pub solids: SolidBranch,
-    pub bridges: Option<BridgeBranch>,
+    pub solid_paths: LayerPort<SolidPaths>,
     pub top_area: LayerPort<Regions>,
     pub bottom_area: LayerPort<Regions>,
     pub sparse_area: LayerPort<Regions>,
-    pub direction: LayerPort<Direction>,
-    pub exposed_tops: Option<LayerPort<Vec<Segment>>>,
     pub top_skin: LayerPort<InfillPaths>,
-    pub bottom_draft: Option<LayerPort<SolidDraft>>,
     pub bottom_skin: LayerPort<InfillPaths>,
     pub infill: LayerPort<InfillPaths>,
-    pub sparse_contours: Option<LayerPort<SparseContours>>,
-    /// Unfitted return contours, exposed only when a later fit is active.
-    pub sparse_walks: Option<LayerPort<SparseWalk>>,
     pub connected_infill: LayerPort<ConnectedInfill>,
     pub support: SupportBranch,
     /// The placement-independent baseline. PlacedPaths::order is the chosen order.

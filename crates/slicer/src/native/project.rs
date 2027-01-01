@@ -2,10 +2,10 @@
 //! Strokes in whole micrometres, sorted by what they are, as the rest of the plan reads them.
 use super::route::{Start, Strand, Strokes};
 use super::{Object, Surfaces, walls::Inside};
-use crate::stages::{Normalize, Wall};
+use crate::stages::Normalize;
 use crate::{
     BridgeLines, BridgePath, ConnectedInfill, Fill, GapPath, GapPaths, InfillPaths, LocalOrder,
-    LocalPath, Placement, Point, Regions, Segment, SkinRun, SolidPath, SolidPaths, WallBeads,
+    LocalPath, Placement, Point, Regions, Segment, SkinRun, SolidPath, SolidPaths, Wall, WallBeads,
     WallPaths, WallStart, WallStarts, geometry,
 };
 use clipper6::ExPolygons;
@@ -398,17 +398,16 @@ impl Stage for Project {
         Ok(out.finish())
     }
     fn bytes(out: &Projected) -> usize {
-        let segment = size_of::<Segment>();
-        let ring = |points: &Vec<Point>| points.capacity() * size_of::<Point>();
         size_of::<Projected>()
-            + crate::stages::path_bytes(&out.walls)
+            + out.walls.bytes()
             + out.starts.capacity() * size_of::<WallStart>()
             + out.beads.bytes()
             + out.gaps.bytes()
-            + (out.top.segments.capacity() + out.bottom.segments.capacity()) * segment
+            + out.top.bytes()
+            + out.bottom.bytes()
             + out.solids.bytes()
-            + out.sparse.chains.iter().map(ring).sum::<usize>()
-            + out.clips.segments.capacity() * segment
+            + out.sparse.bytes()
+            + out.clips.bytes()
             + out.internal.bytes()
             + out.external.bytes()
             + out.order.capacity() * size_of::<LocalPath>()
@@ -565,7 +564,7 @@ pub(crate) fn branch(
     let gap_paths = paths.select("Gap paths", |p| &p.gaps);
     let top_skin = paths.select("Top skin", |p| &p.top);
     let bottom_skin = paths.select("Bottom skin", |p| &p.bottom);
-    let solids = paths.select("Solid paths", |p| &p.solids);
+    let solid_paths = paths.select("Solid paths", |p| &p.solids);
     let sparse = paths.select("Sparse infill", |p| &p.sparse);
     let clips = paths.select("Sparse lines", |p| &p.clips);
     let internal = paths.select("Internal bridges", |p| &p.internal);
@@ -598,15 +597,6 @@ pub(crate) fn branch(
     let sparse_area = fill.select("Sparse area", |fill| &fill.sparse);
     let internal_area = fill.select("Bridges over infill", |fill| &fill.over_infill);
     let external_area = fill.select("Bridges over air", |fill| &fill.over_air);
-    let fill_areas = top_area.zip(&bottom_area).zip(&sparse_area).derive(
-        "Fill areas",
-        |(skins, sparse)| crate::FillAreas {
-            internal: None,
-            top: skins.0.clone(),
-            bottom: skins.1.clone(),
-            sparse: sparse.clone(),
-        },
-    );
     let perimeters = walls.zip(&interior).derive("Walls", |(walls, interior)| crate::Perimeters {
         last_pitch_um: 0,
         centres: Artifact::default(),
@@ -620,18 +610,17 @@ pub(crate) fn branch(
         limits: Artifact::default(),
         changed: true,
     });
-    let rim = interior.context("No bridge rims", |_, _| Regions::default());
     let features = walls
         .all()
         .zip(&gap_paths.all())
         .zip(&clips.all().zip(&sparse.all()))
-        .zip(&top_skin.all().zip(&bottom_skin.all()).zip(&solids.all()).zip(&internal.all().zip(&external.all())));
+        .zip(&top_skin.all().zip(&bottom_skin.all()).zip(&solid_paths.all()).zip(&internal.all().zip(&external.all())));
     let paths = features.zip(&order.all().zip(&starts.all().zip(&beads.all())));
     let within = perimeters.all().zip(&raw_interior.all());
     let masks = top_mask.all().zip(&bottom_mask.all());
     let shown = within
         .zip(&masks)
-        .zip(&fill_areas.all().zip(&source.footprint.all()))
+        .zip(&top_area.all().zip(&bottom_area.all()).zip(&sparse_area.all().zip(&source.footprint.all())))
         .zip(&internal_area.all().zip(&external_area.all()))
         .zip(&order.all().zip(&wall_starts.all()))
         .derive("Shown areas", |_| ());
@@ -664,44 +653,13 @@ pub(crate) fn branch(
         interior,
         top_mask,
         bottom_mask,
-        fill_areas,
-        vertical_shell: None,
-        surfaces: None,
-        top_raster: None,
-        solids: crate::SolidBranch {
-            rims: None,
-            rim,
-            areas: None,
-            sub_top: None,
-            narrow: None,
-            band_boundary: None,
-            band_interior: None,
-            bands: None,
-            draft: None,
-            paths: solids.clone(),
-            seamed: solids.clone(),
-            marked: solids,
-            detect_floating: planning.detect_narrow_internal_solid_infill
-                && planning.detect_floating_vertical_shell,
-        },
-        bridges: None,
+        solid_paths,
         top_area,
         bottom_area,
         sparse_area,
-        direction: source.regions.context("Direction", |_, id| {
-            if id.0.is_multiple_of(2) {
-                crate::Direction::Horizontal
-            } else {
-                crate::Direction::Vertical
-            }
-        }),
-        exposed_tops: None,
         top_skin,
-        bottom_draft: None,
         bottom_skin,
         infill: clips,
-        sparse_contours: None,
-        sparse_walks: None,
         connected_infill: sparse,
         support,
         order,

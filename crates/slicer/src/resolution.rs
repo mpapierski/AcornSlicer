@@ -3,7 +3,7 @@
 //! tolerance before offsetting and extracting medial axes.
 use crate::classic::WallArc;
 use crate::geometry::{cross, twice_area as area};
-use crate::{Point, Ring, Wall, WallPaths, WallResolution, stages::path_bytes};
+use crate::{Point, Ring, Wall, WallPaths, WallResolution};
 use pipeline::{Artifact, Result, Stage};
 
 /// Minimum length in µm for newly introduced wall subdivisions.
@@ -284,7 +284,7 @@ impl Stage for WallResolution {
         self.apply(input, None, |_, _| Vec::new())
     }
     fn bytes(out: &WallPaths) -> usize {
-        path_bytes(out)
+        out.bytes()
     }
 }
 
@@ -346,7 +346,7 @@ impl Stage for ClassicResolution {
         let extra = if out.curves.is_empty() {
             0
         } else {
-            path_bytes(&out.paths) + out.curves.capacity() * size_of::<WallCurve>()
+            out.paths.bytes() + out.curves.capacity() * size_of::<WallCurve>()
         };
         let ends = out.arc_ends.capacity() * size_of::<Vec<usize>>()
             + out
@@ -355,8 +355,8 @@ impl Stage for ClassicResolution {
                 .map(|v| v.capacity() * size_of::<usize>())
                 .sum::<usize>();
         size_of::<WallContours>()
-            + path_bytes(&out.retained)
-            + path_bytes(&out.seams)
+            + out.retained.bytes()
+            + out.seams.bytes()
             + extra
             + ends
     }

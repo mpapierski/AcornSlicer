@@ -1,6 +1,6 @@
 //! FDM motion planning. The local stage refers to immutable geometry by
 //! index. Place deposits, plan transfers, then expand the agreed XYZ routes.
-use crate::{InfillPaths, LayerId, PlatePaths, Point, WallPaths, WallStart};
+use crate::{InfillPaths, LayerId, PlatePaths, Point, Segment, WallPaths, WallStart};
 use mesh::ObjectId;
 use crate::native::Strand;
 use pipeline::{Artifact, Port, Result, Stage};
@@ -476,6 +476,12 @@ pub struct DepositPlan {
     pub extrusion_starts: Vec<usize>,
 }
 
+/// Whether the next row of a top surface is near enough to go there without a lift.
+fn short_link([p, q]: Segment, width: i64) -> bool {
+    let [x, y] = [0, 1].map(|i| i128::from(p[i]) - i128::from(q[i]));
+    width > 0 && p != q && x * x + y * y <= (3 * i128::from(width)).pow(2)
+}
+
 impl DepositPlan {
     /// Studio's VariableWidth.cpp groups complete loops, but gives each
     /// constant-width run of an open line its own ExtrusionPath. Preserve
@@ -530,7 +536,7 @@ impl DepositPlan {
             && z == w
             && b.to[2] == w
             && self.top_pass_before(i + 1).is_some_and(|start| start < i)
-            && crate::skin::monotonic::short_link([[x, y], [u, v]], a.width_um)
+            && short_link([[x, y], [u, v]], a.width_um)
     }
 
     pub(crate) fn loop_ending_at(&self, end: usize) -> Option<usize> {
@@ -914,4 +920,10 @@ mod tests {
         assert!(!plan.connects_top_rows(&gap));
     }
 
+    #[test]
+    fn rows_connect_up_to_three_widths_away() {
+        assert!(short_link([[0, 0], [756, 1008]], 420));
+        assert!(!short_link([[0, 0], [756, 1009]], 420));
+        assert!(!short_link([[0, 0], [0, 0]], 420));
+    }
 }

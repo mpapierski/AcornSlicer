@@ -7,7 +7,6 @@ use crate::{
     LayerPort, Regions, Segment, Wall, WallPaths,
     planning::LayerPaths,
     resolution::MIN_SPLIT,
-    stages::path_bytes,
     validation::islands::{
         collect,
         contact::{Stroke, contacts},
@@ -205,7 +204,7 @@ impl Stage for Split {
         })
     }
     fn bytes(out: &WallBands) -> usize {
-        let bytes = if out.splits > 0 { path_bytes(&out.walls) } else { 0 };
+        let bytes = if out.splits > 0 { out.walls.bytes() } else { 0 };
         size_of::<WallBands>() + bytes + out.limits.capacity() * size_of::<(Segment, WallBand)>()
     }
 }
