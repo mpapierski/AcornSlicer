@@ -46,13 +46,13 @@ mod exceptions;
 const CACHE_BYTES: usize = 3 << 30;
 
 /// Parts whose slices before and after an edit do not fit into the cache of the app together, so
-/// that it computes some results again to undo the edit. They need 408, 567 and 432 MiB of its 384,
-/// and the largest other part 301. A part that does not fit any more needs a smaller `Stage::bytes()`
+/// that it computes some results again to undo the edit. They need 396, 549 and 436 MiB of its 384,
+/// and the largest other part 296. A part that does not fit any more needs a smaller `Stage::bytes()`
 /// or a larger cache. This list is only for parts that were too large from the start.
 const TOO_LARGE: [&str; 3] = ["development-gear", "held-out-torture", "reserve-cap"];
 
 /// More uses of stages than the cache has room for. The thinnest layers give a tall part
-/// hundreds of thousands, while the largest one of the corpus has 23,000.
+/// hundreds of thousands, while the largest one of the corpus has 25,000.
 const TOO_MANY_RUNS: usize = 150_000;
 
 type Edit = (OptionKey, f32);
