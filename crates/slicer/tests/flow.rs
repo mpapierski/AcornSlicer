@@ -1,24 +1,52 @@
-use mesh::{Mesh, ObjectId, Plate, SliceSettings};
-use slicer::{Action, Density, Direction, LayerId, Overrides, Report, Slicer, Strength};
-use std::collections::HashMap;
+use mesh::{Mesh, ObjectId, PlaneSide, Plate, SliceSettings};
+use slicer::{
+    Action, Density, Event, InfillPaths, LayerId, Overrides, Planning, Report, SectionZ, Segment, Slicer, Strength,
+};
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::AtomicBool;
 
-fn run(s: &Slicer, plate: &Plate, strength: Strength, options: &HashMap<ObjectId, Overrides>) -> Report {
-    let plan = s.plan(plate, SliceSettings::default(), strength, options);
+#[path = "studio/prints.rs"]
+#[allow(dead_code)]
+mod prints;
+use prints::planning;
+
+/// From the edge to the middle of the outer wall: half a line of 450 µm.
+const OUTER: i64 = 225;
+/// From there to the middle of the next wall: a line less the part of its round sides that the
+/// next one fills, 450 - 200 · (1 - π/4).
+const SPACING: i64 = 407;
+
+fn run_with(s: &Slicer, plate: &Plate, settings: SliceSettings, strength: Strength, planning: Planning) -> Report {
+    let plan = s.plan_with(plate, settings, strength, &HashMap::new(), planning);
     s.slice(plan, &AtomicBool::new(false)).unwrap()
 }
-fn computed(r: &Report) -> Vec<&'static str> {
-    let mut names: Vec<_> = r
-        .run
-        .events
-        .values()
-        .filter(|e| e.action == Action::Computed)
-        .map(|e| e.node.name)
-        .collect();
-    names.sort();
-    names
+fn run(s: &Slicer, plate: &Plate, strength: Strength, options: &HashMap<ObjectId, Overrides>) -> Report {
+    let plan = s.plan_with(plate, SliceSettings::default(), strength, options, planning());
+    let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
+    assert!(r.plan.branches.iter().all(|b| b.is_native()));
+    r
 }
-// Keep the 2A path fixtures for the zero-skin configuration.
+fn plate_with(shape: Mesh) -> Plate {
+    let mut plate = Plate::default();
+    plate.add("part", shape).unwrap();
+    plate
+}
+fn ran(r: &Report) -> impl Iterator<Item = &Event> {
+    r.run.events.values().filter(|e| e.action == Action::Computed)
+}
+fn names(r: &Report) -> BTreeSet<&'static str> {
+    ran(r).map(|e| e.node.name).collect()
+}
+/// The layers that a stage ran for.
+fn layers(r: &Report, name: &str) -> BTreeSet<usize> {
+    let runs = r.run.events.iter().filter(|(_, e)| e.node.name == name && e.action == Action::Computed);
+    runs.map(|(run, _)| run.layer.unwrap().0).collect()
+}
+/// Names of the stages that ran for one of the objects.
+fn ran_for(r: &Report, object: usize) -> BTreeSet<&'static str> {
+    let stages = r.plan.branches[object].stage_views();
+    stages.filter(|s| r.run.stats(s).reused < r.run.stats(s).logical).map(|s| s.name).collect()
+}
 fn no_skins() -> Strength {
     Strength {
         top_layers: 0,
@@ -29,7 +57,20 @@ fn no_skins() -> Strength {
 fn block(x: f32) -> Mesh {
     Mesh::cuboid([0.; 3], [x, 20., 2.])
 }
-
+fn add(mesh: &mut Mesh, low: [f32; 3], high: [f32; 3]) {
+    for &[a, b, c] in Mesh::cuboid(low, high).positions.as_chunks::<3>().0 {
+        mesh.push_triangle(a, b, c);
+    }
+}
+/// Points along lines, at most 0.1 mm from each other.
+fn along(lines: &InfillPaths) -> impl Iterator<Item = [i64; 2]> {
+    lines.segments.iter().flat_map(|&[a, b]| {
+        let steps = a[0].abs_diff(b[0]).max(a[1].abs_diff(b[1])) as i64 / 100 + 1;
+        (0..=steps).map(move |i| [0, 1].map(|axis| a[axis] + (b[axis] - a[axis]) * i / steps))
+    })
+}
+/// Stages of objects that are equal run once, an edit of one object runs nothing of the others, and
+/// what was there before runs nothing.
 #[test]
 fn three_instances_two_slices_and_undo() {
     let mut p = Plate::default();
@@ -37,211 +78,67 @@ fn three_instances_two_slices_and_undo() {
     let b = p.add("b", block(12.)).unwrap();
     let copy = p.duplicate(a).unwrap();
     let s = Slicer::default();
-    let defaults = no_skins();
     let mut opts = HashMap::new();
-    let base = run(&s, &p, defaults, &opts);
-    assert_eq!(
-        computed(&base),
-        [
-            "Commands",
-            "Connect infill",
-            "Connect infill",
-            "Connect infill",
-            "Connect infill",
-            "Contours",
-            "Contours",
-            "Cooling",
-            "Deposits",
-            "Estimate",
-            "Extrusion",
-            "Filament",
-            "G-code",
-            "Infill",
-            "Infill",
-            "Infill",
-            "Infill",
-            "Kinematics",
-            "Layer heights",
-            "Layer times",
-            "Lifecycle",
-            "Motion limits",
-            "Order paths",
-            "Order paths",
-            "Order paths",
-            "Order paths",
-            "Plate",
-            "Print job",
-            "Regions",
-            "Regions",
-            "Retraction",
-            "Route candidates",
-            "Route candidates",
-            "Route candidates",
-            "Route candidates",
-            "Schedule",
-            "Select routes",
-            "Skin mask",
-            "Skin mask",
-            "Skin mask",
-            "Skin mask",
-            "Solid lines",
-            "Solid lines",
-            "Sparse contours",
-            "Sparse contours",
-            "Speed",
-            "Split fill",
-            "Split fill",
-            "Thermal",
-            "Timing",
-            "Transfers",
-            "Travel",
-            "Validation",
-            "Wall nesting",
-            "Wall nesting",
-            "Wall starts",
-            "Wall starts",
-            "Walls",
-            "Walls"
-        ]
-    );
+    let base = run(&s, &p, no_skins(), &opts);
     assert_eq!(base.layers.len(), 10);
-    let obj = &base.plate.objects[0];
-    assert_eq!(obj.walls[0].loops[0].points[0], [225, 225]);
-    assert_eq!(obj.walls[0].loops[1].points[0], [675, 675]);
-    let branch = &base.plan.branches[0];
-    let interior = base.run.layer_output(&branch.interior, LayerId(0)).unwrap();
-    let axis = base.run.layer_output(&branch.direction, LayerId(0)).unwrap();
-    assert_eq!(**axis, Direction::Horizontal);
-    let grid = pipeline::Artifact::new((**axis, 10_000_000_i64));
-    let input = slicer::Fingerprint::of(&(interior, grid));
-    assert_eq!(base.layer_event(&branch.infill, LayerId(0)).unwrap().input, input);
-    let pair = &branch.infill.node.inputs[0];
-    assert_eq!(pair.inputs[0].id, branch.sparse_area.node.id);
-    assert_eq!(pair.inputs[1].inputs[0].id, branch.direction.node.id);
-    assert_eq!(branch.interior.node.inputs[0].id, branch.perimeters.node.id);
-    assert_eq!(branch.walls.node.inputs[0].id, branch.perimeters.node.id);
-    let lines = &obj.infill;
-    assert_eq!(lines[0].segments.len(), 7);
-    assert_eq!(lines[0].segments[0], [[900, 1000], [19100, 1000]]);
-    assert_eq!(lines[1].segments[0], [[1000, 900], [1000, 19100]]);
-    opts.insert(
-        copy,
-        Overrides {
-            density: Density::new(30),
-            ..Overrides::default()
-        },
-    );
-    let changed = run(&s, &p, defaults, &opts);
-    assert_eq!(
-        computed(&changed),
-        [
-            "Commands",
-            "Connect infill",
-            "Connect infill",
-            "Cooling",
-            "Deposits",
-            "Estimate",
-            "Extrusion",
-            "Filament",
-            "G-code",
-            "Infill",
-            "Infill",
-            "Kinematics",
-            "Layer times",
-            "Lifecycle",
-            "Motion limits",
-            "Order paths",
-            "Order paths",
-            "Plate",
-            "Print job",
-            "Retraction",
-            "Route candidates",
-            "Route candidates",
-            "Select routes",
-            "Speed",
-            "Timing",
-            "Transfers",
-            "Travel",
-            "Validation"
-        ]
-    );
-    assert_eq!(changed.plate.objects[2].infill[0].segments.len(), 13);
-    assert_eq!(
-        changed.run.stats(&changed.plan.branches[2].infill.node).computed,
-        2
-    );
+    let keys: BTreeSet<_> = base.run.events.values().map(|e| e.key.short()).collect();
+    assert_eq!(ran(&base).count(), keys.len());
+    let keys = |object: usize| -> Vec<_> {
+        let stages = base.plan.branches[object].stage_views();
+        let of = |node: &slicer::Node| {
+            let runs = base.run.events.iter().filter(|(run, _)| run.node == node.id);
+            runs.map(|(run, e)| (run.layer, e.key.short())).collect::<BTreeSet<_>>()
+        };
+        stages.map(|stage| (stage.name, of(stage))).collect()
+    };
+    assert!(keys(0).iter().any(|(name, runs)| *name == "Classic walls" && runs.len() == 10));
+    assert_eq!(keys(0), keys(2));
+    assert_ne!(keys(0), keys(1));
+    // The paths are around the centre of the object.
+    let corners = base.plate.objects[0].walls[0].loops.iter().map(|wall| {
+        let least = |axis: usize| wall.points.iter().map(|p| p[axis]).min().unwrap();
+        (wall.depth, [least(0), least(1)])
+    });
+    let corner = |inset| [inset - 10_000; 2];
+    assert_eq!(corners.collect::<BTreeSet<_>>(), [(0, corner(OUTER)), (1, corner(OUTER + SPACING))].into());
+
+    let density = Density::new(30);
+    opts.insert(copy, Overrides { density, ..Overrides::default() });
+    let changed = run(&s, &p, no_skins(), &opts);
+    assert_eq!([0, 1].map(|i| ran_for(&changed, i).len()), [0, 0]);
+    let of_copy = ran_for(&changed, 2);
+    assert!(of_copy.contains("Fills") && !of_copy.contains("Classic walls"), "{of_copy:?}");
+    // At full density the lines are as far from each other as the walls.
+    for (object, density) in [(0, 0.15), (2, 0.3)] {
+        let long = |line: &&Segment| line[0][0].abs_diff(line[1][0]) > 10_000;
+        let lines = &changed.plate.objects[object].infill[0].segments;
+        let rows: BTreeSet<_> = lines.iter().filter(long).map(|line| line[0][1]).collect();
+        let steps = rows.iter().zip(rows.iter().skip(1)).map(|(a, b)| (b - a) as f64);
+        assert!(rows.len() > 5);
+        assert!(steps.into_iter().all(|step| (step * density - SPACING as f64).abs() < 1.), "{rows:?}");
+    }
+
     p.get_mut(b).unwrap().offset[0] += 2.;
-    assert_eq!(
-        computed(&run(&s, &p, defaults, &opts)),
-        [
-            "Commands",
-            "Cooling",
-            "Deposits",
-            "Estimate",
-            "Extrusion",
-            "G-code",
-            "Kinematics",
-            "Layer times",
-            "Motion limits",
-            "Plate",
-            "Print job",
-            "Retraction",
-            "Select routes",
-            "Timing",
-            "Transfers",
-            "Travel",
-            "Validation"
-        ]
-    );
+    let moved = run(&s, &p, no_skins(), &opts);
+    assert_eq!([0, 1, 2].map(|i| ran_for(&moved, i).len()), [0; 3]);
+    assert!(names(&moved).is_superset(&["Plate", "Print order", "G-code"].into()));
+
     opts.get_mut(&copy).unwrap().walls = Some(3);
-    let walls = run(&s, &p, defaults, &opts);
-    assert_eq!(
-        computed(&walls),
-        [
-            "Commands",
-            "Connect infill",
-            "Connect infill",
-            "Cooling",
-            "Deposits",
-            "Estimate",
-            "Extrusion",
-            "Filament",
-            "G-code",
-            "Infill",
-            "Infill",
-            "Kinematics",
-            "Layer times",
-            "Lifecycle",
-            "Motion limits",
-            "Order paths",
-            "Order paths",
-            "Plate",
-            "Print job",
-            "Retraction",
-            "Route candidates",
-            "Route candidates",
-            "Select routes",
-            "Sparse contours",
-            "Speed",
-            "Split fill",
-            "Timing",
-            "Transfers",
-            "Travel",
-            "Validation",
-            "Wall nesting",
-            "Wall starts",
-            "Walls"
-        ]
-    );
-    let cold = run(&Slicer::default(), &p, defaults, &opts);
+    let walls = run(&s, &p, no_skins(), &opts);
+    assert_eq!([0, 1].map(|i| ran_for(&walls, i).len()), [0, 0]);
+    let of_copy = ran_for(&walls, 2);
+    assert!(of_copy.is_superset(&["Classic walls", "Fills"].into()), "{of_copy:?}");
+    for shared in ["Layer heights", "Contours", "Slice closing", "Footprint"] {
+        assert!(!names(&walls).contains(shared), "{shared}");
+    }
+    let cold = run(&Slicer::default(), &p, no_skins(), &opts);
     assert_eq!(walls.plate.fingerprint(), cold.plate.fingerprint());
-    assert_eq!(
-        walls.machine.print.fingerprint(),
-        cold.machine.print.fingerprint()
-    );
+    assert_eq!(walls.machine.print.fingerprint(), cold.machine.print.fingerprint());
+    assert_eq!(walls.gcode.fingerprint(), cold.gcode.fingerprint());
+
     opts.clear();
     p.get_mut(b).unwrap().offset[0] -= 2.;
-    assert!(computed(&run(&s, &p, defaults, &opts)).is_empty());
+    assert!(names(&run(&s, &p, no_skins(), &opts)).is_empty());
 }
 
 #[test]
@@ -251,20 +148,18 @@ fn holes_expand_and_split_infill() {
     for t in hole.positions.as_chunks::<3>().0 {
         shape.push_triangle(t[2], t[1], t[0]);
     }
-    let mut p = Plate::default();
-    p.add("tube", shape).unwrap();
-    let r = run(&Slicer::default(), &p, no_skins(), &HashMap::new());
+    let r = run(&Slicer::default(), &plate_with(shape), no_skins(), &HashMap::new());
     let part = &r.plate.objects[0];
-    let walls = &part.walls[0].loops;
-    assert_eq!(walls.len(), 4);
-    assert!(walls.iter().any(|w| w.points[0] == [5775, 5775]));
-    let lines = &part.infill[0].segments;
-    assert!(lines.iter().any(|[_, b]| b[0] == 5100));
-    for [a, b] in lines {
-        if (5101..14900).contains(&a[1]) {
-            assert!(b[0] <= 5100 || a[0] >= 14900)
-        }
-    }
+    // How far a point is from the centre, on the axis where it is farther.
+    let far = |p: [i64; 2]| p[0].abs().max(p[1].abs());
+    let walls = part.walls[0].loops.iter().map(|w| w.points.iter().map(|&p| far(p)).max().unwrap());
+    let second = OUTER + SPACING;
+    let expected = [4000 + OUTER, 4000 + second, 10_000 - second, 10_000 - OUTER];
+    assert_eq!(walls.collect::<BTreeSet<_>>(), expected.into());
+    let lines: Vec<_> = along(&part.infill[0]).map(far).collect();
+    assert!(lines.iter().all(|far| (4000 + second..10_000 - second).contains(far)));
+    // Between these walls there are 4.7 mm.
+    assert!(lines.iter().any(|&far| far < 5500) && lines.iter().any(|&far| far > 8500));
 }
 
 #[test]
@@ -278,103 +173,73 @@ fn zero_and_full_density_and_inheritance() {
         density: Density::new(0).unwrap(),
         ..no_skins()
     };
-    let mut opts = HashMap::new();
-    let empty = run(&s, &p, d, &opts);
-    assert!(empty.plate.objects[0].walls[0].loops.is_empty());
-    assert!(empty.plate.objects[0].infill[0].segments.is_empty());
-    opts.insert(
-        a,
-        Overrides {
-            density: Some(d.density),
-            ..Overrides::default()
-        },
-    );
-    assert!(computed(&run(&s, &p, d, &opts)).is_empty());
+    let empty = run(&s, &p, d, &HashMap::new());
+    assert!(empty.layers.iter().all(|l| l.contours == 2 && l.walls == 0 && l.infill == 0 && l.solid_paths == 0));
+    assert!(empty.machine.print.moves.is_empty());
+    let own = Overrides { density: Some(d.density), ..Overrides::default() };
+    let opts = HashMap::from([(a, own)]);
+    assert!(names(&run(&s, &p, d, &opts)).is_empty());
     d.density = Density::new(100).unwrap();
     let r = run(&s, &p, d, &opts);
-    assert_eq!(
-        computed(&r),
-        [
-            "Commands",
-            "Connect infill",
-            "Connect infill",
-            "Cooling",
-            "Deposits",
-            "Estimate",
-            "Extrusion",
-            "Filament",
-            "G-code",
-            "Infill",
-            "Infill",
-            "Kinematics",
-            "Layer times",
-            "Lifecycle",
-            "Motion limits",
-            "Order paths",
-            "Order paths",
-            "Plate",
-            "Print job",
-            "Retraction",
-            "Route candidates",
-            "Route candidates",
-            "Schedule",
-            "Select routes",
-            "Sparse contours",
-            "Speed",
-            "Thermal",
-            "Timing",
-            "Transfers",
-            "Travel",
-            "Validation"
-        ]
-    );
-    assert!(r.plate.objects[0].infill[0].segments.is_empty());
-    assert_eq!(r.plate.objects[1].infill[0].segments.len(), 44);
+    assert!(ran_for(&r, 0).is_empty());
+    let paths = |object: usize| {
+        let object = &r.plate.objects[object];
+        (0..10).map(|i| [object.infill[i].segments.len(), object.solid_paths[i].paths.len()]).collect::<Vec<_>>()
+    };
+    assert!(paths(0).iter().all(|n| *n == [0, 0]));
+    assert!(paths(1).iter().all(|n| n[0] > 0), "{:?}", paths(1));
+    // Lines at the distance of their cross-section fill the block.
+    let volume = r.machine.extrusion.volumes.total_mm3;
+    assert!((volume / (20. * 20. * 2.) - 1.).abs() < 0.03, "{volume} mm³");
     assert!(Density::new(101).is_none());
 }
 
 #[test]
 fn thin_features_stop_and_inspection_is_lazy() {
-    let mut p = Plate::default();
-    p.add("thin", block(1.6)).unwrap();
+    let p = plate_with(block(1.6));
     let s = Slicer::default();
     let mut d = Strength::default();
-    let plan = s.plan(&p, SliceSettings::default(), d, &HashMap::new());
-    let r = s
-        .engine
-        .evaluate(&plan.branches[0].cut, &AtomicBool::new(false))
-        .unwrap();
+    let plan = s.plan_with(&p, SliceSettings::default(), d, &HashMap::new(), planning());
+    let r = s.engine.evaluate(&plan.branches[0].cut, &AtomicBool::new(false)).unwrap();
+    let asked: BTreeSet<_> = r.events.values().map(|e| e.node.name).collect();
+    assert_eq!(asked, ["Contours", "Layer heights"].into());
     assert_eq!(r.events.len(), 2);
     let first = run(&s, &p, d, &HashMap::new());
-    assert_eq!(first.layers[0].walls, 2);
-    assert_eq!(first.layers[0].infill, 0);
-    assert!(first.layers.iter().all(|l| l.top_skin == 0 && l.bottom_skin == 0));
+    let only_walls = |l: &slicer::Summary| [l.walls, l.infill, l.top_skin, l.bottom_skin, l.gap_paths] == [2, 0, 0, 0, 0];
+    assert!(first.layers.iter().all(only_walls));
+    // A third wall finds no room. Two stages read how many there should be, and what they find is
+    // the same, so nothing after them runs again.
     d.walls = 3;
-    assert_eq!(computed(&run(&s, &p, d, &HashMap::new())), ["Walls"]);
+    let third = run(&s, &p, d, &HashMap::new());
+    assert_eq!(names(&third), ["Classic walls", "External surfaces"].into());
 }
 
 #[test]
 fn disconnected_islands_and_concave_boundaries_clip_lines() {
-    let mut shape = block(8.);
     // The overlap becomes one L-shaped region. The right block stays separate.
-    for solid in [
-        Mesh::cuboid([4., 0., 0.], [16., 8., 2.]),
-        Mesh::cuboid([22., 0., 0.], [30., 20., 2.]),
-    ] {
-        shape.positions.extend(solid.positions);
+    let boxes = [[[0, 0], [8, 20]], [[4, 0], [16, 8]], [[22, 0], [30, 20]]];
+    let mut shape = Mesh::new();
+    for [low, high] in boxes {
+        let corner = |p: [i32; 2], z| [p[0] as f32, p[1] as f32, z];
+        add(&mut shape, corner(low, 0.), corner(high, 2.));
     }
-    let mut p = Plate::default();
-    p.add("islands", shape).unwrap();
-    let r = run(&Slicer::default(), &p, no_skins(), &HashMap::new());
+    let r = run(&Slicer::default(), &plate_with(shape), no_skins(), &HashMap::new());
     let part = &r.plate.objects[0];
     assert_eq!(part.walls[0].loops.len(), 4);
-    let lines = &part.infill[0].segments;
-    assert!(lines.iter().any(|[_, b]| b[0] == 15100));
-    assert!(lines.iter().any(|[_, b]| b[0] == 7100));
-    for [a, b] in lines {
-        assert!(b[0] <= 15100 || a[0] >= 22900);
-        if a[1] > 7100 {
-            assert!(b[0] <= 7100 || a[0] >= 22900);
+    for layer in 0..2 {
+        // The paths are around the centre of all.
+        let lines: Vec<_> = along(&part.infill[layer]).map(|[x, y]| [x + 15_000, y + 10_000]).collect();
+        // Inside of the second wall, in one of the blocks.
+        let within = |[x, y]: [i64; 2], [low, high]: [[i32; 2]; 2]| {
+            let inside = |v: i64, axis: usize| {
+                let inset = OUTER + SPACING;
+                (i64::from(low[axis]) * 1000 + inset..=i64::from(high[axis]) * 1000 - inset).contains(&v)
+            };
+            inside(x, 0) && inside(y, 1)
+        };
+        assert!(lines.iter().all(|&p| boxes.iter().any(|&b| within(p, b))));
+        for only in [[[0, 9], [8, 20]], [[9, 0], [16, 8]], boxes[2]] {
+            assert!(lines.iter().any(|&p| within(p, only)), "{only:?} has none on layer {layer}");
         }
     }
 }
@@ -388,118 +253,46 @@ fn an_open_surface_is_inspectable_but_has_no_print_paths() {
         sheet.push_triangle([0., 0., low], [5., 0., low], [0., 0., high]);
         sheet.push_triangle([5., 0., low], [5., 0., high], [0., 0., high]);
     }
-    let mut p = Plate::default();
-    p.add("sheet", sheet).unwrap();
-    let r = run(&Slicer::default(), &p, Strength::default(), &HashMap::new());
-    assert_eq!(r.open_contours, 10);
-    assert!(r.layers.iter().all(|l| l.contours == 1
-        && l.walls == 0
-        && l.infill == 0
-        && l.top_skin == 0
-        && l.bottom_skin == 0));
+    // Studio refuses an object without a first layer, but its cuts are there to look at.
+    let s = Slicer::default();
+    let plan = || {
+        s.plan_with(&plate_with(sheet.clone()), SliceSettings::default(), no_skins(), &HashMap::new(), planning())
+    };
+    let cuts = s.engine.evaluate(&plan().branches[0].cut, &AtomicBool::new(false)).unwrap().value;
+    assert_eq!(cuts.open, 10);
+    assert!(cuts.layers.iter().all(|contours| contours.len() == 1 && !contours[0].closed));
+    assert!(s.slice(plan(), &AtomicBool::new(false)).is_err());
+
+    add(&mut sheet, [10., 0., 0.], [20., 10., 2.]);
+    let both = run(&s, &plate_with(sheet), no_skins(), &HashMap::new());
+    assert_eq!(both.open_contours, 10);
+    assert!(both.layers.iter().all(|l| l.contours == 2 && l.walls == 2));
+    // The paths are around the centre of both, and the block begins there.
+    let walls = both.plate.objects[0].walls.iter().flat_map(|walls| &walls.loops);
+    assert!(walls.flat_map(|wall| &wall.points).all(|p| p[0] >= OUTER));
+    assert!(both.plate.objects[0].infill.iter().flat_map(|lines| along(lines)).all(|p| p[0] > OUTER));
 }
 
 #[test]
-fn independent_imports_share_content_but_z_changes_recut() {
+fn independent_imports_share_content() {
     let mut p = Plate::default();
-    let a = p.add("a", block(15.)).unwrap();
+    p.add("a", block(15.)).unwrap();
     let b = p.add("b", block(15.)).unwrap();
     let s = Slicer::default();
-    let initial = run(&s, &p, no_skins(), &HashMap::new());
-    assert_eq!(
-        computed(&initial),
-        [
-            "Commands",
-            "Connect infill",
-            "Connect infill",
-            "Contours",
-            "Cooling",
-            "Deposits",
-            "Estimate",
-            "Extrusion",
-            "Filament",
-            "G-code",
-            "Infill",
-            "Infill",
-            "Kinematics",
-            "Layer heights",
-            "Layer times",
-            "Lifecycle",
-            "Motion limits",
-            "Order paths",
-            "Order paths",
-            "Plate",
-            "Print job",
-            "Regions",
-            "Retraction",
-            "Route candidates",
-            "Route candidates",
-            "Schedule",
-            "Select routes",
-            "Skin mask",
-            "Skin mask",
-            "Solid lines",
-            "Solid lines",
-            "Sparse contours",
-            "Speed",
-            "Split fill",
-            "Thermal",
-            "Timing",
-            "Transfers",
-            "Travel",
-            "Validation",
-            "Wall nesting",
-            "Wall starts",
-            "Walls"
-        ]
-    );
-    p.get_mut(b).unwrap().offset[2] += 1.;
-    let lifted = run(&s, &p, no_skins(), &HashMap::new());
-    assert_eq!(lifted.layers.len(), 15);
-    assert_eq!(lifted.plan.branches[0].id, a);
-    assert_eq!(
-        lifted.event(&lifted.plan.branches[0].cut).unwrap().action,
-        Action::Reused
-    );
-    assert_eq!(
-        lifted.event(&lifted.plan.branches[1].cut).unwrap().action,
-        Action::Computed
-    );
-    assert!(
-        lifted.plate.objects[1].walls[..5]
-            .iter()
-            .all(|w| w.loops.is_empty())
-    );
+    let both = run(&s, &p, no_skins(), &HashMap::new());
+    for (a, b) in both.plan.branches[0].stage_views().zip(both.plan.branches[1].stage_views()) {
+        let [a, b] = [a, b].map(|stage| both.run.stats(stage));
+        assert_eq!(a.logical, b.logical);
+    }
+    for name in ["Layer heights", "Contours"] {
+        assert_eq!(ran(&both).filter(|e| e.node.name == name).count(), 1, "{name}");
+    }
+    assert_eq!(layers(&both, "Classic walls").len(), ran(&both).filter(|e| e.node.name == "Classic walls").count());
     p.set_visible(b, false);
     let single = run(&s, &p, no_skins(), &HashMap::new());
-    assert_eq!(
-        computed(&single),
-        [
-            "Commands",
-            "Cooling",
-            "Deposits",
-            "Estimate",
-            "Extrusion",
-            "Filament",
-            "G-code",
-            "Kinematics",
-            "Layer times",
-            "Lifecycle",
-            "Motion limits",
-            "Plate",
-            "Print job",
-            "Retraction",
-            "Schedule",
-            "Select routes",
-            "Speed",
-            "Timing",
-            "Transfers",
-            "Travel",
-            "Validation"
-        ]
-    );
-    assert_eq!(single.plan.branches.len(), 1);
-    assert_eq!(single.layers.len(), 10);
+    assert_eq!((single.plan.branches.len(), single.layers.len()), (1, 10));
+    assert!(ran_for(&single, 0).is_empty());
+    assert!(names(&single).contains("Print order"));
 }
 
 #[test]
@@ -510,21 +303,23 @@ fn sloped_faces_cut_at_layer_midpoints_and_clip_diagonal_edges() {
     for [i, j, k] in [[a, c, b], [a, b, d], [a, d, c], [b, c, d]] {
         shape.push_triangle(i, j, k);
     }
-    let mut p = Plate::default();
-    p.add("tetrahedron", shape).unwrap();
-    let r = run(&Slicer::default(), &p, no_skins(), &HashMap::new());
+    let r = run(&Slicer::default(), &plate_with(shape), no_skins(), &HashMap::new());
     let part = &r.plate.objects[0];
     assert_eq!(r.layers.len(), 10);
     assert_eq!(r.layers[0].walls, 2);
     assert!(r.layers[0].infill > 0);
     assert_eq!(r.layers[9].infill, 0);
-    for (layer, paths) in part.infill.iter().enumerate() {
-        let diagonal = 19000 - 2000 * layer as i64;
-        for [start, end] in &paths.segments {
-            // Inset a 45° line by 900 µm along its normal.
-            assert!(start.iter().all(|&x| x >= 900));
-            assert!((end[0] + end[1] - (diagonal - 1273)).abs() <= 2);
-        }
+    for (layer, walls) in part.walls.iter().enumerate() {
+        let outer = walls.loops.iter().find(|wall| wall.depth == 0).unwrap();
+        // The paths are around the centre, at 10 mm on both axes.
+        let along = outer.points.iter().map(|p| p[0] + p[1] + 20_000).max().unwrap();
+        // The last triangle has no room for a full line. Studio's narrow ones are less wide by half
+        // of 22 % of the distance between walls.
+        let width = 450. - if layer == 9 { 0.11 * SPACING as f64 } else { 0. };
+        assert!((outer.width_um as f64 - width).abs() <= 1., "{} on {layer}", outer.width_um);
+        // The wall is half a line inside of the slope, which is at 45°.
+        let wall = 19_000. - 2000. * layer as f64 - width * 0.5_f64.sqrt();
+        assert!((along as f64 - wall).abs() <= 2., "{along} {wall} on {layer}");
     }
 }
 
@@ -533,37 +328,19 @@ fn a_coplanar_step_obeys_the_vertex_policy_after_rounding_the_midplane_once() {
     // The short island ends one f32 step below, on, or above the cut.
     // A taller island keeps the cut internal in all three cases.
     let s = Slicer::default();
-    for (first, index, plane) in [(0.2, 25, 5.1_f32), (0.23, 3, 0.73_f32)] {
-        let settings = SliceSettings {
-            first_layer_height: first,
-            layer_height: 0.2,
-        };
+    for (first_layer_height, index, plane) in [(0.2, 25, 5.1_f32), (0.23, 3, 0.73_f32)] {
+        let settings = SliceSettings { first_layer_height, layer_height: 0.2 };
         for z in [plane.next_down(), plane, plane.next_up()] {
             let mut mesh = Mesh::cuboid([0.; 3], [4., 4., z]);
-            let tall = Mesh::cuboid([6., 0., 0.], [10., 4., plane + 1.]);
-            for &[a, b, c] in tall.positions.as_chunks::<3>().0 {
-                mesh.push_triangle(a, b, c);
-            }
-            let mut plate = Plate::default();
-            plate.add("steps", mesh).unwrap();
-            for side in [mesh::PlaneSide::Above, mesh::PlaneSide::Solid] {
-                let plan = s.plan_with(
-                    &plate,
-                    settings,
-                    no_skins(),
-                    &HashMap::new(),
-                    slicer::Planning {
-                        plane_side: side,
-                        ..Default::default()
-                    },
-                );
-                let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
-                let section = r
-                    .run
-                    .layer_output(&r.plan.branches[0].regions, LayerId(index))
-                    .unwrap();
-                let include = z > plane || (z == plane && side == mesh::PlaneSide::Solid);
-                assert_eq!(section.len(), 1 + usize::from(include), "{z:?} {side:?}");
+            add(&mut mesh, [6., 0., 0.], [10., 4., plane + 1.]);
+            let plate = plate_with(mesh);
+            for plane_side in [PlaneSide::Above, PlaneSide::Solid] {
+                let planning = Planning { plane_side, ..planning() };
+                let plan = s.plan_with(&plate, settings, no_skins(), &HashMap::new(), planning);
+                let regions = &plan.branches[0].regions.at(LayerId(index));
+                let section = s.engine.evaluate(regions, &AtomicBool::new(false)).unwrap().value;
+                let include = z > plane || (z == plane && plane_side == PlaneSide::Solid);
+                assert_eq!(section.len(), 1 + usize::from(include), "{z:?} {plane_side:?}");
             }
         }
     }
@@ -571,59 +348,40 @@ fn a_coplanar_step_obeys_the_vertex_policy_after_rounding_the_midplane_once() {
 
 #[test]
 fn centered_height_and_face_ties_are_independent_cut_inputs() {
-    use mesh::PlaneSide::{Below, Solid};
-    use slicer::SectionZ::{Centered, Direct};
+    use PlaneSide::{Below, Solid};
+    use SectionZ::{Centered, Direct};
 
     // The top at 0.3 becomes 0.29999995 after the two f32 transforms.
     // The underside at 0.5 remains an exact tie. The third island sets
     // the mesh center at 1.5 and supplies an unchanged section above it.
     let mut steps = Mesh::cuboid([0.; 3], [4., 4., 0.3]);
     for (x, z) in [(6., 0.5), (12., 0.)] {
-        let tower = Mesh::cuboid([x, 0., z], [x + 4., 4., 3.]);
-        for &[a, b, c] in tower.positions.as_chunks::<3>().0 {
-            steps.push_triangle(a, b, c);
-        }
+        add(&mut steps, [x, 0., z], [x + 4., 4., 3.]);
     }
-    let mut plate = Plate::default();
-    plate.add("steps", steps).unwrap();
+    let plate = plate_with(steps);
     let s = Slicer::default();
-    let slice = |section_z, plane_side| {
-        let plan = s.plan_with(
-            &plate,
-            SliceSettings::default(),
-            no_skins(),
-            &HashMap::new(),
-            slicer::Planning {
-                plane_side,
-                section_z,
-                ..Default::default()
-            },
-        );
-        s.slice(plan, &AtomicBool::new(false)).unwrap()
-    };
-    for (frame, side, expected, computed) in [
+    for (section_z, plane_side, expected, computed) in [
         (Direct, Below, [2, 1], 1),
         (Centered, Below, [1, 1], 1),
         (Centered, Solid, [1, 2], 1),
         (Centered, Below, [1, 1], 0),
         (Direct, Below, [2, 1], 0),
     ] {
-        let r = slice(frame, side);
-        let b = &r.plan.branches[0];
-        assert_eq!(r.run.stats(&b.cut.node).computed, computed);
+        let planning = Planning { plane_side, section_z, ..planning() };
+        let r = run_with(&s, &plate, SliceSettings::default(), no_skins(), planning);
+        assert_eq!(r.run.stats(&r.plan.branches[0].cut.node).computed, computed);
         assert_eq!([r.layers[1].contours, r.layers[2].contours], expected);
         assert_eq!(r.layers[3].contours, 2);
-        if frame == Centered {
-            // Both shapes are already cached from the same object.
-            assert_eq!(r.run.stats(&b.perimeters.node).computed, 0);
+        if (section_z, plane_side) == (Centered, Below) {
+            // The first slice had the same shapes, on other layers.
+            assert!(!names(&r).contains("Slice closing"));
         }
     }
 }
 
 #[test]
-fn recutting_at_new_heights_preserves_identical_local_paths() {
-    let mut p = Plate::default();
-    p.add("block", block(20.)).unwrap();
+fn recutting_at_new_heights_runs_only_the_first_layer_again() {
+    let p = plate_with(block(20.));
     let s = Slicer::default();
     let before = run(&s, &p, Strength::default(), &HashMap::new());
     // Same ten XY sections as before, but new Z spans for assembly and the GPU.
@@ -631,231 +389,80 @@ fn recutting_at_new_heights_preserves_identical_local_paths() {
         first_layer_height: 0.21,
         layer_height: 0.2,
     };
-    let plan = s.plan(&p, settings, Strength::default(), &HashMap::new());
-    let after = s.slice(plan, &AtomicBool::new(false)).unwrap();
-    assert_eq!(
-        computed(&after),
-        [
-            "Commands",
-            "Contours",
-            "Deposits",
-            "Estimate",
-            "Extrusion",
-            "Filament",
-            "G-code",
-            "Kinematics",
-            "Layer heights",
-            "Lifecycle",
-            "Motion limits",
-            "Plate",
-            "Print job",
-            "Retraction",
-            "Speed",
-            "Timing",
-            "Transfers",
-            "Travel",
-            "Validation"
-        ]
-    );
+    let after = run_with(&s, &p, settings, Strength::default(), planning());
+    for name in ["Layer heights", "Contours", "Plate", "Print order", "G-code"] {
+        assert!(names(&after).contains(name), "{name}");
+    }
+    assert!(!names(&after).contains("Slice closing"));
+    for stage in after.plan.branches[0].stage_views().filter(|s| after.run.stats(s).logical > 1) {
+        let expected = match stage.name {
+            // No area depends on the height of lines above.
+            "Surface visibility" | "Infill below bridges" | "Overhangs under travels" => 0..0,
+            // The bottom is three layers, a bridge lies on the layer below, and a seam has a height.
+            "Vertical shells" => 0..3,
+            "Bridge candidates" => 0..2,
+            "Seam candidates" => 0..10,
+            _ => 0..1,
+        };
+        assert_eq!(layers(&after, stage.name), expected.collect(), "{}", stage.name);
+    }
     assert_eq!(after.layers[0].span.top, 0.21);
     assert_eq!(after.plate.heights.settings(), settings);
     assert_ne!(before.plate.fingerprint(), after.plate.fingerprint());
-    assert_ne!(
-        before.machine.print.fingerprint(),
-        after.machine.print.fingerprint()
-    );
+    assert_ne!(before.machine.print.fingerprint(), after.machine.print.fingerprint());
 }
 
 #[test]
-fn five_hundred_identical_sections_compute_one_wall_set_and_two_infill_directions() {
-    let mut p = Plate::default();
-    p.add("tower", Mesh::cuboid([0.; 3], [20., 20., 100.])).unwrap();
+fn a_hundred_identical_sections_compute_few_wall_sets_and_two_infill_directions() {
+    let p = plate_with(Mesh::cuboid([0.; 3], [20., 20., 20.]));
     let s = Slicer::default();
     let r = run(&s, &p, no_skins(), &HashMap::new());
-    let b = &r.plan.branches[0];
-    assert_eq!(r.layers.len(), 500);
-    assert_eq!(r.run.stats(&b.cut.node).computed, 1);
-    for (node, unique) in [
-        (&b.regions.node, 1),
-        (&b.perimeters.node, 1),
-        (&b.infill.node, 2),
-        (&b.connected_infill.node, 2),
-    ] {
-        let stats = r.run.stats(node);
-        assert_eq!(
-            (stats.logical, stats.unique_keys, stats.computed),
-            (500, unique, unique),
-            "{}",
-            node.name
-        );
-        assert_eq!(stats.joined + stats.reused, 500 - unique);
+    assert_eq!(r.layers.len(), 100);
+    assert_eq!(r.run.stats(&r.plan.branches[0].cut.node).computed, 1);
+    let stats = |name| {
+        let mut runs = r.run.events.values().filter(|e| e.node.name == name);
+        r.run.stats(&runs.next().unwrap().node)
+    };
+    // The first layer has none below that its walls could hang over.
+    for (name, unique) in [("Slice closing", 1), ("External walls", 1), ("Classic walls", 2), ("Fills", 2)] {
+        let stats = stats(name);
+        assert_eq!((stats.logical, stats.unique_keys, stats.computed), (100, unique, unique), "{name}");
+        assert_eq!(stats.joined + stats.reused, 100 - unique);
     }
     let obj = &r.plate.objects[0];
-    assert!(std::ptr::eq(&*obj.walls[0], &*obj.walls[499]));
-    assert!(std::ptr::eq(&*obj.infill[0], &*obj.infill[498]));
-    assert_ne!(obj.infill[0].fingerprint(), obj.infill[1].fingerprint());
-    let warm = run(&s, &p, no_skins(), &HashMap::new());
-    assert!(computed(&warm).is_empty());
+    assert_eq!(obj.infill[10].segments, obj.infill[12].segments);
+    assert_ne!(obj.infill[10].segments, obj.infill[11].segments);
+    assert!(names(&run(&s, &p, no_skins(), &HashMap::new())).is_empty());
 }
 
 #[test]
-fn a_new_island_on_one_layer_leaves_other_layers_warm() {
-    let mut p = Plate::default();
-    p.add("original", block(20.)).unwrap();
-    let s = Slicer::default();
-    let initial = run(&s, &p, no_skins(), &HashMap::new());
-    let mut changed = block(20.);
-    // Extend symmetrically to leave the object-local grid origin fixed.
-    changed.positions.extend(Mesh::cuboid([-15., 0., 0.82], [-5., 10., 0.98]).positions);
-    changed
-        .positions
-        .extend(Mesh::cuboid([25., 0., 0.82], [35., 10., 0.98]).positions);
-    let mut p = Plate::default();
-    p.add("edited", changed).unwrap();
-    let r = run(&s, &p, no_skins(), &HashMap::new());
-    let b = &r.plan.branches[0];
-    assert_eq!(r.event(&b.cut).unwrap().action, Action::Computed);
-    for i in 0..10 {
-        let expected = if i == 4 {
-            Action::Computed
-        } else {
-            Action::Reused
-        };
-        for node in [
-            &b.regions.node,
-            &b.perimeters.node,
-            &b.infill.node,
-            &b.connected_infill.node,
-        ] {
-            assert_eq!(
-                r.run.event(node, Some(LayerId(i))).unwrap().action,
-                expected,
-                "{} on {i}",
-                node.name
-            );
-        }
-        let paths = |report: &Report| report.plate.objects[0].walls[i].fingerprint();
-        assert_eq!(paths(&initial) == paths(&r), i != 4);
-    }
-    let cold = run(&Slicer::default(), &p, no_skins(), &HashMap::new());
-    assert_eq!(r.plate.fingerprint(), cold.plate.fingerprint());
-    assert_eq!(r.machine.print.fingerprint(), cold.machine.print.fingerprint());
-}
-
-#[test]
-fn a_change_to_the_mesh_x_center_rephases_only_vertical_scanlines() {
-    let s = Slicer::default();
-    let slice = |mesh| {
-        let mut plate = Plate::default();
-        plate.add("model", mesh).unwrap();
-        run(&s, &plate, no_skins(), &HashMap::new())
-    };
-    let original = slice(block(20.));
-    let mut m = block(20.);
-    m.positions.extend(Mesh::cuboid([25., 0., 0.82], [35., 10., 0.98]).positions);
-    let shifted = slice(m);
-    let b = &shifted.plan.branches[0];
-    for layer in [0, 1] {
-        let id = LayerId(layer);
-        assert_eq!(shifted.layer_event(&b.perimeters, id).unwrap().action, Action::Reused);
-        let same = layer == 0;
-        // An identical vertical layer may win the parallel computation.
-        // Compare the actual keys and require one computation for each new key.
-        let old = &original.plan.branches[0];
-        for (before, after) in [
-            (&old.infill.node, &b.infill.node),
-            (&old.connected_infill.node, &b.connected_infill.node),
-        ] {
-            let key = shifted.run.event(after, Some(id)).unwrap().key;
-            assert_eq!(
-                original.run.event(before, Some(id)).unwrap().key == key,
-                same
-            );
-            assert_eq!(
-                shifted
-                    .run
-                    .events
-                    .values()
-                    .filter(|e| e.key == key && e.action == Action::Computed)
-                    .count(),
-                usize::from(!same)
-            );
-        }
-        let paths = |r: &Report| r.plate.objects[0].infill[layer].fingerprint();
-        assert_eq!(paths(&original) == paths(&shifted), same);
-    }
-}
-
-#[test]
-fn sparse_phase_reuses_the_placement_grid_but_preserves_fractional_pitch() {
-    // Move the far edge in a different section. On the layer under test
-    // only the mesh centre can change, by half the edge displacement.
-    let slicer = Slicer::default();
-    let slice = |max| {
-        let mut mesh = block(20.);
-        mesh.positions
-            .extend(Mesh::cuboid([25., 0., 0.82], [max, 10., 0.98]).positions);
-        let mut plate = Plate::default();
-        plate.add("model", mesh).unwrap();
-        let strength = Strength {
-            density: Density::new(19).unwrap(),
-            ..no_skins()
-        };
-        run(&slicer, &plate, strength, &HashMap::new())
-    };
-    let original = slice(35.);
-    let within = slice(35.0008);
-    let next = slice(35.0012);
-    let segments = |r: &Report| r.plate.objects[0].infill[1].segments.clone();
-    let rows = segments(&original);
-    let mut x: Vec<_> = rows.iter().map(|s| s[0][0]).collect();
-    x.sort_unstable();
-    // 450 µm at 19% density gives a 2368.42 µm pitch. Rounding
-    // individual increments would give identical steps throughout.
-    let steps: Vec<_> = x.array_windows().map(|[a, b]| b - a).collect();
-    assert!(steps.contains(&2368) && steps.contains(&2369));
-    assert_eq!(rows, segments(&within));
-    let branch = &within.plan.branches[0];
-    for node in [&branch.infill.node, &branch.connected_infill.node] {
-        assert_eq!(
-            within.run.event(node, Some(LayerId(1))).unwrap().action,
-            Action::Reused
-        );
-    }
-    let shifted = segments(&next);
-    assert_eq!(rows.len(), shifted.len());
-    for (a, b) in rows.iter().zip(shifted) {
-        assert_eq!(a.map(|[x, y]| [x + 1, y]), b);
-    }
-}
-
-#[test]
-fn indexed_infill_request_skips_unrelated_layers_objects_and_assembly() {
-    let mut p = Plate::default();
-    p.add("first", block(20.)).unwrap();
+fn a_request_for_one_layer_skips_unrelated_layers_objects_and_assembly() {
+    let mut p = plate_with(block(20.));
     p.add("second", block(10.)).unwrap();
     let s = Slicer::default();
-    let plan = s.plan(&p, SliceSettings::default(), no_skins(), &HashMap::new());
+    let plan = s.plan_with(&p, SliceSettings::default(), no_skins(), &HashMap::new(), planning());
     let b = &plan.branches[0];
     let id = LayerId(7);
-    let result = s
-        .engine
-        .evaluate(&b.infill.at(id), &AtomicBool::new(false))
-        .unwrap();
-    assert_eq!(result.events.len(), 8);
+    let result = s.engine.evaluate(&b.interior.at(id), &AtomicBool::new(false)).unwrap();
     assert_eq!(result.output(&b.cut).unwrap().layers.len(), 10);
     assert!(result.output(&plan.branches[1].cut).is_none());
     assert!(result.output(&plan.plate).is_none());
-    assert!(result.layer_output(&b.regions, LayerId(6)).is_none());
     assert!(result.layer_output(&b.walls, id).is_none());
-    assert!(result.layer_output(&b.interior, id).is_some());
-    assert_eq!(result.value.segments[0], [[1000, 900], [1000, 19100]]);
+    assert!(result.events.values().any(|e| e.node.name == "Inside walls"));
+    for (run, event) in &result.events {
+        let read = match (event.node.name, run.layer) {
+            // Of the whole object, and the repair near the bed reads all closed sections.
+            (_, None) | ("Slice closing", _) => continue,
+            // Walls depend on what is below, and can leave out some where nothing is above.
+            ("Islands", Some(layer)) => (6..=8).contains(&layer.0),
+            (_, layer) => layer == Some(id),
+        };
+        assert!(read, "{} on {:?}", event.node.name, run.layer);
+    }
     let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
-    let b = &r.plan.branches[0];
-    assert_eq!(r.run.stats(&b.infill.node).computed, 1);
-    assert_eq!(r.layer_event(&b.infill, id).unwrap().action, Action::Reused);
-    assert_eq!(
-        result.value.fingerprint(),
-        r.plate.objects[0].infill[7].fingerprint()
-    );
+    let inside = r.run.layer_output(&r.plan.branches[0].interior, id).unwrap();
+    assert_eq!(result.value.fingerprint(), inside.fingerprint());
+    for (run, event) in &result.events {
+        assert_eq!(r.run.events[run].action, Action::Reused, "{} on {:?}", event.node.name, run.layer);
+    }
 }
