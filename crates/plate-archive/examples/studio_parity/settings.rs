@@ -12,8 +12,9 @@
 //! Anything else fails, also one refusal less, a print that Studio refuses, a preset that we do not
 //! offer, an option or an imported setting without an edit, and an edit that changes nothing in
 //! Studio's listings. So does a setting of Studio that the import neither reads nor names, unless
-//! `unread.txt` says why it prints the same, and a plate that Studio does not print one object after
-//! another, since the head or the rods could hit one, if our check finds nothing.
+//! `unread.txt` says why it prints the same, and a plate whose objects Studio would not print one
+//! after another, since the head or the rods could hit one, if our check says something else. The same
+//! goes for one that only our check finds.
 //!
 //! An edit can also start from a process of another vendor that Studio comes with, or from ours.
 //! Studio then has its own defaults for everything that the process leaves open.
@@ -170,11 +171,14 @@ const EXPORTED: &str = "exported";
 /// Before what the reference program says when it ends with an error of its own or Studio's.
 const PROGRAM: &str = "studio-oracle: ";
 const UNREADABLE: &str = "the configuration block";
-/// What Studio says of objects that it does not print one after another, since the head or the rods
-/// could hit one.
-const COLLISIONS: [&str; 2] = ["is too close to others", "is too tall"];
-/// Before what Studio says of such a plate if our check finds nothing.
-const MISSED: &str = "our check finds no collision, unlike ";
+/// A part of what Studio says, and whether a warning of ours says the same.
+type Collision = (&'static str, fn(WarningKind) -> bool);
+/// Why Studio does not print objects one after another.
+const COLLISIONS: [Collision; 3] = [
+    ("is too close to others", |kind| matches!(kind, WarningKind::Toolhead { .. })),
+    ("is too tall", |kind| matches!(kind, WarningKind::Gantry { .. })),
+    ("is too close to exclusion area", |kind| kind == WarningKind::ExcludedArea),
+];
 
 /// The settings of a material that go before those of the printer.
 const OVERRIDES: [&str; 17] = [
@@ -795,8 +799,6 @@ struct Outcome {
     changed: bool,
     /// That of Studio's listing.
     digest: Option<String>,
-    /// Whether our check says that the head or the rods could hit a finished object.
-    collides: bool,
 }
 
 impl Outcome {
@@ -805,10 +807,13 @@ impl Outcome {
     }
 }
 
-/// Whether our check says that the head or the rods could hit a finished object.
-fn collides(report: &Report) -> bool {
-    let warnings = &report.machine.validation.warnings;
-    warnings.iter().any(|w| matches!(w.kind, WarningKind::Toolhead { .. } | WarningKind::Gantry { .. }))
+/// Whether our check finds the same reasons as Studio, which are none for a plate that it prints.
+/// Another check of ours warns of moves on an area that the head has to keep out of.
+fn agrees(report: &Report, studio: &str) -> bool {
+    COLLISIONS.iter().all(|(text, is)| {
+        let mut ours = report.machine.validation.warnings.iter().filter(|w| is(w.kind));
+        ours.clone().any(|w| w.first_move.is_some()) || studio.contains(text) == ours.next().is_some()
+    })
 }
 
 /// Studio's listings without an edit, by the name of the settings, the presets and the bed.
@@ -1020,12 +1025,14 @@ impl Sweep<'_> {
         let cancel = AtomicBool::new(false);
         let Preview { report, file } =
             slice_preview(&Slicer::default(), registry, job, &plate, None, &locals, &cancel)?;
-        let collides = collides(&report);
         let refusals = &report.gcode.diagnostics;
         if !refusals.is_empty() {
-            return Ok(Outcome { collides, ..Outcome::problem(format!("{REFUSED}{}", refusals.join(" · "))) });
+            return Ok(Outcome::problem(format!("{REFUSED}{}", refusals.join(" · "))));
         }
         let mut problems = Vec::new();
+        if !agrees(&report, "") {
+            problems.push("only our check says that the head or the rods could hit something".into());
+        }
         if report.plan.studio.is_none() {
             problems.push("not Studio's order".into());
         }
@@ -1060,25 +1067,30 @@ impl Sweep<'_> {
             }
             Err(reason) => reason,
         };
-        Ok(Outcome { problems, export: Some(export), collides, ..Default::default() })
+        Ok(Outcome { problems, export: Some(export), ..Default::default() })
     }
 
-    /// A plate that Studio does not print. Our check has to find it, too, if the head or the rods
-    /// could hit a finished object. The check does not need a listing of Studio.
+    /// A plate that Studio does not print. Our check has to say the same if that is because its objects
+    /// could not be printed one after another. The check does not need a listing of Studio.
     fn unprintable(&self, registry: &Registry, v: &Variation, bed: &Bed, why: String) -> Result<Outcome> {
-        if !(why.starts_with(UNPRINTABLE) && COLLISIONS.iter().any(|text| why.contains(text))) {
+        let job = v.job(registry)?;
+        let resolved = registry.resolve(&job)?;
+        let by_object = resolved.options.planning.sequence == Sequence::ByObject && bed.parts.len() > 1;
+        let collision = COLLISIONS.iter().any(|(text, _)| why.contains(text));
+        if !(by_object && collision && why.starts_with(UNPRINTABLE)) {
             return Ok(Outcome::problem(why));
         }
-        let job = v.job(registry)?;
-        let plate = bed.plate(&registry.resolve(&job)?)?;
+        let plate = bed.plate(&resolved)?;
         let cancel = AtomicBool::new(false);
         let slicer = Slicer::default();
         let Preview { report, .. } =
             slice_preview(&slicer, registry, &job, &plate, None, &HashMap::new(), &cancel)?;
-        Ok(match collides(&report) {
-            true => Outcome { collides: true, ..Outcome::problem(why) },
-            false => Outcome::problem(format!("{MISSED}{why}")),
-        })
+        Ok(Outcome::problem(if agrees(&report, &why) {
+            why
+        } else {
+            let ours = report.machine.validation.warnings.iter().map(|w| w.kind).collect::<Vec<_>>();
+            format!("our check says {ours:?}, unlike {why}")
+        }))
     }
 
     /// Studio's listing, and whether an edit changes the executable part of it.
@@ -1263,11 +1275,6 @@ impl Sweep<'_> {
             "{equal} of {compared} settings equal Bambu Studio byte for byte in {} prints; our checks refuse {refused}",
             results.len()
         );
-        // Studio's rule for the head and the rods allows more than ours.
-        let blocked = results.values().filter(|o| o.collides && !unprintable(o)).count();
-        if blocked > 0 {
-            println!("Our check of the head and the rods blocks {blocked} prints that Bambu Studio makes");
-        }
         let mut reasons = BTreeMap::<_, usize>::new();
         for problem in results.values().flat_map(|o| &o.problems).filter(|p| p.starts_with(UNPRINTABLE)) {
             *reasons.entry(&problem[UNPRINTABLE.len()..]).or_default() += 1;
