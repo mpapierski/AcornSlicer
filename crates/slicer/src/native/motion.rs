@@ -16,7 +16,7 @@ use crate::{
 };
 use mesh::ObjectId;
 use pipeline::{
-    Artifact, Boundary, LayerId, LayerPort, LayerStack, Port, Result, Stage, Window,
+    Artifact, LayerId, LayerPort, LayerStack, Port, Result, Stage, Window,
 };
 use std::f64::consts::TAU;
 use studio::extrusion::{Collection, Path};
@@ -62,7 +62,7 @@ pub(super) fn overhangs(
     if !lifts || hop.strategy != HopStrategy::Auto {
         return None;
     }
-    let near = islands.window(-1..=0, Boundary::Empty).expect("fixed window");
+    let near = islands.window(-1..=0).expect("fixed window");
     let overhangs = near.map(FindOverhangs { width_um: planning.widths.base_um });
     // The lift and the retraction decide whether the stage is there.
     reads.bind(&overhangs.node, [OptionKey::LineWidth, OptionKey::HopHeight, OptionKey::RetractDistance]);

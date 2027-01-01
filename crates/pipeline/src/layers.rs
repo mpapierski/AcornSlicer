@@ -83,54 +83,34 @@ impl<T> Hash for LayerStack<T> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
-pub enum Boundary {
-    /// Preserve the slot for each missing neighbour as None.
-    Empty,
-    /// Fail if any requested neighbour is beyond the schedule.
-    RequireFull,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WindowSpec {
     first: i32,
     last: i32,
-    pub boundary: Boundary,
 }
 impl WindowSpec {
-    pub fn new(offsets: RangeInclusive<i32>, boundary: Boundary) -> Result<Self> {
+    pub fn new(offsets: RangeInclusive<i32>) -> Result<Self> {
         if offsets.is_empty() {
             return Err("Reversed layer window".into());
         }
         let (first, last) = offsets.into_inner();
-        Ok(Self {
-            first,
-            last,
-            boundary,
-        })
+        Ok(Self { first, last })
     }
     pub fn offsets(self) -> RangeInclusive<i32> {
         self.first..=self.last
     }
     /// Real input indices, excluding empty padding.
     pub fn inputs(self, output: LayerId, len: usize) -> Range<usize> {
-        self.interval(output, 0..len, false)
+        self.within(output, 0..len)
     }
-    /// Candidate output indices for an edit to one input. No reverse edges
-    /// are allocated, and actual reuse still depends on the content hashes.
-    pub fn affected(self, input: LayerId, len: usize) -> Range<usize> {
-        self.interval(input, 0..len, true)
-    }
-    fn interval(self, index: LayerId, ids: Range<usize>, reverse: bool) -> Range<usize> {
-        if !ids.contains(&index.0) {
+    fn within(self, output: LayerId, ids: Range<usize>) -> Range<usize> {
+        if !ids.contains(&output.0) {
             return 0..0;
         }
-        let (a, b) = (i128::from(self.first), i128::from(self.last));
-        let (a, b) = if reverse { (-b, -a) } else { (a, b) };
         let bound = |delta: i128| {
-            (index.0 as i128 + delta).clamp(ids.start as i128, ids.end as i128) as usize
+            (output.0 as i128 + delta).clamp(ids.start as i128, ids.end as i128) as usize
         };
-        bound(a)..bound(b + 1)
+        bound(self.first.into())..bound(i128::from(self.last) + 1)
     }
 }
 
@@ -281,23 +261,6 @@ impl<T: Data> LayerPort<T> {
             }),
         }
     }
-    /// Select a typed stage by layer. Only the selected stage's effective
-    /// settings enter the key, so editing the first layer leaves others hot.
-    pub fn map_first<S: Stage<Input = T>>(&self, first: S, rest: S) -> LayerPort<S::Output> {
-        let input = self.clone();
-        let mut settings = rest.settings();
-        if first.settings() != settings {
-            settings.push_str(&format!(" · first layer {}", first.settings()));
-        }
-        LayerPort {
-            node: Node::new(S::NAME, settings, vec![self.node.clone()], Dependency::SameLayer),
-            schedule: self.schedule.clone(),
-            read: Arc::new(move |r, node, s, id| {
-                let stage = if id.0 == s.ids.start { &first } else { &rest };
-                r.compute(node, Some(id), stage, &input.get(r, s, id)?)
-            }),
-        }
-    }
     /// Apply a same-type transform to the first layer. Later layers
     /// forward the original artifact, without new stage keys or copies.
     pub fn map_first_only<S: Stage<Input = T, Output = T>>(&self, first: S) -> Self {
@@ -397,22 +360,11 @@ impl<T: Data> LayerPort<T> {
         label: &'static str,
         project: impl Fn(&T) -> U + Send + Sync + 'static,
     ) -> LayerPort<U> {
-        self.derive_with_settings(label, String::new(), project)
-    }
-
-    /// Show the available settings on a projection. Only the values
-    /// selected by the projection enter the downstream layer key.
-    pub fn derive_with_settings<U: Data + Hash>(
-        &self,
-        label: &'static str,
-        settings: String,
-        project: impl Fn(&T) -> U + Send + Sync + 'static,
-    ) -> LayerPort<U> {
         let input = self.clone();
         LayerPort {
             node: Node::new(
                 label,
-                settings,
+                String::new(),
                 vec![self.node.clone()],
                 Dependency::SameLayer,
             ),
@@ -505,23 +457,20 @@ impl<T: Data> LayerPort<T> {
             }),
         }
     }
-    pub fn window(&self, offsets: RangeInclusive<i32>, boundary: Boundary) -> Result<LayerPort<Window<T>>> {
-        let spec = WindowSpec::new(offsets, boundary)?;
+    /// Neighbours beyond the schedule are missing.
+    pub fn window(&self, offsets: RangeInclusive<i32>) -> Result<LayerPort<Window<T>>> {
+        let spec = WindowSpec::new(offsets)?;
         let input = self.clone();
         Ok(LayerPort {
             node: Node::new(
                 "Window",
-                format!("{}..={} · {:?}", spec.first, spec.last, boundary),
+                format!("{}..={}", spec.first, spec.last),
                 vec![self.node.clone()],
                 Dependency::Window(spec),
             ),
             schedule: self.schedule.clone(),
             read: Arc::new(move |r, _, s, id| {
-                let indices = spec.interval(id, s.ids(), false);
-                let width = i64::from(spec.last) - i64::from(spec.first) + 1;
-                if boundary == Boundary::RequireFull && indices.len() as i64 != width {
-                    return Err("Window extends beyond the layer schedule".into());
-                }
+                let indices = spec.within(id, s.ids());
                 // A fully padded window has no position-dependent input.
                 let first_real = if indices.is_empty() {
                     0

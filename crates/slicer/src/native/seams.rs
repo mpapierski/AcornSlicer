@@ -6,7 +6,7 @@ use super::{
 use crate::stages::Source;
 use crate::{Islands, OptionKey, Planning, Seam};
 use clipper6::Point;
-use pipeline::{Artifact, Boundary, LayerPort, LayerStack, Port, Result, Stage};
+use pipeline::{Artifact, LayerPort, LayerStack, Port, Result, Stage};
 use std::hash::{Hash, Hasher};
 use studio::Flow;
 use studio::extrusion::Loop;
@@ -283,7 +283,7 @@ impl SeamBranch {
         let away = planning.seam_placement_away_from_overhangs && !random;
         let below = slices
             .outlines
-            .window(-1..=-1, Boundary::Empty)
+            .window(-1..=-1)
             .expect("fixed window")
             .derive("Islands below", move |near| Some((near.at(-1)?.clone(), away)));
         let heights = places.derive("Heights for seams", |place| Heights {

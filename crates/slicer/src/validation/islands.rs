@@ -7,7 +7,7 @@ use super::{WarningKind, area::contains};
 use crate::{Cuts, LayerId, LayerStack, Point, Regions, Ring, geometry::twice_area, planning::LayerPaths};
 use contact::Stroke;
 pub use mesh::MeshAudit;
-use pipeline::{Artifact, Boundary, LayerPort, Port, Result, Stage, Window};
+use pipeline::{Artifact, LayerPort, Port, Result, Stage, Window};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct SupportSettings {
@@ -42,7 +42,7 @@ impl SupportBranch {
         regions: &LayerPort<Regions>,
         paths: &LayerPort<LayerPaths>,
     ) -> Self {
-        let adjacent = paths.window(-1..=1, Boundary::Empty).expect("adjacent layers");
+        let adjacent = paths.window(-1..=1).expect("adjacent layers");
         Self {
             mesh: cut.select("Shells", |c| &c.mesh),
             islands: regions.zip(&adjacent).map(CheckIslands {

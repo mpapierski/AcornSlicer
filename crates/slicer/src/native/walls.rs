@@ -6,7 +6,7 @@ use super::{
 use crate::settings::on;
 use crate::{ClassicSettings, Density, Islands, OptionKey, Planning, Speed, Strength, Switch, TopOneWall};
 use clipper6::ExPolygons;
-use pipeline::{Artifact, Boundary, LayerPort, Result, Stage, Window};
+use pipeline::{Artifact, LayerPort, Result, Stage, Window};
 use studio::Flow;
 use studio::arcs;
 use studio::extrusion::{Collection, Entity};
@@ -433,7 +433,7 @@ impl Outline<'_> {
     fn loops(&self, reads: &mut crate::reads::Reads) -> Loops {
         use OptionKey::*;
         let Self { slices, lines, widths, planning, classic, strength, detail } = *self;
-        let around = slices.outlines.window(-1..=1, Boundary::Empty).expect("fixed window");
+        let around = slices.outlines.window(-1..=1).expect("fixed window");
         let speed = planning.machine.speed;
         let own = [LineRole::Outer, LineRole::Inner];
         let thin_walls = classic.detect_thin_wall;

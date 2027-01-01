@@ -8,7 +8,7 @@ use super::{
 use crate::reads::Reads;
 use crate::settings::on;
 use crate::{Density, Heights, OptionKey, Planning, SparsePattern, Strength, Switch, TopPattern};
-use pipeline::{Artifact, Boundary, LayerPort, Node, Result, Stage};
+use pipeline::{Artifact, LayerPort, Node, Result, Stage};
 use studio::extrusion::Entity;
 use studio::fill::group::{Choice, Flows, groups};
 use studio::fill::{self, Below, Group, Pattern, Phase};
@@ -413,7 +413,7 @@ impl FillBranch {
     ) -> Self {
         let fillers = Fillers::new(planning, strength, heights);
         let filling = fillers.of(&surfaces.fill, lines, widths);
-        let below = surfaces.fill.window(-1..=-1, Boundary::Empty).expect("fixed window");
+        let below = surfaces.fill.window(-1..=-1).expect("fixed window");
         let below = below.zip(&filling).derive("Sparse infill below", |(near, filling)| {
             let sparse = |s: &&Surface| matches!(s.kind, Kind::Internal | Kind::InternalVoid);
             let of = |below: &Artifact<Surfaces>| match filling.narrow {
@@ -430,7 +430,7 @@ impl FillBranch {
         reads.switches(&groups.node, &[Switch::NarrowFill]);
         let sparse_phases = fillers.sparse_phases(places, &filling);
         let areas = groups.zip(&surfaces.fill).zip(&sparse_phases);
-        let near = areas.window(-1..=0, Boundary::Empty).expect("fixed window");
+        let near = areas.window(-1..=0).expect("fixed window");
         let mark = planning.detect_floating_vertical_shell;
         let lower = near.derive("Layer below floating lines", move |near| {
             let floats = near.at(0).is_some_and(|own| own.0.0.float());

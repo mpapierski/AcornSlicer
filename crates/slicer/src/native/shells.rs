@@ -4,7 +4,7 @@
 //! those below, so one scan goes up and another one down. Each layer hands on what the next one
 //! has to be solid for.
 use super::{Drawing, Facts, Place, Show, StageView, Surfaces, Told, polygon_bytes};
-use pipeline::{Artifact, Boundary, LayerPort, Result, Stage};
+use pipeline::{Artifact, LayerPort, Result, Stage};
 use studio::Flow;
 use studio::horizontal_shells::{Crossing, Spread};
 use studio::surfaces::{Kind, ShellSettings};
@@ -155,7 +155,7 @@ impl Near<'_> {
     ) -> LayerPort<Layer> {
         let around = if TOP { -most..=0 } else { 0..=most };
         let bottom_z = |place: &Place| place.print_z - place.height();
-        let near = self.places.window(around, Boundary::Empty).expect("bounded window");
+        let near = self.places.window(around).expect("bounded window");
         let layers = near.derive("Layers of shells", move |near| {
             let own = near.at(0).expect("the layer itself");
             let others = (1..).map_while(|i| near.at(if TOP { -i } else { i }));

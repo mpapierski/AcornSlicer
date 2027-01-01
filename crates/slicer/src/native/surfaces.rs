@@ -9,7 +9,7 @@ use super::{
 use crate::{Density, Fingerprint, Heights, Islands, OptionKey, Planning, Strength, Switch, VerticalShell};
 use clipper6::{Polyline, Polylines};
 use pipeline::{
-    Artifact, Boundary, LayerId, LayerPort, LayerStack, Port, Result, Stage, Window,
+    Artifact, LayerId, LayerPort, LayerStack, Port, Result, Stage, Window,
 };
 use studio::fill::Phase;
 use studio::infill_bridges::{self, Bridge};
@@ -639,7 +639,7 @@ impl SurfaceBranch {
     ) -> Self {
         use OptionKey::*;
         let key = |role, first| widths.key(role, first);
-        let around = slices.outlines.window(-1..=1, Boundary::Empty).expect("fixed window");
+        let around = slices.outlines.window(-1..=1).expect("fixed window");
         let outer = widths.flows(lines, [LineRole::Outer]);
         let solid = widths.flows(lines, [LineRole::Solid]);
         let detect = [strength.top_layers > 0, strength.bottom_layers > 0];
@@ -691,7 +691,7 @@ impl SurfaceBranch {
             let near = seen
                 .zip(&slices.outlines)
                 .zip(places)
-                .window(-down..=up, Boundary::Empty)
+                .window(-down..=up)
                 .expect("bounded window");
             let near = shells
                 .zip(&near)
@@ -758,7 +758,7 @@ impl SurfaceBranch {
         };
 
         let filled = external.zip(&walls.inside);
-        let pairs = filled.window(-1..=0, Boundary::Empty).expect("fixed window");
+        let pairs = filled.window(-1..=0).expect("fixed window");
         let dense = density == Density::FULL;
         let on_dense = pairs.derive("Dense infill below", move |near| {
             let has = |offset, kind| {
@@ -778,7 +778,7 @@ impl SurfaceBranch {
         let below = external
             .zip(&filling)
             .zip(&first.zip(&fillers.sparse_phases(places, &filling)))
-            .window(-1..=-1, Boundary::Empty)
+            .window(-1..=-1)
             .expect("fixed window");
         let anchors = candidates
             .zip(&below)
@@ -823,14 +823,14 @@ impl SurfaceBranch {
                 LayerStack::new(layers.schedule().clone(), out).expect("one entry for each layer")
             })
             .layers();
-        let near = bridges.window(0..=1, Boundary::Empty).expect("fixed window");
-        let flows = solid.window(0..=1, Boundary::Empty).expect("fixed window");
+        let near = bridges.window(0..=1).expect("fixed window");
+        let flows = solid.window(0..=1).expect("fixed window");
         let bridged = filled.zip(&near).zip(&flows).map(ApplyBridges);
         reads.lines(&bridged.node, |first| vec![key(LineRole::Solid, first)]);
         // The flow of the layer above, which is a usual one.
         reads.also(&bridged.node, &[key(LineRole::Solid, false), LayerHeight]);
 
-        let above = bridged.window(0..=1, Boundary::Empty).expect("fixed window");
+        let above = bridged.window(0..=1).expect("fixed window");
         let fill = above.zip(&solid).map(SubTops);
         reads.lines(&fill.node, |first| vec![key(LineRole::Solid, first)]);
         let found = || Clusters { candidates: found.clone(), clusters: clusters.clone() };

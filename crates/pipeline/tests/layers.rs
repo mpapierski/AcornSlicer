@@ -1,6 +1,6 @@
 use pipeline::{
-    Action, Address, Artifact, Behind, Boundary, Data, Dependency, Engine, Evaluation, LayerId, LayerPort,
-    LayerSchedule, LayerStack, Port, Result, Stage, Window, WindowSpec,
+    Action, Address, Artifact, Behind, Data, Dependency, Engine, Evaluation, LayerId, LayerPort,
+    LayerSchedule, LayerStack, Port, Result, Stage, Window,
 };
 use std::cell::Cell;
 use std::collections::HashSet;
@@ -83,7 +83,7 @@ fn sources_are_the_runs_behind_projections() {
     let engine = Engine::new(1 << 20);
     let doubles = data(0..9, 200).map(Double);
     let shared = Port::source("Shared", Artifact::new(3)).then(Double);
-    let near = doubles.derive("Next", |n| n + 1).window(-1..=1, Boundary::Empty).unwrap();
+    let near = doubles.derive("Next", |n| n + 1).window(-1..=1).unwrap();
     let sums = near.zip_shared(&shared).derive("Near", |(near, _)| near.at(0).map_or(0, |n| **n));
     let sums = sums.map(Double);
     let run = engine.evaluate(&sums.all(), &ACTIVE).unwrap();
@@ -123,7 +123,7 @@ fn sources_are_exact_at_the_top_and_for_whole_inputs() {
     let doubles = stack.layers().map(Double);
     let layer = |node: &pipeline::Node, i| node.address(Some(LayerId(i)));
     for offsets in [-1..=1, -1..=i32::MAX] {
-        let sums = doubles.window(offsets, Boundary::Empty).unwrap().map(Sum);
+        let sums = doubles.window(offsets).unwrap().map(Sum);
         let run = engine.evaluate(&sums.all(), &ACTIVE).unwrap();
         // Nothing is above the last layer, not even the stage that made all layers.
         let mut found = run.sources(&sums.node, Some(LayerId(4)));
@@ -193,8 +193,8 @@ fn many_ways_to_read(layers: usize) -> Evaluation<Both> {
     let first = doubles.context("First", |_, id| i32::from(id.0 == 0));
     let placed = doubles.zip(&first).derive("Placed", |(n, first)| **n + **first).map(Double);
     let below = placed.scan(Artifact::new(0), RunningSum, |v| &v.sum).select("Sum", |v| &v.sum);
-    let above = below.window(0..=i32::MAX, Boundary::Empty).unwrap().map(Sum);
-    let near = above.map_first_only(Double).window(-1..=2, Boundary::Empty).unwrap().map(Sum);
+    let above = below.window(0..=i32::MAX).unwrap().map(Sum);
+    let near = above.map_first_only(Double).window(-1..=2).unwrap().map(Sum);
     let total = near.all().derive("Total", |all| all.iter().map(|n| **n / 9).sum::<i32>()).then(Double);
     let top = near.at(LayerId(layers - 1)).zip(&total).derive("Top", |(a, b)| **a / 9 + **b / 9);
     let layers = near.zip_shared(&top).derive("Shared", |(n, top)| **n / 9 + **top / 9).map(Double);
@@ -258,7 +258,7 @@ fn work_behind_all_runs_follows_the_number_of_layers() {
 fn one_requested_output_only_pulls_its_window() {
     let engine = Engine::new(1 << 20);
     let doubles = data(0..100, 200).map(Double);
-    let inputs = doubles.window(-2..=3, Boundary::Empty).unwrap();
+    let inputs = doubles.window(-2..=3).unwrap();
     let sums = inputs.map(Sum);
     let one = sums.at(LayerId(42));
     assert_eq!(one.node.dependency, Dependency::At(LayerId(42)));
@@ -276,7 +276,6 @@ fn one_requested_output_only_pulls_its_window() {
         panic!()
     };
     assert_eq!(spec.inputs(LayerId(42), 100), 40..46);
-    assert_eq!(spec.affected(LayerId(45), 100), 42..48);
     let selection = sums.range(42..45);
     assert_eq!(
         selection.node.dependency,
@@ -296,7 +295,7 @@ fn one_requested_output_only_pulls_its_window() {
 fn large_windows_store_only_real_inputs_and_hash_their_relative_positions() {
     let engine = Engine::new(4096);
     let port = data([3, 5], 200);
-    let wide = port.window(i32::MIN..=i32::MAX, Boundary::Empty).unwrap().all();
+    let wide = port.window(i32::MIN..=i32::MAX).unwrap().all();
     assert_eq!(wide.node.dependency, Dependency::AllLayers);
     let out = engine.evaluate(&wide, &ACTIVE).unwrap();
     let a = &out.value[0];
@@ -308,7 +307,7 @@ fn large_windows_store_only_real_inputs_and_hash_their_relative_positions() {
     assert_eq!(**a.at(1).unwrap(), 5);
     assert_eq!(**b.at(-1).unwrap(), 3);
     assert_ne!(a.fingerprint(), b.fingerprint());
-    let small = port.window(0..=1, Boundary::Empty).unwrap();
+    let small = port.window(0..=1).unwrap();
     let exact = engine.evaluate(&small.at(LayerId(0)), &ACTIVE).unwrap();
     assert_ne!(a.fingerprint(), exact.value.fingerprint());
 }
@@ -317,7 +316,7 @@ fn large_windows_store_only_real_inputs_and_hash_their_relative_positions() {
 fn padding_preserves_order_and_missing_is_distinct_from_zero() {
     let engine = Engine::new(4096);
     let input = data([0, 0, 0], 200);
-    let windows = input.window(-1..=1, Boundary::Empty).unwrap();
+    let windows = input.window(-1..=1).unwrap();
     let out = engine.evaluate(&windows.all(), &ACTIVE).unwrap();
     let stack = &out.value;
     assert_eq!(stack.schedule().span_um(LayerId(1)), Some(200..400));
@@ -326,11 +325,8 @@ fn padding_preserves_order_and_missing_is_distinct_from_zero() {
     assert!(stack[2].at(1).is_none());
     assert_ne!(stack[0].fingerprint(), stack[1].fingerprint());
     assert_ne!(stack[0].fingerprint(), stack[2].fingerprint());
-    let strict = input.window(-1..=1, Boundary::RequireFull).unwrap();
-    assert!(engine.evaluate(&strict.at(LayerId(0)), &ACTIVE).is_err());
-    assert!(engine.evaluate(&strict.at(LayerId(1)), &ACTIVE).is_ok());
     let reverse = std::ops::RangeInclusive::new(1, -1);
-    assert!(input.window(reverse, Boundary::Empty).is_err());
+    assert!(input.window(reverse).is_err());
 }
 
 #[test]
@@ -339,16 +335,14 @@ fn warm_edit_affects_exactly_the_reverse_window() {
     let port = |delta| {
         data((0..100).map(|i| if i == 45 { i + delta } else { i }), 200)
             .map(Double)
-            .window(0..=3, Boundary::Empty)
+            .window(0..=3)
             .unwrap()
             .map(Sum)
     };
     let _ = engine.evaluate(&port(0).all(), &ACTIVE).unwrap();
     let edited = port(1000);
     let run = engine.evaluate(&edited.all(), &ACTIVE).unwrap();
-    let spec = WindowSpec::new(0..=3, Boundary::Empty).unwrap();
-    let affected = spec.affected(LayerId(45), 100);
-    assert_eq!(affected, 42..46);
+    let affected = 42..46;
     for i in 0..100 {
         assert_eq!(
             run.event(&edited.node, Some(LayerId(i))).unwrap().action == Action::Computed,
@@ -366,7 +360,7 @@ fn layers_that_are_left_out_are_no_neighbours_and_change_no_key() {
     let whole = data(1..=6, 200).map(Double);
     let sums = |ids| {
         let some = whole.only(&Port::source("Layers", Artifact::new(ids)));
-        (some.window(-1..=1, Boundary::Empty).unwrap().map(Sum), some)
+        (some.window(-1..=1).unwrap().map(Sum), some)
     };
     let (sum, some) = sums(2..5);
     assert_eq!(some.node.dependency, Dependency::Shared);
@@ -451,21 +445,6 @@ fn invalid_requests_and_incompatible_z_schedules_are_rejected() {
     assert!(LayerSchedule::new(vec![100, 100]).is_err());
     let schedule = LayerSchedule::new(vec![200, 400]).unwrap();
     assert!(LayerStack::new(schedule, vec![Artifact::new(1)]).is_err());
-}
-
-#[test]
-fn reverse_and_forward_dependencies_agree_at_edges() {
-    for (a, b) in [(-5, -1), (0, 0), (1, 4), (-2, 3), (i32::MIN, i32::MAX)] {
-        let w = WindowSpec::new(a..=b, Boundary::Empty).unwrap();
-        for i in 0..9 {
-            for j in 0..9 {
-                assert_eq!(
-                    w.inputs(LayerId(i), 9).contains(&j),
-                    w.affected(LayerId(j), 9).contains(&i)
-                );
-            }
-        }
-    }
 }
 
 #[test]
@@ -600,7 +579,7 @@ fn a_layer_can_read_a_whole_stage_that_reads_layers() {
             let near = data([1; 9], 200)
                 .zip_shared(&total)
                 .derive("Sum", |(n, total)| **n + **total)
-                .window(-1..=1, Boundary::Empty)
+                .window(-1..=1)
                 .unwrap()
                 .map(Sum);
             let stack = pool.install(|| Engine::new(1 << 20).evaluate(&near.all(), &ACTIVE)).unwrap();

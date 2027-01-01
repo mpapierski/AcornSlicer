@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 mod behind;
 mod layers;
 pub use behind::Behind;
-pub use layers::{Boundary, LayerId, LayerPort, LayerSchedule, LayerStack, Window, WindowSpec};
+pub use layers::{LayerId, LayerPort, LayerSchedule, LayerStack, Window, WindowSpec};
 
 pub type Result<T> = std::result::Result<T, String>;
 pub trait Data: Send + Sync + 'static {}
