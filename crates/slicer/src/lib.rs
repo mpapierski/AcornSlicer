@@ -86,18 +86,13 @@ mod mt19937;
 mod native;
 pub use native::{BrimSettings, Drawing, Fact, Look, Shape, StageResult, StageView};
 #[allow(dead_code, unused_imports)]
-mod nesting;
-#[allow(dead_code, unused_imports)]
 pub mod seam;
 #[allow(dead_code, unused_imports)]
 mod wall_starts;
 pub use overhang::WallBeads;
 pub use wall_starts::{WallStart, WallStarts};
 mod planning;
-pub use nesting::WallNesting;
-pub use planning::studio::IslandOrder;
 pub mod procedures;
-pub use planning::routes::{RouteCandidates, RouteCost, RouteDecision, RouteKind, RouteSelection};
 pub use planning::{
     Curves, DepositPlan, Fill, Gap, LineWidths, LocalOrder, LocalPath, Move, MoveKind, Planning,
     Position, PrintPlan, RunIndex, Schedule, Seam, Sequence, Transfer, TransferPlan, Visit,
@@ -106,9 +101,6 @@ mod transfer;
 pub use transfer::{
     HopSettings, HopStrategy, LiftKind, RetractionDecision, TransferBranch, WipeMove, WipeSettings,
 };
-#[allow(dead_code, unused_imports)]
-mod retraction;
-pub use retraction::{InfillCrossings, InfillLinks};
 #[allow(dead_code, unused_imports)]
 mod shell;
 #[allow(dead_code, unused_imports)]
@@ -472,7 +464,7 @@ impl Stage for Assemble {
             }
             for order in o.order.iter() {
                 if orders.insert(order.fingerprint()) {
-                    bytes += planning::OrderPaths::bytes(order);
+                    bytes += order.capacity() * size_of::<LocalPath>();
                 }
             }
             for layer in o.wall_starts.iter() {
@@ -586,8 +578,6 @@ pub struct Branch {
     /// External contours retain geometric overhang transitions for aligned seams.
     pub seam_contours: Option<LayerPort<SeamGeometry>>,
     pub walls: LayerPort<WallPaths>,
-    pub wall_nesting: Option<LayerPort<WallNesting>>,
-    pub island_order: Option<LayerPort<IslandOrder>>,
     pub wall_bands: Option<LayerPort<WallBands>>,
     pub seams: Option<seam::SeamStages>,
     pub wall_starts: LayerPort<WallStarts>,
@@ -620,12 +610,6 @@ pub struct Branch {
     pub support: SupportBranch,
     /// The placement-independent baseline. PlacedPaths::order is the chosen order.
     pub order: LayerPort<LocalOrder>,
-    pub route_candidates: Option<LayerPort<RouteCandidates>>,
-    pub internal_regions: Option<LayerPort<Regions>>,
-    pub infill_crossings: Option<LayerPort<InfillCrossings>>,
-    pub infill_links: Option<LayerPort<InfillLinks>>,
-    /// What decides whether a travel lifts in a spiral. Studio's travels have a stage of their own.
-    pub hop_areas: Option<LayerPort<Regions>>,
     /// Which layers the object has.
     pub layer_heights: StageView,
     /// What Studio does to layers near the bed, on its fine grid.
