@@ -17,7 +17,7 @@ use std::sync::atomic::AtomicBool;
 type Place = (&'static str, usize, Option<LayerId>);
 
 /// A setting that a stage can say it reads.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Named {
     Key(OptionKey),
     Switch(Switch),
@@ -367,17 +367,24 @@ fn edit_every_setting_of(start: PrintOptions) {
     edit_every_setting_with(start, &leaning());
 }
 
+/// Another value of a setting. One or zero turn many off or on.
+fn other_value(key: OptionKey, o: &PrintOptions) -> f32 {
+    match key.get(o) {
+        0. => 1.,
+        // Bridges have to be made of something.
+        1. if key == OptionKey::BridgeFlow => 0.8,
+        1. => 0.,
+        value => value * 0.6,
+    }
+}
+
 fn edit_every_setting_with(start: PrintOptions, plate: &Plate) {
     let engine = Slicer::default();
     let first = slice(&engine, plate, &start);
     for key in OptionKey::ALL {
         let mut edited = start;
-        let value = key.get(&edited);
-        // Bridges have to be made of something.
-        let off = if key == OptionKey::BridgeFlow { 0.8 } else { 0. };
-        let other = if value == 0. { 1. } else if value == 1. { off } else { value * 0.6 };
-        key.set(&mut edited, other);
-        assert_ne!(key.get(&edited), value, "{key:?}");
+        key.set(&mut edited, other_value(key, &start));
+        assert_ne!(key.get(&edited), key.get(&start), "{key:?}");
         let warm = slice(&engine, plate, &edited);
         assert_same(&warm, &slice(&Slicer::default(), plate, &edited), &format!("{key:?}"));
         assert_eq!(needless(&first, &warm, key), BTreeSet::new(), "{key:?}");
@@ -734,44 +741,44 @@ fn an_edit_of_objects_printed_one_by_one_equals_a_cold_slice() {
     edit_every_setting_with(start, &plate);
 }
 
-/// All settings change one after the other, in no order, and each slice has what all before it left
-/// in the cache. An edit of one setting alone cannot show a key without something that its stage
-/// reads, if that only matters together with others.
+/// Each setting changes, and then changes back while the next ones in the list have other values,
+/// too. Most neighbours belong together. An edit of one setting alone does not show a key without
+/// something that its stage reads, if that only matters together with another setting.
 #[test]
 fn a_walk_through_all_settings_equals_cold_slices() {
-    let mut random = 0x2545_f491_4f6c_dd1d_u64;
-    let mut below = move |count: usize| {
-        random ^= random << 13;
-        random ^= random >> 7;
-        random ^= random << 17;
-        (random % count as u64) as usize
-    };
-    let engine = Slicer::default();
-    let (mut o, mut plate) = one_by_one();
+    const TOGETHER: usize = 3;
+    let switches = SWITCHES.map(|(switch, _)| Named::Switch(switch));
+    let all: Vec<_> = OptionKey::ALL.map(Named::from).into_iter().chain(switches).collect();
+    let windows = (1..=all.len() + TOGETHER).flat_map(|end| {
+        let from = |others| end.saturating_sub(others).min(all.len())..end.min(all.len());
+        [from(TOGETHER + 1), from(TOGETHER)]
+    });
+    let mut windows: Vec<_> = windows.collect();
+    windows.dedup();
+    let (engine, (start, mut plate)) = (Slicer::default(), one_by_one());
     let last = plate.objects()[1].id;
-    let mut left: Vec<Named> = OptionKey::ALL.into_iter().map(Named::from).collect();
-    left.extend(Switch::ALL.map(Named::from));
-    let mut story = String::new();
-    while !left.is_empty() {
-        match left.swap_remove(below(left.len())) {
-            Named::Key(key) => {
-                let value = key.get(&o);
-                // Bridges have to be made of something.
-                let off = if key == OptionKey::BridgeFlow { 0.8 } else { 0. };
-                key.set(&mut o, if value == 0. { 1. } else if value == 1. { off } else { value * 0.6 });
-                story += &format!(" · {key:?} {value} to {}", key.get(&o));
-            }
-            Named::Switch(switch) => {
-                let (_, edit) = SWITCHES.into_iter().find(|(own, _)| *own == switch).unwrap();
-                edit(&mut o);
-                story += &format!(" · {switch:?}");
+    for (i, window) in windows.into_iter().enumerate() {
+        let mut edited = start;
+        for &setting in &all[window.clone()] {
+            match setting {
+                Named::Key(key) => {
+                    let value = match key {
+                        // The loops of these parts are no smaller.
+                        OptionKey::SmallLoopRadius => 8.,
+                        // So that layers reach it as they slow down.
+                        OptionKey::MinPrintSpeed => 40.,
+                        _ => other_value(key, &start),
+                    };
+                    key.set(&mut edited, value);
+                }
+                Named::Switch(switch) => SWITCHES[switch as usize].1(&mut edited),
             }
         }
-        if left.len().is_multiple_of(8) {
+        if i % 8 == 7 {
             plate.get_mut(last).unwrap().offset[1] += 1.3;
-            story += " · moved";
         }
-        assert_same(&slice(&engine, &plate, &o), &slice(&Slicer::default(), &plate, &o), &story);
+        let [warm, cold] = [&engine, &Slicer::default()].map(|engine| slice(engine, &plate, &edited));
+        assert_same(&warm, &cold, &format!("{:?}", &all[window]));
     }
 }
 
