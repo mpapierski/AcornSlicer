@@ -147,51 +147,36 @@ fn optional_installed_bambu_round_trip() {
         return;
     };
     let x = r.job_for(&a, None).unwrap();
-    assert_eq!(r.resolve(&x).unwrap().options.planning.routing, slicer::Routing::Studio);
-    let mut shorter = x.clone();
-    shorter.overrides.routing = Some(slicer::Routing::Shorter);
-    for x in [x, shorter] {
-        switch_printers(&r, x, &a, &b);
-    }
-}
-
-fn switch_printers(r: &Registry, x: Job, a: &Id, b: &Id) {
+    let (r, a, b) = (&r, &a, &b);
     let mut h = r.job_for(b, Some(&x)).unwrap();
-    assert_eq!(h.overrides.routing, x.overrides.routing);
     assert_eq!(h.materials.len(), 2);
     assert!(!r.printers[a].meta.procedures.is_empty());
     let mut p = plate();
     let s = Slicer::default();
     let first = preview(&s, r, &x, &mut p);
     let second = preview(&s, r, &h, &mut p);
-    let native = first.plan.branches.iter().all(slicer::Branch::is_native);
-    assert_eq!(native, x.overrides.routing.is_none());
     eprintln!("X1C → H2C · {:?}", computed(&second));
     // Machine-specific wiping and lift policy can change XYZ travel. The
     // placed deposits and their original gaps must be identical.
     let deposits = |r: &slicer::Report| r.run.output(&r.plan.deposits).unwrap().fingerprint();
     assert_eq!(deposits(&first), deposits(&second));
     if first.plan.planning.wipe != second.plan.planning.wipe {
-        assert!(computed(&second).contains(if native { "Travel moves" } else { "Wipe paths" }));
+        assert!(computed(&second).contains("Travel moves"));
     }
     assert!(computed(&second).contains("Validation"));
     // Studio orders the paths by their speeds and after the wipes, but only at the plate.
-    let same: &[_] = if native {
-        assert!(computed(&second).contains("Print order"));
-        &[&second.plan.branches[0].perimeters.node]
-    } else {
-        &[&second.plan.plate.node, &second.plan.schedule.node, &second.plan.deposits.node]
-    };
-    for node in same {
-        assert_eq!(second.run.stats(node).computed, 0);
+    assert!(computed(&second).contains("Print order"));
+    // Of the object it makes only the walls again, because those of the H2C have no arcs.
+    assert_ne!(first.plan.planning.curves, second.plan.planning.curves);
+    for name in ["Contours", "Inside walls", "Surface types", "Fills"] {
+        assert!(!computed(&second).contains(name), "{name}");
     }
     let mut other = h.clone();
     other.active_tool = 1 - h.active_tool;
     let swapped = preview(&s, r, &other, &mut p);
     // The other tool has another area, where Studio's brims end. These are far from its edges and stay
     // the same.
-    let bounded: &[_] = if native { &["Brims", "Validation"] } else { &["Validation"] };
-    assert_eq!(computed(&swapped), bounded.iter().copied().collect());
+    assert_eq!(computed(&swapped), BTreeSet::from(["Brims", "Validation"]));
     let petg = r
         .materials_for(b)
         .find(|m| r.materials[*m].data.kind == "PETG")

@@ -264,15 +264,6 @@ fn installed_archive_refuses_unreviewed_profiles_and_placements() {
         modified.overrides.capture(key, &changed);
         assert!(build(&registry, &modified, &plate).contains("requires a grid at 45°"));
     }
-    for value in [0., 10.] {
-        let mut modified = job.clone();
-        let mut changed = opts;
-        OptionKey::InfillConnectionLength.set(&mut changed, value);
-        modified.overrides.capture(OptionKey::InfillConnectionLength, &changed);
-        assert!(build(&registry, &modified, &plate).contains("infill connection length"));
-        let exported = export_x1c(&slicer, &registry, &modified, &plate, &AtomicBool::new(false));
-        assert!(exported.err().unwrap().contains("infill connection length"));
-    }
     for speed in [0., 11.] {
         let mut unsafe_job = job.clone();
         let mut unsafe_opts = opts;
@@ -541,16 +532,11 @@ fn installed_export_has_the_infill_and_the_pictures_of_studio_unless_the_job_dif
         key.set(&mut options, 0.);
         lines.overrides.capture(key, &options);
     }
-    // Our own order has these lines whatever the settings say.
-    let mut shorter = job.clone();
-    shorter.overrides.routing = Some(slicer::Routing::Shorter);
-    for job in [lines, shorter] {
-        let file = export(&job);
-        assert_eq!(count(&file, "; sparse_infill_pattern = rectilinear"), 1);
-        assert_eq!(count(&file, "; infill_direction = 0"), 1);
-        assert_eq!(count(&file, picture), 25);
-        assert_ne!(moves(&stock), moves(&file));
-    }
+    let file = export(&lines);
+    assert_eq!(count(&file, "; sparse_infill_pattern = rectilinear"), 1);
+    assert_eq!(count(&file, "; infill_direction = 0"), 1);
+    assert_eq!(count(&file, picture), 25);
+    assert_ne!(moves(&stock), moves(&file));
 }
 
 #[test]
@@ -632,18 +618,7 @@ fn installed_air_span_must_fit_the_checked_envelope_and_follow_the_banks() {
     let Some((registry, job)) = installed() else {
         return;
     };
-    let mut shorter = job.clone();
-    shorter.overrides.routing = Some(slicer::Routing::Shorter);
-    let mut scanlines = job.clone();
-    scanlines.overrides.routing = Some(slicer::Routing::Scanlines);
-    for job in [job, shorter] {
-        check_air_spans(&registry, &job);
-    }
-    let refused = export_x1c(&Slicer::default(), &registry, &scanlines, &block(), &AtomicBool::new(false));
-    assert!(refused.err().unwrap().contains("Shorter travel"));
-}
-
-fn check_air_spans(registry: &Registry, job: &Job) {
+    let (registry, job) = (&registry, &job);
     let engine = Slicer::default();
     let cancel = AtomicBool::new(false);
     let beam = |gap: f32| {
@@ -663,7 +638,6 @@ fn check_air_spans(registry: &Registry, job: &Job) {
     let checked = inspect(&engine, registry, job, &small, Appearance::default(), &cancel).unwrap();
     let b = &checked.report.plan.branches[0];
     let layer = slicer::LayerId(15);
-    assert_eq!(b.is_native(), job.overrides.routing.is_none());
     let lines = checked.report.bridge_lines(b, false, layer).unwrap();
     let along = |[a, b]: slicer::Segment| (b[0] - a[0]).abs() > 9_000 && a[1] == b[1];
     assert!(lines.segments().filter(|s| along(s.0)).count() > 20);
@@ -719,14 +693,9 @@ fn installed_export_requires_reviewed_section_choices() {
     let cancel = AtomicBool::new(false);
     let plate = block();
     use mesh::PlaneSide;
-    use slicer::{SectionXY, SectionZ};
-    for (xy, z, side) in [
-        (SectionXY::Direct, SectionZ::Centered, PlaneSide::Below),
-        (SectionXY::Centered, SectionZ::Direct, PlaneSide::Below),
-        (SectionXY::Centered, SectionZ::Centered, PlaneSide::Solid),
-    ] {
+    use slicer::SectionZ;
+    for (z, side) in [(SectionZ::Direct, PlaneSide::Below), (SectionZ::Centered, PlaneSide::Solid)] {
         let process = &mut registry.processes.get_mut(&job.process).unwrap().data;
-        process.section_xy = xy;
         process.section_z = z;
         process.plane_side = side;
         let result = export_x1c(&engine, &registry, &job, &plate, &cancel);

@@ -155,44 +155,6 @@ fn every_built_in_process_uses_the_algorithms_of_studio() {
     edits_compute_only_what_they_reach(&Print::new(registry, &job.printer), &job);
 }
 
-/// Those that Studio does not have. Their prints keep our older algorithms.
-#[test]
-fn options_of_ours_still_have_our_algorithms() {
-    let registry = Registry::native();
-    let job = registry.initial_job();
-    let print = Print::new(registry, &job.printer);
-    let options = print.registry.resolve(&job).unwrap().options;
-    type Edit = fn(&mut Job, PrintOptions);
-    let edits: [(Edit, &str); 6] = [
-        (|job, _| job.overrides.routing = Some(slicer::Routing::Shorter), "Path order is not Studio"),
-        (|job, _| job.overrides.routing = Some(slicer::Routing::Scanlines), "Path order is not Studio"),
-        (|job, _| job.overrides.bead_shape = Some(slicer::BeadShape::Rectangular), "Bead shape is not Rounded"),
-        (|job, _| job.overrides.bridges = Some(false), "Bridge detection is off"),
-        (
-            |job, mut options| {
-                options.planning.seam = slicer::Seam::Front;
-                job.overrides.capture(OptionKey::WallSeam, &options);
-            },
-            "Wall seam is Front",
-        ),
-        (
-            |job, mut options| {
-                options.strength.infill_connections = slicer::InfillConnections::Separate;
-                job.overrides.capture(OptionKey::InfillConnectionLength, &options);
-            },
-            "Max infill turn is not Auto",
-        ),
-    ];
-    for (edit, reason) in edits {
-        let mut job = job.clone();
-        edit(&mut job, options);
-        let (_, r) = print.slice(&job);
-        assert_eq!(r.plan.obstacle.unwrap().reason, reason);
-        assert!(!r.plan.branches.iter().any(Branch::is_native));
-        assert_eq!(r.checks().unwrap().errors(), 0, "{reason}");
-    }
-}
-
 /// With names from OrcaSlicer, old ones, and settings that Studio's own presets always have.
 fn other_vendor() -> Registry {
     let printer = |name, flavor| {

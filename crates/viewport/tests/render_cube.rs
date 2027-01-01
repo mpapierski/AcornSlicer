@@ -4,6 +4,10 @@
 use mesh::{Mesh, Plate};
 use viewport::{CLEAR_COLOR, Gpu, OrbitCamera, Renderer, SceneView, render_offscreen, wgpu};
 
+#[path = "../../slicer/tests/studio/prints.rs"]
+#[allow(dead_code)]
+mod prints;
+
 const W: u32 = 640;
 const H: u32 = 480;
 
@@ -196,11 +200,12 @@ fn inspect_fdm_paths() {
     let cancel = AtomicBool::new(false);
     let r = s
         .slice(
-            s.plan(
+            s.plan_with(
                 &plate,
                 Default::default(),
-                Default::default(),
+                prints::standard(),
                 &Default::default(),
+                prints::x1_carbon_job(),
             ),
             &cancel,
         )
@@ -251,13 +256,10 @@ fn inspect_fdm_paths() {
         ))
     };
     let fill = inspect(Feature::Infill, top / 2);
-    let joined = inspect(Feature::ConnectedInfill, top / 2);
-    assert!(joined != fill, "turns should be visible in connected infill");
     let top_skin = inspect(Feature::TopSkin, top);
     let bottom_skin = inspect(Feature::BottomSkin, 0);
     let empty = inspect(Feature::Infill, top);
-    assert_eq!(empty, inspect(Feature::ConnectedInfill, top));
-    assert!(joined != empty);
+    assert!(fill != empty);
     assert_eq!(empty, inspect(Feature::TopSkin, top / 2));
     assert_eq!(empty, inspect(Feature::BottomSkin, top));
     for (feature, layer) in [
@@ -384,7 +386,7 @@ fn metric_layers_follow_machine_edits_and_ignore_object_visit_order() {
             plate: &plate, area: None, selected: None, mode: ViewMode::Colored(view, mode)
         }, W, H).unwrap()
     };
-    let mut options = slicer::Planning::default();
+    let mut options = prints::x1_carbon_job();
     let initial = render(1, options, ColorMode::Speed);
     options.machine.speed.infill_mm_s = slicer::Speed::new(10);
     let slower = render(2, options, ColorMode::Speed);

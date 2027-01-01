@@ -84,7 +84,6 @@ fn processes_of_every_vendor_have_the_same_defaults() {
     let other = Bundle::new().load(process());
     assert_eq!(of(&other, "Example"), bambu);
     let preset = &other.processes[&id("Default")];
-    assert_eq!(preset.data.routing, slicer::Routing::Studio);
     let w = preset.data.widths;
     assert_eq!([w.base_um, w.outer_um, w.inner_um, w.solid_um, w.top_um, w.sparse_um], [400; 6]);
     assert_eq!(bambu.1, OPEN);
@@ -269,8 +268,6 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(&*a.origins[&OptionKey::ElephantFoot], "Foundation");
     assert_eq!(&*a.origins[&OptionKey::InfillOverlap], "Foundation");
     let mut edited = job.clone();
-    edited.overrides.routing = Some(slicer::Routing::Scanlines);
-    edited.overrides.bead_shape = Some(slicer::BeadShape::Rectangular);
     let mut opts = a.options;
     opts.planning.seam_placement_away_from_overhangs = false;
     edited.overrides.capture(OptionKey::SeamsAvoidOverhangs, &opts);
@@ -287,8 +284,6 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     let resolved = r.resolve(&edited).unwrap();
     assert_eq!(resolved.options.planning.seam, slicer::Seam::Rear);
     assert_eq!(&*resolved.origins[&OptionKey::WallSeam], "Job override");
-    assert_eq!(resolved.options.planning.routing, slicer::Routing::Scanlines);
-    assert_eq!(resolved.inherited.planning.routing, slicer::Routing::Studio);
     assert!(!resolved.options.planning.seam_placement_away_from_overhangs);
     assert!(resolved.inherited.planning.seam_placement_away_from_overhangs);
     assert_eq!(resolved.options.planning.seam_gap_um, 0);
@@ -300,11 +295,6 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(resolved.options.planning.widths.inner_um, 450);
     assert_eq!(resolved.inherited.planning.widths.base_um, 450);
     assert_eq!(&*resolved.origins[&OptionKey::LineWidth], "Job override");
-    assert_eq!(resolved.options.planning.bead_shape, slicer::BeadShape::Rectangular);
-    assert_eq!(
-        resolved.inherited.planning.bead_shape,
-        slicer::BeadShape::Rounded
-    );
     assert_eq!(resolved.options.planning.infill_overlap_percent, 0);
     assert_eq!(resolved.options.planning.elephant_foot_um, 150);
     assert_eq!(resolved.inherited.planning.elephant_foot_um, 75);
@@ -337,7 +327,7 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert_eq!(speed.wall_mm_s, Speed::new(100));
     assert_eq!(speed.bridge_mm_s, Speed::new(32));
     let bridges = a.options.planning.bridges;
-    assert!(bridges.enabled && bridges.thick_external);
+    assert!(bridges.thick_external);
     assert_eq!(bridges.angle_degrees, 135);
     assert_eq!(bridges.flow_permille, 860);
     assert_eq!(bridges.nozzle_um, 400);
@@ -392,11 +382,9 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert!(!partial.options.planning.detect_narrow_internal_solid_infill);
     assert!(!partial.options.planning.detect_floating_vertical_shell);
     let mut bridged = job.clone();
-    bridged.overrides.bridges = Some(false);
     OptionKey::BridgeFlow.set(&mut overrides, 1.15);
     bridged.overrides.capture(OptionKey::BridgeFlow, &overrides);
     let active = r.resolve(&bridged).unwrap();
-    assert!(active.inherited.planning.bridges.enabled && !active.options.planning.bridges.enabled);
     assert_eq!(active.options.planning.bridges.flow_permille, 1150);
     assert_eq!(active.inherited.planning.bridges.flow_permille, 860);
     assert_eq!(speed.inner_wall_mm_s, OwnSpeed::At(Speed::new(150)));

@@ -2,7 +2,7 @@ use mesh::{Mesh, Plate};
 use profiles::{Job, OptionKey, Registry};
 use slicer::{
     Action, LayerId, MoveKind, Report, Sequence, Slicer,
-    procedures::{Expansion, HookKind, ProcedurePorts, ScheduledCall},
+    procedures::{Expansion, ProcedurePorts, ScheduledCall},
 };
 use std::{path::PathBuf, sync::atomic::AtomicBool};
 
@@ -44,13 +44,9 @@ fn output<'a>(r: &'a Report, name: &str, i: usize) -> &'a str {
 fn announced(r: &Report, call: &ScheduledCall, line: usize) {
     let at = call.before_move;
     let moves = &r.machine.print.by_layer.runs[call.occurrence].moves;
-    if r.plan.branches[0].is_native() {
-        assert!(moves.contains(&at));
-        let leaving = &r.machine.print.moves[moves.start..at];
-        assert!(leaving.iter().all(|m| m.kind == MoveKind::Travel));
-    } else {
-        assert_eq!(at, if call.kind == HookKind::TimeLapse { moves.end } else { moves.start });
-    }
+    assert!(moves.contains(&at));
+    let leaving = &r.machine.print.moves[moves.start..at];
+    assert!(leaving.iter().all(|m| m.kind == MoveKind::Travel));
     assert!(r.gcode.line_for_move(at).is_none_or(|next| line < next));
     assert!(at == 0 || line > r.gcode.line_for_move(at - 1).unwrap());
 }
@@ -368,15 +364,12 @@ fn installed_jobs_inspect_procedures() {
     let mut r = Registry::default();
     r.import_manifest(&path).unwrap();
     let s = Slicer::default();
-    let models = ["Bambu Lab X1 Carbon 0.4 nozzle", "Bambu Lab H2C 0.4 nozzle"];
-    let orders = [None, Some(slicer::Routing::Shorter)];
-    for (model, order) in models.into_iter().flat_map(|model| orders.map(|order| (model, order))) {
+    for model in ["Bambu Lab X1 Carbon 0.4 nozzle", "Bambu Lab H2C 0.4 nozzle"] {
         let Some(id) = r.printers.keys().find(|id| id.name.as_ref() == model) else {
             continue;
         };
         let mut j = r.job_for(id, None).unwrap();
         j.overrides.time_lapse = Some(false);
-        j.overrides.routing = order;
         let p = if let Some(path) = std::env::var_os("SLICER_TEST_STL") {
             let mesh = mesh::parse_stl(&std::fs::read(path).unwrap()).unwrap();
             let mut plate = Plate::default();
@@ -387,9 +380,6 @@ fn installed_jobs_inspect_procedures() {
             plate()
         };
         let a = preview(&s, &r, &j, &p, Sequence::ByLayer);
-        assert_eq!(a.plan.planning.bead_shape, slicer::BeadShape::Rounded);
-        assert!(a.plan.planning.bridges.enabled);
-        assert_eq!(a.plan.planning.section_xy, slicer::SectionXY::Centered);
         assert_eq!(a.plan.planning.section_z, slicer::SectionZ::Centered);
         assert_eq!(a.plan.planning.plane_side, mesh::PlaneSide::Below);
         if model.contains("X1 Carbon") {
@@ -401,10 +391,8 @@ fn installed_jobs_inspect_procedures() {
         let flow = a.flow_audit().unwrap();
         assert_eq!(flow.moves, a.machine.print.moves.len());
         assert_eq!(flow.deposits, flow.moves - a.machine.print.travels);
-        let native = a.plan.branches.iter().all(slicer::Branch::is_native);
-        assert_eq!(native, j.overrides.routing.is_none());
         // Studio writes E with five decimals.
-        assert!(flow.max_error_pm <= if native { 5000 } else { 500 });
+        assert!(flow.max_error_pm <= 5000);
         assert!(
             flow.peak_encoded_flow_micros
                 <= u64::from(a.plan.planning.machine.speed.max_flow_milli) * 1000
@@ -544,10 +532,6 @@ fn installed_jobs_inspect_procedures() {
             assert!(g.controller_audit().is_none());
             assert!(!g.gcode.as_str().contains("M204"));
             assert_eq!(g.machine.print.fingerprint(), a.machine.print.fingerprint());
-            if !native {
-                // Studio rounds moves with the offset of the nozzle, which only the X1C has.
-                assert_eq!(g.job.fingerprint(), a.job.fingerprint());
-            }
             assert_eq!(g.gcode.procedure_lines().count(), 0);
             assert!(g.gcode.as_str().contains("generic Marlin"));
             for name in [
