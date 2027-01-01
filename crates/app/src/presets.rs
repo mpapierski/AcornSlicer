@@ -80,6 +80,28 @@ impl Profiles {
         self.job = job;
         Ok(())
     }
+    /// What Studio would print with and we do not, by the chosen presets. The first ones are enough
+    /// to see that the print will be another one.
+    fn differences_shown(&self) -> Vec<String> {
+        const SHOWN: usize = 3;
+        let (r, job) = (&self.registry, &self.job);
+        let metas = [
+            &r.printers[&job.printer].meta,
+            &r.materials[&job.materials[job.active_tool]].meta,
+            &r.processes[&job.process].meta,
+        ];
+        let all: Vec<_> = metas.into_iter().flat_map(|meta| meta.differences()).collect();
+        if all.is_empty() {
+            return Vec::new();
+        }
+        let plain = |text: &&str| format!("· {}", text.trim_start_matches("Unsupported "));
+        let mut lines = vec!["Bambu Studio prints these values of the presets, and this app does not:".to_owned()];
+        lines.extend(all.iter().take(SHOWN).map(plain));
+        if all.len() > SHOWN {
+            lines.push(format!("· and {} more, see the details", all.len() - SHOWN));
+        }
+        lines
+    }
     fn entries(&self, picker: Picker) -> Vec<(String, Choice, bool)> {
         let r = &self.registry;
         let j = &self.job;
@@ -379,10 +401,10 @@ impl Slicer {
         }
         let group = settings_group("Firmware")
             .child(row)
-            .child(hint(format!("Profile · {inherited:?}  /  Inspection only")));
+            .child(hint(format!("The profile has {inherited:?}.")));
         match self.profiles.resolved.procedures.policy {
             slicer::procedures::FirmwarePolicy::Generic => {
-                group.child(hint("Generic startup and shutdown"))
+                group.child(hint("Generic startup and shutdown. The listing is only to look at."))
             }
             slicer::procedures::FirmwarePolicy::X1Carbon { time_lapse } => {
                 let mut toggle = div().flex().gap_1().items_center().child("Time-lapse");
@@ -399,7 +421,7 @@ impl Slicer {
                 }
                 group
                     .child(hint(
-                        "X1 Carbon procedures · Marlin and Klipper use generic output.",
+                        "Profile runs the scripts of the X1 Carbon. Marlin and Klipper give a generic listing, only to look at.",
                     ))
                     .child(toggle)
             }
@@ -478,6 +500,7 @@ impl Slicer {
         for warning in state.error.iter().chain(&state.resolved.warnings) {
             block = block.child(hint(warning.clone()).text_color(rgb(WARN)));
         }
+        block = block.children(state.differences_shown().into_iter().map(|text| hint(text).text_color(rgb(WARN))));
         let outside = state.resolved.placement_warnings(&self.plate);
         if outside > 0 {
             block = block
@@ -512,7 +535,7 @@ impl Slicer {
                 .cursor_pointer()
                 .text_color(rgb(ACCENT_HOVER))
                 .child(format!(
-                    "{arrow} {} · Profile details · {unsupported} unsupported",
+                    "{arrow} {} · Profile details · {unsupported} unused settings",
                     job.printer.vendor
                 ))
                 .on_click(cx.listener(|s, _, _, cx| {
@@ -539,12 +562,9 @@ impl Slicer {
                 .flex_col()
                 .gap_1()
                 .child(format!("{} · {}", job.printer.vendor, printer.meta.version))
-                .child(hint(format!(
-                    "{} · {count} procedures · inspection only",
-                    config.firmware.dialect
-                )))
+                .child(hint(format!("{} · {count} scripts", config.firmware.dialect)))
                 .when(&*job.printer.vendor != "Built-in", |d| {
-                    d.child(hint("Standard-flow settings · classic walls"))
+                    d.child(hint("The values for a nozzle with standard flow · always classic walls"))
                 })
                 .child(hint(format!(
                     "{} · nozzle {} · bed {}",
@@ -565,12 +585,12 @@ impl Slicer {
                 }
                 if !meta.procedures.is_empty() {
                     detail = detail.child(hint(format!(
-                        "Templates · {}",
+                        "Scripts · {}",
                         meta.procedures.keys().cloned().collect::<Vec<_>>().join(", ")
                     )));
                 }
                 if !meta.unsupported.is_empty() {
-                    detail = detail.child(hint(format!("Unsupported · {}", meta.unsupported.join(", "))));
+                    detail = detail.child(hint(format!("Unused settings · {}", meta.unsupported.join(", "))));
                 }
             }
             for error in &r.diagnostics {
@@ -699,6 +719,29 @@ mod tests {
         assert_eq!(o.strength.walls, 2);
         plate.arrange();
         assert_eq!(state.resolved.placement_warnings(&plate), 0);
+    }
+
+    /// The listing of such a preset is not the one of Studio, so it must not need a search.
+    #[test]
+    fn values_of_a_preset_that_nobody_follows_are_shown() {
+        let mut state = Profiles::default();
+        assert!(state.differences_shown().is_empty());
+        let process = state.job.process.clone();
+        let mut say = |text: &str| {
+            let meta = &mut Arc::get_mut(&mut state.registry).unwrap().processes.get_mut(&process).unwrap().meta;
+            meta.diagnostics.push(text.into());
+            state.differences_shown()
+        };
+        // That is about the printers of the preset.
+        assert!(say("Unevaluated condition · compatible_printers_condition").is_empty());
+        let shown = say("Unsupported seam_position · front, aligned instead");
+        assert_eq!(shown[1..], ["· seam_position · front, aligned instead"]);
+        for key in ["skirt_loops · 2", "draft_shield · 1", "raft_layers · 3"] {
+            say(&format!("Unsupported {key}"));
+        }
+        let shown = state.differences_shown();
+        assert_eq!(shown.len(), 5);
+        assert_eq!(shown[3..], ["· draft_shield · 1", "· and 1 more, see the details"]);
     }
 
     #[test]
