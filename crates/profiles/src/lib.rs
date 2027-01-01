@@ -1,5 +1,6 @@
 //! Profile identity and provenance stay outside slice computation keys.
-//! Vendor procedures enter independent, inspection-only branches.
+//! The printer's procedures stay text here. The slicer expands them into the listing of the X1
+//! Carbon, and the other ones only to show them.
 mod import;
 mod native;
 mod procedures;
@@ -40,7 +41,7 @@ pub struct Metadata {
     pub origins: BTreeMap<OptionKey, Arc<str>>,
     pub unsupported: Vec<Arc<str>>,
     pub diagnostics: Vec<String>,
-    /// Opaque at import time. Only expanded for procedure inspection.
+    /// Text at import time. The slicer expands it.
     pub procedures: BTreeMap<String, Arc<str>>,
     pub procedure_origins: BTreeMap<String, Arc<str>>,
     pub template_fields: BTreeMap<&'static str, (gcode_template::Value, Arc<str>)>,
