@@ -323,6 +323,7 @@ impl Object {
 impl Object {
     pub(crate) fn build(
         mesh: &pipeline::Port<crate::stages::Source>,
+        cut: &pipeline::Port<crate::stages::Cuts>,
         slices: &crate::slices::SliceBranch,
         planning: &Planning,
         strength: Strength,
@@ -350,7 +351,7 @@ impl Object {
         } else {
             SeamBranch::none(slices)
         };
-        let standing = brim::standing(mesh, slices);
+        let standing = brim::standing(mesh, cut, slices);
         let sparse = strength.density > Density::NONE;
         let islands = slices.outlines.clone();
         let overhangs = motion::overhangs(&islands, planning, reads);

@@ -4,7 +4,7 @@ use super::{
     At, Drawing, Facts, LineRole, Results, Run, Show, StageResult, StageView, Widths, entity_bytes,
 };
 use crate::slices::SliceBranch;
-use crate::stages::Source;
+use crate::stages::{Cuts, Source};
 use crate::{
     Heights, Islands, OptionKey, OwnSpeed, Placement, Planning, PrintArea, Ring, Speed, SpeedSettings,
 };
@@ -38,6 +38,8 @@ impl Default for Settings {
 pub(crate) struct Bottom {
     /// None if the object has no layers.
     islands: Option<Artifact<Islands>>,
+    /// If that may be because its surface is open.
+    open: bool,
     /// Cut from the mesh, on the second layer if the first has no room for a line.
     volume: Artifact<Islands>,
 }
@@ -103,7 +105,7 @@ impl Stage for Surround {
     type Input = (Artifact<Vec<Artifact<Standing>>>, Artifact<Vec<Placement>>);
     type Output = Surrounded;
     const NAME: &'static str = "Brims";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         let Some(brim) = &self.0 else { return "Off".into() };
         let mm = |um: i64| um as f64 / 1000.;
@@ -123,10 +125,15 @@ impl Stage for Surround {
             let loops = Artifact::new(Brims { loops, to_plate });
             Ok(Surrounded { loops, areas: Artifact::new(BrimAreas(areas)) })
         };
-        // Studio prints nothing at all then.
-        let Some(islands) = objects.iter().map(|o| o.0.islands.clone()).collect::<Option<Vec<_>>>() else {
-            return Err("An object is too thin for the first layer".into());
+        // Studio prints nothing at all without the layers of an object.
+        let islands = |object: &Artifact<Standing>| {
+            object.0.islands.clone().ok_or(if object.0.open {
+                "The surface of an object is open, and none of its layers has a closed outline"
+            } else {
+                "An object is too thin for the first layer"
+            })
         };
+        let islands = objects.iter().map(islands).collect::<std::result::Result<Vec<_>, _>>()?;
         let Some(own) = &self.0 else {
             return finish(vec![Vec::new(); objects.len()], Default::default(), None);
         };
@@ -189,12 +196,16 @@ impl Show for Brims {
 }
 
 /// What the brim of an object depends on.
-pub(super) fn standing(mesh: &Port<Source>, slices: &SliceBranch) -> Port<Standing> {
-    let closed = slices.closed.all().zip(&slices.bed);
+pub(super) fn standing(mesh: &Port<Source>, cut: &Port<Cuts>, slices: &SliceBranch) -> Port<Standing> {
+    let open = cut.derive("Open surface", |cuts| cuts.open > 0 || cuts.mesh.unbalanced_edges > 0);
+    let closed = slices.closed.all().zip(&slices.bed).zip(&open);
     let bottom = slices.outlines.all().zip(&closed).derive("Bottom of the object", |(islands, closed)| {
-        let (layers, bed) = &**closed;
+        let (layers, open) = &**closed;
+        let (layers, bed) = &**layers;
         let first = layers.get(**bed).or(layers.first());
-        Bottom { islands: islands.first().cloned(), volume: first.cloned().unwrap_or_default() }
+        let islands = islands.first().cloned();
+        let open = islands.is_none() && **open;
+        Bottom { islands, open, volume: first.cloned().unwrap_or_default() }
     });
     let height = mesh.derive("Height of the object", |mesh| {
         mesh.bounds.map_or(0., |b| mesh::ObjectFrame::new(b).depth(b)).to_bits()

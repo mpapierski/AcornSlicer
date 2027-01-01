@@ -829,7 +829,7 @@ impl Part {
             regions.clone()
         };
         let extent = procedures::Extent::new(object.id, &mesh, &slices);
-        let paths = native::Object::build(&mesh, &slices, &planning, strength, heights, reads);
+        let paths = native::Object::build(&mesh, &cut, &slices, &planning, strength, heights, reads);
         let source = native::Source {
             id: object.id,
             name: object.name.clone(),

@@ -264,7 +264,20 @@ fn an_open_surface_is_inspectable_but_has_no_print_paths() {
     let cuts = s.engine.evaluate(&plan().branches[0].cut, &AtomicBool::new(false)).unwrap().value;
     assert_eq!(cuts.open, 10);
     assert!(cuts.layers.iter().all(|contours| contours.len() == 1 && !contours[0].closed));
-    assert!(s.slice(plan(), &AtomicBool::new(false)).is_err());
+    let refused = |plate: &Plate| {
+        let plan = s.plan_with(plate, SliceSettings::default(), no_skins(), &HashMap::new(), planning());
+        s.slice(plan, &AtomicBool::new(false)).err().unwrap()
+    };
+    assert!(refused(&alone).contains("surface of an object is open"));
+    // No cut meets a sheet that lies flat.
+    let mut flat = Mesh::new();
+    flat.push_triangle([0., 0., 1.], [5., 0., 1.], [0., 5., 1.]);
+    flat.push_triangle([5., 0., 1.], [5., 5., 1.], [0., 5., 1.]);
+    flat.push_triangle([5., 0., 1.], [9., 0., 1.01], [5., 5., 1.]);
+    assert!(refused(&plate_with(flat)).contains("surface of an object is open"));
+    // Half of the first layer is higher than this plate.
+    let foil = Mesh::cuboid([0.; 3], [10., 10., 0.05]);
+    assert_eq!(refused(&plate_with(foil)), "An object is too thin for the first layer");
 
     add(&mut sheet, [10., 0., 0.], [20., 10., 2.]);
     let both = run(&s, &plate_with(sheet), no_skins(), &HashMap::new());
