@@ -333,6 +333,24 @@ fn base_width_only_drives_the_lifts_above_what_hangs_over() {
     );
 }
 
+/// Loops change their speed gradually only between parts of them, as where some of a wall hangs
+/// over. The cuts for that are all that the order of the paths has to do with speeds.
+#[test]
+fn speeds_order_only_layers_with_loops_of_several_parts_again() {
+    let s = Slicer::default();
+    let plate = alone(ledge());
+    let mut p = settings();
+    p.machine.speed.smooth_coefficient_milli = 150_000;
+    p.machine.speed.overhang_wall_mm_s = Some(Speed::new(10));
+    preview(&s, &plate, p);
+    p.machine.speed.wall_mm_s = Speed::new(60);
+    let edited = preview(&s, &plate, p);
+    assert!(ran(&edited).contains("Path speeds"));
+    let runs = edited.run.events.iter().filter(|(_, event)| event.action == Action::Computed);
+    let layers = runs.filter(|(_, event)| event.node.name == "Print order").map(|(at, _)| at.layer);
+    assert_eq!(Vec::from_iter(layers), [Some(LayerId(5))]);
+}
+
 /// Only Studio's own choice between two lifts looks for what hangs over.
 #[test]
 fn nothing_looks_for_overhangs_if_the_lift_is_given() {

@@ -112,8 +112,8 @@ struct Contents {
     walls: Artifact<Collections>,
     fills: Artifact<Collections>,
     starts: Artifact<Starts>,
-    /// `detect_overhang_wall`: whether its loops speed up gradually.
-    eased: bool,
+    /// What its loops speed up to gradually, if it has any on this layer that change their speed.
+    speeds: Option<WallSpeeds>,
     /// Whether some of the walls over air touch the bed, from a layer above the first.
     bridges_on_bed: bool,
 }
@@ -153,8 +153,8 @@ type Paths = (Artifact<Shapes>, Artifact<Walls>);
 
 /// What decides the speeds of an object's walls.
 struct OfObject {
-    /// They change gradually where the support from below does.
-    eased: bool,
+    /// If they change gradually where the support from below does.
+    speeds: Option<WallSpeeds>,
     /// Those over air can be higher than their layer.
     thick: bool,
 }
@@ -171,6 +171,8 @@ impl Unordered {
             let ((shapes, fills), (walls, starts)) = (&*objects[slot].0, &*objects[slot].1);
             let ((places, islands), of) = (&**shapes, &of_objects[slot]);
             let (print_z, walls) = (places.at(layer)?.print_z, walls.at(layer)?.clone());
+            let parted = || walls.0.iter().any(|c| walls::has_parts(&c.entities));
+            let speeds = of.speeds.clone().filter(|_| parted());
             let mut overhangs = walls.0.iter().map(|c| walls::overhangs_touch_bed(&c.entities, print_z));
             Some(Contents {
                 placement: placements[slot],
@@ -179,7 +181,7 @@ impl Unordered {
                 walls,
                 fills: fills.at(layer)?.clone(),
                 starts: starts.at(layer)?.clone(),
-                eased: of.eased,
+                speeds,
             })
         };
         let step = |step: Step, objects| {
@@ -391,9 +393,9 @@ struct Print {
     each_layer: bool,
     /// Where the bed starts for the machine, from whose zero the nozzle comes. In micrometres.
     bed_um: crate::Point,
-    /// Loops are cut where these make them speed up gradually, if their object wants that. A wipe
-    /// goes back over the cuts, and what comes next starts from its end. None cuts no loops.
-    speeds: Option<WallSpeeds>,
+    /// Loops are cut where they speed up gradually, if their object wants that. A wipe goes back
+    /// over the cuts, and what comes next starts from its end.
+    eased: bool,
     /// The steps that it gets are layers of one object each.
     one_by_one: bool,
 }
@@ -402,7 +404,7 @@ impl Stage for Print {
     type Input = (Artifact<Unordered>, Artifact<Left>);
     type Output = Ordered;
     const NAME: &'static str = "Print order";
-    const VERSION: u32 = 7;
+    const VERSION: u32 = 8;
     fn settings(&self) -> String {
         let turned = if self.clockwise { "clockwise" } else { "counterclockwise" };
         let wipe = match self.wipe_um {
@@ -410,7 +412,7 @@ impl Stage for Print {
             Some(um) => format!("{um} µm for the first scan"),
             None => "none between layers".into(),
         };
-        let eased = on(self.speeds.is_some());
+        let eased = on(self.eased);
         let sequence = if self.one_by_one { "One object after another" } else { "Layers of the plate" };
         format!(
             "{sequence} · walls, then fills of each island · nearest first · {} µm seam gap · loops {turned} · wipe {wipe} · smooth speeds {eased}",
@@ -469,7 +471,7 @@ impl Stage for Print {
                 fills: &object.fills.0,
             };
             let walls = Loops {
-                smooth: self.speeds.as_ref().filter(|_| object.eased),
+                smooth: object.speeds.as_ref(),
                 bridges_on_bed: object.bridges_on_bed,
                 ..loops
             };
@@ -516,10 +518,13 @@ impl RouteBranch {
         let smooth = speed.smooth_coefficient_milli > 0;
         let of_object = |object: &Object| {
             let eased = smooth && object.walls.eased;
-            OfObject { eased, thick: eased && object.walls.thick_overhangs }
+            OfObject {
+                speeds: eased.then(|| wall_speeds(speed)),
+                thick: eased && object.walls.thick_overhangs,
+            }
         };
         let of_objects: Vec<_> = objects.iter().map(of_object).collect();
-        let eased = of_objects.iter().any(|object| object.eased);
+        let eased = of_objects.iter().any(|object| object.speeds.is_some());
         let reaches = of_objects.iter().any(|object| object.thick);
         let start = Left {
             head: Head::new(Point::default()),
@@ -542,7 +547,7 @@ impl RouteBranch {
                     wipe_um: wipes.then_some(planning.wipe.distance_um),
                     each_layer: wipes && each_layer,
                     bed_um: planning.job.firmware.origin_um,
-                    speeds: eased.then(|| wall_speeds(speed)),
+                    eased,
                     one_by_one,
                 },
                 |layer| layer.left.clone(),

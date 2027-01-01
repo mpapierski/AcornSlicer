@@ -651,6 +651,16 @@ pub fn has_overhangs(entities: &[Entity]) -> bool {
     any_overhang(entities, &|_| true)
 }
 
+/// Whether a loop has several parts, between which `smooth_speed_discontinuity_area()` can change
+/// its speed. To cut a loop open at its seam makes no more of one.
+pub fn has_parts(entities: &[Entity]) -> bool {
+    entities.iter().any(|entity| match entity {
+        Entity::Path(_) | Entity::Multi(_) => false,
+        Entity::Loop(l) => l.paths.len() > 1,
+        Entity::Collection(c) => has_parts(&c.entities),
+    })
+}
+
 /// Whether some of them are as thick as everything up to the top of their layer.
 pub fn overhangs_touch_bed(entities: &[Entity], print_z: f64) -> bool {
     any_overhang(entities, &|path| path.touches_bed(print_z))
