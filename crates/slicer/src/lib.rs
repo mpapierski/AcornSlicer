@@ -42,8 +42,8 @@ mod commands;
 pub use commands::{Axes, Command, CommandStream, Curve, Notation};
 mod job;
 pub use job::{
-    ApproachSettings, AuxiliaryFanSettings, FanSettings, Heater, JobAction, JobEvent, JobPhase, OverhangFan,
-    JobSettings, LayerRun, Lifecycle, LifecycleSettings, PrintJob, Targets, ThermalPlan, ThermalSettings,
+    AuxiliaryFanSettings, FanSettings, Heater, JobAction, JobEvent, JobPhase, JobSettings, LayerRun, Lifecycle,
+    LifecycleSettings, OverhangFan, PrintJob, Targets, ThermalPlan, ThermalSettings,
 };
 mod cooling;
 pub use cooling::{

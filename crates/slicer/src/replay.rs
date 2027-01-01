@@ -3,8 +3,9 @@
 //! when the checked blocks are assembled into a publication.
 use crate::{
     Command, Curve, Dialect, FilamentMapping, Firmware, Frame, Gcode, Heater, JobAction, JobPhase, Plan,
-    HopStrategy, Position, PrintJob, ProcedureLine, ProgressUpdate, Report, Speed, TransferBranch,
-    procedures::{Approach, HookKind, ScheduledCall},
+    HopStrategy, Position, PrintJob, ProcedureLine, ProgressUpdate, Report, RetractionSettings, Speed,
+    TransferBranch,
+    procedures::{HookKind, ScheduledCall},
 };
 pub use ::gcode::{self as language, Instruction, Mode, State, Step};
 use pipeline::{Artifact, Fingerprint, Port, Result, Stage};
@@ -508,16 +509,12 @@ struct Check {
 /// What Studio does before the first path, where the nozzle is still at zero, and after the last.
 #[derive(Hash)]
 struct StudioApproach {
-    /// How the filament moves.
-    filament: Approach,
+    /// How the filament moves, for a travel that is not shorter than its limit.
+    retraction: RetractionSettings,
     /// None if it does not lift.
     hop_um: Option<u32>,
-    /// Whether `GCode::change_layer()` retracts and lifts before it leaves for the part.
-    on_layer_change: bool,
     /// Whether it lifts straight up.
     straight: bool,
-    /// Shorter travels do not retract.
-    min_travel_um: u32,
     travel_mm_s: Speed,
     /// Whether it wipes, retracts or lifts at the end.
     departs: bool,
@@ -631,7 +628,7 @@ impl Check {
     // first path has the correct endpoint and net E but can drag the nozzle.
     fn check_approach(&self, out: &mut Checks, code: &Gcode, arrival: &Arrival<'_>, to: Position) {
         let Some(studio) = &self.studio else { return };
-        let a = &studio.filament;
+        let r = &studio.retraction;
         let line = arrival.lines.first().map_or(0, |first| first.0);
         modes(out, line, arrival.before);
         let [x, y, z] = self.machine(to);
@@ -639,8 +636,8 @@ impl Check {
         // Without a retraction at the layer change, Studio retracts for this travel if that is
         // long enough. Only a straight lift comes before it, at least to the path, and all of
         // them have the nozzle above the path once it is there.
-        let late = !studio.on_layer_change;
-        let near = (to[0] as f64).hypot(to[1] as f64) < f64::from(studio.min_travel_um);
+        let late = !r.on_layer_change;
+        let near = (to[0] as f64).hypot(to[1] as f64) < f64::from(r.min_travel_um);
         let retracts = !(late && near);
         let high = high.filter(|_| retracts);
         let (before, after) = if late {
@@ -663,7 +660,7 @@ impl Check {
                 "Approach does not clear the end of the purge procedure",
             );
         }
-        let retract = 1000 * i64::from(a.retract_um);
+        let retract = 1000 * i64::from(r.distance_um);
         let filament = |nm, mm_s, moves| {
             (retract != 0 && moves).then_some(([None; 3], Some(nm), Speed::new(mm_s)))
         };
@@ -674,14 +671,14 @@ impl Check {
         let there = !late && before == Some(z);
         let down = (!there).then_some(z);
         let steps = [
-            filament(-retract, a.retract_mm_s, scans),
-            filament(retract, a.deretract_mm_s, scans),
-            filament(-retract, a.retract_mm_s, retracts),
+            filament(-retract, r.speed_mm_s, scans),
+            filament(retract, r.deretract_speed(), scans),
+            filament(-retract, r.speed_mm_s, retracts),
             before.map(vertical),
             Some(([Some(x), Some(y), None], None, studio.travel_mm_s)),
             after.map(vertical),
             down.map(vertical),
-            filament(retract, a.deretract_mm_s, retracts),
+            filament(retract, r.deretract_speed(), retracts),
         ];
         let expected: Vec<_> = steps.into_iter().flatten().collect();
         if arrival.lines.len() != expected.len() || arrival.net_e != 0 {
@@ -1130,7 +1127,7 @@ impl Stage for Check {
                             }
                             Command::Travel { to, feed_mm_s } => {
                                 // A wipe without a retraction is one, too.
-                                if self.studio.as_ref().is_none_or(|studio| studio.filament.retract_um > 0) {
+                                if self.studio.as_ref().is_none_or(|studio| studio.retraction.distance_um > 0) {
                                     frame.leave();
                                 }
                                 expected_at = Some(self.machine(to));
@@ -1363,11 +1360,9 @@ impl Plan {
                     let lifts = hop.lifts_at(0) && retraction.distance_um > 0;
                     let wipe = self.planning.wipe;
                     StudioApproach {
-                        filament: Approach::from(&self.planning),
+                        retraction,
                         hop_um: lifts.then_some(hop.height_um),
-                        on_layer_change: retraction.on_layer_change,
                         straight: hop.strategy == HopStrategy::Normal,
-                        min_travel_um: retraction.min_travel_um,
                         travel_mm_s: self.planning.machine.speed.travel_mm_s,
                         departs: retraction.distance_um > 0 || wipe.enabled && wipe.distance_um > 0,
                         first_um: self.heights.first_um,
@@ -1382,13 +1377,11 @@ impl Plan {
         let mut keys = vec![MaxFlow, DefaultAccel];
         if written.is_some() {
             keys.extend([
-                HopHeight, HopAbove, MinTravel, WipeDistance, TravelSpeed, RetractDistance, FirstLayerHeight,
+                HopHeight, HopAbove, MinTravel, WipeDistance, TravelSpeed, RetractDistance, RetractSpeed,
+                DeretractSpeed, FirstLayerHeight,
             ]);
         }
         self.reads.bind(&check.node, keys);
-        if self.composition.is_some() {
-            self.reads.also(&check.node, &Approach::KEYS);
-        }
         // What they read without a number.
         use Switch::{FirstLayerScan, InfillRetraction, LayerRetraction, LiftStrategy, Wipe};
         let lift: &[_] = if self.planning.hop.height_um > 0 { &[LiftStrategy] } else { &[] };

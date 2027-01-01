@@ -112,9 +112,8 @@ fn profile(p: Planning, s: Strength) -> Result<()> {
             a.first_travel,
             a.short_travel,
         ] != [10000, 500, 5000, 0, 2000, 10000, 10000, 6000, 250]
-        || p.job.approach.lift_um != 200
     {
-        return Err("X1C file export requires Standard speeds, acceleration and approach".into());
+        return Err("X1C file export requires Standard speeds and acceleration".into());
     }
     Ok(())
 }

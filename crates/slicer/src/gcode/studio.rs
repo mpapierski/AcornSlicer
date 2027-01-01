@@ -50,7 +50,6 @@ impl Stage for Listing {
         let Self { first_fan, controller, firmware } = *self;
         let auxiliary_fan = firmware.auxiliary_fan_p2;
         let vendor = VendorMotion {
-            parts,
             rates,
             // Without the limits of a printer its listing says nothing about the layers.
             layers: controller.map_or(0, |_| written.script.layers.len()),

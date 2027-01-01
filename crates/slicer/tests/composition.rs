@@ -242,6 +242,19 @@ fn only_required_calls_can_block_and_no_partial_listing_escapes() {
     assert!(run(duplicate).gcode.diagnostics[0].contains("Multiple definitions"));
 }
 
+/// How the nozzle gets from the purge line to the first path is a matter of the layers.
+#[test]
+fn procedures_keep_their_places_if_the_way_to_the_first_path_changes() {
+    let s = Slicer::default();
+    let base = preview(&s, &plate(), options(), procedures(false));
+    let mut o = options();
+    o.machine.retraction.speed_mm_s += 5;
+    o.machine.speed.travel_mm_s = Speed::new(450);
+    let edited = preview(&s, &plate(), o, procedures(false));
+    assert_ne!(edited.gcode.fingerprint(), base.gcode.fingerprint());
+    assert!(!computed(&edited).contains("Compose"));
+}
+
 #[test]
 fn inactive_edits_and_policy_switches_have_precise_cache_boundaries() {
     let s = Slicer::default();

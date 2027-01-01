@@ -38,7 +38,6 @@ pub enum OptionKey {
     SlowShortLayers,
     MinLayerTime,
     MinPrintSpeed,
-    ApproachLift,
     StartupPrime,
     ParkLift,
 
@@ -161,7 +160,7 @@ fn own(speed: OwnSpeed) -> f32 {
 }
 
 impl OptionKey {
-    pub const ALL: [OptionKey; 108] = [
+    pub const ALL: [OptionKey; 107] = [
         Self::FirstNozzle,
         Self::Nozzle,
         Self::FirstBed,
@@ -176,7 +175,6 @@ impl OptionKey {
         Self::SlowShortLayers,
         Self::MinLayerTime,
         Self::MinPrintSpeed,
-        Self::ApproachLift,
         Self::StartupPrime,
         Self::ParkLift,
         OptionKey::LayerHeight,
@@ -292,7 +290,6 @@ impl OptionKey {
             Self::MinLayerTime => o.planning.job.slowdown.min_layer_ms as f32 / 1000.,
             Self::SlowShortLayers => u8::from(o.planning.job.slowdown.enabled).into(),
             Self::MinPrintSpeed => optional(o.planning.job.slowdown.min_print_mm_s),
-            Self::ApproachLift => o.planning.job.approach.lift_um as f32 / 1000.,
             Self::StartupPrime => o.planning.job.lifecycle.prime_hundredths as f32 / 100.,
             Self::ParkLift => o.planning.job.lifecycle.park_lift_um as f32 / 1000.,
             Self::ElephantFoot => o.planning.elephant_foot_um as f32 / 1000.,
@@ -439,7 +436,6 @@ impl OptionKey {
             Self::MinLayerTime => o.planning.job.slowdown.min_layer_ms = (v * 1000.).round() as u32,
             Self::SlowShortLayers => o.planning.job.slowdown.enabled = v != 0.,
             Self::MinPrintSpeed => o.planning.job.slowdown.min_print_mm_s = positive(v),
-            Self::ApproachLift => o.planning.job.approach.lift_um = (v * 1000.).round() as u32,
             Self::StartupPrime => o.planning.job.lifecycle.prime_hundredths = (v * 100.).round() as u32,
             Self::ParkLift => o.planning.job.lifecycle.park_lift_um = (v * 1000.).round() as u32,
             Self::InfillOverlap => o.planning.infill_overlap_percent = v.round() as u8,

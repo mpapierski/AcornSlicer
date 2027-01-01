@@ -525,8 +525,6 @@ impl Registry {
             let origin = if let Some(value) = job.overrides.fields.get(&key) {
                 key.set(&mut options, *value);
                 Arc::from("Job override")
-            } else if key == ApproachLift {
-                Arc::from("X1 Carbon approach")
             } else if matches!(key, StartupPrime | ParkLift) {
                 Arc::from("Generic lifecycle")
             } else if matches!(key, FirstBed | Bed)

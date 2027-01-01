@@ -21,7 +21,6 @@ pub struct JobSettings {
     pub auxiliary_fan: Option<AuxiliaryFanSettings>,
     pub slowdown: crate::SlowdownSettings,
     pub lifecycle: LifecycleSettings,
-    pub approach: ApproachSettings,
     pub firmware: crate::Firmware,
 }
 
@@ -153,18 +152,6 @@ impl Default for FanSettings {
             full_layer: 0,
             overhang: None,
         }
-    }
-}
-
-/// Vertical clearance above the first path when leaving a vendor purge line.
-/// Independent of the generic lifecycle and of hops within the model.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct ApproachSettings {
-    pub lift_um: u32,
-}
-impl Default for ApproachSettings {
-    fn default() -> Self {
-        Self { lift_um: 200 }
     }
 }
 

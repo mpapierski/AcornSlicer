@@ -161,49 +161,8 @@ impl Stage for ScheduleCalls {
     }
 }
 
-/// Use only the settings consumed at the purge-to-model boundary. Travel
-/// direction is unknown until replay, so the XY feed respects both axes.
-#[derive(Clone, Copy, Hash)]
-pub(crate) struct Approach {
-    pub lift_um: u32,
-    pub retract_um: u32,
-    pub retract_mm_s: u32,
-    pub deretract_mm_s: u32,
-    pub xy_mm_s: crate::Speed,
-    pub z_mm_s: crate::Speed,
-    pub build_height_um: u32,
-}
-
-impl Approach {
-    pub const KEYS: [crate::OptionKey; 9] = {
-        use crate::OptionKey::*;
-        [
-            ApproachLift, RetractDistance, RetractSpeed, DeretractSpeed, TravelSpeed, MaxX, MaxY, MaxZ,
-            BuildHeight,
-        ]
-    };
-}
-
-impl From<&crate::Planning> for Approach {
-    fn from(p: &crate::Planning) -> Self {
-        let [x, y, z] = p.profile.axes.velocity_mm_s.map(crate::Speed::new);
-        let r = p.machine.retraction;
-        let travel = p.machine.speed.travel_mm_s;
-        Self {
-            lift_um: p.job.approach.lift_um,
-            retract_um: r.distance_um,
-            retract_mm_s: if r.distance_um == 0 { 0 } else { r.speed_mm_s },
-            deretract_mm_s: if r.distance_um == 0 { 0 } else { r.deretract_speed() },
-            xy_mm_s: travel.min(x).min(y),
-            z_mm_s: travel.min(z),
-            build_height_um: p.profile.build_height_um,
-        }
-    }
-}
-
 #[derive(Clone, Hash)]
 pub(crate) enum Part {
-    Approach(usize, Approach),
     Event(usize),
     Procedure(ScheduledCall, Artifact<Expansion>),
     /// The printer's own line, before a move.
@@ -215,7 +174,7 @@ pub(crate) enum Part {
 impl Part {
     pub(crate) fn before_move(&self, events: &[JobEvent]) -> usize {
         match self {
-            Self::Event(i) | Self::Approach(i, _) => events[*i].before_move,
+            Self::Event(i) => events[*i].before_move,
             Self::Procedure(call, _) => call.before_move,
             Self::Printer(_, before_move) => *before_move,
             Self::Body => 0,
@@ -248,7 +207,7 @@ impl Part {
                 Place::Departure => 16,
             },
             Self::Body => 10,
-            Self::Event(_) | Self::Approach(..) => 12,
+            Self::Event(_) => 12,
         };
         (before_move, priority, 0)
     }
@@ -268,7 +227,6 @@ type Expansions = Vec<Artifact<Expansion>>;
 struct Compose {
     /// Parallel to the gathered expansion ports, independent of picker order.
     kinds: Vec<HookKind>,
-    approach: Approach,
 }
 impl Compose {
     fn resolve(&self, call: ScheduledCall, expansions: &[Artifact<Expansions>]) -> Result<Part> {
@@ -315,16 +273,9 @@ impl Stage for Compose {
     );
     type Output = ComposedJob;
     const NAME: &'static str = "Compose";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
-        let a = self.approach;
-        format!(
-            "X1 Carbon · retract {:.3} mm · approach +{:.3} mm · XY {} / Z {} mm/s",
-            a.retract_um as f64 / 1000.,
-            a.lift_um as f64 / 1000.,
-            a.xy_mm_s,
-            a.z_mm_s
-        )
+        "X1 Carbon · procedures and events around the layers".into()
     }
     fn run(&self, (pair, texts): &Self::Input) -> Result<ComposedJob> {
         let ((events, calls), (lines, expansions)) = (&**pair, &**texts);
@@ -376,24 +327,7 @@ impl Stage for Compose {
             };
             if keep {
                 composed.retained_events.push(i);
-                if let JobAction::Position { to } = event.action {
-                    let a = self.approach;
-                    if a.lift_um == 0
-                        || to[2] <= 0
-                        || to[2] > i64::from(a.build_height_um) - i64::from(a.lift_um)
-                    {
-                        composed.diagnostics.push(
-                            "The X1 Carbon approach requires positive lift and room above the first path"
-                                .into(),
-                        );
-                        composed.parts.clear();
-                        composed.retained_events.clear();
-                        return Ok(composed);
-                    }
-                    composed.parts.push(Part::Approach(i, a));
-                } else {
-                    composed.parts.push(Part::Event(i));
-                }
+                composed.parts.push(Part::Event(i));
             }
         }
         composed.parts.sort_by_key(|part| part.order(events));
@@ -489,11 +423,7 @@ impl Plan {
         // The sparse overlay only needs boundary events. Keep the much
         // larger motion body out of every cached policy or template variant.
         let events = self.job.derive("Job events", |job| job.events.clone());
-        let compose = events.zip(&schedule).zip(&commands.zip(&Port::gather(ports))).then(Compose {
-            kinds,
-            approach: Approach::from(&self.planning),
-        });
-        self.reads.bind(&compose.node, Approach::KEYS);
+        let compose = events.zip(&schedule).zip(&commands.zip(&Port::gather(ports))).then(Compose { kinds });
         let rates = self
             .acceleration
             .clone()

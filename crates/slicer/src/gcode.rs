@@ -1,6 +1,6 @@
 //! Lowering for inspection and checked export. Moves, job events, printer
 //! procedures and display updates have independent source maps.
-use crate::procedures::{Part, ScheduledCall};
+use crate::procedures::ScheduledCall;
 use crate::reads::Reads;
 use crate::{CommandStream, FilamentMapping, Heater, JobAction, JobEvent, OptionKey, Position, PrintJob};
 use pipeline::{Artifact, Port, Result, Stage};
@@ -353,7 +353,6 @@ impl Stage for Emit {
 }
 
 struct VendorMotion<'a> {
-    parts: &'a [Part],
     rates: &'a crate::AccelerationPlan,
     /// Without any the header says nothing about them.
     layers: usize,
@@ -392,11 +391,7 @@ impl VendorMotion<'_> {
         {
             return Some("XYZ override exceeds the X1C machine profile".into());
         }
-        let fast_approach = self
-            .parts
-            .iter()
-            .any(|part| matches!(part, Part::Approach(_, a) if a.retract_mm_s.max(a.deretract_mm_s) > c.e_velocity_mm_s));
-        if fast_approach || filament_mm_s > c.e_velocity_mm_s.into() {
+        if filament_mm_s > c.e_velocity_mm_s.into() {
             return Some("Retraction exceeds the X1C extruder speed limit".into());
         }
         if self.rates.mm_s2.is_empty() || self.rates.approach_mm_s2 == 0 {

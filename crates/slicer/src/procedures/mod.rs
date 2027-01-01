@@ -4,7 +4,7 @@ mod composition;
 mod context;
 mod extent;
 use crate::{LayerId, Plan, Report};
-pub(crate) use composition::{Approach, Part};
+pub(crate) use composition::Part;
 pub use composition::{
     ComposedJob, CompositionPlan, FirmwarePolicy, HookKind, ProcedureSource, ScheduledCall,
 };

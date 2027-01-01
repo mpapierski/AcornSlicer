@@ -56,8 +56,7 @@ const REFERENCES_ARE_FROM_HERE: bool = cfg!(all(target_os = "linux", target_arch
 const OTHER_SINE: &str = "held-out-spacer";
 /// Options that Studio does not have, or that change nothing in what it prints without a raft or
 /// supports. All other ones need an edit in `settings.txt`.
-const OWN: [&str; 12] = [
-    "ApproachLift",
+const OWN: [&str; 11] = [
     "StartupPrime",
     "ParkLift",
     "BedWidth",
