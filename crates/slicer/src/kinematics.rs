@@ -24,16 +24,18 @@ pub struct ProcedureTimes {
     pub leveling_ms: u32,
 }
 
+/// How much room the printer needs between objects that it prints one after another.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ToolheadClearance {
-    /// Half-width of a conservative square around the nozzle.
+    /// How far the head reaches around the nozzle.
     pub radius_um: u32,
-    /// Distance from nozzle tip to the underside of the gantry.
+    /// From the tip of the nozzle to the underside of the gantry.
     pub gantry_height_um: u32,
-    /// Only for Studio's own rule: from the nozzle to the far side of the gantry in Y, from its tip
-    /// to the lid, and how far it stands out of the head.
+    /// From the nozzle to the far side of the gantry in Y.
     pub rod_distance_um: u32,
+    /// From the tip of the nozzle to the lid.
     pub lid_height_um: u32,
+    /// How far the nozzle stands out of the head.
     pub nozzle_height_um: u32,
 }
 

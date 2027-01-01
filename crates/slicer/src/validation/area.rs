@@ -44,7 +44,7 @@ type XY = [f64; 2];
 fn cross(a: XY, b: XY) -> f64 {
     a[0] * b[1] - a[1] * b[0]
 }
-fn edges(ring: &[Point]) -> impl Iterator<Item = (XY, XY)> {
+pub(super) fn edges(ring: &[Point]) -> impl Iterator<Item = (XY, XY)> {
     ring.iter()
         .zip(ring.iter().cycle().skip(1))
         .map(|(a, b)| (a.map(|n| n as f64), b.map(|n| n as f64)))

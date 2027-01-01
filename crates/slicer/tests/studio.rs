@@ -10,6 +10,8 @@ use std::sync::atomic::AtomicBool;
 
 #[path = "studio/architecture.rs"]
 mod architecture;
+#[path = "studio/clearance.rs"]
+mod clearance;
 #[path = "studio/exceptions.rs"]
 mod exceptions;
 #[path = "studio/preview.rs"]
@@ -1068,42 +1070,6 @@ fn walls_start_where_those_of_bambu_studio_do() {
         assert!(all.insert(theirs), "{name} is like another");
     }
     assert_eq!(all.len(), 5);
-}
-
-/// The nozzle begins its way to the next object right on the finished one, whose model can end
-/// above the last layer. Without a lift Studio sinks to the height of this object on the way, also
-/// where another one is higher.
-#[test]
-fn the_head_keeps_clear_of_the_finished_objects() {
-    let hits = |blocks: &[(f64, f32)], hop: u32| {
-        let mut plate = Plate::new([256.; 2]);
-        let add = |&(x, height): &(f64, f32)| {
-            (plate.add("block", Mesh::cuboid([0.; 3], [10., 10., height])).unwrap(), x)
-        };
-        // Each arranges those before it.
-        let places: Vec<_> = blocks.iter().map(add).collect();
-        for (id, x) in places {
-            plate.get_mut(id).unwrap().offset[..2].copy_from_slice(&[x, 120.]);
-        }
-        let mut planning = x1_carbon();
-        planning.sequence = Sequence::ByObject;
-        planning.profile.clearance.radius_um = 68_000;
-        planning.hop.height_um = hop;
-        let r = slice_for_x1_carbon(&plate, 0.2, planning);
-        assert!(r.plan.studio.is_some());
-        let object = |id| plate.objects().iter().position(|object| object.id == id).unwrap();
-        let hits = r.machine.validation.warnings.iter().filter_map(|w| match w.kind {
-            WarningKind::Toolhead { obstacle } => Some((object(obstacle), object(w.object))),
-            _ => None,
-        });
-        hits.collect::<Vec<_>>()
-    };
-    assert_eq!(hits(&[(60., 1.09), (170., 1.09)], 400), []);
-    // Between the blocks the head has 48 mm to one side.
-    assert_eq!(hits(&[(60., 1.09), (118., 1.09)], 400), [(0, 1)]);
-    let around = [(128., 3.), (40., 1.), (216., 1.)];
-    assert_eq!(hits(&around, 400), []);
-    assert_eq!(hits(&around, 0), [(0, 2)]);
 }
 
 /// Studio leaves out a feed in the same whole mm/min as the last.

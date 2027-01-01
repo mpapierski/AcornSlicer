@@ -555,7 +555,7 @@ fn the_next_object_can_be_nearer_than_the_shortest_travel_with_retraction() {
 
 /// Without a hop Studio rises to the highest layer so far, and sinks to that of the last object on the
 /// way to the next. A higher object can be in between. Studio only looks at the distances of the
-/// objects and prints such a plate, so our check has to follow the nozzle.
+/// objects and prints such a plate, and so do we, with a note.
 #[test]
 fn the_way_to_the_next_object_can_lead_through_a_finished_one() {
     fn by_object(p: &mut crate::Planning) {
@@ -576,7 +576,7 @@ fn the_way_to_the_next_object_can_lead_through_a_finished_one() {
     let good = lines(&print.get(&print.plan().gcode));
     let risen = good.iter().rposition(|line| line.text.starts_with("G1 Z30 ")).unwrap();
     assert!(good[risen + 1].text.starts_with("G1 X226 Y126 Z1.4 "), "{}", good[risen + 1].text);
-    assert_eq!(warnings(&print), [(last, crate::WarningKind::Toolhead { obstacle: column })]);
+    assert_eq!(warnings(&print), [(last, crate::WarningKind::Nozzle { obstacle: column })]);
 }
 
 /// The last paths of an object can round to points, on layers above all that it prints. The nozzle

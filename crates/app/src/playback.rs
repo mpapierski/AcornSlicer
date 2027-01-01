@@ -138,9 +138,7 @@ impl Slicer {
                     )),
             )
             .when(options.sequence == Sequence::ByObject, |d| {
-                d.child(
-                    hint("Preview checks approximate toolhead and gantry clearance.").text_color(rgb(WARN)),
-                )
+                d.child(hint("Objects need the room between them that Bambu Studio asks for."))
             })
             .child(div().mt_2().child("Bead shape"))
             .child(

@@ -37,14 +37,19 @@ pub enum WarningKind {
     MissingIsland,
     DetachedIsland,
     Cantilever,
+    /// Bambu Studio does not print these two objects one after the other.
     Toolhead { obstacle: ObjectId },
+    /// Nor these, of which the finished one is too high for the rods or the lid.
     Gantry { obstacle: ObjectId },
+    /// A path goes through a finished object.
+    Nozzle { obstacle: ObjectId },
 }
 impl WarningKind {
-    /// Whether it only informs. Studio also ends lines of bridges beyond their support.
+    /// Whether it only informs. Studio also ends lines of bridges beyond their support, and goes
+    /// through finished objects on some ways to the next one.
     #[must_use]
     pub const fn permits_export(self) -> bool {
-        matches!(self, Self::UnsupportedBridge)
+        matches!(self, Self::UnsupportedBridge | Self::Nozzle { .. })
     }
 }
 
@@ -79,36 +84,6 @@ impl Bounds {
             high: std::array::from_fn(|i| from[i].max(to[i]) + above[i]),
         }
     }
-
-    fn extend(&mut self, other: Self) {
-        for i in 0..3 {
-            self.low[i] = self.low[i].min(other.low[i]);
-            self.high[i] = self.high[i].max(other.high[i]);
-        }
-    }
-
-    /// Intersect the actual swept nozzle segment with an expanded object
-    /// box. Departure at the just-finished top surface is permitted.
-    fn intersects(&self, from: Position, to: Position, radius: i64) -> bool {
-        if from[2].min(to[2]) >= self.high[2] {
-            return false;
-        }
-        let (mut enter, mut exit) = (0_f64, 1_f64);
-        for i in 0..2 {
-            let lo = self.low[i] - radius;
-            let hi = self.high[i] + radius;
-            if from[i].max(to[i]) < lo || from[i].min(to[i]) > hi {
-                return false;
-            }
-            if from[i] != to[i] {
-                let t = |p: i64| (p - from[i]) as f64 / (to[i] - from[i]) as f64;
-                enter = enter.max(t(lo).min(t(hi)));
-                exit = exit.min(t(lo).max(t(hi)));
-            }
-        }
-        let z = |t: f64| from[2] as f64 + (to[2] - from[2]) as f64 * t;
-        enter <= exit && z(enter).min(z(exit)) < self.high[2] as f64
-    }
 }
 
 #[derive(Hash)]
@@ -117,7 +92,8 @@ pub(crate) struct Validate {
     area: PrintArea,
     park_lift_um: u32,
     objects: Vec<(ObjectId, Bounds)>,
-    clearance: Option<(ToolheadClearance, clearance::Rule)>,
+    /// For several objects that are printed one after another.
+    clearance: Option<clearance::Rule>,
     support_check: Option<SupportSettings>,
 }
 
@@ -146,9 +122,8 @@ impl Validate {
             park_lift_um: planning.job.lifecycle.park_lift_um,
             size: [x, y, planning.profile.build_height_um as i64],
             clearance: (planning.sequence == Sequence::ByObject && objects.len() > 1).then(|| {
-                let clearance = planning.profile.clearance;
                 let visible = plate.objects().iter().filter(|o| o.visible);
-                (clearance, clearance::Rule::new(visible, clearance))
+                clearance::Rule::new(visible, planning.profile.clearance)
             }),
             objects,
         }
@@ -167,7 +142,7 @@ impl Stage for Validate {
     );
     type Output = Validation;
     const NAME: &'static str = "Validation";
-    const VERSION: u32 = 4;
+    const VERSION: u32 = 5;
     fn settings(&self) -> String {
         let [x, y, z] = self.size.map(|v| v as f64 / 1000.);
         let mut text = format!("{x} × {y} × {z} mm · part, bead and travel bounds");
@@ -186,12 +161,14 @@ impl Stage for Validate {
                 settings.max_cantilever_um as f64 / 1000.
             ));
         }
-        if let Some((c, _)) = &self.clearance {
+        if let Some(clearance::Rule { clearance: c, .. }) = &self.clearance {
             let mm = |um: u32| f64::from(um) / 1000.;
             text.push_str(&format!(
-                " · head ±{} mm · gantry {} mm · lid {} mm",
+                " · head {} mm · nozzle {} mm · gantry {} mm, to {} mm in Y · lid {} mm",
                 mm(c.radius_um),
+                mm(c.nozzle_height_um),
                 mm(c.gantry_height_um),
+                mm(c.rod_distance_um),
                 mm(c.lid_height_um)
             ));
         }
@@ -233,11 +210,9 @@ impl Stage for Validate {
             warn(print.moves[i].object, WarningKind::UnsupportedBridge, Some(i));
         }
         let axes = [Axis::X, Axis::Y, Axis::Z];
-        let mut bounds: HashMap<_, _> = self.objects.iter().copied().collect();
-        let mut completed = Vec::new();
-        // The object that is being printed, and how high it is so far.
-        let mut current = None;
-        let mut top = 0;
+        // The objects that are printed one after another, and how high each is so far.
+        let models = self.clearance.as_ref().map(|rule| rule.rings(outlines));
+        let mut printed: Vec<(ObjectId, i64)> = Vec::new();
         for (i, (from, m)) in print.segments().enumerate() {
             let travel = m.kind == MoveKind::Travel;
             let b = Bounds::segment(from, m.to, m.width_um, m.height_um);
@@ -267,42 +242,20 @@ impl Stage for Validate {
             {
                 warn(m.object, WarningKind::OutsideToolReach, Some(i));
             }
-            if let Some((c, _)) = &self.clearance {
-                // Travel belongs to its destination. The previous part is
-                // already an obstacle during the first connecting move.
-                if current != Some(m.object) {
-                    if let Some(id) = current {
-                        // The model may end above the last layer, with nothing there. Studio takes
-                        // its height for the rods all the same.
-                        let mut part = bounds[&id];
-                        let height = part.high[2];
-                        part.high[2] = top;
-                        completed.push((id, part, height));
-                    }
-                    current = Some(m.object);
-                    top = 0;
+            if let Some(models) = &models {
+                // Travel belongs to its destination, so the object before is finished on the way.
+                if printed.last().is_none_or(|(id, _)| *id != m.object) {
+                    printed.push((m.object, 0));
                 }
-                // On an extrusion the bead occupies the height below the
-                // nozzle. Include it even when both parts are one layer tall.
-                let mut low_from = from;
-                let mut low_to = m.to;
-                low_from[2] -= i64::from(m.height_um);
-                low_to[2] -= i64::from(m.height_um);
-                for &(obstacle, part, height) in &completed {
-                    // For the rods Studio leaves out that the nozzle is a layer above the bed.
-                    if low_from[2].min(low_to[2]) + i64::from(c.gantry_height_um) < height {
-                        warn(m.object, WarningKind::Gantry { obstacle }, Some(i));
-                    }
-                    if part.intersects(low_from, low_to, c.radius_um as i64) {
-                        warn(m.object, WarningKind::Toolhead { obstacle }, Some(i));
+                let ((_, top), finished) = printed.split_last_mut().unwrap();
+                for &mut (obstacle, top) in finished {
+                    let outline = models.get(&obstacle).ok_or("Unknown object in print plan")?;
+                    if clearance::goes_through(outline, top, from, m.to) {
+                        warn(m.object, WarningKind::Nozzle { obstacle }, Some(i));
                     }
                 }
                 if !travel {
-                    top = top.max(b.high[2]);
-                    bounds
-                        .get_mut(&m.object)
-                        .ok_or("Unknown object in print plan")?
-                        .extend(b);
+                    *top = b.high[2].max(*top);
                 }
             }
         }
@@ -321,39 +274,15 @@ impl Stage for Validate {
                 }
             }
         }
-        // Studio slices none of these, also where the paths leave more room than the models do, or
-        // the lid is lower than the rods.
-        if let Some((_, rule)) = &self.clearance {
+        // Studio slices none of these. Only the places of the objects count, and no move.
+        if let Some(rule) = &self.clearance {
             for (object, kind) in rule.warnings(outlines, &self.area.excluded)? {
-                if !warnings.iter().any(|w| w.object == object && w.kind == kind) {
-                    warnings.push(Warning { kind, object, first_move: None, first_layer: None, occurrences: 1 });
-                }
+                warn(object, kind, None);
             }
         }
         Ok(Validation { warnings })
     }
     fn bytes(p: &Validation) -> usize {
         p.warnings.capacity() * size_of::<Warning>()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn swept_segment_checks_the_crossing_including_its_height() {
-        let part = Bounds {
-            low: [1000, 1000, 0],
-            high: [2000, 2000, 2000],
-        };
-        // Both endpoints are outside. Only the toolhead reaches the part.
-        assert!(part.intersects([0, 800, 900], [3000, 800, 900], 250));
-        assert!(!part.intersects([0, 800, 900], [3000, 800, 900], 100));
-        // A diagonal can have overlapping bounds and still miss the part.
-        assert!(!part.intersects([0, 1300, 500], [1300, 0, 500], 100));
-        // This line passes the top edge before entering the footprint.
-        assert!(!part.intersects([0, 1500, 1500], [3000, 1500, 3500], 0));
-        assert!(part.intersects([0, 1500, 1500], [3000, 1500, 2500], 0));
     }
 }

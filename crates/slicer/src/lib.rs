@@ -2630,18 +2630,19 @@ impl Slicer {
                 .filter_map(|b| b.support.as_ref().map(SupportBranch::results))
                 .collect(),
         );
-        let models = if validate.one_by_one() { models } else { vec![] };
+        // An object alone has no others to hit.
+        let one_by_one = validate.one_by_one();
+        let models = if one_by_one { models } else { vec![] };
         let outlines = validation::clearance::outlines(models);
         let validation = print.zip(&landings).zip(&support.zip(&outlines)).then(validate);
         let mut bed = vec![BedWidth, BedDepth, BuildHeight, ParkLift];
         if !checks_support {
             bed.push(OverhangWallSpeed);
         }
-        if planning.sequence == planning::Sequence::ByObject {
+        if one_by_one {
             bed.extend([HeadRadius, GantryHeight]);
         }
         reads.bind(&validation.node, bed);
-        // An object alone has no others to hit.
         if branches.len() > 1 {
             reads.switches(&validation.node, &[Switch::PrintSequence]);
         }

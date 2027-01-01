@@ -1235,7 +1235,8 @@ impl Slicer {
                     .child(self.render_settings(OptionGroup::Acceleration, cx))
                     .child(self.render_settings(OptionGroup::Clearance, cx))
                     .child(
-                        hint("Square head footprint. Gantry height is measured above the nozzle.").px_3(),
+                        hint("For objects printed one by one, as Bambu Studio checks them. Gantry height is measured above the nozzle.")
+                            .px_3(),
                     )
             });
 

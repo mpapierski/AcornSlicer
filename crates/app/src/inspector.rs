@@ -1271,6 +1271,7 @@ fn warning_text(r: &Report, warning: &slicer::Warning) -> String {
         OutsideToolReach => format!("{part} · path beyond active tool reach"),
         Toolhead { obstacle } => format!("{part} · toolhead may hit {}", name(obstacle)),
         Gantry { obstacle } => format!("{part} · gantry may hit {}", name(obstacle)),
+        Nozzle { obstacle } => format!("{part} · nozzle may go through {}", name(obstacle)),
     }
 }
 
@@ -1465,8 +1466,11 @@ impl Slicer {
         let warnings = &r.machine.validation.warnings;
         if !warnings.is_empty() && self.inspection != Some(Selection::Validation) {
             panel = panel.child(self.warning_card(r, cx));
-        } else if warnings.is_empty() && r.plan.planning.sequence == slicer::Sequence::ByObject {
-            panel = panel.child(hint("By object · no warnings from approximate checks"));
+        } else if warnings.is_empty()
+            && r.plan.planning.sequence == slicer::Sequence::ByObject
+            && r.plan.branches.len() > 1
+        {
+            panel = panel.child(hint("By object · Bambu Studio's rule finds room for the head"));
         }
         if self.playback.count == 0 && !r.machine.print.moves.is_empty() {
             panel = panel.child(
@@ -3235,7 +3239,7 @@ fn stage_detail(
             info = info
                 .child(prop_row("Warnings", group_thousands(r.machine.validation.warnings.len())))
                 .child(hint(if r.plan.planning.sequence == slicer::Sequence::ByObject {
-                    "Approximate clearance against finished parts using their bounding boxes and a full-width gantry. Also what Bambu Studio would refuse."
+                    "Bambu Studio's rule for objects printed one by one: how far their outlines are from each other, and how high they are. It does not look at paths. One that goes through a finished object only warns."
                 } else {
                     "Toolhead and gantry checks apply only to sequential printing."
                 }));
@@ -3609,9 +3613,11 @@ mod tests {
     }
 
     #[test]
-    fn warnings_identify_both_objects_and_the_destination_move() {
+    fn warnings_identify_both_objects() {
         let engine = slicer::Slicer::default();
         let mut plate = Plate::default();
+        // Less than the nozzle needs between objects that are lower than it is long.
+        plate.spacing = 3.;
         let a = plate.add("first", Mesh::cuboid([0.; 3], [10., 10., 2.])).unwrap();
         let b = plate.duplicate(a).unwrap();
         let options = slicer::Planning {
@@ -3626,11 +3632,18 @@ mod tests {
             options,
         );
         let r = engine.slice(plan, &AtomicBool::new(false)).unwrap();
-        let warning = &r.machine.validation.warnings[0];
+        let [warning] = &r.machine.validation.warnings[..] else {
+            panic!("{:?}", r.machine.validation.warnings);
+        };
+        // The places of the objects are the reason, and not a move.
+        assert_eq!((warning.object, warning.first_move), (b, None));
         assert_eq!(warning_text(&r, warning), "first copy · toolhead may hit first");
-        let target = &r.machine.print.moves[warning.first_move.unwrap()];
-        assert_eq!(target.object, b);
-        assert_eq!(target.layer, LayerId(0));
+        for (kind, text) in [
+            (slicer::WarningKind::Gantry { obstacle: a }, "first copy · gantry may hit first"),
+            (slicer::WarningKind::Nozzle { obstacle: a }, "first copy · nozzle may go through first"),
+        ] {
+            assert_eq!(warning_text(&r, &slicer::Warning { kind, ..warning.clone() }), text);
+        }
     }
 
     #[test]

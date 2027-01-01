@@ -1,10 +1,13 @@
-//! What Studio knows of the print head and the rods while objects are printed one after another.
-use super::{Artifact, ToolheadClearance, WarningKind};
-use crate::Ring;
+//! Whether a finished object is in the way while others are printed. Studio's rule for the head and
+//! the rods decides whether a plate can be printed one object after another. It does not look at the
+//! paths, of which one can go through a finished object, so that is a note of its own.
+use super::{Artifact, ToolheadClearance, WarningKind, area};
 use crate::stages::Source;
+use crate::{Position, Ring};
 use clipper6::{Point, Polygon};
 use mesh::{ObjectId, PlateObject};
 use pipeline::{Port, Result, Stage};
+use std::collections::HashMap;
 use studio::clearance::{Hit, Reach, Standing};
 
 /// The outline of the convex hull of a model from above, in Studio's units.
@@ -31,7 +34,7 @@ impl Stage for Outline {
 /// Where each object is, and how high, in the order in which they are printed.
 #[derive(Hash)]
 pub(super) struct Rule {
-    clearance: ToolheadClearance,
+    pub clearance: ToolheadClearance,
     objects: Vec<Object>,
 }
 
@@ -91,9 +94,71 @@ impl Rule {
         });
         Ok(on_area.map(|(_, &(id, ..))| (id, WarningKind::ExcludedArea)).chain(hits).collect())
     }
+
+    /// The outline of each object, where it stands.
+    pub fn rings(&self, outlines: &[Artifact<Polygon>]) -> HashMap<ObjectId, Ring> {
+        let um = |units: i32, by: i32| (i64::from(units) + i64::from(by)) / UNITS_PER_UM;
+        let ring = |(hull, &(id, [x, y], _)): (&Artifact<Polygon>, &Object)| {
+            (id, hull.points.iter().map(|p| [um(p.x, x), um(p.y, y)]).collect())
+        };
+        outlines.iter().zip(&self.objects).map(ring).collect()
+    }
+}
+
+/// Whether a line goes through a finished object below its `top`: the line of the tip of the nozzle,
+/// without any width. The object counts as filled up to its convex `outline`, which goes
+/// counter-clockwise.
+pub(super) fn goes_through(outline: &[crate::Point], top: i64, from: Position, to: Position) -> bool {
+    if outline.is_empty() || from[2].min(to[2]) >= top {
+        return false;
+    }
+    let (mut enter, mut exit) = (0_f64, 1_f64);
+    for (a, b) in area::edges(outline) {
+        let inside = |p: Position| {
+            (b[0] - a[0]) * (p[1] as f64 - a[1]) - (b[1] - a[1]) * (p[0] as f64 - a[0])
+        };
+        let (first, last) = (inside(from), inside(to));
+        if first <= 0. && last <= 0. {
+            return false;
+        }
+        let crossing = first / (first - last);
+        if first < 0. {
+            enter = enter.max(crossing);
+        } else if last < 0. {
+            exit = exit.min(crossing);
+        }
+    }
+    let z = |t: f64| from[2] as f64 + (to[2] - from[2]) as f64 * t;
+    enter < exit && z(enter).min(z(exit)) < top as f64
 }
 
 /// Only for objects that are printed one after another.
 pub(crate) fn outlines(meshes: Vec<Port<Source>>) -> Port<Vec<Artifact<Polygon>>> {
     Port::gather(meshes.into_iter().map(|mesh| mesh.then(Outline)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_goes_through_an_object_only_below_its_top() {
+        let outline = [[1000, 1000], [2000, 1000], [2000, 2000], [1000, 2000]];
+        let through = |from, to| goes_through(&outline, 2000, from, to);
+        // Both ends are beside the object.
+        assert!(through([0, 1500, 900], [3000, 1500, 900]));
+        assert!(!through([0, 1500, 2000], [3000, 1500, 2000]));
+        // Along a side, and around a corner.
+        assert!(!through([0, 1000, 900], [3000, 1000, 900]));
+        assert!(through([0, 1001, 900], [3000, 1001, 900]));
+        assert!(!through([0, 1900, 500], [1900, 0, 500]));
+        assert!(through([0, 2100, 500], [2100, 0, 500]));
+        // The height counts where the line is above the object: it sinks behind it, or before.
+        assert!(!through([0, 1500, 4000], [3000, 1500, 1000]));
+        assert!(through([0, 1500, 3800], [3000, 1500, 800]));
+        // Down onto it, and down to its top.
+        assert!(through([1500, 1500, 3000], [1500, 1500, 1999]));
+        assert!(!through([1500, 1500, 3000], [1500, 1500, 2000]));
+        assert!(!goes_through(&[], 2000, [0; 3], [3000, 1500, 900]));
+    }
 }
