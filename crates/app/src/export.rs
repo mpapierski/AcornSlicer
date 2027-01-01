@@ -90,7 +90,8 @@ impl Slicer {
                 }
                 cx.background_executor()
                     .spawn(async move {
-                        file.save(&path)?;
+                        // The panel has asked whether to replace a file that is there.
+                        file.save_over(&path)?;
                         Ok(Some(format!("Saved {}", path.display())))
                     })
                     .await

@@ -45,29 +45,72 @@ impl InspectionPlate {
 
     /// Publish once, after verifying the bytes read back from disk.
     pub fn save_preview(&self, path: &Path) -> Result<()> {
-        if !path
-            .file_name()
-            .and_then(|v| v.to_str())
-            .is_some_and(|s| s.ends_with(".preview.gcode.3mf") && s.len() > ".preview.gcode.3mf".len())
-        {
-            return Err("Use a new name ending in .preview.gcode.3mf".into());
-        }
-        publish(path, &self.data)
+        check_preview_path(path)?;
+        publish(path, &self.data, false)
     }
 }
 
-fn publish(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let mut pending = tempfile::NamedTempFile::new_in(dir).map_err(err)?;
-    pending.write_all(bytes).map_err(err)?;
-    pending.as_file().sync_all().map_err(err)?;
-    let mut source = std::fs::File::open(pending.path()).map_err(err)?;
-    compare(&mut source, bytes)?;
-    pending.persist_noclobber(path).map_err(|e| e.error.to_string())?;
+/// Whether a plate to look at can go to a new file of this name.
+pub fn check_preview_path(path: &Path) -> Result<()> {
+    let name = path.file_name().and_then(|v| v.to_str());
+    if !name.is_some_and(|s| s.ends_with(".preview.gcode.3mf") && s.len() > ".preview.gcode.3mf".len()) {
+        return Err(format!("{} · Use a new name ending in .preview.gcode.3mf", path.display()));
+    }
+    check_free(path)
+}
+
+/// Whether G-code can go to a new file of this name.
+pub fn check_gcode_path(path: &Path) -> Result<()> {
+    check_gcode_name(path)?;
+    check_free(path)
+}
+
+fn check_gcode_name(path: &Path) -> Result<()> {
+    let name = path.file_name().and_then(|s| s.to_str());
+    if !name.is_some_and(|s| {
+        s.ends_with(".gcode")
+            && !s.ends_with(".preview.gcode")
+            && s.len() > ".gcode".len()
+            && !s.chars().any(char::is_control)
+    }) {
+        return Err(format!("{} · Use a name ending in .gcode, but not in .preview.gcode", path.display()));
+    }
     Ok(())
+}
+
+fn check_free(path: &Path) -> Result<()> {
+    let dir = folder(path);
+    if !dir.is_dir() {
+        return Err(format!("{} is not a folder", dir.display()));
+    }
+    // Also what a link points to.
+    if path.symlink_metadata().is_ok() {
+        return Err(taken(path));
+    }
+    Ok(())
+}
+
+fn taken(path: &Path) -> String {
+    format!("{} exists already. Choose a new name", path.display())
+}
+
+fn folder(path: &Path) -> &Path {
+    path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."))
+}
+
+/// The file is either there as a whole or not at all, also in place of one that was there.
+fn publish(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
+    let of_file = |e: std::io::Error| format!("{} · {e}", path.display());
+    let mut pending = tempfile::NamedTempFile::new_in(folder(path)).map_err(of_file)?;
+    pending.write_all(bytes).map_err(of_file)?;
+    pending.as_file().sync_all().map_err(of_file)?;
+    let mut source = std::fs::File::open(pending.path()).map_err(of_file)?;
+    compare(&mut source, bytes)?;
+    let done = if replace { pending.persist(path) } else { pending.persist_noclobber(path) };
+    done.map(|_| ()).map_err(|e| match e.error.kind() {
+        std::io::ErrorKind::AlreadyExists => taken(path),
+        _ => of_file(e.error),
+    })
 }
 
 fn err(e: impl std::fmt::Display) -> String {

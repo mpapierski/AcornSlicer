@@ -2,7 +2,8 @@
 //! executable bytes come from the replayed listing, including the vendor
 //! procedures. Inspection archives and generic jobs cannot be converted.
 use crate::{
-    check_envelope, check_profile, manifest, open_bridges, procedures, publish, single_placement, sparse_infill,
+    check_envelope, check_gcode_name, check_gcode_path, check_profile, manifest, open_bridges, procedures, publish,
+    single_placement, sparse_infill,
 };
 use mesh::Plate;
 use pipeline::{Artifact, Port, Result, Stage, StageStats};
@@ -34,16 +35,15 @@ impl LocalGcode {
     pub fn byte_len(&self) -> usize {
         self.data.len()
     }
+    /// To a new file.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if !path.file_name().and_then(|s| s.to_str()).is_some_and(|s| {
-            s.ends_with(".gcode")
-                && !s.ends_with(".preview.gcode")
-                && s.len() > ".gcode".len()
-                && !s.chars().any(char::is_control)
-        }) {
-            return Err("Choose a new .gcode file outside the preview namespace".into());
-        }
-        publish(path, self.data.as_bytes())
+        check_gcode_path(path)?;
+        publish(path, self.data.as_bytes(), false)
+    }
+    /// Also over an existing file, for a path that somebody confirmed.
+    pub fn save_over(&self, path: &Path) -> Result<()> {
+        check_gcode_name(path)?;
+        publish(path, self.data.as_bytes(), true)
     }
 }
 
