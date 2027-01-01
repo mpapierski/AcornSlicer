@@ -734,6 +734,47 @@ fn an_edit_of_objects_printed_one_by_one_equals_a_cold_slice() {
     edit_every_setting_with(start, &plate);
 }
 
+/// All settings change one after the other, in no order, and each slice has what all before it left
+/// in the cache. An edit of one setting alone cannot show a key without something that its stage
+/// reads, if that only matters together with others.
+#[test]
+fn a_walk_through_all_settings_equals_cold_slices() {
+    let mut random = 0x2545_f491_4f6c_dd1d_u64;
+    let mut below = move |count: usize| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        (random % count as u64) as usize
+    };
+    let engine = Slicer::default();
+    let (mut o, mut plate) = one_by_one();
+    let last = plate.objects()[1].id;
+    let mut left: Vec<Named> = OptionKey::ALL.into_iter().map(Named::from).collect();
+    left.extend(Switch::ALL.map(Named::from));
+    let mut story = String::new();
+    while !left.is_empty() {
+        match left.swap_remove(below(left.len())) {
+            Named::Key(key) => {
+                let value = key.get(&o);
+                // Bridges have to be made of something.
+                let off = if key == OptionKey::BridgeFlow { 0.8 } else { 0. };
+                key.set(&mut o, if value == 0. { 1. } else if value == 1. { off } else { value * 0.6 });
+                story += &format!(" · {key:?} {value} to {}", key.get(&o));
+            }
+            Named::Switch(switch) => {
+                let (_, edit) = SWITCHES.into_iter().find(|(own, _)| *own == switch).unwrap();
+                edit(&mut o);
+                story += &format!(" · {switch:?}");
+            }
+        }
+        if left.len().is_multiple_of(8) {
+            plate.get_mut(last).unwrap().offset[1] += 1.3;
+            story += " · moved";
+        }
+        assert_same(&slice(&engine, &plate, &o), &slice(&Slicer::default(), &plate, &o), &story);
+    }
+}
+
 /// Moving the second object leaves the first as it was, also its paths on the plate.
 #[test]
 fn moving_an_object_keeps_those_that_are_printed_before_it() {
