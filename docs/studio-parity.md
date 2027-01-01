@@ -101,9 +101,8 @@ differs. Keep the port, record the change and port the neighbour.
 
 The checks for islands, cantilevers, long lines over air, the limits of the bed
 and replay stay in place and still block export. They report on
-the geometry. They should not reshape it. Where one of our stages trims,
-moves or rejects a Studio result to satisfy a check, the ledger lists it as
-a deviation with the reason **gate**.
+the geometry and do not reshape it: no stage of ours trims or moves a Studio result to
+satisfy a check.
 
 The replay checks do not take the planner's word. They derive from the settings
 how fast each wall may print over air, compare the volume of each path with its
@@ -114,11 +113,10 @@ If objects are printed one after another, **Validation** refuses what Studio ref
 Studio's own rule, and nothing else for the head and the rods. The export has files for a
 single part only.
 
-The check for bridge landings only warns. Studio itself ends lines of bridges
-beyond their support, and a file with its paths has to have them. The app and
-the command line say how many moves have such an end. So does the check for a nozzle that
-goes through a finished object, which Studio does on some ways without a lift: it is a
-note in the app.
+Two checks block nothing, because Studio prints the same, and the app shows what they find
+as notes. The one for bridge landings looks for lines of bridges that end beyond their
+support. The app and the command line say how many moves have such an end. The other one
+looks for a nozzle that goes through a finished object, as on some ways without a lift.
 
 Studio does not make these checks, and some of its paths fail them. With the
 stock preset, 72 of the 107 fixtures pass the X1C export, 18 of
@@ -293,8 +291,8 @@ them next to the program: `SLICER_BBL_MANIFEST=STUDIO/profiles/BBL.json cargo ru
 and `reference.gcode`. `scripts/studio-app-listings.py CORPUS` writes each missing
 `app.gcode` with the installed app on a Mac. Then `corpus.py references CORPUS` and
 `corpus.py app CORPUS` make the reference and compare the two. Most models are not ours to
-publish, so the corpus is not part of the repository. In its directory
-`shasum -a 256 -c docs/studio-corpus.sha256` verifies a copy.
+publish, so the corpus is not part of the repository. Whoever has a copy can [check
+it](x1c-validation.md#get-the-parts).
 
 ```sh
 scripts/fetch-corpus.sh DIR
@@ -489,11 +487,12 @@ listings. It fails if one of these does not hold:
   narrow infill that are not detected.
 - Undoing an edit of a speed also recomputes nothing with the cache of the app, 384 MiB.
   For each part the tool prints how much the slices before and after the edit need, and
-  how much ran again. Three parts are too large, and `TOO_LARGE` in `architecture.rs`
-  names them: `held-out-torture` needs 556 MiB, `reserve-cap` 439 and
-  `development-gear` 411. The tool fails if the undo runs anything for another part, or if
-  one of the three fits. The largest part that fits needs 312 MiB. If a part outgrows the
-  cache, make `Stage::bytes()` smaller or the cache larger, and leave the list as it is.
+  how much ran again. Three parts are too large: `development-gear`, `held-out-torture` and
+  `reserve-cap`. `TOO_LARGE` in
+  [`architecture.rs`](../crates/plate-archive/examples/studio_parity/architecture.rs) names
+  them and says how much they need. The tool fails if the undo runs anything for another
+  part, or if one of the three fits. If a part outgrows the cache, make `Stage::bytes()`
+  smaller or the cache larger, and leave the list as it is.
 - The move runs none of the stages that make the paths of a part.
 - A stage only runs after an edit if something before it gave another output,
   or if it declares that it reads the setting.
@@ -519,7 +518,8 @@ difference:
 
 | Stage | Settings | What only the run finds out |
 |---|---|---|
-| Print order, Travel moves, Path speeds, Layer G-code, Part fan | all that they read | whether a layer needs the setting: cooling, for example, has to add up the time of a layer to compare it with the shortest |
+| Print order, Travel moves, Path speeds, Layer G-code | all that they read | whether a layer needs the setting: cooling, for example, has to add up the time of a layer to compare it with the shortest |
+| Part fan | all that it reads | whether the layer before leaves another speed of the fan |
 | Slice closing | closing radius, wall resolution | whether a layer has gaps to close, or nearly straight corners to remove |
 | Footprint | first layer height, elephant foot | how much of the first layer is wide enough to shrink |
 | External walls | thin walls, wall resolution | whether an island has thin parts, or points to remove |
