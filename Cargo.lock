@@ -141,15 +141,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "approx"
-version = "0.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cab112f0a86d568ea0e627cc1d6be74a1e9cd55214684db5561995f6dad897c6"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -530,23 +521,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "boostvoronoi"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "077839b66f949d7728595b25f9c24b6d6972e0fd3afbd35cf034de66dd1bdb34"
-dependencies = [
- "approx",
- "cpp_map",
- "libm",
- "num-traits",
- "ordered-float",
- "rustc-hash 2.1.5",
- "smallvec",
- "thiserror",
- "vob",
-]
-
-[[package]]
 name = "built"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -850,17 +824,6 @@ dependencies = [
  "unicode-linebreak",
  "unicode-script",
  "unicode-segmentation",
-]
-
-[[package]]
-name = "cpp_map"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec1940c0c538b9de163cd9523bf2801fdea188bba1c5978c9b8750a8a9c7d500"
-dependencies = [
- "rand 0.9.5",
- "smallvec",
- "thiserror",
 ]
 
 [[package]]
@@ -4443,12 +4406,10 @@ checksum = "0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5"
 name = "slicer"
 version = "0.1.0"
 dependencies = [
- "boostvoronoi",
  "clipper2-rust",
  "clipper6",
  "gcode",
  "gcode-template",
- "glam",
  "mesh",
  "pipeline",
  "rayon",
@@ -5127,15 +5088,6 @@ dependencies = [
  "pollster",
  "slicer",
  "wgpu 30.0.2",
-]
-
-[[package]]
-name = "vob"
-version = "3.0.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc936b5a7202a703aeaf7ce05e7931db2e0c8126813f97db3e9e06d867b0bb38"
-dependencies = [
- "num-traits",
 ]
 
 [[package]]
