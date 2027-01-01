@@ -280,3 +280,34 @@ impl Stage for Validate {
         p.warnings.capacity() * size_of::<Warning>()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LayerId, LayerSchedule, LayerStack, Move};
+
+    /// No plan of ours goes there, as all layers are above the bed.
+    #[test]
+    fn nothing_goes_below_the_bed() {
+        let mut plate = Plate::new([100.; 2]);
+        let object = plate.add("block", mesh::Mesh::cuboid([0.; 3], [10.; 3])).unwrap();
+        let validate = Validate::new(&plate, Planning::default(), PrintArea::default());
+        let warnings = |kind, height_um, z| {
+            let to = [60_000, 50_000, z];
+            let step = Move { to, kind, width_um: 400, height_um, object, layer: LayerId(0) };
+            let print = PrintPlan { start: Some([50_000, 50_000, 200]), moves: vec![step], ..Default::default() };
+            let sound = MeshAudit { shells: 1, ..Default::default() };
+            let none = LayerStack::new(LayerSchedule::new(vec![]).unwrap(), vec![]).unwrap();
+            let support = vec![Artifact::new((Artifact::new(sound), Artifact::new(none)))];
+            let motion = Artifact::new((Artifact::new(print), Artifact::default()));
+            let objects = Artifact::new((Artifact::new(support), Artifact::default()));
+            let found = validate.run(&(motion, objects)).unwrap().warnings;
+            found.into_iter().map(|warning| warning.kind).collect::<Vec<_>>()
+        };
+        let wall = MoveKind::Wall { depth: 0 };
+        assert_eq!(warnings(wall, 200, 200), []);
+        assert_eq!(warnings(wall, 200, 199), [WarningKind::ExtrusionOutside(Axis::Z)]);
+        assert_eq!(warnings(MoveKind::Travel, 0, 0), []);
+        assert_eq!(warnings(MoveKind::Travel, 0, -1), [WarningKind::TravelOutside(Axis::Z)]);
+    }
+}

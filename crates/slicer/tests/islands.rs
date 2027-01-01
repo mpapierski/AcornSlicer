@@ -181,6 +181,17 @@ fn one_sided_extension_and_two_pillar_span_have_different_support() {
     }
 }
 
+/// An object that reaches further out than that is not exported.
+#[test]
+fn a_part_can_reach_out_by_three_millimetres() {
+    for (reach_um, expected) in [(2900, &[][..]), (3100, &[WarningKind::Cantilever])] {
+        let r = run(&plate(extension(reach_um as f32 / 1000., false)));
+        assert_eq!(audit(&r, 10).max_reach_um, reach_um);
+        assert_eq!(kinds(&r), expected);
+        assert!(expected.iter().all(|kind| !kind.permits_export()));
+    }
+}
+
 /// Lines of a bridge that end in the air are a warning. Studio prints them too, for example between
 /// the sparse lines under a roof, so that the export goes on.
 #[test]

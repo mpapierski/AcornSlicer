@@ -207,6 +207,38 @@ fn validation_checks_the_shape_of_the_bed() {
     assert_eq!(area(35_010, 24_990, 34_900), [OutsideToolReach]);
 }
 
+/// The head hits what is there on its way to another part as well.
+#[test]
+fn validation_checks_the_ways_over_an_excluded_corner() {
+    let s = Slicer::default();
+    let corner = vec![[0, 0], [25_000, 0], [25_000, 25_000], [0, 25_000]];
+    let area = slicer::PrintArea { excluded: vec![corner], ..Default::default() };
+    let slice = |places: &[[f64; 2]]| {
+        let mut plate = Plate::new([60.; 2]);
+        for _ in places {
+            plate.add("block", Mesh::cuboid([0.; 3], [10., 10., 1.])).unwrap();
+        }
+        let ids: Vec<_> = plate.objects().iter().map(|object| object.id).collect();
+        for (id, &place) in ids.into_iter().zip(places) {
+            plate.get_mut(id).unwrap().offset = place;
+        }
+        let (slice, own) = (Default::default(), Default::default());
+        let plan = s.plan_in_area(&plate, slice, Default::default(), &own, planning(), area.clone());
+        s.slice(plan, &AtomicBool::new(false)).unwrap()
+    };
+    // From wherever to wherever the nozzle goes between these, it goes over the corner.
+    let beside = [[26., 0.5], [0.5, 26.]];
+    for place in beside {
+        assert_eq!(slice(&[place]).machine.validation.warnings, []);
+    }
+    let r = slice(&beside);
+    let warnings: Vec<_> = r.machine.validation.warnings.iter().map(|w| w.kind).collect();
+    assert_eq!(warnings, [WarningKind::ExcludedArea; 2]);
+    for warning in &r.machine.validation.warnings {
+        assert_eq!(r.machine.print.moves[warning.first_move.unwrap()].kind, MoveKind::Travel);
+    }
+}
+
 #[test]
 fn moves_stop_for_filament_events_and_obey_all_projected_limits() {
     let mut options = planning();

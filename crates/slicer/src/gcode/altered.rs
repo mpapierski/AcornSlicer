@@ -808,6 +808,55 @@ fn the_checks_find_filament_that_comes_back_before_the_descent() {
     }
 }
 
+/// Filament that is missing before a path, comes out on the way or is pulled too slowly, and a move
+/// that is missing in the end.
+#[test]
+fn the_checks_find_wrong_filament_between_the_paths() {
+    for plain in [false, true] {
+        let print = Print { plain, ..Print::new() };
+        let good = lines(&print.get(&print.plan().gcode));
+        assert_eq!(print.altered(&good), [""; 0]);
+        let find = |what: &dyn Fn(usize) -> bool| {
+            let own = |&i: &usize| good[i].body && good[i].class == Class::Plain && what(i);
+            (0..good.len()).rfind(own).expect("no such line")
+        };
+        let check = |what: &str, messages: &[&str], change: &dyn Fn(&mut Vec<Line>)| {
+            let mut lines = good.clone();
+            change(&mut lines);
+            let errors = print.altered(&lines);
+            assert!(messages.iter().all(|message| errors.iter().any(|e| e == message)), "{what} {errors:?}");
+            errors.len()
+        };
+        let primes = |i: usize| good[i].text == "G1 E.8 F1800";
+        let next = |i: usize| good[i..].iter().find(|line| line.moves > 0).map_or("", |line| &*line.text);
+        // An arc stands for all commands of the plan up to its end, so that no other check finds it.
+        let prime = find(&|i| primes(i) && next(i).starts_with("G3"));
+        let found = check("No filament before an arc", &["Unbalanced transfer or missing endpoint"], &|lines| {
+            lines.remove(prime);
+        });
+        assert_eq!(found, 1);
+        let way = find(&|i| good[i].moves == 1 && good[i].text.starts_with("G1 X") && primes(i + 2));
+        check("Filament on the way", &["Unexpected E during travel"], &|lines| {
+            lines[way].text.push_str(" E.05");
+        });
+        let pull = find(&|i| good[i].text.starts_with("G1 E-"));
+        let found = check("A slow retraction", &["Invalid stationary retraction feed or amount"], &|lines| {
+            lines[pull].text = lines[pull].text.replace("F1800", "F600");
+        });
+        assert_eq!(found, 2);
+        let last = find(&|i| good[i].moves > 0);
+        check("No last move", &["Incomplete motion body"], &|lines| drop(lines.remove(last)));
+
+        // A plan that pulls filament on every way, also on a short one, and may go along a wall.
+        let edit: fn(&mut crate::Planning) = |p| p.machine.retraction.min_travel_um = 0;
+        let mut plan = Print { edit, plain, ..Print::new() }.plan();
+        plan.planning.machine.retraction = prints::x1_carbon().machine.retraction;
+        const OTHERS: [&str; 2] =
+            ["Invalid retraction decision for original gap", "No retraction on a long way beside a wall"];
+        assert_eq!(print.errors(plan), OTHERS, "{plain}");
+    }
+}
+
 /// A line of infill can round to a point as well. Studio does not pull the filament on the way to
 /// infill, however long it is, but always does before a wall.
 #[test]
