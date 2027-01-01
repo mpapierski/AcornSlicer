@@ -381,9 +381,16 @@ impl<'a> Reader<'a> {
             _ => None,
         }
     }
+    /// The preset that defines a value, which can be one that this one inherits from.
+    fn source(&self, key: &str) -> Arc<str> {
+        self.fields.get(key).map_or("Slicer default", |(name, _)| name).into()
+    }
     fn origin(&mut self, field: OptionKey, key: &str) {
-        let name = self.fields.get(key).map_or("Slicer default", |(name, _)| name);
-        self.meta.origins.insert(field, Arc::from(name));
+        let source = self.source(key);
+        self.meta.origins.insert(field, source);
+    }
+    fn switch_origins<const N: usize>(&mut self, switches: [(Switch, &str); N]) {
+        self.meta.switch_origins = switches.map(|(switch, key)| (switch, self.source(key))).into();
     }
     /// Malformed optional template inputs must not invalidate an otherwise
     /// usable preset. Keep absent values distinct from an explicit zero.

@@ -565,21 +565,24 @@ impl Registry {
             if job.overrides.has(switch) {
                 return Arc::from("Job override");
             }
-            let of_filament = |own: bool| if own { material } else { &job.printer };
-            let id = match switch {
+            let of_printer = (&job.printer, &printer.meta);
+            let of_process = (&job.process, &process.meta);
+            let of_material = (material, &mat.meta);
+            let of_filament = |own: bool| if own { of_material } else { of_printer };
+            let (id, meta) = match switch {
                 VerticalShells | FloatingShells | NarrowFill | PrintSequence | ArcFitting | LoopDirection
-                | SmoothSpeeds => &job.process,
+                | SmoothSpeeds => of_process,
                 // The process can leave it to the filament.
-                InfillRetraction if p.infill_retraction == crate::InfillRetraction::Auto => material,
-                InfillRetraction => &job.process,
+                InfillRetraction if p.infill_retraction == crate::InfillRetraction::Auto => of_material,
+                InfillRetraction => of_process,
                 LayerRetraction => of_filament(m.retract_on_layer_change.is_some()),
                 LiftStrategy => of_filament(f.strategy.is_some()),
                 Wipe => of_filament(f.wipe.is_some()),
-                FirstLayerScan => &job.printer,
-                OverhangFan | FullFanLayer | SlowLayerFan => material,
+                FirstLayerScan => of_printer,
+                OverhangFan | FullFanLayer | SlowLayerFan => of_material,
                 TimeLapse => return Arc::from("Slicer default"),
             };
-            id.name.clone()
+            meta.switch_origins.get(&switch).unwrap_or(&id.name).clone()
         };
         let switch_origins = Switch::ALL.into_iter().map(|switch| (switch, of_switch(switch))).collect();
         if let Some(pct) = v.sparse_percent

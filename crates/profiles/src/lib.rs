@@ -10,7 +10,7 @@ pub use import::bring_up_to_date;
 use mesh::SliceSettings;
 pub use resolve::{Job, JobOverrides, Resolved};
 use slicer::{
-    ExtrusionSettings, LineWidths, OwnSpeed, RetractionSettings, Ring, Seam, Speed, SpeedOrPercent, Strength,
+    ExtrusionSettings, LineWidths, OwnSpeed, RetractionSettings, Ring, Seam, Speed, SpeedOrPercent, Strength, Switch,
 };
 pub use slicer::{OptionKey, PrintOptions};
 use std::collections::BTreeMap;
@@ -39,6 +39,7 @@ pub struct Metadata {
     pub version: Arc<str>,
     /// Name of the actual defining preset, including inherited values.
     pub origins: BTreeMap<OptionKey, Arc<str>>,
+    pub switch_origins: BTreeMap<Switch, Arc<str>>,
     pub unsupported: Vec<Arc<str>>,
     pub diagnostics: Vec<String>,
     /// Text at import time. The slicer expands it.

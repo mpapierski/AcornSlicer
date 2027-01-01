@@ -355,6 +355,12 @@ impl Reader<'_> {
         ] {
             self.origin(field, key);
         }
+        self.switch_origins([
+            (Switch::LayerRetraction, "retract_when_changing_layer"),
+            (Switch::LiftStrategy, "z_hop_types"),
+            (Switch::Wipe, "wipe"),
+            (Switch::FirstLayerScan, "scan_first_layer"),
+        ]);
         motion.build_height_um = self.positive("printable_height", 0, 1000., 0)?;
         for (field, key) in [(HeadRadius, radius), (GantryHeight, rod)] {
             if !self.fields.contains_key(key) {
@@ -592,6 +598,15 @@ impl Reader<'_> {
         ] {
             self.origin(field, key);
         }
+        self.switch_origins([
+            (Switch::LayerRetraction, "filament_retract_when_changing_layer"),
+            (Switch::LiftStrategy, "filament_z_hop_types"),
+            (Switch::Wipe, "filament_wipe"),
+            (Switch::InfillRetraction, "filament_metal_stickiness"),
+            (Switch::OverhangFan, "overhang_fan_threshold"),
+            (Switch::FullFanLayer, "full_fan_speed_layer"),
+            (Switch::SlowLayerFan, "reduce_fan_stop_start_freq"),
+        ]);
         let variants = self.values("filament_extruder_variant");
         let i = variants.iter().position(|v| v.contains("Standard")).unwrap_or(0);
         self.unported(i);
@@ -962,6 +977,16 @@ impl Reader<'_> {
         ] {
             self.origin(field, key);
         }
+        self.switch_origins([
+            (Switch::PrintSequence, "print_sequence"),
+            (Switch::VerticalShells, "ensure_vertical_shell_thickness"),
+            (Switch::NarrowFill, "detect_narrow_internal_solid_infill"),
+            (Switch::FloatingShells, "detect_floating_vertical_shell"),
+            (Switch::ArcFitting, "enable_arc_fitting"),
+            (Switch::LoopDirection, "print_in_clockwise"),
+            (Switch::SmoothSpeeds, "smooth_speed_discontinuity_area"),
+            (Switch::InfillRetraction, "reduce_infill_retraction_mode"),
+        ]);
         let mut p = ProcessProfile::default();
         let layer = self.positive("layer_height", 0, 1000., 200)?;
         let first = self.positive("initial_layer_print_height", 0, 1000., layer)?;

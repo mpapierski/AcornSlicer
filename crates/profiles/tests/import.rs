@@ -1,7 +1,7 @@
 //! Small synthetic bundle. No vendor installation or network required.
 use profiles::{Id, OptionKey, Registry};
 use serde_json::{Value, json};
-use slicer::{OwnSpeed, Speed, SpeedOrPercent};
+use slicer::{OwnSpeed, Speed, SpeedOrPercent, Switch};
 
 #[path = "import/bundle.rs"]
 mod bundle;
@@ -283,6 +283,18 @@ fn includes_inheritance_compatibility_tool_arrays_and_inert_templates() {
     assert!(a.options.planning.seam_placement_away_from_overhangs);
     assert_eq!(a.options.planning.seam_gap_um, 60);
     assert_eq!(&*a.origins[&OptionKey::SeamGap], "Foundation");
+    for (switch, preset) in [
+        (Switch::VerticalShells, "Foundation"),
+        (Switch::LoopDirection, "Foundation"),
+        (Switch::PrintSequence, "Slicer default"),
+        // The process leaves this one to the material, which has no wipes of its own.
+        (Switch::InfillRetraction, "PLA"),
+        (Switch::LayerRetraction, "PLA"),
+        (Switch::Wipe, "Dual"),
+        (Switch::OverhangFan, "PLA"),
+    ] {
+        assert_eq!(&*a.switch_origins[&switch], preset, "{switch:?}");
+    }
     assert_eq!(a.options.planning.infill_overlap_percent, 15);
     assert_eq!(a.options.planning.elephant_foot_um, 75);
     assert_eq!(&*a.origins[&OptionKey::ElephantFoot], "Foundation");

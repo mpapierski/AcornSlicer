@@ -447,9 +447,8 @@ fn the_scripts_of_the_printer_name_their_settings() {
     let r = printed(&engine, &plate, &o);
     let registry = profiles::Registry::native();
     let mut job = registry.initial_job();
-    let profile = registry.resolve(&job).unwrap();
     let b = &r.plan.branches[0];
-    let lines = |key, job: &_| setting_sources(key, b, LayerId(1), job, &profile, &r);
+    let lines = |key, job: &_| setting_sources(key, b, LayerId(1), job, &registry.resolve(job).unwrap(), &r);
     assert_eq!(lines(PrinterCommands, &job), [format!("First layer scan on · {}", job.printer.name)]);
     for card in [HookSchedule, Compose] {
         assert_eq!(lines(card, &job), ["Time-lapse on · Slicer default"]);
