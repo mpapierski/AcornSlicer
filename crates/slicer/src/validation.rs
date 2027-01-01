@@ -167,7 +167,7 @@ impl Stage for Validate {
     );
     type Output = Validation;
     const NAME: &'static str = "Validation";
-    const VERSION: u32 = 3;
+    const VERSION: u32 = 4;
     fn settings(&self) -> String {
         let [x, y, z] = self.size.map(|v| v as f64 / 1000.);
         let mut text = format!("{x} × {y} × {z} mm · part, bead and travel bounds");
@@ -324,7 +324,7 @@ impl Stage for Validate {
         // Studio slices none of these, also where the paths leave more room than the models do, or
         // the lid is lower than the rods.
         if let Some((_, rule)) = &self.clearance {
-            for (object, kind) in rule.warnings(outlines)? {
+            for (object, kind) in rule.warnings(outlines, &self.area.excluded)? {
                 if !warnings.iter().any(|w| w.object == object && w.kind == kind) {
                     warnings.push(Warning { kind, object, first_move: None, first_layer: None, occurrences: 1 });
                 }

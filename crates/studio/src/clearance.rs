@@ -3,11 +3,14 @@
 //! after another (Prusa Research, Bambu Lab and contributors, AGPL-3.0):
 //! `Print::sequential_print_clearance_valid` in Print.cpp.
 //!
-//! Studio slices no plate that fails it. It leaves the areas that the head cannot reach to the
-//! caller, and that the last object fits the printer.
+//! Studio slices no plate that fails it. It only asks this of two objects or more, and counts the
+//! instances of one model as a single object. Here every object is one of its own, and the caller
+//! sees to it that the last one is not higher than the printer. Skirts are missing, for which Studio
+//! keeps the objects further apart.
 use crate::scale;
 use clipper6::{
-    ApplySafetyOffset, BoundingBox, JoinType, Point, Polygon, intersection, multi_point, offset_with,
+    ApplySafetyOffset, BoundingBox, JoinType, Point, Polygon, SCALING_FACTOR, intersection, multi_point,
+    offset_with,
 };
 
 /// `MAX_OUTER_NOZZLE_RADIUS`, in millimetres.
@@ -36,8 +39,28 @@ pub struct Standing<'a> {
     pub hull: &'a Polygon,
     /// From the origin of the mesh.
     pub offset: Point,
-    /// `PrintObject::height()`, `PrintObject::max_z()`: of the mesh, in millimetres.
+    /// Of the mesh above the bed, in millimetres, which `PrintObject::max_z()` has in units.
     pub height: f64,
+    /// The size of the mesh in Z, which `PrintObject::height()` has in units.
+    pub depth: f64,
+}
+
+impl Standing<'_> {
+    /// The hull grown by a distance, where the object is.
+    fn grown(&self, distance: f32) -> Polygon {
+        let grown = offset_with(self.hull, distance, JoinType::Round, scale(0.1));
+        self.placed(grown.into_iter().next().unwrap_or_default())
+    }
+
+    fn placed(&self, mut hull: Polygon) -> Polygon {
+        multi_point::translate(&mut hull.points, self.offset);
+        hull
+    }
+
+    /// Whether it is on one of the areas of `bed_exclude_area`. Studio keeps no distance from them.
+    pub fn is_on(&self, areas: &[Polygon]) -> bool {
+        !intersection(areas, &self.placed(self.hull.clone()), ApplySafetyOffset::No).is_empty()
+    }
 }
 
 /// What a finished object can be hit by, while a later one is printed.
@@ -52,21 +75,16 @@ pub enum Hit {
 /// list is in the order in which they are printed. Of several objects near a later one Studio
 /// names only the first. Here they are all.
 pub fn hits(objects: &[Standing], reach: &Reach) -> Vec<(usize, usize, Hit)> {
-    let units = |mm: f64| scale(mm) as i32;
+    // `PrintObject()` multiplies the size, and divides the height. An object as high as the nozzle is
+    // long can become a unit lower by that, and then counts as lower.
+    let size = |o: &Standing| (o.depth * (1. / SCALING_FACTOR)) as i32;
+    let top = |o: &Standing| scale(o.height) as i32;
     // `is_all_objects_are_short()`: then only the nozzle can hit one.
-    let short = objects.iter().all(|o| f64::from(units(o.height)) < scale(reach.nozzle));
+    let short = objects.iter().all(|o| f64::from(size(o)) < scale(reach.nozzle));
     let radius = if short { NOZZLE_RADIUS } else { reach.head };
     // Each object keeps half of it, and a little less, so that what Studio has arranged passes.
-    let distance = scale(0.5 * radius - 0.1) as f32;
-    let hulls: Vec<_> = objects
-        .iter()
-        .map(|o| {
-            let grown = offset_with(o.hull, distance, JoinType::Round, scale(0.1));
-            let mut hull = grown.into_iter().next().unwrap_or_default();
-            multi_point::translate(&mut hull.points, o.offset);
-            hull
-        })
-        .collect();
+    let distance = (scale(0.5 * radius - 0.1) as f32).max(0.);
+    let hulls: Vec<_> = objects.iter().map(|o| o.grown(distance)).collect();
     let mut hits = Vec::new();
     for (later, hull) in hulls.iter().enumerate() {
         for (finished, other) in hulls[..later].iter().enumerate() {
@@ -85,7 +103,7 @@ pub fn hits(objects: &[Standing], reach: &Reach) -> Vec<(usize, usize, Hit)> {
             Some(i) => (reach.rods, next + i),
             None => (reach.lid, next),
         };
-        if later < objects.len() && scale(limit) < f64::from(units(object.height)) {
+        if later < objects.len() && scale(limit) < f64::from(top(object)) {
             hits.push((k, later, Hit::Rods));
         }
     }
@@ -102,16 +120,28 @@ mod tests {
     /// Width, depth and height, and where the middle is.
     type Box = ([f64; 3], [f64; 2]);
 
+    fn point(x: f64, y: f64) -> Point {
+        Point { x: scale(x) as i32, y: scale(y) as i32 }
+    }
+
+    /// Around the middle.
+    fn rectangle(x: f64, y: f64) -> Polygon {
+        let [x, y] = [x / 2., y / 2.];
+        Polygon { points: vec![point(-x, -y), point(x, -y), point(x, y), point(-x, y)] }
+    }
+
     fn boxes<const N: usize>(boxes: [Box; N]) -> Vec<(usize, usize, Hit)> {
-        let point = |x, y| Point { x: scale(x) as i32, y: scale(y) as i32 };
-        let hulls = boxes.map(|([x, y, _], _): Box| {
-            let [x, y] = [x / 2., y / 2.];
-            Polygon { points: vec![point(-x, -y), point(x, -y), point(x, y), point(-x, y)] }
-        });
+        hits_of(boxes, REACH)
+    }
+
+    fn hits_of<const N: usize>(boxes: [Box; N], reach: Reach) -> Vec<(usize, usize, Hit)> {
+        let hulls = boxes.map(|([x, y, _], _): Box| rectangle(x, y));
         let objects: Vec<_> = std::iter::zip(&hulls, boxes)
-            .map(|(hull, ([.., height], [x, y])): (_, Box)| Standing { hull, offset: point(x, y), height })
+            .map(|(hull, ([.., height], [x, y])): (_, Box)| {
+                Standing { hull, offset: point(x, y), height, depth: height }
+            })
             .collect();
-        hits(&objects, &REACH)
+        hits(&objects, &reach)
     }
 
     /// What Studio said of the same boxes, with 14 mm sides and 6 mm high unless it is the height
@@ -142,5 +172,27 @@ mod tests {
         assert_eq!(two((flat, [100., 100.]), (flat, [108., 100.])), []);
         assert_eq!(two((flat, [100., 100.]), (flat, [106., 100.])), head);
         assert_eq!(two((flat, [100., 100.]), (cube, [150., 100.])), head);
+        // What is as high as the nozzle is long still counts as lower, if its size in units ends
+        // just below that.
+        let with = |nozzle| hits_of([(cube, [60., 60.]), (cube, [80., 60.])], Reach { nozzle, ..REACH });
+        assert_eq!(with(5.99), head);
+        assert_eq!(with(6.), []);
+        // Nothing may overlap, however small the head is.
+        let beside = |x| hits_of([(cube, [60., 60.]), (cube, [x, 60.])], Reach { head: 0.1, ..REACH });
+        assert_eq!(beside(73.95), head);
+        assert_eq!(beside(74.), []);
+    }
+
+    #[test]
+    fn a_hull_keeps_no_distance_from_an_excluded_area() {
+        let corner = Polygon { points: vec![point(0., 0.), point(18., 0.), point(18., 28.), point(0., 28.)] };
+        let hull = rectangle(10., 10.);
+        let is_on = |x, y| {
+            let object = Standing { hull: &hull, offset: point(x, y), height: 2., depth: 2. };
+            object.is_on(std::slice::from_ref(&corner))
+        };
+        assert!(is_on(22.99, 10.) && is_on(22.99, 32.99));
+        assert!(!is_on(23.01, 10.) && !is_on(22.99, 33.01));
+        assert!(!Standing { hull: &hull, offset: point(5., 5.), height: 2., depth: 2. }.is_on(&[]));
     }
 }

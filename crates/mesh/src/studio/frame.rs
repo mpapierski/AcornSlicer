@@ -86,6 +86,14 @@ impl ObjectFrame {
         place(bounds.max[2]) - place(bounds.min[2])
     }
 
+    /// What `PrintObject::max_z()` and `PrintObject::height()` have in units: where the part ends
+    /// above the bed, and its size in Z before it is put there.
+    pub fn top_and_size(&self, bounds: Aabb) -> [f64; 2] {
+        let place = |v: f32, by: f64| f64::from(v - self.center[2] as f32) + by;
+        let size = place(bounds.max[2], self.center[2]) - place(bounds.min[2], self.center[2]);
+        [place(bounds.max[2], self.translation[2]), size]
+    }
+
     /// `PrintObject::trafo_centered`: moves placed vertices to the frame of the layers.
     pub fn to_layers(&self) -> [f64; 3] {
         self.to_layers
