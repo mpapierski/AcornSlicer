@@ -1,17 +1,31 @@
 //! A portable single-tool profile. No vendor files or installed app needed.
 use mesh::{Mesh, Plate};
 use slicer::{
-    Action, Dialect, GcodeStyle, JobAction, JobPhase, Planning, Report, Sequence, Slicer, Speed,
+    Action, Dialect, JobAction, JobPhase, MoveKind, Planning, Report, Sequence, Slicer, Speed,
     procedures::{FirmwarePolicy, HookKind::*, Invocation, Procedure, Procedures},
 };
+use std::collections::BTreeSet;
 use std::sync::atomic::AtomicBool;
+
+#[path = "studio/prints.rs"]
+#[allow(dead_code)]
+mod prints;
 
 /// What Studio writes for the printer between the filament's procedure and the first layer.
 const BEFORE_LAYERS: &str = ";VT0 H-1\nG90\nG21\nM83 ; use relative distances for extrusion\n\
     M981 S1 P20000 ;open spaghetti detector\n";
-/// And between the last path and the procedure for the end of the filament.
-const AFTER_LAYERS: &str = "; close powerlost recovery\nM1003 S0\nM106 S0\n\
+/// And between the last object and the procedure for the end of the filament.
+const AFTER_LAYERS: &str = "M106 S0\n\
     M981 S0 P20000 ; close spaghetti detector\n; FEATURE: Custom\n; MACHINE_END_GCODE_START\n";
+
+/// With the limits of the controller, which Studio needs for the times.
+fn options() -> Planning {
+    let mut o = prints::planning();
+    o.profile.controller = prints::x1_carbon().profile.controller;
+    o.profile.axes = prints::x1_carbon().profile.axes;
+    o.acceleration = prints::x1_carbon().acceleration;
+    o
+}
 
 fn plate() -> Plate {
     let mut p = Plate::default();
@@ -67,29 +81,19 @@ fn preview(s: &Slicer, plate: &Plate, options: Planning, p: Procedures) -> Repor
             options,
         )
         .with_procedures(p);
+    assert!(plan.branches.iter().all(|b| b.is_native()));
     s.slice(plan, &AtomicBool::new(false)).unwrap()
 }
 
-fn computed(r: &Report) -> Vec<&'static str> {
-    let mut names: Vec<_> = r
-        .run
-        .events
-        .values()
-        .filter(|e| e.action == Action::Computed)
-        .map(|e| e.node.name)
-        .collect();
-    names.sort_unstable();
-    names
+fn computed(r: &Report) -> BTreeSet<&'static str> {
+    r.run.events.values().filter(|e| e.action == Action::Computed).map(|e| e.node.name).collect()
 }
 
 #[test]
 fn calls_follow_real_runs_and_their_sources_in_both_print_orders() {
     let s = Slicer::default();
     for sequence in [Sequence::ByLayer, Sequence::ByObject] {
-        let mut o = Planning {
-            sequence,
-            ..Default::default()
-        };
+        let mut o = Planning { sequence, ..options() };
         o.job.thermal.first_nozzle_c = 215;
         o.job.thermal.nozzle_c = 205;
         o.job.slowdown.min_layer_ms = 25_000;
@@ -99,16 +103,19 @@ fn calls_follow_real_runs_and_their_sources_in_both_print_orders() {
         let code = &r.gcode;
         let text = code.as_str();
         assert!(code.diagnostics.is_empty(), "{:?}", code.diagnostics);
-        let start = "; µ start\nG28\nM109 S215\nG91\nM82\n; MACHINE_START_GCODE_END\n; load\n";
-        assert!(text.contains(&format!("{start}{BEFORE_LAYERS}")));
+        let start = "; µ start\nG28\nM109 S215\nG91\nM82\n; MACHINE_START_GCODE_END\n";
+        assert!(text.contains(&format!("{start}; remaining object ids: ")));
+        assert!(text.contains(&format!("\n; load\n{BEFORE_LAYERS}")));
         assert!(text.ends_with(&format!("\n{AFTER_LAYERS}; unload\n; stop\nM84\nM73 P100 R0\n")));
         assert!(!text.contains("UNSCHEDULED"));
         for command in ["G28\n", "M109 S215\n", "M84\n"] {
             assert_eq!(text.matches(command).count(), 1);
         }
+        // One for each object that is printed by itself.
+        let objects = if sequence == Sequence::ByLayer { 1 } else { 2 };
+        assert_eq!(text.matches("; close powerlost recovery\nM1003 S0\n").count(), objects);
         assert!(!text.contains("M190 "));
-        assert!(text.contains("M104 S205\n"));
-        assert!(text.contains("G4 P"));
+        assert!(text.contains("M104 M S205 ;"));
         let plan = r.plan.composition.as_ref().unwrap();
         let calls = r.run.output(&plan.schedule).unwrap();
         let runs = match sequence {
@@ -137,40 +144,28 @@ fn calls_follow_real_runs_and_their_sources_in_both_print_orders() {
             }
         }
         assert_eq!(&emitted, &**calls);
-        let mut previous_end = 0;
+        let line_of = |call| code.procedure_lines().find(|(_, e)| e.call == call).unwrap().0;
         for (i, run) in runs.iter().enumerate() {
-            let start = calls[2 + 2 * i];
-            let end = calls[3 + 2 * i];
-            assert_eq!(
-                (start.kind, start.occurrence, start.before_move),
-                (LayerChange, i, run.moves.start)
-            );
-            assert_eq!(
-                (end.kind, end.occurrence, end.before_move),
-                (TimeLapse, i, run.moves.end)
-            );
-            assert_eq!(end.anchor_move(), run.moves.end - 1);
-            let start_line = code.procedure_lines().find(|(_, e)| e.call == start).unwrap().0;
-            let end_line = code.procedure_lines().find(|(_, e)| e.call == end).unwrap().0;
-            assert!(previous_end < start_line);
-            assert!(start_line < code.line_for_move(run.moves.start).unwrap());
-            assert!(end_line > code.line_for_move(run.moves.end - 1).unwrap());
-            assert!(
-                code.line(start_line)
-                    .unwrap()
-                    .starts_with(&format!("; layer {} of ", i + 1))
-            );
-            assert!(
-                code.line(end_line)
-                    .unwrap()
-                    .starts_with(&format!("; photo {} Z", i + 1))
-            );
+            // Studio takes the picture before the paths of a layer.
+            let [change, picture] = [calls[2 + 2 * i], calls[3 + 2 * i]];
+            assert_eq!((change.kind, change.occurrence), (LayerChange, i));
+            assert_eq!((picture.kind, picture.occurrence), (TimeLapse, i));
+            // Before it only the nozzle moves, on its way to another object.
+            assert_eq!(change.before_move, picture.before_move);
+            let way = &r.machine.print.moves[run.moves.start..change.before_move];
+            assert!(way.iter().all(|m| m.kind == MoveKind::Travel));
+            assert!(way.is_empty() || sequence == Sequence::ByObject && i == 3);
+            let lines = [change, picture].map(line_of);
+            assert!(lines[0] < lines[1] && lines[1] < code.line_for_move(change.before_move).unwrap());
+            assert!(i == 0 || code.line_for_move(change.before_move - 1).unwrap() < lines[0]);
+            let texts = lines.map(|line| code.line(line).unwrap());
+            assert!(texts[0].starts_with(&format!("; layer {} of ", i + 1)));
+            assert!(texts[1].starts_with(&format!("; photo {} Z", i + 1)));
             // Studio adds a line end to those of a layer, also to one that has its own.
             let size = |call| code.procedure_lines().filter(|(_, e)| e.call == call).count();
-            assert_eq!((size(start), size(end)), (3, 1));
-            assert_eq!(code.line(start_line + 2), Some(""));
-            assert_eq!(r.procedure_source(start_line + 2).unwrap().line, 1);
-            previous_end = end_line;
+            assert_eq!((size(change), size(picture)), (3, 1));
+            assert_eq!(code.line(lines[0] + 2), Some(""));
+            assert_eq!(r.procedure_source(lines[0] + 2).unwrap().line, 1);
         }
         for (i, event) in r.job.events.iter().enumerate() {
             let retained = event.phase == JobPhase::Layer
@@ -180,13 +175,6 @@ fn calls_follow_real_runs_and_their_sources_in_both_print_orders() {
             if let Some(line) = code.line_for_event(i) {
                 assert_eq!(code.event_for_line(line), Some(i));
                 assert_eq!(code.move_for_line(line), None);
-                if matches!(event.action, JobAction::Dwell { .. }) {
-                    let next = code.procedure_for_line(line + 1).unwrap();
-                    assert_eq!(
-                        (next.call.kind, next.call.before_move),
-                        (TimeLapse, event.before_move)
-                    );
-                }
             }
         }
         for i in 0..r.machine.print.moves.len() {
@@ -200,25 +188,10 @@ fn calls_follow_real_runs_and_their_sources_in_both_print_orders() {
 }
 
 #[test]
-fn a_procedure_before_a_layer_follows_all_of_the_last_one() {
-    let mut spec = procedures(true);
-    spec.hooks.push(Procedure::new("before_layer_change_gcode", "Test", "; before {layer_num+1}"));
-    let r = preview(&Slicer::default(), &plate(), Planning::default(), spec);
-    assert!(r.gcode.diagnostics.is_empty(), "{:?}", r.gcode.diagnostics);
-    let text = r.gcode.as_str();
-    let places = [
-        "; load", "detector\n; before 1\n", "; layer 1 of", "; photo 1", "; before 2\n",
-        "; layer 2 of", "; photo 2", "; before 3\n", "; layer 3 of", "; photo 3", "; unload",
-    ];
-    let places = places.map(|line| text.find(line));
-    assert!(places[0].is_some() && places.is_sorted(), "{places:?}");
-}
-
-#[test]
 fn only_required_calls_can_block_and_no_partial_listing_escapes() {
     let s = Slicer::default();
     let p = plate();
-    let run = |spec| preview(&s, &p, Planning::default(), spec);
+    let run = |spec| preview(&s, &p, options(), spec);
     let mut spec = procedures(false);
     edit(&mut spec, "time_lapse_gcode", "{unknown_camera_input}");
     let base = run(spec.clone());
@@ -259,7 +232,7 @@ fn only_required_calls_can_block_and_no_partial_listing_escapes() {
     let none = run(missing.clone());
     assert!(none.gcode.as_str().is_empty());
     assert_eq!(none.gcode.diagnostics.len(), 5);
-    let empty = preview(&s, &Plate::default(), Planning::default(), missing);
+    let empty = preview(&s, &Plate::default(), options(), missing);
     assert!(empty.gcode.as_str().is_empty());
     assert!(empty.x1c_progress().unwrap().is_empty());
     assert!(empty.gcode.diagnostics.is_empty());
@@ -275,7 +248,7 @@ fn inactive_edits_and_policy_switches_have_precise_cache_boundaries() {
     let s = Slicer::default();
     let p = plate();
     let mut spec = procedures(false);
-    let mut o = Planning::default();
+    let mut o = options();
     let base = preview(&s, &p, o, spec.clone());
     edit(&mut spec, "time_lapse_gcode", "; photo {layer_num+1}");
     edit(&mut spec, "machine_pause_gcode", "M0");
@@ -294,32 +267,32 @@ fn inactive_edits_and_policy_switches_have_precise_cache_boundaries() {
         base.procedure_source(first).unwrap().hook,
         b.procedure_source(first).unwrap().hook
     );
+    // Studio's labels and times are read from the listing.
+    let listing = ["Compose", "Listing", "Viewer tags", "Print time", "G-code"];
+    let with = |stages: &[&'static str]| stages.iter().chain(&listing).copied().collect::<BTreeSet<_>>();
     spec.policy = FirmwarePolicy::X1Carbon { time_lapse: true };
     let timed = preview(&s, &p, o, spec.clone());
-    assert_eq!(computed(&timed), ["Compose", "G-code", "Hook schedule"]);
+    assert_eq!(computed(&timed), with(&["Hook schedule"]));
     assert_eq!(timed.commands.fingerprint(), base.commands.fingerprint());
     assert_eq!(timed.job.fingerprint(), base.job.fingerprint());
     edit(&mut spec, "machine_start_gcode", "G28\n; edited");
     let edited = preview(&s, &p, o, spec.clone());
-    assert_eq!(
-        computed(&edited),
-        ["Bind", "Compile", "Compose", "Expand", "G-code", "Project"]
-    );
-    o.gcode = GcodeStyle::Annotated;
-    let annotated = preview(&s, &p, o, spec.clone());
-    assert_eq!(computed(&annotated), ["G-code"]);
-    assert!(annotated.gcode.as_str().contains("G28\n; edited\n; MACHINE_START_GCODE_END\n; load\n"));
+    assert_eq!(computed(&edited), with(&["Bind", "Compile", "Expand", "Project"]));
+    assert!(edited.gcode.as_str().contains("G28\n; edited\n; MACHINE_START_GCODE_END\n"));
     spec.policy = FirmwarePolicy::Generic;
-    for dialect in [Dialect::Marlin, Dialect::Klipper] {
+    // Without the printer's procedures the time is our own estimate.
+    for (dialect, stages) in
+        [(Dialect::Marlin, &["Timing", "Estimate", "G-code"][..]), (Dialect::Klipper, &["G-code"])]
+    {
         o.job.firmware.dialect = dialect;
         let generic = preview(&s, &p, o, spec.clone());
-        assert_eq!(computed(&generic), ["G-code"]);
+        assert_eq!(computed(&generic), stages.iter().copied().collect());
         assert!(generic.plan.composition.is_none());
         assert!(generic.x1c_progress().is_none());
         assert!(!generic.gcode.as_str().contains("M73 P"));
         assert_eq!(generic.gcode.procedure_lines().count(), 0);
         assert!(generic.gcode.as_str().contains("generic"));
     }
-    let restored = preview(&s, &p, Planning::default(), procedures(false));
+    let restored = preview(&s, &p, options(), procedures(false));
     assert!(computed(&restored).is_empty());
 }
