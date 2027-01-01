@@ -333,6 +333,22 @@ fn base_width_only_drives_the_lifts_above_what_hangs_over() {
     );
 }
 
+/// `reduce_infill_retraction` is all that asks where a travel leads through.
+#[test]
+fn travels_depend_on_the_areas_below_only_if_they_may_cross_them() {
+    for reduces in [false, true] {
+        let s = Slicer::default();
+        let mut p = settings();
+        p.reduce_infill_retraction = reduces;
+        with_strength(&s, &block(), p, strength(15));
+        // The bottom is solid in any case, but without sparse infill all travels retract.
+        let solid = with_strength(&s, &block(), p, strength(0));
+        let runs = solid.run.events.iter().filter(|(_, event)| event.action == Action::Computed);
+        let mut layers = runs.filter(|(_, event)| event.node.name == "Travel moves").map(|(at, _)| at.layer);
+        assert_eq!(layers.any(|layer| layer == Some(LayerId(0))), reduces);
+    }
+}
+
 /// Loops change their speed gradually only between parts of them, as where some of a wall hangs
 /// over. The cuts for that are all that the order of the paths has to do with speeds.
 #[test]

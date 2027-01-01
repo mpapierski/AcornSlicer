@@ -119,15 +119,15 @@ struct Contents {
     label: Option<Objects>,
     placement: Placement,
     strokes: Artifact<Strokes>,
-    slices: Artifact<Surfaces>,
-    walls: Artifact<Collections>,
-    sparse: bool,
+    /// Its areas and walls, if travels to a fill may stay inside without a retraction.
+    grounds: Option<(Artifact<Surfaces>, Artifact<Collections>)>,
 }
 
 impl Contents {
     fn inside(&self) -> Inside<'_> {
-        let slices = if self.sparse { self.slices.0.as_slice() } else { &[] };
-        Inside::new(slices, &self.walls.0)
+        let grounds = self.grounds.as_ref().map(|(slices, walls)| (&slices.0[..], &walls.0[..]));
+        let (slices, walls) = grounds.unwrap_or_default();
+        Inside::new(slices, walls)
     }
 }
 
@@ -166,6 +166,7 @@ impl Unlinked {
         objects: &[Artifact<Layers>],
         placements: &[Placement],
         plate: &PlateLayers,
+        reduces_retractions: bool,
     ) -> Vec<Artifact<Self>> {
         // `process_layer()` leaves out layers that have no paths.
         let steps: Vec<_> = started(layers).map(|(_, layer)| &**layer).collect();
@@ -179,14 +180,18 @@ impl Unlinked {
         let layer = |(ordinal, ordered): (usize, &&Ordered)| {
             let step = ordered.step;
             let has = "an object that prints has the layer";
-            let of_object = |(slot, strokes): (usize, &Artifact<Strokes>)| Contents {
-                id: labels::label(count, slot as u32),
-                label: all.map(|all| all.only([slot as u32])),
-                placement: placements[slot],
-                strokes: strokes.clone(),
-                slices: objects[slot].grounds.slices.at(step.layer).expect(has).clone(),
-                walls: objects[slot].grounds.walls.at(step.layer).expect(has).clone(),
-                sparse: objects[slot].grounds.sparse,
+            let of_object = |(slot, strokes): (usize, &Artifact<Strokes>)| {
+                let Grounds { slices, walls, sparse, .. } = &objects[slot].grounds;
+                let grounds = || {
+                    (slices.at(step.layer).expect(has).clone(), walls.at(step.layer).expect(has).clone())
+                };
+                Contents {
+                    id: labels::label(count, slot as u32),
+                    label: all.map(|all| all.only([slot as u32])),
+                    placement: placements[slot],
+                    strokes: strokes.clone(),
+                    grounds: (reduces_retractions && *sparse).then(grounds),
+                }
             };
             let print_z = plate.print_z(step.object, step.layer).expect("a layer with paths has a height");
             let before = ordinal.checked_sub(1).map_or(all, |before| left(steps[before].step.layer));
@@ -1120,11 +1125,12 @@ impl MotionSource {
         // From the coordinates of the machine to those of the plate.
         let nozzle = std::array::from_fn(|i| firmware.tool_offset_um[i] - origin_um[i]);
         let retraction = planning.machine.retraction;
+        let reduces_retractions = planning.reduce_infill_retraction;
         let linked = layers
             .zip(&self.layers.zip(&placements.zip(plate)))
-            .derive("Strokes of each layer", |(layers, own)| {
+            .derive("Strokes of each layer", move |(layers, own)| {
                 let (objects, plate) = &**own;
-                Unlinked::all(layers, objects, &plate.0, &plate.1)
+                Unlinked::all(layers, objects, &plate.0, &plate.1, reduces_retractions)
             })
             .scan_items(
                 State::default(),
