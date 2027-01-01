@@ -102,6 +102,9 @@ inputs and seed you should get the same tree, which is where the name comes from
 
 ## Run
 
+The app is built and tested on macOS only. The libraries and the [command
+line](#local-x1-carbon-g-code-export) also work on Linux.
+
 ```sh
 cargo run --release -p app --bin slicer -- path/to/model.stl   # files are optional
 ```
@@ -143,23 +146,28 @@ The app slices and shows a print. It has no connection to a printer. Only
    stay cached. Watch for clearance warnings in **Slices**. They come from Bambu Studio's
    rule for the places and heights of the objects, so they link to **Show object**. If the
    nozzle itself goes through a finished object, there is a note, and **Show move** has the
-   path. Neither certifies a safe print.
+   path. Neither certifies a safe print. Each message says what it means. Warnings come
+   first, and with one of them there is no file for a printer. Notes block nothing.
 6. Select **Moves** at the bottom of Preview. Drag the horizontal slider or press ←/→ to
    step through the plan. The current move is yellow. Toggle **Travel** to show or hide the
    ways between paths.
 7. In **Process → Global → Speed**, lower **Max volumetric flow** to 3 mm³/s. **Path
    speeds**, **Layer G-code** and what follows run, while the walls and fills of each object
    stay cached. Compare **Req. speed**, **Avg. speed**, **Avg. flow** and **Extrusion**
-   among the colours.
+   among the colours. **Req. speed** is what Studio takes for a path before the filament
+   limits it, so it stays, and **Avg. speed** falls.
 8. Open **Slices → G-code**. Select a motion line to highlight its segment in yellow, or
    step through the machine commands with **‹ Event** and **Event ›**.
-9. On a small cube, set **Minimum layer time** to 30 s in **Process → Global → Job**.
-   **Layer G-code** slows its layers down, **Layer times** shows how long they take then,
-   and **Part fan** shows the fan that follows from it.
+9. On a cube of 10 mm, set **Fan threshold** to 60 s and **Minimum fan** to 20% in
+   **Process → Global → Job**. **Part fan** runs: now the fan follows from the time of a
+   layer. Then set **Minimum layer time** to 30 s. **Layer G-code** slows the layers down,
+   and **Layer times** shows how long they take, about 24 s. They would need to be slower
+   than the **Minimum print speed** to get to 30.
 
 A card that is amber ran for some of its layers, a green one came from the cache, and a blue
-one shared work that was in progress. **Output** cards have the colour of their producer and
-add no work. Looking at the graph and scrubbing the previews reuse the report.
+one shared work that was in progress. The cards below **Areas in the view** and **Paths in
+the view** have the colour of the stage that made what they show, and add no work. Looking
+at the graph and scrubbing the previews reuse the report.
 
 ## Printer and process profiles
 
@@ -168,10 +176,11 @@ filament and process. Click a selector and type to filter. Enter selects the fir
 Escape closes the list.
 
 The built-in **Standard** (220 mm) and **Compact** (180 mm) printers each have a 0.4 mm and
-a 0.6 mm nozzle, with PLA and PETG, and work without any files. Their processes have layers,
-widths, shells, infill and speeds of ours. Everything else is what Studio takes for a
-setting that a preset leaves open: Classic walls with a single one on top surfaces, aligned
-seams, automatic brims, and curves as lines.
+a 0.6 mm nozzle, with PLA and PETG, and work without any files. The materials are ours. The
+processes have layers, widths, shells, infill and speeds of ours, and no accelerations. They
+have Classic walls and no skirt, because Arachne and skirts have no port. Everything else is
+what Studio takes for a setting that a preset leaves open: a single wall on top surfaces,
+aligned seams, automatic brims, and curves as lines.
 
 The app reads unpacked JSON bundles on a background worker at startup. On macOS it looks in
 `Contents/Resources/profiles` under BambuStudio.app and OrcaSlicer.app in /Applications. Set
@@ -186,18 +195,21 @@ SLICER_PROFILE_PATH=/path/to/profiles/BBL.json cargo run --release -p app --bin 
 - **Inheritance.** A local field wins over an included one, which wins over the inherited
   base. Old names of settings are brought up to date in each file before that, as in Studio.
   Cycles, missing references and malformed values are reported per preset.
-- **Diagnostics.** **Profile details** shows the bundle version, procedure names and
-  diagnostics. They name each value that Studio would print with and we do not: a number
-  finer than ours, and a setting [without a port](docs/studio-ledger.md#not-ported). The
-  comparison with Studio [fails](docs/studio-parity.md#check-it) for a setting that the
-  importer neither reads nor names, unless there is a reason why Studio prints the same.
+- **Diagnostics.** The app names each value of the presets that Studio would print with and
+  we do not: a number finer than ours, and a setting [without a
+  port](docs/studio-ledger.md#not-ported). The first three are below the selectors.
+  **Profile details** has all of them, the version of the bundle and the names of the
+  scripts. The comparison with Studio [fails](docs/studio-parity.md#check-it) for a setting
+  that the importer neither reads nor names, unless there is a reason why Studio prints the
+  same.
 - **Other vendors.** All processes use the same ports. A setting that a process leaves open
   has Studio's default, except line widths, which follow `line_width`, or are 0.45 mm
   without it. OrcaSlicer's names are read as well. `extruder_clearance_radius` is not, as in
   Studio.
 - **Switching.** A printer change keeps compatible choices, tries the same preset family,
   then uses the printer's defaults. An explicit edit of the job survives. **Reset** returns
-  one field to the preset, **Reset profile edits** all global ones.
+  one setting to the preset, also one that is no number, and **Reset profile edits** all
+  global ones.
 - **Places.** Changing printers or bed dimensions preserves the place of each object. The
   sidebar offers **Arrange on bed** when one may no longer fit. Green outlines show
   printable boundaries that are no rectangle, red marks exclusions and amber the reach of
@@ -291,13 +303,24 @@ state that Studio has at that point. The [ledger](docs/studio-ledger.md) names S
 functions with our files, the evidence, and every difference that remains. So this page only
 says what each stage gives.
 
-The tables have the stages in their order, with the names that they have in the code and,
-but for a few shorter titles, in **Slices → Pipeline**, which shows the graph of the
-selected object. Each card counts what its stage gave for the layer, draws it if there is
-something to draw, and says what changed. The few stages without a card are listed with the
-reason in `WITHOUT_CARD` in
-[`combinations.rs`](crates/app/src/inspector/graph/combinations.rs), and a test checks the
-list.
+The tables have the stages in their order, with the names that they have in the code.
+**Slices → Pipeline** shows the graph of the selected object, with a heading for each part
+of the work: Outlines; Walls, fills and seams; Areas in the view; Order of the paths; Paths
+in the view; Moves; Material, speed and cooling; Print job; Scripts of the printer; G-code;
+Checks of the G-code; and File. Headings that have nothing to show are left out.
+
+Each stage of a print has a card with its name. Four have a shorter title: **Travel
+overhangs** for **Overhangs under travels**, **Islands** for **Check islands**, **Hook
+order** for **Hook schedule**, and **Printer lines** for **Printer commands**. What **Moves
+of the plan** gives is on four cards, **Retract gaps**, **Transfers**, **Retraction** and
+**Acceleration**. The few stages without a card are listed with the reason in `WITHOUT_CARD`
+in [`combinations.rs`](crates/app/src/inspector/graph/combinations.rs), and a test checks
+the list.
+
+A card counts what the stage gave for the layer, and draws it if there is something to draw.
+It has the fingerprints of the input and the output, and the settings that the stage reads
+with the place where each comes from. It says what the preview before had, and which edited
+setting is behind a change.
 
 ### Layers and outlines
 
@@ -348,7 +371,7 @@ list.
 | **Surface visibility** | how well each part of the surface is seen from outside |
 | **Seam candidates** | where a wall could start, with its angle, visibility and overhang |
 | **Aligned seams** | the chosen starts, along smooth curves through the layers. **Random seams** do it layer by layer, and the nearest are chosen in the order of the print |
-| **Overhangs under travels** | where a lift has to clear an overhang |
+| **Overhangs under travels** | where a lift has to clear an overhang. Only if the lift is **Auto** and higher than 0, and there is a retraction |
 
 ### The plate
 
@@ -392,8 +415,9 @@ follows runs layer by layer, only as far as the results differ.
 | Place of the seams | **Seam candidates** |
 | Place of an object | **Brims**, **Print order** |
 | Print sequence, with several objects | **Schedule**, **Print order** |
-| Speed of walls, flow limit | **Print order**, which can cut loops for a smooth change of speed, and **Path speeds** |
-| Retraction, wipe, lift | **Travel moves** |
+| Speed of walls, flow limit | **Path speeds**. On layers where a loop is cut because its speed changes gradually, **Print order** runs before it |
+| Retraction, lift | **Travel moves** |
+| Distance of the wipe, with a retraction at layer changes | **Print order**, because a layer starts where the last wipe ended, then **Travel moves** |
 | Shortest time of a layer, slowest speed | **Layer G-code** |
 | Fan | **Part fan** |
 | Diameter of the filament | **Filament**, **Layer G-code** |
@@ -447,12 +471,12 @@ them only for the eighth layer and those that it reads. It skips the infill, oth
 and the plate. Use `.range(40..46)` for a half-open range or `.all()` for an ordered
 `LayerStack<T>`.
 
-- `map` runs a stage for each layer. `map_first` has another configuration for the first
-  layer, and only the chosen one is in the key. `select` exposes one output and `derive` a
-  smaller key. `zip` pairs inputs with the same schedule. `only` leaves out layers at the
-  ends, `padded` puts empty ones in their place again.
-- `window(-2..=3, Boundary::Empty)` reads two layers below through three above, with `None`
-  for missing neighbours. `RequireFull` rejects incomplete windows.
+- `map` runs a stage for each layer. `map_first_only` runs one on the first layer, and the
+  others pass on unchanged. `select` exposes one output and `derive` a smaller key. `zip`
+  pairs inputs with the same schedule. `only` leaves out layers at the ends, `padded` puts
+  empty ones in their place again.
+- `window(-2..=3)` reads two layers below through three above, with `None` for neighbours
+  that are not there.
 - `scan` and `scan_down` carry a typed state between adjacent layers. Only the input and the
   incoming state enter each key. A change can rejoin the cached rest when both agree again.
 - `context` makes inputs derived from the schedule explicit, such as the height of a layer.
@@ -498,12 +522,13 @@ looks at each object by itself for surfaces that are open, pieces that start in 
 pieces without any line, and cantilevers. **Validation** puts both together with the limits
 of the bed and the height, excluded areas and the reach of the tool, for the whole width of
 each path and for travel. If several objects are printed one by one, it asks for the same
-room between them as Bambu Studio: the convex outlines have to be as far apart as the head
-reaches, or 4 mm if all objects are lower than the nozzle is long. An object with a later
-one beside it in Y must not be higher than the rods, any other but the last not higher than
-the lid, and no outline may be on an excluded area. Bambu Studio slices no plate that fails
-this. It does not look at the paths. Without a lift, one can go through a finished object,
-for which there is a note that does not block a file.
+room between them as Bambu Studio: the convex outlines, one from **Outline for the print
+head** for each object, have to be as far apart as the head reaches, or 4 mm if all objects
+are lower than the nozzle is long. An object with a later one beside it in Y must not be
+higher than the rods, any other but the last not higher than the lid, and no outline may be
+on an excluded area. Bambu Studio slices no plate that fails this. It does not look at the
+paths. Without a lift, one can go through a finished object, for which there is a note that
+does not block a file.
 
 Outlines are convex, so the check can flag empty space in concave parts. It does not model
 the shape of the head, clips on the bed, or collisions while printing by layer. Warnings
@@ -650,9 +675,9 @@ that they survive unchanged. Select a blocked card to see the reason. The previe
 available.
 
 Lines of bridges that end without support below [do not block the
-export](docs/studio-parity.md#safety-checks). The app and the command line warn of them. Of
-the 107 parts that we compare with Studio, 72 have a file, and it has Studio's program, byte
-for byte.
+export](docs/studio-parity.md#safety-checks). The app has a note about them, and the command
+line prints a warning. Of the 107 parts that we compare with Studio, 72 have a file, and it
+has Studio's program, byte for byte.
 
 **Experimental export.** The checks are made offline. [The records](docs/benchy-x1c.md) say
 what was printed, with which revision, and what the printer reported.
@@ -678,8 +703,9 @@ can need others.
 
 `plate_archive::inspect` is the same for callers. It takes one object, and accepts other
 numbers of walls and solid layers, another density and another speed of the auxiliary fan.
-**Plate thumbnails** and **Pack plate** make the archive, whose time is that of
-**Estimate**. It is read again and compared before it gets its name.
+**Reviewed preview** hands the listing on if the printer's procedures in it are those of
+Studio 02.09.02.62. **Plate thumbnails** and **Pack plate** make the archive, whose time is
+that of **Estimate**. It is read again and compared before it gets its name.
 
 ## Standalone G-code templates
 
@@ -727,9 +753,14 @@ vertices, joins open edges that are close, drops degenerate and unconnected face
 facets that disagree with their neighbours, and turns the whole mesh if its volume is
 negative. Holes stay open. Files with an infinite coordinate are rejected.
 
-`slice_mesh_in_frame` returns Studio's loops in units of 10 nm, with their order and starts.
-Chains that remain open are kept and counted, so that a view can show them, but they are no
-material. To compare the port with Studio's own code, build the
+`slice_mesh(mesh, rise, planes)` cuts the mesh at all planes and returns `Sections`:
+
+- `layers`, the contours in millimetres, and `omitted`, the points that these leave out,
+- `rings`, Studio's loops in units of 10 nm, with their order and starts,
+- `audit`, which says how many parts the mesh has, and what is wrong with it.
+
+Chains that remain open come after the loops in `layers`, so that a view can show them, but
+they are no material. To compare the port with Studio's own code, build the
 [oracle](crates/mesh/oracle/build.sh) against a checkout of Studio and run
 [`compare.sh`](crates/mesh/oracle/compare.sh) on any STL files.
 
@@ -815,11 +846,11 @@ SLICER_TEST_STL="$PWD/part.stl" SLICER_TEST_EXPECTED_GCODE="$PWD/part.gcode" \
 | `crates/mesh` | STL files, `Plate`, and the import and cutting of meshes | studio |
 | `crates/pipeline` | the typed graph, fingerprints, shared work and traces | blake3, rayon |
 | `crates/gcode` | line parser and the state of the machine | |
-| `crates/gcode-template` | templates in the language of Bambu Studio | |
-| `crates/slicer` | the stages, settings, checks and listings | mesh, pipeline, clipper6, studio, gcode, gcode-template |
+| `crates/gcode-template` | templates in the language of Bambu Studio | regex |
+| `crates/slicer` | the stages, settings, checks and listings | mesh, pipeline, clipper6, studio, gcode, gcode-template, clipper2-rust |
 | `crates/profiles` | presets of printers, processes and materials | mesh, slicer, studio, gcode-template |
 | `crates/plate-archive` | the X1C export, offline plates, and the comparison with Studio | mesh, pipeline, profiles, slicer |
-| `crates/viewport` | camera, bed, meshes and paths with wgpu | mesh, slicer |
+| `crates/viewport` | camera, bed, meshes and paths with wgpu | mesh, slicer, wgpu |
 | `crates/app` | the desktop app, binary `slicer` | gpui, mesh, plate-archive, profiles, slicer, viewport |
 
 ## License
@@ -843,5 +874,5 @@ Ultimaker, libnest2d, NLopt, Eigen and LLVM's libc++. Each file names its source
   it builds without Xcode's offline `metal` compiler.
 * Dev profile: `opt-level = 1` for our crates, `2` for dependencies, and reduced debug info
   to keep `target/` small. Use `--release` for large parts.
-* Only macOS has the hardware viewport for now: `NativeView` is macOS-only in gpui 0.3.
-  Other platforms build but show an empty viewport.
+* Only macOS has the viewport: `NativeView` of gpui 0.3 fails on every other platform. So
+  nobody builds the app there.
