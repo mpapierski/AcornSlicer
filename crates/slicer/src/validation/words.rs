@@ -37,9 +37,15 @@ impl Validation {
     ) -> Option<String> {
         let first = self.ranked().into_iter().find(|warning| !warning.kind.permits_export())?;
         let (what, meaning) = first.words(name);
+        let mut text = what;
         let of_move = first.first_move.map(|i| print.moves[i].layer);
-        let at = of_move.or(first.first_layer).map(|layer| format!(" · layer {}", layer.0 + 1));
-        Some(format!("{what}{}. {meaning}", at.unwrap_or_default()))
+        if let Some(layer) = of_move.or(first.first_layer) {
+            text += &format!(" · layer {}", layer.0 + 1);
+        }
+        if first.occurrences > 1 {
+            text += &format!(" · {} times", first.occurrences);
+        }
+        Some(format!("{text}. {meaning}"))
     }
 }
 
@@ -153,6 +159,7 @@ impl Warning {
 mod tests {
     use super::*;
     use mesh::{Mesh, Plate};
+    use pipeline::LayerId;
 
     /// Each object has a place, and what is wrong with that comes before all that follows from it.
     #[test]
@@ -177,6 +184,9 @@ mod tests {
             refusal.as_deref(),
             Some("plate · larger than the printer in X, or outside of it. Move it, or make it smaller.")
         );
+        let often = Warning { first_layer: Some(LayerId(4)), occurrences: 3, ..of(DetachedIsland) };
+        let refusal = Validation { warnings: vec![often] }.refusal(&PrintPlan::default(), |_| Some("plate"));
+        assert!(refusal.unwrap().starts_with("plate · paths begin in the air · layer 5 · 3 times. Nothing"));
         // A note alone is no reason.
         let notes = Validation { warnings: vec![of(UnsupportedBridge)] };
         assert_eq!(notes.refusal(&PrintPlan::default(), |_| None), None);
