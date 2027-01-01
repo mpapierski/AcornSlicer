@@ -125,10 +125,43 @@ pub struct Turn {
     pub percent: u32,
 }
 
+/// What a layer asks of the fan, with no more of its lines than that depends on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Wish {
+    /// In percent, like `overhang`.
+    pub usual: u32,
+    /// Where the fan turns up, and how many seconds before.
+    overhang: Option<(u32, f32)>,
+    steps: Vec<Step>,
+}
+
+impl Hash for Wish {
+    fn hash<H: Hasher>(&self, h: &mut H) {
+        let Self { usual, overhang, steps } = self;
+        (usual, overhang.map(|(percent, lead)| (percent, lead.to_bits())), steps).hash(h);
+    }
+}
+
 impl Fan {
-    /// On a layer that takes so long, and for its overhangs if the fan turns up for them.
+    /// For a layer that takes so long.
     #[must_use]
-    pub fn percent(&self, layer: u32, layer_time: f32) -> (u32, Option<u32>) {
+    pub fn wish(&self, layer: u32, layer_time: f32, steps: &[Step]) -> Wish {
+        let (usual, overhang) = self.percent(layer, layer_time);
+        let overhang = overhang.map(|percent| (percent, self.lead));
+        // Without a turn for overhangs only the start of the layer matters, and without a lead
+        // nobody asks how long the lines take.
+        let needed = |step: &Step| match (step.fan, overhang) {
+            (_, Some((_, lead))) if lead > 0. => Some(*step),
+            (Some(FanMark::Layer), _) | (Some(FanMark::Up | FanMark::Down), Some(_)) => {
+                Some(Step { seconds: 0., ..*step })
+            }
+            _ => None,
+        };
+        Wish { usual, overhang, steps: steps.iter().filter_map(needed).collect() }
+    }
+
+    /// On a layer that takes so long, and for its overhangs if the fan turns up for them.
+    fn percent(&self, layer: u32, layer_time: f32) -> (u32, Option<u32>) {
         let first_layers = if self.full_layer > 0 { self.first_layers.max(1) } else { self.first_layers };
         if layer < first_layers {
             return (self.first, None);
@@ -151,10 +184,14 @@ impl Fan {
         }
         (usual, (overhang > usual).then_some(overhang))
     }
+}
 
+impl Wish {
     /// `write_layer_gcode()`: sets the fan for a layer and turns it up for overhangs.
-    pub fn turns(&self, layer: u32, layer_time: f32, steps: &[Step], fan: &mut Running) -> Vec<Turn> {
-        let (usual, overhang) = self.percent(layer, layer_time);
+    pub fn turns(&self, fan: &mut Running) -> Vec<Turn> {
+        let Self { usual, overhang, ref steps } = *self;
+        let lead = overhang.map_or(0., |(_, lead)| lead);
+        let overhang = overhang.map(|(percent, _)| percent);
         let mut changes = fan.layer != Some(usual);
         if changes {
             *fan = Running { layer: Some(usual), now: Some(usual) };
@@ -162,11 +199,11 @@ impl Fan {
         let mut turns = Vec::new();
         let (mut elapsed, mut searched, mut next) = (0_f32, 0_f32, 0);
         for (i, step) in steps.iter().enumerate() {
-            if let Some(percent) = overhang.filter(|_| self.lead > 0.) {
+            if let Some(percent) = overhang.filter(|_| lead > 0.) {
                 elapsed += step.seconds;
                 next = next.max(i);
                 searched = searched.max(elapsed);
-                while searched - elapsed < self.lead && next < steps.len() && fan.now < overhang {
+                while searched - elapsed < lead && next < steps.len() && fan.now < overhang {
                     searched += steps[next].seconds;
                     if steps[next].fan == Some(FanMark::Up) {
                         fan.now = overhang;
@@ -186,7 +223,7 @@ impl Fan {
                     turns.push(Turn { command: step.end, percent: usual });
                 }
                 // The printer may leave the object before out, with where the fan turned up.
-                (Some(FanMark::Object), Some(_)) if self.lead > 0. => {
+                (Some(FanMark::Object), Some(_)) if lead > 0. => {
                     turns.extend(fan.now.map(|percent| Turn { command: step.end, percent }));
                 }
                 (Some(FanMark::Layer), _) if std::mem::take(&mut changes) => {

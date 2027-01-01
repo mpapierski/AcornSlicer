@@ -3,30 +3,24 @@
 //! do not depend on it.
 use super::motion::{Moves, Script};
 use super::pace::{Paced, Started};
-use super::{Facts, Show, StageView};
+use super::{Facts, Show, StageView, Told};
 use crate::FanSettings;
-use crate::cooling::{FanTurn, LayerFan, Moment, Seconds};
+use crate::cooling::{FanTurn, LayerFan, Moment};
 use pipeline::{Artifact, Port, Result, Stage};
-use studio::cooling::{Running, Step, Turn};
+use studio::cooling::{Running, Turn, Wish};
 use studio::motion::{Command, Mark};
 
 /// What decides on the fan of a layer.
 #[derive(Hash)]
 struct Timed {
-    number: u32,
     /// The first layer of an object after another: Studio no longer knows how fast the fan is.
     restart: bool,
-    seconds: Seconds,
-    steps: Artifact<Vec<Step>>,
+    wish: Wish,
 }
 
-/// `GCodeEditor::write_layer_gcode()`
+/// `GCodeEditor::write_layer_gcode()`, or why there can be none with these settings.
 #[derive(Hash)]
-struct Blow {
-    fan: FanSettings,
-    /// Layers this short need the fastest fan.
-    full_fan_ms: u32,
-}
+struct Blow(Result<Told>);
 
 /// The fan on a layer, by the commands that come next.
 #[derive(Hash)]
@@ -40,17 +34,16 @@ impl Stage for Blow {
     type Input = (Artifact<Timed>, Artifact<Running>);
     type Output = Blown;
     const NAME: &'static str = "Part fan";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
-        let overhangs = self.fan.overhang.map(|fan| format!(" · overhangs {}", fan.describe()));
-        self.fan.description() + &overhangs.unwrap_or_default()
+        self.0.as_ref().map_or_else(Clone::clone, |told| told.0.clone())
     }
     fn run(&self, (layer, before): &Self::Input) -> Result<Blown> {
-        let fan = self.fan.checked()?.of_studio(self.full_fan_ms);
-        let Timed { number, restart, seconds: Seconds(seconds), ref steps } = **layer;
+        self.0.as_ref().map_err(Clone::clone)?;
+        let Timed { restart, ref wish } = **layer;
         let mut left = if restart { Running::default() } else { **before };
-        let turns = Artifact::new(fan.turns(number, seconds, steps, &mut left));
-        Ok(Blown { percent: fan.percent(number, seconds).0, turns, left })
+        let turns = Artifact::new(wish.turns(&mut left));
+        Ok(Blown { percent: wish.usual, turns, left })
     }
     fn bytes(out: &Blown) -> usize {
         size_of::<Blown>() + out.turns.capacity() * size_of::<Turn>()
@@ -109,20 +102,22 @@ impl Fan {
         fan: FanSettings,
         full_fan_ms: u32,
     ) -> Self {
+        let overhangs = fan.overhang.map(|fan| format!(" · overhangs {}", fan.describe()));
+        let told = fan.description() + &overhangs.unwrap_or_default();
+        let blow = Blow(fan.checked().map(|_| Told(told)));
+        let fan = fan.of_studio(full_fan_ms);
         let layers = script
             .zip(layers)
-            .derive("Times of layers", |(script, layers)| {
+            .derive("Fan for the times of layers", move |(script, layers)| {
                 let layer = |(layer, paced): (&super::motion::ScriptLayer, &Artifact<Paced>)| {
                     Artifact::new(Timed {
-                        number: layer.number,
                         restart: layer.restart.is_some(),
-                        seconds: paced.seconds,
-                        steps: paced.steps.clone(),
+                        wish: fan.wish(layer.number, paced.seconds.0, &paced.steps),
                     })
                 };
                 script.layers.iter().zip(&**layers).map(layer).collect::<Vec<_>>()
             })
-            .scan_items(Running::default(), Blow { fan, full_fan_ms }, |layer| layer.left);
+            .scan_items(Running::default(), blow, |layer| layer.left);
         let plan = layers
             .zip(&script.zip(moves))
             .derive("Fan over the moves", |(blown, rest)| place(blown, &rest.0, &rest.1));

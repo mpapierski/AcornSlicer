@@ -77,7 +77,7 @@ fn profile_edits_reuse_material_and_invalidate_only_affected_leaves() {
     assert!(sharp.run.value.seconds() > slow.run.value.seconds());
     options.machine.retraction.speed_mm_s = 15;
     let retract = run(options);
-    let text = ["Travel moves", "Moves of the plan", "Layer G-code", "Part fan"];
+    let text = ["Travel moves", "Moves of the plan", "Layer G-code"];
     let listing = text.into_iter().chain(["Commands", "Print job", "G-code"]);
     let times = motion.into_iter().filter(|&stage| stage != "Cooled motion");
     assert_eq!(ran(&retract), listing.chain(times).collect());

@@ -50,6 +50,8 @@ fn options() -> PrintOptions {
     planning.job.firmware.auxiliary_fan_p2 = true;
     planning.job.auxiliary_fan =
         Some(slicer::AuxiliaryFanSettings { off_layers: 1, percent: 70, ..Default::default() });
+    // At its lowest speed on all layers but the first, so that each switch for it matters.
+    planning.job.fan.min_percent = 40;
     PrintOptions {
         slice: SliceSettings { layer_height: 0.2, first_layer_height: 0.2 },
         strength: standard(),

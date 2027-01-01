@@ -4,8 +4,9 @@
 use slicer::OptionKey::{self, *};
 
 /// Stages for one layer that only find out whether a setting matters as they run: cooling adds
-/// up the time of a layer to compare it with the shortest. The other stages for a layer have a
-/// setting in their input only if the layer needs it.
+/// up the time of a layer to compare it with the shortest, and the part fan can come from the layer
+/// before with another speed. The other stages for a layer have a setting in their input only if
+/// the layer needs it.
 const DECIDE_LATE: [&str; 5] =
     ["Print order", "Travel moves", "Path speeds", "Layer G-code", "Part fan"];
 

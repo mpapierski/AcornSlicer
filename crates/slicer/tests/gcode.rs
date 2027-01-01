@@ -175,7 +175,7 @@ fn diameter_edits_only_change_deposited_e_and_material_totals() {
     wider.machine.extrusion.filament_diameter_nm = 2_850_000;
     let changed = preview(&s, &plate, wider);
     check_body(&changed);
-    let text = ["Estimate", "Filament", "G-code", "Layer G-code", "Part fan"];
+    let text = ["Estimate", "Filament", "G-code", "Layer G-code"];
     assert_eq!(ran(&changed), BTreeSet::from(text));
     assert_eq!(
         initial.machine.extrusion.fingerprint(),

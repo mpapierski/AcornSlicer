@@ -36,7 +36,7 @@ fn within(a: f64, b: f64, error: f64) {
 fn after_speeds(others: &[&'static str]) -> BTreeSet<&'static str> {
     let all = [
         "Commands", "Cooled motion", "Cooling", "Estimate", "G-code", "Layer G-code", "Layer times",
-        "Part fan", "Print job", "Timing",
+        "Print job", "Timing",
     ];
     all.iter().chain(others).copied().collect()
 }
@@ -50,7 +50,7 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     let initial = run(options);
     options.machine.extrusion.filament_diameter_nm = 3_500_000;
     let diameter = run(options);
-    assert_eq!(ran(&diameter), BTreeSet::from(["Estimate", "Filament", "G-code", "Layer G-code", "Part fan"]));
+    assert_eq!(ran(&diameter), BTreeSet::from(["Estimate", "Filament", "G-code", "Layer G-code"]));
     let demand = diameter.machine.extrusion.demand.fingerprint();
     assert_eq!(demand, initial.machine.extrusion.demand.fingerprint());
     near(diameter.run.value.filament_mm * 4., initial.run.value.filament_mm);

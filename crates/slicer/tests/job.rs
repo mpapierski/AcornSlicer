@@ -1,9 +1,11 @@
 //! End-to-end tests for the machine-independent job, the time model and lowering.
 use mesh::{Mesh, Plate};
 use slicer::{
-    Dialect, FanSettings, Firmware, Heater, JobAction, JobPhase, MoveKind, Planning, Report,
-    Sequence, Slicer, Speed, ThermalSettings,
+    Action, Dialect, FanSettings, Firmware, Heater, JobAction, JobPhase, LayerId, MoveKind, Planning,
+    Report, Sequence, Slicer, Speed, ThermalSettings,
 };
+use std::collections::BTreeSet;
+use std::sync::atomic::AtomicBool;
 
 #[path = "studio/prints.rs"]
 #[allow(dead_code)]
@@ -76,6 +78,27 @@ fn edits_and_undo_follow_only_the_consumed_projections() {
     assert!(ran(&restored).is_empty());
     assert_eq!(restored.gcode.as_str(), dry.gcode.as_str());
     assert!(ran(&preview(&s, &plate, settings())).is_empty());
+}
+
+#[test]
+fn the_fan_runs_again_only_on_layers_that_ask_for_another_speed() {
+    let s = Slicer::default();
+    let plate = fixture(1., false);
+    let mut o = settings();
+    preview(&s, &plate, o);
+    // Every layer with the fan takes too long for its highest speed.
+    o.job.fan.max_percent = 90;
+    assert!(ran(&preview(&s, &plate, o)).is_empty());
+    o.job.fan.first_percent = 20;
+    let first = preview(&s, &plate, o);
+    let runs = first.run.events.iter().filter(|(_, event)| event.action == Action::Computed);
+    let layers = runs.filter(|(_, event)| event.node.name == "Part fan").map(|(at, _)| at.layer);
+    // The second turns the fan on, from where the first leaves it.
+    assert_eq!(BTreeSet::from_iter(layers), [0, 1].map(|layer| Some(LayerId(layer))).into());
+    o.job.fan.first_percent = 101;
+    let plan = s.plan_with(&plate, Default::default(), strength(15), &Default::default(), o);
+    let refused = s.slice(plan, &AtomicBool::new(false)).err().unwrap();
+    assert!(refused.contains("between 0 and 100%"), "{refused}");
 }
 
 #[test]
