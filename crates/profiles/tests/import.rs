@@ -1179,6 +1179,50 @@ fn settings_without_a_port_are_named_unless_they_change_nothing() {
     assert_eq!(a.options.strength.sparse_pattern, slicer::SparsePattern::Rectilinear);
 }
 
+/// Studio takes the default of an option for a name that it does not know. The preset says which
+/// name that was.
+#[test]
+fn a_name_that_studio_does_not_know_becomes_its_default() {
+    let (_, usual) = studio(json!({}), json!({}), json!({}));
+    let of = |preset: usize, key: &str, name: &str| {
+        let mut presets = [json!({}), json!({}), json!({})];
+        presets[preset][key] = json!(name);
+        let [machine, process, filament] = presets;
+        studio(machine, process, filament)
+    };
+    for (preset, key, other) in [
+        (0, "z_hop_types", "Normal Lift"),
+        (1, "print_sequence", "by object"),
+        (1, "ensure_vertical_shell_thickness", "disabled"),
+        (1, "top_surface_pattern", "monotonic"),
+        (1, "bottom_surface_pattern", "monotonic"),
+        (1, "sub_top_surface_pattern", "zig-zag"),
+        (1, "top_one_wall_type", "topmost"),
+        (1, "reduce_infill_retraction_mode", "Disabled"),
+        (1, "brim_type", "no_brim"),
+        (1, "seam_position", "back"),
+        (2, "filament_z_hop_types", "Normal Lift"),
+        (2, "filament_metal_stickiness", "High"),
+        (2, "overhang_fan_threshold", "25%"),
+    ] {
+        let (r, known) = of(preset, key, other);
+        assert_eq!(diagnostics(&r), [""; 0], "{key}");
+        assert_ne!(format!("{:?}", known.options), format!("{:?}", usual.options), "{key}");
+        let (r, unknown) = of(preset, key, "unheard of");
+        let [note] = diagnostics(&r)[..] else { panic!("{key}: {:?}", diagnostics(&r)) };
+        assert!(note.starts_with(&format!("Unsupported {key} · unheard of")), "{note}");
+        assert_eq!(format!("{:?}", unknown.options), format!("{:?}", usual.options), "{key}");
+    }
+    // A filament has the same default as the printer, and it still goes over what that says.
+    let (_, a) =
+        studio(json!({"z_hop_types":"Normal Lift"}), json!({}), json!({"filament_z_hop_types":"unheard of"}));
+    assert_eq!(a.options.planning.hop.strategy, slicer::HopStrategy::Spiral);
+    // Brims that Studio has and we do not are none, and not another kind.
+    let (r, a) = of(1, "brim_type", "outer_only");
+    assert_eq!(diagnostics(&r), ["Unsupported brim_type · outer_only"]);
+    assert!(!a.options.planning.brim.auto);
+}
+
 /// Studio reads the old names and values of a file before its settings go over those of the parents.
 #[test]
 fn old_settings_of_a_file_go_over_those_of_its_parents() {

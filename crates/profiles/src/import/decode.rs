@@ -262,7 +262,11 @@ impl Reader<'_> {
             Some("Spiral Lift" | "Spiral" | "spiral") => Some(Spiral),
             Some("Auto Lift" | "Auto" | "auto") => Some(Auto),
             Some("nil" | "") | None => None,
-            Some(v) => return Err(format!("Unsupported {mode} · {v}")),
+            // Studio takes the default of an option for a name that it does not know, here and below.
+            Some(name) => {
+                self.note(format!("Unsupported {mode} · {name}"));
+                Some(Spiral)
+            }
         };
         let before_percent = self.number(before, i, 1.)?;
         if before_percent.is_some_and(|n| n > 100) {
@@ -536,7 +540,11 @@ impl Reader<'_> {
             Some("25%") => 2,
             Some("50%") => 3,
             Some("75%") => 4,
-            _ => 5,
+            Some("95%") | None => 5,
+            Some(name) => {
+                self.note(format!("Unsupported overhang_fan_threshold · {name}"));
+                5
+            }
         };
         Ok(slicer::OverhangFan {
             degree: enabled.then_some(degree),
@@ -690,11 +698,15 @@ impl Reader<'_> {
             retract_on_layer_change: self
                 .sourced_flag("filament_retract_when_changing_layer", i)
                 .map(|s| s.value),
-            // Studio treats an unknown stickiness as Low.
-            allow_auto_reduction: matches!(
-                self.text("filament_metal_stickiness", i).as_deref(),
-                Some("Low" | "None") | None
-            ),
+            // Studio treats its default, None, like Low.
+            allow_auto_reduction: match self.text("filament_metal_stickiness", i).as_deref() {
+                Some("Low" | "None") | None => true,
+                Some("Medium" | "High") => false,
+                Some(name) => {
+                    self.note(format!("Unsupported filament_metal_stickiness · {name}"));
+                    true
+                }
+            },
             retract_min_travel_um: self.number("filament_retraction_minimum_travel", i, 1000.)?,
             compatible_processes: self.ids("compatible_prints"),
         })
@@ -1060,11 +1072,7 @@ impl Reader<'_> {
         };
         let monotonic_bottom = self.pattern("bottom_surface_pattern", monotonic).unwrap_or(false);
         // PrintConfig defaults the supporting solid layer to ipMonotonic.
-        let monotonic_sub_top = if self.fields.contains_key("sub_top_surface_pattern") {
-            self.pattern("sub_top_surface_pattern", monotonic).unwrap_or(false)
-        } else {
-            true
-        };
+        let monotonic_sub_top = self.pattern("sub_top_surface_pattern", monotonic).unwrap_or(true);
         p.surfaces = slicer::SurfaceSettings {
             minimum_sparse_area_milli_mm2: minimum.unwrap_or(15_000),
             top_pattern,
@@ -1078,7 +1086,10 @@ impl Reader<'_> {
             // OrcaSlicer's switch. Studio ignores it, and all of its own presets have it on.
             None if self.flag("only_one_wall_top") == Some(false) => slicer::TopOneWall::Off,
             None => slicer::TopOneWall::All,
-            Some(other) => return Err(format!("Invalid top_one_wall_type · {other}")),
+            Some(name) => {
+                self.note(format!("Unsupported top_one_wall_type · {name}"));
+                slicer::TopOneWall::All
+            }
         };
         let threshold = self.number("top_area_threshold", 0, 1.)?.unwrap_or(200);
         if threshold > 500 {
@@ -1101,7 +1112,7 @@ impl Reader<'_> {
             None => p.infill_retraction,
             Some(mode) => {
                 self.note(format!("Unsupported reduce_infill_retraction_mode · {mode}"));
-                InfillRetraction::Disabled
+                InfillRetraction::Auto
             }
         };
         // Bambu's field may also be a distance. Never read a millimetre
@@ -1135,7 +1146,8 @@ impl Reader<'_> {
             None => p.brim.auto,
             Some(kind) => {
                 self.note(format!("Unsupported brim_type · {kind}"));
-                false
+                // Studio has these, and we do not.
+                !matches!(kind, "outer_only" | "inner_only" | "outer_and_inner" | "brim_ears")
             }
         };
         p.brim.support_mm_s = self.speed("support_speed", 0)?.unwrap_or(p.brim.support_mm_s);
@@ -1170,22 +1182,13 @@ impl Reader<'_> {
             Some("aligned") => Seam::Aligned,
             Some("nearest") => Seam::Nearest,
             Some("random") => Seam::Random,
-            Some("back" | "rear") => Seam::Rear,
-            // Studio has no such seam. Earlier versions of ours had one.
-            Some("front") => {
-                self.note("Unsupported seam_position · front, aligned instead".into());
+            Some("back") => Seam::Rear,
+            other => {
+                if let Some(name) = other {
+                    self.note(format!("Unsupported seam_position · {name}, aligned instead"));
+                }
                 self.meta.origins.insert(WallSeam, "Studio default · aligned".into());
                 Seam::Aligned
-            }
-            None => {
-                self.meta.origins.insert(WallSeam, "Studio default · aligned".into());
-                Seam::Aligned
-            }
-            Some(s) => {
-                self.meta.origins.insert(WallSeam, "Slicer default".into());
-                self.used.remove("seam_position");
-                self.meta.diagnostics.push(format!("Seam “{s}” approximated by rear"));
-                Seam::Rear
             }
         };
         let ids = self.values("print_extruder_id");
