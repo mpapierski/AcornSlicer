@@ -46,30 +46,14 @@ fn runs(r: &Report, name: &str) -> [usize; 2] {
     [events().count() - reused, reused]
 }
 
-const DRAWN: [&str; 3] = ["Drawn insides", "Drawn masks", "Drawn fill areas"];
-
-/// Each area for the views is made once, by a stage that the panel shows.
+/// The views and the checks share what the listing does.
 #[test]
-fn areas_are_drawn_by_stages_of_their_layers() {
+fn a_listing_is_replayed_once() {
     let (engine, plate) = (Slicer::default(), joint());
-    let first = slice(&engine, &plate, |_| {});
-    let layers = first.layers.len();
-    for name in DRAWN {
-        let [ran, reused] = runs(&first, name);
-        assert!(ran > 0 && ran + reused == layers, "{name}: {ran} and {reused} of {layers}");
-    }
-    assert_eq!(runs(&first, "Body replay"), [1, 0]);
-    // What does not change an area does not draw it again.
+    assert_eq!(runs(&slice(&engine, &plate, |_| {}), "Body replay"), [1, 0]);
     let slower = slice(&engine, &plate, |p| p.machine.speed.infill_mm_s = slicer::Speed::new(100));
-    for name in DRAWN {
-        assert_eq!(runs(&slower, name), [0, layers], "{name}");
-    }
     assert_eq!(runs(&slower, "Body replay"), [1, 0]);
-    let undone = slice(&engine, &plate, |_| {});
-    for name in DRAWN {
-        assert_eq!(runs(&undone, name), [0, layers], "{name}");
-    }
-    assert_eq!(runs(&undone, "Body replay"), [0, 1]);
+    assert_eq!(runs(&slice(&engine, &plate, |_| {}), "Body replay"), [0, 1]);
 }
 
 /// Minutes that the printer counts down from, by its first mark.

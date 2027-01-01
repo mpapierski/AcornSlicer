@@ -79,14 +79,14 @@ fn style(look: Look) -> ([u8; 4], u8) {
     match look {
         Look::Area => (of(Feature::Regions, SOLID), 0),
         Look::Void => ([128, 140, 160, OPEN], 0),
-        Look::Sparse => (of(Feature::SparseArea, OPEN), 1),
+        Look::Sparse => (of(Feature::Infill, OPEN), 1),
         Look::Solid => (of(Feature::SolidPaths, SOLID), 2),
         Look::SubTop => ([255, 178, 219, SOLID], 3),
         Look::Shell => (with(SHELL, SOLID), 4),
-        Look::Bottom => (of(Feature::BottomArea, SOLID), 5),
-        Look::Top => (of(Feature::TopArea, SOLID), 6),
-        Look::InnerBridge => (of(Feature::InternalSpan, SOLID), 7),
-        Look::AirBridge => (of(Feature::ExternalSpan, SOLID), 8),
+        Look::Bottom => (of(Feature::BottomSkin, SOLID), 5),
+        Look::Top => (of(Feature::TopSkin, SOLID), 6),
+        Look::InnerBridge => (of(Feature::InternalBridge, SOLID), 7),
+        Look::AirBridge => (of(Feature::ExternalBridge, SOLID), 8),
         Look::Gap => (of(Feature::Gaps, SOLID), 9),
         Look::Brim => (of(Feature::Footprint, SOLID), 9),
         Look::InnerWall => (wall_color(1), 10),
@@ -131,7 +131,7 @@ mod tests {
         let ring = drawn(vec![(Look::Top, Shape::Ring(points.clone()))]);
         let ends: Vec<_> = ring.iter().map(|stroke| stroke.ends).collect();
         assert_eq!(ends, [[0., 0., 4., 0.], [4., 0., 4., 3.], [4., 3., 0., 0.]]);
-        let [r, g, b, _] = Feature::TopArea.color();
+        let [r, g, b, _] = Feature::TopSkin.color();
         assert!(ring.iter().all(|stroke| stroke.color == [r, g, b, 255]));
 
         let line = drawn(vec![(Look::OuterWall, Shape::Line { points, width: 0.42 })]);

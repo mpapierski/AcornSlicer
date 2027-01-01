@@ -501,12 +501,6 @@ pub struct Branch {
     /// What makes it narrower.
     pub footprint_stage: Arc<Node>,
     pub walls: LayerPort<WallPaths>,
-    pub interior: LayerPort<Regions>,
-    pub top_mask: LayerPort<Regions>,
-    pub bottom_mask: LayerPort<Regions>,
-    pub top_area: LayerPort<Regions>,
-    pub bottom_area: LayerPort<Regions>,
-    pub sparse_area: LayerPort<Regions>,
     pub support: SupportBranch,
     /// The strokes of a layer in the order of printing.
     pub order: LayerPort<LocalOrder>,
@@ -516,10 +510,6 @@ pub struct Branch {
     pub bottom_repair: StageView,
     /// The stages that make the paths, in the order of their work.
     pub studio_stages: Vec<StageView>,
-    /// Of bridges over air, then of those over infill.
-    pub(crate) bridge_areas: [LayerPort<Regions>; 2],
-    /// Outputs for the views alone. Nothing in the print reads them.
-    pub(crate) shown: Port<()>,
     /// Exact material of each deposit.
     pub(crate) strands: LayerPort<Vec<native::Strand>>,
 }
@@ -528,12 +518,6 @@ impl Branch {
     /// The stages that a view can show the results of, in the order of their work.
     pub fn stage_views(&self) -> impl Iterator<Item = &StageView> {
         [&self.layer_heights, &self.bottom_repair].into_iter().chain(&self.studio_stages)
-    }
-
-    /// Areas of bridges over sparse infill, or of those over air.
-    #[must_use]
-    pub fn bridge_areas(&self, internal: bool) -> &LayerPort<Regions> {
-        &self.bridge_areas[usize::from(internal)]
     }
 }
 
@@ -1251,9 +1235,10 @@ impl Slicer {
                 .select("Preview with export checks", |v| &v.0),
             None => preview,
         };
-        let shown = plan.branches.iter().map(|b| &b.shown);
-        let preview = shown.fold(preview, |preview, areas| {
-            preview.zip(areas).select("Preview with areas", |v| &v.0)
+        // Only the views read these.
+        let footprints = plan.branches.iter().map(|b| b.footprint.all());
+        let preview = footprints.fold(preview, |preview, footprint| {
+            preview.zip(&footprint).select("Preview with footprints", |v| &v.0)
         });
         let decisions = &plan.transfer_policy.decisions;
         let preview = preview.zip(decisions).select("Preview with retractions", |v| &v.0);

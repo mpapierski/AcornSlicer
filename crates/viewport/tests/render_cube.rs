@@ -183,15 +183,6 @@ fn inspect_fdm_paths() {
     assert!(fill != empty);
     assert_eq!(empty, inspect(Feature::TopSkin, top / 2));
     assert_eq!(empty, inspect(Feature::BottomSkin, top));
-    for (feature, layer) in [
-        (Feature::TopMask, top),
-        (Feature::BottomMask, 0),
-        (Feature::TopArea, top),
-        (Feature::BottomArea, 0),
-        (Feature::SparseArea, top / 2),
-    ] {
-        assert!(inspect(feature, layer) != empty, "{feature:?}");
-    }
     let blue = |img: &[u8]| {
         img.as_chunks::<4>()
             .0

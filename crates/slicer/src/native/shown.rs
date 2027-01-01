@@ -226,11 +226,22 @@ pub(crate) trait Results: Send + Sync {
     }
 
     fn at<'a>(&self, run: &'a Run, at: At) -> Option<StageResult<'a>>;
+
+    /// What gives the result of one layer and nothing else.
+    #[cfg(test)]
+    fn alone(&self, _: LayerId) -> Option<pipeline::Port<()>> {
+        None
+    }
 }
 
 impl<T: Show + Data> Results for LayerPort<T> {
     fn at<'a>(&self, run: &'a Run, at: At) -> Option<StageResult<'a>> {
         run.layer_output(self, at.layer).map(StageResult::of)
+    }
+
+    #[cfg(test)]
+    fn alone(&self, layer: LayerId) -> Option<pipeline::Port<()>> {
+        Some(LayerPort::at(self, layer).derive("Layer alone", |_| ()))
     }
 }
 
@@ -442,5 +453,47 @@ impl Show for Islands {
     }
     fn draw(&self, out: &mut Drawing) {
         out.areas(Look::Area, &self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Action, Slicer};
+    use mesh::{Mesh, Plate};
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_request_for_one_layer_skips_unrelated_layers_objects_and_assembly() {
+        let (mut plate, never) = (Plate::default(), AtomicBool::new(false));
+        for (name, width) in [("first", 20.), ("second", 10.)] {
+            plate.add(name, Mesh::cuboid([0.; 3], [width, 20., 2.])).unwrap();
+        }
+        let s = Slicer::default();
+        let plan = s.plan_with(&plate, Default::default(), Default::default(), &Default::default(), Default::default());
+        let (b, id) = (&plan.branches[0], LayerId(7));
+        let inside = b.studio_stages.iter().find(|stage| stage.name == "Inside walls").unwrap();
+        let result = s.engine.evaluate(&inside.results.alone(id).unwrap(), &never).unwrap();
+        assert_eq!(result.output(&b.cut).unwrap().layers.len(), 10);
+        assert!(result.output(&plan.branches[1].cut).is_none());
+        assert!(result.output(&plan.plate).is_none());
+        assert!(result.layer_output(&b.walls, id).is_none());
+        assert!(result.events.contains_key(&inside.node.address(Some(id))));
+        for (run, event) in &result.events {
+            let read = match (event.node.name, run.layer) {
+                // Of the whole object, and the repair near the bed reads all closed sections.
+                (_, None) | ("Slice closing", _) => continue,
+                // Walls depend on what is below, and can leave out some where nothing is above.
+                ("Islands", Some(layer)) => (6..=8).contains(&layer.0),
+                (_, layer) => layer == Some(id),
+            };
+            assert!(read, "{} on {:?}", event.node.name, run.layer);
+        }
+        let r = s.slice(plan, &never).unwrap();
+        for (run, event) in &result.events {
+            let again = &r.run.events[run];
+            assert_eq!(again.output, event.output, "{} on {:?}", event.node.name, run.layer);
+            assert_eq!(again.action, Action::Reused, "{} on {:?}", event.node.name, run.layer);
+        }
     }
 }

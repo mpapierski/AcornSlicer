@@ -12,7 +12,7 @@ use viewport::{ColorMode, Feature};
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Selection {
     LayerHeights,
-    /// Outlines, areas or paths that the viewport draws for all layers.
+    /// Outlines or paths that the viewport draws for all layers.
     Geometry(Feature),
     Shells,
     BottomRepair,
@@ -108,8 +108,6 @@ fn sections(r: &Report, b: &Branch, hook: usize) -> Vec<Section> {
         Some(Geometry(Regions)),
     ]);
     add("Walls, fills and seams", (0..b.studio_stages.len()).map(Studio).map(Some).collect());
-    let areas = [Interior, TopMask, BottomMask, SparseArea, TopArea, BottomArea, InternalSpan, ExternalSpan];
-    add("Areas in the view", areas.map(Geometry).map(Some).to_vec());
     add("Order of the paths", vec![
         on(Other, plan.branches.len() > 1),
         Some(StudioBrims),
@@ -294,10 +292,7 @@ impl Selection {
 
     /// Nothing reads these. They show what other stages gave.
     fn is_shown_only(self) -> bool {
-        match self {
-            Geometry(f) => f.is_path() || f.is_area(),
-            _ => false,
-        }
+        matches!(self, Geometry(f) if f.is_path())
     }
 
     /// The stage of the card, or the projection that shows its result.
@@ -460,8 +455,7 @@ impl Selection {
             Geometry(f) if self.is_shown_only() => {
                 let (_, color) = stage_status(r.run.stats(producer(node(b, f))));
                 let shown = feature(r, b, f, layer);
-                let noun = if f.is_path() { "line" } else { "outline" };
-                (shown.map_or("No layer".into(), |(_, n)| counted(n, noun)), color)
+                (shown.map_or("No layer".into(), |(_, n)| counted(n, "line")), color)
             }
             Other => {
                 let mut total = StageStats::default();
@@ -1009,7 +1003,8 @@ mod tests {
         }
         let r = open_all_cards_of_studio(torn);
         let b = &r.plan.branches[0];
-        let stage = producer(node(b, Feature::BottomMask));
+        let surfaces = Studio(b.studio_stages.iter().position(|stage| stage.name == "Surface types").unwrap());
+        let stage = surfaces.port(&r, b);
         for id in (0..r.layers.len()).map(LayerId) {
             assert_eq!(r.run.event(stage, Some(id)).is_none(), id.0 < 21, "{id:?}");
             assert_eq!(without_run(&r, b, stage, id).contains("Studio deletes"), id.0 < 21, "{id:?}");
@@ -1017,7 +1012,7 @@ mod tests {
         // An edit that empties a layer has a reason there, too.
         let before = open_all_cards_of_studio(whole);
         let previous = Previous::capture(Some(&before), &r);
-        let told = card(&r, b, Geometry(Feature::BottomMask), LayerId(0), Some(&previous));
+        let told = card(&r, b, surfaces, LayerId(0), Some(&previous));
         assert!(told.text().contains("Studio deletes"), "{}", told.text());
         assert!(told.value("Previous output").unwrap().starts_with("Changed"));
         assert_ne!(told.value("Changed inputs"), Some("None"));
@@ -1095,7 +1090,6 @@ mod tests {
         assert!(linked(StudioOrder, Paths));
         assert!(linked(Paths, Geometry(Walls)));
         assert!(linked(Paths, Islands));
-        assert!(linked(named("Inside walls"), Geometry(Interior)));
         assert!(linked(StudioOrder, StudioTravels));
         assert!(linked(StudioTravels, Transfers));
         assert!(linked(named("Overhangs under travels"), StudioTravels));

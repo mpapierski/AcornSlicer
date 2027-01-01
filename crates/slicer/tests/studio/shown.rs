@@ -6,8 +6,7 @@ use super::{
 use clipper6::{Point, Polygon, SCALING_FACTOR, union_ex};
 use mesh::{Mesh, Plate};
 use slicer::{
-    Drawing, LayerId, LayerPort, LiftKind, Look, MoveKind, OptionKey, Planning, Regions, Report, Shape, Slicer,
-    StageView,
+    Drawing, LayerId, LiftKind, Look, MoveKind, OptionKey, Planning, Report, Shape, Slicer, StageView,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicBool;
@@ -45,16 +44,6 @@ fn area(drawing: &Drawing, look: Look) -> f64 {
     covered * SCALING_FACTOR * SCALING_FACTOR
 }
 
-/// What rings in whole micrometres enclose, in mm². Holes go the other way around.
-fn enclosed(regions: &Regions) -> f64 {
-    let cross = |[a, b]: [slicer::Point; 2]| a[0] * b[1] - a[1] * b[0];
-    let twice = |ring: &slicer::Ring| -> i64 {
-        let next = ring.iter().cycle().skip(1);
-        ring.iter().zip(next).map(|(&a, &b)| cross([a, b])).sum()
-    };
-    regions.iter().map(twice).sum::<i64>() as f64 / 2e6
-}
-
 fn length(shape: &Shape) -> f64 {
     let Shape::Line { points, .. } = shape else { return 0. };
     let one = |ends: &[[f32; 2]]| {
@@ -90,31 +79,35 @@ fn every_stage_has_a_result_for_the_layers_that_it_ran_for() {
     assert_eq!(without, ["Layer G-code", "Layer heights", "Part fan"]);
 }
 
-/// The areas of the plan, which features show, come from the same stages.
+/// The pictures of a block have the size of its layers, and what its walls leave gets filled.
 #[test]
-fn surfaces_cover_the_areas_that_features_show() {
-    let r = slice(&Slicer::default(), &plate_with("shelf", include_bytes!("shelf.stl")), x1_carbon());
-    let b = &r.plan.branches[0];
-    let mut seen = BTreeSet::new();
-    for id in layers(&r) {
-        let of = |port: &LayerPort<Regions>| enclosed(r.run.layer_output(port, id).unwrap());
-        for (name, look, port) in [
-            ("Surface types", Look::Top, &b.top_mask),
-            ("Sub-top surfaces", Look::Top, &b.top_area),
-            ("Sub-top surfaces", Look::Sparse, &b.sparse_area),
-            ("Sub-top surfaces", Look::InnerBridge, b.bridge_areas(true)),
-        ] {
-            let drawing = stage(&r, name).result(&r.run, id).unwrap().drawing();
-            assert!(!drawing.on_plate, "{name}");
-            let (drawn, expected) = (area(&drawing, look), of(port));
-            // The features have whole micrometres.
-            assert!((drawn - expected).abs() < 0.05, "{name}, {look:?} on layer {}: {drawn} {expected}", id.0);
-            if drawn > 1. {
-                seen.insert((name, look));
-            }
+fn surfaces_cover_what_the_walls_leave() {
+    use Look::{Area, Bottom, InnerBridge, Solid, Sparse, SubTop, Top};
+    let mut plate = Plate::new([256.; 2]);
+    plate.add("block", Mesh::cuboid([0.; 3], [20., 15., 4.])).unwrap();
+    let r = slice(&Slicer::default(), &plate, x1_carbon());
+    let of = |name, look, i| {
+        let drawing = stage(&r, name).result(&r.run, LayerId(i)).unwrap().drawing();
+        assert!(!drawing.on_plate, "{name}");
+        area(&drawing, look)
+    };
+    let last = r.layers.len() - 1;
+    let mut main = Vec::new();
+    for i in 0..=last {
+        // The first layer is narrower by 0.15 mm on each side.
+        let open = [if i == last { 20. * 15. } else { 0. }, if i == 0 { 19.7 * 14.7 } else { 0. }];
+        for (look, expected) in [Top, Bottom].into_iter().zip(open) {
+            let drawn = of("Surface types", look, i);
+            assert!((drawn - expected).abs() < 0.01, "{look:?} on layer {i}: {drawn} {expected}");
         }
+        let inside = of("Inside walls", Area, i);
+        let fill = [Top, Bottom, Sparse, Solid, SubTop, InnerBridge].map(|look| (look, of("Sub-top surfaces", look, i)));
+        let all: f64 = fill.iter().map(|(_, covered)| covered).sum();
+        assert!(inside > 200. && (all - inside).abs() < 0.05, "layer {i}: {all} {inside}");
+        main.push(fill.into_iter().max_by(|a, b| a.1.total_cmp(&b.1)).unwrap().0);
     }
-    assert_eq!(seen.len(), 4, "{seen:?}");
+    main.dedup();
+    assert_eq!(main, [Bottom, Solid, Sparse, InnerBridge, Solid, SubTop, Top]);
 }
 
 #[test]

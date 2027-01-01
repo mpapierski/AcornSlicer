@@ -367,25 +367,12 @@ fn of_feature(card: &mut Card, r: &Report, b: &Branch, f: Feature, layer: LayerI
         _ => {
             let outlines = feature(r, b, f, layer).map_or(0, |(_, outlines)| outlines);
             card.count("Outlines", outlines);
-            // The stage before the one that puts Studio's areas on the grid of the views.
-            if let Some(before) = producer(node(b, f)).inputs.first().filter(|_| f.is_area()) {
-                let before = producer(before);
-                card.fact("Areas of", before.name).hint(before.settings.clone());
-            }
             card.hint(match f {
                 Feature::Contours => "The mesh, cut in the middle of each layer.",
                 Feature::SliceClosing => "The cut without small gaps. Shown are the outlines after Footprint and Bottom repair.",
                 Feature::Footprint if layer.0 > 0 => "Only the first layer changes, where the plastic spreads on the bed.",
                 Feature::Footprint => "Narrower, because the plastic spreads on the bed.",
-                Feature::Regions => "The outlines that walls and fills are made for.",
-                Feature::Interior => "What the walls leave, with the overlap of the infill.",
-                Feature::TopMask => "What the layer above leaves open.",
-                Feature::BottomMask => "What has no layer below.",
-                Feature::TopArea => "What gets the pattern of top surfaces.",
-                Feature::BottomArea => "What gets the pattern of bottom surfaces.",
-                Feature::SparseArea => "What gets sparse infill.",
-                Feature::InternalSpan => "Solid fill that crosses sparse infill.",
-                _ => "Solid fill that crosses air.",
+                _ => "The outlines that walls and fills are made for.",
             });
         }
     }

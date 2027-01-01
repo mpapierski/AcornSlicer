@@ -181,18 +181,18 @@ fn inspector_compares_the_same_object_and_layer_across_plans() {
     );
     let history = Previous::capture(Some(&before), &deeper);
     let b = &deeper.plan.branches[0];
-    let reasons = |f| -> Vec<_> {
+    let reasons = |output: Output| -> Vec<_> {
         let changed = |layer| {
-            let (prior, reason) = compared(&history, &deeper, b, f, layer);
-            (digest(&deeper, b, f, layer) != prior).then_some((layer, reason.unwrap_or_default()))
+            let told = history.compare(&deeper, b, output, LayerId(layer)).unwrap();
+            (Some(output.digest(&deeper, LayerId(layer))) != told.before)
+                .then_some((layer, told.reason.unwrap_or_default()))
         };
         (0..10).filter_map(changed).collect()
     };
-    for f in [Feature::TopMask, Feature::BottomMask, Feature::TopArea, Feature::TopSkin] {
-        assert_eq!(reasons(f), [], "{f:?}");
-    }
-    // The bridge below the tops and the area of the infill begin one layer deeper.
-    for f in [Feature::SparseArea, Feature::Infill] {
-        assert_eq!(reasons(f), [5, 6].map(|i| (i, "Top layers".to_owned())), "{f:?}");
-    }
+    let surfaces = b.studio_stages.iter().find(|stage| stage.name == "Surface types").unwrap();
+    assert_eq!(reasons(Output::View(surfaces)), []);
+    assert_eq!(reasons(Output::Feature(b, Feature::TopSkin)), []);
+    // The bridge below the tops begins one layer deeper.
+    let deeper = [5, 6].map(|i| (i, "Top layers".to_owned()));
+    assert_eq!(reasons(Output::Feature(b, Feature::Infill)), deeper);
 }

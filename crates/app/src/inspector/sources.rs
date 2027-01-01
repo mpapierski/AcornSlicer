@@ -48,13 +48,8 @@ pub(super) fn setting_sources(
         }
         _ => {}
     }
-    // A stage names all that it reads. That of an area only draws what the one before it gave.
-    let mut stage = producer(key.port(report, b));
-    if matches!(key, Selection::Geometry(f) if f.is_area())
-        && let Some(before) = stage.inputs.first()
-    {
-        stage = producer(before);
-    }
+    // A stage names all that it reads.
+    let stage = producer(key.port(report, b));
     if compares_all(stage) {
         lines.push("It compares all settings with those of the presets.".into());
     }

@@ -410,35 +410,3 @@ fn a_hundred_identical_sections_compute_few_wall_sets_and_two_infill_directions(
     assert_ne!(obj.infill[10].chains, obj.infill[11].chains);
     assert!(names(&run(&s, &p, no_skins(), &HashMap::new())).is_empty());
 }
-
-#[test]
-fn a_request_for_one_layer_skips_unrelated_layers_objects_and_assembly() {
-    let mut p = plate_with(block(20.));
-    p.add("second", block(10.)).unwrap();
-    let s = Slicer::default();
-    let plan = s.plan_with(&p, SliceSettings::default(), no_skins(), &HashMap::new(), planning());
-    let b = &plan.branches[0];
-    let id = LayerId(7);
-    let result = s.engine.evaluate(&b.interior.at(id), &AtomicBool::new(false)).unwrap();
-    assert_eq!(result.output(&b.cut).unwrap().layers.len(), 10);
-    assert!(result.output(&plan.branches[1].cut).is_none());
-    assert!(result.output(&plan.plate).is_none());
-    assert!(result.layer_output(&b.walls, id).is_none());
-    assert!(result.events.values().any(|e| e.node.name == "Inside walls"));
-    for (run, event) in &result.events {
-        let read = match (event.node.name, run.layer) {
-            // Of the whole object, and the repair near the bed reads all closed sections.
-            (_, None) | ("Slice closing", _) => continue,
-            // Walls depend on what is below, and can leave out some where nothing is above.
-            ("Islands", Some(layer)) => (6..=8).contains(&layer.0),
-            (_, layer) => layer == Some(id),
-        };
-        assert!(read, "{} on {:?}", event.node.name, run.layer);
-    }
-    let r = s.slice(plan, &AtomicBool::new(false)).unwrap();
-    let inside = r.run.layer_output(&r.plan.branches[0].interior, id).unwrap();
-    assert_eq!(result.value.fingerprint(), inside.fingerprint());
-    for (run, event) in &result.events {
-        assert_eq!(r.run.events[run].action, Action::Reused, "{} on {:?}", event.node.name, run.layer);
-    }
-}

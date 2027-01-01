@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //! Strokes in whole micrometres, sorted by what they are, for the moves of the plate, the checks and the views.
 use super::route::{Start, Strand, Strokes};
-use super::{Object, Surfaces, walls::Inside};
+use super::Object;
 use crate::{
     BridgeLines, BridgePath, Fill, GapPath, GapPaths, LocalOrder, LocalPath, Placement, Point, Regions,
-    Segment, SkinPaths, SkinRun, SolidPath, SolidPaths, SparsePaths, Wall, WallBeads, WallPaths, geometry,
+    Segment, SkinPaths, SkinRun, SolidPath, SolidPaths, SparsePaths, Wall, WallBeads, WallPaths,
 };
 use pipeline::{Artifact, LayerPort, Port, Result, Stage};
 use studio::extrusion::{Path, Role};
 use studio::order::{Part, Stroke};
-use studio::surfaces::Kind;
 
 /// The paths of a layer. `order` prints them from the first to the last.
 #[derive(Hash)]
@@ -377,107 +376,6 @@ impl Stage for Project {
     }
 }
 
-fn regions<'a>(areas: impl Iterator<Item = &'a clipper6::ExPolygon>) -> Regions {
-    let ring = |ring: &clipper6::Polygon| -> crate::Ring {
-        ring.points.iter().map(|p| [i64::from(p.x), i64::from(p.y)]).collect()
-    };
-    let rings: Vec<_> = areas.flat_map(|area| area.contours()).map(ring).collect();
-    // Only drawn, so an area that cannot be drawn is not an error.
-    let fine = geometry::FineRegions::material(&rings).unwrap_or_default();
-    fine.in_micrometres().unwrap_or_default()
-}
-
-fn of_kinds(surfaces: &Surfaces, kinds: &[Kind]) -> Artifact<Regions> {
-    let shown = surfaces.0.iter().filter(|s| kinds.contains(&s.kind));
-    Artifact::new(regions(shown.map(|s| &s.expolygon)))
-}
-
-fn drawn_bytes<const N: usize>(areas: [&Artifact<Regions>; N]) -> usize {
-    areas.into_iter().map(|regions| size_of::<Artifact<Regions>>() + geometry::ring_bytes(regions)).sum()
-}
-
-const DRAWN: &str = "Studio's areas in whole micrometres, for the views";
-
-#[derive(Hash)]
-struct DrawInside;
-
-impl Stage for DrawInside {
-    type Input = Inside;
-    type Output = Regions;
-    const NAME: &'static str = "Drawn insides";
-    fn settings(&self) -> String {
-        DRAWN.into()
-    }
-    fn run(&self, inside: &Inside) -> Result<Regions> {
-        Ok(regions(inside.fill.iter()))
-    }
-    fn bytes(out: &Regions) -> usize {
-        geometry::ring_bytes(out)
-    }
-}
-
-/// Where the top and the bottom of a layer are open.
-#[derive(Default, Hash)]
-struct DrawnMasks {
-    top: Artifact<Regions>,
-    bottom: Artifact<Regions>,
-}
-
-#[derive(Hash)]
-struct DrawMasks;
-
-impl Stage for DrawMasks {
-    type Input = Surfaces;
-    type Output = DrawnMasks;
-    const NAME: &'static str = "Drawn masks";
-    fn settings(&self) -> String {
-        DRAWN.into()
-    }
-    fn run(&self, typed: &Surfaces) -> Result<DrawnMasks> {
-        Ok(DrawnMasks {
-            top: of_kinds(typed, &[Kind::Top]),
-            bottom: of_kinds(typed, &[Kind::Bottom, Kind::BottomBridge]),
-        })
-    }
-    fn bytes(out: &DrawnMasks) -> usize {
-        drawn_bytes([&out.top, &out.bottom])
-    }
-}
-
-/// The areas that infill, skins and bridges fill.
-#[derive(Default, Hash)]
-struct DrawnFills {
-    top: Artifact<Regions>,
-    bottom: Artifact<Regions>,
-    sparse: Artifact<Regions>,
-    over_infill: Artifact<Regions>,
-    over_air: Artifact<Regions>,
-}
-
-#[derive(Hash)]
-struct DrawFills;
-
-impl Stage for DrawFills {
-    type Input = Surfaces;
-    type Output = DrawnFills;
-    const NAME: &'static str = "Drawn fill areas";
-    fn settings(&self) -> String {
-        DRAWN.into()
-    }
-    fn run(&self, fill: &Surfaces) -> Result<DrawnFills> {
-        Ok(DrawnFills {
-            top: of_kinds(fill, &[Kind::Top]),
-            bottom: of_kinds(fill, &[Kind::Bottom, Kind::BottomBridge]),
-            sparse: of_kinds(fill, &[Kind::Internal]),
-            over_infill: of_kinds(fill, &[Kind::InternalBridge]),
-            over_air: of_kinds(fill, &[Kind::BottomBridge]),
-        })
-    }
-    fn bytes(out: &DrawnFills) -> usize {
-        drawn_bytes([&out.top, &out.bottom, &out.sparse, &out.over_infill, &out.over_air])
-    }
-}
-
 /// What an object has before its walls.
 pub(crate) struct Source {
     pub id: mesh::ObjectId,
@@ -533,29 +431,12 @@ pub(crate) fn branch(
     });
     let settings = crate::SupportSettings::default();
     let support = crate::SupportBranch::build(settings, &source.cut, &source.regions, &layer_paths);
-    let interior = object.walls.inside.map(DrawInside).padded(&source.regions);
-    let masks = object.surfaces.typed.map(DrawMasks).padded(&source.regions);
-    let top_mask = masks.select("Top mask", |masks| &masks.top);
-    let bottom_mask = masks.select("Bottom mask", |masks| &masks.bottom);
-    let fill = object.surfaces.fill.map(DrawFills).padded(&source.regions);
-    let top_area = fill.select("Top area", |fill| &fill.top);
-    let bottom_area = fill.select("Bottom area", |fill| &fill.bottom);
-    let sparse_area = fill.select("Sparse area", |fill| &fill.sparse);
-    let internal_area = fill.select("Bridges over infill", |fill| &fill.over_infill);
-    let external_area = fill.select("Bridges over air", |fill| &fill.over_air);
     let features = walls
         .all()
         .zip(&gap_paths.all())
         .zip(&infill.all())
         .zip(&top_skin.all().zip(&bottom_skin.all()).zip(&solid_paths.all()).zip(&internal.all().zip(&external.all())));
     let paths = features.zip(&order.all().zip(&wall_beads.all()));
-    let masks = top_mask.all().zip(&bottom_mask.all());
-    let shown = interior
-        .all()
-        .zip(&masks)
-        .zip(&top_area.all().zip(&bottom_area.all()).zip(&sparse_area.all().zip(&source.footprint.all())))
-        .zip(&internal_area.all().zip(&external_area.all()))
-        .derive("Shown areas", |_| ());
     let branch = crate::Branch {
         id: source.id,
         name: source.name,
@@ -567,20 +448,12 @@ pub(crate) fn branch(
         footprint: source.footprint,
         footprint_stage: source.footprint_stage,
         walls,
-        interior,
-        top_mask,
-        bottom_mask,
-        top_area,
-        bottom_area,
-        sparse_area,
         support,
         order,
         regions: source.regions,
         layer_heights: source.layer_heights,
         bottom_repair: source.bottom_repair,
         studio_stages,
-        bridge_areas: [external_area, internal_area],
-        shown,
         strands,
     };
     (branch, paths)

@@ -21,14 +21,6 @@ pub enum Feature {
     SliceClosing,
     Regions,
     Footprint,
-    Interior,
-    TopMask,
-    BottomMask,
-    TopArea,
-    BottomArea,
-    SparseArea,
-    InternalSpan,
-    ExternalSpan,
     Walls,
     /// Lines whose width can change: gap fill, walls too thin for a loop, and brims.
     Gaps,
@@ -41,19 +33,11 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 12] = [
         Self::Contours,
         Self::SliceClosing,
         Self::Regions,
         Self::Footprint,
-        Self::Interior,
-        Self::TopMask,
-        Self::BottomMask,
-        Self::TopArea,
-        Self::BottomArea,
-        Self::SparseArea,
-        Self::InternalSpan,
-        Self::ExternalSpan,
         Self::Walls,
         Self::Gaps,
         Self::TopSkin,
@@ -69,14 +53,6 @@ impl Feature {
             Self::SliceClosing => "Slice closing",
             Self::Regions => "Regions",
             Self::Footprint => "Footprint",
-            Self::Interior => "Fill area",
-            Self::TopMask => "Top surface",
-            Self::BottomMask => "Bottom surface",
-            Self::TopArea => "Top area",
-            Self::BottomArea => "Bottom area",
-            Self::SparseArea => "Sparse area",
-            Self::InternalSpan => "Over sparse",
-            Self::ExternalSpan => "Over air",
             Self::Walls => "Walls",
             Self::Gaps => "Gaps and brims",
             Self::TopSkin => "Top skin",
@@ -88,7 +64,7 @@ impl Feature {
         }
     }
 
-    /// The lines that get printed. Others are areas.
+    /// The lines that get printed. Others are outlines.
     pub fn is_path(self) -> bool {
         matches!(
             self,
@@ -103,46 +79,23 @@ impl Feature {
         )
     }
 
-    /// What the lines fill.
-    pub fn is_area(self) -> bool {
-        matches!(
-            self,
-            Self::Interior
-                | Self::TopMask
-                | Self::BottomMask
-                | Self::TopArea
-                | Self::BottomArea
-                | Self::SparseArea
-                | Self::InternalSpan
-                | Self::ExternalSpan
-        )
-    }
-
     pub fn regions(self, b: &Branch) -> Option<&LayerPort<Regions>> {
         Some(match self {
             Self::SliceClosing | Self::Regions => &b.regions,
             Self::Footprint => &b.footprint,
-            Self::Interior => &b.interior,
-            Self::TopMask => &b.top_mask,
-            Self::BottomMask => &b.bottom_mask,
-            Self::TopArea => &b.top_area,
-            Self::BottomArea => &b.bottom_area,
-            Self::SparseArea => &b.sparse_area,
-            Self::InternalSpan => b.bridge_areas(true),
-            Self::ExternalSpan => b.bridge_areas(false),
             _ => return None,
         })
     }
 
     pub(crate) fn color(self) -> [u8; 4] {
         match self {
-            Self::TopSkin | Self::TopMask | Self::TopArea => [80, 222, 164, 255],
-            Self::BottomSkin | Self::BottomMask | Self::BottomArea => [195, 146, 255, 255],
+            Self::TopSkin => [80, 222, 164, 255],
+            Self::BottomSkin => [195, 146, 255, 255],
             Self::SolidPaths => [231, 149, 235, 255],
             Self::Gaps => [255, 207, 100, 255],
-            Self::InternalSpan | Self::InternalBridge => [245, 196, 74, 255],
-            Self::ExternalSpan | Self::ExternalBridge => [255, 134, 85, 255],
-            Self::Infill | Self::SparseArea => [55, 190, 255, 255],
+            Self::InternalBridge => [245, 196, 74, 255],
+            Self::ExternalBridge => [255, 134, 85, 255],
+            Self::Infill => [55, 190, 255, 255],
             _ => [100, 232, 186, 255],
         }
     }
