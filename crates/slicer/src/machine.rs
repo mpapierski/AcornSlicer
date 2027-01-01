@@ -1,7 +1,7 @@
 //! FDM planning in execution order. All dense arrays share PrintPlan's move
 //! indices. Retraction adds sparse E-only commands without renumbering moves.
 use crate::{
-    Fill, KinematicPlan, Motion, MotionLimits, Move, MoveKind, Position, PrintPlan,
+    KinematicPlan, Motion, MotionLimits, Move, MoveKind, Position, PrintPlan,
     Validation,
 };
 use crate::native::Strand;
@@ -60,12 +60,6 @@ impl OwnSpeed {
     }
     pub(crate) fn set(self) -> Option<Speed> {
         if let Self::At(speed) = self { Some(speed) } else { None }
-    }
-    fn describe(self, shared: Speed) -> String {
-        match self {
-            Self::FlowLimit => "as the filament flows".into(),
-            _ => self.or(shared).to_string(),
-        }
     }
 }
 
@@ -172,39 +166,6 @@ impl Default for SpeedSettings {
     }
 }
 impl SpeedSettings {
-    /// In mm/s.
-    pub(crate) fn requested(self, d: &FlowDemand) -> f64 {
-        let mut regular = match d.kind {
-            MoveKind::Travel => return self.travel_mm_s.mm_s(),
-            MoveKind::Wall { depth: 0 } | MoveKind::OverhangWall { depth: 0, .. } => {
-                self.wall_mm_s.mm_s()
-            }
-            MoveKind::Wall { .. } | MoveKind::OverhangWall { .. } => {
-                self.inner_wall_mm_s.or(self.wall_mm_s)
-            }
-            MoveKind::Line(Fill::Bridge | Fill::InternalBridge) => self.bridge_mm_s.mm_s(),
-            // Only used where the first layer has no speed of its own.
-            MoveKind::Line(Fill::Brim) => self.wall_mm_s.mm_s(),
-            MoveKind::Line(Fill::Gap) => self.gap_mm_s.mm_s(),
-            MoveKind::Line(Fill::ThinWall) => self.wall_mm_s.mm_s(),
-            MoveKind::Line(Fill::Sparse) => self.infill_mm_s.mm_s(),
-            MoveKind::Line(Fill::Top) => self.top_mm_s.or(self.skin_mm_s),
-            MoveKind::Line(Fill::Bottom | Fill::Solid) => self.skin_mm_s.mm_s(),
-            MoveKind::Line(Fill::VerticalShell) => self.vertical_shell.resolve(self.skin_mm_s),
-            MoveKind::Line(Fill::FloatingShell) => self.bridge_mm_s.mm_s(),
-        };
-        if regular == 0. {
-            regular = self.max_flow_mm3_s() / d.area_mm2;
-        }
-        // Only bottom surfaces touching the bed get the faster fill setting.
-        let first = match d.kind {
-            _ if !d.first_layer => None,
-            MoveKind::Line(Fill::Bottom) => self.first_fill_mm_s.or(self.first_layer_mm_s),
-            _ => self.first_layer_mm_s,
-        };
-        first.map_or(regular, Speed::mm_s)
-    }
-
     pub fn max_flow_mm3_s(self) -> f64 {
         f64::from(self.max_flow_milli) / 1000.
     }
@@ -240,18 +201,16 @@ impl Default for RetractionSettings {
     }
 }
 
-/// Requested speed depends on the feature and contact layer. Flow depends on bead area.
+/// How much a move asks of the filament at a speed: the area of its line, or zero for a travel.
 /// Filament diameter and move length are deliberately absent from this key.
 #[derive(Clone, Copy, Debug)]
 pub struct FlowDemand {
-    pub kind: MoveKind,
     pub area_mm2: f64,
-    pub first_layer: bool,
 }
 impl Hash for FlowDemand {
     fn hash<H: Hasher>(&self, h: &mut H) {
-        let Self { kind, area_mm2, first_layer } = *self;
-        (kind, area_mm2.to_bits(), first_layer).hash(h);
+        let Self { area_mm2 } = *self;
+        area_mm2.to_bits().hash(h);
     }
 }
 
@@ -299,7 +258,7 @@ impl Stage for Deposition {
     type Input = FlowGeometry;
     type Output = ExtrusionPlan;
     const NAME: &'static str = "Extrusion";
-    const VERSION: u32 = 5;
+    const VERSION: u32 = 6;
     fn settings(&self) -> String {
         format!("Volumes of the paths · ×{}", f64::from(self.multiplier_bp) / 10_000.)
     }
@@ -336,11 +295,7 @@ impl Stage for Deposition {
                 length_mm,
                 volume_mm3,
             });
-            demand.push(FlowDemand {
-                kind: m.kind,
-                first_layer: m.layer.0 == 0,
-                area_mm2,
-            });
+            demand.push(FlowDemand { area_mm2 });
         }
         if strands.next().is_some() {
             return Err("Extra extruded volume".into());
@@ -450,31 +405,6 @@ impl Hash for Rate {
     }
 }
 pub type SpeedPlan = Vec<Rate>;
-
-impl SpeedSettings {
-    /// What a stage says about them.
-    pub(crate) fn describe(&self) -> String {
-        let auto = |speed: Option<Speed>| speed.map_or_else(|| "auto".to_owned(), |v| v.to_string());
-        format!(
-            "First layer {} · first bottom {} · outer {} · inner {} · infill {} · gaps {} · skins {} · top {} · vertical shells {} · bridges {} · wall bands {} · unsupported walls {} · travel {} mm/s · max {} mm³/s",
-            auto(self.first_layer_mm_s),
-            auto(self.first_fill_mm_s),
-            self.wall_mm_s,
-            self.inner_wall_mm_s.describe(self.wall_mm_s),
-            self.infill_mm_s,
-            self.gap_mm_s,
-            self.skin_mm_s,
-            self.top_mm_s.describe(self.skin_mm_s),
-            self.vertical_shell,
-            self.bridge_mm_s,
-            self.overhang_bands_mm_s.map(|speed| speed.to_string()).join("/"),
-            self.overhang_wall_mm_s
-                .map_or_else(|| "off".to_owned(), |v| v.to_string()),
-            self.travel_mm_s,
-            self.max_flow_mm3_s()
-        )
-    }
-}
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct FilamentMove {

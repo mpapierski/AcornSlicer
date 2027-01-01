@@ -948,7 +948,6 @@ impl Paces {
         reads: &mut reads::Reads,
     ) -> Self {
         use OptionKey::*;
-        // The last only moves the nozzle.
         let speeds = [
             FirstLayerSpeed,
             FirstFillSpeed,
@@ -968,7 +967,6 @@ impl Paces {
             VerticalShellSpeed,
             BridgeSpeed,
             MaxFlow,
-            TravelSpeed,
         ];
         let native::Travels { stage, script, moves, .. } = travels;
         let pace = native::Pace {
@@ -979,7 +977,7 @@ impl Paces {
             extrusion: planning.machine.extrusion,
         }
         .build(&route.on_plate, script);
-        reads.bind(&pace.speeds, &speeds[..speeds.len() - 1]);
+        reads.bind(&pace.speeds, speeds);
         reads.also(&pace.speeds, &[RaftGap]);
         if planning.raft_gap_nm < 0 {
             reads.also(&pace.speeds, &[LayerHeight]);
@@ -1009,10 +1007,10 @@ impl Paces {
         let of_moves = extrusion
             .select("Flow demand", |p| &p.demand)
             .zip(&moves.select("Speeds of moves", |m| &m.paces));
+        let travel_mm_s = planning.machine.speed.travel_mm_s;
         let mut rates = |paces: Port<_>| {
-            let rates = of_moves.zip(&paces).then(native::MoveRates(planning.machine.speed));
-            reads.bind(&rates.node, speeds);
-            reads.switches(&rates.node, &[Switch::SmoothSpeeds]);
+            let rates = of_moves.zip(&pace.asked.zip(&paces)).then(native::MoveRates { travel_mm_s });
+            reads.bind(&rates.node, [TravelSpeed]);
             rates
         };
         let (printed, cooled) = (rates(pace.printed), rates(pace.cooled));

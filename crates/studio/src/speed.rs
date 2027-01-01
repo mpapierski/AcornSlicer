@@ -335,9 +335,29 @@ impl Speeds {
 
     /// `_extrude()`: the speed of any path, with the length of its loop as in `Stroke`.
     pub fn printed(&self, path: &Path, on_bed: bool, loop_length: Option<f64>) -> f64 {
-        let eased = path.smooth_speed != 0.;
+        let speed = self.before_limit(path, path.smooth_speed, on_bed, loop_length);
+        self.fastest(path).map_or(speed, |fastest| speed.min(fastest))
+    }
+
+    /// The speed that the settings ask for, if the filament could melt as fast. The steps between
+    /// two speeds of a loop ask for no more than they have.
+    pub fn asked(&self, path: &Path, on_bed: bool, loop_length: Option<f64>) -> f64 {
+        // `smooth_speed_discontinuity_area()` starts from speeds that the filament limits.
+        let limited = self.fastest(path).is_some_and(|fastest| path.smooth_speed >= fastest);
+        let eased = if limited { 0. } else { path.smooth_speed };
+        self.before_limit(path, eased, on_bed, loop_length)
+    }
+
+    /// How fast the filament melts for a path, if that has a limit.
+    fn fastest(&self, path: &Path) -> Option<f64> {
+        let flow = self.walls.flow;
+        (flow > 0.).then(|| flow / path.mm3_per_mm)
+    }
+
+    /// `eased` is the speed of a wall that changes gradually, or zero.
+    fn before_limit(&self, path: &Path, eased: f64, on_bed: bool, loop_length: Option<f64>) -> f64 {
         let mut speed = match path.role {
-            Role::Perimeter | Role::ExternalPerimeter if eased => path.smooth_speed,
+            Role::Perimeter | Role::ExternalPerimeter if eased != 0. => eased,
             Role::InternalInfill => self.sparse,
             Role::FloatingVerticalShell if path.floating => self.walls.bridge,
             Role::FloatingVerticalShell => self.vertical_shell,
@@ -356,14 +376,13 @@ impl Speeds {
             speed = speed.min(self.small_loop);
         }
         let WallSpeeds { flow, first_layer, .. } = self.walls;
-        let fastest = flow / path.mm3_per_mm;
         if speed == 0. {
-            speed = fastest;
+            speed = flow / path.mm3_per_mm;
         }
         if on_bed && path.role != Role::BottomSurface {
             speed = first_layer.unwrap_or(speed);
         }
-        if flow > 0. { speed.min(fastest) } else { speed }
+        speed
     }
 }
 
@@ -424,6 +443,24 @@ mod tests {
         assert_eq!(limited.printed(&outer, true, Some(0.)), 40.);
         assert_eq!(speeds(60., 0.).printed(&outer, false, Some(0.)), 60.);
         assert_eq!(speeds(0., 1.).printed(&outer, false, Some(0.)), 200., "no limit");
+    }
+
+    #[test]
+    fn the_speed_that_is_asked_for_does_not_know_the_filament() {
+        let all = Speeds { walls: WallSpeeds { flow: 8., ..speeds(0., 0.).walls }, ..speeds(0., 0.) };
+        let both = |path: &Path, on_bed| [all.asked(path, on_bed, None), all.printed(path, on_bed, None)];
+        let outer = path(Role::ExternalPerimeter);
+        assert_eq!(both(&outer, false), [200., 100.]);
+        assert_eq!(both(&Path { overhang_degree: 2., ..outer.clone() }, false), [50.; 2]);
+        assert_eq!(both(&outer, true), [40.; 2]);
+        // A wall that changes its speed gradually has steps of its own, up to the limit.
+        let eased = |smooth_speed| Path { smooth_speed, ..outer.clone() };
+        assert_eq!(both(&eased(70.), false), [70.; 2]);
+        assert_eq!(both(&eased(100.), false), [200., 100.]);
+        let over_air = Path { overhang_degree: 5., smooth_speed: 10., ..path(Role::OverhangPerimeter) };
+        assert_eq!(both(&over_air, false), [10.; 2]);
+        // Inner walls are as fast as the filament melts.
+        assert_eq!(both(&path(Role::Perimeter), false), [100.; 2]);
     }
 
     #[test]

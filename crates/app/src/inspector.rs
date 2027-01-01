@@ -2620,7 +2620,7 @@ fn stage_detail(
         }
         Selection::Speed => {
             info = info
-                .child(hint("Flow demand uses line area and feature type. Filament diameter only affects feed length."))
+                .child(hint("Flow demand is the area of each line. Filament diameter only affects feed length."))
                 .child(prop_row("Highest request", crate::playback::speed_text(r.machine.kinematics.totals.requested_mm_s)))
                 .child(prop_row(
                     "Flow-limited moves",

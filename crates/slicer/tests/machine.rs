@@ -296,3 +296,34 @@ fn bed_contact_and_inner_wall_speeds_follow_each_object_and_reuse_geometry() {
         assert!(ran(&preview(&s, &p, original.plan.planning)).is_empty());
     }
 }
+
+/// The player shows both speeds of a move. They differ only where the filament melts too slowly.
+#[test]
+fn walls_over_air_ask_for_their_own_speed() {
+    // From a height of 1 mm on it reaches 10 mm further.
+    let mut ledge = Mesh::cuboid([0.; 3], [12., 12., 1.]);
+    for &[a, b, c] in Mesh::cuboid([0., 0., 1.], [22., 12., 2.]).positions.as_chunks().0 {
+        ledge.push_triangle(a, b, c);
+    }
+    let mut plate = Plate::default();
+    plate.add("ledge", ledge).unwrap();
+    let mut options = planning();
+    options.machine.speed.overhang_wall_mm_s = Some(Speed::new(11));
+    options.machine.speed.overhang_bands_mm_s = [41, 31, 21, 16].map(Speed::new);
+    let speed = options.machine.speed.bridge_mm_s.mm_s();
+    for smooth in [0, 150_000] {
+        options.machine.speed.smooth_coefficient_milli = smooth;
+        let r = preview(&Slicer::default(), &plate, options);
+        let mut over_air = 0;
+        for step in r.machine.steps() {
+            let MachineStep::Motion { movement: m, rate, .. } = step else { continue };
+            if matches!(m.kind, MoveKind::OverhangWall { .. }) {
+                let asked = rate.requested_mm_s;
+                assert_eq!(asked, rate.actual_mm_s, "{:?} on layer {}", m.kind, m.layer.0);
+                over_air += usize::from(asked == 11. || asked == speed);
+            }
+        }
+        assert!(over_air > 0, "smoothing {smooth}");
+        assert_eq!(r.machine.kinematics.flow_limited, 0);
+    }
+}
