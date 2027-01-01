@@ -582,3 +582,46 @@ fn wrap(code: &Gcode, (pattern, degrees): (&str, u16)) -> Result<String> {
     }
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slicer::{LayerId, LayerRun, LayerSchedule};
+
+    #[test]
+    fn a_file_needs_paths_on_every_layer() {
+        let run = |i| LayerRun { layer: LayerId(i), object: None, moves: 0..1 };
+        let verify = |printed: &[usize], regions: [usize; 3]| {
+            let layers: Vec<_> = printed.iter().map(|&i| LayerTime { run: run(i), duration_ms: 1000 }).collect();
+            let audits = regions.map(|regions| Artifact::new(IslandAudit { regions, ..Default::default() }));
+            let heights = LayerSchedule::new(vec![200, 400, 600]).unwrap();
+            let stack = LayerStack::new(heights, audits.into()).unwrap();
+            let top = 200 * layers.len() as i64;
+            Coverage { wall_um: 19_000, fill_um: 14_000 }.verify(&layers, top, &vec![Artifact::new(stack)])
+        };
+        let missing = Err("One or more model layers have no paths".to_owned());
+        assert_eq!(verify(&[0, 1, 2], [1; 3]), Ok(()));
+        assert_eq!(verify(&[0, 1], [1; 3]), missing);
+        assert_eq!(verify(&[0, 2], [1; 3]), missing);
+        assert_eq!(verify(&[1, 2], [1; 3]), missing);
+        // Nothing of the object is left there.
+        assert_eq!(verify(&[0, 1], [1, 1, 0]), Ok(()));
+    }
+
+    /// The replay says how many instructions it does not know, and all lines have to be read.
+    #[test]
+    fn a_file_needs_every_instruction_reviewed() {
+        let mut plate = Plate::new([256.; 2]);
+        plate.add("block", mesh::Mesh::cuboid([0.; 3], [10., 10., 1.])).unwrap();
+        let slicer = Slicer::default();
+        let (slice, own) = (Default::default(), Default::default());
+        let plan = slicer.plan(&plate, slice, Default::default(), &own).with_replay();
+        let report = slicer.slice(plan, &AtomicBool::new(false)).unwrap();
+        let blocks = report.run.output(&report.plan.replay.as_ref().unwrap().parse).unwrap();
+        let verify = |blocks: &[_], expected| Instructions::verify(&report.gcode, blocks, expected);
+        let unresolved = Err("Unresolved replay effects outside the reviewed X1C procedures".to_owned());
+        assert_eq!(verify(blocks, 0), Ok(()));
+        assert_eq!(verify(blocks, 1), unresolved);
+        assert_eq!(verify(&blocks[..blocks.len() - 1], 0), unresolved);
+    }
+}

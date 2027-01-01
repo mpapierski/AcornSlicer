@@ -611,6 +611,65 @@ fn installed_export_needs_paths_on_every_layer_with_something_to_print() {
     assert!(needle.file.err().unwrap().contains("MissingIsland on layer 16"));
 }
 
+/// Our own limits, each with a part that is a little below it and one that is a little above it, but
+/// below the others.
+#[test]
+fn installed_export_has_a_limit_for_each_thing_over_air() {
+    let Some((registry, job)) = installed() else {
+        return;
+    };
+    let (engine, cancel) = (Slicer::default(), AtomicBool::new(false));
+    let refusal = |parts: Vec<Mesh>| {
+        let mut part = Mesh::new();
+        for one in parts {
+            part.positions.extend(one.positions);
+            part.normals.extend(one.normals);
+        }
+        let mut plate = Plate::new([256.; 2]);
+        plate.add("part", part).unwrap();
+        export_x1c(&engine, &registry, &job, &plate, &cancel).err()
+    };
+    // Rests on one side only.
+    let shelf = |reach: f32| {
+        let base = Mesh::cuboid([0.; 3], [12., 8., 3.]);
+        refusal(vec![base, Mesh::cuboid([0., 0., 3.], [12. + reach, 8., 4.])])
+    };
+    // Between two piers.
+    let beam = |gap: f32| {
+        let [left, right] = [0., 8. + gap].map(|x| Mesh::cuboid([x, 0., 0.], [x + 8., 10., 3.]));
+        refusal(vec![left, right, Mesh::cuboid([0., 0., 3.], [16. + gap, 10., 4.])])
+    };
+    // A square with a square hole.
+    let frame = |side: f32, hole: f32, [low, high]: [f32; 2]| {
+        let corner = |i: usize, side: f32, z| {
+            let [x, y] = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]][i % 4];
+            [x * side, y * side, z]
+        };
+        let mut mesh = Mesh::new();
+        for i in 0..4 {
+            let around = [(i, side), (i + 1, side), (i + 1, hole), (i, hole)];
+            let [a, b, c, d] = around.map(|(i, side)| corner(i, side, low));
+            let [e, f, g, h] = around.map(|(i, side)| corner(i, side, high));
+            for [p, q, r, s] in [[a, d, c, b], [e, f, g, h], [a, b, f, e], [c, d, h, g]] {
+                mesh.push_triangle(p, q, r);
+                mesh.push_triangle(p, r, s);
+            }
+        }
+        mesh
+    };
+    // Over a wide hole is a narrow one, whose walls have nothing below all around.
+    let roof = |hole: f32| refusal(vec![frame(24., 12., [0., 3.]), frame(24., hole, [3., 4.])]);
+    for (below, above, reason) in [
+        (shelf(2.9), shelf(3.1), "Geometry warning Cantilever on layer 16"),
+        (beam(14.2), beam(14.8), "Unsupported fill run of 14."),
+        (roof(3.3), roof(3.6), "Unsupported wall run of 19."),
+    ] {
+        assert_eq!(below, None, "{reason}");
+        let above = above.expect(reason);
+        assert!(above.starts_with(reason), "{above}");
+    }
+}
+
 #[test]
 fn installed_air_span_must_fit_the_checked_envelope_and_follow_the_banks() {
     let Some((registry, job)) = installed() else {
