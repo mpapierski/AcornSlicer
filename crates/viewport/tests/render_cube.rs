@@ -366,8 +366,8 @@ fn metric_layers_follow_machine_edits_and_ignore_object_visit_order() {
     let mut plate = Plate::default();
     let first = plate.add("first", Mesh::cuboid([0.; 3], [22., 18., 5.])).unwrap();
     let second = plate.duplicate(first).unwrap();
-    plate.get_mut(first).unwrap().offset = [84., 101., 0.];
-    plate.get_mut(second).unwrap().offset = [113., 101., 0.];
+    plate.get_mut(first).unwrap().offset = [84., 101.];
+    plate.get_mut(second).unwrap().offset = [113., 101.];
     let mut camera = OrbitCamera::default();
     camera.frame(&mesh::Aabb::new([84., 101., 0.], [135., 119., 5.]));
     camera.pitch = 70f32.to_radians();

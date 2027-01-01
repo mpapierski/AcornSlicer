@@ -46,7 +46,7 @@ impl Rule {
     pub fn new<'a>(objects: impl Iterator<Item = &'a PlateObject>, clearance: ToolheadClearance) -> Self {
         let place = |o: &PlateObject| {
             let heights = mesh::ObjectFrame::new(o.local_bounds).top_and_size(o.local_bounds);
-            let offset = [o.offset[0], o.offset[1]].map(|mm| studio::scale(mm) as i32);
+            let offset = o.offset.map(|mm| studio::scale(mm) as i32);
             (o.id, offset, heights.map(f64::to_bits))
         };
         Self { clearance, objects: objects.map(place).collect() }

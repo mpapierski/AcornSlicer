@@ -218,8 +218,8 @@ fn leveling_encloses_models_despite_contact_compensation_and_sequential_order() 
 
     let id = plate.objects()[0].id;
     let other = plate.duplicate(id).unwrap();
-    plate.get_mut(id).unwrap().offset = [55., 100., 0.];
-    plate.get_mut(other).unwrap().offset = [150., 120., 0.];
+    plate.get_mut(id).unwrap().offset = [55., 100.];
+    plate.get_mut(other).unwrap().offset = [150., 120.];
     settings.job.firmware.origin_um = [-5_000, -10_000];
     for sequence in [Sequence::ByLayer, Sequence::ByObject] {
         settings.sequence = sequence;

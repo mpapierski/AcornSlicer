@@ -18,7 +18,7 @@ impl Hash for Shape {
 
 #[derive(Hash)]
 pub(super) struct Render {
-    pub offset_um: [i64; 3],
+    pub offset_um: [i64; 2],
     pub bed_um: [u32; 2],
     pub color: [u8; 3],
     pub pick_id: u32,

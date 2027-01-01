@@ -186,7 +186,7 @@ fn validation_checks_the_shape_of_the_bed() {
     let s = Slicer::default();
     let mut plate = Plate::new([60.; 2]);
     let id = plate.add("block", Mesh::cuboid([0.; 3], [10., 10., 1.])).unwrap();
-    plate.get_mut(id).unwrap().offset = [25., 25., 0.];
+    plate.get_mut(id).unwrap().offset = [25., 25.];
     let square = |low: i64, high: i64| vec![[low, low], [high, low], [high, high], [low, high]];
     let area = |printable, excluded, reach| {
         let (slice, own) = (Default::default(), Default::default());

@@ -15,8 +15,8 @@ fn fixture() -> Plate {
     let mut plate = Plate::default();
     let a = plate.add("first", Mesh::cuboid([0.; 3], [12., 12., 2.])).unwrap();
     let b = plate.duplicate(a).unwrap();
-    plate.get_mut(a).unwrap().offset = [1.25, 2.5, 0.];
-    plate.get_mut(b).unwrap().offset = [30., 0., 0.];
+    plate.get_mut(a).unwrap().offset = [1.25, 2.5];
+    plate.get_mut(b).unwrap().offset = [30., 0.];
     plate
 }
 
@@ -25,7 +25,7 @@ fn unequal() -> Plate {
     let mut plate = Plate::default();
     for (x, height) in [(0., 2.), (150., 1.2)] {
         let id = plate.add("block", Mesh::cuboid([0.; 3], [12., 12., height])).unwrap();
-        plate.get_mut(id).unwrap().offset = [x, 0., 0.];
+        plate.get_mut(id).unwrap().offset = [x, 0.];
     }
     plate
 }
@@ -39,7 +39,7 @@ fn frame() -> Plate {
     }
     let mut p = Plate::default();
     let a = p.add("frame", shape).unwrap();
-    p.get_mut(a).unwrap().offset = [0.; 3];
+    p.get_mut(a).unwrap().offset = [0.; 2];
     p
 }
 

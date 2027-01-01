@@ -316,7 +316,7 @@ fn with_box(plate: &Plate) -> Result<Option<Plate>> {
     let mut two = plate.clone();
     let small = two.add("box", Mesh::cuboid([0.; 3], [12., 12., 5.])).ok_or("Empty mesh")?;
     let corner = plate.bed_size.map(|size| f64::from(size) - 25.);
-    for (id, offset) in [(small, [corner[0], corner[1], 0.]), (part.id, part.offset)] {
+    for (id, offset) in [(small, corner), (part.id, part.offset)] {
         two.get_mut(id).expect("the part is on the plate").offset = offset;
     }
     let [right, back, _] = part.world_bounds().max.map(|mm| f64::from(mm) + 5.);

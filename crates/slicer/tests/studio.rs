@@ -107,6 +107,24 @@ fn paths(plate: &Plate, strength: Strength, planning: Planning) -> Vec<MoveKind>
     kinds
 }
 
+/// `ModelObject::ensure_on_bed()`
+#[test]
+fn an_object_stands_on_the_bed_whatever_its_mesh_says() {
+    let engine = Slicer::default();
+    let listing = |bottom: f32| {
+        let mut mesh = table();
+        mesh.translate([0., 0., bottom]);
+        let mut plate = Plate::new([256.; 2]);
+        plate.add("part", mesh).unwrap();
+        let r = slice(&engine, &plate, x1_carbon(), 15);
+        assert_eq!(r.layers.len(), 25);
+        assert!(r.machine.validation.warnings.iter().all(|w| w.kind.permits_export()));
+        r.gcode.fingerprint()
+    };
+    let on_bed = listing(0.);
+    assert_eq!([-3., -0.25, 0.5, 12.].map(listing), [on_bed; 4]);
+}
+
 /// `slice_closing_radius`
 #[test]
 fn a_closing_radius_of_zero_keeps_narrow_gaps() {
@@ -1256,10 +1274,6 @@ fn a_plan_says_what_keeps_it_from_studio() {
     assert!(!none && aligned != rear);
     assert_eq!([1., 3.].map(of_seam), [(true, rear); 2]);
 
-    plate.get_mut(second).unwrap().offset[2] += 0.01;
-    let r = slice(&plate, &base, None);
-    let reason = "The object does not stand on the bed";
-    assert_eq!(r.plan.obstacle, Some(slicer::Obstacle { object: second, reason }));
     let empty = slice(&Plate::default(), &front, None);
     assert!(empty.plan.studio.is_none() && empty.plan.obstacle.is_none());
 }

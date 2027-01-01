@@ -975,17 +975,8 @@ impl Slicer {
         let mut assets = self.assets.lock().unwrap();
         assets.retain(|id, _| plate.get(*id).is_some());
         // Where the nozzle goes next depends on every object, so all of them or none.
-        let mut visible = plate.objects().iter().filter(|o| o.visible).peekable();
-        let any = visible.peek().is_some();
-        let obstacle = Obstacle::in_settings(plate, defaults, overrides, planning).or_else(|| {
-            // Studio puts every object on the bed.
-            let above = visible.find(|o| {
-                let known = assets.get(&o.id).filter(|s| Arc::ptr_eq(&s.mesh, &o.mesh));
-                let bounds = known.map_or_else(|| o.mesh.bounds(), |s| s.bounds);
-                !bounds.is_some_and(|b| (f64::from(b.min[2]) + o.offset[2]).abs() < 1e-3)
-            })?;
-            Some(Obstacle { object: above.id, reason: "The object does not stand on the bed" })
-        });
+        let any = plate.objects().iter().any(|o| o.visible);
+        let obstacle = Obstacle::in_settings(plate, defaults, overrides, planning);
         let native = any && obstacle.is_none();
         let mut natives = vec![];
         let mut models = vec![];
@@ -1009,8 +1000,7 @@ impl Slicer {
             let mesh = Port::source("Mesh", assets[&id].clone());
             models.push(mesh.clone());
             let section_z = planning.section_z;
-            // There is one zero, as in the key of the mesh.
-            let z = object.offset[2] as f32 + 0.;
+            let z = object.z();
             let tops = mesh
                 .derive("Top of the object", move |mesh| MakeLayers::object(mesh, section_z, z))
                 .then(MakeLayers { section_z, heights, least_um: planning.min_layer_um });
@@ -1128,7 +1118,7 @@ impl Slicer {
                     bottom_repair: slices.repaired.clone(),
                 };
                 placements
-                    .push(Placement::new(id, [object.offset[0], object.offset[1]]).in_frame(frame));
+                    .push(Placement::new(id, object.offset).in_frame(frame));
                 natives.push((source, paths, planning));
                 continue;
             }
@@ -2025,7 +2015,7 @@ impl Slicer {
                     ),
                     &seam_outlines,
                     frame,
-                    object.offset[2] as f32,
+                    object.z(),
                     seam::AlignedSettings {
                         nozzle_um: planning.bridges.nozzle_um,
                         away_from_overhangs: planning.seam_placement_away_from_overhangs,
@@ -2175,7 +2165,7 @@ impl Slicer {
                 runs: starts.all().zip(&beads.all()),
             });
             placements
-                .push(Placement::new(id, [object.offset[0], object.offset[1]]).in_frame(frame));
+                .push(Placement::new(id, object.offset).in_frame(frame));
             branches.push(Branch {
                 id,
                 name: object.name.clone(),

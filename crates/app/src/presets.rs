@@ -675,7 +675,7 @@ mod tests {
         let id = plate
             .add("block", mesh::Mesh::cuboid([0.; 3], [5., 5., 1.]))
             .unwrap();
-        plate.get_mut(id).unwrap().offset = [190., 60., 0.];
+        plate.get_mut(id).unwrap().offset = [190., 60.];
         state.job.overrides.routing = Some(slicer::Routing::Scanlines);
         state.job.overrides.sequence = Some(Sequence::ByObject);
         o.planning.travel = Travel::Lift;
@@ -688,7 +688,7 @@ mod tests {
         let job = state.select(entries[0].1.clone()).unwrap();
         state.apply(job, &mut o).unwrap();
         state.resolved.update_plate(&mut plate);
-        assert_eq!(plate.get(id).unwrap().offset, [190., 60., 0.]);
+        assert_eq!(plate.get(id).unwrap().offset, [190., 60.]);
         assert_eq!(state.resolved.placement_warnings(&plate), 1);
         assert_eq!(o.bed_size, [180., 180.]);
         assert_eq!(o.strength.walls, 7);

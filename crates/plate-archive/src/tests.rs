@@ -27,7 +27,7 @@ fn thumbnails_share_placement_and_pick_index_and_archive_verifies_every_byte() {
     let p = block();
     let shape = Shape(p.objects()[0].mesh.clone());
     let images = Render {
-        offset_um: [30000, 40000, 0],
+        offset_um: [30000, 40000],
         bed_um: [256000; 2],
         color: [10, 255, 140],
         pick_id: 0x10203,
@@ -66,16 +66,14 @@ fn thumbnails_share_placement_and_pick_index_and_archive_verifies_every_byte() {
 }
 
 #[test]
-fn requires_one_finite_grounded_object() {
+fn requires_one_finite_object() {
     let mut p = block();
     let id = single_object(&p).unwrap().id;
     let copy = p.duplicate(id).unwrap();
     assert!(single_object(&p).is_err());
     p.set_visible(copy, false);
     assert_eq!(single_object(&p).unwrap().id, id);
-    p.get_mut(id).unwrap().offset[2] = 0.1;
-    assert!(single_object(&p).is_err());
-    p.get_mut(id).unwrap().offset = [f64::NAN, 0., 0.];
+    p.get_mut(id).unwrap().offset = [f64::NAN, 0.];
     assert!(single_object(&p).is_err());
     p.set_visible(id, false);
     assert!(single_object(&p).is_err());

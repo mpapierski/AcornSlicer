@@ -188,7 +188,7 @@ pub fn slice_plate_with(plate: &Plate, settings: &SliceSettings, cancel: &Atomic
     let mut open_contours = 0;
     for object in plate.objects().iter().filter(|o| o.visible) {
         let surface = object.mesh.surface();
-        let offset = object.offset.map(|mm| mm as f32);
+        let offset = object.translation();
         let sections = sections(&surface, offset[2], &planes, PlaneSide::Above, None, cancel)?;
         for (layer, section) in layers.iter_mut().zip(&sections.planes) {
             for p in native(section, &sections.frame, offset) {

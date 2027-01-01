@@ -15,15 +15,27 @@ pub struct PlateObject {
     pub mesh: Arc<Mesh>,
     /// Bounds of `mesh` in its own coordinates.
     pub local_bounds: Aabb,
-    /// Translation applied to the mesh to place it on the bed. An `f32` cannot hold the
-    /// slicer's 1e-5 mm units across a bed.
-    pub offset: [f64; 3],
+    /// Where the mesh goes on the bed. An `f32` cannot hold the slicer's 1e-5 mm units across it.
+    /// There is no height, see `z()`.
+    pub offset: [f64; 2],
     pub visible: bool,
 }
 
 impl PlateObject {
+    /// What lifts or lowers the mesh onto the bed. Studio moves every object there before it
+    /// slices (`ModelObject::ensure_on_bed()`), whatever heights its file has.
+    pub fn z(&self) -> f32 {
+        0. - self.local_bounds.min[2]
+    }
+
+    /// From the coordinates of the mesh to those of the bed.
+    pub fn translation(&self) -> Vec3 {
+        let [x, y] = self.offset.map(|mm| mm as f32);
+        [x, y, self.z()]
+    }
+
     pub fn world_bounds(&self) -> Aabb {
-        self.local_bounds.translated(self.offset.map(|mm| mm as f32))
+        self.local_bounds.translated(self.translation())
     }
 
     /// Where Studio's arranger puts this object if it is alone on the bed. Studio also turns
@@ -93,7 +105,7 @@ impl Plate {
         [self.bed_size[0] * 0.5, self.bed_size[1] * 0.5, 0.0]
     }
 
-    /// Adds a mesh, drops it onto the bed and re-arranges all objects in a grid.
+    /// Adds a mesh and re-arranges all objects in a grid.
     /// Empty meshes are rejected.
     pub fn add(&mut self, name: impl Into<String>, mesh: Mesh) -> Option<ObjectId> {
         let local_bounds = mesh.bounds()?;
@@ -104,7 +116,7 @@ impl Plate {
             name: name.into(),
             mesh: Arc::new(mesh),
             local_bounds,
-            offset: [0.0; 3],
+            offset: [0.0; 2],
             visible: true,
         });
         self.arrange();
@@ -135,7 +147,7 @@ impl Plate {
         }
     }
 
-    /// Places every object on z = 0 in a square-ish grid centred on the bed.
+    /// Places the objects in a square-ish grid centred on the bed.
     ///
     /// An object alone on the bed goes where Studio puts it, if it fits. Cells are as large as
     /// the largest footprint plus `spacing`, so nothing overlaps. Objects keep their insertion
@@ -149,9 +161,9 @@ impl Plate {
         let size = self.bed_size.map(|mm| (f64::from(mm) * 1000.).round() / 1000.);
         let bed = Bed { size, excluded: &self.excluded, clearance: self.clearance };
         if let [object] = &mut self.objects[..]
-            && let Some([x, y]) = object.centered(bed)
+            && let Some(offset) = object.centered(bed)
         {
-            object.offset = [x, y, f64::from(-object.local_bounds.min[2])];
+            object.offset = offset;
             return;
         }
         let cols = (n as f32).sqrt().ceil() as usize;
@@ -173,7 +185,7 @@ impl Plate {
             let target_x = origin_x + cell_w * (col as f32 + 0.5);
             let target_y = origin_y - cell_d * (row as f32 + 0.5);
             let c = o.local_bounds.center();
-            o.offset = [target_x - c[0], target_y - c[1], -o.local_bounds.min[2]].map(f64::from);
+            o.offset = [target_x - c[0], target_y - c[1]].map(f64::from);
         }
     }
 
@@ -208,13 +220,18 @@ mod tests {
     #[test]
     fn drops_to_bed_and_centres_single_object() {
         let mut plate = Plate::new([200.0, 200.0]);
+        // One below the bed gets lifted.
+        let low = plate.add("low", Mesh::cuboid([0.0, 0.0, -7.5], [1.0, 1.0, 2.5])).unwrap();
+        let b = plate.get(low).unwrap().world_bounds();
+        assert_eq!([b.min[2], b.max[2]], [0.0, 10.0]);
+        plate.remove(low);
         let id = plate
             .add("cube", Mesh::cuboid([-5.0, -5.0, 12.0], [5.0, 5.0, 22.0]))
             .unwrap();
         let b = plate.get(id).unwrap().world_bounds();
-        assert_eq!(b.min[2], 0.0);
+        assert_eq!([b.min[2], b.max[2]], [0.0, 10.0]);
         // As Studio puts it on such a bed.
-        assert_eq!(plate.get(id).unwrap().offset[..2], [100.00000000000001; 2]);
+        assert_eq!(plate.get(id).unwrap().offset, [100.00000000000001; 2]);
     }
 
     /// The offset comes from Bambu Studio 02.09.02.62.
@@ -222,7 +239,7 @@ mod tests {
     fn centres_on_a_bed_that_a_float_cannot_hold() {
         let mut plate = Plate::new([168.9, 391.3]);
         let id = plate.add("cube", Mesh::cuboid([0.; 3], [10.; 3])).unwrap();
-        assert_eq!(plate.get(id).unwrap().offset[..2], [79.45001, 190.65001]);
+        assert_eq!(plate.get(id).unwrap().offset, [79.45001, 190.65001]);
     }
 
     #[test]
