@@ -155,7 +155,7 @@ fn sections(r: &Report, b: &Branch, hook: usize) -> Vec<Section> {
     ]);
     let hooks = plan.procedures.is_some();
     add("Scripts of the printer", vec![
-        scripts.and_then(|c| c.layout.as_ref()).map(|_| PlateLayout),
+        scripts.map(|_| PlateLayout),
         on(Facts, hooks),
         on(Hook(hook, Step::Compile), hooks),
         on(Hook(hook, Step::Bind), hooks),
@@ -351,7 +351,7 @@ impl Selection {
             HookSchedule => &scripts().schedule.node,
             PrinterCommands => &scripts().commands.node,
             Compose => &scripts().compose.node,
-            PlateLayout => &scripts().layout.as_ref().unwrap().node,
+            PlateLayout => &scripts().layout.node,
             ViewerTags => &scripts().viewer.as_ref().unwrap().node,
             StudioListing => &scripts().listing.as_ref().unwrap().node,
             PrintTime => &scripts().time.as_ref().unwrap().node,

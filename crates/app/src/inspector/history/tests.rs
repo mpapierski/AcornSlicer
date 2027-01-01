@@ -63,6 +63,24 @@ fn footprint_tells_of_changes_that_the_view_is_too_coarse_for() {
     assert!([0, 1].map(|layer| after.run.events.contains_key(&ran(layer))) == [true, false]);
 }
 
+/// The first layer gets smaller by its line width. Nothing of that is in the polygons of the view.
+#[test]
+fn footprint_names_the_setting_that_made_it_run_again() {
+    use super::super::cards::card;
+    use super::super::graph::combinations::{Local, bench, slice, standard};
+    use profiles::OptionKey;
+    let engine = slicer::Slicer::default();
+    let before = slice(&engine, &bench(), &standard(), &Local::new());
+    let mut options = standard();
+    OptionKey::FirstWidth.set(&mut options, 0.52);
+    let now = slice(&engine, &bench(), &options, &Local::new());
+    let previous = Previous::capture(Some(&before), &now);
+    let b = &now.plan.branches[0];
+    let told = card(&now, b, Selection::Geometry(Feature::Footprint), LayerId(0), Some(&previous));
+    assert_eq!(told.value("Changed inputs"), Some("First width"), "{}", told.text());
+    assert!(!told.text().contains("cache"), "{}", told.text());
+}
+
 #[test]
 fn inspector_tracks_width_changes_and_object_precedence_with_the_published_job() {
     let engine = slicer::Slicer::default();

@@ -188,6 +188,7 @@ impl Plan {
                             .collect::<Vec<_>>()
                     });
             let project = inputs.map_items(Project);
+            self.reads.script(&project.node, &bind, &hook_vars);
             let expand = project.map_items(Expand(EvalOptions {
                 trace: true,
                 ..Default::default()

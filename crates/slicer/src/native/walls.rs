@@ -421,13 +421,6 @@ struct Outline<'a> {
     detail: Detail,
 }
 
-/// The settings with the widths of some lines, each named once.
-fn widths_of(widths: Widths, roles: &[LineRole], first: bool) -> Vec<OptionKey> {
-    let mut keys: Vec<_> = roles.iter().map(|&role| widths.key(role, first)).collect();
-    keys.dedup();
-    keys
-}
-
 impl Outline<'_> {
     /// `walls` of at least one.
     fn loops(&self, reads: &mut crate::reads::Reads) -> Loops {
@@ -443,9 +436,10 @@ impl Outline<'_> {
             (widths.flow(LineRole::Outer, line), thin_walls.then(inner))
         });
         let outer = slices.slices.zip(&flows).map(GenerateOuter { detail, thin: Told(thin.into()) });
+        // Without walls this stage and those that depend on it are not there.
         reads.lines(&outer.node, |first| {
             let roles = if thin_walls { &own[..] } else { &own[..1] };
-            [vec![ThinWalls, WallResolution], widths_of(widths, roles, first)].concat()
+            [vec![Walls, ThinWalls, WallResolution], widths.keys(roles, first)].concat()
         });
         reads.switches(&outer.node, &[Switch::ArcFitting]);
         let flows = widths.flows(lines, own);
@@ -457,8 +451,9 @@ impl Outline<'_> {
             let above = around.derive("Islands above", |near| island(near, 1));
             let threshold_percent = classic.top_area_threshold_percent;
             let open = outer.zip(&above).zip(&flows).map(FindOpen { threshold_percent });
+            // The first two decide whether the stage is there.
             reads.lines(&open.node, |first| {
-                [vec![TopAreaThreshold], widths_of(widths, &own, first)].concat()
+                [vec![SingleTopWall, Walls, TopAreaThreshold], widths.keys(&own, first)].concat()
             });
             stages.push(StageView::layers(&open));
             open
@@ -510,7 +505,7 @@ impl Outline<'_> {
             if several && first {
                 keys.push(SingleFirstWall);
             }
-            keys.extend(widths_of(widths, &own, first));
+            keys.extend(widths.keys(&own, first));
             keys
         });
         reads.switches(&perimeters.node, &[Switch::ArcFitting]);
@@ -578,7 +573,7 @@ impl WallBranch {
             if opens {
                 keys.push(SparseWidth);
             }
-            keys.extend(widths_of(widths, &roles, first));
+            keys.extend(widths.keys(&roles, first));
             keys
         });
         stages.push(StageView::layers(&insides));
@@ -595,7 +590,9 @@ impl WallBranch {
             let bridge = fitted.zip(lines).derive("Walls over air", bridge);
             let bridged = fitted.zip(&bridge).map(BridgeWalls(Told(widths.describe_bridges())));
             reads.lines(&bridged.node, |first| {
-                vec![BridgeFlow, ThickBridges, widths.key(LineRole::Inner, first)]
+                let mut keys = vec![BridgeFlow, ThickBridges];
+                keys.extend(widths.keys(&[LineRole::Inner], first));
+                keys
             });
             stages.extend([StageView::layers(&fitted), StageView::layers(&bridged)]);
             (fitted, bridged.select("Walls and overhangs", |loops| loops))

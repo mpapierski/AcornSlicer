@@ -73,6 +73,9 @@ fn inspect(before: &Report, now: &Report, what: &str) {
     let job = registry.initial_job();
     let profile = registry.resolve(&job).unwrap();
     let previous = Previous::capture(Some(before), now);
+    let mut stages: BTreeSet<_> = [before, now].iter().flat_map(|r| r.run.events.values()).map(|e| e.node.name).collect();
+    // A switch has the name of its stage.
+    stages.remove(Switch::ArcFitting.label());
     for b in &now.plan.branches {
         let layout = Layout::new(now, b, 0);
         layout.check();
@@ -96,6 +99,9 @@ fn inspect(before: &Report, now: &Report, what: &str) {
                     i + 1,
                     told.text()
                 );
+                // The plate stays as it is, so there is a setting for everything that is new.
+                let mut reasons = told.value("Changed inputs").unwrap().split(", ");
+                assert!(reasons.all(|reason| !stages.contains(reason)), "{key:?}: {what}\n{}", told.text());
             }
             for i in [0, 1, n / 2, n - 1] {
                 key.label(now, b);

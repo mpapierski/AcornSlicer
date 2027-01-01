@@ -1028,6 +1028,30 @@ fn stages_name_what_they_read_through_others() {
     }
 }
 
+/// A width of zero leads to another setting. The stage asks for both, so an edit of either has to
+/// be its reason.
+#[test]
+fn stages_name_a_width_of_zero_and_what_it_leads_to() {
+    use OptionKey::*;
+    let mut o = options();
+    FirstWidth.set(&mut o, 0.);
+    FirstFillWidth.set(&mut o, 0.);
+    let r = slice(&Slicer::default(), &part(), &o);
+    let keys = |name, layer| {
+        let node = r.run.events.values().map(|event| &event.node).find(|node| node.name == name).unwrap();
+        r.plan.setting_inputs(node, LayerId(layer)).numeric
+    };
+    for (stage, read) in [
+        ("Footprint", &[FirstWidth, OuterWidth][..]),
+        ("Classic walls", &[FirstWidth, OuterWidth, InnerWidth]),
+        ("Fill groups", &[FirstFillWidth, FirstWidth, SolidWidth, TopWidth]),
+    ] {
+        let [first, above] = [0, 1].map(|layer| keys(stage, layer));
+        assert!(read.iter().all(|key| first.contains(key)), "{stage}: {first:?}");
+        assert!(![FirstWidth, FirstFillWidth].iter().any(|key| above.contains(key)), "{stage}: {above:?}");
+    }
+}
+
 #[test]
 fn moving_a_part_keeps_its_paths() {
     let engine = Slicer::default();

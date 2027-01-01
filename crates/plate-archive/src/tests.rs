@@ -198,15 +198,7 @@ fn installed_archive_round_trip_cache_and_no_clobber() {
     assert_eq!(b.thumbnails.reused, 1);
     assert_eq!(b.procedures.reused, 1);
     assert_eq!(b.packing.computed, 1);
-    let layout = b
-        .report
-        .plan
-        .composition
-        .as_ref()
-        .unwrap()
-        .layout
-        .as_ref()
-        .unwrap();
+    let layout = &b.report.plan.composition.as_ref().unwrap().layout;
     assert_eq!(b.report.run.stats(&layout.node).reused, 1);
     assert_ne!(b.report.gcode.fingerprint(), a.report.gcode.fingerprint());
     let id = plate.objects()[0].id;

@@ -1,6 +1,7 @@
 //! Profile-independent provenance for graph inspection. Keep this metadata
 //! beside port construction and outside computation keys. A stage may use
 //! different parameters on the bed and at normal layer height.
+use crate::procedures::{Binding, Variables};
 use crate::{LayerId, Node, OptionKey, Plan, Report, Switch};
 use pipeline::Port;
 use std::collections::HashMap;
@@ -25,6 +26,8 @@ pub(crate) struct Reads {
     inputs: HashMap<u64, [SettingInputs; 2]>,
     /// The layers of the object, for stages whose first layer need not be on the bed.
     layers: HashMap<u64, Port<Range<usize>>>,
+    /// The scripts of the printer, which read the settings that are behind their variables.
+    scripts: HashMap<u64, (Port<Binding>, Arc<Variables>)>,
 }
 impl Reads {
     /// All that a stage reads at once. Later calls can only add to it.
@@ -59,6 +62,10 @@ impl Reads {
     pub fn first(&mut self, node: &Node, keys: impl Into<Vec<OptionKey>>) {
         self.inputs.entry(node.id).or_default()[0].numeric = keys.into();
     }
+    /// The settings that the values of a script are made of. Its text tells which ones it needs.
+    pub fn script(&mut self, node: &Node, binding: &Port<Binding>, variables: &Arc<Variables>) {
+        self.scripts.insert(node.id, (binding.clone(), variables.clone()));
+    }
     /// What decides on lines: these settings and the height of the layer.
     pub fn lines(&mut self, node: &Node, keys: impl Fn(bool) -> Vec<OptionKey>) {
         let inputs = [(true, OptionKey::FirstLayerHeight), (false, OptionKey::LayerHeight)];
@@ -83,10 +90,17 @@ impl Plan {
     }
 }
 impl Report {
-    /// As `Plan::setting_inputs()`, with the first layer that the object has in this run.
+    /// As `Plan::setting_inputs()`, with the first layer that the object has in this run, and with
+    /// what the scripts of the printer ask for.
     pub fn setting_inputs(&self, node: &Node, layer: LayerId) -> SettingInputs {
         let layers = self.plan.reads.layers.get(&node.id).and_then(|port| self.run.output(port));
         let start = layers.map_or(0, |layers| layers.start);
-        self.plan.setting_inputs(node, LayerId(layer.0.saturating_sub(start)))
+        let mut inputs = self.plan.setting_inputs(node, LayerId(layer.0.saturating_sub(start)));
+        if let Some((binding, variables)) = self.plan.reads.scripts.get(&node.id)
+            && let Some(binding) = self.run.output(binding)
+        {
+            inputs.numeric.extend(variables.settings(binding.requirements.iter().map(|r| &*r.name)));
+        }
+        inputs
     }
 }

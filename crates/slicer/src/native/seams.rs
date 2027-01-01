@@ -276,8 +276,8 @@ impl SeamBranch {
             Seam::Rear => Position::Rear,
         };
         let seen = matches!(position, Position::Aligned | Position::Nearest).then(|| mesh.then(See));
-        // The setting decides whether the stage is there.
-        seen.iter().for_each(|seen| reads.bind(&seen.node, [WallSeam]));
+        // These decide whether the stage is there.
+        seen.iter().for_each(|seen| reads.bind(&seen.node, [WallSeam, Walls]));
         let unseen = || Port::source("No visibility", Artifact::new(None));
         let random = position == Position::Random;
         let away = planning.seam_placement_away_from_overhangs && !random;
@@ -298,13 +298,14 @@ impl SeamBranch {
             .zip_shared(&seen.clone().unwrap_or_else(unseen))
             .map(Gather { inner: random });
         // The heights are those of the layer and of its middle above the bed.
-        let [first, usual] = [true, false].map(|first| widths.key(LineRole::Outer, first));
-        let mut keys = vec![usual, LayerHeight, FirstLayerHeight, WallSeam];
+        let [mut first, mut keys] = [true, false].map(|first| widths.keys(&[LineRole::Outer], first));
+        first.extend([FirstLayerHeight, WallSeam]);
+        keys.extend([LayerHeight, FirstLayerHeight, WallSeam]);
         if !random {
             keys.push(SeamsAvoidOverhangs);
         }
         reads.bind(&candidates.node, keys);
-        reads.first(&candidates.node, [first, FirstLayerHeight, WallSeam]);
+        reads.first(&candidates.node, first);
         let view = |seen: Port<Option<Visibility>>| {
             StageView::new(&seen.node.clone(), Seen { all: seen, places: places.clone() })
         };

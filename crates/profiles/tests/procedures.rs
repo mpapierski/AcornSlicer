@@ -124,6 +124,20 @@ fn selective_stages_do_not_feed_generic_gcode() {
     assert!(d.run.events.values().all(|e| e.action == Action::Reused));
 }
 
+/// The inspector says which settings are in a script. Its text decides on them.
+#[test]
+fn a_script_names_the_settings_behind_its_variables() {
+    let (s, mut r, j, p) = setup();
+    let report = preview(&s, &r, &j, &p, Sequence::ByLayer);
+    let asks = |r: &Report, name| r.setting_inputs(&hook(r, name).project.node, LayerId(0)).numeric;
+    assert_eq!(asks(&report, "machine_start_gcode"), [OptionKey::Nozzle]);
+    assert_eq!(asks(&report, "layer_change_gcode"), []);
+    let scripts = &mut r.printers.get_mut(&j.printer).unwrap().meta.procedures;
+    scripts.insert("machine_start_gcode".into(), "M140 S{bed_temperature_initial_layer_single}".into());
+    let report = preview(&s, &r, &j, &p, Sequence::ByLayer);
+    assert_eq!(asks(&report, "machine_start_gcode"), [OptionKey::FirstBed]);
+}
+
 #[test]
 fn only_the_old_form_shows_the_density_in_percent() {
     let (s, mut r, j, p) = setup();

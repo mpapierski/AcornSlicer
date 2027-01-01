@@ -367,7 +367,7 @@ pub struct CompositionPlan {
     /// Studio's estimate for the whole listing, with all that the printer does before.
     pub time: Option<Port<gcode::PrintTime>>,
     pub viewer: Option<Port<gcode::ViewerTags>>,
-    pub layout: Option<Port<crate::PlateLayout>>,
+    pub layout: Port<crate::PlateLayout>,
 }
 
 /// The limits of the printer's axes.
@@ -485,7 +485,7 @@ impl Plan {
             self.gcode = listing;
             Port::source("No machine limits", Artifact::default())
         };
-        let layout = viewer.as_ref().map(|_| crate::layout::attach(&self));
+        let layout = crate::layout::attach(&self);
         self.composition = Some(CompositionPlan {
             layout,
             schedule,

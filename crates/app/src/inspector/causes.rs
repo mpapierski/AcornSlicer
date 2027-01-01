@@ -5,6 +5,7 @@ use super::cards::setting_name;
 use super::sources::compares_all;
 use profiles::{OptionKey, PrintOptions};
 use slicer::{Address, Fingerprint, LayerId, Node, Report, SettingInputs, Switch};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use viewport::Feature;
 
@@ -94,34 +95,77 @@ struct Trace<'a> {
     others: &'a HashSet<Run<'a>>,
     object: Option<mesh::ObjectId>,
     edited: u128,
+    /// The edited settings that all runs behind a run read, as far as those are new.
+    all: RefCell<Behind<'a>>,
 }
 
-impl Trace<'_> {
-    fn output(&self, behind: &mut Behind, output: Output, layer: LayerId) -> Cause {
-        let ask = |behind: &mut Behind, at| self.run(behind, at);
+impl<'a> Trace<'a> {
+    fn new(
+        stages: &'a Stages<'a>,
+        others: &'a HashSet<Run<'a>>,
+        object: Option<mesh::ObjectId>,
+        edited: u128,
+    ) -> Self {
+        Self { stages, others, object, edited, all: RefCell::new(Behind::new(&stages.report.run, join)) }
+    }
+
+    /// Why an output is another one or comes from a new run.
+    fn output(&self, behind: &mut Behind<'a>, output: Output, layer: LayerId) -> Cause {
         let found = match output {
             // Projections have no runs.
             Output::Feature(b, f) => {
-                // The viewport draws the one that the later stages get.
-                let node = if f == Feature::Footprint { &b.footprint.node } else { node(b, f) };
-                let own = [Some(layer), None].map(|layer| node.address(layer));
-                match own.into_iter().find(|at| self.stages.report.run.events.contains_key(at)) {
-                    Some(at) => behind.run(at, &ask),
-                    None => behind.sources(node, Some(layer), &ask),
+                let mut found = self.of(behind, node(b, f), layer);
+                if f == Feature::Footprint {
+                    // The viewport draws the one that the later stages get.
+                    join(&mut found, &self.of(behind, &b.footprint.node, layer));
                 }
+                found
             }
-            _ => output.address(self.stages.report, layer).and_then(|at| behind.run(at, &ask)),
+            _ => {
+                let at = output.address(self.stages.report, layer);
+                at.and_then(|at| behind.run(at, &|behind, at| self.run(behind, at)).or_else(|| self.moved(at)))
+            }
         };
         found.unwrap_or_default()
     }
 
-    fn run(&self, behind: &mut Behind, at: Address) -> Found {
+    /// Of a layer of a stage or of a projection.
+    fn of(&self, behind: &mut Behind<'a>, node: &Node, layer: LayerId) -> Found {
+        let ask = |behind: &mut Behind<'a>, at| self.run(behind, at);
+        let own = [Some(layer), None].map(|layer| node.address(layer));
+        match own.into_iter().find(|at| self.stages.report.run.events.contains_key(at)) {
+            Some(at) => behind.run(at, &ask),
+            None => behind.sources(node, Some(layer), &ask),
+        }
+    }
+
+    fn run(&self, behind: &mut Behind<'a>, at: Address) -> Found {
         let (node, edited) = self.new_run(at)?;
         let sources = behind.sources(node, at.layer, &|behind, at| self.run(behind, at));
-        let first = edited == 0 && sources.is_none();
-        let mut cause = Cause { edited, stage: first.then_some((node.id, node.name)) };
-        cause.join(&sources.unwrap_or_default());
+        let mut cause = Cause { edited, stage: None };
+        match sources {
+            Some(sources) => cause.join(&sources),
+            None if edited == 0 => match self.moved(at) {
+                Some(moved) => cause = moved,
+                None => cause.stage = Some((node.id, node.name)),
+            },
+            None => {}
+        }
         Some(cause)
+    }
+
+    /// A run can read what another stage gave in the other preview. Without a slowdown, for
+    /// example, the speeds for cooling are those of the paths. Then none of its sources is new,
+    /// and the settings are those of new runs further back.
+    fn moved(&self, at: Address) -> Found {
+        fn settings<'a>(trace: &Trace<'a>, behind: &mut Behind<'a>, at: Address) -> Found {
+            let edited = trace.new_run(at).map_or(0, |(_, edited)| edited);
+            let mut found = (edited != 0).then_some(Cause { edited, stage: None });
+            let node = trace.stages.nodes[&at.node];
+            join(&mut found, &behind.sources(node, at.layer, &|behind, at| settings(trace, behind, at)));
+            found
+        }
+        self.all.borrow_mut().run(at, &|behind, at| settings(self, behind, at))
     }
 
     /// Whether the other preview does not have a run, which is not only for other objects.
@@ -177,7 +221,7 @@ impl Causes {
         let runs = previews.each_ref().map(Stages::runs);
         let reports = [before, now];
         let mut trace = |object, edited, layers| {
-            let traces = [0, 1].map(|i| Trace { stages: &previews[i], others: &runs[1 - i], object, edited });
+            let traces = [0, 1].map(|i| Trace::new(&previews[i], &runs[1 - i], object, edited));
             let mut behind = reports.map(|r| Behind::new(&r.run, join));
             let [old, new] = reports.map(|r| outputs(r, object));
             for (place, output) in new {
@@ -196,6 +240,14 @@ impl Causes {
                             // A stage that an edit turns off is only in the first preview.
                             if let Some(old) = old {
                                 cause.join(&traces[0].output(&mut behind[0], old, id));
+                            }
+                            if cause == Cause::default() {
+                                // The run is the same, and the layer is another one.
+                                let own = now.plan.branches.iter().filter(|b| object.is_none_or(|id| b.id == id));
+                                for b in own {
+                                    let heights = Output::View(&b.layer_heights);
+                                    cause.join(&traces[1].output(&mut behind[1], heights, id));
+                                }
                             }
                             found.insert((place, id), cause);
                         }

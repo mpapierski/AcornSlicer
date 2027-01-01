@@ -95,10 +95,7 @@ pub(crate) fn attach(plan: &Plan) -> Port<PlateLayout> {
 
 impl Report {
     pub fn plate_layout(&self) -> Option<&PlateLayout> {
-        Some(
-            self.run
-                .output(self.plan.composition.as_ref()?.layout.as_ref()?)?,
-        )
+        self.run.output(&self.plan.composition.as_ref()?.layout).map(|layout| &**layout)
     }
 }
 

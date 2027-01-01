@@ -244,6 +244,7 @@ impl Registry {
             let edited = || job.overrides.contains(key).then(|| f64::from(key.get(options)));
             if let Some(value) = own.or_else(edited) {
                 vars.scalar(name, value, origins[&key].clone());
+                vars.made_of(name, &[key]);
             }
         }
         for name in [
@@ -333,6 +334,7 @@ impl Registry {
             Array::partial(Float, limits.iter().copied()).map_err(|e| e.to_string())?,
             sources(Some(MaxFlow)),
         );
+        vars.made_of("filament_max_volumetric_speed", &[MaxFlow]);
         if let Some(flow) = outer_wall_flow(options).filter(|v| *v > 0.)
             && limits[tool].is_some()
         {
@@ -352,6 +354,7 @@ impl Registry {
                 "Missing flow limit or invalid bead dimensions",
             );
         }
+        vars.made_of("outer_wall_volumetric_speed", &[OuterWidth, LayerHeight, WallSpeed, MaxFlow]);
         set_per_filament(
             vars,
             "flush_volumetric_speeds",
@@ -369,6 +372,10 @@ impl Registry {
                 Some((limits[i]?, format!("filament_max_volumetric_speed · {origin}")))
             }),
         )?;
+        let own = materials[tool].data.flush.speed_mm3_s.as_ref().is_some_and(|speed| speed.value != 0.);
+        if !own && vars.get("flush_volumetric_speeds").is_some() {
+            vars.made_of("flush_volumetric_speeds", &[MaxFlow]);
+        }
         set_per_filament(
             vars,
             "flush_temperatures",
@@ -411,6 +418,7 @@ impl Registry {
                 value as f64 / divisor
             });
             vars.array(name, values, sources(Some(key)))?;
+            vars.made_of(name, &[key]);
         }
         let thermal = options.planning.job.thermal;
         for (name, key, active) in [
@@ -453,12 +461,14 @@ impl Registry {
                         "Missing bed target",
                     );
                 }
+                vars.made_of(single, &[key]);
             }
             vars.vector(
                 name,
                 Array::partial(Int, values).map_err(|e| e.to_string())?,
                 sources(Some(key)),
             );
+            vars.made_of(name, &[key]);
         }
         let number = |key: OptionKey| (f64::from(key.get(options)) * 1000.).round() / 1000.;
         for (name, key) in [
@@ -471,13 +481,16 @@ impl Registry {
             ("filter_out_gap_fill", GapFilter),
         ] {
             vars.scalar(name, number(key), origins[&key].clone());
+            vars.made_of(name, &[key]);
         }
         // Studio has none below 1 µm, also not zero.
         let resolution = number(WallResolution).max(0.001);
         vars.scalar("resolution", resolution, origins[&WallResolution].clone());
+        vars.made_of("resolution", &[WallResolution]);
         // The only one of these settings that Studio keeps in percent.
         let density = Value::Percent(number(Infill));
         vars.scalar("sparse_infill_density", density, origins[&Infill].clone());
+        vars.made_of("sparse_infill_density", &[Infill]);
         for (name, key) in [
             ("inner_wall_speed", InnerWallSpeed),
             ("initial_layer_speed", FirstLayerSpeed),
@@ -495,6 +508,7 @@ impl Registry {
                     "No explicit speed set",
                 );
             }
+            vars.made_of(name, &[key]);
         }
         for (name, key) in [
             ("wall_loops", Walls),
@@ -502,6 +516,7 @@ impl Registry {
             ("bottom_shell_layers", BottomLayers),
         ] {
             vars.scalar(name, key.get(options) as i32, origins[&key].clone());
+            vars.made_of(name, &[key]);
         }
         for (name, ty, provider, reason) in [
             (

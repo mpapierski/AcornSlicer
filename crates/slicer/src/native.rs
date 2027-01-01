@@ -129,23 +129,39 @@ impl Widths {
         }
     }
 
-    /// `PrintRegion::flow()`: which setting decides, and its value.
-    fn width(&self, role: LineRole, first: bool) -> (OptionKey, u32) {
-        let walls = self.lines.first_um.map(|um| (OptionKey::FirstWidth, um));
-        let fills = self.lines.first_fill_um.map(|um| (OptionKey::FirstFillWidth, um));
-        let on_bed = match role {
-            LineRole::Outer | LineRole::Inner => walls,
-            _ => fills.or(walls),
-        };
-        on_bed.filter(|_| first).unwrap_or_else(|| self.usual(role))
+    /// `PrintRegion::flow()`: the settings for a width, in the order that it asks for them. One
+    /// without a value leads to the next.
+    fn asked(&self, role: LineRole, first: bool) -> impl Iterator<Item = (OptionKey, Option<u32>)> {
+        let walls = (OptionKey::FirstWidth, self.lines.first_um);
+        let fills = (OptionKey::FirstFillWidth, self.lines.first_fill_um);
+        let fills = (!matches!(role, LineRole::Outer | LineRole::Inner)).then_some(fills);
+        let on_bed = fills.into_iter().chain([walls]).filter(move |_| first);
+        let (key, um) = self.usual(role);
+        on_bed.chain([(key, Some(um))])
     }
 
-    fn key(&self, role: LineRole, first: bool) -> OptionKey {
-        self.width(role, first).0
+    fn width(&self, role: LineRole, first: bool) -> u32 {
+        self.asked(role, first).find_map(|(_, um)| um).expect("a usual width")
+    }
+
+    /// The settings that the widths of these lines depend on, each once.
+    fn keys(&self, roles: &[LineRole], first: bool) -> Vec<OptionKey> {
+        let mut keys = Vec::new();
+        for &role in roles {
+            for (key, um) in self.asked(role, first) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+                if um.is_some() {
+                    break;
+                }
+            }
+        }
+        keys
     }
 
     fn flow(&self, role: LineRole, layer: &Line) -> Flow {
-        Flow::new(mm(self.width(role, layer.first).1), layer.height, mm(self.bridges.nozzle_um))
+        Flow::new(mm(self.width(role, layer.first)), layer.height, mm(self.bridges.nozzle_um))
     }
 
     /// `LayerRegion::bridging_flow()` of thick bridges: threads as wide as the nozzle.

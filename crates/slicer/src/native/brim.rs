@@ -250,11 +250,11 @@ impl BrimBranch {
         };
         let brims =
             Port::gather(objects).zip(placements).then(Surround(auto.then(automatic)));
-        let width = widths.key(LineRole::Inner, true);
         let mut keys = vec![AutoBrim];
         if planning.brim.auto {
+            keys.extend(widths.keys(&[LineRole::Inner], true));
             keys.extend([
-                BrimGap, width, FirstLayerHeight, WallResolution, WallSpeed, InnerWallSpeed,
+                BrimGap, FirstLayerHeight, WallResolution, WallSpeed, InnerWallSpeed,
                 InfillSpeed, SkinSpeed, TopSpeed, SupportSpeed,
             ]);
             if outline(area).is_none() {

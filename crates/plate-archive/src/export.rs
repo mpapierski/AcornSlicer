@@ -211,7 +211,7 @@ fn decision_bytes(out: &Decision) -> usize {
 
 // Bind registry identities and vendor metadata once, outside the geometry
 // cache. Numeric release constraints belong only to the export leaf.
-fn bind(registry: &Registry, job: &Job, r: &Resolved, plate: &Plate) -> Result<mesh::ObjectId> {
+fn bind(registry: &Registry, job: &Job, r: &Resolved, plate: &Plate) -> Result<()> {
     if job.printer.name.as_ref() != "Bambu Lab X1 Carbon 0.4 nozzle"
         || job.process.name.as_ref() != "0.20mm Standard @BBL X1C"
         || job.materials.len() != 1
@@ -223,7 +223,7 @@ fn bind(registry: &Registry, job: &Job, r: &Resolved, plate: &Plate) -> Result<m
     if plate.bed_size != r.options.bed_size {
         return Err("Plate size differs from the selected printer".into());
     }
-    Ok(single_placement(plate)?.id)
+    Ok(())
 }
 
 #[derive(Hash)]
@@ -233,22 +233,19 @@ struct Policy {
     strength: Strength,
 }
 impl Stage for Policy {
-    type Input = Result<mesh::ObjectId>;
+    type Input = Pair<Decision, Result<mesh::ObjectId>>;
     type Output = Decision;
     const NAME: &'static str = "X1C profile";
-    const VERSION: u32 = 2;
+    const VERSION: u32 = 3;
     fn settings(&self) -> String {
         "Single object · Standard 0.20 mm · PLA Basic · textured PEI".into()
     }
-    fn run(&self, bound: &Self::Input) -> Result<Decision> {
-        Ok(if !self.same_settings {
-            Err("Export requires the profile’s path settings and global strength.".into())
-        } else {
-            bound
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|_| profile(self.planning, self.strength))
-        })
+    fn run(&self, (selected, placed): &Self::Input) -> Result<Decision> {
+        if !self.same_settings {
+            return Ok(Err("Export requires the profile’s path settings and global strength.".into()));
+        }
+        let allowed = (**selected).clone().and(placed.as_ref().map(|_| ()).map_err(Clone::clone));
+        Ok(allowed.and_then(|()| profile(self.planning, self.strength)))
     }
     fn bytes(out: &Decision) -> usize {
         decision_bytes(out)
@@ -450,11 +447,14 @@ fn attach(
 ) -> Option<ExportPlan> {
     let c = plan.composition.as_ref()?;
     let replay = plan.replay.as_ref()?;
-    let bound = match bind(registry, job, resolved, plate) {
-        Ok(id) => {
-            let expected = plate.get(id)?.local_bounds;
+    let selected = bind(registry, job, resolved, plate);
+    let selected = Port::source("Selected profiles", Artifact::new(selected));
+    // Where the object is does not depend on the settings, and the check of the bed only needs that.
+    let placed = match single_placement(plate) {
+        Ok(object) => {
+            let (id, expected) = (object.id, object.local_bounds);
             let branch = plan.branches.iter().find(|b| b.id == id)?;
-            branch.cut.derive("Reviewed configuration", move |cut| {
+            branch.cut.derive("Reviewed object", move |cut| {
                 if cut.mesh.invalid_faces == 0 && cut.source_bounds() == expected {
                     Ok(id)
                 } else {
@@ -462,9 +462,9 @@ fn attach(
                 }
             })
         }
-        Err(msg) => Port::source("Reviewed configuration", Artifact::new(Err(msg))),
+        Err(msg) => Port::source("Reviewed object", Artifact::new(Err(msg))),
     };
-    let policy = bound.then(Policy {
+    let policy = selected.zip(&placed).then(Policy {
         same_settings: options == resolved.options
             && plan.branches.iter().all(|b| {
                 let mut effective = options.planning;
@@ -474,7 +474,7 @@ fn attach(
         planning: options.planning,
         strength: options.strength,
     });
-    let envelope = plan.print.zip(&plan.gcode).zip(&c.layout.as_ref()?.zip(&bound)).then(Envelope {
+    let envelope = plan.print.zip(&plan.gcode).zip(&c.layout.zip(&placed)).then(Envelope {
         offset: options.planning.job.firmware.tool_offset_um,
         bed: registry.printers[&job.printer].data.machine.bed_um,
     });

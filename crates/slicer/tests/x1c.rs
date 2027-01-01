@@ -661,7 +661,7 @@ fn cold_layout_requests_only_contact_regions_even_with_empty_schedules() {
         let own = Default::default();
         let plan = engine.plan_with(plate, Default::default(), Default::default(), &own, settings());
         let plan = plan.with_procedures(procedures(START, LAYER, END));
-        let layout = plan.composition.as_ref().unwrap().layout.as_ref().unwrap();
+        let layout = &plan.composition.as_ref().unwrap().layout;
         engine.engine.evaluate(layout, &cancel).unwrap()
     };
     let run = layout(&plate);

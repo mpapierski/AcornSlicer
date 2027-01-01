@@ -747,16 +747,15 @@ fn slice_branch(
         }),
         [first_mm, outer_mm].map(|width| studio::scale(f64::from(width)) as i32),
     );
-    let width = if widths.first_um.is_some() { FirstWidth } else { OuterWidth };
     if compensates {
-        reads.first(&branch.footprint, [ElephantFoot, width, FirstLayerHeight]);
+        let mut keys = vec![ElephantFoot, FirstWidth, FirstLayerHeight];
+        if widths.first_um.is_none() {
+            keys.push(OuterWidth);
+        }
+        reads.first(&branch.footprint, keys);
     }
     // Only layers near the bed can be replaced.
-    let mut keys = vec![OuterWidth, ElephantFoot, LayerHeight, FirstLayerHeight];
-    if width != OuterWidth {
-        keys.push(width);
-    }
-    reads.bind(&branch.repaired, keys);
+    reads.bind(&branch.repaired, [OuterWidth, ElephantFoot, LayerHeight, FirstLayerHeight, FirstWidth]);
     branch
 }
 
@@ -1238,7 +1237,7 @@ impl Slicer {
             None => preview,
         };
         let composition = plan.composition.as_ref();
-        let preview = match composition.and_then(|p| p.layout.as_ref()) {
+        let preview = match composition.map(|p| &p.layout) {
             Some(layout) => preview.zip(layout).select("Preview with plate layout", |v| &v.0),
             None => preview,
         };

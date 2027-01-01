@@ -2,7 +2,7 @@
 //! distinct, particularly for sequential printing and empty cross sections.
 use super::extent::Layers;
 use super::*;
-use crate::{LayerRun, Move, MoveKind, PrintPlan};
+use crate::{LayerRun, Move, MoveKind, OptionKey, PrintPlan};
 use mesh::ObjectId;
 use template::{ScalarType, Type, Value};
 
@@ -35,6 +35,8 @@ pub struct Variable {
     /// Descriptive metadata stays on the plan, outside the computation keys.
     pub origin: Arc<str>,
     provider: Provider,
+    /// The settings that it is made of, for the inspector.
+    settings: Vec<OptionKey>,
 }
 #[derive(Clone, Debug, Hash)]
 enum Provider {
@@ -79,6 +81,17 @@ impl Variables {
     ) {
         self.insert(name, ty, origin, DataValue::Unavailable(reason.into()));
     }
+    /// Names the settings that a variable is made of, after it got its value.
+    pub fn made_of(&mut self, name: &str, settings: &[OptionKey]) {
+        self.entries.get_mut(name).expect("a variable with a value").settings = settings.to_vec();
+    }
+    /// Those that variables with these names are made of.
+    pub(crate) fn settings<'a>(&self, names: impl Iterator<Item = &'a str>) -> Vec<OptionKey> {
+        let mut all: Vec<_> = names.filter_map(|name| self.get(name)).flat_map(|v| v.settings.clone()).collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    }
     fn insert(&mut self, name: &str, ty: Type, origin: impl Into<Arc<str>>, value: DataValue) {
         self.entries.insert(
             name.into(),
@@ -86,6 +99,7 @@ impl Variables {
                 ty,
                 origin: origin.into(),
                 provider: Provider::Fixed(value),
+                settings: Vec::new(),
             },
         );
     }
@@ -135,6 +149,7 @@ impl Variables {
                     ty,
                     origin: origin.into(),
                     provider: Provider::Print(fact),
+                    settings: Vec::new(),
                 },
             );
         }
@@ -154,6 +169,7 @@ impl Variables {
                     ty: Type::Scalar(ScalarType::Float),
                     origin: origin.into(),
                     provider: Provider::Print(fact),
+                    settings: Vec::new(),
                 },
             );
         }
@@ -164,6 +180,7 @@ impl Variables {
                     ty: Type::Scalar(ScalarType::Int),
                     origin: "Sample reload · active nozzle target at this layer".into(),
                     provider: Provider::ReloadTemperature,
+                    settings: vec![OptionKey::FirstNozzle, OptionKey::Nozzle],
                 },
             );
         }

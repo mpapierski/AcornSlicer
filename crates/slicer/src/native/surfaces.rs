@@ -638,13 +638,17 @@ impl SurfaceBranch {
         reads: &mut crate::reads::Reads,
     ) -> Self {
         use OptionKey::*;
-        let key = |role, first| widths.key(role, first);
         let around = slices.outlines.window(-1..=1).expect("fixed window");
         let outer = widths.flows(lines, [LineRole::Outer]);
         let solid = widths.flows(lines, [LineRole::Solid]);
+        let solid_keys = |first| widths.keys(&[LineRole::Solid], first);
         let detect = [strength.top_layers > 0, strength.bottom_layers > 0];
         let typed = slices.slices.zip(&around).zip(&outer).map(Classify { detect });
-        reads.lines(&typed.node, |first| vec![key(LineRole::Outer, first), TopLayers, BottomLayers]);
+        reads.lines(&typed.node, |first| {
+            let mut keys = widths.keys(&[LineRole::Outer], first);
+            keys.extend([TopLayers, BottomLayers]);
+            keys
+        });
         let density = strength.density;
         let smallest = planning.surfaces.minimum_sparse_area_milli_mm2;
         let smallest = (density > Density::NONE).then_some(f64::from(smallest) / 1000.);
@@ -683,7 +687,7 @@ impl SurfaceBranch {
             prepared.select("Fill surfaces", |surfaces| surfaces)
         } else {
             let shells = inside.zip(&solid).map(Shells);
-            reads.lines(&shells.node, |first| vec![key(LineRole::Solid, first)]);
+            reads.lines(&shells.node, solid_keys);
             // The setting decides whether the stage is there.
             reads.switches(&shells.node, &[Switch::VerticalShells]);
             let partial = planning.vertical_shell == VerticalShell::Partial;
@@ -701,9 +705,7 @@ impl SurfaceBranch {
                 format!("{holds}top {} · bottom {} · sparse areas {limit}", one(&top), one(&bottom));
             let flows = widths.flows(lines, [LineRole::Solid, LineRole::Outer]);
             let shelled = small.zip(&flows).zip(&near).map(VerticalShells(Told(told)));
-            reads.lines(&shelled.node, |first| {
-                vec![key(LineRole::Solid, first), key(LineRole::Outer, first)]
-            });
+            reads.lines(&shelled.node, |first| widths.keys(&[LineRole::Solid, LineRole::Outer], first));
             // The heights tell which layers a thickness reaches.
             reads.also(&shelled.node, &[
                 TopLayers, BottomLayers, LayerHeight, FirstLayerHeight, MinimumSparseArea, Infill,
@@ -730,8 +732,7 @@ impl SurfaceBranch {
         let grown = shelled.zip(&flows).zip(&angle).map(external);
         reads.lines(&grown.node, |first| {
             let mut keys = vec![Walls, BridgeAngle];
-            keys.extend(roles.map(|role| key(role, first)));
-            keys.dedup();
+            keys.extend(widths.keys(&roles, first));
             keys
         });
         let joined = with_small(&grown).map(FillSmall(Told(limit)));
@@ -744,10 +745,9 @@ impl SurfaceBranch {
             let (spread, scans) = near.spread(&external, [(bottom, down), (top, up)], hollow);
             for (scan, layers) in scans.iter().zip([BottomLayers, TopLayers]) {
                 let node = scan.node();
-                reads.lines(node, |first| vec![key(LineRole::Outer, first)]);
+                reads.lines(node, |first| widths.keys(&[LineRole::Outer], first));
                 // A surface comes with the flow of its layer, which can be the first one.
-                let solid = [true, false].map(|first| key(LineRole::Solid, first));
-                reads.also(node, &solid);
+                reads.also(node, &[solid_keys(true), solid_keys(false)].concat());
                 reads.also(node, &[layers, LayerHeight, FirstLayerHeight, Infill]);
                 reads.switches(node, &[Switch::VerticalShells]);
             }
@@ -767,7 +767,7 @@ impl SurfaceBranch {
             dense && has(0, Kind::InternalSolid) && has(-1, Kind::Internal)
         });
         let candidates = pairs.zip(&solid).zip(&on_dense).map(FindBridges);
-        reads.lines(&candidates.node, |first| vec![key(LineRole::Solid, first), Infill]);
+        reads.lines(&candidates.node, |first| [solid_keys(first), vec![Infill]].concat());
         // Only the order of the fills matters here, not the narrow ones. The lines of bridges do
         // not change it.
         let mut fillers = Fillers::new(planning, strength, heights);
@@ -791,7 +791,8 @@ impl SurfaceBranch {
             fillers.bind_phase(&anchors.node, reads);
         }
         // The layer below may be the first.
-        reads.also(&anchors.node, &[key(LineRole::Solid, true), FirstLayerHeight]);
+        reads.also(&anchors.node, &solid_keys(true));
+        reads.also(&anchors.node, &[FirstLayerHeight]);
         let thick = widths.thick();
         let found = candidates.zip(places).all();
         let clusters = found.then(FindClusters { thick });
@@ -826,13 +827,14 @@ impl SurfaceBranch {
         let near = bridges.window(0..=1).expect("fixed window");
         let flows = solid.window(0..=1).expect("fixed window");
         let bridged = filled.zip(&near).zip(&flows).map(ApplyBridges);
-        reads.lines(&bridged.node, |first| vec![key(LineRole::Solid, first)]);
+        reads.lines(&bridged.node, solid_keys);
         // The flow of the layer above, which is a usual one.
-        reads.also(&bridged.node, &[key(LineRole::Solid, false), LayerHeight]);
+        reads.also(&bridged.node, &solid_keys(false));
+        reads.also(&bridged.node, &[LayerHeight]);
 
         let above = bridged.window(0..=1).expect("fixed window");
         let fill = above.zip(&solid).map(SubTops);
-        reads.lines(&fill.node, |first| vec![key(LineRole::Solid, first)]);
+        reads.lines(&fill.node, solid_keys);
         let found = || Clusters { candidates: found.clone(), clusters: clusters.clone() };
         stages.extend([
             StageView::layers(&candidates),

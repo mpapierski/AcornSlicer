@@ -208,8 +208,7 @@ impl Fillers {
                     keys.push(LayerHeight);
                 }
             }
-            keys.extend([LineRole::Solid, LineRole::Top].map(|role| widths.key(role, first)));
-            keys.dedup();
+            keys.extend(widths.keys(&[LineRole::Solid, LineRole::Top], first));
             keys
         });
     }
