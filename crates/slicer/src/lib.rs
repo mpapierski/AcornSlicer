@@ -1,8 +1,5 @@
 //! Headless FDM plan. `PlateObject` is the editable instance, `Arc<Mesh>` its
 //! shared asset. Assembly introduces the instance ID and XY placement.
-//!
-//! Modules that may have dead code belong to older algorithms, which no plan reaches any more. They
-//! go with the next change.
 /// For what tests inside and outside of the crate share.
 #[cfg(test)]
 extern crate self as slicer;
@@ -11,17 +8,7 @@ pub use settings::{OptionKey, PrintOptions, Switch};
 mod reads;
 pub use reads::SettingInputs;
 mod acceleration;
-#[allow(dead_code, unused_imports)]
-mod overhang;
 pub use acceleration::{AccelerationPlan, AccelerationSettings, ControllerLimits};
-pub use overhang::{WallBand, WallBands, WallChange, WallTransitions};
-#[allow(dead_code, unused_imports)]
-mod bead;
-#[allow(dead_code, unused_imports)]
-mod classic;
-pub use classic::{
-    BandBoundary, GapAreas, GapBranch, GapPath, GapPaths, GapTrace, TopWallAreas, TopWallBranch,
-};
 mod process;
 pub use process::{
     BridgeSettings, ClassicSettings, LoopDirection, SurfaceSettings, TopOneWall, TopPattern, VerticalShell,
@@ -44,15 +31,9 @@ pub use gcode::{
     Dialect, Firmware, Frame, Gcode, GcodeStyle, PrintTime, PrinterLine, ProcedureLine, ProgressUpdate,
     ViewerTags,
 };
-#[allow(dead_code, unused_imports)]
-mod footprint;
 mod layout;
 pub use layout::{Contact, PlateLayout};
-#[allow(dead_code, unused_imports)]
 mod geometry;
-#[allow(dead_code, unused_imports)]
-mod resolution;
-pub use resolution::{SeamGeometry, WallContours, WallCurve};
 mod kinematics;
 pub use kinematics::{
     AxisLimits, KinematicPlan, MachineProfile, Motion, MotionLimits, MotionTotals, ProcedureTimes,
@@ -71,18 +52,12 @@ pub use machine::{
     Peaks, Rate, RetractionPlan, RetractionSettings, Speed, SpeedOrPercent, SpeedPlan, SpeedSettings, Timing,
     VolumeStats,
 };
-mod mt19937;
 mod native;
 pub use native::{BrimSettings, Drawing, Fact, Look, Shape, StageResult, StageView};
-#[allow(dead_code, unused_imports)]
-pub mod seam;
-#[allow(dead_code, unused_imports)]
-mod wall_starts;
-pub use overhang::WallBeads;
-pub use wall_starts::{WallStart, WallStarts};
 mod paths;
 pub use paths::{
-    BridgeLines, BridgePath, ConnectedInfill, InfillPaths, SkinRun, SolidPath, SolidPaths, Wall, WallPaths,
+    BridgeLines, BridgePath, ConnectedInfill, GapPath, GapPaths, InfillPaths, SkinRun, SolidPath, SolidPaths,
+    Wall, WallBeads, WallPaths,
 };
 mod planning;
 pub mod procedures;
@@ -105,7 +80,7 @@ pub use pipeline::{
 };
 use pipeline::{Artifact, Evaluation, Port, Result, Stage};
 use stages::{Cut, MakeLayers, Source, Tops};
-pub use stages::{Contour, Contours, Cuts, LINE_WIDTH_UM, Perimeters, Regions};
+pub use stages::{Contour, Contours, Cuts, LINE_WIDTH_UM, Regions};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, atomic::AtomicBool};
 
@@ -309,7 +284,6 @@ pub struct PlacedPaths {
     pub order: Artifact<LayerStack<LocalOrder>>,
     pub walls: Artifact<LayerStack<WallPaths>>,
     pub gap_paths: Artifact<LayerStack<GapPaths>>,
-    pub wall_starts: Artifact<LayerStack<Vec<WallStart>>>,
     pub wall_beads: Artifact<LayerStack<WallBeads>>,
     pub top_skin: Artifact<LayerStack<InfillPaths>>,
     pub solid_paths: Artifact<LayerStack<SolidPaths>>,
@@ -340,11 +314,7 @@ pub struct PlatePaths {
 type Spans = Artifact<LayerStack<BridgeLines>>;
 type Lines = Artifact<LayerStack<InfillPaths>>;
 type LocalPaths = (Artifact<Features>, Artifact<LocalRoute>);
-type WallRuns = Artifact<(
-    Artifact<LayerStack<Vec<WallStart>>>,
-    Artifact<LayerStack<WallBeads>>,
-)>;
-type LocalRoute = (Artifact<LayerStack<LocalOrder>>, WallRuns);
+type LocalRoute = (Artifact<LayerStack<LocalOrder>>, Artifact<LayerStack<WallBeads>>);
 type SparsePaths = Artifact<(Lines, Artifact<LayerStack<ConnectedInfill>>)>;
 type SolidStacks = Artifact<(Artifact<(Lines, Lines)>, Artifact<LayerStack<SolidPaths>>)>;
 type PerimeterStacks = Artifact<(
@@ -384,8 +354,7 @@ impl Stage for Assemble {
                     id: placement.id,
                     xy_um: placement.offset_um()?,
                     order: p.1.0.clone(),
-                    wall_starts: p.1.1.0.clone(),
-                    wall_beads: p.1.1.1.clone(),
+                    wall_beads: p.1.1.clone(),
                     walls: walls.0.clone(),
                     gap_paths: walls.1.clone(),
                     infill: infill.0.clone(),
@@ -413,7 +382,6 @@ impl Stage for Assemble {
         let mut solids = std::collections::HashSet::new();
         let mut gaps = std::collections::HashSet::new();
         let mut orders = std::collections::HashSet::new();
-        let mut starts = std::collections::HashSet::new();
         let mut beads = std::collections::HashSet::new();
         let mut bytes = p.objects.capacity() * size_of::<PlacedPaths>();
         for o in &p.objects {
@@ -425,7 +393,6 @@ impl Stage for Assemble {
                     + size_of::<Artifact<SolidPaths>>()
                     + size_of::<Artifact<GapPaths>>()
                     + size_of::<Artifact<LocalOrder>>()
-                    + size_of::<Artifact<Vec<WallStart>>>()
                     + size_of::<Artifact<WallBeads>>()
                     + size_of::<u64>());
             for paths in o.gap_paths.iter() {
@@ -446,11 +413,6 @@ impl Stage for Assemble {
             for order in o.order.iter() {
                 if orders.insert(order.fingerprint()) {
                     bytes += order.capacity() * size_of::<LocalPath>();
-                }
-            }
-            for layer in o.wall_starts.iter() {
-                if starts.insert(layer.fingerprint()) {
-                    bytes += layer.capacity() * size_of::<WallStart>();
                 }
             }
             for layer in o.wall_beads.iter() {
@@ -547,25 +509,9 @@ pub struct Branch {
     pub footprint: LayerPort<Regions>,
     /// Producer of the footprint, including any retained section samples.
     pub footprint_stage: Arc<Node>,
-    pub perimeters: LayerPort<Perimeters>,
-    pub top_walls: Option<TopWallBranch>,
-    pub gap_fill: Option<GapBranch>,
     pub gap_paths: LayerPort<GapPaths>,
-    pub raw_walls: LayerPort<WallPaths>,
-    /// Cuts at changes in support. Numeric speeds are downstream of fitting.
-    pub wall_transitions: Option<LayerPort<WallTransitions>>,
-    /// Classic wall resolution and its independent seam contour projection.
-    pub wall_contours: Option<LayerPort<WallContours>>,
-    /// External contours retain geometric overhang transitions for aligned seams.
-    pub seam_contours: Option<LayerPort<SeamGeometry>>,
     pub walls: LayerPort<WallPaths>,
-    pub wall_bands: Option<LayerPort<WallBands>>,
-    pub seams: Option<seam::SeamStages>,
-    pub wall_starts: LayerPort<WallStarts>,
-    pub wall_beads: Option<LayerPort<WallBeads>>,
-    pub raw_interior: LayerPort<Regions>,
-    /// Classic fill before projection to the public object grid.
-    pub classic_fill: Option<LayerPort<geometry::FineRegions>>,
+    pub wall_beads: LayerPort<WallBeads>,
     pub interior: LayerPort<Regions>,
     pub top_mask: LayerPort<Regions>,
     pub bottom_mask: LayerPort<Regions>,
@@ -1475,8 +1421,7 @@ impl Report {
         self.run.event(&port.node, None)
     }
 
-    /// Projections have no independent execution. Use `run.layer_output`
-    /// for the individual wall paths and fill area from `perimeters`.
+    /// Projections have no independent execution.
     pub fn layer_event<T>(&self, port: &LayerPort<T>, id: LayerId) -> Option<&Event> {
         self.run.event(&port.node, Some(id))
     }

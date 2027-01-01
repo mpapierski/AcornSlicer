@@ -217,7 +217,7 @@ fn installed_archive_round_trip_cache_and_no_clobber() {
     assert_eq!(
         c.report
             .run
-            .stats(&c.report.plan.branches[0].perimeters.node)
+            .stats(&c.report.plan.branches[0].walls.node)
             .computed,
         0
     );

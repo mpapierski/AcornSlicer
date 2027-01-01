@@ -1,6 +1,6 @@
 use crate::native::{At, Facts, Results, Run, Show, StageResult};
 use crate::{
-    Heights, Wall, WallPaths,
+    Heights,
     geometry::{self, Point, Ring},
 };
 use mesh::studio::LayerHeights;
@@ -10,9 +10,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 pub const LINE_WIDTH_UM: i64 = 450;
-pub(crate) const SECTION_SCALE: std::num::NonZeroU32 =
-    std::num::NonZeroU32::new((1000 * geometry::FinePolygons::UNITS_PER_UM) as u32).unwrap();
-const _: () = assert!(SECTION_SCALE.get() == mesh::UNITS_PER_MM.get());
+const _: () = assert!(mesh::UNITS_PER_MM.get() as i64 == 1000 * geometry::UNITS_PER_UM);
 pub struct Source {
     pub mesh: Arc<Mesh>,
     pub bounds: Option<mesh::Aabb>,
@@ -57,7 +55,7 @@ struct CutOffset {
 }
 
 impl CutOffset {
-    const SCALE: i64 = geometry::FinePolygons::UNITS_PER_UM;
+    const SCALE: i64 = geometry::UNITS_PER_UM;
 
     #[cfg(test)]
     fn fine(raw: [f32; 2]) -> Point {
@@ -212,21 +210,6 @@ impl Cuts {
     }
 }
 pub type Regions = Vec<Ring>;
-#[derive(Hash)]
-pub struct Perimeters {
-    pub(crate) last_pitch_um: i64,
-    /// Unrounded counterpart of the last centres, used by Classic offsets.
-    pub(crate) centres: Artifact<geometry::FineRegions>,
-    pub walls: Artifact<WallPaths>,
-    pub(crate) wall_detail: Artifact<crate::classic::WallDetail>,
-    /// In Studio mode the last wall centres are retained until gap coverage is known.
-    pub interior: Artifact<Regions>,
-    pub(crate) residual: Artifact<crate::classic::Residual>,
-}
-
-fn ring_bytes(r: &Ring) -> usize {
-    r.capacity() * size_of::<Point>()
-}
 
 /// Where layers of an object end above the bed, in millimetres. All bits are those of Studio.
 #[derive(Clone, Debug, Default)]
@@ -448,7 +431,7 @@ impl Stage for Cut {
                     + size_of::<Artifact<Contours>>()
                     + size_of::<Contours>()
                     + layer.capacity() * size_of::<Contour>()
-                    + layer.iter().map(|c| ring_bytes(&c.points)).sum::<usize>()
+                    + layer.iter().map(|c| c.points.capacity() * size_of::<Point>()).sum::<usize>()
             })
             .sum()
     }
@@ -461,7 +444,7 @@ impl Stage for Cut {
 pub(crate) struct SectionFrame(Point);
 
 impl SectionFrame {
-    const SCALE: i64 = geometry::FinePolygons::UNITS_PER_UM;
+    const SCALE: i64 = geometry::UNITS_PER_UM;
 
     pub(crate) fn centered(section: Point) -> Self {
         Self(section)
@@ -473,11 +456,6 @@ impl SectionFrame {
 
     pub(crate) fn local(self, p: Point) -> Point {
         [p[0] - self.0[0], p[1] - self.0[1]]
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn source_mm(self, xy: [f32; 2]) -> [f64; 2] {
-        std::array::from_fn(|i| f64::from(xy[i]) + self.0[i] as f64 / (1000 * Self::SCALE) as f64)
     }
 
     pub(crate) fn placement(self, xy: [f64; 2]) -> Point {
@@ -499,131 +477,10 @@ impl Stage for Quantize {
         "Canonical material at 1 µm".into()
     }
     fn run(&self, fine: &Self::Input) -> Result<Regions> {
-        fine.polygons().into_regions()
+        fine.in_micrometres()
     }
-    fn bytes(r: &Regions) -> usize {
-        Normalize::bytes(r)
-    }
-}
-
-#[derive(Hash)]
-pub struct Normalize {
-    pub closing_radius_um: u32,
-}
-impl Stage for Normalize {
-    type Input = Contours;
-    type Output = Regions;
-    const NAME: &'static str = "Regions";
-    const VERSION: u32 = 4;
-    fn settings(&self) -> String {
-        format!(
-            "Nonzero winding · {} µm gap closing radius",
-            self.closing_radius_um
-        )
-    }
-    fn run(&self, c: &Contours) -> Result<Regions> {
-        let rings: Vec<_> = c.iter().filter(|c| c.closed).map(|c| c.points.clone()).collect();
-        let material = geometry::loop_material(&rings)?;
-        geometry::close_slices(material, i64::from(self.closing_radius_um))
-    }
-    fn bytes(r: &Regions) -> usize {
-        r.capacity() * size_of::<Ring>() + r.iter().map(ring_bytes).sum::<usize>()
-    }
-}
-
-/// Older walls, which no plan reaches any more.
-#[allow(dead_code)]
-#[derive(Hash)]
-pub struct Classic {
-    pub count: u8,
-    pub outer: crate::bead::Line,
-    pub inner: crate::bead::Line,
-    pub studio: Option<crate::classic::OffsetSettings>,
-}
-impl Stage for Classic {
-    type Input = (Artifact<Regions>, Artifact<geometry::FineRegions>);
-    type Output = Perimeters;
-    const NAME: &'static str = "Walls";
-    const VERSION: u32 = 9;
-    fn settings(&self) -> String {
-        if self.count == 0 {
-            return "No walls".into();
-        }
-        if let Some(s) = self.studio {
-            let inner = if self.count > 1 {
-                format!(" · inner {}", self.inner)
-            } else {
-                String::new()
-            };
-            return format!(
-                "Classic · {} walls · outer {}{inner} · {}",
-                self.count,
-                self.outer,
-                if s.thin_nozzle_um.is_some() {
-                    "detect thin walls"
-                } else {
-                    "narrow loops"
-                }
-            );
-        }
-        if self.count == 1 {
-            return format!("1 wall · {}", self.outer);
-        }
-        format!(
-            "{} walls · outer {} · inner {}",
-            self.count, self.outer, self.inner
-        )
-    }
-    fn run(&self, (layer, detail): &Self::Input) -> Result<Perimeters> {
-        let layer = &**layer;
-        if let Some(s) = self.studio {
-            return crate::classic::perimeters(self, s, layer, detail);
-        }
-        let mut walls = vec![];
-        let interior = if self.count == 0 || layer.is_empty() {
-            layer.clone()
-        } else {
-            let mut offsets = geometry::Insets::new(layer);
-            // Keep the outside edge on the contour. Subsequent centres use
-            // half the pitch of each adjacent bead, in half-micrometre units.
-            let mut inset2 = self.outer.width_um - self.outer.pitch_um;
-            for depth in 0..self.count {
-                let line = if depth == 0 { self.outer } else { self.inner };
-                line.validate()?;
-                let distance = (inset2 + line.pitch_um) / 2;
-                inset2 += 2 * line.pitch_um;
-                let loops = offsets.at(distance)?;
-                if loops.is_empty() {
-                    break;
-                }
-                walls.extend(loops.into_iter().map(|points| Wall {
-                    depth,
-                    points,
-                    width_um: line.width_um,
-                }));
-            }
-            offsets.at((inset2 + 1) / 2)?
-        };
-        Ok(Perimeters {
-            centres: Artifact::default(),
-            wall_detail: Artifact::default(),
-            last_pitch_um: if self.count > 1 {
-                self.inner.pitch_um
-            } else {
-                self.outer.pitch_um
-            },
-            walls: Artifact::new(WallPaths { loops: walls }),
-            interior: Artifact::new(interior),
-            residual: Artifact::new(Default::default()),
-        })
-    }
-    fn bytes(p: &Perimeters) -> usize {
-        size_of::<Perimeters>()
-            + p.walls.bytes()
-            + Normalize::bytes(&p.interior)
-            + p.residual.bytes()
-            + p.centres.bytes()
-            + p.wall_detail.bytes()
+    fn bytes(regions: &Regions) -> usize {
+        geometry::ring_bytes(regions)
     }
 }
 
@@ -715,12 +572,6 @@ mod tests {
             areas.sort();
             areas
         };
-        let coarse = Normalize {
-            closing_radius_um: 0,
-        }
-        .run(&cuts.layers[0])
-        .unwrap();
-        assert_eq!(regions(&coarse), [100_000_000, 400_000_000]);
         let closed = CloseCuts {
             radius_um: 49,
             simplify: true,
@@ -728,8 +579,8 @@ mod tests {
         }
         .run(&(cuts.layers[0].clone(), cuts.detail[0].clone()))
         .unwrap();
-        let fine = Rings.run(&closed).unwrap();
-        assert_eq!(regions(&Quantize.run(&fine).unwrap()), regions(&coarse));
+        let material = Quantize.run(&Rings.run(&closed).unwrap()).unwrap();
+        assert_eq!(regions(&material), [100_000_000, 400_000_000]);
     }
 
     #[test]

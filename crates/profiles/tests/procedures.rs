@@ -332,7 +332,7 @@ fn placement_affects_machine_space_extents_but_not_unchanged_layers() {
         b.run.stats(&hook(&b, "layer_change_gcode").project.node).reused,
         5
     );
-    assert_eq!(b.run.stats(&b.plan.branches[0].perimeters.node).computed, 0);
+    assert_eq!(b.run.stats(&b.plan.branches[0].walls.node).computed, 0);
     let empty = preview(&s, &r, &j, &Plate::default(), Sequence::ByLayer);
     assert_eq!(
         empty

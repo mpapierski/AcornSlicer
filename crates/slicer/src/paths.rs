@@ -1,11 +1,22 @@
 //! The strokes of an object on a layer, in whole micrometres.
-use crate::{Point, Ring, Segment};
+use crate::{Fill, MoveKind, Point, Ring, Segment};
 
+/// A loop, or a piece of one between two jumps. It starts where the nozzle does.
 #[derive(Clone, Hash)]
 pub struct Wall {
     pub width_um: i64,
+    /// Zero for an outer wall.
     pub depth: u8,
     pub points: Ring,
+    /// Whether it goes back to its first point. Most walls leave a gap at the seam.
+    pub closed: bool,
+}
+impl Wall {
+    /// In the order of the print.
+    pub fn segments(&self) -> impl Iterator<Item = Segment> + '_ {
+        let back = self.closed.then(|| [self.points[self.points.len() - 1], self.points[0]]);
+        self.points.array_windows().copied().chain(back)
+    }
 }
 #[derive(Clone, Hash)]
 pub struct WallPaths {
@@ -16,6 +27,58 @@ impl WallPaths {
         size_of::<WallPaths>()
             + self.loops.capacity() * size_of::<Wall>()
             + self.loops.iter().map(|w| w.points.capacity() * size_of::<Point>()).sum::<usize>()
+    }
+}
+
+/// The parts of walls that are as thick as a bridge, because nothing is below them.
+#[derive(Default, Hash)]
+pub struct WallBeads {
+    /// Sorted.
+    pub segments: Vec<Segment>,
+    pub width_um: i64,
+}
+impl WallBeads {
+    /// What the nozzle does on a segment of a wall, and how wide the line gets.
+    pub(crate) fn strand(&self, wall: &Wall, segment: Segment) -> (MoveKind, i64) {
+        let depth = wall.depth;
+        if self.segments.binary_search(&segment).is_ok() {
+            (MoveKind::OverhangWall { depth }, self.width_um)
+        } else {
+            (MoveKind::Wall { depth }, wall.width_um)
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        size_of::<WallBeads>() + self.segments.capacity() * size_of::<Segment>()
+    }
+}
+
+/// Lines whose width can change: gap fill, walls too thin for a loop, and brims.
+#[derive(Default, Hash, Clone, Debug, PartialEq, Eq)]
+pub struct GapPaths {
+    pub paths: Vec<GapPath>,
+}
+#[derive(Hash, Clone, Debug, PartialEq, Eq)]
+pub struct GapPath {
+    /// `Fill::Gap`, `Fill::ThinWall` or `Fill::Brim`.
+    pub fill: Fill,
+    /// A loop of Studio, also if it leaves a gap at the seam.
+    pub from_loop: bool,
+    pub points: Ring,
+    /// Of each edge.
+    pub widths_um: Vec<i64>,
+}
+impl GapPath {
+    pub fn segments(&self) -> impl Iterator<Item = (Segment, i64)> + '_ {
+        self.points.array_windows().copied().zip(self.widths_um.iter().copied())
+    }
+}
+impl GapPaths {
+    pub(crate) fn bytes(&self) -> usize {
+        let own = |p: &GapPath| {
+            p.points.capacity() * size_of::<Point>() + p.widths_um.capacity() * size_of::<i64>()
+        };
+        self.paths.capacity() * size_of::<GapPath>() + self.paths.iter().map(own).sum::<usize>()
     }
 }
 

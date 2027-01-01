@@ -1,4 +1,7 @@
-use super::IslandAudit;
+use super::{
+    IslandAudit,
+    cover::{Axis, union},
+};
 use crate::{
     Point, Segment,
     geometry::{cross, distance2},
@@ -85,7 +88,6 @@ fn longest_spans(
     n: usize,
     below: &[(usize, usize)],
 ) -> [u64; 2] {
-    use crate::overhang::support::{Axis, union};
     let mut coverage = vec![vec![]; n];
     let axes: Vec<_> = paths[..n].iter().map(|s| Axis::new(s.ends)).collect();
     for &(i, j) in below {

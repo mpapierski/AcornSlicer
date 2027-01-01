@@ -2,13 +2,11 @@
 //! Strokes in whole micrometres, sorted by what they are, as the rest of the plan reads them.
 use super::route::{Start, Strand, Strokes};
 use super::{Object, Surfaces, walls::Inside};
-use crate::stages::Normalize;
 use crate::{
     BridgeLines, BridgePath, ConnectedInfill, Fill, GapPath, GapPaths, InfillPaths, LocalOrder,
     LocalPath, Placement, Point, Regions, Segment, SkinRun, SolidPath, SolidPaths, Wall, WallBeads,
-    WallPaths, WallStart, WallStarts, geometry,
+    WallPaths, geometry,
 };
-use clipper6::ExPolygons;
 use pipeline::{Artifact, LayerPort, Port, Result, Stage};
 use studio::extrusion::{Path, Role};
 use studio::order::{Part, Stroke};
@@ -18,7 +16,6 @@ use studio::surfaces::Kind;
 #[derive(Hash)]
 pub(crate) struct Projected {
     pub walls: Artifact<WallPaths>,
-    pub starts: Artifact<Vec<WallStart>>,
     pub beads: Artifact<WallBeads>,
     pub gaps: Artifact<GapPaths>,
     pub top: Artifact<InfillPaths>,
@@ -173,7 +170,6 @@ fn points(edges: &[Edge]) -> Vec<Point> {
 #[derive(Default)]
 struct Sorter {
     walls: Vec<Wall>,
-    starts: Vec<WallStart>,
     beads: Vec<Segment>,
     bead_width: Option<i64>,
     gaps: GapPaths,
@@ -274,23 +270,18 @@ impl Sorter {
     /// A line whose width can change.
     fn thin(&mut self, edges: &[Edge], fill: Fill, from_loop: bool) {
         self.line(fill, self.gaps.paths.len());
-        let same = |i: usize| {
-            let (a, b) = (edges[i - 1].path, edges[i].path);
-            !std::ptr::eq(a, b) && micrometres(a.width) == micrometres(b.width)
-        };
         self.gaps.paths.push(GapPath {
             fill,
             from_loop,
             points: points(edges),
             widths_um: edges.iter().map(|e| micrometres(e.path.width)).collect(),
-            equal_width_breaks: (1..edges.len()).filter(|&i| same(i)).collect(),
         });
     }
 
     fn wall(&mut self, edges: &[Edge]) {
         let mut points = points(edges);
-        let (entry, exit) = (points[0], points[points.len() - 1]);
-        if entry == exit {
+        let closed = points.first() == points.last();
+        if closed {
             points.pop();
         }
         let supported = edges.iter().find(|e| !e.over_air());
@@ -304,13 +295,7 @@ impl Sorter {
             width_um: micrometres(supported.unwrap_or(&edges[0]).path.width),
             depth: inner.into(),
             points,
-        });
-        self.starts.push(WallStart {
-            edge: 0,
-            entry,
-            exit,
-            segments: edges.len(),
-            reversed: false,
+            closed,
         });
     }
 
@@ -345,13 +330,10 @@ impl Sorter {
             width_um: self.sparse_width,
             segments: sparse.segments().collect(),
         };
-        let beads = self.bead_width.map_or_else(WallBeads::default, |width_um| {
-            WallBeads::new(self.beads, width_um)
-        });
+        let beads = WallBeads { segments: self.beads, width_um: self.bead_width.unwrap_or_default() };
         let [external, internal] = self.bridges.map(Artifact::new);
         Projected {
             walls: Artifact::new(WallPaths { loops: self.walls }),
-            starts: Artifact::new(self.starts),
             beads: Artifact::new(beads),
             gaps: Artifact::new(self.gaps),
             top: skin(self.top_runs, self.top),
@@ -400,7 +382,6 @@ impl Stage for Project {
     fn bytes(out: &Projected) -> usize {
         size_of::<Projected>()
             + out.walls.bytes()
-            + out.starts.capacity() * size_of::<WallStart>()
             + out.beads.bytes()
             + out.gaps.bytes()
             + out.top.bytes()
@@ -422,11 +403,7 @@ fn regions<'a>(areas: impl Iterator<Item = &'a clipper6::ExPolygon>) -> Regions 
     let rings: Vec<_> = areas.flat_map(|area| area.contours()).map(ring).collect();
     // Only drawn, so an area that cannot be drawn is not an error.
     let fine = geometry::FineRegions::material(&rings).unwrap_or_default();
-    fine.polygons().into_regions().unwrap_or_default()
-}
-
-fn areas(areas: &ExPolygons) -> Artifact<Regions> {
-    Artifact::new(regions(areas.iter()))
+    fine.in_micrometres().unwrap_or_default()
 }
 
 fn of_kinds(surfaces: &Surfaces, kinds: &[Kind]) -> Artifact<Regions> {
@@ -435,33 +412,26 @@ fn of_kinds(surfaces: &Surfaces, kinds: &[Kind]) -> Artifact<Regions> {
 }
 
 fn drawn_bytes<const N: usize>(areas: [&Artifact<Regions>; N]) -> usize {
-    areas.into_iter().map(|regions| size_of::<Artifact<Regions>>() + Normalize::bytes(regions)).sum()
+    areas.into_iter().map(|regions| size_of::<Artifact<Regions>>() + geometry::ring_bytes(regions)).sum()
 }
 
 const DRAWN: &str = "Studio's areas in whole micrometres, for the views";
-
-/// `Inside`, as it is drawn.
-#[derive(Default, Hash)]
-struct DrawnInside {
-    fill: Artifact<Regions>,
-    within: Artifact<Regions>,
-}
 
 #[derive(Hash)]
 struct DrawInside;
 
 impl Stage for DrawInside {
     type Input = Inside;
-    type Output = DrawnInside;
+    type Output = Regions;
     const NAME: &'static str = "Drawn insides";
     fn settings(&self) -> String {
         DRAWN.into()
     }
-    fn run(&self, inside: &Inside) -> Result<DrawnInside> {
-        Ok(DrawnInside { fill: areas(&inside.fill), within: areas(&inside.within) })
+    fn run(&self, inside: &Inside) -> Result<Regions> {
+        Ok(regions(inside.fill.iter()))
     }
-    fn bytes(out: &DrawnInside) -> usize {
-        drawn_bytes([&out.fill, &out.within])
+    fn bytes(out: &Regions) -> usize {
+        geometry::ring_bytes(out)
     }
 }
 
@@ -559,8 +529,7 @@ pub(crate) fn branch(
         .zip_shared(placement)
         .map(Project { nozzle: firmware.tool_offset_um, bed: firmware.origin_um });
     let walls = paths.select("Printed walls", |p| &p.walls);
-    let starts = paths.select("Wall starts", |p| &p.starts);
-    let beads = paths.select("Overhang beads", |p| &p.beads);
+    let wall_beads = paths.select("Overhang beads", |p| &p.beads);
     let gap_paths = paths.select("Gap paths", |p| &p.gaps);
     let top_skin = paths.select("Top skin", |p| &p.top);
     let bottom_skin = paths.select("Bottom skin", |p| &p.bottom);
@@ -574,7 +543,6 @@ pub(crate) fn branch(
     let layer_paths = paths.derive("Layer paths", |p| crate::planning::LayerPaths {
         walls: p.walls.clone(),
         gaps: p.gaps.clone(),
-        starts: p.starts.clone(),
         wall_beads: p.beads.clone(),
         sparse: p.sparse.clone(),
         top: p.top.clone(),
@@ -585,9 +553,7 @@ pub(crate) fn branch(
     });
     let settings = crate::SupportSettings::default();
     let support = crate::SupportBranch::build(settings, &source.cut, &source.regions, &layer_paths);
-    let inside = object.walls.inside.map(DrawInside).padded(&source.regions);
-    let interior = inside.select("Fill area", |inside| &inside.fill);
-    let raw_interior = inside.select("Within walls", |inside| &inside.within);
+    let interior = object.walls.inside.map(DrawInside).padded(&source.regions);
     let masks = object.surfaces.typed.map(DrawMasks).padded(&source.regions);
     let top_mask = masks.select("Top mask", |masks| &masks.top);
     let bottom_mask = masks.select("Bottom mask", |masks| &masks.bottom);
@@ -597,32 +563,18 @@ pub(crate) fn branch(
     let sparse_area = fill.select("Sparse area", |fill| &fill.sparse);
     let internal_area = fill.select("Bridges over infill", |fill| &fill.over_infill);
     let external_area = fill.select("Bridges over air", |fill| &fill.over_air);
-    let perimeters = walls.zip(&interior).derive("Walls", |(walls, interior)| crate::Perimeters {
-        last_pitch_um: 0,
-        centres: Artifact::default(),
-        walls: walls.clone(),
-        wall_detail: Artifact::default(),
-        interior: interior.clone(),
-        residual: Artifact::default(),
-    });
-    let wall_starts = paths.derive("Wall starts", |p| WallStarts {
-        loops: p.starts.clone(),
-        limits: Artifact::default(),
-        changed: true,
-    });
     let features = walls
         .all()
         .zip(&gap_paths.all())
         .zip(&clips.all().zip(&sparse.all()))
         .zip(&top_skin.all().zip(&bottom_skin.all()).zip(&solid_paths.all()).zip(&internal.all().zip(&external.all())));
-    let paths = features.zip(&order.all().zip(&starts.all().zip(&beads.all())));
-    let within = perimeters.all().zip(&raw_interior.all());
+    let paths = features.zip(&order.all().zip(&wall_beads.all()));
     let masks = top_mask.all().zip(&bottom_mask.all());
-    let shown = within
+    let shown = interior
+        .all()
         .zip(&masks)
         .zip(&top_area.all().zip(&bottom_area.all()).zip(&sparse_area.all().zip(&source.footprint.all())))
         .zip(&internal_area.all().zip(&external_area.all()))
-        .zip(&order.all().zip(&wall_starts.all()))
         .derive("Shown areas", |_| ());
     let branch = crate::Branch {
         id: source.id,
@@ -635,21 +587,9 @@ pub(crate) fn branch(
         islands: Some(object.islands.padded(&source.regions)),
         footprint: source.footprint,
         footprint_stage: source.footprint_stage,
-        perimeters,
-        top_walls: None,
-        gap_fill: None,
         gap_paths,
-        raw_walls: walls.clone(),
-        wall_transitions: None,
-        wall_contours: None,
-        seam_contours: None,
         walls,
-        wall_bands: None,
-        seams: None,
-        wall_starts,
-        wall_beads: Some(beads),
-        raw_interior,
-        classic_fill: None,
+        wall_beads,
         interior,
         top_mask,
         bottom_mask,
@@ -753,7 +693,7 @@ mod tests {
             let paths = paths.iter().map(path).collect();
             let mut out = Sorter::default();
             out.stroke(&Stroke { part: Part::Wall, paths, loop_length: Some(4.) }, &grid);
-            let edges: Vec<_> = out.starts.iter().map(|start| start.segments).collect();
+            let edges: Vec<_> = out.walls.iter().map(|wall| wall.segments().count()).collect();
             (out.strands.iter().map(|strand| strand.start).collect::<Vec<_>>(), edges)
         };
         let [a, b, c, d] = [[0, 0], [100_000, 0], [100_000, 100_000], [0, 100_000]];

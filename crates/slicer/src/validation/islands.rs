@@ -1,7 +1,8 @@
 //! Compare material islands with the actual local paths. The grouping is
 //! independent of vertex rotation, order, travel and speed. Only the immediately
 //! preceding layer can support a new deposit.
-pub(crate) mod contact;
+mod contact;
+mod cover;
 use super::{WarningKind, area::contains};
 use crate::{Cuts, LayerId, LayerStack, Point, Regions, Ring, geometry::twice_area, planning::LayerPaths};
 use contact::Stroke;
@@ -121,7 +122,6 @@ pub(crate) fn collect(paths: &LayerPaths, out: &mut Vec<Stroke>) {
 fn collect_paths(paths: &LayerPaths, out: &mut Vec<Stroke>, mut wall_end: impl FnMut(usize)) {
     let LayerPaths {
         walls,
-        starts,
         wall_beads,
         gaps,
         sparse,
@@ -131,8 +131,8 @@ fn collect_paths(paths: &LayerPaths, out: &mut Vec<Stroke>, mut wall_end: impl F
         internal,
         external,
     } = paths;
-    for (wall, start) in walls.loops.iter().zip(starts.iter()) {
-        out.extend(start.pieces(wall).map(|s| Stroke::new(s, wall_beads.strand(wall, s).1)));
+    for wall in &walls.loops {
+        out.extend(wall.segments().map(|s| Stroke::new(s, wall_beads.strand(wall, s).1)));
         wall_end(out.len());
     }
     for thin in [true, false] {

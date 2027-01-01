@@ -1,6 +1,6 @@
 //! FDM motion planning. The local stage refers to immutable geometry by
 //! index. Place deposits, plan transfers, then expand the agreed XYZ routes.
-use crate::{InfillPaths, LayerId, PlatePaths, Point, Segment, WallPaths, WallStart};
+use crate::{InfillPaths, LayerId, PlatePaths, Point, Segment, WallPaths};
 use mesh::ObjectId;
 use crate::native::Strand;
 use pipeline::{Artifact, Port, Result, Stage};
@@ -216,8 +216,6 @@ pub type LocalOrder = Vec<LocalPath>;
 #[derive(Clone, Hash)]
 pub(crate) struct LayerPaths {
     pub walls: Artifact<WallPaths>,
-    /// Where each wall starts and ends.
-    pub starts: Artifact<Vec<WallStart>>,
     pub wall_beads: Artifact<crate::WallBeads>,
     pub gaps: Artifact<crate::GapPaths>,
     pub sparse: Artifact<crate::ConnectedInfill>,
@@ -325,11 +323,9 @@ pub enum MoveKind {
     Wall {
         depth: u8,
     },
-    /// A Classic perimeter printed with the external bridge cross section.
-    /// Keep the nominal inner width for volume before footprint rounding.
+    /// As thick as a bridge, because nothing is below.
     OverhangWall {
         depth: u8,
-        nominal_um: u32,
     },
     Line(Fill),
 }
@@ -337,7 +333,7 @@ pub enum MoveKind {
 impl MoveKind {
     pub fn wall_depth(self) -> Option<u8> {
         match self {
-            Self::Wall { depth } | Self::OverhangWall { depth, .. } => Some(depth),
+            Self::Wall { depth } | Self::OverhangWall { depth } => Some(depth),
             _ => None,
         }
     }
@@ -564,8 +560,7 @@ impl crate::PlacedPaths {
             match path {
                 LocalPath::Wall { index, .. } => {
                     let wall = &self.walls[layer.0].loops[index];
-                    let start = self.wall_starts[layer.0][index];
-                    for [a, b] in start.pieces(wall) {
+                    for [a, b] in wall.segments() {
                         let (kind, width) = self.wall_beads[layer.0].strand(wall, [a, b]);
                         extrude(a, b, kind, width);
                     }
@@ -577,7 +572,8 @@ impl crate::PlacedPaths {
                 } => {
                     let path = &self.gap_paths[layer.0].paths[index];
                     if reverse {
-                        for ([a, b], w) in path.segments().rev() {
+                        let segments: Vec<_> = path.segments().collect();
+                        for ([a, b], w) in segments.into_iter().rev() {
                             extrude(b, a, MoveKind::Line(fill), w);
                         }
                     } else {
