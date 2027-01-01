@@ -188,9 +188,9 @@ impl Slicer {
         let Some(source) = r.procedure_source(line) else {
             return;
         };
-        if let Some(m) = r.machine.print.moves.get(source.call.anchor_move()) {
-            self.top_layer = m.layer.0.min(self.layer_count().saturating_sub(1));
-            self.graph_object = Some(m.object);
+        if let Some((layer, object)) = r.place_of(source.call) {
+            self.top_layer = layer.0.min(self.layer_count().saturating_sub(1));
+            self.graph_object = object.or(self.graph_object);
         }
         self.playback.current = None;
         self.code_inspector.open = false;

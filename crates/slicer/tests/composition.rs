@@ -149,6 +149,12 @@ fn calls_follow_real_runs_and_their_sources_in_both_print_orders() {
             let [change, picture] = [calls[2 + 2 * i], calls[3 + 2 * i]];
             assert_eq!((change.kind, change.occurrence), (LayerChange, i));
             assert_eq!((picture.kind, picture.occurrence), (TimeLapse, i));
+            // So both belong to what is printed next, which the player shows.
+            let next = &r.machine.print.moves[change.before_move];
+            for call in [change, picture] {
+                assert_eq!(r.place_of(call), Some((run.layer, Some(next.object))));
+            }
+            assert_eq!(next.layer, run.layer);
             // Before it only the nozzle moves, on its way to another object.
             assert_eq!(change.before_move, picture.before_move);
             let way = &r.machine.print.moves[run.moves.start..change.before_move];
@@ -165,6 +171,14 @@ fn calls_follow_real_runs_and_their_sources_in_both_print_orders() {
             assert_eq!((size(change), size(picture)), (3, 1));
             assert_eq!(code.line(lines[0] + 2), Some(""));
             assert_eq!(r.procedure_source(lines[0] + 2).unwrap().line, 1);
+        }
+        let (first, last) = (&runs[0], &r.machine.print.moves[runs[runs.len() - 1].moves.end - 1]);
+        let of = |kind| r.place_of(*calls.iter().find(|call| call.kind == kind).unwrap());
+        for kind in [MachineStart, FilamentStart] {
+            assert_eq!(of(kind), Some((first.layer, Some(r.machine.print.moves[0].object))));
+        }
+        for kind in [FilamentEnd, MachineEnd] {
+            assert_eq!(of(kind), Some((last.layer, Some(last.object))));
         }
         for (i, event) in r.job.events.iter().enumerate() {
             let retained = event.phase == JobPhase::Layer

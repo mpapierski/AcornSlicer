@@ -3,7 +3,8 @@
 use super::{Expansion, Invocation, Plan, ProcedurePorts, Report};
 use crate::native::LayerMarks;
 use crate::gcode::{self, Place, PrinterCommands, PrinterLine};
-use crate::{JobAction, JobEvent, JobPhase, LayerRun, OptionKey, machine};
+use crate::{JobAction, JobEvent, JobPhase, LayerId, LayerRun, MoveKind, OptionKey, machine};
+use mesh::ObjectId;
 use pipeline::{Artifact, Port, Result, Stage};
 use std::collections::BTreeSet;
 
@@ -63,15 +64,6 @@ pub struct ScheduledCall {
     pub occurrence: usize,
     pub before_move: usize,
 }
-impl ScheduledCall {
-    /// A snapshot or ending belongs to the run that just completed.
-    pub fn anchor_move(self) -> usize {
-        match self.kind {
-            TimeLapse | FilamentEnd | MachineEnd => self.before_move.saturating_sub(1),
-            _ => self.before_move,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcedureSource {
@@ -81,6 +73,24 @@ pub struct ProcedureSource {
 }
 
 impl Report {
+    /// The layer that a call is written for, and what the nozzle prints there next, or last if the
+    /// print ends. Studio takes the picture of a layer before its paths, like the change to it.
+    /// A layer without any paths of a plate has no object.
+    pub fn place_of(&self, call: ScheduledCall) -> Option<(LayerId, Option<ObjectId>)> {
+        let controls = &self.cooling.controls;
+        let control = match call.kind {
+            MachineStart | FilamentStart => controls.first(),
+            BeforeLayerChange | LayerChange | TimeLapse => controls.get(call.occurrence),
+            FilamentEnd | MachineEnd => controls.last(),
+        };
+        let run = &control?.run;
+        let moves = self.machine.print.moves.get(run.moves.clone())?;
+        let mut printed = moves.iter().filter(|m| m.kind != MoveKind::Travel).map(|m| m.object);
+        let ends = matches!(call.kind, FilamentEnd | MachineEnd);
+        let object = if ends { printed.next_back() } else { printed.next() };
+        Some((run.layer, object.or(run.object)))
+    }
+
     /// Resolve against this publication, so reordering unscheduled previews
     /// never changes the composed artifact or leaves a stale picker index.
     pub fn procedure_source(&self, line: usize) -> Option<ProcedureSource> {
@@ -114,7 +124,7 @@ struct ScheduleCalls {
     time_lapse: bool,
 }
 impl Stage for ScheduleCalls {
-    /// The second are the places in each layer. The picture shows the layer below.
+    /// The second are the places in each layer.
     type Input = (Artifact<Vec<LayerRun>>, Artifact<Vec<LayerMarks>>);
     type Output = Vec<ScheduledCall>;
     const NAME: &'static str = "Hook schedule";
