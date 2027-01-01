@@ -77,7 +77,8 @@ the output of every stage, and the G-code, on small parts with the settings of a
 | Edit speeds, infill, acceleration, flow limit, layer time, retraction, wipe or seam gap | The result equals a cold slice. Undo recomputes nothing. No stage gives the same output again because of a setting that it does not read. |
 | Edit each number among the settings, and each setting that is no number, from many configurations, such as no walls, thick bridges, other seams, and two objects printed one after the other | The result equals a cold slice. Stages only run if they declare the setting, or if something before them changed. |
 | Edits of a listing with the printer's start, layer and end procedures | The result equals a cold slice. Undo recomputes nothing. |
-| Print a single object by object in place of by layer | The same print. Only the schedule runs again. |
+| Print a single object by object in place of by layer | The same print. Nothing runs again. |
+| Change all settings one after the other, each also while its neighbours in the list have other values | Each slice uses what all edits before it left in the cache, and equals a cold one. |
 
 The [`--architecture`](docs/studio-parity.md#check-the-graph) mode of the parity tool makes
 these checks on larger parts. It also compares the result with that of a fresh process, and
@@ -142,12 +143,12 @@ The app slices and shows a print. It has no connection to a printer. Only
 4. On a stepped object, change only **Top layers**. **Vertical shells** run again, and the
    solid areas reach farther down from each ledge. The walls stay cached.
 5. In **Process → Global → Planning**, switch from **By layer** to **By object**. With two
-   objects **Schedule**, **Print order** and **Travel** run, and the paths of each object
-   stay cached. Watch for clearance warnings in **Slices**. They come from Bambu Studio's
-   rule for the places and heights of the objects, so they link to **Show object**. If the
-   nozzle itself goes through a finished object, there is a note, and **Show move** has the
-   path. Neither certifies a safe print. Each message says what it means. Warnings come
-   first, and with one of them there is no file for a printer. Notes block nothing.
+   objects **Print order** and **Travel** run, and the paths of each object stay cached.
+   Watch for clearance warnings in **Slices**. They come from Bambu Studio's rule for the
+   places and heights of the objects, so they link to **Show object**. If the nozzle itself
+   goes through a finished object, there is a note, and **Show move** has the path. Neither
+   certifies a safe print. Each message says what it means. Warnings come first, and with
+   one of them there is no file for a printer. Notes block nothing.
 6. Select **Moves** at the bottom of Preview. Drag the horizontal slider or press ←/→ to
    step through the plan. The current move is yellow. Toggle **Travel** to show or hide the
    ways between paths.
@@ -165,9 +166,10 @@ The app slices and shows a print. It has no connection to a printer. Only
    than the **Minimum print speed** to get to 30.
 
 A card that is amber ran for some of its layers, a green one came from the cache, and a blue
-one shared work that was in progress. The cards below **Areas in the view** and **Paths in
-the view** have the colour of the stage that made what they show, and add no work. Looking
-at the graph and scrubbing the previews reuse the report.
+one shared work that was in progress. A stage that the object does not need says **Not
+needed**. The cards below **Paths in the view** have the colour of the stage that made what
+they show, and add no work. Looking at the graph and scrubbing the previews reuse the
+report.
 
 ## Printer and process profiles
 
@@ -195,6 +197,11 @@ SLICER_PROFILE_PATH=/path/to/profiles/BBL.json cargo run --release -p app --bin 
 - **Inheritance.** A local field wins over an included one, which wins over the inherited
   base. Old names of settings are brought up to date in each file before that, as in Studio.
   Cycles, missing references and malformed values are reported per preset.
+- **Unknown names.** A name that we do not know, in a setting with a list of values, becomes
+  Studio's default, as in Studio, and the preset says so. There are two exceptions: an
+  unknown G-code flavour is refused, and an unknown sparse pattern becomes rectilinear,
+  because Studio's default, cubic, has no port. The presets of Studio have only names that we
+  know.
 - **Diagnostics.** The app names each value of the presets that Studio would print with and
   we do not: a number finer than ours, and a setting [without a
   port](docs/studio-ledger.md#not-ported). The first three are below the selectors.
@@ -219,7 +226,8 @@ SLICER_PROFILE_PATH=/path/to/profiles/BBL.json cargo run --release -p app --bin 
 
 Binary Orca archives and Prusa INI bundles are outside this importer. The registry lives in
 memory. The app never writes to the vendor's installation or fetches updates. Inspect a
-graph node to see whether a value comes from the preset, an edit of the job or an object.
+graph node to see whether a value comes from the preset, an edit of the job or an object. It
+names the preset that defines the value, also an inherited one.
 
 ## Use it as a library
 
@@ -305,9 +313,9 @@ says what each stage gives.
 
 The tables have the stages in their order, with the names that they have in the code.
 **Slices → Pipeline** shows the graph of the selected object, with a heading for each part
-of the work: Outlines; Walls, fills and seams; Areas in the view; Order of the paths; Paths
-in the view; Moves; Material, speed and cooling; Print job; Scripts of the printer; G-code;
-Checks of the G-code; and File. Headings that have nothing to show are left out.
+of the work: Outlines; Walls, fills and seams; Order of the paths; Paths in the view; Moves;
+Material, speed and cooling; Print job; Scripts of the printer; G-code; Checks of the
+G-code; and File. Headings that have nothing to show are left out.
 
 Each stage of a print has a card with its name. Four have a shorter title: **Travel
 overhangs** for **Overhangs under travels**, **Islands** for **Check islands**, **Hook
@@ -378,9 +386,8 @@ setting is behind a change.
 | Stage | What it gives |
 |---|---|
 | **Brims** | the brims of all objects, and where they end |
-| **Print order** | each layer of the plate: the objects, their islands, walls and fills, one after the other. Each layer starts where the nozzle ended the last one |
+| **Print order** | each layer of the plate, by layer or by object: the objects, their islands, walls and fills, one after the other. Each layer starts where the nozzle ended the last one |
 | **Deposited paths** | the paths as they go to the bed, rounded to whole micrometres |
-| **Schedule** | which object has which layer when, by layer or by object |
 | **Plate**, **Deposits** | all paths of the plate, and the same as one list with the gaps between them |
 | **Travel moves** | the way to each path, with retraction, wipe and lift, and the accelerations |
 | **Moves of the plan**, **Travel** | these moves in whole micrometres, and every move of the print in X, Y and Z |
@@ -392,9 +399,7 @@ If objects are printed one after another, a layer in **Print order**, **Travel m
 **Path speeds**, **Layer G-code** and **Part fan** belongs to one object, and those of the
 first object come before those of the next.
 
-Three more stages, **Drawn insides**, **Drawn masks** and **Drawn fill areas**, only make
-areas for the views. **Machine planning** and what follows have [sections of their
-own](#machine-planning).
+**Machine planning** and what follows have [sections of their own](#machine-planning).
 
 ### What an edit runs again
 
@@ -414,7 +419,7 @@ follows runs layer by layer, only as far as the results differ.
 | Density, pattern and direction of the infill | **Infill below bridges**, **Fill groups**, **Fills** |
 | Place of the seams | **Seam candidates** |
 | Place of an object | **Brims**, **Print order** |
-| Print sequence, with several objects | **Schedule**, **Print order** |
+| Print sequence, with several objects | **Print order** |
 | Speed of walls, flow limit | **Path speeds**. On layers where a loop is cut because its speed changes gradually, **Print order** runs before it |
 | Retraction, lift | **Travel moves** |
 | Distance of the wipe, with a retraction at layer changes | **Print order**, because a layer starts where the last wipe ended, then **Travel moves** |
@@ -533,16 +538,18 @@ does not block a file.
 Outlines are convex, so the check can flag empty space in concave parts. It does not model
 the shape of the head, clips on the bed, or collisions while printing by layer. Warnings
 leave the preview available. `report.machine.validation.warnings` has the object, the cause
-and the first move of each. `report.machine.steps()` interleaves motion and filament-only
-commands in the order of the print.
+and the first move of each, `ranked()` gives them in the order to look at them, and
+`report.words(&warning)` says what is wrong and what it means. `report.machine.steps()`
+interleaves motion and filament-only commands in the order of the print.
 
 ## Print jobs and G-code
 
 For every printer but the X1 Carbon, and with **Marlin** or **Klipper** as the **Firmware**
 in **Process → Global → Job**, **G-code** writes our generic listing of the **Print job**:
 it heats, homes, goes to the first path, primes in place, prints, lifts and switches off.
-**Startup prime** and **Park lift** belong to it, and zero skips that step. Changing the
-dialect reuses the job.
+**Startup prime** and **Park lift** belong to it, and zero skips that step. A file for the X1
+Carbon uses neither: its end script has a lift of its own, which the replay checks. Changing
+the dialect reuses the job.
 
 The listing has absolute XYZ and relative E. Like Studio's, a line leaves out what stays as
 it was. If a job asks for a fan or a heated bed that the firmware does not have, there are
@@ -654,15 +661,17 @@ Select **Bambu Lab X1 Carbon 0.4 nozzle**, **0.20mm Standard @BBL X1C**, **Bambu
 @BBL X1C** and **Textured PEI Plate**. Use one object with the stock settings.
 **Time-lapse** can be on or off, and the infill is the grid of the preset at 45°, or
 rectilinear at 0°. Slice it, then use **Preview → Slices → Export X1C G-code…** and choose a
-new `.gcode` name. The command line does the same with the installed presets, or with the
-`BBL.json` in `SLICER_BBL_MANIFEST`:
+`.gcode` name. A file that exists is only replaced after macOS has asked. The command line
+does the same with the installed presets, or with the `BBL.json` in `SLICER_BBL_MANIFEST`:
 
 ```sh
 cargo run --release -p plate-archive -- --export-x1c part.stl part.gcode
 ```
 
-`--no-time-lapse` in front leaves out the hook. The command says why a part has no file. It
-refuses existing files and names that end in `.preview.gcode`.
+`--no-time-lapse` in front leaves out the hook. If a part has no file, the command prints
+the reason in the words of the app, with the object, the layer and how often it occurs. It
+checks the name of the output before it slices. It replaces no file, refuses names that end
+in `.preview.gcode`, and ends with an error code. `--help` shows all options.
 
 The same stages decide in both. **X1C profile** compares every setting with the reviewed
 ones and refuses a preset that asks for something that we do not print. **Bed check** keeps
@@ -824,8 +833,9 @@ uv run scripts/check-x1c-islands.py part.gcode
 
 It reports islands that start in the air, a reach of more than 3 mm, walls of more than 19
 mm and other lines of more than 14 mm over air, and moves of bridges that end without
-support. It fails if something would block the export. An island without any line is not in
-a listing, so it cannot find that.
+support. It fails if something would block the export. It reads the height of each line, so
+it also finds what goes on in the air above missing layers. An island without any line is
+not in a listing, so it cannot find that.
 
 To compare the desktop's export with a file of the command line, pass absolute paths. The
 test slices, saves and refuses a stale preview, without the file chooser:

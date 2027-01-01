@@ -329,7 +329,7 @@ Studio has no counterpart for these. None of them changes how the ports make a p
 - **Firmware, Startup prime and Park lift.** They belong to the generic listing, for
   Marlin or Klipper, which we write for all printers but the X1 Carbon. Nobody has
   reviewed the procedures of the others here, so it homes, heats, primes and parks with
-  lines of its own.
+  lines of its own. A file for the X1 Carbon uses neither the prime nor the lift.
 - **Time-lapse** off leaves out the printer's hook, which Studio always writes. The
   printer skips it anyway unless it records.
 - **The built-in printers, materials and processes.** With them the app works without

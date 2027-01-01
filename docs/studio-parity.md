@@ -129,7 +129,7 @@ starts in the air.
 `scripts/check-x1c-islands.py` measures the same from a listing alone. For the 107
 fixtures it agrees with our checks. It cannot see the 8 parts that are blocked for an
 island without a line, and it counts an arc of a bridge as one move where our check counts
-its lines.
+its lines. Each of the three limits has tests with parts just below and just above it.
 
 The files also have the lines that the printer needs around the layers: the
 spaghetti detector, the power loss recovery, the scan of the first layer and the
@@ -335,7 +335,7 @@ has to have Studio's executable block, too. These files in
 | `plates-by-object.txt` | 24 plates with two to four public parts of the corpus that Studio can print one after another |
 | `corpus.gcode` | all settings that the listings of the corpus have |
 | `refused.txt` | the settings that our checks refuse, and why |
-| `exports.txt` | what the export says to each part with the presets as they come and with the settings of the corpus: that there is a file, with what warning, or why not. The export has no file for any other setting |
+| `exports.txt` | what the export says to each part with the presets as they come and with the settings of the corpus: that there is a file, with what warning, or why not, in the words of the app. The export has no file for any other setting |
 | `unread.txt` | the settings of Studio that the import neither reads nor names, by the reason why Studio prints the same |
 | `references.txt` | the SHA-256 of the executable block that the reference program writes on x86-64 Linux for each of the 53 public parts, with the presets as they come and with the settings of the corpus: 106 digests. The file says how to make it again |
 
@@ -503,8 +503,18 @@ With `--undo` the tool checks only the undo with the cache of the app. With
 `--by-object` it prints the part and a small box one after the other. `--from START`
 begins with another configuration than the standard one, such as "Random seams".
 `STARTS` in `architecture.rs` has their names. `cargo test -p slicer --test studio` makes
-the same checks for each setting that is no number. Broken promises are listed at the end,
-so a run that was stopped says little about them.
+the same checks for each setting that is no number. The tool prints a broken promise at
+once, as `BROKEN`, and lists them again at the end.
+
+A test also changes all settings one after the other, each also while its neighbours in the
+list have other values. Each slice uses what all edits before it left in the cache, and has
+to equal a cold one. That finds a key without something that only matters together with
+another setting.
+
+A setting that is no number may only be in the key of a stage if it can change the result.
+The tests look for stages whose key changes with such a setting on the same input, and whose
+output never does. Three are left, with the reason in `WITHOUT_EFFECT` in
+`crates/slicer/tests/studio/architecture.rs`.
 
 For the last point the tool looks at every run that was not reused and gave
 the same output as before the edit. If a stage before it gave another output,

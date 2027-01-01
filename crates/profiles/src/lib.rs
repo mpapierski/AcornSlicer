@@ -1,6 +1,8 @@
-//! Profile identity and provenance stay outside slice computation keys.
-//! The printer's procedures stay text here. The slicer expands them into the listing of the X1
-//! Carbon, and the other ones only to show them.
+//! Presets of printers, materials and processes, and the options that a job gets from them.
+//!
+//! Names of presets and the origins of settings stay outside the cache keys of the slicer. The
+//! printer's own procedures are stages of their own. They are in the listing of an X1 Carbon, and
+//! only to look at for all other printers.
 mod import;
 mod native;
 mod procedures;
